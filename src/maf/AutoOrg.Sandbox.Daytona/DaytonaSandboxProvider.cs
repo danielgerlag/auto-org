@@ -119,12 +119,14 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
         var activeKey = Key(agentName, threadKey);
         bool existingIsLive = existing is not null && IsLiveLeaseState(existing.State);
 
-        // Probe remote sandbox when reattaching to a persisted lease that isn't hot in _active.
-        if (existingIsLive && !_active.ContainsKey(activeKey))
+        // Probe live leases even when cached in _active so externally deleted sandboxes are recreated before setup.
+        if (existingIsLive)
         {
             var probe = await ProbeRemoteSandboxAsync(existing!.SandboxId, ct).ConfigureAwait(false);
             if (!probe.Exists)
             {
+                if (_active.TryRemove(activeKey, out var staleSbx))
+                    staleSbx.RevokeHooks();
                 RecordAudit("lifecycle", agentName, threadKey,
                     $"Detected stale Daytona sandbox '{existing.SandboxId}' during acquire; provisioning replacement.");
                 existingIsLive = false;
@@ -361,62 +363,60 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
                 sbx = new DaytonaSandbox(this, _ctx, profile, readOnlySet, lease, hooks, toolboxProxyUrl);
             }
 
-            if (needsCreate)
-                await sbx.EnsureWorkdirAsync(ct).ConfigureAwait(false);
-
-            if (!string.IsNullOrWhiteSpace(hooks?.ProxyCaCertificatePem))
-            {
-                var caRes = await sbx.ExecInternalAsync(
-                    new SandboxExecRequest(CloudSandboxHelpers.BuildProvisionProxyCaCmd(hooks.ProxyCaCertificatePem), TimeoutSeconds: 30),
-                    cwdOverride: null,
-                    allowRecovery: false,
-                    ct).ConfigureAwait(false);
-                if (caRes.ExitCode != 0)
-                {
-                    var detail = !string.IsNullOrWhiteSpace(caRes.Stderr) ? caRes.Stderr : caRes.Stdout;
-                    throw new SandboxException(SandboxErrorCode.ProviderError,
-                        $"Failed to provision proxy CA bundle in Daytona sandbox '{sandboxId}': {detail}");
-                }
-            }
-
             bool hydrated = false;
-            if (needsCreate
-                && existing is not null
-                && !string.IsNullOrWhiteSpace(existing.WorkspaceArchiveFileId)
-                && _ctx.FileStore is not null)
+            using (sbx.SuppressRecovery())
             {
-                var scope = existing.WorkspaceArchiveScope ?? SandboxConventions.ArchiveScope(agentName, _ctx.OrgScope);
-                var loaded = await _ctx.FileStore.ReadBytesAsync(scope, existing.WorkspaceArchiveFileId, ct: ct).ConfigureAwait(false);
-                if (loaded is { } archive)
-                {
-                    await sbx.ImportWorkspaceTarGzAsync(archive.Bytes, ct).ConfigureAwait(false);
-                    hydrated = true;
-                }
-            }
+                if (needsCreate)
+                    await sbx.EnsureWorkdirAsync(ct).ConfigureAwait(false);
 
-            if (needsCreate && profile.SeedFiles is { Count: > 0 })
-            {
-                if (hydrated)
+                if (!string.IsNullOrWhiteSpace(hooks?.ProxyCaCertificatePem))
                 {
-                    var roSeeds = profile.SeedFiles.Where(sf => sf.ReadOnly).ToList();
-                    if (roSeeds.Count > 0)
+                    var caRes = await sbx.ExecInternalAsync(
+                        new SandboxExecRequest(CloudSandboxHelpers.BuildProvisionProxyCaCmd(hooks.ProxyCaCertificatePem), TimeoutSeconds: 30),
+                        cwdOverride: null,
+                        allowRecovery: false,
+                        ct).ConfigureAwait(false);
+                    if (caRes.ExitCode != 0)
                     {
-                        readOnlySet.Clear();
-                        await CloudSandboxHelpers.ApplySeedFilesAsync(sbx, _ctx, profile with { SeedFiles = roSeeds }, readOnlySet, ct).ConfigureAwait(false);
+                        var detail = !string.IsNullOrWhiteSpace(caRes.Stderr) ? caRes.Stderr : caRes.Stdout;
+                        throw new SandboxException(SandboxErrorCode.ProviderError,
+                            $"Failed to provision proxy CA bundle in Daytona sandbox '{sandboxId}': {detail}");
                     }
                 }
-                else
+
+                if (needsCreate
+                    && existing is not null
+                    && !string.IsNullOrWhiteSpace(existing.WorkspaceArchiveFileId)
+                    && _ctx.FileStore is not null)
                 {
-                    readOnlySet.Clear();
-                    await CloudSandboxHelpers.ApplySeedFilesAsync(sbx, _ctx, profile, readOnlySet, ct).ConfigureAwait(false);
+                    var scope = existing.WorkspaceArchiveScope ?? SandboxConventions.ArchiveScope(agentName, _ctx.OrgScope);
+                    var loaded = await _ctx.FileStore.ReadBytesAsync(scope, existing.WorkspaceArchiveFileId, ct: ct).ConfigureAwait(false);
+                    if (loaded is { } archive)
+                    {
+                        await sbx.ImportWorkspaceTarGzAsync(archive.Bytes, ct).ConfigureAwait(false);
+                        hydrated = true;
+                    }
                 }
 
-                if (readOnlySet.Count > 0)
+                if (needsCreate && profile.SeedFiles is { Count: > 0 })
                 {
-                    await CloudSandboxHelpers.EnforceReadOnlySeedFilesAsync(sbx, profile.Workdir, readOnlySet, ct).ConfigureAwait(false);
-                    meta["readonlyPaths"] = JsonSerializer.Serialize(readOnlySet.OrderBy(x => x, StringComparer.Ordinal));
-                    lease = lease with { Metadata = meta };
-                    sbx.UpdateLease(lease);
+                    var seedProfile = hydrated
+                        ? profile with { SeedFiles = profile.SeedFiles.Where(sf => sf.ReadOnly).ToList() }
+                        : profile;
+                    if (seedProfile.SeedFiles is { Count: > 0 })
+                    {
+                        await CloudSandboxHelpers.PrepareSeedTargetsWritableAsync(sbx, _ctx, seedProfile, ct).ConfigureAwait(false);
+                        readOnlySet.Clear();
+                        await CloudSandboxHelpers.ApplySeedFilesAsync(sbx, _ctx, seedProfile, readOnlySet, ct).ConfigureAwait(false);
+                    }
+
+                    if (readOnlySet.Count > 0)
+                    {
+                        await CloudSandboxHelpers.EnforceReadOnlySeedFilesAsync(sbx, profile.Workdir, readOnlySet, ct).ConfigureAwait(false);
+                        meta["readonlyPaths"] = JsonSerializer.Serialize(readOnlySet.OrderBy(x => x, StringComparer.Ordinal));
+                        lease = lease with { Metadata = meta };
+                        sbx.UpdateLease(lease);
+                    }
                 }
             }
 
@@ -795,10 +795,9 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
                 if (lastActive >= cutoff)
                     continue;
 
-                bool snapshotted = string.Equals(lease.State, "snapshotted", StringComparison.OrdinalIgnoreCase)
-                                   && !string.IsNullOrWhiteSpace(lease.SnapshotId);
+                bool snapshotted = false;
                 var latestLease = lease;
-                if (snapshotOnIdle && !snapshotted)
+                if (snapshotOnIdle)
                 {
                     try
                     {
@@ -892,6 +891,23 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
         private string? _toolboxProxyUrl = toolboxProxyUrl;
         private HashSet<string> _readOnlySet = readOnlySet;
         private long _lastExecTicks;
+        private int _suppressRecoveryDepth;
+
+        internal IDisposable SuppressRecovery()
+        {
+            Interlocked.Increment(ref _suppressRecoveryDepth);
+            return new RecoveryScope(this);
+        }
+
+        private sealed class RecoveryScope(DaytonaSandbox owner) : IDisposable
+        {
+            private int _disposed;
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                    Interlocked.Decrement(ref owner._suppressRecoveryDepth);
+            }
+        }
 
         public string AgentName => _lease.AgentName;
         public string ThreadKey => _lease.ThreadKey;
@@ -944,7 +960,7 @@ public sealed class DaytonaSandboxProvider : IAgentSandboxProvider
         }
 
         public Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
-            => ExecInternalAsync(request, cwdOverride: null, allowRecovery: true, ct);
+            => ExecInternalAsync(request, cwdOverride: null, allowRecovery: Volatile.Read(ref _suppressRecoveryDepth) == 0, ct);
 
         internal async Task<SandboxExecResult> ExecInternalAsync(
             SandboxExecRequest request,

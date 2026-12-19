@@ -7,6 +7,7 @@ and executes commands through `{toolboxProxyUrl}/{sandboxId}/process/execute` un
 from __future__ import annotations
 
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -110,7 +111,48 @@ def _build_toolbox_exec_url(toolbox_proxy_url: str, sandbox_id: str) -> str:
     return f"{base_proxy}/{escaped_id}/process/execute"
 
 
+def _prepare_seed_targets_writable(
+    sandbox: Any,
+    base_dir: Path | None,
+    profile_cfg: dict[str, Any],
+) -> None:
+    """Temporarily make existing seed targets writable during trusted provisioning (e.g. snapshot restore)."""
+    workdir = str(profile_cfg.get("workdir") or "/workspace")
+    targets: set[str] = set()
+    from .sandbox import resolve_path
+
+    for sf in profile_cfg.get("seed_files") or []:
+        if not isinstance(sf, dict):
+            continue
+        _, dest_rel = resolve_jailed_posix_path(workdir, str(sf.get("dest", "/workspace")))
+        src = sf.get("src")
+        if src:
+            sp = resolve_path(str(src), base_dir)
+            if sp.is_dir():
+                for item in sp.rglob("*"):
+                    if not item.is_file():
+                        continue
+                    sub = item.relative_to(sp).as_posix()
+                    rel_out = sub if dest_rel == "." else f"{dest_rel}/{sub}"
+                    targets.add(resolve_jailed_posix_path(workdir, rel_out)[0])
+            elif sp.is_file():
+                rel_out = sp.name if dest_rel == "." else dest_rel
+                targets.add(resolve_jailed_posix_path(workdir, rel_out)[0])
+        elif sf.get("file_store_scope") and sf.get("file_id") and dest_rel != ".":
+            targets.add(resolve_jailed_posix_path(workdir, dest_rel)[0])
+    if not targets:
+        return
+    quoted = " ".join(shlex.quote(p) for p in sorted(targets))
+    sandbox.exec(f'for p in {quoted}; do [ -e "$p" ] && chmod u+w "$p" 2>/dev/null || true; done', timeout_sec=30)
+
+
 def _enforce_readonly_seed_files(sandbox: Any, workdir: str, readonly_paths: set[str]) -> None:
+    """Best-effort chmod a-w on read-only seed files inside remote sandboxes to deter accidental writes.
+
+    Strict read-only enforcement for remote backends is guaranteed at the sandbox file-tools layer
+    (write_file_bytes, edit_file, delete_file); shell commands running as the file owner can still
+    change permissions or replace files in writable parent directories.
+    """
     if not readonly_paths:
         return
     quoted = [
@@ -120,7 +162,7 @@ def _enforce_readonly_seed_files(sandbox: Any, workdir: str, readonly_paths: set
     res = sandbox.exec(f"chmod a-w {' '.join(quoted)}", timeout_sec=30)
     if res.exit_code != 0:
         detail = res.stderr or res.stdout
-        raise SandboxError("PROVIDER_ERROR", f"Failed to enforce read-only permissions on seed files: {detail}")
+        raise SandboxError("PROVIDER_ERROR", f"Failed to apply read-only permissions on seed files: {detail}")
 
 
 class DaytonaSandbox(_BaseRemoteSandbox):
@@ -136,6 +178,15 @@ class DaytonaSandbox(_BaseRemoteSandbox):
         super().__init__(provider, profile_cfg, readonly_set, lease, hooks)
         self._toolbox_proxy_url = toolbox_proxy_url
         self._last_exec_ts: float | None = None
+        self._suppress_recovery_depth = 0
+
+    @contextmanager
+    def _suppress_recovery(self):
+        self._suppress_recovery_depth += 1
+        try:
+            yield
+        finally:
+            self._suppress_recovery_depth -= 1
 
     def apply_recovered_state(
         self,
@@ -180,7 +231,7 @@ class DaytonaSandbox(_BaseRemoteSandbox):
             timeout_sec=timeout_sec,
             extra_env=extra_env,
             cwd_override=None,
-            allow_recovery=True,
+            allow_recovery=(self._suppress_recovery_depth == 0),
         )
 
     def _exec_internal(
@@ -659,9 +710,12 @@ class DaytonaSandboxProvider:
         network_policy_hash, firewall_cidrs = self._compute_desired_network_policy(profile_cfg)
 
         existing_is_live = existing is not None and self._is_live_lease_state(existing.state)
-        if existing_is_live and (agent_name, thread_key) not in self._active:
+        if existing_is_live:
             exists, _ = self._probe_remote_sandbox(existing.sandbox_id)
             if not exists:
+                stale_sbx = self._active.pop((agent_name, thread_key), None)
+                if stale_sbx is not None:
+                    stale_sbx.revoke_hooks()
                 self._record_audit(
                     "lifecycle",
                     agent_name,
@@ -702,7 +756,7 @@ class DaytonaSandboxProvider:
                 identity_still_fresh = not has_cloud_identity(profile_cfg)
                 if has_cloud_identity(profile_cfg):
                     cid = profile_cfg.get("cloud_identity") or {}
-                    ttl_sec = max(60, int(cid.get("token_ttl_seconds") or 600))
+                    ttl_sec = max(60, int(cid.get("token_ttl_sec") or cid.get("token_ttl_seconds") or 600))
                     max_reuse_sec = max(10, ttl_sec - 60)
                     identity_still_fresh = (time.monotonic() - active_sbx._hooks_attached_monotonic) < max_reuse_sec
                 if identity_still_fresh:
@@ -881,53 +935,56 @@ class DaytonaSandboxProvider:
             else:
                 sbx = DaytonaSandbox(self, profile_cfg, readonly_set, lease, hooks, toolbox_proxy_url)
 
-            if needs_create:
-                sbx._ensure_workdir()
-
-            if hooks is not None and hooks.proxy_ca_pem:
-                ca_res = sbx._exec_internal(
-                    build_provision_proxy_ca_cmd(hooks.proxy_ca_pem),
-                    working_directory=None,
-                    timeout_sec=30,
-                    extra_env=None,
-                    cwd_override=None,
-                    allow_recovery=False,
-                )
-                if ca_res.exit_code != 0:
-                    detail = ca_res.stderr or ca_res.stdout
-                    raise SandboxError(
-                        "PROVIDER_ERROR",
-                        f"Failed to provision proxy CA bundle in Daytona sandbox '{sandbox_id}': {detail}",
-                    )
-
             hydrated = False
-            if (
-                needs_create
-                and existing is not None
-                and existing.workspace_archive_file_id
-                and self._file_store is not None
-            ):
-                scope = existing.workspace_archive_scope or archive_scope(agent_name, self._org_scope)
-                loaded = self._file_store.read_bytes(scope, existing.workspace_archive_file_id)
-                if loaded is not None:
-                    _, tar_bytes = loaded
-                    sbx.import_workspace_tar_gz(tar_bytes)
-                    hydrated = True
+            with sbx._suppress_recovery():
+                if needs_create:
+                    sbx._ensure_workdir()
 
-            if needs_create and profile_cfg.get("seed_files"):
-                if hydrated:
-                    ro_seeds = [sf for sf in (profile_cfg.get("seed_files") or []) if isinstance(sf, dict) and sf.get("readonly")]
-                    if ro_seeds:
+                if hooks is not None and hooks.proxy_ca_pem:
+                    ca_res = sbx._exec_internal(
+                        build_provision_proxy_ca_cmd(hooks.proxy_ca_pem),
+                        working_directory=None,
+                        timeout_sec=30,
+                        extra_env=None,
+                        cwd_override=None,
+                        allow_recovery=False,
+                    )
+                    if ca_res.exit_code != 0:
+                        detail = ca_res.stderr or ca_res.stdout
+                        raise SandboxError(
+                            "PROVIDER_ERROR",
+                            f"Failed to provision proxy CA bundle in Daytona sandbox '{sandbox_id}': {detail}",
+                        )
+
+                if (
+                    needs_create
+                    and existing is not None
+                    and existing.workspace_archive_file_id
+                    and self._file_store is not None
+                ):
+                    scope = existing.workspace_archive_scope or archive_scope(agent_name, self._org_scope)
+                    loaded = self._file_store.read_bytes(scope, existing.workspace_archive_file_id)
+                    if loaded is not None:
+                        _, tar_bytes = loaded
+                        sbx.import_workspace_tar_gz(tar_bytes)
+                        hydrated = True
+
+                if needs_create and profile_cfg.get("seed_files"):
+                    if hydrated:
+                        ro_seeds = [sf for sf in (profile_cfg.get("seed_files") or []) if isinstance(sf, dict) and sf.get("readonly")]
+                        seed_cfg = {**profile_cfg, "seed_files": ro_seeds} if ro_seeds else None
+                    else:
+                        seed_cfg = profile_cfg
+
+                    if seed_cfg is not None:
+                        _prepare_seed_targets_writable(sbx, self._base_dir, seed_cfg)
                         readonly_set.clear()
-                        _apply_seed_files_to_remote(sbx, self._base_dir, self._file_store, {**profile_cfg, "seed_files": ro_seeds}, readonly_set)
-                else:
-                    readonly_set.clear()
-                    _apply_seed_files_to_remote(sbx, self._base_dir, self._file_store, profile_cfg, readonly_set)
+                        _apply_seed_files_to_remote(sbx, self._base_dir, self._file_store, seed_cfg, readonly_set)
 
-                if readonly_set:
-                    _enforce_readonly_seed_files(sbx, sbx.workdir, readonly_set)
-                    meta["readonlyPaths"] = json.dumps(sorted(readonly_set))
-                    lease.metadata = meta
+                    if readonly_set:
+                        _enforce_readonly_seed_files(sbx, sbx.workdir, readonly_set)
+                        meta["readonlyPaths"] = json.dumps(sorted(readonly_set))
+                        lease.metadata = meta
 
             sbx._last_exec_ts = None
             self._lease_store.save(lease)
@@ -1022,9 +1079,9 @@ class DaytonaSandboxProvider:
                 if last_ts is None or last_ts >= cutoff:
                     continue
 
-                snapshotted = str(lease.state or "").lower() == "snapshotted" and bool(lease.snapshot_id)
+                snapshotted = False
                 latest_lease = lease
-                if snapshot_on_idle and not snapshotted:
+                if snapshot_on_idle:
                     try:
                         if active_sbx is not None:
                             latest_lease = active_sbx.snapshot()

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import io
 import json
@@ -979,12 +980,38 @@ def _parse_aca_file_list(
     return out
 
 
+class _StaleRemoteSandboxError(SandboxError):
+    def __init__(self, status_code: int, sandbox_id: str) -> None:
+        super().__init__("PROVIDER_ERROR", f"Remote sandbox '{sandbox_id}' is no longer available (HTTP {status_code}).")
+
+
+def _is_remote_timeout_message(text: str | None) -> bool:
+    if not text:
+        return False
+    low = text.lower()
+    return (
+        "timed out" in low
+        or "deadline exceeded" in low
+        or "execution timeout" in low
+        or "command timeout" in low
+    )
+
+
 class AcaOrRemoteSandbox(_BaseRemoteSandbox):
     def __init__(self, provider: Any, profile_cfg: dict[str, Any], readonly_set: set[str], lease: SandboxLeaseRef, hooks: SandboxRuntimeHooks | None) -> None:
         super().__init__(provider, profile_cfg, readonly_set, lease, hooks)
         self._last_exec_ts: float | None = None
+        self._suppress_recovery_depth = 0
         if self.backend == "aca_sandbox":
             self.workdir = provider._resolve_aca_workdir(profile_cfg)
+
+    @contextmanager
+    def _suppress_recovery(self):
+        self._suppress_recovery_depth += 1
+        try:
+            yield
+        finally:
+            self._suppress_recovery_depth -= 1
 
     def _aca_url(self, path_and_query: str) -> str:
         sep = "&" if "?" in path_and_query else "?"
@@ -1094,7 +1121,13 @@ class AcaOrRemoteSandbox(_BaseRemoteSandbox):
                     url = self._aca_url(f"/code/execute?identifier={quote(self.sandbox_id, safe='')}")
                     r = self._provider._aca_json("POST", url, {"properties": {"codeInputType": "inline", "executionType": "synchronous", "code": full_code}})
             return _parse_aca_exec_response(r, int((time.monotonic() - t0) * 1000))
-        return self._exec_remote(command, working_directory=working_directory, timeout_sec=timeout_sec, extra_env=extra_env, allow_recovery=True)
+        return self._exec_remote(
+            command,
+            working_directory=working_directory,
+            timeout_sec=timeout_sec,
+            extra_env=extra_env,
+            allow_recovery=(self._suppress_recovery_depth == 0),
+        )
 
     def _exec_remote(
         self,
@@ -1123,15 +1156,17 @@ class AcaOrRemoteSandbox(_BaseRemoteSandbox):
             )
             self._last_exec_ts = time.time()
         except HTTPError as err:
-            if err.code in (404, 502) and allow_recovery:
-                self._provider._recover_stale_remote_sandbox(self, self._profile, current_id)
-                return self._exec_remote(
-                    command,
-                    working_directory=working_directory,
-                    timeout_sec=timeout_sec,
-                    extra_env=extra_env,
-                    allow_recovery=False,
-                )
+            if err.code in (404, 502):
+                if allow_recovery:
+                    self._provider._recover_stale_remote_sandbox(self, self._profile, current_id)
+                    return self._exec_remote(
+                        command,
+                        working_directory=working_directory,
+                        timeout_sec=timeout_sec,
+                        extra_env=extra_env,
+                        allow_recovery=False,
+                    )
+                raise _StaleRemoteSandboxError(err.code, current_id) from err
             self._last_exec_ts = time.time()
             elapsed_ms = int((time.monotonic() - t0) * 1000)
             body_text = ""
@@ -1140,7 +1175,7 @@ class AcaOrRemoteSandbox(_BaseRemoteSandbox):
             except Exception:
                 pass
             detail = extract_provider_error_message(body_text)
-            if err.code in (408, 504):
+            if err.code in (408, 504) or _is_remote_timeout_message(detail):
                 return SandboxExecResult(-1, "", detail or f"Command timed out after {clamped}s.", elapsed_ms, timed_out=True)
             suffix = f": {detail}" if detail else ""
             raise SandboxError("PROVIDER_ERROR", f"{self.backend} exec failed for sandbox '{current_id}' (HTTP {err.code}){suffix}.") from err
@@ -1154,6 +1189,8 @@ class AcaOrRemoteSandbox(_BaseRemoteSandbox):
         stdout = str(r.get("stdout", ""))
         stderr = str(r.get("stderr", ""))
         timed_out = bool(r.get("timedOut") or r.get("timed_out"))
+        if not timed_out and exit_code == 124 and (_is_remote_timeout_message(stderr) or _is_remote_timeout_message(stdout)):
+            timed_out = True
         if timed_out and exit_code == 0:
             exit_code = -1
         return SandboxExecResult(exit_code, stdout, stderr, int((time.monotonic() - t0) * 1000), timed_out=timed_out)
@@ -1662,7 +1699,15 @@ class CloudSandboxProvider:
         with self._get_sandbox_lock(agent_name, thread_key):
             return self._acquire_locked(agent_name, thread_key, profile_name, profile_cfg)
 
-    def _acquire_locked(self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]) -> tuple[Any, SandboxLeaseRef, bool, bool]:
+    def _acquire_locked(
+        self,
+        agent_name: str,
+        thread_key: str,
+        profile_name: str,
+        profile_cfg: dict[str, Any],
+        *,
+        force_recreate: bool = False,
+    ) -> tuple[Any, SandboxLeaseRef, bool, bool]:
         if self.backend_name == "aca_sandbox":
             profile_cfg = self._normalize_aca_profile(profile_cfg)
         _validate_cloud_egress(self.backend_name, self._cfg, profile_cfg)
@@ -1720,8 +1765,18 @@ class CloudSandboxProvider:
             )
 
         now = utc_now_iso()
-        sandbox_id = existing.sandbox_id if existing else compute_sandbox_id(self.backend_name, agent_name, thread_key, self._org_scope)
-        created = existing is None
+        is_remote_api = self.backend_name in ("daytona", "e2b")
+        existing_is_live = existing is not None and (
+            (not force_recreate and self._is_live_claim_state(existing.state))
+            if is_remote_api
+            else True
+        )
+        created = (not existing_is_live) if is_remote_api else (existing is None)
+        sandbox_id = (
+            existing.sandbox_id
+            if (existing is not None and (not is_remote_api or existing_is_live))
+            else compute_sandbox_id(self.backend_name, agent_name, thread_key, self._org_scope)
+        )
         claim_created = created
         migrations = (existing.migration_count + 1) if (existing and existing.host_node != self._host_node) else (existing.migration_count if existing else 0)
         resolved_sandbox = existing.metadata.get("sandboxName") if existing else sandbox_id.lower()
@@ -1778,8 +1833,10 @@ class CloudSandboxProvider:
                         created = True
                     ready_claim = k8s.wait_for_sandbox_claim_ready(resolved_namespace, self._k8s_api_version, claim, timeout_sec=self._k8s_wait_timeout)
                     resolved_sandbox, resolved_pod = k8s.resolve_claim_to_pod(resolved_namespace, self._k8s_api_version, claim, ready_claim=ready_claim)
-            elif self.backend_name in ("daytona", "e2b") and created:
+            elif is_remote_api and created:
                 create_payload, bound_daytona_lease_token = self._build_remote_create_payload(sandbox_id, profile_cfg, merged_env, firewall_cidrs)
+                if existing is not None and existing.snapshot_id:
+                    create_payload["snapshotId"] = existing.snapshot_id
                 try:
                     resp = _http_json("POST", f"{self._endpoint.rstrip('/')}/sandboxes", create_payload, self._headers())
                 except HTTPError as err:
@@ -1795,12 +1852,12 @@ class CloudSandboxProvider:
                 raise SandboxError("PROVIDER_ERROR", "[sandboxes] backend='aca_sandbox' requires 'pool_management_endpoint'.")
 
             readonly_set: set[str] = set()
-            if existing and existing.metadata.get("readonlyPaths"):
+            if existing and not created and existing.metadata.get("readonlyPaths"):
                 try:
                     readonly_set.update(json.loads(existing.metadata["readonlyPaths"]))
                 except Exception:
                     pass
-            meta: dict[str, str] = dict(existing.metadata) if existing and existing.metadata else {}
+            meta: dict[str, str] = dict(existing.metadata) if (existing and not created and existing.metadata) else {}
             if self.backend_name == "k8s_agent_sandbox":
                 meta.update({"claimName": sandbox_id.lower(), "sandboxName": str(resolved_sandbox), "podName": str(resolved_pod), "namespace": resolved_namespace})
             if network_policy_hash:
@@ -1825,38 +1882,45 @@ class CloudSandboxProvider:
                 else AcaOrRemoteSandbox(self, profile_cfg, readonly_set, lease, hooks)
             )
             ran_internal_setup = False
-            if hooks is not None and hooks.proxy_ca_pem and self.backend_name in ("k8s_agent_sandbox", "daytona", "e2b"):
-                ca_res = sbx.exec(build_provision_proxy_ca_cmd(hooks.proxy_ca_pem), timeout_sec=30)
-                if ca_res.exit_code != 0:
-                    raise SandboxError(
-                        "PROVIDER_ERROR",
-                        f"Failed to provision proxy CA bundle in {self.backend_name} sandbox: {ca_res.stderr}",
-                    )
-                ran_internal_setup = True
             hydrated = False
-            if (
-                self.backend_name == "k8s_agent_sandbox"
-                and claim_created
-                and existing is not None
-                and existing.workspace_archive_file_id
-                and self._file_store is not None
-            ):
-                scope = existing.workspace_archive_scope or archive_scope(agent_name, self._org_scope)
-                loaded = self._file_store.read_bytes(scope, existing.workspace_archive_file_id)
-                if loaded is not None:
-                    _, tar_bytes = loaded
-                    sbx.import_workspace_tar_gz(tar_bytes)
-                    hydrated = True
+            suppress_ctx = sbx._suppress_recovery() if isinstance(sbx, AcaOrRemoteSandbox) else None
+            if suppress_ctx is not None:
+                suppress_ctx.__enter__()
+            try:
+                if hooks is not None and hooks.proxy_ca_pem and self.backend_name in ("k8s_agent_sandbox", "daytona", "e2b"):
+                    ca_res = sbx.exec(build_provision_proxy_ca_cmd(hooks.proxy_ca_pem), timeout_sec=30)
+                    if ca_res.exit_code != 0:
+                        raise SandboxError(
+                            "PROVIDER_ERROR",
+                            f"Failed to provision proxy CA bundle in {self.backend_name} sandbox: {ca_res.stderr or ca_res.stdout}",
+                        )
+                    ran_internal_setup = True
+                if (
+                    (self.backend_name == "k8s_agent_sandbox" or is_remote_api)
+                    and (created or claim_created)
+                    and existing is not None
+                    and existing.workspace_archive_file_id
+                    and self._file_store is not None
+                ):
+                    scope = existing.workspace_archive_scope or archive_scope(agent_name, self._org_scope)
+                    loaded = self._file_store.read_bytes(scope, existing.workspace_archive_file_id)
+                    if loaded is not None:
+                        _, tar_bytes = loaded
+                        sbx.import_workspace_tar_gz(tar_bytes)
+                        hydrated = True
 
-            if (created or claim_created) and profile_cfg.get("seed_files"):
-                if hydrated:
-                    ro_seeds = [sf for sf in (profile_cfg.get("seed_files") or []) if isinstance(sf, dict) and sf.get("readonly")]
-                    if ro_seeds:
+                if (created or claim_created) and profile_cfg.get("seed_files"):
+                    if hydrated:
+                        ro_seeds = [sf for sf in (profile_cfg.get("seed_files") or []) if isinstance(sf, dict) and sf.get("readonly")]
+                        if ro_seeds:
+                            readonly_set.clear()
+                            _apply_seed_files_to_remote(sbx, self._base_dir, self._file_store, {**profile_cfg, "seed_files": ro_seeds}, readonly_set)
+                    else:
                         readonly_set.clear()
-                        _apply_seed_files_to_remote(sbx, self._base_dir, self._file_store, {**profile_cfg, "seed_files": ro_seeds}, readonly_set)
-                else:
-                    readonly_set.clear()
-                    _apply_seed_files_to_remote(sbx, self._base_dir, self._file_store, profile_cfg, readonly_set)
+                        _apply_seed_files_to_remote(sbx, self._base_dir, self._file_store, profile_cfg, readonly_set)
+            finally:
+                if suppress_ctx is not None:
+                    suppress_ctx.__exit__(None, None, None)
             if (ran_internal_setup or hydrated or created or claim_created) and hasattr(sbx, "_last_exec_ts"):
                 sbx._last_exec_ts = None
             if readonly_set:
@@ -1871,6 +1935,16 @@ class CloudSandboxProvider:
             if self.backend_name == "k8s_agent_sandbox":
                 self._record_audit("lifecycle", agent_name, thread_key, f"Acquired K8s Agent Sandbox claim '{sandbox_id.lower()}' -> pod '{resolved_pod}' in ns '{resolved_namespace}' (hydrated={hydrated}).")
             return sbx, lease, created, hydrated
+        except _StaleRemoteSandboxError:
+            if hooks is not None:
+                try:
+                    hooks.revoke()
+                except Exception:
+                    pass
+            if is_remote_api and not created and not force_recreate:
+                self._active.pop((agent_name, thread_key), None)
+                return self._acquire_locked(agent_name, thread_key, profile_name, profile_cfg, force_recreate=True)
+            raise
         except Exception:
             if hooks is not None:
                 try:
@@ -1886,11 +1960,8 @@ class CloudSandboxProvider:
                 return
             self._active.pop((sandbox.agent_name, sandbox.thread_key), None)
             sandbox.revoke_hooks()
-            stored = self._lease_store.load(sandbox.agent_name, sandbox.thread_key)
-            if stored is not None:
-                self._lease_store.delete(sandbox.agent_name, sandbox.thread_key)
             fresh_sbx, fresh_lease, _, _ = self._acquire_locked(
-                sandbox.agent_name, sandbox.thread_key, sandbox.profile_name, profile_cfg
+                sandbox.agent_name, sandbox.thread_key, sandbox.profile_name, profile_cfg, force_recreate=True
             )
             sandbox.current_lease = fresh_lease
             sandbox.sandbox_id = fresh_lease.sandbox_id
@@ -1986,8 +2057,9 @@ class CloudSandboxProvider:
 
                 is_k8s = self.backend_name == "k8s_agent_sandbox"
                 snapshotted = (
-                    str(lease.state or "").lower() == "snapshotted"
-                    and bool(lease.workspace_archive_file_id if is_k8s else lease.snapshot_id)
+                    (str(lease.state or "").lower() == "snapshotted" and bool(lease.workspace_archive_file_id))
+                    if is_k8s
+                    else False
                 )
                 latest_lease = lease
                 if snapshot_on_idle and not snapshotted:
