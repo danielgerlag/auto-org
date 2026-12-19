@@ -249,6 +249,14 @@ protocol = "responses"
 provider = "foundry"
 deployment = "gpt-5.4-mini"
 protocol = "chat_completions"
+
+# Optional wildcard/default fallback for any tier name not explicitly listed
+# (model tier fallback order: exact -> "*" -> "default" -> "default-llm";
+#  decision tier fallback order: exact -> "*" -> "default" -> "default-judge")
+[models.tiers."*"]
+provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
 ```
 
 ### Use the GitHub Copilot SDK (`provider = "copilot_sdk"`)

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using AutoOrg.Cli;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 using AutoOrg.Verify;
 
 namespace AutoOrg.Tests;
@@ -547,6 +548,87 @@ public class V1CliAndBindingsTests
         {
             try { Directory.Delete(tmp, recursive: true); } catch { }
         }
+    }
+
+    [Fact]
+    public void TierResolution_FollowsExactThenWildcardThenDefaultPrecedence_AndPricingFallback()
+    {
+        var allTiers = new OrgRuntimeConfig(
+            ModelTiers: new Dictionary<string, ModelTierBinding>(StringComparer.Ordinal)
+            {
+                ["chat-llm"] = new("exact-chat", InputUsdPer1M: 10.0),
+                ["*"] = new("wildcard-model", InputUsdPer1M: 5.0),
+                ["default"] = new("default-model", InputUsdPer1M: 3.0),
+                ["default-llm"] = new("default-llm-model", InputUsdPer1M: 1.0)
+            },
+            DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal)
+            {
+                ["fast-judge"] = new("exact-judge"),
+                ["*"] = new("wildcard-judge"),
+                ["default"] = new("default-judge-alias"),
+                ["default-judge"] = new("default-judge-model")
+            });
+
+        // Exact wins over wildcard and defaults
+        Assert.True(allTiers.TryResolveModelTier("chat-llm", out var mExact));
+        Assert.Equal("exact-chat", mExact.Deployment);
+        Assert.True(allTiers.TryResolveDecisionTier("fast-judge", out var dExact));
+        Assert.Equal("exact-judge", dExact.Deployment);
+
+        // Wildcard "*" wins over "default" and "default-llm"/"default-judge"
+        Assert.True(allTiers.TryResolveModelTier("org-llm", out var mWild));
+        Assert.Equal("wildcard-model", mWild.Deployment);
+        Assert.True(allTiers.TryResolveDecisionTier("risk-judge", out var dWild));
+        Assert.Equal("wildcard-judge", dWild.Deployment);
+
+        // "default" wins over "default-llm" / "default-judge" when "*" is absent
+        var defaultOnly = new OrgRuntimeConfig(
+            ModelTiers: new Dictionary<string, ModelTierBinding>(StringComparer.Ordinal)
+            {
+                ["default"] = new("default-model"),
+                ["default-llm"] = new("default-llm-model")
+            },
+            DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal)
+            {
+                ["default"] = new("default-judge-alias"),
+                ["default-judge"] = new("default-judge-model")
+            });
+        Assert.True(defaultOnly.TryResolveModelTier("org-llm", out var mDef));
+        Assert.Equal("default-model", mDef.Deployment);
+        Assert.True(defaultOnly.TryResolveDecisionTier("risk-judge", out var dDef));
+        Assert.Equal("default-judge-alias", dDef.Deployment);
+
+        // "default-llm" / "default-judge" fallback works when neither exact, "*", nor "default" exist
+        var legacyDefault = new OrgRuntimeConfig(
+            ModelTiers: new Dictionary<string, ModelTierBinding>(StringComparer.Ordinal)
+            {
+                ["default-llm"] = new("default-llm-model")
+            },
+            DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal)
+            {
+                ["default-judge"] = new("default-judge-model")
+            });
+        Assert.True(legacyDefault.TryResolveModelTier("chat-llm", out var mLegacy));
+        Assert.Equal("default-llm-model", mLegacy.Deployment);
+        Assert.True(legacyDefault.TryResolveDecisionTier("fast-judge", out var dLegacy));
+        Assert.Equal("default-judge-model", dLegacy.Deployment);
+
+        // Missing when no exact match and no fallback configured
+        var noFallback = new OrgRuntimeConfig(
+            ModelTiers: new Dictionary<string, ModelTierBinding>(StringComparer.Ordinal) { ["other-llm"] = new("other") },
+            DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal) { ["other-judge"] = new("other") });
+        Assert.False(noFallback.TryResolveModelTier("chat-llm", out _));
+        Assert.False(noFallback.TryResolveDecisionTier("fast-judge", out _));
+
+        // CorrelationBudgetTracker applies wildcard/default pricing when exact tier is absent
+        var tracker = new CorrelationBudgetTracker(
+            budgets: [],
+            tierPricing: new Dictionary<string, (double, double)>(StringComparer.Ordinal)
+            {
+                ["*"] = (2.0, 4.0)
+            });
+        var decision = tracker.RecordModelUsage("corr-1", "chat-llm", 1_000_000, 500_000);
+        Assert.Equal(4.0, decision.Snapshot.TotalUsd, precision: 6);
     }
 
     private static async Task<(int Code, string Stdout, string Stderr)> RunCliAsync(string[] args)

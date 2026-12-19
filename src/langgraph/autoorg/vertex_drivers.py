@@ -588,8 +588,9 @@ class VertexJudgeDriver:
         self._tiers = decision_tiers
 
     def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
+        from autoorg_core.bindings import require_decision_tier
         t0 = time.monotonic()
-        tier_cfg = self._tiers[judge_ir["decisionTier"]]
+        tier_cfg = require_decision_tier(self._tiers, judge_ir["decisionTier"])
         if _judge_provider(tier_cfg) != VERTEX_PROVIDER:
             raise ValueError(f"Decision tier '{judge_ir['decisionTier']}' is not a Vertex AI tier.")
         mode = str(tier_cfg.get("mode") or VERTEX_JUDGE_MODE).strip().lower()

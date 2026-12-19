@@ -908,13 +908,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         double inRate = 0.0, outRate = 0.0;
         if (isJudge)
         {
-            if (_config.DecisionTiers.TryGetValue(tierName, out var dt))
+            if (_config.TryResolveDecisionTier(tierName, out var dt))
             {
                 inRate = dt.InputUsdPer1M;
                 outRate = dt.OutputUsdPer1M;
             }
         }
-        else if (_config.ModelTiers.TryGetValue(tierName, out var mt))
+        else if (_config.TryResolveModelTier(tierName, out var mt))
         {
             inRate = mt.InputUsdPer1M;
             outRate = mt.OutputUsdPer1M;
@@ -1758,7 +1758,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         activity?.SetTag("org.actor", actorName);
         activity?.SetTag("org.judge", jdecl.Name);
         EmitPacket(corrId, actorName, jdecl.Name, "judge", "judge");
-        if (!_config.DecisionTiers.TryGetValue(jdecl.DecisionTier, out var judgeTier))
+        if (!_config.TryResolveDecisionTier(jdecl.DecisionTier, out var judgeTier))
             throw new OrgConfigurationException($"Missing DecisionTier binding for '{jdecl.DecisionTier}' (required by judge '{jdecl.Name}').");
         var judgeDriver = FindJudgeDriver(judgeTier);
         var judgeProvider = judgeDriver.Name;
@@ -2520,7 +2520,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             }
         }
 
-        if (!_config.ModelTiers.TryGetValue(agent.ModelTier, out var tierBinding))
+        if (!_config.TryResolveModelTier(agent.ModelTier, out var tierBinding))
             throw new InvalidOperationException($"Missing ModelTier binding for '{agent.ModelTier}'.");
         var deployment = tierBinding.Deployment;
 
@@ -2604,7 +2604,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
             IChatClient? summarizerClient = null;
             if (!string.IsNullOrWhiteSpace(compactionPolicy.SummarizerTier)
-                && _config.ModelTiers.TryGetValue(compactionPolicy.SummarizerTier, out var sumTier))
+                && _config.TryResolveModelTier(compactionPolicy.SummarizerTier, out var sumTier))
             {
                 summarizerClient = TryCreateChatClient(sumTier);
             }
@@ -3041,13 +3041,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     {
         foreach (var agent in spec.Agents)
         {
-            if (string.IsNullOrWhiteSpace(agent.ModelTier) || !config.ModelTiers.TryGetValue(agent.ModelTier, out var tier)) continue;
+            if (string.IsNullOrWhiteSpace(agent.ModelTier) || !config.TryResolveModelTier(agent.ModelTier, out var tier)) continue;
             if (TryFindDriver(EffectiveProvider(tier.Provider)) is null)
                 throw new InvalidOperationException(MissingDriverMessage($"provider '{EffectiveProvider(tier.Provider)}' (model tier '{agent.ModelTier}', agent '{agent.Name}')"));
         }
         foreach (var judge in spec.Judges)
         {
-            if (!config.DecisionTiers.TryGetValue(judge.DecisionTier, out var tier)) continue;
+            if (!config.TryResolveDecisionTier(judge.DecisionTier, out var tier)) continue;
             if (!_drivers.Any(d => d.HandlesJudge(tier)))
                 throw new InvalidOperationException(MissingDriverMessage($"judge provider '{EffectiveProvider(tier.Provider)}' (decision tier '{judge.DecisionTier}', judge '{judge.Name}')"));
         }

@@ -28,7 +28,7 @@ public sealed class BedrockJudgeDriver
         CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
-        if (!_config.DecisionTiers.TryGetValue(judge.DecisionTier, out var binding))
+        if (!_config.TryResolveDecisionTier(judge.DecisionTier, out var binding))
             throw new InvalidOperationException($"Missing DecisionTier binding for '{judge.DecisionTier}'.");
         if (!BedrockProviders.IsBedrock(binding.Provider))
             throw new InvalidOperationException($"Decision tier '{judge.DecisionTier}' is not a Bedrock tier.");
