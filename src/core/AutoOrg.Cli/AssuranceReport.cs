@@ -4,6 +4,37 @@ using AutoOrg.Verify.Induction;
 
 namespace AutoOrg.Cli;
 
+/// <summary>Evidence gathered while `aorg verify` runs, so the assurance matrix can be built on every exit path.</summary>
+internal sealed class AssuranceEvidence
+{
+    public OrgSpec? Spec { get; set; }
+    public bool BoundedRan { get; set; }
+    public bool MatrixPrinted { get; set; }
+    public List<ProofPropertyResult> Bounded { get; } = [];
+    public InductionReport? Induction { get; set; }
+    public ProofCertificate? Certificate { get; set; }
+    /// <summary>Fragment exclusions of one obligation's cone of influence, when the verifier can compute them.</summary>
+    public Func<InductionObligation, IReadOnlyList<string>?>? ObligationReasons { get; set; }
+
+    public void AddModel(VerifyDecl verify, VerificationReport report)
+    {
+        BoundedRan = true;
+        if (report.Coverage is not null) Bounded.AddRange(ProofCertifier.BoundedResults(verify, report));
+    }
+
+    public IReadOnlyList<AssuranceRow> Rows()
+    {
+        if (Spec is null) return [];
+        if (Certificate is not null) return AssuranceMatrix.FromCertificate(Spec, Certificate);
+        var unbounded = Induction is null ? [] : AssuranceMatrix.InductionResults(Induction);
+        return AssuranceMatrix.Build(Spec, Bounded.Concat(unbounded),
+            new AssuranceRun(BoundedRan, Induction?.SolverAvailable == true, Induction?.OutsideFragmentReasons)
+            {
+                PropertyFragmentReasons = Induction is null ? null : AssuranceMatrix.PropertyReasons(Induction, ObligationReasons)
+            });
+    }
+}
+
 internal static class AssuranceReport
 {
     public static void Model(TextWriter output, VerifyDecl verify, VerificationReport report, bool showDomains = false)
@@ -165,19 +196,43 @@ internal static class AssuranceReport
         _ => status.ToString().ToUpperInvariant()
     };
 
-    public static string NextAction(InductionStatus? status, string kind) => status switch
+    public static string NextAction(InductionStatus? status, string kind) =>
+        status is InductionStatus.Unavailable or null ? AssuranceAdvice.ForStatus(null, kind) : AssuranceAdvice.ForStatus(status.ToString(), kind);
+
+    private const int LevelWidth = 23;
+
+    /// <summary>Prints the assurance matrix: one line per declared property, plus the main reason and fix when it is not the strongest level.</summary>
+    public static void Matrix(TextWriter output, IReadOnlyList<AssuranceRow> rows, CliTheme t)
     {
-        InductionStatus.Unsupported when kind == "conservation" => "Use the supported conservation fragment; BFS cannot discharge this claim.",
-        InductionStatus.NotInductive when kind == "conservation" => "Check fresh-key defaults, consumed amounts and committed outbox entries. This is not a reachable trace.",
-        InductionStatus.Unknown when kind == "ranked_response" => "Check the solver and look for a world input that opens the response and queues the progress message.",
-        InductionStatus.NotInductive when kind == "ranked_response" => "Check the local invariants, same-key delivery and rank on every pending path.",
-        InductionStatus.Unsupported => "Use supported constructs for induction or rely only on the bounded check.",
-        InductionStatus.Unknown => "Check solver diagnostics and retry `aorg prove` with a larger --timeout-ms.",
-        InductionStatus.NotInductive => "Strengthen the invariant or increase --depth to search for a reachable violation.",
-        InductionStatus.Undischarged => "Check the producing domains' guarantees and the assumptions they must establish.",
-        InductionStatus.Violated => "Inspect the counterexample and correct the invariant or handler.",
-        _ => "Run `aorg prove` for obligation diagnostics."
-    };
+        if (rows.Count == 0) return;
+        output.WriteLine($"{t.Cyan("[MATRIX]")}   Assurance by declared property:");
+        foreach (var row in rows)
+        {
+            var label = AssuranceLevels.Label(row.Level).PadRight(LevelWidth);
+            var level = row.Level switch
+            {
+                AssuranceLevels.UnboundedValidated => t.Pass(label),
+                AssuranceLevels.UnboundedNotCounted or AssuranceLevels.BoundedExhaustive => t.Cyan(label),
+                AssuranceLevels.Violated => t.Fail(label),
+                _ => t.Warn(label)
+            };
+            var conditional = row.Assumptions.FirstOrDefault(a => a.StartsWith("reliable", StringComparison.Ordinal) || a.StartsWith("fresh", StringComparison.Ordinal));
+            output.WriteLine($"  {level} {row.Property}{(conditional is null ? "" : t.Dim($" (assumes {conditional})"))}");
+            var pad = new string(' ', LevelWidth + 3);
+            if (row.Reason is not null && row.ReasonKind != "not-run")
+                output.WriteLine($"{pad}{t.Dim($"↳ {row.Reason}{(row.OtherReasons > 0 ? $" (+{row.OtherReasons} more)" : "")}. Fix: {row.Fix}")}");
+            if (row.Hint is not null)
+                output.WriteLine($"{pad}{t.Dim($"↳ {row.Hint}")}");
+        }
+        foreach (var group in rows.Where(r => r.ReasonKind == "not-run").GroupBy(r => (r.Reason, r.Fix)))
+            output.WriteLine(t.Dim($"  {group.Count()} propert{(group.Count() == 1 ? "y" : "ies")}: {group.Key.Reason}. Fix: {group.Key.Fix}"));
+    }
+
+    public static string MatrixJson(object payload) => System.Text.Json.JsonSerializer.Serialize(payload, new System.Text.Json.JsonSerializerOptions
+    {
+        WriteIndented = true,
+        Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+    });
 
     public static void Unavailable(TextWriter output, OrgSpec spec)
     {

@@ -22,7 +22,7 @@ public static class AorgCliRunner
 {
     private static readonly Dictionary<string, string> CommandUsage = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.\n  --emit-test writes invariant and one-shot eventually counterexamples as <Org>_<Verify>.replay.json plus an xUnit test that replays them against the runtime.\n  `--backend induction` adds unbounded SMT proofs (see `aorg prove`).\n  Counterexamples show each step's guards, state diff, and `.aorg` source line; `--trace-json` writes the structured trace; `--mutate` runs `aorg mutate`.",
+        ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate] [--json]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.\n  --emit-test writes invariant and one-shot eventually counterexamples as <Org>_<Verify>.replay.json plus an xUnit test that replays them against the runtime.\n  `--backend induction` adds unbounded SMT proofs (see `aorg prove`).\n  Counterexamples show each step's guards, state diff, and `.aorg` source line; `--trace-json` writes the structured trace; `--mutate` runs `aorg mutate`.\n  Ends with an assurance matrix (strongest evidence, main gap and fix per declared property); --json prints only the matrix.",
         ["report"] = ReportCommand.Usage,
         ["prove"] = ProveCommand.Usage,
         ["discover"] = DiscoverCommand.Usage,
@@ -44,7 +44,7 @@ public static class AorgCliRunner
         ["certify"] = "aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-14|id>] [--json]\n  Run the Runtime Certification Harness (TCK). Use --suite actor-features for runtime parity checks.",
         ["init"] = "aorg init <dir> --target <maf|langgraph>\n  Scaffold a clean starter autonomous organization project.",
         ["run"] = "aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]\n  Execute scenarios for any .aorg spec in the terminal.",
-        ["viz"] = "aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]\n  Launch the interactive real-time SVG network visualizer.",
+        ["viz"] = "aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--prove]\n  Launch the interactive real-time SVG network visualizer.\n  --prove also runs `aorg prove` and, when BFS passes, animates its first reachable violation or counterexample to induction.",
         ["ui"] = UiCommand.Usage,
         ["lsp"] = "aorg lsp\n  Start the stdio JSON-RPC 2.0 Language Server for VS Code.",
         ["upgrade"] = "aorg upgrade [--check] [--version <tag>] [--prerelease | --stable]\n  Check for or install a newer `aorg` release (verifies SHA256SUMS.txt for standalone binaries or runs `dotnet tool update` for global tools).",
@@ -109,7 +109,7 @@ public static class AorgCliRunner
 
             int exitCode = cmd switch
             {
-                "verify" => await CmdVerifyAsync(rest, stdout, stderr, theme, errTheme),
+                "verify" => await CmdVerifyAsync(rest, stdout, stderr, theme, errTheme, jsonFlag),
                 "report" => ReportCommand.Run(rest, stdout, stderr, theme, errTheme),
                 "prove" or "discover" => CmdProof(cmd, rest, stdout, stderr, theme, errTheme, jsonFlag),
                 "mutate" => AorgMutateCommand.Run(rest, stdout, stderr, theme, errTheme),
@@ -182,12 +182,12 @@ public static class AorgCliRunner
         w.WriteLine($"{t.BoldCyan("aorg")} {t.Bold(CliTheme.Version)} {t.Dim("— Autonomous Organization Language CLI (Three-Plane Architecture)")}");
         w.WriteLine();
         w.WriteLine(t.Bold("Verify & Build"));
-        w.WriteLine(Cmd("verify", "<spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--trace-json <file>] [--mutate]"));
+        w.WriteLine(Cmd("verify", "<spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--trace-json <file>] [--mutate] [--json]"));
         w.WriteLine(Cmd("report", "[path|glob]... [--out <dir>] [--json [file]] [--sarif <file>] [--markdown <file>] [--mutate] [--expected-fail <glob>]"));
         w.WriteLine("      Verify all matching specs and emit a CI report (JSON, SARIF 2.1.0, Markdown summary, and static HTML dashboard).");
         w.WriteLine(Cmd("mutate", "<spec.aorg> [--verify <Name>] [--operators <ops>] [--json] [--allow-survivors]"));
         w.WriteLine("      Static/taint checks, tunable interval proofs, domain composition, and model checking.");
-        w.WriteLine(Cmd("prove", "<spec.aorg> [--depth N] [--no-strengthen] [--learn-clauses] [--propose-cmd \"<cmd>\"] [--json]"));
+        w.WriteLine(Cmd("prove", "<spec.aorg> [--depth N] [--no-strengthen] [--learn-clauses] [--propose-cmd \"<cmd>\"] [--json] [--apply [--write]]"));
         w.WriteLine("      Unbounded SMT proofs: inductive actor invariants + assume/guarantee contracts, with CTIs and lemmas.");
         w.WriteLine(Cmd("discover", "<spec.aorg> [--max-states N] [--json]"));
         w.WriteLine("      Suggest checked actor invariants and flag gaps in irreversible effect contracts.");
@@ -205,7 +205,7 @@ public static class AorgCliRunner
         w.WriteLine(t.Bold("Run & Inspect"));
         w.WriteLine(Cmd("run", "<spec.aorg> [--bindings <toml>] [--tools-assembly <dll>] [--mock-tools] [--auto-approve]"));
         w.WriteLine("      Execute scenarios for any .aorg spec in the terminal.");
-        w.WriteLine(Cmd("viz", "<spec.aorg> [--port 5179] [--bindings <toml>] [--tools-assembly <dll>] [--mock-tools]"));
+        w.WriteLine(Cmd("viz", "<spec.aorg> [--port 5179] [--bindings <toml>] [--tools-assembly <dll>] [--mock-tools] [--prove]"));
         w.WriteLine("      Launch the interactive real-time SVG network visualizer.");
         w.WriteLine(Cmd("ui", "[--connect <url>]... [--port N] [--config path.json]"));
         w.WriteLine("      Open a loopback-only, read-only Mission Control fleet gateway.");
@@ -369,9 +369,22 @@ public static class AorgCliRunner
         return string.IsNullOrWhiteSpace(pascal) || !char.IsLetter(pascal[0]) ? "RemoteSkill" : pascal;
     }
 
-    private static async Task<int> CmdVerifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
+    private static async Task<int> CmdVerifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et, bool json)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate]"); return 1; }
+        var gathered = new AssuranceEvidence();
+        if (args.Contains("--mutate")) return await CmdVerifyCoreAsync(args, stdout, stderr, t, et, gathered);
+        var code = await CmdVerifyCoreAsync(args, json ? TextWriter.Null : stdout, stderr, t, et, gathered);
+        // Every exit path (violations, state limits, vacuity, failed proofs) still reports what was established.
+        if (json)
+            stdout.WriteLine(AssuranceReport.MatrixJson(new { OrgName = gathered.Spec?.Name, Passed = code == 0, AssuranceMatrix = gathered.Rows() }));
+        else if (!gathered.MatrixPrinted)
+            AssuranceReport.Matrix(stdout, gathered.Rows(), t);
+        return code;
+    }
+
+    private static async Task<int> CmdVerifyCoreAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et, AssuranceEvidence gathered)
+    {
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate] [--json]"); return 1; }
         var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
         if ((backend != "induction" || args.Contains("--mutate")) && ProveCommand.HasArtifactOptions(args))
             throw new ArgumentException("SMT artifacts require aorg prove or aorg verify --backend induction without --mutate.");
@@ -391,6 +404,7 @@ public static class AorgCliRunner
 
         var totalSw = System.Diagnostics.Stopwatch.StartNew();
         var spec = AorgParser.ParseFile(specPath);
+        gathered.Spec = spec;
         var (contractHash, lawHash) = OrgBundle.ComputeHashes(spec);
         stdout.WriteLine($"{t.Cyan("[PARSE]")}  {t.Bold(spec.Name)} v{spec.Version} {t.Dim($"| contract={contractHash[..12]} | law={lawHash[..12]}")}");
 
@@ -413,6 +427,8 @@ public static class AorgCliRunner
             assured = ProofCertifier.Certify(spec, backend, emitTlaDir,
                 inductionOptions: ProveCommand.ParseOptions(args, GetOption, stderr), failOnVacuity: failOnVacuity,
                 onModel: (v, report) => models.Add(v, report));
+            gathered.Certificate = assured.Certificate ?? assured.RejectedEvidence;
+            gathered.Induction = assured.FailedInduction;
         }
         else if (backend != "induction") AssuranceReport.DeclaredAssumptions(stdout, spec);
 
@@ -453,6 +469,7 @@ public static class AorgCliRunner
             }
 
             var rep = assured is null ? OrgModelChecker.Verify(spec, bounded, failOnVacuity: failOnVacuity) : models[v];
+            gathered.AddModel(v, rep);
             stdout.WriteLine($"{t.Cyan("[MODEL]")}  {v.Name}: {(rep.Passed ? t.Pass() : t.Fail())} {t.Dim($"(states={rep.ExploredStates}, transitions={rep.TransitionsExplored}, {rep.ElapsedMs}ms)")}");
             AssuranceReport.Model(stdout, v, rep, showDomains);
             if (rep.Coverage is { } cov)
@@ -600,9 +617,12 @@ public static class AorgCliRunner
         if (backend == "induction" && (assured is null || ProveCommand.HasArtifactOptions(args)))
         {
             stdout.WriteLine(t.Dim("  Running unbounded inductive proofs..."));
-            if (ProveCommand.Run(spec, args, GetOption, stdout, stderr, t, et, json: false) != 0)
+            if (ProveCommand.Run(spec, args, GetOption, stdout, stderr, t, et, json: false, onReport: r => gathered.Induction ??= r, matrix: false) != 0)
                 return 1;
         }
+        // Printed before the final [OK] here; the wrapper prints it for every other exit path.
+        AssuranceReport.Matrix(stdout, gathered.Rows(), t);
+        gathered.MatrixPrinted = true;
 
         totalSw.Stop();
         stdout.WriteLine($"{t.BoldGreen("[OK]")}     Verification completed. {t.Dim($"({totalSw.ElapsedMilliseconds}ms)")}");
@@ -1232,13 +1252,14 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdVizAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools]"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--prove]"); return 1; }
         var specPath = args[0];
         int port = int.TryParse(GetOption(args, "--port"), out var p) ? p : 5179;
         var bindingsPath = GetOption(args, "--bindings");
         var toolsAssembly = GetOption(args, "--tools-assembly");
         var moduleOpts = ParseKeyValueOptions(args, "--opt");
         bool mockTools = args.Contains("--mock-tools");
+        bool prove = args.Contains("--prove");
 
         var src = await File.ReadAllTextAsync(specPath, ct);
         var spec = AorgParser.ParseFile(specPath);
@@ -1269,6 +1290,20 @@ public static class AorgCliRunner
         var vizPolicy = proof is { Passed: false } ? ProofPolicy.UnsafeUnverified : ProofPolicy.DevBfs;
         if (proof is { Passed: false })
             stderr.WriteLine($"[MODEL] {proof.VerifyName}: FAIL ({proof.ViolatedProperty}) — opening the counterexample player in unverified dev mode.");
+        object? inductionCounterexample = null;
+        if (prove && proof is not { Passed: false })
+        {
+            var induction = InductiveInvariantProver.Prove(spec);
+            if (!induction.SolverAvailable)
+                stderr.WriteLine($"[PROVE] UNAVAILABLE — {induction.Obligations.FirstOrDefault()?.Detail}");
+            else if (InductionCounterexample.Select(induction) is { } failed)
+            {
+                inductionCounterexample = InductionCounterexample.BuildPayload(spec, failed);
+                stderr.WriteLine($"[PROVE] {failed.Subject}: {(failed.Holds ? "not inductive as stated (proved with lemmas)" : AssuranceReport.Label(failed.Status))}" +
+                    " — opening the induction counterexample player.");
+            }
+            else stdout.WriteLine("[PROVE] No induction counterexample to animate.");
+        }
 
         var (module, toolAdapters, externs, moduleRoleTasks, modulePresets) = LoadToolModule(spec, toolsAssembly, moduleOpts, mockTools);
 
@@ -1290,7 +1325,7 @@ public static class AorgCliRunner
 
         var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
             spec, src, tla, proof, null, engine, foundryConfig, broker, scenarios, port, prepare,
-            Inbox: inbox));
+            Inbox: inbox, InductionCounterexample: inductionCounterexample));
         inbox?.Start();
 
         using var reg = ct.Register(() => app.Lifetime.StopApplication());

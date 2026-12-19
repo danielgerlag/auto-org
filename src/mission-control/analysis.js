@@ -1,5 +1,6 @@
 import { button, el, highlightCode, json, metric, table } from './ui.js';
 import { liveFlights, readFlights, retention, transport } from './evidence.js';
+import { levels, matrixRows } from './assurance-matrix.js';
 
 const kind = event => event.eventKind ?? event.event_kind;
 const text = value => typeof value === 'string' && value.trim() ? value : null;
@@ -396,6 +397,24 @@ function verificationVisualizer(signal, att, report, counterexample, host) {
   return el('div', 'stack vf-viz', hud, pipeline, canvas, covStrip, propGrid, tracePlayer);
 }
 
+export function matrixView(att) {
+  const rows = matrixRows(att);
+  if (!rows.length) return null;
+  const level = row => {
+    const node = el('span', 'badge am-level', levels[row.level] ?? text(row.level) ?? 'Unknown');
+    node.setAttribute('data-level', text(row.level) ?? 'unknown');
+    return node;
+  };
+  const why = row => text(row.reason)
+    ? el('div', 'stack am-why', el('span', '', row.otherReasons > 0 ? `${row.reason} (+${row.otherReasons} more)` : row.reason),
+      text(row.fix) ? el('small', 'muted', `Fix: ${row.fix}`) : null, text(row.hint) ? el('small', 'muted', row.hint) : null)
+    : text(row.hint) ? el('small', 'muted', row.hint) : '—';
+  return el('div', 'stack am-matrix', el('h3', '', 'Assurance by declared property'),
+    note('Strongest evidence per property. Only validated unbounded proofs and exhaustive bounded results count toward strict_formal.'),
+    table(['Property', 'Assurance', 'Why not stronger', 'Assumptions'],
+      rows.map(row => [text(row.property), level(row), why(row), Array.isArray(row.assumptions) && row.assumptions.length ? row.assumptions.join('; ') : null])));
+}
+
 function attestation(att) {
   if (!record(att)) return note('No attestation supplied.');
   const cert = att.certificate;
@@ -407,6 +426,7 @@ function attestation(att) {
     el('small', '', text(att.verifierVersion))),
   note(`${number(count(att.exploredStates))} states explored · ${number(count(att.transitionsExplored))} transitions`),
   cert?.coverage?.truncated === true ? el('strong', 'danger', 'Certificate reports truncated exploration.') : null,
+  matrixView(att),
   properties.length ? table(['Verify block', 'Property', 'Kind', 'Reported result', 'Scope', 'Engine'],
     properties.slice(0, 100).map(p => [text(p.verify), text(p.name), text(p.kind), text(p.result),
       text(p.scope) ?? (p.scope == null ? 'Bounded (default)' : 'Unknown'), text(p.engine)])) : disclosure('Properties claimed', att.propertiesProved),

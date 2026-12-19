@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
+using AutoOrg.Verify;
 using AutoOrg.Verify.Induction;
 
 namespace AutoOrg.Cli;
@@ -20,7 +21,10 @@ internal static class ProveCommand
         "  and assume/guarantee messages via Z3, cvc5, Python z3-solver or AORG_SMT_SOLVER. Use BFS for approved_by.\n" +
         "  --learn-clauses enables Boolean predecessor blocking after template search (256 queries per actor).\n" +
         "  CTIs come with solver-checked strengthening lemmas; --propose-cmd pipes CTIs (JSON on stdin) to an external\n" +
-        "  proposer (e.g. an LLM script) whose one-expression-per-line output is solver-checked, never trusted.";
+        "  proposer (e.g. an LLM script) whose one-expression-per-line output is solver-checked, never trusted.\n" +
+        "  [--apply [--write]]\n" +
+        "  --apply shows the diff that declares solver-checked lemmas as explicit invariants and re-proves the patched spec\n" +
+        "  without lemma search; --write also updates the file. Output ends with an assurance matrix per declared property.";
 
     public static bool HasArtifactOptions(string[] args) =>
         args.Any(a => a is "--emit-smt" or "--check-smt" or "--alethe" or "--sat-witness");
@@ -41,9 +45,14 @@ internal static class ProveCommand
     }
 
     public static int Run(OrgSpec spec, string[] args, Func<string[], string, string?> getOption,
-        TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et, bool json)
+        TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et, bool json, Action<InductionReport>? onReport = null, bool matrix = true)
     {
         var options = ParseOptions(args, getOption, stderr);
+        var apply = args.Contains("--apply");
+        if (apply && (json || HasArtifactOptions(args) || !matrix))
+            throw new ArgumentException("--apply works only with `aorg prove`, without --json, --emit-smt or --check-smt.");
+        if (args.Contains("--write") && !apply)
+            throw new ArgumentException("--write requires --apply.");
         var flags = args.Where(a => a is "--emit-smt" or "--check-smt").ToArray();
         var alethe = args.Contains("--alethe");
         var satWitness = args.Contains("--sat-witness");
@@ -75,20 +84,22 @@ internal static class ProveCommand
             else
                 stderr.WriteLine("[SMT] Direct proof required. Add any strengthening lemmas as explicit invariants.");
         }
+        onReport?.Invoke(report);
+        var rows = AssuranceMatrix.FromInduction(spec, report);
         if (json)
         {
-            stdout.WriteLine(JsonSerializer.Serialize(report, new JsonSerializerOptions
-            {
-                WriteIndented = true,
-                Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
-            }));
+            var node = JsonNode.Parse(AssuranceReport.MatrixJson(report))!.AsObject();
+            node["AssuranceMatrix"] = JsonNode.Parse(AssuranceReport.MatrixJson(rows));
+            stdout.WriteLine(node.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
             return report.Passed ? 0 : 1;
         }
-        PrintReport(spec, report, options, stdout, stderr, t, et);
+        PrintReport(spec, report, options, stdout, stderr, t, et, matrix ? rows : null, animate: args[0]);
+        if (apply) return ProofApply.Run(args[0], spec, report, options, args.Contains("--write"), stdout, stderr, t, et);
         return report.Passed ? 0 : 1;
     }
 
-    public static void PrintReport(OrgSpec spec, InductionReport report, InductionOptions options, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
+    public static void PrintReport(OrgSpec spec, InductionReport report, InductionOptions options, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et,
+        IReadOnlyList<AssuranceRow>? matrix = null, string? animate = null)
     {
         bool conservation = spec.Verifications.Any(v => v.ConservationClaims.Count > 0);
         if (!report.SolverAvailable)
@@ -103,6 +114,7 @@ internal static class ProveCommand
             AssuranceReport.Unavailable(stderr, spec);
             stderr.WriteLine(et.Dim("  Nothing was proven unboundedly (this is not a pass)." +
                 (conservation ? " Conservation has no bounded fallback." : " Bounded checks: `aorg verify`.")));
+            if (matrix is not null) AssuranceReport.Matrix(stdout, matrix, t);
             return;
         }
         stdout.WriteLine($"{t.Cyan("[PROVE]")}  {t.Bold(report.OrgName)} — unbounded proofs {t.Dim($"(solver: {report.Solver})")}");
@@ -138,6 +150,9 @@ internal static class ProveCommand
             stdout.WriteLine($"  Induction did not check these properties; use `aorg verify{(conservation ? " --backend induction" : "")}` for their finite results.");
         foreach (var n in report.Notes)
             stdout.WriteLine($"{t.Cyan("[NOTE]")}   {t.Dim(n)}");
+        if (animate is not null && report.Obligations.Any(o => !o.Holds && (o.Cti is not null || o.Trace is { Count: > 0 })))
+            stdout.WriteLine(t.Dim($"  Animate the counterexample: aorg viz {animate} --prove"));
+        if (matrix is not null) AssuranceReport.Matrix(stdout, matrix, t);
 
         int proved = report.Obligations.Count(o => o.Holds);
         var summary = $"{proved}/{report.Obligations.Count} obligation(s) proven unboundedly; {report.Obligations.Count(o => o.FuzzValidated == true)} fuzz-validated; {report.BoundedOnly.Count} property(ies) bounded-only " +
