@@ -98,6 +98,7 @@ class AgentSandboxManager:
             attach_runtime_hooks=self._attach_hooks,
             org_scope=self.org_scope,
             resolve_turn_lock_agent=resolve_turn_lock_agent,
+            is_turn_active=self.is_turn_active,
         )
         self._try_start_egress_proxy_eagerly()
         self._stop_reaper = threading.Event()

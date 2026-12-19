@@ -1303,6 +1303,7 @@ class CloudSandboxProvider:
         attach_runtime_hooks: Callable[[dict[str, Any], str, str], SandboxRuntimeHooks | None] | None = None,
         org_scope: str | None = None,
         resolve_turn_lock_agent: Callable[[str], str] | None = None,
+        is_turn_active: Callable[[str, str], bool] | None = None,
     ) -> None:
         self.backend_name = backend_name
         self._cfg = sandboxes_cfg
@@ -1314,6 +1315,7 @@ class CloudSandboxProvider:
         self._attach_hooks = attach_runtime_hooks
         self._org_scope = (org_scope or "").strip() or None
         self._resolve_turn_lock_agent = resolve_turn_lock_agent
+        self._is_turn_active = is_turn_active
         explicit_ns = str(sandboxes_cfg.get("namespace") or "").strip()
         env_ns = os.environ.get("AORG_K8S_NAMESPACE", "").strip()
         self._configured_namespace: str | None = explicit_ns or env_ns or None
@@ -1745,8 +1747,23 @@ class CloudSandboxProvider:
                     raise SandboxError("PROVIDER_ERROR", f"Failed to purge ACA session file '{entry.path}' (HTTP {err.code}).") from err
 
     def acquire(self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]) -> tuple[Any, SandboxLeaseRef, bool, bool]:
-        with self._get_sandbox_lock(agent_name, thread_key):
-            return self._acquire_locked(agent_name, thread_key, profile_name, profile_cfg)
+        skip_dist_lock = self._is_turn_active is not None and self._is_turn_active(agent_name, thread_key)
+        lock_ctx = None
+        if not skip_dist_lock and hasattr(self._lease_store, "lock_sandbox"):
+            lock_agent = (
+                self._resolve_turn_lock_agent(agent_name)
+                if self._resolve_turn_lock_agent is not None
+                else agent_name
+            ) or agent_name
+            lock_ctx = self._lease_store.lock_sandbox(lock_agent, thread_key)
+        if lock_ctx is not None:
+            lock_ctx.__enter__()
+        try:
+            with self._get_sandbox_lock(agent_name, thread_key):
+                return self._acquire_locked(agent_name, thread_key, profile_name, profile_cfg)
+        finally:
+            if lock_ctx is not None:
+                lock_ctx.__exit__(None, None, None)
 
     def _acquire_locked(
         self,
@@ -1925,7 +1942,13 @@ class CloudSandboxProvider:
                     pass
             meta: dict[str, str] = dict(existing.metadata) if (existing and not created and existing.metadata) else {}
             if self.backend_name == "k8s_agent_sandbox":
-                meta.update({"claimName": sandbox_id.lower(), "sandboxName": str(resolved_sandbox), "podName": str(resolved_pod), "namespace": resolved_namespace})
+                meta.update({
+                    "claimName": sandbox_id.lower(),
+                    "sandboxName": str(resolved_sandbox),
+                    "podName": str(resolved_pod),
+                    "namespace": resolved_namespace,
+                    "workdir": str(profile_cfg.get("workdir") or "/workspace"),
+                })
             if self._resolve_turn_lock_agent is not None:
                 resolved_lock_agent = self._resolve_turn_lock_agent(agent_name)
                 if resolved_lock_agent and resolved_lock_agent != agent_name:
@@ -2121,9 +2144,22 @@ class CloudSandboxProvider:
         if self._file_store is None:
             raise SandboxError("PROVIDER_ERROR", "K8s sandbox snapshot requires a configured [files] FileStore to archive workspace bytes.")
 
-        profiles = self._cfg.get("profiles") or {}
-        profile_cfg = profiles.get(lease.profile_name) if isinstance(profiles, dict) else None
-        workdir = str((profile_cfg or {}).get("workdir") or "/workspace") if isinstance(profile_cfg, dict) else "/workspace"
+        persisted_workdir = str(lease.metadata.get("workdir") or "").strip()
+        if persisted_workdir:
+            workdir = persisted_workdir
+        else:
+            profiles = self._cfg.get("profiles") or {}
+            profile_cfg = profiles.get(lease.profile_name) if isinstance(profiles, dict) else None
+            if (
+                isinstance(profile_cfg, dict)
+                and compute_profile_hash(profile_cfg, self._base_dir) == lease.profile_hash
+            ):
+                workdir = str(profile_cfg.get("workdir") or "/workspace")
+            else:
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"Cannot safely snapshot K8s sandbox '{lease.sandbox_id}': lease has no persisted workdir and profile '{lease.profile_name}' is missing or does not match profile_hash.",
+                )
         claim_name = lease.metadata.get("claimName") or lease.sandbox_id.lower()
         ns = lease.metadata.get("namespace") or self._resolve_k8s_namespace()
         pod_name = str(lease.metadata.get("podName") or "").strip()

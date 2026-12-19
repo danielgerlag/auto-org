@@ -1185,6 +1185,53 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
             assert tl_reap_result == [0]
             assert tl_claim in claim_pods
             assert tl_r1.lease_store.load("ThreadlessBot", "env-42").state == "running"
+
+            # 9. Direct acquire() outside begin_turn coordinates via the same distributed lock as reap_idle(); inside begin_turn it does not re-enter
+            _, direct_lease, _, _ = r1.acquire("K8sCoder", "t-direct-lock", "k8s-ok", ok_profile)
+            direct_claim = direct_lease.metadata["claimName"]
+            direct_lease.last_active_utc = old_iso
+            r1.lease_store.save(direct_lease)
+            acq_started = threading.Event()
+            acq_done = threading.Event()
+
+            def _run_direct_acquire() -> None:
+                acq_started.set()
+                r1.acquire("K8sCoder", "t-direct-lock", "k8s-ok", ok_profile)
+                acq_done.set()
+
+            with shared_threads.acquire_distributed_lock("K8sCoder", "t-direct-lock"):
+                at = threading.Thread(target=_run_direct_acquire, daemon=True)
+                at.start()
+                assert acq_started.wait(timeout=2.0)
+                assert not acq_done.wait(timeout=0.2)
+            assert acq_done.wait(timeout=3.0)
+            assert direct_claim in claim_pods
+
+            # Inside an active turn (where runner already holds the distributed lock), acquire() does not deadlock
+            with shared_threads.acquire_distributed_lock("K8sCoder", "t-direct-lock"):
+                r1.begin_turn("K8sCoder", "t-direct-lock")
+                try:
+                    r1.acquire("K8sCoder", "t-direct-lock", "k8s-ok", ok_profile)
+                finally:
+                    r1.end_turn("K8sCoder", "t-direct-lock", touch_lease=True)
+
+            # 10. Persisted workdir is used even if profile is missing/changed; legacy lease without workdir & mismatched profile_hash retains claim
+            custom_profile = {"egress": "allow_all", "workdir": "/custom/work"}
+            _, custom_lease, _, _ = r1.acquire("K8sCoder", "t-workdir", "k8s-custom", custom_profile)
+            assert custom_lease.metadata.get("workdir") == "/custom/work"
+            custom_lease.last_active_utc = old_iso
+            r1.lease_store.save(custom_lease)
+            assert r2.reap_idle() == 1
+            assert r2.lease_store.load("K8sCoder", "t-workdir").state == "archived"
+
+            _, legacy_lease, _, _ = r1.acquire("K8sCoder", "t-legacy-mismatch", "k8s-ok", ok_profile)
+            legacy_claim = legacy_lease.metadata["claimName"]
+            legacy_lease.metadata.pop("workdir", None)
+            legacy_lease.profile_hash = "stale-hash"
+            legacy_lease.last_active_utc = old_iso
+            r1.lease_store.save(legacy_lease)
+            assert r2.reap_idle() == 0
+            assert legacy_claim in claim_pods
         finally:
             tl_r1.close()
             tl_r2.close()

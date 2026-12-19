@@ -1258,6 +1258,22 @@ public sealed class DirectSandboxApiTests
             await r1.EndTurnAsync("K8sCoder", "t-exec-activity");
             Assert.Equal(0, await r2.ReapIdleAsync());
             Assert.True(claimPods.ContainsKey(acqExec.Lease.Metadata!["claimName"]));
+
+            // 7. Persisted workdir is used even if profile changed/removed; legacy lease without workdir & mismatched ProfileHash retains claim
+            var customProfile = new SandboxProfileEntry("k8s-custom", Workdir: "/custom/work", Egress: "allow_all");
+            var acqCustom = await r1.AcquireAsync("K8sCoder", "t-workdir", customProfile);
+            Assert.Equal("/custom/work", acqCustom.Lease.Metadata!["workdir"]);
+            await r1.LeaseStore.SaveAsync(acqCustom.Lease with { LastActiveUtc = oldTime });
+            // r2 does not have "k8s-custom" in its binding.Profiles, yet persisted workdir lets r2 snapshot & archive safely
+            Assert.Equal(1, await r2.ReapIdleAsync());
+            Assert.Equal("archived", (await r2.LeaseStore.LoadAsync("K8sCoder", "t-workdir"))!.State);
+
+            var acqLegacy = await r1.AcquireAsync("K8sCoder", "t-legacy-mismatch", okProfile);
+            var legacyMeta = new Dictionary<string, string>(acqLegacy.Lease.Metadata!);
+            legacyMeta.Remove("workdir");
+            await r1.LeaseStore.SaveAsync(acqLegacy.Lease with { LastActiveUtc = oldTime, ProfileHash = "stale-hash", Metadata = legacyMeta });
+            Assert.Equal(0, await r2.ReapIdleAsync());
+            Assert.True(claimPods.ContainsKey(acqLegacy.Lease.Metadata!["claimName"]));
         }
         finally
         {

@@ -532,6 +532,7 @@ def create_sandbox_provider(
     attach_runtime_hooks: Callable[[dict[str, Any], str, str], SandboxRuntimeHooks | None] | None = None,
     org_scope: str | None = None,
     resolve_turn_lock_agent: Callable[[str], str] | None = None,
+    is_turn_active: Callable[[str, str], bool] | None = None,
 ) -> Any:
     backend = str(sandboxes_cfg.get("backend", "local_dir")).strip().lower()
     node = host_node or default_host_node()
@@ -596,6 +597,7 @@ def create_sandbox_provider(
             backend,
             sandboxes_cfg,
             resolve_turn_lock_agent=resolve_turn_lock_agent,
+            is_turn_active=is_turn_active,
             **provider_kwargs,
         )
     raise ValueError(

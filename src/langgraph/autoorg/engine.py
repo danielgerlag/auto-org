@@ -403,7 +403,7 @@ class AutoOrgLangGraphEngine:
                 except Exception:
                     pass
 
-        _agents_by_name = {a["name"]: a for a in (bundle.get("agents") or []) if isinstance(a, dict) and a.get("name")}
+        _agents_by_name = {a["name"]: a for a in (self.ir.get("agents") or []) if isinstance(a, dict) and a.get("name")}
 
         def _resolve_turn_lock_agent(agent_name: str) -> str:
             ag = _agents_by_name.get(agent_name)

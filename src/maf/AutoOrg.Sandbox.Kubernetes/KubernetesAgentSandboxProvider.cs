@@ -313,6 +313,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 ["podName"] = resolvedPodName,
                 ["namespace"] = resolvedNamespace,
                 ["template"] = template,
+                ["workdir"] = profile.Workdir,
                 ["hostname"] = $"{resolvedSandboxName}.{resolvedNamespace}.svc.cluster.local"
             };
             var lease = new SandboxLeaseRef(
@@ -961,9 +962,23 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         if (_ctx.FileStore is null)
             throw new SandboxException(SandboxErrorCode.ProviderError, "K8s sandbox snapshot requires a configured [files] FileStore to archive workspace bytes.");
 
-        var workdir = _ctx.Binding.ProfileMap.TryGetValue(lease.ProfileName, out var profile) && !string.IsNullOrWhiteSpace(profile.Workdir)
-            ? profile.Workdir
-            : "/workspace";
+        var persistedWorkdir = lease.Metadata?.GetValueOrDefault("workdir")?.Trim();
+        string workdir;
+        if (!string.IsNullOrEmpty(persistedWorkdir))
+        {
+            workdir = persistedWorkdir;
+        }
+        else if (_ctx.Binding.ProfileMap.TryGetValue(lease.ProfileName, out var profile)
+                 && !string.IsNullOrWhiteSpace(profile.Workdir)
+                 && string.Equals(SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory), lease.ProfileHash, StringComparison.Ordinal))
+        {
+            workdir = profile.Workdir;
+        }
+        else
+        {
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"Cannot safely snapshot K8s sandbox '{lease.SandboxId}': lease has no persisted workdir and profile '{lease.ProfileName}' is missing or does not match ProfileHash.");
+        }
         var claimName = lease.Metadata?.GetValueOrDefault("claimName") ?? lease.SandboxId.ToLowerInvariant();
         var ns = lease.Metadata?.GetValueOrDefault("namespace") ?? ResolveNamespace();
         var podName = lease.Metadata?.GetValueOrDefault("podName");
