@@ -32,9 +32,24 @@ test('fragment reasons map to generic fixes and unknown statuses degrade', () =>
     bounds: [{ verify: 'V', invariants: ['P'] }],
     engines: [{ name: 'induction', completed: true, detail: '' }],
     properties: [{ verify: 'V', name: 'P', kind: 'inductive_invariant', result: 'skipped', engine: 'induction', scope: 'unbounded',
-      inductionStatus: 'LocallyReachable', detail: 'Found locally. More.' }],
+      inductionStatus: 'SomeFutureStatus', detail: 'Found later. More.' }],
   });
   assert.equal(row.level, 'unproven');
-  assert.equal(row.reason, 'induction: locally reachable (Found locally)');
+  assert.equal(row.reason, 'induction: some future status (Found later)');
   assert.match(row.fix, /aorg verify/);
+});
+
+test('locally reachable rows point at the suggested sender bound', () => {
+  const [row] = assuranceMatrix({
+    bounds: [{ verify: 'V', invariants: ['P'] }],
+    engines: [{ name: 'bfs', completed: true }, { name: 'induction', completed: true, detail: '' }],
+    properties: [
+      { verify: 'V', name: 'P', kind: 'invariant', result: 'proved', engine: 'bfs' },
+      { verify: 'V', name: 'P', kind: 'inductive_invariant', result: 'skipped', engine: 'induction', scope: 'unbounded',
+        inductionStatus: 'LocallyReachable', detail: 'Locally reachable: A reaches it. If Bank must never send it, guard its `emit Open` so every payload satisfies `amount >= 0`; the inferred sender contract then rules this trace out.' },
+    ],
+  });
+  assert.equal(row.level, 'bounded-exhaustive');
+  assert.match(row.reason, /^induction: locally reachable/);
+  assert.match(row.fix, /Bank's `emit Open`.*`amount >= 0`/);
 });

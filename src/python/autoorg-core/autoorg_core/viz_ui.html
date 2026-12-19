@@ -952,7 +952,8 @@
     // `aorg viz --prove` animates `aorg prove` counterexamples: a counterexample to induction (CTI) starts from an
     // invariant-satisfying pre-state that may be unreachable, so it is "not inductive" rather than "violated".
     function cxIsCti() { return (cx.report || {}).failureKind === 'InductionCti'; }
-    function cxHeadline(prop) { return `${prop} ${cxIsCti() ? 'is not inductive' : 'violated'}`; }
+    function cxVerb(kind) { return kind === 'InductionCti' ? 'is not inductive' : kind === 'InductionLocal' ? 'is locally reachable' : 'violated'; }
+    function cxHeadline(prop) { return `${prop} ${cxVerb((cx.report || {}).failureKind)}`; }
 
     function cxFormatMsg(m) {
       if (!m) return '';
@@ -1219,7 +1220,7 @@
         const r = (cxPayload && cxPayload.report) || {};
         const prop = (verification && (verification.violatedProperty || verification.failureKind))
           || r.violatedProperty || r.failureKind || 'property';
-        verifyPill.textContent = `✕ ${cxPayload && cxPayload.report.failureKind === 'InductionCti' ? `${prop} is not inductive` : `${prop} violated`}`;
+        verifyPill.textContent = `✕ ${prop} ${cxVerb(cxPayload && cxPayload.report.failureKind)}`;
         verifyPill.className = 'pill fail';
         verifyPill.title = `verify ${(verification && verification.verifyName) || r.verifyName || ''} failed (${(verification && verification.failureKind) || r.failureKind || 'counterexample'})`;
       } else if (verification) {
@@ -1253,7 +1254,7 @@
       const ce = data.counterexampleDemo;
       const ceHtml = cxPayload
         ? `<div class="card-box" style="border-color:rgba(251,113,133,0.55)">
-             <h4><span style="color:var(--rose)">✕ ${escapeHtml(cxPayload.report.violatedProperty || cxPayload.report.failureKind)} ${cxPayload.report.failureKind === 'InductionCti' ? 'is not inductive' : 'violated'}</span><span class="pill fail">${escapeHtml((cxPayload.report.counterexampleTrace || []).length)}-step trace</span></h4>
+             <h4><span style="color:var(--rose)">✕ ${escapeHtml(cxPayload.report.violatedProperty || cxPayload.report.failureKind)} ${cxVerb(cxPayload.report.failureKind)}</span><span class="pill fail">${escapeHtml((cxPayload.report.counterexampleTrace || []).length)}-step trace</span></h4>
              <p class="cx-meta">Step through the counterexample with per-step state diffs and the guards that let each step through.</p>
              <button class="btn" id="cx-open-btn">Open counterexample player</button>
            </div>`

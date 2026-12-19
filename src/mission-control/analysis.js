@@ -406,7 +406,7 @@ export function matrixView(att) {
     return node;
   };
   const why = row => text(row.reason)
-    ? el('div', 'stack am-why', el('span', '', row.otherReasons > 0 ? `${row.reason} (+${row.otherReasons} more, spec-wide)` : row.reason),
+    ? el('div', 'stack am-why', el('span', '', row.otherReasons > 0 ? `${row.reason} (+${row.otherReasons} more)` : row.reason),
       text(row.fix) ? el('small', 'muted', `Fix: ${row.fix}`) : null, text(row.hint) ? el('small', 'muted', row.hint) : null)
     : text(row.hint) ? el('small', 'muted', row.hint) : '—';
   return el('div', 'stack am-matrix', el('h3', '', 'Assurance by declared property'),

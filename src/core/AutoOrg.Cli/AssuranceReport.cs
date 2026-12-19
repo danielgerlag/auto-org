@@ -12,6 +12,8 @@ internal sealed class AssuranceEvidence
     public List<ProofPropertyResult> Bounded { get; } = [];
     public InductionReport? Induction { get; set; }
     public ProofCertificate? Certificate { get; set; }
+    /// <summary>Fragment exclusions of one obligation's cone of influence, when the verifier can compute them.</summary>
+    public Func<InductionObligation, IReadOnlyList<string>?>? ObligationReasons { get; set; }
 
     public void AddModel(VerifyDecl verify, VerificationReport report)
     {
@@ -25,7 +27,10 @@ internal sealed class AssuranceEvidence
         if (Certificate is not null) return AssuranceMatrix.FromCertificate(Spec, Certificate);
         var unbounded = Induction is null ? [] : AssuranceMatrix.InductionResults(Induction);
         return AssuranceMatrix.Build(Spec, Bounded.Concat(unbounded),
-            new AssuranceRun(BoundedRan, Induction?.SolverAvailable == true, Induction?.OutsideFragmentReasons));
+            new AssuranceRun(BoundedRan, Induction?.SolverAvailable == true, Induction?.OutsideFragmentReasons)
+            {
+                PropertyFragmentReasons = Induction is null ? null : AssuranceMatrix.PropertyReasons(Induction, ObligationReasons)
+            });
     }
 }
 
@@ -214,7 +219,7 @@ internal static class AssuranceReport
             output.WriteLine($"  {level} {row.Property}{(conditional is null ? "" : t.Dim($" (assumes {conditional})"))}");
             var pad = new string(' ', LevelWidth + 3);
             if (row.Reason is not null && row.ReasonKind != "not-run")
-                output.WriteLine($"{pad}{t.Dim($"↳ {row.Reason}{(row.OtherReasons > 0 ? $" (+{row.OtherReasons} more, spec-wide)" : "")}. Fix: {row.Fix}")}");
+                output.WriteLine($"{pad}{t.Dim($"↳ {row.Reason}{(row.OtherReasons > 0 ? $" (+{row.OtherReasons} more)" : "")}. Fix: {row.Fix}")}");
             if (row.Hint is not null)
                 output.WriteLine($"{pad}{t.Dim($"↳ {row.Hint}")}");
         }

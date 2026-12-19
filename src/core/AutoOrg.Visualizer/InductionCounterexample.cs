@@ -14,15 +14,17 @@ public static class InductionCounterexample
 {
     public const string ViolationKind = "InductionViolation";
     public const string CtiKind = "InductionCti";
+    public const string LocalKind = "InductionLocal";
 
     private static readonly Regex MessageHandler = new(@"^on (\w+): (\w+)(?: from (.+))?$", RegexOptions.CultureInvariant);
 
     /// <summary>
-    /// The obligation worth animating: a reachable violation, then an unproved counterexample to induction, then the CTI
-    /// that made a proof need lemmas.
+    /// The obligation worth animating: a reachable violation, then a locally reachable one, then an unproved
+    /// counterexample to induction, then the CTI that made a proof need lemmas.
     /// </summary>
     public static InductionObligation? Select(InductionReport report) =>
         report.Obligations.FirstOrDefault(o => o.Status == InductionStatus.Violated && o.Trace is { Count: > 0 })
+        ?? report.Obligations.FirstOrDefault(o => IsLocal(o) && o.Trace is { Count: > 0 })
         ?? report.Obligations.FirstOrDefault(o => o.Status == InductionStatus.Violated && o.InitialState is { Count: > 0 })
         ?? report.Obligations.FirstOrDefault(o => !o.Holds && o.Cti is not null)
         ?? report.Obligations.FirstOrDefault(o => o.Cti is not null);
@@ -46,11 +48,12 @@ public static class InductionCounterexample
         var steps = new List<VerificationStep>();
         TraceState initial;
         string kind;
-        bool reachable = o.Status == InductionStatus.Violated && (o.Trace is { Count: > 0 } || o.InitialState is { Count: > 0 });
+        bool local = IsLocal(o) && o.Trace is { Count: > 0 };
+        bool reachable = local || o.Status == InductionStatus.Violated && (o.Trace is { Count: > 0 } || o.InitialState is { Count: > 0 });
         if (!reachable && o.Cti is null) return null;
         if (reachable)
         {
-            kind = ViolationKind;
+            kind = local ? LocalKind : ViolationKind;
             var start = o.InitialState is { Count: > 0 } given ? given : Defaults(actor);
             initial = Frame(start);
             var previous = start;
@@ -92,7 +95,9 @@ public static class InductionCounterexample
             },
             initialState = initial,
             violation,
-            note = !reachable && o.Status == InductionStatus.Violated
+            note = local
+                ? "Locally reachable: this actor's own turns reach the violation, but no sender trace reproduces these inputs end-to-end. `aorg prove` suggests a sender bound that rules it out."
+                : !reachable && o.Status == InductionStatus.Violated
                 ? "Emit check from `aorg prove`: from a pre-state that satisfies the proven invariants, this turn emits a message that violates the contract. The pre-state may be unreachable."
                 : kind == CtiKind && o.Holds
                 ? "Counterexample to induction for the invariant as stated. `aorg prove` proved it with solver-checked lemmas that exclude this pre-state; `aorg prove --apply` declares them."
@@ -101,6 +106,8 @@ public static class InductionCounterexample
                 : "Reachable violation found by `aorg prove` over unbounded payload values (one actor instance's turns; other actors are not modelled)."
         };
     }
+
+    private static bool IsLocal(InductionObligation o) => o.Status.ToString() == AssuranceAdvice.LocallyReachable;
 
     private static VerificationStep Step(ActorDecl? actor, string name, string label, IReadOnlyList<ModelBinding> message,
         IReadOnlyList<ModelBinding> effects, IReadOnlyList<ModelBinding> before, IReadOnlyList<ModelBinding> after,

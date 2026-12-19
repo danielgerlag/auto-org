@@ -79,14 +79,42 @@ public sealed class AssuranceMatrixTests
     {
         var spec = AorgParser.Parse(Spec);
         var rows = AssuranceMatrix.Build(spec,
-            [Induction("Positive", ProofPropertyResults.Skipped, "LocallyReachable"), Induction("Closed", ProofPropertyResults.Violated, "Violated")],
+            [Induction("Positive", ProofPropertyResults.Skipped, "SomeFutureStatus"), Induction("Closed", ProofPropertyResults.Violated, "Violated")],
             new AssuranceRun(Bounded: false, Induction: true)).ToDictionary(r => r.Property);
 
         Assert.Equal(AssuranceLevels.Unproven, rows["V.Positive"].Level);
-        Assert.StartsWith("induction: locally reachable", rows["V.Positive"].Reason);
+        Assert.Equal("induction: some future status (Solver detail)", rows["V.Positive"].Reason);
         Assert.EndsWith("Run `aorg verify` for bounded evidence.", rows["V.Positive"].Fix);
         Assert.Equal(AssuranceLevels.Violated, rows["V.Closed"].Level);
         Assert.Equal(AssuranceLevels.BoundedOnly, rows["V.Opens"].Level);
+    }
+
+    [Fact]
+    public void Locally_reachable_points_at_the_suggested_sender_bound_and_exact_cone_reasons_win()
+    {
+        var spec = AorgParser.Parse(Spec);
+        var local = Induction("Closed", ProofPropertyResults.Skipped, AssuranceAdvice.LocallyReachable) with
+        {
+            Detail = "Locally reachable: Account's own turns reach the violation in 1 step(s), but the trace is not reproduced end-to-end. " +
+                     "No trace from world inputs makes Bank emit Open{amount: -5} within 3 step(s) per producer. If Bank must never send it, " +
+                     "guard its `emit Open` so every payload satisfies `amount >= 0`; the inferred sender contract then rules this trace out."
+        };
+        var run = new AssuranceRun(Bounded: true, Induction: true, ["state field Account.balance has type Hash", "decision D uses `any`"])
+        {
+            PropertyFragmentReasons = new Dictionary<string, IReadOnlyList<string>> { ["V.Positive"] = ["decision D uses `any`"] }
+        };
+        var rows = AssuranceMatrix.Build(spec,
+        [
+            Bfs("Closed", "invariant", ProofPropertyResults.Proved), local,
+            Induction("Positive", ProofPropertyResults.Proved, "Proved", validated: false),
+        ], run).ToDictionary(r => r.Property);
+
+        Assert.Equal(AssuranceLevels.BoundedExhaustive, rows["V.Closed"].Level);
+        Assert.StartsWith("induction: locally reachable", rows["V.Closed"].Reason);
+        Assert.Contains("Bank's `emit Open`", rows["V.Closed"].Fix);
+        Assert.Contains("`amount >= 0`", rows["V.Closed"].Fix);
+        // The obligation's own cone outranks the union's reason that merely names its actor.
+        Assert.Equal(("decision D uses `any`", "decision-policy", 0), (rows["V.Positive"].Reason, rows["V.Positive"].ReasonKind, rows["V.Positive"].OtherReasons));
     }
 
     public static TheoryData<string> FixtureCases() =>

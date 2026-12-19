@@ -21,8 +21,8 @@ const fragmentRules = [
   ['no-actors', /^0 actors/, 'Declare at least one actor.'],
   ['enum', /^enums$/, 'Model the value as Str constrained by `require x in {...}`, or accept bounded assurance for this spec.'],
   ['effect-contract', /^irreversible effect contracts$/,
-    'Effect contracts are never fuzz-validated and exclude the whole spec; move them to a separate spec so state invariants can count.'],
-  ['effect-hash', /^effect_hash$/, 'Avoid effect_hash() in this spec, or accept bounded assurance.'],
+    "An effect contract on an actor this proof depends on keeps it out of the fragment; keep effect contracts off the proof's cone of influence (or in a separate spec)."],
+  ['effect-hash', /^effect_hash$/, 'Avoid effect_hash() in the actors, decisions and externs this proof depends on, or accept bounded assurance.'],
   ['decision-policy', /^decision \S+ uses /, 'Use a first, unique, utility, collect or protocol hit policy.'],
   ['message-field-type', /^message field \S+ has type /,
     'Use a scalar field type (Id, Int, Float, Double, Decimal, Int64, Bool, Str or Hash), for example a Str reference instead of a file or list.'],
@@ -50,10 +50,19 @@ export function statusLabel(status) {
   if (!status) return 'no result';
   if (status === 'NotInductive') return 'not inductive';
   if (status === 'ProvedWithLemmas') return 'proved with lemmas';
+  if (status === 'LocallyReachable') return 'locally reachable';
   return status.replace(/(?<=[a-z])(?=[A-Z])/g, ' ').toLowerCase();
 }
 
-export function statusFix(status, kind) {
+const senderBound = /If (\S+) must never send it, guard its `emit (\w+)` so every payload satisfies `([^`]+)`/;
+
+export function statusFix(status, kind, detail) {
+  if (status === 'LocallyReachable') {
+    const m = senderBound.exec(str(detail));
+    return m
+      ? `Guard ${m[1]}'s \`emit ${m[2]}\` so every payload satisfies the suggested sender bound \`${m[3]}\`; the inferred sender contract then excludes this trace. If the sender can send it, fix the handler.`
+      : "Constrain the sender's emit (see the suggested sender contract) or confirm the producer trace with `aorg verify`.";
+  }
   if (status === 'Unsupported' && kind === 'conservation') return 'Use the supported conservation fragment; BFS cannot discharge this claim.';
   if (status === 'NotInductive' && kind === 'conservation') return 'Check fresh-key defaults, consumed amounts and committed outbox entries. This is not a reachable trace.';
   if (status === 'Unknown' && kind === 'ranked_response') return 'Check the solver and look for a world input that opens the response and queues the progress message.';
@@ -86,6 +95,7 @@ export function outsideReasons(detail) {
 function inductionReason(attempt) {
   const label = statusLabel(attempt.inductionStatus);
   if (attempt.inductionStatus === 'NotInductive') return `induction: ${label} (counterexample to induction)`;
+  if (attempt.inductionStatus === 'LocallyReachable') return `induction: ${label} (the actor's own turns reach a violation; no sender trace reproduces it)`;
   const detail = str(attempt.detail).trim();
   if (!detail) return `induction: ${label}`;
   const stop = detail.indexOf('. ');
@@ -150,7 +160,8 @@ function notCounted(proof, outside) {
   if (proof.fuzzValidated == null) return { reason: 'fuzz-fragment coverage not recorded', kind: 'fragment-unknown',
     fix: 'Rebuild the evidence with the current verifier.' };
   if (!outside.length) return { reason: 'outside the fuzz-validated fragment', kind: 'fragment', fix: otherFix };
-  // Without the law IR this port cannot rank by actor relevance; it prefers specific reasons, then declaration order.
+  // Certificates record the union of every obligation's cone exclusions. Without the law IR this port cannot tell
+  // which belong to this property, so it prefers specific reasons, then declaration order.
   const top = outside.map((r, i) => [r, i]).sort((a, b) => (b[0].includes('.') - a[0].includes('.')) || a[1] - b[1])[0][0];
   const advice = fragmentAdvice(top, outside.includes('enums'));
   return { reason: top, kind: advice.kind, fix: advice.fix, others: outside.length - 1 };
@@ -180,7 +191,7 @@ function classify(d, matched, run) {
   const finite = matched.find(p => !isUnbounded(p));
   const hasBoundedCheck = !['conservation', 'guarantee', 'assumption'].includes(d.kind);
   const weakness = () => {
-    if (attempt) return [inductionReason(attempt), 'induction-status', statusFix(attempt.inductionStatus, attempt.kind)];
+    if (attempt) return [inductionReason(attempt), 'induction-status', statusFix(attempt.inductionStatus, attempt.kind, attempt.detail)];
     if (d.boundedOnly) return [`${d.boundedOnly} is checked by bounded model checking only`, 'bounded-kind', boundedKindFix[d.boundedOnly]];
     if (d.unbounded && !run.induction) return ['no unbounded proof in this run', 'not-run',
       'Run `aorg prove` (or `aorg verify --backend induction`) for an unbounded proof.'];
@@ -193,7 +204,7 @@ function classify(d, matched, run) {
     'Raise MaxStates or reduce the bounds, then rerun `aorg verify`.');
   if (attempt) {
     const level = attempt.inductionStatus === 'Unsupported' ? 'unsupported' : 'unproven';
-    const fix = statusFix(attempt.inductionStatus, attempt.kind) + (run.bounded || !hasBoundedCheck ? '' : ' Run `aorg verify` for bounded evidence.');
+    const fix = statusFix(attempt.inductionStatus, attempt.kind, attempt.detail) + (run.bounded || !hasBoundedCheck ? '' : ' Run `aorg verify` for bounded evidence.');
     return row(level, inductionReason(attempt), 'induction-status', fix);
   }
   if (d.boundedOnly && !run.bounded) return row('bounded-only', `${d.boundedOnly} is checked by bounded model checking only`, 'bounded-kind',

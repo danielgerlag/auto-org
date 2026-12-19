@@ -63,13 +63,27 @@ public sealed record AssuranceRow(string Property, string Kind, string Level, IR
     public string? Hint { get; init; }
 }
 
-/// <summary>Which engines ran to produce the results given to <see cref="AssuranceMatrix.Build"/>.</summary>
-public sealed record AssuranceRun(bool Bounded, bool Induction, IReadOnlyList<string>? OutsideFragmentReasons = null);
+/// <summary>
+/// Which engines ran to produce the results given to <see cref="AssuranceMatrix.Build"/>. <c>OutsideFragmentReasons</c>
+/// is the union over all obligations (what certificates record); <c>PropertyFragmentReasons</c>, keyed by property,
+/// holds the exact exclusions of each obligation's cone of influence when the caller can compute them.
+/// </summary>
+public sealed record AssuranceRun(bool Bounded, bool Induction, IReadOnlyList<string>? OutsideFragmentReasons = null)
+{
+    public IReadOnlyDictionary<string, IReadOnlyList<string>>? PropertyFragmentReasons { get; init; }
+}
 
 /// <summary>Generic mapping from proof statuses and fuzz-fragment exclusions to one-line fixes. Never spec-specific.</summary>
 public static class AssuranceAdvice
 {
     public sealed record Advice(string Kind, string Fix);
+
+    /// <summary>A local violation the prover could not reproduce end-to-end (named here so older verifiers need no enum member).</summary>
+    public const string LocallyReachable = "LocallyReachable";
+
+    private static readonly Regex SenderBound = new(
+        @"If (?<sender>\S+) must never send it, guard its `emit (?<msg>\w+)` so every payload satisfies `(?<bound>[^`]+)`",
+        RegexOptions.CultureInvariant);
 
     // Rules are tried in order. Mirrored in src/mission-control/assurance-matrix.js; keep the kinds in sync.
     private static readonly (string Kind, Regex Pattern, string Fix)[] FragmentRules =
@@ -80,8 +94,8 @@ public static class AssuranceAdvice
         ("enum", Rx("^enums$"),
             "Model the value as Str constrained by `require x in {...}`, or accept bounded assurance for this spec."),
         ("effect-contract", Rx("^irreversible effect contracts$"),
-            "Effect contracts are never fuzz-validated and exclude the whole spec; move them to a separate spec so state invariants can count."),
-        ("effect-hash", Rx("^effect_hash$"), "Avoid effect_hash() in this spec, or accept bounded assurance."),
+            "An effect contract on an actor this proof depends on keeps it out of the fragment; keep effect contracts off the proof's cone of influence (or in a separate spec)."),
+        ("effect-hash", Rx("^effect_hash$"), "Avoid effect_hash() in the actors, decisions and externs this proof depends on, or accept bounded assurance."),
         ("decision-policy", Rx(@"^decision \S+ uses "), "Use a first, unique, utility, collect or protocol hit policy."),
         ("message-field-type", Rx(@"^message field \S+ has type "),
             "Use a scalar field type (Id, Int, Float, Double, Decimal, Int64, Bool, Str or Hash), for example a Str reference instead of a file or list."),
@@ -117,12 +131,20 @@ public static class AssuranceAdvice
         null or "" => "no result",
         nameof(InductionStatus.NotInductive) => "not inductive",
         nameof(InductionStatus.ProvedWithLemmas) => "proved with lemmas",
+        LocallyReachable => "locally reachable",
         _ => Regex.Replace(status, "(?<=[a-z])(?=[A-Z])", " ").ToLowerInvariant()
     };
 
-    /// <summary>Next action for an induction status (by name, so statuses added later get a generic fix).</summary>
-    public static string ForStatus(string? status, string kind) => (status, kind) switch
+    /// <summary>
+    /// Next action for an induction status (by name, so statuses added later get a generic fix). With the obligation's
+    /// <paramref name="detail"/>, a locally reachable violation points at the sender bound the prover suggested.
+    /// </summary>
+    public static string ForStatus(string? status, string kind, string? detail = null) => (status, kind) switch
     {
+        (LocallyReachable, _) when detail is not null && SenderBound.Match(detail) is { Success: true } m =>
+            $"Guard {m.Groups["sender"].Value}'s `emit {m.Groups["msg"].Value}` so every payload satisfies the suggested sender bound " +
+            $"`{m.Groups["bound"].Value}`; the inferred sender contract then excludes this trace. If the sender can send it, fix the handler.",
+        (LocallyReachable, _) => "Constrain the sender's emit (see the suggested sender contract) or confirm the producer trace with `aorg verify`.",
         (nameof(InductionStatus.Unsupported), "conservation") => "Use the supported conservation fragment; BFS cannot discharge this claim.",
         (nameof(InductionStatus.NotInductive), "conservation") => "Check fresh-key defaults, consumed amounts and committed outbox entries. This is not a reachable trace.",
         (nameof(InductionStatus.Unknown), "ranked_response") => "Check the solver and look for a world input that opens the response and queues the progress message.",
@@ -160,8 +182,26 @@ public static class AssuranceMatrix
             OutsideFragmentReasons: OutsideReasonsFromDetail(induction?.Detail)));
     }
 
-    public static IReadOnlyList<AssuranceRow> FromInduction(OrgSpec spec, InductionReport report) =>
-        Build(spec, InductionResults(report), new AssuranceRun(false, report.SolverAvailable, report.OutsideFragmentReasons));
+    /// <param name="obligationReasons">Exclusions of one obligation's cone of influence; null when unknown.</param>
+    public static IReadOnlyList<AssuranceRow> FromInduction(OrgSpec spec, InductionReport report,
+        Func<InductionObligation, IReadOnlyList<string>?>? obligationReasons = null) =>
+        Build(spec, InductionResults(report), new AssuranceRun(false, report.SolverAvailable, report.OutsideFragmentReasons)
+        {
+            PropertyFragmentReasons = PropertyReasons(report, obligationReasons)
+        });
+
+    /// <summary>Per-property fragment exclusions of a prover run's proved obligations, keyed like matrix rows.</summary>
+    public static IReadOnlyDictionary<string, IReadOnlyList<string>>? PropertyReasons(InductionReport report,
+        Func<InductionObligation, IReadOnlyList<string>?>? obligationReasons)
+    {
+        if (obligationReasons is null) return null;
+        var exact = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+        foreach (var o in report.Obligations.Where(o => o.Holds))
+            if (obligationReasons(o) is { } reasons)
+                foreach (var property in o.Covers is { Count: > 0 } covers ? covers : [o.Subject])
+                    exact[property] = reasons;
+        return exact;
+    }
 
     /// <summary>Fragment exclusions recorded in the induction engine detail of a certificate.</summary>
     public static IReadOnlyList<string> OutsideReasonsFromDetail(string? detail)
@@ -260,7 +300,8 @@ public static class AssuranceMatrix
                 ? "Relies on solver-checked lemmas; `aorg prove --apply` declares them so the proof is self-contained."
                 : null;
             if (proof.IsValidatedUnboundedProof) return Row(AssuranceLevels.UnboundedValidated) with { Hint = hint };
-            var (reason, kind, fix, others) = NotCounted(spec, d, proof, run.OutsideFragmentReasons ?? [], enums);
+            var exact = run.PropertyFragmentReasons?.GetValueOrDefault(d.Property);
+            var (reason, kind, fix, others) = NotCounted(spec, d, proof, exact ?? run.OutsideFragmentReasons ?? [], exact is null, enums);
             return Row(AssuranceLevels.UnboundedNotCounted, reason, kind, fix) with { OtherReasons = others, Hint = hint };
         }
 
@@ -269,7 +310,7 @@ public static class AssuranceMatrix
         (string Reason, string Kind, string Fix)? Weakness()
         {
             if (attempt is not null)
-                return (InductionReason(attempt), "induction-status", AssuranceAdvice.ForStatus(attempt.InductionStatus, attempt.Kind));
+                return (InductionReason(attempt), "induction-status", AssuranceAdvice.ForStatus(attempt.InductionStatus, attempt.Kind, attempt.Detail));
             if (d.BoundedOnly is { } why)
                 return ($"{why} is checked by bounded model checking only", "bounded-kind", BoundedKindFix(d));
             if (d.Unbounded && !run.Induction)
@@ -295,7 +336,7 @@ public static class AssuranceMatrix
         if (attempt is not null)
         {
             var level = attempt.InductionStatus == nameof(InductionStatus.Unsupported) ? AssuranceLevels.Unsupported : AssuranceLevels.Unproven;
-            var fix = AssuranceAdvice.ForStatus(attempt.InductionStatus, attempt.Kind) + (run.Bounded || !d.HasBoundedCheck ? "" : " Run `aorg verify` for bounded evidence.");
+            var fix = AssuranceAdvice.ForStatus(attempt.InductionStatus, attempt.Kind, attempt.Detail) + (run.Bounded || !d.HasBoundedCheck ? "" : " Run `aorg verify` for bounded evidence.");
             return Row(level, InductionReason(attempt), "induction-status", fix);
         }
         if (d.BoundedOnly is { } only && !run.Bounded)
@@ -312,6 +353,7 @@ public static class AssuranceMatrix
     {
         var label = AssuranceAdvice.StatusLabel(attempt.InductionStatus);
         if (attempt.InductionStatus == nameof(InductionStatus.NotInductive)) return $"induction: {label} (counterexample to induction)";
+        if (attempt.InductionStatus == AssuranceAdvice.LocallyReachable) return $"induction: {label} (the actor's own turns reach a violation; no sender trace reproduces it)";
         var detail = attempt.Detail?.Trim();
         if (string.IsNullOrEmpty(detail)) return $"induction: {label}";
         int stop = detail.IndexOf(". ", StringComparison.Ordinal);
@@ -327,7 +369,7 @@ public static class AssuranceMatrix
     };
 
     private static (string Reason, string Kind, string Fix, int Others) NotCounted(OrgSpec spec, Declared d, ProofPropertyResult proof,
-        IReadOnlyList<string> outside, HashSet<string> enums)
+        IReadOnlyList<string> outside, bool union, HashSet<string> enums)
     {
         if (proof.Kind == "ranked_response")
             return ($"conditional on reliable per-key fair_delivery {proof.Ranking?.FairDelivery}", "conditional",
@@ -342,14 +384,21 @@ public static class AssuranceMatrix
             return ("fuzz-fragment coverage not recorded", "fragment-unknown", "Rebuild the evidence with the current verifier.", 0);
         if (outside.Count == 0)
             return ("outside the fuzz-validated fragment", "fragment", AssuranceAdvice.ForFragmentReason("").Fix, 0);
+        if (!union) return Top(outside, _ => 0, enums);
         var handled = spec.Actors.Where(a => d.Actors.Contains(a.Name)).SelectMany(a => a.Handlers.Select(h => h.MsgType)).ToHashSet(StringComparer.Ordinal);
         int Relevance(string reason) =>
             d.Actors.Any(a => Regex.IsMatch(reason, $@"\b{Regex.Escape(a)}\b")) ? 2
             : handled.Any(m => reason.Contains($" {m}.", StringComparison.Ordinal)) ? 1 : 0;
-        var top = outside.Select((r, i) => (r, i)).OrderByDescending(x => Relevance(x.r)).ThenByDescending(x => x.r.Contains('.'))
+        // The union also lists exclusions of other obligations' cones; prefer one that names this property's actors.
+        return Top(outside, Relevance, enums);
+    }
+
+    private static (string Reason, string Kind, string Fix, int Others) Top(IReadOnlyList<string> reasons, Func<string, int> relevance, HashSet<string> enums)
+    {
+        var top = reasons.Select((r, i) => (r, i)).OrderByDescending(x => relevance(x.r)).ThenByDescending(x => x.r.Contains('.'))
             .ThenBy(x => x.i).First().r;
         var advice = AssuranceAdvice.ForFragmentReason(top, enums);
-        return (top, advice.Kind, advice.Fix, outside.Count - 1);
+        return (top, advice.Kind, advice.Fix, reasons.Count - 1);
     }
 
     private static IReadOnlyList<string> Assumptions(OrgSpec spec, Declared d, List<ProofPropertyResult> matched)

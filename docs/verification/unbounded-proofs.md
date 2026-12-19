@@ -126,9 +126,10 @@ Before writing anything, the command parses the patched spec, runs static analys
 
 ### Animating induction counterexamples
 
-`aorg viz <spec.aorg> --prove` runs `aorg prove` after the bounded check. If BFS passes, the visualizer's **Counterexample** tab animates the prover's first reachable violation. Otherwise it animates the first counterexample to induction, which may come from a proof that needed lemmas. `aorg prove` prints this command when an unproved obligation has a CTI or trace. The player is the one used for BFS counterexamples:
+`aorg viz <spec.aorg> --prove` runs `aorg prove` after the bounded check. If BFS passes, the visualizer's **Counterexample** tab animates the prover's first reachable violation or, failing that, its first locally reachable trace. Otherwise it animates the first counterexample to induction, which may come from a proof that needed lemmas. `aorg prove` prints this command when an unproved obligation has a CTI or trace. The player is the one used for BFS counterexamples:
 
 - A reachable trace starts from the actor's field defaults. Each step consumes the step's message from its sender and shows the state diff. Judge, extern and tool results appear in the step label.
+- A locally reachable trace is animated the same way and labelled *locally reachable*: no sender trace reproduced its inputs end-to-end.
 - A CTI has one step from the pre-state to the violating post-state. It is labelled *not inductive*, not *violated*, because the pre-state only satisfies the proven invariants and may be unreachable.
 
 The prover reasons about one actor instance, so frames contain that instance only. Other actors, scheduling and guard evaluations are not shown. A BFS counterexample takes precedence.
@@ -276,13 +277,13 @@ Below any other level, an indented line gives the main reason and a fix:
 ```text
 [MATRIX]   Assurance by declared property:
   unbounded (not counted) LimitProof.NeverAutoApproveOver50
-                          ↳ message field ClaimDecided.verdict has type Verdict (+1 more, spec-wide). Fix: Model the value as Str constrained by `require x in {...}`, or accept bounded assurance for this spec.
+                          ↳ message field ClaimDecided.verdict has type Verdict (+1 more). Fix: Model the value as Str constrained by `require x in {...}`, or accept bounded assurance for this spec.
                           ↳ Relies on solver-checked lemmas; `aorg prove --apply` declares them so the proof is self-contained.
   bounded-only            ConservationAndLiveness.EveryCancellationSettles
                           ↳ liveness (`eventually`) is checked by bounded model checking only. Fix: Run `aorg verify` for its finite result. Restate it as a ranked response (`whenever ... eventually ... decreases ...`) for an unbounded proof.
 ```
 
-Fixes come from a fixed mapping of reason kinds (fragment exclusions such as `enum`, `state-field-type` or `effect-contract`, induction statuses, and bounded-only property kinds), so they are generic advice, not changes to your spec. Fragment exclusions apply to the **whole spec**: the reason shown is the one that mentions the property's actor or a message it handles, and `+N more, spec-wide` counts the rest. Every exclusion must go before any proof in the spec counts. An induction status the matrix does not recognize is shown by name as `unproven`. Properties with no unbounded attempt in a `verify` run are summarized in one line.
+Fixes come from a fixed mapping of reason kinds (fragment exclusions such as `state-field-type`, `decision-policy` or `effect-contract`, induction statuses, and bounded-only property kinds), so they are generic advice, not changes to your spec. Fragment membership is decided per obligation, over the actors its proof depends on. The reason shown is one of that obligation's own exclusions, and `+N more` counts the rest; all of them must go before the proof counts. A `LOCALLY REACHABLE` result is `unproven` (or `bounded-exhaustive` when BFS ran). Its fix names the sender and the bound the prover suggested for its `emit`, which the inferred sender contract then uses to rule the trace out. An induction status the matrix does not recognize is shown by name as `unproven`. Properties with no unbounded attempt in a `verify` run are summarized in one line.
 
 `aorg verify --json` prints only the matrix. In `aorg prove --json` it is the `AssuranceMatrix` field. Rows have `Property`, `Kind`, `Level`, `Engines`, `Assumptions` and, where applicable, `Reason`, `ReasonKind`, `Fix`, `OtherReasons` and `Hint`. Mission Control's **Assurance** page shows the same matrix for the loaded org's certificate and for a local bundle (see [Unbounded results](/verification/certificates-and-trust#unbounded-results-backend-induction)).
 
