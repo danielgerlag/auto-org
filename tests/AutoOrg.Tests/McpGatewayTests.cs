@@ -421,6 +421,24 @@ public sealed class McpGatewayTests
     }
 
     [Fact]
+    public async Task InputWithoutAProperty_IsNotAVerifiedWorkflow()
+    {
+        var dir = TempDir();
+        try
+        {
+            var source = ProbeSpec[..ProbeSpec.IndexOf("for ExpenseActor {", StringComparison.Ordinal)] + "}";
+            var specPath = Path.Combine(dir, "org.aorg");
+            var bindings = Path.Combine(dir, "aorg.toml");
+            await File.WriteAllTextAsync(specPath, source);
+            await File.WriteAllTextAsync(bindings, ProbeTool);
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions { SpecPath = specPath, BindingsPath = bindings }));
+            Assert.Contains("with a checked property", error.Message);
+        }
+        finally { Directory.Delete(dir, true); }
+    }
+
+    [Fact]
     public async Task NonLoopbackBind_WithoutCredential_RefusesToStart()
     {
         var dir = TempDir();

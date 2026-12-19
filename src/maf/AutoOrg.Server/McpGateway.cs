@@ -142,12 +142,13 @@ internal sealed class McpGateway
             error = $"{where}: route {route} is not a permitted external route: {guardErr}";
             return false;
         }
-        if (!spec.Verifications.Any(v => v.ExternalEmits.Any(e =>
+        if (!spec.Verifications.Any(v => (v.Invariants.Count > 0 || v.Temporals.Count > 0 || v.EffectList.Count > 0 || v.HasMonitors)
+            && v.ExternalEmits.Any(e =>
                 string.Equals(e.ExternalName, entry.Sender, StringComparison.Ordinal)
                 && string.Equals(e.MsgType, entry.Message, StringComparison.Ordinal)
                 && string.Equals(e.TargetActor, entry.Target, StringComparison.Ordinal))))
         {
-            error = $"{where}: route {route} is not an `input` of any `verify` block. Only verified external routes can be exposed.";
+            error = $"{where}: route {route} is not an `input` of any `verify` block with a checked property. Only verified external routes can be exposed.";
             return false;
         }
         if (OrgFile.HasFileFields(msg))
@@ -489,6 +490,18 @@ internal sealed class McpGateway
         JsonArray outputs = [];
         var outputsComplete = true;
         string? unavailable = null;
+        // A deferred response can emit outputs and then remove its pending task. Read tasks
+        // first so we don't combine pre-approval outputs with a post-approval empty inbox.
+        IReadOnlyList<McpPendingApproval> approvals = [];
+        if (finished && _approvals is not null)
+        {
+            try { approvals = await _approvals(correlationId, entry.EnvelopeId, ct).ConfigureAwait(false); }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger?.LogWarning(ex, "Could not list pending approvals for {EnvelopeId}", entry.EnvelopeId);
+                unavailable = "approvals";
+            }
+        }
         if (finished)
         {
             try
@@ -501,17 +514,6 @@ internal sealed class McpGateway
             {
                 _logger?.LogWarning(ex, "Could not read outputs of {EnvelopeId}", entry.EnvelopeId);
                 unavailable = "outputs";
-            }
-        }
-
-        IReadOnlyList<McpPendingApproval> approvals = [];
-        if (finished && _approvals is not null)
-        {
-            try { approvals = await _approvals(correlationId, entry.EnvelopeId, ct).ConfigureAwait(false); }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                _logger?.LogWarning(ex, "Could not list pending approvals for {EnvelopeId}", entry.EnvelopeId);
-                unavailable ??= "approvals";
             }
         }
 

@@ -943,7 +943,7 @@ description = "Submit an employee expense claim."   # optional
 
 Startup fails, and nothing is served, when:
 
-- a tool's `sender: message -> target` is not an `input` of any `verify` block, is refused by the ACL, names an internal role/actor/agent as sender, targets `External`, or uses a `File` message (use multipart HTTP ingress for files);
+- a tool's `sender: message -> target` is not an `input` of a `verify` block with at least one checked property, is refused by the ACL, names an internal role/actor/agent as sender, targets `External`, or uses a `File` message (use multipart HTTP ingress for files);
 - `[ingress] inbox = "off"` (MCP needs receipts and dedup);
 - `--proof-policy unsafe`, a `--bundle` without strict-formal admission, or `--role-tasks auto` is configured. Use a verified `--spec` for local development and keep human responses separate from the client;
 - neither `token` nor `jwt_role` is set and the server requires ingress signatures or read credentials, or any listener is not loopback;

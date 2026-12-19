@@ -22,7 +22,7 @@
 
 ## Try it in your browser (no install)
 
-**[Break an approval gate in the playground →](https://danielgerlag.github.io/auto-org/#try-it)** Send a fallible AI agent a $10,000 refund request and watch the gate hold it for approval. Then weaken the rule, run the verifier, and see the concrete counterexample and the instruction that let it through. Every result is recorded from real `aorg verify` and `aorg replay` runs of [`examples/RefundPlayground`](./examples/RefundPlayground/README.md).
+**[Break an approval gate in the playground →](https://danielgerlag.github.io/auto-org/#try-it)** Send a scripted agent a $10,000 refund request and watch the gate hold it for approval. Then weaken the rule, inspect the verifier's counterexample, and repair it. Every result is recorded from real `aorg verify` and `aorg replay` runs of [`examples/RefundPlayground`](./examples/RefundPlayground/README.md).
 
 ## Quick start (offline, no API keys)
 
@@ -47,6 +47,15 @@ Running pre-compiled bundles in Python requires no `.NET SDK`:
 pip install --pre autoorg-langgraph
 python examples/ExternContractGate/langgraph/app.py
 ```
+
+## Put one workflow under review
+
+| Goal | Start here |
+| --- | --- |
+| Give an existing agent access to the expense workflow, not the payout tool | [Expose a verified input over MCP](https://danielgerlag.github.io/auto-org/server#_9-verified-workflows-as-mcp-tools-mcp-server) |
+| Find out what a pull request allows that the old rules forbade | [`aorg diff --impact`](https://danielgerlag.github.io/auto-org/cli#behavioral-policy-diffs) |
+| Try a different rule on recorded traffic without making new tool or model calls | [Mission Control → What if](https://danielgerlag.github.io/auto-org/observability#counterfactual-replay-in-mission-control-what-if) |
+| Propose a better route, preserve the original guarantees and require signed approval | [Offline redesign example](./examples/RefundDeskRedesign/README.md) |
 
 ## Runtimes and providers
 

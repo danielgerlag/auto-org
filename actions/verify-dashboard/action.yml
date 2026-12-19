@@ -288,6 +288,12 @@ runs:
         IDX=0
         STOP_TOKEN="aorg-impact-$RANDOM$RANDOM$RANDOM"
 
+        review_required() {
+          echo "- ⚠️ $1" >> "$SUMMARY"
+          if [ "$(rank REVIEW_REQUIRED)" -gt "$(rank "$WORST")" ]; then WORST=REVIEW_REQUIRED; fi
+          if [ "$IMPACT_FAIL_ON" = review ]; then GATE_FAILED=1; fi
+        }
+
         while IFS= read -r -d '' STATUS; do
           case "$STATUS" in
             R*|C*) IFS= read -r -d '' OLD; IFS= read -r -d '' NEW ;;
@@ -298,9 +304,7 @@ runs:
             *) [[ "$OLD" == *.aorg ]] || continue; STATUS=D; NEW="$OLD" ;;
           esac
           if [[ "$OLD$NEW" == *[[:cntrl:]]* ]]; then
-            echo "- ⚠️ Skipped a spec whose file name contains control characters." >> "$SUMMARY"
-            [ "$(rank REVIEW_REQUIRED)" -gt "$(rank "$WORST")" ] && WORST=REVIEW_REQUIRED
-            [ "$IMPACT_FAIL_ON" = review ] && GATE_FAILED=1
+            review_required "Skipped a spec whose file name contains control characters."
             continue
           fi
           SKIP=0
@@ -310,12 +314,8 @@ runs:
           done
           [ "$SKIP" -eq 1 ] && continue
           case "$STATUS" in
-            A*) continue ;;
-            D*)
-              echo "- ⚠️ \`$(esc "$NEW")\` was deleted: none of its baseline guarantees are checked any more." >> "$SUMMARY"
-              [ "$(rank REVIEW_REQUIRED)" -gt "$(rank "$WORST")" ] && WORST=REVIEW_REQUIRED
-              [ "$IMPACT_FAIL_ON" = review ] && GATE_FAILED=1
-              continue ;;
+            A*) review_required "\`$(esc "$NEW")\` is new: review its permissions and guarantees; no baseline exists."; continue ;;
+            D*) review_required "\`$(esc "$NEW")\` was deleted: its baseline guarantees cannot be compared."; continue ;;
           esac
 
           IDX=$((IDX + 1))
@@ -339,9 +339,7 @@ runs:
             [ "$(rank "$VERDICT")" -gt "$(rank "$WORST")" ] && WORST="$VERDICT"
             [ "$RC" -ne 0 ] && GATE_FAILED=1
           else
-            echo "- ⚠️ \`$(esc "$NEW")\` could not be compared (aorg exited $RC; see the job log)." >> "$SUMMARY"
-            [ "$(rank REVIEW_REQUIRED)" -gt "$(rank "$WORST")" ] && WORST=REVIEW_REQUIRED
-            [ "$IMPACT_FAIL_ON" = review ] && GATE_FAILED=1
+            review_required "\`$(esc "$NEW")\` could not be compared (aorg exited $RC; see the job log)."
           fi
         done < "$CHANGES"
 

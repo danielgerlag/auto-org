@@ -45,7 +45,13 @@ aorg redesign approve out/proposal.json --key out/finance.key.pem \
   --approver dana@example.com --role FinanceController -o out/approval.json
 aorg redesign promote refund-desk.aorg --proposal out/proposal.json --approval out/approval.json \
   --trust FinanceController=out/finance.pub.pem --out out/refund-desk.promoted.aorg
+aorg diff refund-desk.aorg out/refund-desk.promoted.aorg --impact --trace history/flight.jsonl
 ```
+
+The diff checks the original guarantees and separately reports **2 of 6 requests changed**. To inspect them, run
+`aorg viz refund-desk.aorg --mock-tools --port 5180`, open [Mission Control → What if](http://127.0.0.1:5180/mission/#whatif),
+upload `history/flight.jsonl`, select `R-102`, and paste the promoted source in **Edit the law**. The proposed rule routes
+the chargeback to `SpecialistReview` instead of `Refunded`. This is replay evidence, not a new proof.
 
 Try the negative paths: approve as `--approver aorg-redesign` (the proposer), trust a different key, edit `refund-desk.aorg`
 or `history/flight.jsonl` after approving, or wait for the approval to expire — `promote` refuses each one.

@@ -157,7 +157,7 @@ In GitHub Actions, set `impact-base-ref` on `danielgerlag/auto-org/actions/verif
     impact-fail-on: never   # or confirmed / review
 ```
 
-The base commit is checked out in a temporary worktree so relative imports resolve. Deleted specs and specs that could not be compared are listed in the summary. The action writes `impact/summary.md` and one JSON report per spec to the dashboard directory, and exposes `impact-summary-file` and `impact-verdict` outputs.
+The base commit is checked out in a temporary worktree so relative imports resolve. New, deleted and uncomparable specs are flagged for review in the summary. The action writes `impact/summary.md` and one JSON report per compared spec to the dashboard directory, and exposes `impact-summary-file` and `impact-verdict` outputs.
 
 ### Assurance policies
 
