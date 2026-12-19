@@ -22,12 +22,20 @@ public static partial class InductiveInvariantProver
         /// </summary>
         private bool IsOpenSource(ActorDecl actor, ActorHandler h, string src)
         {
-            if (h.HandlerKind is "timer" or "reminder" || IsRoleTaskResponse(h, requireAllRoles: true)) return true;
+            if (h.HandlerKind is "timer" or "reminder") return true;
+            // Role-task responses arrive only through the signed role-task endpoint, from a role answering an assignment.
+            if (IsRoleTaskMessage(h)) return IsRoleSender(src);
             if (spec.Agents.FirstOrDefault(a => a.Name == src) is { } agent)
                 return spec.Actors.All(a => a.Name != src) && !_roles.Contains(src) &&
                        agent.Emits.Any(r => r.MsgType == h.MsgType && r.Targets.Contains(actor.Name));
-            return !ExternalIngressGuard.IsInternalPrincipal(spec, src) && src != "*";
+            return src != "*" && ExternalIngressGuard.Validate(spec, src, h.MsgType, out _) &&
+                   ExternalIngressGuard.ValidateRoute(spec, actor.Name, src, h.MsgType, out _);
         }
+
+        private bool IsRoleTaskMessage(ActorHandler h) => spec.RoleTaskDecls.Any(rt => rt.Name == h.MsgType);
+
+        private bool IsRoleSender(string src) =>
+            _roles.Contains(src) && spec.Actors.All(a => a.Name != src) && spec.Agents.All(a => a.Name != src);
 
         /// <summary>Reads the current solver model as concrete turns of <paramref name="actor"/>; null if it cannot be concretized.</summary>
         private ReplayPlan? ExtractPlan(ActorDecl actor, List<HandlerEnc> steps, SymbolicEncoder enc, SVal key, bool requireOpen = false)
@@ -163,6 +171,10 @@ public static partial class InductiveInvariantProver
         /// <paramref name="target"/>, or null when the runtime does not reproduce it.
         /// </summary>
         private List<CounterexampleStep>? RunLocal(ActorDecl actor, Pred target, ReplayPlan plan)
+            => RunLocal(actor, c => !HoldsInState(target, c.NewState), plan);
+
+        /// <summary>Replays <paramref name="plan"/> on the actor's own turns until a commit satisfies <paramref name="reached"/>.</summary>
+        private List<CounterexampleStep>? RunLocal(ActorDecl actor, Func<Committed, bool> reached, ReplayPlan plan)
         {
             var kernel = new OrgStepKernel(spec, plan.Overrides, enforceLocalInvariants: false);
             var state = ActorInstanceState.CreateInitial(actor);
@@ -179,7 +191,7 @@ public static partial class InductiveInvariantProver
                 if (Execute(kernel, t, state, $"bmc-{trace.Count}") is not var (commit, effects)) return null;
                 state = commit.NewState;
                 trace.Add(Step(t, state, effects, qualify: false));
-                if (!HoldsInState(target, state))
+                if (reached(commit))
                 {
                     plan.Turns.RemoveRange(trace.Count, plan.Turns.Count - trace.Count);
                     return trace;
@@ -197,6 +209,9 @@ public static partial class InductiveInvariantProver
         /// exactly that payload. Only a reproduced execution is a real bug.
         /// </summary>
         private EndToEndResult EndToEnd(ActorDecl actor, Pred target, ReplayPlan local)
+            => EndToEnd(actor, c => !HoldsInState(target, c.NewState), local, "the violation");
+
+        private EndToEndResult EndToEnd(ActorDecl actor, Func<Committed, bool> reached, ReplayPlan local, string what)
         {
             var schedule = new List<(PlannedTurn Turn, bool Consumer)>();
             var overrides = new Dictionary<string, double>(local.Overrides, StringComparer.Ordinal);
@@ -206,7 +221,7 @@ public static partial class InductiveInvariantProver
                 if (!t.Open && Produce(t, overrides, schedule, MaxProducerLevels) is { } why) missing.Add(why);
                 schedule.Add((t, true));
             }
-            if (missing.Count == 0 && RunOrg(actor, target, schedule, overrides) is { } trace)
+            if (missing.Count == 0 && RunOrg(reached, schedule, overrides) is { } trace)
             {
                 int producers = schedule.Count(s => !s.Consumer);
                 return new(trace, $"Real bug: reproduced end-to-end on the whole-org kernel in {trace.Count} turn(s) from world inputs" +
@@ -215,8 +230,48 @@ public static partial class InductiveInvariantProver
             var reason = missing.Count > 0
                 ? string.Join(" ", missing.Distinct(StringComparer.Ordinal))
                 : "The trace's inputs could not be scheduled on the whole-org kernel (unscheduled timer, unassigned role task or a payload no producer emitted).";
-            return new(null, $"Locally reachable: {actor.Name}'s own turns reach the violation in {local.Turns.Count} step(s), " +
+            return new(null, $"Locally reachable: {actor.Name}'s own turns reach {what} in {local.Turns.Count} step(s), " +
                 $"but the trace is not reproduced end-to-end. {reason} Treat it as a counterexample to induction until a sender trace exists.");
+        }
+
+        /// <summary>
+        /// Classifies a guarantee counterexample (found from an arbitrary invariant-satisfying pre-state) by searching
+        /// from the actor's initial state for a turn that emits <paramref name="g"/>'s message violating its predicate,
+        /// then replaying it end-to-end. Null when no bounded trace exists, so the result stays a CTI.
+        /// </summary>
+        private (EndToEndResult Result, List<CounterexampleStep> Local)? ClassifyGuaranteeFailure(ActorDecl actor, DomainContract g)
+        {
+            bool Violates(Committed c) => c.Outbox.OfType<EmitMessageOutbox>().Any(e => e.MsgType == g.MsgType && !MessageHolds(g, e.Payload));
+            try
+            {
+                EndToEndResult? result = null;
+                List<CounterexampleStep>? local = null;
+                SymbolicSearch(actor, _ => true,
+                    (enc, _, steps) => steps.Select(runs => Smt.Or(runs.Select(r => Smt.And(r.Guard, Smt.Or(r.Run.Emits
+                        .Where(e => e.MsgType == g.MsgType && e.IllTyped is null)
+                        .Select(e => Smt.And(e.PathCondition, Smt.Not(enc.EncodeMessagePredicate(g.Predicate, g.QuantifierVar, SVal.Record(e.Payload)))))))))).ToList(),
+                    (enc, key, selected) =>
+                    {
+                        if (ExtractPlan(actor, selected, enc, key) is not { } p || RunLocal(actor, Violates, p) is not { } t) return false;
+                        var classified = EndToEnd(actor, Violates, p, $"an emit of {g.MsgType} that breaks the guarantee");
+                        if (local is null || classified.Trace is not null) (local, result) = (t, classified);
+                        return classified.Trace is not null;
+                    },
+                    out _);
+                return local is null || result is null ? null : (result, local);
+            }
+            catch (Exception ex) when (ex is EncodingUnsupportedException or SmtSolverException)
+            {
+                RestartSession();
+                return null;
+            }
+        }
+
+        private static bool MessageHolds(DomainContract g, IReadOnlyDictionary<string, object?> payload)
+        {
+            var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [g.QuantifierVar] = payload };
+            try { return ExprEvaluator.ToBool(ExprEvaluator.Evaluate(g.Predicate, env)); }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException) { return false; }
         }
 
         private const int MaxProducerLevels = 3;
@@ -227,7 +282,8 @@ public static partial class InductiveInvariantProver
         /// </summary>
         private string? Produce(PlannedTurn t, Dictionary<string, double> overrides, List<(PlannedTurn Turn, bool Consumer)> schedule, int levels)
         {
-            var producer = spec.Actors.Single(a => a.Name == t.Sender);
+            if (spec.Actors.FirstOrDefault(a => a.Name == t.Sender) is not { } producer || !IsPureActor(t.Sender))
+                return $"{t.Sender} cannot deliver {t.Handler.MsgType} to {t.Actor.Name} from outside the org, and is not an actor whose emits the prover can search.";
             var plan = levels > 0 ? ProducerPlan(producer, t.Handler.MsgType, t.Actor.Name, t.Payload, requireOpen: levels == 1) : null;
             if (plan is null || plan.Overrides.Any(o => overrides.TryGetValue(o.Key, out var v) && v != o.Value))
                 return DescribeMissing(t);
@@ -330,9 +386,9 @@ public static partial class InductiveInvariantProver
         /// Executes <paramref name="schedule"/> as one org execution on the runtime kernel: producer turns update their
         /// own instances, each actor-sent input must have been emitted earlier with the same payload, timers and
         /// reminders must be scheduled, and role-task responses must answer a pending assignment (with its bound hash).
-        /// Returns the trace once the consumer's state breaks <paramref name="target"/>.
+        /// Returns the trace once a consumer turn's commit satisfies <paramref name="reached"/>.
         /// </summary>
-        private List<CounterexampleStep>? RunOrg(ActorDecl actor, Pred target, List<(PlannedTurn Turn, bool Consumer)> schedule,
+        private List<CounterexampleStep>? RunOrg(Func<Committed, bool> reached, List<(PlannedTurn Turn, bool Consumer)> schedule,
             Dictionary<string, double> overrides)
         {
             var kernel = new OrgStepKernel(spec, overrides, enforceLocalInvariants: false);
@@ -353,11 +409,12 @@ public static partial class InductiveInvariantProver
                     if (!timers.TryGetValue(slot, out var repeating)) return null;
                     if (!repeating) timers.Remove(slot);
                 }
-                else if (IsRoleTaskResponse(t.Handler, requireAllRoles: true))
+                else if (IsRoleTaskMessage(t.Handler))
                 {
                     int i = tasks.FindIndex(x => x.Actor == a.Name && x.Key == t.Instance && x.Role == t.Sender && x.Task == t.Handler.MsgType);
-                    if (i < 0) return null;
-                    t = t with { Payload = new(t.Payload, StringComparer.Ordinal) { ["hash"] = tasks[i].Hash } };
+                    if (!IsRoleSender(t.Sender) || i < 0) return null;
+                    // The runtime materializes the response with the responding role and the assignment's bound hash.
+                    t = t with { Payload = new(t.Payload, StringComparer.Ordinal) { ["hash"] = tasks[i].Hash, ["role"] = t.Sender } };
                     tasks.RemoveAt(i);
                 }
                 else if (!t.Open)
@@ -388,7 +445,7 @@ public static partial class InductiveInvariantProver
                     }
                 }
                 trace.Add(Step(t, commit.NewState, effects, qualify));
-                if (consumer && !HoldsInState(target, commit.NewState)) return trace;
+                if (consumer && reached(commit)) return trace;
             }
             return null;
         }

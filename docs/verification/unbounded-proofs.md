@@ -95,7 +95,15 @@ An invariant can be true but not inductive. `aorg prove` then prints a **counter
 
 If strengthening fails, the prover searches from the initial state (unbounded payload values, `--depth` steps, default 3). For actor invariants, it replays a candidate trace on `OrgStepKernel`, using concrete inputs and simulated effect results, without calling providers. Replay supplies type-correct values for unused fields outside the encoding. If an abstract numeric string fails replay, the prover retries with concrete spellings constrained by the comparisons and lengths. This limited retry can find a witness, never prove safety.
 
-A violation that replays on the actor's own turns is a **real bug** only if the whole org can produce its inputs. The prover replays the trace on the whole-org kernel: every input must come from an external sender, from an agent on a declared route, from a timer or reminder the trace scheduled, from a role task it assigned (answered with the task's bound hash), or from an actor that a concrete producer trace makes emit exactly that payload. Producer traces are found by the same symbolic search over the sender (`--depth` steps, at most three producer levels) and must replay too:
+A violation that replays on the actor's own turns is a **real bug** only if the whole org can produce its inputs. The prover replays the trace on the whole-org kernel. Every input must come from one of these:
+
+- an external sender that external ingress accepts (role-task messages and internal principals are rejected there);
+- an agent on a declared route;
+- a timer or reminder the trace scheduled;
+- a role answering a role task the trace assigned (with the task's bound hash);
+- an actor that a concrete producer trace makes emit exactly that payload.
+
+Producer traces are found by the same symbolic search over the sender (`--depth` steps, at most three producer levels) and must replay too. If a witness's inputs can't be delivered, the search tries up to four handler schedules before giving up:
 
 ```text
 [INDUCT] PayoutGate.NeverOverpay: VIOLATED Real bug: reproduced end-to-end on the whole-org kernel in 3 turn(s) from world inputs, including 1 producer turn(s) (payload values unbounded).
@@ -108,7 +116,7 @@ A violation that replays on the actor's own turns is a **real bug** only if the 
         ...
 ```
 
-If the local trace replays but no producer trace emits one of its inputs, the result is `LOCALLY REACHABLE`, not `VIOLATED`. It is neither a proof nor a confirmed bug, and it does not fail `aorg build --backend induction` the way a violation does. The detail names the missing input and, where the receiver's constants suggest one, a bound for the sender to establish:
+If the local trace replays but the org cannot deliver one of its inputs, the result is `LOCALLY REACHABLE`, not `VIOLATED`. It is neither a proof nor a confirmed bug, and it does not fail `aorg build --backend induction` the way a violation does. The detail names the missing input and, where the receiver's constants suggest one, a bound for the sender to establish:
 
 ```text
 [INDUCT] PayoutGate.NeverOverpay: LOCALLY REACHABLE Locally reachable: PayoutGate's own turns reach the violation in 2 step(s), but the trace is not reproduced end-to-end. No trace from world inputs makes Intake emit PayoutReviewed{order_id: "value3", amount_usd: 524288} within 3 step(s) per producer. If Intake must never send it, guard its `emit PayoutReviewed` so every payload satisfies `amount_usd <= 2500`; the inferred sender contract then rules this trace out. ...
@@ -142,7 +150,7 @@ domain Fulfillment from "./domains/fulfillment.aorg" {
 }
 ```
 
-- A **guarantee** is proven at every `emit` of the message by the domain's actors (with the actors' proven invariants as hypotheses). If an agent of the domain emits it, the guarantee is reported as violated: LLM payloads are unconstrained.
+- A **guarantee** is proven at every `emit` of the message by the domain's actors (with the actors' proven invariants as hypotheses). If an agent of the domain emits it, the guarantee is reported as violated: LLM payloads are unconstrained. When an actor's emit can break it, the counterexample starts from an arbitrary invariant-satisfying state, so the prover searches for that emit from the actor's initial state and classifies it like an invariant: `VIOLATED` only if reproduced end-to-end, `LOCALLY REACHABLE` if only the actor's own turns reach it, and otherwise `NOT INDUCTIVE`.
 - An **assumption** constrains the payloads of imported messages in the consumer's proofs, but only for handlers whose every allowed sender lives in a peer domain that exports the message.
 - An assumption is **discharged** when the proven guarantees of every peer domain exporting the message entail it (checked by the solver). Anything proven under an undischarged assumption is reported as `UNDISCHARGED`, not proven.
 - Circular contracts are allowed: guarantees are per-message safety predicates, so mutual assumptions compose soundly by induction over message causality (machine-checked in `specs/tla/proofs/AssumeGuarantee.tla`; see [What is machine-proven about the verifier itself](/verification/external-and-assurance#what-is-machine-proven-about-the-verifier-itself)).
@@ -158,7 +166,7 @@ Without domains, an actor-to-actor message would reach the receiver's proof with
 ```
 
 - **Candidates** are generic payload atoms built from the message's declared field types and the constants and string literals in the sender's handlers and the receivers' handlers and invariants: bounds and (dis)equalities against those constants, Boolean fields, valid enum variants, non-empty strings and orderings between numeric fields. Nothing is specific to a spec.
-- **Stratum 1** is a greatest fixpoint over every (sender, message) pair: each round assumes the surviving atoms on every gated input, and the solver drops every atom that some emit can falsify (under the same encoding as invariant proofs, including reentrant resumes and untrusted executions). At the fixpoint, every surviving atom holds at every emit under the surviving contracts. Circular contracts between actors, including a sender's own inputs, are sound by induction over message causality: the first violating message would have been emitted by a turn whose inputs all satisfied their contracts.
+- **Stratum 1** is a greatest fixpoint over every (sender, message) pair: each round assumes the surviving atoms on every gated input, and the solver drops every atom that some emit can falsify (under the same encoding as invariant proofs, including reentrant resumes). Any execution the encoding does not model faithfully (for example a `first` table with no matching row, which yields `null`) drops every atom of the handler's emits, whichever path it takes. At the fixpoint, every surviving atom holds at every emit under the surviving contracts. Circular contracts between actors, including a sender's own inputs, are sound by induction over message causality: the first violating message would have been emitted by a turn whose inputs all satisfied their contracts.
 - **Stratum 2** rechecks the remaining atoms with the sender's declared invariants as hypotheses, proven under stratum 1 contracts only (reported as `using the sender's invariants`). It adds no circularity.
 - **Gate.** A handler assumes contracts only if every allowed sender is a declared actor (not an agent, role or external name) with a contract for the message. It then assumes the disjunction of those senders' contracts. A sender that never emits the message contributes `false`. Agent, role and external inputs stay unconstrained.
 - Inference never uses domain assumptions, so the contracts don't depend on their discharge. Messages some actor emits ill-typed are excluded. Artifact mode (`--emit-smt`/`--check-smt`) disables inference, like lemma search.

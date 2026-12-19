@@ -116,6 +116,83 @@ public sealed class SenderContractTests
     }
 
     [SmtSolverFact]
+    public void UntrustedRunsBreakContractsEvenOffTheModelledEmitPath()
+    {
+        // A `first` table without a matching row yields null at runtime, so `r != true && r != false` is reachable.
+        var report = Prove("""
+            org Nulls {
+              msg Q(id: Id, x: Int)
+              msg M(id: Id, n: Int)
+              decision Pick(x: Int) -> Bool by table(first) { when x > 0 => true }
+              actor S keyed_by(id: Id) {
+                state { seen: Bool = false }
+                on q: Q from Ext {
+                  let r = decide Pick(q.x)
+                  if r != true && r != false { emit M(id, 999) -> R } else { emit M(id, 1) -> R }
+                }
+              }
+              actor R keyed_by(id: Id) {
+                state { v: Int = 0 }
+                on m: M from S { v = m.n }
+              }
+              verify V { invariant Small: always forall r in R: r.v <= 1 }
+            }
+            """);
+        Assert.False(Assert.Single(report.Obligations).Holds);
+        Assert.DoesNotContain(report.InferredContracts, c => c.Atoms.Any(a => a.Contains("<= 1", StringComparison.Ordinal)));
+    }
+
+    [SmtSolverFact]
+    public void InputsTheWorldCannotDeliverAreNeverConfirmedBugs()
+    {
+        const string source = """
+            org Closed {
+              msg M(id: Id, n: Int)
+              role_task Approve(id: Id) {
+                prompt: "Approve"
+                response { approved: Bool }
+                authorizes when approved
+              }
+              role Boss { sla: 1h on_timeout -> expire }
+              actor A keyed_by(id: Id) {
+                state { v: Int = 0 hit: Bool = false }
+                on m: M from Boss { v = m.n }
+                on a: Approve from Boss | Customer { hit = true }
+              }
+              verify V {
+                invariant Small: always forall a in A: a.v <= 1
+                invariant Never: always forall a in A: !a.hit
+              }
+            }
+            """;
+        var report = Prove(source);
+        // A role cannot send an ordinary message from outside, and nothing assigns the role task.
+        Assert.All(report.Obligations, o => Assert.True(o.Status == InductionStatus.LocallyReachable, $"{o.Subject}: {o.Status} {o.Detail}"));
+    }
+
+    [SmtSolverFact]
+    public void GuaranteeCounterexamplesNeedAnEndToEndTraceToBeViolations()
+    {
+        const string source = """
+            org Ticks {
+              msg Out(v: Int)
+              msg Go(id: Id)
+              actor A keyed_by(id: Id) {
+                state { n: Int = 0 }
+                on g: Go from Ext { n = 1 }
+                on timer T { emit Out(-1) -> External }
+              }
+              domain D { actors: [A] exports: [Out] guarantee Positive: forall o in Out: o.v > 0 }
+            }
+            """;
+        var unscheduled = Assert.Single(Prove(source).Obligations);
+        Assert.Equal(InductionStatus.LocallyReachable, unscheduled.Status);
+        var scheduled = Assert.Single(Prove(source.Replace("n = 1", "n = 1 schedule_timer T after 1m")).Obligations);
+        Assert.Equal(InductionStatus.Violated, scheduled.Status);
+        Assert.Contains("end-to-end", scheduled.Detail);
+    }
+
+    [SmtSolverFact]
     public void ApprovalGateWalkthroughProvesWithInferredContracts()
     {
         var spec = AorgParser.ParseFile(Path.Combine(Root, "examples", "VerificationWalkthrough", "05-approval-gate-pass.aorg"));

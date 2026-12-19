@@ -249,7 +249,7 @@ public static partial class InductiveInvariantProver
                             continue;
                         }
                         var goal = enc.Script.Fresh($"contract_h{h.Index}_{site.Ordinal}", "Bool");
-                        DefineGoal(enc.Script, goal, Smt.And(h.Guard, site.PathCondition), ok, h.Run.Untrusted);
+                        DefineEmitGoal(enc.Script, goal, h, site, ok);
                         goals.Add((atoms, atom, goal));
                     }
                 }

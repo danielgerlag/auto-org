@@ -740,6 +740,16 @@ public static partial class InductiveInvariantProver
             script.Assert(violation == "false" ? Smt.Not(goal) : $"(= {goal} {violation})");
         }
 
+        /// <summary>
+        /// "This emit can break <paramref name="ok"/>": a modelled run reaching the emit with a payload that fails it, or
+        /// any untrusted run of the handler, whose path the encoding may not represent (e.g. a null decision result).
+        /// </summary>
+        private static void DefineEmitGoal(SmtScript script, string goal, HandlerEnc h, EmitSite site, string ok)
+        {
+            var violation = Smt.And(h.Guard, Smt.Or(h.Run.Untrusted, Smt.And(site.PathCondition, Smt.Not(ok))));
+            script.Assert(violation == "false" ? Smt.Not(goal) : $"(= {goal} {violation})");
+        }
+
         private SmtSat CheckSatOneShot(ActorEnc enc, IEnumerable<string> asserts, string? extraDecls = null)
         {
             Session.Reset(produceUnsatCores: false);
@@ -1031,11 +1041,10 @@ public static partial class InductiveInvariantProver
                             Cti: ctis[f.Name], SuggestedLemmas: lemmas));
                         continue;
                     }
-                    var trace = Bmc(actor, f, out var bmcNote, out var plan);
-                    if (trace is not null)
+                    var trace = Bmc(actor, f, out var bmcNote, out var endToEnd);
+                    if (trace is not null && endToEnd is not null)
                     {
                         // A local trace is a real bug only if the whole org can produce its inputs.
-                        var endToEnd = EndToEnd(actor, f, plan!);
                         results.Add(endToEnd.Trace is { } full
                             ? new InductionObligation("invariant", subject, InductionStatus.Violated, endToEnd.Detail, Cti: ctis[f.Name], Trace: full)
                             : new InductionObligation("invariant", subject, InductionStatus.LocallyReachable, endToEnd.Detail, Cti: ctis[f.Name], Trace: trace));
@@ -1222,14 +1231,14 @@ public static partial class InductiveInvariantProver
         }
         // ------------------------------------------------------------ symbolic BMC from the initial state
 
-        private List<CounterexampleStep>? Bmc(ActorDecl actor, Pred target, out string note, out ReplayPlan? plan)
+        private List<CounterexampleStep>? Bmc(ActorDecl actor, Pred target, out string note, out EndToEndResult? endToEnd)
         {
             int depth = Math.Max(1, options.BmcDepth);
             note = $"No violation is reachable from the initial state within {depth} step(s) (payload values unbounded), so the CTI pre-state may be unreachable.";
             if (actor.IsReentrant || actor.Handlers.Any(h => h.IsReentrant))
                 note += " (The bounded search explores atomic schedules only; with reentrancy the CTI may still be reachable through interleaved turns.)";
             List<CounterexampleStep>? trace = null;
-            ReplayPlan? found = null;
+            EndToEndResult? classified = null;
             try
             {
                 var status = SymbolicSearch(actor, _ => true,
@@ -1237,11 +1246,13 @@ public static partial class InductiveInvariantProver
                     (enc, key, selected) =>
                     {
                         if (ExtractPlan(actor, selected, enc, key) is not { } p || RunLocal(actor, target, p) is not { } t) return false;
-                        (trace, found) = (t, p);
-                        return true;
+                        var result = EndToEnd(actor, target, p);
+                        // Keep the first local witness, but prefer any schedule that reproduces end-to-end.
+                        if (trace is null || result.Trace is not null) (trace, classified) = (t, result);
+                        return result.Trace is not null;
                     },
                     out var unknown, script => RefineNumericStrings(script, actor, target));
-                plan = found;
+                endToEnd = classified;
                 if (unknown) note = "Bounded search from the initial state was inconclusive (solver unknown).";
                 else if (status && trace is null) note = "The symbolic witness could not be reproduced on the runtime kernel; reachability is inconclusive.";
                 return trace;
@@ -1249,7 +1260,7 @@ public static partial class InductiveInvariantProver
             catch (EncodingUnsupportedException ex)
             {
                 note = "Bounded search from the initial state skipped: " + ex.Message;
-                plan = null;
+                endToEnd = null;
                 return null;
             }
         }
@@ -1309,31 +1320,51 @@ public static partial class InductiveInvariantProver
             if (r == SmtSat.Unknown) { unknown = true; return false; }
             if (r == SmtSat.Unsat) return false;
 
+            string? block = null;
             bool ReplayModel()
             {
+                block = null;
                 var values = Session.GetValues(reached);
                 int first = Enumerable.Range(0, depth).FirstOrDefault(i => values[i].TryGetBool(out var b) && b, -1) + 1;
                 if (first == 0) return false;
                 var sels = Session.GetValues(stepInfo.Take(first).Select(s => s.Sel).ToList());
                 var selected = new List<HandlerEnc>();
+                var chosen = new List<string>();
                 for (int t = 0; t < first; t++)
                 {
-                    if (!int.TryParse(sels[t].Render(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var si))
+                    var rendered = sels[t].Render().Replace("(- ", "-", StringComparison.Ordinal).TrimEnd(')');
+                    if (!int.TryParse(rendered, NumberStyles.Integer, CultureInfo.InvariantCulture, out var si))
                         throw new EncodingUnsupportedException("cannot decode the selected handler");
+                    chosen.Add($"(= {stepInfo[t].Sel} {(si < 0 ? $"(- {-si})" : si.ToString(CultureInfo.InvariantCulture))})");
                     if (si >= 0) selected.Add(stepInfo[t].Runs[si]);
                 }
+                block = Smt.Not(Smt.And(chosen.ToArray()));
                 return onModel(enc, key, selected);
             }
-            if (ReplayModel() || refine is null || script.NumericStrings.Count == 0) return true;
-
-            // Parsing and length are independent abstractions. Try a concrete spelling
-            // of each number together, but never use this restricted search for proof.
-            refine(script);
-            Session.Reset(produceUnsatCores: false);
-            Session.Send(script.Snapshot());
-            if (Session.CheckSat() == SmtSat.Sat) ReplayModel();
+            bool accepted = ReplayModel();
+            if (!accepted && refine is not null && script.NumericStrings.Count > 0)
+            {
+                // Parsing and length are independent abstractions. Try a concrete spelling
+                // of each number together, but never use this restricted search for proof.
+                refine(script);
+                Session.Reset(produceUnsatCores: false);
+                Session.Send(script.Snapshot());
+                if (Session.CheckSat() == SmtSat.Sat) accepted = ReplayModel();
+            }
+            // A rejected witness (e.g. an input the org cannot deliver) may have a deliverable alternative: try other
+            // handler schedules. onModel may have used the session, so restart it from the script.
+            for (int attempt = 1; !accepted && block is not null && attempt < MaxWitnessSchedules; attempt++)
+            {
+                script.Assert(block);
+                Session.Reset(produceUnsatCores: false);
+                Session.Send(script.Snapshot());
+                if (Session.CheckSat() != SmtSat.Sat) break;
+                accepted = ReplayModel();
+            }
             return true;
         }
+
+        private const int MaxWitnessSchedules = 4;
 
         private void RefineNumericStrings(SmtScript script, ActorDecl actor, Pred target)
         {
@@ -1697,7 +1728,7 @@ public static partial class InductiveInvariantProver
                             ? Smt.And($"(= {args[key].Term} {enc.Key.Term})", Smt.Not(called))
                             : enc.Encoder.EncodeEffectPredicate(effect.Predicate!, args, h.Run.Final);
                         if (CanViolate($"{actor.Name}.{operation}:call:{sites}",
-                            Smt.And(h.Guard, site.PathCondition, Smt.Or(h.Run.Untrusted, Smt.Not(ok)))))
+                            Smt.And(h.Guard, Smt.Or(h.Run.Untrusted, Smt.And(site.PathCondition, Smt.Not(ok))))))
                         {
                             var universe = Universe(actor);
                             var cti = new CtiReport(Describe(h.Handler),
@@ -1797,8 +1828,20 @@ public static partial class InductiveInvariantProver
                     if (r == SmtSat.Unknown)
                         return new InductionObligation("guarantee", subject, InductionStatus.Unknown, $"Solver returned unknown for emits in {actor.Name}.");
                     if (r == SmtSat.Sat)
-                        return new InductionObligation("guarantee", subject, InductionStatus.Violated,
-                            $"{actor.Name} can emit {g.MsgType} violating `{AorgExprPrinter.Print(g.Predicate)}`.", Cti: cti);
+                    {
+                        // The counterexample starts from an arbitrary invariant-satisfying state: confirm it end-to-end.
+                        var violation = $"{actor.Name} can emit {g.MsgType} violating `{AorgExprPrinter.Print(g.Predicate)}`";
+                        return ClassifyGuaranteeFailure(actor, g) switch
+                        {
+                            { Result.Trace: { } full } c => new InductionObligation("guarantee", subject, InductionStatus.Violated,
+                                $"{violation}. {c.Result.Detail}", Cti: cti, Trace: full),
+                            { } c => new InductionObligation("guarantee", subject, InductionStatus.LocallyReachable,
+                                $"{violation}. {c.Result.Detail}", Cti: cti, Trace: c.Local),
+                            null => new InductionObligation("guarantee", subject, InductionStatus.NotInductive,
+                                $"{violation} from a pre-state that satisfies its proven invariants, but no trace from its initial state " +
+                                $"reaches such an emit within {Math.Max(1, options.BmcDepth)} step(s). Strengthen {actor.Name}'s invariants or the guarantee.", Cti: cti)
+                        };
+                    }
                 }
             }
             catch (EncodingUnsupportedException ex)
@@ -1896,7 +1939,7 @@ public static partial class InductiveInvariantProver
                     var payload = SVal.Record(site.Payload);
                     var ok = enc.Encoder.EncodeMessagePredicate(g.Predicate, g.QuantifierVar, payload);
                     var goal = enc.Script.Fresh($"emitgoal_h{h.Index}_{site.Ordinal}", "Bool");
-                    DefineGoal(enc.Script, goal, Smt.And(h.Guard, site.PathCondition), ok, h.Run.Untrusted);
+                    DefineEmitGoal(enc.Script, goal, h, site, ok);
                     options.Artifacts?.Add("guarantee", [subject],
                         $"{actor.Name}/handler{h.Index}/emit{site.Ordinal}", enc.Script, assumptions, goal);
                     SmtSat r;
