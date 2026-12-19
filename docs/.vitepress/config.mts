@@ -81,22 +81,20 @@ export default defineConfig({
 
     nav: [
       {
-        text: 'Guide',
+        text: 'Start',
         items: [
           { text: 'Overview', link: '/overview' },
-          { text: 'Getting Started', link: '/getting-started' },
-          { text: 'Three-Plane Architecture', link: '/architecture' }
+          { text: 'Installing', link: '/installing' },
+          { text: 'Language Basics', link: '/language-tutorial' },
+          { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
+          { text: 'Running with aorg-server', link: '/server-tutorial' }
         ]
       },
       {
-        text: 'Tutorials',
+        text: 'SDKs',
         items: [
-          { text: 'Language Basics', link: '/language-tutorial' },
-          { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
-          { text: 'Running with aorg-server', link: '/server-tutorial' },
           { text: '.NET SDK (MAF)', link: '/maf-guide' },
-          { text: 'Python SDK (LangGraph)', link: '/langgraph-guide' },
-          { text: 'Self-Learning Loop Tutorial', link: '/self-learning-tutorial' }
+          { text: 'Python SDK (LangGraph)', link: '/langgraph-guide' }
         ]
       },
       {
@@ -161,10 +159,11 @@ export default defineConfig({
       {
         text: 'Examples',
         items: [
-          { text: 'Progressive Examples', link: '/examples' },
+          { text: 'Examples', link: '/examples' },
+          { text: '6-Level Learning Curve', link: '/learning-curve' },
           { text: 'Live Treasury Bank', link: '/live-treasury-bank' },
-          { text: 'Remembering Chatbot App', link: '/chatbot-tutorial' },
-          { text: 'GitHub Software Factory', link: '/github-factory-tutorial' }
+          { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
+          { text: 'Self-Learning Loop', link: '/self-learning-tutorial' }
         ]
       }
     ],
@@ -175,29 +174,29 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Overview', link: '/overview' },
-          { text: 'Getting Started', link: '/getting-started' }
+          { text: 'Installing', link: '/installing' },
+          { text: 'Language Basics', link: '/language-tutorial' },
+          { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
+          { text: 'Running with aorg-server', link: '/server-tutorial' }
         ]
       },
       {
-        text: 'Tutorials',
+        text: 'SDKs',
         collapsed: false,
         items: [
-          { text: 'Language Basics', link: '/language-tutorial' },
-          { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
-          { text: 'Running with aorg-server', link: '/server-tutorial' },
           { text: '.NET SDK (MAF)', link: '/maf-guide' },
-          { text: 'Python SDK (LangGraph)', link: '/langgraph-guide' },
-          { text: 'Self-Learning Loop Tutorial', link: '/self-learning-tutorial' }
+          { text: 'Python SDK (LangGraph)', link: '/langgraph-guide' }
         ]
       },
       {
         text: 'Examples',
         collapsed: false,
         items: [
-          { text: 'Progressive Examples', link: '/examples' },
+          { text: 'Examples', link: '/examples' },
+          { text: '6-Level Learning Curve', link: '/learning-curve' },
           { text: 'Live Treasury Bank', link: '/live-treasury-bank' },
-          { text: 'Remembering Chatbot App', link: '/chatbot-tutorial' },
-          { text: 'GitHub Software Factory', link: '/github-factory-tutorial' }
+          { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
+          { text: 'Self-Learning Loop', link: '/self-learning-tutorial' }
         ]
       },
       {
@@ -205,7 +204,6 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Overview & Layers', link: '/verification' },
-          { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
           { text: 'Bounded Model Checking & Testing', link: '/verification/model-checking' },
           { text: 'Unbounded Proofs (aorg prove)', link: '/verification/unbounded-proofs' },
           { text: 'Assurance Policies & Certificates', link: '/verification/certificates-and-trust' },
@@ -216,7 +214,6 @@ export default defineConfig({
         text: 'Core Concepts',
         collapsed: false,
         items: [
-          { text: 'Three-Plane Architecture', link: '/architecture' },
           { text: 'Memory & Bindings', link: '/memory' },
           { text: 'Persistence & Recovery', link: '/persistence' },
           { text: 'Portable Agent Sandboxes', link: '/sandboxes' },

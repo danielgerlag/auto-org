@@ -19,7 +19,7 @@ CustomerTicket ─► ScreenTicket (fast classifier) ─► SupportAgent (LLM �
                     └──  > $100 ──► Manager approval gate ──► PaymentApi.issue_refund
 ```
 
-*New here?* Start with [Getting Started](./docs/getting-started.md) (2-minute offline walkthrough) or the [plain-English overview](./docs/overview.md).
+*New here?* Start with [Installing](./docs/installing.md) or the [plain-English overview](./docs/overview.md).
 
 ---
 
@@ -154,7 +154,7 @@ aorg viz examples/SimpleSupportDesk/desk.aorg \
 ### 3. Scaffold your own project (`.NET 10` or `Python 3.12`)
 
 ```bash
-aorg init ./my-org --target foundry      # or: --target langgraph
+aorg init ./my-org --target maf          # or: --target langgraph
 ```
 
 Inside an existing `.NET 10` `.csproj` directory, add the runtime packages:
@@ -251,7 +251,7 @@ aorg deploy gcp --project my-project --dry-run
 ## Documentation and development
 
 - **Docs site:** [danielgerlag.github.io/auto-org](https://danielgerlag.github.io/auto-org/) (local preview: `cd docs && npm install && npm run docs:dev`)
-- **Key pages:** [Getting Started](./docs/getting-started.md) · [Overview](./docs/overview.md) · [Progressive Examples](./docs/examples.md) · [CLI Reference](./docs/cli.md) · [Language Reference](./docs/language.md) · [Verification](./docs/verification.md) · [Deploying to Azure](./docs/deploy-azure.md) · [Deploying to AWS](./docs/deploy-aws.md) · [Deploying to Google Cloud](./docs/deploy-gcp.md) · [Deploying to Kubernetes](./docs/deploy-kubernetes.md) · [Roadmap](./docs/roadmap.md)
+- **Key pages:** [Installing](./docs/installing.md) · [Overview](./docs/overview.md) · [Progressive Examples](./docs/examples.md) · [CLI Reference](./docs/cli.md) · [Language Reference](./docs/language.md) · [Verification](./docs/verification.md) · [Deploying to Azure](./docs/deploy-azure.md) · [Deploying to AWS](./docs/deploy-aws.md) · [Deploying to Google Cloud](./docs/deploy-gcp.md) · [Deploying to Kubernetes](./docs/deploy-kubernetes.md) · [Roadmap](./docs/roadmap.md)
 - **Check the examples:** [Repeatable offline verification](./docs/testing.md#check-the-shipped-examples) builds every .NET example, exercises both offline runtimes, and reports documentation snippet coverage.
 - **Run tests:**
   ```bash

@@ -283,6 +283,37 @@ public class V1CliAndBindingsTests
     }
 
     [Fact]
+    public async Task Cli_Init_DefaultsToMaf_AndRejectsUnknownTarget()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-init-test-{Guid.NewGuid():N}");
+        try
+        {
+            var defaultDir = Path.Combine(tmp, "default");
+            var (rcDefault, outDefault, errDefault) = await RunCliAsync(["init", defaultDir]);
+            Assert.Equal(0, rcDefault);
+            Assert.Equal("", errDefault);
+            Assert.Contains("(maf)", outDefault);
+            Assert.True(File.Exists(Path.Combine(defaultDir, "specs", "org.aorg")));
+            Assert.False(File.Exists(Path.Combine(defaultDir, "contracts.py")));
+
+            var mafDir = Path.Combine(tmp, "maf");
+            var (rcMaf, outMaf, _) = await RunCliAsync(["init", mafDir, "--target", "maf"]);
+            Assert.Equal(0, rcMaf);
+            Assert.Contains("(maf)", outMaf);
+
+            var badDir = Path.Combine(tmp, "bad");
+            var (rcBad, _, errBad) = await RunCliAsync(["init", badDir, "--target", "foundry"]);
+            Assert.Equal(1, rcBad);
+            Assert.Contains("Expected 'maf' or 'langgraph'", errBad);
+            Assert.False(Directory.Exists(badDir));
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
     public async Task AllLearningCurveSpecs_PassAorgVerify()
     {
         var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));

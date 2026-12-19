@@ -2,8 +2,6 @@
 
 A ready-to-deploy web chat app built on `auto-org` (available on **both MAF `.NET 10` and LangGraph `Python 3.12`**) that remembers facts and preferences **across sessions**, persists **conversation threads (`thread_by`)**, and shields memory with a formally verified System-1 **`ScreenMessage` secret & injection guard**.
 
-> Full step-by-step walkthrough: [`docs/chatbot-tutorial.md`](../../docs/chatbot-tutorial.md)
-
 ## Prerequisites
 
 - **Foundry endpoint + Azure login:** Set `FOUNDRY_ENDPOINT` in `.env` (or your shell) and run `az login`. Update deployment names in `examples/RememberingChatBot/bindings/aorg.dev.toml` if your Foundry deployments use different names.

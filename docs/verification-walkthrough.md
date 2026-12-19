@@ -4,17 +4,6 @@ This walkthrough uses six small `.aorg` specs from [`examples/VerificationWalkth
 
 Run the commands below from `examples/VerificationWalkthrough/`. You can also load any of the six files into Mission Control under **Deploy -> Verify candidate** to inspect the same results in the browser.
 
-## Summary
-
-| Step | Spec | What it checks | Result | States | Transitions | Coverage |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | `01-static-firewall-fail.aorg` | Policy firewall (`AORG001`) | **FAIL** | n/a | n/a | Stopped at `[STATIC]` |
-| 2 | `02-decision-smt-pass.aorg` | Decision-table completeness | **PASS** | n/a | n/a | `[SMT]` proved (no `verify` block) |
-| 3 | `03-invariant-fail.aorg` | BFS invariant counterexample | **FAIL** | 21 | 30 | `handlers=1/1` |
-| 4 | `04-invariant-pass.aorg` | Exhaustive finite BFS proof | **PASS** | 8,600 | 22,290 | `handlers=2/2` |
-| 5 | `05-approval-gate-pass.aorg` | Approval gate and coverage | **PASS** | 304 | 559 | `handlers=3/3 branches=2/2 decision_rows=2/2` |
-| 6 | `06-outbox-return-fail.aorg` | Durable outbox (`AORG012`) | **FAIL** | n/a | n/a | Stopped at `[STATIC]` |
-
 ## 1. Static Firewall (`AORG001`)
 
 AutoOrg enforces organizational policies statically, before running any model checker or starting a runtime. In `01-static-firewall-fail.aorg`, the `NoAgentWires` policy forbids AI agents from binding `WireApi`, while `RogueAgent` declares `tools: [WireApi]`.

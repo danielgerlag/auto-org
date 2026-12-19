@@ -13,8 +13,8 @@ hero:
     alt: auto-org verified organization topology
   actions:
     - theme: brand
-      text: Try offline in 2 minutes
-      link: /getting-started
+      text: Install aorg
+      link: /installing
     - theme: alt
       text: Plain-English overview
       link: /overview
@@ -33,7 +33,7 @@ hero:
 
 ## Three ways to try `auto-org`
 
-Choose the track that matches your machine—the first two need **zero Azure accounts and zero API keys**:
+Choose the track that matches your machine. The first two need **no Azure account and no API keys**:
 
 | Track | Prerequisites | First command |
 | :--- | :--- | :--- |
@@ -42,7 +42,7 @@ Choose the track that matches your machine—the first two need **zero Azure acc
 | **3. Run live AI agents & judges** | Microsoft Foundry + `az login` + `.env` | `aorg viz examples/SimpleSupportDesk/desk.aorg --bindings examples/SimpleSupportDesk/bindings/aorg.dev.toml --mock-tools --port 5180` |
 
 <div class="home-cta-row">
-  <a class="home-cta-link" href="/getting-started">Follow Getting Started →</a>
+  <a class="home-cta-link" href="/installing">Install aorg →</a>
   <a class="home-cta-link" href="/overview">Read Plain-English Overview →</a>
   <a class="home-cta-link" href="/examples">Browse 6 Levels & 12 Apps →</a>
 </div>
@@ -59,10 +59,10 @@ Click any stage below to inspect the command, artifact, and execution path.
 </div>
 
 <div class="home-features-grid">
-  <a class="home-feature-card" href="/getting-started">
-    <h3>2-minute offline quickstart</h3>
-    <p>Verify a 45-line zero-LLM expense checker, break a rule to watch the prover catch the gap, and approve or reject a $300 claim in the browser visualizer.</p>
-    <span class="home-feature-link">Get started →</span>
+  <a class="home-feature-card" href="/installing">
+    <h3>Install CLI, server, or SDKs</h3>
+    <p>Install standalone binaries or .NET global tools for <code>aorg</code> and <code>aorg-server</code>, add the .NET or Python SDK, and scaffold a project with <code>aorg init</code>.</p>
+    <span class="home-feature-link">Install →</span>
   </a>
   <a class="home-feature-card" href="/examples">
     <h3>6-level ladder & 12 dual-runtime apps</h3>
@@ -101,7 +101,7 @@ Click any stage below to inspect the command, artifact, and execution path.
 | **Plain C# / Python SDKs & prompt guardrails** | Prompts fail under injection, and once routing, retries, and approval gates scatter across general-purpose classes, you can no longer prove that no agent reaches `PaymentApi` or that a stale approval cannot slip past a new edit. |
 | **Stateless policy engines (OPA / Cedar)** | Great for single-request allow/deny, but multi-agent safety is stateful and concurrent (human sign-off bound to an exact diff hash, out-of-order messages, post-commit outboxes). |
 | **YAML / JSON DAGs** | Linear chains are easy; keyed stateful actors, `stash_until` concurrency, bounded retries, and `tunable` decision tables turn YAML into an untyped, unverified mini-language anyway. |
-| **`.aorg` (law) + native code (leaves)** | `.aorg` stays deliberately small where rules matter so static analysis, SMT, and model checking run in milliseconds—while HTTP calls, SQL queries, and custom math stay in native C# or Python adapters. |
+| **`.aorg` (law) + native code (leaves)** | `.aorg` stays deliberately small where rules matter so static analysis, SMT, and model checking run in milliseconds, while HTTP calls, SQL queries, and custom math stay in native C# or Python adapters. |
 
 ### Plain-English glossary
 
