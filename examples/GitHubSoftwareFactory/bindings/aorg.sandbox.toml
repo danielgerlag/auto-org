@@ -38,6 +38,11 @@ path = "../data/threads"
 [sandboxes]
 backend = "docker"
 idle_ttl_minutes = 30
+# Encrypt the sandbox -> proxy hop (https://aorg:<token>@...) and TLS-terminate CONNECT for
+# credentialed hosts so `git clone https://github.com/...` and `curl https://api.github.com/...`
+# receive injected host-only credentials transparently via an ephemeral host CA.
+proxy_tls = true
+proxy_tls_intercept = "credentials"
 
 [sandboxes.profiles.gh-builder]
 image = "python:3.12"

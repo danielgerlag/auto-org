@@ -1149,3 +1149,667 @@ def test_sandbox_exec_scrubs_configured_credential_secrets(tmp_path: Path, monke
     finally:
         mgr.close()
 
+
+def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(tmp_path: Path) -> None:
+    from autoorg_core.sandbox_cloud import _validate_cloud_egress
+
+    captured: list[dict] = []
+    state = {"status": 200, "error_body": None}
+    stop_ev = threading.Event()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    mock_port = srv.getsockname()[1]
+    srv.listen(16)
+    srv.settimeout(0.2)
+    mock_url = f"http://127.0.0.1:{mock_port}"
+
+    def _handle(conn: socket.socket) -> None:
+        with conn:
+            try:
+                method, target, _hdrs, body, _left = _read_raw_http_request(conn)
+            except Exception:
+                return
+            if method == "POST" and target == "/sandboxes":
+                captured.append(json.loads(body.decode("utf-8")))
+                st = int(state["status"])
+                resp_str = state["error_body"] if st >= 400 and state["error_body"] else json.dumps({"id": "sbx-py-1"})
+                raw = resp_str.encode("utf-8")
+                conn.sendall(
+                    f"HTTP/1.1 {st} Status\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + raw
+                )
+            else:
+                conn.sendall(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+
+    def _serve() -> None:
+        while not stop_ev.is_set():
+            try:
+                c, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_handle, args=(c,), daemon=True).start()
+
+    srv_thread = threading.Thread(target=_serve, daemon=True)
+    srv_thread.start()
+
+    try:
+        proxy_profile = {
+            "egress": "proxy_only",
+            "allowed_hosts": ["example.com"],
+            "credentials": [
+                {"name": "github", "hosts": ["api.github.com"], "header": "Authorization", "scheme": "Bearer", "secret_env": "TEST_PY_E2B_GH_TOKEN"}
+            ],
+            "env": {"TEST_PY_E2B_GH_TOKEN": "ghp_secret_scrub_me"},
+        }
+        deny_profile = {"egress": "deny_all"}
+
+        # 1. Daytona proxy_only with proxy_host (no egress_enforced): passes validation, wires networkAllowList + outboundProxyUrl, keeps lease token
+        day_host_cfg = {"backend": "daytona", "api_url": mock_url, "proxy_host": "203.0.113.10", "profiles": {"p": proxy_profile}}
+        mgr = AgentSandboxManager(day_host_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        try:
+            mgr.acquire("DayHostPy", "t-1", "p", proxy_profile)
+            payload = captured.pop(0)
+            assert payload["networkAllowList"] == "203.0.113.10/32"
+            env = payload["env"]
+            assert env["HTTP_PROXY"].startswith("http://aorg:aorg_px_")
+            assert "@203.0.113.10:" in env["HTTP_PROXY"]
+            assert payload["outboundProxyUrl"] == env["HTTP_PROXY"]
+            assert env["AORG_CRED_GATEWAY_GITHUB"].startswith("http://203.0.113.10:")
+            assert "203.0.113.10" in env["NO_PROXY"]
+            assert "TEST_PY_E2B_GH_TOKEN" not in env
+        finally:
+            mgr.close()
+
+        # 2. TLS proxy_public_url + DNS hostname resolution -> sorted IPv4 CIDRs & https:// proxy + gateway URLs
+        day_tls_cfg = {"backend": "daytona", "api_url": mock_url, "proxy_public_url": "https://proxy.example.test", "profiles": {"p": proxy_profile}}
+        mgr = AgentSandboxManager(day_tls_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        try:
+            mgr.provider._proxy_host_resolver = lambda _h: ["198.51.100.20", "198.51.100.10", "127.0.0.1"]
+            mgr.acquire("DayPyTls", "t-2", "p", proxy_profile)
+            payload = captured.pop(0)
+            assert payload["networkAllowList"] == "198.51.100.10/32,198.51.100.20/32"
+            env = payload["env"]
+            assert env["HTTP_PROXY"].startswith("https://aorg:aorg_px_")
+            assert env["HTTP_PROXY"].endswith("@proxy.example.test")
+            assert payload["outboundProxyUrl"] == env["HTTP_PROXY"]
+            assert env["AORG_CRED_GATEWAY_GITHUB"] == "https://proxy.example.test/_aorg_gateway/github"
+            assert "proxy.example.test" in env["NO_PROXY"]
+        finally:
+            mgr.close()
+
+        # 3. deny_all omits HTTP_PROXY even if external_proxy_url is configured
+        day_deny_ext_cfg = {"backend": "daytona", "api_url": mock_url, "external_proxy_url": "http://203.0.113.99:3128", "profiles": {"d": deny_profile}}
+        mgr = AgentSandboxManager(day_deny_ext_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        try:
+            mgr.acquire("DayPyDenyExt", "t-3", "d", deny_profile)
+            payload = captured.pop(0)
+            assert payload["networkBlockAll"] is True
+            assert "HTTP_PROXY" not in payload["env"]
+        finally:
+            mgr.close()
+
+        # 4. external_proxy_url paired with proxy_port preserves aorg:<token>@ and routes gateway to external_proxy_url
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        free_port = probe.getsockname()[1]
+        probe.close()
+
+        ext_bi_cfg = {
+            "backend": "daytona",
+            "api_url": mock_url,
+            "proxy_port": free_port,
+            "external_proxy_url": f"http://203.0.113.44:{free_port}",
+            "profiles": {"p": proxy_profile},
+        }
+        mgr = AgentSandboxManager(ext_bi_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        try:
+            mgr.acquire("ExtBiPy", "t-4", "p", proxy_profile)
+            payload = captured.pop(0)
+            env = payload["env"]
+            assert env["HTTP_PROXY"].startswith("http://aorg:aorg_px_")
+            assert env["HTTP_PROXY"].endswith(f"@203.0.113.44:{free_port}")
+            assert env["AORG_CRED_GATEWAY_GITHUB"] == f"http://203.0.113.44:{free_port}/_aorg_gateway/github"
+
+            # Prove preserved lease token authenticates against live SandboxEgressProxy (403 egress-deny, NOT 407)
+            from urllib.error import HTTPError as _HTTPError
+            from urllib.parse import urlsplit as _urlsplit
+            from urllib.request import ProxyHandler as _ProxyHandler, build_opener as _build_opener
+
+            parsed_px = _urlsplit(env["HTTP_PROXY"])
+            local_px = f"http://{parsed_px.username}:{parsed_px.password}@127.0.0.1:{free_port}"
+            opener = _build_opener(_ProxyHandler({"http": local_px}))
+            with pytest.raises(_HTTPError) as blocked_err:
+                opener.open("http://blocked.invalid/", timeout=5)
+            assert blocked_err.value.code == 403
+        finally:
+            mgr.close()
+
+        # 4b. external_proxy_url with explicit userinfo preserves its credentials verbatim
+        auth_ext_cfg = {
+            "backend": "daytona",
+            "api_url": mock_url,
+            "external_proxy_url": "http://corp:secret@203.0.113.66:3128",
+            "profiles": {"p": proxy_profile},
+        }
+        mgr = AgentSandboxManager(auth_ext_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        try:
+            mgr.acquire("AuthExtPy", "t-4b", "p", proxy_profile)
+            payload = captured.pop(0)
+            assert payload["env"]["HTTP_PROXY"] == "http://corp:secret@203.0.113.66:3128"
+            assert payload["networkAllowList"] == "203.0.113.66/32"
+        finally:
+            mgr.close()
+
+        # 5. Standalone external_proxy_url on Daytona keeps URL verbatim, omits unreachable 127.0.0.1 gateway, scrubs secret
+        day_ext_cfg = {
+            "backend": "daytona",
+            "api_url": mock_url,
+            "external_proxy_url": "http://203.0.113.55:3128",
+            "profiles": {"p": proxy_profile},
+        }
+        mgr = AgentSandboxManager(day_ext_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        try:
+            mgr.acquire("DayExtPy", "t-5", "p", proxy_profile)
+            payload = captured.pop(0)
+            env = payload["env"]
+            assert env["HTTP_PROXY"] == "http://203.0.113.55:3128"
+            assert "AORG_CRED_GATEWAY_GITHUB" not in env
+            assert "TEST_PY_E2B_GH_TOKEN" not in env
+            assert payload["outboundProxyUrl"] == "http://203.0.113.55:3128"
+            assert payload["networkAllowList"] == "203.0.113.55/32"
+            assert "networkBlockAll" not in payload
+        finally:
+            mgr.close()
+
+        # 6. Daytona deny_all -> networkBlockAll=True; proxy_only -> outboundProxyUrl + networkAllowList; Tier 1/2 rejection -> clear PROVIDER_ERROR
+        day_deny_cfg = {"backend": "daytona", "api_url": mock_url, "profiles": {"d": deny_profile}}
+        mgr = AgentSandboxManager(day_deny_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        try:
+            mgr.acquire("DayDenyPy", "t-6", "d", deny_profile)
+            payload = captured.pop(0)
+            assert payload["networkBlockAll"] is True
+            assert "networkAllowList" not in payload
+            assert "outboundProxyUrl" not in payload
+        finally:
+            mgr.close()
+
+        day_px_cfg = {"backend": "daytona", "api_url": mock_url, "proxy_host": "203.0.113.77", "profiles": {"p": proxy_profile}}
+        mgr = AgentSandboxManager(day_px_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        try:
+            mgr.acquire("DayPxPy", "t-7", "p", proxy_profile)
+            payload = captured.pop(0)
+            assert payload["networkAllowList"] == "203.0.113.77/32"
+            assert payload["outboundProxyUrl"].startswith("http://aorg:aorg_px_")
+            assert "@203.0.113.77:" in payload["outboundProxyUrl"]
+            assert "networkBlockAll" not in payload
+            assert "domainAllowList" not in payload
+
+            # Same-thread reacquire preserves the active Daytona proxy lease token (no 407 revocation)
+            _, _, created2, _ = mgr.acquire("DayPxPy", "t-7", "p", proxy_profile)
+            assert created2 is False
+            assert not captured
+            from urllib.error import HTTPError as _HTTPError
+            from urllib.parse import urlsplit as _urlsplit
+            from urllib.request import ProxyHandler as _ProxyHandler, build_opener as _build_opener
+            px_parts = _urlsplit(payload["outboundProxyUrl"])
+            re_opener = _build_opener(_ProxyHandler({"http": f"http://{px_parts.username}:{px_parts.password}@127.0.0.1:{mgr.egress_proxy.port}"}))
+            with pytest.raises(_HTTPError) as blk_err:
+                re_opener.open("http://blocked.invalid/", timeout=5)
+            assert blk_err.value.code == 403
+
+            # Reacquire with changed egress/network policy or narrower allowed_hosts fails closed
+            with pytest.raises(SandboxError):
+                mgr.acquire("DayPxPy", "t-7", "d", deny_profile)
+            with pytest.raises(SandboxError):
+                mgr.acquire("DayPxPy", "t-7", "p", {**proxy_profile, "allowed_hosts": []})
+
+            # After revoke_active_identity, reacquiring the bound Daytona sandbox must fail closed
+            assert mgr.provider.revoke_active_identity("DayPxPy", "t-7") is True
+            with pytest.raises(SandboxError):
+                mgr.acquire("DayPxPy", "t-7", "p", proxy_profile)
+
+            state["status"] = 403
+            state["error_body"] = json.dumps({"message": "Network access is restricted and cannot be overridden at the sandbox level."})
+            with pytest.raises(SandboxError) as tier_exc:
+                mgr.acquire("DayPxPy", "t-7-tier", "p", proxy_profile)
+            assert tier_exc.value.code == "PROVIDER_ERROR"
+            assert "Network access is restricted and cannot be overridden at the sandbox level." in str(tier_exc.value)
+            assert "Tier 3/4" in str(tier_exc.value)
+            assert "aorg_px_" not in str(tier_exc.value)
+            state["status"] = 200
+            state["error_body"] = None
+        finally:
+            mgr.close()
+
+        # 7. Validation checks: missing/loopback proxy_host fails for e2b/daytona proxy_only; k8s_agent_sandbox stays fail-closed
+        with pytest.raises(SandboxError):
+            _validate_cloud_egress("e2b", {"api_url": mock_url}, proxy_profile)
+        with pytest.raises(SandboxError) as lb_exc:
+            _validate_cloud_egress("daytona", {"proxy_host": "127.0.0.1"}, proxy_profile)
+        assert "loopback" in str(lb_exc.value).lower()
+        with pytest.raises(SandboxError):
+            _validate_cloud_egress("k8s_agent_sandbox", {"proxy_host": "203.0.113.10"}, proxy_profile)
+    finally:
+        stop_ev.set()
+        srv.close()
+        srv_thread.join(timeout=2)
+
+
+def test_egress_proxy_proxy_hop_tls_and_ca_tls_intercept_sni_host_and_shared_ca(tmp_path: Path) -> None:
+    import ssl
+    from urllib.request import Request, urlopen
+    from autoorg_core.sandbox_proxy import ProxyCertificateAuthority, SandboxEgressProxy
+
+    secret_env = "AORG_PY_TEST_TLS_MITM_SECRET"
+    os.environ[secret_env] = "tok_py_secret_tls_99"
+    audit_events: list = []
+    observed: list[tuple[str, str, str | None, bytes]] = []
+
+    class _FakeResp:
+        def __init__(self, body: bytes) -> None:
+            self.status = 200
+            self.reason = "OK"
+            self.headers = {"Content-Type": "text/plain"}
+            self._body = body
+            self._pos = 0
+
+        def read(self, amt: int = -1) -> bytes:
+            if self._pos >= len(self._body):
+                return b""
+            if amt is None or amt < 0:
+                chunk = self._body[self._pos :]
+                self._pos = len(self._body)
+                return chunk
+            chunk = self._body[self._pos : self._pos + amt]
+            self._pos += len(chunk)
+            return chunk
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    class _FakeOpener:
+        def open(self, req: Request, timeout: int = 30):
+            data = req.data if isinstance(req.data, (bytes, bytearray)) else b""
+            auth = req.get_header("Authorization")
+            observed.append((req.get_method(), req.full_url, auth, bytes(data)))
+            return _FakeResp(f"ok:{req.get_method()}:{urlparse(req.full_url).path}:{data.decode('utf-8')}".encode("utf-8"))
+
+    profile = {
+        "egress": "proxy_only",
+        "allowed_hosts": ["api.upstream.test", "plain.upstream.test"],
+        "credentials": [
+            {"name": "upstream_api", "hosts": ["api.upstream.test"], "header": "Authorization", "scheme": "Bearer", "secret_env": secret_env}
+        ],
+    }
+
+    try:
+        proxy = SandboxEgressProxy(
+            bind_host="127.0.0.1",
+            port=0,
+            on_audit=audit_events.append,
+            proxy_tls=True,
+            tls_intercept="credentials",
+        )
+        proxy._opener = _FakeOpener()  # type: ignore[assignment]
+        try:
+            assert proxy.proxy_tls_enabled is True
+            assert proxy.tls_intercept_mode == "credentials"
+            assert proxy.ca_cert_pem is not None
+
+            tok = proxy.register_lease("PyTlsAgent", "t-tls", profile)
+            assert proxy.build_proxy_url(tok, "127.0.0.1").startswith("https://aorg:")
+            assert proxy.build_gateway_url("upstream_api", "127.0.0.1").startswith("https://127.0.0.1:")
+
+            ca_file = tmp_path / "proxy-ca.pem"
+            ca_file.write_text(proxy.ca_cert_pem, encoding="utf-8")
+            client_ctx = ssl.create_default_context(cafile=str(ca_file))
+
+            # 1a. Proxy-hop TLS: HTTPS Credential Gateway request verified strictly against proxy CA
+            gw_req = Request(
+                proxy.build_gateway_url("upstream_api", "127.0.0.1") + "/v1/me",
+                headers={"X-Aorg-Proxy-Token": tok},
+                method="GET",
+            )
+            with urlopen(gw_req, context=client_ctx, timeout=10) as resp:
+                assert resp.status == 200
+                assert resp.read().decode("utf-8") == "ok:GET:/v1/me:"
+            m, u, auth, _ = observed.pop(0)
+            assert m == "GET" and u == "https://api.upstream.test/v1/me" and auth == "Bearer tok_py_secret_tls_99"
+
+            # 1b. Nested TLS-in-TLS: HTTPS proxy -> CONNECT api.upstream.test:443 -> inner TLS -> chunked POST
+            basic = base64.b64encode(f"aorg:{tok}".encode("utf-8")).decode("ascii")
+            with socket.create_connection(("127.0.0.1", proxy.port), timeout=10) as raw_sock:
+                with client_ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1") as outer_tls:
+                    outer_tls.sendall(
+                        f"CONNECT api.upstream.test:443 HTTP/1.1\r\nHost: api.upstream.test:443\r\nProxy-Authorization: Basic {basic}\r\n\r\n".encode("ascii")
+                    )
+                    head = outer_tls.recv(512).decode("ascii")
+                    assert head.startswith("HTTP/1.1 200")
+
+                    in_bio = ssl.MemoryBIO()
+                    out_bio = ssl.MemoryBIO()
+                    inner_obj = client_ctx.wrap_bio(in_bio, out_bio, server_side=False, server_hostname="api.upstream.test")
+
+                    def _pump_handshake() -> None:
+                        while True:
+                            try:
+                                inner_obj.do_handshake()
+                                d = out_bio.read()
+                                if d:
+                                    outer_tls.sendall(d)
+                                return
+                            except ssl.SSLWantReadError:
+                                d = out_bio.read()
+                                if d:
+                                    outer_tls.sendall(d)
+                                chunk = outer_tls.recv(16384)
+                                if not chunk:
+                                    raise EOFError()
+                                in_bio.write(chunk)
+                            except ssl.SSLWantWriteError:
+                                d = out_bio.read()
+                                if d:
+                                    outer_tls.sendall(d)
+
+                    _pump_handshake()
+                    inner_req = b"POST /v1/chunked HTTP/1.1\r\nHost: api.upstream.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n-world\r\n0\r\n\r\n"
+                    inner_obj.write(inner_req)
+                    d = out_bio.read()
+                    if d:
+                        outer_tls.sendall(d)
+
+                    resp_bytes = bytearray()
+                    while True:
+                        try:
+                            part = inner_obj.read(4096)
+                            if not part:
+                                break
+                            resp_bytes.extend(part)
+                        except ssl.SSLWantReadError:
+                            chunk = outer_tls.recv(16384)
+                            if not chunk:
+                                break
+                            in_bio.write(chunk)
+                        except ssl.SSLZeroReturnError:
+                            break
+
+                    raw_resp = resp_bytes.decode("utf-8")
+                    assert raw_resp.startswith("HTTP/1.1 200")
+                    assert "ok:POST:/v1/chunked:hello-world" in raw_resp
+
+            m, u, auth, body = observed.pop(0)
+            assert m == "POST" and u == "https://api.upstream.test/v1/chunked"
+            assert auth == "Bearer tok_py_secret_tls_99" and body == b"hello-world"
+            assert any(e.kind == "egress_allow" and e.attributes.get("tls_intercept") == "true" and e.attributes.get("credential") == "upstream_api" for e in audit_events)
+
+            # 1c. SNI mismatch inside intercepted CONNECT must abort TLS handshake and emit egress_deny
+            with socket.create_connection(("127.0.0.1", proxy.port), timeout=10) as raw_sock:
+                with client_ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1") as outer_tls:
+                    outer_tls.sendall(
+                        f"CONNECT api.upstream.test:443 HTTP/1.1\r\nHost: api.upstream.test:443\r\nProxy-Authorization: Basic {basic}\r\n\r\n".encode("ascii")
+                    )
+                    _ = outer_tls.recv(512)
+                    no_verify_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                    no_verify_ctx.check_hostname = False
+                    no_verify_ctx.verify_mode = ssl.CERT_NONE
+                    in_bio = ssl.MemoryBIO()
+                    out_bio = ssl.MemoryBIO()
+                    inner_bad = no_verify_ctx.wrap_bio(in_bio, out_bio, server_side=False, server_hostname="evil.attacker.test")
+                    with pytest.raises((ssl.SSLError, EOFError, OSError)):
+                        while True:
+                            try:
+                                inner_bad.do_handshake()
+                                break
+                            except ssl.SSLWantReadError:
+                                d = out_bio.read()
+                                if d:
+                                    outer_tls.sendall(d)
+                                chunk = outer_tls.recv(16384)
+                                if not chunk:
+                                    raise EOFError()
+                                in_bio.write(chunk)
+                            except ssl.SSLWantWriteError:
+                                d = out_bio.read()
+                                if d:
+                                    outer_tls.sendall(d)
+            assert any(e.kind == "egress_deny" and "sni mismatch" in e.summary.lower() for e in audit_events)
+
+            # 1d. Host header mismatch inside intercepted CONNECT must return 403 and emit egress_deny
+            with socket.create_connection(("127.0.0.1", proxy.port), timeout=10) as raw_sock:
+                with client_ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1") as outer_tls:
+                    outer_tls.sendall(
+                        f"CONNECT api.upstream.test:443 HTTP/1.1\r\nHost: api.upstream.test:443\r\nProxy-Authorization: Basic {basic}\r\n\r\n".encode("ascii")
+                    )
+                    _ = outer_tls.recv(512)
+                    in_bio = ssl.MemoryBIO()
+                    out_bio = ssl.MemoryBIO()
+                    inner_obj = client_ctx.wrap_bio(in_bio, out_bio, server_side=False, server_hostname="api.upstream.test")
+                    while True:
+                        try:
+                            inner_obj.do_handshake()
+                            d = out_bio.read()
+                            if d:
+                                outer_tls.sendall(d)
+                            break
+                        except ssl.SSLWantReadError:
+                            d = out_bio.read()
+                            if d:
+                                outer_tls.sendall(d)
+                            chunk = outer_tls.recv(16384)
+                            if not chunk:
+                                raise EOFError()
+                            in_bio.write(chunk)
+                        except ssl.SSLWantWriteError:
+                            d = out_bio.read()
+                            if d:
+                                outer_tls.sendall(d)
+                    inner_obj.write(b"GET /steal HTTP/1.1\r\nHost: evil.attacker.test\r\n\r\n")
+                    d = out_bio.read()
+                    if d:
+                        outer_tls.sendall(d)
+                    resp_bytes = bytearray()
+                    while True:
+                        try:
+                            part = inner_obj.read(4096)
+                            if not part:
+                                break
+                            resp_bytes.extend(part)
+                        except ssl.SSLWantReadError:
+                            chunk = outer_tls.recv(16384)
+                            if not chunk:
+                                break
+                            in_bio.write(chunk)
+                        except ssl.SSLZeroReturnError:
+                            break
+                    assert resp_bytes.decode("utf-8").startswith("HTTP/1.1 403")
+            assert any(e.kind == "egress_deny" and "host header mismatch" in e.summary.lower() for e in audit_events)
+
+            # 1e. Plaintext http:// downgrade, port mismatch, and lowercase authorization replacement inside intercepted CONNECT
+            from autoorg_core.sandbox_proxy import parse_connect_authority, resolve_effective_external_proxy_url
+            assert parse_connect_authority("a.com,DNS:victim.com:443") is None
+
+            for bad_req in (
+                b"GET http://api.upstream.test/v1/downgrade HTTP/1.1\r\nHost: api.upstream.test\r\n\r\n",
+                b"GET https://api.upstream.test:8443/v1/port HTTP/1.1\r\nHost: api.upstream.test\r\n\r\n",
+                b"GET /v1/hostport HTTP/1.1\r\nHost: api.upstream.test:8443\r\n\r\n",
+            ):
+                with socket.create_connection(("127.0.0.1", proxy.port), timeout=10) as raw_sock:
+                    with client_ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1") as outer_tls:
+                        outer_tls.sendall(
+                            f"CONNECT api.upstream.test:443 HTTP/1.1\r\nHost: api.upstream.test:443\r\nProxy-Authorization: Basic {basic}\r\n\r\n".encode("ascii")
+                        )
+                        _ = outer_tls.recv(512)
+                        in_bio, out_bio = ssl.MemoryBIO(), ssl.MemoryBIO()
+                        inner_obj = client_ctx.wrap_bio(in_bio, out_bio, server_side=False, server_hostname="api.upstream.test")
+                        while True:
+                            try:
+                                inner_obj.do_handshake()
+                                d = out_bio.read()
+                                if d:
+                                    outer_tls.sendall(d)
+                                break
+                            except ssl.SSLWantReadError:
+                                d = out_bio.read()
+                                if d:
+                                    outer_tls.sendall(d)
+                                chunk = outer_tls.recv(16384)
+                                if not chunk:
+                                    raise EOFError()
+                                in_bio.write(chunk)
+                            except ssl.SSLWantWriteError:
+                                d = out_bio.read()
+                                if d:
+                                    outer_tls.sendall(d)
+                        inner_obj.write(bad_req)
+                        d = out_bio.read()
+                        if d:
+                            outer_tls.sendall(d)
+                        resp_bytes = bytearray()
+                        while True:
+                            try:
+                                part = inner_obj.read(4096)
+                                if not part:
+                                    break
+                                resp_bytes.extend(part)
+                            except ssl.SSLWantReadError:
+                                chunk = outer_tls.recv(16384)
+                                if not chunk:
+                                    break
+                                in_bio.write(chunk)
+                            except ssl.SSLZeroReturnError:
+                                break
+                        assert resp_bytes.decode("utf-8").startswith("HTTP/1.1 403")
+
+            # Lowercase authorization header must be replaced (not duplicated)
+            with socket.create_connection(("127.0.0.1", proxy.port), timeout=10) as raw_sock:
+                with client_ctx.wrap_socket(raw_sock, server_hostname="127.0.0.1") as outer_tls:
+                    outer_tls.sendall(
+                        f"CONNECT api.upstream.test:443 HTTP/1.1\r\nHost: api.upstream.test:443\r\nProxy-Authorization: Basic {basic}\r\n\r\n".encode("ascii")
+                    )
+                    _ = outer_tls.recv(512)
+                    in_bio, out_bio = ssl.MemoryBIO(), ssl.MemoryBIO()
+                    inner_obj = client_ctx.wrap_bio(in_bio, out_bio, server_side=False, server_hostname="api.upstream.test")
+                    while True:
+                        try:
+                            inner_obj.do_handshake()
+                            d = out_bio.read()
+                            if d:
+                                outer_tls.sendall(d)
+                            break
+                        except ssl.SSLWantReadError:
+                            d = out_bio.read()
+                            if d:
+                                outer_tls.sendall(d)
+                            chunk = outer_tls.recv(16384)
+                            if not chunk:
+                                raise EOFError()
+                            in_bio.write(chunk)
+                        except ssl.SSLWantWriteError:
+                            d = out_bio.read()
+                            if d:
+                                outer_tls.sendall(d)
+                    inner_obj.write(b"GET /v1/case HTTP/1.1\r\nHost: api.upstream.test\r\nauthorization: Bearer spoofed\r\n\r\n")
+                    d = out_bio.read()
+                    if d:
+                        outer_tls.sendall(d)
+                    while True:
+                        try:
+                            if not inner_obj.read(4096):
+                                break
+                        except ssl.SSLWantReadError:
+                            chunk = outer_tls.recv(16384)
+                            if not chunk:
+                                break
+                            in_bio.write(chunk)
+                        except ssl.SSLZeroReturnError:
+                            break
+            _, _, auth_hdr, _ = observed.pop(0)
+            assert auth_hdr == "Bearer tok_py_secret_tls_99"
+
+            # proxy_public_url must not inject unauthenticated HTTP_PROXY into allow_all non-credentialed profiles; aca_sandbox + proxy_tls fails closed
+            assert resolve_effective_external_proxy_url({"proxy_public_url": "https://proxy.example.test"}, {"egress": "allow_all"}, None) is None
+            aca_tls_mgr = AgentSandboxManager(
+                {"backend": "aca_sandbox", "endpoint": "http://127.0.0.1:9", "egress_enforced": True, "proxy_tls": True, "profiles": {"tls-mitm": profile}},
+                base_dir=tmp_path, threads=InMemoryThreadStore(), host_node="py-aca-tls",
+            )
+            try:
+                with pytest.raises(SandboxError) as aca_exc:
+                    aca_tls_mgr.acquire("AcaTlsPy", "t-aca", "tls-mitm", profile)
+                assert aca_exc.value.code == "PROVIDER_ERROR"
+                assert "aca_sandbox" in str(aca_exc.value).lower()
+            finally:
+                aca_tls_mgr.close()
+        finally:
+            proxy.close()
+
+        # 2. Shared pre-provisioned CA loaded via proxy_ca_cert + proxy_ca_key across two managers, and unpaired/non-CA fails closed
+        shared_ca = ProxyCertificateAuthority.create_ephemeral("Shared Py Egress CA")
+        try:
+            ca_cert_p = tmp_path / "shared-ca.pem"
+            ca_key_p = tmp_path / "shared-ca-key.pem"
+            ca_cert_p.write_text(shared_ca.ca_cert_pem, encoding="utf-8")
+            if shared_ca._ca_key_path is not None:
+                ca_key_p.write_text(shared_ca._ca_key_path.read_text(encoding="utf-8"), encoding="utf-8")
+            else:
+                from cryptography.hazmat.primitives import serialization  # type: ignore[import-not-found]
+                ca_key_p.write_bytes(
+                    shared_ca._crypto_ca_key.private_bytes(
+                        serialization.Encoding.PEM,
+                        serialization.PrivateFormat.PKCS8,
+                        serialization.NoEncryption(),
+                    )
+                )
+            # Non-CA leaf cert must be rejected by load_from_pem_files
+            leaf_c, leaf_k, _ = shared_ca.get_or_create_leaf_files("not-a-ca.test")
+            with pytest.raises(SandboxError) as non_ca_exc:
+                ProxyCertificateAuthority.load_from_pem_files(leaf_c, leaf_k)
+            assert non_ca_exc.value.code == "PROVIDER_ERROR"
+        finally:
+            shared_ca.close()
+
+        shared_cfg = {
+            "backend": "local_dir",
+            "root_dir": str(tmp_path / "sbx"),
+            "trust_local_exec": True,
+            "proxy_tls": True,
+            "proxy_tls_intercept": "credentials",
+            "proxy_ca_cert": str(ca_cert_p),
+            "proxy_ca_key": str(ca_key_p),
+            "profiles": {"tls-mitm": profile},
+        }
+        mgr1 = AgentSandboxManager(shared_cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), host_node="py-node-1")
+        mgr2 = AgentSandboxManager(shared_cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), host_node="py-node-2")
+        try:
+            mgr1.acquire("A", "t1", "tls-mitm", profile)
+            mgr2.acquire("A", "t2", "tls-mitm", profile)
+            assert mgr1.egress_proxy is not None and mgr2.egress_proxy is not None
+            assert mgr1.egress_proxy.ca_cert_pem == mgr2.egress_proxy.ca_cert_pem
+        finally:
+            mgr1.close()
+            mgr2.close()
+
+        bad_cfg = {
+            "backend": "local_dir",
+            "root_dir": str(tmp_path / "sbx-bad"),
+            "trust_local_exec": True,
+            "proxy_tls": True,
+            "proxy_ca_cert": str(ca_cert_p),
+            "profiles": {"tls-mitm": profile},
+        }
+        bad_mgr = AgentSandboxManager(bad_cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), host_node="py-bad")
+        try:
+            with pytest.raises(SandboxError) as exc:
+                bad_mgr.acquire("A", "t-bad", "tls-mitm", profile)
+            assert exc.value.code == "PROVIDER_ERROR"
+            assert "proxy_ca_key" in str(exc.value)
+        finally:
+            bad_mgr.close()
+    finally:
+        os.environ.pop(secret_env, None)

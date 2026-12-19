@@ -148,6 +148,7 @@ class SandboxRuntimeHooks:
     container_env: dict[str, str]
     host_env: dict[str, str]
     revoke: Callable[[], None]
+    proxy_ca_pem: str | None = None
 
 
 def utc_now_iso() -> str:

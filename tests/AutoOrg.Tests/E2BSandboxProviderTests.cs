@@ -520,4 +520,78 @@ public sealed class E2BSandboxProviderTests
 
         private static string Key(string agentName, string threadKey) => $"{agentName}::{threadKey}";
     }
+
+    [Fact]
+    public async Task ProxyOnlyWithProxyHost_WiresProxyIpCidrAllowOut_PreservesLeaseToken_AndProvisionsCaBundle()
+    {
+        CapturedRequest? create = null;
+        var processCmds = new List<string>();
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+            {
+                create = captured;
+                return JsonResponse("""{"sandboxID":"sbx-px","envdAccessToken":"token"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+            {
+                using var frame = DecodeRequestFrame(captured.Body);
+                var proc = frame.RootElement.GetProperty("process");
+                processCmds.Add($"{proc.GetProperty("cmd").GetString()} {string.Join(" ", proc.GetProperty("args").EnumerateArray().Select(a => a.GetString()))}");
+                return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exit_code":0}}}""");
+            }
+            return new HttpResponseMessage(HttpStatusCode.NoContent);
+        });
+        using var http = new HttpClient(handler);
+        var binding = new SandboxBindingEntry("e2b", Options: new Dictionary<string, string>
+        {
+            ["api_key"] = "key",
+            ["proxy_public_url"] = "https://proxy.example.test:8888",
+            ["proxy_tls"] = "true"
+        });
+        var hooks = new SandboxRuntimeHooks(
+            "aorg_px_tok123",
+            new Dictionary<string, string>
+            {
+                ["HTTP_PROXY"] = "https://aorg:aorg_px_tok123@proxy.example.test:8888",
+                ["HTTPS_PROXY"] = "https://aorg:aorg_px_tok123@proxy.example.test:8888",
+                ["AORG_CRED_GATEWAY_GITHUB"] = "https://proxy.example.test:8888/_aorg_gateway/github",
+                ["SSL_CERT_FILE"] = "/tmp/.aorg-proxy-ca-bundle.pem"
+            },
+            new Dictionary<string, string>(),
+            () => { },
+            ProxyCaCertificatePem: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n");
+
+        var context = new SandboxProviderContext(binding, null, new TestLeaseStore(), null, "node",
+            AttachRuntimeHooks: (_, _, _) => hooks);
+        await using var provider = new E2BSandboxProvider(context, http)
+        {
+            ProxyHostResolver = (_, _) => Task.FromResult(new[]
+            {
+                IPAddress.Parse("198.51.100.20"),
+                IPAddress.Parse("198.51.100.10"),
+                IPAddress.Loopback
+            })
+        };
+
+        await provider.AcquireAsync("agent", "thread",
+            new SandboxProfileEntry("profile", Image: "template", Egress: "proxy_only",
+                AllowedHosts: ["example.com"],
+                Credentials: [new SandboxCredentialRuleEntry("github", ["api.github.com"], "Authorization", "Bearer", "SECRET_ENV")],
+                Env: new Dictionary<string, string> { ["SECRET_ENV"] = "scrub-me" }));
+
+        Assert.NotNull(create);
+        using var body = JsonDocument.Parse(create!.Body);
+        Assert.False(body.RootElement.GetProperty("allow_internet_access").GetBoolean());
+        var network = body.RootElement.GetProperty("network");
+        Assert.Equal(["198.51.100.10/32", "198.51.100.20/32"],
+            network.GetProperty("allowOut").EnumerateArray().Select(e => e.GetString()!).ToArray());
+        Assert.Equal(["0.0.0.0/0", "::/0"],
+            network.GetProperty("denyOut").EnumerateArray().Select(e => e.GetString()!).ToArray());
+        var envVars = body.RootElement.GetProperty("envVars");
+        Assert.Equal("https://aorg:aorg_px_tok123@proxy.example.test:8888", envVars.GetProperty("HTTP_PROXY").GetString());
+        Assert.False(envVars.TryGetProperty("SECRET_ENV", out _));
+        Assert.Contains(processCmds, c => c.Contains("/tmp/.aorg-proxy-ca-bundle.pem", StringComparison.Ordinal));
+    }
 }

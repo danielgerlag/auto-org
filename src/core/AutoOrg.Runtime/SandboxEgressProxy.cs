@@ -1,8 +1,11 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -89,7 +92,9 @@ public static class SandboxSecretScrubber
 ///   (e.g. `AORG_CLUSTER_SECRET`) so multi-replica ClusterIP Services validate leases across replicas.
 /// - Enforces profile `egress` policy (`deny_all` | `proxy_only` | `allow_all`) and `allowed_hosts`.
 /// - Injects configured `credentials` headers on the wire using host-only secrets (secrets NEVER enter sandbox env).
-/// - Supports both HTTP forward proxying and HTTPS `CONNECT` tunneling (plus `/_aorg_gateway/<rule>/...` gateway).
+/// - Supports optional proxy-hop TLS (`proxy_tls = true`) so lease tokens and gateway traffic stay encrypted in transit.
+/// - Supports optional CA-backed TLS-terminating `CONNECT` (`proxy_tls_intercept = "credentials" | "all"`) for transparent
+///   HTTPS credential injection, SNI/Host validation, and L7 auditing, plus `/_aorg_gateway/<rule>/...`.
 /// </summary>
 public sealed class SandboxEgressProxy : IAsyncDisposable
 {
@@ -110,16 +115,26 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
     private readonly TimeSpan _leaseTtl;
     private readonly Func<string, SandboxProfileEntry?>? _resolveProfile;
     private readonly Task _acceptLoop;
+    private readonly ProxyCertificateAuthority? _ca;
+    private readonly bool _ownsCa;
+    private readonly IReadOnlyList<string>? _proxyTlsSans;
 
     public int Port { get; }
     public string BindHost { get; }
     public bool UsesSignedTokens => _signingKey is not null;
+    public bool ProxyTlsEnabled { get; }
+    public ProxyTlsInterceptMode TlsInterceptMode { get; }
+    public string? CaCertificatePem => _ca?.CaCertificatePem;
 
     public SandboxEgressProxy(
         IPAddress? bindAddress = null,
         int port = 0,
         Action<SandboxAuditEvent>? onAudit = null,
         HttpMessageHandler? upstreamHandler = null,
+        bool proxyTls = false,
+        ProxyTlsInterceptMode tlsIntercept = ProxyTlsInterceptMode.Off,
+        ProxyCertificateAuthority? certificateAuthority = null,
+        IEnumerable<string>? proxyTlsSans = null,
         string? signingSecret = null,
         TimeSpan? leaseTtl = null,
         Func<string, SandboxProfileEntry?>? resolveProfile = null)
@@ -132,6 +147,40 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
             : null;
         _leaseTtl = leaseTtl is { Ticks: > 0 } ttl ? ttl : DefaultLeaseTtl;
         _resolveProfile = resolveProfile;
+        ProxyTlsEnabled = proxyTls;
+        TlsInterceptMode = tlsIntercept;
+
+        if (proxyTls || tlsIntercept != ProxyTlsInterceptMode.Off)
+        {
+            if (certificateAuthority is not null)
+            {
+                _ca = certificateAuthority;
+                _ownsCa = false;
+            }
+            else
+            {
+                _ca = ProxyCertificateAuthority.CreateEphemeral();
+                _ownsCa = true;
+            }
+
+            if (proxyTls)
+            {
+                var sans = new List<string>
+                {
+                    "127.0.0.1",
+                    "::1",
+                    "localhost",
+                    "host.docker.internal",
+                    "host.containers.internal",
+                    BindHost
+                };
+                if (proxyTlsSans is not null)
+                    sans.AddRange(proxyTlsSans);
+                _proxyTlsSans = sans;
+                // Warm and validate the initial proxy server certificate eagerly.
+                _ = _ca.GetOrCreateServerCertificate("localhost", _proxyTlsSans);
+            }
+        }
         _upstreamClient = upstreamHandler is not null
             ? new HttpClient(upstreamHandler, disposeHandler: false)
             : new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(2) });
@@ -320,11 +369,19 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
         return new EgressProxyLease(token, payload.AgentName ?? "", payload.ThreadKey ?? "", reconstructedProfile);
     }
 
+    private static string FormatUrlHost(string host)
+    {
+        var trimmed = host.Trim();
+        return trimmed.Contains(':', StringComparison.Ordinal) && !trimmed.StartsWith('[')
+            ? $"[{trimmed}]"
+            : trimmed;
+    }
+
     public string BuildProxyUrl(string token, string? hostOverride = null)
-        => $"http://aorg:{token}@{hostOverride ?? BindHost}:{Port}";
+        => $"{(ProxyTlsEnabled ? "https" : "http")}://aorg:{token}@{FormatUrlHost(hostOverride ?? BindHost)}:{Port}";
 
     public string BuildGatewayUrl(string ruleName, string? hostOverride = null)
-        => $"http://{hostOverride ?? BindHost}:{Port}/_aorg_gateway/{Uri.EscapeDataString(ruleName)}";
+        => $"{(ProxyTlsEnabled ? "https" : "http")}://{FormatUrlHost(hostOverride ?? BindHost)}:{Port}/_aorg_gateway/{Uri.EscapeDataString(ruleName)}";
 
     private async Task AcceptLoopAsync()
     {
@@ -349,45 +406,93 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
         {
             client.ReceiveTimeout = 30_000;
             client.SendTimeout = 30_000;
-            await using var stream = client.GetStream();
-            var (req, parseErrorCode, parseErrorMessage) = await ReadHttpRequestHeadAsync(stream, _cts.Token).ConfigureAwait(false);
-            if (parseErrorCode is int errCode)
+            await using var rawStream = client.GetStream();
+            Stream clientStream = rawStream;
+            SslStream? outerTls = null;
+            try
             {
-                await WriteSimpleResponseAsync(stream, errCode, parseErrorMessage ?? "Bad Request",
-                    parseErrorMessage ?? "Invalid proxy request.", "", _cts.Token).ConfigureAwait(false);
-                return;
-            }
-            if (req is null) return;
+                if (ProxyTlsEnabled && _ca is not null)
+                {
+                    outerTls = new SslStream(rawStream, leaveInnerStreamOpen: true);
+                    using var hsCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                    hsCts.CancelAfter(TimeSpan.FromSeconds(30));
+                    await outerTls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                    {
+                        ServerCertificateSelectionCallback = (_, _) => _ca.GetOrCreateServerCertificate("localhost", _proxyTlsSans),
+                        ClientCertificateRequired = false,
+                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+                    }, hsCts.Token).ConfigureAwait(false);
+                    clientStream = outerTls;
+                }
 
-            var lease = Authenticate(req.Headers);
-            if (lease is null)
+                using var headCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                headCts.CancelAfter(TimeSpan.FromSeconds(30));
+                var (head, headErrCode, headErrMsg) = await ReadHttpHeadersAsync(clientStream, headCts.Token).ConfigureAwait(false);
+                if (headErrCode is int hErr)
+                {
+                    await WriteSimpleResponseAsync(clientStream, hErr, headErrMsg ?? "Bad Request",
+                        headErrMsg ?? "Invalid proxy request.", "", _cts.Token).ConfigureAwait(false);
+                    return;
+                }
+                if (head is null) return;
+
+                // Authenticate BEFORE sending 100 Continue or buffering any request body.
+                var lease = Authenticate(head.Headers);
+                if (lease is null)
+                {
+                    await WriteSimpleResponseAsync(clientStream, 407, "Proxy Authentication Required",
+                        "Missing or revoked AutoOrg sandbox proxy lease token.",
+                        "Proxy-Authenticate: Basic realm=\"AutoOrgSandbox\"\r\n", _cts.Token).ConfigureAwait(false);
+                    return;
+                }
+
+                if (string.Equals(head.Method, "CONNECT", StringComparison.OrdinalIgnoreCase))
+                {
+                    await HandleConnectAsync(clientStream, client, lease, head.Target, _cts.Token).ConfigureAwait(false);
+                    return;
+                }
+
+                using var bodyCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                bodyCts.CancelAfter(TimeSpan.FromSeconds(60));
+                var (body, bodyErrCode, bodyErrMsg) = await ReadHttpBodyAsync(clientStream, head, allowChunked: false, bodyCts.Token).ConfigureAwait(false);
+                if (bodyErrCode is int bErr)
+                {
+                    await WriteSimpleResponseAsync(clientStream, bErr, bodyErrMsg ?? "Bad Request",
+                        bodyErrMsg ?? "Invalid proxy request body.", "", _cts.Token).ConfigureAwait(false);
+                    return;
+                }
+
+                var req = new ParsedProxyRequest(head.Method, head.Target, head.Headers, body!);
+                if (req.Target.StartsWith("/_aorg_gateway/", StringComparison.Ordinal))
+                {
+                    await HandleCredentialGatewayAsync(clientStream, lease, req, _cts.Token).ConfigureAwait(false);
+                    return;
+                }
+
+                await HandleHttpForwardAsync(clientStream, lease, req, tlsIntercepted: false, _cts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { }
+            catch (AuthenticationException) { }
+            catch (IOException) { }
+            finally
             {
-                await WriteSimpleResponseAsync(stream, 407, "Proxy Authentication Required",
-                    "Missing or revoked AutoOrg sandbox proxy lease token.",
-                    "Proxy-Authenticate: Basic realm=\"AutoOrgSandbox\"\r\n", _cts.Token).ConfigureAwait(false);
-                return;
+                if (outerTls is not null)
+                {
+                    try { await outerTls.DisposeAsync().ConfigureAwait(false); } catch { }
+                }
             }
-
-            if (string.Equals(req.Method, "CONNECT", StringComparison.OrdinalIgnoreCase))
-            {
-                await HandleConnectAsync(stream, client, lease, req.Target, _cts.Token).ConfigureAwait(false);
-                return;
-            }
-
-            if (req.Target.StartsWith("/_aorg_gateway/", StringComparison.Ordinal))
-            {
-                await HandleCredentialGatewayAsync(stream, lease, req, _cts.Token).ConfigureAwait(false);
-                return;
-            }
-
-            await HandleHttpForwardAsync(stream, lease, req, _cts.Token).ConfigureAwait(false);
         }
     }
 
     public static bool TryParseConnectAuthority(string authority, out string host, out int port)
+        => TryParseConnectAuthority(authority, out host, out port, out _);
+
+    private static bool TryParseConnectAuthority(string authority, out string host, out int port, out bool hasExplicitPort)
     {
         host = "";
         port = 443;
+        hasExplicitPort = false;
         if (string.IsNullOrWhiteSpace(authority)) return false;
         var s = authority.Trim();
         if (s.StartsWith('['))
@@ -399,8 +504,9 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
             {
                 if (s[close + 1] != ':' || !int.TryParse(s[(close + 2)..], out port) || port is < 1 or > 65535)
                     return false;
+                hasExplicitPort = true;
             }
-            return true;
+            return ProxyCertificateAuthority.IsValidTlsHost(host);
         }
         var colon = s.LastIndexOf(':');
         if (colon > 0 && s.IndexOf(':') == colon)
@@ -408,13 +514,23 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
             host = s[..colon];
             if (!int.TryParse(s[(colon + 1)..], out port) || port is < 1 or > 65535)
                 return false;
-            return !string.IsNullOrWhiteSpace(host);
+            hasExplicitPort = true;
+            return ProxyCertificateAuthority.IsValidTlsHost(host);
         }
         host = s;
-        return !string.IsNullOrWhiteSpace(host);
+        return ProxyCertificateAuthority.IsValidTlsHost(host);
     }
 
-    private async Task HandleConnectAsync(NetworkStream clientStream, TcpClient client, EgressProxyLease lease, string authority, CancellationToken ct)
+    private bool ShouldInterceptConnect(SandboxProfileEntry profile, string host, int port)
+    {
+        if (_ca is null || TlsInterceptMode == ProxyTlsInterceptMode.Off)
+            return false;
+        if (TlsInterceptMode == ProxyTlsInterceptMode.All)
+            return true;
+        return FindMatchingCredentialRule(profile, host, port) is not null;
+    }
+
+    private async Task HandleConnectAsync(Stream clientStream, TcpClient client, EgressProxyLease lease, string authority, CancellationToken ct)
     {
         if (!TryParseConnectAuthority(authority, out var host, out var port))
         {
@@ -428,6 +544,12 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
                 new Dictionary<string, string> { ["host"] = host, ["port"] = port.ToString(), ["method"] = "CONNECT" });
             await WriteSimpleResponseAsync(clientStream, 403, "Forbidden",
                 $"AutoOrg sandbox egress policy denied host '{host}'.", "", ct).ConfigureAwait(false);
+            return;
+        }
+
+        if (ShouldInterceptConnect(lease.Profile, host, port))
+        {
+            await HandleInterceptedConnectAsync(clientStream, lease, host, port, ct).ConfigureAwait(false);
             return;
         }
 
@@ -447,27 +569,149 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
 
         var established = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
         await clientStream.WriteAsync(established, ct).ConfigureAwait(false);
+        await clientStream.FlushAsync(ct).ConfigureAwait(false);
         await using var upStream = upstream.GetStream();
 
-        async Task PipeHalfCloseAsync(NetworkStream src, NetworkStream dst, TcpClient dstTcp)
+        using var tunnelCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        async Task PipeHalfCloseAsync(Stream src, Stream dst, TcpClient? dstTcp, bool shutdownSslOnEof)
         {
             try
             {
-                await src.CopyToAsync(dst, ct).ConfigureAwait(false);
+                await src.CopyToAsync(dst, tunnelCts.Token).ConfigureAwait(false);
+                await dst.FlushAsync(tunnelCts.Token).ConfigureAwait(false);
             }
             catch { }
             finally
             {
-                try { dstTcp.Client.Shutdown(SocketShutdown.Send); } catch { }
+                if (dstTcp is not null)
+                {
+                    try { dstTcp.Client.Shutdown(SocketShutdown.Send); } catch { }
+                }
+                else if (shutdownSslOnEof && dst is SslStream sslDst)
+                {
+                    try { await sslDst.ShutdownAsync().ConfigureAwait(false); } catch { }
+                    tunnelCts.CancelAfter(TimeSpan.FromSeconds(5));
+                }
             }
         }
 
-        var c2u = PipeHalfCloseAsync(clientStream, upStream, upstream);
-        var u2c = PipeHalfCloseAsync(upStream, clientStream, client);
+        var c2u = PipeHalfCloseAsync(clientStream, upStream, upstream, shutdownSslOnEof: false);
+        var u2c = PipeHalfCloseAsync(upStream, clientStream, ProxyTlsEnabled ? null : client, shutdownSslOnEof: ProxyTlsEnabled);
         await Task.WhenAll(c2u, u2c).ConfigureAwait(false);
     }
 
-    private async Task HandleCredentialGatewayAsync(NetworkStream clientStream, EgressProxyLease lease, ParsedProxyRequest req, CancellationToken ct)
+    private async Task HandleInterceptedConnectAsync(Stream clientStream, EgressProxyLease lease, string host, int port, CancellationToken ct)
+    {
+        var established = Encoding.ASCII.GetBytes("HTTP/1.1 200 Connection Established\r\n\r\n");
+        await clientStream.WriteAsync(established, ct).ConfigureAwait(false);
+        await clientStream.FlushAsync(ct).ConfigureAwait(false);
+
+        var expectedHost = ProxyCertificateAuthority.NormalizeHost(host);
+        await using var innerTls = new SslStream(clientStream, leaveInnerStreamOpen: true);
+        try
+        {
+            using var innerHsCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            innerHsCts.CancelAfter(TimeSpan.FromSeconds(30));
+            await innerTls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+            {
+                ServerCertificateSelectionCallback = (_, sniHost) =>
+                {
+                    if (!string.IsNullOrWhiteSpace(sniHost))
+                    {
+                        var normalizedSni = ProxyCertificateAuthority.NormalizeHost(sniHost);
+                        if (!string.Equals(normalizedSni, expectedHost, StringComparison.OrdinalIgnoreCase))
+                        {
+                            EmitAudit("egress_deny", lease,
+                                $"CONNECT TLS SNI mismatch: CONNECT host='{host}', SNI='{sniHost}'",
+                                new Dictionary<string, string> { ["host"] = host, ["sni"] = sniHost, ["port"] = port.ToString(), ["method"] = "CONNECT", ["tls_intercept"] = "true" });
+                            throw new AuthenticationException($"TLS SNI '{sniHost}' does not match CONNECT host '{host}'.");
+                        }
+                    }
+                    return _ca!.GetOrCreateServerCertificate(host);
+                },
+                ClientCertificateRequired = false,
+                EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                CertificateRevocationCheckMode = X509RevocationMode.NoCheck
+            }, innerHsCts.Token).ConfigureAwait(false);
+        }
+        catch (Exception)
+        {
+            return;
+        }
+
+        using var innerHeadCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        innerHeadCts.CancelAfter(TimeSpan.FromSeconds(30));
+        var (innerHead, headErrCode, headErrMsg) = await ReadHttpHeadersAsync(innerTls, innerHeadCts.Token).ConfigureAwait(false);
+        if (headErrCode is int hErr)
+        {
+            await WriteSimpleResponseAsync(innerTls, hErr, headErrMsg ?? "Bad Request",
+                headErrMsg ?? "Invalid HTTPS request inside CONNECT tunnel.", "", ct).ConfigureAwait(false);
+            return;
+        }
+        if (innerHead is null) return;
+
+        if (innerHead.Headers.TryGetValue("Host", out var hostHeader) && !string.IsNullOrWhiteSpace(hostHeader))
+        {
+            if (!TryParseConnectAuthority(hostHeader, out var hdrHost, out var hdrPort, out var hdrHasPort)
+                || !string.Equals(ProxyCertificateAuthority.NormalizeHost(hdrHost), expectedHost, StringComparison.OrdinalIgnoreCase)
+                || (hdrHasPort && hdrPort != port))
+            {
+                EmitAudit("egress_deny", lease,
+                    $"CONNECT Host header mismatch: CONNECT='{host}:{port}', Host='{hostHeader}'",
+                    new Dictionary<string, string> { ["host"] = host, ["host_header"] = hostHeader, ["port"] = port.ToString(), ["method"] = innerHead.Method, ["tls_intercept"] = "true" });
+                await WriteSimpleResponseAsync(innerTls, 403, "Forbidden",
+                    $"Host header '{hostHeader}' does not match CONNECT authority '{host}:{port}'.", "", ct).ConfigureAwait(false);
+                return;
+            }
+        }
+
+        string targetUrl;
+        if (innerHead.Target.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+        {
+            EmitAudit("egress_deny", lease,
+                $"CONNECT rejected plaintext http:// target inside HTTPS tunnel for '{host}:{port}'",
+                new Dictionary<string, string> { ["host"] = host, ["port"] = port.ToString(), ["method"] = innerHead.Method, ["tls_intercept"] = "true" });
+            await WriteSimpleResponseAsync(innerTls, 403, "Forbidden",
+                "Plaintext http:// request URI is forbidden inside an intercepted HTTPS CONNECT tunnel.", "", ct).ConfigureAwait(false);
+            return;
+        }
+        if (innerHead.Target.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!Uri.TryCreate(innerHead.Target, UriKind.Absolute, out var absUri)
+                || !string.Equals(ProxyCertificateAuthority.NormalizeHost(absUri.Host), expectedHost, StringComparison.OrdinalIgnoreCase)
+                || absUri.Port != port)
+            {
+                EmitAudit("egress_deny", lease,
+                    $"CONNECT target URI authority mismatch: CONNECT='{host}:{port}', target='{innerHead.Target}'",
+                    new Dictionary<string, string> { ["host"] = host, ["port"] = port.ToString(), ["method"] = innerHead.Method, ["tls_intercept"] = "true" });
+                await WriteSimpleResponseAsync(innerTls, 403, "Forbidden",
+                    $"Request URI authority does not match CONNECT authority '{host}:{port}'.", "", ct).ConfigureAwait(false);
+                return;
+            }
+            targetUrl = absUri.ToString();
+        }
+        else
+        {
+            var path = innerHead.Target.StartsWith('/') ? innerHead.Target : "/" + innerHead.Target;
+            var portSuffix = port == 443 ? "" : $":{port}";
+            targetUrl = $"https://{FormatUrlHost(host)}{portSuffix}{path}";
+        }
+
+        using var innerBodyCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        innerBodyCts.CancelAfter(TimeSpan.FromSeconds(60));
+        var (innerBody, bodyErrCode, bodyErrMsg) = await ReadHttpBodyAsync(innerTls, innerHead, allowChunked: true, innerBodyCts.Token).ConfigureAwait(false);
+        if (bodyErrCode is int bErr)
+        {
+            await WriteSimpleResponseAsync(innerTls, bErr, bodyErrMsg ?? "Bad Request",
+                bodyErrMsg ?? "Invalid HTTPS request body inside CONNECT tunnel.", "", ct).ConfigureAwait(false);
+            return;
+        }
+
+        var innerReq = new ParsedProxyRequest(innerHead.Method, targetUrl, innerHead.Headers, innerBody!);
+        await HandleHttpForwardAsync(innerTls, lease, innerReq, tlsIntercepted: true, ct).ConfigureAwait(false);
+    }
+
+    private async Task HandleCredentialGatewayAsync(Stream clientStream, EgressProxyLease lease, ParsedProxyRequest req, CancellationToken ct)
     {
         // Route: /_aorg_gateway/<ruleName>[/<upstreamPath>[?query]]
         var rest = req.Target["/_aorg_gateway/".Length..];
@@ -522,10 +766,10 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
         }
 
         var gatewayReq = req with { Target = targetUri.ToString() };
-        await HandleHttpForwardAsync(clientStream, lease, gatewayReq, ct).ConfigureAwait(false);
+        await HandleHttpForwardAsync(clientStream, lease, gatewayReq, tlsIntercepted: false, ct).ConfigureAwait(false);
     }
 
-    private async Task HandleHttpForwardAsync(NetworkStream clientStream, EgressProxyLease lease, ParsedProxyRequest req, CancellationToken ct)
+    private async Task HandleHttpForwardAsync(Stream clientStream, EgressProxyLease lease, ParsedProxyRequest req, bool tlsIntercepted, CancellationToken ct)
     {
         if (!Uri.TryCreate(req.Target, UriKind.Absolute, out var targetUri)
             || (targetUri.Scheme != "http" && targetUri.Scheme != "https"))
@@ -554,6 +798,7 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
                 || hk.Equals("Proxy-Connection", StringComparison.OrdinalIgnoreCase)
                 || hk.Equals("Connection", StringComparison.OrdinalIgnoreCase)
                 || hk.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)
+                || hk.Equals("Expect", StringComparison.OrdinalIgnoreCase)
                 || hk.Equals("X-Aorg-Proxy-Token", StringComparison.OrdinalIgnoreCase)
                 || hk.Equals("X-Aorg-Target-Host", StringComparison.OrdinalIgnoreCase)
                 || hk.Equals("X-Aorg-Target-Scheme", StringComparison.OrdinalIgnoreCase)
@@ -592,22 +837,26 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
             }
         }
 
+        var auditAttrs = new Dictionary<string, string>
+        {
+            ["host"] = targetUri.Host,
+            ["port"] = targetUri.Port.ToString(),
+            ["method"] = req.Method,
+            ["credential"] = injectedRuleName ?? ""
+        };
+        if (tlsIntercepted)
+            auditAttrs["tls_intercept"] = "true";
+
         EmitAudit("egress_allow", lease,
             injectedRuleName is not null
-                ? $"{req.Method} {targetUri.Host}:{targetUri.Port} (credential={injectedRuleName})"
-                : $"{req.Method} {targetUri.Host}:{targetUri.Port}",
-            new Dictionary<string, string>
-            {
-                ["host"] = targetUri.Host,
-                ["port"] = targetUri.Port.ToString(),
-                ["method"] = req.Method,
-                ["credential"] = injectedRuleName ?? ""
-            });
+                ? $"{req.Method} {targetUri.Host}:{targetUri.Port} (credential={injectedRuleName}{(tlsIntercepted ? ", tls_intercept" : "")})"
+                : $"{req.Method} {targetUri.Host}:{targetUri.Port}{(tlsIntercepted ? " (tls_intercept)" : "")}",
+            auditAttrs);
 
         HttpResponseMessage resp;
         try
         {
-            resp = await _upstreamClient.SendAsync(outMsg, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+            resp = await _upstreamClient.SendAsync(outMsg, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -617,7 +866,51 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
 
         using (resp)
         {
-            var respBody = await resp.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+            bool isHead = string.Equals(req.Method, "HEAD", StringComparison.OrdinalIgnoreCase);
+            bool isBodyless = isHead || (int)resp.StatusCode is 204 or 304 or (>= 100 and < 200);
+            if (!isBodyless && resp.Content.Headers.ContentLength is long cl && cl > MaxProxyResponseBytes)
+            {
+                await WriteSimpleResponseAsync(clientStream, 502, "Bad Gateway",
+                    $"Upstream response exceeded maximum allowed size ({MaxProxyResponseBytes} bytes).", "", ct).ConfigureAwait(false);
+                return;
+            }
+            byte[] respBody = [];
+            if (!isBodyless)
+            {
+                try
+                {
+                    using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    readCts.CancelAfter(TimeSpan.FromSeconds(60));
+                    await using var upStream = await resp.Content.ReadAsStreamAsync(readCts.Token).ConfigureAwait(false);
+                    using var ms = new MemoryStream();
+                    var copyBuf = new byte[32 * 1024];
+                    long total = 0;
+                    while (true)
+                    {
+                        int n = await upStream.ReadAsync(copyBuf, readCts.Token).ConfigureAwait(false);
+                        if (n <= 0) break;
+                        total += n;
+                        if (total > MaxProxyResponseBytes)
+                        {
+                            await WriteSimpleResponseAsync(clientStream, 502, "Bad Gateway",
+                                $"Upstream response exceeded maximum allowed size ({MaxProxyResponseBytes} bytes).", "", ct).ConfigureAwait(false);
+                            return;
+                        }
+                        ms.Write(copyBuf, 0, n);
+                    }
+                    respBody = ms.ToArray();
+                }
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                {
+                    await WriteSimpleResponseAsync(clientStream, 504, "Gateway Timeout", "Timed out reading upstream response body.", "", ct).ConfigureAwait(false);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    await WriteSimpleResponseAsync(clientStream, 502, "Bad Gateway", $"Upstream read error: {ex.Message}", "", ct).ConfigureAwait(false);
+                    return;
+                }
+            }
             var sb = new StringBuilder();
             sb.Append($"HTTP/1.1 {(int)resp.StatusCode} {resp.ReasonPhrase ?? resp.StatusCode.ToString()}\r\n");
             foreach (var h in resp.Headers)
@@ -626,16 +919,32 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
                     || h.Key.Equals("Connection", StringComparison.OrdinalIgnoreCase)) continue;
                 sb.Append($"{h.Key}: {string.Join(", ", h.Value)}\r\n");
             }
+            long? headContentLength = null;
             foreach (var h in resp.Content.Headers)
             {
-                if (h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)) continue;
+                if (h.Key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (isHead && resp.Content.Headers.ContentLength is long hcl)
+                        headContentLength = hcl;
+                    continue;
+                }
                 sb.Append($"{h.Key}: {string.Join(", ", h.Value)}\r\n");
             }
-            sb.Append($"Content-Length: {respBody.Length}\r\nConnection: close\r\n\r\n");
+            if (isHead)
+            {
+                if (headContentLength is long hcl)
+                    sb.Append($"Content-Length: {hcl}\r\n");
+            }
+            else if (!isBodyless)
+            {
+                sb.Append($"Content-Length: {respBody.Length}\r\n");
+            }
+            sb.Append("Connection: close\r\n\r\n");
             var headBytes = Encoding.ASCII.GetBytes(sb.ToString());
             await clientStream.WriteAsync(headBytes, ct).ConfigureAwait(false);
-            if (respBody.Length > 0)
+            if (!isBodyless && respBody.Length > 0)
                 await clientStream.WriteAsync(respBody, ct).ConfigureAwait(false);
+            await clientStream.FlushAsync(ct).ConfigureAwait(false);
         }
     }
 
@@ -742,10 +1051,14 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
         => _onAudit?.Invoke(new SandboxAuditEvent(DateTimeOffset.UtcNow, kind, lease.AgentName, lease.ThreadKey, summary, attrs));
 
     public const int MaxProxyBodyBytes = 10 * 1024 * 1024;
+    public const int MaxProxyResponseBytes = 50 * 1024 * 1024;
 
+    private sealed record ParsedProxyHeaders(string Method, string Target, Dictionary<string, string> Headers, List<byte> Buffer, int BodyOffset);
     private sealed record ParsedProxyRequest(string Method, string Target, Dictionary<string, string> Headers, byte[] Body);
 
-    private static async Task<(ParsedProxyRequest? Request, int? ErrorCode, string? ErrorMessage)> ReadHttpRequestHeadAsync(NetworkStream stream, CancellationToken ct)
+    private static async Task<(ParsedProxyHeaders? Head, int? ErrorCode, string? ErrorMessage)> ReadHttpHeadersAsync(
+        Stream stream,
+        CancellationToken ct)
     {
         var buf = new List<byte>(1024);
         var tmp = new byte[1024];
@@ -770,14 +1083,36 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
         {
             var sep = lines[i].IndexOf(':');
             if (sep <= 0) continue;
-            headers[lines[i][..sep].Trim()] = lines[i][(sep + 1)..].Trim();
+            var key = lines[i][..sep].Trim();
+            var val = lines[i][(sep + 1)..].Trim();
+            if (headers.TryGetValue(key, out var prev))
+            {
+                if (key.Equals("Host", StringComparison.OrdinalIgnoreCase))
+                    return (null, 400, "Duplicate Host header");
+                if (key.Equals("Content-Length", StringComparison.OrdinalIgnoreCase) && !string.Equals(prev, val, StringComparison.Ordinal))
+                    return (null, 400, "Conflicting Content-Length headers");
+            }
+            headers[key] = val;
         }
 
-        if (headers.TryGetValue("Transfer-Encoding", out var te) && te.Contains("chunked", StringComparison.OrdinalIgnoreCase))
+        return (new ParsedProxyHeaders(reqLine[0], reqLine[1], headers, buf, headerEnd + 4), null, null);
+    }
+
+    private static async Task<(byte[]? Body, int? ErrorCode, string? ErrorMessage)> ReadHttpBodyAsync(
+        Stream stream,
+        ParsedProxyHeaders head,
+        bool allowChunked,
+        CancellationToken ct)
+    {
+        var headers = head.Headers;
+        var buf = head.Buffer;
+        var bodyStart = head.BodyOffset;
+        bool hasChunked = headers.TryGetValue("Transfer-Encoding", out var te) && te.Contains("chunked", StringComparison.OrdinalIgnoreCase);
+        if (hasChunked && !allowChunked)
             return (null, 411, "Length Required (chunked Transfer-Encoding is not supported; supply Content-Length)");
 
         long contentLength = 0;
-        if (headers.TryGetValue("Content-Length", out var clStr))
+        if (!hasChunked && headers.TryGetValue("Content-Length", out var clStr))
         {
             if (!long.TryParse(clStr.Trim(), out contentLength) || contentLength < 0)
                 return (null, 400, "Invalid Content-Length header");
@@ -785,7 +1120,16 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
                 return (null, 413, $"Payload Too Large (max {MaxProxyBodyBytes} bytes)");
         }
 
-        var bodyStart = headerEnd + 4;
+        // Only emit 100 Continue AFTER auth and body framing/size checks have passed.
+        if (headers.TryGetValue("Expect", out var expectVal) && expectVal.Contains("100-continue", StringComparison.OrdinalIgnoreCase))
+        {
+            await stream.WriteAsync("HTTP/1.1 100 Continue\r\n\r\n"u8.ToArray(), ct).ConfigureAwait(false);
+            await stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+
+        if (hasChunked)
+            return await ReadChunkedBodyAsync(stream, buf, bodyStart, ct).ConfigureAwait(false);
+
         using var ms = new MemoryStream();
         int preRead = (int)Math.Min(contentLength, buf.Count - bodyStart);
         if (preRead > 0)
@@ -796,10 +1140,67 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
         {
             int toRead = (int)Math.Min(chunk.Length, contentLength - ms.Length);
             int n = await stream.ReadAsync(chunk.AsMemory(0, toRead), ct).ConfigureAwait(false);
-            if (n <= 0) break;
+            if (n <= 0)
+                return (null, 400, "Unexpected EOF while reading request body");
             ms.Write(chunk, 0, n);
         }
-        return (new ParsedProxyRequest(reqLine[0], reqLine[1], headers, ms.ToArray()), null, null);
+        return (ms.ToArray(), null, null);
+    }
+
+    private static async Task<(byte[]? Body, int? ErrorCode, string? ErrorMessage)> ReadChunkedBodyAsync(
+        Stream stream,
+        List<byte> buf,
+        int offset,
+        CancellationToken ct)
+    {
+        var tmp = new byte[8192];
+        async Task<bool> FillMoreAsync()
+        {
+            int n = await stream.ReadAsync(tmp, ct).ConfigureAwait(false);
+            if (n <= 0) return false;
+            for (int i = 0; i < n; i++) buf.Add(tmp[i]);
+            return true;
+        }
+
+        using var decoded = new MemoryStream();
+        while (true)
+        {
+            int crlf;
+            while (true)
+            {
+                crlf = -1;
+                for (int i = offset; i <= buf.Count - 2; i++)
+                {
+                    if (buf[i] == '\r' && buf[i + 1] == '\n') { crlf = i; break; }
+                }
+                if (crlf >= 0) break;
+                if (buf.Count - offset > 8192 || !await FillMoreAsync().ConfigureAwait(false))
+                    return (null, 400, "Malformed chunked transfer encoding");
+            }
+            var sizeLine = Encoding.ASCII.GetString(buf.GetRange(offset, crlf - offset).ToArray());
+            var semi = sizeLine.IndexOf(';');
+            if (semi >= 0) sizeLine = sizeLine[..semi];
+            if (!int.TryParse(sizeLine.Trim(), System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture, out var chunkSize) || chunkSize < 0)
+                return (null, 400, "Invalid chunk size");
+            offset = crlf + 2;
+            if (chunkSize == 0)
+                return (decoded.ToArray(), null, null);
+            if (decoded.Length + chunkSize > MaxProxyBodyBytes)
+                return (null, 413, $"Payload Too Large (max {MaxProxyBodyBytes} bytes)");
+
+            while (buf.Count - offset < chunkSize + 2)
+            {
+                if (!await FillMoreAsync().ConfigureAwait(false))
+                    return (null, 400, "Unexpected EOF in chunked body");
+            }
+            decoded.Write(buf.GetRange(offset, chunkSize).ToArray(), 0, chunkSize);
+            offset += chunkSize + 2;
+            if (offset > 0)
+            {
+                buf.RemoveRange(0, offset);
+                offset = 0;
+            }
+        }
     }
 
     private static int FindHeaderEnd(List<byte> buf)
@@ -810,13 +1211,14 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
         return -1;
     }
 
-    private static async Task WriteSimpleResponseAsync(NetworkStream stream, int code, string reason, string body, string extraHeaders, CancellationToken ct)
+    private static async Task WriteSimpleResponseAsync(Stream stream, int code, string reason, string body, string extraHeaders, CancellationToken ct)
     {
         var bodyBytes = Encoding.UTF8.GetBytes(body);
         var head = Encoding.ASCII.GetBytes(
             $"HTTP/1.1 {code} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {bodyBytes.Length}\r\n{extraHeaders}Connection: close\r\n\r\n");
         await stream.WriteAsync(head, ct).ConfigureAwait(false);
         await stream.WriteAsync(bodyBytes, ct).ConfigureAwait(false);
+        await stream.FlushAsync(ct).ConfigureAwait(false);
     }
 
     public async ValueTask DisposeAsync()
@@ -825,6 +1227,8 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
         try { _listener.Stop(); } catch { }
         try { await _acceptLoop.ConfigureAwait(false); } catch { }
         _upstreamClient.Dispose();
+        if (_ownsCa)
+            try { _ca?.Dispose(); } catch { }
         _cts.Dispose();
     }
 }

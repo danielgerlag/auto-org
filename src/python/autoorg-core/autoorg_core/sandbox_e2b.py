@@ -30,6 +30,12 @@ from .sandbox_cloud import (
     _apply_seed_files_to_remote,
     _build_merged_remote_env,
 )
+from .sandbox_proxy import (
+    build_provision_proxy_ca_cmd,
+    compute_network_policy_hash,
+    get_configured_cloud_firewall_hosts,
+    resolve_proxy_ipv4_cidrs_for_hosts,
+)
 from .file_store import FileStore
 
 
@@ -61,7 +67,11 @@ def _as_text(value: Any) -> str:
         return value
 
 
-def _network_policy(profile_cfg: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+def _network_policy(
+    profile_cfg: dict[str, Any],
+    cfg: dict[str, Any],
+    resolver: Callable[[str], list[str]] | None = None,
+) -> dict[str, Any]:
     egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
     if egress not in ("deny_all", "proxy_only", "allow_all"):
         raise SandboxError("PROVIDER_ERROR", f"Unsupported E2B egress policy '{egress}'.")
@@ -70,26 +80,23 @@ def _network_policy(profile_cfg: dict[str, Any], cfg: dict[str, Any]) -> dict[st
         "denyOut": ["0.0.0.0/0", "::/0"] if egress != "allow_all" else [],
     }
     if egress == "proxy_only":
-        allowed: list[str] = []
-        hosts = profile_cfg.get("allowed_hosts") or []
-        if not isinstance(hosts, list) or not all(isinstance(host, str) and host.strip() for host in hosts):
-            raise SandboxError("PROVIDER_ERROR", "E2B allowed_hosts must be an array of non-empty host strings.")
-        allowed.extend(host.strip() for host in hosts)
-        for credential in profile_cfg.get("credentials") or []:
-            if not isinstance(credential, dict):
-                continue
-            credential_hosts = credential.get("hosts") or []
-            if not isinstance(credential_hosts, list) or not all(isinstance(host, str) and host.strip() for host in credential_hosts):
-                raise SandboxError("PROVIDER_ERROR", "E2B credential hosts must be an array of non-empty host strings.")
-            allowed.extend(host.strip() for host in credential_hosts)
-        proxy_url = str(cfg.get("external_proxy_url") or "").strip()
-        if proxy_url:
-            proxy = urlsplit(proxy_url)
-            if not proxy.hostname:
-                raise SandboxError("PROVIDER_ERROR", "E2B external_proxy_url must include a valid host.")
-            host = f"[{proxy.hostname}]" if ":" in proxy.hostname else proxy.hostname
-            allowed.append(f"{host}:{proxy.port}" if proxy.port else host)
-        network["allowOut"] = list(dict.fromkeys(allowed))
+        firewall_hosts = get_configured_cloud_firewall_hosts(cfg, profile_cfg)
+        if firewall_hosts:
+            network["allowOut"] = resolve_proxy_ipv4_cidrs_for_hosts(firewall_hosts, "e2b", resolver=resolver)
+        else:
+            allowed: list[str] = []
+            hosts = profile_cfg.get("allowed_hosts") or []
+            if not isinstance(hosts, list) or not all(isinstance(host, str) and host.strip() for host in hosts):
+                raise SandboxError("PROVIDER_ERROR", "E2B allowed_hosts must be an array of non-empty host strings.")
+            allowed.extend(host.strip() for host in hosts)
+            for credential in profile_cfg.get("credentials") or []:
+                if not isinstance(credential, dict):
+                    continue
+                credential_hosts = credential.get("hosts") or []
+                if not isinstance(credential_hosts, list) or not all(isinstance(host, str) and host.strip() for host in credential_hosts):
+                    raise SandboxError("PROVIDER_ERROR", "E2B credential hosts must be an array of non-empty host strings.")
+                allowed.extend(host.strip() for host in credential_hosts)
+            network["allowOut"] = list(dict.fromkeys(allowed))
     return {
         "allow_internet_access": egress == "allow_all",
         "network": network,
@@ -209,8 +216,29 @@ class E2BSandboxProvider:
         profile_name: str,
         profile_cfg: dict[str, Any],
     ) -> tuple[Any, SandboxLeaseRef, bool, bool]:
-        network = _network_policy(profile_cfg, self._cfg)
+        network = _network_policy(profile_cfg, self._cfg, resolver=getattr(self, "_proxy_host_resolver", None))
         existing = self._lease_store.load(agent_name, thread_key)
+        profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
+        requested_egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+        net_cfg = network.get("network") or {}
+        network_policy_hash = (
+            compute_network_policy_hash("e2b", requested_egress, list(net_cfg.get("allowOut") or []), list(net_cfg.get("denyOut") or []))
+            if requested_egress in ("deny_all", "proxy_only")
+            else None
+        )
+        if (
+            existing is not None
+            and requested_egress in ("deny_all", "proxy_only")
+            and (
+                existing.profile_hash != profile_hash
+                or existing.metadata.get("networkPolicyHash") != network_policy_hash
+            )
+        ):
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"Existing E2B sandbox '{existing.sandbox_id}' does not match the requested profile/network policy under egress='{requested_egress}'. "
+                "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.",
+            )
         created = existing is None
         sandbox_id = existing.sandbox_id if existing else compute_sandbox_id("e2b", agent_name, thread_key, self._org_scope)
         now = utc_now_iso()
@@ -264,11 +292,14 @@ class E2BSandboxProvider:
             token = response.get("envdAccessToken")
             if not isinstance(token, str) or not token:
                 raise SandboxError("PROVIDER_ERROR", "E2B sandbox response did not include envdAccessToken.")
+            lease_meta = dict(existing.metadata) if existing and existing.metadata else {}
+            if network_policy_hash:
+                lease_meta["networkPolicyHash"] = network_policy_hash
             lease = SandboxLeaseRef(
                 agent_name=agent_name,
                 thread_key=thread_key,
                 profile_name=profile_name,
-                profile_hash=compute_profile_hash(profile_cfg, self._base_dir),
+                profile_hash=profile_hash,
                 backend="e2b",
                 sandbox_id=sandbox_id,
                 host_node=self._host_node,
@@ -283,9 +314,17 @@ class E2BSandboxProvider:
                 ),
                 created_at_utc=existing.created_at_utc if existing else now,
                 last_active_utc=now,
+                metadata=lease_meta,
             )
             sandbox = E2BSandbox(self, profile_cfg, readonly_set, lease, hooks, token)
             sandbox._ensure_workdir(merged_env)
+            if hooks is not None and hooks.proxy_ca_pem:
+                ca_res = sandbox.exec(build_provision_proxy_ca_cmd(hooks.proxy_ca_pem), timeout_sec=30)
+                if ca_res.exit_code != 0:
+                    raise SandboxError(
+                        "PROVIDER_ERROR",
+                        f"Failed to provision proxy CA bundle in E2B sandbox '{sandbox_id}': {ca_res.stderr}",
+                    )
             if created and profile_cfg.get("seed_files"):
                 _apply_seed_files_to_remote(sandbox, self._base_dir, self._file_store, profile_cfg, sandbox._readonly)
             if readonly_set:

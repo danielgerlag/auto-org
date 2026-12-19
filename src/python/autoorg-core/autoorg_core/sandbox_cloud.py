@@ -37,6 +37,21 @@ from .sandbox import (
     safe_token,
     utc_now_iso,
 )
+from .sandbox_proxy import (
+    DAYTONA_MAX_NETWORK_ALLOW_LIST_ENTRIES,
+    build_provision_proxy_ca_cmd,
+    compute_network_policy_hash,
+    compute_runtime_policy_hash,
+    extract_provider_error_message,
+    get_configured_cloud_firewall_hosts,
+    get_configured_cloud_proxy_host,
+    has_cloud_identity,
+    is_loopback_or_unspecified_host,
+    parse_http_proxy_url,
+    resolve_effective_external_proxy_url,
+    resolve_proxy_ipv4_cidrs,
+    resolve_proxy_ipv4_cidrs_for_hosts,
+)
 
 
 _DEFAULT_K8S_SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
@@ -471,9 +486,40 @@ def _validate_cloud_egress(backend: str, cfg: dict[str, Any], profile_cfg: dict[
     egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
     if egress == "allow_all":
         return
+
+    kind = backend.strip().lower()
     raw_enforced = cfg.get("egress_enforced", False)
     enforced = bool(raw_enforced) if isinstance(raw_enforced, bool) else str(raw_enforced).strip().lower() == "true"
-    has_ext_proxy = bool(str(cfg.get("external_proxy_url") or "").strip())
+
+    proxy_public_url = str(cfg.get("proxy_public_url") or "").strip()
+    external_proxy_url = str(cfg.get("external_proxy_url") or "").strip()
+    if proxy_public_url:
+        parse_http_proxy_url(proxy_public_url, "proxy_public_url")
+    if external_proxy_url:
+        parse_http_proxy_url(external_proxy_url, "external_proxy_url")
+
+    if kind in ("e2b", "daytona"):
+        if egress == "deny_all":
+            return
+        if egress == "proxy_only":
+            configured_host = get_configured_cloud_proxy_host(cfg)
+            if configured_host and not is_loopback_or_unspecified_host(configured_host):
+                return
+            if enforced and not configured_host:
+                return
+            if configured_host:
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"Cloud sandbox backend '{backend}' with profile egress='proxy_only' cannot route to loopback/unspecified proxy host '{configured_host}'. "
+                    "Configure a routable [sandboxes].proxy_host, [sandboxes].proxy_public_url, or [sandboxes].external_proxy_url.",
+                )
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"Cloud sandbox backend '{backend}' with profile egress='proxy_only' requires a routable proxy endpoint so provider firewall rules can restrict egress to the proxy. "
+                "Configure [sandboxes].proxy_host (with optional proxy_port), [sandboxes].proxy_public_url, or [sandboxes].external_proxy_url (or set [sandboxes].egress_enforced = true / use egress='allow_all').",
+            )
+
+    has_ext_proxy = bool(external_proxy_url)
     if not enforced and not (egress == "proxy_only" and has_ext_proxy):
         raise SandboxError(
             "PROVIDER_ERROR",
@@ -497,10 +543,10 @@ def _build_merged_remote_env(
         env[str(k)] = str(v)
     if hooks is not None:
         env.update(hooks.container_env)
-    ext_proxy = str(cfg.get("external_proxy_url") or "").strip()
-    if ext_proxy:
+    effective_proxy = resolve_effective_external_proxy_url(cfg, profile_cfg, hooks)
+    if effective_proxy:
         for pk in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-            env[pk] = ext_proxy
+            env[pk] = effective_proxy
     for k, v in (extra_env or {}).items():
         env[str(k)] = str(v)
     for cred in profile_cfg.get("credentials") or []:
@@ -571,6 +617,7 @@ class _BaseRemoteSandbox:
         self._readonly = readonly_set
         self.current_lease = lease
         self._hooks = hooks
+        self._hooks_attached_monotonic = time.monotonic()
         self.agent_name = lease.agent_name
         self.thread_key = lease.thread_key
         self.profile_name = lease.profile_name
@@ -1153,6 +1200,81 @@ class CloudSandboxProvider:
             hdrs["x-ms-apikey"] = self._api_key
         return hdrs
 
+    def _compute_desired_network_policy(self, profile_cfg: dict[str, Any]) -> tuple[str | None, list[str]]:
+        if self.backend_name not in ("daytona", "e2b"):
+            return None, []
+        egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+        if egress == "allow_all":
+            return None, []
+        if egress == "deny_all":
+            return compute_network_policy_hash(self.backend_name, egress, [], ["0.0.0.0/0"]), []
+        if egress == "proxy_only":
+            hosts = get_configured_cloud_firewall_hosts(self._cfg, profile_cfg)
+            if hosts:
+                resolver = getattr(self, "_proxy_host_resolver", None)
+                max_cidrs = DAYTONA_MAX_NETWORK_ALLOW_LIST_ENTRIES if self.backend_name == "daytona" else None
+                cidrs = resolve_proxy_ipv4_cidrs_for_hosts(hosts, self.backend_name, max_entries=max_cidrs, resolver=resolver)
+                return compute_network_policy_hash(self.backend_name, egress, cidrs, ["0.0.0.0/0"]), cidrs
+            return compute_network_policy_hash(self.backend_name, egress, [], ["0.0.0.0/0"]), []
+        return None, []
+
+    def _build_remote_create_payload(
+        self,
+        sandbox_id: str,
+        profile_cfg: dict[str, Any],
+        merged_env: dict[str, str],
+        firewall_cidrs: list[str],
+    ) -> tuple[dict[str, Any], bool]:
+        egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+        bound_daytona_lease_token = False
+        payload: dict[str, Any] = {
+            "id": sandbox_id,
+            "image": profile_cfg.get("image") or "python:3.12-slim",
+            "egress": profile_cfg.get("egress", "deny_all"),
+            "allowedHosts": profile_cfg.get("allowed_hosts") or [],
+            "env": merged_env,
+        }
+        if self.backend_name == "e2b":
+            if egress == "deny_all":
+                payload["network"] = {"denyOut": ["0.0.0.0/0"]}
+            elif egress == "proxy_only" and firewall_cidrs:
+                payload["network"] = {"allowOut": firewall_cidrs, "denyOut": ["0.0.0.0/0"]}
+        elif self.backend_name == "daytona":
+            if egress == "deny_all":
+                payload["networkBlockAll"] = True
+            elif egress == "proxy_only" and firewall_cidrs:
+                payload["networkAllowList"] = ",".join(firewall_cidrs)
+                outbound_proxy = merged_env.get("HTTP_PROXY")
+                if outbound_proxy:
+                    has_ext_or_pub = bool(str(self._cfg.get("proxy_public_url") or "").strip()) or bool(
+                        str(self._cfg.get("external_proxy_url") or "").strip()
+                    )
+                    if not outbound_proxy.lower().startswith("https://") or has_ext_or_pub:
+                        payload["outboundProxyUrl"] = outbound_proxy
+                        if "://aorg:aorg_px_" in outbound_proxy:
+                            bound_daytona_lease_token = True
+        return payload, bound_daytona_lease_token
+
+    def _build_create_failure_error(self, status_code: int, response_body: str, egress: str) -> SandboxError:
+        detail = extract_provider_error_message(response_body)
+        suffix = f": {detail}" if detail else ""
+        low = detail.lower()
+        if (
+            self.backend_name == "daytona"
+            and egress.strip().lower() != "allow_all"
+            and (status_code in (400, 403) or "network access is restricted" in low or "cannot be overridden" in low)
+        ):
+            return SandboxError(
+                "PROVIDER_ERROR",
+                f"Daytona rejected sandbox creation with egress='{egress}' (HTTP {status_code}){suffix}. "
+                "Your Daytona organization tier may restrict sandbox-level network allow-lists or overrides (Daytona Tier 3/4 is required for custom networkAllowList/domainAllowList). "
+                "Use a Daytona tier that permits sandbox network overrides, or configure egress='allow_all'.",
+            )
+        return SandboxError(
+            "PROVIDER_ERROR",
+            f"Failed to create {self.backend_name} sandbox (HTTP {status_code}){suffix}",
+        )
+
     def _resolve_aca_workdir(self, profile_cfg: dict[str, Any]) -> str:
         raw = str(profile_cfg.get("workdir") or "").strip()
         if not raw or raw == "/workspace":
@@ -1417,6 +1539,58 @@ class CloudSandboxProvider:
             profile_cfg = self._normalize_aca_profile(profile_cfg)
         _validate_cloud_egress(self.backend_name, self._cfg, profile_cfg)
         existing = self._lease_store.load(agent_name, thread_key)
+        profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
+        runtime_policy_hash = compute_runtime_policy_hash(profile_cfg)
+        requested_egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+        network_policy_hash, firewall_cidrs = self._compute_desired_network_policy(profile_cfg)
+        if (
+            self.backend_name in ("daytona", "e2b")
+            and existing is not None
+            and requested_egress in ("deny_all", "proxy_only")
+            and (
+                existing.profile_hash != profile_hash
+                or existing.metadata.get("networkPolicyHash") != network_policy_hash
+            )
+        ):
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"Existing {self.backend_name} sandbox '{existing.sandbox_id}' does not match the requested profile/network policy under egress='{requested_egress}'. "
+                "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.",
+            )
+
+        is_daytona_token_bound = (
+            self.backend_name == "daytona"
+            and existing is not None
+            and str(existing.metadata.get("daytonaProxyTokenBound") or "").lower() == "true"
+        )
+        if is_daytona_token_bound:
+            assert existing is not None
+            active_sbx = self._active.get((agent_name, thread_key))
+            if (
+                active_sbx is not None
+                and active_sbx._hooks is not None
+                and active_sbx.sandbox_id == existing.sandbox_id
+                and active_sbx.current_lease.profile_hash == profile_hash
+                and active_sbx.current_lease.metadata.get("networkPolicyHash") == network_policy_hash
+                and active_sbx.current_lease.metadata.get("runtimePolicyHash") == runtime_policy_hash
+            ):
+                needs_id = has_cloud_identity(profile_cfg)
+                id_fresh = not needs_id
+                if needs_id:
+                    cid = profile_cfg.get("cloud_identity") or {}
+                    ttl_sec = max(60, int(cid.get("token_ttl_sec") or 600))
+                    max_reuse_sec = max(10, ttl_sec - 60)
+                    id_fresh = (time.monotonic() - active_sbx._hooks_attached_monotonic) < max_reuse_sec
+                if id_fresh:
+                    active_sbx.current_lease.last_active_utc = utc_now_iso()
+                    self._lease_store.save(active_sbx.current_lease)
+                    return active_sbx, active_sbx.current_lease, False, False
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"Existing Daytona sandbox '{existing.sandbox_id}' was created with an immutable outboundProxyUrl lease token whose runtime policy, live hook state, or identity TTL can no longer be reused safely. "
+                "Destroy and recreate the sandbox lease so Daytona receives a fresh outboundProxyUrl.",
+            )
+
         now = utc_now_iso()
         sandbox_id = existing.sandbox_id if existing else compute_sandbox_id(self.backend_name, agent_name, thread_key, self._org_scope)
         created = existing is None
@@ -1428,6 +1602,7 @@ class CloudSandboxProvider:
         try:
             merged_env = _build_merged_remote_env(profile_cfg, self._cfg, hooks, None)
             resolved_namespace = self._resolve_k8s_namespace()
+            bound_daytona_lease_token = False
             if self.backend_name == "k8s_agent_sandbox":
                 claim = sandbox_id.lower()
                 tpl = str(profile_cfg.get("k8s_template") or "").strip() or self._template
@@ -1471,13 +1646,16 @@ class CloudSandboxProvider:
                     ready_claim = k8s.wait_for_sandbox_claim_ready(resolved_namespace, self._k8s_api_version, claim, timeout_sec=self._k8s_wait_timeout)
                     resolved_sandbox, resolved_pod = k8s.resolve_claim_to_pod(resolved_namespace, self._k8s_api_version, claim, ready_claim=ready_claim)
             elif self.backend_name in ("daytona", "e2b") and created:
-                resp = _http_json("POST", f"{self._endpoint.rstrip('/')}/sandboxes", {
-                    "id": sandbox_id,
-                    "image": profile_cfg.get("image") or "python:3.12-slim",
-                    "egress": profile_cfg.get("egress", "deny_all"),
-                    "allowedHosts": profile_cfg.get("allowed_hosts") or [],
-                    "env": merged_env,
-                }, self._headers())
+                create_payload, bound_daytona_lease_token = self._build_remote_create_payload(sandbox_id, profile_cfg, merged_env, firewall_cidrs)
+                try:
+                    resp = _http_json("POST", f"{self._endpoint.rstrip('/')}/sandboxes", create_payload, self._headers())
+                except HTTPError as err:
+                    body_text = ""
+                    try:
+                        body_text = err.read().decode("utf-8", errors="replace")
+                    except Exception:
+                        pass
+                    raise self._build_create_failure_error(err.code, body_text, str(profile_cfg.get("egress", "deny_all"))) from err
                 if isinstance(resp.get("id"), str) and resp["id"]:
                     sandbox_id = resp["id"]
             elif self.backend_name == "aca_sandbox" and not self._endpoint:
@@ -1489,9 +1667,14 @@ class CloudSandboxProvider:
                     readonly_set.update(json.loads(existing.metadata["readonlyPaths"]))
                 except Exception:
                     pass
-            meta: dict[str, str] = {}
+            meta: dict[str, str] = dict(existing.metadata) if existing and existing.metadata else {}
             if self.backend_name == "k8s_agent_sandbox":
                 meta.update({"claimName": sandbox_id.lower(), "sandboxName": str(resolved_sandbox), "podName": str(resolved_pod), "namespace": resolved_namespace})
+            if network_policy_hash:
+                meta["networkPolicyHash"] = network_policy_hash
+            meta["runtimePolicyHash"] = runtime_policy_hash
+            if bound_daytona_lease_token:
+                meta["daytonaProxyTokenBound"] = "true"
 
             lease = SandboxLeaseRef(
                 agent_name=agent_name, thread_key=thread_key, profile_name=profile_name,
@@ -1508,6 +1691,13 @@ class CloudSandboxProvider:
                 if self.backend_name == "k8s_agent_sandbox"
                 else AcaOrRemoteSandbox(self, profile_cfg, readonly_set, lease, hooks)
             )
+            if hooks is not None and hooks.proxy_ca_pem and self.backend_name in ("k8s_agent_sandbox", "daytona", "e2b"):
+                ca_res = sbx.exec(build_provision_proxy_ca_cmd(hooks.proxy_ca_pem), timeout_sec=30)
+                if ca_res.exit_code != 0:
+                    raise SandboxError(
+                        "PROVIDER_ERROR",
+                        f"Failed to provision proxy CA bundle in {self.backend_name} sandbox: {ca_res.stderr}",
+                    )
             if created and profile_cfg.get("seed_files"):
                 _apply_seed_files_to_remote(sbx, self._base_dir, self._file_store, profile_cfg, readonly_set)
                 if readonly_set:
