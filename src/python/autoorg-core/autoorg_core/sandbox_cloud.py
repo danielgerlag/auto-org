@@ -901,7 +901,7 @@ class CloudSandboxProvider:
         explicit_ns = str(sandboxes_cfg.get("namespace") or "").strip()
         env_ns = os.environ.get("AORG_K8S_NAMESPACE", "").strip()
         self._configured_namespace: str | None = explicit_ns or env_ns or None
-        self._template = str(sandboxes_cfg.get("template") or "aorg-agent-sandbox")
+        self._template = str(sandboxes_cfg.get("template") or "").strip() or "aorg-agent-sandbox"
         self._k8s_api_version = str(sandboxes_cfg.get("api_version") or "extensions.agents.x-k8s.io/v1beta1")
         self._k8s_container: str | None = str(sandboxes_cfg.get("container") or "").strip() or None
         raw_wait = sandboxes_cfg.get("wait_timeout_sec")
@@ -1001,11 +1001,16 @@ class CloudSandboxProvider:
             resolved_namespace = self._resolve_k8s_namespace()
             if self.backend_name == "k8s_agent_sandbox":
                 claim = sandbox_id.lower()
-                tpl = str(profile_cfg.get("k8s_template") or self._template)
+                tpl = str(profile_cfg.get("k8s_template") or "").strip() or self._template
+                warm_pool = (
+                    str(profile_cfg.get("k8s_warm_pool") or "").strip()
+                    or str(self._cfg.get("warm_pool") or "").strip()
+                    or tpl
+                )
                 if self._api_endpoint:
                     hdrs = {"Authorization": f"Bearer {self._api_token}"} if self._api_token else {}
                     resp = _http_json("POST", f"{self._api_endpoint.rstrip('/')}/sandboxes/claims", {
-                        "claimName": claim, "namespace": resolved_namespace, "template": tpl,
+                        "claimName": claim, "namespace": resolved_namespace, "template": tpl, "warmPool": warm_pool,
                         "agentName": agent_name, "threadKey": thread_key,
                         "egress": profile_cfg.get("egress", "deny_all"),
                         "allowedHosts": profile_cfg.get("allowed_hosts") or [],
@@ -1015,7 +1020,6 @@ class CloudSandboxProvider:
                 else:
                     k8s = self._get_or_create_k8s_client()
                     resolved_namespace = self._resolve_k8s_namespace(k8s)
-                    warm_pool = str(self._cfg.get("warm_pool") or tpl)
                     claim_spec = (
                         {"sandboxTemplateRef": {"name": tpl}}
                         if self._k8s_api_version.lower().endswith("/v1alpha1")
