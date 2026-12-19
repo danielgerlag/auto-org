@@ -43,7 +43,7 @@ jobs:
           dotnet build src/core/AutoOrg.Cli/AutoOrg.Cli.csproj
           pip install -e "src/python/autoorg-core[dev]"
           (cd src/python/autoorg-core && pytest -v)
-          pip install -e "src/langgraph[dev,deepagents,sqlite,otel]"
+          pip install -e "src/python/autoorg-core[sandboxes]" -e "src/langgraph[dev,deepagents,sqlite,otel]"
           (cd src/langgraph && pytest -v)
 
   publish-nuget:
