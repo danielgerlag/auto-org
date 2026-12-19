@@ -1024,6 +1024,115 @@ public sealed class E2BSandboxProviderTests
         Assert.Equal("running", (await leaseStore.LoadAsync("agent", "remote-node"))?.State);
     }
 
+    [Fact]
+    public async Task ObsoleteHandleReceiving404_IsRejectedWithoutReplacingActiveSandboxOrLease()
+    {
+        var createCount = 0;
+        var hooksRevoked = new List<string>();
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+            {
+                createCount++;
+                return JsonResponse($$"""{"sandboxID":"sbx-{{createCount}}","envdAccessToken":"tok-{{createCount}}"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes/sbx-1/connect")
+                return new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("gone") };
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+            {
+                var sbxId = Header(captured, "E2b-Sandbox-Id");
+                if (sbxId == "sbx-1")
+                {
+                    using var frame = DecodeRequestFrame(captured.Body);
+                    if (frame.RootElement.GetProperty("process").GetProperty("cmd").GetString() == "/bin/sh")
+                        return new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("gone") };
+                }
+                return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        var hookSeq = 0;
+        var context = new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node",
+            AttachRuntimeHooks: (_, _, _) =>
+            {
+                var id = $"hook-{++hookSeq}";
+                return new SandboxRuntimeHooks(id, new Dictionary<string, string>(), new Dictionary<string, string>(),
+                    () => hooksRevoked.Add(id));
+            });
+        await using var provider = new E2BSandboxProvider(context, http);
+        var profile = new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all");
+
+        var oldAcquired = await provider.AcquireAsync("agent", "thread", profile);
+        Assert.Equal("sbx-1", oldAcquired.Sandbox.SandboxId);
+
+        // AcquireAsync detects sbx-1 is gone on connect and replaces it with sbx-2.
+        var newAcquired = await provider.AcquireAsync("agent", "thread", profile);
+        Assert.Equal("sbx-2", newAcquired.Sandbox.SandboxId);
+
+        // Old handle receives 404 on exec: must be rejected as obsolete without touching sbx-2.
+        var ex = await Assert.ThrowsAsync<SandboxException>(() => oldAcquired.Sandbox.ExecAsync(new SandboxExecRequest("echo stale")));
+        Assert.Contains("obsolete", ex.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(2, createCount);
+        Assert.Equal("sbx-2", (await leaseStore.LoadAsync("agent", "thread"))?.SandboxId);
+        Assert.DoesNotContain("hook-2", hooksRevoked);
+    }
+
+    [Fact]
+    public async Task RetainedHandleAfterIdlePause_ReconnectsSnapshottedSandboxWithoutCreatingReplacement()
+    {
+        var createCount = 0;
+        var connectCount = 0;
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+            {
+                createCount++;
+                return JsonResponse($$"""{"sandboxID":"sbx-paused-{{createCount}}","envdAccessToken":"tok-init"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/sandboxes/sbx-paused-1/pause")
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes/sbx-paused-1/connect")
+            {
+                connectCount++;
+                return JsonResponse("""{"sandboxID":"sbx-paused-1","envdAccessToken":"tok-resumed"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+                return ProcessResponse(
+                    """{"event":{"start":{"pid":1}}}""",
+                    """{"event":{"data":{"stdout":"cmVzdW1lZA=="}}}""",
+                    """{"event":{"end":{"exited":true,"status":"exit status 0"}}}""");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node"), http);
+
+        var acquired = await provider.AcquireAsync("agent", "thread",
+            new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all"));
+        var oldTime = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(30);
+        await leaseStore.SaveAsync(acquired.Lease with { CreatedAtUtc = oldTime, LastActiveUtc = oldTime });
+
+        Assert.Equal(1, await provider.ReapIdleAsync(TimeSpan.FromMinutes(5), snapshotOnIdle: true));
+        Assert.Equal("snapshotted", (await leaseStore.LoadAsync("agent", "thread"))?.State);
+
+        // Next command on the retained handle reconnects the paused sandbox instead of creating a new one.
+        var res = await acquired.Sandbox.ExecAsync(new SandboxExecRequest("echo resumed"));
+        Assert.Equal(0, res.ExitCode);
+        Assert.Equal("resumed", res.Stdout);
+        Assert.Equal(1, createCount);
+        Assert.Equal(1, connectCount);
+        Assert.Equal("sbx-paused-1", acquired.Sandbox.SandboxId);
+        Assert.Equal("running", (await leaseStore.LoadAsync("agent", "thread"))?.State);
+    }
+
     private sealed class ThrowingSaveLeaseStore : ISandboxLeaseStore
     {
         public string BackendDescription => "throwing-test";

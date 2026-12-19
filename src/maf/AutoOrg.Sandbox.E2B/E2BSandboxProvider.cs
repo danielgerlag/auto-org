@@ -168,7 +168,25 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 return;
 
             var activeKey = Key(sandbox.AgentName, sandbox.ThreadKey);
-            _active.TryRemove(activeKey, out _);
+            if (_active.TryGetValue(activeKey, out var currentActive)
+                && (!ReferenceEquals(currentActive, sandbox)
+                    || !string.Equals(currentActive.SandboxId, failedSandboxId, StringComparison.Ordinal)))
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"E2B sandbox handle for '{failedSandboxId}' is obsolete; active sandbox is '{currentActive.SandboxId}'.");
+            }
+
+            var stored = await _ctx.LeaseStore.LoadAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false);
+            if (stored is not null && !string.Equals(stored.SandboxId, failedSandboxId, StringComparison.Ordinal))
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"E2B sandbox handle for '{failedSandboxId}' is obsolete; persisted lease references '{stored.SandboxId}'.");
+            }
+
+            var reconnectSnapshotted = stored is not null
+                && string.Equals(stored.State, "snapshotted", StringComparison.OrdinalIgnoreCase);
+
+            _active.TryRemove(new KeyValuePair<string, E2BSandbox>(activeKey, sandbox));
             sandbox.RevokeHooks();
 
             var network = await BuildNetworkPolicyAsync(profile, _ctx.Binding, ct).ConfigureAwait(false);
@@ -178,13 +196,18 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 ? CloudSandboxHelpers.ComputeNetworkPolicyHash(BackendName, requestedEgress, network.AllowOut, network.DenyOut)
                 : null;
 
-            var (_, newLease, _) = await ProvisionSandboxAsync(
+            var (_, newLease, created) = await ProvisionSandboxAsync(
                 sandbox.AgentName, sandbox.ThreadKey, profile, network, profileHash, networkPolicyHash,
-                existing: null, needsCreate: true, targetSandbox: sandbox, ct).ConfigureAwait(false);
+                existing: reconnectSnapshotted ? stored : null,
+                needsCreate: !reconnectSnapshotted,
+                targetSandbox: sandbox,
+                ct).ConfigureAwait(false);
 
             _active[activeKey] = sandbox;
             RecordAudit("lifecycle", sandbox.AgentName, sandbox.ThreadKey,
-                $"Recovered stale E2B sandbox '{failedSandboxId}' -> '{newLease.SandboxId}'.");
+                !created && reconnectSnapshotted
+                    ? $"Reconnected paused E2B sandbox '{newLease.SandboxId}'."
+                    : $"Recovered stale E2B sandbox '{failedSandboxId}' -> '{newLease.SandboxId}'.");
         }
         finally
         {

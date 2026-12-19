@@ -339,7 +339,25 @@ class E2BSandboxProvider:
         with lock:
             if sandbox.sandbox_id != failed_sandbox_id:
                 return
-            self._active.pop((sandbox.agent_name, sandbox.thread_key), None)
+            active_key = (sandbox.agent_name, sandbox.thread_key)
+            current_active = self._active.get(active_key)
+            if current_active is not None and (current_active is not sandbox or current_active.sandbox_id != failed_sandbox_id):
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"E2B sandbox handle for '{failed_sandbox_id}' is obsolete; active sandbox is '{current_active.sandbox_id}'.",
+                )
+
+            stored = self._lease_store.load(sandbox.agent_name, sandbox.thread_key)
+            if stored is not None and stored.sandbox_id != failed_sandbox_id:
+                raise SandboxError(
+                    "PROVIDER_ERROR",
+                    f"E2B sandbox handle for '{failed_sandbox_id}' is obsolete; persisted lease references '{stored.sandbox_id}'.",
+                )
+
+            reconnect_snapshotted = stored is not None and str(stored.state or "").lower() == "snapshotted"
+
+            if current_active is sandbox:
+                self._active.pop(active_key, None)
             sandbox.revoke_hooks()
 
             network = _network_policy(profile_cfg, self._cfg, resolver=getattr(self, "_proxy_host_resolver", None))
@@ -352,7 +370,7 @@ class E2BSandboxProvider:
                 else None
             )
 
-            _, new_lease, _ = self._provision_sandbox(
+            _, new_lease, created = self._provision_sandbox(
                 sandbox.agent_name,
                 sandbox.thread_key,
                 sandbox.profile_name,
@@ -360,16 +378,18 @@ class E2BSandboxProvider:
                 network,
                 profile_hash,
                 network_policy_hash,
-                existing=None,
-                needs_create=True,
+                existing=stored if reconnect_snapshotted else None,
+                needs_create=not reconnect_snapshotted,
                 target_sandbox=sandbox,
             )
-            self._active[(sandbox.agent_name, sandbox.thread_key)] = sandbox
+            self._active[active_key] = sandbox
             self._record_audit(
                 "lifecycle",
                 sandbox.agent_name,
                 sandbox.thread_key,
-                f"Recovered stale E2B sandbox '{failed_sandbox_id}' -> '{new_lease.sandbox_id}'.",
+                f"Reconnected paused E2B sandbox '{new_lease.sandbox_id}'."
+                if (not created and reconnect_snapshotted)
+                else f"Recovered stale E2B sandbox '{failed_sandbox_id}' -> '{new_lease.sandbox_id}'.",
             )
 
     def _provision_sandbox(

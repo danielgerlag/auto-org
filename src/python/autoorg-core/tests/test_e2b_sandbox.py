@@ -767,3 +767,113 @@ def test_e2b_reap_idle_skips_other_host_nodes_inflight_commands_and_recent_timeo
         assert lease_store.load("Agent", "remote-node").state == "running"
     finally:
         provider.close()
+
+
+def test_e2b_obsolete_handle_receiving_404_is_rejected_without_replacing_active_sandbox() -> None:
+    from autoorg_core.sandbox import SandboxRuntimeHooks
+
+    create_count = 0
+    revoked: list[str] = []
+    hook_seq = 0
+
+    def opener(request, timeout=0):
+        nonlocal create_count
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            create_count += 1
+            return _Response(json.dumps({"sandboxID": f"sbx-{create_count}", "envdAccessToken": f"tok-{create_count}"}).encode())
+        if path == "/v2/sandboxes/sbx-1/connect":
+            raise HTTPError(request.full_url, 404, "gone", None, None)
+        if path == "/process.Process/Start":
+            sbx_id = _headers(request)["e2b-sandbox-id"]
+            cmd = json.loads(request.data[5:].decode())["process"]["cmd"]
+            if sbx_id == "sbx-1" and cmd == "/bin/sh":
+                raise HTTPError(request.full_url, 404, "gone", None, None)
+            return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+        raise AssertionError(path)
+
+    def make_hooks(*_args):
+        nonlocal hook_seq
+        hook_seq += 1
+        hid = f"hook-{hook_seq}"
+        return SandboxRuntimeHooks(hid, {}, {}, lambda hid=hid: revoked.append(hid))
+
+    lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        attach_runtime_hooks=make_hooks,
+        http_open=opener,
+    )
+    try:
+        profile = {"image": "base", "egress": "allow_all"}
+        old_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", profile)
+        assert old_sbx.sandbox_id == "sbx-1"
+
+        new_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", profile)
+        assert new_sbx.sandbox_id == "sbx-2"
+
+        with pytest.raises(SandboxError, match="obsolete"):
+            old_sbx.exec("echo stale")
+        assert create_count == 2
+        assert lease_store.load("Agent", "thread").sandbox_id == "sbx-2"
+        assert "hook-2" not in revoked
+    finally:
+        provider.close()
+
+
+def test_e2b_retained_handle_after_idle_pause_reconnects_snapshotted_sandbox() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    create_count = 0
+    connect_count = 0
+
+    def opener(request, timeout=0):
+        nonlocal create_count, connect_count
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            create_count += 1
+            return _Response(json.dumps({"sandboxID": f"sbx-paused-{create_count}", "envdAccessToken": "tok-init"}).encode())
+        if path == "/sandboxes/sbx-paused-1/pause":
+            return _Response()
+        if path == "/v2/sandboxes/sbx-paused-1/connect":
+            connect_count += 1
+            return _Response(b'{"sandboxID":"sbx-paused-1","envdAccessToken":"tok-resumed"}')
+        if path == "/process.Process/Start":
+            return _Response(_start_response(
+                {"start": {"pid": 1}},
+                {"data": {"stdout": base64.b64encode(b"resumed").decode()}},
+                {"end": {"exited": True, "status": "exit status 0"}},
+                terminal={},
+            ))
+        raise AssertionError(path)
+
+    lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        http_open=opener,
+    )
+    try:
+        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+        lease.created_at_utc = old_iso
+        lease.last_active_utc = old_iso
+        lease_store.save(lease)
+
+        assert provider.reap_idle(300.0, snapshot_on_idle=True) == 1
+        assert lease_store.load("Agent", "thread").state == "snapshotted"
+
+        res = sbx.exec("echo resumed")
+        assert res.exit_code == 0
+        assert res.stdout == "resumed"
+        assert create_count == 1
+        assert connect_count == 1
+        assert sbx.sandbox_id == "sbx-paused-1"
+        assert lease_store.load("Agent", "thread").state == "running"
+    finally:
+        provider.close()
