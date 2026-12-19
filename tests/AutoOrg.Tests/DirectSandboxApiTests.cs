@@ -50,6 +50,7 @@ public sealed class DirectSandboxApiTests
         var committedTags = new ConcurrentBag<string>();
         var capturedStdin = new ConcurrentBag<byte[]>();
         var createdNetworks = new ConcurrentBag<string>();
+        var containerCreatePayloads = new ConcurrentBag<JsonElement>();
         var deletedContainers = new ConcurrentBag<string>();
         var deletedVolumes = new ConcurrentBag<string>();
         var images = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
@@ -156,6 +157,7 @@ public sealed class DirectSandboxApiTests
                                 var qs = ParseQuery(query);
                                 var name = qs.GetValueOrDefault("name", "c1");
                                 using var doc = JsonDocument.Parse(body);
+                                containerCreatePayloads.Add(doc.RootElement.Clone());
                                 var img = doc.RootElement.GetProperty("Image").GetString()!;
                                 if (!images.ContainsKey(img))
                                 {
@@ -212,7 +214,13 @@ public sealed class DirectSandboxApiTests
                             else if (method == "GET" && path.StartsWith("/networks/"))
                             {
                                 var net = Uri.UnescapeDataString(path["/networks/".Length..]);
-                                if (networks.ContainsKey(net)) await WriteJsonAsync(200, $"{{\"Name\":\"{net}\"}}");
+                                if (networks.ContainsKey(net))
+                                    await WriteJsonAsync(200, JsonSerializer.Serialize(new
+                                    {
+                                        Name = net,
+                                        Internal = true,
+                                        IPAM = new { Config = new[] { new { Gateway = "172.30.0.1" } } }
+                                    }));
                                 else await WriteJsonAsync(404, """{"message":"No such network"}""");
                             }
                             else if (method == "POST" && path == "/networks/create")
@@ -323,6 +331,16 @@ public sealed class DirectSandboxApiTests
             Assert.Contains("python:3.12-alpine", pulledImages);
             Assert.Contains(committedTags, t => t.StartsWith("aorg-sbx-profile:", StringComparison.Ordinal));
             Assert.Contains("aorg-sbx-internal", createdNetworks);
+            var sandboxConfig = Assert.Single(containerCreatePayloads, payload =>
+                payload.TryGetProperty("HostConfig", out var hostConfig)
+                && hostConfig.TryGetProperty("NetworkMode", out var mode)
+                && mode.GetString() == "aorg-sbx-internal");
+            var extraHost = sandboxConfig.GetProperty("HostConfig").GetProperty("ExtraHosts")[0].GetString();
+            Assert.Equal(
+                OperatingSystem.IsLinux()
+                    ? "host.docker.internal:172.30.0.1"
+                    : "host.docker.internal:host-gateway",
+                extraHost);
 
             // Exec stdout + stderr demuxing & exit codes over hijacked Unix socket
             var okRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo hello"));

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import socket
 import struct
+import sys
 import threading
 import tempfile
 from urllib.parse import parse_qs, unquote, urlparse
@@ -77,6 +78,7 @@ def test_docker_engine_client_unix_socket_full_lifecycle(tmp_path: Path) -> None
     committed: list[str] = []
     stdin_chunks: list[bytes] = []
     created_nets: list[str] = []
+    container_create_payloads: list[dict] = []
     deleted_containers: list[str] = []
     deleted_volumes: list[str] = []
     images: set[str] = set()
@@ -143,6 +145,7 @@ def test_docker_engine_client_unix_socket_full_lifecycle(tmp_path: Path) -> None
             elif method == "POST" and path == "/containers/create":
                 name = qs.get("name", "c1")
                 spec = json.loads(body.decode("utf-8"))
+                container_create_payloads.append(spec)
                 if spec["Image"] not in images:
                     _send_json(conn, 404, {"message": "No such image"})
                     return
@@ -181,7 +184,11 @@ def test_docker_engine_client_unix_socket_full_lifecycle(tmp_path: Path) -> None
             elif method == "GET" and path.startswith("/networks/"):
                 net = unquote(path[len("/networks/") :])
                 if net in networks:
-                    _send_json(conn, 200, {"Name": net})
+                    _send_json(
+                        conn,
+                        200,
+                        {"Name": net, "Internal": True, "IPAM": {"Config": [{"Gateway": "172.30.0.1"}]}},
+                    )
                 else:
                     _send_json(conn, 404, {"message": "No such network"})
             elif method == "POST" and path == "/networks/create":
@@ -273,6 +280,16 @@ def test_docker_engine_client_unix_socket_full_lifecycle(tmp_path: Path) -> None
         assert "python:3.12-alpine" in pulled
         assert any(tag.startswith("aorg-sbx-profile:") for tag in committed)
         assert "aorg-sbx-internal" in created_nets
+        sandbox_config = next(
+            p for p in container_create_payloads
+            if p.get("HostConfig", {}).get("NetworkMode") == "aorg-sbx-internal"
+        )
+        expected_host = (
+            "host.docker.internal:172.30.0.1"
+            if sys.platform == "linux"
+            else "host.docker.internal:host-gateway"
+        )
+        assert sandbox_config["HostConfig"]["ExtraHosts"] == [expected_host]
 
         ok = sbx.exec("echo hello")
         assert ok.exit_code == 0 and ok.stdout == "hello-from-py-api\n" and ok.stderr == "warn-py\n"
