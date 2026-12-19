@@ -178,7 +178,7 @@ public static class TlaEmitter
         "WF", "WITH", "WITNESS", "ACTION",
         // Top-level emitter variables & constants
         "Init", "Next", "Spec", "vars", "Ids", "Hashes", "MaxAgentSteps", "MaxMailboxes", "MaxRepeatTicks",
-        "mailboxes", "roleTasks", "escalated", "worldFired", "agentSteps",
+        "mailboxes", "stashed", "roleTasks", "escalated", "worldFired", "agentSteps", "SuspensionLimitExceeded",
         "correlationCostCents", "correlationTokens", "stepParity", "suspended", "tunables", "TunableSpace",
         "Fairness", "PendingMessages", "PendingCount", "DropTicks", "DropTickSet", "MailboxLimitExceeded", "ApplyOutbox",
         "EmptyMailboxes", "EmptyOutbox", "AddMailboxes", "SuspendedCount", "pendingCount",
@@ -417,7 +417,8 @@ public static class TlaEmitter
         VType ParamType,
         HashSet<string> StateFields,
         IReadOnlyDictionary<string, VType> StateTypes,
-        bool CanYield);
+        bool CanYield,
+        string? Channel);
 
     /// <summary>
     /// The symbolic state along one path through a turn (TLA+ LET names). <c>Mb</c>/<c>Ap</c>/<c>Es</c> have the turn's
@@ -532,6 +533,8 @@ public static class TlaEmitter
         var hashValues = ExtractSetValues(verify, "Hash", ["\"H1\"", "\"H2\""]);
 
         bool hasReentrant = spec.Actors.Any(a => a.IsReentrant || a.Handlers.Any(h => h.IsReentrant));
+        bool hasStash = spec.Actors.SelectMany(a => a.Handlers).Any(h => StaticAnalyzer.FlattenStmts(h.Body).Any(s => s is StashUntilStmt));
+        string pending = hasStash ? "PendingCount(mailboxes (+) stashed)" : "PendingCount(mailboxes)";
         // Every step flips `stepParity`, so a step that leaves the org state unchanged (e.g. a handler that consumes a
         // message and re-emits an identical one) still counts as its fairness class being taken, as in the BFS checker.
         bool useStepParity = verify.Temporals.Count > 0;
@@ -603,12 +606,13 @@ public static class TlaEmitter
             headerSb.AppendLine(hasTicks
                 ? $"DropTicks(B, d, k, t) == [B EXCEPT !.{TickChannelField} = [_ao_m \\in {{_ao_x \\in DOMAIN @ : ~(_ao_x.dst = d /\\ _ao_x.key = k /\\ _ao_x.type = t)}} |-> @[_ao_m]]]"
                 : "DropTicks(B, d, k, t) == B");
+            if (hasReentrant || hasStash)
+                headerSb.AppendLine("AddMailboxes(M1, M2) == [" + string.Join(", ", channels.Select(c => $"{c.FieldName} |-> _ao_BagAdd(M1.{c.FieldName}, M2.{c.FieldName})")) + "]");
             if (hasReentrant)
             {
                 headerSb.AppendLine(hasTicks
                     ? $"DropTickSet(B, d, k, ts) == [B EXCEPT !.{TickChannelField} = [_ao_m \\in {{_ao_x \\in DOMAIN @ : ~(_ao_x.dst = d /\\ _ao_x.key = k /\\ _ao_x.type \\in ts)}} |-> @[_ao_m]]]"
                     : "DropTickSet(B, d, k, ts) == B");
-                headerSb.AppendLine("AddMailboxes(M1, M2) == [" + string.Join(", ", channels.Select(c => $"{c.FieldName} |-> _ao_BagAdd(M1.{c.FieldName}, M2.{c.FieldName})")) + "]");
                 headerSb.AppendLine("EmptyOutbox == [mb |-> EmptyMailboxes, drops |-> {}, ap |-> _ao_EmptyBag, esc |-> FALSE, pc |-> 0]");
                 headerSb.AppendLine("ApplyOutbox(w, d, k, ob) ==");
                 headerSb.AppendLine("  [mb |-> AddMailboxes(DropTickSet(w.mb, d, k, ob.drops), ob.mb),");
@@ -642,12 +646,20 @@ public static class TlaEmitter
             }
             headerSb.AppendLine();
         }
+        if (hasStash)
+        {
+            headerSb.AppendLine(@"_ao_StashPart(B, d, k, release) == [m \in {x \in DOMAIN B : (x.dst = d /\ x.key = k) = release} |-> B[m]]");
+            headerSb.AppendLine("_ao_SelectStash(B, d, k, release) == " + (snowcatTyped
+                ? "[" + string.Join(", ", channels.Select(c => $"{c.FieldName} |-> _ao_StashPart(B.{c.FieldName}, d, k, release)")) + "]"
+                : "_ao_StashPart(B, d, k, release)"));
+        }
         floatEnc.EmitHelpers(headerSb);
 
         var vars = new List<string> { "mailboxes", "roleTasks", "escalated", "worldFired", "agentSteps", "correlationCostCents", "correlationTokens" };
         if (snowcatTyped) vars.Add("pendingCount");
         if (hasTunables) vars.Add("tunables");
         if (hasReentrant) vars.Add("suspended");
+        if (hasStash) vars.Add("stashed");
         if (useStepParity) vars.Add("stepParity");
         if (TracksContractViolations(spec)) vars.Add(ContractViolationVar);
         foreach (var a in spec.Actors)
@@ -786,7 +798,7 @@ public static class TlaEmitter
 
                 sb.AppendLine($"{stepName} ==");
                 sb.AppendLine($"  /\\ worldFired[{groupId}] < {maxWorldPerKey}");
-                sb.AppendLine(snowcatTyped ? "  /\\ pendingCount < MaxMailboxes" : "  /\\ PendingCount(mailboxes) < MaxMailboxes");
+                sb.AppendLine(snowcatTyped ? "  /\\ pendingCount < MaxMailboxes" : $"  /\\ {pending} < MaxMailboxes");
                 sb.AppendLine($"  /\\ worldFired' = [worldFired EXCEPT ![{groupId}] = @ + 1]");
                 var worldEnvMsg = MsgEnvelope(Quote(we.ExternalName), Quote(we.TargetActor), Quote(we.MsgType), keyExpr, payloadStr, snowcatTyped);
                 sb.AppendLine($"  /\\ mailboxes' = {AddToMailbox("mailboxes", snowcatTyped ? MsgChannelField(we.MsgType) : null, [worldEnvMsg], snowcatTyped)}");
@@ -843,7 +855,7 @@ public static class TlaEmitter
                 string RenderHandlerForChannel(string? chField, VType paramType, string outerIndent)
                 {
                     var turn = new TurnInfo(a, hi, h.ParamName, paramType, stateFieldSet, stateTypes,
-                        hasReentrant && (a.IsReentrant || h.IsReentrant));
+                        hasReentrant && (a.IsReentrant || h.IsReentrant), chField);
                     var hsb = new StringBuilder();
                     var mbDomain = chField is not null ? $"mailboxes.{chField}" : "mailboxes";
                     hsb.AppendLine($"{outerIndent}\\E _ao_msg \\in DOMAIN {mbDomain} :");
@@ -1036,6 +1048,7 @@ public static class TlaEmitter
             {
                 sb.AppendLine($"  \\E _ao_s \\in suspended.y{rs.YieldId} :");
                 sb.AppendLine("    /\\ LET _ao_key == _ao_s.key");
+                if (hasStash) sb.AppendLine("           _ao_msg == _ao_s.envelope");
                 sb.AppendLine($"           {paramAlias} == _ao_s.payload");
                 sb.AppendLine($"           _ao_fresh == ActorAt_{actorName}(_ao_key)");
                 sb.AppendLine($"           _ao_st0 == {rebased}");
@@ -1051,6 +1064,7 @@ public static class TlaEmitter
                 sb.AppendLine($"    /\\ _ao_s.hid = {turn.HandlerIdx}");
                 sb.AppendLine($"    /\\ _ao_s.yid = {rs.YieldId}");
                 sb.AppendLine("    /\\ LET _ao_key == _ao_s.key");
+                if (hasStash) sb.AppendLine("           _ao_msg == _ao_s.envelope");
                 sb.AppendLine($"           {paramAlias} == _ao_s.payload");
                 sb.AppendLine($"           _ao_fresh == ActorAt_{actorName}(_ao_key)");
                 sb.AppendLine($"           _ao_st0 == {rebased}");
@@ -1381,7 +1395,7 @@ public static class TlaEmitter
                         {
                             branches.Add(
                                 $"(/\\ _ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
-                                "            /\\ PendingCount(mailboxes) < MaxMailboxes\n" +
+                                $"            /\\ {pending} < MaxMailboxes\n" +
                                 "            /\\ roleTasks' = roleTasks (-) SetToBag({_ao_pa})\n" +
                                 $"            /\\ mailboxes' = {AddToBag("mailboxes", [$"[src |-> _ao_pa.role, dst |-> _ao_pa.actor, type |-> {Quote(rt.Name)}, key |-> _ao_pa.key, payload |-> {payloadRec}]"])}\n" +
                                 $"            {FormatUnchanged("roleTasks", "mailboxes")})");
@@ -1424,7 +1438,7 @@ public static class TlaEmitter
                         {
                             branches.Add(
                                 $"(/\\ {nonEscGuard}_ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
-                                "            /\\ PendingCount(mailboxes) < MaxMailboxes\n" +
+                                $"            /\\ {pending} < MaxMailboxes\n" +
                                 "            /\\ roleTasks' = roleTasks (-) SetToBag({_ao_pa})\n" +
                                 $"            /\\ mailboxes' = {AddToBag("mailboxes", [$"[src |-> {Quote(OrgStepKernel.RoleTaskTimeoutSender)}, dst |-> _ao_pa.actor, type |-> {Quote(timeoutMsgType)}, key |-> _ao_pa.key, payload |-> {tpRec}]"])}\n" +
                                 $"            {FormatUnchanged("roleTasks", "mailboxes")})");
@@ -1463,6 +1477,7 @@ public static class TlaEmitter
         sb.AppendLine(@"\* --- Specification (Init / Next / Fairness) ---");
         sb.AppendLine("Init ==");
         sb.AppendLine(snowcatTyped ? "  /\\ mailboxes = EmptyMailboxes" : "  /\\ mailboxes = EmptyBag");
+        if (hasStash) sb.AppendLine(snowcatTyped ? "  /\\ stashed = EmptyMailboxes" : "  /\\ stashed = EmptyBag");
         sb.AppendLine(snowcatTyped ? "  /\\ roleTasks = _ao_EmptyBag" : "  /\\ roleTasks = EmptyBag");
         sb.AppendLine("  /\\ escalated = {}");
         sb.AppendLine($"  /\\ worldFired = [_ao_g \\in 1..{worldGroupCount} |-> 0]");
@@ -1505,7 +1520,12 @@ public static class TlaEmitter
         // An actor turn, timer, reminder, resume or agent emit that overflows the mailbox fails like the BFS checker's
         // MailboxLimitExceeded (world inputs and approvals are throttled instead, so they never overflow).
         sb.AppendLine("Inv_MailboxLimitExceeded ==");
-        sb.AppendLine(snowcatTyped ? "  pendingCount <= MaxMailboxes" : "  PendingCount(mailboxes) <= MaxMailboxes");
+        sb.AppendLine(snowcatTyped ? "  pendingCount <= MaxMailboxes" : $"  {pending} <= MaxMailboxes");
+        if (hasReentrant)
+        {
+            var count = snowcatTyped && env.ResumeSpecs.Count > 0 ? "SuspendedCount(suspended)" : "Cardinality(suspended)";
+            sb.AppendLine($"Inv_SuspensionLimitExceeded == {count} <= {OrgModelChecker.IntBound(verify, "MaxSuspendedTurns", VerificationDefaults.MaxSuspendedTurns)}");
+        }
         sb.AppendLine();
         if (TracksContractViolations(spec))
         {
@@ -1561,7 +1581,7 @@ public static class TlaEmitter
 
             string SnowcatTypeForVar(string v)
             {
-                if (v == "mailboxes") return mailboxesSnowcatType;
+                if (v is "mailboxes" or "stashed") return mailboxesSnowcatType;
                 if (v is "agentSteps" or "correlationCostCents" or "correlationTokens" or "stepParity" or "pendingCount") return "Int";
                 if (v == ContractViolationVar) return "Str";
                 if (v == "worldFired") return "Int -> Int";
@@ -1590,6 +1610,8 @@ public static class TlaEmitter
                             "irr: Int",
                             $"ob: {outboxSnowcatType}"
                         };
+                        if (hasStash)
+                            elemFields.Add($"envelope: [src: Str, dst: Str, type: Str, key: Str, turn: Int, toolCalls: Int, payload: {SnowcatVType(rs.Turn.ParamType, floatEnc.UsePairs)}]");
                         if (rs.CapturedExternArgNames.Count > 0)
                             elemFields.Add($"eargs: {SnowcatRecType(rs.CapturedExternArgNames, k => rs.ExternArgTypes.GetValueOrDefault(k, VType.Str), floatEnc.UsePairs)}");
                         return $"y{rs.YieldId}: Set([{string.Join(", ", elemFields)}])";
@@ -1631,6 +1653,8 @@ public static class TlaEmitter
         var sb = new StringBuilder();
         sb.AppendLine("SPECIFICATION Spec");
         sb.AppendLine("INVARIANT Inv_MailboxLimitExceeded");
+        if (spec.Actors.Any(a => a.IsReentrant || a.Handlers.Any(h => h.IsReentrant)))
+            sb.AppendLine("INVARIANT Inv_SuspensionLimitExceeded");
         if (TracksContractViolations(spec)) sb.AppendLine("INVARIANT Inv_ContractViolation");
         foreach (var inv in verify.Invariants)
             sb.AppendLine($"INVARIANT Inv_{SafeId(inv.Name)}");
@@ -1755,13 +1779,25 @@ public static class TlaEmitter
     {
         var actorVar = $"actor_{t.Actor.Name}";
         var mod = new List<string> { actorVar, "mailboxes", "roleTasks", "escalated" };
+        var mailbox = p.Mb;
+        bool hasStash = env.AllVars.Contains("stashed");
+        if (hasStash)
+        {
+            var released = $"_ao_SelectStash(stashed, {Quote(t.Actor.Name)}, _ao_key, TRUE)";
+            mailbox = env.SnowcatTyped ? $"AddMailboxes({mailbox}, {released})" : $"({mailbox} (+) {released})";
+        }
         var items = new List<string>
         {
             $"{actorVar}' = (_ao_key :> {p.St}) @@ {actorVar}",
-            $"mailboxes' = {p.Mb}",
+            $"mailboxes' = {mailbox}",
             $"roleTasks' = {p.Ap}",
             $"escalated' = {p.Es}"
         };
+        if (hasStash)
+        {
+            mod.Add("stashed");
+            items.Add($"stashed' = _ao_SelectStash(stashed, {Quote(t.Actor.Name)}, _ao_key, FALSE)");
+        }
         if (p.Pc is not null)
         {
             items.Add($"pendingCount' = {p.Pc}");
@@ -1781,14 +1817,19 @@ public static class TlaEmitter
     }
 
     /// <summary>A failed `require` ends the turn as GuardBlocked: the outbox is discarded, pre-commit spend stays charged.</summary>
-    private static string RenderBlocked(EmitEnv env, TurnInfo t, TurnPath p, string indent)
+    private static string RenderBlocked(EmitEnv env, TurnInfo t, TurnPath p, string indent, bool stash = false)
     {
         var actorVar = $"actor_{t.Actor.Name}";
         var mod = new List<string> { actorVar, "mailboxes" };
         var items = new List<string> { $"{actorVar}' = EnsureInst_{t.Actor.Name}(_ao_key)", $"mailboxes' = {p.BaseMb}" };
+        if (stash)
+        {
+            mod.Add("stashed");
+            items.Add($"stashed' = {AddToMailbox("stashed", t.Channel, ["_ao_msg"], env.SnowcatTyped)}");
+        }
         if (p.BasePc is not null)
         {
-            items.Add($"pendingCount' = {p.BasePc}");
+            items.Add($"pendingCount' = {p.BasePc}" + (stash ? " + 1" : ""));
             mod.Add("pendingCount");
         }
         if (p.Su is not null)
@@ -1805,7 +1846,7 @@ public static class TlaEmitter
     }
 
     /// <summary>
-    /// The turn parks at a pre-commit effect (BFS: while fewer than two turns are suspended). Nothing is committed: the
+    /// The turn parks at a pre-commit effect. Nothing is committed: the
     /// record carries the draft writes and set additions <see cref="OrgStepKernel.TurnSession.RebaseState"/> re-applies,
     /// the staged outbox and the irreversible spend it owes. The pre-commit spend so far plus the pending call's is charged now.
     /// </summary>
@@ -1816,7 +1857,7 @@ public static class TlaEmitter
         var localTypes = p.LocalTypes.RemoveRange(p.LocalTypes.Keys.Where(k => k != t.ParamName && !captured.Contains(k)));
         var extArgTypeMap = externArgNames.Zip(externArgTypes).ToImmutableDictionary(x => x.First, x => x.Second, StringComparer.Ordinal);
         var remaining = stmts.Skip(index + 1).ToList();
-        // Equivalent continuations share a yield point, but two copies can be parked there at once.
+        // Equivalent continuations share a yield point, but several copies can be parked there at once.
         var dirtyLocals = p.DirtyLocals.Intersect(captured);
         var existing = env.ResumeSpecs.FirstOrDefault(rs =>
             rs.Turn == t && ReferenceEquals(rs.YieldStmt, stmts[index]) && rs.RemainingStmts.SequenceEqual(remaining, ReferenceEqualityComparer.Instance)
@@ -1845,9 +1886,10 @@ public static class TlaEmitter
         {
             parts.Add("key |-> _ao_key");
         }
-        // Suspensions are sets. With at most two parked turns, the free slot distinguishes identical copies.
+        // A set of N records leaves at least one free slot in 0..N, even after out-of-order resumes.
         var parked = env.SnowcatTyped ? $"{p.Su}.y{yid}" : p.Su;
-        parts.Add($"slot |-> IF (\\E _ao_other \\in {parked} : _ao_other.slot = 0) THEN 1 ELSE 0");
+        parts.Add($"slot |-> CHOOSE _ao_i \\in 0..Cardinality({parked}) : \\A _ao_other \\in {parked} : _ao_other.slot # _ao_i");
+        if (env.AllVars.Contains("stashed")) parts.Add("envelope |-> _ao_msg");
         parts.Add($"payload |-> {p.Aliases[t.ParamName]}");
         parts.Add($"locals |-> {Rec(captured.Select(k => (k, p.Aliases[k])))}");
         parts.Add($"wr |-> {Rec(p.Writes.Where(w => w.Value.Plain).OrderBy(w => w.Key, StringComparer.Ordinal).Select(w => (w.Key, $"{p.St}.{SafeId(w.Key)}")))}");
@@ -1861,7 +1903,6 @@ public static class TlaEmitter
         var mod = new List<string> { actorVar, "mailboxes", "suspended" };
         var items = new List<string>
         {
-            env.SnowcatTyped ? $"SuspendedCount({p.Su}) < 2" : $"Cardinality({p.Su}) < 2",
             env.SnowcatTyped
                 ? $"suspended' = [{p.Su} EXCEPT !.y{yid} = @ \\cup {{[{string.Join(", ", parts)}]}}]"
                 : $"suspended' = {p.Su} \\cup {{[{string.Join(", ", parts)}]}}",
@@ -1912,8 +1953,10 @@ public static class TlaEmitter
             }
 
             case StashUntilStmt su:
-                // Not ready: the message stays pending (no successor), like the BFS checker.
-                return $"{indent}(({RenderExpr(su.Condition, ctx)}) /\\\n{Next(p, indent + "  ")})";
+            {
+                var cond = RenderExpr(su.Condition, ctx);
+                return $"{indent}(\\/ (({cond}) /\\\n{Next(p, indent + "  ")})\n{indent} \\/ (~({cond}) /\\\n{RenderBlocked(env, t, p, indent + "   ", stash: true)}))";
+            }
 
             case AssignStmt a when t.StateFields.Contains(a.TargetField):
             {

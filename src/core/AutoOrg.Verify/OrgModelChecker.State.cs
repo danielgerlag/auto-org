@@ -79,6 +79,7 @@ public static partial class OrgModelChecker
         // ActorName -> Key -> Field -> Value
         public Dictionary<string, Dictionary<string, Instance>> ActorStates { get; init; } = new(StringComparer.Ordinal);
         public List<MsgEnvelope> Mailbox { get; init; } = [];
+        public ImmutableList<(string Key, MsgEnvelope Message)> Stash { get; set; } = [];
         private IReadOnlyDictionary<string, double> _tunables = EmptyTunables;
         /// <summary>Fixed tunable assignment chosen so far on this exploration path (lazily populated on first read).</summary>
         public IReadOnlyDictionary<string, double> Tunables { get => _tunables; set { _tunables = value; _tailRendered = null; } }
@@ -110,7 +111,7 @@ public static partial class OrgModelChecker
         {
             get
             {
-                int n = 0;
+                int n = Stash.Count;
                 foreach (var m in Mailbox) if (m.AgentTurn == 0) n++;
                 return n;
             }
@@ -131,6 +132,7 @@ public static partial class OrgModelChecker
             {
                 ActorStates = actorsCopy,
                 Mailbox = new List<MsgEnvelope>(Mailbox),
+                Stash = Stash,
                 Tunables = Tunables,
                 RoleTasks = RoleTasks,
                 ActiveTimers = ActiveTimers,
@@ -192,6 +194,19 @@ public static partial class OrgModelChecker
                 items.Add(item.ToString());
             }
             AppendSorted(sb, items);
+
+            if (Stash.Count > 0)
+            {
+                sb.Append("|Stash:");
+                items.Clear();
+                foreach (var (key, message) in Stash)
+                {
+                    item.Clear();
+                    AppendString(item, key, map);
+                    items.Add(RenderMessageCore(item, message, map));
+                }
+                AppendSorted(sb, items);
+            }
 
             if (map is null && _tailRendered is not null)
             {

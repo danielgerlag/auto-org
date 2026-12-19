@@ -672,6 +672,96 @@ public sealed class FormalProofSoundnessTests
         AssertBfsAndTlc(cyclicSla, expectedSafe: false);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void StashAfterTool_PreservesTheWaitingBranchAndChargesRetries(bool reentrant)
+    {
+        var source = $$"""
+            org Deferred {
+              msg Go(id: Id)
+              msg Open(id: Id)
+              tool Probe { effect: sandboxed_mutating op ready(id: Id) -> Bool cost_usd: 0.60 }
+              {{(reentrant ? "reentrant " : "")}}actor Worker keyed_by(id: Id) {
+                state { opened: Bool = false done: Bool = false }
+                on g: Go from Ext {
+                  let ok = call Probe.ready(g.id)
+                  stash_until ok
+                  done = true
+                }
+                on o: Open from Ext { opened = true }
+              }
+              verify V {
+                bounds { Id: {"K"} ready: {true, false} MaxWorldInputsPerKey: {1} }
+                world_emit Ext : Go -> Worker
+                temporal Completes: eventually forall w in Worker: w.done
+              }
+            }
+            """;
+        var result = ProofCertifier.Certify(AorgParser.Parse(source), failOnVacuity: true);
+        Assert.Null(result.Certificate);
+        var report = result.FailedModel!.Value.Report;
+        Assert.Equal("TemporalLiveness", report.FailureKind);
+        var last = Assert.IsType<ActorTurnEvent>(report.CounterexampleTrace!.Last().Event);
+        Assert.Equal(TurnOutcome.Stashed, last.Outcome);
+        if (TlcRunner.IsAvailable())
+        {
+            var spec = AorgParser.Parse(source);
+            foreach (bool typed in new[] { false, true })
+            {
+                var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications.Single(), snowcatTyped: typed);
+                Assert.Null(tlc.BackendError);
+                Assert.Equal("Completes", tlc.Counterexample?.AorgProperty);
+            }
+        }
+
+        var retry = source.Replace("stash_until ok", "stash_until opened")
+            .Replace("temporal Completes: eventually forall w in Worker: w.done",
+                "world_emit Ext : Open -> Worker invariant Cheap: always correlation_cost <= 1.00");
+        AssertBfsAndTlc(retry, expectedSafe: false, "Cheap");
+        AssertBfsAndTlc(retry.Replace("1.00", "1.20"), expectedSafe: true);
+    }
+
+    [Fact]
+    public void FourOverlappingTurns_ExposeRaceOrFailClosedAtSuspensionLimit()
+    {
+        const string source = """
+            org Overlap {
+              msg Go(id: Id)
+              tool Probe { effect: sandboxed_mutating op ready(id: Id) -> Bool }
+              reentrant actor Worker keyed_by(id: Id) {
+                state { n: Int = 0 }
+                on g: Go from Ext {
+                  require n == 0
+                  let ok = call Probe.ready(g.id)
+                  n = n + 1
+                }
+              }
+              verify V {
+                bounds { Id: {"K"} MaxWorldInputsPerKey: {4} }
+                world_emit Ext : Go -> Worker
+                invariant AtMostThree: always forall w in Worker: w.n <= 3
+              }
+            }
+            """;
+        AssertBfsAndTlc(source, expectedSafe: false, "AtMostThree");
+        var safe = source.Replace("<= 3", "<= 4");
+        var cert = ProofCertifier.Certify(AorgParser.Parse(safe)).Certificate!;
+        Assert.Equal("4", cert.Bounds.Single().EffectiveLimits!["MaxSuspendedTurns"]);
+        var limited = AorgParser.Parse(safe.Replace("bounds {", "bounds { MaxSuspendedTurns: {2}"));
+        var result = ProofCertifier.Certify(limited);
+        Assert.Null(result.Certificate);
+        Assert.Equal("StateLimitExceeded", result.FailedModel!.Value.Report.FailureKind);
+        Assert.Contains("MaxSuspendedTurns=2", result.FailedModel.Value.Report.ViolatedProperty);
+        if (!TlcRunner.IsAvailable()) return;
+        foreach (bool typed in new[] { false, true })
+        {
+            var tlc = TlcRunner.VerifyOrgSpec(limited, limited.Verifications[0], snowcatTyped: typed);
+            Assert.Null(tlc.BackendError);
+            Assert.Contains("SuspensionLimitExceeded", tlc.ViolatedProperty);
+        }
+    }
+
     [Fact]
     public void MultiWorldEmitStashUntil_PreservesMsgTypeSenderAndLiveness()
     {

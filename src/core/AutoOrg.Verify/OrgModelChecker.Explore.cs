@@ -94,6 +94,7 @@ public static partial class OrgModelChecker
                     ["MaxMailboxes"] = ctx.MaxMailbox.ToString(CultureInfo.InvariantCulture),
                     ["MaxAgentSteps"] = ctx.MaxAgentSteps.ToString(CultureInfo.InvariantCulture),
                     ["MaxRepeatTicks"] = ctx.MaxRepeatTicks.ToString(CultureInfo.InvariantCulture),
+                    ["MaxSuspendedTurns"] = ctx.MaxSuspendedTurns.ToString(CultureInfo.InvariantCulture),
                     [MaxWorldInputsPerKeyBound] = ctx.MaxWorldPerKey.ToString(CultureInfo.InvariantCulture),
                     [MaxAgentEmitsPerActivationBound] = ctx.MaxEmitsPerActivation.ToString(CultureInfo.InvariantCulture),
                     [AgentKeyPinningBound] = ctx.PinAgentKeys.ToString(),

@@ -6,4 +6,5 @@ public static class VerificationDefaults
     public const int MaxMailboxes = 4;
     public const int MaxAgentSteps = 4;
     public const int MaxRepeatTicks = 2;
+    public const int MaxSuspendedTurns = 4;
 }
