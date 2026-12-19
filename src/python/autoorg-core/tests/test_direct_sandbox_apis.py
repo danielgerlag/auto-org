@@ -2440,7 +2440,12 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
     counters = {"seq": 0}
     states: dict[str, str] = {}
     fail_start_ids: set[str] = set()
+    omit_toolbox_url_ids: set[str] = set()
+    toolbox_prefixes: dict[str, str] = {}
     start_calls: list[str] = []
+    deleted_ids: list[str] = []
+    toolbox_fetch_calls: list[str] = []
+    exec_targets: list[str] = []
     starting_polls: dict[str, int] = {}
     stopping_polls: dict[str, int] = {}
     stop_ev = threading.Event()
@@ -2466,8 +2471,14 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
                 counters["seq"] += 1
                 sid = f"day-stop-{counters['seq']}"
                 states[sid] = "started"
+                toolbox_prefixes[sid] = "/toolbox"
                 resp_obj = {"id": sid, "state": "started", "toolboxProxyUrl": f"{base_url}/toolbox"}
-            elif method == "GET" and target.startswith("/sandbox/") and not target.endswith("/toolbox-proxy-url"):
+            elif method == "GET" and target.startswith("/sandbox/") and target.endswith("/toolbox-proxy-url"):
+                sid = target.split("/")[2]
+                toolbox_fetch_calls.append(sid)
+                prefix = toolbox_prefixes.get(sid, "/toolbox")
+                resp_obj = {"url": f"{base_url}{prefix}"}
+            elif method == "GET" and target.startswith("/sandbox/"):
                 sid = target.split("/")[2]
                 st = states.get(sid)
                 if st is None:
@@ -2484,7 +2495,10 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
                         if stopping_polls[sid] >= 2:
                             st = "stopped"
                             states[sid] = st
-                    resp_obj = {"id": sid, "state": st, "toolboxProxyUrl": f"{base_url}/toolbox"}
+                    resp_obj = {"id": sid, "state": st}
+                    if sid not in omit_toolbox_url_ids:
+                        prefix = toolbox_prefixes.get(sid, "/toolbox")
+                        resp_obj["toolboxProxyUrl"] = f"{base_url}{prefix}"
             elif method == "POST" and target.startswith("/sandbox/") and target.endswith("/start"):
                 sid = target.split("/")[2]
                 start_calls.append(sid)
@@ -2494,8 +2508,17 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
                 else:
                     starting_polls[sid] = 0
                     states[sid] = "starting"
-                    resp_obj = {"id": sid, "state": "starting", "toolboxProxyUrl": f"{base_url}/toolbox"}
-            elif method == "POST" and target.startswith("/toolbox/") and target.endswith("/process/execute"):
+                    resp_obj = {"id": sid, "state": "starting"}
+                    if sid not in omit_toolbox_url_ids:
+                        prefix = toolbox_prefixes.get(sid, "/toolbox")
+                        resp_obj["toolboxProxyUrl"] = f"{base_url}{prefix}"
+            elif method == "DELETE" and target.startswith("/sandbox/"):
+                sid = target.split("/")[2]
+                deleted_ids.append(sid)
+                states.pop(sid, None)
+                resp_obj = {}
+            elif method == "POST" and target.endswith("/process/execute"):
+                exec_targets.append(target)
                 sid = target.split("/")[2]
                 if states.get(sid) != "started":
                     status = 400
@@ -2526,6 +2549,7 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
 
     try:
         profile = {"image": "python:3.12-slim", "egress": "allow_all"}
+        deny_profile = {"image": "python:3.12-slim", "egress": "deny_all"}
         cfg = {
             "backend": "daytona",
             "api_url": base_url,
@@ -2539,25 +2563,45 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
             assert sbx1.sandbox_id == "day-stop-1"
             assert sbx1.exec("echo 1").stdout == "ok:day-stop-1"
 
-            # 2. Sandbox stops externally -> next acquire restarts it via POST /sandbox/{id}/start (same sandbox ID, created=False)
+            # 2. Policy mismatch on a stopped sandbox rejects BEFORE calling POST /sandbox/{id}/start
             states["day-stop-1"] = "stopped"
+            with pytest.raises(SandboxError):
+                mgr.acquire("Worker", "th-stop", "p", deny_profile)
+            assert "day-stop-1" not in start_calls
+            assert states["day-stop-1"] == "stopped"
+
+            # 3. Sandbox stops externally and start/poll omit toolboxProxyUrl -> restarts via POST /sandbox/{id}/start and refreshes URL via /toolbox-proxy-url
+            omit_toolbox_url_ids.add("day-stop-1")
+            toolbox_prefixes["day-stop-1"] = "/toolbox-v2"
             sbx2, _, created2, _ = mgr.acquire("Worker", "th-stop", "p", profile)
             assert created2 is False
             assert sbx2.sandbox_id == "day-stop-1"
             assert "day-stop-1" in start_calls
+            assert "day-stop-1" in toolbox_fetch_calls
             assert states["day-stop-1"] == "started"
             assert sbx2.exec("echo 2").stdout == "ok:day-stop-1"
+            assert "/toolbox-v2/day-stop-1/process/execute" in exec_targets
 
-            # 3. Sandbox stops and cannot be started -> acquire treats lease as stale and provisions replacement day-stop-2
+            # 4. Already-starting sandbox whose poll omits toolboxProxyUrl also refreshes via /toolbox-proxy-url
+            starting_polls["day-stop-1"] = 0
+            states["day-stop-1"] = "starting"
+            toolbox_prefixes["day-stop-1"] = "/toolbox-v3"
+            sbx_starting, _, created_starting, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            assert created_starting is False
+            assert sbx_starting.exec("echo 2b").stdout == "ok:day-stop-1"
+            assert "/toolbox-v3/day-stop-1/process/execute" in exec_targets
+
+            # 5. Sandbox stops and cannot be started -> acquire replaces with day-stop-2 and deletes old day-stop-1
             states["day-stop-1"] = "stopped"
             fail_start_ids.add("day-stop-1")
             sbx3, _, created3, _ = mgr.acquire("Worker", "th-stop", "p", profile)
             assert created3 is True
             assert sbx3.sandbox_id == "day-stop-2"
             assert mgr.lease_store.load("Worker", "th-stop").sandbox_id == "day-stop-2"
+            assert "day-stop-1" in deleted_ids
             assert sbx3.exec("echo 3").stdout == "ok:day-stop-2"
 
-            # 4. Sandbox stops mid-turn -> exec hits HTTP 400 "Is the Sandbox started?", restarts day-stop-2, and retries on same sandbox
+            # 6. Sandbox stops mid-turn -> exec hits HTTP 400 "Is the Sandbox started?", restarts day-stop-2, and retries on same sandbox
             states["day-stop-2"] = "stopped"
             res_restarted = sbx3.exec("echo 4")
             assert res_restarted.exit_code == 0
@@ -2565,7 +2609,7 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
             assert sbx3.sandbox_id == "day-stop-2"
             assert "day-stop-2" in start_calls
 
-            # 5. Sandbox stops mid-turn and start fails -> exec replaces with day-stop-3 and retries
+            # 7. Sandbox stops mid-turn and start fails -> exec replaces with day-stop-3, deletes old day-stop-2, and retries
             states["day-stop-2"] = "stopped"
             fail_start_ids.add("day-stop-2")
             res_replaced = sbx3.exec("echo 5")
@@ -2573,8 +2617,9 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
             assert res_replaced.stdout == "ok:day-stop-3"
             assert sbx3.sandbox_id == "day-stop-3"
             assert mgr.lease_store.load("Worker", "th-stop").sandbox_id == "day-stop-3"
+            assert "day-stop-2" in deleted_ids
 
-            # 6. Sandbox in transitional "stopping" state during acquire waits until stopped, then starts day-stop-3
+            # 8. Sandbox in transitional "stopping" state during acquire waits until stopped, then starts day-stop-3
             stopping_polls["day-stop-3"] = 0
             states["day-stop-3"] = "stopping"
             sbx4, _, created4, _ = mgr.acquire("Worker", "th-stop", "p", profile)
