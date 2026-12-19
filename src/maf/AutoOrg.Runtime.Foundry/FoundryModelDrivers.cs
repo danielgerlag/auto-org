@@ -18,12 +18,28 @@ namespace AutoOrg.Runtime.Foundry;
 
 public static class FoundryModelDriver
 {
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DefaultAzureCredential> s_acaCredentials = new(StringComparer.Ordinal);
+
     public static void ValidateAuthentication(OrgRuntimeConfig config) => FoundryAuthentication.ResolveApiKey(config);
 
     public static void Register()
     {
         OrgModelDriverRegistry.Register(new FoundryChatDriverFactory());
         OrgModelDriverRegistry.Register(new CopilotSdkDriverFactory());
+        AzureAcaSandboxProvider.RegisterDefaultTokenAcquirer(AcquireAcaTokenAsync);
+    }
+
+    private static async Task<(string AccessToken, DateTimeOffset ExpiresOnUtc)> AcquireAcaTokenAsync(
+        string scope,
+        string? managedIdentityClientId,
+        CancellationToken ct)
+    {
+        var key = managedIdentityClientId ?? "";
+        var cred = s_acaCredentials.GetOrAdd(key, static cid => string.IsNullOrWhiteSpace(cid)
+            ? new DefaultAzureCredential()
+            : new DefaultAzureCredential(new DefaultAzureCredentialOptions { ManagedIdentityClientId = cid }));
+        var token = await cred.GetTokenAsync(new TokenRequestContext([scope]), ct).ConfigureAwait(false);
+        return (token.Token, token.ExpiresOn.ToUniversalTime());
     }
 }
 

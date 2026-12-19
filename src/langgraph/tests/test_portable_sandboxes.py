@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 from urllib.error import HTTPError
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
@@ -636,3 +637,155 @@ def test_pr152_review_regressions_fail_closed_aba_symlinks_org_scope_gateway_and
             gw_mgr.close()
     finally:
         os.environ.pop(secret_env, None)
+
+
+def test_aca_sandbox_shell_python_files_and_entra_auth_refresh(tmp_path: Path) -> None:
+    """Verifies ACA Dynamic Sessions parity: Shell /executions (2025-02-02-preview), Python /code/execute (2024-02-02-preview), file ops, /mnt/data workdir, and Entra token caching + 401 refresh."""
+    seen_requests: list[tuple[str, str, str | None, bool, bytes]] = []
+    state = {"exec_count": 0}
+
+    class _FakeAca(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def _record(self) -> bytes:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(length) if length > 0 else b""
+            seen_requests.append((self.command, self.path, self.headers.get("Authorization"), "x-ms-apikey" in self.headers, body))
+            return body
+
+        def _send_json(self, code: int, obj: dict) -> None:
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_POST(self):  # noqa: N802
+            body = self._record()
+            if "/executions?" in self.path:
+                state["exec_count"] += 1
+                if self.headers.get("Authorization") == "Bearer entra-tok-1" and state["exec_count"] == 2:
+                    self._send_json(401, {"error": "expired"})
+                    return
+                payload = json.loads(body.decode("utf-8"))
+                cmd = payload["shellCommand"]
+                status = "2" if "fail-me" in cmd else "0"
+                self._send_json(200, {
+                    "identifier": "s",
+                    "status": status,
+                    "result": {"stdout": f"ran:{cmd}", "stderr": "" if status == "0" else "err", "executionTimeInMilliseconds": 6},
+                })
+                return
+            if "/code/execute?" in self.path:
+                self._send_json(200, {"properties": {"status": "Succeeded", "stdout": "py-ok", "stderr": "", "executionTimeInMilliseconds": 9}})
+                return
+            if "/files/upload?" in self.path or "/files?" in self.path:
+                self._send_json(200, {})
+                return
+            self._send_json(404, {})
+
+        def do_GET(self):  # noqa: N802
+            self._record()
+            if "/files/a.txt/content?" in self.path or "/files/content/hello.txt?" in self.path:
+                raw = b"file-bytes"
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            if "/files?" in self.path:
+                if "api-version=2024-02-02-preview" in self.path:
+                    self._send_json(200, {"value": [{"properties": {"filename": "hello.txt", "size": 10}}]})
+                else:
+                    self._send_json(200, {"value": [{"name": "a.txt", "type": "File", "sizeInBytes": 10, "lastModifiedAt": "2026-01-01T00:00:00Z"}]})
+                return
+            self._send_json(404, {})
+
+        def do_DELETE(self):  # noqa: N802
+            self._record()
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    srv = HTTPServer(("127.0.0.1", 0), _FakeAca)
+    endpoint = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    try:
+        # 1. Shell pool (default) + Entra token caching & 401 refresh + 2025-02-02-preview files + /mnt/data default workdir
+        tok_calls = {"n": 0, "scope": None, "cid": None}
+
+        def _fake_acquirer(scope: str, client_id: str | None) -> tuple[str, float]:
+            tok_calls["n"] += 1
+            tok_calls["scope"] = scope
+            tok_calls["cid"] = client_id
+            return f"entra-tok-{tok_calls['n']}", time.time() + 3600.0
+
+        shell_profile = {"egress": "allow_all", "persist_user_toolchains": False, "env": {"MY_ENV": "abc"}}
+        shell_cfg = {
+            "backend": "aca_sandbox",
+            "pool_management_endpoint": endpoint,
+            "managed_identity_client_id": "mi-py-123",
+            "_token_acquirer": _fake_acquirer,
+            "profiles": {"shell": shell_profile},
+        }
+        mgr = AgentSandboxManager(shell_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th1"))
+        try:
+            sbx, _, _, _ = mgr.acquire("ShellPy", "t-1", "shell", shell_profile)
+            assert sbx.workdir == "/mnt/data"
+
+            r1 = sbx.exec("echo hi", working_directory="sub")
+            assert r1.exit_code == 0 and r1.duration_ms == 6
+            assert "cd /mnt/data/sub && export MY_ENV=abc; echo hi" in r1.stdout
+            assert tok_calls["n"] == 1
+            assert tok_calls["scope"] == "https://dynamicsessions.io/.default"
+            assert tok_calls["cid"] == "mi-py-123"
+
+            # Second exec hits 401 -> forces refresh -> retries with entra-tok-2 and succeeds
+            r2 = sbx.exec("fail-me")
+            assert r2.exit_code == 2 and r2.stderr == "err"
+            assert tok_calls["n"] == 2
+
+            sbx.write_file_text("sub/a.txt", "file-bytes")
+            entries = sbx.list_files("sub")
+            assert len(entries) == 1 and entries[0].path == "sub/a.txt" and entries[0].size_bytes == 10
+            assert sbx.read_file_text("sub/a.txt") == "file-bytes"
+            assert sbx.delete_file("sub/a.txt") is True
+
+            assert any(m == "POST" and "/executions?" in p and "api-version=2025-02-02-preview" in p and a == "Bearer entra-tok-1" and not has_key for m, p, a, has_key, _ in seen_requests)
+            assert any(m == "POST" and "/executions?" in p and a == "Bearer entra-tok-2" and not has_key for m, p, a, has_key, _ in seen_requests)
+            assert any(m == "POST" and "/files?" in p and "path=sub" in p and "api-version=2025-02-02-preview" in p for m, p, _, _, _ in seen_requests)
+            assert any(m == "GET" and "/files/a.txt/content?" in p and "path=sub" in p for m, p, _, _, _ in seen_requests)
+            assert any(m == "DELETE" and "/files/a.txt?" in p and "path=sub" in p for m, p, _, _, _ in seen_requests)
+        finally:
+            mgr.close()
+
+        # 2. PythonLTS pool (2024-02-02-preview) + static api_key override
+        py_profile = {"egress": "allow_all"}
+        py_cfg = {
+            "backend": "aca_sandbox",
+            "pool_management_endpoint": endpoint,
+            "pool_type": "python",
+            "api_key": "static-py-key",
+            "profiles": {"py": py_profile},
+        }
+        py_mgr = AgentSandboxManager(py_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th2"))
+        try:
+            py_sbx, _, _, _ = py_mgr.acquire("PyPool", "t-2", "py", py_profile)
+            res = py_sbx.exec("print(1)")
+            assert res.exit_code == 0 and res.stdout == "py-ok" and res.duration_ms == 9
+            py_sbx.write_file_text("hello.txt", "file-bytes")
+            assert [e.path for e in py_sbx.list_files(".")] == ["hello.txt"]
+            assert py_sbx.read_file_text("hello.txt") == "file-bytes"
+            assert py_sbx.delete_file("hello.txt") is True
+
+            assert any(m == "POST" and "/code/execute?" in p and "api-version=2024-02-02-preview" in p and a == "Bearer static-py-key" and has_key for m, p, a, has_key, _ in seen_requests)
+            assert any(m == "POST" and "/files/upload?" in p and "api-version=2024-02-02-preview" in p for m, p, _, _, _ in seen_requests)
+            assert any(m == "GET" and "/files/content/hello.txt?" in p for m, p, _, _, _ in seen_requests)
+        finally:
+            py_mgr.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()

@@ -965,4 +965,258 @@ public sealed class PortableSandboxTests
             await mgrB.DestroyAsync("CloudAgent", threadKey, purgeWorkspace: true);
         }
     }
+
+    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
+        : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => handler(request, cancellationToken);
+    }
+
+    [Fact]
+    public async Task AzureAcaSandbox_ShellPool_LiveExecutionsSchema_FilesV2025_AndDefaultMntDataWorkdir()
+    {
+        var requests = new List<(HttpMethod Method, string PathAndQuery, string? Body, string? Auth, bool HasApiKeyHeader)>();
+        var handler = new StubHttpMessageHandler(async (req, ct) =>
+        {
+            var body = req.Content is not null ? await req.Content.ReadAsStringAsync(ct) : null;
+            requests.Add((req.Method, req.RequestUri!.PathAndQuery, body, req.Headers.Authorization?.ToString(), req.Headers.Contains("x-ms-apikey")));
+
+            if (req.Method == HttpMethod.Post && req.RequestUri.AbsolutePath.EndsWith("/executions", StringComparison.Ordinal))
+            {
+                using var doc = JsonDocument.Parse(body!);
+                var cmd = doc.RootElement.GetProperty("shellCommand").GetString()!;
+                var status = cmd.Contains("fail-me", StringComparison.Ordinal) ? "2" : "0";
+                var payload = JsonSerializer.Serialize(new
+                {
+                    identifier = "sbx-id",
+                    status,
+                    result = new { stdout = $"ran:{cmd}", stderr = status == "0" ? "" : "boom", executionTimeInMilliseconds = 7 }
+                });
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(payload, Encoding.UTF8, "application/json") };
+            }
+            if (req.Method == HttpMethod.Post && req.RequestUri.AbsolutePath.EndsWith("/files", StringComparison.Ordinal))
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") };
+            if (req.Method == HttpMethod.Get && req.RequestUri.AbsolutePath.EndsWith("/files", StringComparison.Ordinal))
+            {
+                var listPayload = req.RequestUri.Query.Contains("path=sub", StringComparison.Ordinal)
+                    ? """{"value":[{"name":"a.txt","type":"File","sizeInBytes":5,"lastModifiedAt":"2026-01-01T00:00:00Z"}]}"""
+                    : """{"value":[{"name":"top.txt","type":"File","sizeInBytes":3,"lastModifiedAt":"2026-01-01T00:00:00Z"},{"name":"sub","type":"Directory","lastModifiedAt":"2026-01-01T00:00:00Z"}]}""";
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(listPayload, Encoding.UTF8, "application/json") };
+            }
+            if (req.Method == HttpMethod.Get && req.RequestUri.AbsolutePath.EndsWith("/files/a.txt/content", StringComparison.Ordinal))
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("hello")) };
+            if (req.Method == HttpMethod.Delete && req.RequestUri.AbsolutePath.Contains("/files/", StringComparison.Ordinal))
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+
+        var profile = new SandboxProfileEntry("aca-shell", Egress: "allow_all", PersistUserToolchains: false,
+            Env: new Dictionary<string, string> { ["MY_VAR"] = "val1" });
+        var binding = new SandboxBindingEntry("aca_sandbox",
+            Options: new Dictionary<string, string>
+            {
+                ["pool_management_endpoint"] = "https://westus2.dynamicsessions.io/subscriptions/s/resourceGroups/rg/sessionPools/pool",
+                ["api_key"] = "static-override-key"
+            },
+            Profiles: new Dictionary<string, SandboxProfileEntry> { ["aca-shell"] = profile });
+        var ctx = new SandboxProviderContext(binding, null, new ThreadBackedSandboxLeaseStore(new InMemoryAgentThreadStore()), null, "node-1");
+
+        await using var provider = new AzureAcaSandboxProvider(ctx, handler);
+        Assert.Equal("2025-02-02-preview", provider.ApiVersion);
+        Assert.False(provider.IsCodePool);
+        Assert.True(provider.IsV2025OrNewerApi);
+
+        var acq = await provider.AcquireAsync("ShellAgent", "t-1", profile);
+        Assert.Equal("/mnt/data", acq.Sandbox.Workdir);
+
+        var okRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo hi", WorkingDirectory: "sub"));
+        Assert.Equal(0, okRes.ExitCode);
+        Assert.Equal(7, okRes.DurationMs);
+        Assert.Contains("cd '/mnt/data/sub' && export MY_VAR='val1'; echo hi", okRes.Stdout);
+
+        var failRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest("fail-me"));
+        Assert.Equal(2, failRes.ExitCode);
+        Assert.Equal("boom", failRes.Stderr);
+
+        await acq.Sandbox.WriteFileTextAsync("sub/a.txt", "hello");
+        var subFiles = await acq.Sandbox.ListFilesAsync("sub");
+        Assert.Single(subFiles);
+        Assert.Equal("sub/a.txt", subFiles[0].Path);
+        Assert.Equal(5, subFiles[0].SizeBytes);
+        Assert.Equal("hello", await acq.Sandbox.ReadFileTextAsync("sub/a.txt"));
+        Assert.True(await acq.Sandbox.DeleteFileAsync("sub/a.txt"));
+
+        // Verify exact wire paths and api-version=2025-02-02-preview
+        Assert.Contains(requests, r => r.Method == HttpMethod.Post && r.PathAndQuery.Contains("/executions?") && r.PathAndQuery.Contains("api-version=2025-02-02-preview") && r.Auth == "Bearer static-override-key" && r.HasApiKeyHeader);
+        Assert.Contains(requests, r => r.Method == HttpMethod.Post && r.PathAndQuery.Contains("/files?") && r.PathAndQuery.Contains("path=sub") && r.PathAndQuery.Contains("api-version=2025-02-02-preview"));
+        Assert.Contains(requests, r => r.Method == HttpMethod.Get && r.PathAndQuery.Contains("/files/a.txt/content?") && r.PathAndQuery.Contains("path=sub"));
+        Assert.Contains(requests, r => r.Method == HttpMethod.Delete && r.PathAndQuery.Contains("/files/a.txt?") && r.PathAndQuery.Contains("path=sub"));
+
+        // Purge skips directory entries and deletes regular files
+        await acq.Sandbox.DestroyAsync(purgeWorkspace: true);
+        Assert.Contains(requests, r => r.Method == HttpMethod.Delete && r.PathAndQuery.Contains("/files/top.txt?"));
+    }
+
+    [Fact]
+    public async Task AzureAcaSandbox_PythonPool_CodeExecuteSchema_AndFilesV2024()
+    {
+        var paths = new List<(HttpMethod Method, string PathAndQuery)>();
+        var handler = new StubHttpMessageHandler((req, _) =>
+        {
+            paths.Add((req.Method, req.RequestUri!.PathAndQuery));
+            if (req.Method == HttpMethod.Post && req.RequestUri.AbsolutePath.EndsWith("/code/execute", StringComparison.Ordinal))
+            {
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent("""{"properties":{"status":"Succeeded","stdout":"42","stderr":"","executionTimeInMilliseconds":12}}""", Encoding.UTF8, "application/json")
+                });
+            }
+            if (req.Method == HttpMethod.Post && req.RequestUri.AbsolutePath.EndsWith("/files/upload", StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}", Encoding.UTF8, "application/json") });
+            if (req.Method == HttpMethod.Get && req.RequestUri.AbsolutePath.EndsWith("/files", StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("""{"value":[{"properties":{"filename":"hello.txt","size":5}}]}""", Encoding.UTF8, "application/json") });
+            if (req.Method == HttpMethod.Get && req.RequestUri.AbsolutePath.EndsWith("/files/content/hello.txt", StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("world")) });
+            if (req.Method == HttpMethod.Delete && req.RequestUri.AbsolutePath.EndsWith("/files/hello.txt", StringComparison.Ordinal))
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NoContent));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        var profile = new SandboxProfileEntry("aca-py", Egress: "allow_all");
+        var binding = new SandboxBindingEntry("aca_sandbox",
+            Options: new Dictionary<string, string>
+            {
+                ["pool_management_endpoint"] = "https://westus2.dynamicsessions.io/subscriptions/s/resourceGroups/rg/sessionPools/pypool",
+                ["pool_type"] = "python",
+                ["api_key"] = "py-test-key"
+            },
+            Profiles: new Dictionary<string, SandboxProfileEntry> { ["aca-py"] = profile });
+        var ctx = new SandboxProviderContext(binding, null, new ThreadBackedSandboxLeaseStore(new InMemoryAgentThreadStore()), null, "node-1");
+
+        await using var provider = new AzureAcaSandboxProvider(ctx, handler);
+        Assert.Equal("2024-02-02-preview", provider.ApiVersion);
+        Assert.True(provider.IsCodePool);
+        Assert.False(provider.IsV2025OrNewerApi);
+
+        var acq = await provider.AcquireAsync("PyAgent", "t-py", profile);
+        var res = await acq.Sandbox.ExecAsync(new SandboxExecRequest("print(42)"));
+        Assert.Equal(0, res.ExitCode);
+        Assert.Equal("42", res.Stdout);
+        Assert.Equal(12, res.DurationMs);
+
+        await acq.Sandbox.WriteFileTextAsync("hello.txt", "world");
+        var files = await acq.Sandbox.ListFilesAsync(".");
+        Assert.Single(files);
+        Assert.Equal("hello.txt", files[0].Path);
+        Assert.Equal("world", await acq.Sandbox.ReadFileTextAsync("hello.txt"));
+        Assert.True(await acq.Sandbox.DeleteFileAsync("hello.txt"));
+
+        Assert.Contains(paths, p => p.Method == HttpMethod.Post && p.PathAndQuery.Contains("/code/execute?") && p.PathAndQuery.Contains("api-version=2024-02-02-preview"));
+        Assert.Contains(paths, p => p.Method == HttpMethod.Post && p.PathAndQuery.Contains("/files/upload?") && p.PathAndQuery.Contains("api-version=2024-02-02-preview"));
+        Assert.Contains(paths, p => p.Method == HttpMethod.Get && p.PathAndQuery.Contains("/files/content/hello.txt?"));
+    }
+
+    [Fact]
+    public async Task AzureAcaSandbox_EntraAuth_TokenCaching_RefreshOn401_AndIdentityEndpoint()
+    {
+        // 1. Custom token acquirer: caches token across calls, omits x-ms-apikey, refreshes once on 401
+        int acquirerCalls = 0;
+        string? capturedScope = null;
+        string? capturedClientId = null;
+        int execCalls = 0;
+        var authHeadersSeen = new List<(string? Auth, bool HasApiKey)>();
+
+        var handler1 = new StubHttpMessageHandler((req, _) =>
+        {
+            execCalls++;
+            authHeadersSeen.Add((req.Headers.Authorization?.ToString(), req.Headers.Contains("x-ms-apikey")));
+            if (execCalls == 2)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Unauthorized));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"identifier":"s","status":"0","result":{"stdout":"ok","stderr":"","executionTimeInMilliseconds":3}}""", Encoding.UTF8, "application/json")
+            });
+        });
+
+        var profile = new SandboxProfileEntry("aca-mi", Egress: "allow_all", PersistUserToolchains: false);
+        var binding1 = new SandboxBindingEntry("aca_sandbox",
+            Options: new Dictionary<string, string>
+            {
+                ["pool_management_endpoint"] = "https://westus2.dynamicsessions.io/subscriptions/s/resourceGroups/rg/sessionPools/pool",
+                ["managed_identity_client_id"] = "mi-client-123"
+            },
+            Profiles: new Dictionary<string, SandboxProfileEntry> { ["aca-mi"] = profile });
+        var ctx1 = new SandboxProviderContext(binding1, null, new ThreadBackedSandboxLeaseStore(new InMemoryAgentThreadStore()), null, "node-1");
+
+        await using (var provider1 = new AzureAcaSandboxProvider(
+            ctx1,
+            handler1,
+            tokenAcquirer: (scope, clientId, _) =>
+            {
+                acquirerCalls++;
+                capturedScope = scope;
+                capturedClientId = clientId;
+                return Task.FromResult(($"entra-tok-{acquirerCalls}", DateTimeOffset.UtcNow.AddHours(1)));
+            }))
+        {
+            var acq = await provider1.AcquireAsync("EntraAgent", "t-e1", profile);
+            var r1 = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo 1"));
+            Assert.Equal("ok", r1.Stdout);
+            Assert.Equal(1, acquirerCalls);
+            Assert.Equal("https://dynamicsessions.io/.default", capturedScope);
+            Assert.Equal("mi-client-123", capturedClientId);
+
+            // Second exec hits 401 -> refreshes token -> retries with entra-tok-2 and succeeds
+            var r2 = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo 2"));
+            Assert.Equal("ok", r2.Stdout);
+            Assert.Equal(2, acquirerCalls);
+            Assert.Equal("Bearer entra-tok-1", authHeadersSeen[0].Auth);
+            Assert.Equal("Bearer entra-tok-1", authHeadersSeen[1].Auth);
+            Assert.Equal("Bearer entra-tok-2", authHeadersSeen[2].Auth);
+            Assert.All(authHeadersSeen, h => Assert.False(h.HasApiKey));
+        }
+
+        // 2. Built-in ACA IDENTITY_ENDPOINT + IDENTITY_HEADER acquisition
+        string? msiUrlSeen = null;
+        string? msiHeaderSeen = null;
+        string? poolAuthSeen = null;
+        var handler2 = new StubHttpMessageHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsoluteUri.StartsWith("http://127.0.0.1:42356/msi/token", StringComparison.Ordinal))
+            {
+                msiUrlSeen = req.RequestUri.AbsoluteUri;
+                msiHeaderSeen = req.Headers.TryGetValues("X-IDENTITY-HEADER", out var vals) ? vals.FirstOrDefault() : null;
+                var exp = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds();
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent($$"""{"access_token":"msi-live-token","expires_on":"{{exp}}"}""", Encoding.UTF8, "application/json")
+                });
+            }
+            poolAuthSeen = req.Headers.Authorization?.ToString();
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("""{"identifier":"s","status":"0","result":{"stdout":"msi-ok","stderr":"","executionTimeInMilliseconds":2}}""", Encoding.UTF8, "application/json")
+            });
+        });
+
+        var fakeEnv = new Dictionary<string, string?>
+        {
+            ["IDENTITY_ENDPOINT"] = "http://127.0.0.1:42356/msi/token",
+            ["IDENTITY_HEADER"] = "secret-msi-header"
+        };
+        var ctx2 = new SandboxProviderContext(binding1, null, new ThreadBackedSandboxLeaseStore(new InMemoryAgentThreadStore()), null, "node-1");
+        await using (var provider2 = new AzureAcaSandboxProvider(ctx2, handler2, tokenAcquirer: null, getEnv: k => fakeEnv.GetValueOrDefault(k), useDefaultTokenAcquirer: false))
+        {
+            var acq = await provider2.AcquireAsync("MsiAgent", "t-msi", profile);
+            var res = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo msi"));
+            Assert.Equal("msi-ok", res.Stdout);
+            Assert.NotNull(msiUrlSeen);
+            Assert.Contains("resource=https%3A%2F%2Fdynamicsessions.io", msiUrlSeen);
+            Assert.Contains("client_id=mi-client-123", msiUrlSeen);
+            Assert.Equal("secret-msi-header", msiHeaderSeen);
+            Assert.Equal("Bearer msi-live-token", poolAuthSeen);
+        }
+    }
 }
