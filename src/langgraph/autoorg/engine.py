@@ -1780,7 +1780,14 @@ class AutoOrgLangGraphEngine:
                                                 jval, jsumm, jms = self.judge_driver.evaluate(jdecl, eff["evidence"])
                                                 jspan.set_attribute("org.latency_ms", jms)
                                                 jspan.set_attribute("org.summary", jsumm)
-                                            self.budgets.record_model_usage(corr_id, jdecl["decisionTier"], 128, 32)
+                                            from autoorg_core.bindings import resolve_decision_tier
+                                            dec_tiers = (self.bindings.get("judges") or {}).get("decision_tiers") or {}
+                                            j_tier = resolve_decision_tier(dec_tiers, jdecl["decisionTier"]) or {}
+                                            j_usd = (
+                                                (128 / 1_000_000.0) * float(j_tier.get("input_usd_per_1m") or 0.0)
+                                                + (32 / 1_000_000.0) * float(j_tier.get("output_usd_per_1m") or 0.0)
+                                            )
+                                            self.budgets.record_model_usage(corr_id, jdecl["decisionTier"], 128, 32, explicit_usd=j_usd)
                                             self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", f"{jsumm} [{jms}ms]")
                                             val = jval
                                         elif eff["kind"] == "tool":

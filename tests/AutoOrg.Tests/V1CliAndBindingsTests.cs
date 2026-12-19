@@ -620,15 +620,19 @@ public class V1CliAndBindingsTests
         Assert.False(noFallback.TryResolveModelTier("chat-llm", out _));
         Assert.False(noFallback.TryResolveDecisionTier("fast-judge", out _));
 
-        // CorrelationBudgetTracker applies wildcard/default pricing when exact tier is absent
+        // CorrelationBudgetTracker applies wildcard/default pricing when exact tier is absent,
+        // and preserves zero-rate exact tiers without falling back to paid wildcards.
         var tracker = new CorrelationBudgetTracker(
             budgets: [],
             tierPricing: new Dictionary<string, (double, double)>(StringComparer.Ordinal)
             {
+                ["free-llm"] = (0.0, 0.0),
                 ["*"] = (2.0, 4.0)
             });
         var decision = tracker.RecordModelUsage("corr-1", "chat-llm", 1_000_000, 500_000);
         Assert.Equal(4.0, decision.Snapshot.TotalUsd, precision: 6);
+        var freeDecision = tracker.RecordModelUsage("corr-2", "free-llm", 1_000_000, 500_000);
+        Assert.Equal(0.0, freeDecision.Snapshot.TotalUsd, precision: 6);
     }
 
     private static async Task<(int Code, string Stdout, string Stderr)> RunCliAsync(string[] args)

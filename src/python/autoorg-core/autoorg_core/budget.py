@@ -65,8 +65,7 @@ class CorrelationBudgetTracker:
                 if isinstance(cfg, dict):
                     inp = float(cfg.get("input_usd_per_1m") or 0.0)
                     out = float(cfg.get("output_usd_per_1m") or 0.0)
-                    if inp > 0.0 or out > 0.0:
-                        self._tier_pricing[name] = (inp, out)
+                    self._tier_pricing[name] = (inp, out)
             for name, cfg in (bindings.get("tools") or {}).items():
                 if isinstance(cfg, dict) and cfg.get("cost_usd_per_call") is not None:
                     self._tool_pricing[name] = float(cfg["cost_usd_per_call"])

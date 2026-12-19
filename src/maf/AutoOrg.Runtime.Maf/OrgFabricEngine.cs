@@ -590,8 +590,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     {
         var tierPricing = new Dictionary<string, (double, double)>(StringComparer.Ordinal);
         foreach (var (name, tier) in config.ModelTiers)
-            if (tier.InputUsdPer1M > 0.0 || tier.OutputUsdPer1M > 0.0)
-                tierPricing[name] = (tier.InputUsdPer1M, tier.OutputUsdPer1M);
+            tierPricing[name] = (tier.InputUsdPer1M, tier.OutputUsdPer1M);
 
         var toolPricing = new Dictionary<string, double>(StringComparer.Ordinal);
         foreach (var t in spec.Tools)
@@ -1766,14 +1765,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         activity?.SetTag("org.model", judgeTier.Deployment);
         EmitNodeStatus(corrId, jdecl.Name, "active", $"evaluating {judgeProvider}...");
         var jRes = await judgeDriver.EvaluateJudgeAsync(jdecl, je.Evidence, ct);
-        Budgets.RecordModelUsage(corrId, jdecl.DecisionTier, jRes.InputTokens, jRes.OutputTokens);
+        var judgeCostUsd = ComputeModelCostUsd(jdecl.DecisionTier, jRes.InputTokens, jRes.OutputTokens, isJudge: true);
+        Budgets.RecordModelUsage(corrId, jdecl.DecisionTier, jRes.InputTokens, jRes.OutputTokens, explicitUsd: judgeCostUsd ?? 0.0);
         activity?.SetTag("org.latency_ms", jRes.LatencyMs);
         activity?.SetTag("org.summary", jRes.RawTelemetrySummary);
         EmitPacket(corrId, jdecl.Name, actorName, $"{jRes.LatencyMs}ms", "judge");
         EmitNodeStatus(corrId, jdecl.Name, "success", jRes.RawTelemetrySummary);
         RecordFlight(corrId, $"Judge:{jdecl.Name}", "JUDGE_EVAL",
             jRes.RawTelemetrySummary, jRes.LatencyMs, jRes.InputTokens, jRes.OutputTokens,
-            ComputeModelCostUsd(jdecl.DecisionTier, jRes.InputTokens, jRes.OutputTokens, isJudge: true));
+            judgeCostUsd);
         return jRes.JudgmentValue;
     }
 

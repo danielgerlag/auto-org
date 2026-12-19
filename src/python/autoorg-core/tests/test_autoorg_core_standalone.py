@@ -477,9 +477,18 @@ def test_tier_fallback_resolution_and_budget_pricing() -> None:
 
     tracker = CorrelationBudgetTracker(
         budgets=[],
-        bindings={"models": {"tiers": {"*": {"input_usd_per_1m": 2.0, "output_usd_per_1m": 4.0}}}},
+        bindings={
+            "models": {
+                "tiers": {
+                    "free-llm": {"deployment": "local", "input_usd_per_1m": 0.0, "output_usd_per_1m": 0.0},
+                    "*": {"input_usd_per_1m": 2.0, "output_usd_per_1m": 4.0},
+                }
+            }
+        },
     )
     _, snap = tracker.record_model_usage("c1", "chat-llm", 1_000_000, 500_000)
     assert snap.total_usd == pytest.approx(4.0)
+    _, free_snap = tracker.record_model_usage("c2", "free-llm", 1_000_000, 500_000)
+    assert free_snap.total_usd == pytest.approx(0.0)
 
 
