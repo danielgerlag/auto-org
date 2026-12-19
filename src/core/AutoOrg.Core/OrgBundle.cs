@@ -228,6 +228,9 @@ public sealed record OrgBundle(
                 .Append('|').Append(string.Join(";", v.Temporals.Select(t => $"{t.Name}:{LawCanonical.Expr(t.Predicate)}"))).Append(newline);
             foreach (var claim in v.ConservationClaims)
                 lawCanonical.Append("CONSERVATION:").Append(v.Name).Append(':').Append(claim.Name).Append(':').Append(claim).Append(newline);
+            foreach (var relation in v.KeyRelationClaims)
+                lawCanonical.Append("KEYREL:").Append(v.Name).Append(':').Append(relation.Name).Append(':').Append(relation)
+                    .Append(':').Append(LawCanonical.Expr(relation.Predicate)).Append(newline);
             foreach (var e in v.EffectList)
                 lawCanonical.Append("EFFECT:").Append(e.Name).Append(':').Append(e.ActorName).Append(':')
                     .Append(e.ToolName).Append('.').Append(e.OpName).Append('(').Append(string.Join(",", e.Arguments)).Append("):")
@@ -322,6 +325,11 @@ public sealed record OrgBundle(
 
         if (Spec.Assurance is not null) policy = ProofPolicy.StrictFormal;
         if (policy == ProofPolicy.UnsafeUnverified) return null;
+
+        if (Spec.Assurance is not null && Spec.Verifications.Any(v => v.KeyRelationClaims.Count > 0))
+            throw new OrgBundleIntegrityException(AssurancePolicy.KeyRelationsUnsupported);
+        if (policy == ProofPolicy.StrictFormal && Spec.Verifications.Any(v => v.KeyRelationClaims.Count > 0))
+            throw new OrgBundleIntegrityException("Same-key relational invariants are not eligible for strict_formal.");
 
         if (Spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
         {

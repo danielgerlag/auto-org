@@ -138,6 +138,9 @@ public sealed record InductionObligation(
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public ResponseRanking? Ranking { get; init; }
     public bool? FuzzValidated { get; init; }
+    /// <summary>Per-spec translation validation of the handlers this proof depends on (null when not run).</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public TranslationValidationEvidence? Validation { get; init; }
 }
 
 public sealed record InductionReport(
@@ -181,6 +184,16 @@ public sealed class InductionOptions
     internal bool PortableEncoding { get; init; }
     /// <summary>Optional external proposer (one `.aorg` boolean expression per returned string).</summary>
     public Func<StrengtheningRequest, IEnumerable<string>>? CandidateProposer { get; init; }
+    /// <summary>
+    /// Random kernel turns per handler for translation validation of proved obligations (plus up to as many
+    /// solver-generated ones); 0 disables it.
+    /// </summary>
+    public int ValidationSamples { get; init; } = DefaultValidationSamples;
+    public const int DefaultValidationSamples = 24;
+    /// <summary>Sampling seed for translation validation; defaults to a hash of the org name (reproducible).</summary>
+    public long? ValidationSeed { get; init; }
+    /// <summary>Tests only: run kernel turns of this spec (same actors and handler order) to simulate an encoder bug.</summary>
+    internal OrgSpec? ValidationKernelSpec { get; init; }
 }
 
 /// <summary>
@@ -343,6 +356,11 @@ public static partial class InductiveInvariantProver
                 foreach (var claim in block.ConservationClaims)
                     obligations.Add(ctx.ProveConservation(block, claim));
 
+            // 7. Same-key relations, after the per-actor proofs they may use as hypotheses.
+            foreach (var block in spec.Verifications)
+                foreach (var relation in block.KeyRelationClaims)
+                    obligations.Add(ctx.ProveKeyRelation(block, relation));
+
             for (int i = 0; i < obligations.Count; i++)
                 if (obligations[i].Kind == "invariant" && covers.TryGetValue(obligations[i].Subject, out var c))
                     obligations[i] = obligations[i] with { Covers = c };
@@ -357,7 +375,10 @@ public static partial class InductiveInvariantProver
                               : $"{contract.Sender} emits {contract.MsgType} only with `{contract.Predicate}` ") +
                           $"({contract.Sites} emit site(s); assumed by {string.Join(", ", contract.Receivers)}).");
 
-            notes.AddRange(ctx.Notes);
+            if (options.ValidationSamples > 0)
+                ctx.AttachTranslationValidation(obligations);
+
+            notes.AddRange(ctx.Notes.Distinct(StringComparer.Ordinal));
         }
         finally
         {
@@ -372,7 +393,11 @@ public static partial class InductiveInvariantProver
             : fragmentObligations.SelectMany(o => InductionFuzzFragment.OutsideReasons(spec, o) ?? [$"{o.Subject}: unknown declaration"])
                 .Distinct(StringComparer.Ordinal).ToList();
         return new InductionReport(spec.Name, true, solver.Description,
-            obligations.Select(o => o.Holds ? o with { FuzzValidated = InductionFuzzFragment.Covers(spec, o) } : o).ToList(),
+            obligations.Select(o => o.Holds ? o with
+            {
+                // A kernel turn outside the encoding means the proof may not hold for this spec, whatever the fragment says.
+                FuzzValidated = InductionFuzzFragment.Covers(spec, o) && o.Validation is not { Mismatches: > 0 }
+            } : o).ToList(),
             boundedOnly, notes, sw.ElapsedMilliseconds, ctx.Queries) { OutsideFragmentReasons = outside, InferredContracts = ctx.InferredContracts };
     }
 
@@ -615,6 +640,30 @@ public static partial class InductiveInvariantProver
             }
         }
 
+        public InductionObligation ProveKeyRelation(VerifyDecl block, KeyRelationDecl relation)
+        {
+            var subject = $"{block.Name}.{relation.Name}";
+            // Only invariants proven without assume/guarantee contracts: those can be invalidated after this proof.
+            IReadOnlyList<(string, Expr)> Proven(string actor) =>
+                AppliedAssumptions.ContainsKey(actor) ? []
+                : (_strengthenedSets.GetValueOrDefault(actor) ?? _inductiveSets.GetValueOrDefault(actor) ?? [])
+                    .Select(p => (p.QuantVar, p.Expr)).ToList();
+            try
+            {
+                return new CorrelationKeyProver(spec, relation, Session, UseArrayMaps, HandlerMessageDecl,
+                    m => _illTyped.ContainsKey(m), Proven).Prove(subject);
+            }
+            catch (EncodingUnsupportedException ex)
+            {
+                return new("key_invariant", subject, InductionStatus.Unsupported, ex.Message, Covers: [subject]);
+            }
+            catch (SmtSolverException ex)
+            {
+                RestartSession();
+                return new("key_invariant", subject, InductionStatus.Unknown, "Solver error: " + ex.Message, Covers: [subject]);
+            }
+        }
+
         public InductionObligation ProveResponse(VerifyDecl verify, ResponseAssertion rule, ResponseRanking ranking)
         {
             var subject = $"{verify.Name}.{rule.Name}";
@@ -634,6 +683,108 @@ public static partial class InductiveInvariantProver
                 RestartSession();
                 return Result(InductionStatus.Unknown, ex.Message);
             }
+        }
+
+        // ------------------------------------------------------------ translation validation
+
+        private readonly Dictionary<string, TranslationValidationEvidence> _validation = new(StringComparer.Ordinal);
+
+        /// <summary>
+        /// Attaches per-spec translation validation evidence to proved obligations whose soundness rests on the encoding
+        /// of specific handlers, and reports any kernel turn the encoding cannot produce as a likely encoder bug.
+        /// </summary>
+        public void AttachTranslationValidation(List<InductionObligation> obligations)
+        {
+            var actors = spec.Actors.GroupBy(a => a.Name, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
+            for (int i = 0; i < obligations.Count; i++)
+            {
+                var o = obligations[i];
+                if (!o.Holds) continue;
+                var names = WithAssumedProducers(ValidatedActors(o)).Where(actors.ContainsKey).ToList();
+                if (names.Count == 0) continue;
+                obligations[i] = o with
+                {
+                    Validation = TranslationValidationEvidence.Combine(names.Select(n => ValidateTranslation(actors[n])).ToList())
+                };
+            }
+            foreach (var (actor, evidence) in _validation.Where(v => v.Value.Mismatches > 0))
+                Notes.Add($"{actor}: translation validation found {evidence.Mismatches} kernel turn(s) the SMT encoding cannot produce " +
+                          $"(likely encoder bug; proofs over these handlers are not fuzz-validated). First: {evidence.FirstMismatch}");
+        }
+
+        /// <summary>
+        /// A proof that used an assume/guarantee or inferred sender contract on its inputs is only as faithful as the encoding
+        /// of the actors that emit that message: add them, transitively, so a producer mismatch also unvalidates the consumer's proof.
+        /// </summary>
+        private List<string> WithAssumedProducers(IEnumerable<string> actors)
+        {
+            var result = new List<string>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var queue = new Queue<string>(actors);
+            while (queue.Count > 0)
+            {
+                var actor = queue.Dequeue();
+                if (!seen.Add(actor)) continue;
+                result.Add(actor);
+                foreach (var producer in AssumedMessages(AppliedAssumptions.GetValueOrDefault(actor) ?? []).SelectMany(Emitters))
+                    queue.Enqueue(producer);
+                // Inferred sender contracts are recorded as `Sender→Message`.
+                foreach (var contract in AppliedContracts.GetValueOrDefault(actor) ?? [])
+                    queue.Enqueue(contract.Split('→', 2)[0]);
+            }
+            return result;
+        }
+
+        private IEnumerable<string> AssumedMessages(IEnumerable<string> contracts) => contracts.SelectMany(subject =>
+            Assumptions.Where(a => $"{a.Domain}.{a.Contract.Name}" == subject).Select(a => a.Contract.MsgType));
+
+        private IEnumerable<string> Emitters(string message) => spec.Actors.Where(a => EmitsMessage(a, message)).Select(a => a.Name);
+
+        private IEnumerable<string> ValidatedActors(InductionObligation o)
+        {
+            switch (o.Kind)
+            {
+                case "assumption":
+                    return AssumedMessages([o.Subject]).SelectMany(Emitters);
+                case "invariant":
+                    return [o.Subject.Split('.')[0]];
+                case "effect":
+                    return spec.Verifications.SelectMany(v => v.EffectList.Where(e => $"{v.Name}.{e.Name}" == o.Subject).Select(e => e.ActorName));
+                case "guarantee":
+                {
+                    var parts = o.Subject.Split('.', 2);
+                    var domain = spec.Domains.FirstOrDefault(d => d.Name == parts[0]);
+                    var contract = domain?.ContractList.FirstOrDefault(c => parts.Length == 2 && c.Name == parts[1]);
+                    if (domain is null || contract is null) return [];
+                    return spec.Actors.Where(a => domain.Actors.Contains(a.Name) && EmitsMessage(a, contract.MsgType)).Select(a => a.Name);
+                }
+                case "key_invariant":
+                    return spec.Verifications.SelectMany(v => v.KeyRelationClaims.Where(r => $"{v.Name}.{r.Name}" == o.Subject))
+                        .SelectMany(r => r.Binders.Select(b => b.Actor));
+                default:
+                    return [];
+            }
+        }
+
+        private TranslationValidationEvidence ValidateTranslation(ActorDecl actor)
+        {
+            if (_validation.TryGetValue(actor.Name, out var cached)) return cached;
+            var seed = options.ValidationSeed ?? TranslationValidator.DefaultSeed(spec);
+            TranslationValidationEvidence evidence;
+            try
+            {
+                evidence = new TranslationValidator(spec, Session, UseArrayMaps, options.ValidationSamples, seed,
+                    HandlerMessageDecl, PayloadConstraints, m => _illTyped.ContainsKey(m)) { KernelSpec = options.ValidationKernelSpec }.Validate(actor);
+            }
+            catch (SmtSolverException ex)
+            {
+                RestartSession();
+                evidence = new TranslationValidationEvidence(0, 0, 0, 0, 0, 0, 0, 0, 0, seed, [])
+                {
+                    Unvalidated = [$"{actor.Name} (solver error: {ex.Message})"]
+                };
+            }
+            return _validation[actor.Name] = evidence;
         }
 
         // ------------------------------------------------------------ encoding of one actor

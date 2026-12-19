@@ -512,7 +512,7 @@ def _bounded_claims(props: list[Any]) -> list[dict[str, Any]]:
 
 def _is_validated_unbounded_proof(p: dict[str, Any]) -> bool:
     """An unbounded proof that counts toward `strict_formal`: proved, and inside the fuzz-validated fragment."""
-    return (p.get("kind") not in ("ranked_response", "conservation") and p.get("scope") == SCOPE_UNBOUNDED
+    return (p.get("kind") not in ("ranked_response", "conservation", "key_invariant") and p.get("scope") == SCOPE_UNBOUNDED
             and p.get("fuzzValidated") is True and p.get("result") == "proved")
 
 
@@ -586,6 +586,8 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
     props = cert["properties"] if isinstance(cert["properties"], list) else []
     if any(isinstance(p, dict) and p.get("kind") == "conservation" for p in props):
         b.append("conservation proofs are outside the fuzz-validated fragment")
+    if any(isinstance(p, dict) and p.get("kind") == "key_invariant" for p in props):
+        b.append("same-key relational invariants have no bounded evidence and are outside the fuzz-validated fragment")
     monitors = [p for p in props if isinstance(p, dict) and p.get("kind") in _MONITOR_KINDS]
     b.extend(_monitor_blockers(cert, monitors))
     engines = cert["engines"] if isinstance(cert["engines"], list) else []
@@ -804,6 +806,8 @@ def certificate_binding_errors(
     errors: list[str] = []
     if any(isinstance(v, dict) and v.get("conservations") for v in ir.get("verifications") or []):
         errors.append("Conservation is not eligible for strict_formal.")
+    if any(isinstance(v, dict) and v.get("keyRelations") for v in ir.get("verifications") or []):
+        errors.append("Same-key relational invariants are not eligible for strict_formal.")
     if cert.get("orgName") != org_name:
         errors.append(f"issued for org '{cert.get('orgName')}'")
     if cert.get("contractSha256") != contract_sha256:

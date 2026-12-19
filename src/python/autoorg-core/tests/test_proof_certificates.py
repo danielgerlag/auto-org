@@ -125,6 +125,24 @@ def test_conservation_cannot_be_omitted_or_promoted_by_a_trusted_signer():
     assert any("not eligible for strict_formal" in error for error in errors)
 
 
+def test_same_key_relations_are_never_strict_formal():
+    """Mirrors KeyRelationProofTests: induction-only relations block strict_formal in the certificate and the IR."""
+    bundle = _signed_bundle()
+    cert = _signed_cert(bundle)
+    assert strict_formal_blockers(cert) == []
+    cert["properties"].append(dict(_unbounded("proved", False), kind="key_invariant", name="Consistent"))
+    assert any("same-key relational" in b for b in strict_formal_blockers(cert))
+    cert["properties"].pop()
+    ir = bundle["ir"]
+    ir["verifications"][0]["keyRelations"] = [{"name": "Consistent"}]
+    errors = certificate_binding_errors(cert, org_name=ir["name"], ir=ir, contract_sha256=bundle["contractSha256"],
+                                        law_sha256=bundle["lawSha256"])
+    assert any("Same-key relational invariants are not eligible for strict_formal" in e for e in errors)
+    ir["verifications"][0]["KEYRELATIONS"] = ir["verifications"][0].pop("keyRelations")
+    with pytest.raises(OrgBundleIntegrityError, match="keyRelations"):
+        PythonOrgStepKernel(bundle)
+
+
 @pytest.mark.parametrize("policy", list(ProofPolicy))
 def test_assurance_always_requires_opened_envelope(policy):
     bundle, cert = _assured(mutationScore=80)

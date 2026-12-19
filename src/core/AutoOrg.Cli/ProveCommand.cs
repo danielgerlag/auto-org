@@ -13,6 +13,7 @@ internal static class ProveCommand
 {
     public const string Usage =
         "aorg prove <spec.aorg> [--depth N] [--no-strengthen] [--learn-clauses] [--propose-cmd \"<command>\"] [--timeout-ms N] [--json]\n" +
+        "  [--validate-samples N] [--validate-seed S]\n" +
         "  [--emit-smt <new-dir> | --check-smt <dir>] [--alethe] [--sat-witness]\n" +
         "  Export or replay direct proofs (no lemma search). --alethe requires flat UNSAT refutations checked\n" +
         "  by Carcara (cvc5 also required on PATH for export). --sat-witness independently checks SAT\n" +
@@ -24,7 +25,10 @@ internal static class ProveCommand
         "  proposer (e.g. an LLM script) whose one-expression-per-line output is solver-checked, never trusted.\n" +
         "  [--apply [--write]]\n" +
         "  --apply shows the diff that declares solver-checked lemmas as explicit invariants and re-proves the patched spec\n" +
-        "  without lemma search; --write also updates the file. Output ends with an assurance matrix per declared property.";
+        "  without lemma search; --write also updates the file. Output ends with an assurance matrix per declared property.\n" +
+        "  Proved obligations are translation-validated: real kernel turns of their handlers (N random per handler, default 24,\n" +
+        "  plus solver-generated inputs) must be outcomes the SMT encoding admits. A mismatch marks the proof not fuzz-validated.\n" +
+        "  --validate-samples 0 skips it.";
 
     public static bool HasArtifactOptions(string[] args) =>
         args.Any(a => a is "--emit-smt" or "--check-smt" or "--alethe" or "--sat-witness");
@@ -34,8 +38,13 @@ internal static class ProveCommand
         var depth = int.TryParse(getOption(args, "--depth"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var d) && d > 0 ? d : 3;
         var timeout = int.TryParse(getOption(args, "--timeout-ms"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var tm) && tm > 0 ? tm : 30_000;
         var proposeCmd = getOption(args, "--propose-cmd");
+        var samples = int.TryParse(getOption(args, "--validate-samples"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var vs) && vs >= 0
+            ? vs : InductionOptions.DefaultValidationSamples;
+        long? seed = long.TryParse(getOption(args, "--validate-seed"), NumberStyles.Integer, CultureInfo.InvariantCulture, out var sd) ? sd : null;
         return new InductionOptions
         {
+            ValidationSamples = samples,
+            ValidationSeed = seed,
             BmcDepth = depth,
             TimeoutMs = timeout,
             Strengthen = !args.Contains("--no-strengthen"),
@@ -129,7 +138,7 @@ internal static class ProveCommand
             var tag = o.Kind switch
             {
                 "invariant" => "[INDUCT]", "effect" => "[EFFECT]", "ranked_response" => "[RANK]  ",
-                "guarantee" => "[GUAR]  ", "assumption" => "[ASSUME]", "conservation" => "[CONSERVE]", _ => "[PROVE] "
+                "guarantee" => "[GUAR]  ", "assumption" => "[ASSUME]", "conservation" => "[CONSERVE]", "key_invariant" => "[KEYREL]", _ => "[PROVE] "
             };
             var label = AssuranceReport.Label(o.Status);
             var status = o.Status switch
@@ -141,6 +150,8 @@ internal static class ProveCommand
             stdout.WriteLine($"{t.Cyan(tag)} {t.Bold(o.Subject)}: {status} {t.Dim(o.Detail)}");
             if (o.Covers is { Count: > 0 }) stdout.WriteLine($"  Declarations: {string.Join(", ", o.Covers)}");
             if (!o.Holds) stdout.WriteLine($"  {AssuranceReport.NextAction(o.Status, o.Kind)}");
+            if (o.Validation is { } validation)
+                stdout.WriteLine($"  Translation validation: {(validation.Mismatches > 0 ? t.Fail("MISMATCH") : validation.Agrees ? t.Pass("agrees") : t.Warn("incomplete"))} {t.Dim(validation.ToString())}");
             var extra = InductiveInvariantProver.FormatObligation(o);
             if (extra.Length > 0) stdout.Write(extra);
         }

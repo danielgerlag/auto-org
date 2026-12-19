@@ -8,6 +8,38 @@ namespace AutoOrg.Verify.Induction;
 /// <remarks>`Int` values are 32-bit two's-complement bit-vectors; `Real` values are IEEE-754 doubles.</remarks>
 internal enum SSort { Bool, Int, Real, Str, Set, Record, Unsupported }
 
+/// <summary>
+/// The mathematical value of an `Int` expression, as a DAG over 32-bit leaves. It equals the signed value of the
+/// bit-vector term on every execution that does not abort (checked `+`/`-` overflow aborts the turn), so linear
+/// claims over mathematical integers can avoid relating bit-vector arithmetic to integer arithmetic. Building it adds
+/// nothing to the script; <see cref="CorrelationKeyProver"/> materializes it on demand.
+/// </summary>
+internal abstract class IntShadow
+{
+    public sealed class Leaf(string bv) : IntShadow { public string Bv { get; } = bv; }
+    public sealed class Const(long value) : IntShadow { public long Value { get; } = value; }
+    public sealed class Op(string op, IntShadow left, IntShadow right) : IntShadow
+    {
+        public string Operator { get; } = op;
+        public IntShadow Left { get; } = left;
+        public IntShadow Right { get; } = right;
+    }
+    /// <summary>Unchecked negation: <c>-int.MinValue == int.MinValue</c>.</summary>
+    public sealed class Neg(string bv, IntShadow operand) : IntShadow
+    {
+        public string Bv { get; } = bv;
+        public IntShadow Operand { get; } = operand;
+    }
+    public sealed class Ite(string condition, IntShadow then, IntShadow @else) : IntShadow
+    {
+        public string Condition { get; } = condition;
+        public IntShadow Then { get; } = then;
+        public IntShadow Else { get; } = @else;
+    }
+
+    public static IntShadow Of(SVal v) => v.Shadow ?? new Leaf(v.Term);
+}
+
 /// <summary>A symbolic `.aorg` runtime value: an SMT term plus its sort (sets carry a cardinality term).</summary>
 internal sealed class SVal
 {
@@ -17,6 +49,8 @@ internal sealed class SVal
     public IReadOnlyDictionary<string, SVal>? Fields { get; }
     // A floating-point term can also stand for a boxed Int32 when the kernel has not coerced it.
     public bool MayBeInt { get; private init; }
+    /// <summary>For `Int` values: the mathematical value (see <see cref="IntShadow"/>); null for a 32-bit leaf.</summary>
+    public IntShadow? Shadow { get; private init; }
 
     private SVal(SSort sort, string term, string? card, IReadOnlyDictionary<string, SVal>? fields)
     {
@@ -27,7 +61,7 @@ internal sealed class SVal
     }
 
     public static SVal Bool(string term) => new(SSort.Bool, term, null, null);
-    public static SVal Int(string term) => new SVal(SSort.Int, term, null, null) { MayBeInt = true };
+    public static SVal Int(string term, IntShadow? shadow = null) => new SVal(SSort.Int, term, null, null) { MayBeInt = true, Shadow = shadow };
     public static SVal Real(string term, bool mayBeInt = false) => new SVal(SSort.Real, term, null, null) { MayBeInt = mayBeInt };
     public static SVal Str(string term) => new(SSort.Str, term, null, null);
     public static SVal Set(string arr, string card) => new(SSort.Set, arr, card, null);
@@ -280,7 +314,10 @@ internal sealed class SmtScript
 /// <param name="IllTyped">Why the emitted payload does not match the declared message fields (null when it does).</param>
 internal sealed record EmitSite(string MsgType, IReadOnlyDictionary<string, SVal> Payload, string PathCondition, IReadOnlyList<string> Targets, int Ordinal, string? IllTyped = null);
 internal sealed record EffectSite(LetCallStmt Call, ToolOpDecl Op, IReadOnlyList<SVal> Arguments, string PathCondition);
-internal sealed record ReplayInput(string Path, ActorStmt Statement, SVal? Result);
+/// <param name="Arguments">The request's evaluated arguments (judge evidence, extern or tool arguments), in order.</param>
+internal sealed record ReplayInput(string Path, ActorStmt Statement, SVal? Result, IReadOnlyList<SVal>? Arguments = null);
+/// <summary>An `if`, `require` or `stash_until` condition: when it is reached and holds (<paramref name="Holds"/>) or fails.</summary>
+internal sealed record BranchSite(ActorStmt Statement, string Holds, string Fails);
 
 /// <summary>
 /// A numeric comparison met during encoding: its `.aorg` expression, the two operand terms (32-bit bit-vectors when
@@ -317,6 +354,7 @@ internal sealed class HandlerRun
     public required List<EffectSite> Effects { get; init; }
     public required List<(string Label, SVal Value)> Observables { get; init; }
     public required List<ReplayInput> ReplayInputs { get; init; }
+    public List<BranchSite> Branches { get; init; } = [];
     /// <summary>True for executions the encoding does not model faithfully; no property is claimed for them.</summary>
     public required string Untrusted { get; init; }
     public required string Aborts { get; init; }
@@ -488,7 +526,7 @@ internal sealed class SymbolicEncoder
         switch (sort)
         {
             case SSort.Bool when v is bool b: return SVal.Bool(b ? "true" : "false");
-            case SSort.Int when v is int i: return SVal.Int(Smt.Int(i));
+            case SSort.Int when v is int i: return SVal.Int(Smt.Int(i), new IntShadow.Const(i));
             case SSort.Real when v is int i: return SVal.Real(Smt.Num(i), mayBeInt: true);
             case SSort.Real when v is double or float or decimal: return SVal.Real(Smt.Num(Convert.ToDouble(v, CultureInfo.InvariantCulture)));
             case SSort.Str when v is string s: return SVal.Str(_s.Lit(s));
@@ -617,7 +655,7 @@ internal sealed class SymbolicEncoder
             AbortsWhen(op == "+"
                 ? $"(and (= {sa} {sb}) (not (= {sa} {st})))"
                 : $"(and (not (= {sa} {sb})) (not (= {sa} {st})))");
-            return SVal.Int(t);
+            return SVal.Int(t, new IntShadow.Op(op, IntShadow.Of(l), IntShadow.Of(r)));
         }
         if (l.MayBeInt && r.MayBeInt)
             throw new EncodingUnsupportedException($"'{op}' may use checked Int32 arithmetic on a floating-point field; use a double literal to force promotion");
@@ -653,7 +691,7 @@ internal sealed class SymbolicEncoder
                     bool b => SVal.Bool(b ? "true" : "false"),
                     string s => SVal.Str(_s.Lit(s)),
                     null => throw new EncodingUnsupportedException("null literal"),
-                    int i => SVal.Int(Smt.Int(i)),
+                    int i => SVal.Int(Smt.Int(i), new IntShadow.Const(i)),
                     // A non-finite literal (e.g. `1e999`) is a value like any other; using it numerically aborts.
                     var n when ExprEvaluator.IsNumeric(n) => SVal.Real(Smt.Num(Convert.ToDouble(n, CultureInfo.InvariantCulture))),
                     var o => throw new EncodingUnsupportedException($"literal '{o}'")
@@ -693,7 +731,7 @@ internal sealed class SymbolicEncoder
                 var v = Encode(un.Operand, lookup, tunables);
                 // `-oi` is unchecked in C#: -int.MinValue == int.MinValue.
                 if (v.Sort == SSort.Int)
-                    return SVal.Int($"(bvneg {v.Term})");
+                    return SVal.Int($"(bvneg {v.Term})", new IntShadow.Neg(v.Term, IntShadow.Of(v)));
                 // Keep both signs possible at int.MinValue without excluding NaN on an unevaluated path.
                 var d = ToDouble(v);
                 var wrap = Smt.And($"(fp.eq {d} {Smt.Num(int.MinValue)})", _s.Fresh("wrap", "Bool"));
@@ -807,7 +845,10 @@ internal sealed class SymbolicEncoder
             {
                 var (a, b) = (args[0], args[1]);
                 if (a.Sort == SSort.Int && b.Sort == SSort.Int)
-                    return SVal.Int($"(ite ({(call.FuncName == "min" ? "bvsle" : "bvsge")} {a.Term} {b.Term}) {a.Term} {b.Term})");
+                {
+                    var pick = $"({(call.FuncName == "min" ? "bvsle" : "bvsge")} {a.Term} {b.Term})";
+                    return SVal.Int($"(ite {pick} {a.Term} {b.Term})", new IntShadow.Ite(pick, IntShadow.Of(a), IntShadow.Of(b)));
+                }
                 var (da, db) = (ToDouble(a), ToDouble(b));
                 return SVal.Real($"(ite ({(call.FuncName == "min" ? "fp.leq" : "fp.geq")} {da} {db}) {da} {db})",
                     a.MayBeInt && b.MayBeInt);
@@ -818,7 +859,8 @@ internal sealed class SymbolicEncoder
                 if (a.Sort == SSort.Int)
                 {
                     AbortsWhen($"(= {a.Term} {Smt.Int(int.MinValue)})"); // Math.Abs(int.MinValue) throws
-                    return SVal.Int($"(ite (bvslt {a.Term} {Smt.Zero}) (bvneg {a.Term}) {a.Term})");
+                    return SVal.Int($"(ite (bvslt {a.Term} {Smt.Zero}) (bvneg {a.Term}) {a.Term})",
+                        new IntShadow.Ite($"(bvslt {a.Term} {Smt.Zero})", new IntShadow.Op("-", new IntShadow.Const(0), IntShadow.Of(a)), IntShadow.Of(a)));
                 }
                 if (a.MayBeInt)
                     throw new EncodingUnsupportedException("abs may overflow on a boxed Int32 in a floating-point field");
@@ -1054,7 +1096,7 @@ internal sealed class SymbolicEncoder
                 return a.Sort switch
                 {
                     SSort.Bool => SVal.Bool(term),
-                    SSort.Int => SVal.Int(term),
+                    SSort.Int => SVal.Int(term, a.Shadow is null && b.Shadow is null ? null : new IntShadow.Ite(c, IntShadow.Of(a), IntShadow.Of(b))),
                     SSort.Real => SVal.Real(term, a.MayBeInt || b.MayBeInt),
                     _ => SVal.Str(term)
                 };
@@ -1163,6 +1205,7 @@ internal sealed class SymbolicEncoder
             Effects = ctx.Effects,
             Observables = ctx.Observables,
             ReplayInputs = ctx.ReplayInputs,
+            Branches = ctx.Branches,
             Untrusted = _s.Define($"{prefix}.untrusted", "Bool", Smt.Or(untrusted.Select(u => u.Cond)))
         };
     }
@@ -1181,6 +1224,7 @@ internal sealed class SymbolicEncoder
         public List<EffectSite> Effects { get; } = [];
         public List<(string, SVal)> Observables { get; } = [];
         public List<ReplayInput> ReplayInputs { get; } = [];
+        public List<BranchSite> Branches { get; } = [];
         public int Counter { get; set; }
     }
 
@@ -1209,13 +1253,21 @@ internal sealed class SymbolicEncoder
         switch (stmt)
         {
             case RequireStmt req:
-                AbortsWhen(Smt.Not(ToBool(Encode(req.Condition, env))));
+            {
+                var held = ToBool(Encode(req.Condition, env));
+                ctx.Branches.Add(new(req, Smt.And(pc, held), Smt.And(pc, Smt.Not(held))));
+                AbortsWhen(Smt.Not(held));
                 return st;
+            }
 
             case StashUntilStmt su:
+            {
                 // Unsatisfied => the envelope is stashed with the committed state untouched.
-                Assume(ctx, pc, ToBool(Encode(su.Condition, env)));
+                var ready = ToBool(Encode(su.Condition, env));
+                ctx.Branches.Add(new(su, Smt.And(pc, ready), Smt.And(pc, Smt.Not(ready))));
+                Assume(ctx, pc, ready);
                 return st;
+            }
 
             case AssignStmt asg:
             {
@@ -1255,12 +1307,12 @@ internal sealed class SymbolicEncoder
             case LetJudgeStmt lj:
             {
                 if (!_judges.TryGetValue(lj.JudgeName, out var jd)) throw new EncodingUnsupportedException($"unknown judge '{lj.JudgeName}'");
-                foreach (var a in lj.Args) Encode(a, env);
+                var evidence = lj.Args.Select(a => Encode(a, env)).ToList();
                 var next = MaybeYield(st, ctx);
                 var j = FreshJudgment(jd, $"{ctx.Prefix}.{lj.VarName}");
                 next.Locals[lj.VarName] = j;
                 ctx.Observables.Add(($"judge {lj.JudgeName} -> {lj.VarName}", j));
-                ctx.ReplayInputs.Add(new(pc, lj, j));
+                ctx.ReplayInputs.Add(new(pc, lj, j, evidence));
                 return next;
             }
 
@@ -1293,7 +1345,7 @@ internal sealed class SymbolicEncoder
                 }
                 next.Locals[le.VarName] = result;
                 ctx.Observables.Add(($"extern {le.ExternName} -> {le.VarName}", result));
-                ctx.ReplayInputs.Add(new(pc, le, result));
+                ctx.ReplayInputs.Add(new(pc, le, result, args));
                 return next;
             }
 
@@ -1309,16 +1361,16 @@ internal sealed class SymbolicEncoder
                     else ctx.Effects.Add(new EffectSite(lc, op, args, pc));
                     return st;
                 }
-                foreach (var a in lc.Args) Encode(a, env);
+                var callArgs = lc.Args.Select(a => Encode(a, env)).ToList();
                 var next = MaybeYield(st, ctx);
                 if (lc.VarName is not null)
                 {
                     var result = FreshOfType(op.ReturnType, $"{ctx.Prefix}.{lc.VarName}");
                     next.Locals[lc.VarName] = result;
                     ctx.Observables.Add(($"call {lc.ToolName}.{lc.OpName} -> {lc.VarName}", result));
-                    ctx.ReplayInputs.Add(new(pc, lc, result));
+                    ctx.ReplayInputs.Add(new(pc, lc, result, callArgs));
                 }
-                else ctx.ReplayInputs.Add(new(pc, lc, null));
+                else ctx.ReplayInputs.Add(new(pc, lc, null, callArgs));
                 return next;
             }
 
@@ -1358,6 +1410,7 @@ internal sealed class SymbolicEncoder
             case IfStmt ifs:
             {
                 var c = _s.Define($"{ctx.Prefix}.cond", "Bool", ToBool(Encode(ifs.Condition, env)));
+                ctx.Branches.Add(new(ifs, Smt.And(pc, c), Smt.And(pc, Smt.Not(c))));
                 var t = ExecBlock(ifs.ThenBranch, st.Clone(), Smt.And(pc, c), ctx);
                 var e = ExecBlock(ifs.ElseBranch, st.Clone(), Smt.And(pc, Smt.Not(c)), ctx);
                 return Merge(c, t, e);

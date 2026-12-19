@@ -132,7 +132,9 @@ class Verifier:
                 self.run(f"counterexample:{relative}", self.cli + ["verify", str(spec)],
                          expected=negative_specs[relative], code=1)
                 continue
-            backend = ["--backend", "induction"] if spec == ROOT / "examples/Conservation/transfer.aorg" else []
+            induction_only = (ROOT / "examples/Conservation/transfer.aorg",
+                              ROOT / "examples/VerificationWalkthrough/10-cross-actor-invariant.aorg")
+            backend = ["--backend", "induction"] if spec in induction_only else []
             if not self.run(f"verify:{relative}", self.cli + ["verify", str(spec), *backend],
                             expected=("[OK]",)):
                 continue

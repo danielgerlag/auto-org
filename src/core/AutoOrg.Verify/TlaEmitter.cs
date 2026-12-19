@@ -1667,6 +1667,8 @@ public static class TlaEmitter
     {
         if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
             return @"\* No TLA+ module: " + ConservationDecl.RequiresInduction;
+        if (spec.Verifications.Any(v => v.KeyRelationClaims.Count > 0))
+            return @"\* No TLA+ module: " + KeyRelationDecl.RequiresInduction;
         return spec.Verifications.FirstOrDefault() is { HasMonitors: false, FairDeliveryPerKey: false } first && !spec.Verifications.Any(v => v.EffectList.Count > 0)
             ? EmitTlaModule(spec, first) : "";
     }
@@ -1676,6 +1678,7 @@ public static class TlaEmitter
         if (ProofReferenceBinder.Analyze(spec, verify).FirstOrDefault() is { } error)
             throw new TlaEmitException(error.ToString());
         if (verify.ConservationClaims.Count > 0) throw new TlaEmitException(ConservationDecl.RequiresInduction);
+        if (verify.KeyRelationClaims.Count > 0) throw new TlaEmitException(KeyRelationDecl.RequiresInduction);
         if (verify.EffectList.Count > 0 || spec.Verifications.Any(v => v.EffectList.Count > 0))
             throw new TlaEmitException("TLA+ does not model committed effect contracts. Use the BFS backend.");
         if (verify.HasMonitors)

@@ -135,6 +135,8 @@ public static partial class OrgModelChecker
             return new(verify.Name, false, 0, 0, 0, error.ToString(), "InvalidProofReference", null);
         if (verify.ConservationClaims.Count > 0)
             return new(verify.Name, false, 0, 0, 0, ConservationDecl.RequiresInduction, "Unsupported", null);
+        if (verify.KeyRelationClaims.Count > 0)
+            return new(verify.Name, false, 0, 0, 0, KeyRelationDecl.RequiresInduction, "Unsupported", null);
 
         var cov = new CoverageTracker(spec, verify);
         var rep = VerifyCore(spec, verify, maxStates, maxStatesCap, cov, observe);
