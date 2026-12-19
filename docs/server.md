@@ -925,7 +925,7 @@ Each tool is one external route that a `verify` block already declares as an `in
 ```toml
 [mcp_server]
 token = "${AORG_MCP_TOKEN}"      # Bearer credential for MCP clients (>= 16 chars, not reused from [server])
-# jwt_role = "aorg-mcp"          # or/also: accept a verified JWT ([server] oidc_* / jwt_*) carrying this role
+# jwt_role = "aorg-mcp"          # or/also: accept a verified JWT with this role and a nonempty sub claim
 # allowed_origins = ["http://localhost:6274"]   # browser Origins allowed to call /mcp (default: none)
 wait_sec = 20                    # how long a call waits before answering with a receipt (0-300, default 20)
 # enabled = false                # keep the config but turn the endpoint off

@@ -64,13 +64,15 @@ public sealed class McpGatewayTests
         sender = "Employee"
         """;
 
-    [Fact]
-    public async Task ExampleWorkflow_RunsThroughIngress_ApprovalAndReceipts()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExampleWorkflow_RunsThroughIngress_ApprovalAndReceipts(bool orleans)
     {
         var root = RepoRoot();
         await using var app = await Start(
             Path.Combine(root, "examples", "learning-curve", "02-human-gate.aorg"),
-            File.ReadAllText(Path.Combine(root, "examples", "learning-curve", "aorg.mcp.toml")));
+            File.ReadAllText(Path.Combine(root, "examples", "learning-curve", "aorg.mcp.toml")), orleans: orleans);
 
         var init = await Rpc(app.Http, "initialize", new JsonObject
         {
@@ -113,6 +115,7 @@ public sealed class McpGatewayTests
         // Over the limit: the actor parks on FinanceLead. The MCP client learns who must act, but cannot act for them.
         var big = (await Call(app.Http, "submit_expense_claim", new JsonObject { ["claim_id"] = "C-BIG", ["amount_usd"] = 300 }))["structuredContent"]!;
         Assert.Equal("awaiting_approval", big["status"]!.GetValue<string>());
+        Assert.False(big["outputs_complete"]!.GetValue<bool>());
         Assert.Equal("FinanceLead", big["pending_approvals"]![0]!["role"]!.GetValue<string>());
         Assert.Equal("ApproveExpense", big["pending_approvals"]![0]!["task"]!.GetValue<string>());
         Assert.Empty(big["outputs"]!.AsArray());
@@ -260,6 +263,43 @@ public sealed class McpGatewayTests
             var foreign = await Call(app.Http, McpGateway.StatusToolName, new JsonObject { ["receipt_id"] = spoofReceipt });
             Assert.Equal("unknown_receipt", foreign["structuredContent"]!["code"]!.GetValue<string>());
         }
+    }
+
+    [Fact]
+    public async Task JwtWorkflow_RequiresTheConfiguredRoleAndKeepsReceiptsPerSubject()
+    {
+        var dir = TempDir();
+        var specPath = Path.Combine(dir, "org.aorg");
+        await File.WriteAllTextAsync(specPath, ProbeSpec);
+        var secret = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        await using var app = await Start(specPath, $$"""
+            [server]
+            jwt_hmac_secret = "{{secret}}"
+            jwt_issuer = "workflow-test"
+            jwt_audience = "mcp"
+            [mcp_server]
+            jwt_role = "submit"
+            {{ProbeTool}}
+            """, ownsDir: dir);
+        string Jwt(string subject, string role) => ApplianceServerTests.CreateTestJwt(secret, "workflow-test", "mcp", subject, role);
+        using var notAuthorized = await Post(app.Http, Ping(), Jwt("one", "other"));
+        Assert.Equal(HttpStatusCode.Unauthorized, notAuthorized.StatusCode);
+        using var noSubject = await Post(app.Http, Ping(), Jwt("", "submit"));
+        Assert.Equal(HttpStatusCode.Unauthorized, noSubject.StatusCode);
+
+        async Task<string> Submit(string subject)
+        {
+            var args = new JsonObject { ["claim_id"] = subject, ["amount_usd"] = 10, ["idempotency_key"] = "shared" };
+            var r = await Call(app.Http, "submit_claim", args, Jwt(subject, "submit"));
+            return r["structuredContent"]!["receipt_id"]!.GetValue<string>();
+        }
+
+        var first = await Submit("one");
+        Assert.NotEqual(first, await Submit("two"));
+        var other = await Call(app.Http, McpGateway.StatusToolName, new JsonObject { ["receipt_id"] = first }, Jwt("two", "submit"));
+        Assert.Equal("unknown_receipt", other["structuredContent"]!["code"]!.GetValue<string>());
+        var own = await Call(app.Http, McpGateway.StatusToolName, new JsonObject { ["receipt_id"] = first }, Jwt("one", "submit"));
+        Assert.Equal("completed", own["structuredContent"]!["status"]!.GetValue<string>());
     }
 
     [Fact]
@@ -434,7 +474,7 @@ public sealed class McpGatewayTests
         }
     }
 
-    private static async Task<Appliance> Start(string specPath, string toml, bool adminPort = false, string? ownsDir = null)
+    private static async Task<Appliance> Start(string specPath, string toml, bool adminPort = false, string? ownsDir = null, bool orleans = false)
     {
         var dir = ownsDir ?? TempDir();
         var tomlPath = Path.Combine(dir, "aorg.toml");
@@ -443,7 +483,9 @@ public sealed class McpGatewayTests
         var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
         {
             SpecPath = specPath, BindingsPath = tomlPath, MockTools = true, BindHost = "127.0.0.1", Port = port,
-            AdminPort = adminPort ? GetFreePort() : null
+            AdminPort = adminPort ? GetFreePort() : null,
+            ClusterMode = orleans ? "orleans" : "none", OrleansUseLocalhost = orleans,
+            OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort()
         });
         await server.App.StartAsync();
         return new Appliance

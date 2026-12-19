@@ -973,7 +973,7 @@ public sealed class ApplianceServerTests
         }
     }
 
-    private static string CreateTestJwt(string secret, string issuer, string audience, string username, string? role = null)
+    internal static string CreateTestJwt(string secret, string issuer, string audience, string username, string? role = null)
     {
         var key = new SymmetricSecurityKey(Encoding.UTF8.GetBytes(secret));
         var creds = new SigningCredentials(key, SecurityAlgorithms.HmacSha256);

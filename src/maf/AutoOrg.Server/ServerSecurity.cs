@@ -569,10 +569,8 @@ public sealed class ServerSecurityPolicy
     {
         if (!_jwtEnabled || ctx.User.Identity?.IsAuthenticated != true || !JwtRoles(ctx).Contains(role))
             return null;
-        return ctx.User.FindFirst("sub")?.Value
-            ?? ctx.User.FindFirst("preferred_username")?.Value
-            ?? ctx.User.FindFirst(ClaimTypes.Name)?.Value
-            ?? "jwt-principal";
+        var subject = ctx.User.FindFirst("sub")?.Value;
+        return string.IsNullOrWhiteSpace(subject) ? null : subject;
     }
 
     private static bool MatchesPrincipalPattern(string pattern, string principalId)

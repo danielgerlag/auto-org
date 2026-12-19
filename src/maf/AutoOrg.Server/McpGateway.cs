@@ -285,7 +285,7 @@ internal sealed class McpGateway
             var auth = ctx.Request.Headers.Authorization.FirstOrDefault();
             if (!string.IsNullOrWhiteSpace(auth) && auth.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
                 && ServerSecurityPolicy.FixedTimeEquals(auth["Bearer ".Length..].Trim(), token))
-                return "token";
+                return "token:" + Hash("autoorg.mcp_token.v1", token);
         }
         if (_binding.JwtRole is { } role && _security.JwtPrincipalWithRole(ctx, role) is { } sub)
             return "jwt:" + sub;
@@ -533,7 +533,7 @@ internal sealed class McpGateway
             ["inbox_status"] = entry.Status,
             ["outcome"] = entry.Outcome,
             ["outputs"] = outputs,
-            ["outputs_complete"] = finished && unavailable is null && outputsComplete
+            ["outputs_complete"] = status == "completed"
         };
         if (unavailable is not null)
         {
