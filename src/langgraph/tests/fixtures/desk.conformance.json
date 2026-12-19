@@ -1,7 +1,7 @@
 {
   "orgName": "SimpleSupportDesk",
   "contractSha256": "0c7c4e1311fd8ecf0a3252170c47094eb4bc38ec2a5978d08c7d4f7885d22a1d",
-  "lawSha256": "c47c3a0d2ae31274fbf42fda48b9a127a34e5e7ca617e4b45cf0fcd4fc5d51f1",
+  "lawSha256": "bfb7bcce18dc237f631abbb9c990abb44563a216fcdf07ba2c902dffc8e6b447",
   "vectors": [
     {
       "name": "RefundGateActor_on_CustomerTicket",

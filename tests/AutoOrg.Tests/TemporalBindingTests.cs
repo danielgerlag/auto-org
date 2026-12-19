@@ -5,16 +5,15 @@ namespace AutoOrg.Tests;
 public sealed class TemporalBindingTests
 {
     private static OrgSpec Parse(string claims, string extra = "") => AorgParser.Parse($$"""
-        org Monitor version "1" {
+        org Monitor version "1"
           enum Stage { Ready, Done }
           msg Paid(id: Id, amount: Int, stage: Stage, tags: Set<Str>, rate: Float)
           msg Approved(id: Id, amount: Int, stage: Stage, tags: Set<Str>, rate: Int)
-          actor Job keyed_by(id: Id) {
+          actor Job[id: Id] {
             state { started: Bool = false done: Bool = false count: Int = 0 stage: Stage = Ready }
           }
           verify Check { {{claims}} }
           {{extra}}
-        }
         """);
 
     [Fact]
@@ -95,7 +94,7 @@ public sealed class TemporalBindingTests
     }
 
     [Theory]
-    [InlineData("invariant Same: always true")]
+    [InlineData("invariant Same: true")]
     [InlineData("temporal Same: eventually true")]
     [InlineData("temporal Same: Paid must_be_preceded_by Approved matching id")]
     [InlineData("temporal Same: forall j in Job: whenever j.started eventually true")]

@@ -10,7 +10,7 @@ from autoorg.engine import AutoOrgLangGraphEngine
 
 
 SPEC = """
-org PyActorFeatures version "1.0.0" {
+org PyActorFeatures version "1.0.0"
   msg PriceReq(req_id: Id, raw_usd: Int)
   msg PriceOut(req_id: Id, final_usd: Int)
   msg Open(tid: Id)
@@ -23,14 +23,14 @@ org PyActorFeatures version "1.0.0" {
     }
   }
 
-  actor Watch keyed_by(tid: Id) {
+  actor Watch[tid: Id] {
     state {
       timer_hits: Int = 0
       reminder_hits: Int = 0
     }
     on o: Open from Gateway {
-      schedule_timer t1 after 60ms
-      schedule_reminder r1 after 60ms
+      timer t1 after 60ms
+      reminder r1 after 60ms
     }
     on timer t1 {
       timer_hits = timer_hits + 1
@@ -43,11 +43,10 @@ org PyActorFeatures version "1.0.0" {
   }
 
   verify V {
-    bounds { Id: {"K1"} raw_usd: {10} MaxMailboxes: {4} MaxAgentSteps: {0} }
-    world_emit Gateway : Open -> Watch
-    invariant NonNeg: always forall w in Watch: w.timer_hits >= 0 && w.reminder_hits >= 0
+    bounds { Id: {"K1"} raw_usd: {10} max_mailboxes: 4 max_agent_steps: 0 }
+    input Gateway: Open -> Watch
+    invariant NonNeg: forall w in Watch: w.timer_hits >= 0 && w.reminder_hits >= 0
   }
-}
 """
 
 
@@ -109,26 +108,25 @@ def test_python_json_dir_reminder_survives_restart_and_min_heap_multi_timer(tmp_
     toml_file = tmp_path / "aorg.toml"
     spec_file.write_text(
         """
-org PyRestartRem version "1.0.0" {
+org PyRestartRem version "1.0.0"
   msg Start(tid: Id)
-  actor Watch keyed_by(tid: Id) {
+  actor Watch[tid: Id] {
     state {
       timer_hits: Int = 0
       rem_hits: Int = 0
     }
     on s: Start from Gateway {
-      schedule_timer t1 after 40ms
-      schedule_reminder r1 after 180ms
+      timer t1 after 40ms
+      reminder r1 after 180ms
     }
     on timer t1 { timer_hits = timer_hits + 1 }
     on reminder r1 { rem_hits = rem_hits + 1 }
   }
   verify V {
-    bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
-    world_emit Gateway : Start -> Watch
-    invariant NonNeg: always forall w in Watch: w.rem_hits >= 0
+    bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 0 }
+    input Gateway: Start -> Watch
+    invariant NonNeg: forall w in Watch: w.rem_hits >= 0
   }
-}
 """,
         encoding="utf-8",
     )

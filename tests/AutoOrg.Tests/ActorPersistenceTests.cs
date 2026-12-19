@@ -10,16 +10,15 @@ namespace AutoOrg.Tests;
 public sealed class ActorPersistenceTests
 {
     private const string SpecSource = """
-        org PersistTest version "0.1.0" {
+        org PersistTest version "0.1.0"
           msg PayOrder(order_id: Id, amount_usd: Int)
           msg Paid(order_id: Id, amount_usd: Int)
 
-          tool PayoutApi {
-            effect: external_irreversible
-            op pay(order_id: Id, amount_usd: Int) -> Str
+          irreversible tool PayoutApi {
+            pay(order_id: Id, amount_usd: Int) -> Str
           }
 
-          actor OrderActor keyed_by(order_id: Id) {
+          actor OrderActor[order_id: Id] {
             state {
               paid: Bool = false
               amount: Int = 0
@@ -35,13 +34,12 @@ public sealed class ActorPersistenceTests
           }
 
           verify PayProof {
-            bounds { Id: {"O1"} amount_usd: {25} MaxMailboxes: {3} MaxAgentSteps: {0} }
-            world_emit Client : PayOrder -> OrderActor
+            bounds { Id: {"O1"} amount_usd: {25} max_mailboxes: 3 max_agent_steps: 0 }
+            input Client: PayOrder -> OrderActor
             invariant PaidMatchesAmount:
-              always forall o in OrderActor:
+              forall o in OrderActor:
                 o.paid implies o.amount > 0
           }
-        }
         """;
 
     private sealed class FlakyPayoutTool(bool failFirst) : IOrgToolAdapter
@@ -237,12 +235,12 @@ public sealed class ActorPersistenceTests
 
         // Re-entrant Pod A -> Pod B -> Pod A chain for the same correlationId must complete without deadlocking
         const string chainSpec = """
-            org RingChainOrg version "0.1.0" {
+            org RingChainOrg version "0.1.0"
               msg Start(order_id: Id)
               msg HopB(order_id: Id)
               msg DoneA(order_id: Id)
 
-              actor ActorA keyed_by(order_id: Id) {
+              actor ActorA[order_id: Id] {
                 state { hops: Int = 0 }
                 on s: Start from Gateway {
                   require hops == 0
@@ -254,7 +252,7 @@ public sealed class ActorPersistenceTests
                 }
               }
 
-              actor ActorB keyed_by(order_id: Id) {
+              actor ActorB[order_id: Id] {
                 state { seen: Bool = false }
                 on h: HopB from ActorA {
                   seen = true
@@ -263,11 +261,10 @@ public sealed class ActorPersistenceTests
               }
 
               verify ChainProof {
-                bounds { Id: {"O1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
-                world_emit Gateway : Start -> ActorA
-                invariant BoundedHops: always forall a in ActorA: a.hops <= 2
+                bounds { Id: {"O1"} max_mailboxes: 4 max_agent_steps: 0 }
+                input Gateway: Start -> ActorA
+                invariant BoundedHops: forall a in ActorA: a.hops <= 2
               }
-            }
             """;
 
         var spec = AorgParser.Parse(chainSpec);

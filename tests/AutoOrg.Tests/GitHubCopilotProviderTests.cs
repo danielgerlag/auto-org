@@ -14,20 +14,17 @@ namespace AutoOrg.Tests;
 public sealed class GitHubCopilotProviderTests
 {
     private const string AgentSpec = """
-        org DirectCopilot version "1.0" {
+        org DirectCopilot version "1.0"
           msg Task(id: Id)
           msg Done(id: Id)
-          role Lead { sla: 1h on_timeout -> expire }
+          role Lead sla 1h timeout expire
           agent Worker {
-            harness { model: tier("chat"), max_turns: 2 }
-            tools: []
-            decisions: []
-            receives: [Task]
-            emits: [Done -> External]
-            escalates_to: Lead
-            directive: "Complete the task."
+            model "chat" turns 2
+            receives Task
+            emits Done -> External
+            escalates Lead
+            "Complete the task."
           }
-        }
         """;
 
     [Fact]

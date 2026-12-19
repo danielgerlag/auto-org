@@ -20,7 +20,7 @@ const aorgOutputLanguage = {
     { match: '\\[(?:ERROR)\\]|\\b(?:FAIL|VIOLATED|VIOLATION|COUNTEREXAMPLE)\\b|\\bAORG\\d{3}\\b', name: 'markup.deleted.aorg-output' },
     { match: '\\[(?:OK)\\]|\\b(?:PASS|PROVED)\\b|✓', name: 'markup.inserted.aorg-output' },
     { match: '\\[(?:WARN)\\]', name: 'markup.changed.aorg-output' },
-    { match: '\\[(?:PARSE|STATIC|SMT|MODEL|COVER|REDUCE|BOUNDS|LIMITS|ASSUME|PROPERTY)\\]', name: 'keyword.control.aorg-output' },
+    { match: '\\[(?:PARSE|STATIC|SMT|MODEL|COVER|REDUCE|BOUNDS|LIMITS|ASSUME|PROPERTY|EFFECT|TRIGGER|INDUCT|MATRIX)\\]', name: 'keyword.control.aorg-output' },
     { match: '\\bStep \\d+:', name: 'entity.name.function.aorg-output' },
     { match: '\\b(?:states|transitions|handlers|branches|decision_rows|contract|law|keys)=', name: 'variable.parameter.aorg-output' },
     { match: '"(?:\\\\.|[^"\\\\])*"', name: 'string.quoted.double.aorg-output' },

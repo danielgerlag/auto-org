@@ -81,24 +81,23 @@ public sealed class EngineDifferentialFuzzTests
     }
 
     [Theory]
-    [InlineData("when x > 5 => \"A\"", "AORG010")]
-    [InlineData("when x >= 0 => \"A\" when x <= 2 => \"B\"", "AORG011")]
+    [InlineData("x > 5 => \"A\"", "AORG010")]
+    [InlineData("x >= 0 => \"A\" x <= 2 => \"B\"", "AORG011")]
     public async Task InvalidUniqueProbe_RequiresBothDiagnosticAndRuntimeRejection(string rows, string expected)
     {
         var source = $$"""
-            org InvalidTable {
+            org InvalidTable
               msg M(id: Id, n: Int)
-              decision D(x: Int) -> Str by table(unique) { {{rows}} }
-              actor A keyed_by(id: Id) {
+              decision D(x: Int) -> Str unique { {{rows}} }
+              actor A[id: Id] {
                 state { done: Bool = false }
-                on m: M from W { let r = decide D(m.n) done = true }
+                on m: M from W { let r = D(m.n) done = true }
               }
               verify V {
-                bounds { n: {1} AutoDomains: {false} MaxWorldInputsPerKey: {1} }
-                world_emit W : M -> A
-                invariant Ok: always forall a in A: a.done || !a.done
+                bounds { n: {1} auto_domains: false max_world_inputs_per_key: 1 }
+                input W: M -> A
+                invariant Ok: forall a in A: a.done || !a.done
               }
-            }
             """;
         var probe = new FuzzSpec(1, source, FuzzFeature.UniqueDecision, expected);
         var result = await EngineDifferentialHarness.RunAsync(probe, false, true, WorkDir());
@@ -107,7 +106,7 @@ public sealed class EngineDifferentialFuzzTests
         Assert.Equal("EVAL_ERROR", result.Bfs?.Property);
         Assert.Equal($"Rejected({expected})", result.Replay);
 
-        var valid = probe with { Source = source.Replace(rows, "when true => \"A\"") };
+        var valid = probe with { Source = source.Replace(rows, "true => \"A\"") };
         var missing = await EngineDifferentialHarness.RunAsync(valid, false, true, WorkDir());
         Assert.Equal(FuzzOutcome.Disagree, missing.Outcome);
         Assert.Contains($"missing expected {expected}", missing.Detail);
@@ -136,18 +135,17 @@ public sealed class EngineDifferentialFuzzTests
         static RandomWalkViolation? Walk(int limit)
         {
             var spec = AorgParser.Parse($$"""
-                org Repeat version "1.0" {
+                org Repeat version "1.0"
                   msg Ping(id: Id)
-                  actor Counter keyed_by(id: Id) {
+                  actor Counter[id: Id] {
                     state { n: Int = 0 }
                     on p: Ping from Env { n = n + 1 }
                   }
                   verify V {
-                    bounds { Id: {"K1"} MaxMailboxes: {1} MaxWorldInputsPerKey: { {{limit}} } }
-                    world_emit Env : Ping -> Counter
-                    invariant AtMostOnce: always forall c in Counter: c.n <= 1
+                    bounds { Id: {"K1"} max_mailboxes: 1 max_world_inputs_per_key: {{limit}} }
+                    input Env: Ping -> Counter
+                    invariant AtMostOnce: forall c in Counter: c.n <= 1
                   }
-                }
                 """);
             // A single mailbox slot forces input, delivery, input, delivery.
             return RandomRuntimeWalker.FindViolation(spec, spec.Verifications[0], seed: 1, walks: 1, maxSteps: 4);
@@ -158,10 +156,10 @@ public sealed class EngineDifferentialFuzzTests
     }
 
     private const string OffsetProbe = """
-        org OffsetProbe version "1.0" {
+        org OffsetProbe version "1.0"
           msg MD(id: Id, dn: Int, dx: Int)
           msg Other(id: Id)
-          actor A keyed_by(id: Id) {
+          actor A[id: Id] {
             state { hit: Bool = false c: Int = 0 }
             on m: MD from Env {
               if m.dn > m.dx + 4 { hit = true }
@@ -170,13 +168,12 @@ public sealed class EngineDifferentialFuzzTests
             on o: Other from Env { c = 0 }
           }
           verify V {
-            bounds { Id: {"K1"} MaxMailboxes: {2} MaxWorldInputsPerKey: {1} MaxAgentSteps: {1} }
-            world_emit Env : MD -> A
-            world_emit Env : Other -> A
-            invariant NoHit: always forall a in A: !a.hit
-            invariant Small: always forall a in A: a.c <= 3
+            bounds { Id: {"K1"} max_mailboxes: 2 max_world_inputs_per_key: 1 max_agent_steps: 1 }
+            input Env: MD -> A
+            input Env: Other -> A
+            invariant NoHit: forall a in A: !a.hit
+            invariant Small: forall a in A: a.c <= 3
           }
-        }
         """;
 
     /// <summary>The derived domains with every `Int` value outside -1..1 dropped: a derivation that misses offsets.</summary>
@@ -235,25 +232,24 @@ public sealed class EngineDifferentialFuzzTests
     public void BruteForceDomains_AreWideButStayInsideTheVerifiedScope()
     {
         const string src = """
-            org Scope version "1.0" {
+            org Scope version "1.0"
               enum Tier { Lo, Mid, Hi }
               msg In(id: Id, n: Int, x: Float, s: Str, t: Tier, b: Bool, p: Int)
               msg KIn(pk: Str, n: Int)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { c: Int = 0 }
                 on m: In from Env { if m.n > 40 && len(m.s) == 9 && m.x >= 1.5 && m.s != "lit" { c = 1 } }
               }
-              actor P keyed_by(pk: Str) {
+              actor P[pk: Str] {
                 state { c: Int = 0 }
                 on m: KIn from EnvK { c = m.n }
               }
               verify V {
-                bounds { Id: {"K1", "K2"} p: {7} pk: {"ab"} AutoDomains: {false} }
-                world_emit Env : In -> A
-                world_emit EnvK : KIn -> P
-                invariant I: always forall a in A: a.c <= 1
+                bounds { Id: {"K1", "K2"} p: {7} pk: {"ab"} auto_domains: false }
+                input Env: In -> A
+                input EnvK: KIn -> P
+                invariant I: forall a in A: a.c <= 1
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var verify = spec.Verifications[0];
@@ -287,18 +283,17 @@ public sealed class EngineDifferentialFuzzTests
     {
         var fields = string.Join(", ", Enumerable.Range(0, 20).Select(i => $"f{i}: Int"));
         var src = $$"""
-            org Wide version "1.0" {
+            org Wide version "1.0"
               msg W(id: Id, {{fields}})
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { c: Int = 0 }
                 on m: W from Env { if m.f0 == -40 { c = 1 } }
               }
               verify V {
                 bounds { Id: {"K1"} }
-                world_emit Env : W -> A
-                invariant I: always forall a in A: a.c == 0
+                input Env: W -> A
+                invariant I: forall a in A: a.c == 0
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var verify = spec.Verifications[0];
@@ -364,10 +359,10 @@ public sealed class EngineDifferentialFuzzTests
         // Handling one Go violates the invariant after 2 steps; two queued Gos overflow the mailbox after 3. The BFS
         // used to check invariants only when dequeuing a state, so the overflow out of a depth-2 state won.
         const string src = """
-            org ShortestFirst version "1.0" {
+            org ShortestFirst version "1.0"
               msg Go(id: Id, n: Int)
               msg Out(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { c: Int = 0 }
                 on m: Go from Env {
                   emit Out(m.id) -> B
@@ -375,16 +370,15 @@ public sealed class EngineDifferentialFuzzTests
                   c = c + 1
                 }
               }
-              actor B keyed_by(id: Id) {
+              actor B[id: Id] {
                 state { s: Int = 0 }
                 on o: Out from A { s = s + 1 }
               }
               verify V {
-                bounds { Id: {"K1"} n: {1, 2} MaxMailboxes: {2} MaxWorldInputsPerKey: {2} MaxAgentSteps: {1} }
-                world_emit Env : Go -> A
-                invariant NeverHandled: always forall a in A: a.c == 0
+                bounds { Id: {"K1"} n: {1, 2} max_mailboxes: 2 max_world_inputs_per_key: 2 max_agent_steps: 1 }
+                input Env: Go -> A
+                invariant NeverHandled: forall a in A: a.c == 0
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bfs = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -405,31 +399,27 @@ public sealed class EngineDifferentialFuzzTests
     public void AgentEscalation_UsesTheDeclaredInboundId(string fields, string priority, int maxAgentSteps, string budget, string? reason)
     {
         var src = $$"""
-            org AgentEscKey version "1.0" {
+            org AgentEscKey version "1.0"
               msg Job({{fields}})
               msg Done(id: Id)
-              role R { sla: 1h on_timeout -> expire }
+              role R sla 1h timeout expire
               {{budget}}
               agent G {
-                harness { model: tier("m"), max_turns: 2 }
-                memory_groups: []
-                tools: []
-                decisions: []
-                receives: [Job]
-                emits: [Done -> A]
-                escalates_to: R
-                directive: "work"
+                model "m" turns 2
+                receives Job
+                emits Done -> A
+                escalates R
+                "work"
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on d: Done from G { done = true }
               }
               verify V {
-                bounds { Id: {"K1"} priority: { {{priority}} } MaxMailboxes: {2} MaxAgentSteps: { {{maxAgentSteps}} } MaxWorldInputsPerKey: {1} }
-                world_emit Feed : Job -> G
-                invariant NeverEscalated: always forall a in A: !a.escalated
+                bounds { Id: {"K1"} priority: { {{priority}} } max_mailboxes: 2 max_agent_steps: {{maxAgentSteps}} max_world_inputs_per_key: 1 }
+                input Feed: Job -> G
+                invariant NeverEscalated: forall a in A: !a.escalated
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bfs = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -453,21 +443,18 @@ public sealed class EngineDifferentialFuzzTests
         // Generated by SpecFuzzer (seed 1329). `Live` fails from the start (nothing ever sets A1.f), while the mailbox
         // only overflows after 7 steps; without `-lncheck final` TLC's periodic liveness check reported `Live` first.
         const string src = """
-            org Fuzz1329 version "1.0" {
+            org Fuzz1329 version "1.0"
               msg M0(id: Id)
               msg M1(id: Id, n: Int, b: Bool)
-              role R { sla: 1h on_timeout -> expire }
+              role R sla 1h timeout expire
               agent G {
-                harness { model: tier("m"), max_turns: 3 }
-                memory_groups: []
-                tools: []
-                decisions: []
-                receives: [M0]
-                emits: [M1 -> A2]
-                escalates_to: R
-                directive: "fuzz"
+                model "m" turns 3
+                receives M0
+                emits M1 -> A2
+                escalates R
+                "fuzz"
               }
-              actor A0 keyed_by(id: Id) {
+              actor A0[id: Id] {
                 state { c: Int = 0 f: Bool = false g: Bool = false tags: Set<Str> = {} }
                 on m: M1 from Env {
                   require !m.b
@@ -475,16 +462,16 @@ public sealed class EngineDifferentialFuzzTests
                   if m.n > 0 { if !f { tags += "a" c = m.n } emit M0(m.id) -> G } else { g = m.b }
                 }
               }
-              actor A1 keyed_by(id: Id) {
+              actor A1[id: Id] {
                 state { c: Int = 0 f: Bool = false g: Bool = false tags: Set<Str> = {} }
               }
-              actor A2 keyed_by(id: Id) {
+              actor A2[id: Id] {
                 state { c: Int = 0 f: Bool = false g: Bool = false }
                 on m: M1 from G {
                   stash_until !f
                   require m.b
                   if m.n <= 1 { if !f { g = m.b c = m.n } else { f = c > 0 } g = m.b }
-                  schedule_timer t after 10s
+                  timer t after 10s
                 }
                 on timer t {
                   emit M0(id) -> G
@@ -492,12 +479,11 @@ public sealed class EngineDifferentialFuzzTests
                 }
               }
               verify V {
-                bounds { Id: {"K1", "K2"} MaxMailboxes: {3} MaxAgentSteps: {1} MaxWorldInputsPerKey: {2} }
-                world_emit Env : M1 -> A0
-                invariant Inv0: always forall x in A1: x.c <= 2
+                bounds { Id: {"K1", "K2"} max_mailboxes: 3 max_agent_steps: 1 max_world_inputs_per_key: 2 }
+                input Env: M1 -> A0
+                invariant Inv0: forall x in A1: x.c <= 2
                 temporal Live: eventually forall x in A1: x.f
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bfs = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -514,10 +500,10 @@ public sealed class EngineDifferentialFuzzTests
         // Both Go inputs may pick false. A separate declaration must be able to send Finish after
         // a blocked Go frees the only mailbox slot; disabling the handler instead would starve it.
         const string src = """
-            org GuardConsumes version "1.0" {
+            org GuardConsumes version "1.0"
               msg Go(id: Id, ok: Bool)
               msg Finish(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { c: Int = 0 }
                 on m: Go from Env {
                   require m.ok
@@ -526,12 +512,11 @@ public sealed class EngineDifferentialFuzzTests
                 on f: Finish from Env { c = c + 1 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {1} MaxWorldInputsPerKey: {2} MaxAgentSteps: {1} }
-                world_emit Env : Go -> A
-                world_emit Env : Finish -> A
+                bounds { Id: {"K1"} max_mailboxes: 1 max_world_inputs_per_key: 2 max_agent_steps: 1 }
+                input Env: Go -> A
+                input Env: Finish -> A
                 temporal Handled: eventually forall a in A: a.c >= 1
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bfs = OrgModelChecker.Verify(spec, spec.Verifications[0]);

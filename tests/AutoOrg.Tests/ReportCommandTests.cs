@@ -7,9 +7,9 @@ namespace AutoOrg.Tests;
 public sealed class ReportCommandTests
 {
     private const string PassingSpec = """
-        org GoodCounter version "1.0.0" {
+        org GoodCounter version "1.0.0"
           msg Inc(id: Id)
-          actor Counter keyed_by(id: Id) {
+          actor Counter[id: Id] {
             state { count: Int = 0 }
             on m: Inc from Client {
               require count < 2
@@ -18,16 +18,15 @@ public sealed class ReportCommandTests
           }
           verify Safety {
             bounds { Id: {"C1"} }
-            world_emit Client : Inc -> Counter
-            invariant Bounded: always forall c in Counter: c.count <= 2
+            input Client: Inc -> Counter
+            invariant Bounded: forall c in Counter: c.count <= 2
           }
-        }
         """;
 
     private const string FailingSpec = """
-        org BrokenCounter version "1.0.0" {
+        org BrokenCounter version "1.0.0"
           msg Inc(id: Id)
-          actor Counter keyed_by(id: Id) {
+          actor Counter[id: Id] {
             state { count: Int = 0 }
             on m: Inc from Client {
               count = count + 1
@@ -35,16 +34,14 @@ public sealed class ReportCommandTests
           }
           verify Safety {
             bounds { Id: {"C1"} }
-            world_emit Client : Inc -> Counter
-            invariant ZeroOnly: always forall c in Counter: c.count == 0
+            input Client: Inc -> Counter
+            invariant ZeroOnly: forall c in Counter: c.count == 0
           }
-        }
         """;
 
     private const string LibSpec = """
-        lib SharedTypes {
+        lib SharedTypes
           msg Ping(id: Id)
-        }
         """;
 
     [Fact]
@@ -243,18 +240,17 @@ public sealed class ReportCommandTests
             await File.WriteAllTextAsync(childLib, "import \"./base.aorg\"\nlib\tDerivedTypes {\n  msg Pong(id: Id)\n}\n");
             await File.WriteAllTextAsync(failingPath, FailingSpec);
             await File.WriteAllTextAsync(vacuousPath, """
-                org VacuousOrg version "1.0.0" {
+                org VacuousOrg version "1.0.0"
                   msg Ping(id: Id)
-                  actor Worker keyed_by(id: Id) {
+                  actor Worker[id: Id] {
                     state { done: Bool = true }
                     on m: Ping from Client { done = true }
                   }
                   verify Vac {
                     bounds { Id: {"W1"} }
-                    world_emit Client : Ping -> Worker
+                    input Client: Ping -> Worker
                     temporal AlreadyDone: eventually forall w in Worker: w.done
                   }
-                }
                 """);
 
             using var stdout = new StringWriter();

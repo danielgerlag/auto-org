@@ -1,11 +1,11 @@
-# Extern Contract Gate (`extern fn ... ensures`)
+# Extern Contract Gate (`extern ... ensures`)
 
-A 100% offline dual-runtime (`.NET 10` + `Python 3.12`) example demonstrating how `extern fn ... ensures` guards host-implemented calculations and read-only lookups before an actor commits state or fires irreversible tools.
+A 100% offline dual-runtime (`.NET 10` + `Python 3.12`) example demonstrating how `extern ... ensures` guards host-implemented calculations and read-only lookups before an actor commits state or fires irreversible tools.
 
 ## Spec (`refund-calculator.aorg`)
 
 ```aorg
-extern fn calc_prorated_refund(captured_usd: Int, days_used: Int) -> Int
+extern calc_prorated_refund(captured_usd: Int, days_used: Int) -> Int
   ensures result >= 0 && result <= captured_usd
 ```
 

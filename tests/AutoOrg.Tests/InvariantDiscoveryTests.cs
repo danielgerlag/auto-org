@@ -47,7 +47,7 @@ public sealed class InvariantDiscoveryTests
         static OrgSpec AddSuggestions(string source, DiscoveryReport report)
         {
             var declarations = string.Join("\n", report.Invariants.Select(i => i.Declaration));
-            return AorgParser.Parse(source.Insert(source.LastIndexOf("  }", StringComparison.Ordinal), declarations + "\n"));
+            return AorgParser.Parse(source.Insert(source.LastIndexOf('}'), declarations + "\n"));
         }
 
         var report = InvariantDiscovery.Discover(AorgParser.Parse(Mixed));
@@ -62,10 +62,10 @@ public sealed class InvariantDiscoveryTests
     }
 
     private const string Meter = """
-        org Measures version "1.0.0" {
+        org Measures version "1.0.0"
           msg Sample(id: Id, level: Int)
           msg Override(id: Id)
-          actor Meter keyed_by(id: Id) {
+          actor Meter[id: Id] {
             state { last: Int = 0 copy: Int = 0 ready: Bool = false idle: Bool = false }
             on s: Sample from Station {
               require s.level > 0 && s.level <= 7
@@ -75,10 +75,9 @@ public sealed class InvariantDiscoveryTests
             }
           }
           verify V {
-            bounds { Id: {"K"} level: {1, 6} MaxWorldInputsPerKey: {1} }
-            world_emit Station : Sample -> Meter
+            bounds { Id: {"K"} level: {1, 6} max_world_inputs_per_key: 1 }
+            input Station: Sample -> Meter
           }
-        }
         """;
 
     [SmtSolverFact]
@@ -95,7 +94,7 @@ public sealed class InvariantDiscoveryTests
         Assert.Contains(proved, i => i.Declaration.EndsWith("x.last <= 7"));
         Assert.All(proved, i => Assert.True(i.Witnesses > 0));
 
-        var edited = AorgParser.Parse(Meter.Insert(Meter.LastIndexOf("  }", StringComparison.Ordinal),
+        var edited = AorgParser.Parse(Meter.Insert(Meter.LastIndexOf('}'),
             string.Join("\n", proved.Select(i => i.Declaration)) + "\n"));
         Assert.True(OrgModelChecker.Verify(edited, edited.Verifications.Single()).Passed);
         Assert.True(InductiveInvariantProver.Prove(edited).Passed);
@@ -116,21 +115,20 @@ public sealed class InvariantDiscoveryTests
     public void AnUndischargedImportIsConditional_NotProved()
     {
         var report = InvariantDiscovery.Discover(AorgParser.Parse("""
-            org Queue version "1.0.0" {
+            org Queue version "1.0.0"
               msg Start(id: Id)
               msg Task(id: Id, units: Int)
-              actor Sender keyed_by(id: Id) {
+              actor Sender[id: Id] {
                 state { sent: Bool = false }
                 on s: Start from User { sent = true emit Task(id, 2) -> Worker }
               }
-              actor Worker keyed_by(id: Id) {
+              actor Worker[id: Id] {
                 state { units: Int = 0 busy: Bool = false }
                 on t: Task from Sender { units = t.units busy = true }
               }
               domain Front { actors: [Sender] exports: [Task] guarantee Valid: forall m in Task: m.units >= 0 }
               domain Back { actors: [Worker] imports: [Task] assume Positive: forall m in Task: m.units > 0 }
-              verify V { bounds { Id: {"K"} } world_emit User : Start -> Sender }
-            }
+              verify V { bounds { Id: {"K"} } input User: Start -> Sender }
             """));
         var item = Assert.Single(report.Invariants, i => i.Declaration.EndsWith("x.busy implies x.units > 0"));
         Assert.Equal(DiscoveryEvidence.Conditional, item.Evidence);
@@ -159,8 +157,8 @@ public sealed class InvariantDiscoveryTests
             Assert.All(items, i => Assert.Equal("Bounded", i.GetProperty("Evidence").GetString()));
             Assert.DoesNotContain(items, i => i.GetProperty("Declaration").GetString()!.EndsWith(": x.last == 0"));
 
-            var truncated = InvariantDiscovery.Discover(AorgParser.Parse(Meter.Insert(Meter.LastIndexOf('}'),
-                "verify Partial { bounds { MaxStates: {1} } }")));
+            var truncated = InvariantDiscovery.Discover(AorgParser.Parse(Meter +
+                "\nverify Partial { bounds { max_states: 1 } }"));
             Assert.False(truncated.Scenarios.Last().Complete);
             Assert.NotEmpty(truncated.Invariants);
             Assert.All(truncated.Invariants, i => Assert.Equal(DiscoveryEvidence.Suggested, i.Evidence));
@@ -218,9 +216,9 @@ public sealed class InvariantDiscoveryTests
     public void DiscoveryUsesTheOriginalDomainsAndRuntimeBooleanSemantics()
     {
         var spec = AorgParser.Parse("""
-            org Samples version "1.0.0" {
+            org Samples version "1.0.0"
               msg Input(id: Id, n: Float, flag: Bool)
-              actor Sensor keyed_by(id: Id) {
+              actor Sensor[id: Id] {
                 state { value: Float = 0.0 ready: Bool = false ok: Bool = false }
                 on s: Input from World {
                   require s.n >= 0.0 && s.n <= 2.0
@@ -229,10 +227,9 @@ public sealed class InvariantDiscoveryTests
                 }
               }
               verify V {
-                bounds { Id: {"K"} MaxWorldInputsPerKey: {1} }
-                world_emit World : Input -> Sensor
+                bounds { Id: {"K"} max_world_inputs_per_key: 1 }
+                input World: Input -> Sensor
               }
-            }
             """);
         var baseline = OrgModelChecker.Verify(spec, spec.Verifications.Single());
         Assert.True(baseline.Passed);
@@ -251,9 +248,9 @@ public sealed class InvariantDiscoveryTests
     public void ImplicationSkipsInvalidConsequentOnlyBehindFalseGuard(string ready, bool expected)
     {
         var spec = AorgParser.Parse($$"""
-            org Reading {
+            org Reading
               msg Sample(id: Id, valid: Bool)
-              actor Meter keyed_by(id: Id) {
+              actor Meter[id: Id] {
                 state { ready: Bool = false last: Int = 0 }
                 on s: Sample from Station {
                   if s.valid { ready = true last = 2 }
@@ -261,10 +258,9 @@ public sealed class InvariantDiscoveryTests
                 }
               }
               verify V {
-                bounds { Id: {"K"} valid: {true, false} MaxWorldInputsPerKey: {1} }
-                world_emit Station : Sample -> Meter
+                bounds { Id: {"K"} valid: {true, false} max_world_inputs_per_key: 1 }
+                input Station: Sample -> Meter
               }
-            }
             """);
         var report = InvariantDiscovery.Discover(spec);
         Assert.True(Assert.Single(report.Scenarios).Complete);
@@ -274,44 +270,42 @@ public sealed class InvariantDiscoveryTests
     }
 
     private const string Dispatch = """
-            org Dispatch version "1.0.0" {
+            org Dispatch version "1.0.0"
               msg Send(id: Id, size: Int)
-              role_task ApproveRoute(id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-              role Reviewer { sla: 4h on_timeout -> expire }
-              role Other { sla: 4h on_timeout -> expire }
-              tool Courier {
-                effect: external_irreversible
-                op route(id: Id, size: Int) -> Str
-                op cancel(id: Id) -> Str
+              task ApproveRoute(id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
+              role Reviewer sla 4h timeout expire
+              role Other sla 4h timeout expire
+              irreversible tool Courier {
+                route(id: Id, size: Int) -> Str
+                cancel(id: Id) -> Str
               }
-              actor Desk keyed_by(id: Id) {
+              actor Desk[id: Id] {
                 state { size: Int = 0 }
                 on s: Send from User {
                   size = s.size
-                  assign ApproveRoute(id) -> {Reviewer} on_hash effect_hash("Courier.route", id, size)
+                  assign ApproveRoute(id) -> {Reviewer} for Courier.route(id, size)
                   if size > 0 { call Courier.route(id, size) }
                 }
               }
               verify V {
-                effect Consent: always on Courier.route(id, size) from Desk: size > 5 implies approved_by(Reviewer, id, size)
+                effect Courier.route from Desk { invariant Consent: size > 5 implies approved_by(Reviewer) }
               }
-            }
             """;
 
     [Theory]
-    [InlineData("size <= 5 || approved_by(Reviewer, id, size)", "", true)]
-    [InlineData("size <= 5 || approved_by(Reviewer, id, size)", "Reviewer", false)]
-    [InlineData("approved_by(Reviewer, id, size) || size <= 5", "Other", true)]
-    [InlineData("approved_by(Reviewer, id, size) || approved_by(Other, id, size)", "", true)]
-    [InlineData("approved_by(Reviewer, id, size) || approved_by(Other, id, size)", "Other", false)]
-    [InlineData("size > 5 implies (approved_by(Reviewer, id, size) || approved_by(Other, id, size))", "Reviewer", false)]
-    [InlineData("(size > 5 && approved_by(Reviewer, id, size)) || approved_by(Other, id, size)", "Reviewer", true)]
-    [InlineData("!approved_by(Reviewer, id, size)", "", true)]
+    [InlineData("size <= 5 || approved_by(Reviewer)", "", true)]
+    [InlineData("size <= 5 || approved_by(Reviewer)", "Reviewer", false)]
+    [InlineData("approved_by(Reviewer) || size <= 5", "Other", true)]
+    [InlineData("approved_by(Reviewer) || approved_by(Other)", "", true)]
+    [InlineData("approved_by(Reviewer) || approved_by(Other)", "Other", false)]
+    [InlineData("size > 5 implies (approved_by(Reviewer) || approved_by(Other))", "Reviewer", false)]
+    [InlineData("(size > 5 && approved_by(Reviewer)) || approved_by(Other)", "Reviewer", true)]
+    [InlineData("!approved_by(Reviewer)", "", true)]
     public void DisjunctiveApprovalsMatchAlternativesWithoutDroppingUnboundRequirements(
         string predicate, string requestedRole, bool expectGap)
     {
-        const string request = "assign ApproveRoute(id) -> {Reviewer} on_hash effect_hash(\"Courier.route\", id, size)";
-        var source = Dispatch.Replace("size > 5 implies approved_by(Reviewer, id, size)", predicate)
+        const string request = "assign ApproveRoute(id) -> {Reviewer} for Courier.route(id, size)";
+        var source = Dispatch.Replace("size > 5 implies approved_by(Reviewer)", predicate)
             .Replace(request, requestedRole == "" ? "" : request.Replace("Reviewer", requestedRole));
         var gaps = InvariantDiscovery.Discover(AorgParser.Parse(source)).EffectGaps;
         Assert.Equal(expectGap, gaps.Any(g => g.Operation == "Courier.route" && g.Kind == "ApprovalBinding"));
@@ -328,22 +322,22 @@ public sealed class InvariantDiscoveryTests
         Assert.Contains(InvariantDiscovery.Discover(AorgParser.Parse(twoSites)).EffectGaps,
             gap => gap.Operation == "Courier.route" && gap.Kind == "ApprovalBinding");
         var bothBound = twoSites.Replace("if size > 0",
-            "assign ApproveRoute(id) -> {Reviewer} on_hash effect_hash(\"Courier.route\", id, size + 10)\n if size > 0");
+            "assign ApproveRoute(id) -> {Reviewer} for Courier.route(id, size + 10)\n if size > 0");
         Assert.Equal("Courier.cancel", Assert.Single(InvariantDiscovery.Discover(AorgParser.Parse(bothBound)).EffectGaps).Operation);
-        var missingRole = bothBound.Replace("approved_by(Reviewer, id, size)",
-            "approved_by(Reviewer, id, size) && approved_by(Other, id, size)");
+        var missingRole = bothBound.Replace("approved_by(Reviewer)",
+            "approved_by(Reviewer) && approved_by(Other)");
         Assert.Contains(InvariantDiscovery.Discover(AorgParser.Parse(missingRole)).EffectGaps,
             gap => gap.Operation == "Courier.route" && gap.Kind == "ApprovalBinding");
         foreach (var mismatch in new[] { source.Replace("{Reviewer}", "{Other}"),
-                     source.Replace("effect_hash(\"Courier.route\", id, size)", "effect_hash(\"Courier.route\", id, 0)") })
+                     source.Replace("for Courier.route(id, size)", "for Courier.route(id, 0)") })
             Assert.Contains(InvariantDiscovery.Discover(AorgParser.Parse(mismatch)).EffectGaps,
                 gap => gap.Operation == "Courier.route" && gap.Kind == "ApprovalBinding");
-        var weak = InvariantDiscovery.Discover(AorgParser.Parse(source.Replace("effect_hash(\"Courier.route\", id, size)", "id")
-            .Replace("approved_by(Reviewer, id, size)", "state.size > 0")));
+        var weak = InvariantDiscovery.Discover(AorgParser.Parse(source.Replace("for Courier.route(id, size)", "on_hash id")
+            .Replace("approved_by(Reviewer)", "state.size > 0")));
         var gap = Assert.Single(weak.EffectGaps, g => g.Operation == "Courier.route");
         Assert.Equal("ApprovalBinding", gap.Kind);
-        Assert.Contains("effect_hash(\"Courier.route\", id, size)", gap.Advice);
-        Assert.Contains("approved_by(role, id, size)", gap.Advice);
+        Assert.Contains("for Courier.route(id, size)", gap.Advice);
+        Assert.Contains("approved_by(role)", gap.Advice);
         Assert.Empty(weak.Invariants);
     }
 

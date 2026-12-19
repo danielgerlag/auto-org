@@ -13,15 +13,14 @@ namespace AutoOrg.Tests;
 public sealed partial class IngressInboxTests
 {
     private const string CpSource = """
-        org CpInboxOrg version "1.0.0" {
+        org CpInboxOrg version "1.0.0"
           msg Kick(id: Id, n: Int)
           msg Work(id: Id, n: Int)
           msg Done(id: Id, n: Int)
-          tool SlowApi {
-            effect: read_only
-            op wait(id: Id) -> Str
+          readonly tool SlowApi {
+            wait(id: Id) -> Str
           }
-          actor Front keyed_by(id: Id) {
+          actor Front[id: Id] {
             state {
               last: Int = 0
               ordered: Int = 0
@@ -39,7 +38,7 @@ public sealed partial class IngressInboxTests
               emit Work(k.id, k.n) -> Slow
             }
           }
-          actor Slow keyed_by(id: Id) {
+          actor Slow[id: Id] {
             state { done: Int = 0 }
             on w: Work from Relay | Client {
               let ok = call SlowApi.wait(w.id)
@@ -47,7 +46,6 @@ public sealed partial class IngressInboxTests
               emit Done(w.id, w.n) -> External
             }
           }
-        }
         """;
 
     /// <summary>A law-only (hot-swappable) upgrade that removes the `Relay` target.</summary>
@@ -101,14 +99,13 @@ public sealed partial class IngressInboxTests
     {
         await using var cp = await StartControlPlane("");
         const string source = """
-            org DeskOrg version "1.0.0" {
-              role Desk { }
+            org DeskOrg version "1.0.0"
+              role Desk
               msg Ping(id: Id)
-              actor Probe keyed_by(id: Id) {
+              actor Probe[id: Id] {
                 state { seen: Bool = false }
                 on p: Ping from Client { seen = true }
               }
-            }
             """;
         const string bindings = "[actors]\nbackend = \"json_dir\"\npath = \"tasks\"\n";
         using var first = await cp.Admin.PostAsync("/v1/orgs/desk/deploy", Json(new { aorgSource = source, bindingsToml = bindings }));
@@ -119,7 +116,7 @@ public sealed partial class IngressInboxTests
             "Review", "hash", new Dictionary<string, object?>(), null, new Dictionary<string, object?>(), requested), default);
         using var second = await cp.Admin.PostAsync("/v1/orgs/desk/deploy", Json(new
         {
-            aorgSource = source.Replace("role Desk { }", "role Desk { sla: 10m on_timeout -> expire }"),
+            aorgSource = source.Replace("role Desk", "role Desk sla 10m timeout expire"),
             bindingsToml = bindings + "\n[server]\nrole_task_mode = \"deferred\"\n"
         }));
         Assert.True(second.IsSuccessStatusCode, await second.Content.ReadAsStringAsync());
@@ -271,11 +268,10 @@ public sealed partial class IngressInboxTests
         using var inner = new InMemoryOrgRegistryStore();
         await using var cp = await StartControlPlane("", registry: new SilentRegistry(inner));
         const string source = """
-            org Ledger {
+            org Ledger
               msg Add(n: Int)
               actor A { state { x: Int = 0 } on m: Add from W { require m.n > 0 x = x + m.n } }
               verify V { conservation Balanced: sum(A.x) == sum(A.x) }
-            }
             """;
         var spec = AorgParser.Parse(source);
         var bundleJson = AutoOrg.Verify.ProofCertifier.Seal(spec, source,

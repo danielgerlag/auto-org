@@ -2,18 +2,350 @@
   "bundleVersion": "1.0",
   "orgName": "ScaleOrderMesh",
   "orgVersion": "1.0.0",
-  "contractSha256": "da509e9c2820b36f276630cb8637bde492ac462a8fc13e2abe06679a2f68b06d",
-  "lawSha256": "108d0704fe90791931c621d885537e54b144aae26c5fa830165afdfc42bda089",
+  "contractSha256": "f76e293497ae579745a3d2320d4fae6f97356718770d3521131ee3ac2a73d267",
+  "lawSha256": "325717898dbf4f917380438183799e793c9f69a83d97ad1d31711056367ebf5c",
   "attestation": {
-    "tier": "dev_bfs",
+    "tier": "strict_formal",
     "passed": true,
-    "exploredStates": 69,
-    "transitionsExplored": 113,
+    "exploredStates": 24640,
+    "transitionsExplored": 103893,
     "propertiesProved": [
       "HighValueRequiresFinance",
       "NonNegativeRevenue"
     ],
-    "verifierVersion": "aorg/0.1.0-preview.5"
+    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4\u002Bbfs",
+    "certificate": {
+      "schema": "https://auto-org.dev/proof-certificate/v1",
+      "orgName": "ScaleOrderMesh",
+      "orgVersion": "1.0.0",
+      "contractSha256": "f76e293497ae579745a3d2320d4fae6f97356718770d3521131ee3ac2a73d267",
+      "lawSha256": "325717898dbf4f917380438183799e793c9f69a83d97ad1d31711056367ebf5c",
+      "irSha256": "7300b70dfb78a97fc606d24a60203e45cf750879509f965df4fa3f3e389d3651",
+      "abstractionSha256": "6a68390165d4d9b1946a89620ea26677707c4f66d25294641b673236a8c33c5f",
+      "tier": "strict_formal",
+      "engine": "bfs",
+      "exhaustive": true,
+      "passed": true,
+      "verifier": {
+        "tool": "aorg-verify",
+        "version": "0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4",
+        "assemblySha256": "6a69c98bd72f6d961e370d8078b9079a94199770138562d0776374b664a3ed75"
+      },
+      "bounds": [
+        {
+          "verify": "ScaleMeshSafety",
+          "bounds": {
+            "Id": [
+              "ORD-1"
+            ],
+            "MaxAgentSteps": [
+              "1"
+            ],
+            "MaxMailboxes": [
+              "6"
+            ],
+            "amount_usd": [
+              "200",
+              "800"
+            ],
+            "qty": [
+              "2"
+            ],
+            "reserve_units": [
+              "OK"
+            ],
+            "risk_score": [
+              "0.1"
+            ]
+          },
+          "externalEmits": [
+            "Gateway:CustomerVerified-\u003EOrderIntakeActor",
+            "Gateway:OrderPlaced-\u003EOrderIntakeActor"
+          ],
+          "invariants": [
+            "HighValueRequiresFinance",
+            "NonNegativeRevenue"
+          ],
+          "temporals": [],
+          "autoDomains": true,
+          "derivedDomains": {
+            "msg:ApprovePayment.approved": "{False, True}",
+            "msg:CustomerVerified.order_id": "{\u0022ORD-1\u0022}",
+            "msg:CustomerVerified.risk_score": "{0, 0.1, 1}",
+            "msg:OrderPlaced.amount_usd": "{-1, 0, 1, 200, 500, 501, 800}",
+            "msg:OrderPlaced.order_id": "{\u0022ORD-1\u0022}",
+            "msg:OrderPlaced.qty": "{0, 1, 2}",
+            "toolret:InventoryApi.reserve_units": "{\u0022OK\u0022}"
+          },
+          "reductions": [],
+          "limitsHit": [
+            "World inputs were limited to 2 per key for \u0060input Gateway: CustomerVerified -\u003E OrderIntakeActor\u0060; raise \u0060max_world_inputs_per_key\u0060 to explore longer input sequences.",
+            "World inputs were limited to 2 per key for \u0060input Gateway: OrderPlaced -\u003E OrderIntakeActor\u0060; raise \u0060max_world_inputs_per_key\u0060 to explore longer input sequences."
+          ],
+          "actorKeyCounts": {
+            "FulfillmentActor": 1,
+            "InventoryActor": 1,
+            "MetricsActor": 1,
+            "OrderIntakeActor": 1,
+            "PaymentActor": 1
+          },
+          "effectiveLimits": {
+            "MaxStates": "200000",
+            "MaxMailboxes": "6",
+            "MaxAgentSteps": "1",
+            "MaxRepeatTicks": "2",
+            "MaxSuspendedTurns": "4",
+            "MaxWorldInputsPerKey": "2",
+            "MaxAgentEmitsPerActivation": "2",
+            "AgentKeyPinning": "True",
+            "AgentStepCostUsd": "0.25",
+            "AgentStepTokens": "1000"
+          },
+          "assumptions": {
+            "delivery": "reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost",
+            "fairness": "not used for safety",
+            "worldInputs": [
+              "Gateway:CustomerVerified-\u003EOrderIntakeActor (fair)",
+              "Gateway:OrderPlaced-\u003EOrderIntakeActor (fair)"
+            ]
+          },
+          "unprotectedOperations": [
+            "PaymentApi.capture"
+          ]
+        }
+      ],
+      "coverage": {
+        "verifyBlocks": 1,
+        "propertiesChecked": 2,
+        "propertiesProved": 2,
+        "exploredStates": 24640,
+        "transitionsExplored": 103893,
+        "decisionsTotal": 1,
+        "decisionsProved": 1,
+        "decisionsSkipped": 0,
+        "truncated": false,
+        "vacuousProperties": [],
+        "unreachableHandlers": []
+      },
+      "properties": [
+        {
+          "verify": "",
+          "name": "PaymentPolicy.UniversalCompleteness",
+          "kind": "decision",
+          "result": "proved",
+          "engine": "decision-interval",
+          "scope": null,
+          "fuzzValidated": null,
+          "isUnbounded": false,
+          "isValidatedUnboundedProof": false
+        },
+        {
+          "verify": "ScaleMeshSafety",
+          "name": "HighValueRequiresFinance",
+          "kind": "invariant",
+          "result": "proved",
+          "engine": "bfs",
+          "scope": null,
+          "fuzzValidated": null,
+          "isUnbounded": false,
+          "isValidatedUnboundedProof": false
+        },
+        {
+          "verify": "ScaleMeshSafety",
+          "name": "NonNegativeRevenue",
+          "kind": "invariant",
+          "result": "proved",
+          "engine": "bfs",
+          "scope": null,
+          "fuzzValidated": null,
+          "isUnbounded": false,
+          "isValidatedUnboundedProof": false
+        }
+      ],
+      "engines": [
+        {
+          "name": "bfs",
+          "required": true,
+          "completed": true,
+          "passed": true,
+          "exhaustive": true,
+          "statesExplored": 24640,
+          "transitionsExplored": 103893,
+          "decisionsChecked": 0,
+          "decisionsSkipped": 0,
+          "detail": "Exhaustive breadth-first exploration of the declared bounded abstraction (fails closed on state-limit truncation).",
+          "fuzzValidatedFragment": null
+        },
+        {
+          "name": "decision-interval",
+          "required": false,
+          "completed": true,
+          "passed": true,
+          "exhaustive": false,
+          "statesExplored": 0,
+          "transitionsExplored": 0,
+          "decisionsChecked": 1,
+          "decisionsSkipped": 0,
+          "detail": "Universal completeness and mutual exclusion by threshold intervals or structural proof.",
+          "fuzzValidatedFragment": null
+        }
+      ],
+      "issuedAt": "2026-12-19T18:26:04.9306421\u002B00:00",
+      "runtime": {
+        "suite": "https://auto-org.dev/kernel-conformance/v1",
+        "kernel": "aorg-step-kernel",
+        "vectorsSha256": "5eae6dad2427ae844bfbe424ab52174284a9bdc248ee7497d8e3032c8369a7e2",
+        "vectors": [
+          {
+            "name": "OrderIntakeActor_on_CustomerVerified",
+            "actorName": "OrderIntakeActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_OrderIntakeActor_CustomerVerified_1",
+              "msgType": "CustomerVerified",
+              "payload": {
+                "order_id": "CONF-1",
+                "risk_score": 0.5
+              },
+              "sender": "Gateway",
+              "target": "OrderIntakeActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "committed",
+            "expectedFields": {
+              "amount_usd": 0,
+              "customer_verified": true,
+              "qty": 0,
+              "submitted": false
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          },
+          {
+            "name": "OrderIntakeActor_on_OrderPlaced",
+            "actorName": "OrderIntakeActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_OrderIntakeActor_OrderPlaced_1",
+              "msgType": "OrderPlaced",
+              "payload": {
+                "amount_usd": 40,
+                "order_id": "CONF-1",
+                "qty": 40
+              },
+              "sender": "Gateway",
+              "target": "OrderIntakeActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "stashed",
+            "expectedFields": {
+              "amount_usd": 0,
+              "customer_verified": false,
+              "qty": 0,
+              "submitted": false
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          },
+          {
+            "name": "InventoryActor_on_ReserveStock",
+            "actorName": "InventoryActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_InventoryActor_ReserveStock_1",
+              "msgType": "ReserveStock",
+              "payload": {
+                "amount_usd": 40,
+                "order_id": "CONF-1",
+                "qty": 40
+              },
+              "sender": "OrderIntakeActor",
+              "target": "InventoryActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "committed",
+            "expectedFields": {
+              "qty_reserved": 40,
+              "reserved": true
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          },
+          {
+            "name": "PaymentActor_on_ChargeOrder",
+            "actorName": "PaymentActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_PaymentActor_ChargeOrder_1",
+              "msgType": "ChargeOrder",
+              "payload": {
+                "amount_usd": 40,
+                "order_id": "CONF-1"
+              },
+              "sender": "InventoryActor",
+              "target": "PaymentActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "committed",
+            "expectedFields": {
+              "approvals": [],
+              "charged": true,
+              "pending_amount": 40
+            },
+            "expectedIrreversibleIdempotencyKeys": [
+              "ScaleOrderMesh:PaymentActor:CONF-1:conf_PaymentActor_ChargeOrder_1:1"
+            ]
+          },
+          {
+            "name": "FulfillmentActor_on_ShipOrder",
+            "actorName": "FulfillmentActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_FulfillmentActor_ShipOrder_1",
+              "msgType": "ShipOrder",
+              "payload": {
+                "amount_usd": 40,
+                "order_id": "CONF-1"
+              },
+              "sender": "PaymentActor",
+              "target": "FulfillmentActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "committed",
+            "expectedFields": {
+              "shipped": true,
+              "shipped_amount": 40
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          },
+          {
+            "name": "MetricsActor_on_RecordSale",
+            "actorName": "MetricsActor",
+            "entityKey": "CONF-1",
+            "envelope": {
+              "correlationId": "CONF-1",
+              "envelopeId": "conf_MetricsActor_RecordSale_1",
+              "msgType": "RecordSale",
+              "payload": {
+                "amount_usd": 40,
+                "order_id": "CONF-1"
+              },
+              "sender": "FulfillmentActor",
+              "target": "MetricsActor"
+            },
+            "mockJudgeResult": null,
+            "expectedOutcome": "committed",
+            "expectedFields": {
+              "completed_orders": 1,
+              "total_revenue_usd": 40
+            },
+            "expectedIrreversibleIdempotencyKeys": []
+          }
+        ]
+      }
+    }
   },
   "ir": {
     "name": "ScaleOrderMesh",
@@ -81,23 +413,6 @@
         ]
       },
       {
-        "name": "ApprovalGranted",
-        "fields": [
-          {
-            "name": "order_id",
-            "typeName": "Id"
-          },
-          {
-            "name": "role",
-            "typeName": "Str"
-          },
-          {
-            "name": "payload_hash",
-            "typeName": "Hash"
-          }
-        ]
-      },
-      {
         "name": "ShipOrder",
         "fields": [
           {
@@ -157,7 +472,7 @@
             "returnType": "Str"
           }
         ],
-        "costUsd": 0
+        "costUsd": 0.0
       },
       {
         "name": "PaymentApi",
@@ -178,7 +493,7 @@
             "returnType": "Str"
           }
         ],
-        "costUsd": 0
+        "costUsd": 0.0
       }
     ],
     "memories": [
@@ -248,7 +563,7 @@
     "roles": [
       {
         "name": "FinanceLead",
-        "timeoutAction": "default_reject",
+        "timeoutAction": "expire",
         "escalateTarget": null,
         "slaDuration": "30m"
       }
@@ -333,11 +648,31 @@
               {
                 "$type": "require",
                 "condition": {
-                  "$type": "unary",
-                  "op": "!",
-                  "operand": {
-                    "$type": "ident",
-                    "name": "submitted"
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "unary",
+                    "op": "!",
+                    "operand": {
+                      "$type": "ident",
+                      "name": "submitted"
+                    }
+                  },
+                  "right": {
+                    "$type": "binary",
+                    "op": "\u003E=",
+                    "left": {
+                      "$type": "member",
+                      "target": {
+                        "$type": "ident",
+                        "name": "o"
+                      },
+                      "member": "amount_usd"
+                    },
+                    "right": {
+                      "$type": "lit",
+                      "value": 0
+                    }
                   }
                 }
               },
@@ -696,7 +1031,26 @@
                 ],
                 "elseBranch": [
                   {
-                    "$type": "request_approval",
+                    "$type": "assign_role_task",
+                    "taskName": "ApprovePayment",
+                    "args": [
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "c"
+                        },
+                        "member": "order_id"
+                      },
+                      {
+                        "$type": "member",
+                        "target": {
+                          "$type": "ident",
+                          "name": "c"
+                        },
+                        "member": "amount_usd"
+                      }
+                    ],
                     "rolesExpr": {
                       "$type": "set",
                       "elements": [
@@ -723,7 +1077,7 @@
           },
           {
             "paramName": "sig",
-            "msgType": "ApprovalGranted",
+            "msgType": "ApprovePayment",
             "allowedSources": [
               "FinanceLead"
             ],
@@ -731,11 +1085,23 @@
               {
                 "$type": "require",
                 "condition": {
-                  "$type": "unary",
-                  "op": "!",
-                  "operand": {
-                    "$type": "ident",
-                    "name": "charged"
+                  "$type": "binary",
+                  "op": "\u0026\u0026",
+                  "left": {
+                    "$type": "unary",
+                    "op": "!",
+                    "operand": {
+                      "$type": "ident",
+                      "name": "charged"
+                    }
+                  },
+                  "right": {
+                    "$type": "member",
+                    "target": {
+                      "$type": "ident",
+                      "name": "sig"
+                    },
+                    "member": "approved"
                   }
                 }
               },
@@ -1056,8 +1422,7 @@
           "qty": [
             2
           ],
-          "risk_score": [
-            0.1
+          "risk_score": [0.1
           ],
           "reserve_units": [
             "OK"
@@ -1187,7 +1552,35 @@
     "budgetDecls": null,
     "domainDecls": null,
     "worldDecls": null,
-    "migrateDecls": null
+    "migrateDecls": null,
+    "roleTasks": [
+      {
+        "name": "ApprovePayment",
+        "params": [
+          {
+            "name": "order_id",
+            "typeName": "Id"
+          },
+          {
+            "name": "amount_usd",
+            "typeName": "Int"
+          }
+        ],
+        "prompt": "Approve payment capture over $500",
+        "responseFields": [
+          {
+            "name": "approved",
+            "typeName": "Bool",
+            "isOptional": false,
+            "defaultValue": null
+          }
+        ],
+        "authorizesWhen": {
+          "$type": "ident",
+          "name": "approved"
+        }
+      }
+    ]
   },
-  "rawSource": "org ScaleOrderMesh version \u00221.0.0\u0022 {\n  msg CustomerVerified(order_id: Id, risk_score: Float)\n  msg OrderPlaced(order_id: Id, amount_usd: Int, qty: Int)\n  msg ReserveStock(order_id: Id, amount_usd: Int, qty: Int)\n  msg ChargeOrder(order_id: Id, amount_usd: Int)\n  msg ApprovalGranted(order_id: Id, role: Str, payload_hash: Hash)\n  msg ShipOrder(order_id: Id, amount_usd: Int)\n  msg RecordSale(order_id: Id, amount_usd: Int)\n  msg OrderCompleted(order_id: Id, amount_usd: Int)\n\n  tool InventoryApi {\n    effect: sandboxed_mutating\n    op reserve_units(order_id: Id, qty: Int) -\u003E Str\n  }\n\n  tool PaymentApi {\n    effect: external_irreversible\n    op capture(order_id: Id, amount_usd: Int) -\u003E Str\n  }\n\n  memory OrderAuditLog : log {\n    classification: Internal\n  }\n\n  memory_group AuditWriters {\n    OrderAuditLog: read | append\n  }\n\n  role FinanceLead {\n    sla: 30m on_timeout -\u003E default_reject\n  }\n\n  decision PaymentPolicy(amount_usd: Int) -\u003E Str by table(first) {\n    when amount_usd \u003E 500 =\u003E \u0022NeedsFinance\u0022\n    when true             =\u003E \u0022AutoCapture\u0022\n  }\n\n  // Actor 1: Tests out-of-order cross-pod delivery (\u0060stash_until\u0060) \u002B persisted state\n  actor OrderIntakeActor keyed_by(order_id: Id) {\n    state {\n      customer_verified: Bool = false\n      submitted: Bool = false\n      amount_usd: Int = 0\n      qty: Int = 0\n    }\n\n    on v: CustomerVerified from Gateway {\n      customer_verified = true\n    }\n\n    on o: OrderPlaced from Gateway {\n      stash_until customer_verified\n      require !submitted\n      submitted = true\n      amount_usd = o.amount_usd\n      qty = o.qty\n      emit ReserveStock(o.order_id, o.amount_usd, o.qty) -\u003E InventoryActor\n    }\n  }\n\n  // Actor 2: Keyed inventory actor on a potentially different Rendezvous owner node\n  actor InventoryActor keyed_by(order_id: Id) {\n    state {\n      reserved: Bool = false\n      qty_reserved: Int = 0\n    }\n\n    on r: ReserveStock from OrderIntakeActor {\n      require !reserved\n      let res = call InventoryApi.reserve_units(r.order_id, r.qty)\n      reserved = true\n      qty_reserved = r.qty\n      emit ChargeOrder(r.order_id, r.amount_usd) -\u003E PaymentActor\n    }\n  }\n\n  // Actor 3: Keyed payment actor with human approval gate \u002B irreversible outbox capture\n  actor PaymentActor keyed_by(order_id: Id) {\n    state {\n      charged: Bool = false\n      pending_amount: Int = 0\n      approvals: Set\u003CRole\u003E = {}\n    }\n\n    on c: ChargeOrder from InventoryActor {\n      require !charged\n      pending_amount = c.amount_usd\n      let route = decide PaymentPolicy(c.amount_usd)\n      if route == \u0022AutoCapture\u0022 {\n        charged = true\n        call PaymentApi.capture(c.order_id, c.amount_usd)\n        emit ShipOrder(c.order_id, c.amount_usd) -\u003E FulfillmentActor\n      } else {\n        request_approval {FinanceLead} on_hash c.order_id\n      }\n    }\n\n    on sig: ApprovalGranted from FinanceLead {\n      require !charged\n      approvals \u002B= sig.role\n      if {FinanceLead} subset_of approvals {\n        charged = true\n        call PaymentApi.capture(order_id, pending_amount)\n        emit ShipOrder(order_id, pending_amount) -\u003E FulfillmentActor\n      }\n    }\n  }\n\n  // Actor 4: Keyed fulfillment actor appending to Postgres hash-chained log \u002B fanning out to singleton MetricsActor\n  actor FulfillmentActor keyed_by(order_id: Id) {\n    memory_groups: [AuditWriters]\n    state {\n      shipped: Bool = false\n      shipped_amount: Int = 0\n    }\n\n    on s: ShipOrder from PaymentActor {\n      require !shipped\n      shipped = true\n      shipped_amount = s.amount_usd\n      append OrderAuditLog(s.order_id)\n      emit RecordSale(s.order_id, s.amount_usd) -\u003E MetricsActor\n      emit OrderCompleted(s.order_id, s.amount_usd) -\u003E External\n    }\n  }\n\n  // Actor 5: Contended singleton actor aggregating all completed orders \u0026 revenue across the cluster\n  actor MetricsActor {\n    state {\n      completed_orders: Int = 0\n      total_revenue_usd: Int = 0\n    }\n\n    on m: RecordSale from FulfillmentActor {\n      completed_orders = completed_orders \u002B 1\n      total_revenue_usd = total_revenue_usd \u002B m.amount_usd\n    }\n  }\n\n  verify ScaleMeshSafety {\n    bounds {\n      Id: {\u0022ORD-1\u0022}\n      amount_usd: {200, 800}\n      qty: {2}\n      risk_score: {0.1}\n      reserve_units: {\u0022OK\u0022}\n      MaxMailboxes: {6}\n      MaxAgentSteps: {1}\n    }\n    world_emit Gateway : CustomerVerified -\u003E OrderIntakeActor\n    world_emit Gateway : OrderPlaced -\u003E OrderIntakeActor\n    invariant HighValueRequiresFinance:\n      always forall p in PaymentActor:\n        (p.charged \u0026\u0026 p.pending_amount \u003E 500) implies (FinanceLead in p.approvals)\n    invariant NonNegativeRevenue:\n      always forall m in MetricsActor: m.total_revenue_usd \u003E= 0 \u0026\u0026 m.completed_orders \u003E= 0\n  }\n}\n"
+  "rawSource": "org ScaleOrderMesh version \u00221.0.0\u0022\r\n\r\nmsg CustomerVerified(order_id: Id, risk_score: Float)\r\nmsg OrderPlaced(order_id: Id, amount_usd: Int, qty: Int)\r\nmsg ReserveStock(order_id: Id, amount_usd: Int, qty: Int)\r\nmsg ChargeOrder(order_id: Id, amount_usd: Int)\r\nmsg ShipOrder(order_id: Id, amount_usd: Int)\r\nmsg RecordSale(order_id: Id, amount_usd: Int)\r\nmsg OrderCompleted(order_id: Id, amount_usd: Int)\r\n\r\napproval ApprovePayment(order_id: Id, amount_usd: Int) {\r\n  prompt \u0022Approve payment capture over $500\u0022\r\n}\r\n\r\nsandboxed tool InventoryApi {\r\n  reserve_units(order_id: Id, qty: Int) -\u003E Str\r\n}\r\n\r\nirreversible tool PaymentApi {\r\n  capture(order_id: Id, amount_usd: Int) -\u003E Str\r\n}\r\n\r\nmemory OrderAuditLog: log Internal\r\n\r\ngroup AuditWriters {\r\n  OrderAuditLog: read | append\r\n}\r\n\r\nrole FinanceLead sla 30m timeout expire\r\n\r\ndecision PaymentPolicy(amount_usd: Int) -\u003E Str first {\r\n  amount_usd \u003E 500 =\u003E \u0022NeedsFinance\u0022\r\n  else             =\u003E \u0022AutoCapture\u0022\r\n}\r\n\r\n// Actor 1: Tests out-of-order cross-pod delivery (\u0060stash_until\u0060) \u002B persisted state\r\nactor OrderIntakeActor[order_id: Id] {\r\n  state {\r\n    customer_verified = false\r\n    submitted = false\r\n    amount_usd = 0\r\n    qty = 0\r\n  }\r\n\r\n  on v: CustomerVerified from Gateway {\r\n    customer_verified = true\r\n  }\r\n\r\n  on o: OrderPlaced from Gateway {\r\n    stash_until customer_verified\r\n    require !submitted \u0026\u0026 o.amount_usd \u003E= 0\r\n    submitted = true\r\n    amount_usd = o.amount_usd\r\n    qty = o.qty\r\n    emit ReserveStock(o.order_id, o.amount_usd, o.qty) -\u003E InventoryActor\r\n  }\r\n}\r\n\r\n// Actor 2: Keyed inventory actor on a potentially different Rendezvous owner node\r\nactor InventoryActor[order_id: Id] {\r\n  state {\r\n    reserved = false\r\n    qty_reserved = 0\r\n  }\r\n\r\n  on r: ReserveStock from OrderIntakeActor {\r\n    require !reserved\r\n    let res = call InventoryApi.reserve_units(r.order_id, r.qty)\r\n    reserved = true\r\n    qty_reserved = r.qty\r\n    emit ChargeOrder(r.order_id, r.amount_usd) -\u003E PaymentActor\r\n  }\r\n}\r\n\r\n// Actor 3: Keyed payment actor with human approval gate \u002B irreversible outbox capture\r\nactor PaymentActor[order_id: Id] {\r\n  state {\r\n    charged = false\r\n    pending_amount = 0\r\n    approvals: Set\u003CRole\u003E = {}\r\n  }\r\n\r\n  on c: ChargeOrder from InventoryActor {\r\n    require !charged\r\n    pending_amount = c.amount_usd\r\n    let route = PaymentPolicy(c.amount_usd)\r\n    if route == \u0022AutoCapture\u0022 {\r\n      charged = true\r\n      call PaymentApi.capture(c.order_id, c.amount_usd)\r\n      emit ShipOrder(c.order_id, c.amount_usd) -\u003E FulfillmentActor\r\n    } else {\r\n      assign ApprovePayment(c.order_id, c.amount_usd) -\u003E FinanceLead on_hash c.order_id\r\n    }\r\n  }\r\n\r\n  on sig: ApprovePayment from FinanceLead {\r\n    require !charged \u0026\u0026 sig.approved\r\n    approvals \u002B= sig.role\r\n    if {FinanceLead} subset_of approvals {\r\n      charged = true\r\n      call PaymentApi.capture(order_id, pending_amount)\r\n      emit ShipOrder(order_id, pending_amount) -\u003E FulfillmentActor\r\n    }\r\n  }\r\n}\r\n\r\n// Actor 4: Keyed fulfillment actor appending to Postgres hash-chained log \u002B fanning out to singleton MetricsActor\r\nactor FulfillmentActor[order_id: Id] {\r\n  memory AuditWriters\r\n  state {\r\n    shipped = false\r\n    shipped_amount = 0\r\n  }\r\n\r\n  on s: ShipOrder from PaymentActor {\r\n    require !shipped\r\n    shipped = true\r\n    shipped_amount = s.amount_usd\r\n    append OrderAuditLog(s.order_id)\r\n    emit RecordSale(s.order_id, s.amount_usd) -\u003E MetricsActor\r\n    emit OrderCompleted(s.order_id, s.amount_usd) -\u003E External\r\n  }\r\n}\r\n\r\n// Actor 5: Contended singleton actor aggregating all completed orders \u0026 revenue across the cluster\r\nactor MetricsActor {\r\n  state {\r\n    completed_orders = 0\r\n    total_revenue_usd = 0\r\n  }\r\n\r\n  on m: RecordSale from FulfillmentActor {\r\n    completed_orders = completed_orders \u002B 1\r\n    total_revenue_usd = total_revenue_usd \u002B m.amount_usd\r\n  }\r\n}\r\n\r\nverify ScaleMeshSafety {\r\n  bounds {\r\n    Id: {\u0022ORD-1\u0022}\r\n    amount_usd: {200, 800}\r\n    qty: {2}\r\n    risk_score: {0.1}\r\n    reserve_units: {\u0022OK\u0022}\r\n    max_mailboxes: 6\r\n    max_agent_steps: 1\r\n  }\r\n  input Gateway: CustomerVerified -\u003E OrderIntakeActor\r\n  input Gateway: OrderPlaced -\u003E OrderIntakeActor\r\n  invariant HighValueRequiresFinance:\r\n    forall p in PaymentActor:\r\n      (p.charged \u0026\u0026 p.pending_amount \u003E 500) implies (FinanceLead in p.approvals)\r\n  invariant NonNegativeRevenue: forall m in MetricsActor: m.total_revenue_usd \u003E= 0 \u0026\u0026 m.completed_orders \u003E= 0\r\n}\r\n"
 }

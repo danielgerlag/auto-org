@@ -21,14 +21,14 @@ Shared memory stores (`kv`, `semantic`, `artifact`) enforce a strict write separ
 
 ### In-spec curation with `curate`
 
-An actor whose `memory_groups` include a `curate` grant for a memory store can promote entries directly inside a handler, typically after a reviewer agent or human role approves them:
+An actor with `curate` permission through a bound group can promote entries directly inside a handler, typically after a reviewer agent or human role approves them:
 
 ```aorg
-memory Playbook : kv { classification: Internal }
-memory_group CuratorGroup { Playbook: read | propose | curate }
+memory Playbook: kv Internal
+group CuratorGroup { Playbook: read | propose | curate }
 
-actor CurationActor keyed_by(req_id: Id) {
-  memory_groups: [CuratorGroup]
+actor CurationActor[req_id: Id] {
+  memory CuratorGroup
   state { last_curated: Str = "" }
 
   on c: CurateApproved from OpsLead {
@@ -69,9 +69,9 @@ Decision tables can declare continuous parameters with `tunable(default, min..ma
 ### Declaring a `learn` block
 
 ```aorg
-decision RiskGate(score: Float) -> Str by table(first) {
-  when score >= tunable(0.80, 0.40..0.90) => "Escalate"
-  when true                               => "Auto"
+decision RiskGate(score: Float) -> Str first {
+  score >= tunable(0.80, 0.40..0.90) => "Escalate"
+  else => "Auto"
 }
 
 learn TuneRiskGate {

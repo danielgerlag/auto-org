@@ -1,6 +1,6 @@
 # RememberingChatBot — Azure-Deployable Cross-Session Chat Web App
 
-A ready-to-deploy web chat app built on `auto-org` (available on **both MAF `.NET 10` and LangGraph `Python 3.12`**) that remembers facts and preferences **across sessions**, persists **conversation threads (`thread_by`)**, and shields memory with a formally verified System-1 **`ScreenMessage` secret & injection guard**.
+A ready-to-deploy web chat app built on `auto-org` (available on **both MAF `.NET 10` and LangGraph `Python 3.12`**) that remembers facts and preferences **across sessions**, persists **conversation threads (`[thread_field]`)**, and shields memory with a formally verified System-1 **`ScreenMessage` secret & injection guard**.
 
 ## Prerequisites
 
@@ -27,7 +27,7 @@ aorg viz examples/RememberingChatBot/chatbot.aorg \
 
 ## Run Vanilla in `aorg-server` (No Host Code)
 
-`chatbot.aorg` declares no custom `tool` or `extern fn` handlers—its models, System-1 judge, threads, and memory stores are all wired declaratively in `bindings/aorg.dev.toml`, so it runs directly in `aorg-server` without `--mock-tools`:
+`chatbot.aorg` declares no custom `tool` or `extern` handlers—its models, System-1 judge, threads, and memory stores are all wired declaratively in `bindings/aorg.dev.toml`, so it runs directly in `aorg-server` without `--mock-tools`:
 
 ```bash
 aorg-server \
@@ -67,9 +67,9 @@ Then enable `--system-assigned` Managed Identity and assign **`Cognitive Service
 ## Core `.aorg` Spec (`chatbot.aorg`)
 
 ```aorg
-memory UserFacts         : kv       { classification: Confidential }
-memory EpisodicMemory    : semantic { classification: Confidential }
-memory ChatTranscriptLog : log      { classification: Confidential }
+memory UserFacts: kv Confidential
+memory EpisodicMemory: semantic Confidential
+memory ChatTranscriptLog: log Confidential
 
 judge ScreenMessage(text: Str) {
   model: decision_tier("fast-judge")
@@ -79,13 +79,13 @@ judge ScreenMessage(text: Str) {
   }
 }
 
-agent ChatAgent thread_by(session_id) {
-  harness { model: tier("chat-llm"), max_turns: 6 }
+agent ChatAgent[session_id] {
+  model "chat-llm" turns 6
   private_memory { session_notes: kv }
-  memory_groups: [AssistantMemory]
-  receives: [UserMessage]
-  emits: [DraftReply -> ChatGateActor]
-  ...
+  memory AssistantMemory
+  receives UserMessage
+  emits DraftReply -> ChatGateActor
+  // ...
 }
 ```
 

@@ -13,17 +13,17 @@ namespace AutoOrg.Tests;
 public sealed class RoleTaskTests
 {
     private const string MultipleChoiceSpec = """
-        org IncidentRouter version "1.0.0" {
+        org IncidentRouter version "1.0.0"
           enum Mitigation { Rollback, Failover, Monitor }
 
           msg AlertRaised(inc_id: Id, service: Str, severity: Int)
           msg MitigationDone(inc_id: Id, choice: Str)
 
-          role OnCall { sla: 15m on_timeout -> escalate(SreLead) }
-          role SreLead { sla: 30m on_timeout -> expire }
+          role OnCall sla 15m timeout escalate(SreLead)
+          role SreLead sla 30m timeout expire
 
-          role_task PickMitigation(inc_id: Id, service: Str, severity: Int) {
-            prompt: "Select the mitigation strategy for this incident"
+          task PickMitigation(inc_id: Id, service: Str, severity: Int) {
+            prompt "Select the mitigation strategy for this incident"
             response {
               strategy: Mitigation
               optional note: Str = ""
@@ -31,12 +31,11 @@ public sealed class RoleTaskTests
             authorizes when strategy == Rollback || strategy == Failover
           }
 
-          tool ClusterOps {
-            effect: external_irreversible
-            op execute_action(inc_id: Id, action: Str) -> Str
+          irreversible tool ClusterOps {
+            execute_action(inc_id: Id, action: Str) -> Str
           }
 
-          actor IncidentActor keyed_by(inc_id: Id) {
+          actor IncidentActor[inc_id: Id] {
             state {
               assigned: Bool = false
               resolved: Bool = false
@@ -48,7 +47,7 @@ public sealed class RoleTaskTests
             on a: AlertRaised from MonitorSys {
               require !assigned
               assigned = true
-              assign PickMitigation(inc_id, a.service, a.severity) -> {OnCall} on_hash effect_hash("ClusterOps.execute_action", inc_id, "Rollback")
+              assign PickMitigation(inc_id, a.service, a.severity) -> {OnCall} for ClusterOps.execute_action(inc_id, "Rollback")
             }
 
             on r: PickMitigation from OnCall | SreLead {
@@ -81,30 +80,27 @@ public sealed class RoleTaskTests
             bounds {
               Id: {"INC-1"}
               severity: {1}
-              MaxMailboxes: {4}
-              MaxAgentSteps: {0}
+              max_mailboxes: 4
+              max_agent_steps: 0
             }
-            world_emit MonitorSys : AlertRaised -> IncidentActor
+            input MonitorSys: AlertRaised -> IncidentActor
 
-            effect RollbackRequiresOnCallOrEscalation:
-              always on ClusterOps.execute_action(inc_id, action) from IncidentActor:
-                approved_by(OnCall, inc_id, action)
+            effect ClusterOps.execute_action from IncidentActor { invariant RollbackRequiresOnCallOrEscalation: approved_by(OnCall) }
 
             invariant NeverBothResolvedAndTimedOut:
-              always forall i in IncidentActor: !(i.resolved && i.timed_out)
+              forall i in IncidentActor: !(i.resolved && i.timed_out)
           }
-        }
         """;
 
     private const string OpenEndedStructuredSpec = """
-        org ProductIntake version "1.0.0" {
+        org ProductIntake version "1.0.0"
           msg FeatureIdea(idea_id: Id, summary: Str)
           msg PlanRecorded(idea_id: Id, scope: Str, target_quarter: Int)
 
-          role ProductOwner { sla: 24h on_timeout -> expire }
+          role ProductOwner sla 24h timeout expire
 
-          role_task ClarifyRequirements(idea_id: Id, summary: Str) {
-            prompt: "Provide scope details and target quarter"
+          task ClarifyRequirements(idea_id: Id, summary: Str) {
+            prompt "Provide scope details and target quarter"
             response {
               scope_answer: Str
               optional target_quarter: Int = 2
@@ -112,7 +108,7 @@ public sealed class RoleTaskTests
             }
           }
 
-          actor IntakeActor keyed_by(idea_id: Id) {
+          actor IntakeActor[idea_id: Id] {
             state {
               asked: Bool = false
               completed: Bool = false
@@ -136,7 +132,6 @@ public sealed class RoleTaskTests
               emit PlanRecorded(idea_id, r.scope_answer, r.target_quarter) -> External
             }
           }
-        }
         """;
 
     private sealed class ScriptedRoleTaskHandler(Func<RoleTaskRequest, RoleTaskResponse> respond) : IRoleTaskHandler
@@ -308,14 +303,14 @@ public sealed class RoleTaskTests
     public void ModelChecker_PreservesUnboundRoleTaskMultiplicity_RefutesCountLeOne()
     {
         const string multiAssignSpec = """
-            org MultiAssign version "1.0.0" {
+            org MultiAssign version "1.0.0"
               msg Start(id: Id)
-              role Reviewer { sla: 1h on_timeout -> expire }
-              role_task Check(id: Id) {
-                prompt: "Check item"
+              role Reviewer sla 1h timeout expire
+              task Check(id: Id) {
+                prompt "Check item"
                 response { ok: Bool }
               }
-              actor Counter keyed_by(id: Id) {
+              actor Counter[id: Id] {
                 state { count: Int = 0 }
                 on s: Start from Client {
                   assign Check(id) -> {Reviewer}
@@ -326,12 +321,11 @@ public sealed class RoleTaskTests
                 }
               }
               verify MultiplicityCheck {
-                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {0} }
-                world_emit Client : Start -> Counter
+                bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 0 }
+                input Client: Start -> Counter
                 invariant AtMostOne:
-                  always forall c in Counter: c.count <= 1
+                  forall c in Counter: c.count <= 1
               }
-            }
             """;
         var spec = AorgParser.Parse(multiAssignSpec);
         var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -405,33 +399,30 @@ public sealed class RoleTaskTests
     }
 
     private const string AgentRoleQuestionSpec = """
-        org AgentRoleQuestionFlow version "1.0.0" {
+        org AgentRoleQuestionFlow version "1.0.0"
           msg StartTask(session_id: Id, topic: Str)
           msg AskRole(session_id: Id, question: Str)
           msg RoleAnswer(session_id: Id, answer: Str)
           msg TaskCompleted(session_id: Id, topic: Str, final_answer: Str)
 
-          role SubjectExpert { sla: 1h on_timeout -> expire }
+          role SubjectExpert sla 1h timeout expire
 
-          role_task AnswerQuestion(session_id: Id, question: Str) {
-            prompt: "Answer the agent's clarifying question"
+          task AnswerQuestion(session_id: Id, question: Str) {
+            prompt "Answer the agent's clarifying question"
             response {
               answer: Str
             }
           }
 
-          agent ResearchAgent thread_by(session_id) {
-            harness { model: tier("m"), max_turns: 4 }
-            memory_groups: []
-            tools: []
-            decisions: []
-            receives: [StartTask, RoleAnswer]
-            emits: [AskRole -> Coordinator, TaskCompleted -> Coordinator]
-            escalates_to: SubjectExpert
-            directive: "Ask SubjectExpert a clarifying question via Coordinator, then complete the task using their answer."
+          agent ResearchAgent[session_id] {
+            model "m" turns 4
+            receives StartTask, RoleAnswer
+            emits AskRole -> Coordinator, TaskCompleted -> Coordinator
+            escalates SubjectExpert
+            "Ask SubjectExpert a clarifying question via Coordinator, then complete the task using their answer."
           }
 
-          actor Coordinator keyed_by(session_id: Id) {
+          actor Coordinator[session_id: Id] {
             state {
               asked: Bool = false
               answered: Bool = false
@@ -469,7 +460,6 @@ public sealed class RoleTaskTests
               emit TaskCompleted(session_id, topic, c.final_answer) -> External
             }
           }
-        }
         """;
 
     /// <summary>

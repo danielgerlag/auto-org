@@ -563,17 +563,16 @@ public sealed class PortableSandboxTests
         try
         {
             const string specSrc = """
-                org SandboxUiOrg version "1.0.0" {
+                org SandboxUiOrg version "1.0.0"
                   msg Ping(id: Id)
                   msg Pong(id: Id)
-                  actor Echo keyed_by(id: Id) {
+                  actor Echo[id: Id] {
                     on p: Ping from Client { emit Pong(p.id) -> External }
                   }
                   verify Quick {
-                    bounds { Id: {"1"} MaxMailboxes: {2} MaxAgentSteps: {1} }
-                    world_emit Client : Ping -> Echo
+                    bounds { Id: {"1"} max_mailboxes: 2 max_agent_steps: 1 }
+                    input Client: Ping -> Echo
                   }
-                }
                 """;
             var specPath = Path.Combine(tmp, "org.aorg");
             var bindingsPath = Path.Combine(tmp, "aorg.toml");
@@ -1476,20 +1475,18 @@ public sealed class PortableSandboxTests
     public void SandboxedToolBindings_Validation_EnforcesScopesWorkspacesAndActorCompatibility()
     {
         var spec = AorgParser.Parse("""
-            org SandboxToolOrg version "0.1.0" {
+            org SandboxToolOrg version "0.1.0"
               msg WorkReq(issue_id: Id, note: Str)
               msg WorkDone(issue_id: Id, result: Str)
 
-              tool SharedMcp {
-                effect: read_only
-                op read_note() -> Str
+              readonly tool SharedMcp {
+                read_note() -> Str
               }
-              tool CallerOnlyMcp {
-                effect: read_only
-                op inspect() -> Str
+              readonly tool CallerOnlyMcp {
+                inspect() -> Str
               }
 
-              actor GateActor keyed_by(issue_id: Id) {
+              actor GateActor[issue_id: Id] {
                 state { done: Bool = false }
                 on r: WorkReq from External {
                   let x = call SharedMcp.read_note()
@@ -1498,24 +1495,21 @@ public sealed class PortableSandboxTests
                 }
               }
 
-              agent ThreadedCoder thread_by(issue_id) {
-                harness { model: tier("fast"), max_turns: 4 }
-                tools: [SharedMcp, CallerOnlyMcp]
-                decisions: []
-                receives: [WorkReq]
-                emits: [WorkDone -> External]
-                directive: "Test"
+              agent ThreadedCoder[issue_id] {
+                model "fast" turns 4
+                tools SharedMcp, CallerOnlyMcp
+                receives WorkReq
+                emits WorkDone -> External
+                "Test"
               }
 
               agent StatelessCoder {
-                harness { model: tier("fast"), max_turns: 4 }
-                tools: [SharedMcp]
-                decisions: []
-                receives: [WorkReq]
-                emits: [WorkDone -> External]
-                directive: "Test"
+                model "fast" turns 4
+                tools SharedMcp
+                receives WorkReq
+                emits WorkDone -> External
+                "Test"
               }
-            }
             """);
 
         // 1. Valid: shared workspace across actor + threaded agent + inherited profile + caller-only agent tool
@@ -1548,7 +1542,7 @@ public sealed class PortableSandboxTests
             """);
         OrgBindingsLoader.ValidateAgainstSpec(valid, spec);
         Assert.Equal("dev", OrgBindingsLoader.ResolveEffectiveToolSandboxProfileName(valid.ToolBindings["SharedMcp"], valid.AgentSandboxBindings));
-        // Omitting sandbox_scope when sandbox_workspace is set defaults to "entity" so actor keyed_by and agent thread_by align
+        // Omitting sandbox_scope when sandbox_workspace is set defaults to "entity" so actor and agent thread keys align
         var defaultWsScope = new ToolBindingEntry(Backend: "mcp", Transport: "stdio", Command: "python3", SandboxWorkspace: "repo");
         Assert.Equal("entity", defaultWsScope.EffectiveSandboxScope);
 
@@ -1682,20 +1676,18 @@ public sealed class PortableSandboxTests
                 """);
 
             const string orgSrc = """
-                org ActorSandboxMcp version "0.1.0" {
+                org ActorSandboxMcp version "0.1.0"
                   msg CheckIssue(issue_id: Id, path: Str)
                   msg Checked(issue_id: Id, content: Str, cli_out: Str)
 
-                  tool RepoMcp {
-                    effect: read_only
-                    op read_ws(path: Str) -> Str
+                  readonly tool RepoMcp {
+                    read_ws(path: Str) -> Str
                   }
-                  tool RepoCli {
-                    effect: read_only
-                    op cat_file(path: Str) -> Str
+                  readonly tool RepoCli {
+                    cat_file(path: Str) -> Str
                   }
 
-                  actor VerifierActor keyed_by(issue_id: Id) {
+                  actor VerifierActor[issue_id: Id] {
                     state { count: Int = 0 }
                     on req: CheckIssue from External {
                       let mcp_res = call RepoMcp.read_ws(req.path)
@@ -1704,7 +1696,6 @@ public sealed class PortableSandboxTests
                       emit Checked(issue_id, mcp_res, cli_res) -> External
                     }
                   }
-                }
                 """;
             var spec = AorgParser.Parse(orgSrc);
             var bundle = OrgBundle.Build(spec, orgSrc, new ProofAttestation("dev_bfs", true, 1, 0, [], "test"));

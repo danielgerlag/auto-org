@@ -8,8 +8,8 @@ namespace AutoOrg.Core;
 /// handlers with non-overlapping explicit senders (world senders, roles, actors, or agents) plus `timer` and
 /// `reminder` handlers, state of type Int/Float/Double/Bool/Str/Hash/Set&lt;Str&gt;/Set&lt;Role&gt; or an enum,
 /// scalar or enum message fields (including Double/Decimal/Int64/Hash), first/unique/utility/collect/protocol
-/// decisions, and only these statements: `require`, assignment (and `+=`), `if`, `decide`, `judge`, `extern`, `call`,
-/// `emit`, `stash_until`, `assign`, `schedule_timer`, `cancel_timer`, `schedule_reminder`, `cancel_reminder`,
+/// decisions, and only these statements: `require`, assignment (and `+=`), `if`, decision calls, `judge`, `extern`, `call`,
+/// `emit`, `stash_until`, `assign`, `timer`, `cancel timer`, `reminder`, `cancel reminder`,
 /// `append`, `curate` and `escalate`.
 /// <para>
 /// Membership is decided per obligation over its <see cref="Cone">cone of influence</see>: the actors whose encoding

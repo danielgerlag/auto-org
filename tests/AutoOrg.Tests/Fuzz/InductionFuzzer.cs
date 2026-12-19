@@ -52,20 +52,20 @@ internal sealed record FSpec(
     public string Render()
     {
         var sb = new StringBuilder();
-        sb.AppendLine($"org Fuzz{(uint)Seed} version \"1.0.0\" {{");
+        sb.AppendLine($"org Fuzz{(uint)Seed} version \"1.0.0\"");
         sb.Append(Decls);
         foreach (var ag in Agents)
         {
             sb.Append($"  agent {ag.Name} {{ ");
-            if (ag.Receives.Count > 0) sb.Append($"receives: [{string.Join(", ", ag.Receives)}] ");
-            if (ag.Emits.Count > 0) sb.Append($"emits: [{string.Join(", ", ag.Emits.Select(e => $"{e.Msg} -> {string.Join(" | ", e.Targets)}"))}] ");
+            if (ag.Receives.Count > 0) sb.Append($"receives {string.Join(", ", ag.Receives)} ");
+            if (ag.Emits.Count > 0) sb.Append($"emits {string.Join(", ", ag.Emits.Select(e => $"{e.Msg} -> {string.Join(" | ", e.Targets)}"))} ");
             sb.AppendLine("}");
         }
         foreach (var actor in Actors)
         {
-            var keyPart = actor.Keyed ? " keyed_by(id: Id)" : "";
+            var keyPart = actor.Keyed ? "[id: Id]" : "";
             sb.AppendLine($"  {(actor.Reentrant ? "reentrant " : "")}actor {actor.Name}{keyPart} {{");
-            sb.AppendLine("    memory_groups: [Stores]");
+            sb.AppendLine("    memory Stores");
             sb.AppendLine($"    state {{ {actor.StateBlock} }}");
             foreach (var h in actor.Handlers)
             {
@@ -94,10 +94,9 @@ internal sealed record FSpec(
         {
             sb.AppendLine($"  verify {grp.Key} {{");
             foreach (var inv in grp)
-                sb.AppendLine($"    invariant {inv.Name}: always forall {inv.QuantVar} in {inv.Actor}: {inv.Expr}");
+                sb.AppendLine($"    invariant {inv.Name}: forall {inv.QuantVar} in {inv.Actor}: {inv.Expr}");
             sb.AppendLine("  }");
         }
-        sb.AppendLine("}");
         return sb.ToString();
     }
 
@@ -144,16 +143,16 @@ internal sealed class FuzzGenerator(int seed)
     private static readonly string[] Sizes = ["size", "len", "count"];
     private static readonly string[] Emptiness = ["is_empty", "non_empty", "not_empty"];
     private const string RoleDecls = """
-          role_task Approve(id: Id) {
-            prompt: "Approve task"
+          task Approve(id: Id) {
+            prompt "Approve task"
             response { approved: Bool }
             authorizes when approved
           }
-          role Boss { sla: 4h on_timeout -> expire }
-          role Lead { sla: 1h on_timeout -> expire }
-          memory LogEntries : log { classification: Internal }
-          memory Notes : kv { classification: Internal }
-          memory_group Stores { LogEntries: append Notes: curate }
+          role Boss sla 4h timeout expire
+          role Lead sla 1h timeout expire
+          memory LogEntries: log Internal
+          memory Notes: kv Internal
+          group Stores { LogEntries: append Notes: curate }
 
         """;
 
@@ -300,29 +299,30 @@ internal sealed class FuzzGenerator(int seed)
         decls.AppendLine("  msg Back(id: Id, v: Int, ok: Bool)");
         decls.Append(RoleDecls);
         decls.AppendLine("  msg Out(v: Int, ok: Bool)");
-        decls.AppendLine("  tool T0 { effect: read_only op get(x: Int) -> Int }");
-        decls.AppendLine("  tool T1 { effect: external_irreversible op fire(x: Int) -> Str }");
-        decls.AppendLine($"  extern fn E0(x: Int) -> Int ensures {Pick(new[] { "result >= x", "result >= 0", "result > x || result == 0", "result <= x + 10", "result != x", "result == x" })}");
-        decls.AppendLine("  extern fn E1(x: Int) -> Int ensures result >= 0 && result <= 100");
+        decls.AppendLine("  readonly tool T0 { get(x: Int) -> Int }");
+        decls.AppendLine("  irreversible tool T1 { fire(x: Int) -> Str }");
+        decls.AppendLine($"  extern E0(x: Int) -> Int ensures {Pick(new[] { "result >= x", "result >= 0", "result > x || result == 0", "result <= x + 10", "result != x", "result == x" })}");
+        decls.AppendLine("  extern E1(x: Int) -> Int ensures result >= 0 && result <= 100");
         decls.AppendLine("  judge J0(t: Str) { questions { risk: noul(\"r\") kind: choice { A: \"a\", B: \"b\" } grade: score [\"lo\", \"mid\", \"hi\"] } }");
-        decls.AppendLine("  decision Route(j: Judgment) -> Str by table(first) { when j.risk >= tunable(0.5, 0.0..1.0) => \"A\" when true => \"B\" }");
+        decls.AppendLine("  decision Route(j: Judgment) -> Str first { j.risk >= tunable(0.5, 0.0..1.0) => \"A\" else => \"B\" }");
 
         var pq = new Scope { Ints = ["p", "q"] };
-        var d0 = new StringBuilder($"  decision D0(p: Int, q: Int) -> Int by table({(P(0.8) ? "first" : "unique")}) {{");
+        var policy = P(0.8) ? "first" : "unique";
+        var d0 = new StringBuilder($"  decision D0(p: Int, q: Int) -> Int {policy} {{\n");
         int rows = _r.Next(1, 4);
         for (int i = 0; i < rows; i++)
         {
             var cond = P(0.3) ? $"p > tunable({Pick(new[] { "50.0", "0.5", "150.0" })}, 0.0..100.0)" : Bool(pq, 1);
-            d0.Append($" when {cond} => {Int(pq, 1)}");
+            d0.AppendLine($"    {cond} => {Int(pq, 1)}");
         }
-        if (P(0.7)) d0.Append($" when true => {Int(pq, 1)}");
-        decls.AppendLine(d0.Append(" }").ToString());
-        decls.AppendLine($"  decision D1(p: Int) -> Str by table(first) {{ when p > {Pick(IntLits)} => \"A\"{(P(0.6) ? " when true => \"B\"" : "")} }}");
+        if (P(0.7)) d0.AppendLine($"    {(policy == "first" ? "else" : "true")} => {Int(pq, 1)}");
+        decls.AppendLine(d0.Append("  }").ToString());
+        decls.AppendLine($"  decision D1(p: Int) -> Str first {{ p > {Pick(IntLits)} => \"A\"{(P(0.6) ? " else => \"B\"" : "")} }}");
         var weight = Pick(new[] { "0.5", "1.0", "1000000000.0", "10000000000000000.0" });
-        decls.AppendLine($"  decision U0(p: Int, q: Float) -> Float by utility {{ {(P(0.5) ? $"require p > {Pick(IntLits)} " : "")}maximize {weight} * linear(p, 0.0..100.0) + 0.5 * linear(q, 0.0..1.0) }}");
+        decls.AppendLine($"  decision U0(p: Int, q: Float) -> Float utility {{ {(P(0.5) ? $"require p > {Pick(IntLits)} " : "")}maximize {weight} * linear(p, 0.0..100.0) + 0.5 * linear(q, 0.0..1.0) }}");
 
         // `collect` decision returning Set<Str>, with set literals, scalar strings, and optional tunables.
-        var c0 = new StringBuilder("  decision C0(p: Int, q: Int) -> Set<Str> by table(collect) {");
+        var c0 = new StringBuilder("  decision C0(p: Int, q: Int) -> Set<Str> collect {\n");
         int crows = _r.Next(2, 5);
         for (int i = 0; i < crows; i++)
         {
@@ -334,14 +334,16 @@ internal sealed class FuzzGenerator(int seed)
                 2 => Pick(StrLits),
                 _ => Int(pq, 0)
             };
-            c0.Append($" when {cond} => {res}");
+            c0.AppendLine($"    {cond} => {res}");
         }
-        decls.AppendLine(c0.Append(" }").ToString());
+        decls.AppendLine(c0.Append("  }").ToString());
 
-        // `protocol` decisions: one delegating to C0 (or occasionally D1), one with static approvers.
-        var p0Target = P(0.85) ? "C0(p, q)" : "D1(p)";
-        decls.AppendLine($"  decision P0(p: Int, q: Int) -> Set<Str> by protocol({(P(0.5) ? "all_of" : "any_of")}) {{ approvers: decide {p0Target} }}");
-        decls.AppendLine($"  decision P1(p: Int) -> Set<Str> by protocol({(P(0.5) ? "all_of" : "any_of")}) {{ approvers: {{{(P(0.5) ? "Boss" : "Boss, A")}}} }}");
+        // Delegate to a collect decision with the protocol's full signature.
+        var p0Target = P(0.85) ? "C0" : "C1";
+        if (p0Target == "C1")
+            decls.AppendLine("  decision C1(p: Int, q: Int) -> Set<Str> collect { p > q => {\"A\"} }");
+        decls.AppendLine($"  decision P0(p: Int, q: Int) -> Set<Str> protocol({(P(0.5) ? "all_of" : "any_of")}) {{ approvers: {p0Target}(p, q) }}");
+        decls.AppendLine($"  decision P1(p: Int) -> Set<Str> protocol({(P(0.5) ? "all_of" : "any_of")}) {{ approvers: {{{(P(0.5) ? "Boss" : "Boss, A")}}} }}");
 
         // 1 or 2 actors (majority multi-actor so multi-actor & multi-domain A/G are heavily fuzzed).
         int numActors = P(0.35) ? 1 : 2;
@@ -457,9 +459,9 @@ internal sealed class FuzzGenerator(int seed)
                 if (msg == "Approve" && P(0.7)) body.Insert(0, new FSimple("roles += g.role"));
                 // Ensure timers/reminders are actually scheduled in at least one message handler so the runtime fires them.
                 if (i == 0 && hasTimer && P(0.75))
-                    body.Add(new FSimple(P(0.5) ? "schedule_timer T0 after 1m" : "schedule_timer T0 after 1m every 5m"));
+                    body.Add(new FSimple(P(0.5) ? "timer T0 after 1m" : "timer T0 after 1m every 5m"));
                 if (i == 0 && hasReminder && P(0.75))
-                    body.Add(new FSimple(P(0.5) ? "schedule_reminder R0 after 1m" : "schedule_reminder R0 after 1m every 5m"));
+                    body.Add(new FSimple(P(0.5) ? "reminder R0 after 1m" : "reminder R0 after 1m every 5m"));
                 handlers.Add(new FHandler("message", param, msg, from, P(0.15), body));
             }
 
@@ -643,11 +645,11 @@ internal sealed class FuzzGenerator(int seed)
                 var e = P(0.6) ? Body(s.Clone(), depth + 1, ctx) : [];
                 list.Add(new FIf(cond, t, e));
             }
-            else if (k < 60 && top) { var v = Local("d"); list.Add(new FSimple($"let {v} = decide D0({Int(s, 1)}, {Int(s, 1)}{(P(0.15) ? $", {Int(s, 1)}" : "")})")); s.Ints.Add(v); }
-            else if (k < 62 && top) { var v = Local("c"); list.Add(new FSimple($"let {v} = decide D1({Int(s, 1)})")); s.Strs.Add(v); }
-            else if (k < 64 && top) { var v = Local("u"); list.Add(new FSimple($"let {v} = decide U0({Int(s, 1)}, {Float(s, 1)})")); s.Floats.Add(v); }
-            else if (k < 68 && top) { var v = Local("cs"); list.Add(new FSimple($"let {v} = decide C0({Int(s, 1)}, {Int(s, 1)})")); s.Sets.Add(v); }
-            else if (k < 71 && top) { var v = Local("ps"); list.Add(new FSimple($"let {v} = decide {(P(0.6) ? $"P0({Int(s, 1)}, {Int(s, 1)})" : $"P1({Int(s, 1)})")}")); s.Sets.Add(v); }
+            else if (k < 60 && top) { var v = Local("d"); list.Add(new FSimple($"let {v} = D0({Int(s, 1)}, {Int(s, 1)}{(P(0.15) ? $", {Int(s, 1)}" : "")})")); s.Ints.Add(v); }
+            else if (k < 62 && top) { var v = Local("c"); list.Add(new FSimple($"let {v} = D1({Int(s, 1)})")); s.Strs.Add(v); }
+            else if (k < 64 && top) { var v = Local("u"); list.Add(new FSimple($"let {v} = U0({Int(s, 1)}, {Float(s, 1)})")); s.Floats.Add(v); }
+            else if (k < 68 && top) { var v = Local("cs"); list.Add(new FSimple($"let {v} = C0({Int(s, 1)}, {Int(s, 1)})")); s.Sets.Add(v); }
+            else if (k < 71 && top) { var v = Local("ps"); list.Add(new FSimple($"let {v} = {(P(0.6) ? $"P0({Int(s, 1)}, {Int(s, 1)})" : $"P1({Int(s, 1)})")}")); s.Sets.Add(v); }
             else if (k < 75 && top)
             {
                 var v = Local("j");
@@ -657,7 +659,7 @@ internal sealed class FuzzGenerator(int seed)
                 if (P(0.5))
                 {
                     var route = Local("route");
-                    list.Add(new FSimple($"let {route} = decide Route({v})"));
+                    list.Add(new FSimple($"let {route} = Route({v})"));
                     s.Strs.Add(route);
                 }
             }
@@ -693,9 +695,9 @@ internal sealed class FuzzGenerator(int seed)
             else if (k < 95 && (ctx.HasTimer || ctx.HasReminder))
             {
                 if (ctx.HasTimer && (!ctx.HasReminder || P(0.5)))
-                    list.Add(new FSimple(P(0.7) ? (P(0.5) ? "schedule_timer T0 after 1m" : "schedule_timer T0 after 1m every 5m") : "cancel_timer T0"));
+                    list.Add(new FSimple(P(0.7) ? (P(0.5) ? "timer T0 after 1m" : "timer T0 after 1m every 5m") : "cancel timer T0"));
                 else
-                    list.Add(new FSimple(P(0.7) ? (P(0.5) ? "schedule_reminder R0 after 1m" : "schedule_reminder R0 after 1m every 5m") : "cancel_reminder R0"));
+                    list.Add(new FSimple(P(0.7) ? (P(0.5) ? "reminder R0 after 1m" : "reminder R0 after 1m every 5m") : "cancel reminder R0"));
             }
             else if (k < 97) list.Add(new FSimple($"stash_until {Bool(s, 1)}"));
             else

@@ -38,7 +38,7 @@ public static class InvariantDiscovery
 
         var notes = new List<string>();
         if (spec.Verifications.Count == 0)
-            notes.Add("No verify block. Add bounds and world_emit inputs to exercise actor state.");
+            notes.Add("No verify block. Add bounds and input clauses to exercise actor state.");
         var scenarios = new List<DiscoveryScenario>();
         var names = spec.Verifications.SelectMany(v => v.Invariants.Concat(v.Temporals).Select(a => a.Name)
             .Concat(v.EffectList.Select(e => e.Name))
@@ -71,7 +71,7 @@ public static class InvariantDiscovery
         {
             var useful = pool.Where(c => c.Informative).OrderByDescending(c => c.Priority).ToList();
             if (useful.Count == 0)
-                notes.Add($"{actor}: no nontrivial survivors. Check world_emit, key bounds and reachable branches.");
+                notes.Add($"{actor}: no nontrivial survivors. Check inputs, key bounds and reachable branches.");
             if (useful.Count > 24) notes.Add($"{actor}: checking the first 24 of {useful.Count} surviving candidates.");
             selected.AddRange(useful.Take(24));
         }
@@ -127,7 +127,7 @@ public static class InvariantDiscovery
                 InductionStatus.Undischarged => DiscoveryEvidence.Conditional,
                 _ => complete ? DiscoveryEvidence.Bounded : DiscoveryEvidence.Suggested
             };
-            var declaration = $"invariant {a.Name}: always forall {a.QuantifierVar} in {a.TargetCollection}: {AorgExprPrinter.Print(a.Predicate)}";
+            var declaration = $"invariant {a.Name}: forall {a.QuantifierVar} in {a.TargetCollection}: {AorgExprPrinter.Print(a.Predicate)}";
             findings.Add(new(a.TargetCollection, declaration, evidence, candidate.Witnesses, check.Status, check.Detail, check.FuzzValidated));
         }
         if (selected.Count > findings.Count)
@@ -265,12 +265,11 @@ public static class InvariantDiscovery
                     return unmatched.Count == 0 || guard is not null && excluded(effect, guard, unmatched);
                 }
                 if (approvals.Count > 0 && approvals.All(Covered)) continue;
-                var suffix = args.Length > 0 ? $", {args}" : "";
                 var missing = approvals.Count == 0 ? "No approved_by requirement found." :
                     "Review the approval expression: could not match every call site's arguments and roles or exclude its guard.";
                 yield return new(operation, actor.Name, "ApprovalBinding",
-                    $"If approval gates this operation, bind the request to effect_hash(\"{operation}\"{suffix}) " +
-                    $"and require approved_by(role{suffix}) on the committed arguments. {missing}");
+                    $"If approval gates this operation, bind the request with `for {operation}({args})` " +
+                    $"and require approved_by(role) on the committed arguments. {missing}");
             }
         }
 

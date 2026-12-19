@@ -213,7 +213,7 @@ public static partial class OrgModelChecker
         {
             var ext = ctx.Verify.ExternalEmits[ei];
             if (!ctx.Msgs.TryGetValue(ext.MsgType, out var mdecl)) continue;
-            void LimitReached() => ctx.Cov?.LimitReached($"World inputs were limited to {ctx.MaxWorldPerKey} per key for `world_emit {ext.ExternalName} : {ext.MsgType} -> {ext.TargetActor}`; raise `{MaxWorldInputsPerKeyBound}` to explore longer input sequences.");
+            void LimitReached() => ctx.Cov?.LimitReached($"World inputs were limited to {ctx.MaxWorldPerKey} per key for `input {ext.ExternalName}: {ext.MsgType} -> {ext.TargetActor}`; raise `max_world_inputs_per_key` to explore longer input sequences.");
             if (ctx.MaxWorldPerKey <= 0) { LimitReached(); continue; }
             if (!ctx.WorldCandidates.TryGetValue(ei, out var candidates))
             {
@@ -840,7 +840,7 @@ public static partial class OrgModelChecker
                     if (keepActive && (spend.Calls + 1 >= remaining || curr.AgentStepCount + 1 >= ctx.MaxAgentSteps)) continue;
                     if (keepActive && env.AgentTurn + 1 >= ctx.MaxEmitsPerActivation)
                     {
-                        ctx.Cov?.LimitReached($"Agent activations were limited to {ctx.MaxEmitsPerActivation} emits each; raise `{MaxAgentEmitsPerActivationBound}` (runtime limit: the agent's max_turns) to explore longer emit sequences.");
+                        ctx.Cov?.LimitReached($"Agent activations were limited to {ctx.MaxEmitsPerActivation} emits each; raise `max_agent_emits_per_activation` (runtime limit: the agent's `turns`) to explore longer emit sequences.");
                         continue;
                     }
                     double toolSpend = spend.Usd;

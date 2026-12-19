@@ -10,25 +10,21 @@ namespace AutoOrg.Tests;
 public sealed class AgentEmitCorrelationPinningTests
 {
     private const string Source = """
-        org EmitPinning version "1.0" {
+        org EmitPinning version "1.0"
           msg Job(id: Id, note: Str)
           msg Result(id: Id, ref: Id, note: Str)
-          role Ops { sla: 1h on_timeout -> expire }
+          role Ops sla 1h timeout expire
           agent Worker {
-            harness { model: tier("m"), max_turns: 4 }
-            memory_groups: []
-            tools: []
-            decisions: []
-            receives: [Job]
-            emits: [Result -> Sink]
-            escalates_to: Ops
-            directive: "emit the result"
+            model "m" turns 4
+            receives Job
+            emits Result -> Sink
+            escalates Ops
+            "emit the result"
           }
-          actor Sink keyed_by(id: Id) {
+          actor Sink[id: Id] {
             state { results: Int = 0 }
             on r: Result from Worker { results = results + 1 }
           }
-        }
         """;
 
     /// <summary>Plays one scripted emit call per turn and records the tool results it is shown.</summary>

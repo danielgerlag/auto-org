@@ -13,13 +13,13 @@ namespace AutoOrg.Tests;
 public sealed class ProofCertificateTests
 {
     private const string Spec = """
-        org CertDesk version "1.0.0" {
+        org CertDesk version "1.0.0"
           msg Pay(id: Id, amount: Int)
-          decision Route(amount: Int) -> Str by table(first) {
-            when amount > 100 => "Review"
-            when true         => "Auto"
+          decision Route(amount: Int) -> Str first {
+            amount > 100 => "Review"
+            else         => "Auto"
           }
-          actor PayActor keyed_by(id: Id) {
+          actor PayActor[id: Id] {
             state { total: Int = 0 }
             on p: Pay from Client {
               require p.amount >= 0
@@ -27,84 +27,79 @@ public sealed class ProofCertificateTests
             }
           }
           verify PayProof {
-            bounds { Id: {"P1"} amount: {10, 200} MaxMailboxes: {3} MaxAgentSteps: {0} }
-            world_emit Client : Pay -> PayActor
-            invariant NonNeg: always forall a in PayActor: a.total >= 0
+            bounds { Id: {"P1"} amount: {10, 200} max_mailboxes: 3 max_agent_steps: 0 }
+            input Client: Pay -> PayActor
+            invariant NonNeg: forall a in PayActor: a.total >= 0
           }
-        }
         """;
 
     private const string NoVerifySpec = """
-        org NoProof version "1.0.0" {
+        org NoProof version "1.0.0"
           msg Ping(id: Id)
-          actor A keyed_by(id: Id) {
+          actor A[id: Id] {
             state { n: Int = 0 }
             on p: Ping from Client { n = 1 }
           }
-        }
         """;
 
     private const string ProgressSpec = """
-        org Progress version "1.0.0" {
+        org Progress version "1.0.0"
           msg Start(id: Id)
-          actor Job keyed_by(id: Id) {
+          actor Job[id: Id] {
             state { started: Bool = false  done: Bool = false }
             on s: Start from Client { started = true }
           }
           verify Jobs {
             bounds { Id: {"J1"} }
-            world_emit Client : Start -> Job
+            input Client: Start -> Job
             temporal Starts: eventually forall j in Job: j.started
             temporal Finishes: eventually forall j in Job: !j.started || j.done
           }
-        }
         """;
 
     private const string RecurringSpec = """
-        org Payments version "1.0.0" {
+        org Payments version "1.0.0"
           msg Start(id: Id)
           msg Approved(id: Id, amount: Int)
           msg Paid(id: Id, amount: Int)
-          actor Job keyed_by(id: Id) {
+          actor Job[id: Id] {
             state { stage: Int = 0 }
             on s: Start from Client { stage = 1 emit Approved(s.id, 10) -> Job }
             on a: Approved from Job { stage = 2 emit Paid(a.id, a.amount) -> External }
           }
           verify Jobs {
-            bounds { Id: {"J1"} MaxWorldInputsPerKey: {1} }
-            world_emit Client : Start -> Job
-            invariant NonNeg: always forall j in Job: j.stage >= 0
+            bounds { Id: {"J1"} max_world_inputs_per_key: 1 }
+            input Client: Start -> Job
+            invariant NonNeg: forall j in Job: j.stage >= 0
             temporal Starts: eventually forall j in Job: j.stage > 0
             temporal Resolves: forall j in Job: whenever j.stage == 1 eventually j.stage == 2 within 2 steps
             temporal Order: Paid must_be_preceded_by Approved matching id, amount
           }
-        }
         """;
 
     private const string JudgmentSpec = """
-        org Guarded {
+        org Guarded
           msg Check(id: Id)
           judge Screen(body: Str) {
             model: decision_tier("fast")
             questions { risk: noul("is risky") }
           }
-          decision D(j: Judgment) -> Bool by table(unique) {
-            when j.risk < 0.6 => false
-            when j.risk > 0.6 => true
+          decision D(j: Judgment) -> Bool unique {
+            j.risk < 0.6 => false
+            j.risk > 0.6 => true
           }
-          actor Gate keyed_by(id: Id) {
+          actor Gate[id: Id] {
             state { blocked: Bool = false }
             on c: Check from Client {
               let j = judge Screen(c.id)
-              if j.risk < 0.6 { let result = decide D(j) blocked = result }
+              if j.risk < 0.6 { let result = D(j) blocked = result }
             }
           }
           verify V {
-            bounds { Id: {"A"} MaxWorldInputsPerKey: {1} }
-            world_emit Client : Check -> Gate
-            invariant Safe: always forall g in Gate: !g.blocked
+            bounds { Id: {"A"} max_world_inputs_per_key: 1 }
+            input Client: Check -> Gate
+            invariant Safe: forall g in Gate: !g.blocked
           }
-        }
         """;
 
     private static (ECDsa Key, ProofTrustOptions Trust) NewKey()
@@ -114,7 +109,7 @@ public sealed class ProofCertificateTests
     }
 
     private static string Assured(string requirements) => ProgressSpec
-        .Replace("temporal Finishes: eventually forall j in Job: !j.started || j.done", "invariant Safe: always forall j in Job: !j.done")
+        .Replace("temporal Finishes: eventually forall j in Job: !j.started || j.done", "invariant Safe: forall j in Job: !j.done")
         .Replace("verify Jobs", $"assurance Production {{ {requirements} }}\n  verify Jobs");
 
     [Theory]
@@ -369,7 +364,7 @@ public sealed class ProofCertificateTests
     [Fact]
     public async Task BoundedFairnessIsReportedAndRoundTripsInSignedEvidence()
     {
-        const string start = "world_emit Client : Start -> Job";
+        const string start = "input Client: Start -> Job";
         var legacy = AorgParser.Parse(ProgressSpec);
         var explicitFair = AorgParser.Parse(ProgressSpec.Replace(start, start + " fair"));
         Assert.Equal(OrgBundle.ComputeIrSha256(legacy), OrgBundle.ComputeIrSha256(explicitFair));
@@ -383,7 +378,7 @@ public sealed class ProofCertificateTests
         var source = ProgressSpec.Replace(start, $"{start} fair\n    {start} optional")
             .Replace("started = true", "started = true done = true")
             .Replace("!j.started || j.done", "j.done")
-            .Replace("bounds {", "bounds { FairDeliveryPerKey: {true}");
+            .Replace("bounds {", "bounds { fair_delivery_per_key: true");
         var (key, trust) = NewKey();
         using var _ = key;
         var signed = SignedBundle(key, source);
@@ -395,7 +390,7 @@ public sealed class ProofCertificateTests
         Assert.Contains("reliable unordered mailbox", assumptions.Delivery);
         Assert.Contains("per message handler and key", assumptions.Fairness);
         Assert.NotEqual(cert.AbstractionSha256,
-            OrgBundle.ComputeAbstractionSha256(AorgParser.Parse(source.Replace("FairDeliveryPerKey: {true}", ""))));
+            OrgBundle.ComputeAbstractionSha256(AorgParser.Parse(source.Replace("fair_delivery_per_key: true", ""))));
 
         var dir = Directory.CreateTempSubdirectory("aorg-fairness-");
         try
@@ -650,7 +645,7 @@ public sealed class ProofCertificateTests
     [Fact]
     public void TemporalVacuity_RespectsBoundAndDoesNotMaskRealFailures()
     {
-        var spec = AorgParser.Parse(ProgressSpec.Replace("Id: {\"J1\"}", "FailOnVacuity: {true}"));
+        var spec = AorgParser.Parse(ProgressSpec.Replace("Id: {\"J1\"}", "fail_on_vacuity: true"));
         var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
         Assert.Equal("Vacuity", report.FailureKind);
         Assert.StartsWith("Finishes", report.ViolatedProperty);
@@ -703,7 +698,7 @@ public sealed class ProofCertificateTests
     public void BoundedResults_AttributeViolationToSecondSameNamedInvariant(string predicate)
     {
         var spec = AorgParser.Parse(Spec.Replace("a.total >= 0",
-            $"a.total >= 0\n    invariant NonNeg: always forall a in PayActor: {predicate}"));
+            $"a.total >= 0\n    invariant NonNeg: forall a in PayActor: {predicate}"));
         var verify = spec.Verifications.Single();
         var report = OrgModelChecker.Verify(spec, verify);
         Assert.Equal("SafetyInvariant", report.FailureKind);
@@ -723,7 +718,7 @@ public sealed class ProofCertificateTests
             await File.WriteAllTextAsync(path, ProgressSpec.Replace("verify Jobs {", """
                 verify Jobs {
                   bounds { Id: {"First"} }
-                  invariant Ready: always forall j in Job: !j.started
+                  invariant Ready: forall j in Job: !j.started
                 }
                 verify Jobs {
                 """).Replace("!j.started || j.done", "j.done"));
@@ -769,7 +764,7 @@ public sealed class ProofCertificateTests
     public void StrictBindingDerivesAllBoundedClaimsWithoutAssurance()
     {
         var src = ProgressSpec.Replace("temporal Finishes: eventually forall j in Job: !j.started || j.done",
-            "invariant Safe: always forall j in Job: !j.done");
+            "invariant Safe: forall j in Job: !j.done");
         var (key, trust) = NewKey();
         using var _ = key;
         var bundle = SignedBundle(key, src);
@@ -842,8 +837,8 @@ public sealed class ProofCertificateTests
     [Fact]
     public void JudgmentFallbackProvesCompletenessButNotExclusionAndLegacyOmissionsRequireRebuild()
     {
-        var fallback = JudgmentSpec.Replace("when j.risk > 0.6 => true", "when true => false")
-            .Replace("when j.risk < 0.6 => false", "when j.risk > 0.6 => true");
+        var fallback = JudgmentSpec.Replace("j.risk > 0.6 => true", "true => false")
+            .Replace("j.risk < 0.6 => false", "j.risk > 0.6 => true");
         var result = ProofCertifier.Certify(AorgParser.Parse(fallback));
         Assert.True(result.Passed, string.Join("; ", result.Failures));
         var partial = result.Certificate!;
@@ -851,7 +846,7 @@ public sealed class ProofCertificateTests
         Assert.Contains(partial.Properties, p => p is { Name: "D.UniversalMutualExclusion", Result: "skipped" });
         Assert.Equal(ProofTiers.DevBfs, partial.Tier);
 
-        var src = fallback.Replace("table(unique)", "table(first)");
+        var src = fallback.Replace("unique {", "first {").Replace("true => false", "else => false");
         var (key, trust) = NewKey();
         using var _ = key;
         var bundle = SignedBundle(key, src);
@@ -874,7 +869,7 @@ public sealed class ProofCertificateTests
     [Fact]
     public void StrictBindingRequiresBothUniqueObligationsEvenForUnusedTables()
     {
-        var src = Spec.Replace("table(first)", "table(unique)").Replace("when true", "when amount <= 100");
+        var src = Spec.Replace("first {", "unique {").Replace("else ", "amount <= 100 ");
         var spec = AorgParser.Parse(src);
         var cert = ProofCertifier.Certify(spec).Certificate!;
         var bundle = OrgBundle.Build(spec, src);
@@ -927,8 +922,8 @@ public sealed class ProofCertificateTests
     public void Certificate_CarriesBfsCoverage_VacuityBlocksStrict_AndAbstractionDetails()
     {
         var src = Spec.Replace(
-            "invariant NonNeg: always forall a in PayActor: a.total >= 0",
-            "invariant NonNeg: always forall a in PayActor: a.total >= 0\n    invariant NegIsFlagged: always forall a in PayActor: (a.total < 0) implies (a.total < -5)");
+            "invariant NonNeg: forall a in PayActor: a.total >= 0",
+            "invariant NonNeg: forall a in PayActor: a.total >= 0\n    invariant NegIsFlagged: forall a in PayActor: (a.total < 0) implies (a.total < -5)");
         var cert = ProofCertifier.Certify(AorgParser.Parse(src)).Certificate!;
 
         Assert.Equal(ProofTiers.DevBfs, cert.Tier);
@@ -942,7 +937,7 @@ public sealed class ProofCertificateTests
         Assert.NotNull(bounds.DerivedDomains);
         Assert.Contains(bounds.Reductions!, r => r.StartsWith("partial-order", StringComparison.Ordinal));
 
-        var boundsOnly = ProofCertifier.Certify(AorgParser.Parse(Spec.Replace("MaxAgentSteps: {0}", "MaxAgentSteps: {0} AutoDomains: {false}"))).Certificate!;
+        var boundsOnly = ProofCertifier.Certify(AorgParser.Parse(Spec.Replace("max_agent_steps: 0", "max_agent_steps: 0 auto_domains: false"))).Certificate!;
         Assert.False(Assert.Single(boundsOnly.Bounds).AutoDomains);
         Assert.NotEqual(cert.AbstractionSha256, boundsOnly.AbstractionSha256);
     }
@@ -973,9 +968,9 @@ public sealed class ProofCertificateTests
     }
 
     private const string InductiveSpec = """
-        org Capped version "1.0.0" {
+        org Capped version "1.0.0"
           msg Set(id: Id, v: Int)
-          actor Box keyed_by(id: Id) {
+          actor Box[id: Id] {
             state { n: Int = 0 }
             on s: Set from Client {
               require s.v >= 0 && s.v <= 100
@@ -983,11 +978,10 @@ public sealed class ProofCertificateTests
             }
           }
           verify Caps {
-            bounds { Id: {"B1"} v: {0, 100} MaxMailboxes: {2} }
-            world_emit Client : Set -> Box
-            invariant InRange: always forall b in Box: b.n >= 0 && b.n <= 100
+            bounds { Id: {"B1"} v: {0, 100} max_mailboxes: 2 }
+            input Client: Set -> Box
+            invariant InRange: forall b in Box: b.n >= 0 && b.n <= 100
           }
-        }
         """;
 
     private static readonly string InductiveSpecOutsideFragment =
@@ -1000,14 +994,14 @@ public sealed class ProofCertificateTests
     [InlineData("state { n: Int = 0 }", "state { n: Int = 0  seen: Set<Int> = {} }")]
     [InlineData("n = s.v", "if s.v > 0 { require non_empty(effect_hash(\"Box.update\", id, s.v)) } n = s.v")]
     [InlineData("state { n: Int = 0 }", "state { n: Int = 0 digest: Str = effect_hash(\"initial\") }")]
-    [InlineData("n = s.v", "let d = decide Digest(id) n = s.v")]
+    [InlineData("n = s.v", "let d = Digest(id) n = s.v")]
     [InlineData("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int, roles: Set<Role>)")]
     [InlineData("on s: Set from Client {\n      require s.v >= 0 && s.v <= 100\n      n = s.v\n    }", "on s: Set from Client {\n      require s.v >= 0 && s.v <= 100\n      n = s.v\n    }\n    on s2: Set from Client {\n      n = 0\n    }")]
     public void FuzzFragment_IsAnAllowListOfWhatTheFuzzerGenerates(string find, string replace)
     {
         Assert.Empty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(InductiveSpec)));
-        var src = InductiveSpec.Replace("\r\n", "\n").Replace("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int)\n  role Boss { sla: 1h on_timeout -> expire }\n" +
-            "  decision Digest(k: Id) -> Str by table(first) { when true => effect_hash(\"op\", k) }");
+        var src = InductiveSpec.Replace("\r\n", "\n").Replace("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int)\n  role Boss sla 1h timeout expire\n" +
+            "  decision Digest(k: Id) -> Str first { else => effect_hash(\"op\", k) }");
         Assert.Contains(find, src);
         Assert.NotEmpty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(src.Replace(find, replace))));
     }
@@ -1022,7 +1016,7 @@ public sealed class ProofCertificateTests
 
         // Constructs outside an obligation's cone do not exclude it: an unrelated actor, and an unused decision.
         var spec = AorgParser.Parse(InductiveSpec.Replace("  verify Caps {",
-            "  decision Odd(k: Id) -> Str by table(any) { when true => \"x\" }\n" +
+            "  decision Odd(k: Id) -> Set<Role> collect { true => {} }\n" +
             "  actor Other { state { seen: Set<Int> = {} } on s: Set from Client { require true } }\n  verify Caps {"));
         Assert.Empty(InductionFragment.OutsideReasons(spec, ["Box"]));
         Assert.Contains("state field Other.seen has type Set<Int>", InductionFragment.OutsideReasons(spec, ["Other"]));
@@ -1161,7 +1155,7 @@ public sealed class ProofCertificateTests
 
         // Verify block stripped from the IR with hashes recomputed, while rawSource still shows it: the executed IR is
         // what gets re-verified, and it has no proof.
-        var noVerifySrc = Spec[..Spec.IndexOf("  verify PayProof", StringComparison.Ordinal)] + "}\n";
+        var noVerifySrc = Spec[..Spec.IndexOf("  verify PayProof", StringComparison.Ordinal)];
         var stripped = UnsignedDevBundleJson(noVerifySrc, rawSource: Spec);
         ex = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(stripped, ProofPolicy.StrictFormal, reverify));
         Assert.Contains("re-verification: tier is 'dev_bfs'", ex.Message);
@@ -1186,16 +1180,15 @@ public sealed class ProofCertificateTests
     }
 
     private const string FloatSpec = """
-        org Floaty version "1.0.0" {
+        org Floaty version "1.0.0"
           msg Add(id: Id, v: Int)
-          actor Acc keyed_by(id: Id) {
+          actor Acc[id: Id] {
             state { total: Float = 0.0  n: Int = 0 }
             on a: Add from Client {
               total = total + 2.0
               n = n + 1
             }
           }
-        }
         """;
 
     [Fact]
@@ -1227,9 +1220,8 @@ public sealed class ProofCertificateTests
     {
         static string Hash(string text) => Convert.ToHexString(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
         const string src = """
-            org Tiny version "1.0.0" {
+            org Tiny version "1.0.0"
               msg Ping(id: Id)
-            }
             """;
         var lf = OrgBundle.Build(AorgParser.Parse(src), src);
         Assert.Equal(Hash("ORG:Tiny\nMSG:Ping(id:Id)\n"), lf.ContractSha256);
@@ -1253,9 +1245,9 @@ public sealed class ProofCertificateTests
     [Fact]
     public void BundleHashes_DoNotDependOnTheSourceCheckoutsLineEndings()
     {
-        const string src = "org Multi version \"1.0.0\" {\n  msg Ping(id: Id)\n  role Boss { sla: 1h on_timeout -> expire }\n" +
-            "  agent A {\n    harness { model: tier(\"m\"), max_turns: 2 }\n    tools: []\n    decisions: []\n    receives: [Ping]\n    emits: []\n" +
-            "    escalates_to: Boss\n    directive: \"\"\"\n      line one\n      line two\n    \"\"\"\n  }\n}\n";
+        const string src = "org Multi version \"1.0.0\"\n  msg Ping(id: Id)\n  role Boss sla 1h timeout expire\n" +
+            "  agent A {\n    model \"m\" turns 2\n    receives Ping\n" +
+            "    escalates Boss\n    \"\"\"\n      line one\n      line two\n    \"\"\"\n  }\n";
         var lf = AorgParser.Parse(src);
         var crlf = AorgParser.Parse(src.Replace("\n", "\r\n"));
         Assert.Equal(OrgBundle.ComputeHashes(lf), OrgBundle.ComputeHashes(crlf));
@@ -1299,7 +1291,7 @@ public sealed class ProofCertificateTests
             Assert.Contains("PayProof.NonNeg (invariant, bfs, bounded): VIOLATED", violation.Stdout);
             Assert.Contains("VIOLATION:", violation.Stderr);
 
-            await File.WriteAllTextAsync(path, Spec.Replace("MaxMailboxes: {3}", "MaxStates: {1}"));
+            await File.WriteAllTextAsync(path, Spec.Replace("max_mailboxes: 3", "max_states: 1"));
             foreach (var cmd in new[] { "verify", "build" })
             {
                 var result = await RunCliAsync([cmd, path]);
@@ -1334,7 +1326,7 @@ public sealed class ProofCertificateTests
         {
             var path = Path.Combine(dir.FullName, "check.aorg");
             await File.WriteAllTextAsync(path, InductiveSpec
-                .Replace("MaxMailboxes: {2}", "MaxMailboxes: {2} AutoDomains: {false}")
+                .Replace("max_mailboxes: 2", "max_mailboxes: 2 auto_domains: false")
                 .Replace("b.n >= 0 && b.n <= 100", "b.n != 50"));
             var result = await RunCliAsync(["build", path, "--backend", "induction"]);
             Assert.Equal(1, result.Code);
@@ -1541,20 +1533,18 @@ public sealed class ProofCertificateTests
     [Fact]
     public void StrictFormal_RejectsLegacyCrlfDirectiveIrSha256()
     {
-        const string src = "org CrlfDir version \"1.0.0\" {\n"
+        const string src = "org CrlfDir version \"1.0.0\"\n"
             + "  msg Pay(id: Id, amount: Int)\n"
             + "  msg Note(id: Id, text: Str)\n"
-            + "  role Boss { sla: 1h on_timeout -> expire }\n"
+            + "  role Boss sla 1h timeout expire\n"
             + "  agent Helper {\n"
-            + "    harness { model: tier(\"m\"), max_turns: 2 }\n"
-            + "    tools: []\n"
-            + "    decisions: []\n"
-            + "    receives: [Note]\n"
-            + "    emits: [Note -> External]\n"
-            + "    escalates_to: Boss\n"
-            + "    directive: \"\"\"\n      line one\n      line two\n    \"\"\"\n"
+            + "    model \"m\" turns 2\n"
+            + "    receives Note\n"
+            + "    emits Note -> External\n"
+            + "    escalates Boss\n"
+            + "    \"\"\"\n      line one\n      line two\n    \"\"\"\n"
             + "  }\n"
-            + "  actor PayActor keyed_by(id: Id) {\n"
+            + "  actor PayActor[id: Id] {\n"
             + "    state { total: Int = 0 }\n"
             + "    on p: Pay from Client {\n"
             + "      require p.amount >= 0\n"
@@ -1562,11 +1552,10 @@ public sealed class ProofCertificateTests
             + "    }\n"
             + "  }\n"
             + "  verify PayProof {\n"
-            + "    bounds { Id: {\"P1\"} amount: {10} MaxMailboxes: {2} MaxAgentSteps: {0} }\n"
-            + "    world_emit Client : Pay -> PayActor\n"
-            + "    invariant NonNeg: always forall a in PayActor: a.total >= 0\n"
-            + "  }\n"
-            + "}\n";
+            + "    bounds { Id: {\"P1\"} amount: {10} max_mailboxes: 2 max_agent_steps: 0 }\n"
+            + "    input Client: Pay -> PayActor\n"
+            + "    invariant NonNeg: forall a in PayActor: a.total >= 0\n"
+            + "  }\n";
         var spec = AorgParser.Parse(src);
         var certRes = ProofCertifier.Certify(spec);
         Assert.True(certRes.Passed, string.Join("; ", certRes.Failures));

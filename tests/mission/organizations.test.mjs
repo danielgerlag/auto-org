@@ -162,22 +162,22 @@ test('deploy file pickers load .aorg and .toml files, switch format, suggest org
   const [id, candidateFile, bindingsFile] = root.nodes.filter(node => node.tag === 'input');
   const [source, bindings] = root.nodes.filter(node => node.tag === 'textarea');
   const [format] = root.nodes.filter(node => node.tag === 'select');
-  candidateFile.files = [{ name: 'good-helpdesk.aorg', size: 64, text: async () => 'org Helpdesk version "1.0.0" {}' }];
+  candidateFile.files = [{ name: 'good-helpdesk.aorg', size: 64, text: async () => 'org Helpdesk version "1.0.0"' }];
   await candidateFile.onchange();
   assert.equal(format.value, 'aorgSource');
   assert.equal(id.value, 'good-helpdesk');
-  assert.equal(source.value, 'org Helpdesk version "1.0.0" {}');
+  assert.equal(source.value, 'org Helpdesk version "1.0.0"');
   bindingsFile.files = [{ name: 'good-bindings.toml', size: 40, text: async () => '[server]\napproval_mode = "deferred"\n' }];
   await bindingsFile.onchange();
   assert.equal(bindings.value, '[server]\napproval_mode = "deferred"\n');
   await root.find('button', 'Deploy').onclick();
   assert.deepEqual(calls, [['/v1/orgs/good-helpdesk/deploy', {
-    aorgSource: 'org Helpdesk version "1.0.0" {}',
+    aorgSource: 'org Helpdesk version "1.0.0"',
     bindingsToml: '[server]\napproval_mode = "deferred"\n',
   }]]);
   candidateFile.files = [{ name: 'huge.aorg', size: 6 * 1024 * 1024, text: async () => 'nope' }];
   await candidateFile.onchange();
-  assert.equal(source.value, 'org Helpdesk version "1.0.0" {}');
+  assert.equal(source.value, 'org Helpdesk version "1.0.0"');
 });
 
 test('deploy verification pipeline pinpoints static firewall AORG failures and parses diagnostics', async t => {
@@ -189,7 +189,7 @@ test('deploy verification pipeline pinpoints static firewall AORG failures and p
   const id = root.find('input');
   const source = root.find('textarea');
   id.value = 'bad-org';
-  source.value = 'org Bad version "1.0.0" {}';
+  source.value = 'org Bad version "1.0.0"';
   await root.find('button', 'Deploy').onclick();
   const stages = root.nodes.filter(n => n.className === 'dp-stage');
   assert.equal(stages[0]['data-state'], 'done');
@@ -216,7 +216,7 @@ test('verifying a valid candidate keeps the deploy fieldset and button enabled',
   const [format] = root.nodes.filter(n => n.tag === 'select');
   format.value = 'aorgSource';
   root.find('input').value = 'wallet';
-  root.find('textarea').value = 'org Wallet version "1.0.0" {}';
+  root.find('textarea').value = 'org Wallet version "1.0.0"';
   await root.find('button', 'Verify candidate').onclick();
   assert.equal(root.find('fieldset').disabled, false);
   assert.equal(root.find('button', 'Deploy').disabled, false);

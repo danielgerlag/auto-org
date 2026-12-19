@@ -58,13 +58,12 @@ At build time, Roslyn emits zero-logic C# contracts under `<OrgName>.Contracts` 
 For every `tool` block in `.aorg`:
 
 ```aorg
-tool PaymentApi {
-  effect: external_irreversible
-  op issue_refund(ticket_id: Id, amount_usd: Int) -> Str
+irreversible tool PaymentApi {
+  issue_refund(ticket_id: Id, amount_usd: Int) -> Str
 }
 ```
 
-Implement the generated `IPaymentApiTool` interface. Look at `OrgCallContext ctx`. For `external_irreversible` tools, `OrgStepKernel` commits actor state first and then flushes the call from the post-commit outbox with a deterministic `ctx.IdempotencyKey`. Pass that key directly to Stripe, Adyen, SQL, or your downstream API so crash-replays never double-charge:
+Implement the generated `IPaymentApiTool` interface. Look at `OrgCallContext ctx`. For `irreversible` tools, `OrgStepKernel` commits actor state first and then flushes the call from the post-commit outbox with a deterministic `ctx.IdempotencyKey`. Pass that key directly to Stripe, Adyen, SQL, or your downstream API so crash-replays never double-charge:
 
 ```csharp
 using AutoOrg.Core;
@@ -103,12 +102,12 @@ var tools = new IOrgToolAdapter[]
 
 ---
 
-## 3. Wire `extern fn` (deterministic host functions)
+## 3. Wire `extern` (deterministic host functions)
 
 If your `.aorg` spec declares a pure host function with a runtime-checked `ensures` postcondition:
 
 ```aorg
-extern fn calc_prorated_refund(captured_usd: Int, elapsed_days: Int) -> Int
+extern calc_prorated_refund(captured_usd: Int, elapsed_days: Int) -> Int
   ensures result >= 0 && result <= captured_usd
 ```
 
@@ -125,7 +124,7 @@ public sealed class BillingExterns : IOrgExternDispatcher
     {
         "calc_prorated_refund" => Task.FromResult<object?>(
             Math.Max(0, Convert.ToInt32(args["captured_usd"]) - Convert.ToInt32(args["elapsed_days"]) * 5)),
-        _ => throw new KeyNotFoundException($"Unknown extern fn '{fnName}'")
+        _ => throw new KeyNotFoundException($"Unknown extern '{fnName}'")
     };
 }
 ```
@@ -134,7 +133,7 @@ public sealed class BillingExterns : IOrgExternDispatcher
 
 ## 4. Wire role tasks (`IRoleTaskHandler`)
 
-When an actor executes `assign ApproveRefund(ticket_id, pending_usd) -> {Manager} on_hash current_hash`, `OrgFabricEngine` calls your `IRoleTaskHandler`:
+When an actor executes `assign ApproveRefund(ticket_id, pending_usd) -> Manager for PaymentApi.issue_refund(ticket_id, pending_usd)`, `OrgFabricEngine` calls your `IRoleTaskHandler`:
 
 ```csharp
 public sealed class TeamsOrWebhookRoleTaskHandler(IRoleTaskInbox inbox) : IRoleTaskHandler
@@ -219,7 +218,7 @@ app.Run();
 
 ### Customize a single agent (`RegisterExternalAgent`)
 
-If you want imperative control over one complex agent while keeping `.aorg` capability jails, `max_turns` ceilings, and memory scopes enforced, register an `AIAgent` factory for that agent:
+If you want imperative control over one complex agent while keeping `.aorg` capability jails, `turns` ceilings, and memory scopes enforced, register an `AIAgent` factory for that agent:
 
 ```csharp
 engine.RegisterExternalAgent("ResearchAgent", shell =>
@@ -283,7 +282,7 @@ system_message_mode = "replace"   # "replace" (default, strictest .aorg control)
 > **Capability jailing and formal guarantees.** By default (`allow_builtin_tools` omitted), `CopilotSdkAgentHost` locks down every Copilot SDK session so `.aorg`'s verified guarantees hold:
 > - `SessionConfig.AvailableTools` exposes only the agent's `.aorg`-bound tools and typed `emit_*` routes.
 > - `SessionConfig.OnPermissionRequest` fails closed on every unauthorized built-in shell, file read/write, URL, or MCP request unless opted in via `allow_builtin_tools` (for example, `["read", "write", "shell"]`).
-> - `SessionHooks.OnPreToolUse` hard-stops tool loops at the `.aorg` `max_turns` ceiling.
+> - `SessionHooks.OnPreToolUse` hard-stops tool loops at the `.aorg` `turns` ceiling.
 > - Ambient Copilot CLI skill and config discovery is disabled so `.aorg`'s hash-pinned `SKILL.md` skills (`aorg.lock`) remain the single source of truth.
 
 ```toml
@@ -376,7 +375,7 @@ When replicas scale up or down, headless DNS updates the peer ring. Rendezvous h
 
 ### Option B: Microsoft Orleans (`AutoOrg.Runtime.Orleans`)
 
-For native virtual-actor placement, single-activation cluster guarantees without DB row locks, and multi-day role SLA timers (`sla: 8h on_timeout -> expire`), host deterministic actors on the generic `OrgActorGrain`.
+For native virtual-actor placement, single-activation cluster guarantees without DB row locks, and multi-day role SLA timers (`sla 8h timeout expire`), host deterministic actors on the generic `OrgActorGrain`.
 
 `OrgActorGrain` binds to `[PersistentState("orgActor", "AutoOrgStore")] IPersistentState<OrleansActorRecord>`, so **any** official Orleans persistence provider works with zero grain code changes (`AddAzureTableGrainStorage`, `AddAzureBlobGrainStorage`, `AddCosmosGrainStorage`, `AddAdoNetGrainStorage`, or `AddMemoryGrainStorage`):
 
@@ -401,7 +400,7 @@ public sealed class MyOrleansEffectHost(
     IMemoryStoreBackend auditLog) : IOrleansEffectHost
 {
     public Task<object?> ExecutePreCommitAsync(string corrId, string actor, PreCommitEffect effect, CancellationToken ct = default)
-        => /* invoke read-only tools, extern fn, or judge driver */;
+        => /* invoke read-only tools, extern, or judge driver */;
 
     public async Task DispatchOutboxItemAsync(string corrId, string actor, string key, PendingOutboxItemDto item, CancellationToken ct = default)
     {
@@ -417,14 +416,14 @@ public sealed class MyOrleansEffectHost(
 Every keyed `.aorg` actor maps to grain key `"{ActorName}::{EntityKey}"` (for example, `RefundGateActor::T-250`, or `MetricsActor::__singleton__` for unkeyed actors):
 1. `OrgActorGrain` runs `OrgStepKernel` in memory, writes `{FieldsJson, ProcessedEnvelopeIds, StashedEnvelopes, PendingOutbox}` atomically via `storage.WriteStateAsync()`, and only then flushes irreversible tool calls and downstream emits.
 2. Shared/private `[memories.*]` and AI agent `[threads]` stay on `auto-org`'s own `IMemoryStoreBackend` / `IAgentThreadStore` backends; `"AutoOrgStore"` stores only per-actor grain state.
-3. `assign` registers an Orleans Reminder for the role's `sla` duration so `on_timeout` fires reliably across restarts and silo migrations.
+3. `assign` registers an Orleans Reminder for the role's `sla` duration so `timeout` fires reliably across restarts and silo migrations.
 
 See `infra/scale-test/orleans-host/Program.cs` for a complete clustered AKS host.
 
 ### How AI agents behave across multiple nodes
 
-- **Stateless agents** (no `thread_by`) have no per-instance state and run on whichever pod handles the turn, reading and writing shared `[memories.*]`.
-- **Stateful agents (`thread_by(key_field)`)** load and save conversation history in `[threads]` (`PostgresAgentThreadStore`, `AzureTable`, or `Cosmos`) on every turn, so subsequent turns move freely across pods.
+- **Stateless agents** (no `[thread_field]`) have no per-instance state and run on whichever pod handles the turn, reading and writing shared `[memories.*]`.
+- **Stateful agents (`[key_field]`)** load and save conversation history in `[threads]` (`PostgresAgentThreadStore`, `AzureTable`, or `Cosmos`) on every turn, so subsequent turns move freely across pods.
 - **Concurrent same-key turns:** Agents run on the calling pod. The PostgreSQL thread store serializes each `(AgentName, threadKey)` across pods and [fences writes](./persistence.md) on the lock session. For stores without distributed coordination, route each thread to a single writer.
 
 ## 8. Attach Mission Control UI

@@ -5,36 +5,35 @@ namespace AutoOrg.Tests;
 
 public sealed class EffectModelCheckerTests
 {
-    private const string Once = "effect Once: at_most_once on Bank.pay(id, amount) from Desk by id";
-    private const string Approval = "effect Approval: always on Bank.pay(id, amount) from Desk: amount > 100 implies approved_by(Lead, id, amount)";
+    private const string Once = "effect Bank.pay from Desk { at_most_once Once by id }";
+    private const string Approval = "effect Bank.pay from Desk { invariant Approval: amount > 100 implies approved_by(Lead) }";
 
-    private static OrgSpec Payments(string body, string properties, string bounds = "AutoDomains: {false} value: {101}",
+    private static OrgSpec Payments(string body, string properties, string bounds = "auto_domains: false value: {101}",
         string handlers = "", bool reentrant = false) => AorgParser.Parse($$"""
-        org Payments version "1.0" {
+        org Payments version "1.0"
           msg Pay(id: Id, value: Int)
           msg Retry(id: Id)
-          role_task ApprovePay(id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-          role Lead { sla: 1h on_timeout -> expire }
-          tool Bank { effect: external_irreversible op pay(id: Id, amount: Int) -> Str op refund(id: Id) -> Str }
-          tool Api { effect: read_only op check(id: Id) -> Bool }
-          {{(reentrant ? "reentrant " : "")}}actor Desk keyed_by(id: Id) {
+          task ApprovePay(id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
+          role Lead sla 1h timeout expire
+          irreversible tool Bank { pay(id: Id, amount: Int) -> Str refund(id: Id) -> Str }
+          readonly tool Api { check(id: Id) -> Bool }
+          {{(reentrant ? "reentrant " : "")}}actor Desk[id: Id] {
             state { total: Int = 0 }
             on p: Pay from Client { {{body}} }
             {{handlers}}
           }
           verify V {
             bounds { {{bounds}} }
-            world_emit Client : Pay -> Desk
+            input Client: Pay -> Desk
             {{properties}}
           }
-        }
         """);
 
     [Fact]
     public void DetachedScenario_ChecksFinalDraftAndExplainsActualArguments()
     {
         var spec = Payments("call Bank.pay(p.id, p.value) total = 50",
-            "effect Total: always on Bank.pay(id, amount) from Desk: amount == state.total");
+            "effect Bank.pay from Desk { invariant Total: amount == state.total }");
         var verify = spec.Verifications.Single();
         var detached = spec with { Verifications = [] };
         var report = OrgModelChecker.Verify(detached, verify);
@@ -52,7 +51,7 @@ public sealed class EffectModelCheckerTests
     [Fact]
     public void DerivedDomains_FollowEffectThresholdThroughActualArguments()
     {
-        var spec = Payments("call Bank.pay(p.id, p.value + 5)", Approval, "value: {1} MaxWorldInputsPerKey: {1}");
+        var spec = Payments("call Bank.pay(p.id, p.value + 5)", Approval, "value: {1} max_world_inputs_per_key: 1");
         var report = OrgModelChecker.Verify(spec, spec.Verifications.Single());
         Assert.Equal("Approval", report.ViolatedProperty);
         Assert.Contains("amount=101", report.CounterexampleTrace![^1].Action);
@@ -65,7 +64,7 @@ public sealed class EffectModelCheckerTests
     {
         const string request = """
             total = p.value
-            assign ApprovePay(p.id) -> {Lead} on_hash effect_hash("Bank.pay", p.id, total)
+            assign ApprovePay(p.id) -> {Lead} for Bank.pay(p.id, total)
             """;
         var grant = $"on g: ApprovePay from Lead {{ require g.approved call Bank.pay(g.id, {amount}) }}";
         var spec = Payments("require total == 0 " + request, Approval, handlers: grant);
@@ -107,7 +106,7 @@ public sealed class EffectModelCheckerTests
             call Api.check(p.id)
             total = p.value
             call Bank.pay(p.id, p.value)
-            """, Once, "AutoDomains: {false} value: {1, 2} MaxWorldInputsPerKey: {2}", reentrant: true);
+            """, Once, "auto_domains: false value: {1, 2} max_world_inputs_per_key: 2", reentrant: true);
         var report = OrgModelChecker.Verify(spec, spec.Verifications.Single());
         Assert.Equal("Once", report.ViolatedProperty);
         Assert.IsType<ActorResumeEvent>(report.CounterexampleTrace![^1].Event);
@@ -116,7 +115,7 @@ public sealed class EffectModelCheckerTests
     [Fact]
     public void Once_IsPerInstanceAndReductionsStayOff()
     {
-        const string bounds = """Id: {"K1", "K2"} AutoDomains: {false} value: {5}""";
+        const string bounds = """Id: {"K1", "K2"} auto_domains: false value: {5}""";
         var unguarded = Payments("call Bank.pay(p.id, p.value)", Once, bounds);
         Assert.Equal("Once", OrgModelChecker.Verify(unguarded, unguarded.Verifications.Single()).ViolatedProperty);
 
@@ -142,7 +141,7 @@ public sealed class EffectModelCheckerTests
     [InlineData("call Bank.pay(p.id, p.value) require false", 0)]
     public void Coverage_SeparatesCommittedMatchesFromTriggers(string body, int matches)
     {
-        var spec = Payments(body, Approval, "AutoDomains: {false} value: {5}");
+        var spec = Payments(body, Approval, "auto_domains: false value: {5}");
         var verify = spec.Verifications.Single();
         var report = OrgModelChecker.Verify(spec, verify);
         Assert.True(report.Passed, report.ViolatedProperty);

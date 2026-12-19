@@ -148,7 +148,7 @@ public static class ServerOpenApi
             ["post"] = Op(
                 summary: "Submit an external message envelope",
                 description: "Generic external ingress endpoint. Accepts optional `X-Sender`, `X-Correlation-Id`, and `X-Idempotency-Key` / `Idempotency-Key` header fallbacks when omitted from the JSON body. " +
-                             "Rejects bodies > 1 MiB (413), spoofed internal actors/agents/roles/timers or declared `role_task` responses (403), and contract/ACL/`ensures` violations (422).",
+                             "Rejects bodies > 1 MiB (413), spoofed internal actors/agents/roles/timers or declared `task` responses (403), and contract/ACL/`ensures` violations (422).",
                 tag: "Ingress",
                 security: IngressAuthSecurity(),
                 parameters: MergeParams(
@@ -350,7 +350,7 @@ public static class ServerOpenApi
             {
                 ["post"] = Op(
                     summary: "Submit a typed response to a parked role task",
-                    description: "Validates `response` against the task's `role_task` schema and requires one configured credential before resuming the actor turn. `role_task_hmac_secret` requires `signatureHex`. An OIDC issuer or `jwt_hmac_secret` requires a verified bearer token for the task's role. When neither is configured, `admin_api_key` is required. With none set, localhost binds are allowed.",
+                    description: "Validates `response` against the declared task or approval schema and requires one configured credential before resuming the actor turn. `role_task_hmac_secret` requires `signatureHex`. An OIDC issuer or `jwt_hmac_secret` requires a verified bearer token for the task's role. When neither is configured, `admin_api_key` is required. With none set, localhost binds are allowed.",
                     tag: "Role Tasks",
                     security: RoleTaskAuthSecurity(),
                     parameters: new JsonArray(PathParam("taskId", "Pending role task ID")),
@@ -953,13 +953,13 @@ public static class ServerOpenApi
         ["CurateResponse"] = Obj(
             ("ok", BoolProp()), ("storeName", StrProp()), ("action", StrProp()), ("promoted", IntProp())),
         ["RoleTaskResponseRequest"] = Obj(
-            ("response", new JsonObject { ["type"] = "object", ["description"] = "Typed response fields matching the role_task's response block", ["additionalProperties"] = true }),
+            ("response", new JsonObject { ["type"] = "object", ["description"] = "Typed response fields matching the task's response block", ["additionalProperties"] = true }),
             ("principal", StrProp("Responding principal (derived from JWT claims when authenticated via OIDC/JWT)")),
             ("reason", StrProp("Optional audit note")),
             ("signatureHex", StrProp("HMAC-SHA256 hex signature when using `SignedRoleTaskVerifier` (`autoorg.role_task.v1`)")),
             ("responseSha256", StrProp("Canonical SHA-256 hex digest of the validated response")),
             ("taskId", StrProp("Pending role task ID")),
-            ("taskName", StrProp("Declared role_task name")),
+            ("taskName", StrProp("Declared task name")),
             ("correlationId", StrProp()), ("actorName", StrProp()), ("actorKey", StrProp()), ("roleName", StrProp()), ("boundHash", StrProp()),
             ("expiresAt", IntProp("Unix seconds after which the signed response is refused"))),
         ["RoleTaskResponseResult"] = Obj(("resolved", BoolProp()), ("error", StrProp()))
@@ -1012,7 +1012,7 @@ public static class ServerOpenApi
                 : "Message accepted and processed", Ref("IngressResponse")),
             ["400"] = JsonResp("Malformed JSON payload", Ref("ErrorResponse")),
             ["401"] = JsonResp("Invalid or missing HMAC signature / stale timestamp", Ref("ErrorResponse")),
-            ["403"] = JsonResp("Spoofed internal actor/agent/role/timer principal or forbidden role_task response", Ref("ErrorResponse")),
+            ["403"] = JsonResp("Spoofed internal actor/agent/role/timer principal or forbidden task response", Ref("ErrorResponse")),
             ["413"] = JsonResp("Request body exceeds 1 MiB limit", Ref("ErrorResponse")),
             ["422"] = JsonResp("Contract, ACL, or extern `ensures` violation", Ref("ErrorResponse")),
             ["429"] = BackpressureResp()
@@ -1101,7 +1101,7 @@ public static class ServerOpenApi
     private static JsonObject RoleTaskResponses() => new()
     {
         ["200"] = JsonResp("Role task response recorded and actor resumed", Ref("RoleTaskResponseResult")),
-        ["400"] = JsonResp("Malformed JSON or response failed role_task schema validation", Ref("ErrorResponse")),
+        ["400"] = JsonResp("Malformed JSON or response failed task schema validation", Ref("ErrorResponse")),
         ["401"] = JsonResp("Bearer JWT required", Ref("ErrorResponse")),
         ["403"] = JsonResp("Invalid signature or unauthorized role principal", Ref("ErrorResponse")),
         ["404"] = JsonResp("Pending role task not found", Ref("ErrorResponse")),

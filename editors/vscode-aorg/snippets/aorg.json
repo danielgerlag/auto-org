@@ -1,0 +1,129 @@
+{
+  "Organization": {
+    "prefix": "org",
+    "body": ["org ${1:Example} version \"${2:1.0.0}\"", "", "$0"]
+  },
+  "Library": {
+    "prefix": "lib",
+    "body": ["lib ${1:Shared} version \"${2:1.0.0}\"", "", "$0"]
+  },
+  "Tool": {
+    "prefix": "tool",
+    "body": [
+      "${1|readonly,pure,sandboxed,irreversible|} tool ${2:Catalog} {",
+      "  ${3:lookup}(${4:id: Id}) -> ${5:Str}",
+      "  $0",
+      "}"
+    ]
+  },
+  "Memory and access group": {
+    "prefix": "memory",
+    "body": ["memory ${1:Notes}: ${2:semantic} ${3:Internal}", "group ${4:Readers} {", "  $1: ${5:read}", "}"]
+  },
+  "External function": {
+    "prefix": "extern",
+    "body": "extern ${1:clamp}(${2:x}: Int) -> Int ensures result >= 0 && result <= $2"
+  },
+  "Role with deadline": {
+    "prefix": "role",
+    "body": "role ${1:Manager} sla ${2:4h} timeout ${3:expire}"
+  },
+  "Approval": {
+    "prefix": "approval",
+    "body": [
+      "approval ${1:Review}(${2:id: Id}) {",
+      "  prompt \"${3:Approve this request?}\"",
+      "  optional reason: Str = \"\"",
+      "}"
+    ]
+  },
+  "Role task": {
+    "prefix": "task",
+    "body": [
+      "task ${1:Check}(${2:id: Id}) {",
+      "  prompt \"${3:Accept this request?}\"",
+      "  response { ${4:accepted}: Bool }",
+      "  authorizes when $4",
+      "}"
+    ]
+  },
+  "Assign for an exact effect": {
+    "prefix": "assign",
+    "body": "assign ${1:Review}(${2:id}) -> ${3:Manager} for ${4:Bank.pay}(${5:id, amount})"
+  },
+  "Decision with inferred result": {
+    "prefix": "decision",
+    "body": [
+      "decision ${1:Route}(${2:amount}: Int) first {",
+      "  $2 <= ${3:100} => ${4:Auto}",
+      "  else => ${5:Review}",
+      "}"
+    ]
+  },
+  "Keyed actor": {
+    "prefix": "actor",
+    "body": [
+      "actor ${1:Gate}[${2:id}: Id] {",
+      "  state { done = false }",
+      "  on ${3:Request} {${4:amount}} from ${5:Client} {",
+      "    require !done",
+      "    $0",
+      "  }",
+      "}"
+    ]
+  },
+  "Actor action": {
+    "prefix": "action",
+    "body": ["action ${1:pay}(${2:amount}: Int) {", "  $0", "}"]
+  },
+  "Schedule timer": {
+    "prefix": "timer",
+    "body": "timer ${1:Deadline} after ${2:5m}"
+  },
+  "Schedule reminder": {
+    "prefix": "reminder",
+    "body": "reminder ${1:FollowUp} after ${2:1h} every ${3:2h}"
+  },
+  "Match a decision": {
+    "prefix": "match",
+    "body": [
+      "match ${1:Route}(${2:amount}) {",
+      "  ${3:Auto} => do ${4:pay}($2)",
+      "  ${5:Review} => { $0 }",
+      "}"
+    ]
+  },
+  "Agent": {
+    "prefix": "agent",
+    "body": [
+      "agent ${1:Analyst}[${2:id}] {",
+      "  model \"${3:reasoning-medium}\" turns ${4:6} tokens ${5:4000}",
+      "  receives ${6:Request}",
+      "  emits ${7:Proposal} -> ${8:Gate}",
+      "  escalates ${9:Manager}",
+      "  \"${10:Review each request and propose an outcome.}\"",
+      "}"
+    ]
+  },
+  "Verification": {
+    "prefix": "verify",
+    "body": [
+      "verify ${1:Safety} {",
+      "  bounds { Id: {\"${2:R1}\"} max_mailboxes: ${3:4} }",
+      "  input ${4:Client}: ${5:Request} -> ${6:Gate}",
+      "  for $6 {",
+      "    invariant ${7:Safe}: ${8:!done}",
+      "  }",
+      "}"
+    ]
+  },
+  "Effect contract": {
+    "prefix": "effect",
+    "body": [
+      "effect ${1:Bank.pay} from ${2:Gate} {",
+      "  invariant ${3:Authorized}: approved_by(${4:Manager})",
+      "  at_most_once ${5:Once} by ${6:id}",
+      "}"
+    ]
+  }
+}

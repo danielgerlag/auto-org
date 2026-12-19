@@ -14,10 +14,10 @@ namespace AutoOrg.Tests;
 public sealed class VisualizerCounterexampleTests
 {
     private const string FailingSpec = """
-        org GuardDemo version "1.0" {
+        org GuardDemo version "1.0"
           msg Pay(id: Id, amount: Int)
-          role Manager { sla: 1h on_timeout -> expire }
-          actor PayActor keyed_by(id: Id) {
+          role Manager sla 1h timeout expire
+          actor PayActor[id: Id] {
             state { paid: Bool = false  amount: Int = 0  approvals: Set<Str> = {} }
             on ev: Pay from Customer {
               require ev.amount <= 500
@@ -26,11 +26,10 @@ public sealed class VisualizerCounterexampleTests
             }
           }
           verify V {
-            bounds { Id: {"T1"} amount: {50, 250} MaxMailboxes: {3} MaxAgentSteps: {1} }
-            world_emit Customer : Pay -> PayActor
-            invariant ManagerOver100: always forall p in PayActor: (p.paid && p.amount > 100) implies (Manager in p.approvals)
+            bounds { Id: {"T1"} amount: {50, 250} max_mailboxes: 3 max_agent_steps: 1 }
+            input Customer: Pay -> PayActor
+            invariant ManagerOver100: forall p in PayActor: (p.paid && p.amount > 100) implies (Manager in p.approvals)
           }
-        }
         """;
 
     private static int GetFreePort()
@@ -80,7 +79,7 @@ public sealed class VisualizerCounterexampleTests
     [Fact]
     public async Task MemoryCuration_RejectsShiftedProposalsWithoutMutatingTheReplacement()
     {
-        var source = FailingSpec.Replace("msg Pay", "memory Notes : kv { classification: Internal }\n  msg Pay");
+        var source = FailingSpec.Replace("msg Pay", "memory Notes: kv Internal\n  msg Pay");
         var spec = AorgParser.Parse(source);
         var bundle = OrgBundle.Build(spec, source, new ProofAttestation("dev_bfs", false, 0, 0, [], "test"));
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
@@ -119,18 +118,17 @@ public sealed class VisualizerCounterexampleTests
     public async Task Bootstrap_UsesExternalRoutesAndDropsStartupPresetsAfterUpgrade()
     {
         const string source = """
-            org Orders version "1.0" {
+            org Orders version "1.0"
               enum Priority { Low, High }
               msg Submit(orderId: Id, priority: Priority)
               msg Review(ticket: Id)
               msg Internal(orderId: Id)
-              agent Reviewer { receives: [Review] }
-              actor OrdersActor keyed_by(orderId: Id) {
+              agent Reviewer { receives Review }
+              actor OrdersActor[orderId: Id] {
                 state { count: Int = 0 }
                 on ev: Internal from Reviewer { count = 0 }
                 on ev: Submit from Customer | Reviewer | Partner { count = 1 }
               }
-            }
             """;
         var spec = AorgParser.Parse(source);
         var proof = new ProofAttestation("dev_bfs", false, 0, 0, [], "test");

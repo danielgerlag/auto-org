@@ -15,26 +15,23 @@ All three `tool` declarations in `treasury.aorg` bind to `http://127.0.0.1:3000/
 
 | Tool | Effect class | Allowed callers | Purpose |
 | :--- | :--- | :--- | :--- |
-| `BankRead` | `read_only` | Agent and Actor | `get_account`, `list_transfers` (reads live balances and history) |
-| `BankBoard` | `sandboxed_mutating` | Agent and Actor | `post_note` (agent) and `set_status` (actor) on the live UI board |
-| `BankSettlement` | `external_irreversible` | Actor only (`policy SettlementFirewall` denies all agents) | `execute_transfer` in the post-commit durable outbox with deterministic `Idempotency-Key` |
+| `BankRead` | `readonly` | Agent and Actor | `get_account`, `list_transfers` (reads live balances and history) |
+| `BankBoard` | `sandboxed` | Agent and Actor | `post_note` (agent) and `set_status` (actor) on the live UI board |
+| `BankSettlement` | `irreversible` | Actor only (`policy SettlementFirewall` denies all agents) | `execute_transfer` in the post-commit durable outbox with deterministic `Idempotency-Key` |
 
 ```aorg
-tool BankRead {
-  effect: read_only
-  op get_account(account_id: Str) -> Str
-  op list_transfers(account_id: Str) -> Str
+readonly tool BankRead {
+  get_account(account_id: Str) -> Str
+  list_transfers(account_id: Str) -> Str
 }
 
-tool BankBoard {
-  effect: sandboxed_mutating
-  op post_note(transfer_id: Id, author: Str, note: Str) -> Str
-  op set_status(transfer_id: Id, status: Str, detail: Str) -> Str
+sandboxed tool BankBoard {
+  post_note(transfer_id: Id, author: Str, note: Str) -> Str
+  set_status(transfer_id: Id, status: Str, detail: Str) -> Str
 }
 
-tool BankSettlement {
-  effect: external_irreversible
-  op execute_transfer(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str) -> Str
+irreversible tool BankSettlement {
+  execute_transfer(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str) -> Str
 }
 
 policy SettlementFirewall {
@@ -119,17 +116,17 @@ verify TreasurySafety {
     Id: {"TX-1"}
     amount_usd: {0, 2500, 15000}
     risk_score: {20, 80}
-    MaxMailboxes: {5}
-    MaxAgentSteps: {2}
+    max_mailboxes: 5
+    max_agent_steps: 2
   }
-  world_emit User : TransferRequested -> TreasuryGateActor
+  input User: TransferRequested -> TreasuryGateActor
 
   invariant LargeOrRiskyRequiresController:
-    always forall t in TreasuryGateActor:
+    forall t in TreasuryGateActor:
       (t.settled && (t.amount > 10000 || t.risk_score >= 70)) implies t.approved
 
   invariant NeverBothSettledAndRejected:
-    always forall t in TreasuryGateActor:
+    forall t in TreasuryGateActor:
       !(t.settled && t.rejected)
 }
 ```
@@ -160,11 +157,11 @@ aorg-server \
 Open `http://127.0.0.1:3000`, click **Preset: $2,500 Auto-Settle**, and submit. `TreasuryGateActor` marks the transfer `UNDER_REVIEW`, `TreasuryAnalystAgent` inspects accounts over MCP and posts its review note to the board, `TransferPolicy` returns `AutoSettle`, and `BankSettlement.execute_transfer` settles the transfer from the outbox.
 
 ```aorg
-decision TransferPolicy(amount_usd: Int, risk_score: Int) -> Str by table(first) {
-  when amount_usd <= 0     => "Reject"
-  when risk_score >= 70    => "NeedsController"
-  when amount_usd > 10000  => "NeedsController"
-  when true                => "AutoSettle"
+decision TransferPolicy(amount_usd: Int, risk_score: Int) -> Str first {
+  amount_usd <= 0 => "Reject"
+  risk_score >= 70 => "NeedsController"
+  amount_usd > 10000 => "NeedsController"
+  else => "AutoSettle"
 }
 ```
 
@@ -175,13 +172,15 @@ decision TransferPolicy(amount_usd: Int, risk_score: Int) -> Str by table(first)
 Click **Preset: $15,000 Approval Gate** and submit. Because `$15,000 > $10,000`, `TransferPolicy` returns `NeedsController`. `TreasuryGateActor` parks at `AWAITING_APPROVAL` and the bank UI surfaces **Approve** / **Reject** controls backed by `GET /v1/role-tasks/pending` and `POST /v1/role-tasks/{taskId}/respond`.
 
 ```aorg
-// In TreasuryGateActor on RiskAssessment:
-} else {
-  pending_hash = transfer_id
-  let ack = call BankBoard.set_status(transfer_id, "AWAITING_APPROVAL", r.summary)
-  assign ApproveTransfer(transfer_id, amount) -> {FinanceController} on_hash transfer_id
-}
+// Inside the NeedsController branch of the RiskAssessment handler:
+pending_hash = transfer_id
+let ack = call BankBoard.set_status(transfer_id, "AWAITING_APPROVAL", r.summary)
+assign ApproveTransfer(transfer_id, amount) -> FinanceController on_hash transfer_id
+```
 
+This example uses the transfer ID as a correlation value, not a digest of the full payment instruction. For approval of the exact operation and arguments, see [committed effect contracts](/verification/model-checking#committed-effect-contracts).
+
+```aorg
 // Resumes when FinanceController responds:
 on g: ApproveTransfer from FinanceController {
   require reviewed && !settled && !rejected && g.hash == pending_hash
@@ -209,7 +208,7 @@ Open `http://127.0.0.1:8080/mission` to inspect the live topology: `TreasuryGate
 
 ### 4. Approve and inspect flights
 
-Click **Approve** in either the bank UI or Mission Control **Inbox**. `TreasuryGateActor` verifies `payload_hash == pending_hash` and flushes `BankSettlement.execute_transfer`. Open **Flights** in Mission Control to inspect the full timeline, including real LLM latency (`Model`), actor/tool execution (`Execution`), and human approval wait time (`Queue / wait`).
+Click **Approve** in either the bank UI or Mission Control **Inbox**. `TreasuryGateActor` verifies `g.hash == pending_hash` and flushes `BankSettlement.execute_transfer`. Open **Flights** in Mission Control to inspect the full timeline, including real LLM latency (`Model`), actor/tool execution (`Execution`), and human approval wait time (`Queue / wait`).
 
 ![Mission Control Flight Recorder showing real LLM latency, tool execution, and approval wait time](/screenshots/live-treasury-mission-flights.png)
 

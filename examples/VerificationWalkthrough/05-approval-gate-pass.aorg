@@ -1,71 +1,71 @@
-org ApprovalGateFlow version "1.0.0" {
+org ApprovalGateFlow version "1.0.0"
 
-  msg PayoutRequested(order_id: Id, amount_usd: Int)
-  msg PayoutReviewed(order_id: Id, amount_usd: Int)
-  msg PayoutSettled(order_id: Id, amount_usd: Int)
-  role_task ApprovePayout(order_id: Id, amount_usd: Int) {
-    prompt: "Approve payout over $1,000"
-    response { approved: Bool }
-    authorizes when approved
+msg PayoutRequested(order_id: Id, amount_usd: Int)
+msg PayoutReviewed(order_id: Id, amount_usd: Int)
+msg PayoutSettled(order_id: Id, amount_usd: Int)
+
+approval ApprovePayout(order_id: Id, amount_usd: Int) {
+  prompt "Approve payout over $1,000"
+}
+
+role FinanceLead sla 2h timeout expire
+
+irreversible tool BankApi {
+  pay(order_id: Id, amount_usd: Int) -> Str
+}
+
+decision PayoutTier(amount_usd: Int) -> Str first {
+  amount_usd > 1000 => "NeedsFinance"
+  else              => "AutoPay"
+}
+
+actor Intake[order_id: Id] {
+  state { received = false }
+  on m: PayoutRequested from Customer {
+    require !received && m.amount_usd > 0 && m.amount_usd <= 2500
+    received = true
+    emit PayoutReviewed(order_id, m.amount_usd) -> PayoutGate
   }
+}
 
-  role FinanceLead { sla: 2h on_timeout -> expire }
-
-  tool BankApi {
-    effect: external_irreversible
-    op pay(order_id: Id, amount_usd: Int) -> Str
+actor PayoutGate[order_id: Id] {
+  state {
+    paid = false
+    pending_usd = 0
+    paid_usd = 0
   }
-
-  decision PayoutTier(amount_usd: Int) -> Str by table(first) {
-    when amount_usd > 1000 => "NeedsFinance"
-    when true              => "AutoPay"
-  }
-
-  actor Intake keyed_by(order_id: Id) {
-    state { received: Bool = false }
-    on m: PayoutRequested from Customer {
-      require !received && m.amount_usd > 0 && m.amount_usd <= 2500
-      received = true
-      emit PayoutReviewed(order_id, m.amount_usd) -> PayoutGate
-    }
-  }
-
-  actor PayoutGate keyed_by(order_id: Id) {
-    state {
-      paid: Bool = false
-      pending_usd: Int = 0
-      paid_usd: Int = 0
-    }
-    on m: PayoutReviewed from Intake {
-      require !paid && pending_usd == 0
-      let tier = decide PayoutTier(m.amount_usd)
-      if tier == "AutoPay" {
-        paid = true
-        paid_usd = m.amount_usd
-        call BankApi.pay(order_id, m.amount_usd)
-        emit PayoutSettled(order_id, m.amount_usd) -> External
-      } else {
-        pending_usd = m.amount_usd
-        assign ApprovePayout(order_id, pending_usd) -> {FinanceLead} on_hash order_id
-      }
-    }
-    on a: ApprovePayout from FinanceLead {
-      require !paid && pending_usd > 0 && a.approved
+  on m: PayoutReviewed from Intake {
+    require !paid && pending_usd == 0
+    let tier = PayoutTier(m.amount_usd)
+    if tier == "AutoPay" {
       paid = true
-      paid_usd = pending_usd
-      call BankApi.pay(order_id, pending_usd)
-      emit PayoutSettled(order_id, pending_usd) -> External
+      paid_usd = m.amount_usd
+      call BankApi.pay(order_id, m.amount_usd)
+      emit PayoutSettled(order_id, m.amount_usd) -> External
+    } else {
+      pending_usd = m.amount_usd
+      assign ApprovePayout(order_id, pending_usd) -> FinanceLead on_hash order_id
     }
   }
+  on a: ApprovePayout from FinanceLead {
+    require !paid && pending_usd > 0 && a.approved
+    paid = true
+    paid_usd = pending_usd
+    call BankApi.pay(order_id, pending_usd)
+    emit PayoutSettled(order_id, pending_usd) -> External
+  }
+}
 
-  verify PayoutSafety {
-    bounds {
-      Id: {"ORD-1"}
-      amount_usd: {200, 2500}
-      MaxMailboxes: {2}
-    }
-    world_emit Customer : PayoutRequested -> Intake
-    invariant NeverOverpay: always forall g in PayoutGate: g.paid_usd <= 2500
-    invariant PaidImpliesNonZero: always forall g in PayoutGate: !g.paid || g.paid_usd > 0
+verify PayoutSafety {
+  bounds {
+    Id: {"ORD-1"}
+    amount_usd: {200, 2500}
+    max_mailboxes: 2
+  }
+  input Customer: PayoutRequested -> Intake
+
+  for PayoutGate {
+    invariant NeverOverpay: paid_usd <= 2500
+    invariant PaidImpliesNonZero: !paid || paid_usd > 0
   }
 }

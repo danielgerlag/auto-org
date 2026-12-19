@@ -13,33 +13,32 @@ namespace AutoOrg.Tests;
 public sealed class Phase2LearnCurateShadowTests
 {
     private const string SpecWithLearnAndCurate = """
-        org PlasticityOrg version "1.2.0" {
+        org PlasticityOrg version "1.2.0"
           msg ReviewReq(req_id: Id, score: Float)
           msg CurateReq(req_id: Id, note: Str)
           msg VerdictOut(req_id: Id, verdict: Str)
 
-          tool ActionApi {
-            effect: external_irreversible
-            op commit_auto(req_id: Id) -> Str
+          irreversible tool ActionApi {
+            commit_auto(req_id: Id) -> Str
           }
 
-          memory Playbook : kv { classification: Internal }
-          memory_group OpsGroup { Playbook: read | propose | curate }
+          memory Playbook: kv Internal
+          group OpsGroup { Playbook: read | propose | curate }
 
-          decision RiskGate(score: Float) -> Str by table(first) {
-            when score >= tunable(0.80, 0.40..0.90) => "Escalate"
-            when true                               => "Auto"
+          decision RiskGate(score: Float) -> Str first {
+            score >= tunable(0.80, 0.40..0.90) => "Escalate"
+            else                               => "Auto"
           }
 
-          role OpsLead { sla: 2h on_timeout -> expire }
+          role OpsLead sla 2h timeout expire
 
-          actor GateActor keyed_by(req_id: Id) {
-            memory_groups: [OpsGroup]
+          actor GateActor[req_id: Id] {
+            memory OpsGroup
             state { done: Bool = false }
 
             on r: ReviewReq from Client {
               require !done
-              let v = decide RiskGate(r.score)
+              let v = RiskGate(r.score)
               done = true
               if v == "Auto" {
                 call ActionApi.commit_auto(req_id)
@@ -61,11 +60,10 @@ public sealed class Phase2LearnCurateShadowTests
           }
 
           verify SafetyProof {
-            bounds { Id: {"R1"} score: {0.2, 0.95} MaxMailboxes: {2} MaxAgentSteps: {1} }
-            world_emit Client : ReviewReq -> GateActor
-            invariant AlwaysFinishes: always forall g in GateActor: (g.done || !g.done)
+            bounds { Id: {"R1"} score: {0.2, 0.95} max_mailboxes: 2 max_agent_steps: 1 }
+            input Client: ReviewReq -> GateActor
+            invariant AlwaysFinishes: forall g in GateActor: (g.done || !g.done)
           }
-        }
         """;
 
     [Fact]
@@ -81,14 +79,14 @@ public sealed class Phase2LearnCurateShadowTests
         // Violation spec: unknown tunable (AORG018), non-frozen memory evaluator (AORG019),
         // non-positive step_size + unknown role (AORG020), curate without curate grant (AORG021)
         const string badSpecSrc = """
-            org BadPlasticity version "1.0.0" {
+            org BadPlasticity version "1.0.0"
               msg CurateReq(req_id: Id, note: Str)
-              memory Playbook : kv { classification: Internal }
-              memory_group ReadOnlyGroup { Playbook: read }
-              role OpsLead { sla: 2h on_timeout -> expire }
+              memory Playbook: kv Internal
+              group ReadOnlyGroup { Playbook: read }
+              role OpsLead sla 2h timeout expire
 
-              actor BadActor keyed_by(req_id: Id) {
-                memory_groups: [ReadOnlyGroup]
+              actor BadActor[req_id: Id] {
+                memory ReadOnlyGroup
                 state { x: Int = 0 }
                 on c: CurateReq from OpsLead {
                   curate Playbook(c.note)
@@ -102,7 +100,6 @@ public sealed class Phase2LearnCurateShadowTests
                 step_size: 0.0
                 require_approval: GhostRole
               }
-            }
             """;
 
         var badSpec = AorgParser.Parse(badSpecSrc);
@@ -333,18 +330,18 @@ public sealed class Phase2LearnCurateShadowTests
         {
             // 1. Wide interval [100..2000] with fine step_size 0.05 must scale uniformly to reach optimum at ~1500
             const string wideSpecSrc = """
-                org WideOrg version "1.0.0" {
+                org WideOrg version "1.0.0"
                   msg Check(id: Id, amt: Float)
                   msg Out(id: Id, verdict: Str)
-                  role Lead { sla: 1h on_timeout -> expire }
-                  decision LimitGate(amt: Float) -> Str by table(first) {
-                    when amt >= tunable(200, 100..2000) => "Escalate"
-                    when true                           => "Auto"
+                  role Lead sla 1h timeout expire
+                  decision LimitGate(amt: Float) -> Str first {
+                    amt >= tunable(200, 100..2000) => "Escalate"
+                    else                           => "Auto"
                   }
-                  actor A keyed_by(id: Id) {
+                  actor A[id: Id] {
                     state { done: Bool = false }
                     on c: Check from Client {
-                      let v = decide LimitGate(c.amt)
+                      let v = LimitGate(c.amt)
                       done = true
                       emit Out(id, v) -> External
                     }
@@ -356,7 +353,6 @@ public sealed class Phase2LearnCurateShadowTests
                     step_size: 0.05
                     require_approval: Lead
                   }
-                }
                 """;
             var specPath = Path.Combine(tmpDir, "wide.aorg");
             var bindingsPath = Path.Combine(tmpDir, "aorg.toml");
@@ -401,17 +397,16 @@ public sealed class Phase2LearnCurateShadowTests
 
             // 3. Shadow runner reports SHADOW_MISSING_EFFECT instead of silently passing null when candidate needs an extra pre-commit effect
             const string extraEffectSpecSrc = """
-                org ExtraEff version "1.0.0" {
+                org ExtraEff version "1.0.0"
                   msg Check(id: Id, amt: Float)
-                  tool ProbeApi { effect: read_only op score(id: Id) -> Float }
-                  actor A keyed_by(id: Id) {
+                  readonly tool ProbeApi { score(id: Id) -> Float }
+                  actor A[id: Id] {
                     state { done: Bool = false }
                     on c: Check from Client {
                       let s = call ProbeApi.score(id)
                       done = true
                     }
                   }
-                }
                 """;
             var extraSpec = AorgParser.Parse(extraEffectSpecSrc);
             var extraBundle = OrgBundle.Build(extraSpec, extraEffectSpecSrc, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));

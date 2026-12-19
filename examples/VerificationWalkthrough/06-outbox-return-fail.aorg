@@ -1,21 +1,19 @@
-org OutboxViolationDemo version "1.0.0" {
+org OutboxViolationDemo version "1.0.0"
 
-  msg PayoutRequested(payout_id: Id, amount_usd: Int)
-  msg PayoutDone(payout_id: Id, ref_id: Str)
+msg PayoutRequested(payout_id: Id, amount_usd: Int)
+msg PayoutDone(payout_id: Id, ref_id: Str)
 
-  tool BankRail {
-    effect: external_irreversible
-    op transfer(payout_id: Id, amount_usd: Int) -> Str
-  }
+irreversible tool BankRail {
+  transfer(payout_id: Id, amount_usd: Int) -> Str
+}
 
-  actor PayoutActor keyed_by(payout_id: Id) {
-    state { paid: Bool = false }
-    on m: PayoutRequested from Client {
-      require !paid && m.amount_usd > 0
-      // Bug: binding the return value of an external_irreversible tool pre-commit
-      let ref_id = call BankRail.transfer(payout_id, m.amount_usd)
-      paid = true
-      emit PayoutDone(payout_id, ref_id) -> External
-    }
+actor PayoutActor[payout_id: Id] {
+  state { paid = false }
+  on m: PayoutRequested from Client {
+    require !paid && m.amount_usd > 0
+    // Bug: binding the return value of an irreversible tool pre-commit
+    let ref_id = call BankRail.transfer(payout_id, m.amount_usd)
+    paid = true
+    emit PayoutDone(payout_id, ref_id) -> External
   }
 }

@@ -12,12 +12,11 @@ public class V1CliAndBindingsTests
     public void BindingsLoader_ParsesToml_AndRejectsOutOfBoundsTunableOverride()
     {
         const string specSrc = """
-            org TunableOrg {
-              decision Gate(prob: Float) -> Str by table(first) {
-                when prob >= tunable(0.65, 0.50..0.85) => "Block"
-                when true                              => "Allow"
+            org TunableOrg
+              decision Gate(prob: Float) -> Str first {
+                prob >= tunable(0.65, 0.50..0.85) => "Block"
+                else                              => "Allow"
               }
-            }
             """;
         var spec = AorgParser.Parse(specSrc);
 
@@ -73,12 +72,11 @@ public class V1CliAndBindingsTests
     public void DecisionIntervalProver_CatchesContinuousTunableGapAndOverlapInPureCSharp()
     {
         const string badSrc = """
-            org GapOrg {
-              decision BadTunableUnique(prob: Float) -> Str by table(unique) {
-                when prob >= tunable(0.65, 0.50..0.85) => "Block"
-                when prob <  0.65                      => "Allow"
+            org GapOrg
+              decision BadTunableUnique(prob: Float) -> Str unique {
+                prob >= tunable(0.65, 0.50..0.85) => "Block"
+                prob <  0.65                      => "Allow"
               }
-            }
             """;
         var spec = AorgParser.Parse(badSrc);
         var proofs = DecisionIntervalProver.VerifyAll(spec);
@@ -87,15 +85,14 @@ public class V1CliAndBindingsTests
     }
 
     [Theory]
-    [InlineData("""when abs(x) < 3 => "A"  when x >= 3 => "B" """)]
-    [InlineData("""when -x < 5 => "A"  when x <= -10 => "B" """)]
-    [InlineData("""when x >= y => "A"  when x <= 0 => "B"  when x >= 1 => "C"  when y >= 1 => "D" """)]
+    [InlineData("""abs(x) < 3 => "A"  x >= 3 => "B" """)]
+    [InlineData("""-x < 5 => "A"  x <= -10 => "B" """)]
+    [InlineData("""x >= y => "A"  x <= 0 => "B"  x >= 1 => "C"  y >= 1 => "D" """)]
     public void DecisionIntervalProver_FailsClosedOnUnmodeledNumericOperations(string rows)
     {
         var spec = AorgParser.Parse($$"""
-            org Unmodeled {
-              decision D(x: Float, y: Float) -> Str by table(unique) { {{rows}} }
-            }
+            org Unmodeled
+              decision D(x: Float, y: Float) -> Str unique { {{rows}} }
             """);
         var proofs = DecisionIntervalProver.VerifyAll(spec);
         Assert.Contains(proofs, p => p.PropertyName == "UniversalCompleteness" && !p.Proved);
@@ -105,9 +102,8 @@ public class V1CliAndBindingsTests
     public void DecisionIntervalProver_FailsClosedOnUnknownParamType()
     {
         var spec = AorgParser.Parse("""
-            org UnknownType {
-              decision D(r: Risk) -> Str by table(unique) { when r == Low => "A" }
-            }
+            org UnknownType
+              decision D(r: Risk) -> Str unique { r == Low => "A" }
             """);
         var proofs = DecisionIntervalProver.VerifyAll(spec);
         Assert.Contains(proofs, p => p.PropertyName == "UniversalCompleteness" && !p.Proved);
@@ -117,10 +113,9 @@ public class V1CliAndBindingsTests
     public void DecisionIntervalProver_RejectsArithmeticEvenWithJudgmentParam()
     {
         var spec = AorgParser.Parse("""
-            org JudgmentArith {
+            org JudgmentArith
               enum Verdict { Ok, Bad }
-              decision D(j: Judgment<Verdict>, x: Float) -> Str by table(unique) { when x + x < 0 => "A" }
-            }
+              decision D(j: Judgment<Verdict>, x: Float) -> Str unique { x + x < 0 => "A" }
             """);
         var proofs = DecisionIntervalProver.VerifyAll(spec);
         Assert.Contains(proofs, p => p.PropertyName == "UniversalCompleteness" && !p.Proved);
@@ -130,13 +125,12 @@ public class V1CliAndBindingsTests
     public void DecisionIntervalProver_UsesRuntimeEqualityOnBothSidesOfAnOrderCut()
     {
         var spec = AorgParser.Parse("""
-            org Tolerant {
-              decision D(x: Float) -> Str by table(unique) {
-                when x < 1.0 => "small"
-                when x == 1.0 => "same"
-                when x > 1.0 => "large"
+            org Tolerant
+              decision D(x: Float) -> Str unique {
+                x < 1.0 => "small"
+                x == 1.0 => "same"
+                x > 1.0 => "large"
               }
-            }
             """);
         foreach (double x in new[] { 0.9999999995, 1.0000000005 })
             Assert.Throws<InvalidOperationException>(() => ExprEvaluator.EvaluateDecision(
@@ -158,9 +152,8 @@ public class V1CliAndBindingsTests
     public void DecisionIntervalProver_ReportsInteriorGapsInStaticDiagnosticsAndProofs(string condition)
     {
         var spec = AorgParser.Parse($$"""
-            org Gap {
-              decision D(x: Float) -> Str by table(first) { when {{condition}} => "ok" }
-            }
+            org Gap
+              decision D(x: Float) -> Str first { {{condition}} => "ok" }
             """);
         var proof = Assert.Single(DecisionIntervalProver.VerifyAll(spec));
         Assert.False(proof.Proved);
@@ -178,12 +171,11 @@ public class V1CliAndBindingsTests
     public void DecisionIntervalProver_ProvesValidRuntimePartitions(string type, string first, string second)
     {
         var spec = AorgParser.Parse($$"""
-            org Partition {
-              decision D(x: {{type}}) -> Str by table(unique) {
-                when {{first}} => "a"
-                when {{second}} => "b"
+            org Partition
+              decision D(x: {{type}}) -> Str unique {
+                {{first}} => "a"
+                {{second}} => "b"
               }
-            }
             """);
         var proofs = DecisionIntervalProver.VerifyAll(spec);
         Assert.Equal(2, proofs.Count);
@@ -195,12 +187,11 @@ public class V1CliAndBindingsTests
     public void DecisionIntervalProver_NumbersResultTunablesLikeRuntime()
     {
         var spec = AorgParser.Parse("""
-            org ResultTunables {
-              decision D(x: Float) -> Float by table(first) {
-                when x < tunable(5.0, 5.0..10.0) => tunable(0.5, 0.0..1.0)
-                when x >= tunable(5.0, 4.0..6.0) => 2.0
+            org ResultTunables
+              decision D(x: Float) -> Float first {
+                x < tunable(5.0, 5.0..10.0) => tunable(0.5, 0.0..1.0)
+                x >= tunable(5.0, 4.0..6.0) => 2.0
               }
-            }
             """);
         var proofs = DecisionIntervalProver.VerifyAll(spec);
         var completeness = Assert.Single(proofs, p => p.PropertyName == "UniversalCompleteness");
@@ -347,7 +338,7 @@ public class V1CliAndBindingsTests
         Assert.Contains("OUTBOX_IRREVERSIBLE_CALL", out2);
         Assert.Contains("MOCK_OK(PayoutApi.transfer", out2);
 
-        // Level 05: parallel fan-out + stash_until + ensures-checked extern fn + Outbox RefundApi
+        // Level 05: parallel fan-out + stash_until + ensures-checked extern + Outbox RefundApi
         var (rc5, out5, err5) = await RunCliAsync(["run", Path.Combine(dir, "05-concurrency-and-extern.aorg"), "--mock-tools"]);
         Assert.True(rc5 == 0, err5);
         Assert.Contains("EXTERN_FN_CALL", out5);
@@ -381,7 +372,7 @@ public class V1CliAndBindingsTests
         var tmp = Path.Combine(Path.GetTempPath(), $"aorg-bad-syntax-{Guid.NewGuid():N}.aorg");
         try
         {
-            await File.WriteAllTextAsync(tmp, "org Bad version \"1.0\" {\n  msg Broken(id: Id\n}\n");
+            await File.WriteAllTextAsync(tmp, "org Bad version \"1.0\"\n  msg Broken(id: Id\n");
             var (pCode, _, pErr) = await RunCliAsync(["verify", tmp]);
             Assert.Equal(1, pCode);
             Assert.Contains("-->", pErr);
@@ -530,13 +521,12 @@ public class V1CliAndBindingsTests
             var specFile = Path.Combine(tmp, "org.aorg");
             var bundleFile = Path.Combine(tmp, "org.orgir.json");
             await File.WriteAllTextAsync(specFile, """
-                org NoVerify version "1.0" {
+                org NoVerify version "1.0"
                   msg Ping(id: Id)
-                  actor A keyed_by(id: Id) {
+                  actor A[id: Id] {
                     state { n: Int = 0 }
                     on p: Ping from Ext { n = 1 }
                   }
-                }
                 """);
             var (rc, _, err) = await RunCliAsync(["build", specFile, "-o", bundleFile, "--backend", "tlc"]);
             Assert.True(rc == 0, err);

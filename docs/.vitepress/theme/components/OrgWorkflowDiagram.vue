@@ -272,7 +272,7 @@ onBeforeUnmount(stopAutoTour)
           <rect x="528" y="360" width="234" height="92" rx="10" class="node-box cyan" />
           <text x="544" y="382" class="node-step cyan-txt">SCOPED MEMORY &amp; THREADS</text>
           <text x="544" y="402" class="node-title">Compartmentalized State</text>
-          <text x="544" y="420" class="node-sub">private_memory · memory_group</text>
+          <text x="544" y="420" class="node-sub">private_memory · group</text>
           <text x="544" y="436" class="node-sub">SHA-256 log · [threads.compaction]</text>
         </g>
 
@@ -342,7 +342,7 @@ onBeforeUnmount(stopAutoTour)
         <!-- Legend note on bottom left -->
         <text x="34" y="420" class="legend-title">Security boundary</text>
         <text x="34" y="438" class="legend-sub">Agents never call denied</text>
-        <text x="34" y="453" class="legend-sub">external_irreversible tools.</text>
+        <text x="34" y="453" class="legend-sub">irreversible tools.</text>
       </svg>
     </div>
 

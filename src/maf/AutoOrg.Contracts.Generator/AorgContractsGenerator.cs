@@ -219,6 +219,10 @@ public sealed class AorgContractsGenerator : IIncrementalGenerator
                     else if (t == "}") depth--;
                 }
             }
+            void SkipToBody()
+            {
+                while (i < tokens.Count && Peek() != "{") Next();
+            }
             string ReadType()
             {
                 var pt = Next();
@@ -266,10 +270,7 @@ public sealed class AorgContractsGenerator : IIncrementalGenerator
             Next();
             var model = new ContractSurfaceModel { OrgName = Next() };
             if (Peek() == "version") { Next(); Next(); }
-            if (Peek() != "{") return null;
-            Next();
-
-            while (Peek() != "}" && i < tokens.Count)
+            while (i < tokens.Count)
             {
                 var kw = Next();
                 switch (kw)
@@ -296,7 +297,34 @@ public sealed class AorgContractsGenerator : IIncrementalGenerator
                         model.Messages.Add((mn, mf));
                         break;
 
-                    case "tool":
+                    case "decision":
+                        var decision = Next();
+                        ReadParams();
+                        var inferred = Peek() is "first" or "unique";
+                        SkipToBody();
+                        if (!inferred || Peek() != "{")
+                        {
+                            SkipBlock();
+                            break;
+                        }
+                        // Without an explicit return type each row yields a symbolic enum label.
+                        Next();
+                        var labels = new List<string>();
+                        while (Peek() != "}" && i < tokens.Count)
+                        {
+                            if (Peek() == "{") SkipBlock();
+                            else if (Next() == "=>")
+                            {
+                                var label = Next();
+                                if (!labels.Contains(label)) labels.Add(label);
+                            }
+                        }
+                        if (Peek() == "}") Next();
+                        model.Enums.Add((decision + "Result", labels));
+                        break;
+
+                    case "pure" or "readonly" or "sandboxed" or "irreversible" when Peek() == "tool":
+                        Next();
                         var tn = Next();
                         var ops = new List<(string, List<(string, string)>, string)>();
                         if (Peek() == "{")
@@ -305,32 +333,12 @@ public sealed class AorgContractsGenerator : IIncrementalGenerator
                             while (Peek() != "}" && i < tokens.Count)
                             {
                                 var item = Next();
-                                if (item == "op")
+                                if (Peek() == "(")
                                 {
-                                    var opN = Next();
                                     var opP = ReadParams();
                                     var ret = "Str";
                                     if (Peek() == "->") { Next(); ret = ReadType(); }
-                                    ops.Add((opN, opP, ret));
-                                }
-                                else if (item == "ops")
-                                {
-                                    if (Peek() == ":") Next();
-                                    if (Peek() == "[")
-                                    {
-                                        Next();
-                                        while (Peek() != "]" && i < tokens.Count)
-                                        {
-                                            ops.Add((Next(), new List<(string, string)>(), "Str"));
-                                            if (Peek() == ",") Next();
-                                        }
-                                        if (Peek() == "]") Next();
-                                    }
-                                }
-                                else if (item == "effect")
-                                {
-                                    if (Peek() == ":") Next();
-                                    Next();
+                                    ops.Add((item, opP, ret));
                                 }
                             }
                             if (Peek() == "}") Next();
@@ -339,51 +347,38 @@ public sealed class AorgContractsGenerator : IIncrementalGenerator
                         break;
 
                     case "extern":
-                        if (Peek() == "fn") Next();
                         var fnName = Next();
                         var fnParams = ReadParams();
                         var fnRet = "Str";
                         if (Peek() == "->") { Next(); fnRet = ReadType(); }
-                        if (Peek() == "ensures")
-                        {
-                            Next();
-                            while (i < tokens.Count && Peek() is not ("enum" or "msg" or "tool" or "extern" or "memory" or "memory_group" or "judge" or "decision" or "role" or "actor" or "agent" or "policy" or "verify" or "}"))
-                                Next();
-                        }
                         model.ExternFns.Add((fnName, fnParams, fnRet));
                         break;
 
                     case "actor":
                         model.Actors.Add(Next());
-                        if (Peek() == "keyed_by") { Next(); ReadParams(); }
+                        SkipToBody();
                         SkipBlock();
                         break;
 
                     case "agent":
                         model.Agents.Add(Next());
-                        if (Peek() == "thread_by") { Next(); ReadParams(); }
+                        SkipToBody();
                         SkipBlock();
                         break;
 
                     case "role":
                         model.Roles.Add(Next());
-                        SkipBlock();
-                        break;
-
-                    case "skill":
-                        Next(); // skill name
-                        SkipBlock();
                         break;
 
                     case "memory":
                         model.Memories.Add(Next());
                         if (Peek() == ":") { Next(); Next(); }
-                        if (Peek() == "{") SkipBlock();
                         break;
 
-                    default:
-                        while (i < tokens.Count && Peek() != "{" && Peek() != "}") Next();
-                        if (Peek() == "{") SkipBlock();
+                    case "group" or "judge" or "task" or "approval" or "skill" or "policy" or "verify"
+                        or "domain" or "assurance" or "learn" or "budget" or "world" or "migrate":
+                        SkipToBody();
+                        SkipBlock();
                         break;
                 }
             }
@@ -427,9 +422,9 @@ public sealed class AorgContractsGenerator : IIncrementalGenerator
                     tokens.Add(src.Substring(start, i - start));
                     continue;
                 }
-                if (i + 1 < src.Length && src[i] == '-' && src[i + 1] == '>')
+                if (i + 1 < src.Length && c is '-' or '=' && src[i + 1] == '>')
                 {
-                    tokens.Add("->"); i += 2; continue;
+                    tokens.Add(src.Substring(i, 2)); i += 2; continue;
                 }
                 tokens.Add(c.ToString());
                 i++;

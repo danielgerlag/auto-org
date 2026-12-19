@@ -31,7 +31,7 @@ Both runtimes publish ingress admission metrics on a meter named `AutoOrg.Runtim
 | `aorg.ingress.admitted` | counter | | Public ingress requests admitted |
 | `aorg.ingress.rejected` | counter | `reason` = `ingress_saturated` \| `key_saturated` | Requests shed with `429` by `[ingress]` admission control |
 | `aorg.ingress.inflight` | up-down counter | | Public ingress requests currently executing |
-| `aorg.ingress.sync_waiters` | observable gauge | | Ingress requests queued behind a busy actor key or `thread_by` thread |
+| `aorg.ingress.sync_waiters` | observable gauge | | Ingress requests queued behind a busy actor key or agent thread |
 
 With the durable inbox on (the default; `[ingress] inbox`), the same meter also publishes:
 
@@ -59,7 +59,7 @@ Both runtimes also publish internal delivery, outbox, and cluster-forwarding met
 
 | Instrument | Type | Tags | Meaning |
 | :--- | :--- | :--- | :--- |
-| `aorg.delivery.receiver_wait` | histogram (s) | `org.name`, `target.kind` (`actor` \| `agent`) | Time a hop waits for the receiver's actor lock or `thread_by` thread lock |
+| `aorg.delivery.receiver_wait` | histogram (s) | `org.name`, `target.kind` (`actor` \| `agent`) | Time a hop waits for the receiver's actor lock or agent thread lock |
 | `aorg.delivery.lease_hold` | histogram (s) | `org.name` | Duration an outbox batch delivery lease is held |
 | `aorg.delivery.effect_latency` | histogram (s) | `org.name`, `effect.kind` | Execution duration of each outbox effect (`irreversible_tool`, `emit_message`, `assign_role_task`, etc.) |
 | `aorg.outbox.pending` | observable gauge | `org.name` | Pending outbox batches awaiting delivery (cheap count query, not the reaper's JSON scan) |
@@ -75,7 +75,7 @@ Both runtimes also publish internal delivery, outbox, and cluster-forwarding met
 | `aorg.db.lock_hold` | histogram (s) | `lock.kind` | Time from successful acquisition through local release, including model calls for threaded agents |
 | `aorg.orleans.flush_failures` | counter | `org.name`, `org.actor`, `effect.kind` | Orleans grain outbox flush failures |
 
-Each hop is wrapped in an `org.delivery` span. When a cascade's hop depth exceeds the bundle's verified `MaxMailboxes` bound, the runtime records a `CASCADE_BOUND_EXCEEDED` flight event.
+Each hop is wrapped in an `org.delivery` span. When a cascade's hop depth exceeds the bundle's verified `max_mailboxes` bound, the runtime records a `CASCADE_BOUND_EXCEEDED` flight event.
 
 `/healthz` includes a `delivery` block summarizing pod-local delivery pressure and outbox backlog:
 
@@ -134,7 +134,7 @@ with AutoOrgLangGraphEngine.from_files("company.orgir.json", "bindings/aorg.prod
 
 ## 3. Deterministic offline time-travel replay (`aorg replay`)
 
-When `[telemetry].replay_log` is configured, every actor turn appends one JSON line containing the inbound envelope and the exact ordered pre-commit `effectResults` returned by System-1 judges, `read_only` tools, and `extern fn` helpers.
+When `[telemetry].replay_log` is configured, every actor turn appends one JSON line containing the inbound envelope and the exact ordered pre-commit `effectResults` returned by System-1 judges, `readonly` tools, and `extern` helpers.
 
 Replay any production or test trace offline through the verified Sans-I/O `OrgStepKernel` without touching LLMs, databases, or external APIs:
 

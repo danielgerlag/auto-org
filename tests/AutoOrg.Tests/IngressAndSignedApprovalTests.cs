@@ -14,23 +14,22 @@ namespace AutoOrg.Tests;
 public sealed class IngressAndSignedApprovalTests
 {
     private const string SpecSrc = """
-        org IngressDemo version "0.1.0" {
+        org IngressDemo version "0.1.0"
           msg PayOrder(order_id: Id, amount_usd: Int)
-          role_task ApproveOrder(order_id: Id) {
-            prompt: "Approve order over $100"
+          task ApproveOrder(order_id: Id) {
+            prompt "Approve order over $100"
             response { approved: Bool }
             authorizes when approved
           }
           msg Paid(order_id: Id, amount_usd: Int)
 
-          tool PayoutApi {
-            effect: external_irreversible
-            op pay(order_id: Id, amount_usd: Int) -> Str
+          irreversible tool PayoutApi {
+            pay(order_id: Id, amount_usd: Int) -> Str
           }
 
-          role Manager { sla: 4h on_timeout -> expire }
+          role Manager sla 4h timeout expire
 
-          actor OrderActor keyed_by(order_id: Id) {
+          actor OrderActor[order_id: Id] {
             state {
               amount: Int = 0
               paid: Bool = false
@@ -59,13 +58,12 @@ public sealed class IngressAndSignedApprovalTests
           }
 
           verify IngressProof {
-            bounds { Id: {"O1"} amount_usd: {50, 200} MaxMailboxes: {4} MaxAgentSteps: {0} }
-            world_emit WebhookClient : PayOrder -> OrderActor
+            bounds { Id: {"O1"} amount_usd: {50, 200} max_mailboxes: 4 max_agent_steps: 0 }
+            input WebhookClient: PayOrder -> OrderActor
             invariant HighNeedsManager:
-              always forall o in OrderActor:
+              forall o in OrderActor:
                 (o.paid && o.amount > 100) implies (Manager in o.approvals)
           }
-        }
         """;
 
     private sealed class MemPayoutTool : IOrgToolAdapter

@@ -6,7 +6,7 @@ Dual-runtime (`.NET 10` MAF + `Python 3.12` LangGraph) example backed by a real 
 
 - Declarative GitHub remote configuration in `bindings/aorg.dev.toml` (`remote`, `mode = "propose"`, `token = "${GITHUB_TOKEN}"`, `sync_on_start = "true"`, `auto_publish = "true"`).
 - Ephemeral `XDG_CONFIG_HOME` credential injection: your token is passed only in child-process memory and never written to disk or embedded in Git URLs.
-- Opt-in graph capabilities gated by `.aorg` `memory_group` ACLs: `ResearcherAgent` (`read | propose`) gets `query_memory_OrgKnowledge`, `graph_neighbors_OrgKnowledge`, `graph_review_OrgKnowledge`, and `propose_memory_OrgKnowledge`—never write/link/supersede tools.
+- Opt-in graph capabilities gated by `.aorg` `group` ACLs: `ResearcherAgent` (`read | propose`) gets `query_memory_OrgKnowledge`, `graph_neighbors_OrgKnowledge`, `graph_review_OrgKnowledge`, and `propose_memory_OrgKnowledge`—never write/link/supersede tools.
 - Actor `curate OrgKnowledge(...)` promotes a quarantined proposal and auto-publishes a `refs/heads/memory-graph/<operation_id>` proposal branch to GitHub.
 
 ## Configure and run

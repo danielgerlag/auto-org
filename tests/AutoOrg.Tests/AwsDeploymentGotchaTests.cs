@@ -61,18 +61,17 @@ public class AwsDeploymentGotchaTests
         Directory.CreateDirectory(tmp);
         var spec = Path.Combine(tmp, "beat.aorg");
         await File.WriteAllTextAsync(spec, """
-            org SseBeat version "1.0.0" {
+            org SseBeat version "1.0.0"
               msg Ping(item_id: Id)
-              actor Echo keyed_by(item_id: Id) {
+              actor Echo[item_id: Id] {
                 state { n: Int = 0 }
                 on p: Ping from Client { n = n + 1 }
               }
               verify BeatProof {
-                bounds { Id: {"I1"} MaxMailboxes: {2} MaxAgentSteps: {0} }
-                world_emit Client : Ping -> Echo
-                invariant NonNeg: always forall e in Echo: e.n >= 0
+                bounds { Id: {"I1"} max_mailboxes: 2 max_agent_steps: 0 }
+                input Client: Ping -> Echo
+                invariant NonNeg: forall e in Echo: e.n >= 0
               }
-            }
             """);
         var port = FreePort();
         await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
@@ -213,25 +212,22 @@ public class AwsDeploymentGotchaTests
         Directory.CreateDirectory(tmp);
         var spec = Path.Combine(tmp, "gate.aorg");
         await File.WriteAllTextAsync(spec, """
-            org DeferredGate version "1.0.0" {
+            org DeferredGate version "1.0.0"
               msg Claim(claim_id: Id, amount_usd: Int)
-              role_task ApproveClaim(claim_id: Id) {
-                prompt: "Approve claim over $50"
+              task ApproveClaim(claim_id: Id) {
+                prompt "Approve claim over $50"
                 response { approved: Bool }
                 authorizes when approved
               }
-              tool PayoutApi {
-                effect: external_irreversible
-                op transfer(claim_id: Id, amount_usd: Int) -> Str
+              irreversible tool PayoutApi {
+                transfer(claim_id: Id, amount_usd: Int) -> Str
               }
-              role FinanceLead {
-                sla: 1h on_timeout -> expire
+              role FinanceLead sla 1h timeout expire
+              decision Tier(amount_usd: Int) -> Str first {
+                amount_usd <= 50 => "Auto"
+                else => "Needs"
               }
-              decision Tier(amount_usd: Int) -> Str by table(first) {
-                when amount_usd <= 50 => "Auto"
-                when true => "Needs"
-              }
-              actor Gate keyed_by(claim_id: Id) {
+              actor Gate[claim_id: Id] {
                 state {
                   paid: Bool = false
                   pending_usd: Int = 0
@@ -239,7 +235,7 @@ public class AwsDeploymentGotchaTests
                 }
                 on c: Claim from Employee {
                   require !paid && c.amount_usd > 0
-                  let tier = decide Tier(c.amount_usd)
+                  let tier = Tier(c.amount_usd)
                   if tier == "Auto" {
                     paid = true
                     call PayoutApi.transfer(claim_id, c.amount_usd)
@@ -255,7 +251,6 @@ public class AwsDeploymentGotchaTests
                   call PayoutApi.transfer(claim_id, pending_usd)
                 }
               }
-            }
             """);
         var bindings = Path.Combine(tmp, "aorg.toml");
         await File.WriteAllTextAsync(bindings, """

@@ -148,7 +148,7 @@ public static class SpecFuzzer
         }
 
         var sb = new StringBuilder();
-        sb.AppendLine($"org Fuzz{seed} version \"1.0\" {{");
+        sb.AppendLine($"org Fuzz{seed} version \"1.0\"");
         foreach (var m in msgs)
         {
             var fields = new List<string> { "id: Id" };
@@ -158,18 +158,18 @@ public static class SpecFuzzer
         }
         if (ctx.Role is not null)
         {
-            sb.AppendLine($"  role {ctx.Role} {{ sla: 1h on_timeout -> expire }}");
-            sb.AppendLine("  role_task Approve(id: Id) { prompt: \"Approve\" response { approved: Bool } authorizes when approved }");
+            sb.AppendLine($"  role {ctx.Role} sla 1h timeout expire");
+            sb.AppendLine("  task Approve(id: Id) { prompt \"Approve\" response { approved: Bool } authorizes when approved }");
         }
         if (probe is not null) sb.Append(probe.Decls);
         if (parity is not null) sb.Append(parity.Declarations);
         if (typeProbe is not null) sb.Append(typeProbe.Declarations);
         if (numericProbe is not null) sb.Append(numericProbe.Declarations);
 
-        // World input feeds the first actor; a second world_emit sometimes feeds the agent or the first actor again.
+        // World input feeds the first actor; a second input sometimes feeds the agent or the first actor again.
         var worldEmits = new List<string>();
         var w0 = ctx.Pick(msgs);
-        worldEmits.Add($"world_emit Env : {w0.Name} -> A0");
+        worldEmits.Add($"input Env: {w0.Name} -> A0");
         AddInbound(actors[0], w0.Name, "Env");
 
         Actor? agentTarget = null;
@@ -180,12 +180,12 @@ public static class SpecFuzzer
             agentEmits = ctx.Pick(msgs);
             AddInbound(agentTarget, agentEmits.Name, ctx.AgentName);
             if (ctx.Chance(0.3))
-                worldEmits.Add($"world_emit Feed : {ctx.AgentReceives!.Name} -> {ctx.AgentName}");
+                worldEmits.Add($"input Feed: {ctx.AgentReceives!.Name} -> {ctx.AgentName}");
         }
         else if (ctx.Chance(0.2))
         {
             var w1 = ctx.Pick(msgs);
-            worldEmits.Add($"world_emit Env2 : {w1.Name} -> A0");
+            worldEmits.Add($"input Env2: {w1.Name} -> A0");
             AddInbound(actors[0], w1.Name, "Env2");
         }
 
@@ -195,19 +195,16 @@ public static class SpecFuzzer
         if (ctx.AgentName is not null)
         {
             sb.AppendLine($"  agent {ctx.AgentName} {{");
-            sb.AppendLine("    harness { model: tier(\"m\"), max_turns: 3 }");
-            sb.AppendLine("    memory_groups: []");
-            sb.AppendLine("    tools: []");
-            sb.AppendLine("    decisions: []");
-            sb.AppendLine($"    receives: [{ctx.AgentReceives!.Name}]");
-            sb.AppendLine($"    emits: [{agentEmits!.Name} -> {agentTarget!.Name}]");
-            sb.AppendLine($"    escalates_to: {ctx.Role}");
-            sb.AppendLine("    directive: \"fuzz\"");
+            sb.AppendLine("    model \"m\" turns 3");
+            sb.AppendLine($"    receives {ctx.AgentReceives!.Name}");
+            sb.AppendLine($"    emits {agentEmits!.Name} -> {agentTarget!.Name}");
+            sb.AppendLine($"    escalates {ctx.Role}");
+            sb.AppendLine("    \"fuzz\"");
             sb.AppendLine("  }");
         }
         bool tool = actors.Any(a => a.CallsTool);
         if (tool)
-            sb.AppendLine("  tool T { effect: read_only op probe(n: Int) -> Int }");
+            sb.AppendLine("  readonly tool T { probe(n: Int) -> Int }");
         foreach (var a in actors)
             sb.Append(a.Body);
         if (parity is not null) sb.Append(parity.Actors);
@@ -221,17 +218,17 @@ public static class SpecFuzzer
         var bounds = new List<string>
         {
             ids,
-            $"MaxMailboxes: {{{rng.Next(2, 5)}}}",
-            $"MaxAgentSteps: {{{rng.Next(1, 4)}}}",
-            $"MaxWorldInputsPerKey: {{{rng.Next(1, 3)}}}",
+            $"max_mailboxes: {rng.Next(2, 5)}",
+            $"max_agent_steps: {rng.Next(1, 4)}",
+            $"max_world_inputs_per_key: {rng.Next(1, 3)}",
         };
         if (tool) bounds.Add("probe: {0, 1}");
         if (probe is { Bounds.Length: > 0 }) bounds.Add(probe.Bounds);
-        if (probe is not null) worldEmits.Add("world_emit EnvD : MD -> A0");
-        // `AutoDomains: {false}` applies to the whole verify block, so it would switch the domain probe off.
+        if (probe is not null) worldEmits.Add("input EnvD: MD -> A0");
+        // `auto_domains: false` applies to the whole verify block, so it would switch the domain probe off.
         if (typeProbe is { Bounds.Length: > 0 }) bounds.Add(typeProbe.Bounds);
         if (numericProbe is { Bounds.Length: > 0 }) bounds.Add(numericProbe.Bounds);
-        if (parity is not null) bounds.AddRange(parity.Bounds.Where(b => probe is null || !b.StartsWith("AutoDomains:", StringComparison.Ordinal)));
+        if (parity is not null) bounds.AddRange(parity.Bounds.Where(b => probe is null || !b.StartsWith("auto_domains:", StringComparison.Ordinal)));
         sb.AppendLine($"    bounds {{ {string.Join(" ", bounds)} }}");
         foreach (var w in worldEmits) sb.AppendLine($"    {w}");
         if (parity is not null) sb.Append(parity.VerifyLines);
@@ -242,20 +239,20 @@ public static class SpecFuzzer
         for (int i = 0; i < invariants; i++)
         {
             var a = ctx.Pick(actors);
-            sb.AppendLine($"    invariant Inv{i}: always forall x in {a.Name}: {InvariantPredicate(ctx, a)}");
+            sb.AppendLine($"    invariant Inv{i}: forall x in {a.Name}: {InvariantPredicate(ctx, a)}");
         }
         if (ctx.ExtChance(0.25))
         {
             var a = ctx.Actors[ctx.Ext.Next(ctx.Actors.Count)];
-            sb.AppendLine($"    invariant Few: always forall x in {a.Name}: x.c <= 1");
+            sb.AppendLine($"    invariant Few: forall x in {a.Name}: x.c <= 1");
         }
         if (ctx.AgentName is not null && ctx.ExtChance(0.3))
         {
             ctx.Features |= FuzzFeature.GlobalInvariant;
-            sb.AppendLine("    invariant Cost: always correlation_cost <= 0.25");
+            sb.AppendLine("    invariant Cost: correlation_cost <= 0.25");
         }
         if (probe is not null)
-            sb.AppendLine("    invariant NoHit: always forall x in A0: !x.hit");
+            sb.AppendLine("    invariant NoHit: forall x in A0: !x.hit");
         if (ctx.Chance(0.35))
         {
             ctx.Features |= FuzzFeature.Temporal;
@@ -263,7 +260,6 @@ public static class SpecFuzzer
             sb.AppendLine($"    temporal Live: eventually forall x in {a.Name}: {LivenessPredicate(ctx, a)}");
         }
         sb.AppendLine("  }");
-        sb.AppendLine("}");
         return new FuzzSpec(seed, sb.ToString(), ctx.Features, numericProbe?.ExpectedError);
     }
 
@@ -290,27 +286,27 @@ public static class SpecFuzzer
             if (irreversible)
             {
                 features |= FuzzFeature.IrreversibleCost;
-                decl.AppendLine("  tool Pay { effect: external_irreversible op pay(pk: Str) -> Str cost_usd: 0.30 }");
+                decl.AppendLine("  irreversible tool Pay { pay(pk: Str) -> Str cost_usd: 0.30 }");
             }
             if (reentrant)
             {
                 features |= FuzzFeature.ReentrantSet;
-                decl.AppendLine("  tool Look { effect: read_only op get(pk: Str) -> Int }");
+                decl.AppendLine("  readonly tool Look { get(pk: Str) -> Int }");
             }
             if (tunable)
             {
                 features |= FuzzFeature.Tunable;
-                decl.AppendLine("  decision PTier(pn: Int, px: Float) -> Str by table(first) {");
-                decl.AppendLine("    when pn > tunable(1, 0..2) => \"Hi\"");
-                decl.AppendLine("    when px >= tunable(0.5, 0.25..1.0) => \"Mid\"");
-                decl.AppendLine("    when true => \"Lo\"");
+                decl.AppendLine("  decision PTier(pn: Int, px: Float) -> Str first {");
+                decl.AppendLine("    pn > tunable(1, 0..2) => \"Hi\"");
+                decl.AppendLine("    px >= tunable(0.5, 0.25..1.0) => \"Mid\"");
+                decl.AppendLine("    else => \"Lo\"");
                 decl.AppendLine("  }");
             }
             if (utility)
             {
                 features |= FuzzFeature.Utility;
                 // Spans dividing the weights keep every score a whole number of milli-units.
-                decl.AppendLine("  decision PScore(pn: Int, px: Float) -> Float by utility {");
+                decl.AppendLine("  decision PScore(pn: Int, px: Float) -> Float utility {");
                 decl.AppendLine("    require pn >= 0");
                 decl.AppendLine($"    maximize {(Chance(0.5) ? "0.5" : "1.0")} * linear(pn, 0..4) + 1.0 * linear(px, 0.0..{(Chance(0.5) ? "1.0" : "0.5")})");
                 decl.AppendLine("  }");
@@ -331,10 +327,10 @@ public static class SpecFuzzer
             }
             if (tunable)
             {
-                pool.Add("let d = decide PTier(m.pn, m.px)\n      if d == \"Hi\" { f = true }");
-                pool.Add("let d2 = decide PTier(c, v)\n      if d2 == \"Lo\" { c = c + 1 }");
+                pool.Add("let d = PTier(m.pn, m.px)\n      if d == \"Hi\" { f = true }");
+                pool.Add("let d2 = PTier(c, v)\n      if d2 == \"Lo\" { c = c + 1 }");
             }
-            if (utility) pool.AddRange(["let s = decide PScore(m.pn, m.px)\n      u = s", "let s2 = decide PScore(m.pn, v)\n      if s2 > 1 { f = true }"]);
+            if (utility) pool.AddRange(["let s = PScore(m.pn, m.px)\n      u = s", "let s2 = PScore(m.pn, v)\n      if s2 > 1 { f = true }"]);
             if (q) pool.AddRange(["emit PNext(m.pk, m.pn) -> Q", "emit PNext(\"q\", c) -> Q"]);
             if (reentrant) pool.Add("tags += m.pk");
             int count = r.Next(2, 5);
@@ -359,7 +355,7 @@ public static class SpecFuzzer
             }
 
             var actors = new StringBuilder();
-            actors.AppendLine($"  {(reentrant ? "reentrant " : "")}actor P keyed_by(pk: Str) {{");
+            actors.AppendLine($"  {(reentrant ? "reentrant " : "")}actor P[pk: Str] {{");
             actors.AppendLine($"    state {{ c: Int = 0 v: Float = {(Chance(0.5) ? "0" : "0.5")} u: Float = 0 t: Str = \"\" f: Bool = false{(reentrant ? " tags: Set<Str> = {} marked: Bool = false" : "")} }}");
             actors.AppendLine("    on m: PIn from WP {");
             foreach (var s in stmts) actors.AppendLine($"      {s}");
@@ -368,7 +364,7 @@ public static class SpecFuzzer
                 actors.AppendLine("    on z: PMark from WP {\n      tags += \"m\"\n      marked = true\n    }");
             actors.AppendLine("  }");
             if (q)
-                actors.AppendLine("  actor Q keyed_by(pk: Str) {\n    state { got: Int = 0 }\n    on p: PNext from P { got = got + 1 }\n  }");
+                actors.AppendLine("  actor Q[pk: Str] {\n    state { got: Int = 0 }\n    on p: PNext from P { got = got + 1 }\n  }");
 
             var bounds = new List<string>
             {
@@ -377,16 +373,16 @@ public static class SpecFuzzer
                 $"px: {{{(large ? "0.5, 2000000.0" : Chance(0.4) ? "0.5, 2.0" : "1.25")}}}",
             };
             if (reentrant) bounds.Add("get: {0, 1}");
-            if (!autoDomains) bounds.Add("AutoDomains: {false}");
+            if (!autoDomains) bounds.Add("auto_domains: false");
 
             var verify = new StringBuilder();
-            verify.AppendLine("    world_emit WP : PIn -> P");
-            if (reentrant) verify.AppendLine("    world_emit WP : PMark -> P");
+            verify.AppendLine("    input WP: PIn -> P");
+            if (reentrant) verify.AppendLine("    input WP: PMark -> P");
             var invariants = new List<string> { "p.f implies p.c >= 1", "p.v <= 2", "!(p.u > 1.25)", "len(p.t) <= 1", "p.c <= 1 || p.f" };
             if (reentrant) invariants.Add("p.marked implies \"m\" in p.tags");
-            verify.AppendLine($"    invariant PInv: always forall p in P: {invariants[r.Next(invariants.Count)]}");
-            if (q && Chance(0.5)) verify.AppendLine("    invariant QOnce: always forall q in Q: q.got <= 1");
-            if (irreversible && Chance(0.6)) verify.AppendLine("    invariant PSpend: always correlation_cost <= 0.50");
+            verify.AppendLine($"    invariant PInv: forall p in P: {invariants[r.Next(invariants.Count)]}");
+            if (q && Chance(0.5)) verify.AppendLine("    invariant QOnce: forall q in Q: q.got <= 1");
+            if (irreversible && Chance(0.6)) verify.AppendLine("    invariant PSpend: correlation_cost <= 0.50");
             if (Chance(0.25)) verify.AppendLine("    temporal PLive: eventually forall p in P: p.f || p.c >= 1");
             return new ParityBlock(decl.ToString(), actors.ToString(), bounds, verify.ToString(), features);
         }
@@ -425,10 +421,10 @@ public static class SpecFuzzer
                     // An Int literal emitted into a Float field arrives as a double, so k + k never overflows int32.
                     long k = long.Parse(Pick("3", "1500", "2000000000"), System.Globalization.CultureInfo.InvariantCulture);
                     var threshold = reachable ? $"{k}.5" : $"{2 * k}.5";
-                    var receiver = $"  actor TFlt keyed_by(tk: Id) {{\n    state {{ hitf: Bool = false }}\n    on f: TF from T {{ if f.fx + f.fx > {threshold} {{ hitf = true }} }}\n  }}\n";
+                    var receiver = $"  actor TFlt[tk: Id] {{\n    state {{ hitf: Bool = false }}\n    on f: TF from T {{ if f.fx + f.fx > {threshold} {{ hitf = true }} }}\n  }}\n";
                     return Build(FuzzFeature.IntIntoFloat, "tn: Int", $"if m.tn > 0 {{ emit TF(m.tk, {k}) -> TFlt }}",
                         extraMsg: "  msg TF(tk: Id, fx: Float)\n", extraActor: receiver,
-                        extraVerify: "    invariant TNoHitF: always forall t in TFlt: !t.hitf\n");
+                        extraVerify: "    invariant TNoHitF: forall t in TFlt: !t.hitf\n");
                 }
                 default:
                     // A bound beyond int32: the runtime rejects such an input, so the checker reports PAYLOAD_TYPE.
@@ -439,8 +435,8 @@ public static class SpecFuzzer
         private static TypeProbe Build(FuzzFeature feature, string fields, string body, string bounds = "", string extraMsg = "", string extraActor = "", string extraVerify = "")
         {
             var decl = $"  msg TQ(tk: Id, {fields})\n{extraMsg}";
-            var actors = $"  actor T keyed_by(tk: Id) {{\n    state {{ hit: Bool = false }}\n    on m: TQ from WT {{\n      {body}\n    }}\n  }}\n{extraActor}";
-            var verify = $"    world_emit WT : TQ -> T\n    invariant TNoHit: always forall t in T: !t.hit\n{extraVerify}";
+            var actors = $"  actor T[tk: Id] {{\n    state {{ hit: Bool = false }}\n    on m: TQ from WT {{\n      {body}\n    }}\n  }}\n{extraActor}";
+            var verify = $"    input WT: TQ -> T\n    invariant TNoHit: forall t in T: !t.hit\n{extraVerify}";
             return new TypeProbe(decl, actors, bounds, verify, feature);
         }
     }
@@ -482,11 +478,11 @@ public static class SpecFuzzer
                 {
                     var (rows, body, bnd, error) = r.Next(3) switch
                     {
-                        0 => ("when x >= 0 => \"A\"\n    when x <= 2 => \"B\"", "let r = decide ND(m.nu)\n      if r == \"Z\" { hit = true }", "nu: {1}", "AORG011"),
-                        1 => ("when x > 5 => \"A\"", "let r = decide ND(m.nu)\n      if r == \"A\" { hit = true }", "nu: {1}", "AORG010"),
-                        _ => ("when x < 2 => \"A\"\n    when x >= 2 => \"B\"", reachable ? "let r = decide ND(m.nu)\n      if r == \"B\" { hit = true }" : "let r = decide ND(m.nu)\n      if r == \"Z\" { hit = true }", "nu: {1, 2}", null)
+                        0 => ("x >= 0 => \"A\"\n    x <= 2 => \"B\"", "let r = ND(m.nu)\n      if r == \"Z\" { hit = true }", "nu: {1}", "AORG011"),
+                        1 => ("x > 5 => \"A\"", "let r = ND(m.nu)\n      if r == \"A\" { hit = true }", "nu: {1}", "AORG010"),
+                        _ => ("x < 2 => \"A\"\n    x >= 2 => \"B\"", reachable ? "let r = ND(m.nu)\n      if r == \"B\" { hit = true }" : "let r = ND(m.nu)\n      if r == \"Z\" { hit = true }", "nu: {1, 2}", null)
                     };
-                    var extraDecl = $"  decision ND(x: Int) -> Str by table(unique) {{\n    {rows}\n  }}\n";
+                    var extraDecl = $"  decision ND(x: Int) -> Str unique {{\n    {rows}\n  }}\n";
                     return Build(FuzzFeature.UniqueDecision, "nu: Int", body, bounds: bnd, extraDecl: extraDecl) with { ExpectedError = error };
                 }
             }
@@ -495,8 +491,8 @@ public static class SpecFuzzer
         private static NumericProbe Build(FuzzFeature feature, string fields, string body, string bounds = "", string extraDecl = "")
         {
             var decl = $"  msg NQ(nk: Id, {fields})\n{extraDecl}";
-            var actors = $"  actor N keyed_by(nk: Id) {{\n    state {{ hit: Bool = false }}\n    on m: NQ from WN {{\n      {body}\n    }}\n  }}\n";
-            var verify = "    world_emit WN : NQ -> N\n    invariant NNoHit: always forall n in N: !n.hit\n";
+            var actors = $"  actor N[nk: Id] {{\n    state {{ hit: Bool = false }}\n    on m: NQ from WN {{\n      {body}\n    }}\n  }}\n";
+            var verify = "    input WN: NQ -> N\n    invariant NNoHit: forall n in N: !n.hit\n";
             return new NumericProbe(decl, actors, bounds, verify, feature);
         }
     }
@@ -511,7 +507,7 @@ public static class SpecFuzzer
     {
         var a = ctx.Actors[index];
         var b = a.Body;
-        b.AppendLine($"  {(a.Reentrant ? "reentrant " : "")}actor {a.Name}{(a.Keyed ? " keyed_by(id: Id)" : "")} {{");
+        b.AppendLine($"  {(a.Reentrant ? "reentrant " : "")}actor {a.Name}{(a.Keyed ? "[id: Id]" : "")} {{");
         var state = new List<string> { "c: Int = 0", "f: Bool = false" };
         if (a.HasG) state.Add("g: Bool = false");
         if (a.HasTags) state.Add("tags: Set<Str> = {}");
@@ -556,12 +552,12 @@ public static class SpecFuzzer
                 ctx.Features |= tick == "timer" ? FuzzFeature.Timer : FuzzFeature.Reminder;
                 bool repeating = ctx.ExtChance(0.3);
                 if (repeating) ctx.Features |= FuzzFeature.RepeatingTick;
-                stmts.Add($"schedule_{tick} t after 10s{(repeating ? " every 10s" : "")}");
+                stmts.Add($"{tick} t after 10s{(repeating ? " every 10s" : "")}");
             }
             else if (tickScheduled && ctx.ExtChance(0.4))
             {
                 ctx.Features |= FuzzFeature.CancelTick;
-                stmts.Add($"cancel_{tick} t");
+                stmts.Add($"cancel {tick} t");
             }
             foreach (var s in stmts) b.AppendLine($"      {s}");
             b.AppendLine("    }");
@@ -770,7 +766,7 @@ public static class SpecFuzzer
             case 4:
                 feature = FuzzFeature.ExternEnsures;
                 fields = "dn: Int";
-                decls = $"  extern fn bump(v: Int) -> Int ensures {Pick("result > v", "result >= v + 2")}\n";
+                decls = $"  extern bump(v: Int) -> Int ensures {Pick("result > v", "result >= v + 2")}\n";
                 pre = "let r = extern bump(m.dn) ";
                 cond = Pick($"m.dn > {k}", $"m.dn == {k} && r < {k + 4}");
                 unsat = "r <= m.dn";

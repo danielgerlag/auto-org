@@ -187,7 +187,7 @@ Agents executing shell commands **never receive real API keys or long-lived clou
 5. **Multi-org isolation & A→B→A workspace consistency:**
    - Sandbox IDs, local directories, lease keys, and `[files]` archive scopes include the organization name (`orgScope`), isolating sandboxes across orgs sharing `[threads]`/`[files]`.
    - Each workspace tracks its archive generation (`.aorg-meta/archive-gen.txt` / `.aorg-archive-gen`) so A → B → A node migrations replace stale local workspaces cleanly while preserving internal relative symlinks and executable permission bits.
-6. **Keep irreversible mutations outside the sandbox:** Grant the sandbox least-privilege read/build/test credentials, and keep `effect: external_irreversible` actions (PR merges, production deploys, transfers) inside verified deterministic `.aorg` actors.
+6. **Keep irreversible mutations outside the sandbox:** Grant the sandbox least-privilege read/build/test credentials, and keep `irreversible tool` actions (PR merges, production deploys, transfers) inside verified deterministic `.aorg` actors.
 
 ---
 
@@ -199,7 +199,7 @@ Agents executing shell commands **never receive real API keys or long-lived clou
   - With remote/container backends (`docker`, `k8s_agent_sandbox`, `aca_sandbox`): denies host shell/git/filesystem built-ins (`EnableHostGitOperations = false`) so every shell and file action executes exclusively inside the portable sandbox through the bound `sandbox_*` tools.
 - **Python LangGraph & DeepAgents (`AutoOrgLangGraphEngine`):**
   - Standard LangGraph agents receive the exact same `sandbox_*` tools.
-  - `provider = "deepagents"` automatically attaches `AutoOrgSandboxBackend` (implementing DeepAgents' `SandboxBackendProtocol`) instead of the ephemeral in-memory `StateBackend`, while preserving `_AutoOrgDeepAgentGuard` (`max_turns` / `max_tokens` / `.aorg` capability jail).
+  - `provider = "deepagents"` automatically attaches `AutoOrgSandboxBackend` (implementing DeepAgents' `SandboxBackendProtocol`) instead of the ephemeral in-memory `StateBackend`, while preserving `_AutoOrgDeepAgentGuard` (`turns` / `tokens` / `.aorg` capability jail).
 
 ---
 
@@ -219,8 +219,8 @@ When `[sandboxes]` is configured, `aorg-server` (`appliance`, `orleans`, `api` c
 ### Isolation vs. Sharing Across Agents & Actors
 
 - **Declarative agent bindings (`[agents.<Name>].sandbox_profile`):** Isolated per agent by default.
-  - Agents with `thread_by(...)` reuse one sandbox across turns for `(agent_name, thread_key)`.
-  - Stateless agents (no `thread_by`) get a fresh sandbox per activation keyed by `(agent_name, inboundEnvelopeId)` so concurrent messages never race.
+  - Threaded agents such as `agent Builder[issue_id]` reuse one sandbox across turns for `(agent_name, thread_key)`.
+  - Stateless agents (no `[thread_field]`) get a fresh sandbox per activation keyed by `(agent_name, inboundEnvelopeId)` so concurrent messages never race.
 - **Declarative shared workspaces (`sandbox_workspace`):** Set `sandbox_workspace = "<name>"` on `[agents.<Name>]` and/or `[tools.<Name>]` to share one portable `/workspace` across multiple agents and deterministic actors (keyed by `correlation_id` or `entity` key). All agents and tools sharing a `sandbox_workspace` must resolve to the same `sandbox_profile`.
 - **Cross-agent file handoff without sharing a container:** Publish artifacts with `sandbox_publish_file` into `[files]` and pass `OrgFile` references downstream.
 
@@ -251,7 +251,7 @@ transport = "stdio"
 command = "python3"
 args = ["/workspace/tools/repo_mcp.py"]
 sandbox_workspace = "repo"          # inherits profile from [agents.BugFixerAgent] & joins its /workspace; defaults sandbox_scope to "entity"
-sandbox_scope = "entity"            # matches actor keyed_by(...) <-> agent thread_by(...) (falls back to correlation_id)
+sandbox_scope = "entity"            # matches actor key to agent thread key (falls back to correlation_id)
 
 # Agent-only caller-scoped tool (runs inside whichever agent called it)
 [tools.LocalHelper]

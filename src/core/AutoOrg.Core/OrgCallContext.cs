@@ -1,7 +1,7 @@
 namespace AutoOrg.Core;
 
 /// <summary>
-/// Lightweight invocation metadata passed to Plane 3 typed tool and extern fn adapters.
+/// Lightweight invocation metadata passed to Plane 3 typed tool and extern adapters.
 /// Zero framework/SDK dependencies.
 /// </summary>
 public sealed record OrgCallContext(

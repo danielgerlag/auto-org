@@ -97,10 +97,10 @@ public class McpImportCommandTests
         Assert.Equal(EffectKind.ExternalIrreversible, res.Tools[2].Effect);
         Assert.Equal("delete-repo", res.Tools[2].OpMap["delete_repo"]);
 
-        Assert.Contains("lib GitHubTools version \"1.0.0\" {", res.AorgSource);
-        Assert.Contains("op get_issue(repo: Str, number: Int, include_comments: Option<Bool>, labels: Option<List<Str>>, from_arg: Option<Str>, cursor: Option<Int>, meta: Option<Str>) -> Str", res.AorgSource);
-        Assert.Contains("op create_comment(body: Str, score: Float) -> Str", res.AorgSource);
-        Assert.Contains("op delete_repo(repo: Str) -> Str", res.AorgSource);
+        Assert.Contains("lib GitHubTools version \"1.0.0\"", res.AorgSource);
+        Assert.Contains("get_issue(repo: Str, number: Int, include_comments: Option<Bool>, labels: Option<List<Str>>, from_arg: Option<Str>, cursor: Option<Int>, meta: Option<Str>) -> Str", res.AorgSource);
+        Assert.Contains("create_comment(body: Str, score: Float) -> Str", res.AorgSource);
+        Assert.Contains("delete_repo(repo: Str) -> Str", res.AorgSource);
 
         // Verify generated `.aorg` lib imports and parses cleanly in AorgParser
         var dir = Path.Combine(Path.GetTempPath(), $"aorg-mcp-test-{Guid.NewGuid():N}");
@@ -112,9 +112,8 @@ public class McpImportCommandTests
             File.WriteAllText(libPath, res.AorgSource);
             File.WriteAllText(orgPath, """
                 import "./github-tools.aorg"
-                org Consumer version "1.0.0" {
+                org Consumer version "1.0.0"
                   msg Ping(id: Id)
-                }
                 """);
 
             var parsed = AorgParser.ParseFile(orgPath);
@@ -203,9 +202,9 @@ public class McpImportCommandTests
 
             var aorgText = await File.ReadAllTextAsync(outAorg);
             Assert.Contains("tool BankRead {", aorgText);
-            Assert.Contains("op get_balance(account_id: Str) -> Str", aorgText);
+            Assert.Contains("get_balance(account_id: Str) -> Str", aorgText);
             Assert.Contains("tool BankIrreversible {", aorgText);
-            Assert.Contains("op wire_transfer(account_id: Str, amount_cents: Int) -> Str", aorgText);
+            Assert.Contains("wire_transfer(account_id: Str, amount_cents: Int) -> Str", aorgText);
 
             var tomlCfg = OrgBindingsLoader.LoadFile(outToml);
             Assert.Contains("BankRead", tomlCfg.ToolBindings.Keys);
@@ -272,8 +271,8 @@ public class McpImportCommandTests
 
             Assert.Equal(0, exit);
             Assert.Contains("tool ExistingBank {", stdout.ToString());
-            Assert.Contains("op get_balance(account_id: Str) -> Str", stdout.ToString());
-            Assert.Contains("op wire_transfer(account_id: Str, amount_cents: Int) -> Str", stdout.ToString());
+            Assert.Contains("get_balance(account_id: Str) -> Str", stdout.ToString());
+            Assert.Contains("wire_transfer(account_id: Str, amount_cents: Int) -> Str", stdout.ToString());
         }
         finally
         {
@@ -363,7 +362,7 @@ public class McpImportCommandTests
             stdout, stderr);
 
         Assert.Equal(0, exit);
-        Assert.Contains("op get_balance(account_id: Str) -> Str", stdout.ToString());
+        Assert.Contains("get_balance(account_id: Str) -> Str", stdout.ToString());
         Assert.True(sseServer.ReceivedInitializedNotification);
 
         await using var errServer = await TestHttpMcpServer.StartAsync(expectedAuthHeader: null, failInitialize: true);
@@ -396,9 +395,9 @@ public class McpImportCommandTests
         Assert.Equal(0, exit);
         Assert.Equal("", stderr.ToString());
         var output = stdout.ToString();
-        Assert.Contains("lib CatalogTools version \"1.0.0\" {", output);
+        Assert.Contains("lib CatalogTools version \"1.0.0\"", output);
         Assert.Contains("tool Catalog {", output);
-        Assert.Contains("op lookup_catalog(sku: Str) -> Str", output);
+        Assert.Contains("lookup_catalog(sku: Str) -> Str", output);
     }
 
     private static string? FindPythonExecutable()

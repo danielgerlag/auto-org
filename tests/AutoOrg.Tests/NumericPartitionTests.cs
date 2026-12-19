@@ -70,15 +70,14 @@ public class NumericPartitionTests
     public void DecisionAnalysisFindsGapAndOverlapInsideRoundedSubtractionSliver()
     {
         var spec = AorgParser.Parse("""
-            org Edge {
-              decision Gap(x: Float) -> Bool by table(first) {
-                when (0.0 < x && x < 0.000000001) implies (x == 0.000000001) => true
+            org Edge
+              decision Gap(x: Float) -> Bool first {
+                (0.0 < x && x < 0.000000001) implies (x == 0.000000001) => true
               }
-              decision Overlap(x: Float) -> Bool by table(unique) {
-                when true => true
-                when !(x <= 0.0 || x >= 0.000000001) && 0.000000001 != x => false
+              decision Overlap(x: Float) -> Bool unique {
+                true => true
+                !(x <= 0.0 || x >= 0.000000001) && 0.000000001 != x => false
               }
-            }
             """);
         var env = new Dictionary<string, object?> { ["x"] = double.Epsilon };
         Assert.Equal(false, ExprEvaluator.Evaluate(spec.Decisions[0].Rows[0].Condition, env));

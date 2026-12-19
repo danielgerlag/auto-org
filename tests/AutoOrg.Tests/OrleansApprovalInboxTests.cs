@@ -24,14 +24,13 @@ namespace AutoOrg.Tests;
 public sealed class OrleansApprovalInboxTests
 {
     private static readonly OrgSpec MinimalSpec = AorgParser.Parse("""
-        org LoadTestOrg version "1.0.0" {
-          role SecurityLead { sla: 1h on_timeout -> expire }
-          role_task Approve() { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-          actor ReleaseGate keyed_by(task_id: Id) {
+        org LoadTestOrg version "1.0.0"
+          role SecurityLead sla 1h timeout expire
+          task Approve() { prompt "Approve?" response { approved: Bool } authorizes when approved }
+          actor ReleaseGate[task_id: Id] {
             state { done: Bool = false }
             on r: Approve from SecurityLead { done = r.approved }
           }
-        }
         """);
 
     private static readonly Dictionary<string, object?> ApprovedBody = new() { ["approved"] = true };

@@ -10,22 +10,22 @@ description: Opt-in assurance policies, proof-carrying OrgBundle certificates, S
 Declare **one** named `assurance` block in the root org to make requirements mandatory for `aorg verify`, `aorg build` and bundle admission. The name labels diagnostics; there is no profile switch. Omit the block to keep existing behavior. For example, save this as `jobs.aorg`:
 
 ```aorg
-org Jobs {
-  msg Start(id: Id)
-  actor Job keyed_by(id: Id) {
-    state { started: Bool = false }
-    on s: Start from Client { started = true }
-  }
-  verify Lifecycle {
-    bounds { Id: {"J1"} }
-    world_emit Client : Start -> Job
-    temporal Starts: eventually forall j in Job: j.started
-  }
-  assurance Production {
-    require verified liveness
-    require no_vacuity
-    require mutation_score >= 95%
-  }
+org Jobs version "1.0.0"
+
+msg Start(id: Id)
+actor Job[id: Id] {
+  state { started: Bool = false }
+  on s: Start from Client { started = true }
+}
+verify Lifecycle {
+  bounds { Id: {"J1"} }
+  input Client: Start -> Job
+  temporal Starts: eventually forall j in Job: j.started
+}
+assurance Production {
+  require verified liveness
+  require no_vacuity
+  require mutation_score >= 95%
 }
 ```
 
@@ -44,7 +44,7 @@ Each declaration requires `strict_formal` plus at least one of these clauses (se
 |---|---|
 | `require unbounded safety` | At least one invariant and a proved, fuzz-validated induction result for **each** invariant. Runs induction automatically. Missing solver, global bounded-only properties and unvalidated results block the build. This does not prove liveness or effects unboundedly. |
 | `require verified liveness` | At least one `eventually` goal that starts false or a triggered `whenever ... eventually` response. All progress checks require exhaustive **finite** BFS under the declared bounds and fairness assumptions. A precedence check proves ordering, not progress. |
-| `require protected irreversible_effects` | Every declared `external_irreversible` operation must have a matching effect contract across the verify blocks. Calls in either branch must use the contract's actor, tool and operation; no direct agent grants. Each contract needs a bounded proof with positive triggers. Coverage counts committed triggers per contract, not visits to every source line. |
+| `require protected irreversible_effects` | Every declared `irreversible` operation must have a matching effect contract across the verify blocks. Calls in either branch must use the contract's actor, tool and operation; no direct agent grants. Each contract needs a bounded proof with positive triggers. Coverage counts committed triggers per contract, not visits to every source line. |
 | `require no_vacuity` | No vacuous property, even an invariant otherwise discharged by induction. Unexercised handlers are reported separately. |
 | `require mutation_score >= 95%` | Complete full-scope mutation evidence meeting a whole percentage from 0 to 100. |
 
@@ -89,7 +89,7 @@ The tier is derived, never chosen. A certificate is `strict_formal` only when ev
 
 `coverage.unreachableHandlers` lists handlers the bounded run never exercised. It is informational and doesn't block the tier.
 
-Decision coverage counts **tables**, not rows, calls or individual obligations. A table counts as proved only when all of its obligations are proved. For `Judgment` and `Judgment<T>` parameters, a literal `when true` establishes row coverage for all inputs; it does not prove that evaluating predicates or results is error-free. Only a table with at most one row establishes exclusion structurally. Other Judgment obligations are reported as `skipped` (bounded only), not as counterexamples. For example, calling a table only when `j.risk < 0.6` cannot rule out a gap at `0.6`. A passing bounded run can still produce a `dev_bfs` bundle, but `build --strict` and `assurance` reject it.
+Decision coverage counts **tables**, not rows, calls or individual obligations. A table counts as proved only when all of its obligations are proved. For `Judgment` and `Judgment<T>` parameters, an unconditional row (`true => ...` or a final `else` in `first`) establishes row coverage for all inputs; it does not prove that evaluating predicates or results is error-free. Only a table with at most one row establishes exclusion structurally. Other Judgment obligations are reported as `skipped` (bounded only), not as counterexamples. For example, calling a table only when `j.risk < 0.6` cannot rule out a gap at `0.6`. A passing bounded run can still produce a `dev_bfs` bundle, but `build --strict` and `assurance` reject it.
 
 Older certificates that omitted a claim or a decision table must be rebuilt and signed again, or reverified on load in .NET. Reducing the coverage totals or changing the certificate bounds cannot remove an obligation from the IR.
 
@@ -107,7 +107,7 @@ In .NET, `--reverify` is a fallback: a qualifying trusted signature wins first. 
 - Unsupported, unknown, not-inductive and undischarged state, ranked response or message obligations are recorded as `skipped`. With induction requested, an unproved `effect` obligation prevents certification. [Conservation](/verification/unbounded-proofs#cross-actor-conservation) is induction-only: a missing or unproved claim fails the build.
 - Proved invariants, guarantees and assumptions carry `fuzzValidated`: whether the obligation's cone of influence fits the structural allow-list used by the [differential soundness fuzzer](/verification/external-and-assurance#prover-soundness-fuzzing). This is **not** a claim that the particular spec was fuzzed or that testing proves the encoder sound. `fuzzValidatedFragment` is true when at least one obligation was proved and every proved obligation qualifies. The engine's `detail` lists exclusions.
 
-`InductionFuzzFragment` covers one or more keyed or singleton actors (optionally reentrant), optional agent senders, enums, any number of `verify` blocks and domains (including assume/guarantee contracts and [inferred sender contracts](/verification/unbounded-proofs#inferred-sender-contracts)), explicit non-overlapping message sources, and timer and reminder handlers. State types are `Int`, `Float`, `Double`, `Bool`, `Str`, `Hash`, `Set<Str>`, `Set<Role>` and enums. Message fields are scalar (`Id`, `Int`, `Float`, `Double`, `Decimal`, `Int64`, `Bool`, `Str`, `Hash`) or enums; set-valued payloads remain outside the fragment. The generator includes `first`, `unique`, `utility`, `collect` and `protocol` decisions. Membership is checked **per obligation** over its cone of influence: the invariant's actor (or the actors emitting a guaranteed or assumed message), transitively every actor emitting a message the cone handles, and the messages, decisions and externs they use. Both runtimes recompute the cone from the executing IR when they check `fuzzValidated`. Statements are limited to `require`, assignment, `if`, `decide`, `judge`, `extern`, `call`, `emit`, `stash_until`, `assign`, `append`, `curate`, `escalate`, and scheduling or cancelling timers and reminders.
+`InductionFuzzFragment` covers one or more keyed or singleton actors (optionally reentrant), optional agent senders, enums, any number of `verify` blocks and domains (including assume/guarantee contracts and [inferred sender contracts](/verification/unbounded-proofs#inferred-sender-contracts)), explicit non-overlapping message sources, and timer and reminder handlers. State types are `Int`, `Float`, `Double`, `Bool`, `Str`, `Hash`, `Set<Str>`, `Set<Role>` and enums. Message fields are scalar (`Id`, `Int`, `Float`, `Double`, `Decimal`, `Int64`, `Bool`, `Str`, `Hash`) or enums; set-valued payloads remain outside the fragment. The generator includes `first`, `unique`, `utility`, `collect` and `protocol` decisions. Membership is checked **per obligation** over its cone of influence: the invariant's actor (or the actors emitting a guaranteed or assumed message), transitively every actor emitting a message the cone handles, and the messages, decisions and externs they use. Both runtimes recompute the cone from the executing IR when they check `fuzzValidated`. Statements in the compiled IR are limited to `require`, assignment, `if`, decision calls, `judge`, `extern`, `call`, `emit`, `stash_until`, `assign`, `append`, `curate`, `escalate`, and scheduling or cancelling timers and reminders.
 
 Only a proved, fuzz-validated inductive invariant discharges bounded vacuity of the same invariant. It cannot establish temporal progress. Unbounded results never replace a property's bounded result, and a violated result always blocks.
 
@@ -129,7 +129,7 @@ The certificate is a JSON object (`predicateType` `https://auto-org.dev/proof-ce
   "orgName": "CertDesk", "orgVersion": "1.0.0",
   "contractSha256": "…", "lawSha256": "…",
   "irSha256": "…",            // canonical hash of the whole `ir` object
-  "abstractionSha256": "…",   // canonical hash of `ir.verifications` (bounds, world_emits, properties)
+  "abstractionSha256": "…",   // canonical hash of `ir.verifications` (bounds, inputs, properties)
   "tier": "strict_formal", "engine": "bfs", "exhaustive": true, "passed": true,
   "verifier": { "tool": "aorg-verify", "version": "0.1.0+<commit>", "assemblySha256": "…" },
   "bounds": [ { "verify": "PayProof", "bounds": { "amount": ["10", "200"], "MaxMailboxes": ["3"] },
@@ -152,7 +152,7 @@ The certificate is a JSON object (`predicateType` `https://auto-org.dev/proof-ce
 }
 ```
 
-Each `bounds` record states the abstraction its `verify` block was checked under: the declared bounds, `autoDomains` (`false` in bounds-only mode), the `derivedDomains` actually explored, the `actorKeyCounts` (instances explored per actor), the `reductions` applied, and the scope limits the exploration reached (`limitsHit`, the `Bound:` warnings). `assumptions` records delivery, scheduling granularity and each input's mode in declaration order. Older certificates omit this field. Explicit `fair` and an omitted suffix produce identical IR; `optional` and `FairDeliveryPerKey` are bound by the IR and abstraction hashes.
+Each `bounds` record states the abstraction its `verify` block was checked under: the declared bounds, `autoDomains` (`false` in bounds-only mode), the `derivedDomains` actually explored, the `actorKeyCounts` (instances explored per actor), the `reductions` applied, and the scope limits the exploration reached (`limitsHit`, the `Bound:` warnings). `assumptions` records delivery, scheduling granularity and each input's mode in declaration order. Older certificates omit this field. Explicit `fair` and an omitted suffix produce identical IR; `optional` and `fair_delivery_per_key` are bound by the IR and abstraction hashes.
 
 Two optional fields support the [proof trust chain](/verification/certificates-and-trust#the-proof-trust-chain): `evidence` (checkable evidence for unbounded results) and `runtime` (golden kernel conformance vectors). Neither is consulted by the `strict_formal` rules above. Certificates without them stay valid.
 

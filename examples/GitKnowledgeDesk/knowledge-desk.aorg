@@ -1,59 +1,54 @@
-org GitKnowledgeDesk version "1.0.0" {
-  msg ResearchQuestion(req_id: Id, question: Str)
-  msg PublishKnowledge(req_id: Id, fact: Str)
-  msg KnowledgePublished(req_id: Id, fact: Str)
+org GitKnowledgeDesk version "1.0.0"
 
-  memory OrgKnowledge : graph { classification: Internal }
+msg ResearchQuestion(req_id: Id, question: Str)
+msg PublishKnowledge(req_id: Id, fact: Str)
+msg KnowledgePublished(req_id: Id, fact: Str)
 
-  memory_group ReaderPropose {
-    OrgKnowledge: read | propose
-  }
+memory OrgKnowledge: graph Internal
 
-  memory_group StewardCurate {
-    OrgKnowledge: read | write | curate
-  }
+group ReaderPropose {
+  OrgKnowledge: read | propose
+}
 
-  role KnowledgeSteward {
-    sla: 4h on_timeout -> expire
-  }
+group StewardCurate {
+  OrgKnowledge: read | write | curate
+}
 
-  agent ResearcherAgent {
-    harness {
-      model: tier("standard")
-      max_turns: 4
-    }
-    memory_groups: [ReaderPropose]
-    receives: [ResearchQuestion]
-    emits: [PublishKnowledge -> StewardActor]
-    escalates_to: KnowledgeSteward
-    directive: """
+role KnowledgeSteward sla 4h timeout expire
+
+agent ResearcherAgent {
+  model "standard" turns 4
+  memory ReaderPropose
+  receives ResearchQuestion
+  emits PublishKnowledge -> StewardActor
+  escalates KnowledgeSteward
+
+    """
       Search OrgKnowledge using your graph tools, propose any durable new lessons
       into quarantine, and emit PublishKnowledge to StewardActor.
     """
+}
+
+actor StewardActor[req_id: Id] {
+  memory StewardCurate
+  state {
+    published_count = 0
   }
 
-  actor StewardActor keyed_by(req_id: Id) {
-    memory_groups: [StewardCurate]
-    state {
-      published_count: Int = 0
-    }
-
-    on p: PublishKnowledge from KnowledgeSteward | ResearcherAgent {
-      curate OrgKnowledge(p.fact)
-      published_count = published_count + 1
-      emit KnowledgePublished(p.req_id, p.fact) -> External
-    }
+  on p: PublishKnowledge from KnowledgeSteward | ResearcherAgent {
+    curate OrgKnowledge(p.fact)
+    published_count = published_count + 1
+    emit KnowledgePublished(p.req_id, p.fact) -> External
   }
+}
 
-  verify KnowledgeGuarantees {
-    bounds {
-      Id: {"REQ-1"}
-      fact: {"F1"}
-      MaxMailboxes: {3}
-      MaxAgentSteps: {1}
-    }
-    world_emit KnowledgeSteward : PublishKnowledge -> StewardActor
-    invariant NonNegativePublished:
-      always forall s in StewardActor: s.published_count >= 0
+verify KnowledgeGuarantees {
+  bounds {
+    Id: {"REQ-1"}
+    fact: {"F1"}
+    max_mailboxes: 3
+    max_agent_steps: 1
   }
+  input KnowledgeSteward: PublishKnowledge -> StewardActor
+  invariant NonNegativePublished: forall s in StewardActor: s.published_count >= 0
 }

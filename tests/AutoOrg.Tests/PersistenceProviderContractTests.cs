@@ -209,7 +209,7 @@ public sealed class PersistenceProviderContractTests
             Assert.Equal(System.Net.HttpStatusCode.UnprocessableEntity, localInbox.StatusCode);
             Assert.Contains("atomic scope retirement", await localInbox.Content.ReadAsStringAsync());
             Assert.Null(await registry.GetAsync(orgId));
-            (await http.PostAsJsonAsync($"/v1/orgs/{orgId}/deploy", new { aorgSource = "org Ordinary {}" })).EnsureSuccessStatusCode();
+            (await http.PostAsJsonAsync($"/v1/orgs/{orgId}/deploy", new { aorgSource = "org Ordinary" })).EnsureSuccessStatusCode();
         }
         finally
         {
@@ -226,12 +226,11 @@ public sealed class PersistenceProviderContractTests
         var store = new NamespacedActorStateStore(scope, new PostgresActorStateStore(connection));
         static OrgBundle Bundle(string source) => OrgBundle.Build(AorgParser.Parse(source), source,
             new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
-        var before = Bundle("""org Swap version "1" { actor Gate { state { a: Int = 1 b: Int = 2 } } }""");
+        var before = Bundle("""org Swap version "1" actor Gate { state { a: Int = 1 b: Int = 2 } }""");
         var after = Bundle("""
-            org Swap version "2" {
+            org Swap version "2"
               actor Gate { state { a: Int = 1 b: Int = 2 c: Int = 0 } }
               migrate from "1" { actor Gate { map a -> b map b -> a init c = 0 } }
-            }
             """);
         OrgFabricEngine Replica() => new(before, ProofPolicy.DevBfs,
             new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),

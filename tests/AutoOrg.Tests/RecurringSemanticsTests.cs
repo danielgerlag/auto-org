@@ -26,20 +26,19 @@ public sealed class RecurringSemanticsTests
     }
 
     private static VerificationReport Response(string handlers, string deadline = "", bool twoKeys = false) => Check($$"""
-        org Jobs version "1.0" {
+        org Jobs version "1.0"
           msg Begin(id: Id)
           msg Tick(id: Id)
           msg Finish(id: Id)
-          actor Job keyed_by(id: Id) {
+          actor Job[id: Id] {
             state { started: Bool = false done: Bool = false }
             {{handlers}}
           }
           verify V {
-            bounds { Id: { {{(twoKeys ? "\"A\", \"B\"" : "\"A\"")}} } MaxWorldInputsPerKey: {1} }
-            world_emit Client : Begin -> Job
+            bounds { Id: { {{(twoKeys ? "\"A\", \"B\"" : "\"A\"")}} } max_world_inputs_per_key: 1 }
+            input Client: Begin -> Job
             temporal Resolves: forall j in Job: whenever j.started eventually j.done {{deadline}}
           }
-        }
         """);
 
     [Fact]
@@ -76,20 +75,19 @@ public sealed class RecurringSemanticsTests
     public void ShortestTerminalBeatsALaterDeadlineRegardlessOfBranchOrder(string condition)
     {
         var report = Check($$"""
-            org Work version "1" {
+            org Work version "1"
               msg Begin(id: Id, spin: Bool)
               msg Tick(id: Id)
-              actor Job keyed_by(id: Id) {
+              actor Job[id: Id] {
                 state { active: Bool = false }
                 on b: Begin from Client { active = true if {{condition}} { emit Tick(b.id) -> Job } }
                 on t: Tick from Job { emit Tick(t.id) -> Job }
               }
               verify V {
-                bounds { Id: {"A"} MaxWorldInputsPerKey: {1} }
-                world_emit Client : Begin -> Job
+                bounds { Id: {"A"} max_world_inputs_per_key: 1 }
+                input Client: Begin -> Job
                 temporal Finish: forall j in Job: whenever j.active eventually !j.active within 1 steps
               }
-            }
             """);
         Fails(report, "Finish");
         Assert.Equal(2, report.CounterexampleTrace!.Count);
@@ -137,17 +135,16 @@ public sealed class RecurringSemanticsTests
     public void OptionalOnlyStopFailsPendingDeadlineEvenWithTimeLeft()
     {
         var pending = Check("""
-            org Jobs version "1" {
+            org Jobs version "1"
               msg Finish(id: Id)
-              actor Job keyed_by(id: Id) {
+              actor Job[id: Id] {
                 state { done: Bool = false }
                 on f: Finish from Client { done = true }
               }
               verify V {
-                world_emit Client : Finish -> Job optional
+                input Client: Finish -> Job optional
                 temporal Finish: forall j in Job: whenever !j.done eventually j.done within 3 steps
               }
-            }
             """);
         Fails(pending, "Finish");
         Assert.Empty(pending.CounterexampleTrace!);
@@ -160,22 +157,21 @@ public sealed class RecurringSemanticsTests
     public void SameHandlerCanStarveAnotherKeyUnlessDeliveryIsFairPerKey(string goal)
     {
         string source = $$"""
-            org Jobs version "1" {
+            org Jobs version "1"
               msg Begin(id: Id)
               msg Tick(id: Id)
-              actor Job keyed_by(id: Id) {
+              actor Job[id: Id] {
                 state { started: Bool = false done: Bool = false }
                 on b: Begin from Client { started = true emit Tick(b.id) -> Job }
                 on t: Tick from Job { done = true emit Tick(t.id) -> Job }
               }
               verify V {
-                bounds { Id: {"A", "B"} MaxWorldInputsPerKey: {1} FairDeliveryPerKey: {true} }
-                world_emit Client : Begin -> Job
+                bounds { Id: {"A", "B"} max_world_inputs_per_key: 1 fair_delivery_per_key: true }
+                input Client: Begin -> Job
                 temporal Finish: {{goal}}
               }
-            }
             """;
-        var coarse = Check(source.Replace("FairDeliveryPerKey: {true}", ""));
+        var coarse = Check(source.Replace("fair_delivery_per_key: true", ""));
         Fails(coarse, "Finish");
         Assert.NotNull(coarse.LoopStartIndex);
         var fine = Check(source);
@@ -202,11 +198,11 @@ public sealed class RecurringSemanticsTests
     public void PerKeyFairnessUsesActualRoutingKeysButNotIndividualEnvelopes()
     {
         const string source = """
-            org Jobs version "1" {
+            org Jobs version "1"
               msg Begin(id: Id)
               msg Open(id: Id)
               msg Tick(id: Id, finish: Bool)
-              actor Job keyed_by(id: Id) {
+              actor Job[id: Id] {
                 state { started: Bool = false done: Bool = false }
                 on b: Begin from Client {
                   emit Open("C") -> Job
@@ -218,18 +214,24 @@ public sealed class RecurringSemanticsTests
                 }
               }
               verify V {
-                bounds { Id: {"A"} MaxWorldInputsPerKey: {1} FairDeliveryPerKey: {true} }
-                world_emit Client : Begin -> Job
+                bounds { Id: {"A"} max_world_inputs_per_key: 1 fair_delivery_per_key: true }
+                input Client: Begin -> Job
                 temporal Finish: forall j in Job: whenever j.started eventually j.done
               }
-            }
             """;
         Passes(Check(source), "Finish", 1);
-        Fails(Check(source.Replace("FairDeliveryPerKey: {true}", "")), "Finish");
+        Fails(Check(source.Replace("fair_delivery_per_key: true", "")), "Finish");
         var sameKey = Check(source.Replace("Tick(\"B\", false)", "Tick(\"C\", false)"));
         Fails(sameKey, "Finish");
         Assert.NotNull(sameKey.LoopStartIndex);
-        Assert.Equal("InvalidProofReference", Check(source.Replace("{true}", "{true, false}")).FailureKind);
+        Assert.Throws<FormatException>(() => AorgParser.Parse(source.Replace("fair_delivery_per_key: true", "fair_delivery_per_key: {true, false}")));
+        var spec = AorgParser.Parse(source);
+        var verify = spec.Verifications.Single();
+        var invalid = verify with
+        {
+            Bounds = new Dictionary<string, IReadOnlyList<object>>(verify.Bounds) { [VerifyDecl.FairDeliveryPerKeyBound] = [true, false] }
+        };
+        Assert.Equal("InvalidProofReference", OrgModelChecker.Verify(spec, invalid).FailureKind);
     }
 
     [Fact]
@@ -238,20 +240,19 @@ public sealed class RecurringSemanticsTests
         // One live key per execution, but many different classes across the reachable graph.
         var keys = string.Join(", ", Enumerable.Range(0, 140).Select(i => $"\"K{i}\""));
         var report = Check($$"""
-            org Jobs version "1" {
+            org Jobs version "1"
               msg Begin(id: Id)
               msg Tick(id: Id)
-              actor Job keyed_by(id: Id) {
+              actor Job[id: Id] {
                 state { active: Bool = false }
                 on b: Begin from Client { active = true emit Tick(b.id) -> Job }
                 on t: Tick from Job { active = false emit Tick(t.id) -> Job }
               }
               verify V {
-                bounds { Id: { {{keys}} } MaxMailboxes: {1} FairDeliveryPerKey: {true} }
-                world_emit Client : Begin -> Job
+                bounds { Id: { {{keys}} } max_mailboxes: 1 fair_delivery_per_key: true }
+                input Client: Begin -> Job
                 temporal Finish: forall j in Job: whenever j.active eventually !j.active
               }
-            }
             """);
         Passes(report, "Finish", 140);
     }
@@ -282,22 +283,21 @@ public sealed class RecurringSemanticsTests
     }
 
     private static VerificationReport Order(string handlers, string input = "Begin") => Check($$"""
-        org Payments version "1.0" {
+        org Payments version "1.0"
           msg Begin(id: Id)
           msg Choice(id: Id, amount: Int)
           msg Settle(id: Id)
           msg Approved(id: Id, amount: Int)
           msg Paid(id: Id, amount: Int)
-          actor Cashier keyed_by(id: Id) {
+          actor Cashier[id: Id] {
             state { seen: Bool = false }
             {{handlers}}
           }
           verify V {
-            bounds { Id: {"A", "B"} amount: {1, 2} AutoDomains: {false} MaxWorldInputsPerKey: {1} }
-            world_emit Client : {{input}} -> Cashier
+            bounds { Id: {"A", "B"} amount: {1, 2} auto_domains: false max_world_inputs_per_key: 1 }
+            input Client: {{input}} -> Cashier
             temporal Order: Paid must_be_preceded_by Approved matching id, amount
           }
-        }
         """);
 
     [Fact]
@@ -367,34 +367,33 @@ public sealed class RecurringSemanticsTests
     }
 
     private const string Mixed = """
-        org Flow version "1" {
+        org Flow version "1"
           msg Start(id: Id)
           msg End(id: Id)
-          actor Job keyed_by(id: Id) {
+          actor Job[id: Id] {
             state { active: Bool = false }
             on s: Start from Client { active = true }
           }
           verify V {
             bounds { Id: {"A", "B"} }
-            world_emit Client : Start -> Job
+            input Client: Start -> Job
             temporal Started: eventually forall j in Job: j.active
             temporal Immediate: forall j in Job: whenever j.active eventually j.active
             temporal Idle: forall j in Job: whenever false eventually j.active
             temporal Order: End must_be_preceded_by Start matching id
           }
-        }
         """;
 
     [Fact]
     public void MutationScoringRecognizesDeadlineAndPrecedenceWitnesses()
     {
         var spec = AorgParser.Parse("""
-            org Jobs version "1" {
+            org Jobs version "1"
               msg Start(id: Id)
               msg Approved(id: Id)
               msg Finish(id: Id)
               msg Paid(id: Id)
-              actor Job keyed_by(id: Id) {
+              actor Job[id: Id] {
                 state { started: Bool = false ready: Bool = false }
                 on s: Start from Client {
                   started = true ready = true
@@ -404,11 +403,10 @@ public sealed class RecurringSemanticsTests
                 on f: Finish from Job { emit Paid(f.id) -> External }
               }
               verify V {
-                world_emit Client : Start -> Job
+                input Client: Start -> Job
                 temporal Ready: forall j in Job: whenever j.started eventually j.ready within 0 steps
                 temporal Order: Paid must_be_preceded_by Approved matching id
               }
-            }
             """);
         var mutations = MutationTester.Run(spec, new MutationOptions(new HashSet<string> { SpecMutator.DropAssign, SpecMutator.DropEmit }));
         Assert.Contains(mutations.Outcomes, m => m is { Status: "killed", KilledBy: "V.Ready" });

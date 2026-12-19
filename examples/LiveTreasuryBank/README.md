@@ -19,16 +19,16 @@ All three `tool` blocks in `treasury.aorg` bind to `http://127.0.0.1:3000/mcp` i
 
 | Tool | Effect class | Who can call it | What it does in the web app |
 | :--- | :--- | :--- | :--- |
-| `BankRead` | `read_only` | **Agent & Actor** | `get_account`, `list_transfers` — inspects live balances and history |
-| `BankBoard` | `sandboxed_mutating` | **Agent & Actor** | `post_note` (agent) and `set_status` (actor) — updates the live UI board |
-| `BankSettlement` | `external_irreversible` | **Actor only** (`policy SettlementFirewall` denies all agents) | `execute_transfer` — debits/credits accounts in the post-commit durable outbox with a deterministic `Idempotency-Key` |
+| `BankRead` | `readonly` | **Agent & Actor** | `get_account`, `list_transfers` — inspects live balances and history |
+| `BankBoard` | `sandboxed` | **Agent & Actor** | `post_note` (agent) and `set_status` (actor) — updates the live UI board |
+| `BankSettlement` | `irreversible` | **Actor only** (`policy SettlementFirewall` denies all agents) | `execute_transfer` — debits/credits accounts in the post-commit durable outbox with a deterministic `Idempotency-Key` |
 
 ### 2. Step-by-step lifecycle of a transfer
 1. **Intake (`TreasuryGateActor` on `TransferRequested`):** Keyed by `transfer_id` (one isolated state machine per transfer). The actor reads the source account via `BankRead.get_account`, marks the transfer `UNDER_REVIEW` on the live board via `BankBoard.set_status`, and emits `TransferReviewRequest` to `TreasuryAnalystAgent`.
 2. **AI risk review (`TreasuryAnalystAgent`):** Calls `BankRead.get_account` and `BankRead.list_transfers`, evaluates the balance and memo, posts its finding (with `[risk_score=...]`) directly to the web UI via `BankBoard.post_note`, and emits `RiskAssessment` back to `TreasuryGateActor`. It cannot call `BankSettlement`.
-3. **Deterministic policy (`TransferPolicy`):** An SMT-verified `table(first)` decision evaluates `(amount_usd, risk_score)`:
+3. **Deterministic policy (`TransferPolicy`):** An SMT-verified `first` decision evaluates `(amount_usd, risk_score)`:
    - `amount_usd <= 0` → **`Reject`** (`REJECTED`)
-   - `risk_score >= 70` **or** `amount_usd > 10000` → **`NeedsController`** (`AWAITING_APPROVAL` + `assign ApproveTransfer(transfer_id, amount) -> {FinanceController} on_hash transfer_id`)
+   - `risk_score >= 70` **or** `amount_usd > 10000` → **`NeedsController`** (`AWAITING_APPROVAL` + `assign ApproveTransfer(transfer_id, amount) -> FinanceController on_hash transfer_id`)
    - Otherwise → **`AutoSettle`** (`SETTLING` + post-commit `BankSettlement.execute_transfer`)
 4. **Role sign-off (`FinanceController`):** With `role_task_mode = "deferred"` in `bindings/aorg.dev.toml`, parked tasks appear at `GET /v1/role-tasks/pending`. The web app polls `/api/role-tasks` (on every SSE update and every 2s) and renders Approve/Reject buttons that call `POST /v1/role-tasks/{taskId}/respond`. On approval, `TreasuryGateActor` verifies `g.hash == pending_hash && g.approved` and flushes `BankSettlement.execute_transfer` via the outbox.
 

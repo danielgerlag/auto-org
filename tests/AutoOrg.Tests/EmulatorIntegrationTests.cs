@@ -28,33 +28,32 @@ public sealed class EmulatorIntegrationTests
     private const string JaegerApiBase = "http://127.0.0.1:16686";
 
     private const string CloudSpec = """
-        org CloudDemo version "0.1.0" {
+        org CloudDemo version "0.1.0"
           msg SubmitOrder(order_id: Id, amount_usd: Int)
           msg OrderDone(order_id: Id, amount_usd: Int)
-          role_task ApproveOrder(order_id: Id, amount_usd: Int) {
-            prompt: "Approve high-value order?"
+          task ApproveOrder(order_id: Id, amount_usd: Int) {
+            prompt "Approve high-value order?"
             response { approved: Bool }
             authorizes when approved
           }
 
-          tool PayoutApi {
-            effect: external_irreversible
-            op pay(order_id: Id, amount_usd: Int) -> Str
+          irreversible tool PayoutApi {
+            pay(order_id: Id, amount_usd: Int) -> Str
           }
 
-          memory Notes   : kv       { classification: Internal }
-          memory Docs    : artifact { classification: Internal }
-          memory Vectors : semantic { classification: Internal }
-          memory Audit   : log      { classification: Confidential }
+          memory Notes: kv Internal
+          memory Docs: artifact Internal
+          memory Vectors: semantic Internal
+          memory Audit: log Confidential
 
-          memory_group AuditGroup {
+          group AuditGroup {
             Audit: read | append
           }
 
-          role Manager { sla: 4h on_timeout -> expire }
+          role Manager sla 4h timeout expire
 
-          actor OrderActor keyed_by(order_id: Id) {
-            memory_groups: [AuditGroup]
+          actor OrderActor[order_id: Id] {
+            memory AuditGroup
             state {
               amount: Int = 0
               paid: Bool = false
@@ -85,13 +84,12 @@ public sealed class EmulatorIntegrationTests
           }
 
           verify CloudProof {
-            bounds { Id: {"O1"} amount_usd: {50, 200} MaxMailboxes: {4} MaxAgentSteps: {0} }
-            world_emit Client : SubmitOrder -> OrderActor
+            bounds { Id: {"O1"} amount_usd: {50, 200} max_mailboxes: 4 max_agent_steps: 0 }
+            input Client: SubmitOrder -> OrderActor
             invariant HighRequiresManager:
-              always forall o in OrderActor:
+              forall o in OrderActor:
                 (o.paid && o.amount > 100) implies (Manager in o.approvals)
           }
-        }
         """;
 
     private sealed class RecordingPayoutTool(bool failOnce = false) : IOrgToolAdapter

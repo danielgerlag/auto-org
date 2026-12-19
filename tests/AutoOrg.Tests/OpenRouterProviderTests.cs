@@ -11,7 +11,7 @@ namespace AutoOrg.Tests;
 public class OpenRouterProviderTests
 {
     private const string JudgeSpec = """
-        org OpenRouterDesk version "1.0" {
+        org OpenRouterDesk version "1.0"
           msg Ticket(ticket_id: Id, body: Str)
           msg Dropped(ticket_id: Id)
           msg Accepted(ticket_id: Id, kind: Str)
@@ -28,7 +28,7 @@ public class OpenRouterProviderTests
             }
           }
 
-          actor IntakeActor keyed_by(ticket_id: Id) {
+          actor IntakeActor[ticket_id: Id] {
             state { handled: Bool = false }
             on t: Ticket from Customer {
               let j = judge ScreenTicket(t.body)
@@ -41,7 +41,6 @@ public class OpenRouterProviderTests
               }
             }
           }
-        }
         """;
 
     [Fact]

@@ -100,7 +100,7 @@ Because `OrgModelChecker` treats every AI `agent` as adversarially prompt-inject
 
 ## 2. Offline unit testing the Sans-I/O `OrgStepKernel`
 
-`OrgStepKernel` (.NET) and `PythonOrgStepKernel` (Python) perform no I/O. You can drive any actor turn synchronously in xUnit or pytest, injecting fake judge scores, fake `extern fn` outputs, and out-of-order envelopes.
+`OrgStepKernel` (.NET) and `PythonOrgStepKernel` (Python) perform no I/O. You can drive any actor turn synchronously in xUnit or pytest, injecting fake judge scores, fake `extern` outputs, and out-of-order envelopes.
 
 ### C# (xUnit): testing `ensures` rollback and outbox idempotency
 
@@ -115,14 +115,14 @@ var initial = ActorInstanceState.CreateInitial(actor);
 var env = new OrgEnvelope("env-1", "TX1", "Customer", "RefundDesk", "RefundRequest",
     new Dictionary<string, object?> { ["order_id"] = "TX1", ["captured_usd"] = 100, ["days_used"] = 5 });
 
-// 1. Faulty extern fn returns 150 (> captured=100) -> kernel rolls back before touching Outbox
+// 1. Faulty extern returns 150 (> captured=100) -> kernel rolls back before touching Outbox
 var bad = kernel.BeginTurn(actor, "TX1", initial, env);
 var need = Assert.IsType<NeedPreCommitEffect>(bad.Advance());
 var violated = Assert.IsType<ContractViolation>(bad.Resume(need.ContinuationId, 150));
 Assert.Equal("ENSURES_VIOLATION", violated.Code);
 Assert.Equal(false, initial.Fields["settled"]);
 
-// 2. Valid extern fn returns 80 -> commits state + emits deterministic IdempotencyKey
+// 2. Valid extern returns 80 -> commits state + emits deterministic IdempotencyKey
 var good = kernel.BeginTurn(actor, "TX1", initial, env);
 var need2 = Assert.IsType<NeedPreCommitEffect>(good.Advance());
 var committed = Assert.IsType<Committed>(good.Resume(need2.ContinuationId, 80));
@@ -201,7 +201,7 @@ cd src/langgraph && .venv/bin/pytest -v
 
 ### Auto-stubbed dry-runs via `aorg run` and `aorg viz`
 
-Pass `--mock-tools` to substitute every `tool` with `RecordingMockToolAdapter` and every `extern fn` with `ContractSatisfyingMockExternDispatcher`. No emails, refunds, or GitHub PRs leave the machine:
+Pass `--mock-tools` to substitute every `tool` with `RecordingMockToolAdapter` and every `extern` with `ContractSatisfyingMockExternDispatcher`. No emails, refunds, or GitHub PRs leave the machine:
 
 ```bash
 # Headless terminal dry-run (works offline for 0-LLM specs like learning-curve 01, 02, 05)

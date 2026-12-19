@@ -46,35 +46,27 @@
     "declarations": {
       "patterns": [
         {
-          "match": "\\b(stateless|reentrant)\\s+(?=(stateless|reentrant|actor|on)\\b)",
+          "match": "\\b(stateless|reentrant|pure|readonly|sandboxed|irreversible)\\s+(?=(stateless|reentrant|actor|on|tool)\\b)",
           "captures": {
             "1": { "name": "storage.modifier.aorg" }
           }
         },
         {
-          "match": "\\b(org|lib|enum|msg|tool|memory|memory_group|skill|judge|decision|role|role_task|actor|agent|policy|verify|world|learn|budget|domain|migrate)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(org|lib|enum|msg|tool|memory|group|skill|judge|decision|role|task|approval|actor|agent|policy|verify|world|learn|budget|domain|migrate)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.type.aorg" },
             "2": { "name": "entity.name.type.aorg" }
           }
         },
         {
-          "match": "\\b(extern)\\s+(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
-          "captures": {
-            "1": { "name": "storage.modifier.aorg" },
-            "2": { "name": "storage.type.function.aorg" },
-            "3": { "name": "entity.name.function.aorg" }
-          }
-        },
-        {
-          "match": "\\b(op|fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(extern|action)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": { "name": "storage.type.function.aorg" },
             "2": { "name": "entity.name.function.aorg" }
           }
         },
         {
-          "match": "\\b(invariant|temporal|effect)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "match": "\\b(invariant|temporal|effect|at_most_once|conservation|whenever)\\s+([A-Za-z_][A-Za-z0-9_]*)(?=\\s*[:.]|\\s+by\\b)",
           "captures": {
             "1": { "name": "keyword.control.verification.aorg" },
             "2": { "name": "entity.name.function.assertion.aorg" }
@@ -86,15 +78,19 @@
       "patterns": [
         {
           "name": "keyword.control.aorg",
-          "match": "\\b(if|else|when|on|timeout|from|require|stash_until|emit|call|append|curate|assign|prompt|response|authorizes|escalate|decide|by|ensures|always|eventually|whenever|within|steps|decreases|under|fair_delivery|must_be_preceded_by|matching|forall|implies|in|subset_of|on_timeout|on_hash|reason|keyed_by|thread_by|version|world_emit|fair|optional|deny|let|pub|stateless|reentrant|timer|reminder|schedule_timer|cancel_timer|schedule_reminder|cancel_reminder|after|every)\\b"
+          "match": "\\b(import|as|if|else|match|do|when|on|timeout|from|require|stash_until|emit|call|append|curate|assign|prompt|response|authorizes|escalate|by|ensures|eventually|whenever|within|steps|decreases|under|fair_delivery|must_be_preceded_by|matching|forall|for|same|key|implies|in|subset_of|on_hash|version|input|fair|optional|deny|let|pub|stateless|reentrant|timer|reminder|cancel|after|every)\\b"
         },
         {
           "name": "keyword.other.section.aorg",
-          "match": "\\b(state|harness|questions|bounds|model|max_turns|memory_groups|private_memory|tools|decisions|receives|emits|escalates_to|directive|effect|ops|classification|sla|approvers|vetoers|consult|maximize|table|utility|protocol|targets|evaluator|metric|step_size|require_approval|max_usd_per_correlation|max_tokens_per_correlation|max_latency_ms|on_exceeded|halt|exports_msgs|imports_msgs|exports_memories|assume|guarantee|arrivals|seed|profile|from|map|init|drop)\\b"
+          "match": "\\b(state|questions|bounds|model|turns|tokens|private_memory|tools|skills|decisions|receives|emits|escalates|effect|cost_usd|sla|approvers|vetoers|consult|maximize|utility|protocol|targets|evaluator|metric|step_size|require_approval|max_usd_per_correlation|max_tokens_per_correlation|max_latency_ms|on_exceeded|halt|exports_msgs|imports_msgs|exports_memories|assume|guarantee|arrivals|seed|profile|from|map|init|drop)\\b"
+        },
+        {
+          "name": "variable.language.bound.aorg",
+          "match": "\\b(max_mailboxes|max_agent_steps|max_repeat_ticks|max_suspended_turns|max_states|max_world_inputs_per_key|max_agent_emits_per_activation|agent_step_cost_usd|agent_step_tokens|agent_key_pinning|auto_domains|fail_on_vacuity|fair_delivery_per_key|symmetry_reduction|partial_order_reduction)\\b"
         },
         {
           "name": "support.constant.mode.aorg",
-          "match": "\\b(unique|first|collect|daci|signoff|consent|quorum_vote|pure|read_only|sandboxed_mutating|external_irreversible|kv|log|semantic|graph|artifact|read|write|propose|curate|expire|Public|Internal|Confidential|Restricted|External)\\b"
+          "match": "\\b(unique|first|collect|daci|signoff|consent|quorum_vote|pure|readonly|sandboxed|irreversible|kv|log|semantic|graph|artifact|read|write|propose|curate|expire|Public|Internal|Confidential|Restricted|External)\\b"
         }
       ]
     },
@@ -126,7 +122,7 @@
       "patterns": [
         {
           "name": "constant.numeric.duration.aorg",
-          "match": "\\b\\d+(?:s|m|h|d)\\b"
+          "match": "\\b\\d+(?:ms|s|m|h|d)\\b"
         },
         {
           "name": "constant.numeric.aorg",
@@ -142,7 +138,7 @@
         },
         {
           "name": "keyword.operator.comparison.aorg",
-          "match": "(==|!=|<=|>=|<|>|&&|\\|\\||\\+=|!|=|\\+|\\-|\\*)"
+          "match": "(==|!=|<=|>=|<|>|&&|\\|\\||\\||\\+=|!|=|\\+|\\-|\\*)"
         }
       ]
     },

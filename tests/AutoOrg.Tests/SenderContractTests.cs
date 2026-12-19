@@ -13,10 +13,10 @@ public sealed class SenderContractTests
         InductiveInvariantProver.Prove(AorgParser.Parse(source), new() { Solver = SmtSolverFactAttribute.Info, BmcDepth = depth });
 
     private const string Gate = """
-        org Gate {
+        org Gate
           msg Request(id: Id, amount: Int)
           msg Reviewed(id: Id, amount: Int)
-          actor Intake keyed_by(id: Id) {
+          actor Intake[id: Id] {
             state { seen: Bool = false }
             on r: Request from Customer {
               require !seen && r.amount > 0 && r.amount <= 2500
@@ -24,12 +24,11 @@ public sealed class SenderContractTests
               emit Reviewed(id, r.amount) -> Payer
             }
           }
-          actor Payer keyed_by(id: Id) {
+          actor Payer[id: Id] {
             state { paid: Int = 0 }
             on m: Reviewed from Intake { paid = m.amount }
           }
-          verify V { invariant Capped: always forall p in Payer: p.paid >= 0 && p.paid <= 2500 }
-        }
+          verify V { invariant Capped: forall p in Payer: p.paid >= 0 && p.paid <= 2500 }
         """;
 
     [SmtSolverFact]
@@ -72,10 +71,10 @@ public sealed class SenderContractTests
     public void StateDependentContractsUseTheSendersProvenInvariants()
     {
         var report = Prove("""
-            org Ledger {
+            org Ledger
               msg Deposit(id: Id, amount: Int)
               msg Balance(id: Id, total: Int)
-              actor Account keyed_by(id: Id) {
+              actor Account[id: Id] {
                 state { total: Int = 0 }
                 on d: Deposit from Customer {
                   require d.amount > 0 && total + d.amount <= 1000
@@ -83,15 +82,14 @@ public sealed class SenderContractTests
                 }
                 on timer Report { emit Balance(id, total) -> Auditor }
               }
-              actor Auditor keyed_by(id: Id) {
+              actor Auditor[id: Id] {
                 state { last: Int = 0 }
                 on b: Balance from Account { last = b.total }
               }
               verify V {
-                invariant Bounded: always forall a in Account: a.total >= 0 && a.total <= 1000
-                invariant Seen: always forall x in Auditor: x.last <= 1000
+                invariant Bounded: forall a in Account: a.total >= 0 && a.total <= 1000
+                invariant Seen: forall x in Auditor: x.last <= 1000
               }
-            }
             """);
         Assert.All(report.Obligations, o => Assert.True(o.Holds, $"{o.Subject}: {o.Status} {o.Detail}"));
         var contract = Assert.Single(report.InferredContracts);
@@ -103,7 +101,7 @@ public sealed class SenderContractTests
     public void TraceWhoseInputNoProducerEmitsIsOnlyLocallyReachable()
     {
         // Intake forwards unchecked amounts only from its third request on, beyond a one-step producer search.
-        var report = Prove(Gate
+        var report = Prove(Gate.ReplaceLineEndings("\n")
             .Replace("state { seen: Bool = false }", "state { seen: Bool = false n: Int = 0 }")
             .Replace("require !seen && r.amount > 0 && r.amount <= 2500\n      seen = true\n      emit Reviewed(id, r.amount) -> Payer",
                 "n = n + 1\n      if n >= 3 { emit Reviewed(id, r.amount) -> Payer } else { require r.amount > 0 && r.amount <= 2500\n emit Reviewed(id, r.amount) -> Payer }"),
@@ -120,23 +118,22 @@ public sealed class SenderContractTests
     {
         // A `first` table without a matching row yields null at runtime, so `r != true && r != false` is reachable.
         var report = Prove("""
-            org Nulls {
+            org Nulls
               msg Q(id: Id, x: Int)
               msg M(id: Id, n: Int)
-              decision Pick(x: Int) -> Bool by table(first) { when x > 0 => true }
-              actor S keyed_by(id: Id) {
+              decision Pick(x: Int) -> Bool first { x > 0 => true }
+              actor S[id: Id] {
                 state { seen: Bool = false }
                 on q: Q from Ext {
-                  let r = decide Pick(q.x)
+                  let r = Pick(q.x)
                   if r != true && r != false { emit M(id, 999) -> R } else { emit M(id, 1) -> R }
                 }
               }
-              actor R keyed_by(id: Id) {
+              actor R[id: Id] {
                 state { v: Int = 0 }
                 on m: M from S { v = m.n }
               }
-              verify V { invariant Small: always forall r in R: r.v <= 1 }
-            }
+              verify V { invariant Small: forall r in R: r.v <= 1 }
             """);
         Assert.False(Assert.Single(report.Obligations).Holds);
         Assert.DoesNotContain(report.InferredContracts, c => c.Atoms.Any(a => a.Contains("<= 1", StringComparison.Ordinal)));
@@ -146,24 +143,23 @@ public sealed class SenderContractTests
     public void InputsTheWorldCannotDeliverAreNeverConfirmedBugs()
     {
         const string source = """
-            org Closed {
+            org Closed
               msg M(id: Id, n: Int)
-              role_task Approve(id: Id) {
-                prompt: "Approve"
+              task Approve(id: Id) {
+                prompt "Approve"
                 response { approved: Bool }
                 authorizes when approved
               }
-              role Boss { sla: 1h on_timeout -> expire }
-              actor A keyed_by(id: Id) {
+              role Boss sla 1h timeout expire
+              actor A[id: Id] {
                 state { v: Int = 0 hit: Bool = false }
                 on m: M from Boss { v = m.n }
                 on a: Approve from Boss | Customer { hit = true }
               }
               verify V {
-                invariant Small: always forall a in A: a.v <= 1
-                invariant Never: always forall a in A: !a.hit
+                invariant Small: forall a in A: a.v <= 1
+                invariant Never: forall a in A: !a.hit
               }
-            }
             """;
         var report = Prove(source);
         // A role cannot send an ordinary message from outside, and nothing assigns the role task.
@@ -174,20 +170,19 @@ public sealed class SenderContractTests
     public void GuaranteeCounterexamplesNeedAnEndToEndTraceToBeViolations()
     {
         const string source = """
-            org Ticks {
+            org Ticks
               msg Out(v: Int)
               msg Go(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { n: Int = 0 }
                 on g: Go from Ext { n = 1 }
                 on timer T { emit Out(-1) -> External }
               }
               domain D { actors: [A] exports: [Out] guarantee Positive: forall o in Out: o.v > 0 }
-            }
             """;
         var unscheduled = Assert.Single(Prove(source).Obligations);
         Assert.Equal(InductionStatus.LocallyReachable, unscheduled.Status);
-        var scheduled = Assert.Single(Prove(source.Replace("n = 1", "n = 1 schedule_timer T after 1m")).Obligations);
+        var scheduled = Assert.Single(Prove(source.Replace("n = 1", "n = 1 timer T after 1m")).Obligations);
         Assert.Equal(InductionStatus.Violated, scheduled.Status);
         Assert.Contains("end-to-end", scheduled.Detail);
     }
@@ -216,8 +211,8 @@ public sealed class SenderContractTests
         Assert.Contains("`amount_usd <= 500`", credit.Detail);
 
         // Declaring the sender's own limit lets the prover infer the bound from it.
-        var fixedSource = File.ReadAllText(path).Replace("    invariant CheckedWithinLimit",
-            "    invariant CreditStaysWithinLimit: always forall d in CreditDesk: d.credit_usd >= 0 && d.credit_usd <= 500\n    invariant CheckedWithinLimit");
+        var fixedSource = File.ReadAllText(path).Replace("for CheckedRefunds {",
+            "for CreditDesk { invariant CreditStaysWithinLimit: credit_usd >= 0 && credit_usd <= 500 }\n  for CheckedRefunds {");
         var fixedReport = Prove(fixedSource);
         Assert.True(fixedReport.Passed, string.Join("\n", fixedReport.Obligations.Select(o => $"{o.Subject}: {o.Status} {o.Detail}")));
         Assert.Contains(fixedReport.InferredContracts, c => c is { Sender: "CreditDesk", Stratum: 2 });

@@ -14,9 +14,9 @@ namespace AutoOrg.Core;
 /// delimiters cannot collide. Golden vectors: <c>tests/fixtures/ingress/lane-vectors.json</c>.
 /// <list type="bullet">
 /// <item>stateful actor: <c>LP("actor", target, CanonicalKey(payload[key_by]) ?? "__singleton__")</c></item>
-/// <item>agent with <c>thread_by</c>: <c>LP("thread", target, CanonicalKey(payload[thread_by]) ?? correlationId)</c>
+/// <item>agent with a thread key: <c>LP("thread", target, CanonicalKey(payload[threadKey]) ?? correlationId)</c>
 /// (a blank thread key also falls back to the correlation id)</item>
-/// <item>stateless actor, agent without <c>thread_by</c>: <c>LP("free", envelopeId)</c>, its own lane</item>
+/// <item>stateless actor, agent without a thread key: <c>LP("free", envelopeId)</c>, its own lane</item>
 /// </list>
 /// </summary>
 public static class IngressLane

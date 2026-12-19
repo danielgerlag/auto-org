@@ -432,22 +432,21 @@ public sealed partial class IngressInboxTests
     }
 
     private const string CascadeSource = """
-        org InboxOrg version "1.0.0" {
+        org InboxOrg version "1.0.0"
           msg Kick(id: Id)
           msg Work(id: Id)
           msg Done(id: Id)
-          tool SlowApi {
-            effect: read_only
-            op wait(id: Id) -> Str
+          readonly tool SlowApi {
+            wait(id: Id) -> Str
           }
-          actor Front keyed_by(id: Id) {
+          actor Front[id: Id] {
             state { kicks: Int = 0 }
             on k: Kick from Client {
               kicks = kicks + 1
               emit Work(k.id) -> Slow
             }
           }
-          actor Slow keyed_by(id: Id) {
+          actor Slow[id: Id] {
             state { done: Int = 0 }
             on w: Work from Front | Client | Relay {
               let ok = call SlowApi.wait(w.id)
@@ -460,24 +459,18 @@ public sealed partial class IngressInboxTests
               emit Work(k.id) -> Slow
             }
           }
-        }
         """;
 
     private const string AgentSource = """
-        org AgentInboxOrg version "1.0.0" {
+        org AgentInboxOrg version "1.0.0"
           msg Ask(topic: Str)
-          role Ops { sla: 1h on_timeout -> expire }
-          agent Helper thread_by(topic) {
-            harness { model: tier("m"), max_turns: 2 }
-            memory_groups: []
-            tools: []
-            decisions: []
-            receives: [Ask]
-            emits: []
-            escalates_to: Ops
-            directive: "answer"
+          role Ops sla 1h timeout expire
+          agent Helper[topic] {
+            model "m" turns 2
+            receives Ask
+            escalates Ops
+            "answer"
           }
-        }
         """;
 
     private static Dictionary<string, object?> Id(string id) => new() { ["id"] = id };
@@ -2198,17 +2191,16 @@ public sealed partial class IngressInboxTests
     public async Task Issue58_RootEnvelopeId_SurvivesActorMaterializationAndReaperRecovery()
     {
         const string src = """
-            org LineageOrg version "1.0.0" {
+            org LineageOrg version "1.0.0"
                 msg Start(id: Id)
                 msg Done(id: Id)
-                actor Worker keyed_by(id: Id) {
+                actor Worker[id: Id] {
                     state { count: Int = 0 }
                     on s: Start from Client {
                         count = count + 1
                         emit Done(s.id) -> External
                     }
                 }
-            }
             """;
         var bundle = Bundle(src);
         var store = new InMemoryActorStateStore();
@@ -2236,17 +2228,16 @@ public sealed partial class IngressInboxTests
     public void Issue58_LaneConcurrency_AllowedForReentrantActorAndStripesDeterministically()
     {
         const string src = """
-            org ReentrantOrg version "1.0.0" {
+            org ReentrantOrg version "1.0.0"
                 msg Work(id: Id)
-                reentrant actor Fast keyed_by(id: Id) {
+                reentrant actor Fast[id: Id] {
                     state { n: Int = 0 }
                     on w: Work from Client { n = n + 1 }
                 }
-                actor Serial keyed_by(id: Id) {
+                actor Serial[id: Id] {
                     state { n: Int = 0 }
                     on w: Work from Client { n = n + 1 }
                 }
-            }
             """;
         var spec = Bundle(src).Spec;
         var okCfg = OrgBindingsLoader.Parse("[ingress.targets.Fast]\nlane_concurrency = 4");

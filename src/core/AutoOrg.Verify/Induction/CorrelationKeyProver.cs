@@ -17,7 +17,7 @@ namespace AutoOrg.Verify.Induction;
 /// <para>
 /// Turns of other keys and of unbound actors cannot change key <c>k</c>'s aggregates, because the fragment requires every
 /// handler of a tracked message on a bound actor to accept only bound actors, every tracked emit to a bound actor to carry
-/// the emitter's own key in the receiver's <c>keyed_by</c> field (checked by the solver on every path), and every such
+/// the emitter's own key in the receiver's actor key field (checked by the solver on every path), and every such
 /// route to be authorized. Deliveries of untracked messages are arbitrary environment inputs routed to <c>k</c>.
 /// A rolled-back delivery of a tracked message may be retained (a stutter) or discarded: the discard must also preserve
 /// the claim. Anything outside this fragment is UNSUPPORTED, never proved. Soundness: specs/tla/proofs/KeyedRelationInduction.tla.
@@ -98,7 +98,7 @@ internal sealed class CorrelationKeyProver(
                 throw new EncodingUnsupportedException($"'{b.Actor}' is not a uniquely declared actor.");
             var actor = matches[0];
             if (actor.KeyBy is not { TypeName: "Id" or "Str" } || actor.IsStateless || actor.Name == ExternalIngressGuard.ExternalTarget)
-                throw new EncodingUnsupportedException($"{actor.Name}: bound actors must be stateful and `keyed_by` an Id or Str field.");
+                throw new EncodingUnsupportedException($"{actor.Name}: bound actors must be stateful and keyed by an Id or Str field.");
             if (actor.IsReentrant || actor.Handlers.Any(h => h.IsReentrant))
                 throw new EncodingUnsupportedException($"{actor.Name}: reentrant turns are not supported by same-key induction.");
             if (actor.StateFields.Any(f => f.Name == actor.KeyBy.Name))

@@ -45,7 +45,7 @@ public static class StaticAnalyzer
                 else if (tools.TryGetValue(tb.ToolName, out var tdecl) && tdecl.Effect == EffectKind.ExternalIrreversible)
                 {
                     diags.Add(new StaticDiagnostic("WARNING", "AORG002",
-                        $"Agent '{agent.Name}' binds external_irreversible tool '{tb.ToolName}' directly; interpose a deterministic actor gate."));
+                        $"Agent '{agent.Name}' binds irreversible tool '{tb.ToolName}' directly; interpose a deterministic actor gate."));
                 }
             }
         }
@@ -92,7 +92,7 @@ public static class StaticAnalyzer
             }
         }
 
-        // 3. Two-Phase Effect Split check: external_irreversible tool calls must be fire-and-forget post-commit outbox calls
+        // 3. Two-Phase Effect Split check: irreversible tool calls must be fire-and-forget post-commit outbox calls
         foreach (var actor in spec.Actors)
         {
             foreach (var h in actor.Handlers)
@@ -104,7 +104,7 @@ public static class StaticAnalyzer
                         if (tdecl.Effect == EffectKind.ExternalIrreversible && lc.VarName is not null)
                         {
                             diags.Add(new StaticDiagnostic("ERROR", "AORG012",
-                                $"Actor '{actor.Name}' binds return value '{lc.VarName}' from external_irreversible tool '{lc.ToolName}.{lc.OpName}'. " +
+                                $"Actor '{actor.Name}' binds return value '{lc.VarName}' from irreversible tool '{lc.ToolName}.{lc.OpName}'. " +
                                 "Irreversible calls must run in the post-commit durable Outbox without pre-commit return reads."));
                         }
 
@@ -149,7 +149,7 @@ public static class StaticAnalyzer
                             && modes.Contains("curate"));
                         if (!hasCurate)
                             diags.Add(new StaticDiagnostic("ERROR", "AORG021",
-                                $"Actor '{actor.Name}' executes 'curate {cm.MemoryName}(...)' without a 'curate' grant in its memory_groups."));
+                                $"Actor '{actor.Name}' executes 'curate {cm.MemoryName}(...)' without a 'curate' grant in its memory groups."));
                     }
                 }
             }
@@ -165,12 +165,12 @@ public static class StaticAnalyzer
             {
                 if (string.IsNullOrWhiteSpace(role.EscalateTarget) || !roleNames.Contains(role.EscalateTarget))
                     diags.Add(new StaticDiagnostic("ERROR", "AORG032",
-                        $"Role '{role.Name}' on_timeout escalate references undeclared role '{role.EscalateTarget}'."));
+                        $"Role '{role.Name}' timeout escalate references undeclared role '{role.EscalateTarget}'."));
             }
             else if (role.TimeoutAction != "expire")
             {
                 diags.Add(new StaticDiagnostic("ERROR", "AORG032",
-                    $"Role '{role.Name}' has invalid on_timeout action '{role.TimeoutAction}' (expected 'expire' or 'escalate(Role)')."));
+                    $"Role '{role.Name}' has invalid timeout action '{role.TimeoutAction}' (expected 'expire' or 'escalate(Role)')."));
             }
         }
         var roleTaskNamesSet = spec.RoleTaskDecls.Select(rt => rt.Name).ToHashSet(StringComparer.Ordinal);
@@ -178,7 +178,7 @@ public static class StaticAnalyzer
         {
             foreach (var em in ag.Emits.Where(e => roleTaskNamesSet.Contains(e.MsgType)))
                 diags.Add(new StaticDiagnostic("ERROR", "AORG033",
-                    $"Agent '{ag.Name}' cannot emit role_task '{em.MsgType}'; role_task responses are reserved for role principals."));
+                    $"Agent '{ag.Name}' cannot emit task '{em.MsgType}'; task responses are reserved for role principals."));
         }
         foreach (var actor in spec.Actors)
         {
@@ -186,7 +186,7 @@ public static class StaticAnalyzer
             {
                 foreach (var em in FlattenStmts(h.Body).OfType<EmitStmt>().Where(e => roleTaskNamesSet.Contains(e.MsgType)))
                     diags.Add(new StaticDiagnostic("ERROR", "AORG033",
-                        $"Actor '{actor.Name}' cannot emit role_task '{em.MsgType}'; use `assign {em.MsgType}(...) -> {{Role}}`."));
+                        $"Actor '{actor.Name}' cannot emit task '{em.MsgType}'; use `assign {em.MsgType}(...) -> {{Role}}`."));
             }
         }
         foreach (var learn in spec.LearnLoops)
@@ -359,7 +359,7 @@ public static class StaticAnalyzer
                         $"stateless actor '{actor.Name}' cannot declare mutable 'state' fields."));
                 if (actor.KeyBy is not null)
                     diags.Add(new StaticDiagnostic("ERROR", "AORG026",
-                        $"stateless actor '{actor.Name}' cannot declare 'keyed_by' (stateless workers have no keyed entity identity)."));
+                        $"stateless actor '{actor.Name}' cannot declare an actor key (stateless workers have no keyed entity identity)."));
                 if (timerHandlers.Count > 0)
                     diags.Add(new StaticDiagnostic("ERROR", "AORG026",
                         $"stateless actor '{actor.Name}' cannot declare 'on timer' handlers."));

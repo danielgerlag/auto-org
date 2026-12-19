@@ -82,7 +82,7 @@ public static class TemporalBindings
                         fields.Add(actor.KeyBy!);
                 return fields;
             }
-            error($"unknown or ambiguous message or role_task '{name}'.");
+            error($"unknown or ambiguous message or task '{name}'.");
             return null;
         }
 

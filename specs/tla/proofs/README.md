@@ -88,7 +88,7 @@ The rule is in `src/core/AutoOrg.Verify/Induction/CorrelationKeyProver.cs`. The 
 
 Part 2 proves the ghost-state abstraction. `AggUpdate`: for any measure additive over disjoint finite sets, a turn at `k` changes key `k`'s aggregate by exactly `- Delta(C) + Delta(E)` and leaves every other key's aggregate unchanged. `CountIsAdditive`: `Cardinality` (`in_flight(M)`) is such a measure. `in_flight(M.f)` is a sum of an `Int` field, which is additive (`MuAdditive`).
 
-What stays trusted is the mapping from runtime steps to `BoundTurn`, `Discard` and stutters. The C# checks it as fragment conditions: every handler of a tracked message on a bound actor accepts only bound actors; every tracked emit to a bound actor carries the sender's key in the receiver's `keyed_by` field on every path (solver-checked) and has an authorized route; untracked deliveries consume nothing tracked. Transport is assumed reliable and exactly-once per logical envelope, as for conservation.
+What stays trusted is the mapping from runtime steps to `BoundTurn`, `Discard` and stutters. The C# checks it as fragment conditions: every handler of a tracked message on a bound actor accepts only bound actors; every tracked emit to a bound actor carries the sender's key in the receiver's key field on every path (solver-checked) and has an authorized route; untracked deliveries consume nothing tracked. Transport is assumed reliable and exactly-once per logical envelope, as for conservation.
 
 ### Circular assume/guarantee contracts
 

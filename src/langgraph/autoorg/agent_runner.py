@@ -667,7 +667,7 @@ class LangGraphAgentRunner:
         return [{"type": text_type, "text": combined_text}] + binary_blocks
 
     def enter_ingress_thread_wait(self, admission: Any, agent_ir: dict[str, Any], envelope: dict[str, Any], corr_id: str) -> Any:
-        """Reserve a public ingress root's place in a `thread_by` agent's thread-lock queue before any budget or model
+        """Reserve a public ingress root's place in a threaded agent's thread-lock queue before any budget or model
         work, so a saturated thread is shed with `429` without side effects. Released once the thread lock is held."""
         thread_key = self._thread_key(agent_ir, envelope["payload"], corr_id)
         if thread_key is None:
@@ -998,7 +998,7 @@ class LangGraphAgentRunner:
             + ("\nSHARED ORGANIZATIONAL MEMORY:\n" + "\n\n".join(shared_lines) if shared_lines else "")
         )
 
-        # 3. Load or create persistent thread history if `thread_by(...)` is declared
+        # 3. Load or create persistent thread history if `agent Name[field]` is declared
         thread_key = self._thread_key(agent_ir, payload, corr_id)
         prior_history: list[dict[str, Any]] = []
         thread_note = "fresh"

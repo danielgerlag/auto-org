@@ -24,29 +24,26 @@ Connects an `auto-org` organization to a **real GitHub repository** (`--repo own
 ### 1. Declared Once in `github-factory.aorg`
 
 ```aorg
-tool GitWorkspace {
-  effect: sandboxed_mutating
-  op list_files() -> Str
-  op read_file(path: Str) -> Str
-  op write_file(path: Str, content: Str) -> Str
-  op git_diff() -> Str
-  op compute_diff_hash() -> Hash
+sandboxed tool GitWorkspace {
+  list_files() -> Str
+  read_file(path: Str) -> Str
+  write_file(path: Str, content: Str) -> Str
+  git_diff() -> Str
+  compute_diff_hash() -> Hash
 }
 
-tool TestRunner {
-  effect: sandboxed_mutating
-  op run_tests(diff_hash: Hash) -> Str
+sandboxed tool TestRunner {
+  run_tests(diff_hash: Hash) -> Str
 }
 
-tool GitHubApi {
-  effect: external_irreversible
-  op label_and_comment(issue_number: Int, label: Str, comment: Str) -> Str
-  op push_branch_and_open_pr(issue_number: Int, branch: Str, title: Str, body: Str, diff_hash: Hash) -> Str
+irreversible tool GitHubApi {
+  label_and_comment(issue_number: Int, label: Str, comment: Str) -> Str
+  push_branch_and_open_pr(issue_number: Int, branch: Str, title: Str, body: Str, diff_hash: Hash) -> Str
 }
 
 // Capability attenuation & security policy enforced identically on BOTH runtimes:
-agent BugFixerAgent       { tools: [GitWorkspace] }                                // full sandbox R/W
-agent ReviewerAgent       { tools: [GitWorkspace(read_file, git_diff, compute_diff_hash)] } // read-only!
+agent BugFixerAgent       { tools GitWorkspace }                                // full sandbox R/W
+agent ReviewerAgent       { tools GitWorkspace(read_file, git_diff, compute_diff_hash) } // read-only!
 policy GitHubSafetyPolicy { deny agent(*) -> tool(GitHubApi) }                     // actors only!
 ```
 

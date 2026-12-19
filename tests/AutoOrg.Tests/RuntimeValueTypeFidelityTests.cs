@@ -9,11 +9,11 @@ namespace AutoOrg.Tests;
 public sealed class RuntimeValueTypeFidelityTests
 {
     private const string Src = """
-        org TypeFidelity version "0.1.0" {
+        org TypeFidelity version "0.1.0"
           msg Seed(id: Id, note: Str, tags: Set<Str>, amount: Float)
           msg Relay(id: Id, note: Str, tags: Set<Str>, amount: Float)
 
-          actor Source keyed_by(id: Id) {
+          actor Source[id: Id] {
             state { sent: Int = 0 }
             on s: Seed from Client {
               sent = sent + 1
@@ -21,7 +21,7 @@ public sealed class RuntimeValueTypeFidelityTests
             }
           }
 
-          actor Sink keyed_by(id: Id) {
+          actor Sink[id: Id] {
             state {
               tags: Set<Str> = {}
               notes: Set<Str> = {}
@@ -36,7 +36,6 @@ public sealed class RuntimeValueTypeFidelityTests
               total = r.amount + r.amount + total
             }
           }
-        }
         """;
 
     private static OrgFabricEngine NewEngine(string? actorsDir = null)
@@ -111,17 +110,16 @@ public sealed class RuntimeValueTypeFidelityTests
         => Assert.IsType(expected, OrgValueTypes.FromJson(json, type));
 
     private const string ForwarderSrc = """
-        org IntBoundary version "0.1.0" {
+        org IntBoundary version "0.1.0"
           msg In(id: Id, n: Int)
           msg Out(id: Id, n: Int)
-          actor Fwd keyed_by(id: Id) {
+          actor Fwd[id: Id] {
             state { seen: Int = 0 }
             on m: In from Client {
               seen = m.n
               emit Out(m.id, m.n) -> External
             }
           }
-        }
         """;
 
     [Theory]
@@ -173,17 +171,16 @@ public sealed class RuntimeValueTypeFidelityTests
     public async Task ExternalOutputs_CoerceDeclaredFieldTypes()
     {
         const string src = """
-            org ExtCoerce version "0.1.0" {
+            org ExtCoerce version "0.1.0"
               msg In(id: Id, count: Int)
               msg Out(id: Id, amount: Float, tags: Set<Str>)
-              actor Worker keyed_by(id: Id) {
+              actor Worker[id: Id] {
                 state { sent: Int = 0 }
                 on m: In from Client {
                   sent = sent + 1
                   emit Out(m.id, m.count + 1, {"a"}) -> External
                 }
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
@@ -224,15 +221,14 @@ public sealed class RuntimeValueTypeFidelityTests
     public async Task ExternAndTool_OutOfRangeIntResults_FailTurnAsContractViolation(object badReturn)
     {
         const string src = """
-            org ReturnCheck version "0.1.0" {
+            org ReturnCheck version "0.1.0"
               msg RunExtern(id: Id)
               msg RunTool(id: Id)
-              extern fn calc(x: Int) -> Int
-              tool CalcTool {
-                effect: read_only
-                op compute(x: Int) -> Int
+              extern calc(x: Int) -> Int
+              readonly tool CalcTool {
+                compute(x: Int) -> Int
               }
-              actor Worker keyed_by(id: Id) {
+              actor Worker[id: Id] {
                 state { last: Int = 0 }
                 on m: RunExtern from Client {
                   let r = extern calc(1)
@@ -243,7 +239,6 @@ public sealed class RuntimeValueTypeFidelityTests
                   last = r
                 }
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
@@ -270,15 +265,14 @@ public sealed class RuntimeValueTypeFidelityTests
     public async Task ExternAndTool_InRangeIntegralResults_CoerceToInt32()
     {
         const string src = """
-            org ReturnCoerce version "0.1.0" {
+            org ReturnCoerce version "0.1.0"
               msg RunExtern(id: Id)
               msg RunTool(id: Id)
-              extern fn calc(x: Int) -> Int
-              tool CalcTool {
-                effect: read_only
-                op compute(x: Int) -> Int
+              extern calc(x: Int) -> Int
+              readonly tool CalcTool {
+                compute(x: Int) -> Int
               }
-              actor Worker keyed_by(id: Id) {
+              actor Worker[id: Id] {
                 state { total: Int = 0 }
                 on m: RunExtern from Client {
                   let r = extern calc(1)
@@ -289,7 +283,6 @@ public sealed class RuntimeValueTypeFidelityTests
                   total = total + r
                 }
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
@@ -310,10 +303,10 @@ public sealed class RuntimeValueTypeFidelityTests
     public async Task StashedEnvelope_WithOutOfRangeInt_FailsReplayAndRemainsPending()
     {
         const string src = """
-            org InvalidStash version "0.1.0" {
+            org InvalidStash version "0.1.0"
               msg Unlock(id: Id)
               msg Work(id: Id, n: Int)
-              actor Gate keyed_by(id: Id) {
+              actor Gate[id: Id] {
                 state {
                   unlocked: Bool = false
                   replayed: Bool = false
@@ -326,7 +319,6 @@ public sealed class RuntimeValueTypeFidelityTests
                   replayed = w.n > 0
                 }
               }
-            }
             """;
         var dir = Path.Combine(Path.GetTempPath(), $"aorg-invalid-stash-{Guid.NewGuid():N}");
         Directory.CreateDirectory(dir);
@@ -369,10 +361,10 @@ public sealed class RuntimeValueTypeFidelityTests
     public async Task StashedEnvelope_RecoveredOnNonOwnerPod_ReplaysOnOwnerBeforeAcknowledgement()
     {
         const string src = """
-            org StashCluster version "0.1.0" {
+            org StashCluster version "0.1.0"
               msg Unlock(id: Id)
               msg Work(id: Id, n: Int)
-              actor Gate keyed_by(id: Id) {
+              actor Gate[id: Id] {
                 state {
                   unlocked: Bool = false
                   replayed: Bool = false
@@ -385,7 +377,6 @@ public sealed class RuntimeValueTypeFidelityTests
                   replayed = w.n > 0
                 }
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var bundle = OrgBundle.Build(spec, src);

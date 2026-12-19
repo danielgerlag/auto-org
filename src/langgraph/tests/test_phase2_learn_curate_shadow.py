@@ -9,33 +9,32 @@ from autoorg import AutoOrgLangGraphEngine, optimize_tunables
 
 
 SPEC_WITH_LEARN_AND_CURATE = """
-org PyPlasticityOrg version "1.2.0" {
+org PyPlasticityOrg version "1.2.0"
   msg ReviewReq(req_id: Id, score: Float)
   msg CurateReq(req_id: Id, note: Str)
   msg VerdictOut(req_id: Id, verdict: Str)
 
-  tool ActionApi {
-    effect: external_irreversible
-    op commit_auto(req_id: Id) -> Str
+  irreversible tool ActionApi {
+    commit_auto(req_id: Id) -> Str
   }
 
-  memory Playbook : kv { classification: Internal }
-  memory_group OpsGroup { Playbook: read | propose | curate }
+  memory Playbook: kv Internal
+  group OpsGroup { Playbook: read | propose | curate }
 
-  decision RiskGate(score: Float) -> Str by table(first) {
-    when score >= tunable(0.80, 0.40..0.90) => "Escalate"
-    when true                               => "Auto"
+  decision RiskGate(score: Float) -> Str first {
+    score >= tunable(0.80, 0.40..0.90) => "Escalate"
+    else                               => "Auto"
   }
 
-  role OpsLead { sla: 2h on_timeout -> expire }
+  role OpsLead sla 2h timeout expire
 
-  actor GateActor keyed_by(req_id: Id) {
-    memory_groups: [OpsGroup]
+  actor GateActor[req_id: Id] {
+    memory OpsGroup
     state { done: Bool = false }
 
     on r: ReviewReq from Client {
       require !done
-      let v = decide RiskGate(r.score)
+      let v = RiskGate(r.score)
       done = true
       if v == "Auto" {
         call ActionApi.commit_auto(req_id)
@@ -57,11 +56,10 @@ org PyPlasticityOrg version "1.2.0" {
   }
 
   verify SafetyProof {
-    bounds { Id: {"R1"} score: {0.2, 0.95} MaxMailboxes: {2} MaxAgentSteps: {1} }
-    world_emit Client : ReviewReq -> GateActor
-    invariant AlwaysFinishes: always forall g in GateActor: (g.done || !g.done)
+    bounds { Id: {"R1"} score: {0.2, 0.95} max_mailboxes: 2 max_agent_steps: 1 }
+    input Client: ReviewReq -> GateActor
+    invariant AlwaysFinishes: forall g in GateActor: (g.done || !g.done)
   }
-}
 """
 
 REPO_ROOT = Path(__file__).resolve().parents[3]

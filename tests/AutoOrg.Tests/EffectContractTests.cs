@@ -72,14 +72,13 @@ public sealed class EffectContractTests
     }
 
     private const string Source = """
-        org Payments {
+        org Payments
           msg Start(id: Id, amount: Int)
-          tool Pay {
-            effect: external_irreversible
-            op send(id: Id, amount: Int) -> Str
-            op cancel(id: Id) -> Str
+          irreversible tool Pay {
+            send(id: Id, amount: Int) -> Str
+            cancel(id: Id) -> Str
           }
-          actor Gate keyed_by(id: Id) {
+          actor Gate[id: Id] {
             state { total: Int = 0 }
             on m: Start from Client {
               call Pay.send(id, m.amount)
@@ -87,12 +86,13 @@ public sealed class EffectContractTests
             }
           }
           verify V {
-            bounds { Id: {"A"} amount: {40} MaxWorldInputsPerKey: {1} }
-            world_emit Client : Start -> Gate
-            effect Matches: always on Pay.send(id, amount) from Gate: amount == state.total
-            effect Once: at_most_once on Pay.send(id, amount) from Gate by id
+            bounds { Id: {"A"} amount: {40} max_world_inputs_per_key: 1 }
+            input Client: Start -> Gate
+            effect Pay.send from Gate {
+              invariant Matches: amount == state.total
+              at_most_once Once by id
+            }
           }
-        }
         """;
 
     [Fact]
@@ -102,7 +102,7 @@ public sealed class EffectContractTests
         var uncovered = ProofCertifier.Certify(AorgParser.Parse(src.Replace("total = m.amount",
             "if m.amount < 0 { call Pay.cancel(id) } total = m.amount")));
         Assert.Contains(uncovered.Failures, f => f.Contains("Pay.cancel"));
-        var spec = AorgParser.Parse(src.Replace("op cancel(id: Id) -> Str", ""));
+        var spec = AorgParser.Parse(src.Replace("cancel(id: Id) -> Str", ""));
         var result = ProofCertifier.Certify(spec);
         Assert.True(result.Passed, string.Join("; ", result.Failures));
         var cert = result.Certificate!;
@@ -114,14 +114,14 @@ public sealed class EffectContractTests
     }
 
     [Theory]
-    [InlineData(true, "approved_by(Manager, ticket_id, amount_usd)")]
-    [InlineData(false, "approved_by(Manager, ticket_id, amount_usd)")]
-    [InlineData(false, "true || approved_by(Manager, ticket_id, amount_usd)")]
-    [InlineData(false, "!(false || !approved_by(Manager, ticket_id, amount_usd))")]
+    [InlineData(true, "approved_by(Manager)")]
+    [InlineData(false, "approved_by(Manager)")]
+    [InlineData(false, "true || approved_by(Manager)")]
+    [InlineData(false, "!(false || !approved_by(Manager))")]
     public void AssuranceRejectsUnboundedApprovalHistoryEvenAlongsideBfs(bool validated, string guard)
     {
         var source = Desk.Replace("verify SupportGuarantees", "assurance P { require protected irreversible_effects } verify SupportGuarantees")
-            .Replace("approved_by(Manager, ticket_id, amount_usd)", $"({guard})");
+            .Replace("approved_by(Manager)", $"({guard})");
         var spec = AorgParser.Parse(source);
         var baseline = ProofCertifier.Certify(spec);
         Assert.True(baseline.Passed, string.Join("; ", baseline.Failures));
@@ -137,18 +137,18 @@ public sealed class EffectContractTests
     }
 
     [Theory]
-    [InlineData("effect Matches:", "effect Once:")]
+    [InlineData("invariant Matches:", "invariant Once:")]
     [InlineData("verify V {", "verify V {} verify V {")]
-    [InlineData("from Gate:", "from Typo:")]
-    [InlineData("Pay.send(id, amount)", "Pay.sned(id, amount)")]
-    [InlineData("Pay.send(id, amount)", "Pay.send(amount, id)")]
+    [InlineData("from Gate {", "from Typo {")]
+    [InlineData("effect Pay.send", "effect Pay.sned")]
+    [InlineData("send(id: Id, amount: Int)", "send(id: Id, total: Int)")]
     [InlineData("by id", "by amount")]
     [InlineData("by id", "by typo")]
-    [InlineData("external_irreversible", "read_only")]
+    [InlineData("irreversible tool", "readonly tool")]
     [InlineData("amount == state.total", "true || amount == state.totla")]
-    [InlineData("amount == state.total", "true || approved_by(Nobody, id, amount)")]
+    [InlineData("amount == state.total", "true || approved_by(Nobody)")]
     [InlineData("amount == state.total", "amount == bad")]
-    [InlineData("verify V {", "actor Other keyed_by(id: Id) { on m: Start from Client { if false { call Pay.send(id, 1) } } } verify V {")]
+    [InlineData("verify V {", "actor Other[id: Id] { on m: Start from Client { if false { call Pay.send(id, 1) } } } verify V {")]
     public void BadEffectsNeverReachExploration(string before, string after)
     {
         var spec = AorgParser.Parse(Source.Replace(before, after));
@@ -177,7 +177,7 @@ public sealed class EffectContractTests
         Assert.NotEqual(cert.AbstractionSha256, OrgBundle.ComputeAbstractionSha256(changed));
         Assert.NotEqual(cert.IrSha256, OrgBundle.ComputeIrSha256(changed));
 
-        var idle = AorgParser.Parse(Source.Replace("world_emit Client : Start -> Gate", ""));
+        var idle = AorgParser.Parse(Source.Replace("input Client: Start -> Gate", ""));
         var empty = Assert.IsType<ProofCertificate>(ProofCertifier.Certify(idle).Certificate);
         Assert.Equal(ProofTiers.DevBfs, empty.Tier);
         Assert.Contains("V.Once", empty.Coverage.VacuousProperties);
@@ -195,7 +195,7 @@ public sealed class EffectContractTests
         {
             File.WriteAllText(Path.Combine(dir.FullName, "payments.aorg"), Source);
             var parent = Path.Combine(dir.FullName, "parent.aorg");
-            File.WriteAllText(parent, """org Parent { domain Payments from "./payments.aorg" {} }""");
+            File.WriteAllText(parent, """org Parent domain Payments from "./payments.aorg" {}""");
             Assert.Contains("cannot import effect contracts", Assert.Throws<FormatException>(() => AorgParser.ParseFile(parent)).Message);
         }
         finally { dir.Delete(recursive: true); }
@@ -218,7 +218,7 @@ public sealed class EffectContractTests
     {
         var spec = AorgParser.Parse(Source.Replace("total: Int = 0", "total: Int = 2147483647")
             .Replace("amount == state.total", "state.total + 1 > 0")
-            .Replace("bounds {", "bounds { AutoDomains: {false}"));
+            .Replace("bounds {", "bounds { auto_domains: false"));
         var report = MutationTester.Run(spec, new MutationOptions(Operators: new HashSet<string> { SpecMutator.DropAssign }));
         Assert.True(report.BaselinePassed, report.BaselineFailure);
         Assert.Equal("inconclusive", Assert.Single(report.Outcomes).Status);
@@ -283,11 +283,11 @@ public sealed class EffectContractTests
     }
 
     [Fact]
-    public void ApprovalReferenceMustCoverEveryArgumentEvenInDeadCode()
+    public void ApprovalReferenceMustNameARoleEvenInDeadCode()
     {
-        foreach (var clause in new[] { "Manager", "Manger, ticket_id, amount_usd", "Manager, amount_usd, ticket_id", "Manager, ticket_id, 40" })
+        foreach (var clause in new[] { "Manger", "ticket_id", "amount_usd", "40" })
         {
-            var spec = AorgParser.Parse(Desk.Replace("approved_by(Manager, ticket_id, amount_usd)", $"true || approved_by({clause})"));
+            var spec = AorgParser.Parse(Desk.Replace("approved_by(Manager)", $"true || approved_by({clause})"));
             Assert.Contains(ProofReferenceBinder.Analyze(spec), e => e.Diagnostic.Code == "AORG030" && e.Diagnostic.Message.Contains("approved_by"));
         }
     }

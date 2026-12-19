@@ -12,10 +12,10 @@ The goal is straightforward: define an autonomous organization, including its Sy
 ## Shipped: v1.0 foundation (Done)
 
 - **Language and compiler (`src/core/AutoOrg.Core`).** `.aorg` parser, AST, `StaticAnalyzer`, proof-carrying `OrgBundle`, and the Sans-I/O two-phase `OrgStepKernel` (`envelope_id` dedup, `stash_until`, `ensures` rollback, and post-commit idempotent outbox).
-- **Three cognitive tiers.** System-1 `judge` (`noul`, `choice`, `score`, `box`), pure `decision` (`table`, `utility`, `protocol(daci)`) with continuous `tunable` bounds, and capability-jailed `agent`s with `thread_by`.
+- **Three cognitive tiers.** System-1 `judge` (`noul`, `choice`, `score`, `box`), pure `decision` (`first`, `unique`, `collect`, `utility`, `protocol(daci)`) with continuous `tunable` bounds, and capability-jailed agents with optional thread keys (`agent Chat[session_id]`).
 - **Formal verification.** Exhaustive BFS model checker with demonic agents, `DecisionIntervalProver`, `.tla` and `.cfg` emission, cross-runtime golden conformance, and Python Z3 SMT proofs.
 - **Dual runtime parity (`src/maf/` and `src/langgraph/`).** Live execution on Microsoft Agent Framework, Foundry, and Orleans (.NET 10) and on LangGraph (Python 3.12), sharing the same `OrgBundle` and TOML bindings.
-- **Concrete memory and tooling.** `private_memory`, overlapping `memory_group`s, `propose` quarantine, `Restricted` taint walls, the `aorg` CLI, the real-time SVG visualizer, the VS Code extension, a progressive learning curve (`01` to `06`), and 4 dual MAF and LangGraph examples.
+- **Concrete memory and tooling.** `private_memory`, overlapping `group`s, `propose` quarantine, `Restricted` taint walls, the `aorg` CLI, the real-time SVG visualizer, the VS Code extension, a progressive learning curve (`01` to `06`), and 4 dual MAF and LangGraph examples.
 
 ---
 
@@ -42,7 +42,7 @@ The goal is straightforward: define an autonomous organization, including its Sy
 - **Multi-file modules and assume-guarantee proofs.** Split whole-company orgs into `domain <Name> from "./path.aorg"` modules checked by `AORG023`/`AORG024` and verified compositionally by `CompositionalVerifier`.
 - **CI formal verification and world simulation.** `aorg verify --backend bfs|tlc|apalache|z3` plus deterministic Monte Carlo `world` simulations (`aorg simulate` and `autoorg.simulate_world`) for latency, SLA, cost, and human-queue forecasting.
 - **Zero-downtime bundle migration.** Declarative `migrate from "<version>"` rules (`AORG025`), `MIGRATION_SAFE` classification in `aorg diff`, and `MigrateInPlace` / `DrainInFlight` upgrades in MAF, Orleans, and LangGraph, certified in TCK Suite 10.
-- **Formally verified cost and token budgets.** First-class `budget` blocks checked by `AORG022`, verified formally via `always correlation_cost <= ...`, and enforced by `CorrelationBudgetTracker` in `.NET` and `Python`. See [Enterprise-scale verification and composition](/enterprise-scale).
+- **Formally verified cost and token budgets.** First-class `budget` blocks checked by `AORG022`, verified formally via `correlation_cost <= ...`, and enforced by `CorrelationBudgetTracker` in `.NET` and `Python`. See [Enterprise-scale verification and composition](/enterprise-scale).
 - **Horizontal clustering, `git_memory_graph`, and runtime protocol TLA+ proofs.** Multi-node Rendezvous `OrgClusterRouter`, distributed Postgres `pg_advisory_lock` + `SIGKILL`-safe outbox recovery, AKS + Microsoft Orleans 10.4.2 chaos-verified hosting, native `git_memory_graph` memory backend with GitHub remote sync, and 7 TLC-verified runtime protocol specs (`specs/tla/`).
 
 ---
@@ -61,7 +61,7 @@ Immutable single-org server (`src/maf/AutoOrg.Server`) configured statically at 
   - `rendezvous`: Kubernetes Headless DNS + `OrgClusterRouter` + `PostgresActorStateStore` (`pg_advisory_lock` + `LoadOneAsync`) + 2-second autonomous stale-outbox reaper.
   - `orleans`: Native Microsoft Orleans 10.4.2 silo mesh with configurable `"AutoOrgStore"` persistence (Azure Table, Cosmos DB, ADO.NET/Postgres), tuned Kubernetes membership probes, and durable `IRemindable` human SLA timers.
 - **Built-in ingress, egress, and human gates.** HTTP ingress (`POST /v1/ingress/{target}/{msgType}`), HMAC-signed webhook egress, and built-in Approval Inbox REST/UI + Teams/Slack webhook notifications with Entra ID role checks. Declarative `[ingress]` webhook endpoints and queue consumers (Azure Service Bus / Kafka) are planned, not implemented.
-- **No-code `extern fn` bindings (HTTP).** Bind `.aorg` `extern fn` declarations to external HTTP endpoints (`[externs.<name>] backend = "http"`) while keeping runtime `ensures` postcondition rollback intact.
+- **No-code `extern` bindings (HTTP).** Bind `.aorg` `extern` declarations to external HTTP endpoints (`[externs.<name>] backend = "http"`) while keeping runtime `ensures` postcondition rollback intact.
 
 ### Phase 4B: Control-plane / API mode (Done)
 
@@ -72,9 +72,9 @@ Shared horizontally scalable server (`--mode api`) that hosts and manages multip
   - Control plane (isolated to `--admin-port` when set): `GET /v1/orgs`, `POST /v1/orgs/{orgId}/deploy`, `POST /v1/orgs/{orgId}/diff`, `POST /v1/orgs/{orgId}/upgrade` (`migrate_in_place` or `drain_in_flight`), `POST /v1/orgs/{orgId}/pause|resume`, `DELETE /v1/orgs/{orgId}`.
   - Data plane: `POST /v1/orgs/{orgId}/ingress/{target}/{msgType}`, `POST /internal/orgs/{orgId}/deliver`, `GET /v1/orgs/{orgId}/state*`, `/memories/*`, `/flights`, `/approvals/*`, and cross-org `GET /v1/approvals/pending`.
 - **Cluster-wide multi-org isolation and live upgrade fan-out.** `NamespacedActorStateStore` prefixes all actor keys, directories, `pg_advisory_lock` keys, and Rendezvous consistent-hash keys by `{orgId}::`. Propagates deploy/upgrade/pause/delete events across pods via Postgres `LISTEN/NOTIFY` + 5-second background reconciliation + pre-turn `generation` fencing, exhaustively proved in `specs/tla/MultiOrgControlPlane.tla`.
-- **Sandboxed WASM `extern fn` execution (`WasmExternDispatcher.cs`).** `[externs.<name>] backend = "wasm"` executes deterministic WebAssembly modules in a zero-capability, fuel-limited `Wasmtime` sandbox while preserving `.aorg` `ensures` rollback.
+- **Sandboxed WASM `extern` execution (`WasmExternDispatcher.cs`).** `[externs.<name>] backend = "wasm"` executes deterministic WebAssembly modules in a zero-capability, fuel-limited `Wasmtime` sandbox while preserving `.aorg` `ensures` rollback.
 - **Multi-org Visualizer UI & admin-port isolation.** Embedded `/ui` multi-org dashboard with live org selector, status/generation view, and cross-org Approval Inbox, isolated on `--admin-port` alongside Bearer/OIDC JWT auth.
-- **Distributed budget and `thread_by` hardening.** `PostgresDistributedBudgetLedger` (`autoorg_budget_ledger` + `autoorg_budget_reservations` `SELECT ... FOR UPDATE`, matching `specs/tla/DistributedBudget.tla`) and `IAgentThreadStore.AcquireDistributedLockAsync` (`pg_advisory_lock` on `autoorg:thread:<agent>:<key>`, matching `specs/tla/ThreadAndQuarantine.tla`).
+- **Distributed budget and `[thread_field]` hardening.** `PostgresDistributedBudgetLedger` (`autoorg_budget_ledger` + `autoorg_budget_reservations` `SELECT ... FOR UPDATE`, matching `specs/tla/DistributedBudget.tla`) and `IAgentThreadStore.AcquireDistributedLockAsync` (`pg_advisory_lock` on `autoorg:thread:<agent>:<key>`, matching `specs/tla/ThreadAndQuarantine.tla`).
 
 ### Phase 4C: Durable ingress inbox (Done)
 

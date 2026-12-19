@@ -64,7 +64,7 @@ python3.12 -m venv .venv
 Register every `tool` declared in `.aorg` as a callable `(op: str, ctx: dict, args: dict) -> Any`:
 
 - `op`: exact operation name from `.aorg` (for example, `"issue_refund"`)
-- `ctx`: `{"correlation_id": ..., "caller_principal": ..., "idempotency_key": ...}`. For `external_irreversible` tools flushed from the post-commit outbox, `PythonOrgStepKernel` generates `ctx["idempotency_key"]` deterministically.
+- `ctx`: `{"correlation_id": ..., "caller_principal": ..., "idempotency_key": ...}`. For `irreversible` tools flushed from the post-commit outbox, `PythonOrgStepKernel` generates `ctx["idempotency_key"]` deterministically.
 - `args`: typed dict matching the `.aorg` operation parameters.
 
 ```python
@@ -199,7 +199,7 @@ triage_notes = engine.memory.read_private("TriageAgent", "TriageAgent", "triage_
 quarantined  = engine.memory.peek_staged("IncidentKnowledge")
 audit_valid  = engine.memory.get_shared_backend("IncidentAuditLog").verify_hash_chain()
 
-# Persisted conversation thread keys (`agent X thread_by(...)`)
+# Persisted conversation thread keys (`agent Chat[session_id]`)
 thread_keys = engine.threads.list_keys("ChatAgent")
 
 # Structured flight log (every JUDGE_EVAL, AGENT_RUN, ACTOR_TURN, OUTBOX_IRREVERSIBLE_CALL)
@@ -237,7 +237,7 @@ protocol = "responses"
 > **Capability jailing and formal guarantees.** `deepagents_driver.py` locks down `create_deep_agent(...)` so `.aorg`'s verified invariants hold:
 > - Uses an ephemeral in-memory `StateBackend()` and denies host filesystem reads and writes (`FilesystemPermission(..., mode="deny")`) unless opted in via `allow_builtin_tools`.
 > - Filters the model's visible tool list in `AgentMiddleware.wrap_model_call` and re-checks every call in `wrap_tool_call`, exposing only the agent's `.aorg`-bound tools, typed `emit_*` routes, and `allow_builtin_tools`.
-> - Enforces `.aorg` `max_turns` and `max_tokens` inside `wrap_model_call`, escalating deterministically to `escalates_to` on exhaustion.
+> - Enforces `.aorg` `turns` and `tokens` inside `wrap_model_call`, notifying the role named by `escalates` on exhaustion.
 > - Injects `.aorg`'s `aorg.lock`-pinned `SKILL.md` skills and scoped memories into `system_prompt`.
 
 For Bedrock on the normal LangGraph loop, set `provider = "bedrock"` and `protocol = "converse"` instead of `deepagents`. Judges use `mode = "constrained_token"`. Install `autoorg-langgraph[bedrock]` and see [Amazon Bedrock](/bedrock) for region, credential chain, and IAM.
@@ -313,8 +313,8 @@ server.start()
 
 ### How AI agents move across pods
 
-- **Stateless agents** (no `thread_by`) execute on whichever pod dispatches the turn, sharing `[memories.*]` through Postgres, Cosmos DB, Foundry, or `git_memory_graph`.
-- **Stateful agents (`thread_by(key_field)`)** persist conversation history externally via `[threads]` (`postgres`, `azure_table`, or `cosmos`), so subsequent turns transparently resume on whichever pod handles them.
+- **Stateless agents** (no `[thread_field]`) execute on whichever pod dispatches the turn, sharing `[memories.*]` through Postgres, Cosmos DB, Foundry, or `git_memory_graph`.
+- **Stateful agents (`[key_field]`)** persist conversation history externally via `[threads]` (`postgres`, `azure_table`, or `cosmos`), so subsequent turns transparently resume on whichever pod handles them.
 - **Concurrent same-key turns:** Agents run on the calling pod. The PostgreSQL thread store serializes each `(AgentName, threadKey)` across pods and [fences writes](./persistence.md) on the lock session. For stores without distributed coordination, route each thread to a single writer.
 
 ## 9. Attach Mission Control UI

@@ -356,7 +356,7 @@ public static class AutoOrgVisualizerHost
             var activeSpec = options.Engine.ActiveBundle.Spec;
             var taskDecl = activeSpec.RoleTaskDecls.FirstOrDefault(t => t.Name == pending.TaskName);
             if (taskDecl is null)
-                return Results.Json(new { resolved = false, error = $"Unknown role_task '{pending.TaskName}'." }, statusCode: 400);
+                return Results.Json(new { resolved = false, error = $"Unknown task '{pending.TaskName}'." }, statusCode: 400);
             if (!RoleTaskCodec.TryValidateResponse(activeSpec, taskDecl, respDict, out var coerced, out var verr))
                 return Results.Json(new { resolved = false, error = verr }, statusCode: 400);
             respDict = coerced;

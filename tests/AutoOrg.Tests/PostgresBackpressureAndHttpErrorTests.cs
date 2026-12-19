@@ -243,13 +243,12 @@ public class PostgresBackpressureAndHttpErrorTests
     public async Task InboxHttp_PostAdmissionWaitFailure_Returns202WithReceipt_Not500()
     {
         var spec = AorgParser.Parse("""
-            org EchoOrg version "1.0.0" {
+            org EchoOrg version "1.0.0"
               msg Ping(run_id: Id)
-              actor Echo keyed_by(run_id: Id) {
+              actor Echo[run_id: Id] {
                 state { n: Int = 0 }
                 on p: Ping from Client { n = n + 1 }
               }
-            }
             """);
         var bundle = OrgBundle.Build(spec, "", new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
         var emptyConfig = new OrgRuntimeConfig(
@@ -320,32 +319,28 @@ public class PostgresBackpressureAndHttpErrorTests
     private static async Task AssertPostgresAcceptedCascadeAsync(bool recover)
     {
         const string src = """
-            org PostgresCascadeOrg version "1.0.0" {
+            org PostgresCascadeOrg version "1.0.0"
               msg Ticket(run_id: Id)
               msg Draft(run_id: Id)
-              role SupportLead { sla: 1h on_timeout -> expire }
-              actor TriageDesk keyed_by(run_id: Id) {
+              role SupportLead sla 1h timeout expire
+              actor TriageDesk[run_id: Id] {
                 state { routed: Bool = false }
                 on t: Ticket from Client {
                   routed = true
                   emit Ticket(t.run_id) -> SupportAgent
                 }
               }
-              agent SupportAgent thread_by(run_id) {
-                harness { model: tier("support"), max_turns: 3 }
-                memory_groups: []
-                tools: []
-                decisions: []
-                receives: [Ticket]
-                emits: [Draft -> ResolutionGate]
-                escalates_to: SupportLead
-                directive: "Draft a reply"
+              agent SupportAgent[run_id] {
+                model "support" turns 3
+                receives Ticket
+                emits Draft -> ResolutionGate
+                escalates SupportLead
+                "Draft a reply"
               }
-              actor ResolutionGate keyed_by(run_id: Id) {
+              actor ResolutionGate[run_id: Id] {
                 state { drafted: Bool = false }
                 on d: Draft from SupportAgent { drafted = true }
               }
-            }
             """;
         var run = Guid.NewGuid().ToString("N");
         var connection = Environment.GetEnvironmentVariable("AUTOORG_PERSISTENCE_POSTGRES")
@@ -455,14 +450,13 @@ public class PostgresBackpressureAndHttpErrorTests
         security.UseListenerBind("127.0.0.1");
 
         var spec = AorgParser.Parse("""
-            org TestOrg version "1.0.0" {
-              role FinanceLead { sla: 1h on_timeout -> expire }
-              role_task Approve() { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-              actor Gate keyed_by(run_id: Id) {
+            org TestOrg version "1.0.0"
+              role FinanceLead sla 1h timeout expire
+              task Approve() { prompt "Approve?" response { approved: Bool } authorizes when approved }
+              actor Gate[run_id: Id] {
                 state { done: Bool = false }
                 on r: Approve from FinanceLead { done = r.approved }
               }
-            }
             """);
         var approveBody = new Dictionary<string, object?> { ["approved"] = true };
         var gate = new DeferredRoleTaskRecord(
@@ -549,14 +543,13 @@ public class PostgresBackpressureAndHttpErrorTests
         var security = new ServerSecurityPolicy(null);
         security.UseListenerBind("127.0.0.1");
         var spec = AorgParser.Parse("""
-            org TestOrg version "1.0.0" {
-              role FinanceLead { sla: 1h on_timeout -> expire }
-              role_task Approve() { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-              actor Gate keyed_by(run_id: Id) {
+            org TestOrg version "1.0.0"
+              role FinanceLead sla 1h timeout expire
+              task Approve() { prompt "Approve?" response { approved: Bool } authorizes when approved }
+              actor Gate[run_id: Id] {
                 state { done: Bool = false }
                 on r: Approve from FinanceLead { done = r.approved }
               }
-            }
             """);
         var approveBody = new Dictionary<string, object?> { ["approved"] = true };
         var rejectBody = new Dictionary<string, object?> { ["approved"] = false };

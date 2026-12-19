@@ -33,12 +33,16 @@ export function table(headers, rows) {
 
 const aorgKeywords = new Set([
   'org', 'version', 'domain', 'from', 'exports', 'imports', 'assume', 'assumes', 'guarantee', 'guarantees',
-  'msg', 'enum', 'role', 'sla', 'on_timeout', 'tool', 'effect', 'cost_usd', 'op', 'extern', 'fn', 'ensures',
-  'memory', 'memory_group', 'classification', 'decision', 'by', 'table', 'when', 'judge', 'model',
-  'decision_tier', 'questions', 'noul', 'agent', 'harness', 'tier', 'max_turns', 'memory_groups', 'tools',
-  'decisions', 'receives', 'emits', 'escalates_to', 'directive', 'actor', 'keyed_by', 'state', 'on',
-  'require', 'guard', 'let', 'if', 'else', 'decide', 'call', 'emit', 'append', 'assign', 'role_task', 'prompt', 'response', 'optional', 'authorizes', 'timeout', 'expire', 'on_hash',
-  'policy', 'deny', 'allow', 'budget', 'world', 'verify', 'bounds', 'invariant', 'always', 'forall',
+  'lib', 'import', 'as', 'msg', 'enum', 'role', 'sla', 'tool', 'effect', 'cost_usd', 'extern', 'ensures',
+  'pure', 'readonly', 'sandboxed', 'irreversible', 'memory', 'group', 'classification', 'decision', 'by',
+  'first', 'unique', 'collect', 'utility', 'protocol', 'when', 'judge', 'model', 'turns', 'tokens',
+  'decision_tier', 'questions', 'noul', 'agent', 'private_memory', 'skills', 'tools', 'skill',
+  'decisions', 'receives', 'emits', 'escalates', 'actor', 'stateless', 'reentrant', 'state', 'on',
+  'action', 'do', 'match', 'timer', 'reminder', 'cancel', 'after', 'every', 'stash_until', 'escalate',
+  'require', 'let', 'if', 'else', 'call', 'emit', 'append', 'curate', 'assign', 'task', 'approval', 'prompt',
+  'response', 'optional', 'authorizes', 'timeout', 'expire', 'on_hash', 'for', 'input', 'at_most_once',
+  'policy', 'deny', 'budget', 'world', 'verify', 'bounds', 'invariant', 'whenever', 'forall', 'implies',
+  'temporal', 'eventually', 'decreases', 'under', 'fair_delivery', 'conservation', 'same', 'key',
   'exists', 'in', 'true', 'false', 'tunable', 'actors', 'agents', 'assurance', 'migration', 'learn',
 ]);
 const aorgTypes = new Set(['Id', 'Str', 'Int', 'Float', 'Bool', 'Hash', 'Role', 'Set', 'List', 'Map', 'Judgment', 'External']);

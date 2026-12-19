@@ -41,28 +41,27 @@ public sealed class RuntimeCertificationTests
     public async Task Cancellation_Completes_Before_Clock_Resumes_Even_After_Long_Delay()
     {
         const string source = """
-            org CancellationTest version "1.0.0" {
+            org CancellationTest version "1.0.0"
               msg Open(id: Id)
               msg Close(id: Id)
-              actor Watch keyed_by(id: Id) {
+              actor Watch[id: Id] {
                 state { timer_hits: Int = 0 reminder_hits: Int = 0 }
                 on o: Open from Client {
-                  schedule_timer tick after 80ms
-                  schedule_reminder reminder after 120ms
+                  timer tick after 80ms
+                  reminder reminder after 120ms
                 }
                 on c: Close from Client {
-                  cancel_timer tick
-                  cancel_reminder reminder
+                  cancel timer tick
+                  cancel reminder reminder
                 }
                 on timer tick { timer_hits = timer_hits + 1 }
                 on reminder reminder { reminder_hits = reminder_hits + 1 }
               }
               verify V {
-                bounds { Id: {"A"} MaxMailboxes: {4} MaxAgentSteps: {0} }
-                world_emit Client : Open -> Watch
-                invariant NonNeg: always forall w in Watch: w.timer_hits >= 0 && w.reminder_hits >= 0
+                bounds { Id: {"A"} max_mailboxes: 4 max_agent_steps: 0 }
+                input Client: Open -> Watch
+                invariant NonNeg: forall w in Watch: w.timer_hits >= 0 && w.reminder_hits >= 0
               }
-            }
             """;
         var spec = AorgParser.Parse(source);
         var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);

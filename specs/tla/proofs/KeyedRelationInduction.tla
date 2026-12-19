@@ -3,7 +3,7 @@
 (* Soundness of same-key relational induction behind `aorg prove`          *)
 (* (src/core/AutoOrg.Verify/Induction/CorrelationKeyProver.cs).            *)
 (*                                                                         *)
-(* A claim `invariant N: always forall a in A, b in B same key: P` relates *)
+(* A claim `invariant N: forall a in A, b in B same key: P` relates        *)
 (* the instances of the bound actors at one correlation key (LState: their *)
 (* fields, defaults before an instance exists) and aggregates of the       *)
 (* pending tracked envelopes addressed to bound actors at that key:        *)

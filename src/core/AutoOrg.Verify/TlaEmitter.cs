@@ -17,7 +17,7 @@ public sealed class TlaEmitException(string message) : InvalidOperationException
 /// Translates `decision` tables (including tunable ranges and partial tables), `judge` equivalence cells
 /// (using exact milli-unit threshold partitioning across decisions &amp; handlers), keyed &amp; singleton `actor` handlers
 /// (with SSA locals, TLA+ keyword escaping, repeating timers/reminders, and reentrant suspend/resume rebasing),
-/// demonic nondeterministic `agent` transitions (with MaxAgentSteps &amp; budget caps), per-payload `world_emit` inputs,
+/// demonic nondeterministic `agent` transitions (with MaxAgentSteps &amp; budget caps), per-payload `input` clauses,
 /// human `role` approvals/SLA escalation chains, safety invariants, and temporal liveness properties.
 /// </summary>
 public static class TlaEmitter
@@ -290,7 +290,7 @@ public static class TlaEmitter
 
     /// <summary>
     /// The instance an actor message addresses, by the runtime rule (<see cref="OrgStepKernel.ResolveEntityKey"/>):
-    /// the string form of the payload's <c>keyed_by</c> field, else <see cref="OrgStepKernel.SingletonKey"/>.
+    /// the string form of the payload's actor key field, else <see cref="OrgStepKernel.SingletonKey"/>.
     /// </summary>
     private static string RuntimeKeyExpr(ActorDecl actor, MsgDecl? msg, IReadOnlyDictionary<string, string> payloadFieldExprs)
     {
@@ -1402,7 +1402,7 @@ public static class TlaEmitter
                         }
                     }
                 }
-                // Timeout/Escalation branch: honor `on_timeout -> escalate(TargetRole)` chains!
+                // Timeout/Escalation branch: honor `timeout escalate(TargetRole)` chains!
                 foreach (var er in escalatableRoles)
                 {
                     var escExpr = snowcatTyped
@@ -1503,7 +1503,7 @@ public static class TlaEmitter
         sb.AppendLine();
 
         // Weak fairness per class, the same classes the BFS checker uses: handler(A,i) (delivery + resume steps), drop(A),
-        // agent(G), role(R) and world(i) (all inputs of one fair `world_emit`).
+        // agent(G), role(R) and world(i) (all inputs of one fair `input`).
         var fairness = new List<string>();
         fairness.AddRange(handlerFairnessClasses.Values.Select(steps => $"WF_vars({string.Join(" \\/ ", steps)})"));
         fairness.AddRange(dropSteps.Select(step => $"WF_vars({step})"));

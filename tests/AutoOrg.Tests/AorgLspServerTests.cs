@@ -9,49 +9,46 @@ namespace AutoOrg.Tests;
 public sealed class AorgLspServerTests
 {
     private const string ValidSpec = """
-        org LspDemo version "0.1.0" {
-          msg PayOrder(order_id: Id, amount_usd: Int)
-          msg Paid(order_id: Id)
+        org LspDemo version "0.1.0"
+        msg PayOrder(order_id: Id, amount_usd: Int)
+        msg Paid(order_id: Id)
 
-          tool PaymentApi {
-            effect: external_irreversible
-            op pay(order_id: Id, amount_usd: Int) -> Str
-          }
+        irreversible tool PaymentApi {
+          pay(order_id: Id, amount_usd: Int) -> Str
+        }
 
-          role Manager { sla: 4h on_timeout -> expire }
+        role Manager sla 4h timeout expire
+        approval Review { prompt "Approve?" }
 
-          actor OrderActor keyed_by(order_id: Id) {
-            state { paid: Bool = false }
-            on p: PayOrder from Client {
-              require !paid
-              paid = true
-              call PaymentApi.pay(order_id, p.amount_usd)
-              emit Paid(order_id) -> External
-            }
+        actor OrderActor[order_id: Id] {
+          state { paid = false }
+          on p: PayOrder from Client {
+            require !paid
+            paid = true
+            call PaymentApi.pay(order_id, p.amount_usd)
+            emit Paid(order_id) -> External
           }
         }
+        decision Route(n: Int) first { n > 0 => Accept else => Reject }
+        msg Routed(result: RouteResult)
         """;
 
     private const string ViolatingSpec = """
-        org BadDemo version "0.1.0" {
-          msg PayOrder(order_id: Id)
-          tool PaymentApi {
-            effect: external_irreversible
-            op pay(order_id: Id) -> Str
-          }
-          role Manager { sla: 4h on_timeout -> expire }
-          agent RogueAgent {
-            harness { model: tier("m"), max_turns: 2 }
-            tools: [PaymentApi]
-            decisions: []
-            receives: [PayOrder]
-            emits: []
-            escalates_to: Manager
-            directive: "test"
-          }
-          policy Controls {
-            deny agent(*) -> tool(PaymentApi)
-          }
+        org BadDemo version "0.1.0"
+        msg PayOrder(order_id: Id)
+        irreversible tool PaymentApi {
+          pay(order_id: Id) -> Str
+        }
+        role Manager
+        agent RogueAgent[order_id] {
+          model "m" turns 2
+          tools PaymentApi
+          receives PayOrder
+          escalates Manager
+          "test"
+        }
+        policy Controls {
+          deny agent(*) -> tool(PaymentApi)
         }
         """;
 
@@ -86,10 +83,10 @@ public sealed class AorgLspServerTests
     public async Task LspServer_OnOpen_PublishesCounterexampleOnInvariant_AndGuardThatLetItThrough()
     {
         const string spec = """
-            org GuardDemo version "1.0" {
+            org GuardDemo version "1.0"
               msg Pay(id: Id, amount: Int)
-              role Manager { sla: 1h on_timeout -> expire }
-              actor PayActor keyed_by(id: Id) {
+              role Manager sla 1h timeout expire
+              actor PayActor[id: Id] {
                 state { paid: Bool = false  amount: Int = 0  approvals: Set<Str> = {} }
                 on ev: Pay from Customer {
                   require ev.amount <= 500
@@ -98,12 +95,11 @@ public sealed class AorgLspServerTests
                 }
               }
               verify V {
-                bounds { Id: {"T1"} amount: {50, 250} MaxMailboxes: {3} MaxAgentSteps: {1} }
-                world_emit Customer : Pay -> PayActor
-                invariant ManagerOver100: always forall p in PayActor: (p.paid && p.amount > 100) implies (Manager in p.approvals)
+                bounds { Id: {"T1"} amount: {50, 250} max_mailboxes: 3 max_agent_steps: 1 }
+                input Customer: Pay -> PayActor
+                invariant ManagerOver100: forall p in PayActor: (p.paid && p.amount > 100) implies (Manager in p.approvals)
                 conservation Ledger: sum(PayActor.amount) == in_transit(Pay.amount)
               }
-            }
             """;
         var c2s = new Pipe();
         var s2c = new Pipe();
@@ -150,10 +146,9 @@ public sealed class AorgLspServerTests
     public async Task LspServer_ReportsUncheckedConservationOnOpenAndEditWithoutModelChecking()
     {
         const string spec = """
-            org Ledger {
-              actor A { state { x: Int = 0 } }
-              verify V { conservation Balance: sum(A.x) == sum(A.x) }
-            }
+            org Ledger
+            actor A { state { x: Int = 0 } }
+            verify V { conservation Balance: sum(A.x) == sum(A.x) }
             """;
         const string uri = "file:///tmp/editor-ledger.aorg";
         var c2s = new Pipe();
@@ -184,21 +179,20 @@ public sealed class AorgLspServerTests
     [Fact]
     public async Task LspServer_CapsTheModelCheckAtTheEditorBudget_EvenWhenTheSpecAllowsMore()
     {
-        // `MaxStates` used to replace the editor budget, so this spec ran 300000 states inside the request loop.
+        // `max_states` used to replace the editor budget, so this spec ran 300000 states inside the request loop.
         const string spec = """
-            org BigSpace version "1.0" {
+            org BigSpace version "1.0"
               msg Add(id: Id, n: Int)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { c: Int = 0 }
                 on m: Add from W { c = c + m.n }
               }
               verify V {
-                bounds { Id: {"K1", "K2", "K3", "K4"} n: {1, 2, 3, 4, 5, 6, 7, 8, 9} MaxWorldInputsPerKey: {6} MaxMailboxes: {6} MaxStates: {300000} SymmetryReduction: {false} PartialOrderReduction: {false} }
-                world_emit W : Add -> A
-                invariant Ok: always forall a in A: a.c == a.c
+                bounds { Id: {"K1", "K2", "K3", "K4"} n: {1, 2, 3, 4, 5, 6, 7, 8, 9} max_world_inputs_per_key: 6 max_mailboxes: 6 max_states: 300000 symmetry_reduction: false partial_order_reduction: false }
+                input W: Add -> A
+                invariant Ok: forall a in A: a.c == a.c
               }
               verify Ledger { conservation Balanced: sum(A.c) == sum(A.c) }
-            }
             """;
         var c2s = new Pipe();
         var s2c = new Pipe();
@@ -221,7 +215,7 @@ public sealed class AorgLspServerTests
             var limit = Assert.Single(diags, d => d.GetProperty("code").GetString() == "AORG_VERIFY_LIMIT");
             var message = limit.GetProperty("message").GetString();
             Assert.Contains($"truncated at {AorgLspServer.EditorMaxStates} states", message);
-            Assert.Contains("MaxStates 300000", message);
+            Assert.Contains("max_states: 300000", message);
             Assert.Contains("aorg verify <spec.aorg> --backend induction", message);
         }
 
@@ -244,7 +238,10 @@ public sealed class AorgLspServerTests
         // 1. Initialize
         await SendFrameAsync(tx, new { jsonrpc = "2.0", id = 1, method = "initialize", @params = new { } });
         using (var initResp = await ReadFrameAsync(rx))
+        {
             Assert.True(initResp.RootElement.GetProperty("result").GetProperty("capabilities").GetProperty("definitionProvider").GetBoolean());
+            Assert.True(initResp.RootElement.GetProperty("result").GetProperty("capabilities").GetProperty("documentFormattingProvider").GetBoolean());
+        }
 
         // 2. didOpen valid spec -> 0 diagnostics
         await SendFrameAsync(tx, new
@@ -272,6 +269,15 @@ public sealed class AorgLspServerTests
             var startLine = defResp.RootElement.GetProperty("result").GetProperty("range").GetProperty("start").GetProperty("line").GetInt32();
             Assert.Equal(4, startLine); // `tool PaymentApi {`
         }
+        var lastLine = ValidSpec.Count(c => c == '\n');
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", id = 8, method = "textDocument/definition",
+            @params = new { textDocument = new { uri }, position = new { line = lastLine, character = 20 } } });
+        using (var defResp = await ReadFrameAsync(rx))
+        {
+            var start = defResp.RootElement.GetProperty("result").GetProperty("range").GetProperty("start");
+            Assert.Equal(lastLine - 1, start.GetProperty("line").GetInt32());
+            Assert.Equal("decision ".Length, start.GetProperty("character").GetInt32());
+        }
 
         // 4. Hover on `PaymentApi`
         await SendFrameAsync(tx, new
@@ -285,7 +291,8 @@ public sealed class AorgLspServerTests
         {
             var md = hoverResp.RootElement.GetProperty("result").GetProperty("contents").GetProperty("value").GetString();
             Assert.Contains("PaymentApi", md);
-            Assert.Contains("ExternalIrreversible", md);
+            Assert.Contains("irreversible tool PaymentApi", md);
+            Assert.Contains("pay(order_id: Id, amount_usd: Int) -> Str", md);
         }
 
         // 5. Document symbols + completions
@@ -295,7 +302,24 @@ public sealed class AorgLspServerTests
 
         await SendFrameAsync(tx, new { jsonrpc = "2.0", id = 5, method = "textDocument/completion", @params = new { textDocument = new { uri }, position = new { line = 1, character = 0 } } });
         using (var compResp = await ReadFrameAsync(rx))
-            Assert.Contains(compResp.RootElement.GetProperty("result").EnumerateArray(), x => x.GetProperty("label").GetString() == "PaymentApi");
+        {
+            var labels = compResp.RootElement.GetProperty("result").EnumerateArray().Select(x => x.GetProperty("label").GetString()).ToArray();
+            Assert.Contains("PaymentApi", labels);
+            Assert.Contains("Review", labels);
+            Assert.Contains("approval", labels);
+            Assert.Contains("match", labels);
+            Assert.Contains("max_states", labels);
+            Assert.DoesNotContain("role_task", labels);
+            Assert.DoesNotContain("decide", labels);
+        }
+
+        await SendFrameAsync(tx, new { jsonrpc = "2.0", id = 7, method = "textDocument/formatting", @params = new { textDocument = new { uri } } });
+        using (var formatResp = await ReadFrameAsync(rx))
+        {
+            var edit = Assert.Single(formatResp.RootElement.GetProperty("result").EnumerateArray());
+            Assert.Equal(AorgFormatter.Format(ValidSpec), edit.GetProperty("newText").GetString());
+            Assert.Equal(ValidSpec.Count(c => c == '\n'), edit.GetProperty("range").GetProperty("end").GetProperty("line").GetInt32());
+        }
 
         // 6. didChange with policy violation -> live ERROR diagnostic
         await SendFrameAsync(tx, new
@@ -322,13 +346,12 @@ public sealed class AorgLspServerTests
     public async Task LspServer_InspectDocument_ReturnsTopology_InlayHints_And_CounterexampleTrace()
     {
         const string failingVerifySpec = """
-            org BuggyPayout version "1.0.0" {
+            org BuggyPayout version "1.0.0"
                 msg PayReq(id: Id, amount: Int)
-                tool BankApi {
-                    effect: external_irreversible
-                    op send(id: Id, amount: Int) -> Bool
+                irreversible tool BankApi {
+                    send(id: Id, amount: Int) -> Bool
                 }
-                actor Gate keyed_by(id: Id) {
+                actor Gate[id: Id] {
                     state { paid: Bool = false  amount: Int = 0 }
                     on ev: PayReq from Client {
                         require ev.amount <= 500
@@ -338,11 +361,10 @@ public sealed class AorgLspServerTests
                     }
                 }
                 verify NoPay {
-                    bounds { Id: {"T1"} amount: {10, 250} MaxMailboxes: {3} MaxAgentSteps: {1} }
-                    world_emit Client : PayReq -> Gate
-                    invariant NeverPaid: always forall g in Gate: g.paid == false
+                    bounds { Id: {"T1"} amount: {10, 250} max_mailboxes: 3 max_agent_steps: 1 }
+                    input Client: PayReq -> Gate
+                    for Gate { invariant NeverPaid: paid == false }
                 }
-            }
             """;
 
         var c2s = new Pipe();

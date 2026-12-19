@@ -298,7 +298,7 @@ public class AzureDeployCommandTests
             mode = "native_decisions"
             """);
         var spec = AutoOrg.Core.AorgParser.Parse("""
-            org CustomTiers version "0.1.0" {
+            org CustomTiers version "0.1.0"
               msg Req(id: Id, body: Str)
               msg Out(id: Id, body: Str)
               judge Screen(body: Str) {
@@ -306,12 +306,12 @@ public class AzureDeployCommandTests
                 questions { ok: noul("ok") }
               }
               agent ChatAgent {
-                harness { model: tier("chat-llm"), max_turns: 2 }
-                receives: [Req]
-                emits: [Out -> Gate]
-                directive: "reply"
+                model "chat-llm" turns 2
+                receives Req
+                emits Out -> Gate
+                "reply"
               }
-              actor Gate keyed_by(id: Id) {
+              actor Gate[id: Id] {
                 state { done: Bool = false }
                 on r: Req from Customer {
                   let j = judge Screen(r.body)
@@ -319,7 +319,6 @@ public class AzureDeployCommandTests
                 }
                 on o: Out from ChatAgent { done = true }
               }
-            }
             """);
         var cfg = AutoOrg.Runtime.OrgRuntimeConfig.FromParsed(parsed, spec, baseDirectory: null);
 

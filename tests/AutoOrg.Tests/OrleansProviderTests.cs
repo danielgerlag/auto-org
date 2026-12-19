@@ -80,16 +80,15 @@ public sealed class OrleansProviderTests
         Directory.CreateDirectory(directory);
         var org = $"Provider{Guid.NewGuid():N}";
         var spec = $$"""
-            org {{org}} version "1.0.0" {
+            org {{org}} version "1.0.0"
               msg Add(id: Id, amount: Int)
               msg Arm(id: Id)
-              actor Counter keyed_by(id: Id) {
+              actor Counter[id: Id] {
                 state { total: Int = 0 fired: Int = 0 }
                 on a: Add from Client { total = total + a.amount }
-                on a: Arm from Client { schedule_reminder wake after 1m }
+                on a: Arm from Client { reminder wake after 1m }
                 on reminder wake { fired = fired + 1 }
               }
-            }
             """;
         var specPath = Path.Combine(directory, "provider.aorg");
         await File.WriteAllTextAsync(specPath, spec);
@@ -383,13 +382,13 @@ public sealed class OrleansProviderTests
         Directory.CreateDirectory(directory);
         var specPath = Path.Combine(directory, "chain.aorg");
         await File.WriteAllTextAsync(specPath, """
-            org ActorAgentActor version "1.0.0" {
+            org ActorAgentActor version "1.0.0"
               msg RawItem(id: Id, note: Str)
               msg WorkItem(id: Id, note: Str)
               msg DoneItem(id: Id, score: Int)
-              role OpsLead { sla: 1h on_timeout -> expire }
+              role OpsLead sla 1h timeout expire
 
-              actor IntakeActor keyed_by(id: Id) {
+              actor IntakeActor[id: Id] {
                 state { seen: Bool = false }
                 on r: RawItem from Client {
                   seen = true
@@ -398,22 +397,19 @@ public sealed class OrleansProviderTests
               }
 
               agent TriageAgent {
-                harness { model: tier("fast-llm"), max_turns: 2 }
-                tools: []
-                decisions: []
-                receives: [WorkItem]
-                emits: [DoneItem -> SinkActor]
-                escalates_to: OpsLead
-                directive: "Score the item and emit DoneItem."
+                model "fast-llm" turns 2
+                receives WorkItem
+                emits DoneItem -> SinkActor
+                escalates OpsLead
+                "Score the item and emit DoneItem."
               }
 
-              actor SinkActor keyed_by(id: Id) {
+              actor SinkActor[id: Id] {
                 state { score: Int = 0 }
                 on d: DoneItem from TriageAgent {
                   score = d.score
                 }
               }
-            }
             """);
         var bindingsPath = Path.Combine(directory, "bindings.toml");
         await File.WriteAllTextAsync(bindingsPath, """
@@ -489,14 +485,14 @@ public sealed class OrleansProviderTests
         Directory.CreateDirectory(directory);
         var specPath = Path.Combine(directory, "callback.aorg");
         await File.WriteAllTextAsync(specPath, """
-            org SameKeyCallback version "1.0.0" {
+            org SameKeyCallback version "1.0.0"
               msg Start(id: Id)
               msg Analyze(id: Id)
               msg Analyzed(id: Id, score: Int)
               msg Finished(id: Id, score: Int)
-              role OpsLead { sla: 1h on_timeout -> expire }
+              role OpsLead sla 1h timeout expire
 
-              actor Coordinator keyed_by(id: Id) {
+              actor Coordinator[id: Id] {
                 state { started: Bool = false score: Int = 0 }
                 on s: Start from Client {
                   started = true
@@ -509,22 +505,19 @@ public sealed class OrleansProviderTests
               }
 
               agent AnalystAgent {
-                harness { model: tier("fast-llm"), max_turns: 2 }
-                tools: []
-                decisions: []
-                receives: [Analyze]
-                emits: [Analyzed -> Coordinator]
-                escalates_to: OpsLead
-                directive: "Analyze and emit Analyzed back to Coordinator."
+                model "fast-llm" turns 2
+                receives Analyze
+                emits Analyzed -> Coordinator
+                escalates OpsLead
+                "Analyze and emit Analyzed back to Coordinator."
               }
 
-              actor SinkActor keyed_by(id: Id) {
+              actor SinkActor[id: Id] {
                 state { final_score: Int = 0 }
                 on f: Finished from Coordinator {
                   final_score = f.score
                 }
               }
-            }
             """);
         var bindingsPath = Path.Combine(directory, "bindings.toml");
         await File.WriteAllTextAsync(bindingsPath, """
@@ -604,21 +597,19 @@ public sealed class OrleansProviderTests
         Directory.CreateDirectory(directory);
         var specPath = Path.Combine(directory, "stateless_acl.aorg");
         await File.WriteAllTextAsync(specPath, """
-            org StatelessAndAcl version "1.0.0" {
+            org StatelessAndAcl version "1.0.0"
               msg Trigger(id: Id)
               msg CheckApproval(id: Id)
               msg Restricted(id: Id)
-              role_task ApproveCheck(id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-              role Reviewer { sla: 1h on_timeout -> expire }
+              task ApproveCheck(id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
+              role Reviewer sla 1h timeout expire
 
               agent IntakeAgent {
-                harness { model: tier("fast-llm"), max_turns: 2 }
-                tools: []
-                decisions: []
-                receives: [Trigger]
-                emits: [CheckApproval -> GateWorker, Restricted -> StrictActor]
-                escalates_to: Reviewer
-                directive: "Forward to stateless gate or strict actor."
+                model "fast-llm" turns 2
+                receives Trigger
+                emits CheckApproval -> GateWorker, Restricted -> StrictActor
+                escalates Reviewer
+                "Forward to stateless gate or strict actor."
               }
 
               stateless actor GateWorker {
@@ -627,13 +618,12 @@ public sealed class OrleansProviderTests
                 }
               }
 
-              actor StrictActor keyed_by(id: Id) {
+              actor StrictActor[id: Id] {
                 state { count: Int = 0 }
                 on r: Restricted from TrustedCaller {
                   count = count + 1
                 }
               }
-            }
             """);
         var bindingsPath = Path.Combine(directory, "bindings.toml");
         await File.WriteAllTextAsync(bindingsPath, """

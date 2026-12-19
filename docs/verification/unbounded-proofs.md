@@ -50,25 +50,25 @@ This is sampling, not proof. It shows that this spec's handlers do not exercise 
 
 ### How it works
 
-Every keyed actor instance processes one turn at a time, so a state predicate `Inv` over one instance (`invariant N: always forall g in Actor: ...`) holds in every reachable state if
+Every keyed actor instance processes one turn at a time, so a state predicate `Inv` over one instance (`invariant N: forall g in Actor: ...`) holds in every reachable state if
 
 1. it holds in the initial state (field defaults), and
 2. for every handler, `Inv(s) ∧ handler(s, msg) ⇒ Inv(s')`.
 
 Step 2 ranges over values of the declared field types. The kernel does not coerce state defaults or assignments. A default outside the encoded state space (for example `n: Int = 1.5`, which starts as a double) makes the actor's obligations `UNSUPPORTED`. An integer default in a floating-point field has special [numeric semantics](#numeric-and-type-semantics).
 
-Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic message. The encoding is generic, compiled directly from the handler bodies (`require`, assignments, `if`, `emit`, `decide`, `judge`, `call`, `extern`, `assign`, `escalate`, timers) with nothing specific to any example. It conservatively over-approximates runtime behaviour:
+Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic message. The encoding is generic, compiled directly from the handler bodies (`require`, assignments, `if`, `emit`, decision calls, `judge`, `call`, `extern`, `assign`, `escalate`, timers) with nothing specific to any example. It conservatively over-approximates runtime behaviour:
 
 | Construct | Unbounded model |
 | :--- | :--- |
 | Message payloads (agents, external senders, other actors) | Every field can hold **any** value of its type, assuming agents emit the worst possible payload. A handler that accepts the message only from actors also assumes their solver-checked [sender contracts](#inferred-sender-contracts). |
-| `role_task` responses from roles | `role` is one of the allowed roles and the key field is the actor key (matching how the runtime materializes signed role-task responses). |
+| `task` responses from roles | `role` is one of the allowed roles and the key field is the actor key (matching how the runtime materializes signed role-task responses). |
 | `judge` | Every value is unconstrained because drivers do not validate model output: `status` and each `choice.value` can be any string, and each `noul`, `confidence`, and `score` can be any double. |
-| `extern fn` | Any result satisfying `ensures` (a failed `ensures` rolls the turn back). |
+| `extern` | Any result satisfying `ensures` (a failed `ensures` rolls the turn back). |
 | `call Tool.op` | Any result. |
 | `tunable(default, min..max)` inside decisions | The default or any value in `[min, max]`, so proofs hold for every tuning `aorg learn` can apply. |
-| `decision ... by utility` | Any double (or `-1` when a hard constraint fails). Exact IEEE multiplication and division would make queries intractable. |
-| `decision ... by table(first)` without a `when true` row | A run where no row matches yields `null`, which is not modelled. Those runs count as potential violations. |
+| `decision ... utility` | Any double (or `-1` when a hard constraint fails). Exact IEEE multiplication and division would make queries intractable. |
+| `decision ... first` without an unconditional fallback | A run where no row matches yields `null`, which is not modelled. Those runs count as potential violations. |
 | `require` / `stash_until` / evaluation errors | Rolled-back turns leave the state unchanged, so only committed turns are checked. |
 | `reentrant` actors/handlers | The turn splits at every suspension point (`judge`, `extern`, pre-commit `call`) and resumes on an **arbitrary invariant-satisfying state** with its pending writes re-applied, matching the kernel's rebase. |
 
@@ -83,13 +83,13 @@ Step 2 is checked by an SMT solver over a symbolic pre-state and a symbolic mess
 Trust assumptions, stated explicitly:
 
 - Message fields carry values of their declared types (`Int` fields hold 32-bit integers). The runtimes decode messages and persisted state by declared type (sets arrive as sets, whole-number `Float`s as doubles), coerce messages emitted to `External` as well as actor-to-actor deliveries, and coerce agent emits to the declared schema. Message contracts cover both the raw integer in an actor's outbox and its floating-point representation on delivery.
-- Judge drivers return every declared question (values are unconstrained). Both runtimes coerce and range-check `extern fn` and pre-commit `call Tool.op` return values against their declared return type; an out-of-range or non-integer result for a declared `Int` fails the turn as a `RETURN_TYPE_VIOLATION` contract violation.
+- Judge drivers return every declared question (values are unconstrained). Both runtimes coerce and range-check `extern` and pre-commit `call Tool.op` return values against their declared return type; an out-of-range or non-integer result for a declared `Int` fails the turn as a `RETURN_TYPE_VIOLATION` contract violation.
 
 Some inputs are handled conservatively instead of trusted:
 
 - Actor `emit`s are type-checked against the message declaration. If any actor emits a message with a missing argument or a mismatched field type, its guarantees are `UNSUPPORTED` and every handler of that message is untrusted.
 - Proofs that read a `Set<...>` message field are `UNSUPPORTED`. The runtimes now deliver these fields as sets, but the prover hasn't been relaxed to rely on that.
-- `role_task` responses from a role carry the key field, `role`, `hash`, `principal`, and the declared scalar response fields; set-valued or enum response fields remain `UNSUPPORTED`, and if an actor or agent shares a role's name, no role-task constraints are assumed.
+- `task` responses from a role carry the key field, `role`, `hash`, `principal`, and the declared scalar response fields; set-valued or enum response fields remain `UNSUPPORTED`, and if an actor or agent shares a role's name, no role-task constraints are assumed.
 - `-x` on a `Float` equal to `-2147483648` may yield either sign, as if the value had arrived as an `int`. The runtimes now deliver whole-number Floats as doubles, so this only costs precision.
 - A predicate whose evaluation fails (overflow, a non-finite or non-numeric operand) does not hold.
 - `migrate` blocks are not checked against invariants.
@@ -107,7 +107,7 @@ An invariant can be true but not inductive. `aorg prove` then prints a **counter
       message   : id="", g.id=""
       post-state: armed=false, fired=true, locked=false
     suggested lemmas (solver-checked):
-      invariant FiredOnlyWhenArmed_Lemma1: always forall m in Machine: m.fired implies m.locked
+      invariant FiredOnlyWhenArmed_Lemma1: forall m in Machine: m.fired implies m.locked
 ```
 
 If strengthening fails, the prover searches from the initial state (unbounded payload values, `--depth` steps, default 3). For actor invariants, it replays a candidate trace on `OrgStepKernel`, using concrete inputs and simulated effect results, without calling providers. Replay supplies type-correct values for unused fields outside the encoding. If an abstract numeric string fails replay, the prover retries with concrete spellings constrained by the comparisons and lengths. This limited retry can find a witness, never prove safety.
@@ -147,16 +147,16 @@ A symbolic trace that cannot be reproduced even locally leaves reachability inco
 
 ```text
 [APPLY]  1 solver-checked lemma(s) for 1 proof(s) -> examples/learning-curve/01-hello-actor.aorg
-@@ -42,2 +42,4 @@
-       always forall e in ExpenseActor:
-         e.approved implies (e.amount > 0 && e.amount <= 50)
-+    // Solver-checked lemmas for LimitProof.NeverAutoApproveOver50 (aorg prove --apply).
-+    invariant NeverAutoApproveOver50_Lemma1: always forall e in ExpenseActor: !e.decided implies !e.approved
+@@ -43,2 +43,4 @@
+     invariant NeverAutoApproveOver50: approved implies (amount > 0 && amount <= 50)
+   }
++  // Solver-checked lemmas for LimitProof.NeverAutoApproveOver50 (aorg prove --apply).
++  invariant NeverAutoApproveOver50_Lemma1: forall self in ExpenseActor: !self.decided implies !self.approved
 [APPLY]  Re-proved without lemma search: 2/2 obligation(s) prove directly.
 [APPLY]  Dry run. Add --write to update examples/learning-curve/01-hello-actor.aorg.
 ```
 
-Lemmas go after the last invariant of the verify block that declares the proved property, with that invariant's indentation and the file's line endings. A guarantee's lemmas go to the block that holds invariants of the lemma's actor. Only whole lines are inserted, so existing formatting and comments are untouched. In a one-line block (`verify V { ... invariant P: ... }`), the text after the invariant moves to its own line below the lemmas. Lemmas that are already declared (same quantifier, actor and printed predicate) are skipped and names never collide, so a second run reports `Nothing to apply`.
+Lemmas go in the `verify` block that declares the proved property. For a scoped invariant the generated `forall` goes outside the `for` block, as shown above. A guarantee's lemmas go to the block that holds invariants of the lemma's actor. Only whole lines are inserted, so existing formatting and comments are untouched. In a one-line block (`verify V { ... invariant P: ... }`), the text after the invariant moves to its own line below the lemmas. Lemmas that are already declared (same quantifier, actor and printed predicate) are skipped and names never collide, so a second run reports `Nothing to apply`.
 
 Before writing anything, the command parses the patched spec, runs static analysis and proves it again **without lemma search**. Every previously proved obligation must now be `PROVED` directly and every added lemma must hold; otherwise the file is left unchanged and the command fails. A self-contained proof is also what `--emit-smt` and `--check-smt` require. `--apply` cannot be combined with `--json`, `--emit-smt` or `--check-smt`.
 
@@ -287,7 +287,7 @@ Use `aorg verify` or `aorg build` **with `--backend induction`** to run bounded 
 
 ```aorg
 verify Jobs {
-  world_emit Client : Start -> Job
+  input Client: Start -> Job
   temporal Drains: forall j in Job: whenever j.remaining > 0 eventually j.remaining == 0
     decreases j.remaining under fair_delivery Tick
 }
@@ -295,7 +295,7 @@ verify Jobs {
 
 Run `aorg verify examples/RankedCountdown/countdown.aorg --backend induction`. The example accepts a positive `Start.count` while idle and queues a `Tick` for its own key. Each tick removes one unit of work and queues another tick if needed. BFS explores two keys and counts 0 and 3. The separate `[RANK]` proof covers **every** well-typed input (including `2147483647`), any number of keys and repeated starts, with no search depth or step deadline. It proves the response, not termination of the entire organization.
 
-**Assumption.** `under fair_delivery Tick` means reliable delivery with weak fairness **per key**: a continuously enabled delivery of a fresh queued `Tick` for that key cannot be postponed forever. Commits atomically enqueue their outbox, envelopes have fresh identities, and undelivered messages persist until consumed. Other keys' deliveries do not count. This is stronger than BFS's default per-handler fairness. The ranking does not enable `FairDeliveryPerKey` in BFS, and that bounded setting does not establish the ranking's assumption. The proof assumes serialized turns, stable code and state, and complete typed payloads. A deployment with message loss, a dropping `max_hops` limit, finite resource failures, or indefinite starvation does not meet this contract. Fairness gives no time or step bound; declare `within N steps` on a separate BFS claim.
+**Assumption.** `under fair_delivery Tick` means reliable delivery with weak fairness **per key**: a continuously enabled delivery of a fresh queued `Tick` for that key cannot be postponed forever. Commits atomically enqueue their outbox, envelopes have fresh identities, and undelivered messages persist until consumed. Other keys' deliveries do not count. This is stronger than BFS's default per-handler fairness. The ranking does not enable `fair_delivery_per_key` in BFS, and that bounded setting does not establish the ranking's assumption. The proof assumes serialized turns, stable code and state, and complete typed payloads. A deployment with message loss, a dropping `max_hops` limit, finite resource failures, or indefinite starvation does not meet this contract. Fairness gives no time or step bound; declare `within N steps` on a separate BFS claim.
 
 **Proof rule.** Write `D = P && !Q`. The solver checks all of the following, independently of the bounded input samples:
 
@@ -303,7 +303,7 @@ Run `aorg verify examples/RankedCountdown/countdown.aorg --backend induction`. T
 2. Opening `D` must emit a same-key progress message to the unique accepting self-handler. From `D`, every turn establishes `Q` or preserves `D` without increasing the signed rank. Losing `P` alone cannot erase a pending obligation.
 3. A progress delivery from `D` must establish `Q` or strictly decrease the rank and enqueue another same-key message. No other turn can consume the queued message. Thus while pending there is always an enabled delivery. An infinite pending suffix would force infinitely many strict decreases of a natural number, which is impossible.
 
-For non-vacuity the verifier additionally runs a real kernel turn from defaults using a `world_emit` in the declared bounds. It must reach `D` with a matching queued message. No such one-input witness gives `UNKNOWN`, even if a longer prefix might work. A failed inductive check is `NOT INDUCTIVE`, not a reachable violation. Solver uncertainty is `UNKNOWN`. BFS still checks the original response and can report a concrete violation.
+For non-vacuity the verifier additionally runs a real kernel turn from defaults using an `input` in the declared bounds. It must reach `D` with a matching queued message. No such one-input witness gives `UNKNOWN`, even if a longer prefix might work. A failed inductive check is `NOT INDUCTIVE`, not a reachable violation. Solver uncertainty is `UNKNOWN`. BFS still checks the original response and can report a concrete violation.
 
 **Fragment.** One stateful, non-reentrant `Id`-keyed actor; no agents, roles or domains. Use `Int`/`Bool` state, scalar Boolean/comparison predicates, and one atomic handler per message. Inputs carry the key plus `Int`/`Bool` fields. The progress message carries only the key and is accepted only from the actor itself. Use field assignments, `if`, checked `+`/`-` and same-key self-emits of that message. `require`, stashing, other effects, timers, reminders, calls, reentrancy and unsupported expressions give `UNSUPPORTED` rather than assuming they succeed.
 
@@ -345,8 +345,8 @@ Most business rules span several actors that share a correlation key. Bind them 
 
 ```aorg
 verify Flow {
-  world_emit Client: Order -> Intake
-  invariant Consistent: always forall i in Intake, g in PayoutGate same key:
+  input Client: Order -> Intake
+  invariant Consistent: forall i in Intake, g in PayoutGate same key:
     in_flight(Approve) <= 1
     && (in_flight(Approve) == 1 implies i.approved && !g.paid && in_flight(Approve.amount) == i.approved_amount)
     && (g.paid implies i.approved && in_flight(Approve) == 0 && g.paid_amount == i.approved_amount)
@@ -360,15 +360,15 @@ For every key, the instances of `Intake` and `PayoutGate` at that key (their def
 
 **Fragment** (anything else is `UNSUPPORTED`, never proved):
 
-- Bound actors are distinct, stateful, non-reentrant and `keyed_by` an `Id` or `Str` field; no `migrate` blocks.
+- Bound actors are distinct, stateful, non-reentrant and keyed by an `Id` or `Str` field; no `migrate` blocks.
 - `in_flight` appears only in comparisons of `Int` literals, `Int` fields of bound actors and `in_flight` terms combined with `+`, `-` and unary `-`, under `&&`, `||`, `!` and `implies`. The rest of the predicate is any expression the encoder supports.
-- A tracked message (one `in_flight` reads) is accepted by bound actors only from bound actors. Every emit of it to a bound actor has an authorized route and carries the sender's key in the receiver's `keyed_by` field on every committed path (checked by the solver). External inputs must not claim an internal sender name.
+- A tracked message (one `in_flight` reads) is accepted by bound actors only from bound actors. Every emit of it to a bound actor has an authorized route and carries the sender's key in the receiver's key field on every committed path (checked by the solver). External inputs must not claim an internal sender name.
 
 The rule assumes reliable logical transport (one delivery per committed envelope, no loss), like conservation, and the [trust assumptions](#numeric-and-type-semantics) of per-actor induction: in particular, message fields carry values of their declared types (a missing or `null` field is not modelled). Relations are induction-only: BFS, TLA+, Apalache, Z3 and domain composition reject them, `aorg verify --backend induction` checks the rest with BFS and proves them, and the certificate records them as `kind: "key_invariant"`, `scope: "unbounded"`, `fuzzValidated: false`. They have no bounded evidence, so a spec with relations cannot be `strict_formal` (.NET and Python agree).
 
 ### What stays bounded
 
-`aorg prove` reports global `always <expr>` invariants over `correlation_cost`/`correlation_tokens`, plain `eventually`, unranked responses, deadlines and message precedence as bounded-only. Relations across actors of the same key are proved as [same-key relations](#same-key-relations). Invariants with unsupported constructs (for example `<var>.escalated`) are `UNSUPPORTED`, never proven.
+`aorg prove` reports global `invariant Name: <expr>` declarations over `correlation_cost`/`correlation_tokens`, plain `eventually`, unranked responses, deadlines and message precedence as bounded-only. Relations across actors of the same key are proved as [same-key relations](#same-key-relations). Invariants with unsupported constructs (for example `<var>.escalated`) are `UNSUPPORTED`, never proven.
 
 ### Solver
 
@@ -396,16 +396,16 @@ Artifact mode disables lemma search and sender contract inference, and rejects `
 **Independent UNSAT proof checking.** Put `cvc5` and `carcara` on `PATH` (tested with [cvc5 1.5.0](https://github.com/cvc5/cvc5/releases/tag/cvc5-1.5.0) and [Carcara 1.1.0](https://github.com/ufmg-smite/carcara/releases/tag/carcara-1.1.0) **with the `aorg` root check below**). Save this Boolean example as `latch.aorg`:
 
 ```aorg
-org Latch version "1.0.0" {
-  msg Close(id: Id, locked: Bool)
-  actor Gate keyed_by(id: Id) {
-    state { closed: Bool = true }
-    on m: Close from Client { require m.locked closed = m.locked }
-  }
-  verify V {
-    world_emit Client : Close -> Gate
-    invariant Safe: always forall g in Gate: g.closed
-  }
+org Latch version "1.0.0"
+
+msg Close(id: Id, locked: Bool)
+actor Gate[id: Id] {
+  state { closed: Bool = true }
+  on m: Close from Client { require m.locked closed = m.locked }
+}
+verify V {
+  input Client: Close -> Gate
+  invariant Safe: forall g in Gate: g.closed
 }
 ```
 

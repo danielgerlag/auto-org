@@ -115,11 +115,41 @@ internal static class ProofApply
             ?? spec.Verifications.FirstOrDefault(v => v.Invariants.Count > 0);
     }
 
+    // Solver lemmas have explicit quantifiers and must be siblings of a `for Actor` block, not inside it.
+    private static IEnumerable<LemmaEdit> VerifyLevelEdits(string source, IReadOnlyList<LemmaEdit> edits)
+    {
+        var tokens = AorgParser.Tokenize(source);
+        var scopes = new List<SourceSpan>();
+        for (int i = 0; i + 2 < tokens.Count; i++)
+        {
+            if (tokens[i] is not { Kind: "IDENT", Text: "for" } || tokens[i + 2] is not { Kind: "SYM", Text: "{" })
+                continue;
+            var start = tokens[i];
+            i += 2;
+            int depth = 1;
+            while (depth > 0 && ++i < tokens.Count)
+            {
+                if (tokens[i].Kind != "SYM") continue;
+                if (tokens[i].Text == "{") depth++;
+                if (tokens[i].Text == "}") depth--;
+            }
+            if (depth == 0)
+                scopes.Add(new(start.Line, start.Col, tokens[i].EndLine, tokens[i].EndCol));
+        }
+        foreach (var edit in edits)
+        {
+            var pos = (edit.Anchor.Line, edit.Anchor.Column);
+            var scope = scopes.FirstOrDefault(s => pos.CompareTo((s.Line, s.Column)) > 0 &&
+                pos.CompareTo((s.EndLine, s.EndColumn)) < 0);
+            yield return scope is null ? edit : edit with { Anchor = scope };
+        }
+    }
+
     internal static string Apply(string source, IReadOnlyList<LemmaEdit> edits)
     {
         var newline = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
         var lines = Lines(source);
-        foreach (var group in edits.GroupBy(e => e.Anchor.EndLine).OrderByDescending(g => g.Key))
+        foreach (var group in VerifyLevelEdits(source, edits).GroupBy(e => e.Anchor.EndLine).OrderByDescending(g => g.Key))
         {
             lines.RemoveAt(group.Key - 1);
             lines.InsertRange(group.Key - 1, Replacement(source, group.ToList()));
@@ -131,7 +161,7 @@ internal static class ProofApply
 
     /// <summary>
     /// The lines that replace the anchor invariant's last line: that line, then the lemmas. When the invariant shares its
-    /// line with more of the block (`verify V { invariant P: always ... }`), the rest moves below the lemmas so they stay
+    /// line with more of the block (`verify V { invariant P: ... }`), the rest moves below the lemmas so they stay
     /// inside the block.
     /// </summary>
     private static List<string> Replacement(string source, List<LemmaEdit> group)
@@ -149,7 +179,7 @@ internal static class ProofApply
         foreach (var proof in group.GroupBy(e => e.For))
         {
             result.Add($"{indent}// Solver-checked lemmas for {proof.Key} (aorg prove --apply).");
-            result.AddRange(proof.Select(e => $"{indent}invariant {e.Name}: always {e.Lemma}"));
+            result.AddRange(proof.Select(e => $"{indent}invariant {e.Name}: {e.Lemma}"));
         }
         if (rest.Length > 0) result.Add(new string(last.TakeWhile(char.IsWhiteSpace).ToArray()) + rest);
         return result;
@@ -161,7 +191,7 @@ internal static class ProofApply
         var sb = new StringBuilder();
         sb.AppendLine(t.Dim($"--- a/{label}")).AppendLine(t.Dim($"+++ b/{label}"));
         int shift = 0;
-        foreach (var group in edits.GroupBy(e => e.Anchor.EndLine).OrderBy(g => g.Key))
+        foreach (var group in VerifyLevelEdits(source, edits).GroupBy(e => e.Anchor.EndLine).OrderBy(g => g.Key))
         {
             var replaced = Replacement(source, group.ToList());
             bool kept = replaced[0] == lines[group.Key - 1];

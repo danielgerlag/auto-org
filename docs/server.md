@@ -7,7 +7,7 @@ description: Run any .aorg spec or sealed .orgir.json bundle in Appliance Mode w
 
 `aorg-server` (`src/maf/AutoOrg.Server`) is a turnkey `.NET 10` server binary and chiseled container image that hosts any `.aorg` source file or sealed `.orgir.json` `OrgBundle` without writing C# or Python host code.
 
-It bundles the `.aorg` compiler and verifier, `OrgFabricEngine`, Microsoft Orleans 10.4.2, `OrgClusterRouter`, declarative `http`/`mcp`/`cli` tools, HTTP `extern fn` dispatch, Postgres/Cosmos/Azure Storage/`git_memory_graph` persistence, OpenTelemetry OTLP export, HMAC ingress/egress, an Approval Inbox, and the live SVG Visualizer UI.
+It bundles the `.aorg` compiler and verifier, `OrgFabricEngine`, Microsoft Orleans 10.4.2, `OrgClusterRouter`, declarative `http`/`mcp`/`cli` tools, HTTP `extern` dispatch, Postgres/Cosmos/Azure Storage/`git_memory_graph` persistence, OpenTelemetry OTLP export, HMAC ingress/egress, an Approval Inbox, and the live SVG Visualizer UI.
 
 ---
 
@@ -52,7 +52,7 @@ dotnet tool install -g --add-source /tmp/aorg-nupkg AutoOrg.Server --prerelease
 
 To check for or install newer releases later, run `aorg-server upgrade --check` or `aorg-server upgrade` (verifies `SHA256SUMS.txt` before atomically swapping standalone binaries, or runs `dotnet tool update -g AutoOrg.Server` for `.NET` global tools).
 
-Run any offline learning-curve spec right away with `--ui` and `--watch` (add `--mock-tools` for specs that declare `tool` or `extern fn` without external bindings):
+Run any offline learning-curve spec right away with `--ui` and `--watch` (add `--mock-tools` for specs that declare `tool` or `extern` without external bindings):
 
 ```bash
 # Level 01: pure decision table + actor (zero config)
@@ -61,7 +61,7 @@ aorg-server --spec examples/learning-curve/01-hello-actor.aorg --port 8080 --ui 
 # Level 02: interactive FinanceLead human gate + irreversible payout outbox
 aorg-server --spec examples/learning-curve/02-human-gate.aorg --mock-tools --port 8080 --ui --watch
 
-# Level 05: parallel fan-out (stash_until) + extern fn ensures
+# Level 05: parallel fan-out (stash_until) + extern ensures
 aorg-server --spec examples/learning-curve/05-concurrency-and-extern.aorg --mock-tools --port 8080 --ui --watch
 ```
 
@@ -127,7 +127,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/ingress/ResearcherAgent/ResearchQuesti
   -d '{"correlationId":"REQ-1","payload":{"req_id":"REQ-1","question":"What are our outbox rules for irreversible tools?"}}'
 ```
 
-All other examples (`SimpleSupportDesk`, `MiniSoftwareFactory`, `GitHubSoftwareFactory`, `MicroSaaSCompany`, `SalesOrg`, `SocialGraph`, `ExternContractGate`, `SelfTuningFraudDesk`, `TutorialVideoStudio`, `EnterpriseOrderFlow`, and `learning-curve/02..06`) declare `tool` or `extern fn` handlers implemented in C#/Python. Pass `--mock-tools` to run them in vanilla `aorg-server` with stubbed tools/externs, or bind those tools/externs declaratively in TOML (section 3).
+All other examples (`SimpleSupportDesk`, `MiniSoftwareFactory`, `GitHubSoftwareFactory`, `MicroSaaSCompany`, `SalesOrg`, `SocialGraph`, `ExternContractGate`, `SelfTuningFraudDesk`, `TutorialVideoStudio`, `EnterpriseOrderFlow`, and `learning-curve/02..06`) declare `tool` or `extern` handlers implemented in C#/Python. Pass `--mock-tools` to run them in vanilla `aorg-server` with stubbed tools/externs, or bind those tools/externs declaratively in TOML (section 3).
 
 ---
 
@@ -227,7 +227,7 @@ Sandbox backends in the chiseled image (powered by the official `Docker.DotNet` 
 
 ## 3. Declarative TOML bindings (zero host code)
 
-Bind tools, `extern fn`s, storage, ingress security, webhook egress, and human approval rules entirely in `aorg.<env>.toml`. Model and judge providers are the same file: `[foundry]`, `[bedrock]`, `[openrouter]`, or `[vertex]` plus `provider` on each tier. A Bedrock-only appliance needs the task role described in [Amazon Bedrock](/bedrock) and does not need `FOUNDRY_ENDPOINT`:
+Bind tools, `extern`s, storage, ingress security, webhook egress, and human approval rules entirely in `aorg.<env>.toml`. Model and judge providers are the same file: `[foundry]`, `[bedrock]`, `[openrouter]`, or `[vertex]` plus `provider` on each tier. A Bedrock-only appliance needs the task role described in [Amazon Bedrock](/bedrock) and does not need `FOUNDRY_ENDPOINT`:
 
 ```toml
 [actors]
@@ -269,7 +269,7 @@ header.Authorization = "Bearer ${PAYMENTS_TOKEN}"
 # header.Authorization = "Bearer ${MCP_TOKEN}"
 # map.open_pr = "create_pull_request"
 
-# Declarative HTTP extern fn (returns JSON {"result": <scalar>}; .aorg ensures rollback still enforced!)
+# Declarative HTTP extern (returns JSON {"result": <scalar>}; .aorg ensures rollback still enforced!)
 [externs.calc_discount]
 backend = "http"
 url = "https://pricing.internal/externs/calc_discount"
@@ -312,7 +312,7 @@ cluster_forward_timeout_sec = 15       # rendezvous peer forward HTTP timeout (d
 # Ingress admission control (optional; integers >= 0, 0 = unbounded, the default). See "Ingress admission control" in section 5.
 [ingress]
 max_inflight = 0                       # public ingress requests executing at once, per org per process (inbox = "off" only)
-max_waiters_per_key = 0                # ingress requests queued behind one busy actor key or thread_by agent thread (inbox = "off" only)
+max_waiters_per_key = 0                # ingress requests queued behind one busy actor key or threaded agent thread (inbox = "off" only)
 # Durable inbox (on by default). See "Durable ingress inbox" in section 5.
 # inbox = "auto"                       # "auto" (default; the store follows [actors]) | "on" | "off" (synchronous path)
 # sync_wait_sec = 25                   # behind a load balancer: answer 202 + receipt before its idle timeout
@@ -375,7 +375,7 @@ reminder delivery. Requires Docker (or a compatible CLI), curl, and the .NET 10 
 
 > **Outbox delivery leases:** A committed turn's pending outbox batch is delivered by one replica at a time. The deliverer leases the batch (`autoorg_outbox_claims` with the postgres actor backend; an ETag-conditional claim item/entity beside the actor record with the `cosmos` and `azure_table` backends; process-local for `in_memory` and `json_dir`), renews the lease every 10 seconds while agent runs or approval waits are in flight, and re-reads the batch before flushing so an acknowledged batch is never replayed. The stale-outbox reaper only redelivers a batch whose lease has expired (30 seconds after its holder stopped renewing). Agent `emit_*` envelope ids derive from the inbound envelope id and the emission ordinal, so a redelivered agent activation's messages are deduplicated by the receiving actors.
 
-> **Role tasks in multi-node clusters:** Use `--role-tasks deferred` (or `webhook`) when running multiple replicas. In-process `interactive` mode holds an awaiting HTTP call in one pod's memory. `deferred` commits the actor (so fields such as `pending_amount` stay set) and records the task in the role-task inbox. `GET /v1/role-tasks/pending` lists those tasks, including `resolving` and `claimedResponse` when a response is in progress. Retry a claimed response with the same canonical response payload; a different payload returns 409. The server replays stale claimed responses after one minute, using the same deterministic response envelope id, so interrupted delivery and cleanup can recover from the inbox. `POST /v1/role-tasks/{taskId}/respond` submits the typed `role_task` response inside the process, which rendezvous still routes to the owner. The caller presents a role-task HMAC signature (`signatureHex` with `role_task_hmac_secret`), a verified JWT for the task's role, or `admin_api_key` when neither a signing secret nor a JWT issuer is configured. With none of those set, `respond` is accepted only when every listener is bound to `127.0.0.1`, `::1`, or `localhost`. Any listener on `0.0.0.0`, `::`, or another address returns 401 and leaves the task parked. The check uses the configured bind address, on the public port and the admin port, in appliance mode and in `--mode api`. A deferred task id is a pure function of the parked task, and of `admin_api_key` or `role_task_hmac_secret` when one of those is set, so replicas that share the secret compute the same id and a retried response submits the same deterministic response envelope. Declared `role_task` response types are rejected on `/v1/ingress`. With `[actors] backend = "postgres"` the inbox is the shared `autoorg_pending_role_tasks` table, so any replica can list and respond. `json_dir` keeps a `pending-role-tasks.json` file beside the actor state. Other actor backends keep the inbox in the process; use postgres when more than one replica must see the same parked tasks.
+> **Role tasks in multi-node clusters:** Use `--role-tasks deferred` (or `webhook`) when running multiple replicas. In-process `interactive` mode holds an awaiting HTTP call in one pod's memory. `deferred` commits the actor (so fields such as `pending_amount` stay set) and records the task in the role-task inbox. `GET /v1/role-tasks/pending` lists those tasks, including `resolving` and `claimedResponse` when a response is in progress. Retry a claimed response with the same canonical response payload; a different payload returns 409. The server replays stale claimed responses after one minute, using the same deterministic response envelope id, so interrupted delivery and cleanup can recover from the inbox. `POST /v1/role-tasks/{taskId}/respond` submits the typed `task` response inside the process, which rendezvous still routes to the owner. The caller presents a role-task HMAC signature (`signatureHex` with `role_task_hmac_secret`), a verified JWT for the task's role, or `admin_api_key` when neither a signing secret nor a JWT issuer is configured. With none of those set, `respond` is accepted only when every listener is bound to `127.0.0.1`, `::1`, or `localhost`. Any listener on `0.0.0.0`, `::`, or another address returns 401 and leaves the task parked. The check uses the configured bind address, on the public port and the admin port, in appliance mode and in `--mode api`. A deferred task id is a pure function of the parked task, and of `admin_api_key` or `role_task_hmac_secret` when one of those is set, so replicas that share the secret compute the same id and a retried response submits the same deterministic response envelope. Declared `task` response types are rejected on `/v1/ingress`. With `[actors] backend = "postgres"` the inbox is the shared `autoorg_pending_role_tasks` table, so any replica can list and respond. `json_dir` keeps a `pending-role-tasks.json` file beside the actor state. Other actor backends keep the inbox in the process; use postgres when more than one replica must see the same parked tasks.
 
 Deferred tasks keep their stored `expiresAt` on redelivery and restart. A null deadline means the task has no time limit. When a live reload adds or changes a role's SLA, the server persists deadlines for that role's untimed tasks before reporting success. Deadlines are measured from the original `requestedAt`. Existing deadlines do not move.
 
@@ -559,11 +559,11 @@ An ingress request on the synchronous path (`[ingress] inbox = "off"`) runs its 
 | Key | Scope | When exceeded |
 | :--- | :--- | :--- |
 | `max_inflight` | Public ingress requests executing at once, per org per process | `429` with `code: "ingress_saturated"`. The engine is not touched |
-| `max_waiters_per_key` | Ingress requests already queued behind one busy stateful actor key, or one `thread_by` agent thread | `429` with `code: "key_saturated"` |
+| `max_waiters_per_key` | Ingress requests already queued behind one busy stateful actor key, or one threaded agent thread | `429` with `code: "key_saturated"` |
 
 - Admission runs after the size, signature, anti-spoofing, and target checks, so those failures keep their `413`/`401`/`403`/`404`.
 - The `429` body is `{ "ok": false, "code", "error", "correlationId" }` (plus `orgId` in API mode). `Retry-After` is in seconds: `ceil(ewma)` for `ingress_saturated` and `ceil(waiters × ewma)` for `key_saturated`, where `ewma` is the moving average of recent ingress request durations for that org, clamped to [1, 300]. It is `1` before any request has finished.
-- Only the first envelope of a public ingress request counts. Emits, outbox deliveries, timers, reminders, approvals, and `/internal/*` peer hops are never shed. Stateless actors and agents without `thread_by` have no per-key lock, so only `max_inflight` applies to them.
+- Only the first envelope of a public ingress request counts. Emits, outbox deliveries, timers, reminders, approvals, and `/internal/*` peer hops are never shed. Stateless actors and agents without `[thread_field]` have no per-key lock, so only `max_inflight` applies to them.
 - **Rendezvous:** the key cap is enforced on the pod that owns the key. The ingress pod forwards the root with `ingressRoot: true`, and the owner's `429` comes back to the caller as the same `429`.
 - **Orleans:** grain mailboxes are not observable, so `--cluster orleans` applies only `max_inflight`.
 - **API mode:** set `[ingress]` in the server's `--bindings` file. Each mounted org gets its own counters with those limits; deployed bindings that contain `[ingress]` are rejected. `/healthz` reports `inflight` summed across mounted orgs.
@@ -577,7 +577,7 @@ The inbox is **on by default** (`inbox = "auto"`): every public ingress request 
 - `inbox = "on"` is like `"auto"` but fails at startup when `[actors]` names a plugin backend that registered no inbox store. With `"auto"` such a backend logs a warning and keeps the synchronous path.
 
 **How an entry flows.**
-1. **Admit.** The usual checks run first (size, HMAC, anti-spoofing, target `404`), then route preflight (`422` when the sender may not send that message to that target). The entry is written to a *lane*, the engine's own serialization key: `actor` + key for a stateful actor, `thread` + thread key for a `thread_by` agent, and a lane of its own for stateless actors and other agents. The lane function and its golden vectors are in `tests/fixtures/ingress/lane-vectors.json`.
+1. **Admit.** The usual checks run first (size, HMAC, anti-spoofing, target `404`), then route preflight (`422` when the sender may not send that message to that target). The entry is written to a *lane*, the engine's own serialization key: `actor` + key for a stateful actor, `thread` + thread key for a threaded agent, and a lane of its own for stateless actors and other agents. The lane function and its golden vectors are in `tests/fixtures/ingress/lane-vectors.json`.
 2. **Dispatch.** Any pod leases the *head* of a lane, never a later entry, so each key runs one entry at a time in admission order while different keys run in parallel. Work runs on a lease-linked token, never the HTTP request, so a client disconnect does not cancel it.
 3. **Hand off.** The lane is released at the durable receiver point: a stateful actor's commit (or a duplicate/guard/stash outcome), or, for agents and stateless actors, the end of the local cascade. The committed batch is then delivered on a cascade pool; the stale-batch reaper (always running with the inbox) finishes it after a crash. `lane_release = "completed"` holds the lane until the whole cascade drains.
 4. **Retry.** Retryable failures re-queue the head with full-jitter exponential backoff (`retry_backoff_sec`), keeping the lane blocked. After `max_attempts` the entry is dead-lettered: `on_poison = "skip"` lets the lane continue, `"block_lane"` parks it until an admin requeues or deletes the entry. Route, contract, `ensures`, and budget violations fail at once without retry. Redelivery always reuses the envelope id, so a stateful actor returns `duplicate_ignored`; agents are at-least-once under lease takeover.
@@ -716,7 +716,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/ingress/ExpenseActor/ClaimSubmitted \
 }
 ```
 
-- **Status codes:** `200` accepted; `400` malformed JSON; `401` invalid/missing HMAC signature or stale `X-AutoOrg-Timestamp`; `403` spoofed internal actor/agent/role/`__timer__`/`__reminder__` sender or forbidden `role_task` response message; `413` request body > 1 MiB; `422` schema/ACL/`ensures` violation; `503` org paused (`--mode api`).
+- **Status codes:** `200` accepted; `400` malformed JSON; `401` invalid/missing HMAC signature or stale `X-AutoOrg-Timestamp`; `403` spoofed internal actor/agent/role/`__timer__`/`__reminder__` sender or forbidden `task` response message; `413` request body > 1 MiB; `422` schema/ACL/`ensures` violation; `503` org paused (`--mode api`).
 - **Egress webhooks (`[server].egress_webhook_url`):** Dispatched post-commit as canonical snake_case JSON (`{ "org", "correlation_id", "sender", "msg_type", "payload", "timestamp" }`) with `X-AutoOrg-Signature: sha256=<hex>` when `egress_hmac_secret` is set and up to 3 exponential-backoff retries (shared by both Fabric and Orleans modes).
 
 **Respond to a parked role task (`POST /v1/role-tasks/{taskId}/respond`):**
@@ -745,7 +745,7 @@ With `role_task_hmac_secret` configured, the body includes `principal`, `respons
 
 Sign responses for one task. Add `expiresAt` (Unix seconds) to the body and sign with `SignedRoleTaskVerifier.SignTask`, which covers the length-prefixed tuple `("autoorg.role_task.v1", org, correlationId, actorName, actorKey, roleName, taskName, boundHash, taskId, principal, responseSha256, expiresAt)` where `responseSha256` is the canonical SHA-256 of the validated response payload (`autoorg.role_task_response.v1`). `taskId` and `actorKey` come from the pending listing; a callback that names its task also sends them in the body. Such a signature answers that task only and is refused after `expiresAt`. Every resolved response's signature is recorded until its `expiresAt`, and reusing it returns 409, so a captured signature cannot resolve another task. The respond, callback, and Live Visualizer `POST /api/role-tasks/{taskId}/resolve` endpoints share this check; the task addressed in the URL supplies `taskId` and `actorKey`, so a signature for one task cannot resolve another. With `[actors] backend = "postgres"` the record is the shared `autoorg_consumed_role_task_signatures` table, so replay protection survives restarts and spans replicas. Other actor backends keep it in process memory: a restart forgets used signatures, and each replica tracks its own. Prefer short `expiresAt` windows there. Webhook mode lists each task under its own `taskId`; a callback that only names a `correlationId` resolves when exactly one pending task in it matches and returns 409 when several do.
 
-`--cluster orleans` serves the same `GET /v1/role-tasks/pending` and `POST /v1/role-tasks/{taskId}/respond` with the same credential rules. A grain's `assign` parks the task in a cluster-wide inbox grain (`OrgRoleTaskGrain`, stored in the Orleans `AutoOrgStore` provider), and a validated response delivers the typed `role_task` response to the gated actor grain. `--role-tasks auto` responds to each task as soon as it is parked; `webhook` is rejected at startup when the spec has `role_task` declarations.
+`--cluster orleans` serves the same `GET /v1/role-tasks/pending` and `POST /v1/role-tasks/{taskId}/respond` with the same credential rules. A grain's `assign` parks the task in a cluster-wide inbox grain (`OrgRoleTaskGrain`, stored in the Orleans `AutoOrgStore` provider), and a validated response delivers the typed `task` response to the gated actor grain. `--role-tasks auto` responds to each task as soon as it is parked; `webhook` is rejected at startup when the spec has `task` declarations.
 
 **Curate quarantined memory proposals (`POST /v1/memories/{storeName}/curate`):**
 
@@ -768,15 +768,15 @@ curl -sS -X POST http://127.0.0.1:8081/v1/memories/FaqLessons/curate \
 | Endpoint group | Port (when `--admin-port` set) | Auth enforced by `aorg-server` |
 | :--- | :--- | :--- |
 | `GET /healthz` | Public (`:8080`) & Admin (`:8081`) | None (K8s readiness/liveness probe; returns non-PII org/hash metadata only) |
-| `POST /v1/ingress/{target}/{msgType}` | Public (`:8080`) | Timestamped `X-AutoOrg-Signature` HMAC-SHA256 (`ingress_hmac_secret`) over method, path, sender, correlation id, idempotency key, timestamp, and body, with `ingress_max_skew_sec` (default 300s) against replay (see "Ingress request signing") + 1 MiB body limit (`413`) + internal principal/`__timer__`/`__reminder__`/`role_task` anti-spoofing (`403`) |
+| `POST /v1/ingress/{target}/{msgType}` | Public (`:8080`) | Timestamped `X-AutoOrg-Signature` HMAC-SHA256 (`ingress_hmac_secret`) over method, path, sender, correlation id, idempotency key, timestamp, and body, with `ingress_max_skew_sec` (default 300s) against replay (see "Ingress request signing") + 1 MiB body limit (`413`) + internal principal/`__timer__`/`__reminder__`/`task` anti-spoofing (`403`) |
 | `POST /v1/role-tasks/{id}/respond` | Public (`:8080`) and Admin | `signatureHex` HMAC when `role_task_hmac_secret` is set. Otherwise a verified OIDC/JWT (`roles` claim, or `preferred_username`/`upn`/`email` matching `role_principal.<Role>`) when an issuer or `jwt_hmac_secret` is set. When neither is set, `admin_api_key` (`Authorization: Bearer`, `X-AutoOrg-Api-Key`, or the `aorg_admin_session` cookie). With none of those configured, accepted only when every listener is bound to `127.0.0.1`, `::1`, or `localhost`. A bind of `0.0.0.0`, `::`, or any other address returns 401 naming `admin_api_key`, `role_task_hmac_secret`, an OIDC/JWT issuer, or a localhost bind. The same handler serves both ports |
 | `POST /v1/role-tasks/callback` | Public (`:8080`) and Admin | Role-task HMAC signature over the response body. Used by `--role-tasks webhook` |
-| `POST /internal/deliver` | Admin (`:8081`) only | Mounted only with `--cluster rendezvous`; constant-time `X-AutoOrg-Cluster-Secret` (`--cluster-secret` / `AORG_CLUSTER_SECRET`, decoupled from `ingress_hmac_secret`). The server refuses to start rendezvous mode without the secret unless it is bound to loopback. Peers that hold the secret are trusted to forward envelopes from any sender, including actor-to-actor messages and `role_task` responses |
+| `POST /internal/deliver` | Admin (`:8081`) only | Mounted only with `--cluster rendezvous`; constant-time `X-AutoOrg-Cluster-Secret` (`--cluster-secret` / `AORG_CLUSTER_SECRET`, decoupled from `ingress_hmac_secret`). The server refuses to start rendezvous mode without the secret unless it is bound to loopback. Peers that hold the secret are trusted to forward envelopes from any sender, including actor-to-actor messages and `task` responses |
 | `GET /v1/inbox/{receiptId}`, `GET /v1/orgs/{orgId}/inbox/{receiptId}` | Public (`:8080`) and Admin; only `GET` and only `rcpt_…` ids are public | The receipt id is the capability. With `ingress_hmac_secret`, also a signed GET (empty body) or the read credential. In API mode the receipt is found only through its own org's route |
 | `GET /v1/inbox`, `GET /v1/inbox/stats`, `POST /v1/inbox/{id}/requeue`, `POST /v1/inbox/{id}/cancel`, `DELETE /v1/inbox/{id}`, and the same under `/v1/orgs/{orgId}/inbox` | Admin (`:8081`) only | Admin credential (`admin_api_key` or a JWT with `admin_role`); with neither configured, loopback binds only |
 | `GET /openapi.json`, `GET /docs`, `GET /v1/orgs/{orgId}/openapi.json`, `GET /v1/orgs/{orgId}/docs`, `GET /v1/state*`, `GET /v1/memories/*`, `GET /v1/flights`, `GET /v1/role-tasks/pending`, `GET /ring`, `GET /ui`, `/ui/login`, `/api/bootstrap`, `/api/stream` | Admin (`:8081`) when `--admin-port` is set; otherwise the public port (401, not 404) | `admin_api_key` (`Authorization: Bearer <key>`, `X-AutoOrg-Api-Key`, or the cookie from `POST /ui/login`) **or** verified OIDC/JWT Bearer token |
 | `POST /api/role-tasks/{taskId}/resolve` | Admin (`:8081`) when `--admin-port` is set; otherwise the public port | Visualizer response for in-process `interactive` tasks. Requires the admin write credential below, then the same credential rule as `respond`. Deferred inbox tasks are completed with `POST /v1/role-tasks/{id}/respond` |
-| `POST /v1/memories/{name}/curate`, `/api/dispatch`, `/api/memory/{name}/curate`, `/api/role-tasks/mode` | Admin (`:8081`) only | Admin write credential: `admin_api_key` (`Authorization: Bearer`, `X-AutoOrg-Api-Key`, or the `aorg_admin_session` cookie) **or** a verified JWT whose `roles`/`role` claim contains `admin_role` (default `aorg-admin`). The ingress HMAC is not accepted. With no admin key and no JWT issuer, writes are accepted only when every listener is bound to loopback. `/api/dispatch` applies the same anti-spoofing as ingress (`403` for internal roles/actors/agents, `__timer__`/`__reminder__`, and `role_task` responses) |
+| `POST /v1/memories/{name}/curate`, `/api/dispatch`, `/api/memory/{name}/curate`, `/api/role-tasks/mode` | Admin (`:8081`) only | Admin write credential: `admin_api_key` (`Authorization: Bearer`, `X-AutoOrg-Api-Key`, or the `aorg_admin_session` cookie) **or** a verified JWT whose `roles`/`role` claim contains `admin_role` (default `aorg-admin`). The ingress HMAC is not accepted. With no admin key and no JWT issuer, writes are accepted only when every listener is bound to loopback. `/api/dispatch` applies the same anti-spoofing as ingress (`403` for internal roles/actors/agents, `__timer__`/`__reminder__`, and `task` responses) |
 
 All visualizer `POST /api/*` endpoints also require `Content-Type: application/json` (`415` otherwise) and refuse cross-origin browser requests (`403` when `Origin` does not match the request host or `X-Forwarded-Host`, or `Sec-Fetch-Site` is not `same-origin`/`none`). This blocks cross-site form and no-preflight `fetch` requests against the default local UI.
 
@@ -891,19 +891,19 @@ curl -sS http://127.0.0.1:8081/v1/orgs/acme-support/openapi.json \
 
 - **Strict tenant isolation (`NamespacedActorStateStore`).** Every org's actor rows, `json_dir` folders, `pg_advisory_lock` keys, and Rendezvous consistent-hash keys are prefixed with `{orgId}::`, so identical actor names and entity IDs across tenants never collide.
 - **Zero-downtime cluster convergence (`specs/tla/MultiOrgControlPlane.tla`).** `PostgresOrgRegistryStore` persists bundles in `autoorg_orgs` and broadcasts changes via PostgreSQL `LISTEN/NOTIFY` (`autoorg_registry_events`), paired with a 5-second background poll reconciliation loop and pre-turn `generation` fencing (`EnsureOrgFreshAsync`) so dropped notifications never leave a replica on a stale bundle. The model also covers the inbox: no queued entry is claimed while its org is paused or deleted or against a stale generation, a paused backlog is never lost and drains in order on resume, and a deleted org's inbox is purged. Each deployment has an incarnation (`OrgDeploymentRecord.Incarnation`, assigned at first deploy, kept across upgrades, pause, and resume, new after delete and redeploy; records from before it existed keep the bare org id), and each mounted org's inbox is scoped to it: a redeploy always starts with an empty inbox, whenever the old incarnation's purge runs, and a purge on one replica can never touch an incarnation another replica deployed since. A deleted incarnation's mount is disposed first (its dispatcher stops and in-flight work is awaited), then its inbox is purged; a failed purge is retried by the 5-second reconciliation loop until it succeeds (the retry list is per replica and does not survive a restart).
-- **Distributed budget & thread serialization.** `PostgresDistributedBudgetLedger` (`autoorg_budget_ledger` + `autoorg_budget_reservations` `SELECT ... FOR UPDATE`) enforces cross-pod cost ceilings with conservative lease expiry (`specs/tla/DistributedBudget.tla`), and `IAgentThreadStore.AcquireDistributedLockAsync` acquires a Postgres `pg_advisory_lock` (`autoorg:thread:<agent>:<key>`) before mutating shared `thread_by` history (`specs/tla/ThreadAndQuarantine.tla`).
+- **Distributed budget & thread serialization.** `PostgresDistributedBudgetLedger` (`autoorg_budget_ledger` + `autoorg_budget_reservations` `SELECT ... FOR UPDATE`) enforces cross-pod cost ceilings with conservative lease expiry (`specs/tla/DistributedBudget.tla`), and `IAgentThreadStore.AcquireDistributedLockAsync` acquires a Postgres `pg_advisory_lock` (`autoorg:thread:<agent>:<key>`) before mutating shared `[thread_field]` history (`specs/tla/ThreadAndQuarantine.tla`).
 
 ---
 
-## 8. Sandboxed WebAssembly `extern fn` (`backend = "wasm"`)
+## 8. Sandboxed WebAssembly `extern` (`backend = "wasm"`)
 
-Bind `.aorg` `extern fn` declarations to deterministic WebAssembly modules executed in-process inside a zero-capability, fuel-limited `Wasmtime` sandbox — no network hop, no filesystem/socket access, and full `.aorg` `ensures` postcondition rollback:
+Bind `.aorg` `extern` declarations to deterministic WebAssembly modules executed in-process inside a zero-capability, fuel-limited `Wasmtime` sandbox — no network hop, no filesystem/socket access, and full `.aorg` `ensures` postcondition rollback:
 
 ```toml
 [externs.calc_discount]
 backend = "wasm"
 module = "./wasm/discount.wasm"
-export = "calc_discount"   # optional; defaults to the extern fn name
+export = "calc_discount"   # optional; defaults to the extern name
 fuel = 50000               # instruction fuel ceiling (aborts infinite loops cleanly)
 ```
 

@@ -2,7 +2,7 @@ namespace AutoOrg.Core;
 
 /// <summary>
 /// Rejects envelopes an external caller must never be able to submit: reserved timer/reminder/timeout
-/// senders and message types, declared <c>role_task</c> responses, and senders that name an internal
+/// senders and message types, declared <c>task</c> responses, and senders that name an internal
 /// role, actor, or agent of the org. Every external entry point (HTTP ingress, the
 /// visualizer dispatch endpoint, and the in-process ingress server) runs this check.
 /// </summary>

@@ -20,20 +20,17 @@ namespace AutoOrg.Tests;
 public sealed class FileAttachmentTests
 {
     private const string DocWorkflowSpec = """
-        org DocDesk version "1.0.0" {
+        org DocDesk version "1.0.0"
           msg SubmitClaim(claim_id: Id, invoice: File, attachments: List<File>, note: Option<File>)
           msg ClaimReviewed(claim_id: Id, invoice_sha: Hash, report: File, forwarded: List<File>)
 
-          role ComplianceLead {
-            sla: 2h on_timeout -> expire
+          role ComplianceLead sla 2h timeout expire
+
+          readonly tool StampTool {
+            stamp(doc: File) -> File
           }
 
-          tool StampTool {
-            effect: read_only
-            op stamp(doc: File) -> File
-          }
-
-          actor IntakeActor keyed_by(claim_id: Id) {
+          actor IntakeActor[claim_id: Id] {
             state {
               last_sha: Hash = ""
               attachment_count: Int = 0
@@ -51,27 +48,23 @@ public sealed class FileAttachmentTests
           }
 
           agent ReviewerAgent {
-            harness {
-              model: tier("fast")
-              max_turns: 5
-            }
-            tools: [StampTool]
-            receives: [SubmitClaim]
-            emits: [ClaimReviewed -> External]
-            escalates_to: ComplianceLead
-            directive: "Review attached invoice and emit ClaimReviewed with a report file."
+            model "fast" turns 5
+            tools StampTool
+            receives SubmitClaim
+            emits ClaimReviewed -> External
+            escalates ComplianceLead
+            "Review attached invoice and emit ClaimReviewed with a report file."
           }
 
           verify BasicSafety {
             bounds {
               Id: { "c1" }
-              MaxMailboxes: { 4 }
-              MaxAgentSteps: { 1 }
+              max_mailboxes: 4
+              max_agent_steps: 1
             }
-            world_emit External : SubmitClaim -> IntakeActor
-            invariant ValidCount: always forall a in IntakeActor: a.attachment_count >= 0
+            input External: SubmitClaim -> IntakeActor
+            invariant ValidCount: forall a in IntakeActor: a.attachment_count >= 0
           }
-        }
         """;
 
     private static int GetFreePort()
@@ -90,15 +83,14 @@ public sealed class FileAttachmentTests
 
         // Unknown File member access must trigger AORG034
         var badSpec = AorgParser.Parse("""
-            org BadFileMember version "1.0.0" {
+            org BadFileMember version "1.0.0"
               msg Upload(id: Id, doc: File)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { x: Str = "" }
                 on req: Upload from External {
                   x = req.doc.nonexistent_prop
                 }
               }
-            }
             """);
         var badDiags = StaticAnalyzer.Analyze(badSpec);
         Assert.Contains(badDiags, d => d.Code == "AORG034" && d.Severity == "ERROR");
@@ -190,10 +182,10 @@ public sealed class FileAttachmentTests
     public void RoleTaskCodec_Validates_And_Hashes_File_ResponseFields_And_Sanitizes_Filenames()
     {
         var spec = AorgParser.Parse("""
-            org RoleFileOrg version "1.0.0" {
-              role Legal { sla: 1h on_timeout -> expire }
-              role_task SignContract(doc_id: Id) {
-                prompt: "Upload signed PDF"
+            org RoleFileOrg version "1.0.0"
+              role Legal sla 1h timeout expire
+              task SignContract(doc_id: Id) {
+                prompt "Upload signed PDF"
                 response {
                   approved: Bool
                   signed_pdf: File
@@ -201,7 +193,6 @@ public sealed class FileAttachmentTests
                 }
                 authorizes when approved
               }
-            }
             """);
         var task = Assert.Single(spec.RoleTaskDecls);
         Assert.True(RoleTaskCodec.IsSupportedResponseType(spec, "File"));
@@ -484,11 +475,11 @@ public sealed class FileAttachmentTests
             var filesDir = Path.Combine(tmpDir, "stored-files");
 
             var serverSpec = """
-                org FileServerOrg version "1.0.0" {
+                org FileServerOrg version "1.0.0"
                   msg UploadDocs(req_id: Id, primary: File, extras: List<File>)
                   msg DocsAck(req_id: Id, primary_sha: Hash, primary_copy: File, extra_count: Int)
 
-                  actor EchoActor keyed_by(req_id: Id) {
+                  actor EchoActor[req_id: Id] {
                     state {
                       seen_sha: Hash = ""
                       extras_seen: Int = 0
@@ -501,7 +492,6 @@ public sealed class FileAttachmentTests
                       emit DocsAck(req.req_id, req.primary.sha256, req.primary, size(req.extras)) -> External
                     }
                   }
-                }
                 """;
             await File.WriteAllTextAsync(specPath, serverSpec);
             await File.WriteAllTextAsync(bindingsPath, $"""

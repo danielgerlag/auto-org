@@ -52,12 +52,16 @@ Larger specifications with multiple domains, judges, decision tables, actors, ag
 
 ![Multi-domain CommercePlatform topology graph and SMT decision proofs in VS Code](/screenshots/vscode-multi-domain-graph.png)
 
+## Formatting and snippets
+
+Use **Format Document** for `.aorg` files. The editor and `aorg fmt <file>` use the same formatter. Run `aorg fmt <file> --check` in CI to detect formatting changes without rewriting the file. Declaration snippets include `actor`, `approval`, `decision`, and `verify`. See [Updating existing specs](/language#updating-existing-specs) before formatting an older file.
+
 ## In-Editor Formal Indicators
 
 Even without opening the side-by-side graph, the extension surfaces formal metadata inline while you edit `.aorg` files:
 
 - **CodeLens:** Verification summaries above every `verify` block (`Verified (N states, X ms)` or `Violated: <Prop> - Debug Counterexample`), SMT proof badges above `decision` tables, and `Show in Graph` links above `actor`, `agent`, `role`, `tool`, and `judge` declarations.
-- **Inlay hints:** Inline badges showing tool effects (`external_irreversible`, `read_only`) on `call Tool.op(...)`, role SLAs and timeout actions on `assign`, and target kinds (`(actor)`, `(agent)`) on `emit`.
+- **Inlay hints:** Inline badges showing tool effects (`irreversible`, `readonly`) on `call Tool.op(...)`, role SLAs and timeout actions on `assign`, and target kinds (`(actor)`, `(agent)`) on `emit`.
 - **Formal line decorations:** Subtle red highlights with end-of-line counterexample values on violated invariants, amber hints on guards that let a counterexample through, and a blue step highlight while stepping through a trace.
 - **Status bar badge:** Shows live formal status (`aorg: Verified (N)` or `aorg: N formal issues`) and opens the Visual Debugger on click.
 

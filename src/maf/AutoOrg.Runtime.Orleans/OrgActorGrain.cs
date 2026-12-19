@@ -495,7 +495,7 @@ public abstract class OrgActorGrainBase(
                         period: slaDue);
                 }
 
-                // Ephemeral Grain Timers (`schedule_timer` / `cancel_timer`); durable reminders flush via PendingOutbox for crash safety!
+                // Ephemeral Grain Timers (`timer` / `cancel timer`); durable reminders flush via PendingOutbox for crash safety!
                 foreach (var eff in committed.Outbox)
                 {
                     if (eff is ScheduleTimerOutbox st)

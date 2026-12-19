@@ -818,16 +818,14 @@ internal sealed class SymbolicEncoder
                 return _s.EffectHash(args);
             case "approved_by":
                 throw new EncodingUnsupportedException("approved_by requires the committed approval ledger; use bounded model checking.");
-            case "is_empty":
-                if (args.Count == 0) return SVal.Bool("false");
+            case "is_empty" when args.Count == 1:
                 return SVal.Bool(args[0].Sort switch
                 {
                     SSort.Set => $"(= {args[0].Term} {Smt.EmptySet})",
                     SSort.Str => $"(= {args[0].Term} {_s.Lit("")})",
                     _ => "false"
                 });
-            case "non_empty" or "not_empty":
-                if (args.Count == 0) return SVal.Bool("false");
+            case "non_empty" or "not_empty" when args.Count == 1:
                 return SVal.Bool(args[0].Sort switch
                 {
                     SSort.Set => $"(not (= {args[0].Term} {Smt.EmptySet}))",
@@ -866,9 +864,10 @@ internal sealed class SymbolicEncoder
                     throw new EncodingUnsupportedException("abs may overflow on a boxed Int32 in a floating-point field");
                 return SVal.Real($"(fp.abs {ToDouble(a)})");
             }
-            default:
-                // Unknown calls render `string.Join(":", args)`: modelled as an arbitrary string.
+            case "hash":
                 return Fresh(SSort.Str, "call_" + call.FuncName);
+            default:
+                throw new EncodingUnsupportedException($"Unknown function or invalid arity: '{call.FuncName}' ({args.Count} arguments).");
         }
     }
 

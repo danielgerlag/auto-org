@@ -8,24 +8,23 @@ namespace AutoOrg.Tests;
 public sealed class ProofReferenceTests
 {
     private const string Source = """
-        org Demo version "1" {
+        org Demo version "1"
           enum Status { Ready, Waiting }
-          role Manager { sla: 1h on_timeout -> expire }
+          role Manager sla 1h timeout expire
           msg Start(id: Id, amount: Int)
-          actor Gate keyed_by(id: Id) {
+          actor Gate[id: Id] {
             state { open: Bool = false status: Status = Waiting }
             on m: Start from Client { open = true }
           }
           verify V {
-            world_emit Client : Start -> Gate
-            invariant Closed: always forall g in Gate: !g.open
+            input Client: Start -> Gate
+            invariant Closed: forall g in Gate: !g.open
             temporal Opens: eventually forall g in Gate: g.open
           }
-        }
         """;
 
     [Theory]
-    [InlineData("always forall g in Gate: !g.open", "always forall g in Gaet: !g.open", "Closed", "Gaet")]
+    [InlineData("forall g in Gate: !g.open", "forall g in Gaet: !g.open", "Closed", "Gaet")]
     [InlineData("eventually forall g in Gate:", "eventually forall g in Gaet:", "Opens", "Gaet")]
     [InlineData("!g.open", "true || !g.opne", "Closed", "opne")]
     [InlineData("!g.open", "!x.open", "Closed", "x")]
@@ -36,8 +35,8 @@ public sealed class ProofReferenceTests
     [InlineData("!g.open", "min(1) == 1", "Closed", "min")]
     [InlineData("!g.open", "agent_steps >= 0", "Closed", "agent_steps")]
     [InlineData("forall g in Gate: !g.open", "correlation_costs == 0", "Closed", "correlation_costs")]
-    [InlineData("Start -> Gate", "Strat -> Gate", "world_emit", "Strat")]
-    [InlineData("Start -> Gate", "Start -> Gaet", "world_emit", "Gaet")]
+    [InlineData("Start -> Gate", "Strat -> Gate", "input", "Strat")]
+    [InlineData("Start -> Gate", "Start -> Gaet", "input", "Gaet")]
     public void InvalidReferences_PreventCertification(string before, string after, string clause, string badName)
     {
         var spec = AorgParser.Parse(Source.Replace(before, after));
@@ -62,7 +61,7 @@ public sealed class ProofReferenceTests
         var bundle = Path.ChangeExtension(path, ".orgir.json");
         try
         {
-            await File.WriteAllTextAsync(path, Source.Replace("always forall g in Gate:", "always forall g in\n      Gaet:"));
+            await File.WriteAllTextAsync(path, Source.Replace("forall g in Gate:", "forall g in\n      Gaet:"));
             var output = new StringWriter();
             var code = await AorgCliRunner.RunAsync([command, path, option, "--no-color"], output, output);
             Assert.Equal(1, code);
@@ -102,21 +101,19 @@ public sealed class ProofReferenceTests
     public void Contracts_BindMessageFieldsAndExternParametersInTheirOwnScope()
     {
         var spec = AorgParser.Parse("""
-            org Contracts version "1" {
+            org Contracts version "1"
               msg M(n: Int)
               domain Producer { exports: [M] guarantee G: forall m in M: m.n >= 0 }
               domain Consumer { imports: [M] assume A: forall x in M: x.n >= 0 }
-              extern fn cap(n: Int) -> Int ensures result <= n
-            }
+              extern cap(n: Int) -> Int ensures result <= n
             """);
         Assert.Empty(StaticAnalyzer.Analyze(spec));
         var invalid = AorgParser.Parse("""
-            org Contracts version "1" {
+            org Contracts version "1"
               msg M(n: Int)
               domain Producer { exports: [M] guarantee G: forall m in M: m.escalated }
               domain Consumer { imports: [M] assume A: forall x in M: m.n >= 0 }
-              extern fn cap(n: Int) -> Int ensures result <= nn
-            }
+              extern cap(n: Int) -> Int ensures result <= nn
             """);
         var errors = StaticAnalyzer.Analyze(invalid);
         Assert.Contains(errors, d => d.Message.Contains("Producer") && d.Message.Contains("escalated") && d.Message.Contains("line 3:"));
@@ -129,10 +126,9 @@ public sealed class ProofReferenceTests
     public void UnknownContractMessage_IsRejectedEvenWhenInvokingInductionDirectly()
     {
         var spec = AorgParser.Parse("""
-            org Contracts version "1" {
+            org Contracts version "1"
               msg M(n: Int)
               domain D { exports: [M] guarantee G: forall m in Missing: true }
-            }
             """);
         var error = Assert.Single(StaticAnalyzer.Analyze(spec));
         Assert.Equal("AORG023", error.Code);
@@ -149,8 +145,8 @@ public sealed class ProofReferenceTests
         Assert.Equal("Closed", OrgModelChecker.Verify(spec, spec.Verifications.Single()).ViolatedProperty);
         var valid = AorgParser.Parse(Source.Replace("!g.open", """
             (g.status == Waiting || g.escalated) && Manager in {Manager}
-                invariant Budget: always correlation_cost <= 1 && correlation_tokens >= 0 && agent_steps == 0
-                invariant Calls: always min(abs(-1), max(2, 3)) == 1 && size({Ready}) == len("x")
+                invariant Budget: correlation_cost <= 1 && correlation_tokens >= 0 && agent_steps == 0
+                invariant Calls: min(abs(-1), max(2, 3)) == 1 && size({Ready}) == len("x")
                   && count({}) == 0 && is_empty({}) && non_empty({Waiting}) && not_empty("ok")
             """));
         Assert.Empty(StaticAnalyzer.Analyze(valid));

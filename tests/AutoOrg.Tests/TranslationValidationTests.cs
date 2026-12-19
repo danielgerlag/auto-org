@@ -13,9 +13,9 @@ namespace AutoOrg.Tests;
 public sealed class TranslationValidationTests
 {
     private const string Counter = """
-        org Counter version "1.0.0" {
+        org Counter version "1.0.0"
           msg Bump(id: Id, by: Int)
-          actor Tally keyed_by(id: Id) {
+          actor Tally[id: Id] {
             state { total: Int = 0 big: Bool = false }
             on b: Bump from Client {
               require b.by > 0 && b.by < 100
@@ -25,11 +25,10 @@ public sealed class TranslationValidationTests
             }
           }
           verify V {
-            world_emit Client : Bump -> Tally
-            invariant NonNegative: always forall t in Tally: t.total >= 0
-            invariant BigWhenLarge: always forall t in Tally: t.total > 10 implies t.big
+            input Client: Bump -> Tally
+            invariant NonNegative: forall t in Tally: t.total >= 0
+            invariant BigWhenLarge: forall t in Tally: t.total > 10 implies t.big
           }
-        }
         """;
 
     private static InductionReport Prove(string source, OrgSpec? kernel = null) =>
@@ -73,11 +72,11 @@ public sealed class TranslationValidationTests
     }
 
     private const string Calls = """
-        org Calls version "1.0.0" {
-          tool Db { effect: read_only op get(x: Int) -> Int }
-          tool Pay { effect: external_irreversible op send(x: Int) -> Str }
+        org Calls version "1.0.0"
+          readonly tool Db { get(x: Int) -> Int }
+          irreversible tool Pay { send(x: Int) -> Str }
           msg Go(id: Id, n: Int)
-          actor Caller keyed_by(id: Id) {
+          actor Caller[id: Id] {
             state { runs: Int = 0 }
             on g: Go from Client {
               require g.n > 0 && g.n < 1000 && runs < 1000
@@ -87,10 +86,9 @@ public sealed class TranslationValidationTests
             }
           }
           verify V {
-            world_emit Client : Go -> Caller
-            invariant NonNegative: always forall c in Caller: c.runs >= 0
+            input Client: Go -> Caller
+            invariant NonNegative: forall c in Caller: c.runs >= 0
           }
-        }
         """;
 
     [SmtSolverTheory]

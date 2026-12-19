@@ -32,10 +32,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private readonly Dictionary<string, Func<AgentCapabilityShell, AIAgent>> _externalAgents = new(StringComparer.Ordinal);
 
     private Dictionary<string, ActorDecl> _actors;
-    private Dictionary<string, AgentDecl> _agents;
+    private Dictionary<string, AgentBinding> _agents;
     private Dictionary<string, MsgDecl> _messages;
-    private Dictionary<string, DecisionDecl> _decisions;
     private Dictionary<string, JudgeDecl> _judges;
+
+    // Agent turns can span a hot-swap. Publish each declaration with its bundle's decision registry.
+    private sealed record AgentBinding(AgentDecl Agent, IReadOnlyDictionary<string, DecisionDecl> Decisions);
+
+    private static Dictionary<string, AgentBinding> BindAgents(OrgSpec spec)
+    {
+        var decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
+        return spec.Agents.ToDictionary(a => a.Name, a => new AgentBinding(a, decisions), StringComparer.Ordinal);
+    }
 
     // ActorName -> Key -> Committed ActorInstanceState (with envelope_id deduplication!)
     private sealed record PinnedInstance(
@@ -463,9 +471,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         Budgets = new CorrelationBudgetTracker(_spec.Budgets, tierPricing: tierPricing, toolCallPricing: toolPricing);
 
         _actors = _spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
-        _agents = _spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        _agents = BindAgents(_spec);
         _messages = _spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
-        _decisions = _spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
         _judges = _spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
 
         foreach (var actor in _spec.Actors)
@@ -758,9 +765,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             var (nextTierPricing, nextToolPricing) = BuildPricingMaps(_spec, _config);
             Budgets.UpdateRules(_spec.Budgets, nextTierPricing, nextToolPricing);
             _actors = _spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
-            _agents = _spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
+            _agents = BindAgents(_spec);
             _messages = _spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
-            _decisions = _spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
             _judges = _spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
             foreach (var actor in _spec.Actors)
                 _actorStates.TryAdd(actor.Name, new ConcurrentDictionary<string, ActorInstanceState>(StringComparer.Ordinal));
@@ -1300,14 +1306,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 RegisterEnvelopeFiles(coerced);
                 await DispatchToActorViaKernelAsync(actor, coerced, ct, descendants, ingressRoot);
             }
-            else if (_agents.TryGetValue(env.Target, out var agent))
+            else if (_agents.TryGetValue(env.Target, out var binding))
             {
                 var coerced = OrgValueTypes.CoerceEnvelope(env, _messages);
                 RegisterEnvelopeFiles(coerced);
                 using var targetPermit = await InternalDelivery.AcquireTargetPermitOrDeferAsync(
                     coerced.Target, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
-                using var threadWaiter = ingressRoot ? EnterAgentThreadWait(agent, coerced) : null;
-                await DispatchToAgentAsync(coerced.CorrelationId, coerced.EnvelopeId, coerced.Sender, agent, coerced.MsgType, coerced.Payload, ct, threadWaiter, descendants, targetPermit);
+                using var threadWaiter = ingressRoot ? EnterAgentThreadWait(binding.Agent, coerced) : null;
+                await DispatchToAgentAsync(coerced.CorrelationId, coerced.EnvelopeId, coerced.Sender, binding, coerced.MsgType, coerced.Payload, ct, threadWaiter, descendants, targetPermit);
                 ReportOutcome(coerced.EnvelopeId, InboxOutcome.AgentCompleted);
             }
             else if (env.Target == "External")
@@ -2012,9 +2018,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                             WriteError($"[autoorg.outbox] batch '{freshBatch.BatchId}' for {actor.Name}[{key}] dead-lettered after {updated.Attempts} attempts: {FormatExceptionSummary(ex)}");
                             if (cursor < freshBatch.Effects.Count
                                 && freshBatch.Effects[cursor].Effect is EmitMessageOutbox failedEmit
-                                && _agents.TryGetValue(failedEmit.Target, out var failedAgent)
-                                && !string.IsNullOrWhiteSpace(failedAgent.EscalatesToRole))
+                                && _agents.TryGetValue(failedEmit.Target, out var failedBinding)
+                                && !string.IsNullOrWhiteSpace(failedBinding.Agent.EscalatesToRole))
                             {
+                                var failedAgent = failedBinding.Agent;
                                 var reasonTag = $"ModelError:{ex.GetType().Name}";
                                 lock (_escalations) _escalations.Add($"{failedAgent.EscalatesToRole}:{freshBatch.CorrelationId}:{reasonTag}");
                                 EmitPacket(freshBatch.CorrelationId, failedAgent.Name, failedAgent.EscalatesToRole, "AGENT_ERROR_ESCALATE", "governance");
@@ -2397,7 +2404,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         if (taskDecl is not null)
                         {
                             if (!RoleTaskCodec.TryValidateResponse(_spec, taskDecl, response.Response, out validated, out var verr))
-                                throw new InvalidOperationException($"Invalid response for role_task '{rt.TaskName}': {verr}");
+                                throw new InvalidOperationException($"Invalid response for task '{rt.TaskName}': {verr}");
                         }
 
                         EmitNodeStatus(corrId, resolvedRole, "success", $"Responded {rt.TaskName}");
@@ -2473,7 +2480,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     }
 
     /// <summary>
-    /// Reserves a public ingress root's place in a `thread_by` agent's thread-lock queue before any budget or model work,
+    /// Reserves a public ingress root's place in a threaded agent's thread-lock queue before any budget or model work,
     /// so a saturated thread is shed with `429` without side effects. Released once the thread lock is held.
     /// </summary>
     private IDisposable? EnterAgentThreadWait(AgentDecl agent, OrgEnvelope env)
@@ -2489,7 +2496,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         string corrId,
         string inboundEnvelopeId,
         string sender,
-        AgentDecl agent,
+        AgentBinding binding,
         string msgType,
         IReadOnlyDictionary<string, object?> payload,
         CancellationToken ct,
@@ -2497,6 +2504,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null,
         IDisposable? targetPermit = null)
     {
+        var agent = binding.Agent;
         if (!agent.Receives.Contains(msgType))
             throw new OrgSecurityViolationException(
                 $"OrgFabric Routing ACL Deny: Agent '{agent.Name}' does not accept message '{msgType}'.");
@@ -2562,7 +2570,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         ActiveCallerSandbox? activeCallerSandbox = null;
 
         var aiTools = BuildAgentCapabilityTools(
-            corrId, inboundEnvelopeId, agent, payload,
+            corrId, inboundEnvelopeId, binding, payload,
             () => emittedValidMessage = true,
             () => toolCallsUsed++,
             reason => capEscalationReason ??= reason,
@@ -2657,8 +2665,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         string userPrompt = $"Inbound Message `{msgType}` from `{sender}`:\n{JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true })}";
 
         // Conversation Thread Management:
-        //   - No `thread_by(...)` -> fresh isolated conversation every activation
-        //   - `thread_by(field)`  -> loads & resumes persisted MAF `AgentSession` keyed by `(agent.Name, payload[field])`!
+        //   - No `agent Name[field]` -> fresh isolated conversation every activation
+        //   - `agent Name[field]`  -> loads & resumes persisted MAF `AgentSession` keyed by `(agent.Name, payload[field])`!
         string threadNote = "fresh";
         if (!string.IsNullOrEmpty(inboundEnvelopeId) && !_agentEnvelopeLru.TryRecordFirstSeen($"{agent.Name}\0{inboundEnvelopeId}"))
             OrgTelemetry.AgentReruns.Add(1,
@@ -3208,7 +3216,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private IList<AITool> BuildAgentCapabilityTools(
         string corrId,
         string inboundEnvelopeId,
-        AgentDecl agent,
+        AgentBinding binding,
         IReadOnlyDictionary<string, object?>? inboundPayload,
         Action markEmitted,
         Action countCall,
@@ -3218,6 +3226,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         string? threadKey = null,
         Func<ActiveCallerSandbox?>? getActiveCallerSandbox = null)
     {
+        var (agent, decisions) = binding;
         var list = new List<AITool>();
         int emitOrdinal = 0;
 
@@ -3324,7 +3333,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         // 2. Pure local `decide_<DecisionName>` simulation tools
         foreach (var decName in agent.Decisions)
         {
-            var dec = _decisions[decName];
+            var dec = decisions[decName];
             var props = dec.Params.ToDictionary(
                 p => p.Name,
                 p => (object)new { type = MapJsonType(p.TypeName), description = $"{p.Name} ({p.TypeName})" });
@@ -3346,7 +3355,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     var dEnv = new Dictionary<string, object?>(StringComparer.Ordinal);
                     foreach (var p in dec.Params)
                         dEnv[p.Name] = ExtractArg(args, p.Name, p.TypeName);
-                    var res = ExprEvaluator.EvaluateDecision(dec, dEnv, _config.TunableOverrides);
+                    var res = ExprEvaluator.EvaluateDecision(dec, dEnv, _config.TunableOverrides, decisions);
                     var formatted = res is IEnumerable<string> s ? "[" + string.Join(",", s) + "]" : res?.ToString() ?? "null";
                     EmitPacket(corrId, agent.Name, dec.Name, "sim_decide", "decide");
                     RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_DECIDE_SIM", $"{dec.Name} => {formatted}");

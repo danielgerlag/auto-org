@@ -1,4 +1,4 @@
-"""Pure Plane 1 role_task schema, validation, canonical response hashing, authorization, and envelope materialization."""
+"""Pure Plane 1 task schema, validation, canonical response hashing, authorization, and envelope materialization."""
 from __future__ import annotations
 
 import hashlib
@@ -105,17 +105,17 @@ def validate_role_task_response(
     declared = {rf["name"]: rf for rf in rfields}
     if raw_response is not None:
         if not isinstance(raw_response, dict):
-            return False, {}, f"Response for role_task '{task['name']}' must be an object."
+            return False, {}, f"Response for task '{task['name']}' must be an object."
         for k in raw_response:
             if k not in declared:
-                return False, {}, f"Unknown response field '{k}' for role_task '{task['name']}'."
+                return False, {}, f"Unknown response field '{k}' for task '{task['name']}'."
     coerced: dict[str, Any] = {}
     for rf in rfields:
         fname = rf["name"]
         supplied = raw_response is not None and fname in raw_response and raw_response[fname] is not None
         if not supplied:
             if not rf.get("isOptional") or rf.get("defaultValue") is None:
-                return False, {}, f"Missing required response field '{fname}' ({rf.get('typeName')}) for role_task '{task['name']}'."
+                return False, {}, f"Missing required response field '{fname}' ({rf.get('typeName')}) for task '{task['name']}'."
             val = eval_expr(rf["defaultValue"], {})
         else:
             val = raw_response[fname]

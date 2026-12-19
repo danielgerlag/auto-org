@@ -76,7 +76,7 @@ az role assignment create \
 | `.aorg` resource | Azure production target |
 | :--- | :--- |
 | Actors & control-plane registry | Azure Database for PostgreSQL Flexible Server 16 (private VNet subnet) |
-| `kv` / `thread_by` | Azure Cosmos DB or Azure PostgreSQL |
+| `kv` / `[thread_field]` | Azure Cosmos DB or Azure PostgreSQL |
 | `semantic` memory | Foundry IQ / Azure AI Search |
 | `artifact` / `log` memory | Azure Blob Storage / WORM Immutable Append Blob |
 | Multi-replica clustering | AKS with `--cluster rendezvous` or `--cluster orleans` (see [Deploying to Kubernetes](./deploy-kubernetes.md)) |

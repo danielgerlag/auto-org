@@ -76,7 +76,7 @@ Once the org is running, you can change how it behaves without redeploying from 
 | Who can talk to whom and call which tools | Yes (statically checked and enforced at runtime) | No |
 | Actor state transitions, dedup, out-of-order stash, crash-safe outbox | Yes (built into the step kernel) | No |
 | Human approval gates, cryptographic signatures, SLA timeouts | Yes | UI / Slack / Teams delivery channel |
-| Actual API calls, SQL queries, file I/O, custom math | Declared as typed `tool` / `extern fn` contracts | Yes (native C# or Python adapters) |
+| Actual API calls, SQL queries, file I/O, custom math | Declared as typed `tool` / `extern` contracts | Yes (native C# or Python adapters) |
 | LLM hosting, vector stores, databases, auth | Configured via `aorg.<env>.toml` | Yes (Azure Foundry, Postgres, Cosmos, Redis, etc.) |
 
 `auto-org` does not ask you to rewrite your backend in a new programming language. Keep HTTP clients, SDK calls, and domain math in C# or Python. Put the coordination rules, security boundaries, and invariants in `.aorg` so they can be checked as a whole.
@@ -86,5 +86,5 @@ Once the org is running, you can change how it behaves without redeploying from 
 ## Where to go next
 
 - **[Installing](/installing):** Install `aorg`, `aorg-server`, and the `.NET` or `Python` SDKs, then scaffold a project with `aorg init`.
-- **[Progressive examples](/examples):** Walk from a 45-line zero-LLM actor (`examples/learning-curve/01-hello-actor.aorg`) up to 12 dual-runtime apps and multi-domain order flows.
+- **[Progressive examples](/examples):** Walk from a 45-line zero-LLM actor (`examples/learning-curve/01-hello-actor.aorg`) up to 13 dual-runtime apps and multi-domain order flows.
 - **[Language reference](/language):** Full grammar, reserved words, declarations, expressions, and diagnostic codes (`AORG001`-`AORG025`).

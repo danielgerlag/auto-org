@@ -2,11 +2,11 @@
 
 This walkthrough uses small `.aorg` specs from [`examples/VerificationWalkthrough/`](https://github.com/danielgerlag/auto-org/tree/main/examples/VerificationWalkthrough) to show how `aorg verify` checks an organization. Each step focuses on a different layer of the verifier: static policy rules, SMT decision completeness, bounded BFS model checking, counterexample traces, coverage reporting, durable outbox safety, unbounded proofs with inferred sender contracts, prover-refined value domains, and an unbounded cross-actor proof.
 
-Run the commands below from `examples/VerificationWalkthrough/`. You can also load any of these files into Mission Control under **Deploy -> Verify candidate** to inspect the same results in the browser.
+Run the commands below from `examples/VerificationWalkthrough/`. You can also load any of these files into Mission Control under **Deploy -> Verify candidate**. Output excerpts are illustrative: hashes, timing, and search counts can vary by build. The CLI's `[LIMITS]` labels are not source syntax; for example, write `max_mailboxes: 2` in `bounds`.
 
 ## 1. Static Firewall (`AORG001`)
 
-AutoOrg enforces organizational policies statically, before running any model checker or starting a runtime. In `01-static-firewall-fail.aorg`, the `NoAgentWires` policy forbids AI agents from binding `WireApi`, while `RogueAgent` declares `tools: [WireApi]`.
+AutoOrg enforces organizational policies statically, before running any model checker or starting a runtime. In `01-static-firewall-fail.aorg`, the `NoAgentWires` policy forbids AI agents from binding `WireApi`, while `RogueAgent` declares `tools WireApi`.
 
 ```aorg
 policy NoAgentWires {
@@ -14,12 +14,12 @@ policy NoAgentWires {
 }
 
 agent RogueAgent {
-  harness { model: tier("fast"), max_turns: 2 }
-  tools: [WireApi]
-  receives: [WireRequested]
-  emits: [WireDone -> External]
-  escalates_to: RiskLead
-  directive: "Attempt to send a wire directly."
+  model "fast" turns 2
+  tools WireApi
+  receives WireRequested
+  emits WireDone -> External
+  escalates RiskLead
+  "Attempt to send a wire directly."
 }
 ```
 
@@ -28,7 +28,7 @@ aorg verify 01-static-firewall-fail.aorg
 ```
 
 ```aorg-output
-[PARSE]  FirewallDemo v1.0.0 | contract=3ba921aa22c8 | law=887687301f1f
+[PARSE]  FirewallDemo v1.0.0 | contract=3ba921aa22c8 | law=0c7703796552
   [ERROR] AORG001: Agent 'RogueAgent' binds tool 'WireApi', violating organizational policy 'deny agent(*) -> tool(WireApi)'.
 FAIL: Static analysis errors detected.
 ```
@@ -37,13 +37,13 @@ Because the violation is caught in `[STATIC]`, verification halts immediately wi
 
 ## 2. SMT Decision Completeness
 
-Pure `decision` tables are checked with an SMT solver to confirm that every possible input matches at least one row. In `02-decision-smt-pass.aorg`, `EscalationPolicy` routes tickets by priority and ends with a `when true` fallback row.
+The verifier checks `first` and `unique` decision tables for completeness. In `02-decision-smt-pass.aorg`, `EscalationPolicy` routes tickets by priority and ends with an `else` fallback row.
 
 ```aorg
-decision EscalationPolicy(priority: Int) -> Str by table(first) {
-  when priority >= 4 => "manager_approval"
-  when priority >= 2 => "standard_queue"
-  when true          => "auto_resolve"
+decision EscalationPolicy(priority: Int) -> Str first {
+  priority >= 4 => "manager_approval"
+  priority >= 2 => "standard_queue"
+  else => "auto_resolve"
 }
 ```
 
@@ -68,10 +68,10 @@ This spec has no `verify` block, so only `[PARSE]`, `[STATIC]`, and `[SMT]` run.
 When a spec includes a `verify` block, the BFS model checker explores reachable states under the declared bounds and checks every invariant along the way. In `03-invariant-fail.aorg`, the `Wallet` actor starts with a balance of `50` and accepts `Withdraw` messages, but its `require` guard forgets to check `w.amount <= balance`.
 
 ```aorg
-actor Wallet keyed_by(acct_id: Id) {
+actor Wallet[acct_id: Id] {
   state {
-    balance: Int = 50
-    tx_count: Int = 0
+    balance = 50
+    tx_count = 0
   }
   // Bug: missing `w.amount <= balance` guard!
   on w: Withdraw from Client {
@@ -85,10 +85,12 @@ verify WalletSafety {
   bounds {
     Id: {"A1"}
     amount: {40, 60}
-    MaxMailboxes: {2}
+    max_mailboxes: 2
   }
-  world_emit Client : Withdraw -> Wallet
-  invariant NonNegativeBalance: always forall w in Wallet: w.balance >= 0
+  input Client: Withdraw -> Wallet
+  for Wallet {
+    invariant NonNegativeBalance: balance >= 0
+  }
 }
 ```
 
@@ -97,9 +99,9 @@ aorg verify 03-invariant-fail.aorg
 ```
 
 ```aorg-output
-[PARSE]  BrokenWallet v1.0.0 | contract=faec9602ccb1 | law=ee0797b8b53b
+[PARSE]  BrokenWallet v1.0.0 | contract=faec9602ccb1 | law=15bce31ef6dd
 [STATIC] PASS (0 warning(s))
-[MODEL]  WalletSafety: FAIL (states=21, transitions=30, 36ms)
+[MODEL]  WalletSafety: FAIL (states=25, transitions=35, 485ms)
   [BOUNDS] WalletSafety: AutoDomains=True Id={A1} amount={40,60}
   [LIMITS] MaxStates=200000 MaxMailboxes=2 MaxAgentSteps=4 MaxRepeatTicks=2 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000
   [ASSUME] world inputs: Client:Withdraw->Wallet
@@ -109,7 +111,7 @@ aorg verify 03-invariant-fail.aorg
 [REDUCE] partial-order: steps of different `acct_id` correlation keys that commute are not interleaved in every order
   [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic (accumulation `balance = balance - w.amount`); its boundary representatives are approximate. Candidate values: `Withdraw.amount: {25, 50}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
 VIOLATION: [SafetyInvariant] NonNegativeBalance
-  Wallet[A1] violates w.balance >= 0  [w.balance=-10]  (03-invariant-fail.aorg:25)
+  Wallet[A1] violates self.balance >= 0  [self.balance=-10]  (03-invariant-fail.aorg:27)
   Step 1: [World:Client] emit Withdraw(acct_id=A1, amount=60) -> Wallet  (03-invariant-fail.aorg:24)
       + mailbox = Client -> Wallet: Withdraw(acct_id="A1", amount=60)
   Step 2: [Wallet[A1]] on Withdraw from Client  (03-invariant-fail.aorg:11)
@@ -119,17 +121,17 @@ VIOLATION: [SafetyInvariant] NonNegativeBalance
       - mailbox = Client -> Wallet: Withdraw(acct_id="A1", amount=60)
 ```
 
-BFS stops after 21 states and 30 transitions as soon as it finds a violation. The counterexample trace gives the shortest sequence of events that breaks `NonNegativeBalance`, showing `Wallet[A1].balance` dropping from `50` to `-10` after a withdrawal of `60`.
+BFS stops as soon as it finds a violation. The counterexample trace gives the shortest sequence of events that breaks `NonNegativeBalance`, showing `Wallet[A1].balance` dropping from `50` to `-10` after a withdrawal of `60`. The trace uses `self` for the instance bound by `for Wallet`. Equivalently, write `invariant NonNegativeBalance: forall w in Wallet: w.balance >= 0` directly inside `verify`.
 
 ## 4. Exhaustive BFS Proof
 
 `04-invariant-pass.aorg` fixes the bug by adding `w.amount <= balance` to the `Withdraw` guard, and introduces concurrent `Deposit` and `Withdraw` inputs. `Deposit` also caps each amount: without `d.amount <= 1000000`, two huge deposits overflow the `Int` balance, which rolls the turn back with an evaluation error at runtime. `aorg prove` treats that as a harmless rollback, but a deposit the org silently rejects is still a bug worth ruling out in the guard. Both `NonNegativeBalance` and `BoundedTx` are checked across every reachable interleaving within the bounds.
 
 ```aorg
-actor Wallet keyed_by(acct_id: Id) {
+actor Wallet[acct_id: Id] {
   state {
-    balance: Int = 100
-    tx_count: Int = 0
+    balance = 100
+    tx_count = 0
   }
   on d: Deposit from Client {
     require d.amount > 0 && d.amount <= 1000000 && tx_count < 3
@@ -147,12 +149,14 @@ verify WalletSafety {
   bounds {
     Id: {"A1"}
     amount: {25, 60}
-    MaxMailboxes: {2}
+    max_mailboxes: 2
   }
-  world_emit Client : Deposit -> Wallet
-  world_emit Client : Withdraw -> Wallet
-  invariant NonNegativeBalance: always forall w in Wallet: w.balance >= 0
-  invariant BoundedTx: always forall w in Wallet: w.tx_count <= 3
+  input Client: Deposit -> Wallet
+  input Client: Withdraw -> Wallet
+  for Wallet {
+    invariant NonNegativeBalance: balance >= 0
+    invariant BoundedTx: tx_count <= 3
+  }
 }
 ```
 
@@ -161,7 +165,7 @@ aorg verify 04-invariant-pass.aorg
 ```
 
 ```aorg-output
-[PARSE]  VerifiedWallet v1.0.0 | contract=2896331bfbe5 | law=c62386d75fb6
+[PARSE]  VerifiedWallet v1.0.0 | contract=2896331bfbe5 | law=53cdaff48333
 [STATIC] PASS (0 warning(s))
 [MODEL]  WalletSafety: PASS (states=27149, transitions=89154, 1095ms)
   [BOUNDS] WalletSafety: AutoDomains=True Id={A1} amount={25,60}
@@ -176,8 +180,8 @@ aorg verify 04-invariant-pass.aorg
 [REDUCE] partial-order: steps of different `acct_id` correlation keys that commute are not interleaved in every order
   [WARN] Domain for 'msg:Deposit.amount' flows through arithmetic (accumulation `balance = balance + d.amount`; accumulation `balance = balance - w.amount`); its boundary representatives are approximate. Candidate values: `Deposit.amount: {50, 499950, 500000, 999900}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
   [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic (accumulation `balance = balance + d.amount`; accumulation `balance = balance - w.amount`); its boundary representatives are approximate. Candidate values: `Withdraw.amount: {50, 499950, 500000, 999900}` in `bounds`, or run `aorg verify --refine-domains` to search the exact boundaries with SMT.
-  [WARN] Bound: World inputs were limited to 2 per key for `world_emit Client : Deposit -> Wallet`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
-  [WARN] Bound: World inputs were limited to 2 per key for `world_emit Client : Withdraw -> Wallet`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
+  [WARN] Bound: World inputs were limited to 2 per key for `input Client: Deposit -> Wallet`; raise `max_world_inputs_per_key` to explore longer input sequences.
+  [WARN] Bound: World inputs were limited to 2 per key for `input Client: Withdraw -> Wallet`; raise `max_world_inputs_per_key` to explore longer input sequences.
 [OK]     Verification completed. (1192ms)
 ```
 
@@ -188,13 +192,23 @@ Here BFS finishes an exhaustive finite search across 27,149 states and 89,154 tr
 A passing invariant is only useful if the model checker actually reached the handlers and branches you care about. `05-approval-gate-pass.aorg` exercises a two-actor flow (`Intake` forwarding to `PayoutGate`) with an SMT decision table (`PayoutTier`), a human approval gate (`FinanceLead`), and an irreversible outbox call (`BankApi.pay`).
 
 ```aorg
-decision PayoutTier(amount_usd: Int) -> Str by table(first) {
-  when amount_usd > 1000 => "NeedsFinance"
-  when true              => "AutoPay"
+role FinanceLead sla 2h timeout expire
+
+approval ApprovePayout(order_id: Id, amount_usd: Int) {
+  prompt "Approve payout over $1,000"
 }
 
-actor Intake keyed_by(order_id: Id) {
-  state { received: Bool = false }
+irreversible tool BankApi {
+  pay(order_id: Id, amount_usd: Int) -> Str
+}
+
+decision PayoutTier(amount_usd: Int) -> Str first {
+  amount_usd > 1000 => "NeedsFinance"
+  else => "AutoPay"
+}
+
+actor Intake[order_id: Id] {
+  state { received = false }
   on m: PayoutRequested from Customer {
     require !received && m.amount_usd > 0 && m.amount_usd <= 2500
     received = true
@@ -202,15 +216,15 @@ actor Intake keyed_by(order_id: Id) {
   }
 }
 
-actor PayoutGate keyed_by(order_id: Id) {
+actor PayoutGate[order_id: Id] {
   state {
-    paid: Bool = false
-    pending_usd: Int = 0
-    paid_usd: Int = 0
+    paid = false
+    pending_usd = 0
+    paid_usd = 0
   }
   on m: PayoutReviewed from Intake {
     require !paid && pending_usd == 0
-    let tier = decide PayoutTier(m.amount_usd)
+    let tier = PayoutTier(m.amount_usd)
     if tier == "AutoPay" {
       paid = true
       paid_usd = m.amount_usd
@@ -218,7 +232,7 @@ actor PayoutGate keyed_by(order_id: Id) {
       emit PayoutSettled(order_id, m.amount_usd) -> External
     } else {
       pending_usd = m.amount_usd
-      assign ApprovePayout(order_id, pending_usd) -> {FinanceLead} on_hash order_id
+      assign ApprovePayout(order_id, pending_usd) -> FinanceLead on_hash order_id
     }
   }
   on a: ApprovePayout from FinanceLead {
@@ -236,7 +250,7 @@ aorg verify 05-approval-gate-pass.aorg
 ```
 
 ```aorg-output
-[PARSE]  ApprovalGateFlow v1.0.0 | contract=8442db93c169 | law=e64f950aee05
+[PARSE]  ApprovalGateFlow v1.0.0 | contract=8442db93c169 | law=3ea337b685e3
 [STATIC] PASS (0 warning(s))
 [SMT]    PayoutTier.UniversalCompleteness: PROVED
 [MODEL]  PayoutSafety: PASS (states=255, transitions=638, 83ms)
@@ -250,7 +264,7 @@ aorg verify 05-approval-gate-pass.aorg
   Use `aorg verify --show-domains` for the explored value domains.
 [COVER]  handlers=3/3 branches=2/2 decision_rows=2/2 vacuous_invariants=0 vacuous_temporals=0 keys=Intake:1,PayoutGate:1
 [REDUCE] partial-order: steps of different `order_id` correlation keys that commute are not interleaved in every order
-  [WARN] Bound: World inputs were limited to 2 per key for `world_emit Customer : PayoutRequested -> Intake`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
+  [WARN] Bound: World inputs were limited to 2 per key for `input Customer: PayoutRequested -> Intake`; raise `max_world_inputs_per_key` to explore longer input sequences.
   [WARN] Coverage: unprotected irreversible operation: BankApi.pay
 [OK]     Verification completed. (200ms)
 ```
@@ -260,6 +274,8 @@ The `[COVER]` line confirms that the search exercised the whole workflow rather 
 - `branches=2/2`: both the `AutoPay` and `NeedsFinance` branches were taken.
 - `decision_rows=2/2`: both rows of `PayoutTier` matched at least once.
 - `vacuous_invariants=0`: both invariants were evaluated on real reachable states.
+
+The warning about `BankApi.pay` matters: these properties constrain actor state, not the committed payment. `on_hash order_id` correlates the response to the order but does not bind the amount. To check the full instruction, pair `for BankApi.pay(order_id, pending_usd)` with a [committed effect contract](/verification/model-checking#committed-effect-contracts).
 
 ### Removing the bounds
 
@@ -273,8 +289,8 @@ aorg prove 05-approval-gate-pass.aorg
 [INDUCT] PayoutGate.PaidImpliesNonZero: PROVED (fuzz-validated fragment) Inductive: holds for all keys, all message payloads and all interleavings (2 handler(s)). Assumes inferred sender contract(s): Intake→PayoutReviewed.
 [INDUCT] PayoutGate.NeverOverpay: PROVED (with lemmas) (fuzz-validated fragment) Not inductive as stated, but proven for all reachable states with 4 solver-checked auxiliary lemma(s). ...
     suggested lemmas (solver-checked):
-      invariant NeverOverpay_Lemma1: always forall g in PayoutGate: g.pending_usd >= 0
-      invariant NeverOverpay_Lemma2: always forall g in PayoutGate: g.pending_usd <= 2500
+      invariant NeverOverpay_Lemma1: forall self in PayoutGate: self.pending_usd >= 0
+      invariant NeverOverpay_Lemma2: forall self in PayoutGate: self.pending_usd <= 2500
       ...
 [NOTE]   Inferred sender contract: Intake emits PayoutReviewed only with `m.amount_usd > 0 && m.amount_usd <= 2500` (1 emit site(s); assumed by PayoutGate).
 [OK]     2/2 obligation(s) proven unboundedly; 2 fuzz-validated; 0 property(ies) bounded-only
@@ -287,11 +303,11 @@ aorg prove 05-approval-gate-pass.aorg
 External irreversible tools cannot be called synchronously inside an actor turn before state commits, because a crash or retry could repeat the external side effect. Instead, irreversible calls must be emitted as post-commit outbox statements without binding a return value. `06-outbox-return-fail.aorg` breaks this rule by capturing `ref_id` from `BankRail.transfer`.
 
 ```aorg
-actor PayoutActor keyed_by(payout_id: Id) {
+actor PayoutActor[payout_id: Id] {
   state { paid: Bool = false }
   on m: PayoutRequested from Client {
     require !paid && m.amount_usd > 0
-    // Bug: binding the return value of an external_irreversible tool pre-commit
+    // Bug: binding the return value of an irreversible tool pre-commit
     let ref_id = call BankRail.transfer(payout_id, m.amount_usd)
     paid = true
     emit PayoutDone(payout_id, ref_id) -> External
@@ -305,7 +321,7 @@ aorg verify 06-outbox-return-fail.aorg
 
 ```aorg-output
 [PARSE]  OutboxViolationDemo v1.0.0 | contract=645d25d96104 | law=ccb06a5fa4ba
-  [ERROR] AORG012: Actor 'PayoutActor' binds return value 'ref_id' from external_irreversible tool 'BankRail.transfer'. Irreversible calls must run in the post-commit durable Outbox without pre-commit return reads.
+  [ERROR] AORG012: Actor 'PayoutActor' binds return value 'ref_id' from irreversible tool 'BankRail.transfer'. Irreversible calls must run in the post-commit durable Outbox without pre-commit return reads.
 FAIL: Static analysis errors detected.
 ```
 
@@ -316,8 +332,8 @@ Calling `BankRail.transfer(payout_id, m.amount_usd)` as a standalone statement (
 `07-sender-contracts.aorg` sends the same refund message to two receivers. Both promise never to record more than $500, and both senders enforce that limit, in different ways:
 
 ```aorg
-actor Intake keyed_by(order_id: Id) {
-  state { seen: Bool = false }
+actor Intake[order_id: Id] {
+  state { seen = false }
   on r: RefundRequested from Customer {
     require !seen && r.amount_usd > 0 && r.amount_usd <= 500
     seen = true
@@ -325,8 +341,8 @@ actor Intake keyed_by(order_id: Id) {
   }
 }
 
-actor CreditDesk keyed_by(order_id: Id) {
-  state { credit_usd: Int = 500 }
+actor CreditDesk[order_id: Id] {
+  state { credit_usd = 500 }
   on r: RefundRequested from Customer {
     require r.amount_usd > 0 && r.amount_usd <= credit_usd
     credit_usd = credit_usd - r.amount_usd
@@ -334,20 +350,27 @@ actor CreditDesk keyed_by(order_id: Id) {
   }
 }
 
-actor CheckedRefunds keyed_by(order_id: Id) {
-  state { last_usd: Int = 0 }
+actor CheckedRefunds[order_id: Id] {
+  state { last_usd = 0 }
   on m: RefundApproved from Intake { last_usd = m.amount_usd }
 }
 
-actor CreditRefunds keyed_by(order_id: Id) {
-  state { last_usd: Int = 0 }
+actor CreditRefunds[order_id: Id] {
+  state { last_usd = 0 }
   on m: RefundApproved from CreditDesk { last_usd = m.amount_usd }
 }
 
 verify RefundLimits {
-  ...
-  invariant CheckedWithinLimit: always forall c in CheckedRefunds: c.last_usd >= 0 && c.last_usd <= 500
-  invariant CreditWithinLimit: always forall c in CreditRefunds: c.last_usd >= 0 && c.last_usd <= 500
+  bounds { Id: {"ORD-1"} amount_usd: {100, 500} max_mailboxes: 2 }
+  input Customer: RefundRequested -> Intake
+  input Customer: RefundRequested -> CreditDesk
+
+  for CheckedRefunds {
+    invariant CheckedWithinLimit: last_usd >= 0 && last_usd <= 500
+  }
+  for CreditRefunds {
+    invariant CreditWithinLimit: last_usd >= 0 && last_usd <= 500
+  }
 }
 ```
 
@@ -375,7 +398,7 @@ FAIL: 1/2 obligation(s) proven unboundedly; 1 fuzz-validated; 0 property(ies) bo
 To fix it, state the sender's limit as an invariant. The prover proves it for `CreditDesk` and then uses it to infer the bound on every refund `CreditDesk` emits:
 
 ```aorg
-invariant CreditStaysWithinLimit: always forall d in CreditDesk: d.credit_usd >= 0 && d.credit_usd <= 500
+invariant CreditStaysWithinLimit: forall d in CreditDesk: d.credit_usd >= 0 && d.credit_usd <= 500
 ```
 
 ```aorg-output
@@ -395,9 +418,9 @@ A bounded `PASS` only covers the values BFS tries. The verifier derives those va
 ```aorg
 // Every top-up earns a $10 bonus; every withdrawal costs a $2 fee.
 // Bug: the withdrawal guard checks the amount but forgets the fee.
-actor Card keyed_by(card_id: Id) {
+actor Card[card_id: Id] {
   state {
-    balance: Int = 0
+    balance = 0
   }
   on t: TopUp from Customer {
     require t.amount >= 50 && t.amount <= 1000
@@ -417,7 +440,7 @@ aorg verify 08-domain-blind-spot.aorg
 ```
 
 ```aorg-output
-[PARSE]  PrepaidCard v1.0.0 | contract=3e8b2da3e035 | law=1558d43cb063
+[PARSE]  PrepaidCard v1.0.0 | contract=3e8b2da3e035 | law=59f478de7b85
 [STATIC] PASS (0 warning(s))
 [MODEL]  CardSafety: PASS (states=33402, transitions=190414, 1051ms)
   [PROPERTY] CardSafety.NeverOverdrawn (invariant, bfs, exhaustive finite): PROVED
@@ -448,7 +471,7 @@ aorg verify 08-domain-blind-spot.aorg --refine-domains
 [MODEL]  CardSafety (refined domains): FAIL (states=36617, transitions=126405, 389ms)
   [DOMAIN] CardSafety: refined domains change the verdict PASS -> VIOLATION (NeverOverdrawn); the derived domains missed it. Added TopUp.amount={641, 999, 150, 280} Withdraw.amount={1073741823, 651, 160, 289}.
 VIOLATION: [SafetyInvariant] NeverOverdrawn
-  Card[C1] violates c.balance >= 0  [c.balance=-2]  (08-domain-blind-spot.aorg:28)
+  Card[C1] violates self.balance >= 0  [self.balance=-2]  (08-domain-blind-spot.aorg:30)
   Step 1: [World:Customer] emit TopUp(card_id=C1, amount=150) -> Card  (08-domain-blind-spot.aorg:26)
       + mailbox = Customer -> Card: TopUp(card_id="C1", amount=150)
   Step 2: [World:Customer] emit Withdraw(card_id=C1, amount=160) -> Card  (08-domain-blind-spot.aorg:27)
@@ -470,35 +493,34 @@ The `[DOMAIN]` line reports that the refined domains changed the verdict, so the
 Business rules often span two actors that share a correlation key. In `10-cross-actor-invariant.aorg`, `OrderDesk` approves an order once and sends `ApprovePayout` to `PayoutDesk` for the same `order_id`. The rule: an approved order gets exactly one payout, either still in flight or done, and an unapproved order gets none.
 
 ```aorg
-org PayoutFlow version "1.0.0" {
+org PayoutFlow version "1.0.0"
 
-  msg PlaceOrder(order_id: Id, amount_usd: Int)
-  msg ApprovePayout(order_id: Id, amount_usd: Int)
+msg PlaceOrder(order_id: Id, amount_usd: Int)
+msg ApprovePayout(order_id: Id, amount_usd: Int)
 
-  actor OrderDesk keyed_by(order_id: Id) {
-    state { approved: Bool = false }
-    on o: PlaceOrder from Client {
-      require !approved && o.amount_usd > 0
-      approved = true
-      emit ApprovePayout(order_id, o.amount_usd) -> PayoutDesk
-    }
+actor OrderDesk[order_id: Id] {
+  state { approved: Bool = false }
+  on o: PlaceOrder from Client {
+    require !approved && o.amount_usd > 0
+    approved = true
+    emit ApprovePayout(order_id, o.amount_usd) -> PayoutDesk
   }
+}
 
-  actor PayoutDesk keyed_by(order_id: Id) {
-    state { payouts: Int = 0 }
-    on a: ApprovePayout from OrderDesk {
-      payouts = payouts + 1
-    }
+actor PayoutDesk[order_id: Id] {
+  state { payouts: Int = 0 }
+  on a: ApprovePayout from OrderDesk {
+    payouts = payouts + 1
   }
+}
 
-  verify PayoutSafety {
-    bounds { Id: {"O1", "O2"} amount_usd: {40} }
-    world_emit Client : PlaceOrder -> OrderDesk
-    // For every order: an approved order has exactly one payout, in flight or done; an unapproved one has none.
-    invariant OnePayoutPerApprovedOrder: always forall o in OrderDesk, p in PayoutDesk same key:
-      (o.approved implies in_flight(ApprovePayout) + p.payouts == 1)
-      && (!o.approved implies in_flight(ApprovePayout) + p.payouts == 0)
-  }
+verify PayoutSafety {
+  bounds { Id: {"O1", "O2"} amount_usd: {40} }
+  input Client: PlaceOrder -> OrderDesk
+  // For every order: an approved order has exactly one payout, in flight or done; an unapproved one has none.
+  invariant OnePayoutPerApprovedOrder: forall o in OrderDesk, p in PayoutDesk same key:
+    (o.approved implies in_flight(ApprovePayout) + p.payouts == 1)
+    && (!o.approved implies in_flight(ApprovePayout) + p.payouts == 0)
 }
 ```
 

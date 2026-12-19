@@ -29,10 +29,10 @@ public static class ProofReferenceBinder
             errors.Add(new Site(duplicate.First(), duplicate.Key, $"message '{duplicate.Key}'").Error("duplicate message declaration."));
         var msgNamesSet = spec.Messages.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
         foreach (var duplicate in spec.RoleTaskDecls.GroupBy(rt => rt.Name, StringComparer.Ordinal).Where(g => g.Count() > 1))
-            errors.Add(new Site(duplicate.First(), duplicate.Key, $"role_task '{duplicate.Key}'").Error("duplicate role_task declaration."));
+            errors.Add(new Site(duplicate.First(), duplicate.Key, $"task '{duplicate.Key}'").Error("duplicate task declaration."));
         foreach (var rt in spec.RoleTaskDecls)
         {
-            var site = new Site(rt, rt.Name, $"role_task '{rt.Name}'");
+            var site = new Site(rt, rt.Name, $"task '{rt.Name}'");
             if (msgNamesSet.Contains(rt.Name))
                 errors.Add(site.Error("conflicts with a declared msg of the same name."));
             if (rt.ResponseFields.Count == 0)
@@ -78,13 +78,13 @@ public static class ProofReferenceBinder
                         : h.MsgType;
                     if (!roleTasksByName.ContainsKey(taskName))
                         errors.Add(new Site(h, $"{actor.Name}.timeout.{taskName}", $"actor '{actor.Name}' on timeout '{taskName}'")
-                            .Error($"undeclared role_task '{taskName}'."));
+                            .Error($"undeclared task '{taskName}'."));
                 }
                 foreach (var stmt in StaticAnalyzer.FlattenStmts(h.Body).OfType<AssignRoleTaskStmt>())
                 {
                     var site = new Site(stmt, $"{actor.Name}.{stmt.TaskName}", $"actor '{actor.Name}' assign '{stmt.TaskName}'");
                     if (!roleTasksByName.TryGetValue(stmt.TaskName, out var taskDecl))
-                        errors.Add(site.Error($"undeclared role_task '{stmt.TaskName}'."));
+                        errors.Add(site.Error($"undeclared task '{stmt.TaskName}'."));
                     else if (stmt.Args.Count != taskDecl.Params.Count)
                         errors.Add(site.Error($"expected {taskDecl.Params.Count} context argument(s), got {stmt.Args.Count}."));
                 }
@@ -119,11 +119,11 @@ public static class ProofReferenceBinder
                     || spec.RoleTaskDecls.Any(rt => rt.Name == owner && rt.ResponseFields.Any(f => f.Name == field));
                 if (!known)
                     errors.Add(new Site(verify, verify.Name, $"verify '{verify.Name}'")
-                        .Error($"bound '{name}' names no declared message or role_task response field."));
+                        .Error($"bound '{name}' names no declared message or task response field."));
             }
             foreach (var emit in verify.ExternalEmits)
             {
-                var site = new Site(emit, $"{verify.Name}.{emit.ExternalName}", $"verify '{verify.Name}' world_emit '{emit.ExternalName}'");
+                var site = new Site(emit, $"{verify.Name}.{emit.ExternalName}", $"verify '{verify.Name}' input '{emit.ExternalName}'");
                 if (!spec.Messages.Any(m => m.Name == emit.MsgType))
                     errors.Add(site.Error($"undeclared message '{emit.MsgType}'."));
                 if (!spec.Actors.Any(a => a.Name == emit.TargetActor) && !spec.Agents.Any(a => a.Name == emit.TargetActor))
@@ -178,7 +178,7 @@ public static class ProofReferenceBinder
                 yield return site.Error($"'{operation}' cannot be granted to agents.");
 
             if ((effect.Predicate is null) == (effect.KeyArgument is null))
-                yield return site.Error("expected exactly one of an always predicate or an at_most_once key.");
+                yield return site.Error("expected exactly one of an invariant predicate or an at_most_once key.");
             if (effect.KeyArgument is { } key && !op.Params.Any(p => p.Name == key && p.TypeName is "Id" or "Str"))
                 yield return site.Error($"at_most_once key '{key}' must name an Id or Str argument.");
             if (effect.Predicate is not { } predicate) yield break;
@@ -194,9 +194,9 @@ public static class ProofReferenceBinder
                 spec.Agents.SelectMany(a => a.Emits).Any(e => roleTaskNames.Contains(e.MsgType)) ||
                 spec.Actors.SelectMany(a => a.Handlers).SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body))
                     .OfType<EmitStmt>().Any(e => roleTaskNames.Contains(e.MsgType)))
-                yield return site.Error("Declared role_task responses are reserved for the role-task broker, not world, agent or actor emits.");
+                yield return site.Error("Declared task responses are reserved for the role-task broker, not world, agent or actor emits.");
             if (!spec.RoleTaskDecls.Any(rt => rt.AuthorizesWhen is not null))
-                yield return site.Error("approved_by requires at least one role_task with an `authorizes when <expr>` clause.");
+                yield return site.Error("approved_by requires an `approval` or a `task` with an `authorizes when <expr>` clause.");
         }
 
         foreach (var domain in spec.Domains)
@@ -313,12 +313,7 @@ public static class ProofReferenceBinder
                         errors.Add(site.Error("approved_by must bind every operation argument in declaration order.", call));
                     break;
                 case CallExpr call:
-                    int arity = call.FuncName switch
-                    {
-                        "is_empty" or "non_empty" or "not_empty" or "size" or "len" or "count" or "abs" => 1,
-                        "min" or "max" => 2,
-                        _ => 0
-                    };
+                    int arity = AorgSyntax.ScalarBuiltinArity(call.FuncName);
                     if (arity == 0)
                         errors.Add(site.Error($"unknown proof function '{call.FuncName}'. Use a built-in function.", call));
                     else if (call.Args.Count != arity)

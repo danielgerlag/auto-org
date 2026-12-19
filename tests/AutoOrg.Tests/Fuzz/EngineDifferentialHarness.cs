@@ -79,7 +79,7 @@ public static class EngineDifferentialHarness
 {
     public const int MaxBfsStates = 20_000;
     private const int MaxUnreducedStates = 150_000;
-    private const string NoReductions = "SymmetryReduction: {false} PartialOrderReduction: {false} ";
+    private const string NoReductions = "symmetry_reduction: false partial_order_reduction: false ";
 
     /// <summary>
     /// Replay verdicts other than Reproduced that the replayer's documented runtime-vs-checker differences explain

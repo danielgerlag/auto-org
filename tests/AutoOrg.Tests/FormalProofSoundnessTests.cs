@@ -35,10 +35,10 @@ public sealed class FormalProofSoundnessTests
     public void BuiltinFunctions_And_NegativeBounds_WorkInBfsAndTlc()
     {
         const string src = """
-            org BuiltinsAndNegBounds version "1.0" {
+            org BuiltinsAndNegBounds version "1.0"
               msg Calc(id: Id, x: Int)
-              extern fn clamped(x: Int) -> Int ensures result >= 0
-              actor A keyed_by(id: Id) {
+              extern clamped(x: Int) -> Int ensures result >= 0
+              actor A[id: Id] {
                 state { v: Int = 0 tags: Set<Str> = {} done: Bool = false }
                 on m: Calc from Ext {
                   let r = extern clamped(m.x)
@@ -48,11 +48,10 @@ public sealed class FormalProofSoundnessTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} x: {-5, 5} clamped: {-5, 0, 5} MaxMailboxes: {3} MaxAgentSteps: {1} }
-                world_emit Ext : Calc -> A
-                invariant BoundsAndSet: always forall a in A: a.v >= 0 && a.v <= 10 && size(a.tags) <= 1 && (a.done implies not_empty(a.tags))
+                bounds { Id: {"K1"} x: {-5, 5} clamped: {-5, 0, 5} max_mailboxes: 3 max_agent_steps: 1 }
+                input Ext: Calc -> A
+                invariant BoundsAndSet: forall a in A: a.v >= 0 && a.v <= 10 && size(a.tags) <= 1 && (a.done implies not_empty(a.tags))
               }
-            }
             """;
         AssertBfsAndTlc(src, expectedSafe: true);
     }
@@ -61,10 +60,10 @@ public sealed class FormalProofSoundnessTests
     public void ReentrantDoubleSpend_CaughtByBothBfsAndTlc_AndFixedByPostYieldRequire()
     {
         const string buggy = """
-            org ReentBug version "1.0" {
+            org ReentBug version "1.0"
               msg Withdraw(id: Id, amt: Int)
-              tool FraudApi { effect: sandboxed_mutating op check(id: Id) -> Str }
-              reentrant actor Wallet keyed_by(id: Id) {
+              sandboxed tool FraudApi { check(id: Id) -> Str }
+              reentrant actor Wallet[id: Id] {
                 state { bal: Int = 100 }
                 on w: Withdraw from Ext {
                   require bal >= w.amt
@@ -73,19 +72,18 @@ public sealed class FormalProofSoundnessTests
                 }
               }
               verify V {
-                bounds { Id: {"W1"} amt: {60, 70} check: {"OK"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit Ext : Withdraw -> Wallet
-                invariant NonNeg: always forall w in Wallet: w.bal >= 0
+                bounds { Id: {"W1"} amt: {60, 70} check: {"OK"} max_mailboxes: 4 max_agent_steps: 1 }
+                input Ext: Withdraw -> Wallet
+                invariant NonNeg: forall w in Wallet: w.bal >= 0
               }
-            }
             """;
         AssertBfsAndTlc(buggy, expectedSafe: false, expectedViolation: "NonNeg");
 
         const string fixedSrc = """
-            org ReentFixed version "1.0" {
+            org ReentFixed version "1.0"
               msg Withdraw(id: Id, amt: Int)
-              tool FraudApi { effect: sandboxed_mutating op check(id: Id) -> Str }
-              reentrant actor Wallet keyed_by(id: Id) {
+              sandboxed tool FraudApi { check(id: Id) -> Str }
+              reentrant actor Wallet[id: Id] {
                 state { bal: Int = 100 }
                 on w: Withdraw from Ext {
                   require bal >= w.amt
@@ -95,11 +93,10 @@ public sealed class FormalProofSoundnessTests
                 }
               }
               verify V {
-                bounds { Id: {"W1"} amt: {60, 70} check: {"OK"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit Ext : Withdraw -> Wallet
-                invariant NonNeg: always forall w in Wallet: w.bal >= 0
+                bounds { Id: {"W1"} amt: {60, 70} check: {"OK"} max_mailboxes: 4 max_agent_steps: 1 }
+                input Ext: Withdraw -> Wallet
+                invariant NonNeg: forall w in Wallet: w.bal >= 0
               }
-            }
             """;
         AssertBfsAndTlc(fixedSrc, expectedSafe: true);
     }
@@ -108,10 +105,10 @@ public sealed class FormalProofSoundnessTests
     public void ReentrantPreYieldDraftDoesNotLeak_And_ExternEnsuresRespectedOnResume()
     {
         const string src = """
-            org ReentDraftAndExtern version "1.0" {
+            org ReentDraftAndExtern version "1.0"
               msg Go(id: Id)
-              extern fn pos() -> Int ensures result >= 0
-              reentrant actor A keyed_by(id: Id) {
+              extern pos() -> Int ensures result >= 0
+              reentrant actor A[id: Id] {
                 state { dirty: Bool = false v: Int = 0 }
                 on g: Go from Ext {
                   dirty = true
@@ -121,11 +118,10 @@ public sealed class FormalProofSoundnessTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} pos: {-10, 5} MaxMailboxes: {3} MaxAgentSteps: {1} }
-                world_emit Ext : Go -> A
-                invariant CleanAndNonNeg: always forall a in A: !a.dirty && a.v >= 0
+                bounds { Id: {"K1"} pos: {-10, 5} max_mailboxes: 3 max_agent_steps: 1 }
+                input Ext: Go -> A
+                invariant CleanAndNonNeg: forall a in A: !a.dirty && a.v >= 0
               }
-            }
             """;
         AssertBfsAndTlc(src, expectedSafe: true);
     }
@@ -136,18 +132,17 @@ public sealed class FormalProofSoundnessTests
         foreach (int cap in new[] { 1, 2 })
         {
             var source = $$"""
-                org Repeat version "1.0" {
+                org Repeat version "1.0"
                   msg Ping(id: Id)
-                  actor A keyed_by(id: Id) {
+                  actor A[id: Id] {
                     state { n: Int = 0 }
                     on p: Ping from Client { n = n + 1 }
                   }
                   verify V {
-                    bounds { Id: {"K"} MaxWorldInputsPerKey: { {{cap}} } }
-                    world_emit Client : Ping -> A
-                    invariant Once: always forall a in A: a.n <= 1
+                    bounds { Id: {"K"} max_world_inputs_per_key: {{cap}} }
+                    input Client: Ping -> A
+                    invariant Once: forall a in A: a.n <= 1
                   }
-                }
                 """;
             var spec = AorgParser.Parse(source);
             var verify = spec.Verifications.Single();
@@ -184,20 +179,19 @@ public sealed class FormalProofSoundnessTests
     public void WorldFairness_ExhaustsEachDeclarationAndKey_ButDoesNotForceDistinctValues()
     {
         const string src = """
-            org Inputs version "1.0" {
+            org Inputs version "1.0"
               msg Ping(id: Id, mark: Bool)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { n: Int = 0 marked: Bool = false }
                 on p: Ping from Client | Other { n = n + 1 if p.mark { marked = true } }
               }
               verify V {
-                bounds { Id: {"K1", "K2"} MaxWorldInputsPerKey: {2} MaxMailboxes: {1} }
-                world_emit Client : Ping -> A
-                world_emit Other : Ping -> A
-                invariant Cap: always forall a in A: a.n <= 4
+                bounds { Id: {"K1", "K2"} max_world_inputs_per_key: 2 max_mailboxes: 1 }
+                input Client: Ping -> A
+                input Other: Ping -> A
+                invariant Cap: forall a in A: a.n <= 4
                 temporal Full: eventually forall a in A: a.n == 4
               }
-            }
             """;
         AssertBfsAndTlc(src, expectedSafe: true);
         var spec = AorgParser.Parse(src.Replace("a.n == 4", "a.marked"));
@@ -213,18 +207,17 @@ public sealed class FormalProofSoundnessTests
     public void OptionalWorldInputsStillExploreEverySafetyTransition()
     {
         const string source = """
-            org Inputs version "1" {
+            org Inputs version "1"
               msg Ping(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { n: Int = 0 }
                 on p: Ping from Client { n = n + 1 }
               }
               verify V {
                 bounds { Id: {"A", "B"} }
-                world_emit Client : Ping -> A optional
-                invariant Once: always forall a in A: a.n <= 1
+                input Client: Ping -> A optional
+                invariant Once: forall a in A: a.n <= 1
               }
-            }
             """;
         AssertBfsAndTlc(source, expectedSafe: false, "Once");
         var spec = AorgParser.Parse(source.Replace("a.n <= 1", "a.n <= 2"));
@@ -242,23 +235,22 @@ public sealed class FormalProofSoundnessTests
     public void OptionalWorldInputPermitsSilenceAtAStopOrOnAFairCycle(bool spin)
     {
         string source = $$"""
-            org Jobs version "1" {
+            org Jobs version "1"
               msg Begin(id: Id)
               msg Spin(id: Id)
               msg Finish(id: Id)
-              actor Job keyed_by(id: Id) {
+              actor Job[id: Id] {
                 state { started: Bool = false done: Bool = false }
                 on b: Begin from Client { started = true {{(spin ? "emit Spin(b.id) -> Job" : "")}} }
                 on s: Spin from Job { emit Spin(s.id) -> Job }
                 on f: Finish from Client { done = true }
               }
               verify V {
-                bounds { Id: {"A"} MaxWorldInputsPerKey: {1} }
-                world_emit Client : Begin -> Job fair
-                world_emit Client : Finish -> Job optional
+                bounds { Id: {"A"} max_world_inputs_per_key: 1 }
+                input Client: Begin -> Job fair
+                input Client: Finish -> Job optional
                 temporal Completes: eventually forall j in Job: j.done
               }
-            }
             """;
         foreach (bool optional in new[] { false, true })
         {
@@ -299,19 +291,18 @@ public sealed class FormalProofSoundnessTests
     public void RepeatedWorldInput_TwoIdenticalParkedTurnsMustBothResume()
     {
         var spec = AorgParser.Parse("""
-            org Parked version "1.0" {
+            org Parked version "1.0"
               msg Ping(id: Id)
-              tool Probe { effect: read_only op check(id: Id) -> Bool }
-              reentrant actor A keyed_by(id: Id) {
+              readonly tool Probe { check(id: Id) -> Bool }
+              reentrant actor A[id: Id] {
                 state { n: Int = 0 }
                 on p: Ping from Client { call Probe.check(p.id) n = n + 1 }
               }
               verify V {
-                bounds { Id: {"K"} MaxWorldInputsPerKey: {2} }
-                world_emit Client : Ping -> A
+                bounds { Id: {"K"} max_world_inputs_per_key: 2 }
+                input Client: Ping -> A
                 temporal Both: eventually forall a in A: a.n == 2
               }
-            }
             """);
         var verify = spec.Verifications.Single();
         Assert.True(OrgModelChecker.Verify(spec, verify).Passed);
@@ -327,35 +318,33 @@ public sealed class FormalProofSoundnessTests
     public void WorldEmitExploresAllPayloadsAndKeys_CatchingMultiKeyBudgetAndRaceBugs()
     {
         const string multiKeyCostBug = """
-            org MultiKeyCost version "1.0" {
+            org MultiKeyCost version "1.0"
               msg Run(id: Id)
-              tool PaidApi { effect: external_irreversible op exec(id: Id) -> Str cost_usd: 0.60 }
-              actor Desk keyed_by(id: Id) {
+              irreversible tool PaidApi { exec(id: Id) -> Str cost_usd: 0.60 }
+              actor Desk[id: Id] {
                 state { ran: Bool = false }
                 on r: Run from Ext { require !ran call PaidApi.exec(r.id) ran = true }
               }
               verify V {
-                bounds { Id: {"K1", "K2"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit Ext : Run -> Desk
-                invariant Under1: always correlation_cost <= 1.00
+                bounds { Id: {"K1", "K2"} max_mailboxes: 4 max_agent_steps: 1 }
+                input Ext: Run -> Desk
+                invariant Under1: correlation_cost <= 1.00
               }
-            }
             """;
         AssertBfsAndTlc(multiKeyCostBug, expectedSafe: false, expectedViolation: "Under1");
 
         const string multiKeyLiveness = """
-            org MultiKeyLive version "1.0" {
+            org MultiKeyLive version "1.0"
               msg Go(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on g: Go from Ext { done = true }
               }
               verify V {
-                bounds { Id: {"K1", "K2"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit Ext : Go -> A
+                bounds { Id: {"K1", "K2"} max_mailboxes: 4 max_agent_steps: 1 }
+                input Ext: Go -> A
                 temporal AllDone: eventually forall a in A: a.done
               }
-            }
             """;
         AssertBfsAndTlc(multiKeyLiveness, expectedSafe: true);
     }
@@ -364,7 +353,7 @@ public sealed class FormalProofSoundnessTests
     public void InlineJudgeThresholds_ScoreMidLevels_ChoiceConfidence_And_FloatMath_AreSound()
     {
         const string inlineJudgeBug = """
-            org InlineJudgeBug version "1.0" {
+            org InlineJudgeBug version "1.0"
               msg Sub(id: Id, txt: Str)
               judge RiskJ(txt: Str) {
                 model: decision_tier("fast")
@@ -374,7 +363,7 @@ public sealed class FormalProofSoundnessTests
                   cat: choice { A: "a", B: "b" }
                 }
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { bad: Bool = false }
                 on s: Sub from Ext {
                   let j = judge RiskJ(s.txt)
@@ -382,27 +371,25 @@ public sealed class FormalProofSoundnessTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
-                world_emit Ext : Sub -> A
-                invariant NoBad: always forall a in A: !a.bad
+                bounds { Id: {"K1"} max_mailboxes: 3 max_agent_steps: 1 }
+                input Ext: Sub -> A
+                invariant NoBad: forall a in A: !a.bad
               }
-            }
             """;
         AssertBfsAndTlc(inlineJudgeBug, expectedSafe: false, expectedViolation: "NoBad");
 
         const string floatArithBug = """
-            org FloatMathBug version "1.0" {
+            org FloatMathBug version "1.0"
               msg Step(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { score: Float = 0.3 }
                 on s: Step from Ext { score = score + 0.3 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {1} }
-                world_emit Ext : Step -> A
-                invariant BelowHalf: always forall a in A: a.score <= 0.5
+                bounds { Id: {"K1"} max_mailboxes: 2 max_agent_steps: 1 }
+                input Ext: Step -> A
+                invariant BelowHalf: forall a in A: a.score <= 0.5
               }
-            }
             """;
         AssertBfsAndTlc(floatArithBug, expectedSafe: false, expectedViolation: "BelowHalf");
     }
@@ -411,7 +398,7 @@ public sealed class FormalProofSoundnessTests
     public async Task ScoreJudgeQuestion_ConfidenceAndScoreShape_MatchAcrossBfsTlcAndRuntimeReplay()
     {
         const string unsafeProbe = """
-            org ScoreConfidenceProbe version "1.0" {
+            org ScoreConfidenceProbe version "1.0"
               msg Sub(id: Id, txt: Str)
               judge SevJ(txt: Str) {
                 model: decision_tier("fast")
@@ -419,7 +406,7 @@ public sealed class FormalProofSoundnessTests
                   sev: score ["None", "Low", "Med", "High"]
                 }
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { bad: Bool = false }
                 on s: Sub from Ext {
                   let j = judge SevJ(s.txt)
@@ -427,11 +414,10 @@ public sealed class FormalProofSoundnessTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
-                world_emit Ext : Sub -> A
-                invariant NoBad: always forall a in A: !a.bad
+                bounds { Id: {"K1"} max_mailboxes: 3 max_agent_steps: 1 }
+                input Ext: Sub -> A
+                invariant NoBad: forall a in A: !a.bad
               }
-            }
             """;
         AssertBfsAndTlc(unsafeProbe, expectedSafe: false, expectedViolation: "NoBad");
 
@@ -449,7 +435,7 @@ public sealed class FormalProofSoundnessTests
         Assert.Empty(replay.Divergences);
 
         const string stickyFlags = """
-            org ScoreConfidenceSafe version "1.0" {
+            org ScoreConfidenceSafe version "1.0"
               msg Sub(id: Id, txt: Str)
               judge SevJ(txt: Str) {
                 model: decision_tier("fast")
@@ -457,7 +443,7 @@ public sealed class FormalProofSoundnessTests
                   sev: score ["None", "Low", "Med", "High"]
                 }
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state {
                   auto_approved: Bool = false
                   low_conf_seen: Bool = false
@@ -472,11 +458,10 @@ public sealed class FormalProofSoundnessTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
-                world_emit Ext : Sub -> A
-                invariant NeverAutoApproveOnLowConfidence: always forall a in A: !(a.auto_approved && a.low_conf_seen)
+                bounds { Id: {"K1"} max_mailboxes: 3 max_agent_steps: 1 }
+                input Ext: Sub -> A
+                invariant NeverAutoApproveOnLowConfidence: forall a in A: !(a.auto_approved && a.low_conf_seen)
               }
-            }
             """;
         // Two answers for the same submission can otherwise set both sticky flags.
         AssertBfsAndTlc(stickyFlags, expectedSafe: false, expectedViolation: "NeverAutoApproveOnLowConfidence");
@@ -487,10 +472,10 @@ public sealed class FormalProofSoundnessTests
     public void EmittedSetPayload_IsSnapshotAtEmitTime()
     {
         const string src = """
-            org EmitAlias version "1.0" {
+            org EmitAlias version "1.0"
               msg Go(id: Id)
               msg Snap(id: Id, tags: Set<Str>)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { tags: Set<Str> = {} }
                 on g: Go from Ext {
                   tags = {}
@@ -499,17 +484,16 @@ public sealed class FormalProofSoundnessTests
                   tags += "b"
                 }
               }
-              actor B keyed_by(id: Id) {
+              actor B[id: Id] {
                 state { seen: Int = 0 }
                 on s: Snap from A { seen = size(s.tags) }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit Ext : Go -> A
-                invariant SnapshotAtEmit: always forall b in B: b.seen <= 1
+                bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 1 }
+                input Ext: Go -> A
+                invariant SnapshotAtEmit: forall b in B: b.seen <= 1
                 temporal Delivered: eventually forall b in B: b.seen == 1
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -520,11 +504,11 @@ public sealed class FormalProofSoundnessTests
     public void StatesDifferingOnlyInSetPayloads_AreNotMergedByFingerprint()
     {
         const string src = """
-            org SetPayloadFingerprint version "1.0" {
+            org SetPayloadFingerprint version "1.0"
               msg Go(id: Id)
               msg Snap(id: Id, tags: Set<Str>)
-              tool Oracle { effect: pure op pick(id: Id) -> Str }
-              actor A keyed_by(id: Id) {
+              pure tool Oracle { pick(id: Id) -> Str }
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on g: Go from Ext {
                   let r = call Oracle.pick(g.id)
@@ -532,16 +516,15 @@ public sealed class FormalProofSoundnessTests
                   done = true
                 }
               }
-              actor B keyed_by(id: Id) {
+              actor B[id: Id] {
                 state { bad: Bool = false }
                 on s: Snap from A { bad = "y" in s.tags }
               }
               verify V {
-                bounds { Id: {"K1"} pick: {"x", "y"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit Ext : Go -> A
-                invariant NeverY: always forall b in B: !b.bad
+                bounds { Id: {"K1"} pick: {"x", "y"} max_mailboxes: 4 max_agent_steps: 1 }
+                input Ext: Go -> A
+                invariant NeverY: forall b in B: !b.bad
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -553,11 +536,11 @@ public sealed class FormalProofSoundnessTests
     public void SetPayloadsWithCommaElements_AreNotMergedByFingerprint()
     {
         const string src = """
-            org CommaSetFingerprint version "1.0" {
+            org CommaSetFingerprint version "1.0"
               msg Go(id: Id)
               msg Snap(id: Id, tags: Set<Str>)
-              tool Oracle { effect: pure op pick(id: Id) -> Str }
-              actor A keyed_by(id: Id) {
+              pure tool Oracle { pick(id: Id) -> Str }
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on g: Go from Ext {
                   let r = call Oracle.pick(g.id)
@@ -565,16 +548,15 @@ public sealed class FormalProofSoundnessTests
                   done = true
                 }
               }
-              actor B keyed_by(id: Id) {
+              actor B[id: Id] {
                 state { bad: Bool = false }
                 on s: Snap from A { bad = size(s.tags) == 1 }
               }
               verify V {
-                bounds { Id: {"K1"} pick: {"a", "a,b"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit Ext : Go -> A
-                invariant NeverSingleton: always forall b in B: !b.bad
+                bounds { Id: {"K1"} pick: {"a", "a,b"} max_mailboxes: 4 max_agent_steps: 1 }
+                input Ext: Go -> A
+                invariant NeverSingleton: forall b in B: !b.bad
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var report = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -586,44 +568,42 @@ public sealed class FormalProofSoundnessTests
     public void TunableEnvelope_And_IncompleteDecisionTable_AreSoundInBothVerifiers()
     {
         const string tunableBug = """
-            org TunableBug version "1.0" {
+            org TunableBug version "1.0"
               msg Check(id: Id, risk: Float)
-              decision GateDec(r: Float) -> Str by table(first) {
-                when r >= tunable(0.50, 0.20..0.90) => "Block"
-                when true => "Allow"
+              decision GateDec(r: Float) -> Str first {
+                r >= tunable(0.50, 0.20..0.90) => "Block"
+                else => "Allow"
               }
-              actor Gate keyed_by(id: Id) {
+              actor Gate[id: Id] {
                 state { allowed_risk: Float = 0.0 allowed: Bool = false }
                 on c: Check from Ext {
-                  let d = decide GateDec(c.risk)
+                  let d = GateDec(c.risk)
                   if d == "Allow" { allowed = true allowed_risk = c.risk }
                 }
               }
               verify V {
-                bounds { Id: {"K1"} risk: {0.30, 0.70} MaxMailboxes: {3} MaxAgentSteps: {1} }
-                world_emit Ext : Check -> Gate
-                invariant MaxRisk: always forall g in Gate: g.allowed implies g.allowed_risk < 0.60
+                bounds { Id: {"K1"} risk: {0.30, 0.70} max_mailboxes: 3 max_agent_steps: 1 }
+                input Ext: Check -> Gate
+                invariant MaxRisk: forall g in Gate: g.allowed implies g.allowed_risk < 0.60
               }
-            }
             """;
         AssertBfsAndTlc(tunableBug, expectedSafe: false, expectedViolation: "MaxRisk");
 
         const string partialDecisionBug = """
-            org PartialDecBug version "1.0" {
+            org PartialDecBug version "1.0"
               msg Go(id: Id, x: Int)
-              decision Partial(x: Int) -> Str by table(first) {
-                when x == 1 => "One"
+              decision Partial(x: Int) -> Str first {
+                x == 1 => "One"
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { res: Str = "init" }
-                on g: Go from Ext { let r = decide Partial(g.x) res = r }
+                on g: Go from Ext { let r = Partial(g.x) res = r }
               }
               verify V {
-                bounds { Id: {"K1"} x: {1, 2} MaxMailboxes: {3} MaxAgentSteps: {1} }
-                world_emit Ext : Go -> A
-                invariant AlwaysOne: always forall a in A: a.res == "init" || a.res == "One"
+                bounds { Id: {"K1"} x: {1, 2} max_mailboxes: 3 max_agent_steps: 1 }
+                input Ext: Go -> A
+                invariant AlwaysOne: forall a in A: a.res == "init" || a.res == "One"
               }
-            }
             """;
         AssertBfsAndTlc(partialDecisionBug, expectedSafe: false, expectedViolation: "AlwaysOne");
     }
@@ -632,10 +612,10 @@ public sealed class FormalProofSoundnessTests
     public void LivelockWithEscapeEdge_And_CyclicSlaEscalation_FailLiveness()
     {
         const string livelock = """
-            org LivelockEsc version "1.0" {
+            org LivelockEsc version "1.0"
               msg Spin(id: Id)
-              tool Coin { effect: sandboxed_mutating op flip(id: Id) -> Str }
-              actor A keyed_by(id: Id) {
+              sandboxed tool Coin { flip(id: Id) -> Str }
+              actor A[id: Id] {
                 state { done: Bool = false }
                 on s: Spin from Ext | A {
                   let r = call Coin.flip(s.id)
@@ -643,31 +623,29 @@ public sealed class FormalProofSoundnessTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} flip: {"Heads", "Tails"} MaxMailboxes: {3} MaxAgentSteps: {1} }
-                world_emit Ext : Spin -> A
+                bounds { Id: {"K1"} flip: {"Heads", "Tails"} max_mailboxes: 3 max_agent_steps: 1 }
+                input Ext: Spin -> A
                 temporal AlwaysDone: eventually forall a in A: a.done
               }
-            }
             """;
         AssertBfsAndTlc(livelock, expectedSafe: false);
 
         const string cyclicSla = """
-            org CyclicSla version "1.0" {
+            org CyclicSla version "1.0"
               msg Pay(id: Id)
-              role_task ApprovePay(id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-              role RoleA { sla: 1h on_timeout -> escalate(RoleB) }
-              role RoleB { sla: 1h on_timeout -> escalate(RoleA) }
-              actor Gate keyed_by(id: Id) {
+              task ApprovePay(id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
+              role RoleA sla 1h timeout escalate(RoleB)
+              role RoleB sla 1h timeout escalate(RoleA)
+              actor Gate[id: Id] {
                 state { paid: Bool = false }
                 on p: Pay from Ext { assign ApprovePay(id) -> {RoleA} on_hash "H1" }
                 on ap: ApprovePay from RoleA | RoleB { require ap.approved paid = true }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit Ext : Pay -> Gate
+                bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 1 }
+                input Ext: Pay -> Gate
                 temporal Terminates: eventually forall g in Gate: g.paid || g.escalated
               }
-            }
             """;
         AssertBfsAndTlc(cyclicSla, expectedSafe: false);
     }
@@ -678,11 +656,11 @@ public sealed class FormalProofSoundnessTests
     public void StashAfterTool_PreservesTheWaitingBranchAndChargesRetries(bool reentrant)
     {
         var source = $$"""
-            org Deferred {
+            org Deferred
               msg Go(id: Id)
               msg Open(id: Id)
-              tool Probe { effect: sandboxed_mutating op ready(id: Id) -> Bool cost_usd: 0.60 }
-              {{(reentrant ? "reentrant " : "")}}actor Worker keyed_by(id: Id) {
+              sandboxed tool Probe { ready(id: Id) -> Bool cost_usd: 0.60 }
+              {{(reentrant ? "reentrant " : "")}}actor Worker[id: Id] {
                 state { opened: Bool = false done: Bool = false }
                 on g: Go from Ext {
                   let ok = call Probe.ready(g.id)
@@ -692,11 +670,10 @@ public sealed class FormalProofSoundnessTests
                 on o: Open from Ext { opened = true }
               }
               verify V {
-                bounds { Id: {"K"} ready: {true, false} MaxWorldInputsPerKey: {1} }
-                world_emit Ext : Go -> Worker
+                bounds { Id: {"K"} ready: {true, false} max_world_inputs_per_key: 1 }
+                input Ext: Go -> Worker
                 temporal Completes: eventually forall w in Worker: w.done
               }
-            }
             """;
         var result = ProofCertifier.Certify(AorgParser.Parse(source), failOnVacuity: true);
         Assert.Null(result.Certificate);
@@ -717,7 +694,7 @@ public sealed class FormalProofSoundnessTests
 
         var retry = source.Replace("stash_until ok", "stash_until opened")
             .Replace("temporal Completes: eventually forall w in Worker: w.done",
-                "world_emit Ext : Open -> Worker invariant Cheap: always correlation_cost <= 1.00");
+                "input Ext: Open -> Worker invariant Cheap: correlation_cost <= 1.00");
         AssertBfsAndTlc(retry, expectedSafe: false, "Cheap");
         AssertBfsAndTlc(retry.Replace("1.00", "1.20"), expectedSafe: true);
     }
@@ -726,10 +703,10 @@ public sealed class FormalProofSoundnessTests
     public void FourOverlappingTurns_ExposeRaceOrFailClosedAtSuspensionLimit()
     {
         const string source = """
-            org Overlap {
+            org Overlap
               msg Go(id: Id)
-              tool Probe { effect: sandboxed_mutating op ready(id: Id) -> Bool }
-              reentrant actor Worker keyed_by(id: Id) {
+              sandboxed tool Probe { ready(id: Id) -> Bool }
+              reentrant actor Worker[id: Id] {
                 state { n: Int = 0 }
                 on g: Go from Ext {
                   require n == 0
@@ -738,17 +715,16 @@ public sealed class FormalProofSoundnessTests
                 }
               }
               verify V {
-                bounds { Id: {"K"} MaxWorldInputsPerKey: {4} }
-                world_emit Ext : Go -> Worker
-                invariant AtMostThree: always forall w in Worker: w.n <= 3
+                bounds { Id: {"K"} max_world_inputs_per_key: 4 }
+                input Ext: Go -> Worker
+                invariant AtMostThree: forall w in Worker: w.n <= 3
               }
-            }
             """;
         AssertBfsAndTlc(source, expectedSafe: false, "AtMostThree");
         var safe = source.Replace("<= 3", "<= 4");
         var cert = ProofCertifier.Certify(AorgParser.Parse(safe)).Certificate!;
         Assert.Equal("4", cert.Bounds.Single().EffectiveLimits!["MaxSuspendedTurns"]);
-        var limited = AorgParser.Parse(safe.Replace("bounds {", "bounds { MaxSuspendedTurns: {2}"));
+        var limited = AorgParser.Parse(safe.Replace("bounds {", "bounds { max_suspended_turns: 2"));
         var result = ProofCertifier.Certify(limited);
         Assert.Null(result.Certificate);
         Assert.Equal("StateLimitExceeded", result.FailedModel!.Value.Report.FailureKind);
@@ -766,10 +742,10 @@ public sealed class FormalProofSoundnessTests
     public void MultiWorldEmitStashUntil_PreservesMsgTypeSenderAndLiveness()
     {
         const string src = """
-            org StashExact version "1.0" {
+            org StashExact version "1.0"
               msg Unlock(id: Id)
               msg Act(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { ready: Bool = false adminRan: Bool = false userRan: Bool = false }
                 on m: Unlock from Ext { ready = true }
                 on m: Act from Admin { adminRan = true }
@@ -779,13 +755,12 @@ public sealed class FormalProofSoundnessTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit User : Act -> A
-                world_emit Ext : Unlock -> A
-                invariant NoAdminSpoof: always forall a in A: !a.adminRan
+                bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 1 }
+                input User: Act -> A
+                input Ext: Unlock -> A
+                invariant NoAdminSpoof: forall a in A: !a.adminRan
                 temporal UserRuns: eventually forall a in A: a.userRan
               }
-            }
             """;
         AssertBfsAndTlc(src, expectedSafe: true);
     }
@@ -794,56 +769,52 @@ public sealed class FormalProofSoundnessTests
     public void AgentPreservesTimersAndReminders_And_EnforcesBudgetsAndMaxSteps()
     {
         const string agentTimerBug = """
-            org AgentKeepsTimer version "1.0" {
+            org AgentKeepsTimer version "1.0"
               msg Start(id: Id)
               msg Done(id: Id)
-              role Ops { sla: 1h on_timeout -> expire }
+              role Ops sla 1h timeout expire
               agent Bot {
-                harness { model: tier("m"), max_turns: 2 }
-                tools: []
-                receives: [Start]
-                emits: [Done -> Gate]
-                escalates_to: Ops
-                directive: "work"
+                model "m" turns 2
+                receives Start
+                emits Done -> Gate
+                escalates Ops
+                "work"
               }
-              actor Gate keyed_by(id: Id) {
+              actor Gate[id: Id] {
                 state { agent_done: Bool = false boom: Bool = false }
-                on s: Start from Ext { schedule_timer late after 1m emit Start(s.id) -> Bot }
+                on s: Start from Ext { timer late after 1m emit Start(s.id) -> Bot }
                 on d: Done from Bot { agent_done = true }
                 on timer late { if agent_done { boom = true } }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {2} }
-                world_emit Ext : Start -> Gate
-                invariant NoBoom: always forall g in Gate: !g.boom
+                bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 2 }
+                input Ext: Start -> Gate
+                invariant NoBoom: forall g in Gate: !g.boom
               }
-            }
             """;
         AssertBfsAndTlc(agentTimerBug, expectedSafe: false, expectedViolation: "NoBoom");
 
         const string budgetCapSafe = """
-            org BudgetCapTlc version "1.0" {
+            org BudgetCapTlc version "1.0"
               msg Loop(id: Id)
-              role Ops { sla: 1h on_timeout -> expire }
+              role Ops sla 1h timeout expire
               budget Tight { max_usd_per_correlation: 0.50 on_exceeded: escalate(Ops) }
               agent Bot {
-                harness { model: tier("m"), max_turns: 5 }
-                tools: []
-                receives: [Loop]
-                emits: [Loop -> Gate]
-                escalates_to: Ops
-                directive: "loop"
+                model "m" turns 5
+                receives Loop
+                emits Loop -> Gate
+                escalates Ops
+                "loop"
               }
-              actor Gate keyed_by(id: Id) {
+              actor Gate[id: Id] {
                 state { n: Int = 0 }
                 on l: Loop from Ext | Bot { n = n + 1 emit Loop(l.id) -> Bot }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {5} }
-                world_emit Ext : Loop -> Gate
-                invariant UnderCap: always correlation_cost <= 0.50 && agent_steps <= 5
+                bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 5 }
+                input Ext: Loop -> Gate
+                invariant UnderCap: correlation_cost <= 0.50 && agent_steps <= 5
               }
-            }
             """;
         AssertBfsAndTlc(budgetCapSafe, expectedSafe: true);
     }
@@ -852,42 +823,40 @@ public sealed class FormalProofSoundnessTests
     public void RepeatingReminders_ExploreMultipleTicks_And_CancelInOnMHandler()
     {
         const string twoTickBug = """
-            org Repeat2Bug version "1.0" {
+            org Repeat2Bug version "1.0"
               msg Open(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { ticks: Int = 0 }
-                on m: Open from Ext { schedule_reminder hb after 1m every 1m }
+                on m: Open from Ext { reminder hb after 1m every 1m }
                 on reminder hb { ticks = ticks + 1 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
-                world_emit Ext : Open -> A
-                invariant AtMostOne: always forall a in A: a.ticks <= 1
+                bounds { Id: {"K1"} max_mailboxes: 3 max_agent_steps: 1 }
+                input Ext: Open -> A
+                invariant AtMostOne: forall a in A: a.ticks <= 1
               }
-            }
             """;
         AssertBfsAndTlc(twoTickBug, expectedSafe: false, expectedViolation: "AtMostOne");
 
         const string cancelOnM = """
-            org CancelOnMSafe version "1.0" {
+            org CancelOnMSafe version "1.0"
               msg Open(id: Id)
               msg Close(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { ticks: Int = 0 closed: Bool = false }
-                on m: Open from Ext { schedule_reminder hb after 1m every 1m }
-                on m: Close from Ext { closed = true cancel_reminder hb }
+                on m: Open from Ext { reminder hb after 1m every 1m }
+                on m: Close from Ext { closed = true cancel reminder hb }
                 on reminder hb {
                   ticks = ticks + 1
-                  if ticks >= 2 { cancel_reminder hb }
+                  if ticks >= 2 { cancel reminder hb }
                 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit Ext : Open -> A
-                world_emit Ext : Close -> A
+                bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 1 }
+                input Ext: Open -> A
+                input Ext: Close -> A
                 temporal Terminates: eventually forall a in A: a.closed || a.ticks == 2
               }
-            }
             """;
         AssertBfsAndTlc(cancelOnM, expectedSafe: true);
     }
@@ -896,14 +865,14 @@ public sealed class FormalProofSoundnessTests
     public void TlaEmitter_HandlesKeywords_InternalNames_ZeroFieldMsgs_ReassignedLocals_And_ApalacheTypes()
     {
         const string src = """
-            org AdversarialTla version "1.0" {
+            org AdversarialTla version "1.0"
               msg Ping()
               msg Go(id: Id, DOMAIN: Int)
               actor S {
                 state { hits: Int = 0 }
                 on msg: Ping from Ext { hits = hits + 1 }
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { DOMAIN: Int = 0 }
                 on key: Go from Ext {
                   require key.DOMAIN <= 2
@@ -913,13 +882,12 @@ public sealed class FormalProofSoundnessTests
                 }
               }
               verify V {
-                bounds { Id: {"K1"} DOMAIN: {1, 2} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit Ext : Ping -> S
-                world_emit Ext : Go -> A
-                invariant SafeA: always forall k in A: k.DOMAIN <= 3
-                invariant SafeS: always forall s in S: s.hits <= 1
+                bounds { Id: {"K1"} DOMAIN: {1, 2} max_mailboxes: 4 max_agent_steps: 1 }
+                input Ext: Ping -> S
+                input Ext: Go -> A
+                invariant SafeA: forall k in A: k.DOMAIN <= 3
+                invariant SafeS: forall s in S: s.hits <= 1
               }
-            }
             """;
         AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "SafeS");
         AssertBfsAndTlc(src.Replace("hits = hits + 1", "require hits == 0 hits = hits + 1"), expectedSafe: true);
@@ -933,23 +901,22 @@ public sealed class FormalProofSoundnessTests
     public void MailboxLimitExceeded_And_UninstantiatedKeyedActors_FailClosed()
     {
         const string mbOverflow = """
-            org MbOverflow version "1.0" {
+            org MbOverflow version "1.0"
               msg Start(id: Id)
               msg Bad(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { s: Bool = false }
                 on m: Start from Ext { s = true emit Bad(m.id) -> B emit Bad(m.id) -> B }
               }
-              actor B keyed_by(id: Id) {
+              actor B[id: Id] {
                 state { bad: Bool = false }
                 on m: Bad from A { bad = true }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {1} MaxAgentSteps: {1} }
-                world_emit Ext : Start -> A
-                invariant NeverBad: always forall b in B: !b.bad
+                bounds { Id: {"K1"} max_mailboxes: 1 max_agent_steps: 1 }
+                input Ext: Start -> A
+                invariant NeverBad: forall b in B: !b.bad
               }
-            }
             """;
         var spec = AorgParser.Parse(mbOverflow);
         var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -957,16 +924,15 @@ public sealed class FormalProofSoundnessTests
         Assert.Equal("MailboxLimitExceeded", rep.FailureKind);
 
         const string dormantBad = """
-            org DormantBad version "1.0" {
+            org DormantBad version "1.0"
               msg Go(id: Id)
-              actor Active keyed_by(id: Id) { state { ok: Bool = true } on g: Go from Ext { ok = true } }
-              actor Dormant keyed_by(id: Id) { state { bad: Bool = true } on g: Go from Active { bad = false } }
+              actor Active[id: Id] { state { ok: Bool = true } on g: Go from Ext { ok = true } }
+              actor Dormant[id: Id] { state { bad: Bool = true } on g: Go from Active { bad = false } }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {1} }
-                world_emit Ext : Go -> Active
-                invariant DormantClean: always forall d in Dormant: !d.bad
+                bounds { Id: {"K1"} max_mailboxes: 2 max_agent_steps: 1 }
+                input Ext: Go -> Active
+                invariant DormantClean: forall d in Dormant: !d.bad
               }
-            }
             """;
         AssertBfsAndTlc(dormantBad, expectedSafe: false, expectedViolation: "DormantClean");
     }
@@ -976,19 +942,18 @@ public sealed class FormalProofSoundnessTests
     {
         // 1. Circular assume-guarantee
         const string circular = """
-            org CompCycle version "1.0" {
+            org CompCycle version "1.0"
               msg In(id: Id)
-              actor A1 keyed_by(id: Id) { state { x: Int = 0 } on m: In from Ext { x = 1 } }
-              actor A2 keyed_by(id: Id) { state { x: Int = 0 } on m: In from Ext { x = 1 } }
+              actor A1[id: Id] { state { x: Int = 0 } on m: In from Ext { x = 1 } }
+              actor A2[id: Id] { state { x: Int = 0 } on m: In from Ext { x = 1 } }
               domain D1 { actors: [A1] assumes: [G2] guarantees: [G1] }
               domain D2 { actors: [A2] assumes: [G1] guarantees: [G2] }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
-                world_emit Ext : In -> A1
-                world_emit Ext : In -> A2
-                invariant Ok: always forall a in A1: a.x <= 1
+                bounds { Id: {"K1"} max_mailboxes: 3 max_agent_steps: 1 }
+                input Ext: In -> A1
+                input Ext: In -> A2
+                invariant Ok: forall a in A1: a.x <= 1
               }
-            }
             """;
         var s1 = AorgParser.Parse(circular);
         var r1 = CompositionalVerifier.Verify(s1, s1.Verifications[0]);
@@ -997,21 +962,20 @@ public sealed class FormalProofSoundnessTests
 
         // 2. Cross-domain summed cost exceeds global cap
         const string splitCost = """
-            org CompSplitCost version "1.0" {
+            org CompSplitCost version "1.0"
               msg In(id: Id)
               msg Mid(id: Id)
-              tool T1 { effect: sandboxed_mutating op a(id: Id) -> Str cost_usd: 0.80 }
-              tool T2 { effect: sandboxed_mutating op b(id: Id) -> Str cost_usd: 0.80 }
-              actor A1 keyed_by(id: Id) { state { d: Bool = false } on m: In from Ext { call T1.a(m.id) d = true emit Mid(m.id) -> A2 } }
-              actor A2 keyed_by(id: Id) { state { d: Bool = false } on m: Mid from A1 { call T2.b(m.id) d = true } }
+              sandboxed tool T1 { a(id: Id) -> Str cost_usd: 0.80 }
+              sandboxed tool T2 { b(id: Id) -> Str cost_usd: 0.80 }
+              actor A1[id: Id] { state { d: Bool = false } on m: In from Ext { call T1.a(m.id) d = true emit Mid(m.id) -> A2 } }
+              actor A2[id: Id] { state { d: Bool = false } on m: Mid from A1 { call T2.b(m.id) d = true } }
               domain D1 { actors: [A1] exports: [Mid] guarantees: [G1] }
               domain D2 { actors: [A2] imports: [Mid] assumes: [G1] }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {4} MaxAgentSteps: {1} }
-                world_emit Ext : In -> A1
-                invariant Under1: always correlation_cost <= 1.00
+                bounds { Id: {"K1"} max_mailboxes: 4 max_agent_steps: 1 }
+                input Ext: In -> A1
+                invariant Under1: correlation_cost <= 1.00
               }
-            }
             """;
         var s2 = AorgParser.Parse(splitCost);
         var r2 = CompositionalVerifier.Verify(s2, s2.Verifications[0]);
@@ -1020,18 +984,17 @@ public sealed class FormalProofSoundnessTests
 
         // 3. Unassigned actor invariant checked via residual pass
         const string orphan = """
-            org CompOrphan version "1.0" {
+            org CompOrphan version "1.0"
               msg In(id: Id)
-              actor Good keyed_by(id: Id) { state { ok: Bool = true } on m: In from Ext { ok = true } }
-              actor Rogue keyed_by(id: Id) { state { bad: Bool = false } on m: In from Ext { bad = true } }
+              actor Good[id: Id] { state { ok: Bool = true } on m: In from Ext { ok = true } }
+              actor Rogue[id: Id] { state { bad: Bool = false } on m: In from Ext { bad = true } }
               domain D1 { actors: [Good] guarantees: [G1] }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
-                world_emit Ext : In -> Good
-                world_emit Ext : In -> Rogue
-                invariant NoBad: always forall r in Rogue: !r.bad
+                bounds { Id: {"K1"} max_mailboxes: 3 max_agent_steps: 1 }
+                input Ext: In -> Good
+                input Ext: In -> Rogue
+                invariant NoBad: forall r in Rogue: !r.bad
               }
-            }
             """;
         var s3 = AorgParser.Parse(orphan);
         var r3 = CompositionalVerifier.Verify(s3, s3.Verifications[0]);
@@ -1042,21 +1005,18 @@ public sealed class FormalProofSoundnessTests
     // ---- Tier 0: fail closed (auto-derived domains, judge dataflow + status, agent model, coverage/vacuity) ----
 
     private const string ExpenseGateTemplate = """
-        org ExpenseGate version "0.1.0" {
+        org ExpenseGate version "0.1.0"
           msg ReceiptParsed(claim_id: Id, amount_usd: Int)
-          role_task ApproveExpense(claim_id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-          role FinanceLead { sla: 8h on_timeout -> expire }
+          task ApproveExpense(claim_id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
+          role FinanceLead sla 8h timeout expire
           agent A {
-            harness { model: tier("fast-llm"), max_turns: 4 }
-            memory_groups: []
-            tools: []
-            decisions: []
-            receives: [ReceiptParsed]
-            emits: [ReceiptParsed -> Gate]
-            escalates_to: FinanceLead
-            directive: "x"
+            model "fast-llm" turns 4
+            receives ReceiptParsed
+            emits ReceiptParsed -> Gate
+            escalates FinanceLead
+            "x"
           }
-          actor Gate keyed_by(claim_id: Id) {
+          actor Gate[claim_id: Id] {
             state { paid: Bool = false  paid_usd: Int = 0  pending_usd: Int = 0  approvals: Set<Role> = {} }
             on p: ReceiptParsed from A {
               require !paid && p.amount_usd > 0
@@ -1076,11 +1036,10 @@ public sealed class FormalProofSoundnessTests
             }
           }
           verify V {
-            bounds { Id: {"C1"} __BOUNDS__ MaxMailboxes: {4} MaxAgentSteps: {2} }
-            world_emit Employee : ReceiptParsed -> A
-            invariant Over50NeedsLead: always forall e in Gate: (e.paid && e.paid_usd > 50) implies (FinanceLead in e.approvals)
+            bounds { Id: {"C1"} __BOUNDS__ max_mailboxes: 4 max_agent_steps: 2 }
+            input Employee: ReceiptParsed -> A
+            invariant Over50NeedsLead: forall e in Gate: (e.paid && e.paid_usd > 50) implies (FinanceLead in e.approvals)
           }
-        }
         """;
 
     [Fact]
@@ -1103,25 +1062,25 @@ public sealed class FormalProofSoundnessTests
     [Fact]
     public void AutoDomainsFalse_RestoresBoundsOnlyDomains_AndSaysSo()
     {
-        var spec = AorgParser.Parse(ExpenseGateTemplate.Replace("__BOUNDS__", "amount_usd: {25, 500} AutoDomains: {false}"));
+        var spec = AorgParser.Parse(ExpenseGateTemplate.Replace("__BOUNDS__", "amount_usd: {25, 500} auto_domains: false"));
         var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
         Assert.True(rep.Passed);
         Assert.Contains(rep.Warnings!, w => w.Contains("AutoDomains disabled", StringComparison.Ordinal));
     }
 
     private const string JudgeTemplate = """
-        org JudgeFlow version "0.1.0" {
+        org JudgeFlow version "0.1.0"
           msg Doc(doc_id: Id, body: Str)
-          role Lead { sla: 8h on_timeout -> expire }
+          role Lead sla 8h timeout expire
           judge Screen(body: Str) {
             model: decision_tier("fast-judge")
             questions { risk: noul("is risky") }
           }
-          decision Route(r: Float) -> Str by table(first) {
-            when r > 0.99 => "Block"
-            when true => "Allow"
+          decision Route(r: Float) -> Str first {
+            r > 0.99 => "Block"
+            else => "Allow"
           }
-          actor Gate keyed_by(doc_id: Id) {
+          actor Gate[doc_id: Id] {
             state { blocked: Bool = false  allowed: Bool = false  uncertain_allowed: Bool = false }
             on d: Doc from World {
               require !blocked && !allowed
@@ -1130,12 +1089,11 @@ public sealed class FormalProofSoundnessTests
             }
           }
           verify V {
-            bounds { Id: {"D1"} MaxMailboxes: {2} }
-            world_emit World : Doc -> Gate
-            invariant NeverBlocked: always forall g in Gate: !g.blocked
-            invariant NeverUncertainAllow: always forall g in Gate: !g.uncertain_allowed
+            bounds { Id: {"D1"} max_mailboxes: 2 }
+            input World: Doc -> Gate
+            invariant NeverBlocked: forall g in Gate: !g.blocked
+            invariant NeverUncertainAllow: forall g in Gate: !g.uncertain_allowed
           }
-        }
         """;
 
     [Fact]
@@ -1143,9 +1101,9 @@ public sealed class FormalProofSoundnessTests
     {
         var src = JudgeTemplate.Replace("__BODY__", "blocked = j.risk == 0.6");
         var withTunable = src.Replace("decision Route", """
-            decision Unrelated(x: Float) -> Bool by table(first) {
-              when x > tunable(0.6, 0.4..0.8) => true
-              when true => false
+            decision Unrelated(x: Float) -> Bool first {
+              x > tunable(0.6, 0.4..0.8) => true
+              else => false
             }
             decision Route
             """);
@@ -1162,7 +1120,7 @@ public sealed class FormalProofSoundnessTests
     [Theory]
     [InlineData("bad = m.x > 0.6 && m.x == 0.6")]
     [InlineData("let j = judge Risk(\"t\")\n bad = j.danger < 0.6 && j.danger == 0.6")]
-    [InlineData("let j = judge Risk(\"t\")\n let r = decide Gate(j.danger)\n bad = r")]
+    [InlineData("let j = judge Risk(\"t\")\n let r = Gate(j.danger)\n bad = r")]
     public void NumericEqualityCellsIncludeTheInteriorOnEitherSideOfAnOrderBoundary(string body)
     {
         var src = DomainProbe("x: Float", "bad: Bool = false", body, "!p.bad", extra: """
@@ -1170,9 +1128,9 @@ public sealed class FormalProofSoundnessTests
               model: decision_tier("fast-judge")
               questions { danger: noul("Is it dangerous") }
             }
-            decision Gate(p: Float) -> Bool by table(first) {
-              when p > 0.6 && p == 0.6 => true
-              when true => false
+            decision Gate(p: Float) -> Bool first {
+              p > 0.6 && p == 0.6 => true
+              else => false
             }
             """);
         AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "Prop");
@@ -1182,11 +1140,11 @@ public sealed class FormalProofSoundnessTests
     public void ReturnedTunable_InheritsEqualityCutsFromTheCaller()
     {
         var src = DomainProbe("x: Int", "bad: Bool = false", """
-            let p = decide Limit(m.x)
+            let p = Limit(m.x)
             bad = p > 0.7 && p == 0.7
             """, "!p.bad", extra: """
-            decision Limit(x: Int) -> Float by table(first) {
-              when true => tunable(0.5, 0.0..1.0)
+            decision Limit(x: Int) -> Float first {
+              else => tunable(0.5, 0.0..1.0)
             }
             """);
         AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "Prop");
@@ -1197,16 +1155,16 @@ public sealed class FormalProofSoundnessTests
     {
         var src = DomainProbe("txt: Str", "bad: Bool = false", """
             let j = judge Risk(m.txt)
-            let r = decide Gate(j)
+            let r = Gate(j)
             bad = r
             """, "!p.bad", extra: """
             judge Risk(txt: Str) {
               model: decision_tier("fast-judge")
               questions { danger: noul("Is it dangerous") }
             }
-            decision Gate(j: Judgment) -> Bool by table(first) {
-              when j.danger == tunable(0.6, 0.4..0.8) => true
-              when true => false
+            decision Gate(j: Judgment) -> Bool first {
+              j.danger == tunable(0.6, 0.4..0.8) => true
+              else => false
             }
             """);
         var rep = VerifyBfs(src);
@@ -1229,9 +1187,9 @@ public sealed class FormalProofSoundnessTests
     [Fact]
     public void JudgeThreshold_ReachedThroughDecisionParam_IsPartitioned()
     {
-        // The `r > 0.99` row only sees the judge output via `decide Route(j.risk)`, not a `.risk` member comparison.
+        // The `r > 0.99` row only sees the judge output via `Route(j.risk)`, not a `.risk` member comparison.
         var src = JudgeTemplate.Replace("__BODY__", """
-              let route = decide Route(j.risk)
+              let route = Route(j.risk)
               if route == "Block" { blocked = true } else { allowed = true }
             """);
         AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "NeverBlocked");
@@ -1247,21 +1205,18 @@ public sealed class FormalProofSoundnessTests
     }
 
     private const string TriageTemplate = """
-        org TriageMultiEmit version "0.1.0" {
+        org TriageMultiEmit version "0.1.0"
           msg Alert(alert_id: Id)
           msg Report(alert_id: Id, exploit: Bool)
-          role Commander { sla: 4h on_timeout -> expire }
+          role Commander sla 4h timeout expire
           agent Triage {
-            harness { model: tier("ops-llm"), max_turns: 6 }
-            memory_groups: []
-            tools: []
-            decisions: []
-            receives: [Alert]
-            emits: [Report -> Gate]
-            escalates_to: Commander
-            directive: "x"
+            model "ops-llm" turns 6
+            receives Alert
+            emits Report -> Gate
+            escalates Commander
+            "x"
           }
-          actor Gate keyed_by(alert_id: Id) {
+          actor Gate[alert_id: Id] {
             state { closed: Bool = false  needs_security: Bool = false  requested: Bool = false }
             on a: Alert from Monitoring { require !closed && !requested requested = true emit Alert(alert_id) -> Triage }
             on r: Report from Triage {
@@ -1270,11 +1225,10 @@ public sealed class FormalProofSoundnessTests
             }
           }
           verify V {
-            bounds { Id: {"I1"} MaxMailboxes: {5} MaxAgentSteps: {3} __BOUNDS__ }
-            world_emit Monitoring : Alert -> Gate
-            invariant NeverClosedWhileSecurityPending: always forall g in Gate: g.closed implies !g.needs_security
+            bounds { Id: {"I1"} max_mailboxes: 5 max_agent_steps: 3 __BOUNDS__ }
+            input Monitoring: Alert -> Gate
+            invariant NeverClosedWhileSecurityPending: forall g in Gate: g.closed implies !g.needs_security
           }
-        }
         """;
 
     [Fact]
@@ -1283,74 +1237,69 @@ public sealed class FormalProofSoundnessTests
         // An exploit report followed by a benign report from the SAME activation closes the incident unchecked.
         AssertBfsAndTlc(TriageTemplate.Replace("__BOUNDS__", ""), expectedSafe: false, expectedViolation: "NeverClosedWhileSecurityPending");
         // A single emit is sufficient only if repeated alerts cannot start another activation.
-        var single = TriageTemplate.Replace("__BOUNDS__", "MaxAgentEmitsPerActivation: {1}");
-        Assert.True(VerifyBfs(single).Passed);
+        var single = TriageTemplate.Replace("__BOUNDS__", "max_agent_emits_per_activation: 1");
+        var limited = VerifyBfs(single);
+        Assert.True(limited.Passed);
+        Assert.Contains(limited.Warnings!, warning => warning.Contains("`max_agent_emits_per_activation`") && warning.Contains("`turns`"));
         Assert.Equal("NeverClosedWhileSecurityPending", VerifyBfs(single.Replace(" && !requested", "")).ViolatedProperty);
     }
 
     private const string KeyPinTemplate = """
-        org KeyPinning version "0.1.0" {
+        org KeyPinning version "0.1.0"
           msg Req(id: Id)
           msg Done(id: Id)
-          role Lead { sla: 8h on_timeout -> expire }
+          role Lead sla 8h timeout expire
           agent Worker {
-            harness { model: tier("fast-llm"), max_turns: 3 }
-            memory_groups: []
-            tools: []
-            decisions: []
-            receives: [Req]
-            emits: [Done -> Gate]
-            escalates_to: Lead
-            directive: "x"
+            model "fast-llm" turns 3
+            receives Req
+            emits Done -> Gate
+            escalates Lead
+            "x"
           }
-          actor Gate keyed_by(id: Id) {
+          actor Gate[id: Id] {
             state { requested: Bool = false  done: Bool = false }
             on r: Req from World { require !requested requested = true emit Req(id) -> Worker }
             on d: Done from Worker { done = true }
           }
           verify V {
-            bounds { Id: {"K1", "K2"} MaxMailboxes: {4} MaxAgentSteps: {1} __BOUNDS__ }
-            world_emit World : Req -> Gate
-            invariant OnlyRequestedWorkIsDone: always forall g in Gate: g.done implies g.requested
+            bounds { Id: {"K1", "K2"} max_mailboxes: 4 max_agent_steps: 1 __BOUNDS__ }
+            input World: Req -> Gate
+            invariant OnlyRequestedWorkIsDone: forall g in Gate: g.done implies g.requested
           }
-        }
         """;
 
     [Fact]
     public void AgentCorrelationKeys_ArePinnedByDefault_AndFreeWhenRuntimePinningIsOff()
     {
         AssertBfsAndTlc(KeyPinTemplate.Replace("__BOUNDS__", ""), expectedSafe: true);
-        AssertBfsAndTlc(KeyPinTemplate.Replace("__BOUNDS__", "AgentKeyPinning: {false}"), expectedSafe: false, expectedViolation: "OnlyRequestedWorkIsDone");
+        AssertBfsAndTlc(KeyPinTemplate.Replace("__BOUNDS__", "agent_key_pinning: false"), expectedSafe: false, expectedViolation: "OnlyRequestedWorkIsDone");
     }
 
     private const string AgentToolSpend = """
-        org AgentToolSpend version "0.1.0" {
+        org AgentToolSpend version "0.1.0"
           msg Task(id: Id)
           msg Result(id: Id)
-          tool Search { effect: read_only op query(q: Str) -> Str cost_usd: 0.30 }
-          role Lead { sla: 8h on_timeout -> expire }
+          readonly tool Search { query(q: Str) -> Str cost_usd: 0.30 }
+          role Lead sla 8h timeout expire
           agent Researcher {
-            harness { model: tier("fast-llm"), max_turns: 3 }
-            memory_groups: []
-            tools: [Search]
-            decisions: []
-            receives: [Task]
-            emits: [Result -> External]
-            escalates_to: Lead
-            directive: "x"
+            model "fast-llm" turns 3
+            tools Search
+            receives Task
+            emits Result -> External
+            escalates Lead
+            "x"
           }
           verify V {
-            bounds { Id: {"K1"} MaxMailboxes: {2} MaxWorldInputsPerKey: {1} MaxAgentSteps: {1} AgentStepCostUsd: {0.10} }
-            world_emit Client : Task -> Researcher
-            invariant CheapCorrelation: always correlation_cost <= 0.5
+            bounds { Id: {"K1"} max_mailboxes: 2 max_world_inputs_per_key: 1 max_agent_steps: 1 agent_step_cost_usd: 0.10 }
+            input Client: Task -> Researcher
+            invariant CheapCorrelation: correlation_cost <= 0.5
           }
-        }
         """;
 
     [Fact]
     public void AgentPricedToolCalls_CountAgainstCorrelationCost()
     {
-        // One activation may call Search twice (max_turns - 1) before emitting: 0.10 + 2 * 0.30 > 0.5.
+        // One activation may call Search twice (turns - 1) before emitting: 0.10 + 2 * 0.30 > 0.5.
         AssertBfsAndTlc(AgentToolSpend, expectedSafe: false, expectedViolation: "CheapCorrelation");
     }
 
@@ -1359,7 +1308,7 @@ public sealed class FormalProofSoundnessTests
     [InlineData(3)]
     public void AgentPricedToolCalls_RaisingMaxTurnsCannotHideOneCall(int turns)
     {
-        var src = AgentToolSpend.Replace("max_turns: 3", $"max_turns: {turns}").Replace("<= 0.5", "!= 0.40");
+        var src = AgentToolSpend.Replace("turns 3", $"turns {turns}").Replace("<= 0.5", "!= 0.40");
         var result = ProofCertifier.Certify(AorgParser.Parse(src));
         Assert.Null(result.Certificate);
         Assert.Equal("CheapCorrelation", result.FailedModel?.Report.ViolatedProperty);
@@ -1372,8 +1321,8 @@ public sealed class FormalProofSoundnessTests
     public async Task AgentPricedToolCalls_MixedSpendReplaysOnRuntime(string total, double spend)
     {
         var src = AgentToolSpend
-            .Replace("role Lead", "tool Read { effect: read_only op fetch() -> Str cost_usd: 0.07 } role Lead")
-            .Replace("tools: [Search]", "tools: [Search, Read]")
+            .Replace("role Lead", "readonly tool Read { fetch() -> Str cost_usd: 0.07 } role Lead")
+            .Replace("tools Search", "tools Search, Read")
             .Replace("<= 0.5", $"!= {total}");
         AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "CheapCorrelation");
         var spec = AorgParser.Parse(src);
@@ -1389,11 +1338,11 @@ public sealed class FormalProofSoundnessTests
     [Fact]
     public void AgentPricedToolCalls_EmitsAndCallsShareOneActivationBudget()
     {
-        var src = AgentToolSpend.Replace("MaxAgentSteps: {1}", "MaxAgentSteps: {2}")
+        var src = AgentToolSpend.Replace("max_agent_steps: 1", "max_agent_steps: 2")
             .Replace("correlation_cost <= 0.5", "agent_steps == 2 implies correlation_cost <= 0.50");
         // With two emits only one call fits. A fourth turn admits a second call.
         AssertBfsAndTlc(src, expectedSafe: true);
-        var fourTurns = src.Replace("max_turns: 3", "max_turns: 4");
+        var fourTurns = src.Replace("turns 3", "turns 4");
         AssertBfsAndTlc(fourTurns, expectedSafe: false, expectedViolation: "CheapCorrelation");
         if (TlcRunner.IsAvailable())
         {
@@ -1407,7 +1356,7 @@ public sealed class FormalProofSoundnessTests
     [Fact]
     public void AgentPricedToolCalls_ExcessiveSpendDomainFailsClosed()
     {
-        var src = AgentToolSpend.Replace("max_turns: 3", "max_turns: 2147483647")
+        var src = AgentToolSpend.Replace("turns 3", "turns 2147483647")
             .Replace("<= 0.5", ">= 0.0");
         var spec = AorgParser.Parse(src);
         var result = ProofCertifier.Certify(spec);
@@ -1438,10 +1387,10 @@ public sealed class FormalProofSoundnessTests
     public void CoverageReport_FlagsVacuousInvariants_UnexercisedHandlers_AndUntakenBranches()
     {
         const string src = """
-            org Vacuous version "0.1.0" {
+            org Vacuous version "0.1.0"
               msg Pay(id: Id, usd: Int)
               msg Refund(id: Id)
-              actor Gate keyed_by(id: Id) {
+              actor Gate[id: Id] {
                 state { paid: Bool = false  paid_usd: Int = 0  refunded: Bool = false }
                 on p: Pay from Ext {
                   require !paid && p.usd > 0 && p.usd <= 50
@@ -1452,11 +1401,10 @@ public sealed class FormalProofSoundnessTests
                 on r: Refund from Bank { refunded = true }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {2} }
-                world_emit Ext : Pay -> Gate
-                invariant BigPaymentsAudited: always forall g in Gate: (g.paid && g.paid_usd > 100) implies g.refunded
+                bounds { Id: {"K1"} max_mailboxes: 2 }
+                input Ext: Pay -> Gate
+                invariant BigPaymentsAudited: forall g in Gate: (g.paid && g.paid_usd > 100) implies g.refunded
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -1477,27 +1425,26 @@ public sealed class FormalProofSoundnessTests
     public void CoverageReport_FlagsDecisionRowsNeverSelected()
     {
         const string src = """
-            org DeadRow version "0.1.0" {
+            org DeadRow version "0.1.0"
               msg Req(id: Id, usd: Int)
-              decision Tier(usd: Int) -> Str by table(first) {
-                when usd <= 1000 => "Auto"
-                when usd > 5000 => "Board"
-                when true => "Manager"
+              decision Tier(usd: Int) -> Str first {
+                usd <= 1000 => "Auto"
+                usd > 5000 => "Board"
+                else => "Manager"
               }
-              actor Gate keyed_by(id: Id) {
+              actor Gate[id: Id] {
                 state { tier: Str = "" }
                 on r: Req from Ext {
                   require r.usd >= 0 && r.usd <= 2000
-                  let t = decide Tier(r.usd)
+                  let t = Tier(r.usd)
                   tier = t
                 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {2} }
-                world_emit Ext : Req -> Gate
-                invariant Known: always forall g in Gate: g.tier != "Unknown"
+                bounds { Id: {"K1"} max_mailboxes: 2 }
+                input Ext: Req -> Gate
+                invariant Known: forall g in Gate: g.tier != "Unknown"
               }
-            }
             """;
         var spec = AorgParser.Parse(src);
         var rep = OrgModelChecker.Verify(spec, spec.Verifications[0]);
@@ -1511,7 +1458,7 @@ public sealed class FormalProofSoundnessTests
     [InlineData("""
         msg Claim(id: Id, claimant: Str)
         msg Release(id: Id, releaser: Str)
-        actor A keyed_by(id: Id) {
+        actor A[id: Id] {
           state { owner: Str = ""  hit: Bool = false }
           on c: Claim from Ext { require c.claimant != "" owner = c.claimant }
           on r: Release from Ext { require owner != "" require owner == r.releaser hit = true }
@@ -1521,7 +1468,7 @@ public sealed class FormalProofSoundnessTests
     [InlineData("""
         msg Invite(id: Id)
         msg Post(id: Id, author: Str)
-        actor A keyed_by(id: Id) {
+        actor A[id: Id] {
           state { members: Set<Str> = {}  hit: Bool = false }
           on i: Invite from Ext { members += "alice" }
           on p: Post from Ext { require p.author in members hit = true }
@@ -1531,7 +1478,7 @@ public sealed class FormalProofSoundnessTests
     [InlineData("""
         msg M(id: Id, x: Int)
         msg N(id: Id)
-        actor A keyed_by(id: Id) {
+        actor A[id: Id] {
           state { floor: Int = -5  hit: Bool = false }
           on m: M from Ext { require m.x <= floor hit = true }
           on n: N from Ext { hit = hit }
@@ -1541,7 +1488,7 @@ public sealed class FormalProofSoundnessTests
     [InlineData("""
         msg M(id: Id, x: Int)
         msg N(id: Id)
-        actor A keyed_by(id: Id) {
+        actor A[id: Id] {
           state { hit: Bool = false }
           on m: M from Ext { require 10 - m.x < 3 hit = true }
           on n: N from Ext { hit = hit }
@@ -1550,15 +1497,14 @@ public sealed class FormalProofSoundnessTests
     public void DerivedDomains_ReachEveryRegionTheSpecDistinguishes(string body, string msg1, string msg2)
     {
         var src = $$"""
-            org Regions version "0.1.0" {
+            org Regions version "0.1.0"
               {{body}}
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {3} MaxAgentSteps: {1} }
-                world_emit Ext : {{msg1}} -> A
-                world_emit Ext : {{msg2}} -> A
-                invariant NeverHit: always forall a in A: !a.hit
+                bounds { Id: {"K1"} max_mailboxes: 3 max_agent_steps: 1 }
+                input Ext: {{msg1}} -> A
+                input Ext: {{msg2}} -> A
+                invariant NeverHit: forall a in A: !a.hit
               }
-            }
             """;
         AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "NeverHit");
     }
@@ -1567,35 +1513,31 @@ public sealed class FormalProofSoundnessTests
     public void ContinuingAgentActivation_DoesNotCountAgainstMailboxLimit()
     {
         const string src = """
-            org BusyWorker version "0.1.0" {
+            org BusyWorker version "0.1.0"
               msg Task(id: Id)
               msg Done(id: Id)
-              role Lead { sla: 8h on_timeout -> expire }
+              role Lead sla 8h timeout expire
               agent Worker {
-                harness { model: tier("fast-llm"), max_turns: 3 }
-                memory_groups: []
-                tools: []
-                decisions: []
-                receives: [Task]
-                emits: [Done -> Sink]
-                escalates_to: Lead
-                directive: "x"
+                model "fast-llm" turns 3
+                receives Task
+                emits Done -> Sink
+                escalates Lead
+                "x"
               }
-              actor Sink keyed_by(id: Id) {
+              actor Sink[id: Id] {
                 state { done: Int = 0 }
                 on d: Done from Worker { done = done + 1 }
               }
               verify V {
-                bounds { Id: {"K1", "K2"} MaxMailboxes: {3} MaxAgentSteps: {3} }
-                world_emit Client : Task -> Worker
-                invariant Bounded: always forall s in Sink: s.done <= 3
+                bounds { Id: {"K1", "K2"} max_mailboxes: 3 max_agent_steps: 3 }
+                input Client: Task -> Worker
+                invariant Bounded: forall s in Sink: s.done <= 3
               }
-            }
             """;
         // Four tasks across two keys can fill three slots before a continuing activation emits again.
         AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "MailboxLimitExceeded");
         // At most five real pending messages, even with two additional in-progress activations.
-        AssertBfsAndTlc(src.Replace("MaxMailboxes: {3}", "MaxMailboxes: {5}"), expectedSafe: true);
+        AssertBfsAndTlc(src.Replace("max_mailboxes: 3", "max_mailboxes: 5"), expectedSafe: true);
     }
 
     private static VerificationReport VerifyBfs(string source)
@@ -1606,20 +1548,19 @@ public sealed class FormalProofSoundnessTests
 
     /// <summary>One keyed actor fed by a world input; `__STATE__`, `__BODY__` and `__INV__` fill in the scenario.</summary>
     private static string DomainProbe(string msgFields, string state, string body, string invariant, string extra = "", string bounds = "") => $$"""
-        org DomainProbe version "0.1.0" {
+        org DomainProbe version "0.1.0"
           enum Tier { Basic, Gold }
           msg In(pid: Id, {{msgFields}})
           {{extra}}
-          actor P keyed_by(pid: Id) {
+          actor P[pid: Id] {
             state { {{state}} }
             on m: In from Src { {{body}} }
           }
           verify V {
-            bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} {{bounds}} }
-            world_emit Src : In -> P
-            invariant Prop: always forall p in P: {{invariant}}
+            bounds { Id: {"K1"} max_mailboxes: 2 max_agent_steps: 0 max_world_inputs_per_key: 1 {{bounds}} }
+            input Src: In -> P
+            invariant Prop: forall p in P: {{invariant}}
           }
-        }
         """;
 
     [Theory]
@@ -1730,7 +1671,7 @@ public sealed class FormalProofSoundnessTests
             let r = extern bump(m.n)
             got = r
             if m.n > 10 { bad = true }
-            """, "!p.bad", extra: "extern fn bump(x: Int) -> Int ensures result > x");
+            """, "!p.bad", extra: "extern bump(x: Int) -> Int ensures result > x");
         var rep = VerifyBfs(src);
         Assert.False(rep.Passed);
         Assert.Equal("Prop", rep.ViolatedProperty);
@@ -1739,7 +1680,7 @@ public sealed class FormalProofSoundnessTests
         var gap = DomainProbe("n: Int", "bad: Bool = false", """
             let r = extern bump(m.n)
             if m.n == 5 && r < 10 { bad = true }
-            """, "!p.bad", extra: "extern fn bump(x: Int) -> Int ensures result > x");
+            """, "!p.bad", extra: "extern bump(x: Int) -> Int ensures result > x");
         Assert.Equal("Prop", VerifyBfs(gap).ViolatedProperty);
     }
 
@@ -1749,7 +1690,7 @@ public sealed class FormalProofSoundnessTests
         var src = DomainProbe("n: Int", "bad: Bool = false", """
             let r = extern clamp(m.n)
             bad = true
-            """, "p.bad implies true", extra: "extern fn clamp(x: Int) -> Int ensures result >= 0 && result <= x");
+            """, "p.bad implies true", extra: "extern clamp(x: Int) -> Int ensures result >= 0 && result <= x");
         var rep = VerifyBfs(src);
         Assert.False(rep.Passed);
         Assert.Equal("ContractViolation", rep.FailureKind);
@@ -1770,8 +1711,8 @@ public sealed class FormalProofSoundnessTests
         Assert.False(rep.Passed);
         Assert.Equal("Prop", rep.ViolatedProperty);
 
-        // `AutoDomains: {false}` keeps the explicit, reported bounds-only scope.
-        var legacy = VerifyBfs(DomainProbe(fields, "bad: Bool = false", body, "!p.bad", bounds: bounds + " AutoDomains: {false}"));
+        // `auto_domains: false` keeps the explicit, reported bounds-only scope.
+        var legacy = VerifyBfs(DomainProbe(fields, "bad: Bool = false", body, "!p.bad", bounds: bounds + " auto_domains: false"));
         Assert.True(legacy.Passed);
     }
 
@@ -1779,9 +1720,9 @@ public sealed class FormalProofSoundnessTests
     public async Task NonIdKeyedActor_ReportsKeyCountsInCoverageCliAndCertificate()
     {
         const string src = """
-            org NonIdKeys version "1.0" {
+            org NonIdKeys version "1.0"
               msg Credit(name: Str, amt: Int)
-              actor Ledger keyed_by(name: Str) {
+              actor Ledger[name: Str] {
                 state { total: Int = 0 }
                 on c: Credit from Client {
                   if c.name == "vip" { total = total + c.amt }
@@ -1789,11 +1730,10 @@ public sealed class FormalProofSoundnessTests
                 }
               }
               verify V {
-                bounds { MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} Keys_Ledger: {"alice", "bob"} }
-                world_emit Client : Credit -> Ledger
-                invariant NonNeg: always forall l in Ledger: l.total >= 0
+                bounds { max_mailboxes: 2 max_agent_steps: 0 max_world_inputs_per_key: 1 Keys_Ledger: {"alice", "bob"} }
+                input Client: Credit -> Ledger
+                invariant NonNeg: forall l in Ledger: l.total >= 0
               }
-            }
             """;
 
         var spec = AorgParser.Parse(src);
@@ -1830,20 +1770,19 @@ public sealed class FormalProofSoundnessTests
     public void NonIdKeyedActor_ExplicitKeysBound_PinsKeyUniverseInBfsAndTlc()
     {
         const string template = """
-            org KeyBound version "1.0" {
+            org KeyBound version "1.0"
               msg Ping(name: Str)
-              actor Ledger keyed_by(name: Str) {
+              actor Ledger[name: Str] {
                 state { saw_admin: Bool = false }
                 on p: Ping from Client {
                   if p.name == "admin" { saw_admin = true }
                 }
               }
               verify V {
-                bounds { MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} {{extra}} }
-                world_emit Client : Ping -> Ledger
-                invariant NoAdmin: always forall l in Ledger: !l.saw_admin
+                bounds { max_mailboxes: 2 max_agent_steps: 0 max_world_inputs_per_key: 1 {{extra}} }
+                input Client: Ping -> Ledger
+                invariant NoAdmin: forall l in Ledger: !l.saw_admin
               }
-            }
             """;
 
         // Without an explicit Keys_Ledger bound, domain derivation includes "admin" and finds the violation.
@@ -1863,33 +1802,32 @@ public sealed class FormalProofSoundnessTests
     public void Tunable_FixedOncePerExploration_TwoUsesOfSameTunableNeverPickDifferentValues()
     {
         const string src = """
-            org TunableConsistency version "1.0" {
+            org TunableConsistency version "1.0"
               msg Check(id: Id)
-              decision Gate(x: Int) -> Str by table(first) {
-                when x > tunable(50, 0..100) => "High"
-                when true => "Low"
+              decision Gate(x: Int) -> Str first {
+                x > tunable(50, 0..100) => "High"
+                else => "Low"
               }
-              actor Checker keyed_by(id: Id) {
+              actor Checker[id: Id] {
                 state {
                   first: Str = ""
                   same_turn_inconsistent: Bool = false
                   cross_turn_inconsistent: Bool = false
                 }
                 on c: Check from Client {
-                  let a = decide Gate(50)
-                  let b = decide Gate(50)
+                  let a = Gate(50)
+                  let b = Gate(50)
                   if a != b { same_turn_inconsistent = true }
                   if first != "" && first != a { cross_turn_inconsistent = true }
                   first = a
                 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {2} }
-                world_emit Client : Check -> Checker
-                invariant SameTurnConsistent: always forall p in Checker: !p.same_turn_inconsistent
-                invariant CrossTurnConsistent: always forall p in Checker: !p.cross_turn_inconsistent
+                bounds { Id: {"K1"} max_mailboxes: 2 max_agent_steps: 0 max_world_inputs_per_key: 2 }
+                input Client: Check -> Checker
+                invariant SameTurnConsistent: forall p in Checker: !p.same_turn_inconsistent
+                invariant CrossTurnConsistent: forall p in Checker: !p.cross_turn_inconsistent
               }
-            }
             """;
 
         // Both within a single turn (`a != b`) and across two turns (`first != a`), the tunable is fixed once per run.
@@ -1910,26 +1848,25 @@ public sealed class FormalProofSoundnessTests
     public async Task Tunable_FixedOncePerExploration_RealViolation_IsFoundAndReplayedWithoutDivergence()
     {
         const string src = """
-            org TunableBug version "1.0" {
+            org TunableBug version "1.0"
               msg Check(id: Id)
-              decision Gate(x: Int) -> Str by table(first) {
-                when x > tunable(50, 0..100) => "High"
-                when true => "Low"
+              decision Gate(x: Int) -> Str first {
+                x > tunable(50, 0..100) => "High"
+                else => "Low"
               }
-              actor Checker keyed_by(id: Id) {
+              actor Checker[id: Id] {
                 state { both_high: Bool = false }
                 on c: Check from Client {
-                  let a = decide Gate(50)
-                  let b = decide Gate(50)
+                  let a = Gate(50)
+                  let b = Gate(50)
                   if a == "High" && b == "High" { both_high = true }
                 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} }
-                world_emit Client : Check -> Checker
-                invariant NeverBothHigh: always forall p in Checker: !p.both_high
+                bounds { Id: {"K1"} max_mailboxes: 2 max_agent_steps: 0 max_world_inputs_per_key: 1 }
+                input Client: Check -> Checker
+                invariant NeverBothHigh: forall p in Checker: !p.both_high
               }
-            }
             """;
 
         var spec = AorgParser.Parse(src);
@@ -1954,13 +1891,13 @@ public sealed class FormalProofSoundnessTests
     {
         var src = DomainProbe("x: Float, y: Float", "bad: Bool = false", """
             require m.x > 0.0 && m.y < 1.0
-            let a = decide Gate(m.x)
-            let b = decide Gate(m.y)
+            let a = Gate(m.x)
+            let b = Gate(m.y)
             bad = !a && b
             """, "!p.bad", extra: """
-            decision Gate(x: Float) -> Bool by table(first) {
-              when x > tunable(0.7, 0.0..1.0) => true
-              when true => false
+            decision Gate(x: Float) -> Bool first {
+              x > tunable(0.7, 0.0..1.0) => true
+              else => false
             }
             """);
         AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "Prop");
@@ -1970,26 +1907,25 @@ public sealed class FormalProofSoundnessTests
     public async Task Tunable_CrossCallIntermediateValue_IsExploredInBfsTlcAndReplay()
     {
         const string src = """
-            org TunableMidpoint version "1.0" {
+            org TunableMidpoint version "1.0"
               msg Check(id: Id)
-              decision Gate(x: Int) -> Str by table(first) {
-                when x > tunable(50, 0..100) => "High"
-                when true => "Low"
+              decision Gate(x: Int) -> Str first {
+                x > tunable(50, 0..100) => "High"
+                else => "Low"
               }
-              actor Checker keyed_by(id: Id) {
+              actor Checker[id: Id] {
                 state { split: Bool = false }
                 on c: Check from Client {
-                  let a = decide Gate(10)
-                  let b = decide Gate(20)
+                  let a = Gate(10)
+                  let b = Gate(20)
                   if a == "Low" && b == "High" { split = true }
                 }
               }
               verify V {
-                bounds { Id: {"K1"} MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} }
-                world_emit Client : Check -> Checker
-                invariant NoSplit: always forall p in Checker: !p.split
+                bounds { Id: {"K1"} max_mailboxes: 2 max_agent_steps: 0 max_world_inputs_per_key: 1 }
+                input Client: Check -> Checker
+                invariant NoSplit: forall p in Checker: !p.split
               }
-            }
             """;
 
         var spec = AorgParser.Parse(src);
@@ -2010,10 +1946,10 @@ public sealed class FormalProofSoundnessTests
     public void NonIdKeyedActor_ExplicitKeysBound_DoesNotLeakToUnrelatedActors()
     {
         const string src = """
-            org ScopedKeyBounds version "1.0" {
+            org ScopedKeyBounds version "1.0"
               msg Ping(name: Str)
               msg AuditMsg(name: Str)
-              actor Ledger keyed_by(name: Str) {
+              actor Ledger[name: Str] {
                 state { saw_admin: Bool = false }
                 on p: Ping from Client {
                   if p.name == "admin" { saw_admin = true }
@@ -2026,13 +1962,12 @@ public sealed class FormalProofSoundnessTests
                 }
               }
               verify V {
-                bounds { MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} Keys_Ledger: {"alice"} }
-                world_emit Client : Ping -> Ledger
-                world_emit Client : AuditMsg -> Audit
-                invariant LedgerNoAdmin: always forall l in Ledger: !l.saw_admin
-                invariant AuditNoAdmin: always forall a in Audit: !a.saw_admin
+                bounds { max_mailboxes: 2 max_agent_steps: 0 max_world_inputs_per_key: 1 Keys_Ledger: {"alice"} }
+                input Client: Ping -> Ledger
+                input Client: AuditMsg -> Audit
+                invariant LedgerNoAdmin: forall l in Ledger: !l.saw_admin
+                invariant AuditNoAdmin: forall a in Audit: !a.saw_admin
               }
-            }
             """;
 
         var rep = VerifyBfs(src);
@@ -2045,20 +1980,19 @@ public sealed class FormalProofSoundnessTests
     public void NonIdKeyedActor_ViolationOnNewlyCreatedKey_IsCountedInActorKeyCounts()
     {
         const string src = """
-            org NewKeyViolation version "1.0" {
+            org NewKeyViolation version "1.0"
               msg Ping(name: Str)
-              actor Ledger keyed_by(name: Str) {
+              actor Ledger[name: Str] {
                 state { bad: Bool = false }
                 on p: Ping from Client {
                   if p.name == "admin" { bad = true }
                 }
               }
               verify V {
-                bounds { MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} }
-                world_emit Client : Ping -> Ledger
-                invariant NoBad: always forall l in Ledger: !l.bad
+                bounds { max_mailboxes: 2 max_agent_steps: 0 max_world_inputs_per_key: 1 }
+                input Client: Ping -> Ledger
+                invariant NoBad: forall l in Ledger: !l.bad
               }
-            }
             """;
 
         var rep = VerifyBfs(src);
@@ -2072,26 +2006,25 @@ public sealed class FormalProofSoundnessTests
     [Fact]
     public void ManyTunables_RespectsMaxStatesWithoutAllocatingFullCartesianProduct()
     {
-        var rows = string.Join("\n", Enumerable.Range(0, 15).Select(i => $"    when x == {i} && y > tunable(1, 0..2) => \"R{i}\""));
+        var rows = string.Join("\n", Enumerable.Range(0, 15).Select(i => $"    x == {i} && y > tunable(1, 0..2) => \"R{i}\""));
         var src = $$"""
-            org ManyTunables version "1.0" {
+            org ManyTunables version "1.0"
               msg Go(id: Id, x: Int, y: Int)
-              decision Big(x: Int, y: Int) -> Str by table(collect) {
+              decision Big(x: Int, y: Int) -> Str collect {
             {{rows}}
               }
-              actor Worker keyed_by(id: Id) {
+              actor Worker[id: Id] {
                 state { done: Bool = false }
                 on g: Go from Client {
-                  let r = decide Big(g.x, g.y)
+                  let r = Big(g.x, g.y)
                   done = true
                 }
               }
               verify V {
-                bounds { Id: {"K1"} x: {0} y: {1} MaxMailboxes: {2} MaxAgentSteps: {0} MaxWorldInputsPerKey: {1} MaxStates: {1} }
-                world_emit Client : Go -> Worker
-                invariant Ok: always forall w in Worker: w.done || !w.done
+                bounds { Id: {"K1"} x: {0} y: {1} max_mailboxes: 2 max_agent_steps: 0 max_world_inputs_per_key: 1 max_states: 1 }
+                input Client: Go -> Worker
+                invariant Ok: forall w in Worker: w.done || !w.done
               }
-            }
             """;
 
         var spec = AorgParser.Parse(src);

@@ -16,6 +16,9 @@ public sealed class ActionMutationTests
     public void LegacyShipment_CanDuplicateAndReorderWithoutGuessingArgumentTypes()
     {
         var spec = AorgParser.ParseFile(Path.Combine(Examples, "EnterpriseOrderFlow", "order-flow.aorg"));
+        var shipping = spec.Tools.Single(t => t.Name == "ShippingApi");
+        var legacy = shipping with { OpDecls = [shipping.OpDecls.Single() with { Params = [] }] };
+        spec = spec with { Tools = spec.Tools.Select(t => t == shipping ? legacy : t).ToArray() };
         const string call = "call ShippingApi.dispatch_shipment(ord.order_id, ord.amount)";
         var gaps = new List<MutationCoverageGap>();
         var mutants = SpecMutator.Generate(spec, new HashSet<string>
@@ -37,15 +40,14 @@ public sealed class ActionMutationTests
     public void UnsupportedArguments_PreventScoringOnlyWhenSelected()
     {
         var spec = AorgParser.Parse("""
-            org Mixed version "1" {
+            org Mixed version "1"
               msg Start(id: Id)
-              tool Sink {
-                effect: external_irreversible
-                ops: [legacy]
-                op save(id: Id, members: Set<Role>) -> Str
+              irreversible tool Sink {
+                legacy()
+                save(id: Id, members: Set<Role>) -> Str
                 cost_usd: 0.40
               }
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { saved: Bool = false }
                 on m: Start from World {
                   require !saved
@@ -56,10 +58,9 @@ public sealed class ActionMutationTests
               }
               verify V {
                 bounds { Id: {"K"} }
-                world_emit World : Start -> A
-                invariant Cap: always correlation_cost <= 1.00
+                input World: Start -> A
+                invariant Cap: correlation_cost <= 1.00
               }
-            }
             """);
         var calls = MutationTester.Run(spec, new MutationOptions(
             Operators: new HashSet<string> { SpecMutator.DuplicateToolCall, SpecMutator.ReorderActions }));
@@ -129,19 +130,19 @@ public sealed class ActionMutationTests
     }
 
     private const string Dispatch = """
-        org Dispatch version "1" {
+        org Dispatch version "1"
           msg Task(id: Id, generation: Int, digest: Hash)
           msg Done(id: Id, value: Int)
-          role Owner { sla: 1h on_timeout -> expire }
-          role Reviewer { sla: 1h on_timeout -> expire }
-          role_task ApproveTask(id: Id) { prompt: "Approve?" response { approved: Bool } authorizes when approved }
-          decision Required(flag: Bool) -> Set<Role> by table(first) {
-            when flag => {Owner}
-            when true => {}
+          role Owner sla 1h timeout expire
+          role Reviewer sla 1h timeout expire
+          task ApproveTask(id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
+          decision Required(flag: Bool) -> Set<Role> first {
+            flag => {Owner}
+            else => {}
           }
-          tool Cache { effect: read_only op get(id: Id) -> Int }
-          tool Sink { effect: external_irreversible op write(n: Int, enabled: Bool) -> Str }
-          actor Sender keyed_by(id: Id) {
+          readonly tool Cache { get(id: Id) -> Int }
+          irreversible tool Sink { write(n: Int, enabled: Bool) -> Str }
+          actor Sender[id: Id] {
             state { seen: Int = 1 current: Str = "" signers: Set<Role> = {} }
             on m: Task from World {
               let x = call Cache.get(id)
@@ -157,11 +158,10 @@ public sealed class ActionMutationTests
               }
             }
           }
-          actor Receiver keyed_by(id: Id) { on m: Done from Sender { require true } }
-          actor Other keyed_by(id: Id) { on m: Done from Sender { require true } }
-          actor WrongSource keyed_by(id: Id) { on m: Done from World { require true } }
-          verify V { bounds { Id: {"K"} } invariant Valid: always forall s in Sender: s.seen >= 0 }
-        }
+          actor Receiver[id: Id] { on m: Done from Sender { require true } }
+          actor Other[id: Id] { on m: Done from Sender { require true } }
+          actor WrongSource[id: Id] { on m: Done from World { require true } }
+          verify V { bounds { Id: {"K"} } invariant Valid: forall s in Sender: s.seen >= 0 }
         """;
 
     [Fact]
@@ -194,10 +194,10 @@ public sealed class ActionMutationTests
     public void StaleResponsesAndMissingEscalation_AreKilledByDifferentProperties()
     {
         var spec = AorgParser.Parse("""
-            org Queue version "1" {
+            org Queue version "1"
               msg Result(id: Id, generation: Int)
-              role Lead { sla: 1h on_timeout -> expire }
-              actor Gate keyed_by(id: Id) {
+              role Lead sla 1h timeout expire
+              actor Gate[id: Id] {
                 state { expected: Int = 2 accepted: Int = 2 stale: Bool = false }
                 on r: Result from World {
                   if r.generation != expected {
@@ -210,11 +210,10 @@ public sealed class ActionMutationTests
               }
               verify V {
                 bounds { Id: {"K"} generation: {1, 2} }
-                world_emit World : Result -> Gate
-                invariant Latest: always forall g in Gate: g.accepted == g.expected
-                invariant Notify: always forall g in Gate: g.stale implies g.escalated
+                input World: Result -> Gate
+                invariant Latest: forall g in Gate: g.accepted == g.expected
+                invariant Notify: forall g in Gate: g.stale implies g.escalated
               }
-            }
             """);
         var report = MutationTester.Run(spec, new MutationOptions(
             Operators: new HashSet<string> { SpecMutator.StaleRevision, SpecMutator.DropEscalate }));
@@ -231,19 +230,18 @@ public sealed class ActionMutationTests
     public void InvalidOrLimitedMutants_AreNotProtection(string body, string reason, string domain)
     {
         var spec = AorgParser.Parse($$"""
-            org Limited version "1" {
+            org Limited version "1"
               msg Tick(id: Id)
-              actor A keyed_by(id: Id) {
+              actor A[id: Id] {
                 state { n: Int = 0 }
                 on m: Tick from World | A { require false {{body}} }
               }
               {{domain}}
               verify V {
-                bounds { Id: {"K"} MaxMailboxes: {1} }
-                world_emit World : Tick -> A
-                invariant Nonnegative: always forall a in A: a.n >= 0
+                bounds { Id: {"K"} max_mailboxes: 1 }
+                input World: Tick -> A
+                invariant Nonnegative: forall a in A: a.n >= 0
               }
-            }
             """);
         var report = MutationTester.Run(spec, new MutationOptions(
             Operators: new HashSet<string> { SpecMutator.DropRequire }, MaxStates: 20));
@@ -261,24 +259,23 @@ public sealed class ActionMutationTests
     public void SummedDomainCosts_NeedAWholeSpecCounterexampleToKill()
     {
         const string source = """
-            org SplitCost version "1" {
+            org SplitCost version "1"
               msg Start(id: Id)
               msg Next(id: Id)
-              tool Service { effect: external_irreversible op run(id: Id) -> Str cost_usd: 0.40 }
-              actor First keyed_by(id: Id) {
+              irreversible tool Service { run(id: Id) -> Str cost_usd: 0.40 }
+              actor First[id: Id] {
                 on m: Start from World { call Service.run(id) emit Next(id) -> Second }
               }
-              actor Second keyed_by(id: Id) {
+              actor Second[id: Id] {
                 on m: Next from First { call Service.run(id) }
               }
               domain D1 { actors: [First] exports: [Next] }
               domain D2 { actors: [Second] imports: [Next] }
               verify V {
-                bounds { Id: {"K"} MaxWorldInputsPerKey: {1} }
-                world_emit World : Start -> First
-                invariant Cap: always correlation_cost <= 1.00
+                bounds { Id: {"K"} max_world_inputs_per_key: 1 }
+                input World: Start -> First
+                invariant Cap: correlation_cost <= 1.00
               }
-            }
             """;
         var options = new MutationOptions(Operators: new HashSet<string> { SpecMutator.DuplicateToolCall });
         var reachable = MutationTester.Run(AorgParser.Parse(source), options);
@@ -306,8 +303,8 @@ public sealed class ActionMutationTests
     [Fact]
     public void InvalidDecisionAndEmptySelections_AreUnscored()
     {
-        var spec = AorgParser.Parse(Dispatch.Replace("table(first)", "table(unique)")
-            .Replace("when flag =>", "when flag == true =>").Replace("when true =>", "when flag == false =>"));
+        var spec = AorgParser.Parse(Dispatch.Replace("first {", "unique {")
+            .Replace("flag =>", "flag == true =>").Replace("else =>", "flag == false =>"));
         var invalid = MutationTester.Run(spec, new MutationOptions(
             Operators: new HashSet<string> { SpecMutator.RelationalInvert }));
         Assert.True(invalid.BaselinePassed, invalid.BaselineFailure);

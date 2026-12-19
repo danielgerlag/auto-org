@@ -1,42 +1,39 @@
-org DocumentReviewDesk version "1.0.0" {
-  msg ReviewRequest(case_id: Id, document: File, attachments: List<File>)
-  msg ReviewCompleted(case_id: Id, document_sha: Hash, summary: Str, report: File)
+org DocumentReviewDesk version "1.0.0"
 
-  role ComplianceOfficer {
-    sla: 4h on_timeout -> expire
+msg ReviewRequest(case_id: Id, document: File, attachments: List<File>)
+msg ReviewCompleted(case_id: Id, document_sha: Hash, summary: Str, report: File)
+
+role ComplianceOfficer sla 4h timeout expire
+
+actor IntakeActor[case_id: Id] {
+  state {
+    doc_sha: Hash = ""
+    attachment_count = 0
+    completed = false
   }
 
-  actor IntakeActor keyed_by(case_id: Id) {
-    state {
-      doc_sha: Hash = ""
-      attachment_count: Int = 0
-      completed: Bool = false
-    }
-
-    on req: ReviewRequest from External {
-      require req.document.size_bytes > 0
-      require req.document.media_type != ""
-      doc_sha = req.document.sha256
-      attachment_count = size(req.attachments)
-      emit ReviewRequest(req.case_id, req.document, req.attachments) -> DocumentReviewer
-    }
-
-    on res: ReviewCompleted from DocumentReviewer {
-      require res.document_sha == doc_sha
-      completed = true
-      emit ReviewCompleted(res.case_id, res.document_sha, res.summary, res.report) -> External
-    }
+  on req: ReviewRequest from External {
+    require req.document.size_bytes > 0
+    require req.document.media_type != ""
+    doc_sha = req.document.sha256
+    attachment_count = size(req.attachments)
+    emit ReviewRequest(req.case_id, req.document, req.attachments) -> DocumentReviewer
   }
 
-  agent DocumentReviewer {
-    harness {
-      model: tier("doc-llm")
-      max_turns: 6
-    }
-    receives: [ReviewRequest]
-    emits: [ReviewCompleted -> IntakeActor]
-    escalates_to: ComplianceOfficer
-    directive: """
+  on res: ReviewCompleted from DocumentReviewer {
+    require res.document_sha == doc_sha
+    completed = true
+    emit ReviewCompleted(res.case_id, res.document_sha, res.summary, res.report) -> External
+  }
+}
+
+agent DocumentReviewer {
+  model "doc-llm" turns 6
+  receives ReviewRequest
+  emits ReviewCompleted -> IntakeActor
+  escalates ComplianceOfficer
+
+    """
       You review attached business documents and supporting files.
       1. Inspect the attached primary document and all supporting attachments.
       2. Call `create_file` with filename "review-report.md", media_type "text/markdown",
@@ -47,15 +44,14 @@ org DocumentReviewDesk version "1.0.0" {
          - summary: one concise sentence summarizing your findings
          - report: the `id` returned by `create_file`
     """
-  }
+}
 
-  verify DeskSafety {
-    bounds {
-      Id: { "CASE-1" }
-      MaxMailboxes: { 4 }
-      MaxAgentSteps: { 1 }
-    }
-    world_emit External : ReviewRequest -> IntakeActor
-    invariant NonNegativeAttachments: always forall c in IntakeActor: c.attachment_count >= 0
+verify DeskSafety {
+  bounds {
+    Id: { "CASE-1" }
+    max_mailboxes: 4
+    max_agent_steps: 1
   }
+  input External: ReviewRequest -> IntakeActor
+  invariant NonNegativeAttachments: forall c in IntakeActor: c.attachment_count >= 0
 }

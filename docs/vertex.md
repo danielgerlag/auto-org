@@ -44,7 +44,7 @@ Model availability differs by project and location, and older Gemini versions ar
 
 The provider serves Google's Gemini models. Partner models in Model Garden, such as Anthropic Claude, use different APIs and are not available through `provider = "vertex"`. Use [Amazon Bedrock](/bedrock) or [OpenRouter](/openrouter) for Claude.
 
-Per-call output on the LangGraph loop is capped at 8192 tokens unless the harness passes a smaller remainder. Gemini counts thinking tokens against the output budget, and both runtimes count them toward the `.aorg` `max_tokens` budget.
+Per-call output on the LangGraph loop is capped at 8192 tokens unless the harness passes a smaller remainder. Gemini counts thinking tokens against the output budget, and both runtimes count them toward the `.aorg` `tokens` budget.
 
 ### Judges
 
@@ -68,7 +68,7 @@ Choice options and score levels must fit a single digit (at most 10).
 
 ### Agents
 
-On the LangGraph loop, an agent turn that ends on a safety or policy stop escalates to the agent's `escalates_to` role, the same way a Bedrock guardrail stop does.
+On the LangGraph loop, an agent turn that ends on a safety or policy stop escalates to the agent's `escalates` role, the same way a Bedrock guardrail stop does.
 
 ### Semantic memory
 

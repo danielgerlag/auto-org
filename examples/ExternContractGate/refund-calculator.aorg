@@ -1,53 +1,52 @@
-org ExternContractGate version "1.0.0" {
-  msg RefundRequest(order_id: Id, captured_usd: Int, days_used: Int)
-  msg RefundIssued(order_id: Id, refund_usd: Int)
+org ExternContractGate version "1.0.0"
 
-  tool PaymentApi {
-    effect: external_irreversible
-    op issue_refund(order_id: Id, amount_usd: Int) -> Str
+msg RefundRequest(order_id: Id, captured_usd: Int, days_used: Int)
+msg RefundIssued(order_id: Id, refund_usd: Int)
+
+irreversible tool PaymentApi {
+  issue_refund(order_id: Id, amount_usd: Int) -> Str
+}
+
+// Contract-checked host function:
+// .NET invokes via async IOrgExternDispatcher.InvokeAsync (Task<object?>);
+// Python invokes via sync externs["calc_prorated_refund"].
+// If host code violates `ensures`, OrgStepKernel rolls back the turn BEFORE PaymentApi runs!
+extern calc_prorated_refund(captured_usd: Int, days_used: Int) -> Int
+  ensures result >= 0 && result <= captured_usd
+
+actor RefundDesk[order_id: Id] {
+  state {
+    settled = false
+    captured_usd = 0
+    refund_usd = 0
   }
 
-  // Contract-checked host function:
-  // .NET invokes via async IOrgExternDispatcher.InvokeAsync (Task<object?>);
-  // Python invokes via sync externs["calc_prorated_refund"].
-  // If host code violates `ensures`, OrgStepKernel rolls back the turn BEFORE PaymentApi runs!
-  extern fn calc_prorated_refund(captured_usd: Int, days_used: Int) -> Int
-    ensures result >= 0 && result <= captured_usd
-
-  actor RefundDesk keyed_by(order_id: Id) {
-    state {
-      settled: Bool = false
-      captured_usd: Int = 0
-      refund_usd: Int = 0
+  on req: RefundRequest from Customer {
+    require !settled
+    // No refund can satisfy `ensures` for a negative captured amount, so reject it before calling the host.
+    require req.captured_usd >= 0
+    let refund = extern calc_prorated_refund(req.captured_usd, req.days_used)
+    settled = true
+    captured_usd = req.captured_usd
+    refund_usd = refund
+    if refund > 0 {
+      call PaymentApi.issue_refund(req.order_id, refund)
     }
-
-    on req: RefundRequest from Customer {
-      require !settled
-      // No refund can satisfy `ensures` for a negative captured amount, so reject it before calling the host.
-      require req.captured_usd >= 0
-      let refund = extern calc_prorated_refund(req.captured_usd, req.days_used)
-      settled = true
-      captured_usd = req.captured_usd
-      refund_usd = refund
-      if refund > 0 {
-        call PaymentApi.issue_refund(req.order_id, refund)
-      }
-      emit RefundIssued(req.order_id, refund) -> External
-    }
+    emit RefundIssued(req.order_id, refund) -> External
   }
+}
 
-  verify RefundSafety {
-    bounds {
-      Id: {"ORD-1"}
-      captured_usd: {100, 300}
-      days_used: {0, 5, 30}
-      calc_prorated_refund: {0, 50, 100}
-      MaxMailboxes: {3}
-      MaxAgentSteps: {1}
-    }
-    world_emit Customer : RefundRequest -> RefundDesk
-    invariant BoundedRefund:
-      always forall r in RefundDesk:
-        r.refund_usd >= 0 && r.refund_usd <= r.captured_usd
+verify RefundSafety {
+  bounds {
+    Id: {"ORD-1"}
+    captured_usd: {100, 300}
+    days_used: {0, 5, 30}
+    calc_prorated_refund: {0, 50, 100}
+    max_mailboxes: 3
+    max_agent_steps: 1
   }
+  input Customer: RefundRequest -> RefundDesk
+  invariant BoundedRefund:
+    forall r in RefundDesk:
+      r.refund_usd >= 0 && r.refund_usd <= r.captured_usd
 }

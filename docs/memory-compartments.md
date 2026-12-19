@@ -1,11 +1,11 @@
 ---
 title: Memory Compartments
-description: Private agent scratchpads, overlapping memory_group ACLs, Restricted taint walls, and 4 storage modalities bound declaratively in TOML.
+description: Private agent scratchpads, overlapping group ACLs, Restricted taint walls, and 4 storage modalities bound declaratively in TOML.
 ---
 
 # Memory compartments
 
-`examples/MemoryCompartments` demonstrates how `.aorg` isolates agent memory across **private scratchpads**, **overlapping `memory_group` compartments**, and **4 storage modalities** (`kv`, `artifact`, `semantic`, and `log`), then binds each store declaratively in TOML with no custom host code required.
+`examples/MemoryCompartments` demonstrates how `.aorg` isolates agent memory across **private scratchpads**, **overlapping `group` compartments**, and **4 storage modalities** (`kv`, `artifact`, `semantic`, and `log`), then binds each store declaratively in TOML with no custom host code required.
 
 > **Prerequisites:** Verification (`aorg verify`) runs offline. Running live agents uses `examples/MemoryCompartments/bindings/aorg.dev.toml` (configured for Foundry by default; you can swap `[models.tiers."ops-llm"]` and semantic embeddings to [OpenRouter](/openrouter) with no Azure account).
 
@@ -22,32 +22,32 @@ description: Private agent scratchpads, overlapping memory_group ACLs, Restricte
 - **`IncidentGateActor`** owns the append-only SHA-256 hash-chained `IncidentAuditLog` and proves that every suspected exploit is checked by `SecurityAgent` before closing.
 
 ```aorg
-memory ServiceCatalog    : kv       { classification: Internal }
-memory RunbookArtifacts  : artifact { classification: Internal }
-memory IncidentKnowledge : semantic { classification: Internal }
-memory ThreatIntelVault  : semantic { classification: Restricted }
-memory IncidentAuditLog  : log      { classification: Confidential }
+memory ServiceCatalog: kv Internal
+memory RunbookArtifacts: artifact Internal
+memory IncidentKnowledge: semantic Internal
+memory ThreatIntelVault: semantic Restricted
+memory IncidentAuditLog: log Confidential
 
-memory_group OpsShared {
+group OpsShared {
   ServiceCatalog: read | write
   RunbookArtifacts: read
   IncidentKnowledge: read | propose
 }
 
-memory_group SecurityCompartment {
+group SecurityCompartment {
   ThreatIntelVault: read | write
 }
 
 agent TriageAgent {
   private_memory { triage_notes: kv }
-  memory_groups: [OpsShared]
-  ...
+  memory OpsShared
+  // ...
 }
 
 agent SecurityAgent {
   private_memory { threat_scratch: kv }
-  memory_groups: [OpsShared(read), SecurityCompartment]
-  ...
+  memory OpsShared(read), SecurityCompartment
+  // ...
 }
 
 policy MemoryFirewalls {
@@ -55,11 +55,11 @@ policy MemoryFirewalls {
 }
 
 verify CompartmentProof {
-  bounds { Id: {"INC1"} MaxMailboxes: {5} MaxAgentSteps: {3} }
-  world_emit Monitoring : AlertEvent -> IncidentGateActor
+  bounds { Id: {"INC1"} max_mailboxes: 5 max_agent_steps: 3 }
+  input Monitoring: AlertEvent -> IncidentGateActor
 
   invariant SuspectedExploitAlwaysCheckedBySecurity:
-    always forall g in IncidentGateActor:
+    forall g in IncidentGateActor:
       (g.closed && g.needs_security) implies g.security_checked
 }
 ```

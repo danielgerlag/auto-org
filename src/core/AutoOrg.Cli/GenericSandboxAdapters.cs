@@ -8,7 +8,7 @@ namespace AutoOrg.Cli;
 
 /// <summary>
 /// Automatically derives representative dispatch scenarios straight from any `.aorg` spec's
-/// `verify { world_emit ... bounds { ... } }` block — zero hard-coded domain examples!
+/// `verify V { input ... bounds { ... } }` block — zero hard-coded domain examples!
 /// </summary>
 public static class WorldScenarioDeriver
 {

@@ -108,9 +108,9 @@ public sealed class RankedResponseTests
     public void IrreversibleCallKeepsItsEffectProofButIsOutsideRankedInduction()
     {
         var source = Source
-            .Replace("actor Job", "tool Log { effect: external_irreversible op record(id: Id, count: Int) -> Str } actor Job")
+            .Replace("actor Job", "irreversible tool Log { record(id: Id, count: Int) -> Str } actor Job")
             .Replace("remaining = remaining - 1", "remaining = remaining - 1 call Log.record(id, remaining)")
-            .Replace("temporal Drains", "effect Recorded: always on Log.record(id, count) from Job: count == state.remaining temporal Drains");
+            .Replace("temporal Drains", "effect Log.record from Job { invariant Recorded: count == state.remaining } temporal Drains");
         var spec = AorgParser.Parse(source);
         var result = ProofCertifier.Certify(spec, "induction");
         Assert.True(result.Passed, string.Join("; ", result.Failures));
@@ -190,7 +190,7 @@ public sealed class RankedResponseTests
         Reject("remaining == 0 && s.count", "remaining >= 0 && s.count", InductionStatus.NotInductive, "increase");
         Reject("remaining - 1", "remaining + 1", InductionStatus.NotInductive, "abort");
         Reject("Int = 0", "Int = 1", InductionStatus.NotInductive, "initial");
-        Reject("world_emit Client : Start -> Job", "", InductionStatus.Unknown, "witness");
+        Reject("input Client: Start -> Job", "", InductionStatus.Unknown, "witness");
         Reject("whenever j.remaining > 0", "whenever false", InductionStatus.Unknown, "witness");
         Reject("eventually j.remaining == 0", "eventually true", InductionStatus.Unknown, "witness");
         Reject("s.count > 0", "s.count > 0 && s.count < 0", InductionStatus.Unknown, "witness");
@@ -199,14 +199,14 @@ public sealed class RankedResponseTests
     [SmtSolverFact]
     public void PendingRequiresANaturalRankAndCannotBeForgottenOrRolledBack()
     {
-        var negative = Source.Replace("invariant Natural: always forall j in Job: j.remaining >= 0", "")
+        var negative = Source.Replace("invariant Natural: forall j in Job: j.remaining >= 0", "")
             .Replace("whenever j.remaining > 0", "whenever j.remaining != 0")
             .Replace("s.count > 0", "s.count != 0");
         var lost = Source.Replace("remaining: Int = 0", "remaining: Int = 0 active: Bool = false")
             .Replace("remaining = s.count", "active = true remaining = s.count")
             .Replace("remaining = remaining - 1", "active = false remaining = remaining - 1")
             .Replace("whenever j.remaining > 0", "whenever j.active");
-        var rollback = Source.Replace("temporal Drains", "invariant BlockTwo: always forall j in Job: j.remaining != 2 temporal Drains");
+        var rollback = Source.Replace("temporal Drains", "invariant BlockTwo: forall j in Job: j.remaining != 2 temporal Drains");
         foreach (var (source, reason) in new[] { (negative, "negative"), (lost, "trigger"), (rollback, "invariants") })
         {
             var rank = Rank(source);

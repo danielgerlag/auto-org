@@ -13,9 +13,9 @@ namespace AutoOrg.Tests;
 public sealed class AssuranceMatrixTests
 {
     private const string Spec = """
-        org Matrix version "1.0" {
+        org Matrix version "1.0"
           msg Open(id: Id, amount: Int)
-          actor Account keyed_by(id: Id) {
+          actor Account[id: Id] {
             state { open: Bool = false balance: Int = 0 }
             on o: Open from Client {
               require !open
@@ -24,12 +24,11 @@ public sealed class AssuranceMatrixTests
             }
           }
           verify V {
-            world_emit Client : Open -> Account
-            invariant Positive: always forall a in Account: a.balance >= 0
-            invariant Closed: always forall a in Account: !a.open implies a.balance == 0
+            input Client: Open -> Account
+            invariant Positive: forall a in Account: a.balance >= 0
+            invariant Closed: forall a in Account: !a.open implies a.balance == 0
             temporal Opens: eventually forall a in Account: a.open
           }
-        }
         """;
 
     private static string RepoRoot()
@@ -163,7 +162,7 @@ public sealed class AssuranceMatrixTests
             Assert.Equal("Positive_Lemma1", edit.Name);
             var patched = ProofApply.Apply(source, plan.Edits);
             Assert.Contains("\r\n    // Solver-checked lemmas for V.Positive (aorg prove --apply).\r\n" +
-                "    invariant Positive_Lemma1: always forall a in Account: a.balance <= 2147483647\r\n    temporal Opens:", patched);
+                "    invariant Positive_Lemma1: forall a in Account: a.balance <= 2147483647\r\n    temporal Opens:", patched);
             Assert.Empty(ProofApply.PlanEdits(AorgParser.Parse(patched), LemmaReport("forall a in Account: a.balance <= 2147483647"), Path.GetFullPath(path)).Edits);
         }
         finally
@@ -177,13 +176,13 @@ public sealed class AssuranceMatrixTests
     {
         var source = Spec.Replace("""
           verify V {
-            world_emit Client : Open -> Account
-            invariant Positive: always forall a in Account: a.balance >= 0
-            invariant Closed: always forall a in Account: !a.open implies a.balance == 0
+            input Client: Open -> Account
+            invariant Positive: forall a in Account: a.balance >= 0
+            invariant Closed: forall a in Account: !a.open implies a.balance == 0
             temporal Opens: eventually forall a in Account: a.open
           }
         """, """
-          verify V { world_emit Client : Open -> Account invariant Positive: always forall a in Account: a.balance >= 0 }
+          verify V { input Client: Open -> Account invariant Positive: forall a in Account: a.balance >= 0 }
         """);
         var path = Path.Combine(Path.GetTempPath(), $"compact-{Guid.NewGuid():N}.aorg");
         File.WriteAllText(path, source);
@@ -208,7 +207,7 @@ public sealed class AssuranceMatrixTests
         {
             var dry = new StringWriter();
             Assert.Equal(0, await AorgCliRunner.RunAsync(["prove", path, "--apply"], dry, TextWriter.Null));
-            Assert.Contains("+    invariant NeverAutoApproveOver50_Lemma1:", dry.ToString());
+            Assert.Contains("+  invariant NeverAutoApproveOver50_Lemma1: forall self in ExpenseActor:", dry.ToString());
             Assert.DoesNotContain("_Lemma1", File.ReadAllText(path));
 
             Assert.Equal(0, await AorgCliRunner.RunAsync(["prove", path, "--apply", "--write"], TextWriter.Null, TextWriter.Null));

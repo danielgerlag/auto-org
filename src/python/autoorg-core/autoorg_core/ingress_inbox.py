@@ -145,7 +145,7 @@ def ingress_lane(ir: dict[str, Any], target: str, payload: dict[str, Any], envel
 
 def agent_thread_key(thread_by: str | None, payload: dict[str, Any], correlation_id: str,
                      stringify: Callable[[Any], str | None] | None = None) -> str | None:
-    """A `thread_by` agent's thread key (.NET `ThreadKeyFor`): the payload value's text, or the correlation id when the
+    """A threaded agent's thread key (.NET `ThreadKeyFor`): the payload value's text, or the correlation id when the
     value is missing, null, or blank. `0`, `False` and `0.0` are real keys. None when the agent is not threaded.
     The lane uses `canonical_key`; the engine's thread locks pass the text the engine keys its threads by."""
     if not thread_by or _is_blank(thread_by):

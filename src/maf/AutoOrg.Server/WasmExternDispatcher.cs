@@ -9,7 +9,7 @@ using AutoOrg.Runtime.Maf;
 namespace AutoOrg.Server;
 
 /// <summary>
-/// Zero-capability sandboxed WebAssembly `extern fn` dispatcher powered by Wasmtime.
+/// Zero-capability sandboxed WebAssembly `extern` dispatcher powered by Wasmtime.
 /// Enforces deterministic fuel budgets (`fuel`), denies WASI/filesystem/network access,
 /// maps `.aorg` declared parameter order to exported WASM scalars, and returns typed results
 /// so `.aorg` `ensures` postconditions still validate and roll back violations cleanly.
@@ -145,7 +145,7 @@ public sealed class WasmExternDispatcher : IOrgExternDispatcher, IDisposable
 }
 
 /// <summary>
-/// Routes `.aorg` `extern fn` calls to the right declarative backend (`http` or `wasm`) per extern name.
+/// Routes `.aorg` `extern` calls to the right declarative backend (`http` or `wasm`) per extern name.
 /// </summary>
 public sealed class CompositeExternDispatcher : IOrgExternDispatcher, IDisposable
 {
