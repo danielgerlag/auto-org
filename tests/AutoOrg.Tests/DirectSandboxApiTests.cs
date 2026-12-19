@@ -732,7 +732,8 @@ public sealed class DirectSandboxApiTests
             var images = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal) { ["python:3.12-alpine"] = true };
             var containers = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
             var volumes = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
-            var networks = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal) { ["custom-remote-net"] = true };
+            var deletedVolumes = new ConcurrentBag<string>();
+            var networks = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal) { ["custom-remote-net"] = true, ["bridge"] = false };
             var execCmds = new ConcurrentDictionary<string, (List<string> Cmd, bool AttachStdin)>(StringComparer.Ordinal);
             var execExitCodes = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
             int execCounter = 0;
@@ -850,12 +851,14 @@ public sealed class DirectSandboxApiTests
                                 {
                                     var vol = Uri.UnescapeDataString(path["/volumes/".Length..]);
                                     volumes.TryRemove(vol, out _);
+                                    deletedVolumes.Add(vol);
                                     await WriteEmptyAsync(204);
                                 }
                                 else if (method == "GET" && path.StartsWith("/networks/"))
                                 {
                                     var net = Uri.UnescapeDataString(path["/networks/".Length..]);
-                                    if (networks.ContainsKey(net)) await WriteJsonAsync(200, $"{{\"Name\":\"{net}\"}}");
+                                    if (networks.TryGetValue(net, out var isInternal))
+                                        await WriteJsonAsync(200, $"{{\"Name\":\"{net}\",\"Internal\":{(isInternal ? "true" : "false")}}}");
                                     else await WriteJsonAsync(404, """{"message":"No such network"}""");
                                 }
                                 else if (method == "POST" && path.StartsWith("/containers/") && path.EndsWith("/exec"))
@@ -949,21 +952,22 @@ public sealed class DirectSandboxApiTests
             Assert.Contains($"http://127.0.0.1:{tcpSrv.Port}", mgr.Provider.BackendDescription);
 
             var acq = await mgr.AcquireAsync("RemoteCoder", "t-tcp", profile);
-            var createDoc = Assert.Single(tcpSrv.CreatePayloads);
-            var hostCfg = createDoc.RootElement.GetProperty("HostConfig");
+            // Sandbox container payload (excluding the ephemeral ro-seed helper container)
+            var sandboxCreateDoc = Assert.Single(tcpSrv.CreatePayloads, d => d.RootElement.GetProperty("HostConfig").GetProperty("Binds").EnumerateArray().Any(b => b.GetString()!.Contains(":/workspace", StringComparison.Ordinal)));
+            var hostCfg = sandboxCreateDoc.RootElement.GetProperty("HostConfig");
             var binds = hostCfg.GetProperty("Binds").EnumerateArray().Select(e => e.GetString()!).ToList();
-            // Only the named volume is mounted; NO host path bind mount for remote Docker host!
-            Assert.Single(binds);
+            // Workspace volume + daemon-side ':ro' named volume for readonly seed dir; NO host path bind mount!
+            Assert.Equal(2, binds.Count);
             Assert.DoesNotContain(binds, b => b.Contains(roSeedDir, StringComparison.Ordinal));
+            Assert.Contains(binds, b => b.StartsWith("aorg-ro-", StringComparison.Ordinal) && b.EndsWith(":/workspace/templates:ro", StringComparison.Ordinal));
             Assert.Equal("custom-remote-net", hostCfg.GetProperty("NetworkMode").GetString());
             // Explicit proxy_host omits ExtraHosts (host-gateway) and injects proxy_host into HTTP_PROXY
             Assert.True(!hostCfg.TryGetProperty("ExtraHosts", out var eh) || eh.ValueKind == JsonValueKind.Null);
-            var envEntries = createDoc.RootElement.GetProperty("Env").EnumerateArray().Select(e => e.GetString()!).ToList();
+            var envEntries = sandboxCreateDoc.RootElement.GetProperty("Env").EnumerateArray().Select(e => e.GetString()!).ToList();
             Assert.Contains(envEntries, e => e.StartsWith("HTTP_PROXY=", StringComparison.Ordinal) && e.Contains("@10.9.8.7:", StringComparison.Ordinal));
 
-            // Readonly seed was streamed via tar and chmod a-w executed
+            // Readonly seed volume was populated via tar into helper container
             Assert.Contains(tcpSrv.ExecCmdHistory, c => c.Count >= 2 && c[0] == "tar" && c[1] == "-xzf");
-            Assert.Contains(tcpSrv.ExecCmdHistory, c => c.Any(arg => arg.Contains("chmod -R a-w", StringComparison.Ordinal)));
             Assert.NotEmpty(tcpSrv.StdinPayloads);
 
             // And readonly enforcement blocks writes on the seeded path
@@ -975,6 +979,32 @@ public sealed class DirectSandboxApiTests
             Assert.Equal("remote-ok\n", res.Stdout);
 
             await mgr.DestroyAsync("RemoteCoder", "t-tcp", purgeWorkspace: true);
+
+            // Non-internal docker_network ("bridge") under proxy_only without egress_enforced must fail closed!
+            var bridgeBinding = new SandboxBindingEntry(
+                Backend: "docker",
+                SnapshotOnIdle: false,
+                WorkspaceArchive: "none",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["remote-tcp"] = new("remote-tcp", Image: "python:3.12-alpine", Egress: "proxy_only") },
+                Options: new Dictionary<string, string>
+                {
+                    ["docker_host"] = $"tcp://127.0.0.1:{tcpSrv.Port}",
+                    ["docker_network"] = "bridge",
+                });
+            await using var bridgeMgr = AgentSandboxManager.TryCreate(bridgeBinding, tmp, new InMemoryAgentThreadStore(), null, "node-bridge")!;
+            var bridgeEx = await Assert.ThrowsAsync<SandboxException>(() => bridgeMgr.AcquireAsync("BridgeCoder", "t-br", bridgeBinding.Profiles!["remote-tcp"]));
+            Assert.Equal(SandboxErrorCode.ProviderError, bridgeEx.Code);
+            Assert.Contains("--internal", bridgeEx.Message);
+
+            // Single-file readonly seed on remote Docker host must fail closed (named volumes require directories)
+            var singleFileProfile = new SandboxProfileEntry(
+                Name: "ro-file",
+                Image: "python:3.12-alpine",
+                Egress: "deny_all",
+                SeedFiles: [new SandboxSeedFileEntry(SourcePath: Path.Combine(roSeedDir, "policy.txt"), DestinationPath: "/workspace/policy.txt", ReadOnly: true)]);
+            var roFileEx = await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("RoFileCoder", "t-rofile", singleFileProfile));
+            Assert.Equal(SandboxErrorCode.ProviderError, roFileEx.Code);
+            Assert.Contains("directory", roFileEx.Message, StringComparison.OrdinalIgnoreCase);
         }
         finally
         {

@@ -616,7 +616,7 @@ def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path
         images: set[str] = {"python:3.12-alpine"}
         containers: dict[str, bool] = {}
         volumes: set[str] = set()
-        networks: set[str] = {"custom-remote-net"}
+        networks: dict[str, bool] = {"custom-remote-net": True, "bridge": False}
         exec_cmds: dict[str, tuple[list[str], bool]] = {}
         exec_exit: dict[str, int] = {}
         exec_seq = 0
@@ -701,7 +701,7 @@ def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path
                     elif method == "GET" and path.startswith("/networks/"):
                         net = unquote(path[len("/networks/") :])
                         if net in networks:
-                            _send_json(conn, 200, {"Name": net})
+                            _send_json(conn, 200, {"Name": net, "Internal": networks[net]})
                         else:
                             _send_json(conn, 404, {"message": "No such network"})
                     elif method == "POST" and path.startswith("/containers/") and path.endswith("/exec"):
@@ -785,18 +785,19 @@ def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path
     try:
         assert f"http://127.0.0.1:{port}" in mgr.provider.backend_description
         sbx, _lease, _created, _ = mgr.acquire("RemotePyCoder", "t-tcp", "remote-tcp", profile)
-        assert len(create_payloads) == 1
-        hc = create_payloads[0]["HostConfig"]
+        sandbox_payloads = [p for p in create_payloads if any(":/workspace" in b for b in p["HostConfig"]["Binds"])]
+        assert len(sandbox_payloads) == 1
+        hc = sandbox_payloads[0]["HostConfig"]
         binds = hc["Binds"]
-        assert len(binds) == 1
+        assert len(binds) == 2
         assert all(str(ro_seed_dir) not in b for b in binds)
+        assert any(b.startswith("aorg-ro-") and b.endswith(":/workspace/templates:ro") for b in binds)
         assert hc["NetworkMode"] == "custom-remote-net"
         assert not hc.get("ExtraHosts")
-        assert any(e.startswith("HTTP_PROXY=") and "@10.9.8.7:" in e for e in create_payloads[0]["Env"])
+        assert any(e.startswith("HTTP_PROXY=") and "@10.9.8.7:" in e for e in sandbox_payloads[0]["Env"])
 
-        # Readonly seed streamed via tar and chmod a-w executed
+        # Readonly seed volume was populated via tar into helper container
         assert any(len(c) >= 2 and c[0] == "tar" and c[1] == "-xzf" for c in exec_history)
-        assert any(any("chmod -R a-w" in a for a in c) for c in exec_history)
         assert stdin_chunks
 
         with pytest.raises(SandboxError) as ro_exc:
@@ -806,6 +807,29 @@ def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path
         res = sbx.exec("echo remote-ok")
         assert res.exit_code == 0 and res.stdout == "remote-py-ok\n"
         mgr.destroy("RemotePyCoder", "t-tcp", purge_workspace=True)
+
+        # Non-internal docker_network ("bridge") under proxy_only without egress_enforced must fail closed!
+        br_profile = {"image": "python:3.12-alpine", "egress": "proxy_only"}
+        br_cfg = {"backend": "docker", "docker_host": f"tcp://127.0.0.1:{port}", "docker_network": "bridge", "profiles": {"br": br_profile}}
+        br_mgr = AgentSandboxManager(br_cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None)
+        try:
+            with pytest.raises(SandboxError) as br_exc:
+                br_mgr.acquire("BridgePy", "t-br", "br", br_profile)
+            assert br_exc.value.code == "PROVIDER_ERROR"
+            assert "--internal" in str(br_exc.value)
+        finally:
+            br_mgr.close()
+
+        # Single-file readonly seed on remote Docker host must fail closed
+        ro_file_profile = {
+            "image": "python:3.12-alpine",
+            "egress": "deny_all",
+            "seed_files": [{"src": str(ro_seed_dir / "policy.txt"), "dest": "/workspace/policy.txt", "readonly": True}],
+        }
+        with pytest.raises(SandboxError) as ro_file_exc:
+            mgr.acquire("RoFilePy", "t-rofile", "ro-file", ro_file_profile)
+        assert ro_file_exc.value.code == "PROVIDER_ERROR"
+        assert "directory" in str(ro_file_exc.value).lower()
     finally:
         mgr.close()
         stop_ev.set()

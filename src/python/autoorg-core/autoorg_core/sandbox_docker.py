@@ -223,7 +223,7 @@ class _DockerSdkClient:
                     )
                 cert_dir = env_cert_dir
                 cert_dir_explicit = True
-        if not cert_dir and not has_explicit_cert_files and tls_verify_opt is True:
+        if not cert_dir and not has_explicit_cert_files and verify_server:
             fallback = Path.home() / ".docker"
             if fallback.is_dir():
                 cert_dir = str(fallback)
@@ -433,15 +433,18 @@ class _DockerSdkClient:
             if not self._is_not_found(exc):
                 raise SandboxError("PROVIDER_ERROR", f"Failed to remove volume '{volume_name}': {exc}") from exc
 
-    def network_exists(self, network_name: str) -> bool:
+    def inspect_network(self, network_name: str) -> tuple[bool, bool]:
         client = self._get_client()
         try:
-            client.api.inspect_network(network_name)
-            return True
+            info = client.api.inspect_network(network_name)
+            return True, bool(info.get("Internal", False))
         except Exception as exc:
             if self._is_not_found(exc):
-                return False
+                return False, False
             raise SandboxError("PROVIDER_ERROR", f"Failed to inspect network '{network_name}': {exc}") from exc
+
+    def network_exists(self, network_name: str) -> bool:
+        return self.inspect_network(network_name)[0]
 
     def create_internal_network(self, network_name: str) -> tuple[bool, str]:
         client = self._get_client()
@@ -1052,6 +1055,8 @@ class DockerSandbox:
         self._provider._docker.remove_container(self._container, force=True)
         if purge_workspace:
             self._provider._docker.remove_volume(self._volume, force=True)
+            for ro_vol in self._provider._load_ro_volumes_from_lease(self.current_lease):
+                self._provider._docker.remove_volume(ro_vol, force=True)
             self._provider._lease_store.delete(self.agent_name, self.thread_key)
         else:
             self.current_lease.state = "terminated"
@@ -1199,10 +1204,53 @@ class DockerSandboxProvider:
         if res.exit_code != 0:
             raise SandboxError("PROVIDER_ERROR", f"tar import failed: {res.stderr}")
 
+    @staticmethod
+    def _load_ro_volumes_from_lease(lease: SandboxLeaseRef | None) -> set[str]:
+        out: set[str] = set()
+        if lease and lease.metadata.get("roVolumes"):
+            try:
+                out.update(json.loads(lease.metadata["roVolumes"]))
+            except Exception:
+                pass
+        return out
+
+    def _ensure_remote_ro_seed_volume(self, volume_name: str, host_dir: Path, image: str) -> None:
+        if self._docker.volume_exists(volume_name):
+            return
+        self._docker.create_volume(volume_name)
+        helper = f"aorg-sbx-roseed-{uuid.uuid4().hex[:10]}"
+        try:
+            self._docker.create_container(
+                helper,
+                {
+                    "Image": image,
+                    "Cmd": ["sh", "-c", 'trap "exit 0" TERM INT; while :; do sleep 3600 & wait $!; done'],
+                    "HostConfig": {
+                        "CapDrop": ["ALL"],
+                        "SecurityOpt": ["no-new-privileges"],
+                        "NetworkMode": "none",
+                        "Binds": [f"{volume_name}:/aorg-seed"],
+                    },
+                },
+            )
+            started, err = self._docker.start_container(helper, timeout_sec=30)
+            if not started:
+                raise SandboxError("PROVIDER_ERROR", f"Failed to start readonly seed helper container: {err}")
+            self._import_tar_gz(helper, "/aorg-seed", create_tar_gz_from_dir(host_dir))
+        except Exception:
+            try:
+                self._docker.remove_volume(volume_name, force=True)
+            except Exception:
+                pass
+            raise
+        finally:
+            try:
+                self._docker.remove_container(helper, force=True)
+            except Exception:
+                pass
+
     def _resolve_ro_bind_mounts(self, profile_cfg: dict[str, Any], workdir: str) -> list[tuple[Path, str, str]]:
         mounts: list[tuple[Path, str, str]] = []
-        if self._is_remote_host:
-            return mounts
         for sf in profile_cfg.get("seed_files") or []:
             if not isinstance(sf, dict) or not bool(sf.get("readonly", False)) or not sf.get("src"):
                 continue
@@ -1244,7 +1292,6 @@ class DockerSandboxProvider:
         self._exec_text(container, ["sh", "-c", script, "_", workdir.rstrip("/"), *sorted(ro_mount_rels)], timeout_sec=30)
 
     def _seed_files(self, container: str, workdir: str, profile_cfg: dict[str, Any], readonly_set: set[str]) -> None:
-        remote_ro_container_paths: list[str] = []
         with tempfile.TemporaryDirectory() as td:
             staging = Path(td).resolve()
             any_copied = False
@@ -1252,9 +1299,8 @@ class DockerSandboxProvider:
                 if not isinstance(sf, dict):
                     continue
                 is_ro = bool(sf.get("readonly", False))
-                # On local Docker daemons, host readonly seeds are kernel-enforced via `:ro` bind mounts.
-                # On remote Docker hosts, stream them into the container via tar, record in readonly_set, and chmod a-w.
-                if not self._is_remote_host and is_ro and sf.get("src"):
+                # Host readonly seeds are kernel-enforced via `:ro` mounts (bind mount locally, daemon-side named volume on remote hosts).
+                if is_ro and sf.get("src"):
                     continue
                 dest = resolve_jailed_path(staging, str(sf.get("dest", "/workspace")), workdir)
                 src = sf.get("src")
@@ -1262,10 +1308,6 @@ class DockerSandboxProvider:
                     sp = resolve_path(str(src), self._base_dir)
                     if sp.is_dir():
                         dest.mkdir(parents=True, exist_ok=True)
-                        dest_rel_root = dest.relative_to(staging).as_posix()
-                        if is_ro and dest_rel_root != ".":
-                            readonly_set.add(dest_rel_root)
-                            remote_ro_container_paths.append(resolve_jailed_posix_path(workdir, str(sf.get("dest", "/workspace")))[0])
                         for item in sp.rglob("*"):
                             if not item.is_file():
                                 continue
@@ -1273,17 +1315,11 @@ class DockerSandboxProvider:
                             out.parent.mkdir(parents=True, exist_ok=True)
                             shutil.copy2(item, out)
                             any_copied = True
-                            if is_ro:
-                                readonly_set.add(out.relative_to(staging).as_posix())
                     elif sp.is_file():
                         out = dest / sp.name if dest.is_dir() else dest
                         out.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(sp, out)
                         any_copied = True
-                        if is_ro:
-                            rel = out.relative_to(staging).as_posix()
-                            readonly_set.add(rel)
-                            remote_ro_container_paths.append(resolve_jailed_posix_path(workdir, rel)[0])
                 elif sf.get("file_store_scope") and sf.get("file_id") and self._file_store is not None:
                     loaded = self._file_store.read_bytes(str(sf["file_store_scope"]), str(sf["file_id"]))
                     if loaded is not None:
@@ -1293,17 +1329,9 @@ class DockerSandboxProvider:
                         out.write_bytes(data)
                         any_copied = True
                         if is_ro:
-                            rel = out.relative_to(staging).as_posix()
-                            readonly_set.add(rel)
-                            remote_ro_container_paths.append(resolve_jailed_posix_path(workdir, rel)[0])
+                            readonly_set.add(out.relative_to(staging).as_posix())
             if any_copied:
                 self._import_tar_gz(container, workdir, create_tar_gz_from_dir(staging))
-                if remote_ro_container_paths:
-                    self._exec_text(
-                        container,
-                        ["sh", "-c", 'for p in "$@"; do chmod -R a-w "$p" 2>/dev/null || true; done', "_", *remote_ro_container_paths],
-                        timeout_sec=15,
-                    )
 
     def acquire(
         self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]
@@ -1338,6 +1366,7 @@ class DockerSandboxProvider:
                 except Exception:
                     pass
             ro_mount_rels = self._collect_ro_mount_rels(profile_cfg, workdir, readonly_set)
+            ro_volume_names = self._load_ro_volumes_from_lease(existing)
             vol_existed = False
 
             if not exists:
@@ -1355,9 +1384,24 @@ class DockerSandboxProvider:
                 egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
 
                 binds = [f"{volume}:{workdir}"]
+                ro_mounts = self._resolve_ro_bind_mounts(profile_cfg, workdir)
                 if not self._is_remote_host:
-                    for host_src, dest_abs, _ in self._resolve_ro_bind_mounts(profile_cfg, workdir):
+                    for host_src, dest_abs, _ in ro_mounts:
                         binds.append(f"{host_src}:{dest_abs}:ro")
+                elif ro_mounts:
+                    short_id = sandbox_id[len("aorg-sbx-") :]
+                    for idx, (host_src, dest_abs, _) in enumerate(ro_mounts):
+                        if not host_src.is_dir():
+                            raise SandboxError(
+                                "PROVIDER_ERROR",
+                                f"Remote Docker hosts enforce readonly seed_files via daemon-side ':ro' named volumes, "
+                                f"which require directory mount targets (got file '{host_src}' -> '{dest_abs}'). "
+                                "Place readonly files inside a directory and mount that directory.",
+                            )
+                        seed_vol = f"aorg-ro-{short_id}-{idx}"
+                        self._ensure_remote_ro_seed_volume(seed_vol, host_src, run_img)
+                        ro_volume_names.add(seed_vol)
+                        binds.append(f"{seed_vol}:{dest_abs}:ro")
 
                 custom_network = str(self._cfg.get("docker_network") or "").strip()
                 external_proxy_url = str(self._cfg.get("external_proxy_url") or "").strip()
@@ -1376,10 +1420,17 @@ class DockerSandboxProvider:
                     host_config["NetworkMode"] = "none"
                 elif egress == "proxy_only":
                     if custom_network:
-                        if not self._docker.network_exists(custom_network):
+                        net_exists, net_internal = self._docker.inspect_network(custom_network)
+                        if not net_exists:
                             raise SandboxError(
                                 "PROVIDER_ERROR",
                                 f"Configured [sandboxes].docker_network '{custom_network}' does not exist on Docker host ({self._docker.endpoint_description}).",
+                            )
+                        if not net_internal and not egress_enforced:
+                            raise SandboxError(
+                                "PROVIDER_ERROR",
+                                f"Configured [sandboxes].docker_network '{custom_network}' is not an '--internal' Docker network and cannot enforce egress='proxy_only' without external network policy. "
+                                "Use an internal network ('docker network create --internal ...'), or set [sandboxes].egress_enforced = true if external firewall/network policy enforces egress.",
                             )
                         host_config["NetworkMode"] = custom_network
                     elif self._is_remote_host and (external_proxy_url or (custom_proxy_host and egress_enforced)):
@@ -1394,7 +1445,8 @@ class DockerSandboxProvider:
                     else:
                         host_config["NetworkMode"] = self._ensure_internal_network_or_raise()
                 elif custom_network:
-                    if not self._docker.network_exists(custom_network):
+                    net_exists, _ = self._docker.inspect_network(custom_network)
+                    if not net_exists:
                         raise SandboxError(
                             "PROVIDER_ERROR",
                             f"Configured [sandboxes].docker_network '{custom_network}' does not exist on Docker host ({self._docker.endpoint_description}).",
@@ -1470,6 +1522,8 @@ class DockerSandboxProvider:
             meta = {"container": container, "volume": volume, "image": image}
             if readonly_set:
                 meta["readonlyPaths"] = json.dumps(sorted(readonly_set))
+            if ro_volume_names:
+                meta["roVolumes"] = json.dumps(sorted(ro_volume_names))
 
             lease = SandboxLeaseRef(
                 agent_name=agent_name,
@@ -1576,6 +1630,8 @@ class DockerSandboxProvider:
         if purge_workspace:
             vol = existing.metadata.get("volume") or f"aorg-ws-{existing.sandbox_id[len('aorg-sbx-'):]}"
             self._docker.remove_volume(vol, force=True)
+            for ro_vol in self._load_ro_volumes_from_lease(existing):
+                self._docker.remove_volume(ro_vol, force=True)
             self._lease_store.delete(agent_name, thread_key)
         else:
             existing.state = "terminated"

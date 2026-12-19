@@ -175,7 +175,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 certDirExplicit = true;
             }
         }
-        if (string.IsNullOrEmpty(certDir) && !hasExplicitCertFiles && tlsVerifyOpt == true)
+        if (string.IsNullOrEmpty(certDir) && !hasExplicitCertFiles && verifyServer)
         {
             var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             if (!string.IsNullOrEmpty(home))
@@ -407,6 +407,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
 
             var readOnlySet = LoadReadOnlyPathsFromLease(existingLease);
             var roMountRels = CollectReadOnlyMountRels(profile, workdir, readOnlySet);
+            var roVolumeNames = LoadReadOnlyVolumesFromLease(existingLease);
             bool volumeExisted = false;
 
             if (!containerExists)
@@ -431,11 +432,27 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     : image;
 
                 var binds = new List<string> { $"{volumeName}:{workdir}" };
-                // Kernel-enforced :ro bind mounts for local Docker daemons only; remote Docker hosts receive readonly seeds via tar import + chmod a-w.
+                // Kernel-enforced :ro mounts for readonly host seed_files on both local (bind mount) and remote (daemon-side named volume) Docker hosts.
+                var roMounts = ResolveReadOnlyBindMounts(profile, workdir);
                 if (!_isRemoteHost)
                 {
-                    foreach (var (hostSrc, containerDest, _) in ResolveReadOnlyBindMounts(profile, workdir))
+                    foreach (var (hostSrc, containerDest, _) in roMounts)
                         binds.Add($"{hostSrc}:{containerDest}:ro");
+                }
+                else if (roMounts.Count > 0)
+                {
+                    var shortId = sandboxId["aorg-sbx-".Length..];
+                    for (int idx = 0; idx < roMounts.Count; idx++)
+                    {
+                        var (hostSrc, containerDest, _) = roMounts[idx];
+                        if (!Directory.Exists(hostSrc))
+                            throw new SandboxException(SandboxErrorCode.ProviderError,
+                                $"Remote Docker hosts enforce readonly seed_files via daemon-side ':ro' named volumes, which require directory mount targets (got file '{hostSrc}' -> '{containerDest}'). Place readonly files inside a directory and mount that directory.");
+                        var seedVol = $"aorg-ro-{shortId}-{idx}";
+                        await EnsureRemoteReadOnlySeedVolumeAsync(seedVol, hostSrc, runImage, ct).ConfigureAwait(false);
+                        roVolumeNames.Add(seedVol);
+                        binds.Add($"{seedVol}:{containerDest}:ro");
+                    }
                 }
 
                 var customNetwork = _ctx.Binding.Options?.GetValueOrDefault("docker_network")?.Trim();
@@ -452,9 +469,14 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 {
                     if (!string.IsNullOrEmpty(customNetwork))
                     {
-                        if (!await NetworkExistsAsync(customNetwork, ct).ConfigureAwait(false))
+                        var (netExists, netInternal) = await InspectNetworkAsync(customNetwork, ct).ConfigureAwait(false);
+                        if (!netExists)
                             throw new SandboxException(SandboxErrorCode.ProviderError,
                                 $"Configured [sandboxes].docker_network '{customNetwork}' does not exist on Docker host ({_endpointDescription}).");
+                        if (!netInternal && !egressEnforced)
+                            throw new SandboxException(SandboxErrorCode.ProviderError,
+                                $"Configured [sandboxes].docker_network '{customNetwork}' is not an '--internal' Docker network and cannot enforce egress='proxy_only' without external network policy. " +
+                                "Use an internal network ('docker network create --internal ...'), or set [sandboxes].egress_enforced = true if external firewall/network policy enforces egress.");
                         networkMode = customNetwork;
                     }
                     else if (_isRemoteHost && (!string.IsNullOrEmpty(externalProxyUrl) || (!string.IsNullOrEmpty(customProxyHost) && egressEnforced)))
@@ -476,7 +498,8 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 }
                 else if (!string.IsNullOrEmpty(customNetwork))
                 {
-                    if (!await NetworkExistsAsync(customNetwork, ct).ConfigureAwait(false))
+                    var (netExists, _) = await InspectNetworkAsync(customNetwork, ct).ConfigureAwait(false);
+                    if (!netExists)
                         throw new SandboxException(SandboxErrorCode.ProviderError,
                             $"Configured [sandboxes].docker_network '{customNetwork}' does not exist on Docker host ({_endpointDescription}).");
                     networkMode = customNetwork;
@@ -592,6 +615,8 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             };
             if (readOnlySet.Count > 0)
                 meta["readonlyPaths"] = JsonSerializer.Serialize(readOnlySet.OrderBy(x => x, StringComparer.Ordinal));
+            if (roVolumeNames.Count > 0)
+                meta["roVolumes"] = JsonSerializer.Serialize(roVolumeNames.OrderBy(x => x, StringComparer.Ordinal));
 
             var lease = new SandboxLeaseRef(
                 SchemaVersion: 1,
@@ -696,25 +721,77 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { }
     }
 
-    private async Task<bool> NetworkExistsAsync(string networkName, CancellationToken ct)
+    private async Task<(bool Exists, bool IsInternal)> InspectNetworkAsync(string networkName, CancellationToken ct)
     {
         using var cts = LinkedTimeout(ct, 10);
         try
         {
-            await _docker.Networks.InspectNetworkAsync(networkName, cts.Token).ConfigureAwait(false);
-            return true;
+            var resp = await _docker.Networks.InspectNetworkAsync(networkName, cts.Token).ConfigureAwait(false);
+            return (true, resp.Internal);
         }
         catch (DockerNetworkNotFoundException)
         {
-            return false;
+            return (false, false);
         }
         catch (DockerApiException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
         {
-            return false;
+            return (false, false);
         }
         catch (Exception ex) when (ex is not SandboxException)
         {
             throw WrapDockerError("inspect network", ex);
+        }
+    }
+
+    private async Task<bool> NetworkExistsAsync(string networkName, CancellationToken ct)
+        => (await InspectNetworkAsync(networkName, ct).ConfigureAwait(false)).Exists;
+
+    private async Task EnsureRemoteReadOnlySeedVolumeAsync(string volumeName, string hostDir, string image, CancellationToken ct)
+    {
+        if (await VolumeExistsAsync(volumeName, ct).ConfigureAwait(false))
+            return;
+
+        try
+        {
+            using var volCts = LinkedTimeout(ct, 15);
+            await _docker.Volumes.CreateAsync(new VolumesCreateParameters { Name = volumeName }, volCts.Token).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is not SandboxException)
+        {
+            throw WrapDockerError("create readonly seed volume", ex);
+        }
+
+        var helperName = $"aorg-sbx-roseed-{Guid.NewGuid().ToString("N")[..10]}";
+        try
+        {
+            await CreateContainerWithAutoPullAsync(new CreateContainerParameters
+            {
+                Name = helperName,
+                Image = image,
+                Cmd = ["sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"],
+                HostConfig = new HostConfig
+                {
+                    CapDrop = ["ALL"],
+                    SecurityOpt = ["no-new-privileges"],
+                    NetworkMode = "none",
+                    Binds = [$"{volumeName}:/aorg-seed"]
+                }
+            }, ct).ConfigureAwait(false);
+
+            using (var startCts = LinkedTimeout(ct, 30))
+                await _docker.Containers.StartContainerAsync(helperName, new ContainerStartParameters(), startCts.Token).ConfigureAwait(false);
+
+            var tarGz = await SandboxConventions.CreateTarGzFromDirectoryAsync(hostDir, ct).ConfigureAwait(false);
+            await ImportTarGzIntoContainerAsync(helperName, "/aorg-seed", tarGz, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            try { await RemoveVolumeIgnoreNotFoundAsync(volumeName, CancellationToken.None).ConfigureAwait(false); } catch { }
+            throw;
+        }
+        finally
+        {
+            try { await RemoveContainerIgnoreNotFoundAsync(helperName, CancellationToken.None).ConfigureAwait(false); } catch { }
         }
     }
 
@@ -990,7 +1067,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     private List<(string HostSrc, string ContainerDest, string RelPath)> ResolveReadOnlyBindMounts(SandboxProfileEntry profile, string workdir)
     {
         var mounts = new List<(string, string, string)>();
-        if (_isRemoteHost || profile.SeedFiles is null) return mounts;
+        if (profile.SeedFiles is null) return mounts;
         foreach (var sf in profile.SeedFiles)
         {
             if (!sf.ReadOnly || string.IsNullOrWhiteSpace(sf.SourcePath)) continue;
@@ -1045,6 +1122,20 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     {
         var set = new HashSet<string>(StringComparer.Ordinal);
         if (lease?.Metadata is null || !lease.Metadata.TryGetValue("readonlyPaths", out var raw) || string.IsNullOrWhiteSpace(raw))
+            return set;
+        try
+        {
+            var items = JsonSerializer.Deserialize<List<string>>(raw);
+            if (items is not null) foreach (var s in items) set.Add(s);
+        }
+        catch { }
+        return set;
+    }
+
+    private static HashSet<string> LoadReadOnlyVolumesFromLease(SandboxLeaseRef? lease)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        if (lease?.Metadata is null || !lease.Metadata.TryGetValue("roVolumes", out var raw) || string.IsNullOrWhiteSpace(raw))
             return set;
         try
         {
@@ -1167,15 +1258,13 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     {
         var staging = Path.Combine(Path.GetTempPath(), $"aorg-sbx-seed-{Guid.NewGuid():N}");
         Directory.CreateDirectory(staging);
-        var remoteReadOnlyContainerPaths = new List<string>();
         try
         {
             bool anyCopied = false;
             foreach (var sf in profile.SeedFiles!)
             {
-                // On local Docker daemons, host readonly seeds are kernel-enforced via `:ro` bind mounts.
-                // On remote Docker hosts, stream them into the container via tar, record in readOnlySet, and chmod a-w.
-                if (!_isRemoteHost && sf.ReadOnly && !string.IsNullOrWhiteSpace(sf.SourcePath)) continue;
+                // Host readonly seeds are kernel-enforced via `:ro` mounts (bind mount locally, daemon-side named volume on remote hosts).
+                if (sf.ReadOnly && !string.IsNullOrWhiteSpace(sf.SourcePath)) continue;
                 var dest = SandboxConventions.ResolveJailedPath(staging, sf.DestinationPath, workdir);
                 if (!string.IsNullOrWhiteSpace(sf.SourcePath))
                 {
@@ -1183,12 +1272,6 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     if (Directory.Exists(srcFull))
                     {
                         Directory.CreateDirectory(dest);
-                        var destRelRoot = Path.GetRelativePath(staging, dest).Replace('\\', '/');
-                        if (sf.ReadOnly && destRelRoot != ".")
-                        {
-                            readOnlySet.Add(destRelRoot);
-                            remoteReadOnlyContainerPaths.Add(SandboxConventions.ResolveJailedPosixPath(workdir, sf.DestinationPath).AbsolutePath);
-                        }
                         foreach (var file in Directory.EnumerateFiles(srcFull, "*", SearchOption.AllDirectories))
                         {
                             var relSub = Path.GetRelativePath(srcFull, file);
@@ -1198,7 +1281,6 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                             if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                             File.Copy(file, outFile, overwrite: true);
                             anyCopied = true;
-                            if (sf.ReadOnly) readOnlySet.Add(Path.GetRelativePath(staging, outFile).Replace('\\', '/'));
                         }
                     }
                     else if (File.Exists(srcFull))
@@ -1208,12 +1290,6 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                         if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                         File.Copy(srcFull, outFile, overwrite: true);
                         anyCopied = true;
-                        if (sf.ReadOnly)
-                        {
-                            var rel = Path.GetRelativePath(staging, outFile).Replace('\\', '/');
-                            readOnlySet.Add(rel);
-                            remoteReadOnlyContainerPaths.Add(SandboxConventions.ResolveJailedPosixPath(workdir, rel).AbsolutePath);
-                        }
                     }
                 }
                 else if (!string.IsNullOrWhiteSpace(sf.FileStoreScope) && !string.IsNullOrWhiteSpace(sf.FileId) && _ctx.FileStore is not null)
@@ -1226,12 +1302,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                         if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
                         await File.WriteAllBytesAsync(outFile, item.Bytes, ct).ConfigureAwait(false);
                         anyCopied = true;
-                        if (sf.ReadOnly)
-                        {
-                            var rel = Path.GetRelativePath(staging, outFile).Replace('\\', '/');
-                            readOnlySet.Add(rel);
-                            remoteReadOnlyContainerPaths.Add(SandboxConventions.ResolveJailedPosixPath(workdir, rel).AbsolutePath);
-                        }
+                        if (sf.ReadOnly) readOnlySet.Add(Path.GetRelativePath(staging, outFile).Replace('\\', '/'));
                     }
                 }
             }
@@ -1240,12 +1311,6 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             {
                 var tarGz = await SandboxConventions.CreateTarGzFromDirectoryAsync(staging, ct).ConfigureAwait(false);
                 await ImportTarGzIntoContainerAsync(containerName, workdir, tarGz, ct).ConfigureAwait(false);
-                if (remoteReadOnlyContainerPaths.Count > 0)
-                {
-                    var chmodCmd = new List<string> { "sh", "-c", "for p in \"$@\"; do chmod -R a-w \"$p\" 2>/dev/null || true; done", "_" };
-                    chmodCmd.AddRange(remoteReadOnlyContainerPaths);
-                    await ExecTextAsync(containerName, chmodCmd, timeoutSec: 15, ct: ct).ConfigureAwait(false);
-                }
             }
         }
         finally
@@ -1417,6 +1482,8 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         {
             var vol = existing.Metadata?.GetValueOrDefault("volume") ?? $"aorg-ws-{existing.SandboxId["aorg-sbx-".Length..]}";
             await RemoveVolumeIgnoreNotFoundAsync(vol, ct).ConfigureAwait(false);
+            foreach (var roVol in LoadReadOnlyVolumesFromLease(existing))
+                await RemoveVolumeIgnoreNotFoundAsync(roVol, ct).ConfigureAwait(false);
             await _ctx.LeaseStore.DeleteAsync(agentName, threadKey, ct).ConfigureAwait(false);
         }
         else
@@ -1853,6 +1920,8 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             if (purgeWorkspace)
             {
                 await _provider.RemoveVolumeIgnoreNotFoundAsync(_volumeName, ct).ConfigureAwait(false);
+                foreach (var roVol in LoadReadOnlyVolumesFromLease(_lease))
+                    await _provider.RemoveVolumeIgnoreNotFoundAsync(roVol, ct).ConfigureAwait(false);
                 await _ctx.LeaseStore.DeleteAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
             }
             else
