@@ -1,5 +1,7 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Bedrock;
@@ -27,9 +29,11 @@ public static class AorgCliRunner
         ["prove"] = ProveCommand.Usage,
         ["discover"] = DiscoverCommand.Usage,
         ["mutate"] = "aorg mutate <spec.aorg> [--verify <Name>] [--operators <op,op,...>] [--max-mutants N] [--max-states N] [--json] [--allow-survivors]\n  Test guards, decisions, approvals and committed actions against unchanged verify blocks.\n  Exits 1 for incomplete runs or surviving mutants (unless --allow-survivors).\n  Operators: " + string.Join(", ", SpecMutator.AllOperators),
-        ["build"] = "aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict]\n  Verify spec and emit a proof-carrying Plane 1 OrgBundle with a proof certificate (`dev_bfs` or `strict_formal`), DSSE-signed with --sign-key or AORG_PROOF_SIGNING_KEY.",
+        ["build"] = "aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict] [--alethe-evidence] [--tlog <log-dir>]\n  Verify spec and emit a proof-carrying Plane 1 OrgBundle with a proof certificate (`dev_bfs` or `strict_formal`), DSSE-signed with --sign-key or AORG_PROOF_SIGNING_KEY.\n  --backend induction embeds checkable evidence for unbounded proofs (--alethe-evidence adds Carcara-checkable Alethe proofs; needs cvc5 and carcara).\n  --tlog appends the signed certificate to a local transparency log (see `aorg tlog`).",
         ["keygen"] = "aorg keygen [-o <prefix>] [--force]\n  Generate an ECDSA P-256 proof signing key pair (<prefix>.key.pem, <prefix>.pub.pem).",
-        ["verify-bundle"] = "aorg verify-bundle <bundle.orgir.json> [--policy dev|strict|unsafe] [--trusted-key <pub.pem>]... [--reverify]\n  Check a bundle's hashes and proof certificate the way a runtime would (default policy: strict).",
+        ["verify-bundle"] = "aorg verify-bundle <bundle.orgir.json> [--policy dev|strict|unsafe] [--trusted-key <pub.pem>]... [--reverify] [--min-verifier-version <semver>]\n      [--check-evidence] [--require-checked] [--advisories <file> [--advisory-key <pub.pem>]... [--advisories-sha256 <hex>]]\n      [--tlog-key <pub.pem>]... [--require-tlog] [--require-runtime-conformance]\n  Check a bundle's hashes and proof certificate the way a runtime would (default policy: strict).\n  --check-evidence re-derives and discharges embedded unbounded-proof evidence; --require-checked demands checked_formal.",
+        ["tlog"] = "aorg tlog init <log-dir> [--origin <name>]\n  Create a local append-only transparency log with its signing key (log.pub.pem is the key runtimes trust).\naorg tlog append <bundle.orgir.json> --log <log-dir>\n  Log a bundle's signed certificate and attach the inclusion proof to the bundle.",
+        ["advisories"] = "aorg advisories sign <advisories.json> --sign-key <key.pem> [-o <out.json>]\n  DSSE-sign a verifier soundness advisory list (trust its key with AORG_PROOF_ADVISORY_KEYS or --advisory-key).",
         ["simulate"] = "aorg simulate <spec.aorg> [--world <Name>] [--runs N] [--seed N] [--bindings <aorg.dev.toml>] [--json]\n  Run deterministic seeded Monte Carlo world simulation against OrgStepKernel.",
         ["fetch"] = "aorg fetch <spec.aorg> [--update]\n  Resolve remote `github:` / `https:` imports and skills, pin digests in `aorg.lock`, and populate `.aorg/cache/`.",
         ["skill"] = "aorg skill add <github:...|https://...> [--dir <org-dir>] [--name <SkillName>]\n  Fetch and pin a single remote skill into `aorg.lock` and print its `.aorg` snippet.",
@@ -116,6 +120,8 @@ public static class AorgCliRunner
                 "build" => await CmdBuildAsync(rest, stdout, stderr, theme, errTheme),
                 "keygen" => await CmdKeygenAsync(rest, stdout, stderr),
                 "verify-bundle" => await CmdVerifyBundleAsync(rest, stdout, stderr, theme, errTheme),
+                "tlog" => await CmdTlogAsync(rest, stdout, stderr),
+                "advisories" => await CmdAdvisoriesAsync(rest, stdout, stderr),
                 "fetch" => await CmdFetchAsync(rest, stdout, stderr, theme, ct),
                 "skill" => await CmdSkillAsync(rest, stdout, stderr, ct),
                 "mcp" => await McpImportCommand.RunAsync(rest, stdout, stderr, ct),
@@ -195,8 +201,12 @@ public static class AorgCliRunner
         w.WriteLine("      Verify spec and emit a proof-carrying Plane 1 OrgBundle (`dev_bfs` or `strict_formal`).");
         w.WriteLine(Cmd("keygen", "[-o <prefix>]"));
         w.WriteLine("      Generate an ECDSA P-256 key pair for signing proof certificates.");
-        w.WriteLine(Cmd("verify-bundle", "<bundle.orgir.json> [--policy dev|strict] [--trusted-key <pub.pem>] [--reverify]"));
+        w.WriteLine(Cmd("verify-bundle", "<bundle.orgir.json> [--policy dev|strict] [--trusted-key <pub.pem>] [--reverify] [--require-checked]"));
         w.WriteLine("      Check a bundle's hashes and proof certificate the way a runtime would.");
+        w.WriteLine(Cmd("tlog", "init <log-dir> | append <bundle.orgir.json> --log <log-dir>"));
+        w.WriteLine("      Local transparency log for signed proof certificates.");
+        w.WriteLine(Cmd("advisories", "sign <advisories.json> --sign-key <key.pem>"));
+        w.WriteLine("      Sign a verifier soundness advisory list.");
         w.WriteLine(Cmd("contracts", "<spec.aorg> --lang <csharp|python> [-o <output-file>]"));
         w.WriteLine("      Project Plane 2 zero-logic DTOs and typed tool/extern interfaces.");
         w.WriteLine(Cmd("diff", "<old.aorg> <new.aorg>"));
@@ -642,6 +652,13 @@ public static class AorgCliRunner
         }
         var signKeyPath = GetOption(args, "--sign-key") ?? NullIfEmpty(Environment.GetEnvironmentVariable(SigningKeyEnvVar));
         bool requireStrict = args.Contains("--strict");
+        bool alethe = args.Contains("--alethe-evidence");
+        var tlogDir = GetOption(args, "--tlog");
+        if (tlogDir is not null && signKeyPath is null)
+        {
+            stderr.WriteLine("--tlog logs a signed certificate: pass --sign-key or set " + SigningKeyEnvVar + ".");
+            return 1;
+        }
 
         using var signingKey = signKeyPath is null ? null : ProofSigning.LoadPrivateKeyPem(await File.ReadAllTextAsync(signKeyPath));
 
@@ -649,7 +666,7 @@ public static class AorgCliRunner
         var spec = AorgParser.ParseFile(specPath);
         var result = backend == "bfs"
             ? ProofCertifier.Certify(spec, backend)
-            : await t.RunWithSpinnerAsync($"Verifying {spec.Name} with {backend}...", () => Task.Run(() => ProofCertifier.Certify(spec, backend)));
+            : await t.RunWithSpinnerAsync($"Verifying {spec.Name} with {backend}...", () => Task.Run(() => ProofCertifier.Certify(spec, backend, aletheEvidence: alethe)));
         if (!result.Passed)
         {
             foreach (var f in result.Failures) stderr.WriteLine(et.Fail(f));
@@ -681,6 +698,8 @@ public static class AorgCliRunner
         }
 
         var bundle = ProofCertifier.Seal(spec, src, cert, signingKey);
+        if (tlogDir is not null)
+            bundle = bundle with { Attestation = bundle.Attestation! with { Transparency = LocalTransparencyLog.Open(tlogDir).Append(bundle.Attestation.Envelope!) } };
         var dir = Path.GetDirectoryName(Path.GetFullPath(outPath));
         if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
         await File.WriteAllTextAsync(outPath, bundle.ToManifestJson());
@@ -692,6 +711,12 @@ public static class AorgCliRunner
         stdout.WriteLine($"  {t.Dim("attestation    :")} {t.Cyan(cert.Tier)} {t.Dim($"(completed engines={cert.Engine}, {cert.Coverage.DecisionsTotal} decision table(s))")}");
         AssuranceReport.Certificate(stdout, spec, cert);
         stdout.WriteLine($"  {t.Dim("signature      :")} {(bundle.Attestation?.Envelope is { } env ? $"DSSE ECDSA-P256 keyid={env.Signatures[0].Keyid[..16]}..." : "unsigned (StrictFormal runtimes must re-verify on load)")}");
+        if (bundle.Attestation?.Transparency is { } logged)
+            stdout.WriteLine($"  {t.Dim("transparency   :")} log index {logged.LogIndex} (tree size {logged.InclusionProof.TreeSize}, log {logged.LogId[..16]}...)");
+        if (cert.Evidence is { } carried)
+            stdout.WriteLine($"  {t.Dim("evidence       :")} {carried.Obligations.Count} checkable inductive step(s) covering " +
+                $"{carried.Obligations.SelectMany(o => o.Covers).Distinct().Count()} invariant claim(s)" +
+                (carried.Obligations.Any(o => o.Queries.Any(q => q.Proof is not null)) ? " with Alethe proofs" : ""));
         if (blockers.Count > 0)
         {
             stdout.WriteLine($"  {t.Yellow("not strict_formal:")}");
@@ -747,9 +772,28 @@ public static class AorgCliRunner
         var effectiveMinVer = !string.IsNullOrWhiteSpace(minVer)
             ? minVer.Trim()
             : (!string.IsNullOrWhiteSpace(envMinVer) ? envMinVer.Trim() : null);
-        var trust = keyPaths.Count > 0
-            ? new ProofTrustOptions { TrustedKeys = ProofTrustOptions.LoadKeys(keyPaths), MinVerifierVersion = effectiveMinVer }
-            : ProofTrustOptions.FromEnvironment() with { MinVerifierVersion = effectiveMinVer };
+        ProofTrustOptions trust;
+        try
+        {
+            trust = ProofTrustOptions.FromEnvironment(includeTrustedKeys: keyPaths.Count == 0) with { MinVerifierVersion = effectiveMinVer };
+            if (keyPaths.Count > 0) trust = trust with { TrustedKeys = ProofTrustOptions.LoadKeys(keyPaths) };
+            if (GetOption(args, "--advisories") is { } advisories)
+            {
+                var advisoryKeys = GetOptions(args, "--advisory-key");
+                trust = trust with { Advisories = ProofAdvisoryList.Load(advisories, advisoryKeys.Count > 0 ? ProofTrustOptions.LoadKeys(advisoryKeys) : null,
+                    GetOption(args, "--advisories-sha256")) };
+            }
+            if (GetOptions(args, "--tlog-key") is { Count: > 0 } logKeys) trust = trust with { TransparencyLogKeys = ProofTrustOptions.LoadKeys(logKeys) };
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or CryptographicException or ArgumentException)
+        {
+            stderr.WriteLine($"{et.Fail("REJECTED")} cannot load proof trust settings: {ex.Message}");
+            return 1;
+        }
+        if (args.Contains("--require-tlog")) trust = trust with { RequireTransparency = true };
+        if (args.Contains("--require-runtime-conformance")) trust = trust with { RequireRuntimeConformance = true };
+        if (args.Contains("--require-checked")) trust = trust with { RequireCheckedEvidence = true };
+        if (args.Contains("--check-evidence") || trust.RequireCheckedEvidence) trust = trust.WithEvidenceChecking();
         if (args.Contains("--reverify")) trust = trust.WithReverification();
 
         var json = await File.ReadAllTextAsync(args[0]);
@@ -794,8 +838,67 @@ public static class AorgCliRunner
             stdout.WriteLine("  Accepted evidence: local BFS re-verification (not the supplied certificate)");
         }
         var cert = accepted.Certificate;
-        stdout.WriteLine($"  {t.Dim("certificate       :")} tier={cert.Tier} completed engines={cert.Engine} verifier={cert.Verifier.Tool}/{cert.Verifier.Version}");
+        stdout.WriteLine($"  {t.Dim("certificate       :")} tier={accepted.Tier} completed engines={cert.Engine} verifier={cert.Verifier.Tool}/{cert.Verifier.Version}");
+        var admission = accepted.Admission;
+        if (admission.Transparency is { } logged)
+            stdout.WriteLine($"  transparency log: entry {logged.LogIndex} of {logged.TreeSize} in '{logged.Origin}' (log {logged.LogId[..16]}...)");
+        if (admission.AdvisoriesChecked > 0)
+            stdout.WriteLine($"  soundness advisories: none of {admission.AdvisoriesChecked} affect verifier {cert.Verifier.Tool}/{cert.Verifier.Version}");
+        if (admission.RuntimeVectorsMatched is { } matched)
+            stdout.WriteLine($"  runtime conformance: {matched}/{cert.Runtime?.Vectors.Count ?? 0} golden vector(s) reproduced by this kernel");
+        if (admission.Evidence is { } evidence)
+        {
+            stdout.WriteLine($"  proof evidence: {evidence.CheckedClaims.Count} unbounded claim(s) independently checked; " +
+                $"{evidence.UncheckedValidatedClaims.Count} of {evidence.ValidatedClaims} fuzz-validated claim(s) unchecked");
+            foreach (var o in evidence.Obligations)
+                stdout.WriteLine($"    {(o.Checked ? t.Green("checked") : t.Yellow("unchecked"))} {o.Kind} {o.Subject}: {o.Detail} [{o.Mode}]");
+            stdout.WriteLine("    Bounded BFS results are not re-checked; they rest on the trusted signature or on-load re-verification.");
+        }
         AssuranceReport.Certificate(stdout, bundle.Spec, cert);
+        return 0;
+    }
+
+    private static async Task<int> CmdTlogAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args is ["init", var dir, ..])
+        {
+            var log = LocalTransparencyLog.Init(dir, GetOption(args, "--origin") ?? $"aorg-tlog/{Path.GetFileName(Path.GetFullPath(dir))}");
+            stdout.WriteLine($"Created transparency log {log.LogId} in {dir}");
+            stdout.WriteLine($"  trust with {ProofTrustOptions.TransparencyLogKeysEnvVar} or --tlog-key {Path.Combine(dir, "log.pub.pem")}");
+            return 0;
+        }
+        if (args is ["append", var bundlePath, ..] && GetOption(args, "--log") is { } logDir)
+        {
+            // Edit only the attestation so the hashed `ir` bytes stay exactly as built.
+            var manifest = JsonNode.Parse(await File.ReadAllTextAsync(bundlePath))?.AsObject();
+            var envelope = manifest?["attestation"]?["envelope"]?.Deserialize<DsseEnvelope>(ProofSigning.JsonOptions);
+            if (manifest is null || envelope is null)
+            {
+                stderr.WriteLine($"{bundlePath} has no signed certificate envelope to log.");
+                return 1;
+            }
+            var entry = LocalTransparencyLog.Open(logDir).Append(envelope);
+            manifest["attestation"]!["transparency"] = JsonSerializer.SerializeToNode(entry, ProofSigning.JsonOptions);
+            await File.WriteAllTextAsync(bundlePath, manifest.ToJsonString(new JsonSerializerOptions { WriteIndented = true, NewLine = "\n" }));
+            stdout.WriteLine($"Logged {bundlePath} at index {entry.LogIndex} (tree size {entry.InclusionProof.TreeSize})");
+            return 0;
+        }
+        stderr.WriteLine("Usage: " + CommandUsage["tlog"]);
+        return 1;
+    }
+
+    private static async Task<int> CmdAdvisoriesAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    {
+        if (args is not ["sign", var path, ..] || GetOption(args, "--sign-key") is not { } keyPath)
+        {
+            stderr.WriteLine("Usage: " + CommandUsage["advisories"]);
+            return 1;
+        }
+        var list = ProofAdvisoryList.Parse(await File.ReadAllBytesAsync(path));
+        using var key = ProofSigning.LoadPrivateKeyPem(await File.ReadAllTextAsync(keyPath));
+        var outPath = GetOption(args, "-o") ?? Path.ChangeExtension(path, ".signed.json");
+        await File.WriteAllTextAsync(outPath, JsonSerializer.Serialize(list.Sign(key), new JsonSerializerOptions(ProofSigning.JsonOptions) { WriteIndented = true }));
+        stdout.WriteLine($"Signed {list.Advisories.Count} advisory(ies) -> {outPath} (keyid {ProofSigning.KeyId(key)})");
         return 0;
     }
 
