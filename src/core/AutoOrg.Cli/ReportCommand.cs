@@ -334,7 +334,7 @@ public static class ReportCommand
 
         var modelReports = new List<(VerifyDecl Verify, VerificationReport Report)>();
         string effectiveBackend = backend;
-        if (effectiveBackend == "bfs" && spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
+        if (effectiveBackend == "bfs" && spec.Verifications.Any(v => v.ConservationClaims.Count > 0 || v.KeyRelationClaims.Count > 0))
             effectiveBackend = "induction";
 
         ProofCertificationResult certResult;
