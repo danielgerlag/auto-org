@@ -46,6 +46,7 @@ public static class OrgTopologyBuilder
             claim.PropertiesProved,
             claim.VerifierVersion,
             envelopePresent = claim.Envelope is not null,
+            assuranceMatrix = claim.Certificate is not { } matrixCert ? null : AssuranceMatrix.FromCertificate(bundle.Spec, matrixCert),
             certificate = claim.Certificate is not { } cert ? null : new
             {
                 cert.Schema,

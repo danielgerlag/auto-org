@@ -22,6 +22,8 @@ Each `world_emit` step represents a fresh envelope. With `MaxWorldInputsPerKey: 
 
 `[REDUCE]` names the state-space reductions applied. `[WARN]` carries domain notes, scope limits reached and coverage findings. A **vacuous** implication never exercised its trigger; check the inputs and bounds. A `MaxStates` cutoff is **inconclusive**, not a property violation. Raise the budget or simplify the model. A **violated** property has a counterexample; a check stopped before its verdict is not a pass.
 
+A passing run ends with the [assurance matrix](/verification/unbounded-proofs#assurance-matrix). It combines the bounded results with any induction results of the same run into one level per declared property, such as `bounded-exhaustive` or `unbounded (validated)`. For anything weaker than the strongest level it names the main gap and a fix. `--json` prints only the matrix.
+
 | `--backend` | What runs after the BFS checker passes |
 | :--- | :--- |
 | `bfs` (default) | Nothing else. |

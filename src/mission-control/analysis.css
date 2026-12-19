@@ -131,3 +131,12 @@
 .vf-trace { padding-top: 10px; border-top: 1px solid var(--border); }
 .vf-diff { font-family: var(--mono); color: var(--amber); }
 @keyframes vf-pulse { 50% { transform: scale(1.45); opacity: .65; } }
+
+.am-matrix td { vertical-align: top; }
+.am-why { gap: 2px; }
+.am-level { white-space: nowrap; }
+.am-level[data-level=unbounded-validated] { color: var(--green); }
+.am-level[data-level=unbounded-not-counted], .am-level[data-level=bounded-exhaustive] { color: var(--accent); }
+.am-level[data-level=vacuous], .am-level[data-level=inconclusive], .am-level[data-level=unproven],
+.am-level[data-level=bounded-only], .am-level[data-level=unsupported], .am-level[data-level=not-checked] { color: var(--amber); }
+.am-level[data-level=violated] { color: var(--red); }

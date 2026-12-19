@@ -27,7 +27,7 @@ This example exits nonzero: the approval rule has a bounded proof, not an unboun
 
 Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--learn-clauses`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000) and `--json`.
 
-`prove --json` retains the obligation status, details and `Covers` declarations. `FuzzValidated` is true or false for proved obligations and null otherwise. `OutsideFragmentReasons` lists structural exclusions when the solver ran. Fragment membership describes the independent differential tests of the prover, not a score or a claim that this particular spec was fuzzed.
+`prove --json` retains the obligation status, details and `Covers` declarations. `FuzzValidated` is true or false for proved obligations and null otherwise. `OutsideFragmentReasons` lists structural exclusions when the solver ran, and `AssuranceMatrix` holds the [assurance matrix](#assurance-matrix) rows. Fragment membership describes the independent differential tests of the prover, not a score or a claim that this particular spec was fuzzed.
 
 ### How it works
 
@@ -104,6 +104,34 @@ Only a reproduced violation is reported as a **real bug**. This checks local act
 ```
 
 Otherwise the result is `NOT INDUCTIVE` with the CTI. Optional external proposers (for example an LLM) can add candidates with `--propose-cmd "<command>"`: the command receives the actor, its fields, the invariants and the CTI as JSON on stdin and prints one `.aorg` expression per line. The prover ignores proposals with syntax errors or unbound [proof references](/language/verification-and-enterprise#clauses-inside-verify) and reports why. It encodes and solver-checks the remaining proposals like every other candidate.
+
+### Declaring suggested lemmas
+
+`aorg prove <spec.aorg> --apply` turns the suggested lemmas of every proof that relied on them into explicit invariants. It prints a diff and does not change the file. `--apply --write` also writes it:
+
+```text
+[APPLY]  1 solver-checked lemma(s) for 1 proof(s) -> examples/learning-curve/01-hello-actor.aorg
+@@ -42,2 +42,4 @@
+       always forall e in ExpenseActor:
+         e.approved implies (e.amount > 0 && e.amount <= 50)
++    // Solver-checked lemmas for LimitProof.NeverAutoApproveOver50 (aorg prove --apply).
++    invariant NeverAutoApproveOver50_Lemma1: always forall e in ExpenseActor: !e.decided implies !e.approved
+[APPLY]  Re-proved without lemma search: 2/2 obligation(s) prove directly.
+[APPLY]  Dry run. Add --write to update examples/learning-curve/01-hello-actor.aorg.
+```
+
+Lemmas go after the last invariant of the verify block that declares the proved property, with that invariant's indentation and the file's line endings. A guarantee's lemmas go to the block that holds invariants of the lemma's actor. Only whole lines are inserted, so existing formatting and comments are untouched. Lemmas that are already declared (same quantifier, actor and printed predicate) are skipped and names never collide, so a second run reports `Nothing to apply`.
+
+Before writing anything, the command parses the patched spec, runs static analysis and proves it again **without lemma search**. Every previously proved obligation must now be `PROVED` directly and every added lemma must hold; otherwise the file is left unchanged and the command fails. A self-contained proof is also what `--emit-smt` and `--check-smt` require. `--apply` cannot be combined with `--json`, `--emit-smt` or `--check-smt`.
+
+### Animating induction counterexamples
+
+`aorg viz <spec.aorg> --prove` runs `aorg prove` after the bounded check. If BFS passes, the visualizer's **Counterexample** tab animates the prover's first reachable violation. Otherwise it animates the first counterexample to induction, which may come from a proof that needed lemmas. `aorg prove` prints this command when an unproved obligation has a CTI or trace. The player is the one used for BFS counterexamples:
+
+- A reachable trace starts from the actor's field defaults. Each step consumes the step's message from its sender and shows the state diff. Judge, extern and tool results appear in the step label.
+- A CTI has one step from the pre-state to the violating post-state. It is labelled *not inductive*, not *violated*, because the pre-state only satisfies the proven invariants and may be unreachable.
+
+The prover reasons about one actor instance, so frames contain that instance only. Other actors, scheduling and guard evaluations are not shown. A BFS counterexample takes precedence.
 
 ### Boolean clause learning
 
@@ -225,6 +253,38 @@ Run `aorg verify examples/RankedCountdown/countdown.aorg --backend induction`. T
 For non-vacuity the verifier additionally runs a real kernel turn from defaults using a `world_emit` in the declared bounds. It must reach `D` with a matching queued message. No such one-input witness gives `UNKNOWN`, even if a longer prefix might work. A failed inductive check is `NOT INDUCTIVE`, not a reachable violation. Solver uncertainty is `UNKNOWN`. BFS still checks the original response and can report a concrete violation.
 
 **Fragment.** One stateful, non-reentrant `Id`-keyed actor; no agents, roles or domains. Use `Int`/`Bool` state, scalar Boolean/comparison predicates, and one atomic handler per message. Inputs carry the key plus `Int`/`Bool` fields. The progress message carries only the key and is accepted only from the actor itself. Use field assignments, `if`, checked `+`/`-` and same-key self-emits of that message. `require`, stashing, other effects, timers, reminders, calls, reentrancy and unsupported expressions give `UNSUPPORTED` rather than assuming they succeed.
+
+### Assurance matrix
+
+`aorg verify` and `aorg prove` end with one line per declared property (verify-block clauses and domain contracts). Each line gives the strongest evidence for the property in that run:
+
+| Level | Meaning |
+| :--- | :--- |
+| `unbounded (validated)` | Unbounded proof inside the fuzz-validated fragment. Counts toward `strict_formal`. |
+| `unbounded (not counted)` | Unbounded proof outside the fragment, or one that holds only under extra assumptions (ranked responses, conservation, effects). |
+| `bounded-exhaustive` | Holds in every state of the declared finite model. |
+| `vacuous` | The complete BFS never triggered the property. |
+| `inconclusive` | Bounded exploration stopped before a verdict. |
+| `unproven` | Induction ran but did not establish it, and no bounded result was produced in this run. |
+| `bounded-only` | Only bounded model checking can check it, and it did not run (`aorg prove`). |
+| `unsupported` | Induction does not support it, and no bounded result was produced in this run. |
+| `not-checked` | No engine produced a result. |
+| `violated` | A bounded counterexample or a reachable induction trace exists. |
+
+Below any other level, an indented line gives the main reason and a fix:
+
+```text
+[MATRIX]   Assurance by declared property:
+  unbounded (not counted) LimitProof.NeverAutoApproveOver50
+                          ↳ message field ClaimDecided.verdict has type Verdict (+1 more, spec-wide). Fix: Model the value as Str constrained by `require x in {...}`, or accept bounded assurance for this spec.
+                          ↳ Relies on solver-checked lemmas; `aorg prove --apply` declares them so the proof is self-contained.
+  bounded-only            ConservationAndLiveness.EveryCancellationSettles
+                          ↳ liveness (`eventually`) is checked by bounded model checking only. Fix: Run `aorg verify` for its finite result. Restate it as a ranked response (`whenever ... eventually ... decreases ...`) for an unbounded proof.
+```
+
+Fixes come from a fixed mapping of reason kinds (fragment exclusions such as `enum`, `state-field-type` or `effect-contract`, induction statuses, and bounded-only property kinds), so they are generic advice, not changes to your spec. Fragment exclusions apply to the **whole spec**: the reason shown is the one that mentions the property's actor or a message it handles, and `+N more, spec-wide` counts the rest. Every exclusion must go before any proof in the spec counts. An induction status the matrix does not recognize is shown by name as `unproven`. Properties with no unbounded attempt in a `verify` run are summarized in one line.
+
+`aorg verify --json` prints only the matrix. In `aorg prove --json` it is the `AssuranceMatrix` field. Rows have `Property`, `Kind`, `Level`, `Engines`, `Assumptions` and, where applicable, `Reason`, `ReasonKind`, `Fix`, `OtherReasons` and `Hint`. Mission Control's **Assurance** page shows the same matrix for the loaded org's certificate and for a local bundle (see [Unbounded results](/verification/certificates-and-trust#unbounded-results-backend-induction)).
 
 ### What stays bounded
 
