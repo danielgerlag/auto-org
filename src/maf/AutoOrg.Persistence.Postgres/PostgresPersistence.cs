@@ -1485,7 +1485,6 @@ public sealed class PostgresReminderStore : IReminderStore, IDisposable
                 tick_seq BIGINT NOT NULL DEFAULT 0,
                 PRIMARY KEY (actor_name, actor_key, reminder_name)
             );
-            ALTER TABLE autoorg_reminders ADD COLUMN IF NOT EXISTS schedule_id TEXT NOT NULL DEFAULT '';
             CREATE INDEX IF NOT EXISTS idx_autoorg_reminders_due ON autoorg_reminders (next_due_at);
             """);
     }
@@ -1815,16 +1814,16 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
                 correlation_id TEXT NOT NULL,
                 output_json JSONB NOT NULL,
                 emitted_at TIMESTAMPTZ NOT NULL,
+                root_envelope_id TEXT NULL,
                 PRIMARY KEY (scope, envelope_id)
             );
             CREATE INDEX IF NOT EXISTS autoorg_inbox_outputs_corr ON autoorg_inbox_outputs (scope, correlation_id, emitted_at);
-            ALTER TABLE autoorg_inbox_outputs ADD COLUMN IF NOT EXISTS root_envelope_id TEXT NULL;
             CREATE INDEX IF NOT EXISTS autoorg_inbox_outputs_root ON autoorg_inbox_outputs (scope, root_envelope_id) WHERE root_envelope_id IS NOT NULL;
             CREATE TABLE IF NOT EXISTS autoorg_inbox_scopes (
                 scope TEXT PRIMARY KEY,
-                secret BYTEA NOT NULL
+                secret BYTEA NOT NULL,
+                retired BOOLEAN NOT NULL DEFAULT FALSE
             );
-            ALTER TABLE autoorg_inbox_scopes ADD COLUMN IF NOT EXISTS retired BOOLEAN NOT NULL DEFAULT FALSE;
             """);
     }
 

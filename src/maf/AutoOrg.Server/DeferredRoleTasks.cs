@@ -59,8 +59,6 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
     private readonly string? _idKey;
     private readonly TimeProvider _time;
     private volatile Dictionary<string, RoleDecl> _roles;
-    private volatile int _backfillVersion = 1;
-    private volatile int _completedBackfillVersion;
 
     public const string TimeoutClaimSentinel = "__timeout__";
     public const string TimeoutClaimPrincipal = "__role_task_timeout__";
@@ -82,10 +80,20 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
         _roles = BuildRoleMap(roles);
     }
 
-    public void UpdateRoles(IReadOnlyList<RoleDecl>? roles)
+    public async Task UpdateRolesAsync(IReadOnlyList<RoleDecl>? roles, CancellationToken ct = default)
     {
-        _roles = BuildRoleMap(roles);
-        Interlocked.Increment(ref _backfillVersion);
+        var next = BuildRoleMap(roles);
+        var changes = new Dictionary<string, TimeSpan>(StringComparer.Ordinal);
+        foreach (var (name, role) in next)
+        {
+            if (_roles.GetValueOrDefault(name)?.SlaDuration == role.SlaDuration)
+                continue;
+            if (DurationParser.TryParse(role.SlaDuration, out var sla))
+                changes[name] = sla;
+        }
+        if (changes.Count > 0)
+            await _store.ApplyRoleSlasAsync(_scope, changes, ct).ConfigureAwait(false);
+        _roles = next;
     }
 
     private static Dictionary<string, RoleDecl> BuildRoleMap(IReadOnlyList<RoleDecl>? roles)
@@ -100,25 +108,6 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
     {
         if (!_roles.TryGetValue(roleName, out var role)) return null;
         return DurationParser.TryParse(role.SlaDuration, out var sla) ? requestedAt + sla : null;
-    }
-
-    private IReadOnlyDictionary<string, TimeSpan> BuildRoleSlaMap()
-    {
-        var slas = new Dictionary<string, TimeSpan>(StringComparer.Ordinal);
-        foreach (var (name, role) in _roles)
-            if (DurationParser.TryParse(role.SlaDuration, out var sla))
-                slas[name] = sla;
-        return slas;
-    }
-
-    private async Task EnsureLegacyExpiriesBackfilledAsync(CancellationToken ct)
-    {
-        var targetVersion = _backfillVersion;
-        if (_completedBackfillVersion == targetVersion) return;
-        var slas = BuildRoleSlaMap();
-        if (slas.Count > 0)
-            await _store.BackfillExpiresAtAsync(_scope, slas, ct).ConfigureAwait(false);
-        _completedBackfillVersion = targetVersion;
     }
 
     public static DeferredRoleTaskInbox Create(
@@ -190,7 +179,6 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
         Func<DeferredRoleTaskTimeoutEvent, Task>? onTimeout = null,
         CancellationToken ct = default)
     {
-        await EnsureLegacyExpiriesBackfilledAsync(ct).ConfigureAwait(false);
         var now = _time.GetUtcNow();
         var expired = await _store.ListExpiredAsync(_scope, now, ct).ConfigureAwait(false);
         if (expired.Count == 0) return [];
@@ -511,7 +499,6 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
         DeferredRoleTaskRecord? pending;
         try
         {
-            await EnsureLegacyExpiriesBackfilledAsync(ct).ConfigureAwait(false);
             pending = await _store.FindAsync(_scope, taskId, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
@@ -522,12 +509,11 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
             return Results.NotFound(new { resolved = false, applied = false, error = "Pending role task not found." });
 
         var now = _time.GetUtcNow();
-        var effectiveExpiresAt = pending.ExpiresAt ?? ComputeExpiresAt(pending.RoleName, pending.RequestedAt);
-        if (!pending.Resolving && effectiveExpiresAt is { } exp && now >= exp)
+        if (!pending.Resolving && pending.IsExpired(now))
         {
             try
             {
-                var resolved = await ResolveExpiredTaskAsync(pending with { ExpiresAt = exp }, now, null, ct).ConfigureAwait(false);
+                var resolved = await ResolveExpiredTaskAsync(pending, now, null, ct).ConfigureAwait(false);
                 if (resolved is not null)
                     return Results.NotFound(new { resolved = false, applied = false, error = "Pending role task has expired." });
                 pending = await _store.FindAsync(_scope, taskId, ct).ConfigureAwait(false);
@@ -696,7 +682,7 @@ public interface IDeferredRoleTaskStore
     Task<DeferredRoleTaskRecord?> TryStartRecoveryAsync(DeferredRoleTaskRecord candidate, DateTimeOffset cutoff, CancellationToken ct)
         => Task.FromResult<DeferredRoleTaskRecord?>(null);
     Task<DeferredRoleTaskRecord?> TryResolveExpiredAsync(string scope, string taskId, DateTimeOffset now, DeferredRoleTaskRecord? replacement, CancellationToken ct);
-    Task BackfillExpiresAtAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct);
+    Task ApplyRoleSlasAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct);
     Task ReleaseClaimAsync(string scope, string taskId, CancellationToken ct);
     Task<DeferredRoleTaskRecord?> TryRemoveAsync(string scope, string taskId, CancellationToken ct);
 }
@@ -780,7 +766,7 @@ public sealed class InMemoryDeferredRoleTaskStore : IDeferredRoleTaskStore
         return Task.FromResult<DeferredRoleTaskRecord?>(null);
     }
 
-    public Task BackfillExpiresAtAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
+    public Task ApplyRoleSlasAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
     {
         var prefix = scope + "\n";
         foreach (var (key, current) in _rows)
@@ -911,7 +897,7 @@ public sealed class JsonFileDeferredRoleTaskStore : IDeferredRoleTaskStore
         }
     }
 
-    public Task BackfillExpiresAtAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
+    public Task ApplyRoleSlasAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
     {
         lock (_gate)
         {
@@ -1188,15 +1174,16 @@ public sealed class PostgresDeferredRoleTaskStore : IDeferredRoleTaskStore
         return current;
     }
 
-    public async Task BackfillExpiresAtAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
+    public async Task ApplyRoleSlasAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
         var toUpdate = new List<(string TaskId, DeferredRoleTaskRecord Updated)>();
         await using (var select = new NpgsqlCommand(
-            "SELECT task_id, payload_json::text FROM autoorg_pending_role_tasks WHERE scope = @scope AND expires_at IS NULL FOR UPDATE", conn, tx))
+            "SELECT task_id, payload_json::text FROM autoorg_pending_role_tasks WHERE scope = @scope AND expires_at IS NULL AND payload_json->>'roleName' = ANY(@roles) FOR UPDATE", conn, tx))
         {
             select.Parameters.AddWithValue("scope", scope);
+            select.Parameters.AddWithValue("roles", roleSlas.Keys.ToArray());
             await using var reader = await select.ExecuteReaderAsync(ct).ConfigureAwait(false);
             while (await reader.ReadAsync(ct).ConfigureAwait(false))
             {

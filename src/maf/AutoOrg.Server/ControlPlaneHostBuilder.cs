@@ -412,7 +412,6 @@ public static class ControlPlaneHostBuilder
                     var inboxRoot = engine.IsForwardingInboxRoot;
                     var inboxRootEnvelopeId = engine.InboxRootEnvelopeId;
                     var awaitCascade = engine.IsAwaitingForwardedCascade;
-                    var stashReplay = engine.IsForwardingStashReplay;
                     var hopCount = engine.CurrentHopCount;
                     var ingress = currentIngressPod.Value ?? options.PodIp;
                     var (forwarded, executedOn) = await router.RouteOrForwardAsync(
@@ -421,7 +420,7 @@ public static class ControlPlaneHostBuilder
                         ingressRoot: ingressRoot,
                         onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
                         awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId,
-                        stashReplay: stashReplay, hopCount: hopCount).ConfigureAwait(false);
+                        hopCount: hopCount).ConfigureAwait(false);
                     if (forwarded) engine.ReportForwardedOutcome(env.EnvelopeId, null, executedOn);
                     return forwarded;
                 };
@@ -615,7 +614,8 @@ public static class ControlPlaneHostBuilder
                         && nextBundle.CanHotSwapFrom(existing.Engine.ActiveBundle, policy, proofTrust, out _))
                     {
                         await existing.Engine.UpgradeBundleAsync(nextBundle, upgPolicy, syncCt).ConfigureAwait(false);
-                        existing.DeferredInbox?.UpdateRoles(nextBundle.Spec.Roles);
+                        if (existing.DeferredInbox is { } inbox)
+                            await inbox.UpdateRolesAsync(nextBundle.Spec.Roles, syncCt).ConfigureAwait(false);
                         existing.WebhookBroker?.UpdateRoles(nextBundle.Spec.Roles);
                         existing.Generation = rec.Generation;
                         existing.Status = rec.Status;

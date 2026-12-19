@@ -117,7 +117,7 @@ public interface IOrgRoleTaskGrain : IGrainWithStringKey
     Task<PendingRoleTaskDto?> GetPendingAsync();
     Task<PendingRoleTaskDto?> TryClaimAsync(string responseJson, string principalId);
     Task<PendingRoleTaskDto?> TryResolveExpiredAsync(DateTimeOffset now, PendingRoleTaskDto? replacement);
-    Task BackfillExpiresAtAsync(Dictionary<string, TimeSpan> roleSlas);
+    Task ApplyRoleSlasAsync(Dictionary<string, TimeSpan> roleSlas);
     Task ReleaseClaimAsync();
     Task<PendingRoleTaskDto?> TryRemoveAsync();
 }
@@ -271,7 +271,7 @@ public sealed class OrgRoleTaskGrain(
         return expired;
     }
 
-    public Task BackfillExpiresAtAsync(Dictionary<string, TimeSpan> roleSlas)
+    public Task ApplyRoleSlasAsync(Dictionary<string, TimeSpan> roleSlas)
         => RoleTaskStateConflictRetry.RunAsync(storage, s => s.Copy(), s =>
         {
             if (s.Decided || s.Task is not { ExpiresAt: null } task) return (false, false);

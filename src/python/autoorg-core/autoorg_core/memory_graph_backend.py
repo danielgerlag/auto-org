@@ -71,10 +71,6 @@ class GraphRemoteSyncCapability(Protocol):
     def list_pending_publications(self) -> list[tuple[str, str]]: ...
 
 
-def _sanitize(name: str) -> str:
-    return re.sub(r"[^A-Za-z0-9_-]", "_", name)
-
-
 def _derive_label(content: str) -> str:
     first = next((ln.strip() for ln in content.splitlines() if ln.strip()), "Memory Entry")
     return first if len(first) <= 80 else first[:77] + "..."

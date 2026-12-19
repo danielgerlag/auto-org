@@ -116,17 +116,6 @@ public static class OrleansWire
         }
         return Decode(payloadJson);
     }
-
-    /// <summary>
-    /// A payload the grain already persisted (a stashed envelope): types restored without rejecting, so one stored
-    /// message that a newer rule or spec no longer accepts can't block every later delivery to the actor.
-    /// </summary>
-    public static Dictionary<string, object?> DecodeStoredPayload(OrgSpec spec, string msgType, Dictionary<string, string> payloadJson)
-        => spec.Messages.FirstOrDefault(m => m.Name == msgType) is { } msg
-            ? OrgValueTypes.CoerceFields(Decode(payloadJson), msg.Fields)
-            : spec.RoleTaskDecls.FirstOrDefault(rt => rt.Name == msgType) is { } rt
-                ? OrgValueTypes.CoerceFields(Decode(payloadJson), rt.ResponseFields.Select(f => (f.Name, f.TypeName)))
-                : Decode(payloadJson);
 }
 
 public static class OrleansOrgRouter
@@ -332,20 +321,9 @@ public abstract class OrgActorGrainBase(
     {
         var (actorName, entityKey, decl) = ResolveIdentity();
 
-        Dictionary<string, object?> decodedPayload;
-        try
-        {
-            decodedPayload = OrleansWire.DecodePayload(_activeBundle.Spec, dto.MsgType, dto.PayloadJson);
-        }
-        catch (OrgValueTypeException) when (replay is not null)
-        {
-            await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, "LegacyUnverifiedReplay");
-            decodedPayload = OrleansWire.DecodeStoredPayload(_activeBundle.Spec, dto.MsgType, dto.PayloadJson);
-        }
-
         var env = new OrgEnvelope(
             dto.EnvelopeId, dto.CorrelationId, dto.Sender, dto.Target, dto.MsgType,
-            decodedPayload,
+            OrleansWire.DecodePayload(_activeBundle.Spec, dto.MsgType, dto.PayloadJson),
             dto.InboxRootEnvelopeId);
 
         string? roleTaskGateId = null;
@@ -990,7 +968,7 @@ public abstract class OrgActorGrainBase(
         var fields = OrgValueTypes.CoerceFields(OrleansWire.Decode(storage.State.FieldsJson), decl.StateFields);
         var stashed = storage.State.StashedEnvelopes.Select(d => new OrgEnvelope(
             d.EnvelopeId, d.CorrelationId, d.Sender, d.Target, d.MsgType,
-            OrleansWire.DecodeStoredPayload(_activeBundle.Spec, d.MsgType, d.PayloadJson),
+            OrleansWire.DecodePayload(_activeBundle.Spec, d.MsgType, d.PayloadJson),
             d.InboxRootEnvelopeId)).ToList();
         return new ActorInstanceState(fields, new HashSet<string>(storage.State.ProcessedEnvelopeIds, StringComparer.Ordinal), stashed,
             new HashSet<string>(storage.State.EffectLedger, StringComparer.Ordinal));

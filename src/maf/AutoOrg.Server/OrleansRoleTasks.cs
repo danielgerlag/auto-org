@@ -95,7 +95,7 @@ internal sealed class OrleansDeferredRoleTaskStore(IGrainFactory grains, OrgSpec
             ? FromDto(scope, g, spec)
             : null;
 
-    public async Task BackfillExpiresAtAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
+    public async Task ApplyRoleSlasAsync(string scope, IReadOnlyDictionary<string, TimeSpan> roleSlas, CancellationToken ct)
     {
         var shardTasks = new Task<List<string>>[OrgRoleTaskShards.ShardCount];
         for (var i = 0; i < OrgRoleTaskShards.ShardCount; i++)
@@ -104,7 +104,7 @@ internal sealed class OrleansDeferredRoleTaskStore(IGrainFactory grains, OrgSpec
         var slas = new Dictionary<string, TimeSpan>(roleSlas, StringComparer.Ordinal);
         var ids = shardIds.SelectMany(list => list).ToList();
         if (ids.Count == 0) return;
-        await Task.WhenAll(ids.Select(id => TaskGrain(scope, id).BackfillExpiresAtAsync(slas))).ConfigureAwait(false);
+        await Task.WhenAll(ids.Select(id => TaskGrain(scope, id).ApplyRoleSlasAsync(slas))).ConfigureAwait(false);
     }
 
     public Task ReleaseClaimAsync(string scope, string taskId, CancellationToken ct)
