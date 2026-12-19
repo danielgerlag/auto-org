@@ -336,7 +336,10 @@ aorg prove 10-cross-actor-invariant.aorg
 [KEYREL] PayoutSafety.OnePayoutPerApprovedOrder: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) Inductive for every key: holds for fresh keys and 2 handler(s) of OrderDesk, PayoutDesk preserve it for all payloads, interleavings and pending-message counts. Ghost in-flight state: in_flight(ApprovePayout).
   Declarations: PayoutSafety.OnePayoutPerApprovedOrder
   Translation validation: agrees 51 kernel turn(s) (27 committed, 24 rolled back, 3 solver-generated), branches 2/2, 0 mismatch(es), seed 5782719369103945375
-[OK]     1/1 obligation(s) proven unboundedly; 0 fuzz-validated; 0 property(ies) bounded-only (90 solver queries, 443ms).
+[MATRIX]   Assurance by declared property:
+  unbounded (not counted) PayoutSafety.OnePayoutPerApprovedOrder
+                          ↳ same-key relations have no bounded evidence and hold under reliable logical delivery. Fix: Same-key relations never count toward strict_formal; they hold under their stated delivery assumptions.
+[OK]     1/1 obligation(s) proven unboundedly; 0 fuzz-validated; 0 property(ies) bounded-only (90 solver queries, 280ms).
 ```
 
 The proof covers every order, every amount and every interleaving, not just the two orders and one amount in `bounds`. Before same-key relations, the closest claim was the single-actor `forall p in PayoutDesk: p.payouts <= 1`: BFS passes it within the bounds, but per-actor induction cannot prove it because it sees only `PayoutDesk` and treats `ApprovePayout` as arbitrary input. Relations are induction-only, so `aorg verify` needs `--backend induction` for this file (it runs BFS on the rest of the block, then the proof). See [Same-key relations](/verification/unbounded-proofs#same-key-relations) for the supported fragment.

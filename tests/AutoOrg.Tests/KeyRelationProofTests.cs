@@ -138,6 +138,8 @@ public sealed class KeyRelationProofTests
         var claim = Assert.Single(result.Certificate!.Properties, p => p.Kind == "key_invariant");
         Assert.Equal(("Flow", "Consistent", ProofPropertyResults.Proved, false), (claim.Verify, claim.Name, claim.Result, claim.FuzzValidated));
         Assert.Contains(result.Certificate.StrictFormalBlockers(), b => b.Contains("same-key relational", StringComparison.Ordinal));
+        var row = Assert.Single(AssuranceMatrix.FromCertificate(spec, result.Certificate), r => r.Kind == "key_invariant");
+        Assert.Equal(("Flow.Consistent", AssuranceLevels.UnboundedNotCounted), (row.Property, row.Level));
 
         var bundle = ProofCertifier.Seal(spec, source, result.Certificate);
         var error = Assert.Throws<OrgBundleIntegrityException>(() => bundle.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None));

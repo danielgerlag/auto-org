@@ -147,6 +147,8 @@ public static class AssuranceAdvice
         (LocallyReachable, _) => "Constrain the sender's emit (see the suggested sender contract) or confirm the producer trace with `aorg verify`.",
         (nameof(InductionStatus.Unsupported), "conservation") => "Use the supported conservation fragment; BFS cannot discharge this claim.",
         (nameof(InductionStatus.NotInductive), "conservation") => "Check fresh-key defaults, consumed amounts and committed outbox entries. This is not a reachable trace.",
+        (nameof(InductionStatus.NotInductive), "key_invariant") => "Strengthen the relation (or add per-actor invariants) to rule out the pre-state. This is not a reachable trace.",
+        (nameof(InductionStatus.Unsupported), "key_invariant") => "Use the supported same-key relation fragment; BFS cannot discharge this claim.",
         (nameof(InductionStatus.Unknown), "ranked_response") => "Check the solver and look for a world input that opens the response and queues the progress message.",
         (nameof(InductionStatus.NotInductive), "ranked_response") => "Check the local invariants, same-key delivery and rank on every pending path.",
         (nameof(InductionStatus.Unsupported), _) => "Use supported constructs for induction or rely only on the bounded check.",
@@ -169,7 +171,7 @@ public static class AssuranceMatrix
     private sealed record Declared(string Verify, string Name, string Kind, IReadOnlyList<string> Actors, bool Unbounded, string? BoundedOnly)
     {
         public string Property => Verify.Length == 0 ? Name : $"{Verify}.{Name}";
-        public bool HasBoundedCheck => Kind is not ("conservation" or "guarantee" or "assumption");
+        public bool HasBoundedCheck => Kind is not ("conservation" or "key_invariant" or "guarantee" or "assumption");
     }
 
     public static IReadOnlyList<AssuranceRow> FromCertificate(OrgSpec spec, ProofCertificate cert)
@@ -269,6 +271,8 @@ public static class AssuranceMatrix
                 yield return new(v.Name, p.Name, "precedence", [], false, "message precedence");
             foreach (var c in v.ConservationClaims)
                 yield return new(v.Name, c.Name, "conservation", c.Left.Concat(c.Right).Select(t => t.Owner).Distinct().ToList(), true, null);
+            foreach (var r in v.KeyRelationClaims)
+                yield return new(v.Name, r.Name, "key_invariant", r.Binders.Select(b => b.Actor).ToList(), true, null);
         }
         foreach (var domain in spec.Domains)
             foreach (var c in domain.ContractList)
@@ -381,6 +385,9 @@ public static class AssuranceMatrix
         if (proof.Kind == "conservation")
             return ("conditional on fresh keys, enforced ingress and reliable logical delivery", "conditional",
                 "Conservation proofs never count toward strict_formal; they hold under their stated delivery assumptions.", 0);
+        if (proof.Kind == "key_invariant")
+            return ("same-key relations have no bounded evidence and hold under reliable logical delivery", "conditional",
+                "Same-key relations never count toward strict_formal; they hold under their stated delivery assumptions.", 0);
         if (proof.Kind == "effect")
             return ("effect obligations are outside the fuzz-validated fragment", "effect-contract",
                 "Effect proofs never count toward strict_formal; the bounded effect check is the counted evidence.", 0);
@@ -414,6 +421,7 @@ public static class AssuranceMatrix
             {
                 "ranked_response" => $"reliable per-key fair_delivery {r.Ranking?.FairDelivery}",
                 "conservation" => "fresh keys, enforced ingress, reliable logical delivery",
+                "key_invariant" => "every key, typed payload, interleaving and pending-message count; reliable logical delivery",
                 "assumption" => "peer domains' proven guarantees",
                 _ => "every key, typed payload and interleaving"
             });
