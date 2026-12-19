@@ -71,7 +71,7 @@ Connect directly to PostgreSQL without a transaction-mode pooler (such as PgBoun
 
 ## Portable Agent Sandboxes (`kubernetes-sigs/agent-sandbox`)
 
-Enable `sandboxes.enabled=true` in the Helm chart to provision a `SandboxTemplate`, a pre-warmed `SandboxWarmPool` (named `sandboxes.warmPoolName` when set, otherwise `sandboxes.templateName` so it matches `SandboxClaim.spec.warmPoolRef.name` out of the box; supports gVisor or Kata via `sandboxes.runtimeClassName`), and least-privilege RBAC for `SandboxClaim`:
+Enable `sandboxes.enabled=true` in the Helm chart to provision a `SandboxTemplate`, a `SandboxWarmPool` (named `sandboxes.warmPoolName` when set, otherwise `sandboxes.templateName` so it matches `SandboxClaim.spec.warmPoolRef.name` out of the box — including when `sandboxes.warmPoolReplicas: 0` for on-demand pods without standby replicas; supports gVisor or Kata via `sandboxes.runtimeClassName`), and least-privilege RBAC for `SandboxClaim`:
 
 ```yaml
 sandboxes:

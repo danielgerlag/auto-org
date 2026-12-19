@@ -319,6 +319,22 @@ class _KubernetesSdkClient:
             f"Could not resolve backing Pod for SandboxClaim '{claim_name}' (sandbox='{sandbox_name}') in namespace '{ns}'.",
         )
 
+    def get_sandbox_claim(self, ns: str, api_version: str, claim_name: str) -> dict[str, Any] | None:
+        from kubernetes import client as k8s_client  # type: ignore[import-not-found]
+        from kubernetes.client.rest import ApiException  # type: ignore[import-not-found]
+
+        group, version = self._parse_group_version(api_version)
+        custom = k8s_client.CustomObjectsApi(self._api_client)
+        try:
+            obj = custom.get_namespaced_custom_object(group, version, ns, "sandboxclaims", claim_name, _request_timeout=20)
+            return obj if isinstance(obj, dict) else {}
+        except ApiException as exc:
+            if exc.status == 404:
+                return None
+            raise SandboxError("PROVIDER_ERROR", f"Kubernetes API get SandboxClaim '{claim_name}' failed (HTTP {exc.status}): {exc.reason}") from exc
+        except Exception as exc:
+            raise SandboxError("PROVIDER_ERROR", f"Kubernetes API get SandboxClaim '{claim_name}' failed: {exc}") from exc
+
     def delete_sandbox_claim(self, ns: str, api_version: str, claim_name: str) -> None:
         from kubernetes import client as k8s_client  # type: ignore[import-not-found]
         from kubernetes.client.rest import ApiException  # type: ignore[import-not-found]
@@ -1778,6 +1794,10 @@ class CloudSandboxProvider:
             else compute_sandbox_id(self.backend_name, agent_name, thread_key, self._org_scope)
         )
         claim_created = created
+        k8s_claim_created_by_call = False
+        k8s_claim_name: str | None = None
+        k8s_claim_namespace: str | None = None
+        lease_saved = False
         migrations = (existing.migration_count + 1) if (existing and existing.host_node != self._host_node) else (existing.migration_count if existing else 0)
         resolved_sandbox = existing.metadata.get("sandboxName") if existing else sandbox_id.lower()
         resolved_pod = existing.metadata.get("podName") if existing else resolved_sandbox
@@ -1803,10 +1823,14 @@ class CloudSandboxProvider:
                         "egress": profile_cfg.get("egress", "deny_all"),
                         "allowedHosts": profile_cfg.get("allowed_hosts") or [],
                     }, hdrs)
-                    resolved_sandbox = str(resp.get("sandboxName") or claim)
-                    resolved_pod = str(resp.get("podName") or resolved_sandbox)
                     if existing is not None and str(existing.state or "").lower() in ("archived", "terminated"):
                         claim_created = True
+                    if claim_created:
+                        k8s_claim_created_by_call = True
+                        k8s_claim_name = claim
+                        k8s_claim_namespace = resolved_namespace
+                    resolved_sandbox = str(resp.get("sandboxName") or claim)
+                    resolved_pod = str(resp.get("podName") or resolved_sandbox)
                 else:
                     k8s = self._get_or_create_k8s_client()
                     resolved_namespace = self._resolve_k8s_namespace(k8s)
@@ -1831,6 +1855,9 @@ class CloudSandboxProvider:
                     claim_created = k8s.apply_sandbox_claim(resolved_namespace, self._k8s_api_version, claim, manifest)
                     if claim_created:
                         created = True
+                        k8s_claim_created_by_call = True
+                        k8s_claim_name = claim
+                        k8s_claim_namespace = resolved_namespace
                     ready_claim = k8s.wait_for_sandbox_claim_ready(resolved_namespace, self._k8s_api_version, claim, timeout_sec=self._k8s_wait_timeout)
                     resolved_sandbox, resolved_pod = k8s.resolve_claim_to_pod(resolved_namespace, self._k8s_api_version, claim, ready_claim=ready_claim)
             elif is_remote_api and created:
@@ -1928,6 +1955,7 @@ class CloudSandboxProvider:
                 lease.metadata = meta
 
             self._lease_store.save(lease)
+            lease_saved = True
             prev = self._active.get((agent_name, thread_key))
             if prev is not None:
                 prev.revoke_hooks()
@@ -1945,13 +1973,46 @@ class CloudSandboxProvider:
                 self._active.pop((agent_name, thread_key), None)
                 return self._acquire_locked(agent_name, thread_key, profile_name, profile_cfg, force_recreate=True)
             raise
-        except Exception:
+        except BaseException:
             if hooks is not None:
                 try:
                     hooks.revoke()
                 except Exception:
                     pass
+            if k8s_claim_created_by_call and not lease_saved and k8s_claim_name:
+                self._cleanup_failed_k8s_claim(k8s_claim_namespace or self._resolve_k8s_namespace(), k8s_claim_name, agent_name, thread_key)
             raise
+
+    def _cleanup_failed_k8s_claim(self, ns: str, claim_name: str, agent_name: str, thread_key: str) -> None:
+        try:
+            if self._api_endpoint:
+                hdrs = {"Authorization": f"Bearer {self._api_token}"} if self._api_token else {}
+                try:
+                    _http_json(
+                        "DELETE",
+                        f"{self._api_endpoint.rstrip('/')}/sandboxes/claims/{quote(claim_name, safe='')}?purge=false",
+                        headers=hdrs,
+                        timeout=15,
+                    )
+                except HTTPError as err:
+                    if err.code != 404:
+                        raise
+            else:
+                k8s = self._get_or_create_k8s_client()
+                k8s.delete_sandbox_claim(ns, self._k8s_api_version, claim_name)
+            self._record_audit(
+                "lifecycle",
+                agent_name,
+                thread_key,
+                f"Cleaned up newly created K8s SandboxClaim '{claim_name}' in ns '{ns}' after failed/cancelled acquisition.",
+            )
+        except Exception as cleanup_exc:
+            self._record_audit(
+                "lifecycle",
+                agent_name,
+                thread_key,
+                f"Failed to clean up newly created K8s SandboxClaim '{claim_name}' in ns '{ns}' after failed/cancelled acquisition: {cleanup_exc}",
+            )
 
     def _recover_stale_remote_sandbox(self, sandbox: AcaOrRemoteSandbox, profile_cfg: dict[str, Any], failed_sandbox_id: str) -> None:
         lock = self._get_sandbox_lock(sandbox.agent_name, sandbox.thread_key)
@@ -2013,6 +2074,77 @@ class CloudSandboxProvider:
     def _is_live_claim_state(state: str | None) -> bool:
         return str(state or "").lower() in ("running", "snapshotted")
 
+    def _snapshot_k8s_from_lease(self, lease: SandboxLeaseRef) -> tuple[SandboxLeaseRef | None, bool]:
+        if self._file_store is None:
+            raise SandboxError("PROVIDER_ERROR", "K8s sandbox snapshot requires a configured [files] FileStore to archive workspace bytes.")
+
+        profiles = self._cfg.get("profiles") or {}
+        profile_cfg = profiles.get(lease.profile_name) if isinstance(profiles, dict) else None
+        workdir = str((profile_cfg or {}).get("workdir") or "/workspace") if isinstance(profile_cfg, dict) else "/workspace"
+        claim_name = lease.metadata.get("claimName") or lease.sandbox_id.lower()
+        ns = lease.metadata.get("namespace") or self._resolve_k8s_namespace()
+        pod_name = str(lease.metadata.get("podName") or "").strip()
+        export_cmd = f'tar -czf - -C {shlex.quote(workdir)} . | base64 | tr -d "\\n"'
+
+        if self._api_endpoint:
+            target_pod = pod_name or lease.metadata.get("sandboxName") or claim_name
+            hdrs = {"Authorization": f"Bearer {self._api_token}"} if self._api_token else {}
+            try:
+                r = _http_json(
+                    "POST",
+                    f"{self._api_endpoint.rstrip('/')}/sandboxes/{quote(str(target_pod), safe='')}/exec",
+                    {"command": export_cmd, "workdir": workdir, "timeoutSec": 60, "env": {}},
+                    hdrs,
+                )
+            except HTTPError as err:
+                if err.code == 404:
+                    return None, True
+                raise
+            if int(r.get("exitCode", 0)) != 0:
+                raise SandboxError("PROVIDER_ERROR", f"Export failed: {r.get('stderr', '')}")
+            tar_bytes = base64.b64decode(str(r.get("stdout", "")).strip())
+        else:
+            k8s = self._get_or_create_k8s_client()
+            ns = lease.metadata.get("namespace") or self._resolve_k8s_namespace(k8s)
+
+            def _try_resolve_claim_pod() -> tuple[bool, str | None]:
+                claim_obj = k8s.get_sandbox_claim(ns, self._k8s_api_version, claim_name)
+                if claim_obj is None:
+                    return False, None
+                _, resolved_pod = k8s.resolve_claim_to_pod(ns, self._k8s_api_version, claim_name, ready_claim=claim_obj)
+                return True, resolved_pod
+
+            if not pod_name:
+                exists, resolved_pod = _try_resolve_claim_pod()
+                if not exists:
+                    return None, True
+                pod_name = str(resolved_pod or "")
+
+            wrapped_export_cmd = f"cd {shlex.quote(workdir)} && {export_cmd}"
+            try:
+                res = k8s.exec_in_pod(ns, pod_name, ["sh", "-c", wrapped_export_cmd], container=self._k8s_container, timeout_sec=60)
+            except SandboxError:
+                exists, resolved_pod = _try_resolve_claim_pod()
+                if not exists:
+                    return None, True
+                if resolved_pod and resolved_pod != pod_name:
+                    res = k8s.exec_in_pod(ns, resolved_pod, ["sh", "-c", wrapped_export_cmd], container=self._k8s_container, timeout_sec=60)
+                else:
+                    raise
+            if res.timed_out or res.exit_code != 0:
+                raise SandboxError("PROVIDER_ERROR", f"Export failed: {res.stderr}")
+            tar_bytes = base64.b64decode(res.stdout.strip())
+
+        scope = archive_scope(lease.agent_name, self._org_scope)
+        stored = self._file_store.put_bytes(scope, tar_bytes, "application/gzip", f"{safe_token(lease.thread_key)}.tar.gz")
+        lease.workspace_archive_file_id = stored.id
+        lease.workspace_archive_scope = scope
+        lease.state = "snapshotted"
+        lease.snapshot_id = stored.id
+        lease.last_active_utc = utc_now_iso()
+        self._lease_store.save(lease)
+        return lease, False
+
     def reap_idle(
         self,
         idle_ttl_sec: float,
@@ -2064,19 +2196,22 @@ class CloudSandboxProvider:
                 latest_lease = lease
                 if snapshot_on_idle and not snapshotted:
                     if is_k8s and self._file_store is not None:
-                        if active_sbx is None:
-                            self._record_audit(
-                                "lifecycle",
-                                lease.agent_name,
-                                lease.thread_key,
-                                f"Deferring idle reap for K8s sandbox '{lease.sandbox_id}': snapshot_on_idle requires an active local sandbox handle.",
-                            )
-                            continue
                         try:
-                            latest_lease = active_sbx.snapshot()
-                            snapshotted = bool(latest_lease.workspace_archive_file_id)
-                            if not snapshotted:
-                                continue
+                            if active_sbx is not None:
+                                latest_lease = active_sbx.snapshot()
+                                snapshotted = bool(latest_lease.workspace_archive_file_id)
+                                if not snapshotted:
+                                    continue
+                            else:
+                                reaped_lease, claim_missing = self._snapshot_k8s_from_lease(lease)
+                                if claim_missing:
+                                    snapshotted = False
+                                else:
+                                    assert reaped_lease is not None
+                                    latest_lease = reaped_lease
+                                    snapshotted = bool(latest_lease.workspace_archive_file_id)
+                                    if not snapshotted:
+                                        continue
                         except Exception as exc:
                             self._record_audit(
                                 "lifecycle",

@@ -802,6 +802,27 @@ public class KubernetesDeployCommandTests
             "--set", "sandboxes.serviceAccountName=custom-sa") + "\n---";
         Assert.Contains("name: custom-pool\n", Section(overridden, "kind: SandboxWarmPool", "---"));
         Assert.Contains("name: custom-sa\n", Section(overridden, "kind: RoleBinding", "roleRef:"));
+
+        // Zero standby replicas must still render the required v1beta1 SandboxWarmPool object.
+        var zeroReplicas = await RenderAsync(
+            "t",
+            "--set", "sandboxes.enabled=true",
+            "--set", "sandboxes.warmPoolReplicas=0") + "\n---";
+        var zeroPool = Section(zeroReplicas, "kind: SandboxWarmPool", "---");
+        Assert.Contains("name: aorg-agent-sandbox\n", zeroPool);
+        Assert.Contains("replicas: 0\n", zeroPool);
+        Assert.Contains("sandboxTemplateRef:\n    name: aorg-agent-sandbox", zeroPool);
+
+        // Negative warmPoolReplicas fails with an actionable template error.
+        var negEx = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            RenderAsync("t", "--set", "sandboxes.enabled=true", "--set", "sandboxes.warmPoolReplicas=-1"));
+        Assert.Contains("warmPoolReplicas must be >= 0", negEx.Message, StringComparison.Ordinal);
+
+        // Example standalone manifest includes both SandboxTemplate and matching v1beta1 SandboxWarmPool.
+        var exampleManifest = File.ReadAllText(Path.Combine(RepoRoot, "examples", "GitHubSoftwareFactory", "k8s", "sandbox-template.yaml"));
+        Assert.Contains("kind: SandboxTemplate", exampleManifest);
+        Assert.Contains("kind: SandboxWarmPool", exampleManifest);
+        Assert.Contains("sandboxTemplateRef:\n    name: gh-builder-sandbox", exampleManifest);
     }
 
     [Fact]
@@ -810,6 +831,13 @@ public class KubernetesDeployCommandTests
         var templateText = File.ReadAllText(Path.Combine(ChartDir, "templates", "agent-sandbox.yaml"));
         Assert.Contains("networkPolicyManagement: Unmanaged", templateText);
         Assert.Contains("dnsPolicy: ClusterFirst", templateText);
+        Assert.DoesNotContain("gt (int .Values.sandboxes.warmPoolReplicas) 0", templateText);
+        Assert.Contains("sandboxes.warmPoolReplicas must be >= 0", templateText);
+
+        var exampleManifest = File.ReadAllText(Path.Combine(RepoRoot, "examples", "GitHubSoftwareFactory", "k8s", "sandbox-template.yaml"));
+        Assert.Contains("kind: SandboxTemplate", exampleManifest);
+        Assert.Contains("kind: SandboxWarmPool", exampleManifest);
+        Assert.Contains("sandboxTemplateRef:\n    name: gh-builder-sandbox", exampleManifest.Replace("\r\n", "\n"));
 
         if (!HelmAvailable())
             return;

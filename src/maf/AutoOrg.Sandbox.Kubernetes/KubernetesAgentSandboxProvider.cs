@@ -215,81 +215,90 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         var endpointBase = _ctx.Binding.Options?.GetValueOrDefault("api_endpoint");
         bool created = existing is null;
         bool claimCreated = created;
+        bool claimCreatedByCall = false;
+        bool leaseSaved = false;
         int migrations = existing?.MigrationCount ?? 0;
         string resolvedSandboxName = existing?.Metadata?.GetValueOrDefault("sandboxName") ?? claimName;
         string resolvedPodName = existing?.Metadata?.GetValueOrDefault("podName") ?? resolvedSandboxName;
         string resolvedNamespace = ResolveNamespace();
+        SandboxRuntimeHooks? hooks = null;
 
-        if (!string.IsNullOrWhiteSpace(endpointBase))
-        {
-            var createBody = JsonSerializer.Serialize(new
-            {
-                claimName,
-                @namespace = resolvedNamespace,
-                template,
-                warmPool,
-                agentName,
-                threadKey,
-                image = profile.Image,
-                workdir = profile.Workdir,
-                egress = profile.Egress,
-                allowedHosts = profile.AllowedHosts ?? []
-            });
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{endpointBase.TrimEnd('/')}/sandboxes/claims")
-            {
-                Content = new StringContent(createBody, Encoding.UTF8, "application/json")
-            };
-            ApplyBearerAuth(req, _ctx.Binding.Options?.GetValueOrDefault("api_token") ?? Environment.GetEnvironmentVariable("AORG_SANDBOX_TOKEN"));
-            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
-            resp.EnsureSuccessStatusCode();
-            var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
-            if (body.TrimStart().StartsWith('{'))
-            {
-                using var doc = JsonDocument.Parse(body);
-                if (doc.RootElement.TryGetProperty("sandboxName", out var sn) && sn.GetString() is { Length: > 0 } s) resolvedSandboxName = s;
-                if (doc.RootElement.TryGetProperty("podName", out var pn) && pn.GetString() is { Length: > 0 } p) resolvedPodName = p;
-            }
-            if (existing is not null && existing.State is "archived" or "terminated")
-                claimCreated = true;
-        }
-        else
-        {
-            var client = GetOrCreateK8sClient();
-            resolvedNamespace = ResolveNamespace();
-            var (group, version) = ParseGroupVersion(_apiVersion);
-            object claimSpec = _apiVersion.EndsWith("/v1alpha1", StringComparison.OrdinalIgnoreCase)
-                ? new { sandboxTemplateRef = new { name = template } }
-                : new { warmPoolRef = new { name = warmPool } };
-            var manifest = new
-            {
-                apiVersion = _apiVersion,
-                kind = "SandboxClaim",
-                metadata = new
-                {
-                    name = claimName,
-                    @namespace = resolvedNamespace,
-                    labels = new Dictionary<string, string>
-                    {
-                        ["autoorg.dev/agent"] = SandboxConventions.SafeToken(agentName),
-                        ["autoorg.dev/profile"] = SandboxConventions.SafeToken(profile.Name)
-                    }
-                },
-                spec = claimSpec
-            };
-
-            claimCreated = await ApplySandboxClaimAsync(client, group, version, resolvedNamespace, claimName, manifest, ct).ConfigureAwait(false);
-            if (claimCreated) created = true;
-            var readyClaim = await WaitForSandboxClaimReadyAsync(client, group, version, resolvedNamespace, claimName, _waitTimeoutSec, ct).ConfigureAwait(false);
-            (resolvedSandboxName, resolvedPodName) = await ResolveClaimToPodAsync(client, resolvedNamespace, claimName, readyClaim, ct).ConfigureAwait(false);
-        }
-
-        if (existing is not null && !string.Equals(existing.HostNode, _ctx.HostNodeId, StringComparison.Ordinal))
-            migrations++;
-
-        var readOnlySet = CloudSandboxHelpers.LoadReadOnlyPaths(existing);
-        var hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
         try
         {
+            if (!string.IsNullOrWhiteSpace(endpointBase))
+            {
+                var createBody = JsonSerializer.Serialize(new
+                {
+                    claimName,
+                    @namespace = resolvedNamespace,
+                    template,
+                    warmPool,
+                    agentName,
+                    threadKey,
+                    image = profile.Image,
+                    workdir = profile.Workdir,
+                    egress = profile.Egress,
+                    allowedHosts = profile.AllowedHosts ?? []
+                });
+                using var req = new HttpRequestMessage(HttpMethod.Post, $"{endpointBase.TrimEnd('/')}/sandboxes/claims")
+                {
+                    Content = new StringContent(createBody, Encoding.UTF8, "application/json")
+                };
+                ApplyBearerAuth(req, _ctx.Binding.Options?.GetValueOrDefault("api_token") ?? Environment.GetEnvironmentVariable("AORG_SANDBOX_TOKEN"));
+                using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+                resp.EnsureSuccessStatusCode();
+                if (existing is not null && existing.State is "archived" or "terminated")
+                    claimCreated = true;
+                claimCreatedByCall = claimCreated;
+                var body = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+                if (body.TrimStart().StartsWith('{'))
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    if (doc.RootElement.TryGetProperty("sandboxName", out var sn) && sn.GetString() is { Length: > 0 } s) resolvedSandboxName = s;
+                    if (doc.RootElement.TryGetProperty("podName", out var pn) && pn.GetString() is { Length: > 0 } p) resolvedPodName = p;
+                }
+            }
+            else
+            {
+                var client = GetOrCreateK8sClient();
+                resolvedNamespace = ResolveNamespace();
+                var (group, version) = ParseGroupVersion(_apiVersion);
+                object claimSpec = _apiVersion.EndsWith("/v1alpha1", StringComparison.OrdinalIgnoreCase)
+                    ? new { sandboxTemplateRef = new { name = template } }
+                    : new { warmPoolRef = new { name = warmPool } };
+                var manifest = new
+                {
+                    apiVersion = _apiVersion,
+                    kind = "SandboxClaim",
+                    metadata = new
+                    {
+                        name = claimName,
+                        @namespace = resolvedNamespace,
+                        labels = new Dictionary<string, string>
+                        {
+                            ["autoorg.dev/agent"] = SandboxConventions.SafeToken(agentName),
+                            ["autoorg.dev/profile"] = SandboxConventions.SafeToken(profile.Name)
+                        }
+                    },
+                    spec = claimSpec
+                };
+
+                claimCreated = await ApplySandboxClaimAsync(client, group, version, resolvedNamespace, claimName, manifest, ct).ConfigureAwait(false);
+                if (claimCreated)
+                {
+                    created = true;
+                    claimCreatedByCall = true;
+                }
+                var readyClaim = await WaitForSandboxClaimReadyAsync(client, group, version, resolvedNamespace, claimName, _waitTimeoutSec, ct).ConfigureAwait(false);
+                (resolvedSandboxName, resolvedPodName) = await ResolveClaimToPodAsync(client, resolvedNamespace, claimName, readyClaim, ct).ConfigureAwait(false);
+            }
+
+            if (existing is not null && !string.Equals(existing.HostNode, _ctx.HostNodeId, StringComparison.Ordinal))
+                migrations++;
+
+            var readOnlySet = CloudSandboxHelpers.LoadReadOnlyPaths(existing);
+            hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
+
             var meta = new Dictionary<string, string>
             {
                 ["claimName"] = claimName,
@@ -367,6 +376,7 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
             }
 
             await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
+            leaseSaved = true;
             _active.AddOrUpdate($"{agentName}::{threadKey}", sbx, (_, prev) => { prev.RevokeHooks(); return sbx; });
             RecordAudit("lifecycle", agentName, threadKey, $"Acquired K8s Agent Sandbox claim '{claimName}' -> pod '{resolvedPodName}' in ns '{resolvedNamespace}' (hydrated={hydrated}).");
             return new SandboxAcquireResult(sbx, lease, created, hydrated);
@@ -374,7 +384,36 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         catch
         {
             try { hooks?.Revoke(); } catch { }
+            if (claimCreatedByCall && !leaseSaved)
+                await CleanupFailedClaimAsync(endpointBase, resolvedNamespace, claimName, agentName, threadKey).ConfigureAwait(false);
             throw;
+        }
+    }
+
+    private async Task CleanupFailedClaimAsync(string? endpointBase, string ns, string claimName, string agentName, string threadKey)
+    {
+        using var cleanupCts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(endpointBase))
+            {
+                using var req = new HttpRequestMessage(HttpMethod.Delete, $"{endpointBase.TrimEnd('/')}/sandboxes/claims/{Uri.EscapeDataString(claimName)}?purge=false");
+                ApplyBearerAuth(req, _ctx.Binding.Options?.GetValueOrDefault("api_token") ?? Environment.GetEnvironmentVariable("AORG_SANDBOX_TOKEN"));
+                using var resp = await _http.SendAsync(req, cleanupCts.Token).ConfigureAwait(false);
+                if (resp.StatusCode != HttpStatusCode.NotFound)
+                    resp.EnsureSuccessStatusCode();
+            }
+            else
+            {
+                await DeleteSandboxClaimAsync(ns, claimName, cleanupCts.Token).ConfigureAwait(false);
+            }
+            RecordAudit("lifecycle", agentName, threadKey,
+                $"Cleaned up newly created K8s SandboxClaim '{claimName}' in ns '{ns}' after failed/cancelled acquisition.");
+        }
+        catch (Exception cleanupEx)
+        {
+            RecordAudit("lifecycle", agentName, threadKey,
+                $"Failed to clean up newly created K8s SandboxClaim '{claimName}' in ns '{ns}' after failed/cancelled acquisition: {cleanupEx.Message}");
         }
     }
 
@@ -828,18 +867,30 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
                 var latestLease = lease;
                 if (snapshotOnIdle && _ctx.FileStore is not null && !snapshotted)
                 {
-                    if (activeSbx is null)
-                    {
-                        RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
-                            $"Deferring idle reap for K8s sandbox '{lease.SandboxId}': snapshot_on_idle requires an active local sandbox handle.");
-                        continue;
-                    }
                     try
                     {
-                        latestLease = await activeSbx.SnapshotAsync(ct).ConfigureAwait(false);
-                        snapshotted = !string.IsNullOrWhiteSpace(latestLease.WorkspaceArchiveFileId);
-                        if (!snapshotted)
-                            continue;
+                        if (activeSbx is not null)
+                        {
+                            latestLease = await activeSbx.SnapshotAsync(ct).ConfigureAwait(false);
+                            snapshotted = !string.IsNullOrWhiteSpace(latestLease.WorkspaceArchiveFileId);
+                            if (!snapshotted)
+                                continue;
+                        }
+                        else
+                        {
+                            var (reapedLease, claimMissing) = await SnapshotFromLeaseAsync(lease, ct).ConfigureAwait(false);
+                            if (claimMissing)
+                            {
+                                snapshotted = false;
+                            }
+                            else
+                            {
+                                latestLease = reapedLease!;
+                                snapshotted = !string.IsNullOrWhiteSpace(latestLease.WorkspaceArchiveFileId);
+                                if (!snapshotted)
+                                    continue;
+                            }
+                        }
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
@@ -884,6 +935,106 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
         }
 
         return reaped;
+    }
+
+    private async Task<(SandboxLeaseRef? Lease, bool ClaimMissing)> SnapshotFromLeaseAsync(SandboxLeaseRef lease, CancellationToken ct)
+    {
+        if (_ctx.FileStore is null)
+            throw new SandboxException(SandboxErrorCode.ProviderError, "K8s sandbox snapshot requires a configured [files] FileStore to archive workspace bytes.");
+
+        var workdir = _ctx.Binding.ProfileMap.TryGetValue(lease.ProfileName, out var profile) && !string.IsNullOrWhiteSpace(profile.Workdir)
+            ? profile.Workdir
+            : "/workspace";
+        var claimName = lease.Metadata?.GetValueOrDefault("claimName") ?? lease.SandboxId.ToLowerInvariant();
+        var ns = lease.Metadata?.GetValueOrDefault("namespace") ?? ResolveNamespace();
+        var podName = lease.Metadata?.GetValueOrDefault("podName");
+        var endpointBase = _ctx.Binding.Options?.GetValueOrDefault("api_endpoint");
+        var exportCmd = $"tar -czf - -C {CloudSandboxHelpers.ShellQuote(workdir)} . | base64 | tr -d '\\n'";
+
+        byte[] tar;
+        if (!string.IsNullOrWhiteSpace(endpointBase))
+        {
+            var targetPod = !string.IsNullOrWhiteSpace(podName)
+                ? podName
+                : (lease.Metadata?.GetValueOrDefault("sandboxName") ?? claimName);
+            using var req = new HttpRequestMessage(HttpMethod.Post, $"{endpointBase.TrimEnd('/')}/sandboxes/{Uri.EscapeDataString(targetPod)}/exec")
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { command = exportCmd, workdir, timeoutSec = 60, env = new Dictionary<string, string>() }), Encoding.UTF8, "application/json")
+            };
+            ApplyBearerAuth(req, _ctx.Binding.Options?.GetValueOrDefault("api_token") ?? Environment.GetEnvironmentVariable("AORG_SANDBOX_TOKEN"));
+            using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+            if (resp.StatusCode == HttpStatusCode.NotFound)
+                return (null, true);
+            resp.EnsureSuccessStatusCode();
+            using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            var root = doc.RootElement;
+            var exitCode = root.TryGetProperty("exitCode", out var ec) ? ec.GetInt32() : 0;
+            var stdout = root.TryGetProperty("stdout", out var so) ? so.GetString() ?? "" : "";
+            var stderr = root.TryGetProperty("stderr", out var se) ? se.GetString() ?? "" : "";
+            if (exitCode != 0)
+                throw new SandboxException(SandboxErrorCode.ProviderError, $"Export failed: {stderr}");
+            tar = Convert.FromBase64String(stdout.Trim());
+        }
+        else
+        {
+            var client = GetOrCreateK8sClient();
+            var (group, version) = ParseGroupVersion(_apiVersion);
+
+            async Task<(bool Exists, string? ResolvedPod)> TryResolveClaimPodAsync()
+            {
+                JsonElement elem;
+                try
+                {
+                    var raw = await client.CustomObjects.GetNamespacedCustomObjectAsync(group, version, ns, "sandboxclaims", claimName, cancellationToken: ct).ConfigureAwait(false);
+                    elem = ToJsonElement(raw);
+                }
+                catch (HttpOperationException ex) when (ex.Response.StatusCode == HttpStatusCode.NotFound)
+                {
+                    return (false, null);
+                }
+                var (_, resolvedPod) = await ResolveClaimToPodAsync(client, ns, claimName, elem, ct).ConfigureAwait(false);
+                return (true, resolvedPod);
+            }
+
+            if (string.IsNullOrWhiteSpace(podName))
+            {
+                var (exists, resolvedPod) = await TryResolveClaimPodAsync().ConfigureAwait(false);
+                if (!exists) return (null, true);
+                podName = resolvedPod!;
+            }
+
+            var wrappedExportCmd = $"cd {CloudSandboxHelpers.ShellQuote(workdir)} && {exportCmd}";
+            SandboxExecResult res;
+            try
+            {
+                res = await ExecInPodAsync(ns, podName, ["sh", "-c", wrappedExportCmd], 60, ct).ConfigureAwait(false);
+            }
+            catch (SandboxException)
+            {
+                var (exists, resolvedPod) = await TryResolveClaimPodAsync().ConfigureAwait(false);
+                if (!exists) return (null, true);
+                if (!string.IsNullOrWhiteSpace(resolvedPod) && !string.Equals(resolvedPod, podName, StringComparison.Ordinal))
+                    res = await ExecInPodAsync(ns, resolvedPod, ["sh", "-c", wrappedExportCmd], 60, ct).ConfigureAwait(false);
+                else
+                    throw;
+            }
+            if (res.TimedOut || res.ExitCode != 0)
+                throw new SandboxException(SandboxErrorCode.ProviderError, $"Export failed: {res.Stderr}");
+            tar = Convert.FromBase64String(res.Stdout.Trim());
+        }
+
+        var archiveScope = SandboxConventions.ArchiveScope(lease.AgentName, _ctx.OrgScope);
+        var stored = await _ctx.FileStore.PutBytesAsync(archiveScope, tar, "application/gzip", $"{SandboxConventions.SafeToken(lease.ThreadKey)}.tar.gz", ct).ConfigureAwait(false);
+        var updated = lease with
+        {
+            State = "snapshotted",
+            SnapshotId = stored.Id,
+            WorkspaceArchiveFileId = stored.Id,
+            WorkspaceArchiveScope = archiveScope,
+            LastActiveUtc = DateTimeOffset.UtcNow
+        };
+        await _ctx.LeaseStore.SaveAsync(updated, ct).ConfigureAwait(false);
+        return (updated, false);
     }
 
     private static bool IsLiveClaimState(string? state)

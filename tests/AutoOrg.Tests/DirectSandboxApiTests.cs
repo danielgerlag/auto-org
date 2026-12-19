@@ -976,7 +976,7 @@ public sealed class DirectSandboxApiTests
             Assert.Equal(1, await replica1.ReapIdleAsync());
             Assert.Contains(activeAcq.Lease.Metadata!["claimName"], deletedClaims);
 
-            // 5. With FileStore + snapshot_on_idle: missing local handle retains claim; active handle snapshots -> archives -> hydrates on next acquire
+            // 5. With FileStore + snapshot_on_idle: a surviving/replacement replica without a local handle snapshots -> archives -> deletes claim, and next acquire hydrates
             var fileStore = new InMemoryFileStore();
             var snapThreads = new InMemoryAgentThreadStore();
             await using var snapReplica1 = AgentSandboxManager.TryCreate(binding, tmp, snapThreads, fileStore, "snap-1")!;
@@ -984,14 +984,10 @@ public sealed class DirectSandboxApiTests
             var snapAcq = await snapReplica1.AcquireAsync("K8sCoder", "t-snap", profile);
             await snapReplica1.LeaseStore.SaveAsync(snapAcq.Lease with { LastActiveUtc = oldTime });
 
-            // Replica 2 has no local sandbox handle, so snapshot_on_idle retains the claim instead of destroying unarchived state
-            Assert.Equal(0, await snapReplica2.ReapIdleAsync());
-            Assert.DoesNotContain(snapAcq.Lease.Metadata!["claimName"], deletedClaims);
-
-            // Replica 1 has the active handle: snapshots to FileStore, deletes claim, and marks state archived
-            Assert.Equal(1, await snapReplica1.ReapIdleAsync());
+            // Replica 2 has no local sandbox handle (simulating snap-1 crash/replacement): it snapshots via pod exec, deletes claim, and marks state archived
+            Assert.Equal(1, await snapReplica2.ReapIdleAsync());
             Assert.Contains(snapAcq.Lease.Metadata!["claimName"], deletedClaims);
-            var archivedLease = await snapReplica1.LeaseStore.LoadAsync("K8sCoder", "t-snap");
+            var archivedLease = await snapReplica2.LeaseStore.LoadAsync("K8sCoder", "t-snap");
             Assert.NotNull(archivedLease);
             Assert.Equal("archived", archivedLease!.State);
             Assert.False(string.IsNullOrWhiteSpace(archivedLease.WorkspaceArchiveFileId));
@@ -1009,12 +1005,117 @@ public sealed class DirectSandboxApiTests
             await snapReplica2.LeaseStore.SaveAsync(snapLease with { LastActiveUtc = oldTime });
             Assert.Equal(1, await snapReplica2.ReapIdleAsync());
             Assert.Equal("archived", (await snapReplica2.LeaseStore.LoadAsync("K8sCoder", "t-snap"))!.State);
+
+            // If an orphaned lease's SandboxClaim is already gone (404), a replacement replica marks it terminated instead of deferring forever
+            var orphanAcq = await snapReplica1.AcquireAsync("K8sCoder", "t-orphan", profile);
+            claims.TryRemove(orphanAcq.Lease.Metadata!["claimName"], out _);
+            await snapReplica1.LeaseStore.SaveAsync(orphanAcq.Lease with { LastActiveUtc = oldTime, Metadata = new Dictionary<string, string>(orphanAcq.Lease.Metadata) { ["podName"] = "" } });
+            Assert.Equal(1, await snapReplica2.ReapIdleAsync());
+            Assert.Equal("terminated", (await snapReplica2.LeaseStore.LoadAsync("K8sCoder", "t-orphan"))!.State);
         }
         finally
         {
             await app.StopAsync();
             await app.DisposeAsync();
             if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task KubernetesAgentSandboxProvider_FailedOrCancelledAcquisition_CleansUpOnlyNewlyCreatedClaims()
+    {
+        var claims = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+        var deletedClaims = new ConcurrentBag<string>();
+        var firstPoll = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelClaim = SandboxConventions.ComputeSandboxId("k8s_agent_sandbox", "K8sCoder", "t-cancel").ToLowerInvariant();
+
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        var app = builder.Build();
+
+        app.MapGet("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims/{name}", (string name) =>
+        {
+            if (!claims.ContainsKey(name))
+                return Results.NotFound(new { message = "not found" });
+            if (string.Equals(name, cancelClaim, StringComparison.Ordinal))
+                firstPoll.TrySetResult();
+            return Results.Json(new
+            {
+                apiVersion = "extensions.agents.x-k8s.io/v1beta1",
+                kind = "SandboxClaim",
+                metadata = new { name, @namespace = "sbx-ns" },
+                status = new
+                {
+                    conditions = new[] { new { type = "Ready", status = "False", reason = "DependenciesNotReady", message = "Too many pods" } }
+                }
+            });
+        });
+
+        app.MapPost("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var name = doc.RootElement.GetProperty("metadata").GetProperty("name").GetString()!;
+            claims[name] = true;
+            return Results.Json(new { metadata = new { name } }, statusCode: 201);
+        });
+
+        app.MapPatch("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims/{name}", (string name) =>
+            Results.Json(new { metadata = new { name } }));
+
+        app.MapDelete("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims/{name}", (string name) =>
+        {
+            claims.TryRemove(name, out _);
+            deletedClaims.Add(name);
+            return Results.Json(new { status = "Success" });
+        });
+
+        await app.StartAsync();
+        var serverUrl = app.Urls.First();
+        try
+        {
+            var profile = new SandboxProfileEntry("k8s-dev", Egress: "allow_all");
+            var binding = new SandboxBindingEntry(
+                Backend: "k8s_agent_sandbox",
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["k8s-dev"] = profile },
+                Options: new Dictionary<string, string>
+                {
+                    ["namespace"] = "sbx-ns",
+                    ["template"] = "warm-tpl",
+                    ["wait_timeout_sec"] = "1",
+                    ["kube_api_server"] = serverUrl,
+                    ["kube_token"] = "k8s-test-token"
+                });
+
+            await using var mgr = AgentSandboxManager.TryCreate(binding, null, new InMemoryAgentThreadStore(), null, "k8s-cleanup")!;
+
+            // 1. Timed-out newly created claim is cleaned up automatically and leaves no untracked claim or lease
+            var timeoutClaim = SandboxConventions.ComputeSandboxId("k8s_agent_sandbox", "K8sCoder", "t-timeout").ToLowerInvariant();
+            var timeoutEx = await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("K8sCoder", "t-timeout", profile));
+            Assert.Contains("DependenciesNotReady", timeoutEx.Message, StringComparison.Ordinal);
+            Assert.Contains(timeoutClaim, deletedClaims);
+            Assert.False(claims.ContainsKey(timeoutClaim));
+            Assert.Null(await mgr.LeaseStore.LoadAsync("K8sCoder", "t-timeout"));
+
+            // 2. Cancelled newly created claim is cleaned up using a fresh cleanup token
+            using var cts = new CancellationTokenSource();
+            var cancelTask = mgr.AcquireAsync("K8sCoder", "t-cancel", profile, cts.Token);
+            await firstPoll.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cts.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => cancelTask);
+            Assert.Contains(cancelClaim, deletedClaims);
+            Assert.False(claims.ContainsKey(cancelClaim));
+
+            // 3. Pre-existing / adopted claim is NOT deleted when readiness polling times out
+            var adoptedClaim = SandboxConventions.ComputeSandboxId("k8s_agent_sandbox", "K8sCoder", "t-adopted").ToLowerInvariant();
+            claims[adoptedClaim] = true;
+            await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("K8sCoder", "t-adopted", profile));
+            Assert.DoesNotContain(adoptedClaim, deletedClaims);
+            Assert.True(claims.ContainsKey(adoptedClaim));
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
         }
     }
 

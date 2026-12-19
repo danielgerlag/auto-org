@@ -2,7 +2,7 @@
 #
 # Prerequisites:
 #   1. A Kubernetes cluster with `kubernetes-sigs/agent-sandbox` CRDs & controller installed
-#   2. Apply the SandboxTemplate:
+#   2. Apply the SandboxTemplate and required v1beta1 SandboxWarmPool:
 #        kubectl apply -f examples/GitHubSoftwareFactory/k8s/sandbox-template.yaml
 #   3. Run with `aorg viz` (Mission Control at http://127.0.0.1:5186/mission):
 #        dotnet build examples/GitHubSoftwareFactory/maf/GitHubSoftwareFactory.csproj

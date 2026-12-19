@@ -747,7 +747,7 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
         assert r1.reap_idle() == 1
         assert active_lease.metadata["claimName"] in deleted_claims
 
-        # With FileStore + snapshot_on_idle: missing local handle retains claim; active handle archives & next acquire hydrates
+        # With FileStore + snapshot_on_idle: surviving/replacement replica without a local handle snapshots, archives, deletes claim, and next acquire hydrates
         from autoorg_core.file_store import InMemoryFileStore
 
         fs = InMemoryFileStore()
@@ -758,12 +758,10 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
             _, snap_lease, _, _ = sr1.acquire("K8sCoder", "t-snap", "k8s-dev", profile)
             snap_lease.last_active_utc = old_iso
             sr1.lease_store.save(snap_lease)
-            assert sr2.reap_idle() == 0
-            assert snap_lease.metadata["claimName"] not in deleted_claims
-
-            assert sr1.reap_idle() == 1
+            # sr2 has no local sandbox handle (simulating sr1 crash/replacement): snapshots via pod exec, deletes claim, and marks state archived
+            assert sr2.reap_idle() == 1
             assert snap_lease.metadata["claimName"] in deleted_claims
-            archived = sr1.lease_store.load("K8sCoder", "t-snap")
+            archived = sr2.lease_store.load("K8sCoder", "t-snap")
             assert archived is not None and archived.state == "archived" and archived.workspace_archive_file_id
 
             re_sbx, _, _, hydrated = sr2.acquire("K8sCoder", "t-snap", "k8s-dev", profile)
@@ -779,6 +777,15 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
             sr2.lease_store.save(cp_lease)
             assert sr2.reap_idle() == 1
             assert sr2.lease_store.load("K8sCoder", "t-snap").state == "archived"
+
+            # Orphaned lease whose SandboxClaim is already 404 is marked terminated instead of deferring forever
+            _, orphan_lease, _, _ = sr1.acquire("K8sCoder", "t-orphan", "k8s-dev", profile)
+            claims.pop(orphan_lease.metadata["claimName"], None)
+            orphan_lease.last_active_utc = old_iso
+            orphan_lease.metadata["podName"] = ""
+            sr1.lease_store.save(orphan_lease)
+            assert sr2.reap_idle() == 1
+            assert sr2.lease_store.load("K8sCoder", "t-orphan").state == "terminated"
         finally:
             sr1.close()
             sr2.close()
@@ -786,6 +793,119 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
         r1.close()
         r2.close()
         r3.close()
+        stop_ev.set()
+        srv.close()
+        t.join(timeout=2)
+
+
+def test_k8s_agent_sandbox_failed_acquisition_cleans_up_only_newly_created_claims() -> None:
+    pytest.importorskip("kubernetes")
+    from autoorg_core.sandbox import compute_sandbox_id
+
+    claims: dict[str, bool] = {}
+    deleted_claims: list[str] = []
+    stop_ev = threading.Event()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(32)
+    srv.settimeout(0.2)
+
+    def _send_json(conn: socket.socket, status: int, obj: object) -> None:
+        raw = json.dumps(obj).encode("utf-8")
+        conn.sendall(
+            f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii")
+            + raw
+        )
+
+    def _handle(conn: socket.socket) -> None:
+        with conn:
+            try:
+                method, target, _hdrs, body, _leftover = _read_raw_http_request(conn)
+            except EOFError:
+                return
+            path = urlparse(target).path
+            claim_prefix = "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims"
+            if method == "GET" and path.startswith(claim_prefix + "/"):
+                name = unquote(path[len(claim_prefix) + 1 :])
+                if name not in claims:
+                    _send_json(conn, 404, {"message": "not found"})
+                    return
+                _send_json(
+                    conn,
+                    200,
+                    {
+                        "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
+                        "kind": "SandboxClaim",
+                        "metadata": {"name": name, "namespace": "sbx-ns"},
+                        "status": {
+                            "conditions": [
+                                {"type": "Ready", "status": "False", "reason": "DependenciesNotReady", "message": "Too many pods"}
+                            ]
+                        },
+                    },
+                )
+            elif method == "POST" and path == claim_prefix:
+                obj = json.loads(body.decode("utf-8"))
+                name = obj["metadata"]["name"]
+                claims[name] = True
+                _send_json(conn, 201, {"metadata": {"name": name}})
+            elif method == "PATCH" and path.startswith(claim_prefix + "/"):
+                name = unquote(path[len(claim_prefix) + 1 :])
+                _send_json(conn, 200, {"metadata": {"name": name}})
+            elif method == "DELETE" and path.startswith(claim_prefix + "/"):
+                name = unquote(path[len(claim_prefix) + 1 :])
+                claims.pop(name, None)
+                deleted_claims.append(name)
+                _send_json(conn, 200, {"status": "Success"})
+            else:
+                _send_json(conn, 404, {"message": f"unhandled {method} {path}"})
+
+    def _serve() -> None:
+        while not stop_ev.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+
+    profile = {"egress": "allow_all"}
+    cfg = {
+        "backend": "k8s_agent_sandbox",
+        "namespace": "sbx-ns",
+        "template": "warm-tpl",
+        "wait_timeout_sec": 1,
+        "kube_api_server": f"http://127.0.0.1:{port}",
+        "kube_token": "py-k8s-token",
+        "profiles": {"k8s-dev": profile},
+    }
+    mgr = AgentSandboxManager(cfg, base_dir=None, threads=InMemoryThreadStore(), file_store=None, host_node="py-cleanup")
+    try:
+        # 1. Newly created claim that times out is cleaned up automatically and leaves no untracked claim or lease
+        timeout_claim = compute_sandbox_id("k8s_agent_sandbox", "K8sCoder", "t-timeout").lower()
+        with pytest.raises(SandboxError) as exc_to:
+            mgr.acquire("K8sCoder", "t-timeout", "k8s-dev", profile)
+        assert "DependenciesNotReady" in str(exc_to.value)
+        assert timeout_claim in deleted_claims
+        assert timeout_claim not in claims
+        assert mgr.lease_store.load("K8sCoder", "t-timeout") is None
+
+        # 2. Pre-existing / adopted claim is NOT deleted when readiness polling times out
+        adopted_claim = compute_sandbox_id("k8s_agent_sandbox", "K8sCoder", "t-adopted").lower()
+        claims[adopted_claim] = True
+        with pytest.raises(SandboxError):
+            mgr.acquire("K8sCoder", "t-adopted", "k8s-dev", profile)
+        assert adopted_claim not in deleted_claims
+        assert adopted_claim in claims
+    finally:
+        mgr.close()
         stop_ev.set()
         srv.close()
         t.join(timeout=2)
