@@ -40,7 +40,7 @@ public static class AorgCliRunner
         ["skill"] = "aorg skill add <github:...|https://...> [--dir <org-dir>] [--name <SkillName>]\n  Fetch and pin a single remote skill into `aorg.lock` and print its `.aorg` snippet.",
         ["mcp"] = McpImportCommand.Usage,
         ["contracts"] = "aorg contracts <spec.aorg> --lang <csharp|python> [-o <output-file>]\n  Project Plane 2 zero-logic DTOs and typed tool/extern interfaces.",
-        ["diff"] = "aorg diff <old.aorg> <new.aorg>\n  Compare contract_sha256 & law_sha256 to classify safe hot-swap vs breaking contract redeploy.",
+        ["diff"] = DiffImpactCommand.Usage,
         ["conformance"] = "aorg conformance <spec.aorg> -o <vectors.json>\n  Export golden .NET OrgStepKernel conformance vectors for cross-language runtime parity.",
         ["replay"] = "aorg replay <bundle.orgir.json> <trace.json>\n  Deterministically replay recorded envelopes through OrgStepKernel and verify invariants.\naorg replay <scenario.replay.json>\n  Replay a model-checker counterexample (from `aorg verify --emit-test`) against the runtime with scripted agents.\n  Exit code 1 when the violation reproduces, 2 when the replay is inconclusive.",
         ["curate"] = "aorg curate <spec.aorg> [--bindings <aorg.dev.toml>] [--store <MemName>] [--list | --approve <idx|all> | --reject <idx|all>]\n  Inspect quarantine-staged memory proposals and promote or reject entries.",
@@ -128,7 +128,7 @@ public static class AorgCliRunner
                 "skill" => await CmdSkillAsync(rest, stdout, stderr, ct),
                 "mcp" => await McpImportCommand.RunAsync(rest, stdout, stderr, ct),
                 "contracts" => await CmdContractsAsync(rest, stdout, stderr),
-                "diff" => await CmdDiffAsync(rest, stdout, stderr),
+                "diff" => await CmdDiffAsync(rest, stdout, stderr, theme, jsonFlag),
                 "conformance" => await CmdConformanceAsync(rest, stdout, stderr),
                 "replay" => await CmdReplayAsync(rest, stdout, stderr),
                 "curate" => await CmdCurateAsync(rest, stdout, stderr),
@@ -213,8 +213,9 @@ public static class AorgCliRunner
         w.WriteLine("      Sign a verifier soundness advisory list.");
         w.WriteLine(Cmd("contracts", "<spec.aorg> --lang <csharp|python> [-o <output-file>]"));
         w.WriteLine("      Project Plane 2 zero-logic DTOs and typed tool/extern interfaces.");
-        w.WriteLine(Cmd("diff", "<old.aorg> <new.aorg>"));
+        w.WriteLine(Cmd("diff", "<old.aorg> <new.aorg> [--impact [--trace] [--markdown <file>] [--fail-on confirmed|review]]"));
         w.WriteLine("      Compare contract_sha256 & law_sha256 (safe hot-swap vs breaking contract redeploy).");
+        w.WriteLine("      --impact re-checks the old guarantees on the new org and reports what becomes possible.");
         w.WriteLine();
         w.WriteLine(t.Bold("Run & Inspect"));
         w.WriteLine(Cmd("run", "<spec.aorg> [--bindings <toml>] [--tools-assembly <dll>] [--mock-tools] [--auto-approve]"));
@@ -1038,9 +1039,16 @@ public static class AorgCliRunner
         return 0;
     }
 
-    private static async Task<int> CmdDiffAsync(string[] args, TextWriter stdout, TextWriter stderr)
+    private static async Task<int> CmdDiffAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme theme, bool json)
     {
-        if (args.Length < 2) { stderr.WriteLine("Usage: aorg diff <old.aorg> <new.aorg>"); return 1; }
+        if (args.Length < 2) { stderr.WriteLine("Usage: aorg diff <old.aorg> <new.aorg> [--impact]"); return 1; }
+        bool impact = args.Contains("--impact");
+        var failOn = GetOption(args, "--fail-on");
+        if (impact && failOn is not (null or "confirmed" or "review"))
+        {
+            stderr.WriteLine("--fail-on must be `confirmed` or `review`.");
+            return 1;
+        }
         var oldSrc = await File.ReadAllTextAsync(args[0]);
         var newSrc = await File.ReadAllTextAsync(args[1]);
         var oldSpec = AorgParser.ParseFile(args[0]);
@@ -1050,10 +1058,46 @@ public static class AorgCliRunner
         var newB = OrgBundle.Build(newSpec, newSrc, ok);
 
         var cls = StateMigrator.ClassifyUpgrade(oldSpec, newSpec);
-        stdout.WriteLine($"Old: {oldSpec.Name} v{oldSpec.Version} | contract={oldB.ContractSha256[..12]} | law={oldB.LawSha256[..12]}");
-        stdout.WriteLine($"New: {newSpec.Name} v{newSpec.Version} | contract={newB.ContractSha256[..12]} | law={newB.LawSha256[..12]}");
-        stdout.WriteLine($"Status: {cls.Classification} ({cls.Detail})");
-        return 0;
+        if (!(impact && json))
+        {
+            stdout.WriteLine($"Old: {oldSpec.Name} v{oldSpec.Version} | contract={oldB.ContractSha256[..12]} | law={oldB.LawSha256[..12]}");
+            stdout.WriteLine($"New: {newSpec.Name} v{newSpec.Version} | contract={newB.ContractSha256[..12]} | law={newB.LawSha256[..12]}");
+            stdout.WriteLine($"Status: {cls.Classification} ({cls.Detail})");
+        }
+        if (!impact) return 0;
+
+        var oldLabel = GetOption(args, "--old-label") ?? args[0];
+        var newLabel = GetOption(args, "--new-label") ?? args[1];
+        int maxStates = int.TryParse(GetOption(args, "--max-states"), out var ms) && ms > 0 ? ms : 200_000;
+        var report = PolicyImpactAnalyzer.Analyze(oldSpec, newSpec, new PolicyImpactOptions
+        {
+            MaxStates = maxStates,
+            BaselinePath = args[0],
+            CandidatePath = args[1],
+            BaselineLabel = oldLabel,
+            CandidateLabel = newLabel
+        });
+        if (json) stdout.WriteLine(DiffImpactCommand.ToJson(report));
+        else DiffImpactCommand.RenderText(stdout, theme, report, args.Contains("--trace"));
+        if (GetOption(args, "--json-out") is { } jsonOut)
+            await WriteOutputAsync(jsonOut, DiffImpactCommand.ToJson(report));
+        if (GetOption(args, "--markdown") is { } markdownOut)
+            await WriteOutputAsync(markdownOut, DiffImpactCommand.RenderMarkdown(report, oldLabel, newLabel));
+
+        bool fail = failOn switch
+        {
+            "confirmed" => report.Verdict == ImpactVerdicts.BehaviorChanged,
+            "review" => report.Verdict != ImpactVerdicts.NoChangeFound,
+            _ => false
+        };
+        return fail ? 1 : 0;
+
+        static async Task WriteOutputAsync(string path, string content)
+        {
+            var dir = Path.GetDirectoryName(Path.GetFullPath(path));
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            await File.WriteAllTextAsync(path, content);
+        }
     }
 
     private static Task<int> CmdSimulateAsync(string[] args, TextWriter stdout, TextWriter stderr)

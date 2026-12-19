@@ -63,7 +63,7 @@ Use `aorg ui [--connect <origin>]... [--config fleet.json] [--port 5180]` for a 
 | `aorg skill add <github:...\|https://...> [--dir <dir>] [--name <SkillName>]` | Fetches and pins a remote skill into `aorg.lock` and prints its `.aorg` declaration snippet. |
 | `aorg mcp import (--url <url> \| --cmd <cmd> \| --stdio "<cmd>" \| --bindings <toml> --tool <Name> \| --mcp-json <json> [--server <name>] \| -- <cmd> <args...>) [--name <Name>] [--snippet] [--single] [--effect <class>] [-o <file.aorg>] [--emit-bindings <file.toml>] [--json]` | Introspects any stdio or Streamable HTTP MCP server via JSON-RPC `tools/list` (with pagination) and generates an importable `.aorg` `lib` (or bare `--snippet` `tool` blocks) plus matching `[tools.<Name>]` TOML bindings (including `map.*` entries for sanitized op names). Splits tools by MCP `annotations` (`readOnlyHint` → `<Name>Read`, `destructiveHint` → `<Name>Irreversible`, otherwise `<Name>Mutate`) when annotations differ, unless `--single` or `--effect` is passed. |
 | `aorg contracts <spec.aorg> --lang csharp\|python [-o <file>]` | Generates zero-logic typed message DTOs, enums, name constants, and tool interfaces (`I*Tool` in C# or `Protocol` in Python). |
-| `aorg diff <old.aorg> <new.aorg>` | Compares `contract_sha256`, `law_sha256`, and actor state schemas to classify an upgrade as `NO_SEMANTIC_CHANGE`, `HOT_SWAP_SAFE`, `MIGRATION_SAFE`, or `REDEPLOY_REQUIRED`. |
+| `aorg diff <old.aorg> <new.aorg> [--impact [--trace] [--json] [--json-out <file>] [--markdown <file>] [--max-states N] [--fail-on confirmed\|review] [--old-label <name>] [--new-label <name>]]` | Compares `contract_sha256`, `law_sha256`, and actor state schemas to classify an upgrade as `NO_SEMANTIC_CHANGE`, `HOT_SWAP_SAFE`, `MIGRATION_SAFE`, or `REDEPLOY_REQUIRED`. `--impact` adds a [behavioral policy diff](#behavioral-policy-diffs): the old version's guarantees are re-checked against the new org, and new permissions, lost approval gates, routing changes and reduced proof scope are reported. |
 | `aorg conformance <spec.aorg> -o <vectors.json>` | Exports golden deterministic step-kernel execution vectors for cross-language runtime parity tests. |
 | `aorg replay <bundle.orgir.json> <trace.json\|trace.jsonl>` | Deterministically replays recorded execution traces (including pre-commit judge/tool results) to verify invariants and deduplication offline. |
 | `aorg replay <scenario.replay.json>` | Replays a model-checker counterexample written by `aorg verify --emit-test` against the real `OrgFabricEngine` with scripted agents, tools, judges, and approvals, and prints whether the violation reproduces plus a step-by-step log. Exits `1` when it reproduces, `2` when the replay is inconclusive, `0` otherwise. |
@@ -87,6 +87,47 @@ Use `aorg ui [--connect <origin>]... [--config fleet.json] [--port 5180]` for a 
 
 `aorg deploy aws` uses the AWS SDK for .NET credential chain (`--profile`, `--region`, or the environment). `aorg deploy azure` uses `Azure.Identity.DefaultAzureCredential` (`az login`, Managed Identity, or service principal env vars). `aorg deploy gcp` uses Google application default credentials (`gcloud auth application-default login` or `GOOGLE_APPLICATION_CREDENTIALS`) and a local `terraform`. All three mask secret parameters as `***` and require an explicit client IPv4 CIDR (`--allowed-cidr`) because `admin_api_key` does not authenticate `POST /v1/ingress`. `aorg deploy kubernetes` uses your kubeconfig and keeps the service `ClusterIP` unless you add an Ingress or a LoadBalancer, which needs `--allowed-cidr`. Hosting details are in [Deploying to AWS](./deploy-aws.md), [Deploying to Azure](./deploy-azure.md), [Deploying to Google Cloud](./deploy-gcp.md), and [Deploying to Kubernetes](./deploy-kubernetes.md).
 
+### Behavioral policy diffs
+
+Both versions of an org can pass `aorg verify` while the new one allows something the old one forbade: a pull request can relax a threshold and rewrite the matching invariant in the same edit. `aorg diff <old.aorg> <new.aorg> --impact` keeps the old version's guarantees, taken from the old file, and checks them against the new org with the same model checker as `aorg verify`. The legacy classification is printed first and is unchanged.
+
+```bash
+aorg diff desk-main.aorg desk.aorg --impact
+# Status: HOT_SWAP_SAFE (...)
+# Behavioral impact: BEHAVIOR_CHANGED (confirmed=2, potential=2, unsupported=0, bounded=2)
+#   CONFIRMED SupportGuarantees.RefundRequiresApproval [effect] (desk-main.aorg:161)
+#       baseline: PaymentApi.issue_refund from RefundGateActor: (amount_usd > 100) implies approved_by(Manager, ...)
+#       candidate now declares: PaymentApi.issue_refund from RefundGateActor: (amount_usd > 500) implies approved_by(Manager, ...)
+#       Step 3: [Agent:SupportAgent] nondet emit DraftResolution(..., refund_usd=101) -> RefundGateActor (desk.aorg:67)
+#       Step 4: [RefundGateActor[T1]] on DraftResolution from SupportAgent [effect violation RefundRequiresApproval ...] (desk.aorg:107)
+#   POTENTIAL   [routing] Decision `RefundTier` row 2 changed: `usd <= 100 => "AutoPay"` -> `usd <= 500 => "AutoPay"`
+```
+
+Every result has one of four statuses, and anything that could not be compared is reported rather than passed:
+
+| Status | Meaning |
+| --- | --- |
+| `confirmed` | The old version held the guarantee and the new one violates it. A counterexample trace links each step to its `.aorg` source line (`--trace` adds the guards and state changes of every step). |
+| `potential` | A structural change that widens what can happen, without a confirming trace: a withdrawn or rewritten guarantee that still holds only because nothing exercises the difference, a claim that became vacuous, an agent that gained a tool, memory permission, message route or higher limit, a removed `policy` rule, a new sender accepted by an actor, an irreversible tool no longer declared irreversible, a removed or weakened approval (`assign`, `escalate`, approval declaration, role or prompt), a changed decision row, and narrowed bounds, removed inputs, lost coverage or newly unprotected irreversible operations. |
+| `bounded` | The old guarantee still holds on the new org within the old verify block's finite bounds. This is bounded evidence, not an unbounded proof. |
+| `unsupported` | The comparison could not be made: the guarantee no longer binds to the new spec (for example a renamed actor or field), the old version did not establish it either, the state budget ran out (raise `--max-states`), or the claim needs induction (`conservation` and `same key` claims; use `aorg prove`). |
+
+The verdict is `BEHAVIOR_CHANGED` when anything is confirmed, `REVIEW_REQUIRED` when anything is potential or unsupported, and `NO_BEHAVIOR_CHANGE_FOUND` otherwise. The command exits 0 unless `--fail-on confirmed` (fail on confirmed changes) or `--fail-on review` (fail on anything but `NO_BEHAVIOR_CHANGE_FOUND`) is passed. `--json` prints the structured report instead of text; `--json-out` and `--markdown` write it, the Markdown as a pull-request summary in which every name and expression from the specs is escaped. `--old-label` and `--new-label` set the file names shown in output.
+
+In GitHub Actions, set `impact-base-ref` on `danielgerlag/auto-org/actions/verify-dashboard` (with `fetch-depth: 0` on checkout) to run `--impact` on every modified or renamed `.aorg` file under `paths` and append the results to the job summary:
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0
+- uses: danielgerlag/auto-org/actions/verify-dashboard@main
+  with:
+    paths: specs
+    impact-base-ref: ${{ github.event.pull_request.base.sha }}
+    impact-fail-on: never   # or confirmed / review
+```
+
+The base commit is checked out in a temporary worktree so relative imports resolve. Deleted specs and specs that could not be compared are listed in the summary. The action writes `impact/summary.md` and one JSON report per spec to the dashboard directory, and exposes `impact-summary-file` and `impact-verdict` outputs.
 ### Assurance policies
 
 `verify` and `build` enforce an org's [assurance declaration](/verification/certificates-and-trust#assurance-policies) without extra flags. `verify-bundle` checks it on the accepted signature or fresh re-verification, even with `--policy dev` or `--policy unsafe`. For an assured org, use `mutate` rather than `verify --mutate` for filtered diagnostics.

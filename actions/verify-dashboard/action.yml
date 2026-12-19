@@ -65,6 +65,18 @@ inputs:
     description: 'Optional command or path to an existing aorg executable (e.g. "dotnet run --no-build --project src/core/AutoOrg.Cli --")'
     required: false
     default: ''
+  impact-base-ref:
+    description: 'Git commit to compare changed .aorg specs against (e.g. github.event.pull_request.base.sha). When set, runs `aorg diff --impact` on every modified or renamed spec under `paths` and appends a behavioral policy diff to the summary. Requires the commit in the local clone (checkout with fetch-depth: 0).'
+    required: false
+    default: ''
+  impact-fail-on:
+    description: 'Fail the behavioral policy diff on "confirmed" behavior changes, on anything needing "review" (including specs that could not be compared), or "never" (default)'
+    required: false
+    default: 'never'
+  impact-max-states:
+    description: 'State budget for re-checking each baseline verify block against the candidate'
+    required: false
+    default: '200000'
 
 outputs:
   dashboard-dir:
@@ -82,6 +94,12 @@ outputs:
   passed:
     description: '"true" if the verification gate passed, otherwise "false"'
     value: ${{ steps.run.outputs.passed }}
+  impact-summary-file:
+    description: 'Path to the behavioral policy diff Markdown (empty unless impact-base-ref is set)'
+    value: ${{ steps.impact.outputs.summary-file }}
+  impact-verdict:
+    description: 'Worst behavioral policy diff verdict across changed specs (BEHAVIOR_CHANGED, REVIEW_REQUIRED, NO_BEHAVIOR_CHANGE_FOUND or NO_CHANGED_SPECS)'
+    value: ${{ steps.impact.outputs.verdict }}
 
 runs:
   using: 'composite'
@@ -208,6 +226,127 @@ runs:
           echo "passed=false" >> "$GITHUB_OUTPUT"
         fi
         exit "$RC"
+
+    - name: Behavioral policy diff (aorg diff --impact)
+      id: impact
+      if: always() && inputs.impact-base-ref != ''
+      shell: bash
+      env:
+        AORG_CMD: ${{ steps.resolve.outputs.cmd }}
+        IMPACT_BASE: ${{ inputs.impact-base-ref }}
+        IMPACT_FAIL_ON: ${{ inputs.impact-fail-on }}
+        IMPACT_MAX_STATES: ${{ inputs.impact-max-states }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_EXCLUDE: ${{ inputs.exclude }}
+        INPUT_DASHBOARD_DIR: ${{ inputs.dashboard-dir }}
+        INPUT_WRITE_SUMMARY: ${{ inputs.write-summary }}
+      run: |
+        set -uo pipefail
+        # File names and spec contents come from the pull request: they are only ever passed as quoted arguments,
+        # names with control characters are skipped, and workflow commands are disabled while aorg prints.
+        OUT_DIR="${INPUT_DASHBOARD_DIR}/impact"
+        SUMMARY="${OUT_DIR}/summary.md"
+        mkdir -p "$OUT_DIR"
+        echo "summary-file=$SUMMARY" >> "$GITHUB_OUTPUT"
+        case "$IMPACT_FAIL_ON" in never|confirmed|review) ;; *) echo "::error::impact-fail-on must be never, confirmed or review"; exit 1 ;; esac
+        if ! [[ "$IMPACT_MAX_STATES" =~ ^[0-9]+$ ]]; then echo "::error::impact-max-states must be an integer"; exit 1; fi
+
+        if ! BASE_SHA=$(git rev-parse --verify --quiet "${IMPACT_BASE}^{commit}"); then
+          git fetch --no-tags --quiet origin "$IMPACT_BASE" 2>/dev/null || true
+          if ! BASE_SHA=$(git rev-parse --verify --quiet "${IMPACT_BASE}^{commit}"); then
+            echo "::error::impact-base-ref commit is not available; check out with fetch-depth: 0"
+            exit 1
+          fi
+        fi
+        BASE_SHORT="${BASE_SHA:0:12}"
+        BASE_TREE="$(mktemp -d "${RUNNER_TEMP:-/tmp}/aorg-base.XXXXXX")/tree"
+        git worktree add --detach --quiet "$BASE_TREE" "$BASE_SHA"
+        trap 'git worktree remove --force "$BASE_TREE" >/dev/null 2>&1 || true' EXIT
+
+        read -r -a PATH_LIST <<< "$INPUT_PATHS"
+        [ "${#PATH_LIST[@]}" -eq 0 ] && PATH_LIST=(.)
+        EXCLUDES=()
+        while IFS= read -r pat; do
+          pat="${pat#"${pat%%[![:space:]]*}"}"
+          pat="${pat%"${pat##*[![:space:]]}"}"
+          [ -n "$pat" ] && EXCLUDES+=("$pat")
+        done <<< "$INPUT_EXCLUDE"
+
+        {
+          echo "## Behavioral policy diff"
+          echo
+          echo "Baseline guarantees from \`${BASE_SHORT}\` re-checked against this change with \`aorg diff --impact\`."
+          echo
+        } > "$SUMMARY"
+
+        esc() { printf '%s' "$1" | LC_ALL=C sed 's/[][`<>|*_\\]//g'; }
+        rank() { case "$1" in BEHAVIOR_CHANGED) echo 3 ;; REVIEW_REQUIRED) echo 2 ;; NO_BEHAVIOR_CHANGE_FOUND) echo 1 ;; *) echo 0 ;; esac; }
+        WORST="NO_CHANGED_SPECS"
+        GATE_FAILED=0
+        COMPARED=0
+        IDX=0
+        STOP_TOKEN="aorg-impact-$RANDOM$RANDOM$RANDOM"
+
+        while IFS= read -r -d '' STATUS; do
+          case "$STATUS" in
+            R*|C*) IFS= read -r -d '' OLD; IFS= read -r -d '' NEW ;;
+            *) IFS= read -r -d '' NEW; OLD="$NEW" ;;
+          esac
+          case "$NEW" in *.aorg) ;; *) continue ;; esac
+          if [[ "$OLD$NEW" == *[[:cntrl:]]* ]]; then
+            echo "- ⚠️ Skipped a spec whose file name contains control characters." >> "$SUMMARY"
+            continue
+          fi
+          SKIP=0
+          for pat in "${EXCLUDES[@]+"${EXCLUDES[@]}"}"; do
+            # shellcheck disable=SC2053
+            [[ "$NEW" == $pat ]] && SKIP=1
+          done
+          [ "$SKIP" -eq 1 ] && continue
+          case "$STATUS" in
+            A*) continue ;;
+            D*)
+              echo "- ⚠️ \`$(esc "$NEW")\` was deleted: none of its baseline guarantees are checked any more." >> "$SUMMARY"
+              [ "$(rank REVIEW_REQUIRED)" -gt "$(rank "$WORST")" ] && WORST=REVIEW_REQUIRED
+              [ "$IMPACT_FAIL_ON" = review ] && GATE_FAILED=1
+              continue ;;
+          esac
+
+          IDX=$((IDX + 1))
+          MD="${OUT_DIR}/${IDX}.md"
+          JSON="${OUT_DIR}/${IDX}.json"
+          ARGS=(diff "$BASE_TREE/$OLD" "./$NEW" --impact --no-color --old-label "$OLD@$BASE_SHORT" --new-label "$NEW"
+                --markdown "$MD" --json-out "$JSON" --max-states "$IMPACT_MAX_STATES")
+          [ "$IMPACT_FAIL_ON" != never ] && ARGS+=(--fail-on "$IMPACT_FAIL_ON")
+          echo "::stop-commands::${STOP_TOKEN}"
+          # shellcheck disable=SC2086
+          $AORG_CMD "${ARGS[@]}" < /dev/null
+          RC=$?
+          echo "::${STOP_TOKEN}::"
+
+          if [ -f "$MD" ]; then
+            COMPARED=$((COMPARED + 1))
+            cat "$MD" >> "$SUMMARY"
+            VERDICT=$(grep -o '"verdict": *"[A-Z_]*"' "$JSON" | head -n1 | sed 's/.*"\([A-Z_]*\)"$/\1/')
+            [ "$(rank "$VERDICT")" -gt "$(rank "$WORST")" ] && WORST="$VERDICT"
+            [ "$RC" -ne 0 ] && GATE_FAILED=1
+          else
+            echo "- ⚠️ \`$(esc "$NEW")\` could not be compared (aorg exited $RC; see the job log)." >> "$SUMMARY"
+            [ "$(rank REVIEW_REQUIRED)" -gt "$(rank "$WORST")" ] && WORST=REVIEW_REQUIRED
+            [ "$IMPACT_FAIL_ON" = review ] && GATE_FAILED=1
+          fi
+        done < <(git diff -z --name-status --find-renames "$BASE_SHA" -- "${PATH_LIST[@]}")
+
+        if [ "$WORST" = NO_CHANGED_SPECS ]; then
+          echo "No modified \`.aorg\` specs." >> "$SUMMARY"
+        fi
+        echo "verdict=$WORST" >> "$GITHUB_OUTPUT"
+        echo "Behavioral policy diff: $WORST ($COMPARED spec(s) compared)"
+
+        if [ "$INPUT_WRITE_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        exit "$GATE_FAILED"
 
     - name: Upload SARIF to GitHub Code Scanning
       if: always() && inputs.upload-sarif == 'true' && steps.run.outputs.sarif-exists == 'true'
