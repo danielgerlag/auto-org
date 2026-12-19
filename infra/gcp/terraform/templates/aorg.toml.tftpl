@@ -50,3 +50,49 @@ provider = "vertex"
 mode = "constrained_token"
 deployment = "${model_id}"
 %{ endif ~}
+%{ if files_bucket_name != "" ~}
+
+[files]
+backend = "gcs"
+bucket = "${files_bucket_name}"
+%{ endif ~}
+%{ if sandbox_backend != "none" ~}
+
+[threads]
+%{ if state_store == "gcs" ~}
+backend = "json_dir"
+path = "/state/threads"
+%{ else ~}
+backend = "postgres"
+connection_string = "Host=$${PG_HOST};Port=5432;Database=$${PG_DATABASE};Username=$${PG_USER};Password=$${PG_PASSWORD};SSL Mode=Require;Trust Server Certificate=true"
+%{ endif ~}
+
+[sandboxes]
+backend = "${sandbox_backend}"
+workspace_archive = "${sandbox_workspace_archive}"
+%{ if sandbox_backend == "local_dir" ~}
+root_dir = "/tmp/aorg-sandboxes"
+%{ endif ~}
+%{ if sandbox_backend == "e2b" || sandbox_backend == "daytona" ~}
+%{ if sandbox_api_url != "" ~}
+api_url = "${sandbox_api_url}"
+%{ endif ~}
+%{ if sandbox_has_api_key ~}
+api_key = "$${SANDBOX_API_KEY}"
+%{ endif ~}
+%{ endif ~}
+%{ if sandbox_backend == "k8s_agent_sandbox" ~}
+%{ if sandbox_api_url != "" ~}
+api_endpoint = "${sandbox_api_url}"
+%{ endif ~}
+%{ if sandbox_k8s_namespace != "" ~}
+namespace = "${sandbox_k8s_namespace}"
+%{ endif ~}
+%{ if sandbox_k8s_template != "" ~}
+template = "${sandbox_k8s_template}"
+%{ endif ~}
+%{ if sandbox_has_api_key ~}
+kube_token = "$${SANDBOX_API_KEY}"
+%{ endif ~}
+%{ endif ~}
+%{ endif ~}

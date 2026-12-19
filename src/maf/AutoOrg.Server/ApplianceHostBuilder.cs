@@ -6,6 +6,7 @@ using System.Text.Json.Nodes;
 using AutoOrg.Core;
 using AutoOrg.Persistence.AzureStorage;
 using AutoOrg.Persistence.Cosmos;
+using AutoOrg.Persistence.Gcs;
 using AutoOrg.Persistence.Postgres;
 using AutoOrg.Persistence.S3;
 using AutoOrg.Runtime;
@@ -72,6 +73,7 @@ public static class ApplianceHostBuilder
             PostgresPersistence.Register();
             AzureStoragePersistence.Register();
             CosmosPersistence.Register();
+            GcsPersistence.Register();
             S3Persistence.Register();
             FoundryModelDriver.Register();
             BedrockModelDriver.Register();

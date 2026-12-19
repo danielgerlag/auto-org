@@ -31,6 +31,7 @@ Core runtimes (`AutoOrg.Runtime.Foundry` and `autoorg-langgraph`) stay lean with
 | Backend family | .NET 10 NuGet package | One-line registration | Python 3.12 extra |
 | :--- | :--- | :--- | :--- |
 | Azure Blob & Table Storage | `AutoOrg.Persistence.AzureStorage` | `AzureStoragePersistence.Register();` | `autoorg-langgraph[azure]` |
+| Google Cloud Storage (`[files]`) | `AutoOrg.Persistence.Gcs` | `GcsPersistence.Register();` | `autoorg-core[gcs]` |
 | Amazon S3 (`[files]`) | `AutoOrg.Persistence.S3` | `S3Persistence.Register();` | `autoorg-core[s3]` |
 | PostgreSQL & `pgvector` | `AutoOrg.Persistence.Postgres` | `PostgresPersistence.Register();` | `autoorg-langgraph[postgres]` |
 | Azure Cosmos DB | `AutoOrg.Persistence.Cosmos` | `CosmosPersistence.Register();` | `autoorg-langgraph[cosmos]` |

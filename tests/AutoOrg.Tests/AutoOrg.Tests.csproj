@@ -35,6 +35,7 @@
     <ProjectReference Include="..\..\src\maf\AutoOrg.Persistence.AzureStorage\AutoOrg.Persistence.AzureStorage.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Persistence.Postgres\AutoOrg.Persistence.Postgres.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Persistence.Cosmos\AutoOrg.Persistence.Cosmos.csproj" />
+    <ProjectReference Include="..\..\src\maf\AutoOrg.Persistence.Gcs\AutoOrg.Persistence.Gcs.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Persistence.S3\AutoOrg.Persistence.S3.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Sandbox.Docker\AutoOrg.Sandbox.Docker.csproj" />
     <ProjectReference Include="..\..\src\maf\AutoOrg.Sandbox.Kubernetes\AutoOrg.Sandbox.Kubernetes.csproj" />

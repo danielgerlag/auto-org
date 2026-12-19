@@ -980,6 +980,117 @@ public class GcpDeployCommandTests
         Assert.Empty(terraform.Commands);
     }
 
+    [Fact]
+    public void ParseAndPlan_SandboxAndFilesFlags_ValidatesAndRedactsSecret()
+    {
+        var parsed = Assert.IsType<GcpDeployParseResult.Ok>(GcpDeploy.Parse(
+            [
+                "gcp",
+                "--allowed-cidr", "198.51.100.1/32",
+                "--files-bucket", "aorg-prod-files",
+                "--sandbox-backend", "k8s_agent_sandbox",
+                "--sandbox-api-url", "https://k8s.example.internal:6443",
+                "--sandbox-api-key", "super-secret-token",
+                "--sandbox-workspace-archive", "filestore",
+                "--sandbox-k8s-namespace", "aorg-sandboxes",
+                "--sandbox-k8s-template", "dotnet-default"
+            ],
+            forceDestroy: false)).Options;
+
+        Assert.DoesNotContain("super-secret-token", parsed.ToString(), StringComparison.Ordinal);
+        Assert.Equal("super-secret-token", parsed.SecretKeys()["sandbox_api_key"]);
+
+        var vars = GcpDeployPlanner.Build(parsed, "p1", "us-central1", previous: null, orgFile: null);
+        Assert.Equal("aorg-prod-files", (string?)vars["files_bucket_name"]);
+        Assert.Equal("k8s_agent_sandbox", (string?)vars["sandbox_backend"]);
+        Assert.Equal("https://k8s.example.internal:6443", (string?)vars["sandbox_api_url"]);
+        Assert.Equal("filestore", (string?)vars["sandbox_workspace_archive"]);
+        Assert.Equal("aorg-sandboxes", (string?)vars["sandbox_k8s_namespace"]);
+        Assert.Equal("dotnet-default", (string?)vars["sandbox_k8s_template"]);
+        Assert.Null(vars["sandbox_api_key"]);
+
+        var formatted = GcpDeployPlanner.Format("auto-org", "p1", "us-central1", "gs://state/auto-org", "embedded", vars, secretSet: false, parsed.SecretKeys().Keys);
+        Assert.Contains("sandbox_api_key=***", formatted, StringComparison.Ordinal);
+        Assert.DoesNotContain("super-secret-token", formatted, StringComparison.Ordinal);
+        Assert.Equal("***", GcpDeployPlanner.Redact("sandbox_api_key", System.Text.Json.Nodes.JsonValue.Create("super-secret-token")));
+
+        var env = GcpDeployRunner.TerraformEnvironment("p1", null, parsed.SecretKeys());
+        Assert.Equal("super-secret-token", env["TF_VAR_sandbox_api_key"]);
+
+        var envWithoutKey = GcpDeployRunner.TerraformEnvironment("p1", null, new Dictionary<string, string>());
+        Assert.Equal("", envWithoutKey["TF_VAR_sandbox_api_key"]);
+    }
+
+    [Fact]
+    public void ParseAndPlan_SandboxAndFilesValidation_RejectsInvalidConfigs()
+    {
+        var varSecret = Assert.IsType<GcpDeployParseResult.Error>(
+            GcpDeploy.Parse(["gcp", "--var", "sandbox_api_key=leak"], forceDestroy: false));
+        Assert.Contains("--sandbox-api-key", varSecret.Message);
+
+        var dockerBackend = Assert.IsType<GcpDeployParseResult.Error>(
+            GcpDeploy.Parse(["gcp", "--sandbox-backend", "docker"], forceDestroy: false));
+        Assert.Contains("--sandbox-backend", dockerBackend.Message);
+
+        var badArchive = Assert.IsType<GcpDeployParseResult.Error>(
+            GcpDeploy.Parse(["gcp", "--sandbox-workspace-archive", "invalid"], forceDestroy: false));
+        Assert.Contains("--sandbox-workspace-archive", badArchive.Message);
+
+        var archiveWithoutBucket = Assert.IsType<GcpDeployParseResult.Ok>(GcpDeploy.Parse(
+            ["gcp", "--allowed-cidr", "198.51.100.1/32", "--sandbox-backend", "e2b", "--sandbox-workspace-archive", "filestore"],
+            forceDestroy: false)).Options;
+        var ex = Assert.Throws<InvalidOperationException>(() =>
+            GcpDeployPlanner.Build(archiveWithoutBucket, "p1", "us-central1", previous: null, orgFile: null));
+        Assert.Contains("files_bucket_name", ex.Message);
+    }
+
+    [Fact]
+    public void EmbeddedTerraformModule_ExposesGcsFilesAndSandboxParameters()
+    {
+        var workDir = Path.Combine(Path.GetTempPath(), $"aorg-gcp-mod-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workDir);
+        try
+        {
+            GcpDeployRunner.WriteModule(moduleDir: null, workDir);
+            var variables = File.ReadAllText(Path.Combine(workDir, "variables.tf"));
+            var main = File.ReadAllText(Path.Combine(workDir, "main.tf"));
+            var config = File.ReadAllText(Path.Combine(workDir, "config.tf"));
+            var secrets = File.ReadAllText(Path.Combine(workDir, "secrets.tf"));
+            var template = File.ReadAllText(Path.Combine(workDir, "templates", "aorg.toml.tftpl"));
+
+            foreach (var name in new[]
+            {
+                "files_bucket_name",
+                "sandbox_backend",
+                "sandbox_api_url",
+                "sandbox_api_key",
+                "sandbox_workspace_archive",
+                "sandbox_k8s_namespace",
+                "sandbox_k8s_template"
+            })
+            {
+                Assert.Contains($"variable \"{name}\"", variables, StringComparison.Ordinal);
+            }
+
+            Assert.Contains("SANDBOX_API_KEY", main, StringComparison.Ordinal);
+            Assert.Contains("sandbox_workspace_archive=filestore requires files_bucket_name", main, StringComparison.Ordinal);
+            Assert.Contains("google_storage_bucket_iam_member\" \"files_writer\"", config, StringComparison.Ordinal);
+            Assert.Contains("google_secret_manager_secret\" \"sandbox_api_key\"", secrets, StringComparison.Ordinal);
+            Assert.Contains("backend = \"gcs\"", template, StringComparison.Ordinal);
+            Assert.Contains("[files]", template, StringComparison.Ordinal);
+            Assert.Contains("[threads]", template, StringComparison.Ordinal);
+            Assert.Contains("[sandboxes]", template, StringComparison.Ordinal);
+            Assert.Contains("k8s_agent_sandbox", template, StringComparison.Ordinal);
+            Assert.Contains("daytona", template, StringComparison.Ordinal);
+            Assert.Contains("e2b", template, StringComparison.Ordinal);
+            Assert.DoesNotContain("/var/run/docker.sock", File.ReadAllText(Path.Combine(workDir, "templates", "start.sh")), StringComparison.Ordinal);
+        }
+        finally
+        {
+            try { Directory.Delete(workDir, recursive: true); } catch { }
+        }
+    }
+
     private static GcpDeployOptions Options() =>
         Assert.IsType<GcpDeployParseResult.Ok>(GcpDeploy.Parse(["gcp"], forceDestroy: false)).Options;
 

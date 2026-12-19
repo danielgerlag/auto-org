@@ -51,3 +51,10 @@ resource "google_storage_bucket_iam_member" "state_writer" {
   role   = "roles/storage.objectAdmin"
   member = "serviceAccount:${google_service_account.runtime.email}"
 }
+
+resource "google_storage_bucket_iam_member" "files_writer" {
+  count  = local.has_files_bucket ? 1 : 0
+  bucket = var.files_bucket_name
+  role   = "roles/storage.objectAdmin"
+  member = "serviceAccount:${google_service_account.runtime.email}"
+}

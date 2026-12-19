@@ -62,6 +62,13 @@ gcloud secrets versions access latest --secret auto-org-admin-api-key
 | `orleans_provider` | `none` | `postgres` (Cloud SQL) or `redis` (Memorystore) when `platform = "compute"`. |
 | `domain` | empty | Optional custom domain for a Google-managed TLS certificate on the Global ALB. |
 | `model_provider` / `model_id` | `none` / empty | `vertex` (see [Google Vertex AI](/vertex)), `openrouter`, or `foundry`. |
+| `files_bucket_name` | empty | Optional Cloud Storage bucket for `[files]` (`backend = "gcs"`), e.g., cross-node sandbox workspace archives. Grants the runtime service account `roles/storage.objectAdmin`. |
+| `sandbox_backend` | `none` | Optional agent sandbox backend (`e2b`, `daytona`, `k8s_agent_sandbox`, `local_dir`). Emits `[threads]` and `[sandboxes]` in `aorg.toml`. |
+| `sandbox_api_url` | empty | Optional API URL (`api_url` for `e2b`/`daytona`, `api_endpoint` for `k8s_agent_sandbox`). |
+| `sandbox_api_key` | empty | Optional sandbox API key or Kubernetes bearer token. Stored in Secret Manager as `<name>-sandbox-api-key` and injected as `SANDBOX_API_KEY`. |
+| `sandbox_workspace_archive` | `none` | `none` or `filestore`. Setting `filestore` requires `files_bucket_name` so archives persist in Cloud Storage. |
+| `sandbox_k8s_namespace` | empty | Optional Kubernetes namespace for `k8s_agent_sandbox`. |
+| `sandbox_k8s_template` | empty | Optional `SandboxTemplate` name for `k8s_agent_sandbox`. |
 
 ## Gotchas
 
