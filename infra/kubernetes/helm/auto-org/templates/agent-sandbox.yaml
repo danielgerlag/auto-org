@@ -8,11 +8,15 @@ metadata:
     app.kubernetes.io/managed-by: {{ .Release.Service }}
     app.kubernetes.io/instance: {{ .Release.Name }}
 spec:
+  {{- if .Values.sandboxes.networkPolicy.enabled }}
+  networkPolicyManagement: Unmanaged
+  {{- end }}
   podTemplate:
     metadata:
       labels:
         autoorg.dev/sandbox-template: {{ .Values.sandboxes.templateName }}
     spec:
+      dnsPolicy: ClusterFirst
       {{- if .Values.sandboxes.runtimeClassName }}
       runtimeClassName: {{ .Values.sandboxes.runtimeClassName }}
       {{- end }}

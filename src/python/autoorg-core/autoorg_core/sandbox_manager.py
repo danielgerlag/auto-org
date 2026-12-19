@@ -3,6 +3,8 @@ unified audit stream, and cancellable background idle maintenance."""
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import replace
+import os
 from pathlib import Path
 import shutil
 import threading
@@ -32,9 +34,29 @@ from .sandbox_proxy import (
     parse_http_proxy_url,
     parse_proxy_tls_intercept_mode,
     populate_proxy_ca_env,
+    scrub_credential_secrets,
     write_host_ca_bundle_files,
 )
 from .thread_store import ThreadStore
+
+
+class _SecretScrubbingSandbox:
+    """Thin proxy that scrubs configured credential secret values from exec stdout/stderr."""
+
+    def __init__(self, inner: Any, profile_cfg: dict[str, Any]) -> None:
+        self._inner = inner
+        self._profile_cfg = profile_cfg
+
+    def exec(self, command: str, working_directory: str | None = None, timeout_sec: int = 60, extra_env: dict[str, str] | None = None) -> Any:
+        res = self._inner.exec(command, working_directory=working_directory, timeout_sec=timeout_sec, extra_env=extra_env)
+        stdout = scrub_credential_secrets(getattr(res, "stdout", ""), self._profile_cfg)
+        stderr = scrub_credential_secrets(getattr(res, "stderr", ""), self._profile_cfg)
+        if stdout == getattr(res, "stdout", "") and stderr == getattr(res, "stderr", ""):
+            return res
+        return replace(res, stdout=stdout, stderr=stderr)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
 
 
 class AgentSandboxManager:
@@ -74,6 +96,7 @@ class AgentSandboxManager:
             attach_runtime_hooks=self._attach_hooks,
             org_scope=self.org_scope,
         )
+        self._try_start_egress_proxy_eagerly()
         self._stop_reaper = threading.Event()
         self._reaper_thread = threading.Thread(target=self._idle_reaper_loop, daemon=True)
         self._reaper_thread.start()
@@ -158,13 +181,58 @@ class AgentSandboxManager:
         return p if isinstance(p, dict) else None
 
     def acquire(self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]) -> tuple[Any, SandboxLeaseRef, bool, bool]:
-        return self.provider.acquire(agent_name, thread_key, profile_name, profile_cfg)
+        effective_profile = profile_cfg if profile_cfg.get("name") else {**profile_cfg, "name": profile_name}
+        sbx, lease, created, hydrated = self.provider.acquire(agent_name, thread_key, profile_name, effective_profile)
+        if effective_profile.get("credentials"):
+            sbx = _SecretScrubbingSandbox(sbx, effective_profile)
+        return sbx, lease, created, hydrated
 
     def snapshot(self, agent_name: str, thread_key: str) -> SandboxLeaseRef | None:
         return self.provider.snapshot(agent_name, thread_key)
 
     def destroy(self, agent_name: str, thread_key: str, purge_workspace: bool = False) -> bool:
         return self.provider.destroy(agent_name, thread_key, purge_workspace=purge_workspace)
+
+    def _resolve_proxy_port(self) -> int:
+        raw_port = self.cfg.get("proxy_port")
+        if raw_port is not None and str(raw_port).isdigit() and 1 <= int(raw_port) <= 65535:
+            return int(raw_port)
+        return 0
+
+    def _resolve_proxy_signing_secret(self) -> str | None:
+        explicit = str(self.cfg.get("proxy_signing_secret") or "").strip()
+        if explicit:
+            return explicit
+        cluster_secret = (os.environ.get("AORG_CLUSTER_SECRET") or "").strip()
+        return cluster_secret or None
+
+    @staticmethod
+    def _profile_needs_proxy(profile_cfg: Any) -> bool:
+        if not isinstance(profile_cfg, dict):
+            return False
+        egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+        return (egress == "proxy_only") or bool(profile_cfg.get("credentials"))
+
+    def _try_start_egress_proxy_eagerly(self) -> None:
+        has_ext_proxy = bool(str(self.cfg.get("external_proxy_url") or "").strip())
+        proxy_port = self._resolve_proxy_port()
+        custom_proxy_host = str(self.cfg.get("proxy_host") or "").strip()
+        profiles = self.cfg.get("profiles") or {}
+        profile_vals = list(profiles.values()) if isinstance(profiles, dict) else []
+        any_needs_proxy = any(self._profile_needs_proxy(p) for p in profile_vals)
+        any_has_creds = any(isinstance(p, dict) and bool(p.get("credentials")) for p in profile_vals)
+
+        should_start = (
+            (not has_ext_proxy and proxy_port > 0)
+            or (not has_ext_proxy and bool(custom_proxy_host) and any_needs_proxy)
+            or (has_ext_proxy and proxy_port > 0 and any_has_creds)
+        )
+        if not should_start:
+            return
+
+        is_container = str(self.cfg.get("backend", "local_dir")).strip().lower() in ("docker", "oci")
+        bind_host = "0.0.0.0" if (is_container or custom_proxy_host) else "127.0.0.1"
+        self._ensure_proxy(bind_host, proxy_port)
 
     def _ensure_host_ca_bundle_files(self, ca_pem: str) -> tuple[str, str, str]:
         with self._lock:
@@ -235,6 +303,8 @@ class AgentSandboxManager:
                     tls_intercept=intercept_mode,
                     certificate_authority=ca,
                     proxy_tls_sans=extra_sans,
+                    signing_secret=self._resolve_proxy_signing_secret(),
+                    resolve_profile=self.get_profile,
                 )
                 self._loaded_proxy_ca = ca
             except Exception:

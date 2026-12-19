@@ -9,8 +9,14 @@ metadata:
   name: gh-builder-sandbox
   namespace: default
 spec:
+  # Note: When pairing with a custom restrictive NetworkPolicy (such as the auto-org Helm chart's
+  # aorg-sandbox-egress policy), set `networkPolicyManagement: Unmanaged` so agent-sandbox-controller
+  # does not create a permissive default policy. Omitted here because this standalone manifest does
+  # not bundle a replacement NetworkPolicy.
   podTemplate:
     spec:
+      # Use cluster DNS so sandbox pods can resolve in-cluster Services (e.g. sandbox-proxy).
+      dnsPolicy: ClusterFirst
       automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true

@@ -112,6 +112,10 @@ spec:
             - name: gateway
               containerPort: {{ .Values.cluster.orleans.gatewayPort }}
             {{- end }}
+            {{- if and .Values.sandboxes.enabled (gt (int .Values.sandboxes.egressProxyPort) 0) }}
+            - name: sandbox-proxy
+              containerPort: {{ .Values.sandboxes.egressProxyPort }}
+            {{- end }}
           env:
             - name: AORG_HOST
               value: "0.0.0.0"

@@ -7,6 +7,8 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
@@ -18,8 +20,76 @@ public sealed record EgressProxyLease(
     SandboxProfileEntry Profile);
 
 /// <summary>
+/// Redacts configured credential secret values (and their Basic-auth base64 encodings)
+/// from sandbox command stdout/stderr as defense-in-depth when an upstream echoes back
+/// injected credential headers.
+/// </summary>
+public static class SandboxSecretScrubber
+{
+    public const string RedactedPlaceholder = "[REDACTED]";
+
+    public static string Scrub(string text, SandboxProfileEntry? profile)
+    {
+        if (string.IsNullOrEmpty(text) || profile?.Credentials is not { Count: > 0 })
+            return text;
+
+        var secrets = CollectSecrets(profile.Credentials);
+        if (secrets.Count == 0)
+            return text;
+
+        var scrubbed = text;
+        foreach (var secret in secrets)
+            scrubbed = scrubbed.Replace(secret, RedactedPlaceholder, StringComparison.Ordinal);
+        return scrubbed;
+    }
+
+    public static SandboxExecResult ScrubExecResult(SandboxExecResult result, SandboxProfileEntry? profile)
+    {
+        if (profile?.Credentials is not { Count: > 0 })
+            return result;
+
+        var stdout = Scrub(result.Stdout, profile);
+        var stderr = Scrub(result.Stderr, profile);
+        if (ReferenceEquals(stdout, result.Stdout) && ReferenceEquals(stderr, result.Stderr))
+            return result;
+
+        return result with { Stdout = stdout, Stderr = stderr };
+    }
+
+    internal static List<string> CollectSecrets(IReadOnlyList<SandboxCredentialRuleEntry> rules)
+    {
+        var set = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var rule in rules)
+        {
+            string? secret = null;
+            if (!string.IsNullOrWhiteSpace(rule.SecretEnv))
+            {
+                var fromEnv = Environment.GetEnvironmentVariable(rule.SecretEnv);
+                if (!string.IsNullOrEmpty(fromEnv)) secret = fromEnv;
+            }
+            secret ??= rule.SecretValue;
+            if (string.IsNullOrEmpty(secret) || secret.Length < 4)
+                continue;
+
+            set.Add(secret);
+            if (!string.IsNullOrWhiteSpace(rule.Scheme)
+                && rule.Scheme.StartsWith("Basic:", StringComparison.OrdinalIgnoreCase))
+            {
+                var user = rule.Scheme["Basic:".Length..];
+                var encoded = Convert.ToBase64String(Encoding.UTF8.GetBytes($"{user}:{secret}"));
+                if (encoded.Length >= 4)
+                    set.Add(encoded);
+            }
+        }
+        return set.OrderByDescending(s => s.Length).ToList();
+    }
+}
+
+/// <summary>
 /// Host-side Zero-Secret Egress Credential Proxy for agent sandboxes.
 /// - Authenticates every request via per-sandbox lease token (`Proxy-Authorization: Basic base64("aorg:<token>")`).
+/// - Supports stateless HMAC-SHA256 signed lease tokens when configured with a shared signing secret
+///   (e.g. `AORG_CLUSTER_SECRET`) so multi-replica ClusterIP Services validate leases across replicas.
 /// - Enforces profile `egress` policy (`deny_all` | `proxy_only` | `allow_all`) and `allowed_hosts`.
 /// - Injects configured `credentials` headers on the wire using host-only secrets (secrets NEVER enter sandbox env).
 /// - Supports optional proxy-hop TLS (`proxy_tls = true`) so lease tokens and gateway traffic stay encrypted in transit.
@@ -28,11 +98,22 @@ public sealed record EgressProxyLease(
 /// </summary>
 public sealed class SandboxEgressProxy : IAsyncDisposable
 {
+    public const string SignedTokenPrefix = "aorg_pxs1.";
+    private static readonly TimeSpan DefaultLeaseTtl = TimeSpan.FromHours(1);
+    private static readonly JsonSerializerOptions SignedJsonOptions = new()
+    {
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+    };
+
     private readonly TcpListener _listener;
     private readonly CancellationTokenSource _cts = new();
     private readonly ConcurrentDictionary<string, EgressProxyLease> _leases = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, long> _revokedTokens = new(StringComparer.Ordinal);
     private readonly HttpClient _upstreamClient;
     private readonly Action<SandboxAuditEvent>? _onAudit;
+    private readonly byte[]? _signingKey;
+    private readonly TimeSpan _leaseTtl;
+    private readonly Func<string, SandboxProfileEntry?>? _resolveProfile;
     private readonly Task _acceptLoop;
     private readonly ProxyCertificateAuthority? _ca;
     private readonly bool _ownsCa;
@@ -40,6 +121,7 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
 
     public int Port { get; }
     public string BindHost { get; }
+    public bool UsesSignedTokens => _signingKey is not null;
     public bool ProxyTlsEnabled { get; }
     public ProxyTlsInterceptMode TlsInterceptMode { get; }
     public string? CaCertificatePem => _ca?.CaCertificatePem;
@@ -52,11 +134,19 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
         bool proxyTls = false,
         ProxyTlsInterceptMode tlsIntercept = ProxyTlsInterceptMode.Off,
         ProxyCertificateAuthority? certificateAuthority = null,
-        IEnumerable<string>? proxyTlsSans = null)
+        IEnumerable<string>? proxyTlsSans = null,
+        string? signingSecret = null,
+        TimeSpan? leaseTtl = null,
+        Func<string, SandboxProfileEntry?>? resolveProfile = null)
     {
         var addr = bindAddress ?? IPAddress.Loopback;
         BindHost = addr.Equals(IPAddress.Any) ? "127.0.0.1" : addr.ToString();
         _onAudit = onAudit;
+        _signingKey = !string.IsNullOrWhiteSpace(signingSecret)
+            ? DeriveSigningKey(signingSecret.Trim())
+            : null;
+        _leaseTtl = leaseTtl is { Ticks: > 0 } ttl ? ttl : DefaultLeaseTtl;
+        _resolveProfile = resolveProfile;
         ProxyTlsEnabled = proxyTls;
         TlsInterceptMode = tlsIntercept;
 
@@ -91,7 +181,6 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
                 _ = _ca.GetOrCreateServerCertificate("localhost", _proxyTlsSans);
             }
         }
-
         _upstreamClient = upstreamHandler is not null
             ? new HttpClient(upstreamHandler, disposeHandler: false)
             : new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(2) });
@@ -105,12 +194,188 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
 
     public string RegisterLease(string agentName, string threadKey, SandboxProfileEntry profile)
     {
-        var token = "aorg_px_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(20)).ToLowerInvariant();
+        var token = _signingKey is not null
+            ? CreateSignedToken(agentName, threadKey, profile, _signingKey, _leaseTtl)
+            : "aorg_px_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(20)).ToLowerInvariant();
         _leases[token] = new EgressProxyLease(token, agentName, threadKey, profile);
         return token;
     }
 
-    public bool RevokeLease(string token) => _leases.TryRemove(token, out _);
+    public bool RevokeLease(string token)
+    {
+        var removed = _leases.TryRemove(token, out _);
+        if (token.StartsWith(SignedTokenPrefix, StringComparison.Ordinal))
+        {
+            var now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            // Prune expired revocation entries to bound memory.
+            foreach (var kv in _revokedTokens)
+                if (kv.Value <= now)
+                    _revokedTokens.TryRemove(kv.Key, out _);
+            var exp = TryReadSignedTokenExpiry(token) ?? (now + (long)_leaseTtl.TotalSeconds);
+            if (_revokedTokens.TryAdd(token, exp))
+                return true;
+        }
+        return removed;
+    }
+
+    private static byte[] DeriveSigningKey(string signingSecret)
+        => SHA256.HashData(Encoding.UTF8.GetBytes($"aorg-sandbox-proxy-lease-v1:{signingSecret}"));
+
+    private static string Base64UrlEncode(byte[] data)
+        => Convert.ToBase64String(data).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static bool TryBase64UrlDecode(string input, out byte[] bytes)
+    {
+        bytes = [];
+        if (string.IsNullOrEmpty(input)) return false;
+        foreach (var ch in input)
+        {
+            if (ch is '=' or '+' or '/' || char.IsWhiteSpace(ch))
+                return false;
+        }
+        var s = input.Replace('-', '+').Replace('_', '/');
+        var mod = s.Length % 4;
+        if (mod == 1) return false;
+        if (mod == 2) s += "==";
+        else if (mod == 3) s += "=";
+        try
+        {
+            var decoded = Convert.FromBase64String(s);
+            if (!string.Equals(Base64UrlEncode(decoded), input, StringComparison.Ordinal))
+                return false;
+            bytes = decoded;
+            return true;
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+    }
+
+    private sealed record SignedCredentialClaim(
+        [property: JsonPropertyName("n")] string Name,
+        [property: JsonPropertyName("h")] IReadOnlyList<string> Hosts,
+        [property: JsonPropertyName("hd")] string Header,
+        [property: JsonPropertyName("s")] string Scheme,
+        [property: JsonPropertyName("se")] string? SecretEnv);
+
+    private sealed record SignedLeasePayload(
+        [property: JsonPropertyName("a")] string AgentName,
+        [property: JsonPropertyName("t")] string ThreadKey,
+        [property: JsonPropertyName("p")] string ProfileName,
+        [property: JsonPropertyName("e")] string Egress,
+        [property: JsonPropertyName("h")] IReadOnlyList<string>? AllowedHosts,
+        [property: JsonPropertyName("c")] IReadOnlyList<SignedCredentialClaim>? Credentials,
+        [property: JsonPropertyName("exp")] long ExpiresAtUnix,
+        [property: JsonPropertyName("jti")] string Nonce);
+
+    private static string CreateSignedToken(
+        string agentName,
+        string threadKey,
+        SandboxProfileEntry profile,
+        byte[] key,
+        TimeSpan ttl)
+    {
+        var creds = profile.Credentials is { Count: > 0 }
+            ? profile.Credentials.Select(c => new SignedCredentialClaim(
+                c.Name,
+                c.Hosts,
+                c.Header,
+                c.Scheme,
+                c.SecretEnv)).ToList()
+            : null;
+        var payload = new SignedLeasePayload(
+            AgentName: agentName,
+            ThreadKey: threadKey,
+            ProfileName: profile.Name,
+            Egress: profile.Egress,
+            AllowedHosts: profile.AllowedHosts is { Count: > 0 } ? profile.AllowedHosts : null,
+            Credentials: creds,
+            ExpiresAtUnix: DateTimeOffset.UtcNow.Add(ttl).ToUnixTimeSeconds(),
+            Nonce: Convert.ToHexString(RandomNumberGenerator.GetBytes(8)).ToLowerInvariant());
+        var payloadJson = JsonSerializer.SerializeToUtf8Bytes(payload, SignedJsonOptions);
+        var payloadB64 = Base64UrlEncode(payloadJson);
+        var signingInput = SignedTokenPrefix + payloadB64;
+        var sig = HMACSHA256.HashData(key, Encoding.ASCII.GetBytes(signingInput));
+        return $"{signingInput}.{Base64UrlEncode(sig)}";
+    }
+
+    private static long? TryReadSignedTokenExpiry(string token)
+    {
+        if (!token.StartsWith(SignedTokenPrefix, StringComparison.Ordinal)) return null;
+        var rest = token[SignedTokenPrefix.Length..];
+        var dot = rest.IndexOf('.');
+        if (dot <= 0) return null;
+        if (!TryBase64UrlDecode(rest[..dot], out var payloadBytes)) return null;
+        try
+        {
+            var payload = JsonSerializer.Deserialize<SignedLeasePayload>(payloadBytes, SignedJsonOptions);
+            return payload?.ExpiresAtUnix;
+        }
+        catch { return null; }
+    }
+
+    private EgressProxyLease? TryValidateSignedToken(string token)
+    {
+        if (_signingKey is null || !token.StartsWith(SignedTokenPrefix, StringComparison.Ordinal))
+            return null;
+
+        var rest = token[SignedTokenPrefix.Length..];
+        var dot = rest.IndexOf('.');
+        if (dot <= 0 || dot == rest.Length - 1 || rest.IndexOf('.', dot + 1) >= 0)
+            return null;
+
+        var payloadB64 = rest[..dot];
+        var sigB64 = rest[(dot + 1)..];
+        if (!TryBase64UrlDecode(sigB64, out var providedSig))
+            return null;
+
+        var signingInput = SignedTokenPrefix + payloadB64;
+        var expectedSig = HMACSHA256.HashData(_signingKey, Encoding.ASCII.GetBytes(signingInput));
+        if (providedSig.Length != expectedSig.Length
+            || !CryptographicOperations.FixedTimeEquals(providedSig, expectedSig))
+            return null;
+
+        if (!TryBase64UrlDecode(payloadB64, out var payloadBytes))
+            return null;
+
+        SignedLeasePayload? payload;
+        try
+        {
+            payload = JsonSerializer.Deserialize<SignedLeasePayload>(payloadBytes, SignedJsonOptions);
+        }
+        catch { return null; }
+
+        if (payload is null || payload.ExpiresAtUnix <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+            return null;
+
+        var localProfile = !string.IsNullOrWhiteSpace(payload.ProfileName)
+            ? _resolveProfile?.Invoke(payload.ProfileName)
+            : null;
+        IReadOnlyList<SandboxCredentialRuleEntry>? credentials = null;
+        if (payload.Credentials is { Count: > 0 })
+        {
+            credentials = payload.Credentials.Select(c =>
+            {
+                var localRule = localProfile?.Credentials?.FirstOrDefault(
+                    r => string.Equals(r.Name, c.Name, StringComparison.OrdinalIgnoreCase));
+                return new SandboxCredentialRuleEntry(
+                    Name: c.Name,
+                    Hosts: c.Hosts,
+                    Header: string.IsNullOrWhiteSpace(c.Header) ? "Authorization" : c.Header,
+                    Scheme: c.Scheme ?? "",
+                    SecretEnv: c.SecretEnv,
+                    SecretValue: localRule?.SecretValue);
+            }).ToList();
+        }
+
+        var reconstructedProfile = new SandboxProfileEntry(
+            Name: payload.ProfileName ?? "",
+            Egress: string.IsNullOrWhiteSpace(payload.Egress) ? "deny_all" : payload.Egress,
+            AllowedHosts: payload.AllowedHosts,
+            Credentials: credentials);
+        return new EgressProxyLease(token, payload.AgentName ?? "", payload.ThreadKey ?? "", reconstructedProfile);
+    }
 
     private static string FormatUrlHost(string host)
     {
@@ -754,7 +1019,7 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
     private EgressProxyLease? Authenticate(Dictionary<string, string> headers)
     {
         if (headers.TryGetValue("X-Aorg-Proxy-Token", out var directTok) && !string.IsNullOrWhiteSpace(directTok))
-            return _leases.TryGetValue(directTok.Trim(), out var directLease) ? directLease : null;
+            return ResolveLeaseToken(directTok.Trim());
 
         var raw = headers.TryGetValue("Proxy-Authorization", out var pa) && !string.IsNullOrWhiteSpace(pa)
             ? pa
@@ -778,7 +1043,27 @@ public sealed class SandboxEgressProxy : IAsyncDisposable
         {
             token = parts[1].Trim();
         }
-        return token is not null && _leases.TryGetValue(token, out var lease) ? lease : null;
+        return token is not null ? ResolveLeaseToken(token) : null;
+    }
+
+    private EgressProxyLease? ResolveLeaseToken(string token)
+    {
+        if (string.IsNullOrWhiteSpace(token) || _revokedTokens.ContainsKey(token))
+            return null;
+        if (_leases.TryGetValue(token, out var lease))
+        {
+            if (token.StartsWith(SignedTokenPrefix, StringComparison.Ordinal))
+            {
+                var exp = TryReadSignedTokenExpiry(token);
+                if (exp is null || exp.Value <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+                {
+                    _leases.TryRemove(token, out _);
+                    return null;
+                }
+            }
+            return lease;
+        }
+        return TryValidateSignedToken(token);
     }
 
     private void EmitAudit(string kind, EgressProxyLease lease, string summary, Dictionary<string, string> attrs)

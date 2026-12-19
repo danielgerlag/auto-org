@@ -4,6 +4,8 @@ from __future__ import annotations
 import base64
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+import hashlib
+import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -28,6 +30,9 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_ope
 from .sandbox import SandboxAuditEvent, SandboxError, SandboxRuntimeHooks, utc_now_iso
 
 MAX_PROXY_BODY_BYTES = 10 * 1024 * 1024
+SIGNED_TOKEN_PREFIX = "aorg_pxs1."
+DEFAULT_LEASE_TTL_SEC = 3600
+REDACTED_PLACEHOLDER = "[REDACTED]"
 MAX_PROXY_RESPONSE_BYTES = 50 * 1024 * 1024
 DAYTONA_MAX_NETWORK_ALLOW_LIST_ENTRIES = 10
 CONTAINER_PROXY_CA_PATH = "/tmp/.aorg-proxy-ca.pem"
@@ -1216,6 +1221,120 @@ def _resolve_secret(rule: dict[str, Any]) -> str | None:
     return str(raw) if raw else None
 
 
+def scrub_credential_secrets(text: str, profile_cfg: dict[str, Any] | None) -> str:
+    if not text or not isinstance(profile_cfg, dict):
+        return text
+    creds = profile_cfg.get("credentials") or []
+    if not creds:
+        return text
+    secrets_set: set[str] = set()
+    for rule in creds:
+        if not isinstance(rule, dict):
+            continue
+        secret = _resolve_secret(rule)
+        if not secret or len(secret) < 4:
+            continue
+        secrets_set.add(secret)
+        raw_scheme = rule.get("scheme")
+        scheme = "Bearer" if raw_scheme is None else str(raw_scheme).strip()
+        if scheme.lower().startswith("basic:"):
+            user = scheme[6:]
+            encoded = base64.b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
+            if len(encoded) >= 4:
+                secrets_set.add(encoded)
+    if not secrets_set:
+        return text
+    out = text
+    for s in sorted(secrets_set, key=len, reverse=True):
+        out = out.replace(s, REDACTED_PLACEHOLDER)
+    return out
+
+
+def _derive_signing_key(signing_secret: str) -> bytes:
+    return hashlib.sha256(f"aorg-sandbox-proxy-lease-v1:{signing_secret}".encode("utf-8")).digest()
+
+
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _b64url_decode(text: str) -> bytes | None:
+    if not text:
+        return None
+    if any(ch in ("=", "+", "/") or ch.isspace() for ch in text):
+        return None
+    mod = len(text) % 4
+    if mod == 1:
+        return None
+    padded = text + ("=" * ((4 - mod) % 4))
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+    except Exception:
+        return None
+    if _b64url_encode(raw) != text:
+        return None
+    return raw
+
+
+def _create_signed_token(
+    agent_name: str,
+    thread_key: str,
+    profile_cfg: dict[str, Any],
+    key: bytes,
+    ttl_sec: int,
+) -> str:
+    creds_payload: list[dict[str, Any]] = []
+    for c in profile_cfg.get("credentials") or []:
+        if not isinstance(c, dict):
+            continue
+        entry: dict[str, Any] = {
+            "n": str(c.get("name") or ""),
+            "h": [str(h) for h in (c.get("hosts") or [])],
+            "hd": str(c.get("header") or "Authorization"),
+            "s": "Bearer" if c.get("scheme") is None else str(c.get("scheme")),
+        }
+        if c.get("secret_env"):
+            entry["se"] = str(c["secret_env"])
+        creds_payload.append(entry)
+
+    payload: dict[str, Any] = {
+        "a": agent_name,
+        "t": thread_key,
+        "p": str(profile_cfg.get("name") or ""),
+        "e": str(profile_cfg.get("egress") or "deny_all"),
+        "exp": int(time.time()) + ttl_sec,
+        "jti": secrets.token_hex(8),
+    }
+    allowed_hosts = [str(h) for h in (profile_cfg.get("allowed_hosts") or [])]
+    if allowed_hosts:
+        payload["h"] = allowed_hosts
+    if creds_payload:
+        payload["c"] = creds_payload
+
+    payload_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    signing_input = SIGNED_TOKEN_PREFIX + _b64url_encode(payload_bytes)
+    sig = hmac.new(key, signing_input.encode("ascii"), hashlib.sha256).digest()
+    return f"{signing_input}.{_b64url_encode(sig)}"
+
+
+def _try_read_signed_token_expiry(token: str) -> int | None:
+    if not token.startswith(SIGNED_TOKEN_PREFIX):
+        return None
+    rest = token[len(SIGNED_TOKEN_PREFIX) :]
+    dot = rest.find(".")
+    if dot <= 0:
+        return None
+    raw = _b64url_decode(rest[:dot])
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw.decode("utf-8"))
+        exp = data.get("exp")
+        return int(exp) if isinstance(exp, (int, float)) else None
+    except Exception:
+        return None
+
+
 class SandboxEgressProxy:
     def __init__(
         self,
@@ -1228,11 +1347,19 @@ class SandboxEgressProxy:
         tls_intercept: str = "off",
         certificate_authority: ProxyCertificateAuthority | None = None,
         proxy_tls_sans: list[str] | None = None,
+        signing_secret: str | None = None,
+        lease_ttl_sec: int = DEFAULT_LEASE_TTL_SEC,
+        resolve_profile: Callable[[str], dict[str, Any] | None] | None = None,
     ) -> None:
         self._bind_host = bind_host
         self._on_audit = on_audit
         self._leases: dict[str, EgressProxyLease] = {}
+        self._revoked_tokens: dict[str, int] = {}
         self._lock = threading.Lock()
+        cleaned_secret = (signing_secret or "").strip()
+        self._signing_key: bytes | None = _derive_signing_key(cleaned_secret) if cleaned_secret else None
+        self._lease_ttl_sec = lease_ttl_sec if lease_ttl_sec > 0 else DEFAULT_LEASE_TTL_SEC
+        self._resolve_profile = resolve_profile
         self.proxy_tls_enabled = bool(proxy_tls)
         self.tls_intercept_mode = parse_proxy_tls_intercept_mode(tls_intercept)
         self._ca: ProxyCertificateAuthority | None = None
@@ -1262,7 +1389,6 @@ class SandboxEgressProxy:
                 self._proxy_ssl_ctx, self._proxy_ssl_ctx_not_after = self._ca.create_server_ssl_context(
                     "localhost", extra_sans=self._proxy_tls_sans
                 )
-
         self._opener = (
             build_opener(_NoRedirectHandler, HTTPSHandler(context=ssl_context))
             if ssl_context is not None
@@ -1279,8 +1405,7 @@ class SandboxEgressProxy:
             def _auth(self) -> EgressProxyLease | None:
                 direct = (self.headers.get("X-Aorg-Proxy-Token") or "").strip()
                 if direct:
-                    with parent._lock:
-                        return parent._leases.get(direct)
+                    return parent._resolve_lease_token(direct)
                 raw = (self.headers.get("Proxy-Authorization") or self.headers.get("Authorization") or "").strip()
                 if not raw:
                     return None
@@ -1298,8 +1423,7 @@ class SandboxEgressProxy:
                     tok = parts[1].strip()
                 if not tok:
                     return None
-                with parent._lock:
-                    return parent._leases.get(tok)
+                return parent._resolve_lease_token(tok)
 
             def _send_text(self, status: int, body: str, extra: dict[str, str] | None = None) -> None:
                 self.close_connection = True
@@ -1772,6 +1896,10 @@ class SandboxEgressProxy:
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
 
+    @property
+    def uses_signed_tokens(self) -> bool:
+        return self._signing_key is not None
+
     def _get_proxy_ssl_ctx(self) -> ssl.SSLContext:
         assert self._ca is not None
         now = datetime.now(timezone.utc)
@@ -1795,15 +1923,106 @@ class SandboxEgressProxy:
         if self._on_audit is not None:
             self._on_audit(SandboxAuditEvent(utc_now_iso(), kind, lease.agent_name, lease.thread_key, summary, attrs))
 
+    def _resolve_lease_token(self, token: str) -> EgressProxyLease | None:
+        if not token:
+            return None
+        with self._lock:
+            if token in self._revoked_tokens:
+                return None
+            local = self._leases.get(token)
+            if local is not None:
+                if token.startswith(SIGNED_TOKEN_PREFIX):
+                    exp = _try_read_signed_token_expiry(token)
+                    if exp is None or exp <= int(time.time()):
+                        self._leases.pop(token, None)
+                        return None
+                return local
+        return self._try_validate_signed_token(token)
+
+    def _try_validate_signed_token(self, token: str) -> EgressProxyLease | None:
+        if self._signing_key is None or not token.startswith(SIGNED_TOKEN_PREFIX):
+            return None
+        rest = token[len(SIGNED_TOKEN_PREFIX) :]
+        dot = rest.find(".")
+        if dot <= 0 or dot == len(rest) - 1 or "." in rest[dot + 1 :]:
+            return None
+        payload_b64 = rest[:dot]
+        sig_b64 = rest[dot + 1 :]
+        provided_sig = _b64url_decode(sig_b64)
+        if provided_sig is None:
+            return None
+        signing_input = SIGNED_TOKEN_PREFIX + payload_b64
+        expected_sig = hmac.new(self._signing_key, signing_input.encode("ascii"), hashlib.sha256).digest()
+        if not hmac.compare_digest(provided_sig, expected_sig):
+            return None
+        payload_bytes = _b64url_decode(payload_b64)
+        if payload_bytes is None:
+            return None
+        try:
+            payload = json.loads(payload_bytes.decode("utf-8"))
+        except Exception:
+            return None
+        if not isinstance(payload, dict):
+            return None
+        exp = payload.get("exp")
+        if not isinstance(exp, (int, float)) or int(exp) <= int(time.time()):
+            return None
+
+        profile_name = str(payload.get("p") or "")
+        local_profile = self._resolve_profile(profile_name) if (profile_name and self._resolve_profile) else None
+        local_creds = (local_profile.get("credentials") or []) if isinstance(local_profile, dict) else []
+
+        creds: list[dict[str, Any]] = []
+        for c in payload.get("c") or []:
+            if not isinstance(c, dict):
+                continue
+            cname = str(c.get("n") or "")
+            local_rule = next(
+                (r for r in local_creds if isinstance(r, dict) and str(r.get("name") or "").lower() == cname.lower()),
+                None,
+            )
+            rule: dict[str, Any] = {
+                "name": cname,
+                "hosts": list(c.get("h") or []),
+                "header": str(c.get("hd") or "Authorization"),
+                "scheme": "" if c.get("s") is None else str(c.get("s")),
+            }
+            if c.get("se"):
+                rule["secret_env"] = str(c["se"])
+            if local_rule and local_rule.get("secret_value"):
+                rule["secret_value"] = local_rule["secret_value"]
+            creds.append(rule)
+
+        profile_cfg: dict[str, Any] = {
+            "name": profile_name,
+            "egress": str(payload.get("e") or "deny_all"),
+            "allowed_hosts": list(payload.get("h") or []),
+            "credentials": creds,
+        }
+        return EgressProxyLease(token, str(payload.get("a") or ""), str(payload.get("t") or ""), profile_cfg)
+
     def register_lease(self, agent_name: str, thread_key: str, profile_cfg: dict[str, Any]) -> str:
-        tok = "aorg_px_" + secrets.token_hex(20)
+        if self._signing_key is not None:
+            tok = _create_signed_token(agent_name, thread_key, profile_cfg, self._signing_key, self._lease_ttl_sec)
+        else:
+            tok = "aorg_px_" + secrets.token_hex(20)
         with self._lock:
             self._leases[tok] = EgressProxyLease(tok, agent_name, thread_key, profile_cfg)
         return tok
 
     def revoke_lease(self, token: str) -> bool:
         with self._lock:
-            return self._leases.pop(token, None) is not None
+            removed = self._leases.pop(token, None) is not None
+            if token.startswith(SIGNED_TOKEN_PREFIX):
+                now = int(time.time())
+                expired = [k for k, v in self._revoked_tokens.items() if v <= now]
+                for k in expired:
+                    self._revoked_tokens.pop(k, None)
+                if token not in self._revoked_tokens:
+                    exp = _try_read_signed_token_expiry(token) or (now + self._lease_ttl_sec)
+                    self._revoked_tokens[token] = exp
+                    return True
+            return removed
 
     def build_proxy_url(self, token: str, host_override: str | None = None) -> str:
         scheme = "https" if self.proxy_tls_enabled else "http"
