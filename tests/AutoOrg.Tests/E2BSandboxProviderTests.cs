@@ -861,4 +861,103 @@ public sealed class E2BSandboxProviderTests
         Assert.Equal("running", (await leaseStore.LoadAsync("agent", "active-turn"))?.State);
         Assert.Equal("running", (await leaseStore.LoadAsync("agent", "recent"))?.State);
     }
+
+    [Fact]
+    public async Task SeedWriteStale404DuringProvisioning_DoesNotDeadlockAndCleansUpRemoteSandbox()
+    {
+        var tempFile = Path.Combine(Path.GetTempPath(), $"e2b-seed-{Guid.NewGuid():N}.txt");
+        await File.WriteAllTextAsync(tempFile, "seed-content");
+        try
+        {
+            var deleted = new List<string>();
+            var hooksRevoked = false;
+            var handler = new MockHandler(async (request, ct) =>
+            {
+                var captured = await CaptureAsync(request, ct);
+                if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+                    return JsonResponse("""{"sandboxID":"sbx-seed-fail","envdAccessToken":"token"}""");
+                if (captured.Uri.AbsolutePath == "/process.Process/Start")
+                {
+                    using var frame = DecodeRequestFrame(captured.Body);
+                    var cmd = frame.RootElement.GetProperty("process").GetProperty("cmd").GetString();
+                    if (cmd == "/bin/mkdir")
+                        return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+                    // Seed write via /bin/sh returns 404; must not re-enter recovery and deadlock on per-thread lock.
+                    return new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("gone") };
+                }
+                if (captured.Method == HttpMethod.Delete && captured.Uri.AbsolutePath.StartsWith("/sandboxes/", StringComparison.Ordinal))
+                {
+                    deleted.Add(captured.Uri.AbsolutePath["/sandboxes/".Length..]);
+                    return new HttpResponseMessage(HttpStatusCode.NoContent);
+                }
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            });
+            using var http = new HttpClient(handler);
+            var context = new SandboxProviderContext(
+                new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+                null, new TestLeaseStore(), null, "node",
+                AttachRuntimeHooks: (_, _, _) => new SandboxRuntimeHooks("lease", new Dictionary<string, string>(),
+                    new Dictionary<string, string>(), () => hooksRevoked = true));
+            await using var provider = new E2BSandboxProvider(context, http);
+            var profile = new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all",
+                SeedFiles: [new SandboxSeedFileEntry(SourcePath: tempFile, DestinationPath: "/workspace/seed.txt", ReadOnly: false)]);
+
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<SandboxException>(() => provider.AcquireAsync("agent", "thread", profile, cts.Token));
+            Assert.False(cts.IsCancellationRequested);
+            Assert.True(hooksRevoked);
+            Assert.Equal(["sbx-seed-fail"], deleted);
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
+    }
+
+    [Fact]
+    public async Task LeaseSaveFailureAfterCreate_DeletesRemoteSandboxAndRevokesHooks()
+    {
+        var deleted = new List<string>();
+        var hooksRevoked = false;
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+                return JsonResponse("""{"sandboxID":"sbx-save-fail","envdAccessToken":"token"}""");
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+                return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+            if (captured.Method == HttpMethod.Delete && captured.Uri.AbsolutePath.StartsWith("/sandboxes/", StringComparison.Ordinal))
+            {
+                deleted.Add(captured.Uri.AbsolutePath["/sandboxes/".Length..]);
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var failingStore = new ThrowingSaveLeaseStore();
+        var context = new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, failingStore, null, "node",
+            AttachRuntimeHooks: (_, _, _) => new SandboxRuntimeHooks("lease", new Dictionary<string, string>(),
+                new Dictionary<string, string>(), () => hooksRevoked = true));
+        await using var provider = new E2BSandboxProvider(context, http);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => provider.AcquireAsync("agent", "thread",
+            new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all")));
+        Assert.True(hooksRevoked);
+        Assert.Equal(["sbx-save-fail"], deleted);
+    }
+
+    private sealed class ThrowingSaveLeaseStore : ISandboxLeaseStore
+    {
+        public string BackendDescription => "throwing-test";
+        public Task<SandboxLeaseRef?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default)
+            => Task.FromResult<SandboxLeaseRef?>(null);
+        public Task SaveAsync(SandboxLeaseRef lease, CancellationToken ct = default)
+            => throw new InvalidOperationException("lease save failed");
+        public Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default)
+            => Task.CompletedTask;
+        public Task<IReadOnlyList<SandboxLeaseRef>> ListAsync(string? agentName = null, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<SandboxLeaseRef>>([]);
+    }
 }

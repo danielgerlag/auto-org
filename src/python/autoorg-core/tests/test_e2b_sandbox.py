@@ -610,3 +610,89 @@ def test_e2b_reap_idle_destroys_or_pauses_and_skips_active_turns() -> None:
         assert lease_store.load("Agent", "recent").state == "running"
     finally:
         provider.close()
+
+
+def test_e2b_seed_write_stale_404_during_provisioning_does_not_deadlock_and_cleans_up(tmp_path) -> None:
+    from autoorg_core.sandbox import SandboxRuntimeHooks
+
+    seed_file = tmp_path / "seed.txt"
+    seed_file.write_text("seed-content", encoding="utf-8")
+    deleted = []
+    revoked = {"called": False}
+
+    def opener(request, timeout=0):
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            return _Response(b'{"sandboxID":"sbx-seed-fail","envdAccessToken":"token"}')
+        if path == "/process.Process/Start":
+            cmd = json.loads(request.data[5:].decode())["process"]["cmd"]
+            if cmd == "/bin/mkdir":
+                return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+            raise HTTPError(request.full_url, 404, "gone", None, None)
+        if request.get_method() == "DELETE" and path.startswith("/sandboxes/"):
+            deleted.append(path[len("/sandboxes/"):])
+            return _Response()
+        raise AssertionError(f"unhandled {request.get_method()} {path}")
+
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=ThreadBackedSandboxLeaseStore(InMemoryThreadStore()),
+        host_node="tests",
+        attach_runtime_hooks=lambda *_a: SandboxRuntimeHooks("lease", {}, {}, lambda: revoked.__setitem__("called", True)),
+        http_open=opener,
+    )
+    try:
+        with pytest.raises(SandboxError, match="HTTP 404"):
+            provider.acquire(
+                "Agent",
+                "thread",
+                "profile",
+                {
+                    "image": "base",
+                    "egress": "allow_all",
+                    "seed_files": [{"src": str(seed_file), "dest": "/workspace/seed.txt", "readonly": False}],
+                },
+            )
+        assert revoked["called"] is True
+        assert deleted == ["sbx-seed-fail"]
+    finally:
+        provider.close()
+
+
+def test_e2b_lease_save_failure_after_create_deletes_remote_sandbox_and_revokes_hooks() -> None:
+    from autoorg_core.sandbox import SandboxRuntimeHooks
+
+    deleted = []
+    revoked = {"called": False}
+
+    def opener(request, timeout=0):
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            return _Response(b'{"sandboxID":"sbx-save-fail","envdAccessToken":"token"}')
+        if path == "/process.Process/Start":
+            return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+        if request.get_method() == "DELETE" and path.startswith("/sandboxes/"):
+            deleted.append(path[len("/sandboxes/"):])
+            return _Response()
+        raise AssertionError(f"unhandled {request.get_method()} {path}")
+
+    class _FailingSaveLeaseStore(ThreadBackedSandboxLeaseStore):
+        def save(self, lease) -> None:
+            raise RuntimeError("lease save failed")
+
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=_FailingSaveLeaseStore(InMemoryThreadStore()),
+        host_node="tests",
+        attach_runtime_hooks=lambda *_a: SandboxRuntimeHooks("lease", {}, {}, lambda: revoked.__setitem__("called", True)),
+        http_open=opener,
+    )
+    try:
+        with pytest.raises(RuntimeError, match="lease save failed"):
+            provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        assert revoked["called"] is True
+        assert deleted == ["sbx-save-fail"]
+    finally:
+        provider.close()

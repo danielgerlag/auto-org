@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 from collections import deque
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -321,7 +322,6 @@ class E2BSandboxProvider:
             needs_create=not existing_is_live,
             target_sandbox=None,
         )
-        self._lease_store.save(lease)
         previous = self._active.get((agent_name, thread_key))
         if previous is not None and previous is not sandbox:
             previous.revoke_hooks()
@@ -364,7 +364,6 @@ class E2BSandboxProvider:
                 needs_create=True,
                 target_sandbox=sandbox,
             )
-            self._lease_store.save(new_lease)
             self._active[(sandbox.agent_name, sandbox.thread_key)] = sandbox
             self._record_audit(
                 "lifecycle",
@@ -496,50 +495,53 @@ class E2BSandboxProvider:
             else:
                 sandbox = E2BSandbox(self, profile_cfg, readonly_set, lease, hooks, token)
 
-            try:
-                sandbox._ensure_workdir(merged_env)
-            except _E2BStaleSandboxError as stale_exc:
-                if created:
-                    raise
-                if hooks is not None:
-                    try:
-                        hooks.revoke()
-                    except Exception:
-                        pass
-                    hooks = None
-                stale_sbx = self._active.pop((agent_name, thread_key), None)
-                if stale_sbx is not None:
-                    stale_sbx.revoke_hooks()
-                self._record_audit(
-                    "lifecycle",
-                    agent_name,
-                    thread_key,
-                    f"Detected stale E2B sandbox '{sandbox_id}' during setup (HTTP {stale_exc.status_code}); provisioning replacement.",
-                )
-                return self._provision_sandbox(
-                    agent_name,
-                    thread_key,
-                    profile_name,
-                    profile_cfg,
-                    network,
-                    profile_hash,
-                    network_policy_hash,
-                    existing=None,
-                    needs_create=True,
-                    target_sandbox=target_sandbox,
-                )
-
-            if hooks is not None and hooks.proxy_ca_pem:
-                ca_res = sandbox._exec_internal(build_provision_proxy_ca_cmd(hooks.proxy_ca_pem), timeout_sec=30, allow_recovery=False)
-                if ca_res.exit_code != 0:
-                    raise SandboxError(
-                        "PROVIDER_ERROR",
-                        f"Failed to provision proxy CA bundle in E2B sandbox '{sandbox_id}': {ca_res.stderr}",
+            with sandbox._suppress_recovery():
+                try:
+                    sandbox._ensure_workdir(merged_env)
+                except _E2BStaleSandboxError as stale_exc:
+                    if created:
+                        raise
+                    if hooks is not None:
+                        try:
+                            hooks.revoke()
+                        except Exception:
+                            pass
+                        hooks = None
+                    stale_sbx = self._active.pop((agent_name, thread_key), None)
+                    if stale_sbx is not None:
+                        stale_sbx.revoke_hooks()
+                    self._record_audit(
+                        "lifecycle",
+                        agent_name,
+                        thread_key,
+                        f"Detected stale E2B sandbox '{sandbox_id}' during setup (HTTP {stale_exc.status_code}); provisioning replacement.",
                     )
-            if created and profile_cfg.get("seed_files"):
-                _apply_seed_files_to_remote(sandbox, self._base_dir, self._file_store, profile_cfg, sandbox._readonly)
-            if readonly_set:
-                lease.metadata["readonlyPaths"] = json.dumps(sorted(readonly_set))
+                    return self._provision_sandbox(
+                        agent_name,
+                        thread_key,
+                        profile_name,
+                        profile_cfg,
+                        network,
+                        profile_hash,
+                        network_policy_hash,
+                        existing=None,
+                        needs_create=True,
+                        target_sandbox=target_sandbox,
+                    )
+
+                if hooks is not None and hooks.proxy_ca_pem:
+                    ca_res = sandbox._exec_internal(build_provision_proxy_ca_cmd(hooks.proxy_ca_pem), timeout_sec=30, allow_recovery=False)
+                    if ca_res.exit_code != 0:
+                        raise SandboxError(
+                            "PROVIDER_ERROR",
+                            f"Failed to provision proxy CA bundle in E2B sandbox '{sandbox_id}': {ca_res.stderr}",
+                        )
+                if created and profile_cfg.get("seed_files"):
+                    _apply_seed_files_to_remote(sandbox, self._base_dir, self._file_store, profile_cfg, sandbox._readonly)
+                if readonly_set:
+                    lease.metadata["readonlyPaths"] = json.dumps(sorted(readonly_set))
+
+            self._lease_store.save(lease)
             return sandbox, lease, created
         except Exception as acquisition_error:
             cleanup_errors: list[Exception] = []
@@ -726,6 +728,15 @@ class E2BSandbox(_BaseRemoteSandbox):
         super().__init__(provider, profile_cfg, readonly_set, lease, hooks)
         self._access_token = access_token
         self._last_exec_ts: float | None = None
+        self._suppress_recovery_depth = 0
+
+    @contextmanager
+    def _suppress_recovery(self):
+        self._suppress_recovery_depth += 1
+        try:
+            yield
+        finally:
+            self._suppress_recovery_depth -= 1
 
     def _apply_recovered_state(
         self,
@@ -776,7 +787,7 @@ class E2BSandbox(_BaseRemoteSandbox):
             working_directory=working_directory,
             timeout_sec=timeout_sec,
             extra_env=extra_env,
-            allow_recovery=True,
+            allow_recovery=(self._suppress_recovery_depth == 0),
         )
 
     def _exec_internal(

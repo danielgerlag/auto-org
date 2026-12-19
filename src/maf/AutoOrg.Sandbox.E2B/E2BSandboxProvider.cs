@@ -143,7 +143,6 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             agentName, threadKey, profile, network, profileHash, networkPolicyHash,
             existingIsLive ? existing : null, needsCreate: !existingIsLive, targetSandbox: null, ct).ConfigureAwait(false);
 
-        await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
         _active.AddOrUpdate(Key(agentName, threadKey), sandbox, (_, previous) =>
         {
             if (!ReferenceEquals(previous, sandbox))
@@ -183,7 +182,6 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 sandbox.AgentName, sandbox.ThreadKey, profile, network, profileHash, networkPolicyHash,
                 existing: null, needsCreate: true, targetSandbox: sandbox, ct).ConfigureAwait(false);
 
-            await _ctx.LeaseStore.SaveAsync(newLease, ct).ConfigureAwait(false);
             _active[activeKey] = sandbox;
             RecordAudit("lifecycle", sandbox.AgentName, sandbox.ThreadKey,
                 $"Recovered stale E2B sandbox '{failedSandboxId}' -> '{newLease.SandboxId}'.");
@@ -305,45 +303,49 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 ? targetSandbox.ApplyRecoveredState(lease, hooks, accessToken, readOnlySet)
                 : new E2BSandbox(this, _ctx, profile, readOnlySet, lease, hooks, accessToken);
 
-            try
+            using (sandbox.SuppressRecovery())
             {
-                await sandbox.EnsureWorkdirAsync(detectStale: !created, ct).ConfigureAwait(false);
-            }
-            catch (E2BStaleSandboxException staleEx) when (!created)
-            {
-                try { hooks?.Revoke(); } catch { }
-                hooks = null;
-                if (_active.TryRemove(activeKey, out var staleSbx))
-                    staleSbx.RevokeHooks();
-                RecordAudit("lifecycle", agentName, threadKey,
-                    $"Detected stale E2B sandbox '{sandboxId}' during setup (HTTP {(int)staleEx.StatusCode}); provisioning replacement.");
-                return await ProvisionSandboxAsync(
-                    agentName, threadKey, profile, network, profileHash, networkPolicyHash,
-                    existing: null, needsCreate: true, targetSandbox: targetSandbox, ct).ConfigureAwait(false);
-            }
-
-            if (!string.IsNullOrWhiteSpace(hooks?.ProxyCaCertificatePem))
-            {
-                var caRes = await sandbox.ExecInternalAsync(
-                    new SandboxExecRequest(CloudSandboxHelpers.BuildProvisionProxyCaCmd(hooks.ProxyCaCertificatePem)),
-                    allowRecovery: false, ct).ConfigureAwait(false);
-                if (caRes.ExitCode != 0)
-                    throw new SandboxException(SandboxErrorCode.ProviderError,
-                        $"Failed to provision proxy CA bundle in E2B sandbox '{sandboxId}': {caRes.Stderr}");
-            }
-            if (created && profile.SeedFiles is { Count: > 0 })
-            {
-                await CloudSandboxHelpers.ApplySeedFilesAsync(sandbox, _ctx, profile, readOnlySet, ct)
-                    .ConfigureAwait(false);
-                if (readOnlySet.Count > 0)
+                try
                 {
-                    metadata["readonlyPaths"] = JsonSerializer.Serialize(
-                        readOnlySet.OrderBy(path => path, StringComparer.Ordinal));
-                    lease = lease with { Metadata = metadata };
-                    sandbox.UpdateLease(lease);
+                    await sandbox.EnsureWorkdirAsync(detectStale: !created, ct).ConfigureAwait(false);
+                }
+                catch (E2BStaleSandboxException staleEx) when (!created)
+                {
+                    try { hooks?.Revoke(); } catch { }
+                    hooks = null;
+                    if (_active.TryRemove(activeKey, out var staleSbx))
+                        staleSbx.RevokeHooks();
+                    RecordAudit("lifecycle", agentName, threadKey,
+                        $"Detected stale E2B sandbox '{sandboxId}' during setup (HTTP {(int)staleEx.StatusCode}); provisioning replacement.");
+                    return await ProvisionSandboxAsync(
+                        agentName, threadKey, profile, network, profileHash, networkPolicyHash,
+                        existing: null, needsCreate: true, targetSandbox: targetSandbox, ct).ConfigureAwait(false);
+                }
+
+                if (!string.IsNullOrWhiteSpace(hooks?.ProxyCaCertificatePem))
+                {
+                    var caRes = await sandbox.ExecInternalAsync(
+                        new SandboxExecRequest(CloudSandboxHelpers.BuildProvisionProxyCaCmd(hooks.ProxyCaCertificatePem)),
+                        allowRecovery: false, ct).ConfigureAwait(false);
+                    if (caRes.ExitCode != 0)
+                        throw new SandboxException(SandboxErrorCode.ProviderError,
+                            $"Failed to provision proxy CA bundle in E2B sandbox '{sandboxId}': {caRes.Stderr}");
+                }
+                if (created && profile.SeedFiles is { Count: > 0 })
+                {
+                    await CloudSandboxHelpers.ApplySeedFilesAsync(sandbox, _ctx, profile, readOnlySet, ct)
+                        .ConfigureAwait(false);
+                    if (readOnlySet.Count > 0)
+                    {
+                        metadata["readonlyPaths"] = JsonSerializer.Serialize(
+                            readOnlySet.OrderBy(path => path, StringComparer.Ordinal));
+                        lease = lease with { Metadata = metadata };
+                        sandbox.UpdateLease(lease);
+                    }
                 }
             }
 
+            await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
             return (sandbox, lease, created);
         }
         catch (Exception acquisitionError)
@@ -747,6 +749,23 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         private SandboxRuntimeHooks? _hooks = hooks;
         private string? _accessToken = accessToken;
         private long _lastExecUtcTicks;
+        private int _suppressRecoveryDepth;
+
+        internal IDisposable SuppressRecovery()
+        {
+            Interlocked.Increment(ref _suppressRecoveryDepth);
+            return new RecoveryScope(this);
+        }
+
+        private sealed class RecoveryScope(E2BSandbox owner) : IDisposable
+        {
+            private int _disposed;
+            public void Dispose()
+            {
+                if (Interlocked.Exchange(ref _disposed, 1) == 0)
+                    Interlocked.Decrement(ref owner._suppressRecoveryDepth);
+            }
+        }
 
         public string AgentName => _lease.AgentName;
         public string ThreadKey => _lease.ThreadKey;
@@ -812,7 +831,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         }
 
         public Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
-            => ExecInternalAsync(request, allowRecovery: true, ct);
+            => ExecInternalAsync(request, allowRecovery: Volatile.Read(ref _suppressRecoveryDepth) == 0, ct);
 
         internal async Task<SandboxExecResult> ExecInternalAsync(
             SandboxExecRequest request,
