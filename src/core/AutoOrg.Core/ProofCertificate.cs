@@ -75,6 +75,12 @@ public sealed record ProofBoundsRecord(
     public IReadOnlyDictionary<string, int>? EffectTriggers { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyList<string>? UnprotectedOperations { get; init; }
+    /// <summary>
+    /// Values `--refine-domains` added to the derived domains (bound name → values), already reflected in
+    /// <c>DerivedDomains</c>. Adding them to the block's `bounds` reproduces the explored abstraction.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyDictionary<string, IReadOnlyList<string>>? RefinedBounds { get; init; }
 }
 
 /// <summary>

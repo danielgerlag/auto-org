@@ -134,7 +134,7 @@ public sealed class BruteForceDomains : ITlaValueDomains
 
     public IReadOnlyList<object> MessageFieldDomain(MsgDecl msg, FieldDecl f, string? targetActor = null)
     {
-        var user = UserBound(f.Name).Concat(UserBound(f.TypeName)).ToList();
+        var user = UserBound(f.Name).Concat(UserBound(f.TypeName)).Concat(UserBound(ValueDomains.QualifiedBound(msg.Name, f.Name))).ToList();
         if (f.TypeName == "Id")
             return UserBound(f.Name) is { Count: > 0 } byName ? byName : UserBound("Id") is { Count: > 0 } ids ? ids : ["K1"];
         bool isTargetKey = targetActor is not null

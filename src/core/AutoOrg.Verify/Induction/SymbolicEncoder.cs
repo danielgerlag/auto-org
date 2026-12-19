@@ -282,6 +282,12 @@ internal sealed record EmitSite(string MsgType, IReadOnlyDictionary<string, SVal
 internal sealed record EffectSite(LetCallStmt Call, ToolOpDecl Op, IReadOnlyList<SVal> Arguments, string PathCondition);
 internal sealed record ReplayInput(string Path, ActorStmt Statement, SVal? Result);
 
+/// <summary>
+/// A numeric comparison met during encoding: its `.aorg` expression, the two operand terms (32-bit bit-vectors when
+/// <paramref name="IsInt"/>, IEEE doubles otherwise) and the condition under which it is evaluated.
+/// </summary>
+internal sealed record ComparisonSite(BinaryExpr Expr, string Left, string Right, bool IsInt, string Evaluated);
+
 internal sealed class SymState
 {
     public Dictionary<string, SVal> Fields { get; init; } = new(StringComparer.Ordinal);
@@ -349,6 +355,16 @@ internal sealed class SymbolicEncoder
     }
 
     public SmtScript Script => _s;
+
+    /// <summary>When set, every numeric comparison of a binary expression is appended (domain boundary probing).</summary>
+    public List<ComparisonSite>? ComparisonLog { get; set; }
+    private BinaryExpr? _comparison;
+
+    private void LogComparison(string left, string right, bool isInt)
+    {
+        if (ComparisonLog is not null && _comparison is not null)
+            ComparisonLog.Add(new(_comparison, left, right, isInt, Smt.And(_reach, _evalGuard)));
+    }
 
     private List<(string Cond, string Label)>? _untrusted;
     private string _reach = "true";
@@ -542,9 +558,14 @@ internal sealed class SymbolicEncoder
     // ExprEvaluator.ValuesEqual: numbers compare as Math.Abs(ToDouble(a) - ToDouble(b)) < 1e-9.
     private string NumEq(SVal a, SVal b)
     {
-        if (a.Sort == SSort.Int && b.Sort == SSort.Int) return $"(= {a.Term} {b.Term})";
+        if (a.Sort == SSort.Int && b.Sort == SSort.Int)
+        {
+            LogComparison(a.Term, b.Term, true);
+            return $"(= {a.Term} {b.Term})";
+        }
         var da = ToDouble(a);
         var db = ToDouble(b);
+        LogComparison(da, db, false);
         if (da == db) return "true";
         // Under RNE, |a - b| == |b - a| for all IEEE-754 doubles; canonicalising order shares the fp.sub term.
         if (string.CompareOrdinal(da, db) > 0) (da, db) = (db, da);
@@ -608,10 +629,13 @@ internal sealed class SymbolicEncoder
         if (l.Sort == SSort.Int && r.Sort == SSort.Int)
         {
             var bop = op switch { "<" => "bvslt", "<=" => "bvsle", ">" => "bvsgt", _ => "bvsge" };
+            LogComparison(l.Term, r.Term, true);
             return SVal.Bool($"({bop} {l.Term} {r.Term})");
         }
         var fop = op switch { "<" => "fp.lt", "<=" => "fp.leq", ">" => "fp.gt", _ => "fp.geq" };
-        return SVal.Bool($"({fop} {ToDouble(l)} {ToDouble(r)})");
+        var (dl, dr) = (ToDouble(l), ToDouble(r));
+        LogComparison(dl, dr, false);
+        return SVal.Bool($"({fop} {dl} {dr})");
     }
 
     // ---------------------------------------------------------------- expressions
@@ -717,11 +741,22 @@ internal sealed class SymbolicEncoder
 
         var lv = Encode(bin.Left, lookup, tunables);
         var rv = Encode(bin.Right, lookup, tunables);
+        if (bin.Op is "==" or "!=" or "<" or "<=" or ">" or ">=")
+        {
+            _comparison = bin;
+            try
+            {
+                return bin.Op switch
+                {
+                    "==" => SVal.Bool(ValuesEqual(lv, rv)),
+                    "!=" => SVal.Bool(Smt.Not(ValuesEqual(lv, rv))),
+                    _ => Compare(bin.Op, lv, rv)
+                };
+            }
+            finally { _comparison = null; }
+        }
         switch (bin.Op)
         {
-            case "==": return SVal.Bool(ValuesEqual(lv, rv));
-            case "!=": return SVal.Bool(Smt.Not(ValuesEqual(lv, rv)));
-            case "<" or "<=" or ">" or ">=": return Compare(bin.Op, lv, rv);
             case "+" or "-": return Arith(bin.Op, lv, rv);
             case "in":
                 return SVal.Bool(rv.Sort == SSort.Set ? $"(select {rv.Term} {ToStr(lv)})" : "false");

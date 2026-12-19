@@ -24,12 +24,12 @@ public static class AorgCliRunner
 {
     private static readonly Dictionary<string, string> CommandUsage = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate] [--json]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.\n  --emit-test writes invariant and one-shot eventually counterexamples as <Org>_<Verify>.replay.json plus an xUnit test that replays them against the runtime.\n  `--backend induction` adds unbounded SMT proofs (see `aorg prove`).\n  Counterexamples show each step's guards, state diff, and `.aorg` source line; `--trace-json` writes the structured trace; `--mutate` runs `aorg mutate`.\n  Ends with an assurance matrix (strongest evidence, main gap and fix per declared property); --json prints only the matrix.",
+        ["verify"] = "aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--refine-domains] [--trace-json <file>] [--mutate] [--json]\n  Run static/taint analysis, tunable interval proofs, assume-guarantee domain composition, and model checking.\n  --emit-test writes invariant and one-shot eventually counterexamples as <Org>_<Verify>.replay.json plus an xUnit test that replays them against the runtime.\n  `--backend induction` adds unbounded SMT proofs (see `aorg prove`).\n  `--refine-domains` asks the SMT encoding for values on the boundaries of every numeric guard and invariant (and CTI/witness values), adds them to the derived domains, re-runs BFS and reports `[DOMAIN]` findings the derived domains missed.\n  Counterexamples show each step's guards, state diff, and `.aorg` source line; `--trace-json` writes the structured trace; `--mutate` runs `aorg mutate`.\n  Ends with an assurance matrix (strongest evidence, main gap and fix per declared property); --json prints only the matrix.",
         ["report"] = ReportCommand.Usage,
         ["prove"] = ProveCommand.Usage,
         ["discover"] = DiscoverCommand.Usage,
         ["mutate"] = "aorg mutate <spec.aorg> [--verify <Name>] [--operators <op,op,...>] [--max-mutants N] [--max-states N] [--json] [--allow-survivors]\n  Test guards, decisions, approvals and committed actions against unchanged verify blocks.\n  Exits 1 for incomplete runs or surviving mutants (unless --allow-survivors).\n  Operators: " + string.Join(", ", SpecMutator.AllOperators),
-        ["build"] = "aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict] [--alethe-evidence] [--tlog <log-dir>]\n  Verify spec and emit a proof-carrying Plane 1 OrgBundle with a proof certificate (`dev_bfs` or `strict_formal`), DSSE-signed with --sign-key or AORG_PROOF_SIGNING_KEY.\n  --backend induction embeds checkable evidence for unbounded proofs (--alethe-evidence adds Carcara-checkable Alethe proofs; needs cvc5 and carcara).\n  --tlog appends the signed certificate to a local transparency log (see `aorg tlog`).",
+        ["build"] = "aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict] [--alethe-evidence] [--tlog <log-dir>] [--refine-domains]\n  Verify spec and emit a proof-carrying Plane 1 OrgBundle with a proof certificate (`dev_bfs` or `strict_formal`), DSSE-signed with --sign-key or AORG_PROOF_SIGNING_KEY.\n  --backend induction embeds checkable evidence for unbounded proofs (--alethe-evidence adds Carcara-checkable Alethe proofs; needs cvc5 and carcara).\n  --tlog appends the signed certificate to a local transparency log (see `aorg tlog`).",
         ["keygen"] = "aorg keygen [-o <prefix>] [--force]\n  Generate an ECDSA P-256 proof signing key pair (<prefix>.key.pem, <prefix>.pub.pem).",
         ["verify-bundle"] = "aorg verify-bundle <bundle.orgir.json> [--policy dev|strict|unsafe] [--trusted-key <pub.pem>]... [--reverify] [--min-verifier-version <semver>]\n      [--check-evidence] [--require-checked] [--advisories <file> [--advisory-key <pub.pem>]... [--advisories-sha256 <hex>]]\n      [--tlog-key <pub.pem>]... [--require-tlog] [--require-runtime-conformance]\n  Check a bundle's hashes and proof certificate the way a runtime would (default policy: strict).\n  --check-evidence re-derives and discharges embedded unbounded-proof evidence; --require-checked demands checked_formal.",
         ["tlog"] = "aorg tlog init <log-dir> [--origin <name>]\n  Create a local append-only transparency log with its signing key (log.pub.pem is the key runtimes trust).\naorg tlog append <bundle.orgir.json> --log <log-dir>\n  Log a bundle's signed certificate and attach the inclusion proof to the bundle.",
@@ -394,7 +394,7 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdVerifyCoreAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et, AssuranceEvidence gathered)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--trace-json <file>] [--mutate] [--json]"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs|tlc|apalache|z3|induction] [--fail-on-vacuity] [--show-domains] [--refine-domains] [--trace-json <file>] [--mutate] [--json]"); return 1; }
         var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
         if ((backend != "induction" || args.Contains("--mutate")) && ProveCommand.HasArtifactOptions(args))
             throw new ArgumentException("SMT artifacts require aorg prove or aorg verify --backend induction without --mutate.");
@@ -405,6 +405,7 @@ public static class AorgCliRunner
         var emitTestDir = GetOption(args, "--emit-test");
         var failOnVacuity = args.Contains("--fail-on-vacuity");
         var showDomains = args.Contains("--show-domains");
+        var refineDomains = args.Contains("--refine-domains");
         var traceJsonPath = GetOption(args, "--trace-json");
         if (backend is not ("bfs" or "tlc" or "apalache" or "z3" or "induction"))
         {
@@ -430,13 +431,21 @@ public static class AorgCliRunner
             return 1;
         }
         stdout.WriteLine($"{t.Cyan("[STATIC]")} {t.Pass()} {t.Dim($"({diags.Count} warning(s))")}");
+        DomainHarvest? harvest = null;
+        var refinements = new Dictionary<VerifyDecl, DomainRefinement>();
+        DomainRefinement Refinement(VerifyDecl v)
+        {
+            if (refinements.TryGetValue(v, out var known)) return known;
+            harvest ??= HarvestDomains(spec, args, stdout, stderr, t);
+            return refinements[v] = DomainRefiner.Plan(spec, v.BoundedPart(), harvest);
+        }
         ProofCertificationResult? assured = null;
         var models = new Dictionary<VerifyDecl, VerificationReport>();
         if (spec.Assurance is not null)
         {
             assured = ProofCertifier.Certify(spec, backend, emitTlaDir,
                 inductionOptions: ProveCommand.ParseOptions(args, GetOption, stderr), failOnVacuity: failOnVacuity,
-                onModel: (v, report) => models.Add(v, report));
+                onModel: (v, report) => models.Add(v, report), refineDomains: refineDomains ? Refinement : null);
             gathered.Certificate = assured.Certificate ?? assured.RejectedEvidence;
             gathered.Induction = assured.FailedInduction;
         }
@@ -479,7 +488,7 @@ public static class AorgCliRunner
             }
 
             var rep = assured is null ? OrgModelChecker.Verify(spec, bounded, failOnVacuity: failOnVacuity) : models[v];
-            gathered.AddModel(v, rep);
+            var checkedVerify = v;
             stdout.WriteLine($"{t.Cyan("[MODEL]")}  {v.Name}: {(rep.Passed ? t.Pass() : t.Fail())} {t.Dim($"(states={rep.ExploredStates}, transitions={rep.TransitionsExplored}, {rep.ElapsedMs}ms)")}");
             AssuranceReport.Model(stdout, v, rep, showDomains);
             if (rep.Coverage is { } cov)
@@ -508,6 +517,36 @@ public static class AorgCliRunner
                     foreach (var (actor, count) in ak.OrderBy(kv => kv.Key, StringComparer.Ordinal))
                         stdout.WriteLine($"  {t.Dim("[KEYS]")}   {actor} = {count}");
             }
+            if (refineDomains && assured is not null)
+            {
+                if (assured.AppliedRefinements.TryGetValue(v.Name, out var certified))
+                {
+                    PrintRefinement(stdout, t, v, certified);
+                    checkedVerify = certified.Apply(v);
+                }
+                else if (refinements.TryGetValue(v, out var planned) && !planned.IsEmpty)
+                    stdout.WriteLine($"  [{t.Warn("DOMAIN")}] {v.Name}: refined domains exceed the state budget; checked and certified the derived domains. Planned {planned.Describe()}.");
+            }
+            else if (refineDomains && rep.Passed)
+            {
+                var refinement = Refinement(v);
+                PrintRefinement(stdout, t, v, refinement);
+                if (!refinement.IsEmpty)
+                {
+                    var outcome = DomainRefiner.Refine(spec, v, refinement, failOnVacuity);
+                    var refined = outcome.Report;
+                    stdout.WriteLine($"{t.Cyan("[MODEL]")}  {v.Name} (refined domains): {(refined.Passed ? t.Pass() : t.Fail())} {t.Dim($"(states={refined.ExploredStates}, transitions={refined.TransitionsExplored}, {refined.ElapsedMs}ms)")}");
+                    foreach (var finding in outcome.Findings())
+                        stdout.WriteLine($"  [{t.Warn("DOMAIN")}] {finding}");
+                    if (!outcome.Changed)
+                        stdout.WriteLine(t.Dim($"  [DOMAIN] {v.Name}: refined domains reached no new branch, invariant boundary or verdict."));
+                    // The other backends (and emitted TLA+) check the same refined abstraction. A refined space that no
+                    // longer fits MaxStates is reported above and keeps the derived domains' verdict.
+                    checkedVerify = outcome.Refined;
+                    if (!refined.Passed && refined.FailureKind != "StateLimitExceeded") rep = refined;
+                }
+            }
+            gathered.AddModel(checkedVerify, rep);
             if (emitTlaDir is not null)
             {
                 Directory.CreateDirectory(emitTlaDir);
@@ -516,10 +555,10 @@ public static class AorgCliRunner
                 try
                 {
                     var content = backend == "apalache"
-                        ? SymbolicBackends.EmitTypedTlaModule(spec, v)
-                        : TlaEmitter.EmitTlaModule(spec, v);
+                        ? SymbolicBackends.EmitTypedTlaModule(spec, checkedVerify)
+                        : TlaEmitter.EmitTlaModule(spec, checkedVerify);
                     await File.WriteAllTextAsync(tlaFile, content);
-                    await File.WriteAllTextAsync(cfgFile, TlaEmitter.EmitTlcConfig(spec, v));
+                    await File.WriteAllTextAsync(cfgFile, TlaEmitter.EmitTlcConfig(spec, checkedVerify));
                     stdout.WriteLine($"{t.Cyan("[TLA+]")}   Emitted {tlaFile} + {cfgFile}");
                 }
                 catch (TlaEmitException ex)
@@ -547,12 +586,12 @@ public static class AorgCliRunner
                     _ => "VIOLATION:"
                 };
                 stderr.WriteLine($"{et.Fail(verdict)} [{rep.FailureKind}] {et.Bold(rep.ViolatedProperty ?? "")}");
-                var why = OrgModelChecker.ExplainViolation(spec, v, rep);
+                var why = OrgModelChecker.ExplainViolation(spec, checkedVerify, rep);
                 if (rep.CounterexampleTrace is not null)
                     CounterexampleRenderer.Render(stderr, et, rep.CounterexampleTrace, why, rep.LoopStartIndex);
                 if (traceJsonPath is not null)
                 {
-                    CounterexampleRenderer.WriteTraceJson(traceJsonPath, rep, why, OrgModelChecker.InitialTraceState(spec, v));
+                    CounterexampleRenderer.WriteTraceJson(traceJsonPath, rep, why, OrgModelChecker.InitialTraceState(spec, checkedVerify));
                     var hint = spec.Verifications.Any(block => block.ConservationClaims.Count > 0)
                         ? "inspect the bounded trace in JSON; `aorg viz` does not verify conservation"
                         : "open the spec with `aorg viz` to animate it";
@@ -563,7 +602,7 @@ public static class AorgCliRunner
             if (assured is not null) continue;
             if (backend == "tlc")
             {
-                var tlc = await t.RunWithSpinnerAsync($"Running TLA+ TLC on {v.Name}...", () => Task.Run(() => TlcRunner.VerifyOrgSpec(spec, v, emitTlaDir)));
+                var tlc = await t.RunWithSpinnerAsync($"Running TLA+ TLC on {v.Name}...", () => Task.Run(() => TlcRunner.VerifyOrgSpec(spec, checkedVerify, emitTlaDir)));
                 stdout.WriteLine($"{t.Cyan("[TLC]")}    {v.Name}: {(tlc.Passed ? t.Pass() : tlc.BackendError is not null ? t.Fail("ERROR") : t.Fail())} {t.Dim($"(generated={tlc.StatesGenerated}, distinct={tlc.DistinctStates}, {tlc.ElapsedMs}ms)")}");
                 if (tlc.BackendError is { } backendError)
                 {
@@ -592,7 +631,7 @@ public static class AorgCliRunner
             }
             else if (backend == "apalache")
             {
-                var apa = await t.RunWithSpinnerAsync($"Running Apalache symbolic check on {v.Name}...", () => Task.Run(() => SymbolicBackends.RunApalache(spec, v, emitTlaDir)));
+                var apa = await t.RunWithSpinnerAsync($"Running Apalache symbolic check on {v.Name}...", () => Task.Run(() => SymbolicBackends.RunApalache(spec, checkedVerify, emitTlaDir)));
                 stdout.WriteLine($"{t.Cyan("[APALACHE]")} {v.Name}: {(apa.Passed ? t.Pass() : t.Fail())} {t.Dim($"({apa.Summary}, {apa.ElapsedMs}ms)")}");
                 if (!apa.Passed)
                 {
@@ -639,6 +678,36 @@ public static class AorgCliRunner
         return 0;
     }
 
+    private static DomainHarvest HarvestDomains(OrgSpec spec, string[] args, TextWriter stdout, TextWriter stderr, CliTheme t)
+    {
+        var proveOptions = ProveCommand.ParseOptions(args, GetOption, stderr);
+        var report = InductiveInvariantProver.Prove(spec, proveOptions);
+        var depth = int.TryParse(GetOption(args, "--refine-depth"), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var d) && d > 0 ? d : 2;
+        var harvest = InductiveInvariantProver.HarvestDomainValues(spec, new DomainHarvestOptions
+        {
+            Depth = depth,
+            Solver = proveOptions.Solver,
+            Report = report.SolverAvailable ? report : null
+        });
+        stdout.WriteLine($"{t.Cyan("[REFINE]")} harvested {harvest.Values.Count} value(s) with {harvest.Solver} {t.Dim($"({harvest.Queries} SMT queries, depth {depth})")}");
+        foreach (var note in harvest.Notes) stdout.WriteLine(t.Dim($"  [REFINE] {note}"));
+        return harvest;
+    }
+
+    private static void PrintRefinement(TextWriter stdout, CliTheme t, VerifyDecl v, DomainRefinement refinement)
+    {
+        foreach (var note in refinement.Notes) stdout.WriteLine(t.Dim($"  [REFINE] {note}"));
+        if (refinement.IsEmpty)
+        {
+            stdout.WriteLine($"{t.Cyan("[REFINE]")} {v.Name}: the derived domains already contain every harvested value.");
+            return;
+        }
+        stdout.WriteLine($"{t.Cyan("[REFINE]")} {v.Name}: added {refinement.Describe()}");
+        foreach (var (bound, values) in refinement.Added)
+            foreach (var value in values)
+                stdout.WriteLine(t.Dim($"  [REFINE] {bound}={ValueDomains.FormatValue(value.Value)}: {value.Source}"));
+    }
+
     private static int CmdProof(string command, string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et, bool json)
     {
         if (args.Length < 1 || args[0].StartsWith("--", StringComparison.Ordinal))
@@ -661,7 +730,7 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdBuildAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et)
     {
-        if (args.Length < 1) { stderr.WriteLine("Usage: aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict]"); return 1; }
+        if (args.Length < 1) { stderr.WriteLine("Usage: aorg build <spec.aorg> [-o <bundle.orgir.json>] [--backend bfs|tlc|apalache|z3|induction] [--sign-key <key.pem>] [--strict] [--refine-domains]"); return 1; }
         var specPath = args[0];
         var outPath = GetOption(args, "-o") ?? Path.ChangeExtension(specPath, ".orgir.json");
         var backend = (GetOption(args, "--backend") ?? "bfs").ToLowerInvariant();
@@ -684,9 +753,15 @@ public static class AorgCliRunner
 
         var src = await File.ReadAllTextAsync(specPath);
         var spec = AorgParser.ParseFile(specPath);
+        Func<VerifyDecl, DomainRefinement>? refine = null;
+        if (args.Contains("--refine-domains"))
+        {
+            var harvest = HarvestDomains(spec, args, stdout, stderr, t);
+            refine = v => DomainRefiner.Plan(spec, v.BoundedPart(), harvest);
+        }
         var result = backend == "bfs"
-            ? ProofCertifier.Certify(spec, backend)
-            : await t.RunWithSpinnerAsync($"Verifying {spec.Name} with {backend}...", () => Task.Run(() => ProofCertifier.Certify(spec, backend, aletheEvidence: alethe)));
+            ? ProofCertifier.Certify(spec, backend, refineDomains: refine)
+            : await t.RunWithSpinnerAsync($"Verifying {spec.Name} with {backend}...", () => Task.Run(() => ProofCertifier.Certify(spec, backend, aletheEvidence: alethe, refineDomains: refine)));
         if (!result.Passed)
         {
             foreach (var f in result.Failures) stderr.WriteLine(et.Fail(f));

@@ -3239,6 +3239,18 @@ public static class TlaEmitter
         foreach (var t in spec.Tools)
             foreach (var op in t.OpDecls)
                 if (TypeOfDecl(op.ReturnType).Kind == VKind.Fix) floatFieldNames.Add(op.Name);
+        foreach (var rt in spec.RoleTaskDecls)
+            foreach (var rf in rt.ResponseFields)
+                if (TypeOfDecl(rf.TypeName).Kind == VKind.Fix) floatFieldNames.Add(rf.Name);
+        // `Msg.field` bounds: message names can themselves contain dots (library aliases).
+        bool IsQualifiedFloat(string bound)
+        {
+            int dot = bound.LastIndexOf('.');
+            if (dot <= 0) return false;
+            var (owner, field) = (bound[..dot], bound[(dot + 1)..]);
+            return spec.Messages.Any(m => m.Name == owner && m.Fields.Any(f => f.Name == field && TypeOfDecl(f.TypeName).Kind == VKind.Fix))
+                || spec.RoleTaskDecls.Any(rt => rt.Name == owner && rt.ResponseFields.Any(f => f.Name == field && TypeOfDecl(f.TypeName).Kind == VKind.Fix));
+        }
 
         void NoteIntPromoted(Expr e)
         {
@@ -3347,7 +3359,7 @@ public static class TlaEmitter
         }
         foreach (var (k, vals) in verify.Bounds)
         {
-            bool isFloatBound = TypeOfDecl(k).Kind == VKind.Fix || floatFieldNames.Contains(k);
+            bool isFloatBound = TypeOfDecl(k).Kind == VKind.Fix || floatFieldNames.Contains(k) || IsQualifiedFloat(k);
             foreach (var v in vals)
             {
                 if (v is double or float)
