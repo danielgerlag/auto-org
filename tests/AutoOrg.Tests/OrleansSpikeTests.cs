@@ -769,19 +769,29 @@ public class OrleansSpikeTests
         Assert.Equal("2", (await grain.InspectStateAsync()).FieldsJson["hits"]);
     });
 
+    private static Task DrainFailingOutboxAsync<TException>(IOrgActorGrain grain) where TException : Exception
+        => EventuallyAsync(async () =>
+        {
+            // Background retries count toward the same limit as these foreground flushes.
+            try { await grain.FlushPendingOutboxAsync(); }
+            catch (TException) { return false; }
+            return (await grain.InspectStateAsync()).PendingOutbox.Count == 0;
+        }, "failed outbox to reach the dead-letter threshold");
+
     [Fact]
     public Task Replay_DeadLettersWithFailedReleasingTurn() => WithRecoveryGrainAsync(async (grain, _, _) =>
     {
         Assert.Equal("Stashed", await grain.ReceiveEnvelopeAsync(Input("Work", "work")));
         await grain.CommitEnvelopeAsync(Input("Charge", "charge"));
         // No Ledger binding: the production effect host fails every attempt.
-        for (int attempt = 1; attempt < 8; attempt++)
-            await Assert.ThrowsAsync<OrgConfigurationException>(() => grain.FlushPendingOutboxAsync());
-        await grain.FlushPendingOutboxAsync();
+        await DrainFailingOutboxAsync<OrgConfigurationException>(grain);
         var state = await grain.InspectStateAsync();
         Assert.Equal("0", state.FieldsJson["hits"]);
         Assert.DoesNotContain("work", state.ProcessedEnvelopeIds);
         Assert.Empty(state.PendingOutbox);
+        var failed = Assert.Single(state.DeadOutbox, item => item.Kind == "irreversible_tool");
+        Assert.Equal(8, failed.Attempts);
+        Assert.Contains("Ledger", failed.LastError);
         var replay = Assert.Single(state.DeadOutbox, item => item.Kind == "stash_replay");
         Assert.Equal("charge", replay.TurnEnvelopeId);
         Assert.Equal("work", replay.InboxRootEnvelopeId);
@@ -1086,8 +1096,10 @@ public class OrleansSpikeTests
             Assert.False(handoff.OutputsComplete);
             await Assert.ThrowsAsync<IOException>(() => handoff.DeferredFlush!(CancellationToken.None));
 
-            var pending = (await grain.InspectStateAsync()).PendingOutbox[0];
-            Assert.Equal(("irreversible_tool", 1, "SIMULATED_OUTBOX_FAILURE"), (pending.Kind, pending.Attempts, pending.LastError));
+            var snapshot = await grain.InspectStateAsync();
+            var failed = Assert.Single(snapshot.PendingOutbox.Concat(snapshot.DeadOutbox), item => item.Kind == "irreversible_tool");
+            Assert.InRange(failed.Attempts, 1, 8);
+            Assert.Equal("SIMULATED_OUTBOX_FAILURE", failed.LastError);
 
             var unrelated = await grain.CommitEnvelopeAsync(new OrleansEnvelopeDto
             {
@@ -1100,9 +1112,7 @@ public class OrleansSpikeTests
             });
             Assert.Equal("Committed", unrelated.Outcome);
 
-            for (var attempt = 2; attempt < 8; attempt++)
-                await Assert.ThrowsAsync<IOException>(() => grain.FlushPendingOutboxAsync());
-            await grain.FlushPendingOutboxAsync();
+            await DrainFailingOutboxAsync<IOException>(grain);
 
             var state = await grain.InspectStateAsync();
             Assert.Empty(state.PendingOutbox);
