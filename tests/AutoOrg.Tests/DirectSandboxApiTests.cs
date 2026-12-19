@@ -755,6 +755,230 @@ public sealed class DirectSandboxApiTests
     }
 
     [Fact]
+    public async Task KubernetesAgentSandboxProvider_Timeout_ReadOnlyCrossReplica_And_IdleReaping()
+    {
+        var claims = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+        var claimSpecs = new ConcurrentDictionary<string, JsonElement>(StringComparer.Ordinal);
+        var deletedClaims = new ConcurrentBag<string>();
+        var observedExecCommands = new ConcurrentBag<string>();
+
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        var app = builder.Build();
+        app.UseWebSockets();
+
+        app.MapGet("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims/{name}", (string name) =>
+        {
+            if (!claims.ContainsKey(name))
+                return Results.NotFound(new { message = "not found" });
+            return Results.Json(new
+            {
+                apiVersion = "extensions.agents.x-k8s.io/v1beta1",
+                kind = "SandboxClaim",
+                metadata = new { name, @namespace = "sbx-ns" },
+                status = new
+                {
+                    sandbox = new { name = $"sbx-{name}" },
+                    conditions = new[] { new { type = "Ready", status = "True", reason = "Bound" } }
+                }
+            });
+        });
+
+        app.MapPost("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims", async (HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            var name = doc.RootElement.GetProperty("metadata").GetProperty("name").GetString()!;
+            if (doc.RootElement.TryGetProperty("spec", out var spec))
+                claimSpecs[name] = spec.Clone();
+            claims[name] = 1;
+            return Results.Json(new { metadata = new { name } }, statusCode: 201);
+        });
+
+        app.MapPatch("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims/{name}", async (string name, HttpContext ctx) =>
+        {
+            using var doc = await JsonDocument.ParseAsync(ctx.Request.Body);
+            if (doc.RootElement.TryGetProperty("spec", out var spec))
+                claimSpecs[name] = spec.Clone();
+            return Results.Json(new { metadata = new { name } });
+        });
+
+        app.MapDelete("/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims/{name}", (string name) =>
+        {
+            claims.TryRemove(name, out _);
+            deletedClaims.Add(name);
+            return Results.Json(new { status = "Success" });
+        });
+
+        app.MapGet("/api/v1/namespaces/sbx-ns/pods", (HttpContext ctx) =>
+        {
+            var sel = ctx.Request.Query["labelSelector"].ToString();
+            var sbName = sel.StartsWith("agents.x-k8s.io/sandbox-name=", StringComparison.Ordinal)
+                ? sel["agents.x-k8s.io/sandbox-name=".Length..]
+                : "warm-sbx";
+            return Results.Json(new
+            {
+                items = new[]
+                {
+                    new { metadata = new { name = $"pod-{sbName}" }, status = new { phase = "Running" } }
+                }
+            });
+        });
+
+        app.Map("/api/v1/namespaces/sbx-ns/pods/{podName}/exec", async (string podName, HttpContext ctx) =>
+        {
+            using var ws = await ctx.WebSockets.AcceptWebSocketAsync("v4.channel.k8s.io");
+            var cmds = ctx.Request.Query["command"].ToArray();
+            var fullCmd = cmds.Length > 0 ? cmds[^1] ?? "" : "";
+            observedExecCommands.Add(fullCmd);
+
+            async Task SendChannelAsync(byte channel, string text)
+            {
+                var payload = Encoding.UTF8.GetBytes(text);
+                var frame = new byte[1 + payload.Length];
+                frame[0] = channel;
+                Buffer.BlockCopy(payload, 0, frame, 1, payload.Length);
+                await ws.SendAsync(frame, WebSocketMessageType.Binary, true, ctx.RequestAborted);
+            }
+
+            if (fullCmd.Contains("hang-forever", StringComparison.Ordinal))
+            {
+                // Keep socket open past client timeout so WebSocket.Abort() + StreamDemuxer EOF path is exercised.
+                try { await Task.Delay(TimeSpan.FromSeconds(15), ctx.RequestAborted); } catch (OperationCanceledException) { }
+                return;
+            }
+
+            if (fullCmd.Contains("in-pod-watchdog-timeout", StringComparison.Ordinal))
+            {
+                // Simulate in-pod watchdog firing before client timer by extracting the per-exec sentinel.
+                var markerIdx = fullCmd.IndexOf("__aorg_k8s_timeout_", StringComparison.Ordinal);
+                var markerEnd = fullCmd.IndexOf("__", markerIdx + "__aorg_k8s_timeout_".Length, StringComparison.Ordinal);
+                var sentinel = fullCmd[markerIdx..(markerEnd + 2)];
+                await SendChannelAsync(2, sentinel + "\n");
+                await SendChannelAsync(3, """{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"124"}]}}""");
+            }
+            else if (fullCmd.Contains("user-exit-124", StringComparison.Ordinal))
+            {
+                await SendChannelAsync(3, """{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"124"}]}}""");
+            }
+            else
+            {
+                await SendChannelAsync(1, "ok\n");
+                await SendChannelAsync(3, """{"status":"Success"}""");
+            }
+            await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, "done", ctx.RequestAborted);
+        });
+
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-k8s-reg-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        await app.StartAsync();
+        var serverUrl = app.Urls.First();
+        try
+        {
+            var seedSrc = Path.Combine(tmp, "readonly.txt");
+            await File.WriteAllTextAsync(seedSrc, "immutable-seed");
+
+            var profile = new SandboxProfileEntry(
+                "k8s-dev",
+                Egress: "allow_all",
+                SeedFiles: [new SandboxSeedFileEntry(SourcePath: seedSrc, DestinationPath: "/workspace/seed/readonly.txt", ReadOnly: true)]);
+            var binding = new SandboxBindingEntry(
+                Backend: "k8s_agent_sandbox",
+                IdleTtlMinutes: 1.0,
+                SnapshotOnIdle: true,
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["k8s-dev"] = profile },
+                Options: new Dictionary<string, string>
+                {
+                    ["namespace"] = "sbx-ns",
+                    ["template"] = "warm-tpl",
+                    ["kube_api_server"] = serverUrl,
+                    ["kube_token"] = "k8s-test-token"
+                });
+
+            var sharedThreads = new InMemoryAgentThreadStore();
+            await using var replica1 = AgentSandboxManager.TryCreate(binding, tmp, sharedThreads, null, "replica-1")!;
+            await using var replica2 = AgentSandboxManager.TryCreate(binding, tmp, sharedThreads, null, "replica-2")!;
+            await using var replica3 = AgentSandboxManager.TryCreate(binding, tmp, sharedThreads, null, "replica-3")!;
+
+            // 1. Acquire on replica 1: verify lifecycle.shutdownTime + shutdownPolicy on SandboxClaim
+            var acq1 = await replica1.AcquireAsync("K8sCoder", "t-ro", profile);
+            Assert.True(acq1.Created);
+            var claimName = acq1.Lease.Metadata!["claimName"];
+            Assert.True(claimSpecs.TryGetValue(claimName, out var spec));
+            var lifecycle = spec.GetProperty("lifecycle");
+            Assert.Equal("Delete", lifecycle.GetProperty("shutdownPolicy").GetString());
+            Assert.True(DateTimeOffset.TryParse(lifecycle.GetProperty("shutdownTime").GetString(), out var shutdownAt));
+            Assert.True(shutdownAt > DateTimeOffset.UtcNow.AddSeconds(30));
+
+            // 2. Read-only seed file protection survives cross-replica reattachment across multiple turns
+            var ex1 = await Assert.ThrowsAsync<SandboxException>(() => acq1.Sandbox.WriteFileTextAsync("seed/readonly.txt", "tamper-1"));
+            Assert.Equal(SandboxErrorCode.ReadOnlyViolation, ex1.Code);
+
+            var acq2 = await replica2.AcquireAsync("K8sCoder", "t-ro", profile);
+            Assert.False(acq2.Created);
+            Assert.Contains("seed/readonly.txt", acq2.Lease.Metadata!["readonlyPaths"], StringComparison.Ordinal);
+            var ex2 = await Assert.ThrowsAsync<SandboxException>(() => acq2.Sandbox.WriteFileTextAsync("seed/readonly.txt", "tamper-2"));
+            Assert.Equal(SandboxErrorCode.ReadOnlyViolation, ex2.Code);
+
+            var acq3 = await replica3.AcquireAsync("K8sCoder", "t-ro", profile);
+            Assert.False(acq3.Created);
+            Assert.Contains("seed/readonly.txt", acq3.Lease.Metadata!["readonlyPaths"], StringComparison.Ordinal);
+            var ex3 = await Assert.ThrowsAsync<SandboxException>(() => acq3.Sandbox.WriteFileTextAsync("seed/readonly.txt", "tamper-3"));
+            Assert.Equal(SandboxErrorCode.ReadOnlyViolation, ex3.Code);
+
+            // 3. Client-side WebSocket timeout returns exit_code=-1, timed_out=true, stderr message, and wraps command with process-group kill
+            var timedOutRes = await acq1.Sandbox.ExecAsync(new SandboxExecRequest("hang-forever", TimeoutSeconds: 1));
+            Assert.True(timedOutRes.TimedOut);
+            Assert.Equal(-1, timedOutRes.ExitCode);
+            Assert.Contains("timed out", timedOutRes.Stderr, StringComparison.OrdinalIgnoreCase);
+            var hangCmd = observedExecCommands.First(c => c.Contains("hang-forever", StringComparison.Ordinal));
+            Assert.Contains("setsid", hangCmd, StringComparison.Ordinal);
+            Assert.Contains("kill -TERM -$_pid", hangCmd, StringComparison.Ordinal);
+            Assert.Contains("kill -KILL -$_pid", hangCmd, StringComparison.Ordinal);
+
+            // In-pod watchdog timeout sentinel path
+            var watchdogRes = await acq1.Sandbox.ExecAsync(new SandboxExecRequest("in-pod-watchdog-timeout", TimeoutSeconds: 2));
+            Assert.True(watchdogRes.TimedOut);
+            Assert.Equal(-1, watchdogRes.ExitCode);
+            Assert.Contains("timed out", watchdogRes.Stderr, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("__aorg_k8s_timeout_", watchdogRes.Stderr, StringComparison.Ordinal);
+
+            // Regular user command returning exit 124 must not be misclassified as a timeout
+            var user124Res = await acq1.Sandbox.ExecAsync(new SandboxExecRequest("user-exit-124", TimeoutSeconds: 2));
+            Assert.False(user124Res.TimedOut);
+            Assert.Equal(124, user124Res.ExitCode);
+
+            // 4. ReapIdleAsync deletes expired SandboxClaims, skips active turns, and handles null FileStore cleanly
+            var idleAcq = await replica1.AcquireAsync("K8sCoder", "t-idle", profile);
+            var activeAcq = await replica1.AcquireAsync("K8sCoder", "t-active", profile);
+            var oldTime = DateTimeOffset.UtcNow.AddMinutes(-10);
+            await replica1.LeaseStore.SaveAsync(idleAcq.Lease with { LastActiveUtc = oldTime });
+            await replica1.LeaseStore.SaveAsync(activeAcq.Lease with { LastActiveUtc = oldTime });
+            replica1.BeginTurn("K8sCoder", "t-active");
+
+            var reaped1 = await replica1.ReapIdleAsync();
+            Assert.Equal(1, reaped1);
+            Assert.Contains(idleAcq.Lease.Metadata!["claimName"], deletedClaims);
+            Assert.DoesNotContain(activeAcq.Lease.Metadata!["claimName"], deletedClaims);
+            Assert.Equal("terminated", (await replica1.LeaseStore.LoadAsync("K8sCoder", "t-idle"))!.State);
+            Assert.Equal("running", (await replica1.LeaseStore.LoadAsync("K8sCoder", "t-active"))!.State);
+
+            // Already reaped claim is not re-reaped
+            Assert.Equal(0, await replica1.ReapIdleAsync());
+
+            // Once active turn finishes, it is reaped on the next pass
+            replica1.EndTurn("K8sCoder", "t-active");
+            Assert.Equal(1, await replica1.ReapIdleAsync());
+            Assert.Contains(activeAcq.Lease.Metadata!["claimName"], deletedClaims);
+        }
+        finally
+        {
+            await app.StopAsync();
+            await app.DisposeAsync();
+            if (Directory.Exists(tmp)) Directory.Delete(tmp, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task KubernetesAgentSandboxProvider_ConfigResolution_Kubeconfig_YamlAndExplicitServer()
     {
         var tmp = Path.Combine(Path.GetTempPath(), $"aorg-k8s-cfg-{Guid.NewGuid():N}");

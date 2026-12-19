@@ -533,6 +533,226 @@ def test_k8s_agent_sandbox_direct_api_and_websocket_exec() -> None:
         t.join(timeout=2)
 
 
+def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_path: Path) -> None:
+    pytest.importorskip("kubernetes")
+    from datetime import datetime, timedelta, timezone
+
+    claims: dict[str, int] = {}
+    claim_specs: dict[str, dict] = {}
+    deleted_claims: list[str] = []
+    observed_exec_cmds: list[str] = []
+    stop_ev = threading.Event()
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(32)
+    srv.settimeout(0.2)
+
+    def _send_json(conn: socket.socket, status: int, obj: object) -> None:
+        raw = json.dumps(obj).encode("utf-8")
+        conn.sendall(
+            f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {len(raw)}\r\nConnection: close\r\n\r\n".encode("ascii")
+            + raw
+        )
+
+    def _handle(conn: socket.socket) -> None:
+        with conn:
+            try:
+                method, target, hdrs, body, _leftover = _read_raw_http_request(conn)
+            except EOFError:
+                return
+            parsed = urlparse(target)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+            claim_prefix = "/apis/extensions.agents.x-k8s.io/v1beta1/namespaces/sbx-ns/sandboxclaims"
+            if method == "GET" and path.startswith(claim_prefix + "/"):
+                name = unquote(path[len(claim_prefix) + 1 :])
+                if name not in claims:
+                    _send_json(conn, 404, {"message": "not found"})
+                    return
+                _send_json(
+                    conn,
+                    200,
+                    {
+                        "apiVersion": "extensions.agents.x-k8s.io/v1beta1",
+                        "kind": "SandboxClaim",
+                        "metadata": {"name": name, "namespace": "sbx-ns"},
+                        "status": {
+                            "sandbox": {"name": f"sbx-{name}"},
+                            "conditions": [{"type": "Ready", "status": "True", "reason": "Bound"}],
+                        },
+                    },
+                )
+            elif method == "POST" and path == claim_prefix:
+                obj = json.loads(body.decode("utf-8"))
+                name = obj["metadata"]["name"]
+                claim_specs[name] = obj.get("spec") or {}
+                claims[name] = 1
+                _send_json(conn, 201, {"metadata": {"name": name}})
+            elif method == "PATCH" and path.startswith(claim_prefix + "/"):
+                name = unquote(path[len(claim_prefix) + 1 :])
+                obj = json.loads(body.decode("utf-8"))
+                if "spec" in obj:
+                    claim_specs[name] = obj["spec"]
+                _send_json(conn, 200, {"metadata": {"name": name}})
+            elif method == "DELETE" and path.startswith(claim_prefix + "/"):
+                name = unquote(path[len(claim_prefix) + 1 :])
+                claims.pop(name, None)
+                deleted_claims.append(name)
+                _send_json(conn, 200, {"status": "Success"})
+            elif method == "GET" and path == "/api/v1/namespaces/sbx-ns/pods":
+                sel = (qs.get("labelSelector") or [""])[0]
+                sb_name = sel.split("=", 1)[1] if "=" in sel else "warm-sbx"
+                _send_json(conn, 200, {"items": [{"metadata": {"name": f"pod-{sb_name}"}, "status": {"phase": "Running"}}]})
+            elif method == "GET" and path.startswith("/api/v1/namespaces/sbx-ns/pods/") and path.endswith("/exec"):
+                key = hdrs["sec-websocket-key"]
+                accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()).decode("ascii")
+                conn.sendall(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n"
+                        "Sec-WebSocket-Protocol: v4.channel.k8s.io\r\n\r\n"
+                    ).encode("ascii")
+                )
+                cmds = qs.get("command", [])
+                full_cmd = cmds[-1] if cmds else ""
+                observed_exec_cmds.append(full_cmd)
+                if "hang-forever" in full_cmd:
+                    stop_ev.wait(5.0)
+                    return
+                if "in-pod-watchdog-timeout" in full_cmd:
+                    idx = full_cmd.index("__aorg_k8s_timeout_")
+                    end = full_cmd.index("__", idx + len("__aorg_k8s_timeout_"))
+                    sentinel = full_cmd[idx : end + 2]
+                    _send_ws_server_frame(conn, 0x2, b"\x02" + (sentinel + "\n").encode("utf-8"))
+                    _send_ws_server_frame(
+                        conn,
+                        0x2,
+                        b'\x03{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"124"}]}}',
+                    )
+                elif "user-exit-124" in full_cmd:
+                    _send_ws_server_frame(
+                        conn,
+                        0x2,
+                        b'\x03{"status":"Failure","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"124"}]}}',
+                    )
+                else:
+                    _send_ws_server_frame(conn, 0x2, b"\x01ok\n")
+                    _send_ws_server_frame(conn, 0x2, b'\x03{"status":"Success"}')
+                _send_ws_server_frame(conn, 0x8, struct.pack("!H", 1000))
+            else:
+                _send_json(conn, 404, {"message": f"unhandled {method} {path}"})
+
+    def _serve() -> None:
+        while not stop_ev.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=_handle, args=(conn,), daemon=True).start()
+
+    t = threading.Thread(target=_serve, daemon=True)
+    t.start()
+
+    seed_src = tmp_path / "readonly.txt"
+    seed_src.write_text("immutable-seed", encoding="utf-8")
+    profile = {
+        "egress": "allow_all",
+        "seed_files": [{"src": str(seed_src), "dest": "/workspace/seed/readonly.txt", "readonly": True}],
+    }
+    cfg = {
+        "backend": "k8s_agent_sandbox",
+        "namespace": "sbx-ns",
+        "template": "warm-tpl",
+        "idle_ttl_minutes": 1.0,
+        "snapshot_on_idle": True,
+        "kube_api_server": f"http://127.0.0.1:{port}",
+        "kube_token": "py-k8s-token",
+        "profiles": {"k8s-dev": profile},
+    }
+    shared_threads = InMemoryThreadStore()
+    r1 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=shared_threads, file_store=None, host_node="replica-1")
+    r2 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=shared_threads, file_store=None, host_node="replica-2")
+    r3 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=shared_threads, file_store=None, host_node="replica-3")
+    try:
+        sbx1, lease1, created1, _ = r1.acquire("K8sCoder", "t-ro", "k8s-dev", profile)
+        assert created1
+        lifecycle = claim_specs[lease1.metadata["claimName"]].get("lifecycle") or {}
+        assert lifecycle.get("shutdownPolicy") == "Delete"
+        assert lifecycle.get("shutdownTime")
+
+        # Readonly survives multiple cross-replica reattachments
+        with pytest.raises(SandboxError) as exc1:
+            sbx1.write_file_text("seed/readonly.txt", "tamper-1")
+        assert exc1.value.code == "READ_ONLY_VIOLATION"
+
+        sbx2, lease2, created2, _ = r2.acquire("K8sCoder", "t-ro", "k8s-dev", profile)
+        assert not created2
+        assert "seed/readonly.txt" in lease2.metadata.get("readonlyPaths", "")
+        with pytest.raises(SandboxError) as exc2:
+            sbx2.write_file_text("seed/readonly.txt", "tamper-2")
+        assert exc2.value.code == "READ_ONLY_VIOLATION"
+
+        sbx3, lease3, created3, _ = r3.acquire("K8sCoder", "t-ro", "k8s-dev", profile)
+        assert not created3
+        assert "seed/readonly.txt" in lease3.metadata.get("readonlyPaths", "")
+        with pytest.raises(SandboxError) as exc3:
+            sbx3.write_file_text("seed/readonly.txt", "tamper-3")
+        assert exc3.value.code == "READ_ONLY_VIOLATION"
+
+        # Timeout detection & in-pod watchdog wrapping
+        to_res = sbx1.exec("hang-forever", timeout_sec=1)
+        assert to_res.timed_out is True
+        assert to_res.exit_code == -1
+        assert "timed out" in to_res.stderr.lower()
+        hang_cmd = next(c for c in observed_exec_cmds if "hang-forever" in c)
+        assert "setsid" in hang_cmd and "kill -TERM -$_pid" in hang_cmd and "kill -KILL -$_pid" in hang_cmd
+
+        wd_res = sbx1.exec("in-pod-watchdog-timeout", timeout_sec=2)
+        assert wd_res.timed_out is True
+        assert wd_res.exit_code == -1
+        assert "timed out" in wd_res.stderr.lower()
+        assert "__aorg_k8s_timeout_" not in wd_res.stderr
+
+        u124 = sbx1.exec("user-exit-124", timeout_sec=2)
+        assert u124.timed_out is False
+        assert u124.exit_code == 124
+
+        # Idle reaping respects active turns and deletes expired claims
+        _, idle_lease, _, _ = r1.acquire("K8sCoder", "t-idle", "k8s-dev", profile)
+        _, active_lease, _, _ = r1.acquire("K8sCoder", "t-active", "k8s-dev", profile)
+        old_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+        idle_lease.last_active_utc = old_iso
+        active_lease.last_active_utc = old_iso
+        r1.lease_store.save(idle_lease)
+        r1.lease_store.save(active_lease)
+        r1.begin_turn("K8sCoder", "t-active")
+
+        assert r1.reap_idle() == 1
+        assert idle_lease.metadata["claimName"] in deleted_claims
+        assert active_lease.metadata["claimName"] not in deleted_claims
+        assert r1.lease_store.load("K8sCoder", "t-idle").state == "terminated"
+        assert r1.lease_store.load("K8sCoder", "t-active").state == "running"
+        assert r1.reap_idle() == 0
+
+        r1.end_turn("K8sCoder", "t-active")
+        assert r1.reap_idle() == 1
+        assert active_lease.metadata["claimName"] in deleted_claims
+    finally:
+        r1.close()
+        r2.close()
+        r3.close()
+        stop_ev.set()
+        srv.close()
+        t.join(timeout=2)
+
+
 def test_k8s_config_resolution_kubeconfig_and_explicit_server(tmp_path: Path) -> None:
     pytest.importorskip("kubernetes")
     yaml_kc = tmp_path / "kubeconfig.yaml"
