@@ -123,7 +123,7 @@ BFS stops after 21 states and 30 transitions as soon as it finds a violation. Th
 
 ## 4. Exhaustive BFS Proof
 
-`04-invariant-pass.aorg` fixes the bug by adding `w.amount <= balance` to the `Withdraw` guard, and introduces concurrent `Deposit` and `Withdraw` inputs. Both `NonNegativeBalance` and `BoundedTx` are checked across every reachable interleaving within the bounds.
+`04-invariant-pass.aorg` fixes the bug by adding `w.amount <= balance` to the `Withdraw` guard, and introduces concurrent `Deposit` and `Withdraw` inputs. `Deposit` also caps each amount: without `d.amount <= 1000000`, two huge deposits overflow the `Int` balance, which rolls the turn back with an evaluation error at runtime. `aorg prove` treats that as a harmless rollback, but a deposit the org silently rejects is still a bug worth ruling out in the guard. Both `NonNegativeBalance` and `BoundedTx` are checked across every reachable interleaving within the bounds.
 
 ```aorg
 actor Wallet keyed_by(acct_id: Id) {
@@ -132,7 +132,7 @@ actor Wallet keyed_by(acct_id: Id) {
     tx_count: Int = 0
   }
   on d: Deposit from Client {
-    require d.amount > 0 && tx_count < 3
+    require d.amount > 0 && d.amount <= 1000000 && tx_count < 3
     balance = balance + d.amount
     tx_count = tx_count + 1
   }
@@ -161,12 +161,14 @@ aorg verify 04-invariant-pass.aorg
 ```
 
 ```aorg-output
-[PARSE]  VerifiedWallet v1.0.0 | contract=2896331bfbe5 | law=592dcb07d560
+[PARSE]  VerifiedWallet v1.0.0 | contract=2896331bfbe5 | law=c62386d75fb6
 [STATIC] PASS (0 warning(s))
-[MODEL]  WalletSafety: PASS (states=8600, transitions=22290, 208ms)
+[MODEL]  WalletSafety: PASS (states=27149, transitions=89154, 1095ms)
   [BOUNDS] WalletSafety: AutoDomains=True Id={A1} amount={25,60}
-  [LIMITS] MaxStates=200000 MaxMailboxes=2 MaxAgentSteps=4 MaxRepeatTicks=2 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000
-  [ASSUME] world inputs: Client:Deposit->Wallet, Client:Withdraw->Wallet
+  [LIMITS] MaxStates=200000 MaxMailboxes=2 MaxAgentSteps=4 MaxRepeatTicks=2 MaxSuspendedTurns=4 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000
+  [ASSUME] world inputs: Client:Deposit->Wallet (fair), Client:Withdraw->Wallet (fair)
+  [ASSUME] delivery: reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost
+  [ASSUME] scheduling: not used for safety
   [PROPERTY] WalletSafety.NonNegativeBalance (invariant, bfs, exhaustive finite): PROVED
   [PROPERTY] WalletSafety.BoundedTx (invariant, bfs, exhaustive finite): PROVED
   Use `aorg verify --show-domains` for the explored value domains.
@@ -176,10 +178,10 @@ aorg verify 04-invariant-pass.aorg
   [WARN] Domain for 'msg:Withdraw.amount' flows through arithmetic; its boundary representatives are approximate. Add `bounds` values for critical sums/differences if they matter.
   [WARN] Bound: World inputs were limited to 2 per key for `world_emit Client : Deposit -> Wallet`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
   [WARN] Bound: World inputs were limited to 2 per key for `world_emit Client : Withdraw -> Wallet`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
-[OK]     Verification completed. (247ms)
+[OK]     Verification completed. (1192ms)
 ```
 
-Here BFS finishes an exhaustive finite search across 8,600 states and 22,290 transitions, proving both invariants with `handlers=2/2` and `vacuous_invariants=0`.
+Here BFS finishes an exhaustive finite search across 27,149 states and 89,154 transitions, proving both invariants with `handlers=2/2` and `vacuous_invariants=0`.
 
 ## 5. Multi-Actor Approval Gate and Coverage
 
@@ -234,13 +236,15 @@ aorg verify 05-approval-gate-pass.aorg
 ```
 
 ```aorg-output
-[PARSE]  ApprovalGateFlow v1.0.0 | contract=e45be44902da | law=b1de1389ccf3
+[PARSE]  ApprovalGateFlow v1.0.0 | contract=8442db93c169 | law=e64f950aee05
 [STATIC] PASS (0 warning(s))
 [SMT]    PayoutTier.UniversalCompleteness: PROVED
-[MODEL]  PayoutSafety: PASS (states=304, transitions=559, 41ms)
+[MODEL]  PayoutSafety: PASS (states=255, transitions=638, 83ms)
   [BOUNDS] PayoutSafety: AutoDomains=True Id={ORD-1} amount_usd={200,2500}
-  [LIMITS] MaxStates=200000 MaxMailboxes=2 MaxAgentSteps=4 MaxRepeatTicks=2 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000
-  [ASSUME] world inputs: Customer:PayoutRequested->Intake
+  [LIMITS] MaxStates=200000 MaxMailboxes=2 MaxAgentSteps=4 MaxRepeatTicks=2 MaxSuspendedTurns=4 MaxWorldInputsPerKey=2 MaxAgentEmitsPerActivation=2 AgentKeyPinning=True AgentStepCostUsd=0.25 AgentStepTokens=1000
+  [ASSUME] world inputs: Customer:PayoutRequested->Intake (fair)
+  [ASSUME] delivery: reliable unordered mailbox; fresh inputs, no transport loss or duplication; ephemeral timers may be lost
+  [ASSUME] scheduling: not used for safety
   [PROPERTY] PayoutSafety.NeverOverpay (invariant, bfs, exhaustive finite): PROVED
   [PROPERTY] PayoutSafety.PaidImpliesNonZero (invariant, bfs, exhaustive finite): PROVED
   Use `aorg verify --show-domains` for the explored value domains.
@@ -248,7 +252,7 @@ aorg verify 05-approval-gate-pass.aorg
 [REDUCE] partial-order: steps of different `order_id` correlation keys that commute are not interleaved in every order
   [WARN] Bound: World inputs were limited to 2 per key for `world_emit Customer : PayoutRequested -> Intake`; raise `MaxWorldInputsPerKey` to explore longer input sequences.
   [WARN] Coverage: unprotected irreversible operation: BankApi.pay
-[OK]     Verification completed. (88ms)
+[OK]     Verification completed. (200ms)
 ```
 
 The `[COVER]` line confirms that the search exercised the whole workflow rather than passing trivially:
@@ -256,6 +260,27 @@ The `[COVER]` line confirms that the search exercised the whole workflow rather 
 - `branches=2/2`: both the `AutoPay` and `NeedsFinance` branches were taken.
 - `decision_rows=2/2`: both rows of `PayoutTier` matched at least once.
 - `vacuous_invariants=0`: both invariants were evaluated on real reachable states.
+
+### Removing the bounds
+
+BFS proved the invariants for the amounts in `bounds`. `aorg prove` removes the bounds and proves them for every key and every amount:
+
+```sh
+aorg prove 05-approval-gate-pass.aorg
+```
+
+```aorg-output
+[INDUCT] PayoutGate.PaidImpliesNonZero: PROVED (fuzz-validated fragment) Inductive: holds for all keys, all message payloads and all interleavings (2 handler(s)). Assumes inferred sender contract(s): Intake→PayoutReviewed.
+[INDUCT] PayoutGate.NeverOverpay: PROVED (with lemmas) (fuzz-validated fragment) Not inductive as stated, but proven for all reachable states with 4 solver-checked auxiliary lemma(s). ...
+    suggested lemmas (solver-checked):
+      invariant NeverOverpay_Lemma1: always forall g in PayoutGate: g.pending_usd >= 0
+      invariant NeverOverpay_Lemma2: always forall g in PayoutGate: g.pending_usd <= 2500
+      ...
+[NOTE]   Inferred sender contract: Intake emits PayoutReviewed only with `m.amount_usd > 0 && m.amount_usd <= 2500` (1 emit site(s); assumed by PayoutGate).
+[OK]     2/2 obligation(s) proven unboundedly; 2 fuzz-validated; 0 property(ies) bounded-only
+```
+
+`PayoutGate` accepts `PayoutReviewed` only from `Intake`, so its proofs don't have to consider arbitrary amounts. The prover infers what `Intake` guarantees about every `PayoutReviewed` it emits (`Intake`'s `require` bounds the amount), checks that contract at the emit with the solver, and assumes it in `PayoutGate`. Remove the bound from `Intake`'s `require` and both invariants become `VIOLATED`, with a trace that starts at `Intake` and reaches `PayoutGate`. See [inferred sender contracts](/verification/unbounded-proofs#inferred-sender-contracts).
 
 ## 6. Durable Outbox (`AORG012`)
 

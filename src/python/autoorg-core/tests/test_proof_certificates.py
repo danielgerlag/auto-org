@@ -451,11 +451,27 @@ def test_assurance_induction_must_cover_every_invariant_and_can_only_rescue_allo
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
+def _use_decision(ir: dict) -> None:
+    ir["actors"][0]["handlers"][0]["body"].append(
+        {"$type": "let_decide", "varName": "route", "decisionName": ir["decisions"][0]["name"], "args": []})
+
+
+def _producer(ir: dict, change) -> None:
+    """A second actor feeding the proved actor, so it lies in the obligation's cone."""
+    producer = copy.deepcopy(ir["actors"][0])
+    message = ir["actors"][0]["handlers"][0]["msgType"]
+    producer.update(name="Feeder")
+    producer["handlers"][0]["body"].append({"$type": "emit", "msgType": message, "args": [], "targets": ["PayActor"]})
+    ir["actors"].append(producer)
+    change(producer)
+
+
 @pytest.mark.parametrize("change", [
-    lambda ir: ir["enums"].append({"name": "Phase", "values": ["Idle", "Active"]}),
     lambda ir: ir["actors"][0]["stateFields"][0].update(typeName="Set<Int>"),
     lambda ir: ir["messages"][0]["fields"][0].update(typeName="List<Str>"),
-    lambda ir: ir["decisions"][0].update(hitPolicy="unsupported"),
+    lambda ir: (_use_decision(ir), ir["decisions"][0].update(hitPolicy="unsupported")),
+    lambda ir: _producer(ir, lambda a: a["stateFields"][0].update(typeName="Set<Int>")),
+    lambda ir: _producer(ir, lambda a: a["handlers"][0].update(allowedSources=["*"])),
     lambda ir: ir["actors"][0]["handlers"][0].update(allowedSources=["*"]),
     lambda ir: ir["actors"][0]["handlers"][0].update(allowedSources=[]),
     lambda ir: ir["actors"][0]["handlers"][0].update(handlerKind="unsupported"),
@@ -473,6 +489,21 @@ def test_assurance_rechecks_fuzz_fragment_for_signed_induction(change):
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
+@pytest.mark.parametrize("change", [
+    lambda ir: ir["enums"].append({"name": "Phase", "values": ["Idle", "Active"]}),
+    lambda ir: ir["actors"][0]["stateFields"].append(dict(
+        name="digest", typeName="Hash", defaultValue={"$type": "lit", "value": ""})),
+    lambda ir: ir["actors"].append(dict(copy.deepcopy(ir["actors"][0]), name="Unrelated", stateFields=[
+        dict(name="seen", typeName="Set<Int>", defaultValue={"$type": "set", "elements": []})])),
+])
+def test_assurance_fuzz_fragment_ignores_constructs_outside_the_obligation_cone(change):
+    bundle, cert = _assured(unboundedSafety=True)
+    change(bundle["ir"])
+    cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
+    cert["properties"].append(dict(_unbounded("proved", True), inductionStatus="Proved"))
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
 @pytest.mark.parametrize("site", ["default", "nested", "decision", "extern"])
 def test_effect_hash_without_effect_contract_cannot_support_signed_induction(site):
     bundle, cert = _assured(unboundedSafety=True)
@@ -487,9 +518,12 @@ def test_effect_hash_without_effect_contract_cannot_support_signed_induction(sit
                                                  "$type": "call", "funcName": "non_empty", "args": [call]}}]})
     elif site == "decision":
         ir["decisions"][0]["rows"][0]["result"] = call
+        _use_decision(ir)
     else:
         ir["externFns"] = [dict(name="Digest", params=[], returnType="Str", ensures={
             "$type": "binary", "op": "==", "left": {"$type": "ident", "name": "result"}, "right": call})]
+        actor["handlers"][0]["body"].append(
+            {"$type": "let_extern", "varName": "digest", "externName": "Digest", "args": []})
     cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
     cert["properties"].append(dict(_unbounded("proved", True), inductionStatus="Proved"))
     with pytest.raises(OrgBundleIntegrityError, match="effect_hash"):
