@@ -120,7 +120,7 @@ Otherwise the result is `NOT INDUCTIVE` with the CTI. Optional external proposer
 [APPLY]  Dry run. Add --write to update examples/learning-curve/01-hello-actor.aorg.
 ```
 
-Lemmas go after the last invariant of the verify block that declares the proved property, with that invariant's indentation and the file's line endings. A guarantee's lemmas go to the block that holds invariants of the lemma's actor. Only whole lines are inserted, so existing formatting and comments are untouched. Lemmas that are already declared (same quantifier, actor and printed predicate) are skipped and names never collide, so a second run reports `Nothing to apply`.
+Lemmas go after the last invariant of the verify block that declares the proved property, with that invariant's indentation and the file's line endings. A guarantee's lemmas go to the block that holds invariants of the lemma's actor. Only whole lines are inserted, so existing formatting and comments are untouched. In a one-line block (`verify V { ... invariant P: ... }`), the text after the invariant moves to its own line below the lemmas. Lemmas that are already declared (same quantifier, actor and printed predicate) are skipped and names never collide, so a second run reports `Nothing to apply`.
 
 Before writing anything, the command parses the patched spec, runs static analysis and proves it again **without lemma search**. Every previously proved obligation must now be `PROVED` directly and every added lemma must hold; otherwise the file is left unchanged and the command fails. A self-contained proof is also what `--emit-smt` and `--check-smt` require. `--apply` cannot be combined with `--json`, `--emit-smt` or `--check-smt`.
 
@@ -270,7 +270,7 @@ For non-vacuity the verifier additionally runs a real kernel turn from defaults 
 | `bounded-only` | Only bounded model checking can check it, and it did not run (`aorg prove`). |
 | `unsupported` | Induction does not support it, and no bounded result was produced in this run. |
 | `not-checked` | No engine produced a result. |
-| `violated` | A bounded counterexample or a reachable induction trace exists. |
+| `violated` | A bounded counterexample or a reachable induction trace exists, or `aorg prove` reports a contract or effect obligation `VIOLATED` (one turn breaks it, possibly from an unreachable pre-state or an unconstrained emitter). |
 
 Below any other level, an indented line gives the main reason and a fix:
 

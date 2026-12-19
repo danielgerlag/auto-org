@@ -25,7 +25,7 @@ public static class InductionCounterexample
     public static InductionObligation? Select(InductionReport report) =>
         report.Obligations.FirstOrDefault(o => o.Status == InductionStatus.Violated && o.Trace is { Count: > 0 })
         ?? report.Obligations.FirstOrDefault(o => IsLocal(o) && o.Trace is { Count: > 0 })
-        ?? report.Obligations.FirstOrDefault(o => o.Status == InductionStatus.Violated && o.InitialState is { Count: > 0 })
+        ?? report.Obligations.FirstOrDefault(o => o.Status == InductionStatus.Violated && o.InitialState is not null)
         ?? report.Obligations.FirstOrDefault(o => !o.Holds && o.Cti is not null)
         ?? report.Obligations.FirstOrDefault(o => o.Cti is not null);
 
@@ -34,8 +34,9 @@ public static class InductionCounterexample
         var handlers = (o.Trace?.Select(s => s.Handler) ?? []).Append(o.Cti?.Handler).OfType<string>().ToList();
         var actor = ResolveActor(spec, o, handlers);
         var name = actor?.Name ?? o.Subject.Split('.')[0];
-        var firstMessage = o.Trace is [var head, ..] ? head.Message : o.Cti?.Message;
-        var key = firstMessage is [var k, ..] ? k.Value.Trim('"') : "k";
+        var keyName = actor?.KeyBy?.Name ?? "key";
+        var traceKey = o.Trace?.SelectMany(s => s.Message).FirstOrDefault(b => b.Name == keyName)?.Value;
+        var key = (o.Trace is { Count: > 0 } ? traceKey : o.Cti?.Key ?? traceKey)?.Trim('"') ?? "k";
 
         TraceState Frame(IEnumerable<ModelBinding> fields, MailboxEntry? pending = null) => new(
             new Dictionary<string, IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>>
@@ -49,12 +50,12 @@ public static class InductionCounterexample
         TraceState initial;
         string kind;
         bool local = IsLocal(o) && o.Trace is { Count: > 0 };
-        bool reachable = local || o.Status == InductionStatus.Violated && (o.Trace is { Count: > 0 } || o.InitialState is { Count: > 0 });
+        bool reachable = local || o.Status == InductionStatus.Violated && (o.Trace is { Count: > 0 } || o.InitialState is not null);
         if (!reachable && o.Cti is null) return null;
         if (reachable)
         {
             kind = local ? LocalKind : ViolationKind;
-            var start = o.InitialState is { Count: > 0 } given ? given : Defaults(actor);
+            var start = o.InitialState ?? Defaults(actor);
             initial = Frame(start);
             var previous = start;
             foreach (var s in o.Trace ?? [])
@@ -122,9 +123,7 @@ public static class InductionCounterexample
             consumed = new MailboxEntry(sender, name, match.Groups[2].Value, message.Where(b => b.Name.StartsWith(prefix, StringComparison.Ordinal))
                 .ToDictionary(b => b.Name[prefix.Length..], b => b.Value));
         }
-        var handler = actor?.Handlers.FirstOrDefault(h => match.Success
-            ? h.ParamName == match.Groups[1].Value && h.MsgType == match.Groups[2].Value
-            : label == $"on {h.HandlerKind} {h.MsgType}");
+        var handler = actor?.Handlers.FirstOrDefault(h => Label(h) == label);
         var action = effects.Count == 0 ? label : $"{label} [{string.Join(", ", effects.Select(e => $"{e.Name} = {e.Value}"))}]";
         return new VerificationStep(sender, action, string.Join(", ", after.Select(b => $"{b.Name}={b.Value}")))
         {
@@ -139,15 +138,21 @@ public static class InductionCounterexample
     private static IReadOnlyList<ModelBinding> Defaults(ActorDecl? actor) => actor is null ? [] :
         ActorInstanceState.CreateInitial(actor).Fields.Select(kv => new ModelBinding(kv.Key, TraceValue.Format(kv.Value))).ToList();
 
+    // Mirrors the prover's handler description, so a label identifies one handler including its sender clause.
+    private static string Label(ActorHandler h) => h.HandlerKind == "message"
+        ? $"on {h.ParamName}: {h.MsgType} from {string.Join(", ", h.AllowedSources)}"
+        : $"on {h.HandlerKind} {h.MsgType}";
+
     private static ActorDecl? ResolveActor(OrgSpec spec, InductionObligation o, IReadOnlyList<string> handlers)
     {
+        if (o.Cti?.Actor is { } recorded && spec.Actors.FirstOrDefault(a => a.Name == recorded) is { } emitter) return emitter;
         var head = o.Subject.Split('.')[0];
         if (spec.Actors.FirstOrDefault(a => a.Name == head) is { } direct) return direct;
         var effect = spec.Verifications.SelectMany(v => v.EffectList.Select(e => (Subject: $"{v.Name}.{e.Name}", e.ActorName)))
             .FirstOrDefault(e => e.Subject == o.Subject).ActorName;
         if (spec.Actors.FirstOrDefault(a => a.Name == effect) is { } owner) return owner;
-        return spec.Actors.FirstOrDefault(a => handlers.Count > 0 && handlers.All(label => a.Handlers.Any(h =>
-            MessageHandler.Match(label) is { Success: true } m ? h.ParamName == m.Groups[1].Value && h.MsgType == m.Groups[2].Value
-                : label == $"on {h.HandlerKind} {h.MsgType}")));
+        // Only an unambiguous match: guessing between actors with the same handlers would mislabel the trace.
+        var candidates = spec.Actors.Where(a => handlers.Count > 0 && handlers.All(label => a.Handlers.Any(h => Label(h) == label))).Take(2).ToList();
+        return candidates is [var only] ? only : null;
     }
 }

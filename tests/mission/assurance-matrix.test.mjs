@@ -53,3 +53,12 @@ test('locally reachable rows point at the suggested sender bound', () => {
   assert.match(row.reason, /^induction: locally reachable/);
   assert.match(row.fix, /Bank's `emit Open`.*`amount >= 0`/);
 });
+
+test('contract violations are not described as traces from the initial state', () => {
+  const [row] = assuranceMatrix({
+    engines: [{ name: 'induction', completed: true, detail: '' }],
+    properties: [{ verify: '', name: 'D.G', kind: 'guarantee', result: 'violated', engine: 'induction', scope: 'unbounded', inductionStatus: 'Violated' }],
+  });
+  assert.equal(row.level, 'violated');
+  assert.equal(row.reasonKind, 'violated-obligation');
+});

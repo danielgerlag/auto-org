@@ -172,10 +172,14 @@ function classify(d, matched, run) {
   const row = (level, reason, kind, fix) => ({ property: d.property, kind: d.kind, level, engines, assumptions: assumptions(d, matched),
     ...(reason ? { reason, reasonKind: kind, fix } : {}) });
   const violated = matched.find(p => p.result === 'violated');
-  if (violated) return isUnbounded(violated)
+  if (violated) return isUnbounded(violated) && violated.kind === 'inductive_invariant'
     ? row('violated', 'induction found a trace from the initial state that violates it', 'violated',
       'Inspect the trace (`aorg viz <spec> --prove` animates it), then fix the handler or the property.')
-    : row('violated', 'bounded model checking found a counterexample', 'violated',
+    : isUnbounded(violated)
+      // Contract and effect checks start from any invariant-satisfying pre-state or an unconstrained emitter.
+      ? row('violated', 'induction: a single turn can break it, but no trace from the initial state was shown', 'violated-obligation',
+        "Inspect the obligation's counterexample in `aorg prove`, then constrain the emitter, strengthen its invariants or fix the contract.")
+      : row('violated', 'bounded model checking found a counterexample', 'violated',
       'Inspect the counterexample (`aorg viz <spec>` animates it), then fix the handler or the property.');
   const unbounded = matched.filter(isUnbounded);
   const proofs = unbounded.filter(p => p.result === 'proved');

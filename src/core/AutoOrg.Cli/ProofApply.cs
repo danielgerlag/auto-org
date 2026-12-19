@@ -11,7 +11,7 @@ namespace AutoOrg.Cli;
 /// </summary>
 internal static class ProofApply
 {
-    internal sealed record LemmaEdit(int AfterLine, string Verify, string Name, string Lemma, string For);
+    internal sealed record LemmaEdit(SourceSpan Anchor, string Verify, string Name, string Lemma, string For);
 
     internal sealed record Plan(IReadOnlyList<LemmaEdit> Edits, IReadOnlyList<string> Skipped);
 
@@ -84,10 +84,15 @@ internal static class ProofApply
             var verify = covered is null ? BlockFor(spec, lemmas[0]) : spec.Verifications.FirstOrDefault(v => v.Name == covered[0]);
             var anchor = verify?.Invariants.Select(AorgSourceMap.Get)
                 .Where(s => s is not null && (s.File is null || string.Equals(Path.GetFullPath(s.File), rootFile, StringComparison.Ordinal)))
-                .MaxBy(s => s!.EndLine);
+                .MaxBy(s => (s!.EndLine, s.EndColumn));
             if (verify is null || anchor is null)
             {
                 skipped.Add($"{o.Subject}: no verify block with a located invariant in {Path.GetFileName(rootFile)} to receive its lemmas.");
+                continue;
+            }
+            if (edits.FirstOrDefault(e => e.Anchor.EndLine == anchor.EndLine && e.Anchor != anchor) is not null)
+            {
+                skipped.Add($"{o.Subject}: its verify block ends on line {anchor.EndLine} next to another block's invariant; put the blocks on separate lines.");
                 continue;
             }
             var stem = covered?[1] ?? o.Subject.Replace('.', '_');
@@ -96,7 +101,7 @@ internal static class ProofApply
             {
                 string name;
                 do name = $"{stem}_Lemma{n++}"; while (!names.Add(name));
-                edits.Add(new LemmaEdit(anchor.EndLine, verify.Name, name, lemma, covered is null ? o.Subject : string.Join(".", covered)));
+                edits.Add(new LemmaEdit(anchor, verify.Name, name, lemma, covered is null ? o.Subject : string.Join(".", covered)));
             }
         }
         return new Plan(edits, skipped);
@@ -113,41 +118,61 @@ internal static class ProofApply
     internal static string Apply(string source, IReadOnlyList<LemmaEdit> edits)
     {
         var newline = source.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
-        var lines = source.Split('\n').Select(l => l.TrimEnd('\r')).ToList();
-        foreach (var group in edits.GroupBy(e => e.AfterLine).OrderByDescending(g => g.Key))
-            lines.InsertRange(group.Key, Inserted(lines, group.ToList()));
+        var lines = Lines(source);
+        foreach (var group in edits.GroupBy(e => e.Anchor.EndLine).OrderByDescending(g => g.Key))
+        {
+            lines.RemoveAt(group.Key - 1);
+            lines.InsertRange(group.Key - 1, Replacement(source, group.ToList()));
+        }
         return string.Join(newline, lines);
     }
 
-    private static IEnumerable<string> Inserted(List<string> lines, List<LemmaEdit> group)
+    private static List<string> Lines(string source) => source.Split('\n').Select(l => l.TrimEnd('\r')).ToList();
+
+    /// <summary>
+    /// The lines that replace the anchor invariant's last line: that line, then the lemmas. When the invariant shares its
+    /// line with more of the block (`verify V { invariant P: always ... }`), the rest moves below the lemmas so they stay
+    /// inside the block.
+    /// </summary>
+    private static List<string> Replacement(string source, List<LemmaEdit> group)
     {
-        var anchor = lines[group[0].AfterLine - 1];
-        // The anchor invariant may span lines; indent like the line that starts it.
-        int start = group[0].AfterLine - 1;
-        while (start > 0 && !lines[start].TrimStart().StartsWith("invariant ", StringComparison.Ordinal)) start--;
-        var indent = new string(lines[start].TakeWhile(char.IsWhiteSpace).ToArray());
-        if (indent.Length == 0) indent = new string(anchor.TakeWhile(char.IsWhiteSpace).ToArray());
+        var lines = Lines(source);
+        var anchor = group[0].Anchor;
+        var last = lines[anchor.EndLine - 1];
+        int cut = Math.Min(Math.Max(anchor.EndColumn - 1, 0), last.Length);
+        var rest = last[cut..].Trim();
+        var first = lines[anchor.Line - 1];
+        var lineIndent = new string(first.TakeWhile(char.IsWhiteSpace).ToArray());
+        bool startsLine = first[..Math.Min(Math.Max(anchor.Column - 1, 0), first.Length)].Trim().Length == 0;
+        var indent = startsLine ? lineIndent : lineIndent + "    ";
+        var result = new List<string> { rest.Length == 0 ? last : last[..cut].TrimEnd() };
         foreach (var proof in group.GroupBy(e => e.For))
         {
-            yield return $"{indent}// Solver-checked lemmas for {proof.Key} (aorg prove --apply).";
-            foreach (var e in proof) yield return $"{indent}invariant {e.Name}: always {e.Lemma}";
+            result.Add($"{indent}// Solver-checked lemmas for {proof.Key} (aorg prove --apply).");
+            result.AddRange(proof.Select(e => $"{indent}invariant {e.Name}: always {e.Lemma}"));
         }
+        if (rest.Length > 0) result.Add(new string(last.TakeWhile(char.IsWhiteSpace).ToArray()) + rest);
+        return result;
     }
 
     private static string Diff(string label, string source, IReadOnlyList<LemmaEdit> edits, CliTheme t)
     {
-        var lines = source.Split('\n').Select(l => l.TrimEnd('\r')).ToList();
+        var lines = Lines(source);
         var sb = new StringBuilder();
         sb.AppendLine(t.Dim($"--- a/{label}")).AppendLine(t.Dim($"+++ b/{label}"));
         int shift = 0;
-        foreach (var group in edits.GroupBy(e => e.AfterLine).OrderBy(g => g.Key))
+        foreach (var group in edits.GroupBy(e => e.Anchor.EndLine).OrderBy(g => g.Key))
         {
-            var added = Inserted(lines, group.ToList()).ToList();
+            var replaced = Replacement(source, group.ToList());
+            bool kept = replaced[0] == lines[group.Key - 1];
             int from = Math.Max(1, group.Key - 1);
-            sb.AppendLine(t.Cyan($"@@ -{from},{group.Key - from + 1} +{from + shift},{group.Key - from + 1 + added.Count} @@"));
-            for (int i = from; i <= group.Key; i++) sb.AppendLine(" " + lines[i - 1]);
-            foreach (var a in added) sb.AppendLine(t.Pass("+" + a));
-            shift += added.Count;
+            int context = group.Key - from;
+            sb.AppendLine(t.Cyan($"@@ -{from},{context + 1} +{from + shift},{context + replaced.Count} @@"));
+            for (int i = from; i < group.Key; i++) sb.AppendLine(" " + lines[i - 1]);
+            if (kept) sb.AppendLine(" " + lines[group.Key - 1]);
+            else sb.AppendLine(t.Fail("-" + lines[group.Key - 1]));
+            foreach (var added in kept ? replaced.Skip(1) : replaced) sb.AppendLine(t.Pass("+" + added));
+            shift += replaced.Count - 1;
         }
         return sb.ToString();
     }

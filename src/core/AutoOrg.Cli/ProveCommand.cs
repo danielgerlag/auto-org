@@ -114,6 +114,7 @@ internal static class ProveCommand
             AssuranceReport.Unavailable(stderr, spec);
             stderr.WriteLine(et.Dim("  Nothing was proven unboundedly (this is not a pass)." +
                 (conservation ? " Conservation has no bounded fallback." : " Bounded checks: `aorg verify`.")));
+            if (matrix is not null) AssuranceReport.Matrix(stdout, matrix, t);
             return;
         }
         stdout.WriteLine($"{t.Cyan("[PROVE]")}  {t.Bold(report.OrgName)} — unbounded proofs {t.Dim($"(solver: {report.Solver})")}");

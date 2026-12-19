@@ -101,7 +101,16 @@ public sealed record CtiReport(
     IReadOnlyList<ModelBinding> PreState,
     IReadOnlyList<ModelBinding> Message,
     IReadOnlyList<ModelBinding> Effects,
-    IReadOnlyList<ModelBinding> PostState);
+    IReadOnlyList<ModelBinding> PostState)
+{
+    /// <summary>The actor whose turn the counterexample executes, when it is a single actor instance.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Actor { get; init; }
+
+    /// <summary>That instance's actor key, as rendered in the bindings.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? Key { get; init; }
+}
 
 public sealed record CounterexampleStep(
     string Handler,
@@ -1106,7 +1115,7 @@ public static class InductiveInvariantProver
                 var msg = ReadValues(enc.Script, new[] { (keyName, enc.Key) }.Concat(h.Payload.Fields!.Select(kv => ($"{h.Handler.ParamName}.{kv.Key}", kv.Value))), universe);
                 var effects = ReadValues(enc.Script, h.Run.Observables.Where(o => o.Value.Sort != SSort.Record || o.Value.Fields!.Count > 0), universe);
                 var post = ReadValues(enc.Script, h.Run.Final.Fields.Select(kv => (kv.Key, kv.Value)), universe);
-                return new CtiReport(Describe(h.Handler), pre, msg, effects, post);
+                return new CtiReport(Describe(h.Handler), pre, msg, effects, post) { Actor = actor.Name, Key = msg[0].Value };
             }
             return null;
         }
@@ -1758,6 +1767,7 @@ public static class InductiveInvariantProver
                                 ReadValues(enc.Script, h.Payload.Fields!.Select(p => ($"{h.Handler.ParamName}.{p.Key}", p.Value)), universe),
                                 ReadValues(enc.Script, args.Select(p => ($"{operation}.{p.Key}", p.Value)).Append(("actor key", enc.Key)), universe),
                                 ReadValues(enc.Script, h.Run.Final.Fields.Select(p => (p.Key, p.Value)), universe));
+                            cti = cti with { Actor = actor.Name, Key = cti.Effects.LastOrDefault(b => b.Name == "actor key")?.Value };
                             return Result(InductionStatus.NotInductive, effect.KeyArgument is null
                                 ? $"Cannot establish the {operation} predicate against the committed state."
                                 : $"Cannot establish that {operation} uses the actor key and occurs at most once per turn.", cti);
@@ -1984,7 +1994,10 @@ public static class InductiveInvariantProver
                         var msg = ReadValues(enc.Script, h.Payload.Fields!.Select(kv => ($"{h.Handler.ParamName}.{kv.Key}", kv.Value)), universe);
                         var emitted = ReadValues(enc.Script, h.Run.Observables.Concat(site.Payload.Select(kv => ($"emit {g.MsgType}.{kv.Key}", kv.Value))), universe);
                         var post = ReadValues(enc.Script, h.Run.Final.Fields.Select(kv => (kv.Key, kv.Value)), universe);
-                        cti = new CtiReport(Describe(h.Handler), pre, msg, emitted, post);
+                        cti = new CtiReport(Describe(h.Handler), pre, msg, emitted, post)
+                        {
+                            Actor = actor.Name, Key = ReadValues(enc.Script, [("key", enc.Key)], universe)[0].Value
+                        };
                     }
                     return r;
                 }

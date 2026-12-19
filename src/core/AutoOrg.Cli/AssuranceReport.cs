@@ -9,6 +9,7 @@ internal sealed class AssuranceEvidence
 {
     public OrgSpec? Spec { get; set; }
     public bool BoundedRan { get; set; }
+    public bool MatrixPrinted { get; set; }
     public List<ProofPropertyResult> Bounded { get; } = [];
     public InductionReport? Induction { get; set; }
     public ProofCertificate? Certificate { get; set; }

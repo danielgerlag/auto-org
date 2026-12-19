@@ -372,9 +372,13 @@ public static class AorgCliRunner
     private static async Task<int> CmdVerifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CliTheme et, bool json)
     {
         var gathered = new AssuranceEvidence();
-        if (!json || args.Contains("--mutate")) return await CmdVerifyCoreAsync(args, stdout, stderr, t, et, gathered);
-        var code = await CmdVerifyCoreAsync(args, TextWriter.Null, stderr, t, et, gathered);
-        stdout.WriteLine(AssuranceReport.MatrixJson(new { OrgName = gathered.Spec?.Name, Passed = code == 0, AssuranceMatrix = gathered.Rows() }));
+        if (args.Contains("--mutate")) return await CmdVerifyCoreAsync(args, stdout, stderr, t, et, gathered);
+        var code = await CmdVerifyCoreAsync(args, json ? TextWriter.Null : stdout, stderr, t, et, gathered);
+        // Every exit path (violations, state limits, vacuity, failed proofs) still reports what was established.
+        if (json)
+            stdout.WriteLine(AssuranceReport.MatrixJson(new { OrgName = gathered.Spec?.Name, Passed = code == 0, AssuranceMatrix = gathered.Rows() }));
+        else if (!gathered.MatrixPrinted)
+            AssuranceReport.Matrix(stdout, gathered.Rows(), t);
         return code;
     }
 
@@ -608,22 +612,17 @@ public static class AorgCliRunner
             if (assured.FailedInduction is { } report)
                 ProveCommand.PrintReport(spec, report, ProveCommand.ParseOptions(args, GetOption, stderr), stdout, stderr, t, et);
             foreach (var failure in assured.Failures) stderr.WriteLine(et.Fail(failure));
-            if (!assured.Passed)
-            {
-                AssuranceReport.Matrix(stdout, gathered.Rows(), t);
-                return 1;
-            }
+            if (!assured.Passed) return 1;
         }
         if (backend == "induction" && (assured is null || ProveCommand.HasArtifactOptions(args)))
         {
             stdout.WriteLine(t.Dim("  Running unbounded inductive proofs..."));
             if (ProveCommand.Run(spec, args, GetOption, stdout, stderr, t, et, json: false, onReport: r => gathered.Induction ??= r, matrix: false) != 0)
-            {
-                AssuranceReport.Matrix(stdout, gathered.Rows(), t);
                 return 1;
-            }
         }
+        // Printed before the final [OK] here; the wrapper prints it for every other exit path.
         AssuranceReport.Matrix(stdout, gathered.Rows(), t);
+        gathered.MatrixPrinted = true;
 
         totalSw.Stop();
         stdout.WriteLine($"{t.BoldGreen("[OK]")}     Verification completed. {t.Dim($"({totalSw.ElapsedMilliseconds}ms)")}");

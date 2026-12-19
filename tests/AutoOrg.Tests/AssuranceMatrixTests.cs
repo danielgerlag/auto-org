@@ -85,8 +85,15 @@ public sealed class AssuranceMatrixTests
         Assert.Equal(AssuranceLevels.Unproven, rows["V.Positive"].Level);
         Assert.Equal("induction: some future status (Solver detail)", rows["V.Positive"].Reason);
         Assert.EndsWith("Run `aorg verify` for bounded evidence.", rows["V.Positive"].Fix);
-        Assert.Equal(AssuranceLevels.Violated, rows["V.Closed"].Level);
+        Assert.Equal((AssuranceLevels.Violated, "violated"), (rows["V.Closed"].Level, rows["V.Closed"].ReasonKind));
         Assert.Equal(AssuranceLevels.BoundedOnly, rows["V.Opens"].Level);
+
+        // A contract emit check is not a trace from the initial state, so it is not described as one.
+        var guarantee = new ProofPropertyResult("V", "Closed", "guarantee", ProofPropertyResults.Violated, "induction", ProofScopes.Unbounded)
+            { InductionStatus = "Violated" };
+        var row = AssuranceMatrix.Build(spec, [guarantee], new AssuranceRun(false, true)).Single(r => r.Property == "V.Closed");
+        Assert.Equal((AssuranceLevels.Violated, "violated-obligation"), (row.Level, row.ReasonKind));
+        Assert.DoesNotContain("initial state that violates", row.Reason);
     }
 
     [Fact]
@@ -165,6 +172,33 @@ public sealed class AssuranceMatrixTests
         }
     }
 
+    [Fact]
+    public void Apply_keeps_lemmas_inside_a_compact_verify_block()
+    {
+        var source = Spec.Replace("""
+          verify V {
+            world_emit Client : Open -> Account
+            invariant Positive: always forall a in Account: a.balance >= 0
+            invariant Closed: always forall a in Account: !a.open implies a.balance == 0
+            temporal Opens: eventually forall a in Account: a.open
+          }
+        """, """
+          verify V { world_emit Client : Open -> Account invariant Positive: always forall a in Account: a.balance >= 0 }
+        """);
+        var path = Path.Combine(Path.GetTempPath(), $"compact-{Guid.NewGuid():N}.aorg");
+        File.WriteAllText(path, source);
+        try
+        {
+            var plan = ProofApply.PlanEdits(AorgParser.ParseFile(path), LemmaReport("forall a in Account: !a.open implies a.balance == 0"), Path.GetFullPath(path));
+            var patched = AorgParser.Parse(ProofApply.Apply(source, plan.Edits));
+            Assert.Equal(["Positive", "Positive_Lemma1"], patched.Verifications.Single().Invariants.Select(i => i.Name));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
     [ExternalZ3Fact]
     public async Task Prove_apply_write_makes_the_proof_self_contained_and_is_idempotent()
     {
@@ -202,6 +236,11 @@ public sealed class AssuranceMatrixTests
         var report = new InductionReport("Matrix", true, "test", [obligation], [], [], 0, 0);
         Assert.Same(obligation, InductionCounterexample.Select(report));
 
+        // An actor without state fields still has a (empty) initial-state witness.
+        var initial = obligation with { Trace = null, InitialState = [] };
+        Assert.Same(initial, InductionCounterexample.Select(report with { Obligations = [initial] }));
+        Assert.NotNull(InductionCounterexample.BuildPayload(spec, initial));
+
         var payload = JsonSerializer.SerializeToNode(InductionCounterexample.BuildPayload(spec, obligation),
             new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!;
         Assert.Equal(InductionCounterexample.ViolationKind, payload["report"]!["failureKind"]!.GetValue<string>());
@@ -214,8 +253,8 @@ public sealed class AssuranceMatrixTests
         Assert.Equal("a.balance >= 0", payload["violation"]!["expression"]!.GetValue<string>());
 
         var cti = obligation with { Status = InductionStatus.NotInductive, Trace = null,
-            Cti = new CtiReport("on o: Open from Client", [new("open", "false"), new("balance", "3")], [new("id", "\"k\""), new("o.amount", "-9")], [],
-                [new("open", "true"), new("balance", "-9")]) };
+            Cti = new CtiReport("on o: Open from Client", [new("open", "false"), new("balance", "3")], [new("o.amount", "-9"), new("o.id", "\"x\"")], [],
+                [new("open", "true"), new("balance", "-9")]) { Actor = "Account", Key = "\"k\"" } };
         var ctiPayload = JsonSerializer.SerializeToNode(InductionCounterexample.BuildPayload(spec, cti),
             new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })!;
         Assert.Equal(InductionCounterexample.CtiKind, ctiPayload["report"]!["failureKind"]!.GetValue<string>());

@@ -284,9 +284,13 @@ public static class AssuranceMatrix
             new(d.Property, d.Kind, level, engines, assumptions) { Reason = reason, ReasonKind = kind, Fix = fix };
 
         if (matched.FirstOrDefault(r => r.Result == ProofPropertyResults.Violated) is { } violated)
-            return violated.IsUnbounded
+            return violated is { IsUnbounded: true, Kind: "inductive_invariant" }
                 ? Row(AssuranceLevels.Violated, "induction found a trace from the initial state that violates it", "violated",
                     "Inspect the trace (`aorg viz <spec> --prove` animates it), then fix the handler or the property.")
+                : violated.IsUnbounded
+                // Contract and effect checks start from any invariant-satisfying pre-state or an unconstrained emitter.
+                ? Row(AssuranceLevels.Violated, "induction: a single turn can break it, but no trace from the initial state was shown", "violated-obligation",
+                    "Inspect the obligation's counterexample in `aorg prove`, then constrain the emitter, strengthen its invariants or fix the contract.")
                 : Row(AssuranceLevels.Violated, "bounded model checking found a counterexample", "violated",
                     "Inspect the counterexample (`aorg viz <spec>` animates it), then fix the handler or the property.");
 
