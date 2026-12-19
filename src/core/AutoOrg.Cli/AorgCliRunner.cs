@@ -45,6 +45,7 @@ public static class AorgCliRunner
         ["replay"] = "aorg replay <bundle.orgir.json> <trace.json>\n  Deterministically replay recorded envelopes through OrgStepKernel and verify invariants.\naorg replay <scenario.replay.json>\n  Replay a model-checker counterexample (from `aorg verify --emit-test`) against the runtime with scripted agents.\n  Exit code 1 when the violation reproduces, 2 when the replay is inconclusive.",
         ["curate"] = "aorg curate <spec.aorg> [--bindings <aorg.dev.toml>] [--store <MemName>] [--list | --approve <idx|all> | --reject <idx|all>]\n  Inspect quarantine-staged memory proposals and promote or reject entries.",
         ["learn"] = "aorg learn <spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--learn <Name>] [--bindings <toml>] [--out <candidate.toml>] [--apply] [--approved-by <Role>]\n  Run bounded counterfactual replay optimization inside proven tunable [min..max] intervals.",
+        ["redesign"] = RedesignCommand.Usage,
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
         ["certify"] = "aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-14|id>] [--json]\n  Run the Runtime Certification Harness (TCK). Use --suite actor-features for runtime parity checks.",
         ["init"] = "aorg init <dir> --target <maf|langgraph>\n  Scaffold a clean starter autonomous organization project.",
@@ -133,6 +134,7 @@ public static class AorgCliRunner
                 "replay" => await CmdReplayAsync(rest, stdout, stderr),
                 "curate" => await CmdCurateAsync(rest, stdout, stderr),
                 "learn" => await CmdLearnAsync(rest, stdout, stderr),
+                "redesign" => RedesignCommand.Run(rest, stdout, stderr),
                 "shadow-report" => await CmdShadowReportAsync(rest, stdout, stderr),
                 "simulate" => await CmdSimulateAsync(rest, stdout, stderr),
                 "certify" => await CmdCertifyAsync(rest, stdout, stderr, theme, ct),
@@ -236,6 +238,8 @@ public static class AorgCliRunner
         w.WriteLine("      Inspect quarantine-staged memory proposals and promote or reject entries.");
         w.WriteLine(Cmd("learn", "<spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--apply --approved-by <Role>]"));
         w.WriteLine("      Bounded counterfactual replay tuning strictly inside proven tunable [min..max] bounds.");
+        w.WriteLine(Cmd("redesign", "propose|show|approve|promote <args> (see aorg help redesign)"));
+        w.WriteLine("      Approval-gated structural redesign (routes, delegates, reviewers, escalations) from replayed history.");
         w.WriteLine(Cmd("shadow-report", "<shadow-diff.jsonl> [--json]"));
         w.WriteLine("      Summarize primary vs shadow turn divergences and outbox deltas.");
         w.WriteLine(Cmd("certify", "(--builtin dotnet | --adapter \"<cmd>\") [--suite <1-14|id>] [--json]"));

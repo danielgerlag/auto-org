@@ -1,0 +1,18 @@
+{
+  // Human-authored redesign space: the only structural changes `aorg redesign` may propose.
+  "schema": "autoorg.redesign.space/v1",
+  "approvalRole": "FinanceController",
+  "minImprovement": 0.0,
+  "allowRegressions": false,
+  "maxCandidates": 64,
+  "slots": [
+    { "id": "large-refund-route", "kind": "route", "decision": "RefundRoute", "row": 1, "alternatives": ["Auto"] },
+    { "id": "chargeback-route", "kind": "route", "decision": "RefundRoute", "row": 3, "alternatives": ["Specialist"] },
+    { "id": "specialist-delegate", "kind": "delegate", "actor": "IntakeActor", "handler": "RefundRequested",
+      "message": "RefundCase", "occurrence": 2, "alternatives": ["ManagerActor"] },
+    { "id": "large-refund-reviewer", "kind": "reviewer", "actor": "ManagerActor", "handler": "RefundCase",
+      "task": "ApproveLargeRefund", "alternatives": ["SupportManager"] },
+    { "id": "specialist-escalation", "kind": "escalation", "actor": "SpecialistActor", "handler": "RefundCase",
+      "alternatives": ["SupportManager"] }
+  ]
+}

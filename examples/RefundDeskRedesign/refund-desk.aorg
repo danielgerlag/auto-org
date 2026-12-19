@@ -1,0 +1,118 @@
+org RefundDesk version "1.0.0"
+
+enum Reason {Damaged, Chargeback, Other}
+
+msg RefundRequested(order_id: Id, amount_usd: Int, reason: Reason)
+msg RefundCase(order_id: Id, amount_usd: Int, reason: Reason)
+msg RefundDecided(order_id: Id, status: Str, amount_usd: Int)
+
+approval ApproveLargeRefund(order_id: Id, amount_usd: Int) {
+  prompt "Approve a refund above the $1,000 ceiling"
+}
+
+irreversible tool PaymentsApi {
+  refund(order_id: Id, amount_usd: Int) -> Str
+}
+
+// Row 1 is protected by the RefundLaw invariants below. The other rows route
+// everyday refunds between self-service and a specialist queue.
+decision RefundRoute(amount_usd: Int, reason: Reason) -> Str first {
+  amount_usd > 1000 => "Manager"
+  reason == Damaged => "Auto"
+  reason == Chargeback => "Auto"
+  else => "Specialist"
+}
+
+role SupportManager sla 4h timeout expire
+role FinanceController sla 8h timeout expire
+role SupportLead sla 2h timeout expire
+
+actor IntakeActor[order_id: Id] {
+  state {
+    routed = false
+  }
+
+  on r: RefundRequested from Storefront {
+    require !routed
+    routed = true
+    let route = RefundRoute(r.amount_usd, r.reason)
+    if route == "Auto" {
+      emit RefundCase(order_id, r.amount_usd, r.reason) -> AutoRefundActor
+    } else {
+      if route == "Specialist" {
+        emit RefundCase(order_id, r.amount_usd, r.reason) -> SpecialistActor
+      } else {
+        emit RefundCase(order_id, r.amount_usd, r.reason) -> ManagerActor
+      }
+    }
+  }
+}
+
+actor AutoRefundActor[order_id: Id] {
+  state {
+    refunded = false
+    refunded_amount = 0
+  }
+
+  on c: RefundCase from IntakeActor {
+    require !refunded
+    refunded = true
+    refunded_amount = c.amount_usd
+    call PaymentsApi.refund(order_id, c.amount_usd)
+    emit RefundDecided(order_id, "Refunded", c.amount_usd) -> External
+  }
+}
+
+actor SpecialistActor[order_id: Id] {
+  state {
+    opened = false
+  }
+
+  on c: RefundCase from IntakeActor {
+    require !opened
+    opened = true
+    escalate SupportLead reason "specialist refund review"
+    emit RefundDecided(order_id, "SpecialistReview", c.amount_usd) -> External
+  }
+}
+
+actor ManagerActor[order_id: Id] {
+  state {
+    refunded = false
+    refunded_amount = 0
+    pending_amount = 0
+    approvals: Set<Role> = {}
+  }
+
+  on c: RefundCase from IntakeActor {
+    require !refunded && pending_amount == 0
+    pending_amount = c.amount_usd
+    assign ApproveLargeRefund(order_id, pending_amount) -> FinanceController on_hash order_id
+    emit RefundDecided(order_id, "AwaitingApproval", c.amount_usd) -> External
+  }
+
+  on sig: ApproveLargeRefund from FinanceController {
+    require !refunded && pending_amount > 0 && sig.approved
+    approvals += sig.role
+    refunded = true
+    refunded_amount = pending_amount
+    call PaymentsApi.refund(order_id, pending_amount)
+    emit RefundDecided(order_id, "ManagerApproved", pending_amount) -> External
+  }
+}
+
+verify RefundLaw {
+  bounds {
+    Id: {"R1"}
+    amount_usd: {200, 1500}
+    max_mailboxes: 3
+    max_agent_steps: 1
+  }
+  input Storefront: RefundRequested -> IntakeActor
+  invariant AutoRefundsStaySmall:
+    forall a in AutoRefundActor:
+    a.refunded implies a.refunded_amount <= 1000
+  invariant LargeRefundsNeedFinance:
+    forall m in ManagerActor:
+    m.refunded implies (FinanceController in m.approvals)
+}

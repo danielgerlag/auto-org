@@ -41,7 +41,7 @@ public sealed record LearnLoopReport(
 /// Replays historical flight traces against a frozen labeled evaluator, searching candidate `[tunables]`
 /// strictly clamped inside `.aorg`-verified `tunable(default, min..max)` bounds with zero LLM calls.
 /// </summary>
-public static class LearnLoopEngine
+public static partial class LearnLoopEngine
 {
     public static List<ReplayTraceRecord> LoadTraces(string path)
     {

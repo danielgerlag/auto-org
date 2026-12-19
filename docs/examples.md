@@ -14,6 +14,7 @@ description: Full dual-runtime .NET and Python applications, dedicated walkthrou
 - **[Memory Compartments](/memory-compartments):** Private agent scratchpads, overlapping `group` ACLs, `Restricted` taint walls, and 4 concrete storage backends.
 - **[GitHub Software Factory](/github-factory-tutorial):** Issue triage, coding/review agents, unit tests, sandboxes, and automated PRs against a real GitHub repo.
 - **[Self-Learning Loop](/self-learning-tutorial):** Offline quarantine curation (`aorg curate`), bounded threshold optimization (`aorg learn`), and shadow testing (`aorg shadow-report`).
+- **[Structural Redesign](/structural-redesign):** `examples/RefundDeskRedesign/` proposes a verified routing change from recorded history with `aorg redesign` and promotes it only with a signed `FinanceController` approval.
 
 ---
 
