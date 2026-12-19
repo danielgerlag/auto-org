@@ -214,7 +214,8 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                     $"E2B sandbox handle for '{failedSandboxId}' is obsolete; persisted lease references '{stored.SandboxId}'.");
             }
 
-            var reconnectSnapshotted = string.Equals(stored.State, "snapshotted", StringComparison.OrdinalIgnoreCase);
+            var reconnectSnapshotted = string.Equals(stored.State, "snapshotted", StringComparison.OrdinalIgnoreCase)
+                || sandbox.IsPaused;
 
             sandbox.BeginRecovery();
             try
@@ -720,14 +721,18 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 if (lastActive >= cutoff)
                     continue;
 
-                if (activeSbx is not null && !activeSbx.TryBeginReap())
+                if (activeSbx is not null && !activeSbx.TryBeginReap(cutoff))
                     continue;
 
                 if (snapshotOnIdle)
                 {
+                    var remotePaused = false;
                     try
                     {
                         var paused = await PauseRemoteAsync(lease.SandboxId, ct).ConfigureAwait(false);
+                        remotePaused = true;
+                        if (paused)
+                            activeSbx?.MarkPaused();
                         if (_active.TryRemove(activeKey, out var removed))
                             removed.RevokeHooks();
                         var updated = lease with
@@ -744,21 +749,25 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        activeSbx?.CancelReap();
+                        if (!remotePaused)
+                            activeSbx?.CancelReap();
                         RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
                             $"Pause before idle reap failed for E2B sandbox '{lease.SandboxId}'; retaining sandbox: {ex.Message}");
                     }
                     catch (OperationCanceledException)
                     {
-                        activeSbx?.CancelReap();
+                        if (!remotePaused)
+                            activeSbx?.CancelReap();
                         throw;
                     }
                 }
                 else
                 {
+                    var remoteDeleted = false;
                     try
                     {
                         await DeleteRemoteAsync(lease.SandboxId, ct).ConfigureAwait(false);
+                        remoteDeleted = true;
                         if (_active.TryRemove(activeKey, out var removed))
                             removed.RevokeHooks();
                         var updated = lease with
@@ -773,13 +782,15 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
-                        activeSbx?.CancelReap();
+                        if (!remoteDeleted)
+                            activeSbx?.CancelReap();
                         RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
                             $"Delete during idle reap failed for E2B sandbox '{lease.SandboxId}'; retaining sandbox: {ex.Message}");
                     }
                     catch (OperationCanceledException)
                     {
-                        activeSbx?.CancelReap();
+                        if (!remoteDeleted)
+                            activeSbx?.CancelReap();
                         throw;
                     }
                 }
@@ -853,9 +864,29 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         private readonly object _activityLock = new();
         private int _inFlightExecs;
         private bool _reaped;
+        private bool _paused;
         private bool _recovering;
         private bool _destroyed;
         private long _recoveryGeneration;
+
+        internal bool IsPaused
+        {
+            get
+            {
+                lock (_activityLock)
+                {
+                    return _paused;
+                }
+            }
+        }
+
+        internal void MarkPaused()
+        {
+            lock (_activityLock)
+            {
+                _paused = true;
+            }
+        }
 
         internal bool IsDestroyed
         {
@@ -905,11 +936,13 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             }
         }
 
-        internal bool TryBeginReap()
+        internal bool TryBeginReap(DateTimeOffset cutoff)
         {
             lock (_activityLock)
             {
                 if (_inFlightExecs > 0 || _reaped || _recovering)
+                    return false;
+                if (LastExecUtc is { } execTs && execTs >= cutoff)
                     return false;
                 _reaped = true;
                 return true;
@@ -921,6 +954,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             lock (_activityLock)
             {
                 _reaped = false;
+                _recoveryGeneration++;
             }
         }
 
@@ -975,6 +1009,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 _accessToken = provisional._accessToken;
                 _readOnlySet = provisional._readOnlySet;
                 _reaped = false;
+                _paused = false;
                 _recovering = false;
                 _recoveryGeneration++;
             }
@@ -1066,9 +1101,9 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             {
                 if (!entered) return;
                 entered = false;
-                TouchLastExecUtc();
                 lock (_activityLock)
                 {
+                    TouchLastExecUtc();
                     _inFlightExecs--;
                 }
             }

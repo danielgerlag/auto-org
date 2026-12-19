@@ -1712,6 +1712,129 @@ public sealed class E2BSandboxProviderTests
         Assert.Empty(deletedIds);
     }
 
+    [Fact]
+    public async Task PostPauseLeaseSaveFailure_ReconnectsPausedSandboxInsteadOfCreatingReplacement()
+    {
+        var createCount = 0;
+        var connectCount = 0;
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+            {
+                var id = Interlocked.Increment(ref createCount);
+                return JsonResponse($$"""{"sandboxID":"sbx-pf-{{id}}","envdAccessToken":"tok-init"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/sandboxes/sbx-pf-1/pause")
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes/sbx-pf-1/connect")
+            {
+                Interlocked.Increment(ref connectCount);
+                return JsonResponse("""{"sandboxID":"sbx-pf-1","envdAccessToken":"tok-reconnected"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+                return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var innerStore = new TestLeaseStore();
+        var failSnapshottedSave = true;
+        var leaseStore = new ConditionalThrowingLeaseStore(innerStore, lease =>
+            failSnapshottedSave && string.Equals(lease.State, "snapshotted", StringComparison.OrdinalIgnoreCase));
+
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node"), http);
+
+        var acquired = await provider.AcquireAsync("agent", "thread",
+            new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all"));
+        var oldTime = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(30);
+        await innerStore.SaveAsync(acquired.Lease with { CreatedAtUtc = oldTime, LastActiveUtc = oldTime });
+
+        // Remote pause succeeds, but saving snapshotted lease fails; lease remains "running".
+        Assert.Equal(0, await provider.ReapIdleAsync(TimeSpan.FromMinutes(5), snapshotOnIdle: true));
+        Assert.Equal("running", (await innerStore.LoadAsync("agent", "thread"))?.State);
+
+        failSnapshottedSave = false;
+        // Next command must reconnect sbx-pf-1 via /connect instead of creating sbx-pf-2.
+        var res = await acquired.Sandbox.ExecAsync(new SandboxExecRequest("echo ok"));
+        Assert.Equal(0, res.ExitCode);
+        Assert.Equal(1, createCount);
+        Assert.Equal(1, connectCount);
+        Assert.Equal("sbx-pf-1", acquired.Sandbox.SandboxId);
+    }
+
+    [Fact]
+    public async Task QueuedCommandDuringFailedIdlePause_ReusesOriginalSandboxWithoutReplacement()
+    {
+        var createCount = 0;
+        var connectCount = 0;
+        var pauseEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePause = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var handler = new MockHandler(async (request, ct) =>
+        {
+            var captured = await CaptureAsync(request, ct);
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes")
+            {
+                var id = Interlocked.Increment(ref createCount);
+                return JsonResponse($$"""{"sandboxID":"sbx-cf-{{id}}","envdAccessToken":"tok-{{id}}"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/sandboxes/sbx-cf-1/pause")
+            {
+                pauseEntered.TrySetResult();
+                await releasePause.Task.WaitAsync(ct);
+                return new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent("pause failed") };
+            }
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes/sbx-cf-1/connect")
+            {
+                Interlocked.Increment(ref connectCount);
+                return JsonResponse("""{"sandboxID":"sbx-cf-1","envdAccessToken":"tok-connect"}""");
+            }
+            if (captured.Uri.AbsolutePath == "/process.Process/Start")
+                return ProcessResponse("""{"event":{"start":{"pid":1}}}""", """{"event":{"end":{"exited":true}}}""");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using var http = new HttpClient(handler);
+        var leaseStore = new TestLeaseStore();
+        await using var provider = new E2BSandboxProvider(new SandboxProviderContext(
+            new SandboxBindingEntry("e2b", Options: new Dictionary<string, string> { ["api_key"] = "key" }),
+            null, leaseStore, null, "node"), http);
+
+        var acquired = await provider.AcquireAsync("agent", "thread",
+            new SandboxProfileEntry("profile", Image: "base", Egress: "allow_all"));
+        var oldTime = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(30);
+        await leaseStore.SaveAsync(acquired.Lease with { CreatedAtUtc = oldTime, LastActiveUtc = oldTime });
+
+        var reapTask = provider.ReapIdleAsync(TimeSpan.FromMinutes(5), snapshotOnIdle: true);
+        await pauseEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Command arrives while _reaped is true and queues on lifecycle lock.
+        var cmdTask = acquired.Sandbox.ExecAsync(new SandboxExecRequest("echo still-alive"));
+        await Task.Delay(50);
+        releasePause.TrySetResult();
+
+        Assert.Equal(0, await reapTask);
+        var res = await cmdTask;
+        Assert.Equal(0, res.ExitCode);
+        Assert.Equal(1, createCount);
+        Assert.Equal(0, connectCount);
+        Assert.Equal("sbx-cf-1", acquired.Sandbox.SandboxId);
+    }
+
+    private sealed class ConditionalThrowingLeaseStore(ISandboxLeaseStore inner, Func<SandboxLeaseRef, bool> shouldThrow) : ISandboxLeaseStore
+    {
+        public string BackendDescription => inner.BackendDescription;
+        public Task<SandboxLeaseRef?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default)
+            => inner.LoadAsync(agentName, threadKey, ct);
+        public Task SaveAsync(SandboxLeaseRef lease, CancellationToken ct = default)
+            => shouldThrow(lease) ? throw new InvalidOperationException("save failed") : inner.SaveAsync(lease, ct);
+        public Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default)
+            => inner.DeleteAsync(agentName, threadKey, ct);
+        public Task<IReadOnlyList<SandboxLeaseRef>> ListAsync(string? agentName = null, CancellationToken ct = default)
+            => inner.ListAsync(agentName, ct);
+    }
+
     private sealed class ThrowingSaveLeaseStore : ISandboxLeaseStore
     {
         public string BackendDescription => "throwing-test";

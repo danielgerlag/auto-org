@@ -376,7 +376,7 @@ class E2BSandboxProvider:
                     f"E2B sandbox handle for '{failed_sandbox_id}' is obsolete; persisted lease references '{stored.sandbox_id}'.",
                 )
 
-            reconnect_snapshotted = str(stored.state or "").lower() == "snapshotted"
+            reconnect_snapshotted = str(stored.state or "").lower() == "snapshotted" or sandbox._is_paused()
 
             sandbox._begin_recovery()
             try:
@@ -688,12 +688,16 @@ class E2BSandboxProvider:
                 if last_ts is None or last_ts >= cutoff:
                     continue
 
-                if active_sbx is not None and not active_sbx._try_begin_reap():
+                if active_sbx is not None and not active_sbx._try_begin_reap(cutoff):
                     continue
 
                 if snapshot_on_idle:
+                    remote_paused = False
                     try:
                         paused = self._pause_remote(lease.sandbox_id)
+                        remote_paused = True
+                        if paused and active_sbx is not None:
+                            active_sbx._mark_paused()
                         removed = self._active.pop((lease.agent_name, lease.thread_key), None)
                         if removed is not None:
                             removed.revoke_hooks()
@@ -710,7 +714,7 @@ class E2BSandboxProvider:
                             else f"Reaped already-missing idle E2B sandbox '{lease.sandbox_id}' (idle_ttl_sec={idle_ttl_sec}).",
                         )
                     except Exception as exc:
-                        if active_sbx is not None:
+                        if not remote_paused and active_sbx is not None:
                             active_sbx._cancel_reap()
                         self._record_audit(
                             "lifecycle",
@@ -719,8 +723,10 @@ class E2BSandboxProvider:
                             f"Pause before idle reap failed for E2B sandbox '{lease.sandbox_id}'; retaining sandbox: {exc}",
                         )
                 else:
+                    remote_deleted = False
                     try:
                         self._delete_remote(lease.sandbox_id)
+                        remote_deleted = True
                         removed = self._active.pop((lease.agent_name, lease.thread_key), None)
                         if removed is not None:
                             removed.revoke_hooks()
@@ -735,7 +741,7 @@ class E2BSandboxProvider:
                             f"Reaped idle E2B sandbox '{lease.sandbox_id}' (idle_ttl_sec={idle_ttl_sec}).",
                         )
                     except Exception as exc:
-                        if active_sbx is not None:
+                        if not remote_deleted and active_sbx is not None:
                             active_sbx._cancel_reap()
                         self._record_audit(
                             "lifecycle",
@@ -794,9 +800,18 @@ class E2BSandbox(_BaseRemoteSandbox):
         self._activity_lock = threading.Lock()
         self._in_flight_execs = 0
         self._reaped = False
+        self._paused = False
         self._recovering = False
         self._destroyed = False
         self._recovery_generation = 0
+
+    def _is_paused(self) -> bool:
+        with self._activity_lock:
+            return self._paused
+
+    def _mark_paused(self) -> None:
+        with self._activity_lock:
+            self._paused = True
 
     def _is_destroyed(self) -> bool:
         with self._activity_lock:
@@ -820,9 +835,11 @@ class E2BSandbox(_BaseRemoteSandbox):
             self._recovering = False
             self._reaped = True
 
-    def _try_begin_reap(self) -> bool:
+    def _try_begin_reap(self, cutoff: float) -> bool:
         with self._activity_lock:
             if self._in_flight_execs > 0 or self._reaped or self._recovering:
+                return False
+            if self._last_exec_ts is not None and self._last_exec_ts >= cutoff:
                 return False
             self._reaped = True
             return True
@@ -830,6 +847,7 @@ class E2BSandbox(_BaseRemoteSandbox):
     def _cancel_reap(self) -> None:
         with self._activity_lock:
             self._reaped = False
+            self._recovery_generation += 1
 
     @contextmanager
     def _suppress_recovery(self):
@@ -854,6 +872,7 @@ class E2BSandbox(_BaseRemoteSandbox):
             self._access_token = provisional._access_token
             self._readonly = provisional._readonly
             self._reaped = False
+            self._paused = False
             self._recovering = False
             self._recovery_generation += 1
         if previous_hooks is not None and previous_hooks is not transferred_hooks:
@@ -939,8 +958,8 @@ class E2BSandbox(_BaseRemoteSandbox):
             if not entered:
                 return
             entered = False
-            self._last_exec_ts = time.time()
             with self._activity_lock:
+                self._last_exec_ts = time.time()
                 self._in_flight_execs -= 1
 
         self._last_exec_ts = time.time()

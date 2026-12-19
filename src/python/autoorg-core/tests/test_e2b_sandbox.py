@@ -1556,3 +1556,122 @@ def test_e2b_connect_502_replacement_gates_old_handle_and_obsolete_destroy_prese
         assert deleted_ids == []
     finally:
         provider.close()
+
+
+def test_e2b_post_pause_lease_save_failure_reconnects_paused_sandbox() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    create_count = 0
+    connect_count = 0
+    fail_flag = {"snap": True}
+
+    class _ConditionalFailLeaseStore(ThreadBackedSandboxLeaseStore):
+        def save(self, lease) -> None:
+            if fail_flag["snap"] and lease.state == "snapshotted":
+                raise RuntimeError("save failed")
+            super().save(lease)
+
+    def opener(request, timeout=0):
+        nonlocal create_count, connect_count
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            create_count += 1
+            return _Response(json.dumps({"sandboxID": f"sbx-pf-{create_count}", "envdAccessToken": "tok-init"}).encode())
+        if path == "/sandboxes/sbx-pf-1/pause":
+            return _Response()
+        if path == "/v2/sandboxes/sbx-pf-1/connect":
+            connect_count += 1
+            return _Response(b'{"sandboxID":"sbx-pf-1","envdAccessToken":"tok-reconnected"}')
+        if path == "/process.Process/Start":
+            return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+        raise AssertionError(path)
+
+    lease_store = _ConditionalFailLeaseStore(InMemoryThreadStore())
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        http_open=opener,
+    )
+    try:
+        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+        lease.created_at_utc = old_iso
+        lease.last_active_utc = old_iso
+        lease_store.save(lease)
+
+        assert provider.reap_idle(300.0, snapshot_on_idle=True) == 0
+        assert lease_store.load("Agent", "thread").state == "running"
+
+        fail_flag["snap"] = False
+        res = sbx.exec("echo ok")
+        assert res.exit_code == 0
+        assert create_count == 1
+        assert connect_count == 1
+        assert sbx.sandbox_id == "sbx-pf-1"
+    finally:
+        provider.close()
+
+
+def test_e2b_queued_command_during_failed_idle_pause_reuses_original_sandbox() -> None:
+    import threading
+    from datetime import datetime, timedelta, timezone
+
+    create_count = 0
+    connect_count = 0
+    pause_entered = threading.Event()
+    release_pause = threading.Event()
+
+    def opener(request, timeout=0):
+        nonlocal create_count, connect_count
+        path = urlparse(request.full_url).path
+        if path == "/v2/sandboxes":
+            create_count += 1
+            return _Response(json.dumps({"sandboxID": f"sbx-cf-{create_count}", "envdAccessToken": f"tok-{create_count}"}).encode())
+        if path == "/sandboxes/sbx-cf-1/pause":
+            pause_entered.set()
+            assert release_pause.wait(timeout=5.0)
+            raise HTTPError(request.full_url, 500, "pause failed", None, None)
+        if path == "/v2/sandboxes/sbx-cf-1/connect":
+            connect_count += 1
+            return _Response(b'{"sandboxID":"sbx-cf-1","envdAccessToken":"tok-connect"}')
+        if path == "/process.Process/Start":
+            return _Response(_start_response({"start": {"pid": 1}}, {"end": {"exited": True}}, terminal={}))
+        raise AssertionError(path)
+
+    lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
+    provider = E2BSandboxProvider(
+        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        base_dir=None,
+        lease_store=lease_store,
+        host_node="tests",
+        http_open=opener,
+    )
+    try:
+        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
+        lease.created_at_utc = old_iso
+        lease.last_active_utc = old_iso
+        lease_store.save(lease)
+
+        reap_res: list[int] = []
+        t_reap = threading.Thread(target=lambda: reap_res.append(provider.reap_idle(300.0, snapshot_on_idle=True)))
+        t_reap.start()
+        assert pause_entered.wait(timeout=5.0)
+
+        cmd_res: list = []
+        t_cmd = threading.Thread(target=lambda: cmd_res.append(sbx.exec("echo still-alive")))
+        t_cmd.start()
+        threading.Event().wait(0.05)
+        release_pause.set()
+
+        t_reap.join(timeout=5.0)
+        t_cmd.join(timeout=5.0)
+        assert reap_res == [0]
+        assert len(cmd_res) == 1 and cmd_res[0].exit_code == 0
+        assert create_count == 1
+        assert connect_count == 0
+        assert sbx.sandbox_id == "sbx-cf-1"
+    finally:
+        provider.close()
