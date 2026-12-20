@@ -8,7 +8,7 @@
     <owners>Daniel Gerlag</owners>
     <copyright>Copyright Daniel Gerlag</copyright>
     <projectUrl>https://danielgerlag.github.io/auto-org/</projectUrl>
-    <iconUrl>https://cdn.jsdelivr.net/gh/danielgerlag/auto-org@main/editors/vscode-aorg/icon.png</iconUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/danielgerlag/auto-org@main/assets/icons/auto-org-icon-dark-256.png</iconUrl>
     <licenseUrl>https://github.com/danielgerlag/auto-org/blob/main/LICENSE</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <packageSourceUrl>https://github.com/danielgerlag/auto-org/tree/main/packaging/chocolatey/aorg</packageSourceUrl>

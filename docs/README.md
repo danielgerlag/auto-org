@@ -27,5 +27,5 @@ npm run docs:preview   # serves the built site locally at http://localhost:4173
 ## Notes
 
 - Site navigation, sidebar, and custom `.aorg` syntax highlighting are configured in `docs/.vitepress/config.mts` (loading the TextMate grammar from `editors/vscode-aorg/syntaxes/aorg.tmLanguage.json`).
-- Static assets (logos, demo GIFs) live in `docs/public/`.
+- Static assets (logos, demo GIFs) live in `docs/public/`. Canonical Cobalt brand icons live in `assets/icons/`.
 - This `README.md` is excluded from the published site via `srcExclude` in `docs/.vitepress/config.mts`.

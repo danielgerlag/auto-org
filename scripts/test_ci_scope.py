@@ -16,7 +16,7 @@ SCRIPT = Path(__file__).with_name("ci_scope.py").resolve()
 class ScopeTests(unittest.TestCase):
     def test_documentation_keeps_snippets_without_expensive_jobs(self):
         self.assertEqual({"snippets"}, select_jobs(["README.md", "docs/testing.md"]))
-        self.assertEqual(set(), select_jobs(["docs/public/logo.svg", "docs/package.json"]))
+        self.assertEqual(set(), select_jobs(["docs/public/logo.svg", "docs/public/auto-org-mark-dark.svg", "docs/package.json"]))
 
     def test_runtime_and_harness_dependencies(self):
         shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos"}

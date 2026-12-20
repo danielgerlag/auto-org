@@ -8,5 +8,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\..\src\maf\AutoOrg.Server\AutoOrg.Server.csproj" />
+    <ProjectReference Include="..\..\..\src\maf\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
   </ItemGroup>
 </Project>

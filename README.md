@@ -1,5 +1,13 @@
 # auto-org (`.aorg`)
 
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/icons/auto-org-icon-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="./assets/icons/auto-org-icon-light.svg">
+    <img src="./assets/icons/auto-org-icon-dark-256.png" alt="auto-org" width="128" height="128">
+  </picture>
+</p>
+
 > **Prompting is advice. Topology is law.**
 
 [![Docs](https://img.shields.io/badge/docs-danielgerlag.github.io%2Fauto--org-38bdf8)](https://danielgerlag.github.io/auto-org/)
