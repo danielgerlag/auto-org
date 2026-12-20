@@ -62,7 +62,7 @@ python examples/ExternContractGate/langgraph/app.py
 ## Runtimes and providers
 
 - **Hosts:** No-code [`aorg-server`](https://danielgerlag.github.io/auto-org/server) with Mission Control UI, [`.NET 10` (MAF & Orleans)](https://danielgerlag.github.io/auto-org/maf-guide), and [`Python 3.12` (LangGraph & Deep Agents)](https://danielgerlag.github.io/auto-org/langgraph-guide).
-- **Model providers:** [OpenRouter](https://danielgerlag.github.io/auto-org/openrouter), [Amazon Bedrock](https://danielgerlag.github.io/auto-org/bedrock), [Google Vertex AI](https://danielgerlag.github.io/auto-org/vertex), [GitHub Copilot](https://danielgerlag.github.io/auto-org/copilot), and Microsoft Foundry, configured in `bindings/aorg.<env>.toml` with no `.aorg` changes.
+- **Model providers:** [Microsoft Foundry](https://danielgerlag.github.io/auto-org/foundry), [OpenRouter](https://danielgerlag.github.io/auto-org/openrouter), [Amazon Bedrock](https://danielgerlag.github.io/auto-org/bedrock), [Google Vertex AI](https://danielgerlag.github.io/auto-org/vertex), and [GitHub Copilot](https://danielgerlag.github.io/auto-org/copilot), configured in `bindings/aorg.<env>.toml` with no `.aorg` changes.
 - **Sandboxes:** [Local directory, Docker, Kubernetes (`agent-sandbox`), and Azure Container Apps](https://danielgerlag.github.io/auto-org/sandboxes) with zero-secret egress credential injection.
 
 ## Documentation

@@ -160,13 +160,19 @@ export default defineConfig({
               { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' },
               { text: 'Testing & Simulation', link: '/testing' },
               { text: 'Runtimes Overview', link: '/runtimes' },
-              { text: 'Amazon Bedrock', link: '/bedrock' },
-              { text: 'OpenRouter', link: '/openrouter' },
-              { text: 'Google Vertex AI', link: '/vertex' },
-              { text: 'GitHub Copilot', link: '/copilot' },
               { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
               { text: 'CLI & Authoring Skills', link: '/cli' },
               { text: 'VS Code Extension', link: '/vscode-extension' }
+            ]
+          },
+          {
+            text: 'Model Providers',
+            items: [
+              { text: 'Microsoft Foundry', link: '/foundry' },
+              { text: 'Amazon Bedrock', link: '/bedrock' },
+              { text: 'OpenRouter', link: '/openrouter' },
+              { text: 'Google Vertex AI', link: '/vertex' },
+              { text: 'GitHub Copilot', link: '/copilot' }
             ]
           }
         ]
@@ -271,11 +277,18 @@ export default defineConfig({
               { text: 'Deploying to Kubernetes', link: '/deploy-kubernetes' }
             ]
           },
+          {
+            text: 'Model Providers',
+            collapsed: false,
+            items: [
+              { text: 'Microsoft Foundry', link: '/foundry' },
+              { text: 'Amazon Bedrock', link: '/bedrock' },
+              { text: 'OpenRouter', link: '/openrouter' },
+              { text: 'Google Vertex AI', link: '/vertex' },
+              { text: 'GitHub Copilot', link: '/copilot' }
+            ]
+          },
           { text: 'Runtimes Overview', link: '/runtimes' },
-          { text: 'Amazon Bedrock', link: '/bedrock' },
-          { text: 'OpenRouter', link: '/openrouter' },
-          { text: 'Google Vertex AI', link: '/vertex' },
-          { text: 'GitHub Copilot', link: '/copilot' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
           { text: 'CLI & Authoring Skills', link: '/cli' },
           { text: 'VS Code Extension', link: '/vscode-extension' }
