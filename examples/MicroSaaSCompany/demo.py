@@ -29,7 +29,36 @@ PROFILES = {
 }
 
 
+def _load_dotenv() -> None:
+    """Load missing environment variables from `.env` (example dir, cwd, or repo root)."""
+    seen: set[Path] = set()
+    for candidate in (HERE / ".env", Path.cwd() / ".env", HERE.parent.parent / ".env"):
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        for raw_line in resolved.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("export "):
+                line = line[7:].strip()
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            if key and key not in os.environ:
+                os.environ[key] = val
+
+
 def main():
+    _load_dotenv()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--provider", choices=PROFILES, default="rehearsal")
     parser.add_argument("--model", help="Chat-completions model or deployment with tool calling")

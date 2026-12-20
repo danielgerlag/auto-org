@@ -139,7 +139,7 @@ When `[telemetry].replay_log` is configured, every actor turn appends one JSON l
 Replay any production or test trace offline through the verified Sans-I/O `OrgStepKernel` without touching LLMs, databases, or external APIs:
 
 ```bash
-aorg replay examples/MicroSaaSCompany/langgraph/company.orgir.json data/flight-replay.jsonl
+aorg replay examples/SimpleSupportDesk/langgraph/desk.orgir.json data/flight-replay.jsonl
 ```
 
 Because both `.NET` and `Python` write the identical JSONL schema, a flight trace recorded in Python LangGraph replays directly through the `.NET` `aorg replay` CLI and vice versa.
