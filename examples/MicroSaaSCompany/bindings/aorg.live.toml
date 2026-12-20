@@ -1,0 +1,91 @@
+# demo.py selects the profile, ephemeral bridge credential and local addresses.
+[foundry]
+endpoint = "${PULSE_FOUNDRY_ENDPOINT}"
+
+[models.tiers."org-llm"]
+provider = "${PULSE_PROVIDER}"
+deployment = "${PULSE_MODEL}"
+protocol = "chat_completions"
+
+[judges.decision_tiers."fast-judge"]
+provider = "${PULSE_SCREEN_PROVIDER}"
+deployment = "${PULSE_SCREEN_MODEL}"
+mode = "${PULSE_SCREEN_MODE}"
+
+[actors]
+backend = "json_dir"
+path = "${PULSE_STATE}/actors"
+
+[memories.OrgAuditLog]
+backend = "jsonl_hash_log"
+path = "${PULSE_STATE}/audit.jsonl"
+
+[server]
+role_task_mode = "deferred"
+egress_webhook_url = "${PULSE_URL}/outcomes"
+egress_hmac_secret = "${PULSE_BRIDGE_KEY}"
+
+[tools.Helpdesk]
+backend = "http"
+url = "${PULSE_URL}/vendors/helpdesk"
+header.X-World-Key = "${PULSE_BRIDGE_KEY}"
+
+[tools.Roadmap]
+backend = "http"
+url = "${PULSE_URL}/vendors/forge"
+header.X-World-Key = "${PULSE_BRIDGE_KEY}"
+
+[tools.CodeWorkspace]
+backend = "http"
+url = "${PULSE_URL}/vendors/forge"
+header.X-World-Key = "${PULSE_BRIDGE_KEY}"
+
+[tools.Signal]
+backend = "http"
+url = "${PULSE_URL}/vendors/signal"
+header.X-World-Key = "${PULSE_BRIDGE_KEY}"
+
+[tools.CiRunner]
+backend = "http"
+url = "${PULSE_URL}/vendors/buildcloud"
+header.X-World-Key = "${PULSE_BRIDGE_KEY}"
+
+[tools.BuildStatus]
+backend = "http"
+url = "${PULSE_URL}/vendors/buildcloud"
+header.X-World-Key = "${PULSE_BRIDGE_KEY}"
+
+[tools.DeployApi]
+backend = "http"
+url = "${PULSE_URL}/vendors/buildcloud"
+header.X-World-Key = "${PULSE_BRIDGE_KEY}"
+
+[tools.AdInsights]
+backend = "http"
+url = "${PULSE_URL}/vendors/adsphere"
+header.X-World-Key = "${PULSE_BRIDGE_KEY}"
+
+[tools.AdPlatformApi]
+backend = "http"
+url = "${PULSE_URL}/vendors/adsphere"
+header.X-World-Key = "${PULSE_BRIDGE_KEY}"
+
+[tools.TreasuryLookup]
+backend = "http"
+url = "${PULSE_URL}/vendors/ledgerly"
+header.X-World-Key = "${PULSE_BRIDGE_KEY}"
+
+[tools.Books]
+backend = "http"
+url = "${PULSE_URL}/vendors/ledgerly"
+header.X-World-Key = "${PULSE_BRIDGE_KEY}"
+
+[tools.StrategyApi]
+backend = "http"
+url = "${PULSE_URL}/vendors/ledgerly"
+header.X-World-Key = "${PULSE_BRIDGE_KEY}"
+
+[tools.PaymentApi]
+backend = "http"
+url = "${PULSE_URL}/vendors/payflow"
+header.X-World-Key = "${PULSE_BRIDGE_KEY}"

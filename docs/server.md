@@ -129,7 +129,9 @@ curl -sS -X POST http://127.0.0.1:8080/v1/ingress/ResearcherAgent/ResearchQuesti
   -d '{"correlationId":"REQ-1","payload":{"req_id":"REQ-1","question":"What are our outbox rules for irreversible tools?"}}'
 ```
 
-All other examples (`SimpleSupportDesk`, `MiniSoftwareFactory`, `GitHubSoftwareFactory`, `MicroSaaSCompany`, `SalesOrg`, `SocialGraph`, `ExternContractGate`, `SelfTuningFraudDesk`, `TutorialVideoStudio`, `EnterpriseOrderFlow`, and `learning-curve/02..06`) declare `tool` or `extern` handlers implemented in C#/Python. Pass `--mock-tools` to run them in vanilla `aorg-server` with stubbed tools/externs, or bind those tools/externs declaratively in TOML (section 3).
+For the [MicroSaaS live portal](/micro-saas-company), run `python examples/MicroSaaSCompany/demo.py` instead. It starts the appliance with example-specific model drivers and declarative HTTP bindings, plus the local services that receive those calls.
+
+Other examples (`SimpleSupportDesk`, `MiniSoftwareFactory`, `GitHubSoftwareFactory`, the MicroSaaS console runners, `SalesOrg`, `SocialGraph`, `ExternContractGate`, `SelfTuningFraudDesk`, `TutorialVideoStudio`, `EnterpriseOrderFlow`, and `learning-curve/02..06`) declare `tool` or `extern` handlers implemented in C#/Python. Pass `--mock-tools` to run them in vanilla `aorg-server` with stubbed tools/externs, or bind those tools/externs declaratively in TOML (section 3).
 
 ---
 

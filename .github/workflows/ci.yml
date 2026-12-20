@@ -19,6 +19,7 @@ jobs:
       persistence_tla: ${{ steps.scope.outputs.persistence_tla }}
       dotnet: ${{ steps.scope.outputs.dotnet }}
       dotnet_examples: ${{ steps.scope.outputs.dotnet_examples }}
+      microsaas_macos: ${{ steps.scope.outputs.microsaas_macos }}
       python: ${{ steps.scope.outputs.python }}
       snippets: ${{ steps.scope.outputs.snippets }}
       binaries: ${{ steps.scope.outputs.binaries }}
@@ -273,6 +274,10 @@ jobs:
         run: |
           python -m unittest discover -s scripts -p 'test_verify_examples.py' -v
           python scripts/verify_examples.py --group dotnet --configuration Release --skip-cli-build --report "$RUNNER_TEMP/dotnet-examples.json"
+      - name: Rehearse MicroSaaS against local vendor services
+        run: |
+          dotnet build examples/MicroSaaSCompany/live --nologo -v:q
+          python -m unittest discover -s examples/MicroSaaSCompany -p test_live.py -v
       - name: Check the docs verification playground trace is current
         run: |
           python -m unittest discover -s scripts -p 'test_build_verification_playground.py' -v
@@ -283,6 +288,26 @@ jobs:
           name: dotnet-example-results
           path: ${{ runner.temp }}/dotnet-examples.json
           if-no-files-found: ignore
+
+  microsaas-macos:
+    needs: changes
+    if: needs.changes.outputs.microsaas_macos == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build the live host and rehearse the walkthroughs in WebKit
+        run: |
+          dotnet build examples/MicroSaaSCompany/live --nologo -v:q
+          python3 -m pip install playwright
+          python3 -m playwright install webkit
+          python3 examples/MicroSaaSCompany/check_walkthroughs.py
 
   python-langgraph:
     needs: changes
@@ -444,6 +469,7 @@ jobs:
       - persistence-tla
       - dotnet-and-tla
       - dotnet-examples
+      - microsaas-macos
       - python-langgraph
       - documentation-snippets
       - build-binaries
