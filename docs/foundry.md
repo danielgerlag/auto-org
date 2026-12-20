@@ -12,7 +12,7 @@ You can run an entire org on Foundry or mix Foundry with other providers tier-by
 ## Authentication
 
 - **Entra ID (recommended):** Sign in locally with `az login` (or use Managed Identity on Azure Container Apps / AKS). Set only `FOUNDRY_ENDPOINT` in `.env` or your environment; both `.NET` (`DefaultAzureCredential`) and `Python` (`azure-identity`) acquire scoped tokens for `https://cognitiveservices.azure.com/.default` automatically.
-- **Resource API key:** Set `FOUNDRY_API_KEY` and `FOUNDRY_ENDPOINT` together in the process environment. For trusted local binding files, `[foundry].api_key` takes precedence and is paired with `[foundry].endpoint`. The `.NET` control plane rejects `[foundry].api_key` and `FOUNDRY_API_KEY` references in uploaded org bindings—configure both as server environment variables instead.
+- **Resource API key:** Set `FOUNDRY_API_KEY` and `FOUNDRY_ENDPOINT` together in the process environment. For trusted local binding files, `[foundry].api_key` takes precedence and is paired with `[foundry].endpoint`. The `.NET` control plane rejects `[foundry].api_key` and `FOUNDRY_API_KEY` references in uploaded org bindings; configure both as server environment variables instead.
 
 ## Bindings
 
@@ -65,14 +65,14 @@ path = "./data/brand-guidelines.vectors.json"
 Both agent harnesses can run your Foundry deployments directly via `backend_provider = "foundry"` with Entra ID or API key auth:
 
 ```toml
-# .NET MAF / aorg-server — GitHub Copilot SDK harness backed by Foundry
+# .NET MAF / aorg-server: GitHub Copilot SDK harness backed by Foundry
 [models.tiers."kimi-scanner"]
 provider = "copilot_sdk"
 backend_provider = "foundry"
 deployment = "Kimi-K3.1-Pro"
 protocol = "chat_completions"
 
-# Python LangGraph — LangChain Deep Agents harness backed by Foundry
+# Python LangGraph: LangChain Deep Agents harness backed by Foundry
 [models.tiers."deepseek-scanner"]
 provider = "deepagents"
 backend_provider = "foundry"

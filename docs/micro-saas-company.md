@@ -5,7 +5,7 @@ description: Run an autonomous software company against seven local vendor APIs,
 
 # MicroSaaS company
 
-**PulseMetrics** is a live, interactive sandbox of a fictional SaaS company run by an `auto-org` organization (`company.live.aorg`). You start with 20 subscribers, $2,000 in cash, and a customer asking for CSV export — then you play the customer, **TechLead**, and **Founder** to watch AI agents and deterministic actor gates ship features, launch ads, handle incidents, and move money under formally verified rules.
+**PulseMetrics** is a live sandbox of a fictional SaaS company run by an `auto-org` organization (`company.live.aorg`). You start with 20 subscribers, $2,000 in cash, and a customer asking for CSV export. Play the customer, **TechLead**, and **Founder** to watch AI agents and actor gates ship features, launch ads, handle incidents, and move money under verified rules.
 
 [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/danielgerlag/auto-org?devcontainer_path=.devcontainer%2Fmicrosaas%2Fdevcontainer.json)
 

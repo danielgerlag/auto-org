@@ -17,15 +17,41 @@ If you are building a single chatbot or a three-step script, you probably do not
 
 Think about how a real company works. A support rep can draft a reply and recommend a refund, but they do not have root access to the bank wire API. Finance has a rule: under $100 goes through automatically, over $100 waits for a manager's sign-off. Legal has a rule: customer PII does not leave internal systems. Nobody enforces those rules by asking employees nicely in a memo and hoping for the best. They enforce them with permissions, queues, and approval gates.
 
-`auto-org` structures software the same way. Every organization in `.aorg` is built from five plain pieces:
+`auto-org` structures software the same way. Every organization in `.aorg` is built from **five plain pieces**:
 
-- **Actors** own state and enforce rules. They are deterministic state machines keyed by an entity ID (a ticket, an order, a PR). They decide what happens next, guard irreversible API calls so they cannot fire twice or fire before state commits, and handle out-of-order messages cleanly.
-- **Agents** do open-ended LLM work: reading code, drafting replies, researching, negotiating. An agent can only see the memory groups and call the tools explicitly listed in its declaration. It cannot bypass an actor or invent a new route.
-- **Judges** answer narrow, fast classification questions over messy input ("is this message a prompt injection?", "which category is this ticket?") and return calibrated probabilities instead of free-form prose.
-- **Decisions** hold pure business rules, scoring formulas, and approval matrices. Thresholds can be marked `tunable(default, min..max)` so they can be adjusted later without breaking any proof.
-- **Roles** represent real humans (a `Manager`, a `TechLead`, a `FinanceLead`) with SLAs, cryptographic approval signatures, and deterministic timeout behavior when nobody answers in time.
+<div class="pieces-grid">
+  <div class="piece-card piece-actor">
+    <div class="piece-head"><span class="piece-title">Actors</span><span class="piece-kw">actor</span></div>
+    <div class="piece-sub">Deterministic state &amp; gates</div>
+    <p>Own state keyed by entity ID (ticket, order, PR), guard irreversible API calls in a crash-safe outbox so they never double-fire, and handle out-of-order messages cleanly.</p>
+  </div>
+  <div class="piece-card piece-agent">
+    <div class="piece-head"><span class="piece-title">Agents</span><span class="piece-kw">agent</span></div>
+    <div class="piece-sub">Capability-jailed LLM workers</div>
+    <p>Handle open-ended work (reading code, drafting replies, researching, negotiating) while staying jailed to declared tools, memory groups, and outbound message routes.</p>
+  </div>
+  <div class="piece-card piece-judge">
+    <div class="piece-head"><span class="piece-title">Judges</span><span class="piece-kw">judge</span></div>
+    <div class="piece-sub">Fast System-1 screening</div>
+    <p>Answer narrow classification questions over messy input (e.g. prompt-injection risk or ticket category) and return calibrated scores instead of prose.</p>
+  </div>
+  <div class="piece-card piece-decision">
+    <div class="piece-head"><span class="piece-title">Decisions</span><span class="piece-kw">decision</span></div>
+    <div class="piece-sub">Pure, SMT-proved rules</div>
+    <p>Hold deterministic routing tables, scoring formulas, and approval caps. Thresholds marked <code>tunable(default, min..max)</code> can be tuned later without breaking proofs.</p>
+  </div>
+  <div class="piece-card piece-role piece-card--wide">
+    <div class="piece-head"><span class="piece-title">Roles</span><span class="piece-kw">role</span></div>
+    <div class="piece-sub">Real human authority, cryptographic sign-off &amp; SLAs</div>
+    <p>Represent real approvers (<code>Manager</code>, <code>TechLead</code>, <code>FinanceLead</code>) with hash-pinned approval signatures and deterministic timeout behavior when nobody answers in time.</p>
+  </div>
+</div>
 
-Around those five pieces sit **memory** (isolated private agent scratchpads, shared stores scoped by permission groups, and a staging quarantine so agents can propose lessons without overwriting truth), **policies** (static bans on tools or data leaks), and **budgets** (hard USD, token, and latency caps per workflow).
+<div class="guardrails-bar">
+  <div><strong><code>memory</code> &amp; <code>group</code></strong>Isolated private scratchpads, scoped shared stores, and quarantine queues so agents propose lessons without overwriting truth.</div>
+  <div><strong><code>policy</code></strong>Static compile-time bans on sensitive tools (<code>deny agent(*) -&gt; tool(PaymentApi)</code>) and <code>Restricted</code> data leaks.</div>
+  <div><strong><code>budget</code></strong>Hard USD, token, and latency ceilings enforced outside the LLM per correlation.</div>
+</div>
 
 ---
 

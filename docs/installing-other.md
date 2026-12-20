@@ -5,7 +5,7 @@ description: Install aorg and aorg-server via winget, Scoop, .NET global tools, 
 
 # Other Install Methods
 
-Prefer **[Homebrew or Chocolatey](/installing)** on macOS, Linux, and Windows — they keep `aorg` and `aorg-server` up to date automatically. Use the alternatives below if you need another package manager, a `.NET` global tool, or a build from `main`.
+Prefer **[Homebrew or Chocolatey](/installing)** on macOS, Linux, and Windows; they keep `aorg` and `aorg-server` up to date automatically. Use the alternatives below if you need another package manager, a `.NET` global tool, or a build from `main`.
 
 ## Windows: winget
 

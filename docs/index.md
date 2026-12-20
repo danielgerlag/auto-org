@@ -29,9 +29,9 @@ import { data as refundDesk } from './playground.data'
 <div class="home-showcase-card">
 <span class="home-badge">Rules enforced by math, not prompts</span>
 
-## One `.aorg` file defines the organization — and proves its laws
+## One `.aorg` file defines the organization and proves its laws
 
-Describe who can talk to whom, which tools agents are barred from touching, and where humans must sign off. `aorg verify` treats every AI agent as adversarial and checks the invariants offline in milliseconds.
+Declare who can talk to whom, which tools agents cannot touch, and where humans must sign off. `aorg verify` treats every agent as adversarial and checks the invariants offline in milliseconds.
 
 <div class="home-split">
 <div>
@@ -85,7 +85,7 @@ Refunds over $1,000 require `FinanceLead` approval. Toggle the bug below to see 
 <div class="home-features-grid">
   <a class="home-feature-card" href="/language">
     <h3>1. Define the organization</h3>
-    <p>Model AI <code>agent</code>s, deterministic <code>actor</code> gates, human <code>role</code>s, System-1 <code>judge</code>s, pure <code>decision</code> tables, and compartmentalized <code>memory</code> in <code>.aorg</code> — or visually in the VS Code designer.</p>
+    <p>Model AI <code>agent</code>s, deterministic <code>actor</code> gates, human <code>role</code>s, System-1 <code>judge</code>s, pure <code>decision</code> tables, and compartmentalized <code>memory</code> in <code>.aorg</code>, or visually in the VS Code designer.</p>
     <span class="home-feature-link">Language reference →</span>
   </a>
   <a class="home-feature-card" href="/verification">

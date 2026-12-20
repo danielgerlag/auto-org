@@ -5,7 +5,7 @@ description: Install the aorg CLI, aorg-server, and optional .NET 10 or Python 3
 
 # Installing
 
-Install the **`aorg`** CLI to verify and compile `.aorg` specs and **`aorg-server`** to host them with Mission Control — no `.NET SDK` required.
+Install the **`aorg`** CLI to verify and compile `.aorg` specs and **`aorg-server`** to host them with Mission Control. No `.NET SDK` required.
 
 ## Install `aorg` and `aorg-server` {#aorg-cli}
 
