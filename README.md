@@ -53,6 +53,7 @@ python examples/ExternContractGate/langgraph/app.py
 | Goal | Start here |
 | --- | --- |
 | Give an existing agent access to the expense workflow, not the payout tool | [Expose a verified input over MCP](https://danielgerlag.github.io/auto-org/server#_9-verified-workflows-as-mcp-tools-mcp-server) |
+| Approve a release, see the product change and trace the first ad purchase across seven simulated vendors | [Run PulseMetrics locally, no model key required](./examples/MicroSaaSCompany/README.md) |
 | Find out what a pull request allows that the old rules forbade | [`aorg diff --impact`](https://danielgerlag.github.io/auto-org/cli#behavioral-policy-diffs) |
 | Try a different rule on recorded traffic without making new tool or model calls | [Mission Control → What if](https://danielgerlag.github.io/auto-org/observability#counterfactual-replay-in-mission-control-what-if) |
 | Propose a better route, preserve the original guarantees and require signed approval | [Offline redesign example](./examples/RefundDeskRedesign/README.md) |

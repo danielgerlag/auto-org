@@ -19,13 +19,13 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(set(), select_jobs(["docs/public/logo.svg", "docs/package.json"]))
 
     def test_runtime_and_harness_dependencies(self):
+        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos"}
         cases = {
-            "src/core/AutoOrg.Core/OrgStepKernel.cs": set(JOBS) - {"helm", "tlaps"},
-            "src/core/AutoOrg.Runtime/OrgActor.cs": set(JOBS) - {"helm", "tlaps"},
+            "src/core/AutoOrg.Core/OrgStepKernel.cs": shared_runtime,
+            "src/core/AutoOrg.Runtime/OrgActor.cs": shared_runtime,
             "src/maf/AutoOrg.Server/Program.cs":
                 {"dotnet", "orleans", "persistence", "persistence_tla", "binaries"},
-            "src/maf/AutoOrg.Runtime.Maf/TypedContractAdapters.cs":
-                set(JOBS) - {"helm", "tlaps"},
+            "src/maf/AutoOrg.Runtime.Maf/TypedContractAdapters.cs": shared_runtime,
             "src/core/AutoOrg.Verify/TlaEmitter.cs":
                 {"dotnet", "dotnet_examples", "python", "snippets", "binaries"},
             "src/maf/AutoOrg.Runtime.Orleans/OrgGrain.cs":
@@ -68,6 +68,8 @@ class ScopeTests(unittest.TestCase):
             "examples/ExternContractGate/maf/Program.cs":
                 {"dotnet", "dotnet_examples", "snippets"},
             "examples/ExternContractGate/langgraph/app.py": {"python", "dotnet_examples"},
+            "examples/MicroSaaSCompany/world/web/walkthroughs.js":
+                {"dotnet", "dotnet_examples", "python", "snippets", "microsaas_macos"},
             "specs/tla/PersistenceBatches.tla": {"dotnet", "persistence_tla"},
             "specs/tla/proofs/PerKeyInduction.tla": {"tlaps"},
             "scripts/check_tla_proofs.sh": {"tlaps"},

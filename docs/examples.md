@@ -10,7 +10,7 @@ description: Full dual-runtime .NET and Python applications, dedicated walkthrou
 - **[Verification playground](/#try-it):** In-browser refund desk (`examples/RefundPlayground/`): send a fallible agent a $10,000 request, break the approval gate, and read the verifier's counterexample. No install.
 - **[6-Level Learning Curve](/learning-curve):** Progressive specs (`examples/learning-curve/`) from a 45-line zero-LLM actor to DACI protocols and taint walls.
 - **[Live Treasury Bank](/live-treasury-bank):** Standalone Python bank UI + `/mcp` server wired to vanilla `aorg-server` with capability-jailed MCP tools and a `FinanceController` approval gate.
-- **[MicroSaaS Company](/micro-saas-company):** 5-department autonomous SaaS company with PII walls, CI + `TechLead` hash-pinned release gates, and `Founder` spend caps.
+- **[MicroSaaS Company](/micro-saas-company):** Six [guided walkthroughs](/micro-saas-company#guided-walkthroughs) on macOS, Linux and Windows. Follow a customer request, a failed rollout, an incident, a refund, a paid launch or an audit across seven local vendor APIs. No model key required for rehearsal.
 - **[Memory Compartments](/memory-compartments):** Private agent scratchpads, overlapping `group` ACLs, `Restricted` taint walls, and 4 concrete storage backends.
 - **[GitHub Software Factory](/github-factory-tutorial):** Issue triage, coding/review agents, unit tests, sandboxes, and automated PRs against a real GitHub repo.
 - **[Self-Learning Loop](/self-learning-tutorial):** Offline quarantine curation (`aorg curate`), bounded threshold optimization (`aorg learn`), and shadow testing (`aorg shadow-report`).
