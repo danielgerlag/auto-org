@@ -14,7 +14,7 @@ import xml.etree.ElementTree as ET
 
 RELEASE_BASE = "https://github.com/danielgerlag/auto-org/releases/download"
 ICON_URL = (
-    "https://cdn.jsdelivr.net/gh/danielgerlag/auto-org@main/editors/vscode-aorg/icon.png"
+    "https://cdn.jsdelivr.net/gh/danielgerlag/auto-org@main/assets/icons/auto-org-icon-dark-256.png"
 )
 SHA256_LINE = re.compile(r"^([0-9a-fA-F]{64})\s+\*?(.+)$")
 VERSION_RE = re.compile(r"^[0-9A-Za-z.+-]+$")

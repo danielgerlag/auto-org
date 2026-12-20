@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <path d="M 231.75 64.00 Q 256.00 50.00 280.25 64.00 L 410.15 139.00 Q 434.40 153.00 434.40 181.00 L 434.40 331.00 Q 434.40 359.00 410.15 373.00 L 280.25 448.00 Q 256.00 462.00 231.75 448.00 L 101.85 373.00 Q 77.60 359.00 77.60 331.00 L 77.60 181.00 Q 77.60 153.00 101.85 139.00 Z" fill="none" stroke="#6482AD" stroke-width="11" stroke-linejoin="round"/>
+  <polygon points="256,96 364,278 332,262 256,144 180,262 148,278" fill="#0B1C38"/>
+  <g stroke="#0B1C38" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round" fill="none">
+    <line x1="256" y1="196" x2="256" y2="376"/>
+    <line x1="256" y1="260" x2="202" y2="314"/>
+    <line x1="256" y1="260" x2="310" y2="314"/>
+    <line x1="202" y1="314" x2="140" y2="314"/>
+    <line x1="310" y1="314" x2="372" y2="314"/>
+    <line x1="202" y1="314" x2="170" y2="376"/>
+    <line x1="310" y1="314" x2="342" y2="376"/>
+  </g>
+  <g>
+    <circle cx="256" cy="260" r="14.5" fill="#2563EB"/>
+    <circle cx="202" cy="314" r="14.5" fill="#2563EB"/>
+    <circle cx="310" cy="314" r="14.5" fill="#2563EB"/>
+    <circle cx="140" cy="314" r="14.5" fill="#2563EB"/>
+    <circle cx="372" cy="314" r="14.5" fill="#2563EB"/>
+    <circle cx="170" cy="376" r="14.5" fill="#2563EB"/>
+    <circle cx="256" cy="376" r="14.5" fill="#2563EB"/>
+    <circle cx="342" cy="376" r="14.5" fill="#2563EB"/>
+  </g>
+</svg>

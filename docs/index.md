@@ -9,8 +9,9 @@ hero:
   text: The language for autonomous organizations.
   tagline: Define autonomous and semi-autonomous organizations in .aorg, prove their rules offline, and run them anywhere.
   image:
-    src: /logo.svg
-    alt: auto-org verified organization topology
+    light: /auto-org-mark-light.svg
+    dark: /auto-org-mark-dark.svg
+    alt: auto-org Cobalt mark
   actions:
     - theme: brand
       text: Try it in your browser
