@@ -99,7 +99,7 @@ scoop install autonomous-organization/aorg
 
 ### Option F: Chocolatey (Windows)
 
-Current GitHub releases are prereleases, so install with `--pre`:
+Current GitHub releases are prereleases, so install with `--pre`. Chocolatey package versions omit dots in the prerelease label, so GitHub release `v0.1.0-preview.10` is published as `0.1.0-preview10`:
 
 ```powershell
 choco install aorg --pre
@@ -155,7 +155,7 @@ scoop install autonomous-organization/aorg-server
 
 **Chocolatey (Windows):**
 
-Current GitHub releases are prereleases, so install with `--pre`:
+Current GitHub releases are prereleases, so install with `--pre`. Chocolatey package versions omit dots in the prerelease label, so GitHub release `v0.1.0-preview.10` is published as `0.1.0-preview10`:
 
 ```powershell
 choco install aorg-server --pre
