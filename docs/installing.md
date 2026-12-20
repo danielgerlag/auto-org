@@ -10,7 +10,7 @@ Install the `aorg` CLI to verify and compile `.aorg` specs, `aorg-server` to run
 ## `aorg` CLI
 
 ::: warning Match the CLI to the examples
-These docs and the examples on `main` use the current `.aorg` grammar. Older CLIs such as `v0.1.0-preview.10` expect a brace after the org header and cannot parse this syntax. To run the current examples, use a CLI built from the same clone ([Option A](#option-a-standalone-binary-built-from-your-clone)). With a released CLI (Options B–E), use the examples from that release's tag.
+These docs and the examples on `main` use the current `.aorg` grammar. Older CLIs such as `v0.1.0-preview.10` expect a brace after the org header and cannot parse this syntax. To run the current examples, use a CLI built from the same clone ([Option A](#option-a-standalone-binary-built-from-your-clone)). With a released CLI (Options B–G), use the examples from that release's tag.
 :::
 
 ### Option A: Standalone binary built from your clone
@@ -90,7 +90,28 @@ brew install autonomous-organization/tap/aorg
 winget install AutonomousOrganization.AutoOrg
 ```
 
-### Option E: `.NET 10` global tool (NuGet.org)
+### Option E: Scoop (Windows)
+
+```powershell
+scoop bucket add autonomous-organization https://github.com/autonomous-organization/scoop-bucket
+scoop install autonomous-organization/aorg
+```
+
+### Option F: Chocolatey (Windows)
+
+Current GitHub releases are prereleases, so install with `--pre`:
+
+```powershell
+choco install aorg --pre
+```
+
+After a stable release is published to the Chocolatey Community Repository, omit `--pre` to install the latest stable package:
+
+```powershell
+choco install aorg
+```
+
+### Option G: `.NET 10` global tool (NuGet.org)
 
 Requires the [`.NET 10 SDK`](https://dotnet.microsoft.com/download):
 
@@ -98,7 +119,7 @@ Requires the [`.NET 10 SDK`](https://dotnet.microsoft.com/download):
 dotnet tool install -g AutoOrg.Cli --prerelease
 ```
 
-Options C–E install a released CLI. Like Option B, it needs that release's examples: run `git clone --depth 1 --branch v<version> https://github.com/danielgerlag/auto-org.git`, using the version from `aorg --version`.
+Options C–G install a released CLI. Like Option B, it needs that release's examples: run `git clone --depth 1 --branch v<version> https://github.com/danielgerlag/auto-org.git`, using the version from `aorg --version`.
 
 Check your installation:
 
@@ -123,6 +144,27 @@ brew install autonomous-organization/tap/aorg-server
 
 ```powershell
 winget install AutonomousOrganization.AutoOrgServer
+```
+
+**Scoop (Windows):**
+
+```powershell
+scoop bucket add autonomous-organization https://github.com/autonomous-organization/scoop-bucket
+scoop install autonomous-organization/aorg-server
+```
+
+**Chocolatey (Windows):**
+
+Current GitHub releases are prereleases, so install with `--pre`:
+
+```powershell
+choco install aorg-server --pre
+```
+
+After a stable release is published to the Chocolatey Community Repository, omit `--pre` to install the latest stable package:
+
+```powershell
+choco install aorg-server
 ```
 
 **Standalone binary (no `.NET SDK` required):**

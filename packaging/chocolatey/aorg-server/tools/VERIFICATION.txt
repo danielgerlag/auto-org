@@ -1,0 +1,21 @@
+VERIFICATION
+
+Verification is intended to assist the Chocolatey moderators and the
+community in confirming that this package downloads the official
+auto-org release binaries.
+
+This package downloads:
+  https://github.com/danielgerlag/auto-org/releases/download/v__VERSION__/aorg-server-win-x64.zip
+
+The SHA-256 checksum in tools/chocolateyinstall.ps1 is taken from the
+release checksum file:
+  https://github.com/danielgerlag/auto-org/releases/download/v__VERSION__/SHA256SUMS.txt
+
+To verify:
+  1. Download both files from the URLs above.
+  2. Compute the SHA-256 hash of aorg-server-win-x64.zip (Get-FileHash -Algorithm SHA256).
+  3. Confirm the hash matches the aorg-server-win-x64.zip entry in SHA256SUMS.txt
+     and the checksum64 value in tools/chocolateyinstall.ps1.
+
+Expected SHA-256 for this package version:
+  __SHA256__

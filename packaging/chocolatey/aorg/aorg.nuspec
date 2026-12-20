@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>aorg</id>
+    <version>__VERSION__</version>
+    <title>aorg CLI</title>
+    <authors>Daniel Gerlag</authors>
+    <owners>Daniel Gerlag</owners>
+    <copyright>Copyright Daniel Gerlag</copyright>
+    <projectUrl>https://danielgerlag.github.io/auto-org/</projectUrl>
+    <licenseUrl>https://github.com/danielgerlag/auto-org/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <packageSourceUrl>https://github.com/danielgerlag/auto-org/tree/main/packaging/chocolatey/aorg</packageSourceUrl>
+    <projectSourceUrl>https://github.com/danielgerlag/auto-org</projectSourceUrl>
+    <docsUrl>https://danielgerlag.github.io/auto-org/installing</docsUrl>
+    <bugTrackerUrl>https://github.com/danielgerlag/auto-org/issues</bugTrackerUrl>
+    <tags>aorg auto-org cli verification actors formal-verification</tags>
+    <summary>CLI for verifying, building, and running auto-org (.aorg) specifications</summary>
+    <description>aorg is the command-line interface for auto-org. It verifies, compiles, and runs .aorg organization specifications, including static checks, SMT proofs, and bounded model checking.
+
+This package installs the self-contained Windows x64 aorg.exe from the matching GitHub Release. The download is verified with the SHA-256 checksum published in SHA256SUMS.txt.</description>
+    <releaseNotes>https://github.com/danielgerlag/auto-org/releases/tag/v__VERSION__</releaseNotes>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>
