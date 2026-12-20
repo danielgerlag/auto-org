@@ -1055,6 +1055,7 @@ Resources:
 
 Outputs:
   AppUrl: {Description: App URL., Value: !If [HasCert, !Sub 'https://${Alb.DNSName}', !Sub 'http://${Alb.DNSName}']}
+  MissionUrl: {Description: Mission Control UI URL., Value: !If [HasCert, !Sub 'https://${Alb.DNSName}/mission', !Sub 'http://${Alb.DNSName}/mission']}
   AlbUrl: {Description: ALB URL., Value: !Sub 'http://${Alb.DNSName}'}
   ClusterName: {Value: !Ref Cluster}
   ServiceName: {Value: aorg-server}

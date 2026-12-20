@@ -821,6 +821,9 @@ Outputs:
   AppUrl:
     Description: Application URL. CloudFormation finishes before user data does. Port 8080 accepts only AllowedCidr.
     Value: !Join ['', ['http://', !GetAtt Instance.PublicIp, ':8080']]
+  MissionUrl:
+    Description: Mission Control UI URL. Port 8080 accepts only AllowedCidr.
+    Value: !Join ['', ['http://', !GetAtt Instance.PublicIp, ':8080/mission']]
   InstanceId:
     Description: SSM Run Command and port-forwarding target.
     Value: !Ref Instance

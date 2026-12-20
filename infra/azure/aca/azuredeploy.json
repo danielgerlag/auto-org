@@ -498,6 +498,10 @@
       "type": "string",
       "value": "[format('https://{0}', reference(resourceId('Microsoft.App/containerApps', variables('containerAppName'))).configuration.ingress.fqdn)]"
     },
+    "missionUrl": {
+      "type": "string",
+      "value": "[format('https://{0}/mission', reference(resourceId('Microsoft.App/containerApps', variables('containerAppName'))).configuration.ingress.fqdn)]"
+    },
     "uiUrl": {
       "type": "string",
       "value": "[format('https://{0}/ui', reference(resourceId('Microsoft.App/containerApps', variables('containerAppName'))).configuration.ingress.fqdn)]"

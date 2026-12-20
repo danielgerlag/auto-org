@@ -164,10 +164,12 @@ public static class AzureDeployRunner
 
         stdout.WriteLine();
         stdout.WriteLine("Deployment succeeded:");
-        foreach (var key in new[] { "appUrl", "uiUrl", "docsUrl", "openApiUrl", "postgresFqdn", "managedIdentityPrincipalId" })
+        foreach (var key in new[] { "appUrl", "missionUrl", "uiUrl", "docsUrl", "openApiUrl", "postgresFqdn", "managedIdentityPrincipalId" })
         {
             if (outputs.TryGetValue(key, out var val) && !string.IsNullOrWhiteSpace(val))
                 stdout.WriteLine($"  {key}: {val}");
+            else if (key == "missionUrl" && outputs.TryGetValue("appUrl", out var app) && !string.IsNullOrWhiteSpace(app))
+                stdout.WriteLine($"  missionUrl: {app.TrimEnd('/')}/mission");
         }
         if (options.AdminApiKey is null)
             stdout.WriteLine("  note: An admin API key was generated and stored in the Container App secret 'admin-api-key'. Pass --admin-api-key to supply your own.");

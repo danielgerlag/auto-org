@@ -249,8 +249,10 @@ public static class GcpDeployRunner
                 stderr.WriteLine("error: Terraform finished without an app_url output.");
                 return 1;
             }
+            var missionUrl = (string?)outputs?["mission_url"]?["value"] ?? $"{url.TrimEnd('/')}/mission";
             var secret = (string?)outputs?["admin_api_key_secret"]?["value"] ?? $"{options.StackName}-admin-api-key";
             stdout.WriteLine($"App URL: {url}");
+            stdout.WriteLine($"Mission Control URL: {missionUrl}");
             stdout.WriteLine($"Admin API key: Secret Manager {secret} (gcloud secrets versions access latest --secret {secret} --project {project})");
             return 0;
         }

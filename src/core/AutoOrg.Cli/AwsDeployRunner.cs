@@ -199,7 +199,10 @@ public static class AwsDeployRunner
             stderr.WriteLine("error: Stack finished without an AppUrl output.");
             return 1;
         }
+        var missionUrl = await cloud.FindOutputAsync(options.StackName, ["MissionUrl"], ct).ConfigureAwait(false)
+            ?? $"{url.TrimEnd('/')}/mission";
         stdout.WriteLine($"App URL: {url}");
+        stdout.WriteLine($"Mission Control URL: {missionUrl}");
         stdout.WriteLine($"Admin API key: Secrets Manager {options.StackName}/admin-api-key");
         return 0;
     }

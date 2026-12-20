@@ -210,9 +210,16 @@ public static partial class KubernetesDeployRunner
 
             var ingressHost = (bool?)values["ingress"]?["enabled"] == true ? (string?)values["ingress"]?["hosts"]?[0]?["host"] : null;
             var tls = values["ingress"]?["tls"] is JsonArray { Count: > 0 };
-            stdout.WriteLine(ingressHost is not null
-                ? $"App URL: {(tls ? "https" : "http")}://{ingressHost}"
-                : $"App: kubectl port-forward -n {options.Namespace} svc/{fullName} 8080:{servicePort}  (then http://localhost:8080)");
+            if (ingressHost is not null)
+            {
+                var baseUrl = $"{(tls ? "https" : "http")}://{ingressHost}";
+                stdout.WriteLine($"App URL: {baseUrl}");
+                stdout.WriteLine($"Mission Control URL: {baseUrl}/mission");
+            }
+            else
+            {
+                stdout.WriteLine($"App: kubectl port-forward -n {options.Namespace} svc/{fullName} 8080:{servicePort}  (then http://localhost:8080/mission)");
+            }
             stdout.WriteLine($"Admin API key: kubectl get secret {secretName} -n {options.Namespace} -o jsonpath='{{.data.{keyName}}}' | base64 -d");
             return 0;
         }

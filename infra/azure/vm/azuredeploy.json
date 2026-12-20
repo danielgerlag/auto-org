@@ -321,6 +321,10 @@
       "type": "string",
       "value": "[format('http://{0}:8080', reference(resourceId('Microsoft.Network/publicIPAddresses', variables('pipName'))).dnsSettings.fqdn)]"
     },
+    "missionUrl": {
+      "type": "string",
+      "value": "[format('http://{0}:8080/mission', reference(resourceId('Microsoft.Network/publicIPAddresses', variables('pipName'))).dnsSettings.fqdn)]"
+    },
     "uiUrl": {
       "type": "string",
       "value": "[format('http://{0}:8080/ui', reference(resourceId('Microsoft.Network/publicIPAddresses', variables('pipName'))).dnsSettings.fqdn)]"

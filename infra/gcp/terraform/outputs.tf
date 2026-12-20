@@ -5,6 +5,13 @@ output "app_url" {
   : google_cloud_run_v2_service.server[0].uri)
 }
 
+output "mission_url" {
+  description = "Mission Control UI URL."
+  value = "${var.load_balancer
+    ? (local.use_https ? "https://${var.domain}" : "http://${google_compute_global_address.lb[0].address}")
+  : google_cloud_run_v2_service.server[0].uri}/mission"
+}
+
 output "run_url" {
   description = "Cloud Run service URL. With load_balancer=true it admits only load balancer traffic."
   value       = local.is_run ? google_cloud_run_v2_service.server[0].uri : null
