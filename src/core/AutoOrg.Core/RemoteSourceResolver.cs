@@ -86,13 +86,22 @@ public static partial class RemoteSourceResolver
                 $"Remote {kind} '{uri}' is not locked in '{GetLockfilePath(rootDirectory)}'. " +
                 "Run `aorg fetch <spec.aorg>` to resolve and pin its immutable SHA-256 before verifying or building.");
 
-        var cacheFullPath = Path.GetFullPath(Path.Combine(rootDirectory, entry.CacheFile));
-        if (!File.Exists(cacheFullPath))
+        var digest = ValidateLockedCacheEntry(entry);
+        string content;
+        try
+        {
+            content = RemoteCacheFileSystem.ReadAllText(rootDirectory, digest);
+        }
+        catch (FileNotFoundException)
+        {
             throw new FileNotFoundException(
-                $"Cached content for locked remote {kind} '{uri}' is missing at '{entry.CacheFile}'. Run `aorg fetch <spec.aorg>` to restore it.",
-                cacheFullPath);
-
-        var content = File.ReadAllText(cacheFullPath, Encoding.UTF8);
+                $"Cached content for locked remote {kind} '{uri}' is missing at '{entry.CacheFile}'. Run `aorg fetch <spec.aorg>` to restore it.");
+        }
+        catch (DirectoryNotFoundException)
+        {
+            throw new FileNotFoundException(
+                $"Cached content for locked remote {kind} '{uri}' is missing at '{entry.CacheFile}'. Run `aorg fetch <spec.aorg>` to restore it.");
+        }
         var actualHash = Sha256Hex(content);
         if (!string.Equals(actualHash, entry.ContentSha256, StringComparison.OrdinalIgnoreCase))
             throw new OrgBundleIntegrityException(
@@ -140,8 +149,9 @@ public static partial class RemoteSourceResolver
                 {
                     var res = await FetchSingleUriAsync(imp.Path, "lib", rootDir, lockfile, forceUpdate, client, ct).ConfigureAwait(false);
                     results.Add(res);
-                    var libCache = Path.GetFullPath(Path.Combine(rootDir, lockfile.Entries[imp.Path].CacheFile));
-                    var libContent = await File.ReadAllTextAsync(libCache, Encoding.UTF8, ct).ConfigureAwait(false);
+                    var libEntry = lockfile.Entries[imp.Path];
+                    var libDigest = ValidateLockedCacheEntry(libEntry);
+                    var libContent = await RemoteCacheFileSystem.ReadAllTextAsync(rootDir, libDigest, ct).ConfigureAwait(false);
                     await ScanSourceAsync(libContent, rootDir, imp.Path).ConfigureAwait(false);
                 }
                 else
@@ -176,20 +186,24 @@ public static partial class RemoteSourceResolver
     {
         if (!forceUpdate && lockfile.Entries.TryGetValue(uri, out var existing))
         {
-            var existingCache = Path.GetFullPath(Path.Combine(rootDir, existing.CacheFile));
-            if (File.Exists(existingCache))
+            var existingDigest = ValidateLockedCacheEntry(existing);
+            string? cachedContent = null;
+            try
             {
-                var cachedContent = await File.ReadAllTextAsync(existingCache, ct).ConfigureAwait(false);
-                if (string.Equals(Sha256Hex(cachedContent), existing.ContentSha256, StringComparison.OrdinalIgnoreCase))
-                    return new RemoteFetchResult(uri, kind, existing.ResolvedCommit, existing.ContentSha256, FromCache: true);
+                cachedContent = await RemoteCacheFileSystem.ReadAllTextAsync(rootDir, existingDigest, ct).ConfigureAwait(false);
             }
+            catch (FileNotFoundException) { }
+            catch (DirectoryNotFoundException) { }
+            if (cachedContent is not null
+                && string.Equals(Sha256Hex(cachedContent), existing.ContentSha256, StringComparison.OrdinalIgnoreCase))
+                return new RemoteFetchResult(uri, kind, existing.ResolvedCommit, existing.ContentSha256, FromCache: true);
+
             var restoredContent = await DownloadStringAsync(client, existing.ResolvedUrl, ct).ConfigureAwait(false);
             if (!string.Equals(Sha256Hex(restoredContent), existing.ContentSha256, StringComparison.OrdinalIgnoreCase))
                 throw new OrgBundleIntegrityException(
                     $"Integrity check FAILED for remote {kind} '{uri}': downloaded content does not match aorg.lock. " +
                     "Use `aorg fetch --update` only when intentionally updating the pinned dependency.");
-            Directory.CreateDirectory(Path.GetDirectoryName(existingCache)!);
-            await File.WriteAllTextAsync(existingCache, restoredContent, new UTF8Encoding(false), ct).ConfigureAwait(false);
+            await RemoteCacheFileSystem.WriteAllTextAsync(rootDir, existingDigest, restoredContent, ct).ConfigureAwait(false);
             return new RemoteFetchResult(uri, kind, existing.ResolvedCommit, existing.ContentSha256, FromCache: false);
         }
 
@@ -223,9 +237,7 @@ public static partial class RemoteSourceResolver
 
         var sha = Sha256Hex(content);
         var relCache = Path.Combine(".aorg", "cache", $"{sha}.txt").Replace('\\', '/');
-        var fullCache = Path.GetFullPath(Path.Combine(rootDir, relCache));
-        Directory.CreateDirectory(Path.GetDirectoryName(fullCache)!);
-        await File.WriteAllTextAsync(fullCache, content, new UTF8Encoding(false), ct).ConfigureAwait(false);
+        await RemoteCacheFileSystem.WriteAllTextAsync(rootDir, sha, content, ct).ConfigureAwait(false);
 
         lockfile.Entries[uri] = new AorgLockEntry(
             Uri: uri,
@@ -315,6 +327,18 @@ public static partial class RemoteSourceResolver
 
     private static string Sha256Hex(string input)
         => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input))).ToLowerInvariant();
+
+    private static string ValidateLockedCacheEntry(AorgLockEntry entry)
+    {
+        if (entry.ContentSha256 is not { Length: 64 } digest || digest.Any(c => !Uri.IsHexDigit(c) || char.IsUpper(c)))
+            throw new InvalidDataException("Invalid SHA-256 digest in aorg.lock cache entry.");
+
+        var expectedCacheFile = $".aorg/cache/{digest}.txt";
+        var normalizedCacheFile = entry.CacheFile?.Replace('\\', '/');
+        if (normalizedCacheFile is null || !string.Equals(normalizedCacheFile, expectedCacheFile, StringComparison.Ordinal))
+            throw new InvalidDataException("Invalid cache path in aorg.lock; expected a SHA-256-named file under .aorg/cache.");
+        return digest;
+    }
 }
 
 /// <summary>
