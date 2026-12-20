@@ -14,6 +14,17 @@
   "remoteEnv": {
     "PATH": "${containerEnv:PATH}:${containerEnv:HOME}/.local/bin"
   },
+  "secrets": {
+    "GITHUB_COPILOT_TOKEN": {
+      "description": "Optional GitHub token with Copilot Requests permission to run PulseMetrics with `--provider github` (no Azure account needed)."
+    },
+    "FOUNDRY_ENDPOINT": {
+      "description": "Optional Microsoft Foundry endpoint URL for `--provider foundry` (authenticate via `az login --use-device-code` or FOUNDRY_API_KEY)."
+    },
+    "FOUNDRY_API_KEY": {
+      "description": "Optional Microsoft Foundry API key for `--provider foundry`."
+    }
+  },
   "updateContentCommand": "bash .devcontainer/setup.sh examples/MicroSaaSCompany/live",
   "postAttachCommand": "bash examples/MicroSaaSCompany/demo.sh --no-build --no-open --guides",
   "forwardPorts": [4321, 4322],

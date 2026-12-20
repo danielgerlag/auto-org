@@ -14,6 +14,29 @@
   "remoteEnv": {
     "PATH": "${containerEnv:PATH}:${containerEnv:HOME}/.local/bin"
   },
+  "secrets": {
+    "GITHUB_COPILOT_TOKEN": {
+      "description": "Optional GitHub token with Copilot Requests permission for zero-Azure runs (`provider = \"github_copilot\"` or `demo.sh --provider github`)."
+    },
+    "FOUNDRY_ENDPOINT": {
+      "description": "Optional Microsoft Foundry endpoint URL (e.g. https://<resource>.cognitiveservices.azure.com). Authenticate with `az login --use-device-code` or FOUNDRY_API_KEY."
+    },
+    "FOUNDRY_API_KEY": {
+      "description": "Optional Microsoft Foundry API key (not needed if signing in with `az login --use-device-code`)."
+    },
+    "AWS_REGION": {
+      "description": "Optional AWS region (e.g. us-east-1) for Amazon Bedrock examples (`--provider bedrock` or `bindings/aorg.bedrock.toml`)."
+    },
+    "AWS_BEARER_TOKEN_BEDROCK": {
+      "description": "Optional Amazon Bedrock API key (or use standard AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY credentials)."
+    },
+    "VERTEX_API_KEY": {
+      "description": "Optional Google Vertex AI express-mode API key (or set GOOGLE_CLOUD_PROJECT with Google ADC) for `--provider vertex` / `bindings/aorg.vertex.toml`."
+    },
+    "GOOGLE_CLOUD_PROJECT": {
+      "description": "Optional GCP project ID for Google Vertex AI examples."
+    }
+  },
   "updateContentCommand": "bash .devcontainer/setup.sh --with-python",
   "forwardPorts": [4321, 4322, 5180, 8080],
   "portsAttributes": {

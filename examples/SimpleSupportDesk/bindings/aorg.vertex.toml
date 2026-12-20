@@ -1,0 +1,20 @@
+# Google Vertex AI bindings for SimpleSupportDesk (shared by .NET MAF, Python LangGraph, and `aorg-server`)
+# Uses Google Application Default Credentials (`GOOGLE_CLOUD_PROJECT`) or express mode (`VERTEX_API_KEY`).
+
+[vertex]
+project = "${GOOGLE_CLOUD_PROJECT}"
+location = "global"
+
+[models.tiers."support-llm"]
+provider = "vertex"
+protocol = "generate_content"
+deployment = "gemini-3.5-flash"
+
+[judges.decision_tiers."fast-judge"]
+provider = "vertex"
+deployment = "gemini-3.5-flash-lite"
+mode = "constrained_token"
+
+[tunables]
+# Validated against desk.aorg proven bounds [0.50..0.85] at boot!
+"ScreenRoute#0" = 0.65

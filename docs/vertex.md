@@ -208,3 +208,25 @@ On Python, `autoorg.vertex_drivers` holds settings, the `generate_content` turn,
 ```bash
 pip install 'autoorg-langgraph[vertex]'
 ```
+
+## Try the examples on Vertex AI
+
+With `GOOGLE_CLOUD_PROJECT` + `gcloud auth application-default login` (or `VERTEX_API_KEY` for express mode) set in your shell:
+
+```bash
+# PulseMetrics MicroSaaS interactive portal (rehearsal -> live Vertex AI)
+./examples/MicroSaaSCompany/demo.sh --provider vertex --guides
+
+# SimpleSupportDesk (.NET MAF or Python LangGraph)
+dotnet run --project examples/SimpleSupportDesk/maf -- --bindings examples/SimpleSupportDesk/bindings/aorg.vertex.toml
+python examples/SimpleSupportDesk/langgraph/app.py --bindings examples/SimpleSupportDesk/bindings/aorg.vertex.toml
+
+# SecurityScanner (dry-run preview on any GitHub repo)
+dotnet run --project examples/SecurityScanner/maf -- --repo owner/repo --dry-run \
+  --bindings examples/SecurityScanner/bindings/aorg.vertex.toml
+
+# GitHubSoftwareFactory
+dotnet run --project examples/GitHubSoftwareFactory/maf -- --repo owner/repo --issue 1 \
+  --bindings examples/GitHubSoftwareFactory/bindings/aorg.vertex.toml
+```
+

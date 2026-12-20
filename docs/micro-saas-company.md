@@ -89,6 +89,8 @@ Keep the same company and vendor processes. Set the indicated variables in your 
 | Switch | Credentials | Agents and screening |
 |---|---|---|
 | `--provider foundry` | `FOUNDRY_ENDPOINT` plus Azure sign-in or `FOUNDRY_API_KEY` | `gpt-5.4-mini` and native `Decision-1.1` |
+| `--provider bedrock` | `AWS_REGION` plus AWS credentials (`AWS_PROFILE`, IAM role, or `AWS_BEARER_TOKEN_BEDROCK`) | `us.amazon.nova-pro-v1:0` and `us.amazon.nova-lite-v1:0` (`constrained_token`) |
+| `--provider vertex` | `VERTEX_API_KEY` or `GOOGLE_CLOUD_PROJECT` + Google ADC | `gemini-3.5-flash` and `gemini-3.5-flash-lite` (`constrained_token`) |
 | `--provider github` | [Copilot-authorized token](/copilot) in `GITHUB_COPILOT_TOKEN` | `gpt-4.1` for agents and a demo-specific binary chat classifier |
 | `--provider openrouter` | [OpenRouter](/openrouter) `OPENROUTER_API_KEY` | `openai/gpt-4.1-mini` and `openai/gpt-4.1-nano` |
 

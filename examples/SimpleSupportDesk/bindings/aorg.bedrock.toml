@@ -1,0 +1,20 @@
+# Amazon Bedrock bindings for SimpleSupportDesk (shared by .NET MAF, Python LangGraph, and `aorg-server`)
+# Uses standard AWS credentials (AWS_PROFILE / IAM role / AWS_ACCESS_KEY_ID) or AWS_BEARER_TOKEN_BEDROCK.
+# Set AWS_REGION (e.g. us-east-1) or edit `region` below.
+
+[bedrock]
+region = "${AWS_REGION}"
+
+[models.tiers."support-llm"]
+provider = "bedrock"
+protocol = "converse"
+deployment = "us.amazon.nova-pro-v1:0"
+
+[judges.decision_tiers."fast-judge"]
+provider = "bedrock"
+deployment = "us.amazon.nova-lite-v1:0"
+mode = "constrained_token"
+
+[tunables]
+# Validated against desk.aorg proven bounds [0.50..0.85] at boot!
+"ScreenRoute#0" = 0.65

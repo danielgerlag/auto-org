@@ -1,0 +1,28 @@
+# Amazon Bedrock bindings for GitHubSoftwareFactory (shared by .NET MAF and Python LangGraph)
+# Uses standard AWS credentials (AWS_PROFILE / IAM role / AWS_ACCESS_KEY_ID) or AWS_BEARER_TOKEN_BEDROCK.
+# Set AWS_REGION (e.g. us-east-1) and update model/inference profile IDs to match models enabled in your account.
+
+[bedrock]
+region = "${AWS_REGION}"
+
+[models.tiers."builder-llm"]
+provider = "bedrock"
+protocol = "converse"
+deployment = "us.amazon.nova-pro-v1:0"
+
+[models.tiers."reviewer-llm"]
+provider = "bedrock"
+protocol = "converse"
+deployment = "us.deepseek.r1-v1:0"
+
+[judges.decision_tiers."fast-judge"]
+provider = "bedrock"
+deployment = "us.amazon.nova-lite-v1:0"
+mode = "constrained_token"
+
+[tunables]
+"TriageRoute#0" = 0.60
+
+[memories.FactoryAuditLog]
+backend = "jsonl_hash_log"
+path = "../data/factory-audit.jsonl"

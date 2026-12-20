@@ -5,7 +5,7 @@ endpoint = "${PULSE_FOUNDRY_ENDPOINT}"
 [models.tiers."org-llm"]
 provider = "${PULSE_PROVIDER}"
 deployment = "${PULSE_MODEL}"
-protocol = "chat_completions"
+protocol = "${PULSE_PROTOCOL}"
 
 [judges.decision_tiers."fast-judge"]
 provider = "${PULSE_SCREEN_PROVIDER}"

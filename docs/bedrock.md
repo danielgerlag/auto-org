@@ -203,3 +203,25 @@ On Python, `autoorg.agent_runner.LangGraphAgentRunner` owns the LangGraph loop a
 ```bash
 pip install 'autoorg-langgraph[bedrock]'
 ```
+
+## Try the examples on Bedrock
+
+With `AWS_REGION` (e.g. `us-east-1`) and standard AWS credentials (`AWS_PROFILE`, IAM role, or `AWS_BEARER_TOKEN_BEDROCK`) set in your shell:
+
+```bash
+# PulseMetrics MicroSaaS interactive portal (rehearsal -> live Bedrock)
+./examples/MicroSaaSCompany/demo.sh --provider bedrock --guides
+
+# SimpleSupportDesk (.NET MAF or Python LangGraph)
+dotnet run --project examples/SimpleSupportDesk/maf -- --bindings examples/SimpleSupportDesk/bindings/aorg.bedrock.toml
+python examples/SimpleSupportDesk/langgraph/app.py --bindings examples/SimpleSupportDesk/bindings/aorg.bedrock.toml
+
+# SecurityScanner (dry-run preview on any GitHub repo)
+dotnet run --project examples/SecurityScanner/maf -- --repo owner/repo --dry-run \
+  --bindings examples/SecurityScanner/bindings/aorg.bedrock.toml
+
+# GitHubSoftwareFactory
+dotnet run --project examples/GitHubSoftwareFactory/maf -- --repo owner/repo --issue 1 \
+  --bindings examples/GitHubSoftwareFactory/bindings/aorg.bedrock.toml
+```
+

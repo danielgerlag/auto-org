@@ -2,6 +2,7 @@
 SimpleSupportDesk — LangGraph (Python) Version.
 Executes the EXACT same verified `desk.orgir.json` and `bindings/aorg.dev.toml` as the .NET MAF version!
 """
+import argparse
 from pathlib import Path
 from autoorg import AutoOrgLangGraphEngine
 from contracts import CustomerTicket, SimpleSupportDeskNames
@@ -9,6 +10,9 @@ from contracts import CustomerTicket, SimpleSupportDeskNames
 
 def main() -> None:
     here = Path(__file__).parent
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--bindings", default=str(here.parent / "bindings" / "aorg.dev.toml"))
+    args = parser.parse_args()
     payouts: dict[str, tuple[str, int]] = {}
 
     def payment_api(op: str, ctx: dict, args: dict) -> str:
@@ -26,7 +30,7 @@ def main() -> None:
 
     engine = AutoOrgLangGraphEngine.from_files(
         bundle_path=here / "desk.orgir.json",
-        bindings_path=here.parent / "bindings" / "aorg.dev.toml",
+        bindings_path=Path(args.bindings).resolve(),
         tools={"PaymentApi": payment_api},
         role_task_handler=manager_role_task,
     )

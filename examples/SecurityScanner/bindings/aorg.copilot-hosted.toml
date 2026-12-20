@@ -1,0 +1,41 @@
+# SecurityScanner bindings — Zero-Azure GitHub Copilot SDK (`provider = "copilot_sdk"`)
+# Uses Copilot-hosted models directly via your signed-in Copilot account (`use_logged_in_user = true`).
+# No Microsoft Foundry endpoint or Azure login required!
+
+[copilot]
+use_logged_in_user = true
+
+[models.tiers."kimi-scanner"]
+provider = "copilot_sdk"
+deployment = "gpt-5.3-codex"
+system_message_mode = "replace"
+
+[models.tiers."deepseek-scanner"]
+provider = "copilot_sdk"
+deployment = "claude-sonnet-4.5"
+system_message_mode = "replace"
+
+[models.tiers."collator-llm"]
+provider = "copilot_sdk"
+deployment = "gpt-5.4-mini"
+system_message_mode = "replace"
+
+[threads.compaction]
+strategy = "sliding_window"
+trigger_ratio = 0.75
+keep_last_turns = 3
+max_tool_result_chars = 6000
+
+[tools.RepoWorkspace]
+backend = "cli"
+command = "python3"
+args = ["scanner_cli.py", "--corr", "{correlation_id}", "--caller", "{caller}"]
+cwd = "../tools"
+timeout_sec = 90
+
+[tools.GitHubIssues]
+backend = "cli"
+command = "python3"
+args = ["scanner_cli.py", "--corr", "{correlation_id}", "--caller", "{caller}"]
+cwd = "../tools"
+timeout_sec = 90

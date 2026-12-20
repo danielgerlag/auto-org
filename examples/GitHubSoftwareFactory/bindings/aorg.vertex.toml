@@ -1,0 +1,28 @@
+# Google Vertex AI bindings for GitHubSoftwareFactory (shared by .NET MAF and Python LangGraph)
+# Uses Google Application Default Credentials (`GOOGLE_CLOUD_PROJECT`) or express mode (`VERTEX_API_KEY`).
+
+[vertex]
+project = "${GOOGLE_CLOUD_PROJECT}"
+location = "global"
+
+[models.tiers."builder-llm"]
+provider = "vertex"
+protocol = "generate_content"
+deployment = "gemini-3.1-pro-preview"
+
+[models.tiers."reviewer-llm"]
+provider = "vertex"
+protocol = "generate_content"
+deployment = "gemini-3.5-flash"
+
+[judges.decision_tiers."fast-judge"]
+provider = "vertex"
+deployment = "gemini-3.5-flash-lite"
+mode = "constrained_token"
+
+[tunables]
+"TriageRoute#0" = 0.60
+
+[memories.FactoryAuditLog]
+backend = "jsonl_hash_log"
+path = "../data/factory-audit.jsonl"

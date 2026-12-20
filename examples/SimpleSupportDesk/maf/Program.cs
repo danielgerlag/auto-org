@@ -20,6 +20,7 @@ var bundle = ProofCertifier.Seal(spec, aorgSource, certificate);
 
 Console.WriteLine($"Verified `{spec.Name}` ({certificate.Coverage.ExploredStates} states, {certificate.Coverage.PropertiesProved} properties) | contract={bundle.ContractSha256[..10]} | law={bundle.LawSha256[..10]}");
 
+string bindingsFile = Path.Combine(deskDir, "bindings", "aorg.dev.toml");
 for (int i = 0; i < args.Length - 1; i++)
 {
     if (args[i] == "--export-bundle")
@@ -28,10 +29,14 @@ for (int i = 0; i < args.Length - 1; i++)
         Console.WriteLine($"Exported verified OrgBundle -> {args[i + 1]}");
         return;
     }
+    if (args[i] == "--bindings")
+    {
+        bindingsFile = Path.GetFullPath(args[++i]);
+    }
 }
 
-// 2. Load declarative `bindings/aorg.dev.toml` (validates [tunables] against proven .aorg bounds!)
-var config = OrgRuntimeConfig.FromBindingsFile(Path.Combine(deskDir, "bindings", "aorg.dev.toml"), spec);
+// 2. Load declarative bindings (defaults to `bindings/aorg.dev.toml`, or pass `--bindings .../aorg.bedrock.toml`)
+var config = OrgRuntimeConfig.FromBindingsFile(bindingsFile, spec);
 
 var payments = new PaymentApiTool();
 

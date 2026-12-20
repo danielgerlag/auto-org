@@ -102,6 +102,81 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
         return (aiAgent, budget);
     }
 
+    public async Task<JudgeExecutionResult> EvaluateJudgeAsync(
+        JudgeDecl judge,
+        DecisionTierBinding tierBinding,
+        IReadOnlyList<object?> evidenceValues,
+        CancellationToken ct = default)
+    {
+        var sw = Stopwatch.StartNew();
+        if (!string.IsNullOrWhiteSpace(tierBinding.Mode) &&
+            !string.Equals(tierBinding.Mode, "constrained_token", StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(
+                $"Decision tier '{judge.DecisionTier}' uses provider 'copilot_sdk', which only supports mode 'constrained_token' (got '{tierBinding.Mode}').");
+        }
+
+        var client = await EnsureClientAsync(ct).ConfigureAwait(false);
+        var evidenceText = string.Join("\n---\n", evidenceValues.Select(v => v?.ToString() ?? ""));
+        var tasks = judge.Questions.Select(q => EvaluateSingleQuestionAsync(client, judge.Name, tierBinding.Deployment, evidenceText, q, ct)).ToList();
+        var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+        return ConstrainedTokenJudge.Aggregate(results, sw);
+    }
+
+    private async Task<ConstrainedTokenJudge.SingleQuestionResult> EvaluateSingleQuestionAsync(
+        CopilotClient client,
+        string judgeName,
+        string deployment,
+        string evidence,
+        JudgeQuestion question,
+        CancellationToken ct)
+    {
+        var (systemPrompt, labels) = ConstrainedTokenJudge.PromptFor("GitHub Copilot SDK", question);
+        int inTok = 0, outTok = 0;
+
+        var cfg = new SessionConfig
+        {
+            Model = string.IsNullOrWhiteSpace(deployment) ? null : deployment,
+            WorkingDirectory = McpToolAdapter.ResolveWorkingDir(_binding?.WorkingDirectory, _baseDirectory),
+            AvailableTools = [],
+            SystemMessage = new SystemMessageConfig { Mode = SystemMessageMode.Replace, Content = systemPrompt },
+            EnableSkills = false,
+            EnableConfigDiscovery = false,
+            SkipCustomInstructions = true,
+            EnableHostGitOperations = false,
+            OnEvent = ev =>
+            {
+                if (ev is AssistantUsageEvent usage && usage.Data is not null)
+                {
+                    Interlocked.Add(ref inTok, (int)(usage.Data.InputTokens ?? 0));
+                    Interlocked.Add(ref outTok, (int)(usage.Data.OutputTokens ?? 0));
+                }
+            },
+            OnPermissionRequest = (_, _) =>
+            {
+#pragma warning disable GHCP001
+                return Task.FromResult<PermissionDecision>(
+                    PermissionDecision.Reject($"AutoOrg judge '{judgeName}' has zero tool permissions."));
+#pragma warning restore GHCP001
+            }
+        };
+
+        try
+        {
+            var judgeAgent = client.AsAIAgent(
+                sessionConfig: cfg,
+                ownsClient: false,
+                name: $"Judge:{judgeName}:{question.Name}",
+                description: $"AutoOrg constrained-token judge {judgeName}");
+            var response = await judgeAgent.RunAsync($"<EVIDENCE>\n{evidence}\n</EVIDENCE>", cancellationToken: ct).ConfigureAwait(false);
+            return ConstrainedTokenJudge.ParseAnswer(question, response.Text ?? "", labels, inTok, outTok);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return ConstrainedTokenJudge.Uncertain(question, $"{question.Name}=ERROR({ex.GetType().Name})", inTok, outTok);
+        }
+    }
+
     public static GitHub.Copilot.ProviderConfig? BuildByokProviderConfig(
         ModelTierBinding tierBinding,
         OrgRuntimeConfig? config,

@@ -163,10 +163,12 @@ public sealed class FoundryChatDriver : IOrgModelDriver
 
 public sealed class CopilotSdkDriver : IOrgModelDriver
 {
+    private readonly OrgRuntimeConfig _config;
     private readonly CopilotSdkAgentHost _host;
 
     public CopilotSdkDriver(OrgRuntimeConfig config)
     {
+        _config = config;
         _host = new CopilotSdkAgentHost(config.CopilotBinding, config.BaseDirectory, config);
     }
 
@@ -184,11 +186,26 @@ public sealed class CopilotSdkDriver : IOrgModelDriver
                     $"Model tier '{tierName}' uses provider 'copilot_sdk' with unsupported backend_provider '{tier.BackendProvider}'. " +
                     "Supported BYOK backend_provider values are 'foundry', 'openrouter', and 'vertex' (or omit backend_provider for native GitHub Copilot models).");
         }
+
+        foreach (var (tierName, tier) in config.DecisionTiers)
+        {
+            if (!string.Equals(tier.Provider, "copilot_sdk", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!string.IsNullOrWhiteSpace(tier.Mode) &&
+                !string.Equals(tier.Mode, "constrained_token", StringComparison.OrdinalIgnoreCase))
+            {
+                throw new OrgBindingsValidationException(
+                    $"Decision tier '{tierName}' uses provider 'copilot_sdk', which only supports mode 'constrained_token' (got '{tier.Mode}').");
+            }
+        }
     }
     public IChatClient? TryCreateChatClient(ModelTierBinding tier) => null;
-    public bool HandlesJudge(DecisionTierBinding tier) => false;
+    public bool HandlesJudge(DecisionTierBinding tier) => string.Equals(tier.Provider, "copilot_sdk", StringComparison.OrdinalIgnoreCase);
     public Task<JudgeExecutionResult> EvaluateJudgeAsync(JudgeDecl judge, IReadOnlyList<object?> evidence, CancellationToken cancellationToken)
-        => throw new InvalidOperationException("The Copilot SDK driver does not evaluate judges.");
+    {
+        if (!_config.TryResolveDecisionTier(judge.DecisionTier, out var binding))
+            throw new InvalidOperationException($"Missing DecisionTier binding for '{judge.DecisionTier}'.");
+        return _host.EvaluateJudgeAsync(judge, binding, evidence, cancellationToken);
+    }
     public Func<string, string, float[]?>? TryCreateEmbedder() => null;
 
     public async Task<PreparedModelAgent> PrepareAgentAsync(ModelAgentRequest request)

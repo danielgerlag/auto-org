@@ -10,7 +10,7 @@ const scenarios = {
   crisis: ['Cash crunch', 320, 'Only three days of expenses in reserve.'],
   incident: ['Bad release', 2000, 'A deployed export has a latent scaling defect.'],
 };
-const profiles = { rehearsal: 'Rehearsal', github: 'GitHub Copilot', openrouter: 'OpenRouter', foundry: 'Foundry' };
+const profiles = { rehearsal: 'Rehearsal', bedrock: 'Amazon Bedrock', vertex: 'Google Vertex AI', github: 'GitHub Copilot', openrouter: 'OpenRouter', foundry: 'Foundry' };
 export const pageName = page => Object.hasOwn(pages, page) ? pages[page] : Object.hasOwn(vendors, page) ? vendors[page][0] : null;
 const totalCalls = s => Object.values(s.counts).reduce((n, c) => n + c, 0);
 const role = g => g.roleName === 'TechLead' ? 'TechLead' : 'Founder';

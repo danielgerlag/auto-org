@@ -1,0 +1,41 @@
+# Google Vertex AI bindings for SecurityScanner (shared by .NET MAF, Python LangGraph, and `aorg-server`)
+# Uses Google Application Default Credentials (`GOOGLE_CLOUD_PROJECT`) or express mode (`VERTEX_API_KEY`).
+
+[vertex]
+project = "${GOOGLE_CLOUD_PROJECT}"
+location = "global"
+
+[models.tiers."kimi-scanner"]
+provider = "vertex"
+protocol = "generate_content"
+deployment = "gemini-3.1-pro-preview"
+
+[models.tiers."deepseek-scanner"]
+provider = "vertex"
+protocol = "generate_content"
+deployment = "gemini-3.5-flash"
+
+[models.tiers."collator-llm"]
+provider = "vertex"
+protocol = "generate_content"
+deployment = "gemini-3.5-flash-lite"
+
+[threads.compaction]
+strategy = "prune_tools"
+trigger_tokens = 20000
+keep_last_turns = 3
+max_tool_result_chars = 6000
+
+[tools.RepoWorkspace]
+backend = "cli"
+command = "python3"
+args = ["scanner_cli.py", "--corr", "{correlation_id}", "--caller", "{caller}"]
+cwd = "../tools"
+timeout_sec = 90
+
+[tools.GitHubIssues]
+backend = "cli"
+command = "python3"
+args = ["scanner_cli.py", "--corr", "{correlation_id}", "--caller", "{caller}"]
+cwd = "../tools"
+timeout_sec = 90

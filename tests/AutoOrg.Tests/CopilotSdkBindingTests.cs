@@ -223,5 +223,20 @@ public sealed class CopilotSdkBindingTests
             }
         };
         Assert.Throws<OrgBindingsValidationException>(() => { driver.Validate(badRt); });
+
+        // DecisionTier with provider='copilot_sdk' supports constrained_token and rejects native_decisions.
+        var judgeTier = new DecisionTierBinding("gpt-5.4-mini", Mode: "constrained_token", Provider: "copilot_sdk");
+        Assert.True(driver.HandlesJudge(judgeTier));
+        var okJudgeRt = rt with { DecisionTiers = new Dictionary<string, DecisionTierBinding> { ["fast"] = judgeTier } };
+        driver.Validate(okJudgeRt);
+
+        var badJudgeRt = rt with
+        {
+            DecisionTiers = new Dictionary<string, DecisionTierBinding>
+            {
+                ["fast"] = new("gpt-5.4-mini", Mode: "native_decisions", Provider: "copilot_sdk")
+            }
+        };
+        Assert.Throws<OrgBindingsValidationException>(() => { driver.Validate(badJudgeRt); });
     }
 }

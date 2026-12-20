@@ -101,3 +101,11 @@ protocol = "chat_completions"
 ```
 
 Keep the same `[github_copilot]` credentials.
+
+## Using in GitHub Codespaces
+
+The default repo-scoped `GITHUB_TOKEN` injected into a GitHub Codespace does **not** carry the Copilot inference scope. To run demos with GitHub Copilot inside a Codespace without configuring Azure, AWS, or GCP:
+
+- **For `provider = "github_copilot"` (or `MicroSaaSCompany/demo.sh --provider github`):** Set a `GITHUB_COPILOT_TOKEN` with Copilot Requests permission as a **Codespaces Secret** (prompted automatically by `.devcontainer/devcontainer.json`).
+- **For `provider = "copilot_sdk"` (e.g. `SecurityScanner` with `bindings/aorg.copilot-hosted.toml`):** Run `gh auth login` once in the Codespace terminal so `use_logged_in_user = true` uses your signed-in Copilot account. `provider = "copilot_sdk"` also supports `judge` decision tiers with `mode = "constrained_token"` (single-digit `noul`, `choice`, and `score` verdicts via a zero-tool Copilot session), so specs with judges can run 100% on Copilot SDK without Foundry.
+

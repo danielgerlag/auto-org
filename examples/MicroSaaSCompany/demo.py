@@ -20,12 +20,16 @@ HERE = Path(__file__).resolve().parent
 HOST = HERE / "live"
 DLL = HOST / "bin" / "Debug" / "net10.0" / "PulseMetrics.dll"
 PROFILES = {
-    # Agent provider/model, judge provider/model/mode, required environment variable.
-    "rehearsal": ("rehearsal", "Scripted chat", "rehearsal", "Local screens", "rehearsal", None),
-    "foundry": ("foundry", "gpt-5.4-mini", "foundry", "Decision-1.1", "native_decisions", "FOUNDRY_ENDPOINT"),
-    "github": ("github_copilot", "gpt-4.1", "copilot_screen", "gpt-4.1", "binary", "GITHUB_COPILOT_TOKEN"),
-    "openrouter": ("openrouter", "openai/gpt-4.1-mini", "openrouter", "openai/gpt-4.1-nano",
-                   "constrained_token", "OPENROUTER_API_KEY"),
+    # Agent provider/model, agent protocol, judge provider/model/mode, required environment variable(s).
+    "rehearsal": ("rehearsal", "Scripted chat", "chat_completions", "rehearsal", "Local screens", "rehearsal", ()),
+    "foundry": ("foundry", "gpt-5.4-mini", "chat_completions", "foundry", "Decision-1.1", "native_decisions", ("FOUNDRY_ENDPOINT",)),
+    "bedrock": ("bedrock", "us.amazon.nova-pro-v1:0", "converse", "bedrock", "us.amazon.nova-lite-v1:0", "constrained_token",
+                ("AWS_REGION", "AWS_DEFAULT_REGION", "BEDROCK_REGION")),
+    "vertex": ("vertex", "gemini-3.5-flash", "generate_content", "vertex", "gemini-3.5-flash-lite", "constrained_token",
+               ("VERTEX_API_KEY", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT")),
+    "github": ("github_copilot", "gpt-4.1", "chat_completions", "copilot_screen", "gpt-4.1", "binary", ("GITHUB_COPILOT_TOKEN",)),
+    "openrouter": ("openrouter", "openai/gpt-4.1-mini", "chat_completions", "openrouter", "openai/gpt-4.1-nano",
+                   "constrained_token", ("OPENROUTER_API_KEY",)),
 }
 
 
@@ -73,8 +77,9 @@ def main():
     if sys.version_info < (3, 12):
         parser.error("PulseMetrics requires Python 3.12 or newer.")
     required = PROFILES[args.provider][-1]
-    if required and not os.environ.get(required, "").strip():
-        parser.error(f"--provider {args.provider} needs {required}. Use --provider rehearsal to run offline.")
+    if required and not any(os.environ.get(name, "").strip() for name in required):
+        needed = " or ".join(required)
+        parser.error(f"--provider {args.provider} needs {needed}. Use --provider rehearsal to run offline.")
     if args.provider == "rehearsal" and (args.model or args.judge_model):
         parser.error("Rehearsal uses no remote models. Select a live provider first.")
     if args.org_port == args.port or not all(1 <= port <= 65535 for port in (args.port, args.org_port)):
@@ -106,16 +111,16 @@ def main():
 
 @contextmanager
 def running(profile: str, data: Path, port: int, org_port: int, model=None, judge_model=None):
-    provider, default_model, screen, judge, mode, _ = PROFILES[profile]
+    provider, default_model, protocol, screen, judge, mode, required_vars = PROFILES[profile]
     data.mkdir(parents=True, exist_ok=True)
     model = model or default_model
     key = secrets.token_hex(32)
-    env = dict(os.environ, PULSE_PROVIDER=provider, PULSE_MODEL=model,
+    env = dict(os.environ, PULSE_PROVIDER=provider, PULSE_MODEL=model, PULSE_PROTOCOL=protocol,
                PULSE_SCREEN_PROVIDER=screen, PULSE_SCREEN_MODEL=judge_model or judge, PULSE_SCREEN_MODE=mode,
                PULSE_FOUNDRY_ENDPOINT=os.getenv("FOUNDRY_ENDPOINT", "") if provider == "foundry" else "",
                PULSE_BRIDGE_KEY=key, PULSE_STATE=str(data))
     for name in ("GITHUB_COPILOT_TOKEN", "OPENROUTER_API_KEY", "FOUNDRY_ENDPOINT"):
-        if name != PROFILES[profile][-1]:
+        if name not in required_vars:
             env.pop(name, None)
     if provider != "foundry":
         env.pop("FOUNDRY_API_KEY", None)
