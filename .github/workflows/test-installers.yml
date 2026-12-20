@@ -1,0 +1,356 @@
+name: Test installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub release tag for local Chocolatey pack-and-install (for example v0.1.0-preview.11). Leave empty to use the latest release, including prereleases."
+        required: false
+        default: ""
+        type: string
+      chocolatey_source:
+        description: "Install Chocolatey packages from a locally packed nupkg or from the Community Repository"
+        required: false
+        default: local
+        type: choice
+        options:
+          - local
+          - community
+      run_scoop:
+        description: "Also run a Scoop smoke test on windows-latest"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  homebrew-macos:
+    runs-on: macos-latest
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+    steps:
+      - name: Install aorg and aorg-server from the Homebrew tap
+        run: |
+          set -euo pipefail
+          brew tap autonomous-organization/tap
+          if brew trust --help >/dev/null 2>&1; then
+            brew trust --formula autonomous-organization/tap/aorg
+            brew trust --formula autonomous-organization/tap/aorg-server
+          fi
+          brew install autonomous-organization/tap/aorg autonomous-organization/tap/aorg-server
+
+      - name: Smoke-test installed binaries
+        run: |
+          set -euo pipefail
+          command -v aorg
+          command -v aorg-server
+          aorg --version
+          aorg --help >/dev/null
+          aorg-server --help >/dev/null
+          aorg-server --version
+
+      - name: Uninstall Homebrew packages
+        if: always()
+        run: |
+          set -euo pipefail
+          for formula in aorg aorg-server; do
+            if brew list --formula "$formula" >/dev/null 2>&1; then
+              brew uninstall "$formula"
+            fi
+          done
+
+  homebrew-linux:
+    runs-on: ubuntu-latest
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_SANDBOX_LINUX: 1
+    steps:
+      - name: Ensure Homebrew is available
+        run: |
+          set -euo pipefail
+          if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          elif command -v brew >/dev/null 2>&1; then
+            eval "$(brew shellenv)"
+          else
+            NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+            eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+          fi
+          brew --version
+          {
+            echo "HOMEBREW_PREFIX=$(brew --prefix)"
+            echo "HOMEBREW_CELLAR=$(brew --cellar)"
+            echo "HOMEBREW_REPOSITORY=$(brew --repository)"
+          } >> "$GITHUB_ENV"
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix)/sbin" >> "$GITHUB_PATH"
+
+      - name: Install aorg and aorg-server from the Homebrew tap
+        run: |
+          set -euo pipefail
+          brew tap autonomous-organization/tap
+          if brew trust --help >/dev/null 2>&1; then
+            brew trust --formula autonomous-organization/tap/aorg
+            brew trust --formula autonomous-organization/tap/aorg-server
+          fi
+          brew install autonomous-organization/tap/aorg autonomous-organization/tap/aorg-server
+
+      - name: Smoke-test installed binaries
+        run: |
+          set -euo pipefail
+          command -v aorg
+          command -v aorg-server
+          aorg --version
+          aorg --help >/dev/null
+          aorg-server --help >/dev/null
+          aorg-server --version
+
+      - name: Uninstall Homebrew packages
+        if: always()
+        run: |
+          set -euo pipefail
+          if ! command -v brew >/dev/null 2>&1; then
+            exit 0
+          fi
+          for formula in aorg aorg-server; do
+            if brew list --formula "$formula" >/dev/null 2>&1; then
+              brew uninstall "$formula"
+            fi
+          done
+
+  chocolatey-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve GitHub release tag
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          TAG="$(printf '%s' "$INPUT_TAG" | tr -d '[:space:]')"
+          if [ -z "$TAG" ]; then
+            TAG="$(gh release list --repo danielgerlag/auto-org --limit 20 --json tagName,isDraft \
+              --jq '[.[] | select(.isDraft | not)][0].tagName')"
+          fi
+          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+            echo "Could not resolve a GitHub release tag." >&2
+            exit 1
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) TAG="v$TAG" ;;
+          esac
+          VERSION="${TAG#v}"
+          if [[ ! "$VERSION" =~ ^[0-9A-Za-z.+-]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Testing GitHub release $TAG"
+
+      - name: Download release checksums and Windows archives
+        if: ${{ inputs.chocolatey_source == 'local' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          for attempt in 1 2 3 4 5; do
+            if gh release download "$TAG" \
+              --repo danielgerlag/auto-org \
+              --pattern SHA256SUMS.txt \
+              --pattern aorg-win-x64.zip \
+              --pattern aorg-server-win-x64.zip \
+              --dir dist-release \
+              --clobber; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "Failed to download release assets for ${TAG}." >&2
+              exit 1
+            fi
+            sleep $((attempt * 4))
+          done
+          if [ ! -f dist-release/SHA256SUMS.txt ]; then
+            echo "SHA256SUMS.txt missing from the release; computing checksums from downloaded archives."
+            (
+              cd dist-release
+              sha256sum aorg-win-x64.zip aorg-server-win-x64.zip | sort -k2 > SHA256SUMS.txt
+            )
+          fi
+          test -f dist-release/aorg-win-x64.zip
+          test -f dist-release/aorg-server-win-x64.zip
+          cat dist-release/SHA256SUMS.txt
+
+      - name: Render Chocolatey packages
+        if: ${{ inputs.chocolatey_source == 'local' }}
+        shell: bash
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+          python scripts/render_chocolatey_packages.py \
+            --version "$VERSION" \
+            --sha256sums dist-release/SHA256SUMS.txt \
+            --dist-dir dist-release \
+            --out-dir dist-choco
+
+      - name: Pack Chocolatey packages
+        if: ${{ inputs.chocolatey_source == 'local' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist-nupkg | Out-Null
+          foreach ($nuspec in @('dist-choco/aorg/aorg.nuspec', 'dist-choco/aorg-server/aorg-server.nuspec')) {
+            choco pack $nuspec --outputdirectory dist-nupkg --limit-output
+            if ($LASTEXITCODE -ne 0) {
+              throw "choco pack failed for $nuspec"
+            }
+          }
+          Get-ChildItem dist-nupkg
+
+      - name: Install aorg and aorg-server
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $source = '${{ inputs.chocolatey_source }}'
+          if ($source -eq 'local') {
+            $localSource = (Resolve-Path 'dist-nupkg').Path
+            choco install aorg --source="$localSource" --pre -y
+            if ($LASTEXITCODE -ne 0) { throw "choco install aorg failed" }
+            choco install aorg-server --source="$localSource" --pre -y
+            if ($LASTEXITCODE -ne 0) { throw "choco install aorg-server failed" }
+          }
+          elseif ($source -eq 'community') {
+            choco install aorg --pre -y
+            if ($LASTEXITCODE -ne 0) { throw "choco install aorg failed" }
+            choco install aorg-server --pre -y
+            if ($LASTEXITCODE -ne 0) { throw "choco install aorg-server failed" }
+          }
+          else {
+            throw "Unsupported chocolatey_source: $source"
+          }
+
+      - name: Smoke-test installed binaries
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Import-Module "$env:ChocolateyInstall\helpers\chocolateyProfile.psm1"
+          refreshenv
+          $env:Path = "$env:ChocolateyInstall\bin;$env:Path"
+          foreach ($name in @('aorg', 'aorg-server')) {
+            $command = Get-Command $name -ErrorAction SilentlyContinue
+            if (-not $command) {
+              $shim = Join-Path $env:ChocolateyInstall "bin\$name.exe"
+              if (-not (Test-Path $shim)) {
+                throw "$name was not found on PATH or in Chocolatey shims"
+              }
+            }
+          }
+          aorg --version
+          if ($LASTEXITCODE -ne 0) { throw "aorg --version failed" }
+          aorg --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "aorg --help failed" }
+          aorg-server --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "aorg-server --help failed" }
+          aorg-server --version
+          if ($LASTEXITCODE -ne 0) { throw "aorg-server --version failed" }
+
+      - name: Uninstall Chocolatey packages
+        if: always()
+        run: |
+          $packages = @()
+          foreach ($name in @('aorg', 'aorg-server')) {
+            $listed = choco list --exact $name --limit-output
+            if ($listed) {
+              $packages += $name
+            }
+          }
+          if ($packages.Count -eq 0) {
+            return
+          }
+          choco uninstall @packages -y
+          if ($LASTEXITCODE -ne 0) {
+            throw "choco uninstall failed"
+          }
+
+  scoop-windows:
+    if: ${{ inputs.run_scoop }}
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Install Scoop
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
+            Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser -Force
+            Invoke-RestMethod -Uri https://get.scoop.sh | Invoke-Expression
+          }
+          $env:Path = "$env:USERPROFILE\scoop\shims;$env:Path"
+          scoop --version
+
+      - name: Install aorg and aorg-server from the Scoop bucket
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:Path = "$env:USERPROFILE\scoop\shims;$env:Path"
+          scoop bucket add autonomous-organization https://github.com/autonomous-organization/scoop-bucket
+          if ($LASTEXITCODE -ne 0) { throw "scoop bucket add failed" }
+          scoop install autonomous-organization/aorg autonomous-organization/aorg-server
+          if ($LASTEXITCODE -ne 0) { throw "scoop install failed" }
+
+      - name: Smoke-test installed binaries
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:Path = "$env:USERPROFILE\scoop\shims;$env:Path"
+          foreach ($name in @('aorg', 'aorg-server')) {
+            if (-not (Get-Command $name -ErrorAction SilentlyContinue)) {
+              throw "$name was not found on PATH after Scoop install"
+            }
+          }
+          aorg --version
+          if ($LASTEXITCODE -ne 0) { throw "aorg --version failed" }
+          aorg --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "aorg --help failed" }
+          aorg-server --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "aorg-server --help failed" }
+          aorg-server --version
+          if ($LASTEXITCODE -ne 0) { throw "aorg-server --version failed" }
+
+      - name: Uninstall Scoop packages
+        if: always()
+        run: |
+          $env:Path = "$env:USERPROFILE\scoop\shims;$env:Path"
+          if (-not (Get-Command scoop -ErrorAction SilentlyContinue)) {
+            return
+          }
+          $packages = @()
+          foreach ($name in @('aorg', 'aorg-server')) {
+            scoop list $name | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              $packages += $name
+            }
+          }
+          if ($packages.Count -eq 0) {
+            return
+          }
+          scoop uninstall @packages
+          if ($LASTEXITCODE -ne 0) {
+            throw "scoop uninstall failed"
+          }
