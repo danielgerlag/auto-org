@@ -5,11 +5,11 @@ community in confirming that this package downloads the official
 auto-org release binaries.
 
 This package downloads:
-  https://github.com/danielgerlag/auto-org/releases/download/v__VERSION__/aorg-server-win-x64.zip
+  https://github.com/danielgerlag/auto-org/releases/download/v__RELEASE_VERSION__/aorg-server-win-x64.zip
 
 The SHA-256 checksum in tools/chocolateyinstall.ps1 is taken from the
 release checksum file:
-  https://github.com/danielgerlag/auto-org/releases/download/v__VERSION__/SHA256SUMS.txt
+  https://github.com/danielgerlag/auto-org/releases/download/v__RELEASE_VERSION__/SHA256SUMS.txt
 
 To verify:
   1. Download both files from the URLs above.

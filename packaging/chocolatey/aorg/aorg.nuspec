@@ -8,6 +8,7 @@
     <owners>Daniel Gerlag</owners>
     <copyright>Copyright Daniel Gerlag</copyright>
     <projectUrl>https://danielgerlag.github.io/auto-org/</projectUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/danielgerlag/auto-org@main/editors/vscode-aorg/icon.png</iconUrl>
     <licenseUrl>https://github.com/danielgerlag/auto-org/blob/main/LICENSE</licenseUrl>
     <requireLicenseAcceptance>false</requireLicenseAcceptance>
     <packageSourceUrl>https://github.com/danielgerlag/auto-org/tree/main/packaging/chocolatey/aorg</packageSourceUrl>
@@ -19,7 +20,7 @@
     <description>aorg is the command-line interface for auto-org. It verifies, compiles, and runs .aorg organization specifications, including static checks, SMT proofs, and bounded model checking.
 
 This package installs the self-contained Windows x64 aorg.exe from the matching GitHub Release. The download is verified with the SHA-256 checksum published in SHA256SUMS.txt.</description>
-    <releaseNotes>https://github.com/danielgerlag/auto-org/releases/tag/v__VERSION__</releaseNotes>
+    <releaseNotes>https://github.com/danielgerlag/auto-org/releases/tag/v__RELEASE_VERSION__</releaseNotes>
   </metadata>
   <files>
     <file src="tools\**" target="tools" />
