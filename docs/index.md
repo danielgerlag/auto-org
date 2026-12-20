@@ -2,12 +2,12 @@
 layout: home
 title: Autonomous Organization Language
 titleTemplate: auto-org
-description: Prompting is advice. Topology is law. Verify multi-agent rules, permissions, and human approval gates before running them on .NET or Python.
+description: The .aorg language, formal verifier, and runtime for autonomous and semi-autonomous organizations. Rules enforced by math, not prompts.
 
 hero:
   name: auto-org
-  text: Prompting is advice. Topology is law.
-  tagline: An AI agent can recommend a refund. It cannot issue one without the required approval. Write permissions, approval gates, and invariants in one .aorg file, check them offline, and run the same bundle on .NET 10 or Python 3.12.
+  text: The language for autonomous organizations.
+  tagline: Define autonomous and semi-autonomous organizations in .aorg, prove their rules offline, and run them anywhere.
   image:
     src: /logo.svg
     alt: auto-org verified organization topology
@@ -16,17 +16,8 @@ hero:
       text: Try it in your browser
       link: '#try-it'
     - theme: alt
-      text: Install aorg
-      link: /installing
-    - theme: alt
-      text: Plain-English overview
+      text: Get started
       link: /overview
-    - theme: alt
-      text: Progressive examples
-      link: /examples
-    - theme: alt
-      text: GitHub
-      link: https://github.com/danielgerlag/auto-org
 ---
 
 <script setup>
@@ -36,104 +27,98 @@ import { data as refundDesk } from './playground.data'
 <div class="home-showcase vp-doc">
 
 <div class="home-showcase-card">
+<span class="home-badge">Rules enforced by math, not prompts</span>
+
+## One `.aorg` file defines the organization — and proves its laws
+
+Describe who can talk to whom, which tools agents are barred from touching, and where humans must sign off. `aorg verify` treats every AI agent as adversarial and checks the invariants offline in milliseconds.
+
+<div class="home-split">
+<div>
+<div class="home-split-label">1. Law · desk.aorg</div>
+
+```aorg
+policy FinancialControls {
+  deny agent(*) -> tool(PaymentApi)
+}
+
+decision RefundTier(usd: Int) -> Str first {
+  usd <= 100 => "AutoPay"
+  else       => "NeedsManager"
+}
+
+verify SupportGuarantees {
+  effect PaymentApi.issue_refund from RefundGateActor {
+    invariant RefundRequiresApproval:
+      amount_usd > 100 implies approved_by(Manager)
+    at_most_once OneRefundPerTicket by ticket_id
+  }
+}
+```
+</div>
+<div>
+<div class="home-split-label">2. Offline proof · aorg verify desk.aorg</div>
+
+```aorg-output
+[PARSE]  SimpleSupportDesk v0.1.0 | law=9f4a21c8e301
+[STATIC] PASS (0 warning(s))
+[SMT]    RefundTier.UniversalCompleteness: PROVED
+[MODEL]  SupportGuarantees: PASS (states=412, 18ms)
+  [PROPERTY] RefundRequiresApproval: PROVED
+  [PROPERTY] OneRefundPerTicket:     PROVED
+[OK]     Verification completed.
+```
+</div>
+</div>
+</div>
+
+<div class="home-showcase-card">
 <span class="home-badge">Interactive playground · No install</span>
 
-## Can an agent skip approval? {#try-it}
+## Break the approval gate. Watch the verifier catch it. {#try-it}
 
-Refunds over $1,000 need FinanceLead approval. Try breaking that rule, then see how the verifier catches it.
+Refunds over $1,000 require `FinanceLead` approval. Toggle the bug below to see `aorg verify` find the exact counterexample path before deployment.
 
 <VerificationPlayground :trace="refundDesk" source-base="https://github.com/danielgerlag/auto-org/blob/main" />
 </div>
 
-<div class="home-showcase-card">
-<span class="home-badge">Start here</span>
-
-## Three ways to try `auto-org`
-
-Choose the track that matches your machine. The first two need **no Azure account and no API keys**:
-
-| Track | Prerequisites | First command |
-| :--- | :--- | :--- |
-| **1. Verify & visualize rules offline** | `.NET 10 SDK` + git clone | `aorg verify examples/learning-curve/01-hello-actor.aorg` then `aorg viz examples/learning-curve/02-human-gate.aorg --mock-tools --port 5180` |
-| **2. Run a shipped Python bundle** | `Python 3.12+` + git clone (no `.NET` needed until you edit `.aorg`) | `pip install --pre autoorg-langgraph` then `python examples/ExternContractGate/langgraph/app.py` |
-| **3. Run live AI agents & judges** | Microsoft Foundry + `az login` + `.env` | `aorg viz examples/SimpleSupportDesk/desk.aorg --bindings examples/SimpleSupportDesk/bindings/aorg.dev.toml --mock-tools --port 5180` |
-
-In a clone of `main`, run `aorg` as `dotnet run --project src/core/AutoOrg.Cli --` so the CLI matches the examples' grammar; with an installed release, clone the matching tag instead ([details](/installing#aorg-cli)).
-
-<div class="home-cta-row">
-  <a class="home-cta-link" href="/installing">Install aorg →</a>
-  <a class="home-cta-link" href="/overview">Read Plain-English Overview →</a>
-  <a class="home-cta-link" href="/examples">Browse 6 Levels & 12 Apps →</a>
-</div>
+<div class="home-features-grid">
+  <a class="home-feature-card" href="/language">
+    <h3>1. Define the organization</h3>
+    <p>Model AI <code>agent</code>s, deterministic <code>actor</code> gates, human <code>role</code>s, System-1 <code>judge</code>s, pure <code>decision</code> tables, and compartmentalized <code>memory</code> in <code>.aorg</code> — or visually in the VS Code designer.</p>
+    <span class="home-feature-link">Language reference →</span>
+  </a>
+  <a class="home-feature-card" href="/verification">
+    <h3>2. Prove safety offline</h3>
+    <p>Static capability firewalls, Z3 SMT decision proofs, bounded BFS model checking, and unbounded SMT induction run offline before a single LLM token is spent.</p>
+    <span class="home-feature-link">Verification guide →</span>
+  </a>
+  <a class="home-feature-card" href="/runtimes">
+    <h3>3. Run anywhere</h3>
+    <p>Deploy the same sealed <code>OrgBundle</code> on <code>aorg-server</code> (with Mission Control), <code>.NET 10</code> MAF/Orleans, or <code>Python 3.12</code> LangGraph/Deep Agents across Foundry, Bedrock, Vertex AI, Copilot, and OpenRouter.</p>
+    <span class="home-feature-link">Runtimes & providers →</span>
+  </a>
 </div>
 
 <div class="home-showcase-card">
-<span class="home-badge">End-to-end workflow</span>
+<span class="home-badge">From spec to production</span>
 
-## How an organization goes from `.aorg` spec to production
+## How an organization ships
 
-Click any stage below to inspect the command, artifact, and execution path.
+Click any stage to inspect the command, artifact, and execution path.
 
 <OrgWorkflowDiagram />
 </div>
 
-<div class="home-features-grid">
-  <a class="home-feature-card" href="/installing">
-    <h3>Install CLI, server, or SDKs</h3>
-    <p>Install standalone binaries or .NET global tools for <code>aorg</code> and <code>aorg-server</code>, add the .NET or Python SDK, and scaffold a project with <code>aorg init</code>.</p>
-    <span class="home-feature-link">Install →</span>
-  </a>
-  <a class="home-feature-card" href="/examples">
-    <h3>6-level ladder & 13 dual-runtime apps</h3>
-    <p>Climb from a zero-LLM actor to human gates, jailed agents, fast judges, concurrency, and full dual-runtime .NET + Python applications.</p>
-    <span class="home-feature-link">Explore examples →</span>
-  </a>
-  <a class="home-feature-card" href="/verification">
-    <h3>Verification: static, SMT, and model checking</h3>
-    <p>Treat AI agents as adversarial. Check tool policies statically, prove decision tables across infinite integers, and exhaustively test interleavings.</p>
-    <span class="home-feature-link">Verification guide →</span>
-  </a>
-  <a class="home-feature-card" href="/runtimes">
-    <h3>One bundle, five runtimes</h3>
-    <p>Run the exact same compiled OrgBundle (*.orgir.json) on Microsoft Foundry, Amazon Bedrock, Google Vertex AI, Copilot SDK, Orleans, LangGraph, or Deep Agents via TOML bindings.</p>
-    <span class="home-feature-link">Compare runtimes →</span>
-  </a>
-  <a class="home-feature-card" href="/memory">
-    <h3>Compartmentalized memory & compaction</h3>
-    <p>Enforce private agent scratchpads, scoped memory groups, propose quarantine queues, Restricted taint walls, and declarative context compaction.</p>
-    <span class="home-feature-link">Memory & bindings →</span>
-  </a>
-  <a class="home-feature-card" href="/language">
-    <h3>`.aorg` language reference</h3>
-    <p>Complete grammar, declaration index, actor handler statements, diagnostic codes (AORG001–AORG025), and reusable libraries and pinned skills.</p>
-    <span class="home-feature-link">Language reference →</span>
-  </a>
-</div>
-
-<div class="home-showcase-card">
-<span class="home-badge">Design rationale & glossary</span>
-
-## Why a dedicated rule language instead of a library, YAML, or policy engine?
-
-| Approach | What breaks at organizational scale |
-| :--- | :--- |
-| **Plain C# / Python SDKs & prompt guardrails** | Prompts fail under injection, and once routing, retries, and approval gates scatter across general-purpose classes, you can no longer prove that no agent reaches `PaymentApi` or that a stale approval cannot slip past a new edit. |
-| **Stateless policy engines (OPA / Cedar)** | Great for single-request allow/deny, but multi-agent safety is stateful and concurrent (human sign-off bound to an exact diff hash, out-of-order messages, post-commit outboxes). |
-| **YAML / JSON DAGs** | Linear chains are easy; keyed stateful actors, `stash_until` concurrency, bounded retries, and `tunable` decision tables turn YAML into an untyped, unverified mini-language anyway. |
-| **`.aorg` (law) + native code (leaves)** | `.aorg` stays deliberately small where rules matter so static analysis, SMT, and model checking run in milliseconds, while HTTP calls, SQL queries, and custom math stay in native C# or Python adapters. |
-
-### Plain-English glossary
-
-| Term | Meaning |
-| :--- | :--- |
-| `actor` / `agent` | An `actor` is a deterministic state machine that owns state and enforces rules; an `agent` is an LLM worker that can only propose messages and call allowed tools. |
-| `judge` / `noul` | A fast non-generative classifier; `noul("...")` asks a yes/no probability question (`0.0`–`1.0`) such as prompt-injection likelihood. |
-| `decision` / `role` | A `decision` is a pure rule table or scoring function; a `role` is a human approver with an SLA and deterministic timeout behavior. |
-| Demonic agent | A verification assumption: the checker assumes any AI `agent` can emit the worst valid message allowed by its schema, so proofs never depend on prompts behaving. |
-| `OrgBundle` | The compiled, proof-carrying JSON artifact (`*.orgir.json`) emitted by `aorg build` and loaded by both `.NET` and `Python` runtimes. |
-| Plane 1 / 2 / 3 | Plane 1 is the verified `.aorg` law (`OrgBundle`). Plane 2 is optional generated DTO and tool interfaces. Plane 3 is your C# or Python tool adapters and TOML bindings. |
-| Z3 SMT | An automated theorem prover paired with bounded model checking to verify `decision` tables across infinite integers and continuous `tunable` intervals. |
-
+<div class="home-strip">
+  <div class="home-strip-meta">
+    <strong>Ready to explore?</strong> Run the live <strong>PulseMetrics MicroSaaS</strong> company in GitHub Codespaces or browse the 6-level learning curve.
+  </div>
+  <div class="home-cta-row">
+    <a class="home-cta-link" href="/micro-saas-company">MicroSaaS Live Demo →</a>
+    <a class="home-cta-link" href="/overview">Plain-English Overview →</a>
+    <a class="home-cta-link" href="/examples">All Examples →</a>
+  </div>
 </div>
 
 </div>

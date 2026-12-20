@@ -46,7 +46,7 @@ const aorgLightTheme = {
 
 export default defineConfig({
   title: 'auto-org',
-  description: 'Autonomous Organization Language (.aorg). Prompting is advice. Topology is law.',
+  description: 'Autonomous Organization Language (.aorg). Rules enforced by math, not prompts.',
   base: '/',
   appearance: 'dark',
   lastUpdated: true,
@@ -89,7 +89,7 @@ export default defineConfig({
     ],
 
     footer: {
-      message: 'Prompting is Advice; Topology is Law.',
+      message: 'Rules enforced by math, not prompts.',
       copyright: 'auto-org · Autonomous Organization Language'
     },
 
