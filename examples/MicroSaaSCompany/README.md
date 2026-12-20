@@ -1,6 +1,15 @@
 # PulseMetrics: run a MicroSaaS company
 
-Start with 20 subscribers and $2,000. Request a feature, approve a build, use the new capability and watch paid traffic hit the product. The customers, engineering work and money are simulated. The AutoOrg runtime, model-initiated tools, approvals, HTTP requests and downloaded CSV files are real.
+**PulseMetrics** is a live, interactive sandbox of a fictional SaaS company run by an `auto-org` organization (`company.live.aorg`). Start with 20 subscribers and $2,000, request a feature, approve a build as **TechLead**, use the newly shipped CSV export, and watch paid traffic hit the product.
+
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/danielgerlag/auto-org?devcontainer_path=.devcontainer%2Fmicrosaas%2Fdevcontainer.json)
+
+## What you're looking at
+
+Running `demo.sh` / `demo.ps1` starts **two local processes** connected over real HTTP:
+
+- **AutoOrg appliance (`http://127.0.0.1:4322/mission`)**: Runs `company.live.aorg` — 5 departments (`Support`, `Engineering`, `Growth Marketing`, `Finance & Treasury`, `Operations`), formally verified gates, deferred `TechLead` / `Founder` approvals, and a static firewall (`policy CompanyControls`) that prevents any AI agent from deploying code or moving money directly.
+- **PulseMetrics vendor portal (`http://127.0.0.1:4321`)**: Your browser cockpit hosting a simulated customer market, a real downloadable CSV product, and **seven local SQLite-backed mock SaaS vendors** (**Helpdesk**, **Forge**, **BuildCloud**, **Signal**, **AdSphere**, **PayFlow**, **Ledgerly**). Customers, engineering patches, and money are simulated; the AutoOrg runtime, model-initiated tool calls, approvals, HTTP requests, and downloaded CSV files are real.
 
 From the repository root, with **.NET 10 SDK and Python 3.12+**, open the walkthrough gallery:
 

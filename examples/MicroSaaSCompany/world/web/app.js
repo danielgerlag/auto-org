@@ -5,7 +5,7 @@ import { callList, callDetail } from './vendors.js';
 
 const $ = selector => document.querySelector(selector);
 const panel = $('#panel');
-const page = () => pageName(location.hash.slice(1)) ? location.hash.slice(1) : 'overview';
+const page = () => pageName(location.hash.slice(1)) ? location.hash.slice(1) : 'walkthroughs';
 let state, toastTimer, fetching, dirty, busy = false;
 let inspector, selection = 0;
 let flow, traffic;

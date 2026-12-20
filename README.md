@@ -3,6 +3,7 @@
 > **Prompting is advice. Topology is law.**
 
 [![Docs](https://img.shields.io/badge/docs-danielgerlag.github.io%2Fauto--org-38bdf8)](https://danielgerlag.github.io/auto-org/)
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/danielgerlag/auto-org)
 [![NuGet](https://img.shields.io/badge/NuGet-AutoOrg.Cli-004880)](https://www.nuget.org/packages/AutoOrg.Cli)
 [![PyPI](https://img.shields.io/badge/PyPI-autoorg--langgraph-3775A9)](https://pypi.org/project/autoorg-langgraph/)
 

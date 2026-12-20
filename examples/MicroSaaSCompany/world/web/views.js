@@ -3,7 +3,7 @@ import { activity, approval, btn, day, decisions, empty, esc, flight, heading, l
 import { plans, vendorView } from './vendors.js';
 import { gallery, guideBar, walkthrough } from './walkthroughs.js';
 
-const pages = { overview: 'Overview', walkthroughs: 'Walkthroughs', product: 'Customer app', inbox: 'Approvals', lab: 'Market simulator', present: 'Presenter view' };
+const pages = { walkthroughs: 'Walkthroughs', overview: 'Dashboard', product: 'Customer app', inbox: 'Approvals', lab: 'Market simulator', present: 'Presenter view' };
 const scenarios = {
   bootstrap: ['Bootstrap', 2000, '20 customers and a small operating budget. Start here.'],
   breakout: ['Rapid growth', 3500, 'High demand, low release risk and rising costs.'],
@@ -25,7 +25,7 @@ export function sidebar(s, page) {
   return `<a class="logo" href="#overview"><span>${icon('pulse', 26)}</span>PulseMetrics</a>
     <nav><div class="eyebrow">Workspace</div>
       ${Object.entries(pages).map(([id, label]) => nav(id, label, id === 'inbox' ? s.gates.length : 0)).join('')}
-      <div class="eyebrow">Vendors <span>07</span></div>
+      <div class="eyebrow">Vendor Apps <span>07</span></div>
       ${Object.keys(vendors).map(id => nav(id, vendors[id][0], s.counts[id], true)).join('')}
       <div class="nav-end"><button data-do="calls">${icon('calls')}API inspector<span class="count">${totalCalls(s)}</span></button></div>
     </nav>

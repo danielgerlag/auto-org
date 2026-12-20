@@ -1,0 +1,43 @@
+{
+  "name": "Demo: PulseMetrics MicroSaaS Company",
+  "image": "mcr.microsoft.com/devcontainers/dotnet:10.0",
+  "features": {
+    "ghcr.io/devcontainers/features/python:1": {
+      "version": "3.12"
+    },
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    },
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+  "remoteEnv": {
+    "PATH": "${containerEnv:PATH}:${containerEnv:HOME}/.local/bin"
+  },
+  "updateContentCommand": "bash .devcontainer/setup.sh examples/MicroSaaSCompany/live",
+  "postAttachCommand": "bash examples/MicroSaaSCompany/demo.sh --no-build --no-open --guides",
+  "forwardPorts": [4321, 4322],
+  "portsAttributes": {
+    "4321": {
+      "label": "PulseMetrics Portal",
+      "onAutoForward": "openBrowser"
+    },
+    "4322": {
+      "label": "Mission Control (/mission)",
+      "onAutoForward": "notify"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "aorg.lsp.enabled": true,
+        "aorg.lsp.verifyOnSave": true
+      }
+    },
+    "codespaces": {
+      "openFiles": [
+        "examples/MicroSaaSCompany/company.live.aorg",
+        "examples/MicroSaaSCompany/README.md"
+      ]
+    }
+  }
+}

@@ -1,0 +1,35 @@
+{
+  "name": "Demo: Mission Control Live Showcase",
+  "image": "mcr.microsoft.com/devcontainers/dotnet:10.0",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    },
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+  "remoteEnv": {
+    "PATH": "${containerEnv:PATH}:${containerEnv:HOME}/.local/bin"
+  },
+  "updateContentCommand": "bash .devcontainer/setup.sh",
+  "postAttachCommand": "PORT=8080 bash examples/MissionControlShowcase/run.sh",
+  "forwardPorts": [8080],
+  "portsAttributes": {
+    "8080": {
+      "label": "Mission Control (/mission)",
+      "onAutoForward": "openBrowser"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "aorg.lsp.enabled": true,
+        "aorg.lsp.verifyOnSave": true
+      }
+    },
+    "codespaces": {
+      "openFiles": [
+        "examples/MissionControlShowcase/run.sh"
+      ]
+    }
+  }
+}

@@ -5,11 +5,30 @@ description: Run an autonomous software company against seven local vendor APIs,
 
 # MicroSaaS company
 
-**PulseMetrics** starts with 20 subscribers, $2,000 and a customer asking for CSV export. You can hold a deployment, see a new button appear after release, break it with a large report and watch Engineering respond.
+**PulseMetrics** is a live, interactive sandbox of a fictional SaaS company run by an `auto-org` organization (`company.live.aorg`). You start with 20 subscribers, $2,000 in cash, and a customer asking for CSV export — then you play the customer, **TechLead**, and **Founder** to watch AI agents and deterministic actor gates ship features, launch ads, handle incidents, and move money under formally verified rules.
+
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/danielgerlag/auto-org?devcontainer_path=.devcontainer%2Fmicrosaas%2Fdevcontainer.json)
 
 <video controls muted playsinline preload="none" poster="/demos/microsaas-portal.png" style="width: 100%; border-radius: 10px;">
   <source src="/demos/microsaas-portal.webm" type="video/webm" />
 </video>
+
+## What you're looking at
+
+Launching the demo starts **two local processes** that talk over real HTTP:
+
+- **The AutoOrg appliance (`http://127.0.0.1:4322/mission`)** runs `company.live.aorg` with real actor state machines, startup formal verification, static tool firewalls, post-commit idempotent outbox calls, and deferred human approvals. In the default **rehearsal** profile, only model replies and screening scores are scripted so it runs offline with zero keys; pass `--provider foundry`, `github`, or `openrouter` to swap in live LLMs.
+- **The PulseMetrics portal (`http://127.0.0.1:4321`)** is your browser cockpit. It hosts a simulated customer market, a real downloadable CSV export feature, and **seven local SQLite-backed vendor APIs**: **Helpdesk** (tickets), **Forge** (issues & patches), **BuildCloud** (CI & deploys), **Signal** (incidents), **AdSphere** (ad campaigns), **PayFlow** (subscriptions & refunds), and **Ledgerly** (cash & books). Every agent or actor tool call hits these real local HTTP endpoints and appears in each vendor's **API calls** log.
+
+Inside `company.live.aorg`, five departments collaborate under a hard static firewall (`policy CompanyControls`) that blocks every AI agent from calling `DeployApi`, `PaymentApi`, `AdPlatformApi`, or `StrategyApi` directly:
+
+| Department | Agent & Actor | What it does & hard guardrails |
+|---|---|---|
+| **Support** | `SupportAgent` + `SupportDeskActor` | Screens inbound customer text with `ScreenInbound` before waking any LLM; routes feature requests to Engineering and refund requests to Finance. |
+| **Engineering** | `EngineerAgent` + `ReleaseGateActor` | Prepares patches in Forge, runs CI in BuildCloud, and pauses for a hash-pinned **`TechLead`** approval before deploying. Confirms live status via `BuildStatus.is_live` before notifying Marketing. |
+| **Growth Marketing** | `MarketingAgent` + `CampaignGateActor` | Proposes launch headlines only after a confirmed release (or explicit ad order), screens copy with `ScreenLaunchCopy`, and requests budget from Finance before launching ads. |
+| **Finance & Treasury** | `FinanceTreasuryActor` | Single source of truth for cash limits: auto-approves refunds `<= $100` and ad spend `<= $500`, pauses for **`Founder`** approval above those caps, and checks Ledgerly balance before settlement. |
+| **Operations** | `OperationsAgent` + `OperationsActor` | Tracks daily ad payback against Ledgerly (`AdDayClosed` → `PaybackChecked`) and runs weekly strategy reviews (`StrategyApi`). |
 
 ## Start the live portal
 

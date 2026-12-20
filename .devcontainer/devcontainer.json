@@ -1,0 +1,38 @@
+{
+  "name": "AutoOrg Playground (All Examples)",
+  "image": "mcr.microsoft.com/devcontainers/dotnet:10.0",
+  "features": {
+    "ghcr.io/devcontainers/features/python:1": {
+      "version": "3.12"
+    },
+    "ghcr.io/devcontainers/features/node:1": {
+      "version": "22"
+    },
+    "ghcr.io/devcontainers/features/github-cli:1": {}
+  },
+  "remoteEnv": {
+    "PATH": "${containerEnv:PATH}:${containerEnv:HOME}/.local/bin"
+  },
+  "updateContentCommand": "bash .devcontainer/setup.sh --with-python",
+  "forwardPorts": [4321, 4322, 5180, 8080],
+  "portsAttributes": {
+    "4321": { "label": "PulseMetrics Portal" },
+    "4322": { "label": "PulseMetrics Mission Control" },
+    "5180": { "label": "aorg viz" },
+    "8080": { "label": "aorg-server / Mission Control" }
+  },
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "aorg.lsp.enabled": true,
+        "aorg.lsp.verifyOnSave": true
+      }
+    },
+    "codespaces": {
+      "openFiles": [
+        "examples/SimpleSupportDesk/desk.aorg",
+        "README.md"
+      ]
+    }
+  }
+}
