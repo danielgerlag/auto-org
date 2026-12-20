@@ -317,60 +317,6 @@ jobs:
           fi
           gh release upload "$TAG" dist-release/* --clobber
 
-  publish-vscode:
-    needs: verify
-    runs-on: ubuntu-latest
-    environment: release
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Package VS Code extension (.vsix)
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then VER="$INPUT_VERSION"; else VER="${GITHUB_REF_NAME#v}"; fi
-          PRE_FLAG=""
-          if [[ "$VER" == *-* ]]; then PRE_FLAG="--pre-release"; fi
-          mkdir -p dist-vscode
-          cd editors/vscode-aorg
-          npx --yes @vscode/vsce package --no-dependencies -o ../../dist-vscode/aorg.vsix $PRE_FLAG
-          ls -la ../../dist-vscode
-
-      - name: Upload VSIX artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: vscode-extension
-          path: dist-vscode/*.vsix
-          if-no-files-found: error
-
-      - name: Publish to Visual Studio Marketplace (Trusted Publishing / OIDC)
-        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
-        shell: bash
-        run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then VER="$INPUT_VERSION"; else VER="${GITHUB_REF_NAME#v}"; fi
-          PRE_FLAG=""
-          if [[ "$VER" == *-* ]]; then PRE_FLAG="--pre-release"; fi
-          npx --yes @vscode/vsce publish --oidc --packagePath dist-vscode/aorg.vsix $PRE_FLAG
-
-      - name: Publish to Open VSX Registry
-        if: ${{ (github.event_name != 'workflow_dispatch' || !inputs.dry_run) && env.OVSX_PAT != '' }}
-        env:
-          OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        shell: bash
-        run: |
-          npx --yes ovsx publish dist-vscode/aorg.vsix -p "$OVSX_PAT"
-
   publish-homebrew:
     needs: publish-github-release
     if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
