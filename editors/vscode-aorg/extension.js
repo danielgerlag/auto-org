@@ -6,23 +6,36 @@ const os = require('os');
 const path = require('path');
 const { AorgDebuggerPanel } = require('./debuggerPanel');
 const { registerCopilotIntegration } = require('./copilotIntegration');
+const {
+  insertDeclaration,
+  connectNodes,
+  disconnectEdge,
+  extractNodeProperties,
+  updateNodeProperties,
+  deleteNodeDeclaration,
+  extractDocumentSchemas,
+  upsertMessageSchema,
+  insertEnumDecl,
+  addInvariantToVerify,
+} = require('./aorgCodeGen');
 
 function resolveLspCommand(configured) {
   if (!configured || configured !== 'aorg') return configured;
   const home = os.homedir();
   const ext = process.platform === 'win32' ? '.exe' : '';
-  const candidates = [
+  const candidates = [];
+  for (const folder of vscode.workspace.workspaceFolders || []) {
+    candidates.push(
+      path.join(folder.uri.fsPath, 'src', 'core', 'AutoOrg.Cli', 'bin', 'Debug', 'net10.0', 'aorg' + ext),
+      path.join(folder.uri.fsPath, 'src', 'core', 'AutoOrg.Cli', 'bin', 'Release', 'net10.0', 'aorg' + ext),
+    );
+  }
+  candidates.push(
     path.join(home, '.local', 'bin', 'aorg' + ext),
     path.join(home, '.dotnet', 'tools', 'aorg' + ext),
     '/opt/homebrew/bin/aorg',
     '/usr/local/bin/aorg',
-  ];
-  for (const folder of vscode.workspace.workspaceFolders || []) {
-    candidates.push(
-      path.join(folder.uri.fsPath, 'src', 'core', 'AutoOrg.Cli', 'bin', 'Release', 'net10.0', 'aorg' + ext),
-      path.join(folder.uri.fsPath, 'src', 'core', 'AutoOrg.Cli', 'bin', 'Debug', 'net10.0', 'aorg' + ext),
-    );
-  }
+  );
   for (const candidate of candidates) {
     try {
       if (fs.existsSync(candidate)) return candidate;
@@ -352,6 +365,47 @@ async function activate(context) {
     return res;
   }
 
+  function enrichStateWithProperties(uriStr, st) {
+    if (!st) return st;
+    const doc = vscode.workspace.textDocuments.find(d => d.uri.toString() === uriStr);
+    if (!doc) return st;
+    const text = doc.getText();
+    const rawNodes = st.topology?.nodes || st.topology?.Nodes || [];
+    const nodeProperties = {};
+    for (const n of rawNodes) {
+      const id = n.id ?? n.Id;
+      const kind = (n.kind ?? n.Kind ?? '').toLowerCase();
+      if (!id || !kind) continue;
+      const props = extractNodeProperties(text, id, kind);
+      if (props) nodeProperties[id] = props;
+    }
+    return Object.assign({}, st, {
+      nodeProperties,
+      schemas: extractDocumentSchemas(text),
+    });
+  }
+
+  async function applyAorgTransform(uriStr, transformFn) {
+    try {
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.parse(uriStr));
+      const original = doc.getText();
+      const result = transformFn(original);
+      if (!result || typeof result.source !== 'string' || result.source === original) return result;
+      const edit = new vscode.WorkspaceEdit();
+      const fullRange = new vscode.Range(
+        doc.positionAt(0),
+        doc.positionAt(original.length)
+      );
+      edit.replace(doc.uri, fullRange, result.source);
+      await vscode.workspace.applyEdit(edit);
+      if (result.summary) vscode.window.setStatusBarMessage(`$(sparkle) aorg: ${result.summary}`, 3000);
+      return result;
+    } catch (err) {
+      vscode.window.showErrorMessage(`Auto-Org Designer: ${err.message}`);
+      return null;
+    }
+  }
+
   function refreshEditorUi(uriStr) {
     codeLensEmitter.fire();
     inlayHintEmitter.fire();
@@ -360,7 +414,7 @@ async function activate(context) {
     }
     updateStatusBar(vscode.window.activeTextEditor);
     if (debuggerPanel && debuggerPanel.currentUri === uriStr) {
-      debuggerPanel.update(uriStr, docStates.get(uriStr));
+      debuggerPanel.update(uriStr, enrichStateWithProperties(uriStr, docStates.get(uriStr)));
     }
   }
 
@@ -368,7 +422,62 @@ async function activate(context) {
     onVerifyNow: (uriStr) => inspectUri(uriStr, true),
     onJumpToLine: (uriStr, line, col) => jumpToLine(uriStr, line, col),
     onHighlightStep: (uriStr, msg) => highlightStep(uriStr, msg),
-    onClearTrace: () => clearTraceHighlight()
+    onClearTrace: () => clearTraceHighlight(),
+    onAddNode: async (uriStr, msg) => {
+      const name = await vscode.window.showInputBox({
+        prompt: `Name for new ${msg.kind} node (leave blank for auto-name)`,
+        placeHolder: 'e.g. RiskReviewer',
+      });
+      if (name === undefined) return; // cancelled
+      await applyAorgTransform(uriStr, (src) => {
+        const res = insertDeclaration(src, msg.kind, name.trim() ? { name: name.trim() } : {});
+        return { source: res.source, summary: `Added ${msg.kind} '${res.name}'` };
+      });
+    },
+    onConnectNodes: async (uriStr, msg) => {
+      const sk = String(msg.sourceKind || '').toLowerCase();
+      const tk = String(msg.targetKind || '').toLowerCase();
+      let msgName;
+      if ((sk === 'agent' || sk === 'actor') && (tk === 'agent' || tk === 'actor' || tk === 'external')) {
+        msgName = await vscode.window.showInputBox({
+          prompt: `Message type from ${msg.sourceId} to ${msg.targetId}`,
+          value: tk === 'external' ? `${msg.sourceId}Completed` : `${msg.sourceId}To${msg.targetId}`,
+        });
+        if (msgName === undefined) return;
+      } else if (sk === 'actor' && tk === 'role') {
+        msgName = await vscode.window.showInputBox({
+          prompt: `Approval name between ${msg.sourceId} and ${msg.targetId}`,
+          value: `Approve${msg.targetId}`,
+        });
+        if (msgName === undefined) return;
+      }
+      await applyAorgTransform(uriStr, (src) => connectNodes(src, Object.assign({}, msg, { msgName })));
+    },
+    onUpdateNode: async (uriStr, msg) => {
+      await applyAorgTransform(uriStr, (src) => updateNodeProperties(src, msg.nodeId, msg.kind, msg.patch));
+    },
+    onDeleteNode: async (uriStr, msg) => {
+      const choice = await vscode.window.showWarningMessage(
+        `Delete ${msg.kind} '${msg.nodeId}' from .aorg file? (Undoable with Cmd/Ctrl+Z)`,
+        { modal: false },
+        'Delete'
+      );
+      if (choice !== 'Delete') return;
+      await applyAorgTransform(uriStr, (src) => deleteNodeDeclaration(src, msg.nodeId, msg.kind));
+    },
+    onDisconnectEdge: async (uriStr, msg) => {
+      await applyAorgTransform(uriStr, (src) => disconnectEdge(src, msg));
+    },
+    onUpsertMessage: async (uriStr, msg) => {
+      await applyAorgTransform(uriStr, (src) => upsertMessageSchema(src, msg.name, msg.fields));
+    },
+    onAddEnum: async (uriStr, msg) => {
+      await applyAorgTransform(uriStr, (src) => insertEnumDecl(src, msg.name, msg.members));
+    },
+    onAddInvariant: async (uriStr, msg) => {
+      await applyAorgTransform(uriStr, (src) => addInvariantToVerify(src, msg));
+    },
+    onFixWithCopilot: () => vscode.commands.executeCommand('aorg.fixWithCopilot'),
   });
 
   const lspCommand = resolveLspCommand(cfg.get('command', 'aorg'));
@@ -412,7 +521,7 @@ async function activate(context) {
       if (ed && ed.document.languageId === 'aorg' && debuggerPanel?.panel) {
         const uriStr = ed.document.uri.toString();
         const st = docStates.get(uriStr);
-        if (st) debuggerPanel.update(uriStr, st);
+        if (st) debuggerPanel.update(uriStr, enrichStateWithProperties(uriStr, st));
         else inspectUri(uriStr, false);
       }
     }),
@@ -436,29 +545,32 @@ async function activate(context) {
     vscode.commands.registerCommand('aorg.openVisualDebugger', async (uriArg) => {
       const uriStr = await resolveActiveAorgUri(uriArg);
       if (!uriStr) {
-        vscode.window.showInformationMessage('Open a .aorg file to launch the Visual Debugger.');
+        vscode.window.showInformationMessage('Open a .aorg file to launch the Visual Designer & Debugger.');
         return;
       }
       const st = docStates.get(uriStr) || await inspectUri(uriStr, false);
-      if (st) debuggerPanel.open(uriStr, st);
+      if (st) debuggerPanel.open(uriStr, enrichStateWithProperties(uriStr, st));
+    }),
+    vscode.commands.registerCommand('aorg.openVisualDesigner', async (uriArg) => {
+      await vscode.commands.executeCommand('aorg.openVisualDebugger', uriArg);
     }),
     vscode.commands.registerCommand('aorg.verifyDocument', async (uriArg) => {
       const uriStr = await resolveActiveAorgUri(uriArg);
       if (!uriStr) return;
       const st = await inspectUri(uriStr, true);
-      if (st && debuggerPanel?.panel) debuggerPanel.update(uriStr, st);
+      if (st && debuggerPanel?.panel) debuggerPanel.update(uriStr, enrichStateWithProperties(uriStr, st));
     }),
     vscode.commands.registerCommand('aorg.debugCounterexample', async (uriStr, verifyName) => {
       const target = await resolveActiveAorgUri(uriStr);
       if (!target) return;
       const st = docStates.get(target) || await inspectUri(target, true);
-      if (st) debuggerPanel.open(target, st, { debugVerify: verifyName });
+      if (st) debuggerPanel.open(target, enrichStateWithProperties(target, st), { debugVerify: verifyName });
     }),
     vscode.commands.registerCommand('aorg.focusNodeInGraph', async (uriStr, nodeName) => {
       const target = await resolveActiveAorgUri(uriStr);
       if (!target) return;
       const st = docStates.get(target) || await inspectUri(target, false);
-      if (st) debuggerPanel.open(target, st, { focusNode: nodeName });
+      if (st) debuggerPanel.open(target, enrichStateWithProperties(target, st), { focusNode: nodeName });
     }),
     vscode.commands.registerCommand('aorg.clearTraceHighlight', () => clearTraceHighlight()),
     vscode.languages.registerCodeLensProvider('aorg', {

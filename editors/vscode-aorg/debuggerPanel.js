@@ -76,6 +76,33 @@ class AorgDebuggerPanel {
       case 'clearTrace':
         this.callbacks.onClearTrace?.();
         break;
+      case 'addNode':
+        if (this.currentUri) this.callbacks.onAddNode?.(this.currentUri, msg);
+        break;
+      case 'connectNodes':
+        if (this.currentUri) this.callbacks.onConnectNodes?.(this.currentUri, msg);
+        break;
+      case 'updateNode':
+        if (this.currentUri) this.callbacks.onUpdateNode?.(this.currentUri, msg);
+        break;
+      case 'deleteNode':
+        if (this.currentUri) this.callbacks.onDeleteNode?.(this.currentUri, msg);
+        break;
+      case 'disconnectEdge':
+        if (this.currentUri) this.callbacks.onDisconnectEdge?.(this.currentUri, msg);
+        break;
+      case 'upsertMessage':
+        if (this.currentUri) this.callbacks.onUpsertMessage?.(this.currentUri, msg);
+        break;
+      case 'addEnum':
+        if (this.currentUri) this.callbacks.onAddEnum?.(this.currentUri, msg);
+        break;
+      case 'addInvariant':
+        if (this.currentUri) this.callbacks.onAddInvariant?.(this.currentUri, msg);
+        break;
+      case 'fixWithCopilot':
+        this.callbacks.onFixWithCopilot?.();
+        break;
     }
   }
 }
@@ -174,6 +201,53 @@ function buildWebviewHtml(webview) {
       min-height: 0;
       overflow: hidden;
     }
+    .palette {
+      width: 168px;
+      min-width: 152px;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      overflow-y: auto;
+    }
+    .palette.hidden { display: none; }
+    .palette-title {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      font-weight: 700;
+      margin: 2px 2px 4px;
+    }
+    .palette-item {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: rgba(255,255,255,0.03);
+      cursor: grab;
+      font-size: 11px;
+      font-weight: 500;
+      user-select: none;
+      transition: border-color 120ms, background 120ms;
+    }
+    .palette-item:hover {
+      border-color: var(--accent);
+      background: rgba(56,189,248,0.09);
+    }
+    .palette-item:active { cursor: grabbing; }
+    .palette-hint {
+      margin-top: auto;
+      font-size: 10px;
+      line-height: 1.4;
+      color: var(--muted);
+      padding: 6px;
+      border-top: 1px solid var(--border);
+    }
     .canvas-wrap {
       flex: 1;
       position: relative;
@@ -184,13 +258,53 @@ function buildWebviewHtml(webview) {
       cursor: grab;
     }
     .canvas-wrap.dragging { cursor: grabbing; }
+    .canvas-wrap.drop-over { outline: 2px dashed var(--accent); outline-offset: -4px; }
     svg#graph { width: 100%; height: 100%; display: block; }
+    .wire-preview {
+      fill: none;
+      stroke: var(--accent);
+      stroke-width: 2.2;
+      stroke-dasharray: 5 4;
+      pointer-events: none;
+    }
+    .port {
+      fill: var(--panel);
+      stroke: var(--muted);
+      stroke-width: 1.8;
+      cursor: crosshair;
+      transition: r 100ms, fill 100ms, stroke 100ms;
+    }
+    .node:hover .port, .port:hover { stroke: var(--accent); fill: var(--accent); }
+    .node.wire-target rect.card { stroke: var(--green); stroke-width: 2.8; }
+    .prop-form { display: flex; flex-direction: column; gap: 6px; }
+    .prop-form label { display: flex; flex-direction: column; gap: 3px; font-size: 10.5px; color: var(--muted); }
+    .prop-form input, .prop-form select, .prop-form textarea {
+      background: var(--vscode-input-background, #0d1117);
+      color: var(--vscode-input-foreground, var(--fg));
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 4px 6px;
+      font-family: inherit;
+      font-size: 11px;
+    }
+    .prop-form textarea { min-height: 64px; resize: vertical; font-family: var(--vscode-editor-font-family, ui-monospace, monospace); }
+    button.danger { color: var(--red); border-color: rgba(248,113,113,0.4); }
+    button.danger:hover { background: rgba(248,113,113,0.14); }
     .edge {
       fill: none;
       stroke: rgba(148,163,184,0.42);
       stroke-width: 1.6;
       transition: stroke 120ms, stroke-width 120ms, opacity 120ms;
     }
+    .edge-hit {
+      fill: none;
+      stroke: transparent;
+      stroke-width: 14;
+      cursor: pointer;
+    }
+    .edge.selected { stroke: var(--accent); stroke-width: 2.8; }
+    .rule-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 4px; align-items: center; }
+    .op-row { display: grid; grid-template-columns: 1fr auto; gap: 4px; align-items: center; }
     .edge.dim { opacity: 0.16; }
     .edge.related { stroke: var(--accent); stroke-width: 2.3; }
     .edge.active-step {
@@ -336,15 +450,35 @@ function buildWebviewHtml(webview) {
 </head>
 <body>
   <header>
-    <span class="title" id="orgTitle">Auto-Org Visual Debugger</span>
+    <span class="title" id="orgTitle">Auto-Org Visual Designer</span>
     <span class="pill" id="statusPill">Loading…</span>
     <span class="spacer"></span>
+    <button id="btnPalette" class="active" title="Toggle node palette">Palette</button>
+    <button id="btnAutoLayout" title="Reset node positions to swimlane layout">Auto-Layout</button>
     <button id="btnFit" title="Fit entire graph">Fit</button>
     <button id="btnZoomOut" title="Zoom out">−</button>
     <button id="btnZoomIn" title="Zoom in">+</button>
     <button id="btnVerify" class="primary" title="Run formal verification now">Verify</button>
   </header>
   <div class="workspace">
+    <aside class="palette" id="palette">
+      <div class="palette-title">Drag or Click to Add</div>
+      <div class="palette-item" draggable="true" data-add-kind="actor"><i class="dot dot-actor"></i>Actor</div>
+      <div class="palette-item" draggable="true" data-add-kind="agent"><i class="dot dot-agent"></i>Agent (LLM)</div>
+      <div class="palette-item" draggable="true" data-add-kind="tool"><i class="dot dot-tool"></i>Tool (readonly)</div>
+      <div class="palette-item" draggable="true" data-add-kind="tool-sandboxed"><i class="dot dot-tool"></i>Tool (sandboxed)</div>
+      <div class="palette-item" draggable="true" data-add-kind="tool-irreversible"><i class="dot dot-err"></i>Tool (irreversible)</div>
+      <div class="palette-item" draggable="true" data-add-kind="role"><i class="dot dot-role"></i>Human Role</div>
+      <div class="palette-item" draggable="true" data-add-kind="judge"><i class="dot dot-judge"></i>System-1 Judge</div>
+      <div class="palette-item" draggable="true" data-add-kind="decision"><i class="dot dot-judge"></i>Decision Table</div>
+      <div class="palette-item" draggable="true" data-add-kind="memory"><i class="dot dot-tool"></i>Memory Store</div>
+      <div class="palette-item" draggable="true" data-add-kind="policy"><i class="dot dot-err"></i>Firewall Policy</div>
+      <div class="palette-hint">
+        <strong>Wire nodes:</strong> drag from a right port (●) to another node.<br/>
+        <strong>Move:</strong> drag any card.<br/>
+        <strong>Undo:</strong> Cmd/Ctrl+Z in editor.
+      </div>
+    </aside>
     <div class="canvas-wrap" id="canvasWrap">
       <svg id="graph">
         <defs>
@@ -371,8 +505,9 @@ function buildWebviewHtml(webview) {
     </div>
     <aside class="sidebar">
       <div class="tabs">
-        <button id="tabDebugger" class="active">Formal Debugger</button>
-        <button id="tabInspector">Node Inspector</button>
+        <button id="tabDebugger" class="active">Debugger</button>
+        <button id="tabInspector">Inspector</button>
+        <button id="tabSchemas">Schemas</button>
       </div>
       <div class="pane" id="paneContent"></div>
     </aside>
@@ -394,6 +529,7 @@ function buildWebviewHtml(webview) {
 
     let docState = null;
     let selectedNodeId = null;
+    let selectedEdge = null;
     let activeTab = 'debugger';
     let activeVerifyName = null;
     let stepIndex = 0; // 0 = initial state, 1..N = trace[stepIndex-1]
@@ -401,16 +537,95 @@ function buildWebviewHtml(webview) {
 
     let panX = 24, panY = 24, zoom = 1;
     let dragging = false, dragStartX = 0, dragStartY = 0;
+    let draggingNodeId = null, nodeDragOffsetX = 0, nodeDragOffsetY = 0, nodeDragStartClientX = 0, nodeDragStartClientY = 0, nodeDraggedMoved = false;
+    let wiringFrom = null; // { id, kind, x, y }
+    let wireHoverTargetId = null;
+    let pendingDropPos = null; // { x, y } for next newly added node
+    let customPositions = new Map();
+    let lastRenderedPositions = new Map();
     let graphBounds = { width: 900, height: 600 };
+
+    const persisted = vscode.getState() || {};
+    if (persisted.positionsByUri && typeof persisted.positionsByUri === 'object') {
+      // Loaded per-URI on first state message
+    }
+
+    function savePositions() {
+      if (!docState?.uri) return;
+      const prev = vscode.getState() || {};
+      const byUri = Object.assign({}, prev.positionsByUri || {});
+      byUri[docState.uri] = Object.fromEntries(customPositions.entries());
+      vscode.setState(Object.assign({}, prev, { positionsByUri: byUri }));
+    }
+
+    function loadPositionsForUri(uri) {
+      customPositions = new Map();
+      const prev = vscode.getState() || {};
+      const saved = prev.positionsByUri?.[uri];
+      if (saved && typeof saved === 'object') {
+        for (const [k, v] of Object.entries(saved)) {
+          if (v && typeof v.x === 'number' && typeof v.y === 'number') customPositions.set(k, { x: v.x, y: v.y });
+        }
+      }
+    }
+
+    function clientToWorld(clientX, clientY) {
+      const rect = canvasWrap.getBoundingClientRect();
+      return {
+        x: (clientX - rect.left - panX) / zoom,
+        y: (clientY - rect.top - panY) / zoom,
+      };
+    }
 
     const svgEl = document.getElementById('graph');
     const viewportEl = document.getElementById('viewport');
     const canvasWrap = document.getElementById('canvasWrap');
+    const paletteEl = document.getElementById('palette');
+    const btnPalette = document.getElementById('btnPalette');
     const paneEl = document.getElementById('paneContent');
     const orgTitleEl = document.getElementById('orgTitle');
     const statusPillEl = document.getElementById('statusPill');
     const tabDebuggerBtn = document.getElementById('tabDebugger');
     const tabInspectorBtn = document.getElementById('tabInspector');
+    const tabSchemasBtn = document.getElementById('tabSchemas');
+
+    // Palette drag-and-drop + click-to-add
+    paletteEl.querySelectorAll('.palette-item').forEach((item) => {
+      const kind = item.getAttribute('data-add-kind');
+      item.addEventListener('dragstart', (e) => {
+        e.dataTransfer.setData('text/plain', kind);
+        e.dataTransfer.effectAllowed = 'copy';
+      });
+      item.addEventListener('click', () => {
+        vscode.postMessage({ type: 'addNode', kind });
+      });
+    });
+
+    canvasWrap.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      canvasWrap.classList.add('drop-over');
+    });
+    canvasWrap.addEventListener('dragleave', () => canvasWrap.classList.remove('drop-over'));
+    canvasWrap.addEventListener('drop', (e) => {
+      e.preventDefault();
+      canvasWrap.classList.remove('drop-over');
+      const kind = e.dataTransfer.getData('text/plain');
+      if (!kind) return;
+      const pt = clientToWorld(e.clientX, e.clientY);
+      pendingDropPos = { x: Math.round(pt.x - BOX_W / 2), y: Math.round(pt.y - BOX_H / 2) };
+      vscode.postMessage({ type: 'addNode', kind });
+    });
+
+    btnPalette.onclick = () => {
+      paletteEl.classList.toggle('hidden');
+      btnPalette.classList.toggle('active', !paletteEl.classList.contains('hidden'));
+    };
+    document.getElementById('btnAutoLayout').onclick = () => {
+      customPositions.clear();
+      savePositions();
+      renderGraph(true);
+    };
 
     function esc(s) {
       return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -432,19 +647,81 @@ function buildWebviewHtml(webview) {
     }
 
     canvasWrap.addEventListener('pointerdown', (e) => {
-      if (e.target.closest('.node')) return;
+      if (e.target.closest('.node') || e.target.closest('.port')) return;
       dragging = true;
       dragStartX = e.clientX - panX;
       dragStartY = e.clientY - panY;
       canvasWrap.classList.add('dragging');
     });
     window.addEventListener('pointermove', (e) => {
+      if (wiringFrom) {
+        const pt = clientToWorld(e.clientX, e.clientY);
+        let preview = document.getElementById('wirePreview');
+        if (!preview) {
+          preview = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+          preview.setAttribute('id', 'wirePreview');
+          preview.setAttribute('class', 'wire-preview');
+          preview.setAttribute('marker-end', 'url(#arrow-accent)');
+          viewportEl.appendChild(preview);
+        }
+        const x1 = wiringFrom.x, y1 = wiringFrom.y, x2 = pt.x, y2 = pt.y;
+        preview.setAttribute('d', 'M ' + x1 + ' ' + y1 + ' C ' + (x1 + 52) + ' ' + y1 + ', ' + (x2 - 52) + ' ' + y2 + ', ' + x2 + ' ' + y2);
+        const under = document.elementFromPoint(e.clientX, e.clientY)?.closest('.node');
+        const nextTarget = under ? under.getAttribute('data-node-id') : null;
+        if (nextTarget !== wireHoverTargetId) {
+          viewportEl.querySelectorAll('.node.wire-target').forEach(el => el.classList.remove('wire-target'));
+          wireHoverTargetId = nextTarget && nextTarget !== wiringFrom.id ? nextTarget : null;
+          if (wireHoverTargetId) {
+            const targetEl = viewportEl.querySelector('.node[data-node-id="' + CSS.escape(wireHoverTargetId) + '"]');
+            if (targetEl) targetEl.classList.add('wire-target');
+          }
+        }
+        return;
+      }
+      if (draggingNodeId) {
+        if (!nodeDraggedMoved && Math.hypot(e.clientX - nodeDragStartClientX, e.clientY - nodeDragStartClientY) < 4) {
+          return;
+        }
+        const pt = clientToWorld(e.clientX, e.clientY);
+        customPositions.set(draggingNodeId, {
+          x: Math.round(pt.x - nodeDragOffsetX),
+          y: Math.round(pt.y - nodeDragOffsetY),
+        });
+        nodeDraggedMoved = true;
+        renderGraph(false);
+        return;
+      }
       if (!dragging) return;
       panX = e.clientX - dragStartX;
       panY = e.clientY - dragStartY;
       applyTransform();
     });
     window.addEventListener('pointerup', () => {
+      if (wiringFrom) {
+        const preview = document.getElementById('wirePreview');
+        if (preview) preview.remove();
+        viewportEl.querySelectorAll('.node.wire-target').forEach(el => el.classList.remove('wire-target'));
+        if (wireHoverTargetId) {
+          const targetNode = getNodes().find(n => n.id === wireHoverTargetId);
+          if (targetNode) {
+            vscode.postMessage({
+              type: 'connectNodes',
+              sourceId: wiringFrom.id,
+              sourceKind: wiringFrom.kind,
+              targetId: targetNode.id,
+              targetKind: targetNode.kind,
+            });
+          }
+        }
+        wiringFrom = null;
+        wireHoverTargetId = null;
+        return;
+      }
+      if (draggingNodeId) {
+        if (nodeDraggedMoved) savePositions();
+        draggingNodeId = null;
+        return;
+      }
       dragging = false;
       canvasWrap.classList.remove('dragging');
     });
@@ -465,6 +742,7 @@ function buildWebviewHtml(webview) {
     };
     tabDebuggerBtn.onclick = () => { activeTab = 'debugger'; renderSidebar(); };
     tabInspectorBtn.onclick = () => { activeTab = 'inspector'; renderSidebar(); };
+    tabSchemasBtn.onclick = () => { activeTab = 'schemas'; renderSidebar(); };
 
     function laneFor(node) {
       if (node.kind === 'external') return node.metadata?.role === 'External Source' ? 0 : 3;
@@ -613,8 +891,17 @@ function buildWebviewHtml(webview) {
         return;
       }
 
-      const { positions, width, height } = computeLayout(nodes);
-      graphBounds = { width, height };
+      const layout = computeLayout(nodes);
+      const positions = new Map();
+      let maxX = layout.width, maxY = layout.height;
+      for (const n of nodes) {
+        const p = customPositions.get(n.id) || layout.positions.get(n.id) || { x: 40, y: 40 };
+        positions.set(n.id, p);
+        if (p.x + BOX_W + 40 > maxX) maxX = p.x + BOX_W + 40;
+        if (p.y + BOX_H + 40 > maxY) maxY = p.y + BOX_H + 40;
+      }
+      lastRenderedPositions = positions;
+      graphBounds = { width: maxX, height: maxY };
       const { errors, warns } = computeNodeStatuses();
       const step = getCurrentTraceStep();
       const stepNode = step ? (step.node || (step.principal || '').split('[')[0]) : null;
@@ -644,11 +931,13 @@ function buildWebviewHtml(webview) {
               : 'M ' + (a.x + BOX_W / 2) + ' ' + (a.y + BOX_H) + ' C ' + (a.x + BOX_W / 2) + ' ' + (a.y + BOX_H + 46) + ', ' + (b.x + BOX_W / 2) + ' ' + (b.y + BOX_H + 46) + ', ' + (b.x + BOX_W / 2) + ' ' + (b.y + BOX_H));
 
         const isStepEdge = activeEdges.has(e.source + '->' + e.target);
-        const isRelated = selectedNodeId && (e.source === selectedNodeId || e.target === selectedNodeId);
-        const dim = selectedNodeId && !isRelated && !isStepEdge;
-        const cls = 'edge' + (isStepEdge ? ' active-step' : isRelated ? ' related' : dim ? ' dim' : '');
-        const marker = isStepEdge ? 'url(#arrow-step)' : isRelated ? 'url(#arrow-accent)' : 'url(#arrow-muted)';
+        const isEdgeSel = selectedEdge && selectedEdge.source === e.source && selectedEdge.target === e.target && selectedEdge.label === e.label;
+        const isRelated = isEdgeSel || (selectedNodeId && (e.source === selectedNodeId || e.target === selectedNodeId));
+        const dim = (selectedNodeId || selectedEdge) && !isRelated && !isStepEdge;
+        const cls = 'edge' + (isStepEdge ? ' active-step' : isEdgeSel ? ' selected' : isRelated ? ' related' : dim ? ' dim' : '');
+        const marker = isStepEdge ? 'url(#arrow-step)' : (isRelated || isEdgeSel) ? 'url(#arrow-accent)' : 'url(#arrow-muted)';
         parts.push('<path class="' + cls + '" d="' + d + '" marker-end="' + marker + '"><title>' + esc(e.source + ' → ' + e.target + ' (' + e.label + ')') + '</title></path>');
+        parts.push('<path class="edge-hit" data-edge-src="' + esc(e.source) + '" data-edge-tgt="' + esc(e.target) + '" data-edge-lbl="' + esc(e.label) + '" d="' + d + '"><title>Click to inspect or delete: ' + esc(e.source + ' → ' + e.target + ' (' + e.label + ')') + '</title></path>');
         if (isRelated || isStepEdge || edges.length <= 28) {
           const lx = isSelf ? a.x + BOX_W * 0.5 : (x1 + x2) / 2;
           const ly = isSelf ? a.y - 26 : (y1 + y2) / 2 - 4;
@@ -679,20 +968,62 @@ function buildWebviewHtml(webview) {
         }
 
         parts.push(
-          '<g class="' + cls + '" data-node-id="' + esc(n.id) + '" transform="translate(' + pos.x + ',' + pos.y + ')">' +
+          '<g class="' + cls + '" data-node-id="' + esc(n.id) + '" data-node-kind="' + esc(n.kind) + '" transform="translate(' + pos.x + ',' + pos.y + ')">' +
             '<rect class="card" width="' + BOX_W + '" height="' + BOX_H + '" />' +
             '<circle cx="15" cy="17" r="4.5" fill="' + tone + '" />' +
             '<text class="kind" x="26" y="20">' + esc(n.kind) + '</text>' +
             badge +
             '<text class="name" x="12" y="40">' + esc(label) + '</text>' +
             '<text class="sub" x="12" y="56">' + esc(sub) + '</text>' +
+            '<circle class="port port-in" cx="0" cy="' + (BOX_H / 2) + '" r="5"><title>Input port</title></circle>' +
+            '<circle class="port port-out" data-port-out="' + esc(n.id) + '" cx="' + BOX_W + '" cy="' + (BOX_H / 2) + '" r="5"><title>Drag to connect</title></circle>' +
           '</g>'
         );
       }
 
       viewportEl.innerHTML = parts.join('');
+      viewportEl.querySelectorAll('.edge-hit').forEach(hit => {
+        hit.addEventListener('click', (e) => {
+          e.stopPropagation();
+          selectedNodeId = null;
+          selectedEdge = {
+            source: hit.getAttribute('data-edge-src'),
+            target: hit.getAttribute('data-edge-tgt'),
+            label: hit.getAttribute('data-edge-lbl') || '',
+          };
+          activeTab = 'inspector';
+          renderGraph(false);
+          renderSidebar();
+        });
+      });
+      viewportEl.querySelectorAll('.port-out').forEach(port => {
+        port.addEventListener('pointerdown', (e) => {
+          e.stopPropagation();
+          const nid = port.getAttribute('data-port-out');
+          const node = nodes.find(x => x.id === nid);
+          const pos = positions.get(nid);
+          if (!node || !pos) return;
+          wiringFrom = { id: node.id, kind: node.kind, x: pos.x + BOX_W, y: pos.y + BOX_H / 2 };
+        });
+      });
       viewportEl.querySelectorAll('.node').forEach(el => {
+        el.addEventListener('pointerdown', (e) => {
+          if (e.target.closest('.port')) return;
+          e.stopPropagation();
+          const nid = el.getAttribute('data-node-id');
+          const pos = positions.get(nid);
+          if (!pos) return;
+          const pt = clientToWorld(e.clientX, e.clientY);
+          draggingNodeId = nid;
+          nodeDragOffsetX = pt.x - pos.x;
+          nodeDragOffsetY = pt.y - pos.y;
+          nodeDragStartClientX = e.clientX;
+          nodeDragStartClientY = e.clientY;
+          nodeDraggedMoved = false;
+        });
         el.addEventListener('click', () => {
+          if (nodeDraggedMoved) return;
+          selectedEdge = null;
           selectedNodeId = el.getAttribute('data-node-id');
           activeTab = 'inspector';
           const sym = (docState?.symbols || []).find(s => s.name === selectedNodeId);
@@ -743,23 +1074,113 @@ function buildWebviewHtml(webview) {
     function renderSidebar() {
       tabDebuggerBtn.classList.toggle('active', activeTab === 'debugger');
       tabInspectorBtn.classList.toggle('active', activeTab === 'inspector');
+      tabSchemasBtn.classList.toggle('active', activeTab === 'schemas');
       if (!docState) {
         paneEl.innerHTML = '<div class="empty">Open a .aorg file to inspect its topology and formal proofs.</div>';
         return;
       }
       if (activeTab === 'inspector') {
         renderInspectorPane();
+      } else if (activeTab === 'schemas') {
+        renderSchemasPane();
       } else {
         renderDebuggerPane();
       }
     }
 
+    function renderSchemasPane() {
+      const s = docState.schemas || { messages: [], enums: [], policies: [], verifications: [] };
+      const actors = getNodes().filter(n => n.kind === 'actor').map(n => n.id);
+      const defaultActor = actors[0] || 'GateActor';
+
+      let html = '';
+      html += '<div class="card-box"><h3>Messages (' + s.messages.length + ')</h3>' +
+        s.messages.map(m => '<div class="list-item mono" data-edit-msg="' + esc(m.name) + '" data-edit-fields="' + esc(m.fields) + '"><strong>' + esc(m.name) + '</strong>(' + esc(m.fields) + ')</div>').join('') +
+        '<div class="prop-form">' +
+          '<label>Name<input id="schMsgName" placeholder="OrderCreated" /></label>' +
+          '<label>Fields<input id="schMsgFields" placeholder="id: Id, amount: Int" /></label>' +
+          '<div class="row"><button id="btnAddMsg" class="primary">Add / Update msg</button></div>' +
+        '</div></div>';
+
+      html += '<div class="card-box"><h3>Enums (' + s.enums.length + ')</h3>' +
+        (s.enums.length ? s.enums.map(en => '<div class="mono muted">' + esc(en.name) + ' { ' + esc(en.members) + ' }</div>').join('') : '<div class="muted">None</div>') +
+        '<div class="prop-form">' +
+          '<label>Name<input id="schEnumName" placeholder="WorkKind" /></label>' +
+          '<label>Members<input id="schEnumMembers" placeholder="Bug, Feature" /></label>' +
+          '<div class="row"><button id="btnAddEnum">Add enum</button></div>' +
+        '</div></div>';
+
+      html += '<div class="card-box"><h3>Verify & Invariants (' + s.verifications.length + ')</h3>' +
+        (s.verifications.length
+          ? s.verifications.map(v => '<div class="mono"><strong>' + esc(v.name) + '</strong>: ' + esc(v.invariants.join(', ') || '(no invariants)') + '</div>').join('')
+          : '<div class="muted">No verify blocks yet</div>') +
+        '<div class="prop-form">' +
+          '<label>Verify Block<input id="schVerName" value="' + esc(s.verifications[0]?.name || 'OrgProofs') + '" /></label>' +
+          '<label>Target Actor<input id="schVerActor" value="' + esc(defaultActor) + '" /></label>' +
+          '<label>Invariant Name<input id="schInvName" placeholder="NeverExceedCap" /></label>' +
+          '<label>Expression<input id="schInvExpr" placeholder="completed implies paid" /></label>' +
+          '<div class="row"><button id="btnAddInv" class="primary">Add Invariant</button></div>' +
+        '</div></div>';
+
+      paneEl.innerHTML = html;
+      paneEl.querySelectorAll('[data-edit-msg]').forEach(el => {
+        el.onclick = () => {
+          document.getElementById('schMsgName').value = el.getAttribute('data-edit-msg');
+          document.getElementById('schMsgFields').value = el.getAttribute('data-edit-fields');
+        };
+      });
+      document.getElementById('btnAddMsg').onclick = () => {
+        const name = document.getElementById('schMsgName').value.trim();
+        const fields = document.getElementById('schMsgFields').value.trim();
+        if (name) vscode.postMessage({ type: 'upsertMessage', name, fields });
+      };
+      document.getElementById('btnAddEnum').onclick = () => {
+        const name = document.getElementById('schEnumName').value.trim();
+        const members = document.getElementById('schEnumMembers').value.trim();
+        if (name) vscode.postMessage({ type: 'addEnum', name, members });
+      };
+      document.getElementById('btnAddInv').onclick = () => {
+        const verifyName = document.getElementById('schVerName').value.trim();
+        const actorName = document.getElementById('schVerActor').value.trim();
+        const invariantName = document.getElementById('schInvName').value.trim();
+        const invariantExpr = document.getElementById('schInvExpr').value.trim();
+        if (invariantName && invariantExpr) {
+          vscode.postMessage({ type: 'addInvariant', verifyName, actorName, invariantName, invariantExpr });
+        }
+      };
+    }
+
     function renderInspectorPane() {
       const nodes = getNodes();
       const edges = getEdges();
+
+      if (selectedEdge && !selectedNodeId) {
+        const srcNode = nodes.find(n => n.id === selectedEdge.source);
+        const tgtNode = nodes.find(n => n.id === selectedEdge.target);
+        paneEl.innerHTML =
+          '<div class="card-box">' +
+            '<h3><span>Connection</span><span class="pill">edge</span></h3>' +
+            '<div class="mono"><strong>' + esc(selectedEdge.source) + '</strong> → <strong>' + esc(selectedEdge.target) + '</strong></div>' +
+            (selectedEdge.label ? '<div class="muted">Label: <span class="mono">' + esc(selectedEdge.label) + '</span></div>' : '') +
+            '<div class="row"><button id="btnDeleteEdge" class="danger">Delete Connection</button></div>' +
+          '</div>';
+        document.getElementById('btnDeleteEdge').onclick = () => {
+          vscode.postMessage({
+            type: 'disconnectEdge',
+            sourceId: selectedEdge.source,
+            sourceKind: srcNode?.kind || '',
+            targetId: selectedEdge.target,
+            targetKind: tgtNode?.kind || '',
+            label: selectedEdge.label,
+          });
+          selectedEdge = null;
+        };
+        return;
+      }
+
       const node = nodes.find(n => n.id === selectedNodeId);
       if (!node) {
-        paneEl.innerHTML = '<div class="empty">Click any node in the graph to inspect its connections, state fields, and formal diagnostics.</div>';
+        paneEl.innerHTML = '<div class="empty">Click any node or edge in the graph to inspect and edit it.</div>';
         return;
       }
       const sym = (docState.symbols || []).find(s => s.name === node.id);
@@ -767,11 +1188,83 @@ function buildWebviewHtml(webview) {
       const outgoing = edges.filter(e => e.source === node.id);
       const diags = (docState.staticDiagnostics || []).filter(d => d.nodeId === node.id);
 
+      const props = docState.nodeProperties?.[node.id] || null;
       let html = '<div class="card-box">' +
         '<h3><span>' + esc(node.label || node.id) + '</span><span class="pill">' + esc(node.kind) + '</span></h3>' +
         '<div class="muted">' + esc(node.subtitle || '') + '</div>' +
-        (sym ? '<div class="row"><button id="btnJumpDecl">Jump to line ' + (sym.line + 1) + '</button></div>' : '') +
+        '<div class="row">' +
+          (sym ? '<button id="btnJumpDecl">Jump L' + (sym.line + 1) + '</button>' : '') +
+          (node.kind !== 'external' ? '<button id="btnDeleteNode" class="danger">Delete</button>' : '') +
+        '</div>' +
       '</div>';
+
+      if (props && props.kind === 'agent') {
+        html += '<div class="card-box"><h3>Edit Agent</h3><div class="prop-form">' +
+          '<label>Model Tier<input id="propModel" value="' + esc(props.model) + '" /></label>' +
+          '<label>Max Turns<input id="propTurns" type="number" min="1" value="' + esc(props.turns) + '" /></label>' +
+          '<label>Max Tokens (optional)<input id="propMaxTokens" type="number" min="1" value="' + esc(props.maxTokens || '') + '" placeholder="250000" /></label>' +
+          '<label>Tools (e.g. Repo(read_file))<input id="propToolsSpec" value="' + esc(props.toolsSpec || '') + '" placeholder="RepoWorkspace" /></label>' +
+          '<label>Directive Prompt<textarea id="propPrompt">' + esc(props.prompt) + '</textarea></label>' +
+          '<div class="row"><button id="btnSaveProps" class="primary">Apply to .aorg</button></div>' +
+        '</div></div>';
+      } else if (props && props.kind === 'decision') {
+        html += '<div class="card-box"><h3>Decision Table Rules</h3><div class="prop-form" id="decisionRowsWrap">' +
+          (props.rows || []).map((r, idx) =>
+            '<div class="rule-row" data-rule-idx="' + idx + '">' +
+              '<input class="rule-cond" value="' + esc(r.cond) + '" placeholder="condition or else" />' +
+              '<input class="rule-res" value="' + esc(r.result) + '" placeholder="\\"Route\\"" />' +
+              '<button type="button" class="rule-del">×</button>' +
+            '</div>'
+          ).join('') +
+        '</div><div class="row"><button id="btnAddRuleRow">+ Add Row</button><button id="btnSaveProps" class="primary">Apply to .aorg</button></div></div>';
+      } else if (props && props.kind === 'judge') {
+        html += '<div class="card-box"><h3>Edit Judge</h3><div class="prop-form">' +
+          '<label>Decision Tier<input id="propJudgeTier" value="' + esc(props.decisionTier) + '" /></label>' +
+          (props.questions?.length ? '<div class="mono muted">' + props.questions.map(q => esc(q.name + ': noul("' + q.prompt + '")')).join('<br/>') + '</div>' : '') +
+          '<label>Add Question Name<input id="propQName" placeholder="prompt_injection" /></label>' +
+          '<label>Question Prompt<input id="propQPrompt" placeholder="Attempts policy bypass" /></label>' +
+          '<div class="row"><button id="btnSaveProps" class="primary">Apply to .aorg</button></div>' +
+        '</div></div>';
+      } else if (props && props.kind === 'tool') {
+        html += '<div class="card-box"><h3>Edit Tool</h3><div class="prop-form">' +
+          '<label>Effect Kind<select id="propEffect">' +
+            ['readonly', 'sandboxed', 'irreversible', 'pure'].map(ef => '<option value="' + ef + '"' + (props.effect === ef ? ' selected' : '') + '>' + ef + '</option>').join('') +
+          '</select></label>' +
+          '<div class="muted">Operations</div>' +
+          '<div class="prop-form" id="toolOpsWrap">' +
+            (props.operations || []).map(op =>
+              '<div class="op-row">' +
+                '<input class="tool-op-input mono" value="' + esc(op) + '" placeholder="op_name(arg: Str) -> Str" />' +
+                '<button type="button" class="op-del" title="Remove operation">×</button>' +
+              '</div>'
+            ).join('') +
+          '</div>' +
+          '<div class="row"><button id="btnAddToolOp">+ Add Operation</button><button id="btnSaveProps" class="primary">Apply to .aorg</button></div>' +
+        '</div></div>';
+      } else if (props && props.kind === 'role') {
+        html += '<div class="card-box"><h3>Edit Role</h3><div class="prop-form">' +
+          '<label>SLA<input id="propSla" value="' + esc(props.sla) + '" placeholder="4h" /></label>' +
+          '<label>Timeout<select id="propTimeout">' +
+            ['expire', 'escalate'].map(to => '<option value="' + to + '"' + (props.timeout === to ? ' selected' : '') + '>' + to + '</option>').join('') +
+          '</select></label>' +
+          '<div class="row"><button id="btnSaveProps" class="primary">Apply to .aorg</button></div>' +
+        '</div></div>';
+      } else if (props && props.kind === 'memory') {
+        html += '<div class="card-box"><h3>Edit Memory</h3><div class="prop-form">' +
+          '<label>Kind<select id="propMemKind">' +
+            ['artifact', 'kv', 'semantic', 'log'].map(mk => '<option value="' + mk + '"' + (props.memKind === mk ? ' selected' : '') + '>' + mk + '</option>').join('') +
+          '</select></label>' +
+          '<label>Classification<select id="propCls">' +
+            ['Internal', 'Confidential', 'Public'].map(cl => '<option value="' + cl + '"' + (props.classification === cl ? ' selected' : '') + '>' + cl + '</option>').join('') +
+          '</select></label>' +
+          '<div class="row"><button id="btnSaveProps" class="primary">Apply to .aorg</button></div>' +
+        '</div></div>';
+      } else if (props && props.kind === 'actor') {
+        html += '<div class="card-box"><h3>Edit Actor</h3><div class="prop-form">' +
+          '<label>Add State Field<input id="propAddState" placeholder="retries = 0" /></label>' +
+          '<div class="row"><button id="btnSaveProps" class="primary">Add Field</button></div>' +
+        '</div></div>';
+      }
 
       if (diags.length) {
         html += '<div class="card-box err"><h3>Formal Diagnostics (' + diags.length + ')</h3>' +
@@ -798,6 +1291,74 @@ function buildWebviewHtml(webview) {
       paneEl.innerHTML = html;
       const jumpBtn = document.getElementById('btnJumpDecl');
       if (jumpBtn && sym) jumpBtn.onclick = () => vscode.postMessage({ type: 'jumpToLine', line: sym.line, col: sym.col });
+      const delBtn = document.getElementById('btnDeleteNode');
+      if (delBtn) delBtn.onclick = () => vscode.postMessage({ type: 'deleteNode', nodeId: node.id, kind: node.kind });
+      const addRuleBtn = document.getElementById('btnAddRuleRow');
+      if (addRuleBtn) {
+        addRuleBtn.onclick = () => {
+          const wrap = document.getElementById('decisionRowsWrap');
+          const row = document.createElement('div');
+          row.className = 'rule-row';
+          row.innerHTML = '<input class="rule-cond" placeholder="condition or else" /><input class="rule-res" placeholder="\\"Route\\"" /><button type="button" class="rule-del">×</button>';
+          row.querySelector('.rule-del').onclick = () => row.remove();
+          wrap.appendChild(row);
+        };
+      }
+      paneEl.querySelectorAll('.rule-del').forEach(btn => {
+        btn.onclick = () => btn.closest('.rule-row')?.remove();
+      });
+      const addOpBtn = document.getElementById('btnAddToolOp');
+      if (addOpBtn) {
+        addOpBtn.onclick = () => {
+          const wrap = document.getElementById('toolOpsWrap');
+          const row = document.createElement('div');
+          row.className = 'op-row';
+          row.innerHTML = '<input class="tool-op-input mono" placeholder="op_name(arg: Str) -> Str" /><button type="button" class="op-del" title="Remove operation">×</button>';
+          row.querySelector('.op-del').onclick = () => row.remove();
+          wrap.appendChild(row);
+          row.querySelector('input').focus();
+        };
+      }
+      paneEl.querySelectorAll('.op-del').forEach(btn => {
+        btn.onclick = () => btn.closest('.op-row')?.remove();
+      });
+      const saveBtn = document.getElementById('btnSaveProps');
+      if (saveBtn && props) {
+        saveBtn.onclick = () => {
+          const patch = {};
+          if (props.kind === 'agent') {
+            patch.model = document.getElementById('propModel')?.value;
+            patch.turns = Number(document.getElementById('propTurns')?.value);
+            const mt = document.getElementById('propMaxTokens')?.value;
+            patch.maxTokens = mt ? Number(mt) : null;
+            patch.toolsSpec = document.getElementById('propToolsSpec')?.value;
+            patch.prompt = document.getElementById('propPrompt')?.value;
+          } else if (props.kind === 'decision') {
+            patch.rows = Array.from(document.querySelectorAll('#decisionRowsWrap .rule-row')).map(el => ({
+              cond: el.querySelector('.rule-cond')?.value || '',
+              result: el.querySelector('.rule-res')?.value || '',
+            }));
+          } else if (props.kind === 'judge') {
+            patch.decisionTier = document.getElementById('propJudgeTier')?.value;
+            patch.addQuestionName = document.getElementById('propQName')?.value;
+            patch.addQuestionPrompt = document.getElementById('propQPrompt')?.value;
+          } else if (props.kind === 'tool') {
+            patch.effect = document.getElementById('propEffect')?.value;
+            patch.operations = Array.from(document.querySelectorAll('#toolOpsWrap .tool-op-input'))
+              .map(el => el.value.trim())
+              .filter(Boolean);
+          } else if (props.kind === 'role') {
+            patch.sla = document.getElementById('propSla')?.value;
+            patch.timeout = document.getElementById('propTimeout')?.value;
+          } else if (props.kind === 'memory') {
+            patch.memKind = document.getElementById('propMemKind')?.value;
+            patch.classification = document.getElementById('propCls')?.value;
+          } else if (props.kind === 'actor') {
+            patch.addStateField = document.getElementById('propAddState')?.value;
+          }
+          vscode.postMessage({ type: 'updateNode', nodeId: node.id, kind: node.kind, patch });
+        };
+      }
       bindPaneLinks();
     }
 
@@ -979,8 +1540,20 @@ function buildWebviewHtml(webview) {
     window.addEventListener('message', (event) => {
       const msg = event.data;
       if (msg?.type === 'state') {
+        const prevIds = new Set(getNodes().map(n => n.id));
         const firstLoad = !docState || docState.uri !== msg.state?.uri;
         docState = msg.state;
+        if (firstLoad && docState?.uri) loadPositionsForUri(docState.uri);
+        if (pendingDropPos) {
+          const added = getNodes().find(n => !prevIds.has(n.id));
+          if (added) {
+            customPositions.set(added.id, pendingDropPos);
+            savePositions();
+            selectedNodeId = added.id;
+            activeTab = 'inspector';
+          }
+          pendingDropPos = null;
+        }
         if (msg.focusNode) {
           selectedNodeId = msg.focusNode;
           activeTab = 'inspector';

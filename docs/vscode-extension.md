@@ -9,20 +9,22 @@ The `editors/vscode-aorg` extension adds `.aorg` language intelligence, an inter
 
 ## Installation
 
-1. Ensure the `aorg` CLI is installed or built on your machine. The extension automatically resolves `aorg` from `PATH`, `~/.local/bin/aorg`, `~/.dotnet/tools/aorg`, Homebrew, or a local workspace build (`src/core/AutoOrg.Cli/bin/Release/net10.0/aorg`).
+1. Ensure the `aorg` CLI is installed or built on your machine. The extension automatically resolves `aorg` from a local workspace build first (`src/core/AutoOrg.Cli/bin/Debug|Release/net10.0/aorg`), then `~/.local/bin/aorg`, `~/.dotnet/tools/aorg`, Homebrew, or `PATH`.
 2. Symlink the extension into your VS Code extensions directory:
 
 ```sh
-ln -sfn "$(pwd)/editors/vscode-aorg" "$HOME/.vscode/extensions/auto-org.aorg-1.2.0"
+ln -sfn "$(pwd)/editors/vscode-aorg" "$HOME/.vscode/extensions/auto-org.aorg-1.3.0"
 ```
 
 3. Run **Developer: Reload Window** (`Cmd+Shift+P` / `Ctrl+Shift+P`) in VS Code and open any `.aorg` file.
 
-## Visual Graph and Node Inspector
+## Visual Drag-and-Drop Designer and Node Inspector
 
-Click the **graph icon** in the editor title bar (or run **Auto-Org: Open Visual Graph & Formal Debugger**) to open the side-by-side topology view. Nodes are organized into semantic lanes by kind (externals, judges and decisions, actors and agents, roles, tools, and memories) with pan, zoom, and **Fit** controls.
+Click the **graph icon** in the editor title bar (or run **Auto-Org: Open Visual Drag-and-Drop Designer** / **Auto-Org: Open Visual Designer & Formal Debugger**) to open the side-by-side two-way designer. `.aorg` text remains the single source of truth — every visual action applies a clean, undoable `WorkspaceEdit` (`Cmd/Ctrl+Z`) and immediately re-runs live LSP verification:
 
-Clicking any node highlights its incoming and outgoing routes, opens its metadata, state fields, handlers, and connections in the **Node Inspector**, and jumps the editor cursor to the node's declaration.
+- **Node Palette:** Drag onto the canvas (or click) to insert **Actor**, **Agent**, **Tool** (`readonly`, `sandboxed`, `irreversible`), **Human Role**, **Judge**, **Decision Table**, **Memory**, and **Firewall Policy** declarations.
+- **Interactive Canvas & Drag-to-Connect Wiring:** Free-drag nodes (custom positions persist per file) or click **Auto-Layout** to snap back to swimlanes. Drag from a node's right output port (`●`) to another node to auto-wire messages (`msg`/`emits`/`on`), tool calls (`call`/`tools`), approvals (`approval`/`on`), escalations (`escalates`), memory groups, or firewall `deny` rules. Click any edge to inspect or delete the connection.
+- **Editable Node Inspector & `Schemas` Tab:** Edit Agents (`model`, `turns`, `tokens`, attenuated `tools`, directive prompt), Tools (`effect` + inline add/edit/remove operations), Decision Table rule rows, Judge questions, Roles (`sla`, `timeout`), Memories, and Actor state fields — or use the **Schemas** tab to manage `msg` schemas, `enum`s, and `verify` invariants.
 
 ![Verified ApprovalGateFlow topology graph and PayoutGate Node Inspector in VS Code](/screenshots/vscode-verified-graph.png)
 
@@ -84,7 +86,8 @@ On VS Code `1.95+` with GitHub Copilot, the extension registers both a **`@aorg`
 
 | Command | Purpose |
 | :--- | :--- |
-| `Auto-Org: Open Visual Graph & Formal Debugger` | Open the side-by-side SVG topology and formal debugger panel. |
+| `Auto-Org: Open Visual Designer & Formal Debugger` | Open the side-by-side two-way visual designer and formal debugger panel. |
+| `Auto-Org: Open Visual Drag-and-Drop Designer` | Open the visual drag-and-drop designer panel for the active `.aorg` file. |
 | `Auto-Org: Verify Current Specification` | Re-run static analysis, SMT decision proofs, and BFS model checking on the active file. |
 | `Auto-Org: Debug Counterexample` | Jump directly into the counterexample stepper for a failing `verify` block. |
 | `Auto-Org: Show Node in Graph` | Open the graph focused on a specific actor, agent, role, tool, or decision. |

@@ -1,8 +1,8 @@
 {
   "name": "aorg",
   "displayName": "Autonomous Organization Language (.aorg)",
-  "description": "Visual topology graph, formal counterexample debugger, live diagnostics, CodeLens, inlay hints, go-to-definition, hover types, and outline for auto-org (.aorg) specifications.",
-  "version": "1.2.0",
+  "description": "Two-way visual drag-and-drop designer, topology graph, formal counterexample debugger, live diagnostics, CodeLens, inlay hints, go-to-definition, hover types, and outline for auto-org (.aorg) specifications.",
+  "version": "1.3.0",
   "publisher": "auto-org",
   "license": "MIT",
   "icon": "icon.png",
@@ -39,6 +39,7 @@
   "activationEvents": [
     "onLanguage:aorg",
     "onCommand:aorg.openVisualDebugger",
+    "onCommand:aorg.openVisualDesigner",
     "onCommand:aorg.verifyDocument",
     "onCommand:aorg.fixWithCopilot",
     "onChatParticipant:auto-org.aorg"
@@ -71,8 +72,13 @@
     "commands": [
       {
         "command": "aorg.openVisualDebugger",
-        "title": "Auto-Org: Open Visual Graph & Formal Debugger",
+        "title": "Auto-Org: Open Visual Designer & Formal Debugger",
         "icon": "$(type-hierarchy-sub)"
+      },
+      {
+        "command": "aorg.openVisualDesigner",
+        "title": "Auto-Org: Open Visual Drag-and-Drop Designer",
+        "icon": "$(layout)"
       },
       {
         "command": "aorg.verifyDocument",

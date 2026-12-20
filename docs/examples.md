@@ -43,6 +43,7 @@ Every app below ships side-by-side `.NET 10` (`maf/`) and `Python 3.12` (`langgr
 | 11 | `MicroSaaSCompany` | Foundry | Full 5-department SaaS company: Support (PII wall) -> Engineering (CI + `TechLead` gate) -> Marketing -> Finance (`Founder` gate + cash cap) ([Walkthrough](/micro-saas-company)) | `dotnet run --project examples/MicroSaaSCompany/maf` | `python examples/MicroSaaSCompany/langgraph/app.py` |
 | 12 | `TutorialVideoStudio` | Foundry | Storyboard -> script + Producer gate -> voiceover + animated SVG diagrams + live Playwright recording -> QA -> `ffmpeg` MP4 | `dotnet run --project examples/TutorialVideoStudio/maf` | `python examples/TutorialVideoStudio/langgraph/app.py` |
 | 13 | `DocumentReviewDesk` | Foundry | Typed `File` and `List<File>` attachments, document review and report delivery | `dotnet run --project examples/DocumentReviewDesk/maf` | `python examples/DocumentReviewDesk/langgraph/app.py` |
+| 14 | `SecurityScanner` | Foundry + GitHub | Parallel Kimi K3 + DeepSeek security audit -> collator agent -> capped GitHub issue outbox (supports Foundry, Copilot SDK BYOK, DeepAgents, and Mission Control) | `dotnet run --project examples/SecurityScanner/maf -- --repo owner/repo --dry-run` | `python examples/SecurityScanner/langgraph/app.py --repo owner/repo --dry-run` |
 
 Plus **`examples/EnterpriseOrderFlow/`** (Offline CLI): covers cost/token `budget`s, multi-domain composition, Monte Carlo `aorg simulate`, and zero-downtime `migrate` upgrades (see [Enterprise-scale composition](/enterprise-scale)).
 
@@ -71,6 +72,10 @@ aorg-server --spec examples/GitKnowledgeDesk/knowledge-desk.aorg \
 # LiveTreasuryBank (requires FOUNDRY_ENDPOINT + `python3 examples/LiveTreasuryBank/app/server.py` for its live UI & /mcp server)
 aorg-server --spec examples/LiveTreasuryBank/treasury.aorg \
   --bindings examples/LiveTreasuryBank/bindings/aorg.dev.toml --ui --watch
+
+# SecurityScanner (requires FOUNDRY_ENDPOINT + `gh` CLI; set SECURITY_SCANNER_DRY_RUN=1 to preview issues in Mission Control)
+SECURITY_SCANNER_DRY_RUN=1 aorg-server --spec examples/SecurityScanner/scanner.aorg \
+  --bindings examples/SecurityScanner/bindings/aorg.dev.toml --ui --watch
 ```
 
 All other examples declare `tool` or `extern` handlers implemented in C# or Python. Pass `--mock-tools` to stub them in `aorg-server`, or bind them declaratively in TOML. See [No-code server (`aorg-server`)](/server) for `curl` ingress examples and declarative tool bindings.
