@@ -113,7 +113,9 @@ export function organizationMap(ctx, model, select, correlation) {
   }
   root.append(el('div', 'row mc-navigation', crumbs, modes, overlayButtons.size ? overlays : null, el('div', 'mc-find', search, results)), body);
   const updates = [];
-  let groups = byType, showAll = false, path = [], page = 0, selected, links, execution;
+  const defaultAllNodes = Boolean(topology.nodes.length < 100 && model.allNodesStage);
+  let groups = byType, showAll = defaultAllNodes, path = [], page = 0, selected, links, execution;
+  if (showAll) model.setAllNodes?.(true);
   const groupLabel = name => name ?? 'Unassigned';
   const secondary = () => groups === byType ? byDomain : byType;
   const label = node => node.label || node.id;

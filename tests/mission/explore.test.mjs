@@ -517,12 +517,13 @@ test('large maps bound the overview, catalog, focus and inspector while tracking
 test('without domain declarations the type overview goes directly to real members', async () => {
   const root = await page('map', api, '');
   assert.ok(!root.all('button').some(b => b.text === 'Domain'));
+  root.all('button').find(b => b.text === 'Type').onclick();
   root.all('button').find(b => b.className === 'mc-tile' && b.text.includes('Actors')).onclick();
   assert.match(root.text, /Order.*Stock/);
   assert.equal(root.all('div').find(d => d.className === 'mc-catalog').children.length, 2);
 });
 
-test('all nodes view is offered below 100 nodes, renders every node, and hides at 100 or more', async () => {
+test('all nodes view defaults on below 100 nodes, renders every node, and hides at 100 or more', async () => {
   const smallNodes = Array.from({ length: 15 }, (_, i) => ({ id: `Node${i}`, kind: i % 2 ? 'actor' : 'agent' }));
   const smallEdges = smallNodes.slice(1).map(({ id }) => ({ source: 'Node0', target: id, label: 'Step' }));
   const root = await page('map', {
@@ -531,8 +532,6 @@ test('all nodes view is offered below 100 nodes, renders every node, and hides a
   }, '');
   const allBtn = root.all('button').find(b => b.text === 'All nodes');
   assert.ok(allBtn);
-  assert.equal(allBtn['aria-pressed'], 'false');
-  allBtn.onclick();
   assert.equal(allBtn['aria-pressed'], 'true');
   assert.equal(root.all('svg')[0].all('g').length, 15);
   // Clicking a node in All nodes mode opens the inspector while keeping all 15 nodes rendered
@@ -550,6 +549,7 @@ test('all nodes view is offered below 100 nodes, renders every node, and hides a
     snapshot: async () => ({ topology: { nodes: largeNodes, edges: [] }, actorStates: {}, flights: [] }),
   }, '');
   assert.ok(!largeRoot.all('button').some(b => b.text === 'All nodes'));
+  assert.ok(largeRoot.all('button').some(b => b.className === 'mc-tile'));
 });
 
 test('an exact node ID wins over partial matches beyond the search result limit', async () => {
@@ -620,6 +620,7 @@ test('map overlays highlight slow and costly nodes, and focused nodes drill into
   ];
   const root = await page('map', { ...api, snapshot: async () => data }, '');
   const click = label => root.all('button').find(b => b.text === label).onclick();
+  click('Type');
   click('Latency');
   const agentTile = root.all('button').find(b => b.className === 'mc-tile' && b.text.includes('AI agents'));
   assert.equal(agentTile['data-heat'], 'hot');
@@ -659,6 +660,7 @@ test('live map merges server telemetry rollups and queries server correlations w
   }, '');
   assert.equal(telemetryCalls, 1);
   assert.match(root.text, /50,000 events|50000 events/);
+  root.all('button').find(b => b.text === 'Type').onclick();
   root.all('button').find(b => b.text === 'Latency').onclick();
   const actorsTile = root.all('button').find(b => b.className === 'mc-tile' && b.text.includes('Actors'));
   assert.equal(actorsTile['data-heat'], 'hot');
@@ -680,6 +682,7 @@ test('live map merges server telemetry rollups and queries server correlations w
     snapshot: async () => baseSnap,
     telemetry: async () => { telemetryCalls++; return rollup; },
   }, '');
+  rootWithTail.all('button').find(b => b.text === 'Type').onclick();
   rootWithTail.all('button').find(b => b.text === 'Latency').onclick();
   assert.match(rootWithTail.all('button').find(b => b.className === 'mc-tile' && b.text.includes('Actors')).text, /P95 2\.45s/);
   await rootWithTail.update([{ eventType: 'resync' }]);
