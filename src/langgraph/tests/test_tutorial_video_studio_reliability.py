@@ -155,3 +155,4 @@ def test_script_agent_protocol_prevents_bedrock_tool_batches():
     assert "compute_assets_hash" not in workspace["allowedOps"]
     assert "at most one tool in each assistant turn" in agent["directive"]
     assert "exact persisted script_hash" in agent["directive"]
+    assert "On ScriptReply, call StudioWorkspace_read_research first" in agent["directive"]
