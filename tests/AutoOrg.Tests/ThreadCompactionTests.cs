@@ -82,6 +82,16 @@ public sealed class ThreadCompactionTests
             strategy = "sliding_window"
             trigger_ratio = 1.5
             """));
+        Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("""
+            [threads.compaction]
+            strategy = "prune_tools"
+            keep_last_turns = 0
+            """));
+        Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse("""
+            [threads.compaction]
+            strategy = "prune_tools"
+            max_tool_result_chars = 0
+            """));
     }
 
     [Fact]
@@ -302,9 +312,11 @@ public sealed class ThreadCompactionTests
         var parsed = OrgBindingsLoader.Parse("""
             [threads.compaction]
             strategy = "prune_tools"
+            keep_last_turns = 1
             max_tool_result_chars = 8000
             """);
         Assert.Equal("prune_tools", parsed.ThreadCompaction!.Strategy);
+        Assert.Equal(1, parsed.ThreadCompaction.KeepLastTurns);
         Assert.Equal(8000, parsed.ThreadCompaction.MaxToolResultChars);
     }
 

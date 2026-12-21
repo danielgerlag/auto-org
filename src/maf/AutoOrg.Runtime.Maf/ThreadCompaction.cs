@@ -22,8 +22,9 @@ public interface IThreadCompactor
 }
 
 /// <summary>
-/// `DelegatingChatClient` implementing declarative `[threads.compaction]` (`none` | `sliding_window` | `summarize`)
-/// across both Foundry ChatCompletions and Responses APIs. Preserves system instructions and never splits tool call/result pairs.
+/// `DelegatingChatClient` implementing declarative `[threads.compaction]`
+/// (`none` | `sliding_window` | `summarize` | `prune_tools`) across both Foundry ChatCompletions
+/// and Responses APIs. Preserves system instructions and never splits tool call/result pairs.
 /// </summary>
 public sealed class CompactingChatClient(
     IChatClient innerClient,
