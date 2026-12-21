@@ -87,6 +87,9 @@ public sealed class VisualizerAuthorizationTests
 
         Assert.Equal(HttpStatusCode.Unauthorized,
             (await fixture.Client.GetAsync("/api/bootstrap")).StatusCode);
+        using var write = new StringContent("""{"interactive":false}""", System.Text.Encoding.UTF8, "application/json");
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await fixture.Client.PostAsync("/api/role-tasks/mode", write)).StatusCode);
     }
 
     [Fact]

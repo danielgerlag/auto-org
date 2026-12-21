@@ -238,7 +238,7 @@ public static class AutoOrgVisualizerHost
         async Task<(IResult? Denied, string RawBody)> ReadAuthorizedWriteAsync(HttpContext ctx)
         {
             if (options.AuthorizeWrite is null
-                && (!options.AllowAnonymousLocalDevelopment || !VisualizerAuthorization.IsLoopbackRequest(ctx)))
+                && (!options.AllowAnonymousLocalDevelopment || !VisualizerAuthorization.AnonymousLoopbackPolicy(ctx)))
                 return (Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401), "");
             if (RejectUnsafeBrowserWrite(ctx.Request) is { } unsafeWrite)
                 return (unsafeWrite, "");
