@@ -38,7 +38,7 @@ backend = "json_dir"
 path = "../data/threads"
 
 [tts]
-backend = "foundry"
+backend = "auto"
 endpoint = "${FOUNDRY_TTS_ENDPOINT}"
 deployment = "gpt-4o-mini-tts"
 voice = "nova"

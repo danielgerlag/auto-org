@@ -106,10 +106,18 @@ public sealed class StudioWorkspaceTool(StudioWorkspaceManager mgr) : IStudioWor
 
     public Task<string> WriteScriptAsync(OrgCallContext ctx, string jsonContent, CancellationToken ct = default)
     {
+        using (var scriptDoc = JsonDocument.Parse(jsonContent))
+        {
+            if (scriptDoc.RootElement.ValueKind != JsonValueKind.Array)
+                throw new ArgumentException("script JSON must be an array", nameof(jsonContent));
+        }
         var p = Path.Combine(mgr.GetWorkDir(ctx.CorrelationId), "script.json");
         File.WriteAllText(p, jsonContent);
+        var hashJson = mgr.RunMediaScript(ctx.CorrelationId, "compute-script-hash", "--work-dir", mgr.GetWorkDir(ctx.CorrelationId));
+        using var hashDoc = JsonDocument.Parse(hashJson);
+        var scriptHash = hashDoc.RootElement.GetProperty("script_hash").GetString()!;
         mgr.EmitActivity(ctx.CorrelationId, $"Saved script draft ({jsonContent.Length} chars)", "script");
-        return Task.FromResult($"Saved script ({jsonContent.Length} chars)");
+        return Task.FromResult(JsonSerializer.Serialize(new { saved_chars = jsonContent.Length, script_hash = scriptHash }));
     }
 
     public Task<string> ReadScriptAsync(OrgCallContext ctx, CancellationToken ct = default)

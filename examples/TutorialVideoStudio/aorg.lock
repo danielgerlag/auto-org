@@ -4,11 +4,11 @@
     "github:microsoft/playwright-cli/skills/playwright-cli@main": {
       "uri": "github:microsoft/playwright-cli/skills/playwright-cli@main",
       "kind": "skill",
-      "resolvedUrl": "https://raw.githubusercontent.com/microsoft/playwright-cli/d959ce0253a77c2d3762a7d723991c27b42911b4/skills/playwright-cli/SKILL.md",
-      "resolvedCommit": "d959ce0253a77c2d3762a7d723991c27b42911b4",
+      "resolvedUrl": "https://raw.githubusercontent.com/microsoft/playwright-cli/main/skills/playwright-cli/SKILL.md",
+      "resolvedCommit": "e21cc1fbaaff0f57dedc4e1a07f174978f729403",
       "contentSha256": "5496dc89594cae778ee7b06d96a7ad494419e1d6a7cbead885737da4840f683b",
       "cacheFile": ".aorg/cache/5496dc89594cae778ee7b06d96a7ad494419e1d6a7cbead885737da4840f683b.txt",
-      "fetchedAt": "2026-12-15T15:20:54.6847685+00:00"
+      "fetchedAt": "2026-12-21T17:23:31+00:00"
     }
   }
 }
