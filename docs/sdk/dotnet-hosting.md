@@ -1,0 +1,249 @@
+---
+title: .NET SDK — Hosting, Orleans & Mission Control
+description: Configure bindings/aorg.<env>.toml, GitHub Copilot SDK, multi-node clustering, Microsoft Orleans grains, and Mission Control UI in .NET 10.
+---
+
+# .NET SDK: Hosting, Orleans & Mission Control
+
+## 1. Configure `bindings/aorg.<env>.toml`
+
+Model deployments, agent harnesses (Microsoft Foundry or GitHub Copilot SDK), wire protocols, memory backends, thread stores, declarative `[tools.*]` (`mcp`/`cli`), and `tunable` values all live outside `.aorg` in environment-specific TOML files:
+
+```toml
+[foundry]
+endpoint = "${FOUNDRY_ENDPOINT}"
+
+# Reasoning models (e.g. gpt-6.2-sol) use the Responses API; others use Chat Completions
+[models.tiers."coding-frontier"]
+provider = "foundry"
+deployment = "gpt-6.2-sol"
+protocol = "responses"
+
+[models.tiers."support-llm"]
+provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+
+# Optional wildcard/default fallback for any tier name not explicitly listed
+# (model tier fallback order: exact -> "*" -> "default" -> "default-llm";
+#  decision tier fallback order: exact -> "*" -> "default" -> "default-judge")
+[models.tiers."*"]
+provider = "foundry"
+deployment = "gpt-5.4-mini"
+protocol = "chat_completions"
+```
+
+### Use the GitHub Copilot SDK (`provider = "copilot_sdk"`)
+
+To use Copilot models with MAF's agent loop, see [GitHub Copilot models](/copilot).
+The settings below select the Copilot SDK's agent loop instead.
+
+`AutoOrg.Runtime.Foundry` includes `Microsoft.Agents.AI.GitHub.Copilot` support, so any `.aorg` agent tier can run on the GitHub Copilot SDK without changing `.aorg` or C# code:
+
+```toml
+# Optional global Copilot SDK settings
+[copilot]
+cwd = "."                  # optional working directory for Copilot sessions
+use_logged_in_user = true  # uses logged-in Copilot CLI auth, or set GITHUB_TOKEN / GH_TOKEN
+
+[models.tiers."coding-frontier"]
+provider = "copilot_sdk"
+deployment = "gpt-5.3-codex"      # any Copilot-available model (e.g. claude-sonnet-5, gpt-5.3-codex)
+reasoning_effort = "medium"       # optional: "low" | "medium" | "high"
+system_message_mode = "replace"   # "replace" (default, strictest .aorg control) | "append"
+# allow_builtin_tools = []        # omit/empty = strict .aorg capability jail (recommended!)
+```
+
+> **Capability jailing and formal guarantees.** By default (`allow_builtin_tools` omitted), `CopilotSdkAgentHost` locks down every Copilot SDK session so `.aorg`'s verified guarantees hold:
+> - `SessionConfig.AvailableTools` exposes only the agent's `.aorg`-bound tools and typed `emit_*` routes.
+> - `SessionConfig.OnPermissionRequest` fails closed on every unauthorized built-in shell, file read/write, URL, or MCP request unless opted in via `allow_builtin_tools` (for example, `["read", "write", "shell"]`).
+> - `SessionHooks.OnPreToolUse` hard-stops tool loops at the `.aorg` `turns` ceiling.
+> - Ambient Copilot CLI skill and config discovery is disabled so `.aorg`'s hash-pinned `SKILL.md` skills (`aorg.lock`) remain the single source of truth.
+
+```toml
+# System-1 Judge: "native_decisions" (Microsoft-Decision-1.1) or "calibrated_logprobs"
+[judges.decision_tiers."fast-judge"]
+provider = "foundry"
+deployment = "gpt-4.1-nano"
+mode = "calibrated_logprobs"
+
+# Amazon Bedrock alternative (no Foundry endpoint, AWS credential chain). See /bedrock.
+# [bedrock]
+# region = "us-east-1"
+# [models.tiers."support-llm"]
+# provider = "bedrock"
+# deployment = "us.amazon.nova-lite-v1:0"
+# protocol = "converse"
+# [judges.decision_tiers."fast-judge"]
+# provider = "bedrock"
+# deployment = "us.amazon.nova-lite-v1:0"
+# mode = "constrained_token"
+
+# Google Vertex AI alternative (Gemini, Application Default Credentials or a Vertex AI API key). See /vertex.
+# [vertex]
+# project = "my-gcp-project"
+# location = "global"
+# [models.tiers."support-llm"]
+# provider = "vertex"
+# deployment = "gemini-3.5-flash"
+# [judges.decision_tiers."fast-judge"]
+# provider = "vertex"
+# deployment = "gemini-3.5-flash-lite"
+# mode = "constrained_token"
+
+# Validated at boot against proven .aorg tunable(default, min..max) intervals!
+[tunables]
+"ScreenRoute#0" = 0.65
+
+[memories.UserFacts]
+backend = "json_kv"
+path = "../data/user-facts.json"
+
+[memories.EpisodicMemory]
+backend = "foundry_embeddings"
+deployment = "text-embedding-3-small"
+path = "../data/episodic.vectors.json"
+
+[threads]
+backend = "json_dir"
+path = "../data/threads"
+```
+
+---
+
+## 2. Multi-node hosting: `OrgFabricEngine` vs. Microsoft Orleans
+
+Every `.NET 10` host executes the same verified `.orgir.json` `OrgBundle` through the same pure `OrgStepKernel`. Choose the hosting model that matches your scale and timer requirements:
+
+| Hosting option | Deterministic actors | AI agents, judges & memory | State & clustering |
+| :--- | :--- | :--- | :--- |
+| **`OrgFabricEngine` (single-node)** | Local in-process (`in_memory` or `json_dir`) | Auto-wired (`Foundry`, Copilot SDK, `ScopedMemoryBroker`, budgets) | Single replica |
+| **`OrgFabricEngine` + `OrgClusterRouter`** | Routed by SHA-256 Rendezvous hash over Kubernetes Headless DNS | Auto-wired on calling pod (`[threads]` and `[memories.*]` in shared DB) | `PostgresActorStateStore` (`pg_advisory_lock` + `LoadOneAsync`) + 2s stale-outbox reaper |
+| **`AutoOrg.Runtime.Orleans` (`OrgActorGrain`)** | Native Orleans virtual grains (`{ActorName}::{EntityKey}`) + durable `IRemindable` SLA timers | Bridged via your `IOrleansEffectHost` implementation | Any Orleans persistence provider (`"AutoOrgStore"`) + Orleans clustering (Azure Table, Cosmos, ADO.NET) |
+
+### Option A: Multi-node `OrgFabricEngine` with `OrgClusterRouter`
+
+Wire `PostgresPersistence.Register()`, point `[actors]` at Postgres, attach `OrgClusterRouter` to `engine.ClusterActorForwarder`, expose `POST /internal/deliver`, and run a 2-second background reaper to recover outboxes if a peer pod is `SIGKILL`ed:
+
+```csharp
+PostgresPersistence.Register();
+var router = new OrgClusterRouter(podIp, $"http://{podIp}:8080", headlessDnsHost, peerPort: 8080);
+
+engine.ClusterActorForwarder = async (actorName, key, env, ct) =>
+{
+    var (forwarded, _) = await router.RouteOrForwardAsync(actorName, key, env, ingressPod, ct);
+    return forwarded;
+};
+
+// Background reaper: finishes any pending_outbox abandoned by a SIGKILLed peer pod
+_ = Task.Run(async () =>
+{
+    while (!stoppingToken.IsCancellationRequested)
+    {
+        await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+        await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), stoppingToken);
+    }
+});
+```
+
+When replicas scale up or down, headless DNS updates the peer ring. Rendezvous hashing reassigns only `~K/N` keys, and the new owner pod acquires a `pg_advisory_lock`, reloads fresh state from Postgres via `LoadOneAsync`, executes, delivers remote emits outside the lock, and clears `pending_outbox` atomically via `jsonb_set`. See `infra/scale-test/dotnet-host/Program.cs` for a complete working host.
+
+### Option B: Microsoft Orleans (`AutoOrg.Runtime.Orleans`)
+
+For native virtual-actor placement, single-activation cluster guarantees without DB row locks, and multi-day role SLA timers (`sla 8h timeout expire`), host deterministic actors on the generic `OrgActorGrain`.
+
+`OrgActorGrain` binds to `[PersistentState("orgActor", "AutoOrgStore")] IPersistentState<OrleansActorRecord>`, so **any** official Orleans persistence provider works with zero grain code changes (`AddAzureTableGrainStorage`, `AddAzureBlobGrainStorage`, `AddCosmosGrainStorage`, `AddAdoNetGrainStorage`, or `AddMemoryGrainStorage`):
+
+```csharp
+builder.UseOrleans(silo =>
+{
+    silo.UseAzureStorageClustering(o => o.TableServiceClient = tableClient)
+        .AddAzureTableGrainStorage("AutoOrgStore", o => o.TableServiceClient = tableClient)
+        .UseAzureTableReminderService(o => o.TableServiceClient = tableClient);
+});
+
+builder.Services.AddSingleton(bundle);
+builder.Services.AddSingleton<IOrleansEffectHost, MyOrleansEffectHost>();
+```
+
+Implement `IOrleansEffectHost` to bridge pre-commit effects, post-commit outbox dispatch (tools, memories, emits to downstream `IOrgActorGrain`s or AI agents), and SLA escalations:
+
+```csharp
+public sealed class MyOrleansEffectHost(
+    OrgBundle bundle,
+    IGrainFactory grains,
+    IMemoryStoreBackend auditLog) : IOrleansEffectHost
+{
+    public Task<object?> ExecutePreCommitAsync(string corrId, string actor, PreCommitEffect effect, CancellationToken ct = default)
+        => /* invoke read-only tools, extern, or judge driver */;
+
+    public async Task DispatchOutboxItemAsync(string corrId, string actor, string key, PendingOutboxItemDto item, CancellationToken ct = default)
+    {
+        // Switch on item.Kind: "irreversible_tool", "append_memory", "emit", "assign_role_task"
+        // For "emit" targeting another actor, call grains.GetGrain<IOrgActorGrain>($"{target}::{targetKey}").ReceiveEnvelopeAsync(...)
+    }
+
+    public Task RecordSlaEscalationAsync(string corrId, string actor, string key, string role, string outcome, CancellationToken ct = default)
+        => /* notify escalation channel */;
+}
+```
+
+Every keyed `.aorg` actor maps to grain key `"{ActorName}::{EntityKey}"` (for example, `RefundGateActor::T-250`, or `MetricsActor::__singleton__` for unkeyed actors):
+1. `OrgActorGrain` runs `OrgStepKernel` in memory, writes `{FieldsJson, ProcessedEnvelopeIds, StashedEnvelopes, PendingOutbox}` atomically via `storage.WriteStateAsync()`, and only then flushes irreversible tool calls and downstream emits.
+2. Shared/private `[memories.*]` and AI agent `[threads]` stay on `auto-org`'s own `IMemoryStoreBackend` / `IAgentThreadStore` backends; `"AutoOrgStore"` stores only per-actor grain state.
+3. `assign` registers an Orleans Reminder for the role's `sla` duration so `timeout` fires reliably across restarts and silo migrations.
+
+See `infra/scale-test/orleans-host/Program.cs` for a complete clustered AKS host.
+
+### How AI agents behave across multiple nodes
+
+- **Stateless agents** (no `[thread_field]`) have no per-instance state and run on whichever pod handles the turn, reading and writing shared `[memories.*]`.
+- **Stateful agents (`[key_field]`)** load and save conversation history in `[threads]` (`PostgresAgentThreadStore`, `AzureTable`, or `Cosmos`) on every turn, so subsequent turns move freely across pods.
+- **Concurrent same-key turns:** Agents run on the calling pod. The PostgreSQL thread store serializes each `(AgentName, threadKey)` across pods and [fences writes](/persistence) on the lock session. For stores without distributed coordination, route each thread to a single writer.
+
+---
+
+## 3. Attach Mission Control UI
+
+You can attach the same [Mission Control](/server#mission-control) SPA (`/mission`) used by `aorg-server` directly to a custom .NET SDK app by referencing `AutoOrg.Visualizer`.
+
+### Standalone loopback port
+
+The quickest way to expose Mission Control alongside your `OrgFabricEngine` is `AutoOrgVisualizerHost.BuildApp`, which mounts `/mission`, `/api/stream` (SSE), `/api/bootstrap`, `/api/telemetry`, `/api/flights`, `/api/correlations`, `/api/state/{actor}/keys`, and `/api/role-tasks/*`:
+
+```csharp
+using AutoOrg.Visualizer;
+
+var roleTaskBroker = new InteractiveRoleTaskBroker(); // pass as IRoleTaskHandler to OrgFabricEngine
+var vizApp = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
+    Spec: bundle.Spec,
+    RawAorgSource: File.ReadAllText("org.aorg"),
+    EmittedTlaSource: "",
+    VerifyReport: null,
+    CounterexampleDemoReport: null,
+    Engine: engine,
+    FoundryConfig: config,
+    RoleTaskBroker: roleTaskBroker,
+    PresetScenarios: [],
+    Port: 5179));
+
+await vizApp.StartAsync();
+// Open http://127.0.0.1:5179/mission
+```
+
+### Mounting onto an existing ASP.NET Core app
+
+To serve Mission Control on your existing `WebApplication` instead of a second port, call `AutoOrgVisualizerHost.MapVisualizerEndpoints` and `MissionHost.Map` (passing `AuthorizeRead` and `AuthorizeWrite` when exposed beyond loopback):
+
+```csharp
+AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOptions, uiPath: "/ui");
+MissionHost.Map(
+    app,
+    mode: "visualizer",
+    authMode: "none",
+    nodeName: Environment.MachineName,
+    capabilities: ["bootstrap", "dispatch", "approvals", "approvalQueue", "state", "flights", "memories", "stream"],
+    authorizeRead: vizOptions.AuthorizeRead);
+```
+
+To compare multiple custom SDK services or `aorg-server` instances in one read-only Fleet view, run `aorg ui --connect http://127.0.0.1:5179 --connect http://127.0.0.1:8080`.

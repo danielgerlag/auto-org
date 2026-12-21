@@ -58,7 +58,8 @@ Only needed if you are embedding `auto-org` inside your own `.NET` or `Python` s
 **`.NET 10` (Microsoft Agent Framework):**
 
 ```bash
-dotnet add package AutoOrg.Runtime.Foundry --prerelease
+dotnet add package AutoOrg.Runtime.Maf --prerelease
+dotnet add package AutoOrg.Runtime.Foundry --prerelease   # or Bedrock / Vertex / OpenRouter / GitHubCopilot
 dotnet add package AutoOrg.Contracts.Generator --prerelease
 ```
 

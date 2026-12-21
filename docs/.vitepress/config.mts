@@ -238,8 +238,48 @@ export default defineConfig({
         text: 'SDKs',
         collapsed: false,
         items: [
-          { text: '.NET SDK (MAF)', link: '/maf-guide' },
-          { text: 'Python SDK (LangGraph)', link: '/langgraph-guide' }
+          {
+            text: '.NET SDK (MAF)',
+            collapsed: false,
+            items: [
+              { text: 'Quickstart & Wiring', link: '/maf-guide' },
+              { text: 'Hosting, Orleans & Mission Control', link: '/sdk/dotnet-hosting' },
+              { text: 'Sandboxes & Custom Plugins', link: '/sdk/dotnet-extensibility' },
+              {
+                text: 'API Reference',
+                collapsed: true,
+                items: [
+                  { text: 'AutoOrg.Core', link: '/api/dotnet/autoorg-core' },
+                  { text: 'AutoOrg.Verify', link: '/api/dotnet/autoorg-verify' },
+                  { text: 'AutoOrg.Runtime', link: '/api/dotnet/autoorg-runtime' },
+                  { text: 'AutoOrg.Runtime.Maf', link: '/api/dotnet/autoorg-runtime-maf' },
+                  { text: 'AutoOrg.Runtime.Foundry', link: '/api/dotnet/autoorg-runtime-foundry' },
+                  { text: 'AutoOrg.Runtime.Bedrock', link: '/api/dotnet/autoorg-runtime-bedrock' },
+                  { text: 'AutoOrg.Runtime.Vertex', link: '/api/dotnet/autoorg-runtime-vertex' },
+                  { text: 'AutoOrg.Runtime.OpenRouter', link: '/api/dotnet/autoorg-runtime-openrouter' },
+                  { text: 'AutoOrg.Runtime.GitHubCopilot', link: '/api/dotnet/autoorg-runtime-githubcopilot' },
+                  { text: 'AutoOrg.Runtime.Orleans', link: '/api/dotnet/autoorg-runtime-orleans' }
+                ]
+              }
+            ]
+          },
+          {
+            text: 'Python SDK (LangGraph)',
+            collapsed: false,
+            items: [
+              { text: 'Quickstart & Wiring', link: '/langgraph-guide' },
+              { text: 'Deep Agents, Clustering & Mission Control', link: '/sdk/python-hosting' },
+              { text: 'Sandboxes & Custom Plugins', link: '/sdk/python-extensibility' },
+              {
+                text: 'API Reference',
+                collapsed: true,
+                items: [
+                  { text: 'autoorg-core', link: '/api/python/autoorg-core' },
+                  { text: 'autoorg-langgraph', link: '/api/python/autoorg-langgraph' }
+                ]
+              }
+            ]
+          }
         ]
       },
       {
@@ -304,25 +344,6 @@ export default defineConfig({
               { text: 'OpenRouter', link: '/openrouter' },
               { text: 'Google Vertex AI', link: '/vertex' },
               { text: 'GitHub Copilot', link: '/copilot' }
-            ]
-          },
-          {
-            text: 'SDK API Reference',
-            collapsed: true,
-            items: [
-              { text: 'Overview', link: '/api/' },
-              { text: '.NET: AutoOrg.Core', link: '/api/dotnet/autoorg-core' },
-              { text: '.NET: AutoOrg.Verify', link: '/api/dotnet/autoorg-verify' },
-              { text: '.NET: AutoOrg.Runtime', link: '/api/dotnet/autoorg-runtime' },
-              { text: '.NET: AutoOrg.Runtime.Maf', link: '/api/dotnet/autoorg-runtime-maf' },
-              { text: '.NET: AutoOrg.Runtime.Foundry', link: '/api/dotnet/autoorg-runtime-foundry' },
-              { text: '.NET: AutoOrg.Runtime.Bedrock', link: '/api/dotnet/autoorg-runtime-bedrock' },
-              { text: '.NET: AutoOrg.Runtime.Vertex', link: '/api/dotnet/autoorg-runtime-vertex' },
-              { text: '.NET: AutoOrg.Runtime.OpenRouter', link: '/api/dotnet/autoorg-runtime-openrouter' },
-              { text: '.NET: AutoOrg.Runtime.GitHubCopilot', link: '/api/dotnet/autoorg-runtime-githubcopilot' },
-              { text: '.NET: AutoOrg.Runtime.Orleans', link: '/api/dotnet/autoorg-runtime-orleans' },
-              { text: 'Python: autoorg-core', link: '/api/python/autoorg-core' },
-              { text: 'Python: autoorg-langgraph', link: '/api/python/autoorg-langgraph' }
             ]
           },
           { text: 'Runtimes Overview', link: '/runtimes' },
