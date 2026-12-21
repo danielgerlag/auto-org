@@ -9,7 +9,9 @@ using AutoOrg.Runtime.Maf;
 using AutoOrg.Verify;
 using AutoOrg.Visualizer;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.Logging;
 
 namespace AutoOrg.Tests;
 
@@ -77,6 +79,17 @@ public sealed class VisualizerAuthorizationTests
     }
 
     [Fact]
+    public async Task AnonymousLocalDevelopment_DeniesWildcardListenerEvenForLoopbackPeer()
+    {
+        await using var fixture = await Fixture.StartAsync(
+            allowAnonymousLocalDevelopment: true,
+            wildcardListener: true);
+
+        Assert.Equal(HttpStatusCode.Unauthorized,
+            (await fixture.Client.GetAsync("/api/bootstrap")).StatusCode);
+    }
+
+    [Fact]
     public async Task ExplicitCallbacks_RemainAuthoritativeForReadWriteAndSandboxRoutes()
     {
         await using var fixture = await Fixture.StartAsync(
@@ -131,7 +144,8 @@ public sealed class VisualizerAuthorizationTests
         public static async Task<Fixture> StartAsync(
             bool allowAnonymousLocalDevelopment = false,
             Func<HttpContext, bool>? authorizeRead = null,
-            Func<HttpContext, string, bool>? authorizeWrite = null)
+            Func<HttpContext, string, bool>? authorizeWrite = null,
+            bool wildcardListener = false)
         {
             var spec = AorgParser.Parse(Source);
             var bundle = OrgBundle.Build(spec, Source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
@@ -141,11 +155,24 @@ public sealed class VisualizerAuthorizationTests
             var broker = new InteractiveRoleTaskBroker();
             var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [], broker);
             var port = GetFreePort();
-            var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
+            var options = new VisualizerOptions(
                 spec, Source, "", null, null, engine, config, broker, [], port,
                 AuthorizeWrite: authorizeWrite,
                 AuthorizeRead: authorizeRead,
-                AllowAnonymousLocalDevelopment: allowAnonymousLocalDevelopment));
+                AllowAnonymousLocalDevelopment: allowAnonymousLocalDevelopment);
+            WebApplication app;
+            if (wildcardListener)
+            {
+                var builder = WebApplication.CreateBuilder();
+                builder.Logging.ClearProviders();
+                builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
+                app = builder.Build();
+                AutoOrgVisualizerHost.MapVisualizerEndpoints(app, options);
+            }
+            else
+            {
+                app = AutoOrgVisualizerHost.BuildApp(options);
+            }
             await app.StartAsync();
             return new Fixture(app, engine, new HttpClient
             {

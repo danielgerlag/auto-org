@@ -6,6 +6,8 @@ using AutoOrg.Runtime.Foundry;
 using AutoOrg.Verify;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -57,9 +59,26 @@ public static class VisualizerAuthorization
         Func<HttpContext, bool>? authorizeRead,
         bool allowAnonymousLocalDevelopment)
         => authorizeRead
-            ?? (allowAnonymousLocalDevelopment ? IsLoopbackRequest : static _ => false);
+            ?? (allowAnonymousLocalDevelopment ? IsAnonymousLoopbackRequest : static _ => false);
 
-    public static Func<HttpContext, bool> AnonymousLoopbackPolicy => IsLoopbackRequest;
+    public static Func<HttpContext, bool> AnonymousLoopbackPolicy => IsAnonymousLoopbackRequest;
+
+    private static bool IsAnonymousLoopbackRequest(HttpContext ctx)
+    {
+        if (!IsLoopbackRequest(ctx)) return false;
+        var addresses = ctx.RequestServices.GetService<IServer>()?
+            .Features.Get<IServerAddressesFeature>()?.Addresses;
+        return addresses is { Count: > 0 } && addresses.All(IsLoopbackUrl);
+    }
+
+    private static bool IsLoopbackUrl(string address)
+    {
+        if (!Uri.TryCreate(address, UriKind.Absolute, out var uri)) return false;
+        if (uri.Host.Equals("localhost", StringComparison.OrdinalIgnoreCase)) return true;
+        var host = uri.Host.Trim('[', ']');
+        return System.Net.IPAddress.TryParse(host, out var ip)
+            && System.Net.IPAddress.IsLoopback(ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip);
+    }
 }
 
 public static class AutoOrgVisualizerHost
