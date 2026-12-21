@@ -13,7 +13,7 @@ deployment = "us.amazon.nova-pro-v1:0"
 [models.tiers."deepseek-scanner"]
 provider = "bedrock"
 protocol = "converse"
-deployment = "us.deepseek.r1-v1:0"
+deployment = "us.amazon.nova-pro-v1:0"
 
 [models.tiers."collator-llm"]
 provider = "bedrock"
