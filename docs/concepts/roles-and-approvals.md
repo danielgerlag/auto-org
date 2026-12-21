@@ -60,7 +60,7 @@ actor ReleaseGateActor[ticket_id: Id] {
 }
 ```
 
-If a new patch arrives while approval is pending, the actor's `build_hash` changes and any stale approval for the older hash is rejected. Effect contracts in `verify` prove that `DeployApi.deploy_release` never fires without a matching `approved_by(TechLead)` record.
+The `for` clause binds the approval to the evaluated operation and every argument, including the build hash. The response cannot authorize a deployment with a different patch, and effect contracts in `verify` can prove that `DeployApi.deploy_release` never fires without a matching `approved_by(TechLead)` record.
 
 ## Deferred approval inboxes
 
