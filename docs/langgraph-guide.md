@@ -342,3 +342,34 @@ python -m autoorg.visualizer dist/org.orgir.json \
 ```
 
 To aggregate multiple Python SDK apps, .NET SDK apps, or `aorg-server` hosts in a single read-only Fleet view, run `aorg ui --connect http://127.0.0.1:5179 --connect http://127.0.0.1:8080`.
+
+---
+
+## 10. Run custom tools inside a portable sandbox
+
+When `[sandboxes]` is configured in `bindings/aorg.<env>.toml` (`local_dir`, `docker`, `k8s_agent_sandbox`, `aca_sandbox`, `e2b`, or `daytona`), `engine.sandboxes` exposes the sandbox manager to your Python tool functions:
+
+```python
+if engine.sandboxes is not None:
+    profiles = engine.sandboxes.cfg.get("profiles") or {}
+    profile_name = "builder"
+    profile_cfg = profiles[profile_name]
+
+    # Inside your tool handler(op, ctx, args):
+    sandbox, _, _, _ = engine.sandboxes.acquire(
+        "GitWorkspace", ctx["correlation_id"], profile_name, profile_cfg
+    )
+    res = sandbox.exec("pytest -q", working_directory="/workspace/repo")
+```
+
+For declarative `backend = "cli"` tools, set `sandbox_profile = "<name>"` in `[tools.<Name>]` so the runtime routes calls into the sandbox automatically. See [Portable Agent Sandboxes](/sandboxes) for egress rules and zero-secret credential injection.
+
+### Custom thread compaction
+
+To override declarative `[threads.compaction]` (`prune_tools`, `sliding_window`, `summarize`, `max_tool_result_chars`), pass `compactor=...` when constructing `AutoOrgLangGraphEngine`.
+
+---
+
+## Full API Reference
+
+See the auto-generated [Python SDK API Reference](/api/) for every public class and function in [`autoorg-core`](/api/python/autoorg-core) and [`autoorg-langgraph`](/api/python/autoorg-langgraph).

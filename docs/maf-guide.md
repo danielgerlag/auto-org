@@ -470,3 +470,44 @@ MissionHost.Map(
 ```
 
 To compare multiple custom SDK services or `aorg-server` instances in one read-only Fleet view, run `aorg ui --connect http://127.0.0.1:5179 --connect http://127.0.0.1:8080`.
+
+---
+
+## 9. Run custom tools inside a portable sandbox
+
+When `[sandboxes]` is configured in `bindings/aorg.<env>.toml` (`local_dir`, `docker`, `k8s_agent_sandbox`, `aca_sandbox`, `e2b`, or `daytona`), register the provider before booting the engine and acquire a per-correlation sandbox from `engine.Sandboxes`:
+
+```csharp
+using AutoOrg.Sandbox.Docker;
+
+// Register optional sandbox providers once at startup
+DockerSandboxProviders.Register();
+
+await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, tools, roleTaskHandler);
+
+if (engine.Sandboxes is not null)
+{
+    var profile = config.ResolveSandboxProfile("BugFixerAgent")
+        ?? engine.Sandboxes.Binding.ProfileMap.Values.First();
+
+    // Inside your I*Tool adapter:
+    var acq = await engine.Sandboxes.AcquireAsync("GitWorkspace", ctx.CorrelationId, profile, ct);
+    var res = await acq.Sandbox.ExecAsync(new SandboxExecRequest("dotnet test", WorkingDirectory: "/workspace/repo"), ct);
+}
+```
+
+For declarative `backend = "cli"` tools, set `sandbox_profile = "<name>"` directly in `[tools.<Name>]` so `CliToolAdapter` runs inside the sandbox automatically without custom C# code. See [Portable Agent Sandboxes](/sandboxes) for egress allowlists and zero-secret credential injection.
+
+### Custom thread compaction
+
+For domain-specific context pruning beyond declarative `[threads.compaction]` (`prune_tools`, `sliding_window`, `summarize`, `max_tool_result_chars`), attach an `IThreadCompactor` directly on the engine:
+
+```csharp
+engine.ThreadCompactor = new MyDomainCompactor();
+```
+
+---
+
+## Full API Reference
+
+See the auto-generated [.NET SDK API Reference](/api/) for every public class, interface, and method across [`AutoOrg.Core`](/api/dotnet/autoorg-core), [`AutoOrg.Runtime`](/api/dotnet/autoorg-runtime), [`AutoOrg.Runtime.Maf`](/api/dotnet/autoorg-runtime-maf), and the provider/Orleans packages.
