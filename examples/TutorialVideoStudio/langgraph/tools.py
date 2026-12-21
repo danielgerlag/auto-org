@@ -74,11 +74,14 @@ def build_video_studio_tools(
             prev_b, prev_v, prev_sv = os.environ.get("TTS_BACKEND"), os.environ.get("FOUNDRY_TTS_VOICE"), os.environ.get("MACOS_SAY_VOICE")
             try:
                 if vo:
-                    if vo[0]:
+                    backend = vo[0].strip().lower().replace("-", "_")
+                    if backend:
                         os.environ["TTS_BACKEND"] = vo[0]
                     if vo[1]:
-                        os.environ["FOUNDRY_TTS_VOICE"] = vo[1]
-                        os.environ["MACOS_SAY_VOICE"] = vo[1]
+                        if backend in ("", "auto", "foundry"):
+                            os.environ["FOUNDRY_TTS_VOICE"] = vo[1]
+                        elif backend in ("macos_say", "say"):
+                            os.environ["MACOS_SAY_VOICE"] = vo[1]
                 res = json.dumps(studio_media.render_voiceover(wdir, sid, str(args["narration_text"])))
                 emit(cid, f"Voiceover ready for {sid} — preparing visuals…")
                 return res

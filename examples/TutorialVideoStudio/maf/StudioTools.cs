@@ -52,8 +52,11 @@ public sealed class StudioWorkspaceManager(string repoRoot, string exampleDir)
             if (!string.IsNullOrWhiteSpace(vo.Backend)) psi.Environment["TTS_BACKEND"] = vo.Backend;
             if (!string.IsNullOrWhiteSpace(vo.Voice))
             {
-                psi.Environment["FOUNDRY_TTS_VOICE"] = vo.Voice;
-                psi.Environment["MACOS_SAY_VOICE"] = vo.Voice;
+                var backend = vo.Backend.Trim().ToLowerInvariant().Replace('-', '_');
+                if (backend is "" or "auto" or "foundry")
+                    psi.Environment["FOUNDRY_TTS_VOICE"] = vo.Voice;
+                else if (backend is "macos_say" or "say")
+                    psi.Environment["MACOS_SAY_VOICE"] = vo.Voice;
             }
         }
         psi.ArgumentList.Add(RecorderScript);

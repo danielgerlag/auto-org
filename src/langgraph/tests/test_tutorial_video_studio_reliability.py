@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 from urllib.error import HTTPError
@@ -156,3 +157,29 @@ def test_script_agent_protocol_prevents_bedrock_tool_batches():
     assert "at most one tool in each assistant turn" in agent["directive"]
     assert "exact persisted script_hash" in agent["directive"]
     assert "On ScriptReply, call StudioWorkspace_read_research first" in agent["directive"]
+
+
+def test_foundry_voice_override_does_not_leak_into_macos_fallback(monkeypatch, tmp_path):
+    tools_path = EXAMPLE / "langgraph" / "tools.py"
+    spec = importlib.util.spec_from_file_location("tutorial_video_studio_voice_tools", tools_path)
+    assert spec and spec.loader
+    tools = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tools)
+    registry = tools.build_video_studio_tools(tmp_path, {"project-1": ("foundry", "nova")})
+    monkeypatch.delenv("MACOS_SAY_VOICE", raising=False)
+    captured = {}
+
+    def render(_work_dir, _scene_id, _text):
+        captured["foundry_voice"] = os.environ.get("FOUNDRY_TTS_VOICE")
+        captured["macos_voice"] = os.environ.get("MACOS_SAY_VOICE")
+        return {"backend": "macos_say", "voice": "Samantha"}
+
+    monkeypatch.setattr(tools.studio_media, "render_voiceover", render)
+
+    registry["StudioWorkspace"](
+        "render_voiceover",
+        {"correlation_id": "project-1"},
+        {"scene_id": "scene_1", "narration_text": "Hello"},
+    )
+
+    assert captured == {"foundry_voice": "nova", "macos_voice": None}
