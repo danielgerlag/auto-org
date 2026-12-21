@@ -12,6 +12,15 @@ An `actor` is a deterministic state machine that owns state and enforces organiz
 Every actor is keyed by an entity ID such as `ticket_id`, `order_id`, or `scan_id`:
 
 ```aorg
+msg DraftResolution(ticket_id: Id, refund_usd: Int)
+role Manager sla 4h timeout expire
+approval ApproveRefund(ticket_id: Id, amount_usd: Int) {
+  prompt "Approve this refund?"
+}
+irreversible tool PaymentApi {
+  issue_refund(ticket_id: Id, amount_usd: Int) -> Str
+}
+
 actor RefundGateActor[ticket_id: Id] {
   state {
     paid = false

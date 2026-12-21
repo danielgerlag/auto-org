@@ -13,7 +13,7 @@ A `role` declares who can approve or receive escalations, plus how long the syst
 
 ```aorg
 role Manager sla 4h timeout expire
-role TechLead sla 8h timeout escalate
+role TechLead sla 8h timeout escalate(Manager)
 ```
 
 Because timeouts are part of the specification, the model checker explores both the approved path, the declined path, and the expired path.
@@ -23,17 +23,24 @@ Because timeouts are part of the specification, the model checker explores both 
 An `approval` defines the structured decision prompt shown to a human approver. Actors issue it with `assign` and can bind the grant to an exact artifact hash (`on_hash`) or exact irreversible tool call (`for Tool.op(...)`):
 
 ```aorg
+msg ReleaseCandidate(ticket_id: Id, build_hash: Hash, feature_name: Str)
+role TechLead sla 8h timeout expire
 approval ApproveRelease(ticket_id: Id, build_hash: Hash) {
   prompt "Deploy the tested build to production"
 }
+irreversible tool DeployApi {
+  deploy_release(ticket_id: Id, feature_name: Str, build_hash: Hash) -> Str
+}
 
-// Inside ReleaseGateActor:
-assign ApproveRelease(ticket_id, rc.build_hash) -> TechLead
-  on_hash rc.build_hash
-  for DeployApi.deploy_release(ticket_id, feature_name, rc.build_hash)
+actor ReleaseGateActor[ticket_id: Id] {
+  on rc: ReleaseCandidate from ReleaseAgent {
+    assign ApproveRelease(ticket_id, rc.build_hash) -> TechLead
+      for DeployApi.deploy_release(ticket_id, rc.feature_name, rc.build_hash)
+  }
+}
 ```
 
-If a new patch arrives while approval is pending, the actor's `build_hash` changes and any stale approval for the older hash is rejected. Effect contracts in `verify` prove that `DeployApi.deploy_release` never fires without a matching `approved_by(TechLead)` record.
+The `for` clause binds the approval to the evaluated operation and every argument, including the build hash. The response cannot authorize a deployment with a different patch, and effect contracts in `verify` can prove that `DeployApi.deploy_release` never fires without a matching `approved_by(TechLead)` record.
 
 ## Deferred approval inboxes
 
