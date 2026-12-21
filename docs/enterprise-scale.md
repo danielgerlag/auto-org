@@ -119,7 +119,7 @@ migrate from "1.0.0" {
 
 - **Static checks (`AORG025`).** Verifies that every referenced actor and target field exists, rejects duplicate target operations, and prevents dropping fields still present in the new schema.
 - **Upgrade classification (`aorg diff`).** Running `aorg diff order-flow.aorg order-flow-v2.aorg` reports `MIGRATION_SAFE` when `contract_sha256` is unchanged and a matching `migrate from "<old_version>"` plan covers the schema evolution.
-- **Two runtime upgrade policies across MAF (.NET), Orleans, and LangGraph (Python):**
+- **Two runtime upgrade policies across `.NET` (MAF, including Orleans actor grains) and `Python` (LangGraph):**
   - **`MigrateInPlace` (`"migrate_in_place"`):** Atomically transforms every live actor instance via `StateMigrator` (applying `map`, `init`, `drop`, and preserving envelope deduplication and stashed envelopes), persists the migrated state to the configured actor store, and swaps kernels.
   - **`DrainInFlight` (`"drain_in_flight"`):** Pins already-active actor keys onto the previous kernel so in-flight workflows finish cleanly on v1 while all new keys start immediately on v2.
 

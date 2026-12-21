@@ -96,7 +96,7 @@ Refunds over $1,000 require `FinanceLead` approval. Toggle the bug below to see 
   </a>
   <a class="home-feature-card" href="/runtimes">
     <h3>3. Run anywhere</h3>
-    <p>Deploy the same sealed <code>OrgBundle</code> on <code>aorg-server</code> (with Mission Control), <code>.NET 10</code> MAF/Orleans, or <code>Python 3.12</code> LangGraph/Deep Agents across Foundry, Bedrock, Vertex AI, Copilot, and OpenRouter.</p>
+    <p>Deploy the same sealed <code>OrgBundle</code> on <code>aorg-server</code> (with Mission Control), <code>.NET 10</code> MAF (with optional Orleans), or <code>Python 3.12</code> LangGraph (with optional Deep Agents) across Foundry, Bedrock, Vertex AI, Copilot, and OpenRouter.</p>
     <span class="home-feature-link">Runtimes & providers →</span>
   </a>
 </div>

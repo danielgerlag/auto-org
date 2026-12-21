@@ -1,6 +1,6 @@
 ---
 title: Persistence & Crash Recovery
-description: How actor state, two-phase outboxes, agent threads, and organizational memory persist across MAF, Orleans, and LangGraph.
+description: How actor state, two-phase outboxes, agent threads, and organizational memory persist across .NET (MAF standalone and MAF + Orleans) and Python (LangGraph).
 ---
 
 # Persistence and crash recovery
@@ -73,7 +73,7 @@ Every deterministic actor runs inside the pure Sans-I/O kernel (`OrgStepKernel` 
 
 Each turn appends an immutable, identified batch to the actor's `pending_batches` in the same atomic write as the complete state. Later turns, stashed-input saves, and state upgrades preserve older undelivered batches. Batch creation time, correlation, emitted envelope IDs, and approval context do not change when newer state is saved. Unstashed envelopes are recorded for replay in the same commit that removes them from the stash.
 
-MAF, Orleans, and Python apply the same payload validation to `stash_until` replays as to new messages. An invalid payload, such as an `Int` outside the signed 32-bit range, fails validation before the replay handler runs. A failed replay is not acknowledged as delivered.
+.NET (both standalone MAF and MAF + Orleans) and Python apply the same payload validation to `stash_until` replays as to new messages. An invalid payload, such as an `Int` outside the signed 32-bit range, fails validation before the replay handler runs. A failed replay is not acknowledged as delivered.
 
 Recovery is **at least once**, not exactly once. It reuses recorded envelope IDs and the kernel's existing tool `IdempotencyKey`; receiving actors deduplicate processed input IDs. An external tool without effective idempotency, ordinary memory appends, or a nonpersistent human approval handler can observe retries. Merely enqueueing work in process memory is not durable delivery.
 

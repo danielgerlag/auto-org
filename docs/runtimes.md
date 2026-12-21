@@ -1,84 +1,120 @@
 ---
-title: Foundry, Orleans & LangGraph Runtimes
-description: Running verified OrgBundles natively on .NET 10 (Foundry + Orleans) and Python 3.12 (LangGraph).
+title: Runtimes & Providers Overview
+description: Run a verified OrgBundle on aorg-server, .NET 10 (MAF and Orleans), or Python 3.12 (LangGraph and Deep Agents) across Foundry, Bedrock, Vertex AI, OpenRouter, and GitHub Copilot.
 ---
 
-# Target runtimes and live visualizer
+# Runtimes and providers
 
-A single verified `OrgBundle` (`*.orgir.json`) and a declarative `bindings/aorg.<env>.toml` file run natively on both .NET and Python with no rewritten org logic.
-
-Building a new execution target such as Google ADK, Temporal, or TypeScript Durable Objects? Reuse the zero-framework core packages (`AutoOrg.Core` + `AutoOrg.Runtime` in .NET, or `autoorg-core` in Python) and follow the normative [Runtime target implementation specification](/runtime-target-spec) and its 9-point certification checklist.
+Compile and verify a `.aorg` spec once into an `OrgBundle` (`*.orgir.json`). Put environment config (models, storage, tools, sandboxes) in `bindings/aorg.<env>.toml`. The same bundle runs on `aorg-server`, `.NET 10`, or `Python 3.12` without rewriting org logic or generating orchestration code.
 
 ---
 
-## Target 1: .NET 10 with Microsoft Agent Framework, Foundry, and Orleans
+## Choose a runtime
 
-### 1. Microsoft Agent Framework, Foundry, and GitHub Copilot SDK (`AutoOrg.Runtime.Foundry`)
+| Runtime | Host code | Actors, clustering & state | Human gates & timers | When to use |
+| :--- | :--- | :--- | :--- | :--- |
+| **[`aorg-server`](/server)** | None (declarative `http`, `mcp`, `cli` tools; HTTP or WASM `extern`) | Built on the `.NET 10` MAF runtime; single node, Rendezvous (`OrgClusterRouter`), or Orleans (`--cluster orleans`); multi-org API (`--mode api`) | Built-in Approval Inbox, webhooks, durable reminders, or Orleans `IRemindable` | Tools are HTTP, MCP, or CLI services and you do not need custom host code |
+| **[`.NET 10` SDK (MAF)](/maf-guide)** (`AutoOrg.Runtime.Maf`) | C# adapters + compile-time contracts (`AutoOrg.Contracts.Generator`) | Embedded `OrgFabricEngine`; single node, Rendezvous (`OrgClusterRouter` + Postgres), or optional [Microsoft Orleans](/sdk/dotnet-hosting#option-b-microsoft-orleans-autoorg-runtime-orleans) virtual grains (`AutoOrg.Runtime.Orleans`) | `IRoleTaskHandler` + `ReminderScheduler` (`postgres`, `azure_table`, `cosmos`), or Orleans `IRemindable` | ASP.NET Core or worker apps with native .NET SDKs, SQL, or custom `AIAgent` code |
+| **[`Python 3.12` SDK (LangGraph)](/langgraph-guide)** (`autoorg-langgraph`) | Python callables + optional `contracts.py` | Embedded `AutoOrgLangGraphEngine`; single node or multi-pod via `OrgClusterRouter` + Postgres (`pg_advisory_lock`) | LangGraph `interrupt()` / `Command(resume=...)` via `[checkpointer]` (`sqlite`, `postgres`) + `ReminderScheduler` | Python services, FastAPI apps, and LangChain Deep Agents (`provider = "deepagents"`) |
 
-Both .NET and LangGraph accept a Foundry resource key. Set `FOUNDRY_API_KEY` and `FOUNDRY_ENDPOINT` together in the process environment. A binding that uses the environment key must point to that same endpoint. For trusted local binding files, `[foundry].api_key` takes precedence and is paired with `[foundry].endpoint`. To load this pair from a local, gitignored `.env` file, reference it in the binding:
+`.NET` and `Python` runtimes use the same schemas for actor records, reminders, threads, memory, sandbox leases, and the durable ingress inbox across `json_dir`, `postgres`, `azure_table`, and `cosmos`, so mixed-language nodes can share one database.
 
-```toml
-[foundry]
-endpoint = "${FOUNDRY_ENDPOINT}"
-api_key = "${FOUNDRY_API_KEY}"
+---
+
+## Shared runtime behavior
+
+Every runtime executes actors through the same Sans-I/O `OrgStepKernel` and passes the conformance suite from `aorg conformance`:
+
+- **Bundle verification and hot-swap:** Checks `contractSha256`, `lawSha256`, and `ProofPolicy` (`unsafe_unverified`, `dev_bfs`, or signed DSSE/in-toto `strict_formal`) on boot and hot-swap. Law-only changes swap live without dropping state; compatible schema changes run `migrate from` ([Certificates & Trust](/verification/certificates-and-trust)).
+- **Deterministic actor turns:** Enforces routing ACLs, envelope dedup, `stash_until`, `extern ... ensures` rollback, `stateless` and `reentrant` actors, ephemeral timers, and durable reminders.
+- **Two-phase outbox and durable inbox:** Commits actor state and pending outbox batches before calling irreversible tools (stamped with deterministic `IdempotencyKey`s) or sending emits, with startup and stale-batch recovery. HTTP hosts admit requests through a durable inbox (`202` + `receiptId`, optional `Prefer: wait=N`) ([Persistence & Recovery](/persistence)).
+- **Agent jails and budgets:** Enforces `.aorg` tool allow-lists, static `policy` bans, typed `emit_*` routes, pinned correlation keys, and `turns`, `tokens`, and USD limits outside the prompt.
+- **Scoped memory and sandboxes:** Routes shared, private, and quarantined memory through `ScopedMemoryBroker` ([Memory & Bindings](/memory)) and persists thread-keyed `/workspace` sandboxes across restarts and node moves ([Portable Agent Sandboxes](/sandboxes)).
+- **Observability and replay:** Records flight logs and OpenTelemetry traces/metrics for judge calls, actor turns, agent runs, and outbox calls ([OpenTelemetry & Replay](/observability)).
+
+---
+
+## Execution targets
+
+### 1. No-code server (`aorg-server`)
+
+`aorg-server` (`src/maf/AutoOrg.Server`) is a standalone binary, `.NET` global tool, and container image. Run a `.aorg` file (`--spec`, with `--watch` for live re-verification and hot-swap) or a sealed bundle (`--bundle`):
+
+```bash
+aorg-server --spec org.aorg --bindings bindings/aorg.dev.toml --port 8080 --ui --watch
 ```
 
-If no key is set, the runtimes use `DefaultAzureCredential` as before. Key authentication requires HTTPS (except for loopback IPs in local tests) and local authentication enabled on the Foundry resource. Don't commit resource keys to binding files; prefer managed identity for production.
+It includes declarative `http`, `mcp`, and `cli` tools, HTTP and WebAssembly `extern` functions, all five model providers, persistence backends, HMAC ingress/egress, an optional `[mcp_server]` gateway, Rendezvous or Orleans clustering (`--cluster`), and multi-org management (`--mode api`).
 
-The .NET control plane rejects `[foundry].api_key` and references to `FOUNDRY_API_KEY` in uploaded org bindings. Configure both environment variables on the server instead, and set each Foundry org's endpoint to match the server endpoint.
+See [No-Code Server](/server), [Server Tutorial](/server-tutorial), and deployment guides for [Azure](/deploy-azure), [AWS](/deploy-aws), [Google Cloud](/deploy-gcp), and [Kubernetes](/deploy-kubernetes).
 
-- **Multi-protocol and multi-harness support.** Binds `/openai/v1/responses` (`GetResponsesClient().AsAIAgent(...)`), `/openai/v1/chat/completions` (`ChatClientAgent`), Amazon Bedrock Converse (`provider = "bedrock"`), OpenRouter (`provider = "openrouter"`), Google Vertex AI Gemini (`provider = "vertex"`), and the GitHub Copilot SDK (`provider = "copilot_sdk"` via `Microsoft.Agents.AI.GitHub.Copilot`) per model tier in `bindings/aorg.<env>.toml`. Switching tiers or harnesses requires no `.aorg` edits. See [Amazon Bedrock](/bedrock), [OpenRouter](/openrouter), and [Google Vertex AI](/vertex).
-- **Hard harness ceilings and capability jailing.** Wraps Foundry, Bedrock, OpenRouter, and Vertex AI clients in `OrgHarnessEnforcingChatClient` (enforcing `turns` and `tokens`) and jails Copilot SDK sessions via `AvailableTools`, fail-closed `OnPermissionRequest`, and `OnPreToolUse` `turns` checks.
-- **System-1 judges.** `FoundryJudgeDriver` supports single-pass `Microsoft-Decision-1.1` (`mode = "native_decisions"`) and single-digit calibrated `logprobs` (`mode = "calibrated_logprobs"`). `BedrockJudgeDriver` (`provider = "bedrock"`, `mode = "constrained_token"`) reads one digit from Converse. `OpenRouterJudgeDriver` (`provider = "openrouter"`) uses calibrated `top_logprobs` with automatic single-digit fallback for routed models that omit logprobs. `VertexJudgeDriver` (`provider = "vertex"`, `mode = "constrained_token"`) reads one digit from Gemini with thinking turned off.
-- **Plane 2 Roslyn bridge.** Implement the compiler-projected `I*Tool` interface and register it with `TypedContractBridge.AdaptTool<IPaymentApiTool>(impl)`.
-- **Durable actor state and outbox recovery.** Bind `[actors] backend = "json_dir"` (or pass a custom `IActorStateStore`) and call `RecoverPendingOutboxesAsync()` on boot. See [Persistence and crash recovery](/persistence) for the full comparison across MAF, Orleans, and LangGraph.
+### 2. `.NET 10` SDK (`AutoOrg.Runtime.Maf`)
 
-### 2. Generic Microsoft Orleans virtual grain (`AutoOrg.Runtime.Orleans`)
+- **Core and MAF host:** Reference `AutoOrg.Core`, `AutoOrg.Runtime`, and `AutoOrg.Runtime.Maf` (`OrgFabricEngine`). Add `AutoOrg.Contracts.Generator` to generate Plane 2 C# message DTOs and typed `I*Tool` interfaces (`TypedContractBridge.AdaptTool<T>`).
+- **Model provider packages:** Add only the providers you bind: `AutoOrg.Runtime.Foundry`, `AutoOrg.Runtime.Bedrock`, `AutoOrg.Runtime.Vertex`, `AutoOrg.Runtime.OpenRouter`, or `AutoOrg.Runtime.GitHubCopilot`.
+- **Optional Orleans actor hosting (`AutoOrg.Runtime.Orleans`):** Orleans is not a separate runtime. It plugs into `.NET 10` (both custom MAF hosts and `aorg-server --cluster orleans`) to host deterministic actors, role-task gates, inbox lanes, and reminders as Orleans grains while MAF still runs agents, judges, tools, and memory. One domain-agnostic grain (`OrgActorGrain : Grain, IOrgActorGrain, IRemindable`) hosts every actor keyed by `"{ActorName}::{EntityKey}"`, commits state and pending outbox together via `WriteStateAsync()`, and maps `sla` timeouts and `reminder` schedules to Orleans Reminders.
 
-Instead of generating a grain class per `.aorg` actor, one domain-agnostic grain (`OrgActorGrain : Grain, IOrgActorGrain, IRemindable`) hosts every actor keyed by `"{ActorName}::{EntityKey}"`:
+See [.NET SDK (MAF)](/maf-guide), [Hosting, Orleans & Mission Control](/sdk/dotnet-hosting), [Sandboxes & Custom Plugins](/sdk/dotnet-extensibility), and [.NET API Reference](/api/).
 
-- Persists `FieldsJson`, `ProcessedEnvelopeIds`, and `PendingOutbox` together in a single `WriteStateAsync()` grain-storage commit before flushing external outbox effects.
-- Survives crashes between state commit and outbox flush by replaying pending irreversible tool calls with their deterministic `IdempotencyKey`.
-- Registers Orleans Reminders for role SLAs (`timeout expire` or `timeout escalate(BackupRole)`).
+### 3. `Python 3.12` SDK (LangGraph and Deep Agents)
 
----
+`autoorg-langgraph` builds on `autoorg-core` and loads `.NET`-compiled `*.orgir.json` bundles directly. Python never parses `.aorg` syntax, and production Python hosts do not need `.NET` installed.
 
-## Target 2: Python 3.12 with LangGraph (`src/langgraph`)
+It wires `PythonOrgStepKernel`, an outer LangGraph `StateGraph` (`dispatch` and `human_gate` using native `interrupt()` / `Command(resume=...)` over `[checkpointer]`), `LangGraphAgentRunner`, `RoutingJudgeDriver`, `ScopedMemoryBroker`, and `OrgHttpIngressServer`. For multi-pod scaling, combine `OrgClusterRouter`, `PostgresActorStateStore`, and `recover_stale_distributed_outboxes(...)`.
 
-`autoorg-langgraph` loads the .NET-exported `OrgBundle` JSON directly, with no Python `.aorg` parser required. If you used the former embedded graph API, replace `graph.invoke()` with `engine.submit_external()` and `Command(resume=...)` with `engine.resume_role_task()`. The engine owns the queue and checkpoints; callers no longer pass actor state or processed IDs.
+See [Python SDK (LangGraph)](/langgraph-guide), [Deep Agents, Clustering & Mission Control](/sdk/python-hosting), [Sandboxes & Custom Plugins](/sdk/python-extensibility), and [Python API Reference](/api/).
 
-```python
-from autoorg import AutoOrgLangGraphEngine
+### 4. Custom runtime targets
 
-with AutoOrgLangGraphEngine.from_files(
-    bundle_path="langgraph/desk.orgir.json",
-    bindings_path="bindings/aorg.dev.toml",
-    tools={"PaymentApi": payment_api_tool},
-) as engine:
-    result = engine.submit_external(
-        "T-250", "Customer", "RefundGateActor", "CustomerTicket",
-        {"ticket_id": "T-250", "body": "Please refund $250"},
-    )
-    if "__interrupt__" in result:
-        # Obtain the decision from an authenticated, authorized manager.
-        request, = engine.pending_role_task_requests("T-250")
-        decision = ask_manager(request)
-        engine.resume_role_task("T-250", decision, match={"task_id": request["task_id"]})
-    print(engine.get_external_outputs("T-250"))
-```
-
-- **Memory quarantine.** `engine.memory` uses `ScopedMemoryBroker` to keep proposals separate from canonical reads until curated.
-- **Pinned correlation keys.** The agent runner fills an omitted outbound `Id` from the same-named inbound field. A conflicting value is rejected back to the model and logged as `AGENT_EMIT_REJECTED`. Pass `pin_agent_correlation_keys=False` to the engine constructor to opt out.
-- **GitHub Copilot models.** Use `provider = "github_copilot"` for Claude or GPT models through your Copilot account. See [setup instructions](/copilot).
-- **Declarative Deep Agents (`provider = "deepagents"`).** Install `autoorg-langgraph[deepagents]` and set `provider = "deepagents"` on any model tier in `bindings/aorg.<env>.toml`. The runtime executes that agent on `create_deep_agent(...)` with `.aorg` tool filtering (`AgentMiddleware`), an ephemeral `StateBackend`, and hard `turns`/`tokens` ceilings, without changing the `.aorg` file. Set `backend_provider = "bedrock"`, `backend_provider = "openrouter"`, or `backend_provider = "vertex"` to run that harness on Bedrock Converse, OpenRouter, or Vertex AI Gemini instead of Foundry.
-- **Actor isolation.** The engine serializes turns by actor name and entity key, so a singleton shares state across correlations. See the [LangGraph guide](/langgraph-guide) for distributed deployments and adapter examples.
+To run `.orgir.json` bundles on another host (Google ADK, Temporal, Cloudflare Durable Objects, Rust, Go), reuse `AutoOrg.Core` + `AutoOrg.Runtime` in `.NET` or `autoorg-core` in Python and follow the [Runtime Target Implementation Specification](/runtime-target-spec) and its 9-point certification checklist.
 
 ---
 
-## Real-time interactive network visualizer (`AutoOrg.Visualizer`)
+## Model providers and agent harnesses
 
-Launch the visualizer for any `.aorg` file with `aorg viz <spec.aorg> [--bindings <file>] [--mock-tools]`:
+Model deployments, protocols, System-1 judge drivers, and agent harnesses are configured per tier in `bindings/aorg.<env>.toml`. You can mix providers in one org (for example, `Decision-1.1` on Foundry for judges with Claude on Bedrock or Gemini on Vertex AI for agents) and switch providers without changing `contractSha256` or `lawSha256`. Unmatched tier names fall back in order: exact name, `"*"`, `"default"`, then `"default-llm"` (or `"default-judge"`).
 
-- **Auto-derived SVG network.** Renders lanes for `World`, `Judges & Decisions`, `Deterministic Actors`, `AI Agents`, and `Roles · Tools · Memory` with drag, pan, and zoom.
-- **Live SSE telemetry (`GET /api/stream`).** Animates message, tool, and memory events as they happen, tracks per-agent thinking timers, and lets you inspect keyed actor states and quarantined memory proposals.
-- **In-browser human governance.** Pauses on `role` gates (`Manager`, `TechLead`), shows the pinned artifact hash, and lets you approve or reject to resume execution.
+### Model providers
+
+| Provider (`provider =`) | Protocols | System-1 judge modes | Semantic embeddings | `.NET` package | `Python` install | Guide |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **`foundry`** *(default)* | `chat_completions`, `responses` | `native_decisions` (`Decision-1.1`), `calibrated_logprobs` | Yes (`foundry_embeddings`) | `AutoOrg.Runtime.Foundry` | `autoorg-langgraph` | [Microsoft Foundry](/foundry) |
+| **`bedrock`** | `converse` | `constrained_token` | Pair with another backend | `AutoOrg.Runtime.Bedrock` | `autoorg-langgraph[bedrock]` | [Amazon Bedrock](/bedrock) |
+| **`vertex`** | `generate_content` | `constrained_token` | Yes (`gemini-embedding-2`) | `AutoOrg.Runtime.Vertex` | `autoorg-langgraph[vertex]` | [Google Vertex AI](/vertex) |
+| **`openrouter`** | `chat_completions` | `calibrated_logprobs` *(single-digit fallback)*, `constrained_token` | Yes | `AutoOrg.Runtime.OpenRouter` | `autoorg-langgraph` | [OpenRouter](/openrouter) |
+| **`github_copilot`** | `chat_completions`, `responses` | Pair with another provider | Pair with another provider | `AutoOrg.Runtime.GitHubCopilot` | `autoorg-langgraph` | [GitHub Copilot](/copilot) |
+
+### Agent harnesses
+
+| Harness | Runtime | Selection | Enforcement |
+| :--- | :--- | :--- | :--- |
+| **Native MAF loop** | `.NET` / `aorg-server` | Default for `foundry`, `bedrock`, `vertex`, `openrouter`, `github_copilot` | `OrgHarnessEnforcingChatClient` enforces `turns`, `tokens`, tool allow-lists, and typed `emit_*` routes |
+| **GitHub Copilot SDK** | `.NET` / `aorg-server` | `provider = "copilot_sdk"` (Copilot auth or BYOK via `backend_provider = "foundry"`) | Jails sessions with `AvailableTools`, fail-closed `OnPermissionRequest`, and `OnPreToolUse` `turns` checks ([setup](/sdk/dotnet-hosting#use-the-github-copilot-sdk-provider-copilot-sdk)) |
+| **Native LangGraph loop** | `Python` | Default for `foundry`, `bedrock`, `vertex`, `openrouter`, `github_copilot` | `LangGraphAgentRunner` enforces tool allow-lists, pinned correlation keys, and `turns`/`tokens` ceilings |
+| **LangChain Deep Agents** | `Python` | `provider = "deepagents"` + `backend_provider` (`foundry`, `bedrock`, `vertex`, `openrouter`, `github_copilot`, `anthropic`, `google_genai`) | `AgentMiddleware` filters visible and invoked tools, enforces `turns`/`tokens`, and isolates files in an ephemeral `StateBackend` ([setup](/sdk/python-hosting#_2-use-langchain-deep-agents-provider-deepagents)) |
+| **Custom imperative agent** | `.NET` SDK | `engine.RegisterExternalAgent("AgentName", shell => ...)` | Uses a custom `AIAgent` while keeping `.aorg`-bound `shell.BoundTools`, memory scopes, and ceilings ([example](/maf-guide#customize-a-single-agent-registerexternalagent)) |
+
+---
+
+## Mission Control
+
+The [Mission Control](/server#mission-control) web UI (`/mission`) runs on every host:
+
+- `aorg viz <spec.aorg> [--bindings <file>] [--mock-tools]` starts a local server directly from a `.aorg` file.
+- `aorg-server --ui` serves Mission Control alongside HTTP ingress and the multi-org control plane.
+- Custom SDK apps attach `AutoOrgVisualizerHost` / `MissionHost.Map` in `.NET` ([guide](/sdk/dotnet-hosting#_3-attach-mission-control-ui)) or `AutoOrgVisualizerServer` / `python -m autoorg.visualizer` in Python ([guide](/sdk/python-hosting#_4-attach-mission-control-ui)).
+- `aorg ui --connect <url1> --connect <url2>` combines `.NET`, `Python`, and `aorg-server` nodes in one read-only Fleet view.
+
+Mission Control covers:
+- **Map (`/api/stream` SSE):** Live topology across World, Judges & Decisions, Actors, Agents, and Roles/Tools/Memory with packet animation, agent timers, and correlation lookup (`Cmd+K` / `Ctrl+K`).
+- **Inbox:** Approve or reject hash-pinned `role` gates, inspect delivery exceptions, and promote or discard quarantined memory proposals.
+- **Flights, State, Sandboxes, What-if:** Inspect keyed actor state and live workspaces, replay flight logs on the map, compare assurance hashes, and run counterfactual replays against candidate `.aorg` law.
+
+---
+
+## Next steps
+
+- [No-Code Server (`aorg-server`)](/server)
+- [.NET SDK (MAF & Orleans)](/maf-guide) and [Python SDK (LangGraph)](/langgraph-guide)
+- [Deploying Custom SDK Apps](/deploy-sdk)
+- [Persistence & Recovery](/persistence), [Memory & Bindings](/memory), and [Portable Agent Sandboxes](/sandboxes)

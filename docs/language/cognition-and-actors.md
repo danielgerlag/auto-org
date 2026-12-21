@@ -237,7 +237,7 @@ In `on OrderSubmitted { amount: requested, risk }`, `requested` aliases the `amo
 
 - **Keyed actor**: `actor Name[field: Id] { ... }` creates one isolated state instance per distinct value of `field`. Inside handlers, `field` is automatically in scope alongside state fields.
 - **Singleton actor**: Omit `[...]` to run a single shared actor instance (`"__singleton__"`).
-- **Stateless worker actor (`stateless actor`)**: `stateless actor PriceNormalizer { ... }` declares a pure, horizontally parallel worker with zero persisted state (`AORG026` forbids `state {}`, `[field: Type]`, `stash_until`, and durable reminders). Maps to `[StatelessWorker]` in Microsoft Orleans and executes locally with zero locks or database writes in Foundry/`aorg-server` and LangGraph.
+- **Stateless worker actor (`stateless actor`)**: `stateless actor PriceNormalizer { ... }` declares a pure, horizontally parallel worker with zero persisted state (`AORG026` forbids `state {}`, `[field: Type]`, `stash_until`, and durable reminders). Maps to `[StatelessWorker]` when hosted on Microsoft Orleans and executes locally with zero locks or database writes in standalone MAF (`aorg-server` / `.NET` SDK) and LangGraph.
 - **Reentrant actor / handler (`reentrant actor` or `reentrant on ...`)**: Releases the per-actor lock while awaiting external pre-commit `call`/`judge`/`extern` effects so concurrent messages on the same key can interleave. Orleans uses `OrgReentrantActorGrain` for actor-wide reentrancy. Handler-only reentrancy keeps the existing grain identity and releases the lock only for the selected reentrant handler. `OrgModelChecker` explicitly models interleaving across suspension points so `aorg verify` catches reentrancy TOCTOU races automatically.
 
 ### Ephemeral timers (`timer`) vs durable reminders (`reminder`)
@@ -273,8 +273,8 @@ actor EscalationWatch[ticket_id: Id] {
 }
 ```
 
-- **Timers (`timer` / `cancel timer` / `on timer`)** are ephemeral in-memory callbacks (`RegisterGrainTimer` in Orleans, background task in Foundry/LangGraph). In `aorg verify`, active timers may fire **or be silently dropped** on crash/deactivation, so `temporal` liveness proofs cannot rely on ephemeral timers.
-- **Reminders (`reminder` / `cancel reminder` / `on reminder`)** are durable and survive crashes/restarts (`IRemindable` in Orleans, `PostgresReminderStore` with `FOR UPDATE SKIP LOCKED` in Foundry/`aorg-server`). In `aorg verify`, active reminders are never lost and fire with fairness so `temporal` (`eventually`) liveness proofs succeed.
+- **Timers (`timer` / `cancel timer` / `on timer`)** are ephemeral in-memory callbacks (`RegisterGrainTimer` on Orleans, in-process scheduler on standalone MAF and LangGraph). In `aorg verify`, active timers may fire **or be silently dropped** on crash/deactivation, so `temporal` liveness proofs cannot rely on ephemeral timers.
+- **Reminders (`reminder` / `cancel reminder` / `on reminder`)** are durable and survive crashes/restarts (`IRemindable` on Orleans, `ReminderStore` such as `PostgresReminderStore` with `FOR UPDATE SKIP LOCKED` on standalone MAF and LangGraph). In `aorg verify`, active reminders are never lost and fire with fairness so `temporal` (`eventually`) liveness proofs succeed.
 
 ### Message handler routing ACL (`on`)
 

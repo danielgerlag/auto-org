@@ -111,15 +111,15 @@ path = "../data/threads"
 
 ---
 
-## 2. Multi-node hosting: `OrgFabricEngine` vs. Microsoft Orleans
+## 2. Multi-node hosting: Rendezvous routing and Microsoft Orleans
 
-Every `.NET 10` host executes the same verified `.orgir.json` `OrgBundle` through the same pure `OrgStepKernel`. Choose the hosting model that matches your scale and timer requirements:
+Every `.NET 10` host runs the same verified `.orgir.json` `OrgBundle` through `OrgStepKernel`. For multi-node actor hosting, run `OrgFabricEngine` with `OrgClusterRouter` (Rendezvous) or pair MAF with Microsoft Orleans (`AutoOrg.Runtime.Orleans`) to host actors, role-task gates, and reminders as Orleans grains:
 
 | Hosting option | Deterministic actors | AI agents, judges & memory | State & clustering |
 | :--- | :--- | :--- | :--- |
 | **`OrgFabricEngine` (single-node)** | Local in-process (`in_memory` or `json_dir`) | Auto-wired (`Foundry`, Copilot SDK, `ScopedMemoryBroker`, budgets) | Single replica |
 | **`OrgFabricEngine` + `OrgClusterRouter`** | Routed by SHA-256 Rendezvous hash over Kubernetes Headless DNS | Auto-wired on calling pod (`[threads]` and `[memories.*]` in shared DB) | `PostgresActorStateStore` (`pg_advisory_lock` + `LoadOneAsync`) + 2s stale-outbox reaper |
-| **`AutoOrg.Runtime.Orleans` (`OrgActorGrain`)** | Native Orleans virtual grains (`{ActorName}::{EntityKey}`) + durable `IRemindable` SLA timers | Bridged via your `IOrleansEffectHost` implementation | Any Orleans persistence provider (`"AutoOrgStore"`) + Orleans clustering (Azure Table, Cosmos, ADO.NET) |
+| **MAF + `AutoOrg.Runtime.Orleans` (`OrgActorGrain`)** | Native Orleans virtual grains (`{ActorName}::{EntityKey}`) + durable `IRemindable` SLA timers | Bridged via your `IOrleansEffectHost` implementation (typically delegating to MAF / `OrgFabricEngine`) | Any Orleans persistence provider (`"AutoOrgStore"`) + Orleans clustering (Azure Table, Cosmos, ADO.NET) |
 
 ### Option A: Multi-node `OrgFabricEngine` with `OrgClusterRouter`
 

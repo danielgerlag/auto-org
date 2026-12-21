@@ -24,7 +24,7 @@ Every app below ships side-by-side `.NET 10` (`maf/`) and `Python 3.12` (`langgr
 
 > **Python setup:** Install `pip install --pre autoorg-langgraph` (or create a local clone venv with `cd src/langgraph && python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev,deepagents]" && source .venv/bin/activate && cd ../..`), then run any `python examples/...` command below.
 >
-> **Foundry apps:** Apps marked **Foundry** read `FOUNDRY_ENDPOINT` from `.env` (or your shell). Authenticate via `az login` or [configure a Foundry API key](./runtimes.md). Edit the deployment names in `bindings/aorg.dev.toml` to match your resource.
+> **Foundry apps:** Apps marked **Foundry** read `FOUNDRY_ENDPOINT` from `.env` (or your shell). Authenticate via `az login` or [configure a Foundry API key](/foundry#authentication). Edit the deployment names in `bindings/aorg.dev.toml` to match your resource.
 >
 > **Other providers:** The .NET and Python hosts both take the model provider from the bindings file. Ready-to-run Amazon Bedrock (`bindings/aorg.bedrock.toml`) and Google Vertex AI (`bindings/aorg.vertex.toml`) overlays ship with `SimpleSupportDesk`, `SecurityScanner`, and `GitHubSoftwareFactory`, and `MicroSaaSCompany` supports `--provider bedrock` and `--provider vertex`. See [Amazon Bedrock](/bedrock), [Google Vertex AI](/vertex), [OpenRouter](/openrouter), and [GitHub Copilot](/copilot).
 
