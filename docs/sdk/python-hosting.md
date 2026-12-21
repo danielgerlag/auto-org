@@ -137,7 +137,12 @@ server.start()
 from autoorg import AutoOrgVisualizerServer
 
 # Start Mission Control on a background thread alongside your app (for example, FastAPI/Uvicorn)
-viz = AutoOrgVisualizerServer(engine, host="127.0.0.1", port=5179)
+viz = AutoOrgVisualizerServer(
+    engine,
+    host="127.0.0.1",
+    port=5179,
+    allow_anonymous_local_development=True,
+)
 viz.start()
 # Open http://127.0.0.1:5179/mission
 
@@ -145,7 +150,9 @@ viz.start()
 viz.stop()
 ```
 
-You can also use it as a context manager (`with AutoOrgVisualizerServer(engine, port=5179) as viz: ...`) or launch it directly from a compiled bundle on the command line:
+The default is fail-closed. Configure `authorize_read`, `authorize_write`, and `authorize_admin`, or opt into anonymous local development explicitly as above; the anonymous exception requires both the listener and peer to be loopback.
+
+You can also use it as a context manager (`with AutoOrgVisualizerServer(engine, port=5179, allow_anonymous_local_development=True) as viz: ...`) or launch it directly from a compiled bundle on the command line:
 
 ```sh
 python -m autoorg.visualizer dist/org.orgir.json \

@@ -279,7 +279,9 @@ def test_python_visualizer_sandbox_mission_api(tmp_path: Path) -> None:
         sbx, _, _, _ = mgr.acquire("Coder", "py-t1", "dev", profile)
         sbx.write_file_text("page.html", "<script>alert(1)</script>")
 
-        with AutoOrgVisualizerServer(_FakeEngine(), port=0) as viz:
+        with AutoOrgVisualizerServer(
+            _FakeEngine(), port=0, allow_anonymous_local_development=True
+        ) as viz:
             with urlopen(f"{viz.base_url}/mission/discovery", timeout=10) as r:
                 disc = json.loads(r.read())
             assert "sandboxes" in disc["capabilities"]
@@ -434,7 +436,9 @@ def test_python_proxy_no_redirect_empty_scheme_and_visualizer_composite_thread_k
         try:
             sbx, _, _, _ = mgr.acquire("Coder", "org/repo#42", "dev", {"egress": "deny_all"})
             sbx.write_file_text("note.txt", "composite-key-ok")
-            with AutoOrgVisualizerServer(_FakeEngine(), port=0) as viz:
+            with AutoOrgVisualizerServer(
+                _FakeEngine(), port=0, allow_anonymous_local_development=True
+            ) as viz:
                 with urlopen(f"{viz.base_url}/v1/sandboxes/lease/files?agent=Coder&thread=org%2Frepo%2342&read=1&path=note.txt", timeout=10) as r:
                     assert r.read() == b"composite-key-ok"
         finally:

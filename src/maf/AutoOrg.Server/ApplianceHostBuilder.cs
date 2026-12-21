@@ -992,7 +992,7 @@ public static class ApplianceHostBuilder
                 GetRawAorgSource: () => Volatile.Read(ref latestRawSource),
                 AuthorizeWrite: IsAuthorizedWrite,
                 RoleTaskVerifier: roleTaskVerifier,
-                AuthorizeRead: security.ReadAuthRequired ? security.AuthorizeRead : null,
+                AuthorizeRead: security.AuthorizeRead,
                 AuthorizeUnsignedRoleTask: security.AuthorizeUnsignedRoleTask,
                 LoginPath: security.HasAdminApiKey ? "/ui/login" : null,
                 SseHeartbeatInterval: options.SseHeartbeatInterval,
@@ -1007,7 +1007,7 @@ public static class ApplianceHostBuilder
                 authorizeMutation: security.AuthorizeControlPlaneMutation);
             app.MapGet("/", (HttpContext ctx) =>
             {
-                if (security.ReadAuthRequired && !security.AuthorizeRead(ctx))
+                if (!security.AuthorizeRead(ctx))
                 {
                     if (security.HasAdminApiKey
                         && ctx.Request.Headers.Accept.ToString().Contains("text/html", StringComparison.OrdinalIgnoreCase))

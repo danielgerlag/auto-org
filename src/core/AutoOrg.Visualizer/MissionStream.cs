@@ -26,7 +26,7 @@ public sealed class MissionStream
     {
         app.MapGet("/api/stream", async (HttpContext ctx) =>
         {
-            if (authorizeRead is not null && !authorizeRead(ctx))
+            if (authorizeRead is null || !authorizeRead(ctx))
             {
                 ctx.Response.StatusCode = 401;
                 return;

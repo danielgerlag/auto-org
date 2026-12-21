@@ -4,7 +4,7 @@ from pathlib import Path
 import time
 from types import SimpleNamespace
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 import pytest
 
@@ -15,7 +15,7 @@ from autoorg_core.memory_backends import ScopedMemoryBroker
 @pytest.fixture
 def host():
     engine = SimpleNamespace(bundle={"ir": {}}, bindings={}, on_signal=None)
-    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+    with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_local_development=True) as server:
         yield server.base_url
 
 
@@ -31,6 +31,7 @@ def test_mission_discovery(host):
         "mode": "visualizer",
         "capabilities": ["bootstrap", "roleTasks", "roleTaskQueue", "state", "flights", "dispatch", "memories", "stream"],
         "cluster": "Standalone",
+        "requiresAdminAuthorization": False,
     }
     assert node["id"] == str(os.getpid())
     assert node["processors"] == (os.cpu_count() or 1)
@@ -39,9 +40,65 @@ def test_mission_discovery(host):
         assert 0 <= node["uptimeSeconds"] < json.load(response)["node"]["uptimeSeconds"]
 
 
+def test_visualizer_defaults_to_deny_and_requires_loopback_for_anonymous_opt_in():
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None,
+                             actor_states={}, flight_log=[])
+    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+        for path in ("/", "/api/bootstrap", "/api/stream", "/v1/sandboxes"):
+            with pytest.raises(HTTPError) as denied:
+                urlopen(server.base_url + path, timeout=5)
+            assert denied.value.code == 401
+        request = Request(server.base_url + "/api/role-tasks/mode", data=b'{"interactive":false}')
+        with pytest.raises(HTTPError) as denied:
+            urlopen(request, timeout=5)
+        assert denied.value.code == 401
+
+    with visualizer.AutoOrgVisualizerServer(
+        engine, host="0.0.0.0", port=0, allow_anonymous_local_development=True
+    ) as server:
+        with pytest.raises(HTTPError) as denied:
+            urlopen(f"http://127.0.0.1:{server.port}/api/bootstrap", timeout=5)
+        assert denied.value.code == 401
+
+
+def test_visualizer_authorization_callbacks_apply_to_read_write_and_sandbox_routes():
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None,
+                             actor_states={}, flight_log=[])
+    with visualizer.AutoOrgVisualizerServer(
+        engine,
+        port=0,
+        authorize_read=lambda request: request.headers.get("X-Reader") == "yes",
+        authorize_write=lambda request: request.headers.get("X-Writer") == "yes",
+        authorize_admin=lambda request: request.headers.get("X-Admin") == "yes",
+    ) as server:
+        with pytest.raises(HTTPError) as denied:
+            urlopen(server.base_url + "/api/bootstrap", timeout=5)
+        assert denied.value.code == 401
+        with urlopen(Request(server.base_url + "/api/bootstrap", headers={"X-Reader": "yes"}), timeout=5) as response:
+            assert response.status == 200
+
+        mode = Request(server.base_url + "/api/role-tasks/mode", data=b'{"interactive":false}')
+        with pytest.raises(HTTPError) as denied:
+            urlopen(mode, timeout=5)
+        assert denied.value.code == 401
+        mode.add_header("X-Writer", "yes")
+        with urlopen(mode, timeout=5) as response:
+            assert response.status == 200
+
+        snapshot = Request(server.base_url + "/v1/sandboxes/lease/snapshot", data=b"{}",
+                           headers={"X-Writer": "yes"})
+        with pytest.raises(HTTPError) as denied:
+            urlopen(snapshot, timeout=5)
+        assert denied.value.code == 401
+        snapshot.add_header("X-Admin", "yes")
+        with pytest.raises(HTTPError) as missing:
+            urlopen(snapshot, timeout=5)
+        assert missing.value.code == 404
+
+
 def test_pending_approvals_match_bootstrap():
     engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
-    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+    with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_local_development=True) as server:
         def get(path):
             with urlopen(server.base_url + path, timeout=5) as response:
                 return json.load(response)
@@ -98,7 +155,7 @@ def test_bootstrap_dispatch_schema_tracks_external_routes_after_reload():
         "enums": [{"name": "Priority", "values": ["Low", "High"]}],
     }
     engine = SimpleNamespace(bundle={"ir": ir}, ir=ir, bindings={}, on_signal=None, actor_states={}, flight_log=[])
-    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+    with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_local_development=True) as server:
         def schema():
             with urlopen(server.base_url + "/api/bootstrap", timeout=5) as response:
                 return json.load(response)["dispatchSchema"]
@@ -133,7 +190,7 @@ def test_conditional_curation_rejects_index_drift():
     backend.propose("second", "other")
     engine = SimpleNamespace(bundle=bundle, ir=ir, memory=memory, bindings={}, on_signal=None,
                              actor_states={}, flight_log=[])
-    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+    with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_local_development=True) as server:
         def curate(**body):
             url = server.base_url + "/api/memory/notes/curate"
             with urlopen(url, data=json.dumps(body).encode(), timeout=5) as response:
@@ -166,7 +223,7 @@ def test_unsupported_backend_does_not_offer_conditional_curation():
     memory = SimpleNamespace(get_shared_backend=lambda name: backend)
     engine = SimpleNamespace(bundle={"ir": ir}, ir=ir, memory=memory, bindings={}, on_signal=None,
                              actor_states={}, flight_log=[])
-    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+    with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_local_development=True) as server:
         with urlopen(server.base_url + "/api/bootstrap", timeout=5) as response:
             notes = json.load(response)["memories"]["notes"]
         assert "conditionalCuration" not in notes

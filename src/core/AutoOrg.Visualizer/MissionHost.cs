@@ -66,7 +66,7 @@ public static class MissionHost
     {
         app.MapGet("/mission/discovery", (HttpContext ctx) =>
         {
-            if (authorizeRead is not null && !authorizeRead(ctx))
+            if (authorizeRead is null || !authorizeRead(ctx))
                 return Unauthorized();
 
             ctx.Response.Headers.CacheControl = "no-store";
@@ -78,7 +78,7 @@ public static class MissionHost
                 mode,
                 cluster,
                 capabilities,
-                requiresAdminAuthorization = authorizeMutation is not null && !authorizeMutation(ctx),
+                requiresAdminAuthorization = authorizeMutation is null || !authorizeMutation(ctx),
                 node = nodeId is null ? null : new
                 {
                     id = nodeId,
@@ -93,7 +93,7 @@ public static class MissionHost
         app.MapGet("/mission/{file?}", (HttpContext ctx, string? file) =>
         {
             file ??= "index.html";
-            if (authorizeRead is not null && !authorizeRead(ctx))
+            if (authorizeRead is null || !authorizeRead(ctx))
             {
                 if (file == "index.html" && loginPath is not null
                     && ctx.Request.Headers.Accept.ToString().Contains("text/html", StringComparison.OrdinalIgnoreCase))

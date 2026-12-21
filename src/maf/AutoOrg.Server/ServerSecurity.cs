@@ -5,6 +5,7 @@ using System.Text;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
+using AutoOrg.Visualizer;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -341,7 +342,8 @@ public sealed class ServerSecurityPolicy
 
     public bool AuthorizeRead(HttpContext ctx)
     {
-        if (!ReadAuthRequired) return true;
+        if (!ReadAuthRequired)
+            return LoopbackListenersOnly && VisualizerAuthorization.IsLoopbackRequest(ctx);
         if (_jwtEnabled && ctx.User.Identity?.IsAuthenticated == true) return true;
 
         if (_adminApiKey is not null)

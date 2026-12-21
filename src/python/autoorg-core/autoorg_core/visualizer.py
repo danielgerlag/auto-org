@@ -13,13 +13,14 @@ from __future__ import annotations
 
 import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import os
 from pathlib import Path
 import queue
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import unquote
 import uuid
 
@@ -280,6 +281,10 @@ class AutoOrgVisualizerServer:
         port: int = 5179,
         scenarios: list[dict[str, Any]] | None = None,
         inbox: Any = None,
+        authorize_read: Callable[[BaseHTTPRequestHandler], bool] | None = None,
+        authorize_write: Callable[[BaseHTTPRequestHandler], bool] | None = None,
+        authorize_admin: Callable[[BaseHTTPRequestHandler], bool] | None = None,
+        allow_anonymous_local_development: bool = False,
     ) -> None:
         self.engine = engine
         self.scenarios = scenarios or []
@@ -289,11 +294,15 @@ class AutoOrgVisualizerServer:
         self._pending_role_tasks: dict[str, dict[str, Any]] = {}
         self._topology = build_topology(engine.bundle, engine.bindings)
         self._default_entry = _derive_default_entry(engine.bundle)
-        self._ui_html = (Path(__file__).parent / "viz_ui.html").read_text(encoding="utf-8")
+        self._ui_html = (Path(__file__).parent / "viz_ui.html").read_bytes()
         # UI dispatches go through the durable inbox (lanes, dedup, visible queue depth) unless `[ingress] inbox = "off"`.
         # Without `inbox`, it shares the engine's inbox with an `OrgHttpIngressServer` on the same engine.
         self._owns_inbox = inbox is None
         self.inbox = inbox if inbox is not None else self._create_inbox()
+        self._authorize_read_callback = authorize_read
+        self._authorize_write_callback = authorize_write
+        self._authorize_admin_callback = authorize_admin
+        self._allow_anonymous_local_development = allow_anonymous_local_development
         self._remove_interrupt_handler = (self.inbox.add_interrupt_handler(
             lambda corr_id, res: self._handle_result(corr_id, res, final_event=False)) if self.inbox is not None else None)
         self._last_queue: tuple[int, float] | None = None
@@ -315,6 +324,33 @@ class AutoOrgVisualizerServer:
         self.port = self._server.server_address[1]
         self.base_url = f"http://{host}:{self.port}"
         self._thread: threading.Thread | None = None
+
+    def _is_anonymous_loopback_request(self, handler: BaseHTTPRequestHandler) -> bool:
+        if not self._allow_anonymous_local_development:
+            return False
+        try:
+            local_host = self._server.server_address[0]
+            remote_host = handler.client_address[0]
+            return ipaddress.ip_address(local_host).is_loopback and ipaddress.ip_address(remote_host).is_loopback
+        except ValueError:
+            return False
+
+    def _authorize_read(self, handler: BaseHTTPRequestHandler) -> bool:
+        if self._authorize_read_callback is not None:
+            return bool(self._authorize_read_callback(handler))
+        return self._is_anonymous_loopback_request(handler)
+
+    def _authorize_write(self, handler: BaseHTTPRequestHandler) -> bool:
+        if self._authorize_write_callback is not None:
+            return bool(self._authorize_write_callback(handler))
+        return self._is_anonymous_loopback_request(handler)
+
+    def _authorize_admin(self, handler: BaseHTTPRequestHandler) -> bool:
+        if self._authorize_admin_callback is not None:
+            return bool(self._authorize_admin_callback(handler))
+        if self._authorize_write_callback is not None:
+            return bool(self._authorize_write_callback(handler))
+        return self._is_anonymous_loopback_request(handler)
 
     def broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
         msg = json.dumps({"eventType": event_type, "payload": payload})
@@ -514,9 +550,12 @@ class AutoOrgVisualizerServer:
                 self.wfile.write(raw)
 
             def do_GET(self) -> None:
+                if not parent._authorize_read(self):
+                    self._json(401, {"ok": False, "error": "Unauthorized."})
+                    return
                 path = self.path.split("?", 1)[0]
                 if path == "/":
-                    self._send(200, "text/html; charset=utf-8", parent._ui_html.encode("utf-8"))
+                    self._send(200, "text/html; charset=utf-8", parent._ui_html)
                     return
 
                 if path == "/mission/discovery":
@@ -529,6 +568,7 @@ class AutoOrgVisualizerServer:
                         "mode": "visualizer",
                         "capabilities": caps,
                         "cluster": "Standalone",
+                        "requiresAdminAuthorization": not parent._authorize_admin(self),
                         "node": {
                             "id": str(os.getpid()),
                             "uptimeSeconds": time.monotonic() - started,
@@ -631,6 +671,10 @@ class AutoOrgVisualizerServer:
             def do_POST(self) -> None:
                 try:
                     path = self.path.split("?", 1)[0]
+                    authorize = parent._authorize_admin if path.startswith("/v1/sandboxes/") else parent._authorize_write
+                    if not authorize(self):
+                        self._json(401, {"ok": False, "error": "Unauthorized."})
+                        return
                     try:
                         length = int(self.headers.get("Content-Length", "0"))
                     except ValueError:
@@ -791,6 +835,9 @@ class AutoOrgVisualizerServer:
 
             def do_DELETE(self) -> None:
                 try:
+                    if not parent._authorize_admin(self):
+                        self._json(401, {"ok": False, "error": "Unauthorized."})
+                        return
                     path = self.path.split("?", 1)[0]
                     if path.startswith("/v1/sandboxes/"):
                         self._handle_sandbox_delete(path)
@@ -1012,7 +1059,7 @@ def main(engine_factory: Any = None) -> None:
         from autoorg.engine import AutoOrgLangGraphEngine
         engine_factory = AutoOrgLangGraphEngine.from_files
     engine = engine_factory(args.bundle, args.bindings)
-    with AutoOrgVisualizerServer(engine, port=args.port) as viz:
+    with AutoOrgVisualizerServer(engine, port=args.port, allow_anonymous_local_development=True) as viz:
         print(f"auto-org visualizer listening on {viz.base_url} (Ctrl+C to stop)")
         try:
             while True:

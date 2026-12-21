@@ -323,7 +323,7 @@ def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path
         tools={"PayoutApi": lambda op, ctx, a: (paid.append(int(a["amount_usd"])), "ok")[1]},
     )
 
-    with AutoOrgVisualizerServer(engine, port=0) as viz:
+    with AutoOrgVisualizerServer(engine, port=0, allow_anonymous_local_development=True) as viz:
         # 1. Shared HTML UI served at /
         with urlopen(f"{viz.base_url}/", timeout=5) as r:
             html = r.read().decode("utf-8")
@@ -417,7 +417,7 @@ def test_visualizer_refuses_an_undeclared_target_with_404_and_completes_the_run(
     toml_path = tmp_path / "aorg.toml"
     toml_path.write_text('[actors]\nbackend = "in_memory"\n', encoding="utf-8")
     engine = AutoOrgLangGraphEngine(_make_cloud_bundle(), toml_path, tools={"PayoutApi": lambda op, ctx, a: "ok"})
-    with AutoOrgVisualizerServer(engine, port=0) as viz:
+    with AutoOrgVisualizerServer(engine, port=0, allow_anonymous_local_development=True) as viz:
         events: list[tuple[str, dict]] = []
         viz.broadcast = lambda event_type, payload: events.append((event_type, payload))
         body = json.dumps({"correlationId": "VIZ-404", "externalSender": "Client", "targetActor": "NoSuchActor",
@@ -439,7 +439,7 @@ def test_visualizer_resolves_the_exact_gate_when_parked_gates_share_actor_role_a
     from test_persistence_delivery import _approval_bundle, _config
 
     engine = AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path))
-    with AutoOrgVisualizerServer(engine, port=0) as viz:
+    with AutoOrgVisualizerServer(engine, port=0, allow_anonymous_local_development=True) as viz:
         for key in ("key", "other"):
             viz._handle_result("corr", engine.submit_external(
                 "corr", "Client", "OrderActor", "PayOrder", {"order_id": key, "amount_usd": 7}, envelope_id=key))

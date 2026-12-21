@@ -205,14 +205,16 @@ public sealed class ApprovalDecideAuthTests
             using var widePub = Client(openPort);
             using var wideAdmin = Client(openAdmin);
             await PostClaim(widePub, "/v1/ingress/Gate/Claim", "C-OPEN", 300);
-            var wideId = await WaitForRequestId(wideAdmin, "/v1/role-tasks/pending", apiKey: null);
-            var deniedPub = await PostDecide(widePub, $"/v1/role-tasks/{wideId}/respond");
-            var deniedAdmin = await PostDecide(wideAdmin, $"/v1/role-tasks/{wideId}/respond");
+            Assert.Equal(HttpStatusCode.Unauthorized,
+                (await wideAdmin.GetAsync("/v1/role-tasks/pending")).StatusCode);
+            var deniedPub = await PostDecide(widePub, "/v1/role-tasks/apr_any/respond");
+            var deniedAdmin = await PostDecide(wideAdmin, "/v1/role-tasks/apr_any/respond");
             Assert.Equal(HttpStatusCode.Unauthorized, deniedPub.Status);
             Assert.Equal(HttpStatusCode.Unauthorized, deniedAdmin.Status);
             Assert.Equal(ServerSecurityPolicy.MissingRoleTaskCredentialError, ErrorOf(deniedPub.Body));
             Assert.Equal(ServerSecurityPolicy.MissingRoleTaskCredentialError, ErrorOf(deniedAdmin.Body));
-            Assert.False(await Paid(wideAdmin, "/v1/state/Gate/C-OPEN", apiKey: null));
+            Assert.Equal(HttpStatusCode.Unauthorized,
+                (await wideAdmin.GetAsync("/v1/state/Gate/C-OPEN")).StatusCode);
 
             var resolveDenied = await PostDecide(wideAdmin, "/api/role-tasks/apr_any/respond");
             Assert.Equal(HttpStatusCode.Unauthorized, resolveDenied.Status);
@@ -251,13 +253,15 @@ public sealed class ApprovalDecideAuthTests
             Assert.Equal(HttpStatusCode.Unauthorized, wideDeploy.Status);
             Assert.Equal(ServerSecurityPolicy.AdminUnauthorizedError, ErrorOf(wideDeploy.Body));
             await PostClaim(wideCpPub, "/v1/orgs/acme/ingress/Gate/Claim", "C-WIDE", 300);
-            var wideOrg = await WaitForRequestId(wideCpAdm, "/v1/orgs/acme/role-tasks/pending", apiKey: null);
-            var wideOrgDenied = await PostDecide(wideCpPub, $"/v1/orgs/acme/role-tasks/{wideOrg}/respond");
-            var wideOrgAdminDenied = await PostDecide(wideCpAdm, $"/v1/orgs/acme/role-tasks/{wideOrg}/respond");
+            Assert.Equal(HttpStatusCode.Unauthorized,
+                (await wideCpAdm.GetAsync("/v1/orgs/acme/role-tasks/pending")).StatusCode);
+            var wideOrgDenied = await PostDecide(wideCpPub, "/v1/orgs/acme/role-tasks/apr_any/respond");
+            var wideOrgAdminDenied = await PostDecide(wideCpAdm, "/v1/orgs/acme/role-tasks/apr_any/respond");
             Assert.Equal(HttpStatusCode.Unauthorized, wideOrgDenied.Status);
             Assert.Equal(HttpStatusCode.Unauthorized, wideOrgAdminDenied.Status);
             Assert.Equal(ServerSecurityPolicy.MissingRoleTaskCredentialError, ErrorOf(wideOrgDenied.Body));
-            Assert.False(await Paid(wideCpAdm, "/v1/orgs/acme/state/Gate/C-WIDE", apiKey: null));
+            Assert.Equal(HttpStatusCode.Unauthorized,
+                (await wideCpAdm.GetAsync("/v1/orgs/acme/state/Gate/C-WIDE")).StatusCode);
         }
         finally
         {

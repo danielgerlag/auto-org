@@ -31,7 +31,7 @@ public static class CounterfactualHttp
     {
         app.MapGet(path, (HttpContext ctx) =>
         {
-            if (authorizeRead is not null && !authorizeRead(ctx))
+            if (authorizeRead is null || !authorizeRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             ctx.Response.Headers.CacheControl = "no-store";
             var eng = engine();
@@ -95,7 +95,7 @@ public static class CounterfactualHttp
         app.MapPost(path, async (HttpContext ctx) =>
         {
             if (AutoOrgVisualizerHost.RejectUnsafeBrowserWrite(ctx.Request) is { } unsafeWrite) return unsafeWrite;
-            if (authorizeRead is not null && !authorizeRead(ctx))
+            if (authorizeRead is null || !authorizeRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             ctx.Response.Headers.CacheControl = "no-store";
             if (ctx.Request.ContentLength > MaxBodyBytes)

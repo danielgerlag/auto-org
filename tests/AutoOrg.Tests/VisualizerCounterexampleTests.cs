@@ -91,7 +91,8 @@ public sealed class VisualizerCounterexampleTests
         backend.Propose("same", "C");
         var port = GetFreePort();
         await using var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
-            spec, source, "", null, null, engine, cfg, broker, [], port));
+            spec, source, "", null, null, engine, cfg, broker, [], port,
+            AllowAnonymousLocalDevelopment: true));
         await app.StartAsync();
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
         var boot = await http.GetFromJsonAsync<JsonElement>("/api/bootstrap");
@@ -138,7 +139,8 @@ public sealed class VisualizerCounterexampleTests
         var preset = new VisualizerScenario("review", "Review", "", "Partner", "Reviewer", "Review", new Dictionary<string, object?>());
         var port = GetFreePort();
         await using var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
-            spec, source, "", null, null, engine, cfg, broker, [preset], port));
+            spec, source, "", null, null, engine, cfg, broker, [preset], port,
+            AllowAnonymousLocalDevelopment: true));
         await app.StartAsync();
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
         var initial = await http.GetFromJsonAsync<JsonElement>("/api/bootstrap");
@@ -180,7 +182,8 @@ public sealed class VisualizerCounterexampleTests
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], broker);
         var port = GetFreePort();
         await using var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
-            spec, source, "", null, null, engine, cfg, broker, [], port));
+            spec, source, "", null, null, engine, cfg, broker, [], port,
+            AllowAnonymousLocalDevelopment: true));
         await app.StartAsync();
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
         var boot = await http.GetFromJsonAsync<JsonElement>("/api/bootstrap");
@@ -210,7 +213,8 @@ public sealed class VisualizerCounterexampleTests
 
         var port = GetFreePort();
         var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
-            spec, FailingSpec, "", report, null, engine, cfg, broker, [], port));
+            spec, FailingSpec, "", report, null, engine, cfg, broker, [], port,
+            AllowAnonymousLocalDevelopment: true));
         await app.StartAsync();
         try
         {

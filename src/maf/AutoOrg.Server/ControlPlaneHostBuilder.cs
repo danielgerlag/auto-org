@@ -1781,7 +1781,7 @@ public static class ControlPlaneHostBuilder
                     serverSecurity.HasAdminApiKey ? "/ui/login" : null,
                     authorizeMutation: serverSecurity.AuthorizeControlPlaneMutation);
             app.MapGet("/ui", (HttpContext ctx) =>
-                serverSecurity.ReadAuthRequired && !serverSecurity.AuthorizeRead(ctx)
+                !serverSecurity.AuthorizeRead(ctx)
                     ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                     : Results.Content(MultiOrgDashboardHtml, "text/html; charset=utf-8"));
 
@@ -1804,7 +1804,7 @@ public static class ControlPlaneHostBuilder
             });
 
             app.MapGet("/", (HttpContext ctx) =>
-                serverSecurity.ReadAuthRequired && !serverSecurity.AuthorizeRead(ctx)
+                !serverSecurity.AuthorizeRead(ctx)
                     ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                     : Results.Redirect("/ui"));
         }

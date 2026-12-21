@@ -225,15 +225,18 @@ var vizApp = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
     FoundryConfig: config,
     RoleTaskBroker: roleTaskBroker,
     PresetScenarios: [],
-    Port: 5179));
+    Port: 5179,
+    AllowAnonymousLocalDevelopment: true));
 
 await vizApp.StartAsync();
 // Open http://127.0.0.1:5179/mission
 ```
 
+The default is fail-closed: omitted read, write, and sandbox-admin callbacks return `401`. `AllowAnonymousLocalDevelopment` is the explicit exception for a loopback listener and loopback peer; do not enable it for remotely reachable hosts.
+
 ### Mounting onto an existing ASP.NET Core app
 
-To serve Mission Control on your existing `WebApplication` instead of a second port, call `AutoOrgVisualizerHost.MapVisualizerEndpoints` and `MissionHost.Map` (passing `AuthorizeRead` and `AuthorizeWrite` when exposed beyond loopback):
+To serve Mission Control on your existing `WebApplication` instead of a second port, call `AutoOrgVisualizerHost.MapVisualizerEndpoints` and `MissionHost.Map` (configure `AuthorizeRead`, `AuthorizeWrite`, and `AuthorizeAdmin` when exposed beyond loopback):
 
 ```csharp
 AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOptions, uiPath: "/ui");
