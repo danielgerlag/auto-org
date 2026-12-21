@@ -3,8 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "docs:dev": "vitepress dev .",
-    "docs:build": "vitepress build .",
+    "docs:api": "python3 ../scripts/generate_api_docs.py",
+    "docs:dev": "python3 ../scripts/generate_api_docs.py && vitepress dev .",
+    "docs:build": "python3 ../scripts/generate_api_docs.py && vitepress build .",
     "docs:preview": "vitepress preview ."
   },
   "devDependencies": {

@@ -306,6 +306,25 @@ export default defineConfig({
               { text: 'GitHub Copilot', link: '/copilot' }
             ]
           },
+          {
+            text: 'SDK API Reference',
+            collapsed: true,
+            items: [
+              { text: 'Overview', link: '/api/' },
+              { text: '.NET: AutoOrg.Core', link: '/api/dotnet/autoorg-core' },
+              { text: '.NET: AutoOrg.Verify', link: '/api/dotnet/autoorg-verify' },
+              { text: '.NET: AutoOrg.Runtime', link: '/api/dotnet/autoorg-runtime' },
+              { text: '.NET: AutoOrg.Runtime.Maf', link: '/api/dotnet/autoorg-runtime-maf' },
+              { text: '.NET: AutoOrg.Runtime.Foundry', link: '/api/dotnet/autoorg-runtime-foundry' },
+              { text: '.NET: AutoOrg.Runtime.Bedrock', link: '/api/dotnet/autoorg-runtime-bedrock' },
+              { text: '.NET: AutoOrg.Runtime.Vertex', link: '/api/dotnet/autoorg-runtime-vertex' },
+              { text: '.NET: AutoOrg.Runtime.OpenRouter', link: '/api/dotnet/autoorg-runtime-openrouter' },
+              { text: '.NET: AutoOrg.Runtime.GitHubCopilot', link: '/api/dotnet/autoorg-runtime-githubcopilot' },
+              { text: '.NET: AutoOrg.Runtime.Orleans', link: '/api/dotnet/autoorg-runtime-orleans' },
+              { text: 'Python: autoorg-core', link: '/api/python/autoorg-core' },
+              { text: 'Python: autoorg-langgraph', link: '/api/python/autoorg-langgraph' }
+            ]
+          },
           { text: 'Runtimes Overview', link: '/runtimes' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
           { text: 'CLI & Authoring Skills', link: '/cli' },
