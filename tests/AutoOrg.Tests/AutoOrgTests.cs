@@ -123,14 +123,15 @@ public class AutoOrgTests
     }
 
     [Theory]
-    [InlineData("aorg.dev.toml", "foundry", "responses", "chat_completions", "native_decisions")]
-    [InlineData("aorg.bedrock.toml", "bedrock", "converse", "converse", "constrained_token")]
-    [InlineData("aorg.vertex.toml", "vertex", "generate_content", "generate_content", "constrained_token")]
+    [InlineData("aorg.dev.toml", "foundry", "responses", "chat_completions", "DeepSeek-V4-Flash", "native_decisions")]
+    [InlineData("aorg.bedrock.toml", "bedrock", "converse", "converse", "deepseek.v3-v1:0", "constrained_token")]
+    [InlineData("aorg.vertex.toml", "vertex", "generate_content", "generate_content", "gemini-3.5-flash", "constrained_token")]
     public void MiniSoftwareFactory_BindingsKeepProviderSpecificTierBehaviorInToml(
         string fileName,
         string provider,
         string coderProtocol,
         string reviewerProtocol,
+        string reviewerDeployment,
         string judgeMode)
     {
         var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
@@ -141,6 +142,7 @@ public class AutoOrgTests
         Assert.All(config.ModelTiers.Values, tier => Assert.Equal(provider, tier.Provider));
         Assert.Equal(coderProtocol, config.ModelTiers["coding-frontier"].Protocol);
         Assert.Equal(reviewerProtocol, config.ModelTiers["adversarial-alt-family"].Protocol);
+        Assert.Equal(reviewerDeployment, config.ModelTiers["adversarial-alt-family"].Deployment);
         var judge = config.DecisionTiers["fast-judge"];
         Assert.Equal(provider, judge.Provider);
         Assert.Equal(judgeMode, judge.Mode);
