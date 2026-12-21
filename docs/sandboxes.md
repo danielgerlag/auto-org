@@ -297,11 +297,11 @@ Open `http://127.0.0.1:5186/mission`, dispatch an issue number (e.g. `6` or `#6`
 
 ---
 
-## Certifying Custom Runtimes (`aorg certify`)
+## Sandbox conformance checks (`aorg certify --suite 14`)
 
-Suite 6 (checks `6.5`–`6.6`) and **Suite 14 (`sandboxes`, checks `14.0`–`14.7`)** of `aorg certify` verify any runtime target's sandbox bindings, thread isolation, cross-OS path-jail enforcement, readonly seed files, toolchain env redirection, Node A → Node B migration, zero-secret egress proxy, and cleanup:
+Suite 6 (checks `6.5`–`6.6`) and **Suite 14 (`sandboxes`, checks `14.0`–`14.7`)** of the [Runtime Target TCK](/runtime-target-spec) verify sandbox bindings, thread isolation, cross-OS path-jail enforcement, readonly seed files, toolchain env redirection, Node A → Node B migration, zero-secret egress proxy, and cleanup:
 
 ```bash
-aorg certify --builtin dotnet
-aorg certify --adapter "python -m autoorg.tck_adapter"
+aorg certify --builtin dotnet --suite 14
+aorg certify --adapter "python -m autoorg.tck_adapter" --suite 14
 ```

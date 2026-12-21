@@ -1,0 +1,45 @@
+---
+title: Human Roles & Approvals
+description: First-class human authorities, SLAs, timeout behavior, hash-pinned approvals, and deferred inboxes.
+---
+
+# Human Roles & Approvals
+
+Semi-autonomous organizations keep humans in the loop at high-stakes boundaries. In `.aorg`, humans are modeled explicitly as `role` and `approval` declarations.
+
+## Roles and SLAs
+
+A `role` declares who can approve or receive escalations, plus how long the system waits before timing out:
+
+```aorg
+role Manager sla 4h timeout expire
+role TechLead sla 8h timeout escalate
+```
+
+Because timeouts are part of the specification, the model checker explores both the approved path, the declined path, and the expired path.
+
+## Hash-pinned and effect-bound approvals
+
+An `approval` defines the structured decision prompt shown to a human approver. Actors issue it with `assign` and can bind the grant to an exact artifact hash (`on_hash`) or exact irreversible tool call (`for Tool.op(...)`):
+
+```aorg
+approval ApproveRelease(ticket_id: Id, build_hash: Hash) {
+  prompt "Deploy the tested build to production"
+}
+
+// Inside ReleaseGateActor:
+assign ApproveRelease(ticket_id, rc.build_hash) -> TechLead
+  on_hash rc.build_hash
+  for DeployApi.deploy_release(ticket_id, feature_name, rc.build_hash)
+```
+
+If a new patch arrives while approval is pending, the actor's `build_hash` changes and any stale approval for the older hash is rejected. Effect contracts in `verify` prove that `DeployApi.deploy_release` never fires without a matching `approved_by(TechLead)` record.
+
+## Deferred approval inboxes
+
+In production (`aorg-server` with `role_task_mode = "deferred"`, or LangGraph `interrupt()`), an actor pauses cleanly without holding threads or memory while waiting for a human. Approvers review and sign pending tasks in **Mission Control (`/mission`)**, via REST webhooks, or in custom UIs.
+
+## Related
+
+- [Running with `aorg-server`](/server-tutorial)
+- [Verification Walkthrough](/verification-walkthrough)

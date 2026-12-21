@@ -192,7 +192,7 @@ Enable the model in the Bedrock console for the task's region before the first c
 
 ## Proof policy
 
-Provider, model id, and region live in the bindings file. They are not part of `contract_sha256` or `law_sha256`. A sealed bundle stays valid under `ProofPolicy.DevBfs` and `ProofPolicy.StrictFormal` when you switch a tier from Foundry to Bedrock. The checker treats the agent as demonic within its `emits` schema and the judge as any value in its declared domain, so a hard 0/1 noul is inside the proof, not a new proof obligation. Re-seal only when the `.aorg` source changes.
+Provider, model id, and region live in the bindings file. They are not part of `contract_sha256` or `law_sha256`. A sealed bundle stays valid under `ProofPolicy.DevBfs` and `ProofPolicy.StrictFormal` when you switch a tier from Foundry to Bedrock. The checker treats the agent as adversarial (demonic nondeterminism) within its `emits` schema and the judge as any value in its declared domain, so a hard 0/1 noul is inside the proof, not a new proof obligation. Re-seal only when the `.aorg` source changes.
 
 ## Packages
 

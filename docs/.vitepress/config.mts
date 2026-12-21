@@ -211,11 +211,14 @@ export default defineConfig({
         ]
       },
       {
-        text: 'SDKs',
+        text: 'Core Concepts',
         collapsed: false,
         items: [
-          { text: '.NET SDK (MAF)', link: '/maf-guide' },
-          { text: 'Python SDK (LangGraph)', link: '/langgraph-guide' }
+          { text: 'Actors & the Outbox', link: '/concepts/actors-and-outbox' },
+          { text: 'Agents & Policies', link: '/concepts/agents-and-policies' },
+          { text: 'Judges & Decisions', link: '/concepts/judges-and-decisions' },
+          { text: 'Human Roles & Approvals', link: '/concepts/roles-and-approvals' },
+          { text: 'The Three Planes', link: '/concepts/three-planes' }
         ]
       },
       {
@@ -232,6 +235,14 @@ export default defineConfig({
         ]
       },
       {
+        text: 'SDKs',
+        collapsed: false,
+        items: [
+          { text: '.NET SDK (MAF)', link: '/maf-guide' },
+          { text: 'Python SDK (LangGraph)', link: '/langgraph-guide' }
+        ]
+      },
+      {
         text: 'Formal Verification',
         collapsed: false,
         items: [
@@ -239,11 +250,12 @@ export default defineConfig({
           { text: 'Bounded Model Checking & Testing', link: '/verification/model-checking' },
           { text: 'Unbounded Proofs (aorg prove)', link: '/verification/unbounded-proofs' },
           { text: 'Assurance Policies & Certificates', link: '/verification/certificates-and-trust' },
-          { text: 'External Verifiers & Assurance', link: '/verification/external-and-assurance' }
+          { text: 'External Verifiers & Assurance', link: '/verification/external-and-assurance' },
+          { text: 'Testing & Simulation', link: '/testing' }
         ]
       },
       {
-        text: 'Core Concepts',
+        text: 'Runtime & Operations',
         collapsed: false,
         items: [
           { text: 'Memory & Bindings', link: '/memory' },
@@ -252,8 +264,7 @@ export default defineConfig({
           { text: 'OpenTelemetry & Replay', link: '/observability' },
           { text: 'Learning, Curation & Shadow Mode', link: '/learning-and-curation' },
           { text: 'Structural Redesign', link: '/structural-redesign' },
-          { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' },
-          { text: 'Testing & Simulation', link: '/testing' }
+          { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' }
         ]
       },
       {

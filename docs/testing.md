@@ -84,7 +84,7 @@ The JSON report distinguishes **executed**, **syntax-only**, **parse-only**, and
 Run this before writing any C# or Python host code:
 
 ```bash
-# Static taint/policy checks + continuous tunable proofs + exhaustive demonic-agent BFS
+# Static taint/policy checks + continuous tunable proofs + exhaustive adversarial-agent BFS
 aorg verify examples/SalesOrg/sales-org.aorg
 
 # Optional: export .tla + .cfg for TLC / Apalache model checking

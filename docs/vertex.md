@@ -197,7 +197,7 @@ For a narrower grant, create a custom role with `aiplatform.endpoints.predict` o
 
 ## Proof policy
 
-Provider, model id, project, and location live in the bindings file. They are not part of `contract_sha256` or `law_sha256`. A sealed bundle stays valid under `ProofPolicy.DevBfs` and `ProofPolicy.StrictFormal` when you switch a tier to Vertex AI. The checker treats the agent as demonic within its `emits` schema and the judge as any value in its declared domain, so a hard 0/1 noul is inside the proof. Re-seal only when the `.aorg` source changes.
+Provider, model id, project, and location live in the bindings file. They are not part of `contract_sha256` or `law_sha256`. A sealed bundle stays valid under `ProofPolicy.DevBfs` and `ProofPolicy.StrictFormal` when you switch a tier to Vertex AI. The checker treats the agent as adversarial (demonic nondeterminism) within its `emits` schema and the judge as any value in its declared domain, so a hard 0/1 noul is inside the proof. Re-seal only when the `.aorg` source changes.
 
 ## Packages
 

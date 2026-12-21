@@ -313,7 +313,7 @@ trigger_tokens = 60000
 keep_last_turns = 6
 ```
 
-- **MAF Foundry agents** serialize `AgentSession` via `IAgentThreadStore` (`JsonDirAgentThreadStore` writes `<path>/<Agent>/<key>.thread.json`).
+- **MAF (`.NET`) agents** serialize `AgentSession` via `IAgentThreadStore` (`JsonDirAgentThreadStore` writes `<path>/<Agent>/<key>.thread.json`).
 - **MAF Copilot SDK agents** persist their Copilot session ID in `<path>/<Agent>/<key>.session.json` and resume with `ResumeSessionAsync` (with native `InfiniteSessions` compaction).
 - **LangGraph / Deep Agents** persist message history in `JsonDirThreadStore` and compact with `compact_messages` or `SummarizationMiddleware`.
 

@@ -115,11 +115,12 @@ path = "../data/threads"
 
 # Optional: declarative conversation compaction (applies to threads only; immutable `log` memories are never compacted)
 [threads.compaction]
-strategy = "summarize"         # "none" (default) | "sliding_window" | "summarize"
-trigger_tokens = 60000         # approximate token threshold for Foundry & LangGraph
+strategy = "summarize"         # "none" (default) | "sliding_window" | "summarize" | "prune_tools"
+trigger_tokens = 60000         # approximate token threshold for .NET (MAF) & Python (LangGraph)
 trigger_ratio = 0.80           # background compaction ratio for Copilot SDK InfiniteSessions
-keep_last_turns = 6            # recent user/assistant turns preserved verbatim
+keep_last_turns = 6            # recent user/assistant turns (or intra-turn tool steps) preserved verbatim
 summarizer_tier = "fast-llm"   # optional cheaper model tier for generating summaries
+# max_tool_result_chars = 16000 # optional head+tail cap on individual tool outputs
 
 # Optional per-agent override (e.g., disable lossy summarization for compliance agents)
 [agents.ComplianceAgent.compaction]
@@ -127,9 +128,9 @@ strategy = "none"
 ```
 
 Every runtime maps `[threads.compaction]` (and per-agent `[agents.<Name>.compaction]`) to its native mechanism:
-- **Foundry (MAF).** `CompactingChatClient` wraps both Chat Completions and Responses clients with SHA-256 prefix summary caching and tool-pair boundary safety (with an optional `engine.ThreadCompactor = ...` escape hatch).
-- **GitHub Copilot SDK (MAF).** Maps directly to `SessionConfig.InfiniteSessions` (`Enabled`, `BackgroundCompactionThreshold`, `BufferExhaustionThreshold`).
-- **LangGraph (Python).** Compacts conversation history before and after turns (with an optional `compactor=...` escape hatch). For `provider = "deepagents"` with `strategy = "summarize"`, it attaches Deep Agents' native `SummarizationMiddleware`.
+- **`.NET` (MAF).** `CompactingChatClient` wraps any model provider's `IChatClient` (Foundry, Bedrock, Vertex, OpenRouter, GitHub Copilot) with SHA-256 prefix summary caching, intra-turn tool-loop compaction, and tool-pair boundary safety (with an optional `engine.ThreadCompactor = ...` escape hatch).
+- **GitHub Copilot SDK (`.NET`).** Maps directly to `SessionConfig.InfiniteSessions` (`Enabled`, `BackgroundCompactionThreshold`, `BufferExhaustionThreshold`).
+- **LangGraph (Python).** Compacts conversation history across turns and inside tool loops (with an optional `compactor=...` escape hatch). For `provider = "deepagents"` with `strategy = "summarize"`, it attaches Deep Agents' native `SummarizationMiddleware`.
 
 ## 4. Try the runnable example
 
