@@ -16,11 +16,11 @@ role Manager sla 4h timeout expire
 role TechLead sla 8h timeout escalate(Manager)
 ```
 
-Because timeouts are part of the specification, the model checker explores both the approved path, the declined path, and the expired path.
+`timeout escalate` names the role that receives the task when the SLA expires. Because timeouts are part of the specification, the model checker explores the approved path, the declined path, and the timeout path.
 
 ## Hash-pinned and effect-bound approvals
 
-An `approval` defines the structured decision prompt shown to a human approver. Actors issue it with `assign` and can bind the grant to an exact artifact hash (`on_hash`) or exact irreversible tool call (`for Tool.op(...)`):
+An `approval` defines the structured decision prompt shown to a human approver. Actors issue it with `assign` and can bind the grant to an exact artifact hash (`on_hash`) or exact irreversible tool call (`for Tool.op(...)`). Use one binding form on each `assign`:
 
 ```aorg
 msg ReleaseCandidate(ticket_id: Id, build_hash: Hash, feature_name: Str)
@@ -33,9 +33,29 @@ irreversible tool DeployApi {
 }
 
 actor ReleaseGateActor[ticket_id: Id] {
+  state {
+    pending = false
+    deployed = false
+    build_hash: Hash = ""
+    feature_name: Str = ""
+    approvals: Set<Role> = {}
+  }
+
   on rc: ReleaseCandidate from ReleaseAgent {
+    require !deployed
+    pending = true
+    build_hash = rc.build_hash
+    feature_name = rc.feature_name
     assign ApproveRelease(ticket_id, rc.build_hash) -> TechLead
       for DeployApi.deploy_release(ticket_id, rc.feature_name, rc.build_hash)
+  }
+
+  on sig: ApproveRelease from TechLead {
+    require pending && !deployed && sig.approved && sig.build_hash == build_hash
+    approvals += sig.role
+    pending = false
+    deployed = true
+    call DeployApi.deploy_release(ticket_id, feature_name, build_hash)
   }
 }
 ```
