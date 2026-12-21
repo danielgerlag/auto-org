@@ -107,6 +107,48 @@ public class AutoOrgTests
     }
 
     [Fact]
+    public void MiniSoftwareFactory_ScenarioD_ReusesConfiguredBindings()
+    {
+        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        var source = File.ReadAllText(Path.Combine(repoRoot, "examples", "MiniSoftwareFactory", "maf", "Program.cs"));
+        var scenarioStart = source.IndexOf("// --- Scenario D:", StringComparison.Ordinal);
+        var summaryStart = source.IndexOf("// --- Summary Rollup ---", StringComparison.Ordinal);
+
+        Assert.True(scenarioStart >= 0);
+        Assert.True(summaryStart > scenarioStart);
+        var scenarioD = source[scenarioStart..summaryStart];
+        Assert.DoesNotContain("fastCoderConfig", scenarioD);
+        Assert.DoesNotContain("new ModelTierBinding", scenarioD);
+        Assert.Matches(@"ProofPolicy\.DevBfs,\s*config,", scenarioD);
+    }
+
+    [Theory]
+    [InlineData("aorg.dev.toml", "foundry", "responses", "chat_completions", "DeepSeek-V4-Flash", "native_decisions")]
+    [InlineData("aorg.bedrock.toml", "bedrock", "converse", "converse", "deepseek.v3-v1:0", "constrained_token")]
+    [InlineData("aorg.vertex.toml", "vertex", "generate_content", "generate_content", "gemini-3.5-flash", "constrained_token")]
+    public void MiniSoftwareFactory_BindingsKeepProviderSpecificTierBehaviorInToml(
+        string fileName,
+        string provider,
+        string coderProtocol,
+        string reviewerProtocol,
+        string reviewerDeployment,
+        string judgeMode)
+    {
+        var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        var exampleDir = Path.Combine(repoRoot, "examples", "MiniSoftwareFactory");
+        var spec = AorgParser.Parse(File.ReadAllText(Path.Combine(exampleDir, "factory.aorg")));
+        var config = OrgRuntimeConfig.FromBindingsFile(Path.Combine(exampleDir, "bindings", fileName), spec);
+
+        Assert.All(config.ModelTiers.Values, tier => Assert.Equal(provider, tier.Provider));
+        Assert.Equal(coderProtocol, config.ModelTiers["coding-frontier"].Protocol);
+        Assert.Equal(reviewerProtocol, config.ModelTiers["adversarial-alt-family"].Protocol);
+        Assert.Equal(reviewerDeployment, config.ModelTiers["adversarial-alt-family"].Deployment);
+        var judge = config.DecisionTiers["fast-judge"];
+        Assert.Equal(provider, judge.Provider);
+        Assert.Equal(judgeMode, judge.Mode);
+    }
+
+    [Fact]
     public void Factory_UnpinnedPatchCanLeaveInitializedTaskWedged()
     {
         var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
