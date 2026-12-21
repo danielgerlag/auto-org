@@ -1,0 +1,26 @@
+# Amazon Bedrock bindings for MiniSoftwareFactory
+# Uses standard AWS credentials or AWS_BEARER_TOKEN_BEDROCK. Set AWS_REGION and
+# replace model IDs with models or inference profiles enabled in your account.
+
+[bedrock]
+region = "${AWS_REGION}"
+
+[models.tiers."coding-frontier"]
+provider = "bedrock"
+deployment = "us.amazon.nova-pro-v1:0"
+protocol = "converse"
+
+[models.tiers."adversarial-alt-family"]
+provider = "bedrock"
+deployment = "us.deepseek.r1-v1:0"
+protocol = "converse"
+
+[judges.decision_tiers."fast-judge"]
+provider = "bedrock"
+deployment = "us.amazon.nova-lite-v1:0"
+mode = "constrained_token"
+
+[tunables]
+"TriageRoute#0" = 0.60
+"TriageRoute#1" = 0.55
+"TriageRoute#2" = 0.50

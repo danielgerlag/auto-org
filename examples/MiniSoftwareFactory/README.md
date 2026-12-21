@@ -12,7 +12,7 @@ A dual-runtime (`.NET 10` MAF + `Python 3.12` LangGraph) software factory that e
 ## Prerequisites
 
 - **Verify offline (`aorg verify`):** `.NET 10 SDK` only (zero cloud credentials).
-- **Run live (`dotnet run` or `python`):** `FOUNDRY_ENDPOINT` in `.env` + `az login`. Update deployment names in `examples/MiniSoftwareFactory/bindings/aorg.dev.toml` to match your Foundry deployments.
+- **Run live (`dotnet run` or `python`):** Configure the provider credentials and deployment/model IDs in `examples/MiniSoftwareFactory/bindings/`. The default `aorg.dev.toml` uses Foundry; the MAF demo also includes Bedrock and Vertex AI binding examples.
 - **Python runtime:** `pip install --pre autoorg-langgraph` (or activate `src/langgraph/.venv`).
 
 ## Core invariants (`factory.aorg`)
@@ -55,6 +55,10 @@ aorg verify examples/MiniSoftwareFactory/flawed-factory.aorg
 # MAF (.NET 10) live Foundry run
 dotnet run --project examples/MiniSoftwareFactory/maf
 
+# MAF run with provider-specific bindings
+dotnet run --project examples/MiniSoftwareFactory/maf -- --bindings examples/MiniSoftwareFactory/bindings/aorg.bedrock.toml
+dotnet run --project examples/MiniSoftwareFactory/maf -- --bindings examples/MiniSoftwareFactory/bindings/aorg.vertex.toml
+
 # LangGraph (Python 3.12) live Foundry run using the same verified bundle
 python examples/MiniSoftwareFactory/langgraph/app.py
 
@@ -62,3 +66,5 @@ python examples/MiniSoftwareFactory/langgraph/app.py
 aorg viz examples/MiniSoftwareFactory/factory.aorg \
   --bindings examples/MiniSoftwareFactory/bindings/aorg.dev.toml --mock-tools --port 5180
 ```
+
+Scenario D uses the same model and decision tiers loaded from the selected bindings file as every other scenario. Put provider-specific deployment IDs, protocols, and judge modes in TOML rather than overriding tiers in `Program.cs`.

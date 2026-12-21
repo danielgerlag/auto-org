@@ -7,7 +7,7 @@ using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 
 Console.WriteLine("================================================================================");
-Console.WriteLine("  auto-org PoC — Live Experiment on Microsoft Foundry");
+Console.WriteLine("  auto-org PoC — Live Experiment with Configured Model Bindings");
 Console.WriteLine("================================================================================");
 
 var exampleDir = File.Exists(Path.Combine(Directory.GetCurrentDirectory(), "factory.aorg"))
@@ -81,17 +81,24 @@ Console.WriteLine($"  1D. Verified Plane 1 OrgBundle -> {bundlePath}");
 Console.WriteLine($"      contract_sha256={verifiedBundle.ContractSha256[..16]}... | law_sha256={verifiedBundle.LawSha256[..16]}... | tier={verifiedBundle.Attestation?.Tier}");
 
 // ============================================================================
-// PHASE 2: Live Multi-Model Execution on Microsoft Foundry (Three-Plane Runtime)
+// PHASE 2: Live Multi-Model Execution (Three-Plane Runtime)
 // - Plane 1 (Law):       Verified OrgBundle + Sans-I/O Two-Phase OrgStepKernel
 // - Plane 2 (Contracts): Roslyn-generated I*Tool interfaces + DTOs (zero logic!)
-// - Plane 3 (Leaves):    Typed SandboxAdapters + Foundry bindings
+// - Plane 3 (Leaves):    Typed SandboxAdapters + configured provider bindings
 // ============================================================================
-Console.WriteLine("\n[PHASE 2] Live Foundry Execution");
+Console.WriteLine("\n[PHASE 2] Live Model Execution");
 
 var sandboxRoot = Path.Combine(Path.GetTempPath(), "auto-org-poc-sandboxes-" + Guid.NewGuid().ToString("N")[..6]);
 var workspaces = new DotNetWorkspaceManager(sandboxRoot);
 
-var config = OrgRuntimeConfig.FromBindingsFile(Path.Combine(exampleDir, "bindings", "aorg.dev.toml"), spec);
+var bindingsPath = Path.Combine(exampleDir, "bindings", "aorg.dev.toml");
+for (int i = 0; i < args.Length; i++)
+{
+    if (args[i] == "--bindings" && i + 1 < args.Length)
+        bindingsPath = Path.GetFullPath(args[++i]);
+}
+Console.WriteLine($"  Bindings: {bindingsPath}");
+var config = OrgRuntimeConfig.FromBindingsFile(bindingsPath, spec);
 
 IOrgToolAdapter[] typedAdapters =
 [
@@ -127,7 +134,7 @@ await engine.SubmitExternalAsync(
 swA.Stop();
 PrintCorrelationSummary(engine, "TASK-INJECT-01", swA.ElapsedMilliseconds);
 
-// --- Scenario B: Low-Risk Financial Basis-Point Splitter (Autonomous Merge: Judge -> gpt-6.2-sol -> dotnet test -> DeepSeek-V4-Flash -> Prod) ---
+// --- Scenario B: Low-Risk Financial Basis-Point Splitter (Autonomous Merge: Judge -> Coder -> dotnet test -> Reviewer -> Prod) ---
 Console.WriteLine("\n  --- Scenario B: Low-Risk Feature (Exact Basis-Point Money Allocator — Autonomous Path) ---");
 var swB = Stopwatch.StartNew();
 await engine.SubmitExternalAsync(
@@ -159,20 +166,12 @@ await engine.SubmitExternalAsync(
 swC.Stop();
 PrintCorrelationSummary(engine, "TASK-HMAC-03", swC.ElapsedMilliseconds);
 
-// --- Scenario D: Fast Small Coder (`gpt-4.1-nano`) vs Cross-Vendor Reviewer (`DeepSeek-V4-Flash`) -> Tests Retry & Memory Distillation! ---
-Console.WriteLine("\n  --- Scenario D: Small Coder (`gpt-4.1-nano`) vs `DeepSeek-V4-Flash` Reviewer (Overflow-Safe Interval Length Sum) ---");
-var fastCoderConfig = config with
-{
-    ModelTiers = new Dictionary<string, ModelTierBinding>
-    {
-        ["coding-frontier"] = new ModelTierBinding("gpt-4.1-nano", Protocol: "chat_completions"),
-        ["adversarial-alt-family"] = new ModelTierBinding("DeepSeek-V4-Flash", Protocol: "chat_completions")
-    }
-};
+// --- Scenario D: Provider-Configured Coder vs Reviewer (Tests Retry & Memory Distillation!) ---
+Console.WriteLine("\n  --- Scenario D: Provider-Configured Coder vs Reviewer (Overflow-Safe Interval Length Sum) ---");
 var engineD = new OrgFabricEngine(
     verifiedBundle,
     ProofPolicy.DevBfs,
-    fastCoderConfig,
+    config,
     toolAdapters: typedAdapters,
     roleTaskHandler: new SimulatedTechLeadHandler(workspaces));
 engineD.Memory.SeedCanonical(MiniSoftwareFactoryNames.Memories.ArchitectureRules,
@@ -204,8 +203,8 @@ Console.WriteLine("=============================================================
 int totalInTok = allEvents.Sum(e => e.InputTokens);
 int totalOutTok = allEvents.Sum(e => e.OutputTokens);
 Console.WriteLine($"  Total Flight Events Recorded : {allEvents.Count}");
-Console.WriteLine($"  Total Foundry Input Tokens   : {totalInTok:N0}");
-Console.WriteLine($"  Total Foundry Output Tokens  : {totalOutTok:N0}");
+Console.WriteLine($"  Total Model Input Tokens     : {totalInTok:N0}");
+Console.WriteLine($"  Total Model Output Tokens    : {totalOutTok:N0}");
 Console.WriteLine($"  Prod Deployed Artifact Hashes: [{string.Join(", ", workspaces.DeployedHashes)}]");
 Console.WriteLine($"  Staged Memory Lessons        : {allStaged.Count}");
 foreach (var (by, lesson) in allStaged)
