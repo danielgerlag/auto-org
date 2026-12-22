@@ -391,6 +391,12 @@ jobs:
         run: python -m pip install -e "src/python/autoorg-core[dev]" -e "src/langgraph[dev,deepagents,sqlite,otel]"
       - name: Verify documentation snippets
         run: python scripts/verify_examples.py --group snippets --report "$RUNNER_TEMP/documentation-examples.json"
+      - name: Verify spec, skill, and library drift checks
+        run: |
+          python -m unittest discover -s scripts -p 'test_check_spec_and_skill_drift.py' -v
+          python scripts/check_spec_and_skill_drift.py
+      - name: Run offline skill eval harness tests
+        run: python -m unittest discover -s evals/skills -p 'test_*.py' -v
       - uses: actions/upload-artifact@v4
         if: always()
         with:

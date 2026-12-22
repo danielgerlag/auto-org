@@ -79,6 +79,9 @@ class ScopeTests(unittest.TestCase):
             "scripts/verify_inbox_interop.py": {"persistence"},
             "scripts/test_verify_persistence_tla.py": {"persistence_tla"},
             "scripts/test_verify_examples.py": {"dotnet_examples", "python", "snippets"},
+            "scripts/check_spec_and_skill_drift.py": {"snippets"},
+            "libs/stripe/stripe.aorg": {"snippets"},
+            "evals/skills/grade.py": {"snippets"},
             "scripts/publish_binaries.sh": {"binaries"},
         }
         for path, expected in cases.items():
