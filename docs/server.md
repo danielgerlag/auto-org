@@ -231,7 +231,7 @@ Sandbox backends in the chiseled image (powered by the official `Docker.DotNet` 
 
 ## 3. Declarative TOML bindings (zero host code)
 
-Bind tools, `extern`s, storage, ingress security, webhook egress, and human approval rules entirely in `aorg.<env>.toml`. Model and judge providers are the same file: `[foundry]`, `[bedrock]`, `[openrouter]`, or `[vertex]` plus `provider` on each tier. A Bedrock-only appliance needs the task role described in [Amazon Bedrock](/bedrock) and does not need `FOUNDRY_ENDPOINT`:
+Bind tools, `extern`s, storage, ingress security, webhook egress, and human approval rules entirely in `aorg.<env>.toml` (see [Tool Libraries & MCP Import](/tool-libraries) for pre-generated starter libraries and `aorg mcp import`). Model and judge providers are the same file: `[foundry]`, `[bedrock]`, `[openrouter]`, or `[vertex]` plus `provider` on each tier. A Bedrock-only appliance needs the task role described in [Amazon Bedrock](/bedrock) and does not need `FOUNDRY_ENDPOINT`:
 
 ```toml
 [actors]
@@ -920,7 +920,7 @@ Each invocation runs in a fresh `Wasmtime.Store` with zero WASI/host imports and
 
 ## 9. Verified workflows as MCP tools (`[mcp_server]`)
 
-`aorg-server` can expose chosen workflows of the org to existing agents (GitHub Copilot, Claude, VS Code, another AutoOrg org) as typed MCP tools. It is the inbound counterpart of `aorg mcp import` and `backend = "mcp"` tools, which let an org *call* MCP servers; nothing about those changes.
+`aorg-server` can expose chosen workflows of the org to existing agents (GitHub Copilot, Claude, VS Code, another AutoOrg org) as typed MCP tools. It is the inbound counterpart of [`aorg mcp import` and `backend = "mcp"` tools](/tool-libraries), which let an org *call* MCP servers; nothing about those changes.
 
 Each tool is one external route that a `verify` block already declares as an `input` (`input Employee: ExpenseClaim -> ExpenseGateActor`). A tool call is a normal ingress request: it runs the spoof guard, the target check, route ACL preflight, durable inbox admission (dedup, lanes, retries), the actor's contracts, `ensures`, budgets and approvals exactly as `POST /v1/ingress/{target}/{msgType}` does. The client never chooses the sender, the target, the envelope id or the correlation id, and it gets no access to raw `.aorg` tools, other messages or role-task responses. Irreversible tools still run only in the originating actor's post-commit outbox.
 

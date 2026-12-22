@@ -1,0 +1,34 @@
+# Starter bindings for `libs/google-ads/google-ads.aorg` (imported `as gads`).
+# Copy the sections you use into your org's `bindings/aorg.<env>.toml`.
+#
+# Official Google Ads MCP server (`googleads/google-ads-mcp`):
+#   - Install/run via `pipx run` or `uvx --from git+https://github.com/googleads/google-ads-mcp google-ads-mcp`
+#   - Uses Google Cloud Application Default Credentials (ADC) + `GOOGLE_ADS_DEVELOPER_TOKEN`.
+#   - Refresh exact tool names from your server config (`tools_config.yaml`) with:
+#       aorg mcp import --cmd uvx --arg --from --arg git+https://github.com/googleads/google-ads-mcp --arg google-ads-mcp --name GoogleAds
+
+[tools."gads.GoogleAdsRead"]
+backend = "mcp"
+transport = "stdio"
+command = "uvx"
+args = ["--from", "git+https://github.com/googleads/google-ads-mcp", "google-ads-mcp"]
+env.GOOGLE_ADS_DEVELOPER_TOKEN = "${GOOGLE_ADS_DEVELOPER_TOKEN}"
+env.GOOGLE_APPLICATION_CREDENTIALS = "${GOOGLE_APPLICATION_CREDENTIALS}"
+timeout_sec = 45
+# If your `tools_config.yaml` enables namespace prefixes, uncomment the map entries below:
+# map.list_accessible_customers = "customers_list_accessible_customers"
+# map.get_resource_metadata = "metadata_get_resource_metadata"
+# map.search = "search_search"
+
+# Because official `googleads/google-ads-mcp` intentionally omits campaign budget and campaign
+# status mutations, bind `GoogleAdsIrreversible` to your internal Google Ads API gateway over
+# declarative HTTP (AutoOrg sends POST JSON with `Idempotency-Key` and `X-AutoOrg-Correlation-Id`).
+[tools."gads.GoogleAdsIrreversible"]
+backend = "http"
+url = "${GOOGLE_ADS_GATEWAY_URL}"
+header.Authorization = "Bearer ${GOOGLE_ADS_GATEWAY_TOKEN}"
+timeout_sec = 30
+map.update_campaign_budget = "/campaigns/budget"
+map.set_campaign_status = "/campaigns/status"
+map.add_negative_keyword = "/campaigns/negative-keywords"
+map.apply_label = "/labels/apply"

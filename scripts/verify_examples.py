@@ -424,6 +424,8 @@ sealed class RoleTaskInbox : IRoleTaskInbox
                 domains = self.work / "domains"
                 if not domains.exists():
                     shutil.copytree(ROOT / "examples/EnterpriseOrderFlow/domains", domains)
+            if re.search(r'import "\.\./\.\./libs/', code):
+                code = code.replace("../../libs/", str(ROOT / "libs") + "/")
             if re.search(r"^\s*lib ", code, re.MULTILINE):
                 library = shared / "controls.aorg"
                 library.write_text(code, encoding="utf-8")

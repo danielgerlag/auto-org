@@ -1,0 +1,75 @@
+// Reusable Auto-Org Library: Stripe Payments & Billing
+// Import into any organization with:
+//   import "../../libs/stripe/stripe.aorg" as stripe
+//
+// Security defaults:
+//   - `StripeRead` (`readonly`) is safe on agents and actors (pre-commit read).
+//   - `StripeIrreversible` (`irreversible`) is post-commit outbox only and blocked on all agents
+//     by `policy StripeControls`; gate every refund, invoice, subscription cancellation, or payout
+//     through a verified actor (with human approval and `at_most_once`).
+//
+// Bind `[tools."stripe.StripeRead"]` and `[tools."stripe.StripeIrreversible"]` using the companion
+// `bindings.example.toml` (official Stripe CLI `backend = "cli"` for typed operations, or the
+// official hosted MCP server `https://mcp.stripe.com` via `StripeMcpRead` / `StripeMcpIrreversible`).
+
+lib Stripe version "1.0.0"
+
+readonly tool StripeRead {
+  // Retrieve current Stripe account balance.
+  retrieve_balance() -> Str
+
+  // List customers (up to `limit` records).
+  list_customers(limit: Int) -> Str
+
+  // Retrieve a single customer by ID (`cus_...`).
+  retrieve_customer(customer_id: Str) -> Str
+
+  // List payment intents (up to `limit` records).
+  list_payment_intents(limit: Int) -> Str
+
+  // Retrieve a single payment intent by ID (`pi_...`).
+  retrieve_payment_intent(payment_intent_id: Str) -> Str
+
+  // List invoices for a customer (`cus_...`).
+  list_invoices(customer: Str, limit: Int) -> Str
+
+  // List active/historical disputes (up to `limit` records).
+  list_disputes(limit: Int) -> Str
+}
+
+irreversible tool StripeIrreversible {
+  // Issue a refund for `payment_intent` (`pi_...`) of `amount_cents` (smallest currency unit)
+  // with `reason` ("duplicate", "fraudulent", or "requested_by_customer").
+  create_refund(payment_intent: Str, amount_cents: Int, reason: Str) -> Str
+
+  // Create a draft invoice for `customer` (`cus_...`).
+  create_invoice(customer: Str, collection_method: Str) -> Str
+
+  // Finalize a draft invoice (`in_...`) for collection.
+  finalize_invoice(invoice_id: Str) -> Str
+
+  // Void an open or uncollectible invoice (`in_...`).
+  void_invoice(invoice_id: Str) -> Str
+
+  // Cancel a subscription (`sub_...`).
+  cancel_subscription(subscription_id: Str) -> Str
+}
+
+// Alternative discovery-first tool surface for Stripe's official hosted MCP server (`https://mcp.stripe.com`).
+readonly tool StripeMcpRead {
+  get_stripe_account_info() -> Str
+  search_stripe_documentation(question: Str, language: Option<Str>) -> Str
+  stripe_api_search(query: Str) -> Str
+  stripe_api_details(stripe_api_operation_id: Str) -> Str
+  stripe_api_read(operation_id: Str, params_json: Option<Str>) -> Str
+  stripe_analytics(query: Str) -> Str
+}
+
+irreversible tool StripeMcpIrreversible {
+  stripe_api_write(operation_id: Str, params_json: Str) -> Str
+}
+
+policy StripeControls {
+  deny agent(*) -> tool(StripeIrreversible)
+  deny agent(*) -> tool(StripeMcpIrreversible)
+}

@@ -1,0 +1,50 @@
+# Starter bindings for `libs/stripe/stripe.aorg` (imported `as stripe`).
+# Copy the sections you use into your org's `bindings/aorg.<env>.toml`.
+#
+# Option A (Recommended for formal verification of scalar arguments like `amount_cents`):
+#   Bind `StripeRead` and `StripeIrreversible` to the official Stripe CLI (`stripe`).
+#   Defaults to Stripe test mode; add "--live" to `args` ONLY in production bindings.
+#   Requires: `STRIPE_API_KEY` (use a restricted key with least-privilege scopes).
+
+[tools."stripe.StripeRead"]
+backend = "cli"
+command = "stripe"
+args = ["--api-key=${STRIPE_API_KEY}"]
+timeout_sec = 30
+subcommand.retrieve_balance = "balance retrieve"
+subcommand.list_customers = "customers list --limit={limit}"
+subcommand.retrieve_customer = "customers retrieve {customer_id}"
+subcommand.list_payment_intents = "payment_intents list --limit={limit}"
+subcommand.retrieve_payment_intent = "payment_intents retrieve {payment_intent_id}"
+subcommand.list_invoices = "invoices list --customer={customer} --limit={limit}"
+subcommand.list_disputes = "disputes list --limit={limit}"
+
+[tools."stripe.StripeIrreversible"]
+backend = "cli"
+command = "stripe"
+args = ["--api-key=${STRIPE_API_KEY}", "--idempotency={idempotency_key}"]
+timeout_sec = 30
+subcommand.create_refund = "refunds create --payment-intent={payment_intent} --amount={amount_cents} --reason={reason}"
+subcommand.create_invoice = "invoices create --customer={customer} --collection-method={collection_method}"
+subcommand.finalize_invoice = "invoices finalize {invoice_id}"
+subcommand.void_invoice = "invoices void {invoice_id}"
+subcommand.cancel_subscription = "subscriptions cancel {subscription_id}"
+
+# Option B: Official Stripe hosted Streamable HTTP MCP server (`https://mcp.stripe.com`).
+# Uncomment if using `stripe.StripeMcpRead` / `stripe.StripeMcpIrreversible`.
+# You can also regenerate directly with:
+#   aorg mcp import --url https://mcp.stripe.com --header "Authorization: Bearer $STRIPE_API_KEY" --name Stripe
+
+# [tools."stripe.StripeMcpRead"]
+# backend = "mcp"
+# transport = "http"
+# url = "https://mcp.stripe.com"
+# header.Authorization = "Bearer ${STRIPE_API_KEY}"
+# timeout_sec = 30
+#
+# [tools."stripe.StripeMcpIrreversible"]
+# backend = "mcp"
+# transport = "http"
+# url = "https://mcp.stripe.com"
+# header.Authorization = "Bearer ${STRIPE_API_KEY}"
+# timeout_sec = 30

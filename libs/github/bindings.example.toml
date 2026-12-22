@@ -1,0 +1,42 @@
+# Starter bindings for `libs/github/github.aorg` (imported `as gh`).
+# Copy the sections you use into your org's `bindings/aorg.<env>.toml`.
+#
+# Option A (Recommended): Official GitHub hosted Streamable HTTP MCP server.
+# Works directly inside chiseled `aorg-server` containers with zero local runtime dependencies.
+# Requires `GITHUB_TOKEN` (fine-grained PAT or GitHub App installation token).
+
+[tools."gh.GitHubRead"]
+backend = "mcp"
+transport = "http"
+url = "https://api.githubcopilot.com/mcp/"
+header.Authorization = "Bearer ${GITHUB_TOKEN}"
+header.X-MCP-Toolsets = "repos,issues,pull_requests,actions"
+header.X-MCP-Readonly = "true"
+timeout_sec = 30
+
+[tools."gh.GitHubMutate"]
+backend = "mcp"
+transport = "http"
+url = "https://api.githubcopilot.com/mcp/"
+header.Authorization = "Bearer ${GITHUB_TOKEN}"
+header.X-MCP-Toolsets = "repos,issues,pull_requests"
+timeout_sec = 30
+
+[tools."gh.GitHubIrreversible"]
+backend = "mcp"
+transport = "http"
+url = "https://api.githubcopilot.com/mcp/"
+header.Authorization = "Bearer ${GITHUB_TOKEN}"
+header.X-MCP-Toolsets = "repos,pull_requests,actions"
+timeout_sec = 30
+
+# Option B: Official self-hosted Docker stdio server (`ghcr.io/github/github-mcp-server`).
+# Uncomment and replace Option A if you prefer running the MCP server locally over stdio.
+#
+# [tools."gh.GitHubRead"]
+# backend = "mcp"
+# transport = "stdio"
+# command = "docker"
+# args = ["run", "-i", "--rm", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN", "-e", "GITHUB_TOOLSETS=repos,issues,pull_requests,actions", "-e", "GITHUB_READ_ONLY=1", "ghcr.io/github/github-mcp-server"]
+# env.GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}"
+# timeout_sec = 30

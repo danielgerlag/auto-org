@@ -1,0 +1,67 @@
+// Reusable Auto-Org Library: Official HubSpot CRM MCP Server (`@hubspot/mcp-server`)
+// Import into any organization with:
+//   import "../../libs/hubspot/hubspot.aorg" as hubspot
+//
+// Security defaults:
+//   - `HubSpotRead` (`readonly`) is safe on agents and actors (pre-commit CRM reads/searches).
+//   - `HubSpotMutate` (`sandboxed`) covers reversible activity logging (notes/tasks/engagements)
+//     that agents may call only if explicitly granted in `tools`.
+//   - `HubSpotIrreversible` (`irreversible`) covers bulk CRM record writes, associations, and
+//     schema/property edits; blocked on all agents by `policy HubSpotControls` and gated via actor.
+//
+// Regenerate or inspect live server tools with:
+//   aorg mcp import --cmd npx --arg -y --arg @hubspot/mcp-server --env "PRIVATE_APP_ACCESS_TOKEN=$HUBSPOT_ACCESS_TOKEN" --name HubSpot
+
+lib HubSpot version "1.0.0"
+
+readonly tool HubSpotRead {
+  // Inspect authenticated HubSpot account, hub ID, and granted scopes.
+  get_user_details() -> Str
+
+  // Paginated list of CRM objects (e.g. "contacts", "companies", "deals", "tickets").
+  list_objects(objectType: Str, limit: Option<Int>, after: Option<Str>, properties: Option<List<Str>>) -> Str
+
+  // Filtered search across CRM records (`filterGroups` encoded as JSON Str).
+  search_objects(objectType: Str, query: Option<Str>, filterGroups: Option<Str>, properties: Option<List<Str>>, limit: Option<Int>, after: Option<Str>) -> Str
+
+  // Batch-read CRM records by ID (`inputs` encoded as JSON array Str).
+  batch_read_objects(objectType: Str, inputs: Str, properties: Option<List<Str>>) -> Str
+
+  // List associations between two CRM object types for a given record ID.
+  list_associations(objectType: Str, objectId: Str, toObjectType: Str, after: Option<Str>) -> Str
+
+  // List all property definitions for a CRM object type.
+  list_properties(objectType: Str) -> Str
+
+  // Retrieve a single property definition by name.
+  get_property(objectType: Str, propertyName: Str) -> Str
+}
+
+sandboxed tool HubSpotMutate {
+  // Log a CRM engagement (NOTE, TASK, CALL, MEETING; `associations` and `metadata` as JSON Str).
+  create_engagement(engagement_type: Str, ownerId: Option<Int>, associations: Str, metadata: Str) -> Str
+
+  // Update an existing CRM engagement (`metadata` as JSON Str).
+  update_engagement(engagementId: Str, metadata: Str) -> Str
+}
+
+irreversible tool HubSpotIrreversible {
+  // Bulk-create CRM objects (`inputs` encoded as JSON array Str).
+  batch_create_objects(objectType: Str, inputs: Str) -> Str
+
+  // Bulk-update CRM objects (`inputs` encoded as JSON array Str).
+  batch_update_objects(objectType: Str, inputs: Str) -> Str
+
+  // Bulk-create associations between CRM records (`inputs` encoded as JSON array Str).
+  batch_create_associations(fromObjectType: Str, toObjectType: Str, inputs: Str) -> Str
+
+  // Create a custom CRM property definition on an object type.
+  create_property(objectType: Str, name: Str, label: Str, field_type: Str, prop_type: Str, groupName: Str) -> Str
+
+  // Update an existing CRM property definition.
+  update_property(objectType: Str, propertyName: Str, label: Option<Str>, description: Option<Str>) -> Str
+}
+
+policy HubSpotControls {
+  deny agent(*) -> tool(HubSpotIrreversible)
+}

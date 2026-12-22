@@ -159,6 +159,7 @@ export default defineConfig({
             text: 'Platform & Runtimes',
             items: [
               { text: 'Memory & Bindings', link: '/memory' },
+              { text: 'Tool Libraries & MCP Import', link: '/tool-libraries' },
               { text: 'Persistence & Recovery', link: '/persistence' },
               { text: 'Portable Agent Sandboxes', link: '/sandboxes' },
               { text: 'OpenTelemetry & Replay', link: '/observability' },
@@ -299,6 +300,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Memory & Bindings', link: '/memory' },
+          { text: 'Tool Libraries & MCP Import', link: '/tool-libraries' },
           { text: 'Persistence & Recovery', link: '/persistence' },
           { text: 'Portable Agent Sandboxes', link: '/sandboxes' },
           { text: 'OpenTelemetry & Replay', link: '/observability' },

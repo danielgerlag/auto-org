@@ -36,7 +36,9 @@ org MyOrg version "1.0.0"
 - Local relative paths resolve against the importing file's directory.
 - Remote `github:` and `https://` imports must be fetched and pinned offline with `aorg fetch <spec.aorg>` into `aorg.lock` before `aorg verify` or `aorg build`.
 - Cyclic imports raise a parse error.
-- References inside an aliased library (types such as `Risk`, roles, decisions) are qualified along with the declarations, so a lib decision typed `Risk` becomes `Ctrl.Risk`. Type annotations accept qualified names, for example `level: Ctrl.Risk`.
+- References inside an aliased library (types such as `Risk`, roles, decisions) are qualified along with the declarations, so a lib decision typed `Risk` becomes `Ctrl.Risk`. Type annotations accept qualified names, for example `level: Ctrl.Risk`. Any `policy` rules inside an aliased library also qualify their referenced tool names automatically.
+
+See [Tool Libraries & MCP Import](/tool-libraries) for pre-generated starter libraries (`libs/`), `aorg mcp import`, and authoring reusable CLI/HTTP libraries.
 
 ---
 
@@ -148,6 +150,8 @@ Put the effect class before `tool`. Each operation starts with its name and a pa
 | `readonly` | Pre-commit (external read) | Allowed | Safe on agents and actors |
 | `sandboxed` | Pre-commit (isolated container/workspace) | Allowed | Safe on agents and actors |
 | `irreversible` | Post-commit durable outbox only | Forbidden (`AORG012`) | Block on agents with `policy`; gate via actor |
+
+For pre-generated MCP/CLI tool libraries and generating tool blocks from live MCP servers, see [Tool Libraries & MCP Import](/tool-libraries).
 
 ---
 
