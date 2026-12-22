@@ -193,6 +193,7 @@ export default defineConfig({
           { text: 'Live Treasury Bank', link: '/live-treasury-bank' },
           { text: 'MicroSaaS Company', link: '/micro-saas-company' },
           { text: 'Memory Compartments', link: '/memory-compartments' },
+          { text: 'SLA Reminder Desk', link: '/sla-reminder-desk' },
           { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
           { text: 'Self-Learning Loop', link: '/self-learning-tutorial' }
         ]
@@ -231,6 +232,7 @@ export default defineConfig({
           { text: 'Live Treasury Bank', link: '/live-treasury-bank' },
           { text: 'MicroSaaS Company', link: '/micro-saas-company' },
           { text: 'Memory Compartments', link: '/memory-compartments' },
+          { text: 'SLA Reminder Desk', link: '/sla-reminder-desk' },
           { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
           { text: 'Self-Learning Loop', link: '/self-learning-tutorial' }
         ]

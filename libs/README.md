@@ -1,14 +1,14 @@
 # Reusable Auto-Org Libraries (`libs/`)
 
-Pre-generated `.aorg` `lib` declarations and starter TOML bindings for high-profile MCP servers and CLIs.
+Pre-generated `.aorg` `lib` declarations and starter TOML bindings for common MCP servers and CLIs.
 
-Each library separates read-only inspection (`readonly`), reversible/sandboxed work (`sandboxed`), and high-stakes external side effects (`irreversible`), and ships a default `policy` blocking direct agent calls to `*Irreversible` tools so mutations must pass through a verified actor gate.
+Each library splits `readonly`, `sandboxed`, and `irreversible` operations and includes a default `policy` blocking direct agent calls to `*Irreversible` tools so mutations go through a verified actor gate.
 
 ## Available libraries
 
 | Library | File | Companion bindings | Upstream backend | Default policy firewall |
 | :--- | :--- | :--- | :--- | :--- |
-| **Playwright** | [`playwright/playwright.aorg`](./playwright/playwright.aorg) | [`playwright/bindings.example.toml`](./playwright/bindings.example.toml) | Official Microsoft `@playwright/cli` (`backend = "cli"`) + pinned `SKILL.md` | — (`sandboxed`) |
+| **Playwright** | [`playwright/playwright.aorg`](./playwright/playwright.aorg) | [`playwright/bindings.example.toml`](./playwright/bindings.example.toml) | Official Microsoft `@playwright/cli` (`backend = "cli"`) + pinned `SKILL.md` | None (`sandboxed`) |
 | **Stripe** | [`stripe/stripe.aorg`](./stripe/stripe.aorg) | [`stripe/bindings.example.toml`](./stripe/bindings.example.toml) | Official `stripe` CLI (`backend = "cli"`) & hosted MCP (`https://mcp.stripe.com`) | `StripeControls` denies `StripeIrreversible`, `StripeMcpIrreversible` |
 | **Google Ads** | [`google-ads/google-ads.aorg`](./google-ads/google-ads.aorg) | [`google-ads/bindings.example.toml`](./google-ads/bindings.example.toml) | Official `googleads/google-ads-mcp` (`backend = "mcp"`) + HTTP gateway template for spend mutations | `GoogleAdsControls` denies `GoogleAdsIrreversible` |
 | **HubSpot** | [`hubspot/hubspot.aorg`](./hubspot/hubspot.aorg) | [`hubspot/bindings.example.toml`](./hubspot/bindings.example.toml) | Official `@hubspot/mcp-server` (`backend = "mcp"`) | `HubSpotControls` denies `HubSpotIrreversible` |

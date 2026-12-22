@@ -11,17 +11,17 @@ Reusable `.aorg` libraries (`lib`) package external tool signatures, effect clas
 
 ## 1. Pre-generated starter libraries (`libs/`)
 
-This repository ships starter libraries under [`libs/`](https://github.com/danielgerlag/auto-org/tree/main/libs). Each library separates safe read-only operations from high-stakes mutations and pairs its `.aorg` declarations with a copy-pasteable `bindings.example.toml`:
+This repository ships starter libraries under [`libs/`](https://github.com/danielgerlag/auto-org/tree/main/libs). Each library splits read-only operations from irreversible mutations and includes a starter `bindings.example.toml`:
 
 | Library | Source | Starter bindings | Upstream backend | Default policy firewall |
 | :--- | :--- | :--- | :--- | :--- |
-| **Playwright** | [`libs/playwright/playwright.aorg`](https://github.com/danielgerlag/auto-org/blob/main/libs/playwright/playwright.aorg) | [`libs/playwright/bindings.example.toml`](https://github.com/danielgerlag/auto-org/blob/main/libs/playwright/bindings.example.toml) | Official Microsoft `@playwright/cli` (`backend = "cli"`) + pinned `SKILL.md` | — (`sandboxed`) |
+| **Playwright** | [`libs/playwright/playwright.aorg`](https://github.com/danielgerlag/auto-org/blob/main/libs/playwright/playwright.aorg) | [`libs/playwright/bindings.example.toml`](https://github.com/danielgerlag/auto-org/blob/main/libs/playwright/bindings.example.toml) | Official Microsoft `@playwright/cli` (`backend = "cli"`) + pinned `SKILL.md` | None (`sandboxed`) |
 | **Stripe** | [`libs/stripe/stripe.aorg`](https://github.com/danielgerlag/auto-org/blob/main/libs/stripe/stripe.aorg) | [`libs/stripe/bindings.example.toml`](https://github.com/danielgerlag/auto-org/blob/main/libs/stripe/bindings.example.toml) | Official `stripe` CLI (`backend = "cli"`) & hosted MCP (`https://mcp.stripe.com`) | `StripeControls` denies `StripeIrreversible`, `StripeMcpIrreversible` |
 | **Google Ads** | [`libs/google-ads/google-ads.aorg`](https://github.com/danielgerlag/auto-org/blob/main/libs/google-ads/google-ads.aorg) | [`libs/google-ads/bindings.example.toml`](https://github.com/danielgerlag/auto-org/blob/main/libs/google-ads/bindings.example.toml) | Official `googleads/google-ads-mcp` (`backend = "mcp"`) + HTTP gateway template for spend mutations | `GoogleAdsControls` denies `GoogleAdsIrreversible` |
 | **HubSpot** | [`libs/hubspot/hubspot.aorg`](https://github.com/danielgerlag/auto-org/blob/main/libs/hubspot/hubspot.aorg) | [`libs/hubspot/bindings.example.toml`](https://github.com/danielgerlag/auto-org/blob/main/libs/hubspot/bindings.example.toml) | Official `@hubspot/mcp-server` (`backend = "mcp"`) | `HubSpotControls` denies `HubSpotIrreversible` |
 | **GitHub** | [`libs/github/github.aorg`](https://github.com/danielgerlag/auto-org/blob/main/libs/github/github.aorg) | [`libs/github/bindings.example.toml`](https://github.com/danielgerlag/auto-org/blob/main/libs/github/bindings.example.toml) | Official `github/github-mcp-server` (`https://api.githubcopilot.com/mcp/` or Docker stdio) | `GitHubControls` denies `GitHubIrreversible` |
 
-> **Automatic policy qualification:** When you import a library with an alias (`import "../../libs/stripe/stripe.aorg" as stripe`), `auto-org` automatically qualifies any `policy` rules inside that library (`StripeIrreversible` becomes `stripe.StripeIrreversible`). Any agent that attempts to bind `stripe.StripeIrreversible` is rejected statically with `AORG001` before a single LLM token is spent.
+> **Automatic policy qualification:** When you import a library with an alias (`import "../../libs/stripe/stripe.aorg" as stripe`), `auto-org` qualifies any `policy` rules inside that library (`StripeIrreversible` becomes `stripe.StripeIrreversible`). Any agent that binds `stripe.StripeIrreversible` fails static analysis with `AORG001`.
 
 ---
 

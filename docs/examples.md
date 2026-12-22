@@ -12,6 +12,7 @@ description: Full dual-runtime .NET and Python applications, dedicated walkthrou
 - **[Live Treasury Bank](/live-treasury-bank):** Standalone Python bank UI + `/mcp` server wired to vanilla `aorg-server` with capability-jailed MCP tools and a `FinanceController` approval gate.
 - **[MicroSaaS Company](/micro-saas-company):** Six [guided walkthroughs](/micro-saas-company#guided-walkthroughs) on macOS, Linux and Windows. Follow a customer request, a failed rollout, an incident, a refund, a paid launch or an audit across seven local vendor APIs. No model key required for rehearsal.
 - **[Memory Compartments](/memory-compartments):** Private agent scratchpads, overlapping `group` ACLs, `Restricted` taint walls, and 4 concrete storage backends.
+- **[SLA Reminder Desk](/sla-reminder-desk):** Zero-LLM example comparing ephemeral `timer` and durable repeating `reminder`, cancellation, temporal liveness, and restart recovery in `aorg-server`.
 - **[GitHub Software Factory](/github-factory-tutorial):** Issue triage, coding/review agents, unit tests, sandboxes, and automated PRs against a real GitHub repo.
 - **[Self-Learning Loop](/self-learning-tutorial):** Offline quarantine curation (`aorg curate`), bounded threshold optimization (`aorg learn`), and shadow testing (`aorg shadow-report`).
 - **[Structural Redesign](/structural-redesign):** `examples/RefundDeskRedesign/` proposes a verified routing change from recorded history with `aorg redesign` and promotes it only with a signed `FinanceController` approval.
@@ -55,6 +56,10 @@ Five examples wire all models, memory backends, and MCP tools declaratively and 
 ```bash
 # Offline, zero config (pure actor + decision table)
 aorg-server --spec examples/learning-curve/01-hello-actor.aorg --ui --watch
+
+# SLA Reminder Desk (offline, zero LLM keys, durable json_dir reminders)
+aorg-server --spec examples/SlaReminderDesk/sla-desk.aorg \
+  --bindings examples/SlaReminderDesk/bindings/aorg.dev.toml --ui --watch
 
 # RememberingChatBot (requires FOUNDRY_ENDPOINT)
 aorg-server --spec examples/RememberingChatBot/chatbot.aorg \

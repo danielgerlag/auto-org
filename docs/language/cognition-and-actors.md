@@ -276,6 +276,8 @@ actor EscalationWatch[ticket_id: Id] {
 - **Timers (`timer` / `cancel timer` / `on timer`)** are ephemeral in-memory callbacks (`RegisterGrainTimer` on Orleans, in-process scheduler on standalone MAF and LangGraph). In `aorg verify`, active timers may fire **or be silently dropped** on crash/deactivation, so `temporal` liveness proofs cannot rely on ephemeral timers.
 - **Reminders (`reminder` / `cancel reminder` / `on reminder`)** are durable and survive crashes/restarts (`IRemindable` on Orleans, `ReminderStore` such as `PostgresReminderStore` with `FOR UPDATE SKIP LOCKED` on standalone MAF and LangGraph). In `aorg verify`, active reminders are never lost and fire with fairness so `temporal` (`eventually`) liveness proofs succeed.
 
+For a runnable zero-LLM example with restart recovery, see [SLA Reminder Desk](/sla-reminder-desk).
+
 ### Message handler routing ACL (`on`)
 
 ```aorg
