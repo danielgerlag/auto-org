@@ -5,16 +5,18 @@ description: Build, verify, curate, optimize, shadow-test, and promote a self-tu
 
 # Tutorial: the bounded self-learning loop
 
-This tutorial walks through `examples/SelfTuningFraudDesk/`, a complete autonomous card-transaction triage desk that adapts its risk threshold and playbook without breaking its formal safety guarantees. It runs completely offline in both `.NET 10` (MAF) and `Python 3.12` (LangGraph) with zero cloud credentials required.
+Run `examples/SelfTuningFraudDesk/` to tune a fraud triage threshold and curate its playbook while keeping the $5,000 approval rule fixed. The demo runs offline on .NET 10 (MAF) or Python 3.12 (LangGraph) without cloud credentials.
 
-By the end of this walkthrough, you will have run every stage of the bounded self-learning lifecycle:
+Run the commands from the repository root with `aorg` on your `PATH`. Use a fresh checkout of the example for the output shown below. The runners write local data and the promotion step changes `bindings/aorg.dev.toml`.
+
+In this walkthrough, you will:
 
 1. Verify a `.aorg` spec with a hard regulatory invariant and a continuous `tunable(default, min..max)` threshold.
 2. Run baseline traffic to record `flight.jsonl` and stage analyst playbook updates into quarantine.
 3. Inspect and curate quarantined proposals using `aorg curate` (and see how in-spec `curate` works).
-4. Run `aorg learn` against a `frozen("eval/golden-labels.jsonl")` dataset to lift accuracy from `66.7%` to `100.0%` with zero LLM calls.
-5. Test the candidate in zero-side-effect `[shadow]` mode and inspect `aorg shadow-report` across both `.NET` and `Python`.
-6. Promote the candidate into bindings through the `RiskLead` approval gate.
+4. Run `aorg learn` to improve accuracy on six frozen labels from `4/6` to `6/6` without an LLM call.
+5. Use `aorg shadow-report` to see which decisions change without settling any extra charges.
+6. Promote the candidate after `RiskLead` approval and rerun the demo with the new threshold.
 
 ---
 
@@ -23,7 +25,7 @@ By the end of this walkthrough, you will have run every stage of the bounded sel
 Open `examples/SelfTuningFraudDesk/fraud-desk.aorg`. Two constructs separate fixed law from safe adaptation:
 
 ```aorg
-// Regulatory ceiling ($5,000) is fixed law. Risk threshold is tunable inside proven [0.45..0.90].
+// Charges over $5,000 require review regardless of the risk threshold.
 decision FraudRoute(amount_usd: Int, risk_score: Float) -> Str first {
   amount_usd > 5000 => "HumanReview"
   risk_score >= tunable(0.85, 0.45..0.90) => "HumanReview"
@@ -39,7 +41,7 @@ learn TuneFraudRisk {
 }
 ```
 
-The `verify` block proves `HighAmountAlwaysReviewed` across the entire continuous interval `[0.45..0.90]`:
+The `verify` block declares `HighAmountAlwaysReviewed`:
 
 ```aorg
 invariant HighAmountAlwaysReviewed:
@@ -47,22 +49,33 @@ invariant HighAmountAlwaysReviewed:
     (g.settled && g.settled_amount > 5000) implies (RiskLead in g.approvals)
 ```
 
-No value `aorg learn` picks for `FraudRoute#0` can ever weaken the `$5,000` human gate, and static rule `AORG019` guarantees the evaluator is a `frozen("...")` file rather than mutable org memory.
+The amount check comes first, regardless of the value of `FraudRoute#0`. Static rule `AORG019` requires the evaluator to use a `frozen("...")` file rather than mutable org memory.
 
-Run verification from the repository root:
+Run the bounded check:
 
 ```bash
 aorg verify examples/SelfTuningFraudDesk/fraud-desk.aorg
 ```
 
-Expected output:
+Key lines from the output:
 
 ```aorg-output
-[PARSE]  SelfTuningFraudDesk v1.0.0 | contract=e7d7af11ae82 | law=29b521966f61
 [STATIC] PASS (0 warning(s))
 [SMT]    FraudRoute.UniversalCompleteness: PROVED
-[MODEL]  FraudSafetyProof: PASS (states=1072, transitions=3159, 53ms)
-[OK]     All verification checks passed.
+  [PROPERTY] FraudSafetyProof.HighAmountAlwaysReviewed (invariant, bfs, exhaustive finite): PROVED
+  bounded-exhaustive      FraudSafetyProof.HighAmountAlwaysReviewed
+```
+
+Plain `aorg verify` checks the invariant within the model bounds. The SMT result above checks decision completeness, not the invariant. To prove the invariant without the model bounds, install Z3 and put it on your `PATH`, or set `AORG_SMT_SOLVER` to its executable. Then run:
+
+```bash
+aorg verify examples/SelfTuningFraudDesk/fraud-desk.aorg --backend induction
+```
+
+Look for the proof of `HighAmountAlwaysReviewed` in the assurance matrix:
+
+```aorg-output
+  unbounded (validated)   FraudSafetyProof.HighAmountAlwaysReviewed
 ```
 
 ---
@@ -71,13 +84,17 @@ Expected output:
 
 `bindings/aorg.dev.toml` starts with a permissive baseline threshold (`"FraudRoute#0" = 0.85`), persists `FraudPlaybook` to `data/fraud-playbook.json`, and turns on `replay_log = "../data/flight.jsonl"`.
 
-Run the `.NET` app (or run the Python equivalent with `python examples/SelfTuningFraudDesk/langgraph/app.py` after `pip install --pre autoorg-langgraph` or activating `src/langgraph/.venv`):
+Run one of the following commands. For Python, first install `autoorg-langgraph` with `pip install --pre autoorg-langgraph` or activate the repository's `src/langgraph/.venv` if it is already set up.
 
 ```bash
+# .NET MAF
 dotnet run --project examples/SelfTuningFraudDesk/maf/SelfTuningFraudDesk.csproj
+
+# Or Python LangGraph
+python examples/SelfTuningFraudDesk/langgraph/app.py
 ```
 
-Six transactions flow through `FraudGateActor`:
+The .NET runner prints the primary decision for each transaction:
 
 ```text
   TX-101 ($  80, risk=0.18) -> => AutoApprove
@@ -90,9 +107,9 @@ Six transactions flow through `FraudGateActor`:
 Charges settled (primary only): 6 | Quarantine staged: 2
 ```
 
-Notice two things:
-- Because the baseline threshold is `0.85`, medium-high risk transactions `TX-103` (`0.58`) and `TX-104` (`0.72`) slipped through as `AutoApprove`.
-- Two analyst playbook updates were staged in the `Staged` field of `data/fraud-playbook.json` without mutating canonical memory.
+The Python runner prints the transaction details without the primary decision and ends with the same charge and quarantine counts. Both runners simulate the `RiskLead` response and use a local ledger stub. No actual charges are made.
+
+At `0.85`, `TX-103` and `TX-104` are auto-approved. The runners also stage two sample analyst proposals without promoting either to canonical memory.
 
 ---
 
@@ -105,7 +122,7 @@ aorg curate examples/SelfTuningFraudDesk/fraud-desk.aorg \
   --bindings examples/SelfTuningFraudDesk/bindings/aorg.dev.toml --list
 ```
 
-Output:
+On a fresh run, expect the following. The generated entry ID may differ:
 
 ```text
 Memory `FraudPlaybook` (Kv, Internal): 1 canonical, 2 staged
@@ -116,7 +133,7 @@ Memory `FraudPlaybook` (Kv, Internal): 1 canonical, 2 staged
       + geo_rule: require RiskLead when billing country differs from IP country
 ```
 
-The `69% overlap` preview shows immediately that proposal `[0]` refines an existing velocity rule. Promote `[0]` and discard `[1]` (which is now at index `0` after promotion):
+The `69% overlap` preview shows that proposal `[0]` refines an existing velocity rule. Promote `[0]`, then reject the remaining proposal, now at index `0`:
 
 ```bash
 aorg curate examples/SelfTuningFraudDesk/fraud-desk.aorg \
@@ -126,7 +143,9 @@ aorg curate examples/SelfTuningFraudDesk/fraud-desk.aorg \
   --bindings examples/SelfTuningFraudDesk/bindings/aorg.dev.toml --store FraudPlaybook --reject 0
 ```
 
-You can also automate curation inside the spec itself. In `fraud-desk.aorg`, sending `CurationApproved` from `RiskLead` triggers `curate FraudPlaybook(c.rule_note)`, which static rule `AORG021` allows only because `FraudGateActor` holds a `curate` grant in `DeskOps`.
+Run `aorg curate` with `--list` again to confirm `2 canonical, 0 staged`. If you start either demo runner again with an empty quarantine, it stages the two sample proposals again.
+
+The spec also supports in-spec curation. A `CurationApproved` message from `RiskLead` runs `curate FraudPlaybook(c.rule_note)`, which promotes a matching staged proposal without settling a charge. Static rule `AORG021` checks that `FraudGateActor` holds the `curate` grant in `DeskOps`.
 
 ---
 
@@ -158,13 +177,13 @@ Learn `TuneFraudRisk` on `SelfTuningFraudDesk` (8 trace turn(s), 6 frozen label(
 Wrote candidate [tunables] TOML to examples/SelfTuningFraudDesk/data/candidate-tunables.toml
 ```
 
-`LearnLoopEngine` replayed all 8 recorded turns across the proven `[0.45..0.90]` interval in milliseconds, confirmed `Zero violations: True`, and wrote `data/candidate-tunables.toml`.
+`aorg learn` tests candidates within `[0.45..0.90]` against the eight recorded turns. The `0.45` candidate matches all six frozen labels with no contract violations in that replay.
 
 ---
 
 ## Step 5: test the candidate in zero-side-effect shadow mode
 
-Before touching production bindings, evaluate `data/candidate-tunables.toml` against live traffic using `bindings/aorg.shadow.toml`:
+Before updating the active threshold, run the sample batch again using `bindings/aorg.shadow.toml`. The primary still uses `0.85`. Shadow mode evaluates the `0.45` candidate from `data/candidate-tunables.toml`:
 
 ```toml
 [tunables]
@@ -183,25 +202,19 @@ Run either the `.NET` or `Python` runtime with `--bindings`:
 dotnet run --project examples/SelfTuningFraudDesk/maf/SelfTuningFraudDesk.csproj -- \
   --bindings examples/SelfTuningFraudDesk/bindings/aorg.shadow.toml
 
-# Or Python LangGraph (same bundle, same shadow-diff.jsonl schema)
+# Or Python LangGraph
 python examples/SelfTuningFraudDesk/langgraph/app.py \
   --bindings examples/SelfTuningFraudDesk/bindings/aorg.shadow.toml
 ```
 
-Look closely at the settled charge count:
+Both runners mark only `TX-103` and `TX-104` as `DIVERGED`. The .NET runner shows both the primary and shadow decisions:
 
 ```text
-  TX-101 ($  80, risk=0.18) -> => AutoApprove | shadow=match (FraudRoute=AutoApprove)
-  TX-102 ($ 420, risk=0.42) -> => AutoApprove | shadow=match (FraudRoute=AutoApprove)
   TX-103 ($ 310, risk=0.58) -> => AutoApprove | shadow=DIVERGED (FraudRoute=HumanReview)
   TX-104 ($ 950, risk=0.72) -> => AutoApprove | shadow=DIVERGED (FraudRoute=HumanReview)
-  TX-105 ($ 600, risk=0.89) -> => HumanReview | shadow=match ()
-  TX-106 ($7200, risk=0.20) -> => HumanReview | shadow=match ()
-
-Charges settled (primary only): 6 | Quarantine staged: 2
 ```
 
-Even with shadow mode running at `sample_rate = 1.0`, `CardLedgerApi.settle_charge` ran **6 times, not 12**. Shadow evaluation never flushes outbox side effects and never repeats pre-commit judge or tool calls.
+Check the settlement count on either runner. The ledger stub runs **six times, not twelve**. The shadow evaluator records what it would do without carrying out those actions.
 
 Inspect the structured divergence report (works identically on logs produced by `.NET` or `Python`):
 
@@ -209,22 +222,17 @@ Inspect the structured divergence report (works identically on logs produced by 
 aorg shadow-report examples/SelfTuningFraudDesk/data/shadow-diff.jsonl
 ```
 
-Output:
+The report shows eight sampled turns, two divergences, and matching law hashes. The outcome label is `Committed` on .NET and `committed` on Python. These lines from the report show what changes:
 
 ```text
-Shadow Divergence Report (examples/SelfTuningFraudDesk/data/shadow-diff.jsonl)
   Sampled turns : 8
   Diverged turns: 2 (25.0%)
-  Primary law   : 29b521966f61c6c9...
-  Candidate law : 29b521966f61c6c9...
   [DIVERGED] corr=TX-103 actor=FraudGateActor msg=TransactionSubmitted
-    outcome  : Committed -> Committed
     decisions: [FraudRoute=AutoApprove] -> [FraudRoute=HumanReview]
-    outbox   : [irreversible_tool:CardLedgerApi.settle_charge, emit:External:TransactionSettled] -> [assign_role_task:RiskLead:ReviewCharge:TX-103]
+    outbox   : [irreversible_tool:CardLedgerApi.settle_charge, emit:External:TransactionSettled] -> [assign_role_task:RiskLead:ReviewFraudCharge:TX-103]
   [DIVERGED] corr=TX-104 actor=FraudGateActor msg=TransactionSubmitted
-    outcome  : Committed -> Committed
     decisions: [FraudRoute=AutoApprove] -> [FraudRoute=HumanReview]
-    outbox   : [irreversible_tool:CardLedgerApi.settle_charge, emit:External:TransactionSettled] -> [assign_role_task:RiskLead:ReviewCharge:TX-104]
+    outbox   : [irreversible_tool:CardLedgerApi.settle_charge, emit:External:TransactionSettled] -> [assign_role_task:RiskLead:ReviewFraudCharge:TX-104]
 ```
 
 ---
@@ -246,7 +254,7 @@ The CLI refuses with exit code `1`:
 Promotion requires human approval from role `RiskLead`. Pass --approved-by RiskLead after review.
 ```
 
-Once `RiskLead` signs off, pass `--approved-by RiskLead`:
+Once `RiskLead` signs off, pass `--approved-by RiskLead`. The CLI checks the supplied role name. It does not authenticate the approver.
 
 ```bash
 aorg learn examples/SelfTuningFraudDesk/fraud-desk.aorg \
@@ -255,4 +263,21 @@ aorg learn examples/SelfTuningFraudDesk/fraud-desk.aorg \
   --apply --approved-by RiskLead
 ```
 
-`aorg learn` atomically rewrites the `[tunables]` table in `aorg.dev.toml` to `"FraudRoute#0" = 0.45`, leaving all comments and other TOML sections intact. Because `0.45` lies inside the formally proven `[0.45..0.90]` interval, no re-verification or redeploy of the `.orgir.json` bundle is required.
+`aorg learn` rewrites `[tunables]` in `aorg.dev.toml` with `"FraudRoute#0" = 0.45`. It removes the comment inside that table and leaves the other sections intact. The bundle does not change.
+
+To check the promoted threshold on a fresh trace, move the baseline trace aside:
+
+```bash
+mv examples/SelfTuningFraudDesk/data/flight.jsonl \
+  examples/SelfTuningFraudDesk/data/flight-baseline.jsonl
+```
+
+Repeat the baseline run from step 2 without `--bindings`. That command now uses the updated `aorg.dev.toml`. Run `aorg learn` again against the new trace, without applying an update:
+
+```bash
+aorg learn examples/SelfTuningFraudDesk/fraud-desk.aorg \
+  --trace examples/SelfTuningFraudDesk/data/flight.jsonl \
+  --bindings examples/SelfTuningFraudDesk/bindings/aorg.dev.toml
+```
+
+Expect `Baseline score : 100.0% (6/6)` and `FraudRoute#0 = 0.45 (unchanged)`. Both runners still settle six simulated charges, and the `$7,200` transaction still goes through `RiskLead` before settlement.
