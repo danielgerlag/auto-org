@@ -37,7 +37,8 @@ public static class AorgCliRunner
         ["advisories"] = "aorg advisories sign <advisories.json> --sign-key <key.pem> [-o <out.json>]\n  DSSE-sign a verifier soundness advisory list (trust its key with AORG_PROOF_ADVISORY_KEYS or --advisory-key).",
         ["simulate"] = "aorg simulate <spec.aorg> [--world <Name>] [--runs N] [--seed N] [--bindings <aorg.dev.toml>] [--json]\n  Run deterministic seeded Monte Carlo world simulation against OrgStepKernel.",
         ["fetch"] = "aorg fetch <spec.aorg> [--update]\n  Resolve remote `github:` / `https:` imports and skills, pin digests in `aorg.lock`, and populate `.aorg/cache/`.",
-        ["skill"] = "aorg skill add <github:...|https://...> [--dir <org-dir>] [--name <SkillName>]\n  Fetch and pin a single remote skill into `aorg.lock` and print its `.aorg` snippet.",
+        ["skill"] = "aorg skill install [--target agents|copilot|claude|codex|all] [--global] [--dir <path>] [--only author|implement]\n  Install bundled coding-agent skills (`auto-org-author`, `auto-org-implement`) matching this CLI version.\n" +
+                    "aorg skill add <github:...|https://...> [--dir <org-dir>] [--name <SkillName>]\n  Fetch and pin a single remote skill into `aorg.lock` and print its `.aorg` snippet.",
         ["mcp"] = McpImportCommand.Usage,
         ["contracts"] = "aorg contracts <spec.aorg> --lang <csharp|python> [-o <output-file>]\n  Project Plane 2 zero-logic DTOs and typed tool/extern interfaces.",
         ["diff"] = DiffImpactCommand.Usage,
@@ -252,6 +253,7 @@ public static class AorgCliRunner
         w.WriteLine("      Scaffold a clean starter autonomous organization project.");
         w.WriteLine(Cmd("fetch", "<spec.aorg> [--update]"));
         w.WriteLine("      Resolve and pin remote `github:` / `https:` imports & skills in `aorg.lock`.");
+        w.WriteLine(Cmd("skill", "install [--target agents|copilot|claude|codex|all] [--global] [--dir <path>] [--only author|implement]"));
         w.WriteLine(Cmd("skill", "add <github:...|https://...> [--dir <org-dir>] [--name <SkillName>]"));
         w.WriteLine("      Fetch and pin a single remote skill into `aorg.lock`.");
         w.WriteLine(Cmd("mcp", "import (--url <url> | --cmd <cmd> | --stdio \"<cmd>\" | --bindings <toml> --tool <Name> | --mcp-json <json>) [-o <file.aorg>] [--emit-bindings <toml>]"));
@@ -346,11 +348,20 @@ public static class AorgCliRunner
         return 0;
     }
 
+    private static readonly (string Key, string DirName, string ResourceName)[] BundledCodingSkills =
+    [
+        ("author", "auto-org-author", "skills/auto-org-author/SKILL.md"),
+        ("implement", "auto-org-implement", "skills/auto-org-implement/SKILL.md"),
+    ];
+
     private static async Task<int> CmdSkillAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
     {
+        if (args.Length >= 1 && args[0].Equals("install", StringComparison.OrdinalIgnoreCase))
+            return await CmdSkillInstallAsync(args[1..], stdout, stderr, ct);
+
         if (args.Length < 2 || !args[0].Equals("add", StringComparison.OrdinalIgnoreCase))
         {
-            stderr.WriteLine("Usage: aorg skill add <github:owner/repo/path@ref|https://...> [--dir <org-dir>] [--name <SkillName>]");
+            stderr.WriteLine("Usage:\n  aorg skill install [--target agents|copilot|claude|codex|all] [--global] [--dir <path>] [--only author|implement]\n  aorg skill add <github:owner/repo/path@ref|https://...> [--dir <org-dir>] [--name <SkillName>]");
             return 1;
         }
         var uri = args[1];
@@ -372,6 +383,74 @@ public static class AorgCliRunner
         stdout.WriteLine($"  skill {skillName} {{");
         stdout.WriteLine($"    source: \"{uri}\"");
         stdout.WriteLine("  }");
+        return 0;
+    }
+
+    private static async Task<int> CmdSkillInstallAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
+    {
+        var target = (GetOption(args, "--target") ?? "agents").Trim().ToLowerInvariant();
+        if (target is not ("agents" or "copilot" or "claude" or "codex" or "all"))
+        {
+            stderr.WriteLine($"Unknown --target '{target}'. Expected 'agents', 'copilot', 'claude', 'codex', or 'all'.");
+            return 1;
+        }
+
+        var only = GetOption(args, "--only")?.Trim().ToLowerInvariant();
+        if (only is not null && only is not ("author" or "implement"))
+        {
+            stderr.WriteLine($"Unknown --only '{only}'. Expected 'author' or 'implement'.");
+            return 1;
+        }
+
+        bool isGlobal = args.Contains("--global");
+        var customDir = GetOption(args, "--dir");
+        if (isGlobal && customDir is not null)
+        {
+            stderr.WriteLine("Cannot combine --global with --dir.");
+            return 1;
+        }
+
+        var baseDir = isGlobal
+            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            : Path.GetFullPath(customDir ?? Directory.GetCurrentDirectory());
+
+        var targetRoots = new List<string>();
+        if (target is "agents" or "all")
+            targetRoots.Add(Path.Combine(baseDir, ".agents", "skills"));
+        if (target is "copilot" or "all")
+            targetRoots.Add(isGlobal
+                ? Path.Combine(baseDir, ".copilot", "skills")
+                : Path.Combine(baseDir, ".github", "skills"));
+        if (target is "claude" or "all")
+            targetRoots.Add(Path.Combine(baseDir, ".claude", "skills"));
+        if (target == "codex" || (target == "all" && isGlobal))
+            targetRoots.Add(isGlobal
+                ? Path.Combine(baseDir, ".codex", "skills")
+                : Path.Combine(baseDir, ".agents", "skills"));
+
+        var uniqueRoots = targetRoots.Distinct(StringComparer.Ordinal).ToList();
+        var selectedSkills = only is null
+            ? BundledCodingSkills
+            : BundledCodingSkills.Where(s => s.Key == only).ToArray();
+
+        var asm = typeof(AorgCliRunner).Assembly;
+        foreach (var root in uniqueRoots)
+        {
+            foreach (var (_, dirName, resourceName) in selectedSkills)
+            {
+                await using var stream = asm.GetManifestResourceStream(resourceName)
+                    ?? throw new InvalidOperationException($"Embedded skill resource '{resourceName}' is missing from AutoOrg.Cli.");
+                using var reader = new StreamReader(stream, System.Text.Encoding.UTF8);
+                var content = await reader.ReadToEndAsync(ct);
+
+                var destDir = Path.Combine(root, dirName);
+                Directory.CreateDirectory(destDir);
+                var destPath = Path.Combine(destDir, "SKILL.md");
+                await File.WriteAllTextAsync(destPath, content, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct);
+                stdout.WriteLine($"Installed {dirName} -> {destPath}");
+            }
+        }
+
         return 0;
     }
 
@@ -1471,6 +1550,7 @@ public static class AorgCliRunner
 
         stdout.WriteLine($"Initialized auto-org ({target}) starter project in {targetDir}");
         stdout.WriteLine($"  Next: aorg verify {Path.Combine(targetDir, "specs", "org.aorg")}");
+        stdout.WriteLine($"  Skills: aorg skill install --dir {targetDir}");
         return 0;
     }
 

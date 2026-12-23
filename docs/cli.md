@@ -79,6 +79,7 @@ Use `aorg ui [--connect <origin>]... [--config fleet.json] [--port 5180]` for a 
 | `aorg verify-bundle <bundle.orgir.json> [--policy dev\|strict\|unsafe] [--trusted-key <pub.pem\|dir>]... [--min-verifier-version <semver>] [--reverify]` | Checks a bundle exactly as a runtime would (default policy `strict`): hashes, signature, certificate binding, optional minimum verifier version (`--min-verifier-version` or `AORG_PROOF_MIN_VERIFIER_VERSION`), and strict-formal rules. It prints the digests and certificate summary. `--reverify` re-runs the BFS model checker instead of requiring a signature. Without `--trusted-key` it reads `AORG_PROOF_TRUSTED_KEYS`. |
 | `aorg simulate <spec.aorg> [--world <Name>] [--runs N] [--seed N] [--bindings <file.toml>] [--json]` | Runs deterministic seeded Monte Carlo traffic simulations offline to report p50/p95/p99 latency, human queue load, mean USD cost, and SLA/budget breach rates. |
 | `aorg fetch <spec.aorg> [--update]` | Resolves remote `github:` and `https:` `import`s and `skill`s, pins immutable commit SHAs and SHA-256 digests in `aorg.lock`, and populates `.aorg/cache/` so `verify`, `build`, and runtime stay offline. |
+| `aorg skill install [--target agents\|copilot\|claude\|codex\|all] [--global] [--dir <path>] [--only author\|implement]` | Installs the bundled `auto-org-author` and `auto-org-implement` coding-agent `SKILL.md` files matching this CLI version into project-local (`.agents/skills`, `.github/skills`, `.claude/skills`) or `--global` user skill directories. |
 | `aorg skill add <github:...\|https://...> [--dir <dir>] [--name <SkillName>]` | Fetches and pins a remote skill into `aorg.lock` and prints its `.aorg` declaration snippet. |
 | `aorg mcp import (--url <url> \| --cmd <cmd> \| --stdio "<cmd>" \| --bindings <toml> --tool <Name> \| --mcp-json <json> [--server <name>] \| -- <cmd> <args...>) [--name <Name>] [--snippet] [--single] [--effect <class>] [-o <file.aorg>] [--emit-bindings <file.toml>] [--json]` | Introspects any stdio or Streamable HTTP MCP server via JSON-RPC `tools/list` (with pagination) and generates an importable `.aorg` `lib` (or bare `--snippet` `tool` blocks) plus matching `[tools.<Name>]` TOML bindings (including `map.*` entries for sanitized op names). Splits tools by MCP `annotations` (`readOnlyHint` → `<Name>Read`, `destructiveHint` → `<Name>Irreversible`, otherwise `<Name>Mutate`) when annotations differ, unless `--single` or `--effect` is passed. See [Tool Libraries & MCP Import](/tool-libraries). |
 | `aorg contracts <spec.aorg> --lang csharp\|python [-o <file>]` | Generates zero-logic typed message DTOs, enums, name constants, and tool interfaces (`I*Tool` in C# or `Protocol` in Python). |
@@ -173,12 +174,21 @@ Add `--sat-witness` for independently checked SAT premises over Booleans and uni
 
 ## AI agent skills (`skills/`)
 
-`auto-org` ships with two domain-agnostic agent skills for Copilot CLI and coding agents:
+`auto-org` ships with two domain-agnostic agent skills for Copilot, Claude Code, Codex, and other Agent Skills clients:
 
 1. **`skills/auto-org-author/SKILL.md`.**
-   Teaches coding agents the `.aorg` grammar, the four-part organization split (`judge`, `agent`, `decision`, `actor`), `stash_until`, `propose` quarantine, and counterexample-driven repair.
+   Teaches coding agents the `.aorg` grammar, the four-part organization split (`judge`, `agent`, `decision`, `actor`), `stash_until`, `propose` quarantine, durable reminders, starter `libs/`, and counterexample-driven repair.
 2. **`skills/auto-org-implement/SKILL.md`.**
-   Guides coding agents implementing leaf tool adapters (`I*Tool` and `Protocol` implementations using `ctx.IdempotencyKey`, `extern` hooks, `aorg.<env>.toml` overlays, and capability-jailed custom agents) without duplicating `.aorg` actor logic.
+   Guides coding agents wiring declarative `aorg.<env>.toml` bindings (providers, MCP/HTTP/CLI tools, persistence, sandboxes, compaction, `[mcp_server]`) and Plane 3 leaf adapters (`I*Tool` / `Protocol` using `ctx.IdempotencyKey`, `extern` hooks, and capability-jailed custom agents) without duplicating `.aorg` actor logic.
+
+Install both skills offline from your installed `aorg` binary (matching its exact grammar version) or via `npx skills`:
+
+```bash
+aorg skill install --target all          # project-local (.agents, .github, .claude)
+aorg skill install --target all --global # user-level (~/.agents, ~/.copilot, ~/.claude, ~/.codex)
+# or without installing aorg:
+npx skills add danielgerlag/auto-org
+```
 
 ---
 

@@ -100,6 +100,14 @@ def check_skill_hygiene(root: Path, max_lines: int = DEFAULT_MAX_SKILL_LINES) ->
                     errors.append(f"{rel} frontmatter is missing '{key}'")
         if len(lines) > max_lines:
             errors.append(f"{rel} has {len(lines)} lines, exceeding cap of {max_lines} lines")
+
+    author_skill = root / "skills/auto-org-author/SKILL.md"
+    vscode_skill = root / "editors/vscode-aorg/aorg-author-skill.md"
+    if author_skill.exists() and vscode_skill.exists():
+        if author_skill.read_bytes() != vscode_skill.read_bytes():
+            errors.append(
+                "editors/vscode-aorg/aorg-author-skill.md is out of sync with skills/auto-org-author/SKILL.md"
+            )
     return errors
 
 

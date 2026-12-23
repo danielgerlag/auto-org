@@ -62,6 +62,20 @@ class DriftCheckTests(unittest.TestCase):
             hygiene_errors = check_skill_hygiene(root, max_lines=10)
             self.assertTrue(any("exceeding cap of 10" in e for e in hygiene_errors))
 
+    def test_detects_stale_vscode_skill_copy(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "skills/auto-org-author").mkdir(parents=True)
+            (root / "editors/vscode-aorg").mkdir(parents=True)
+            (root / "skills/auto-org-author/SKILL.md").write_text(
+                "---\nname: auto-org-author\ndescription: v2\n---\nbody\n", encoding="utf-8"
+            )
+            (root / "editors/vscode-aorg/aorg-author-skill.md").write_text(
+                "---\nname: auto-org-author\ndescription: v1\n---\nold\n", encoding="utf-8"
+            )
+            errors = check_skill_hygiene(root)
+            self.assertTrue(any("out of sync" in e for e in errors))
+
     def test_detects_invalid_lib_toml(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

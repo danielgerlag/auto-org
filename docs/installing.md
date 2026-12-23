@@ -51,6 +51,30 @@ This creates `specs/org.aorg` (a verified starter org with a tool, policy, decis
 
 ---
 
+## Install coding-agent skills
+
+Install `auto-org-author` and `auto-org-implement` so coding agents (GitHub Copilot, Claude Code, Codex, Cursor, and other Agent Skills clients) write valid `.aorg` specs and bindings on the first try.
+
+**From your installed `aorg` CLI (offline, version-matched):**
+
+```bash
+# Project-local (.agents/skills/)
+aorg skill install
+
+# Specific client or all clients (agents, copilot, claude, codex, all)
+aorg skill install --target copilot      # .github/skills/
+aorg skill install --target claude       # .claude/skills/
+aorg skill install --target all --global # user-level (~/.agents, ~/.copilot, ~/.claude, ~/.codex)
+```
+
+**Or via the Agent Skills CLI (no `aorg` install needed):**
+
+```bash
+npx skills add danielgerlag/auto-org
+```
+
+---
+
 ## Optional SDKs
 
 Only needed if you are embedding `auto-org` inside your own `.NET` or `Python` service instead of hosting with `aorg-server`:
