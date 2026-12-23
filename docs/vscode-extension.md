@@ -56,7 +56,7 @@ Larger specifications with multiple domains, judges, decision tables, actors, ag
 
 ## Formatting and snippets
 
-Use **Format Document** for `.aorg` files. The editor and `aorg fmt <file>` use the same formatter. Run `aorg fmt <file> --check` in CI to detect formatting changes without rewriting the file. Declaration snippets include `actor`, `approval`, `decision`, and `verify`. See [Updating existing specs](/language#updating-existing-specs) before formatting an older file.
+Use **Format Document** for `.aorg` files. The editor and `aorg fmt <file>` use the same formatter. Run `aorg fmt <file> --check` in CI to detect formatting changes without rewriting the file. Declaration snippets include `actor`, `approval`, `decision`, and `verify`.
 
 ## In-Editor Formal Indicators
 

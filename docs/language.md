@@ -18,16 +18,6 @@ msg ReviewRequested(id: Id)
 role Manager sla 4h timeout escalate(Ctrl.SecurityLead)
 ```
 
-## Updating existing specs
-
-This is a breaking **source** change. Update imported libraries and domain files as well as the root spec. Keep runtime API names, serialized IR, and TOML keys unchanged.
-
-1. Remove the outer pair of braces after the `org` or `lib` header. Put the effect before `tool` and write operation signatures directly. Use `extern name(...)`, `memory Store: kind Classification`, `group Name { ... }`, and a single-line `role` declaration. Use `approval` for yes/no sign-offs and `task` for custom responses.
-2. Put the decision mode directly after the signature. Write `condition => result`, using `else` only as the last row of `first`. Call `D(x)` directly. Keep an explicit return type to preserve an existing string or named enum contract.
-3. Move actor keys and agent thread fields into brackets. Give agents a `model "tier" turns N` clause, comma-separated capabilities without list brackets, and a final instruction string. Omit empty clauses. Use `timer`, `reminder`, `cancel timer` and `cancel reminder` in handlers.
-4. In `verify`, use `input` and direct invariant predicates. Keep domain values in sets, but write options as lower-case, underscore-separated scalars. Group effect rules by operation and writer. Only the role goes inside `approved_by`; use `assign ... for Tool.operation(...)` to bind the full instruction.
-5. Run `aorg fmt file.aorg` and `aorg verify file.aorg` with the matching CLI. `aorg fmt file.aorg --check` checks formatting without writing the file. Rebuild bundles after verifying the sources.
-
 ## Reference index
 
 | Page | Topics covered |

@@ -13,7 +13,7 @@ It bundles the `.aorg` compiler and verifier, `OrgFabricEngine`, Microsoft Orlea
 
 ## 1. Install `aorg-server` and run locally with live UI
 
-Use a server from the same revision as your examples. For the current MCP gateway and Mission Control features in a clone, run `dotnet run --project src/maf/AutoOrg.Server --` in place of `aorg-server`. With a release binary, check out the matching release tag ([installation guide](/installing#aorg-cli)).
+Prefer Homebrew or Chocolatey ([installation guide](/installing#aorg-cli)), or install a standalone binary or global tool below.
 
 **Option A: Prebuilt standalone binary (no `.NET SDK` required)**
 

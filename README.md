@@ -27,28 +27,24 @@
 
 *Excerpt from [`examples/SimpleSupportDesk/desk.aorg`](./examples/SimpleSupportDesk/desk.aorg).*
 
-**Updating an existing spec?** The source grammar has changed. The `org` or `lib` header now applies to the whole file. See the [migration checklist](./docs/language.md#updating-existing-specs) for declarations, handlers, and proofs. Use a CLI built from the same revision as your examples.
-
 ## Try it in your browser (no install)
 
 **[Break an approval gate in the playground →](https://danielgerlag.github.io/auto-org/#try-it)** Send a scripted agent a $10,000 refund request and watch the gate hold it for approval. Then weaken the rule, inspect the verifier's counterexample, and repair it. Every result is recorded from real `aorg verify` and `aorg replay` runs of [`examples/RefundPlayground`](./examples/RefundPlayground/README.md).
 
 ## Quick start (offline, no API keys)
 
-The examples on `main` use the newest grammar, which can be ahead of the latest release. Run them with a CLI built from the same clone (requires the [`.NET 10 SDK`](https://dotnet.microsoft.com/download)):
+Install the `aorg` CLI (standalone binary from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) or `dotnet tool install -g AutoOrg.Cli --prerelease`; see [Installing](https://danielgerlag.github.io/auto-org/installing)), then verify and run a zero-LLM example:
 
 ```bash
 git clone https://github.com/danielgerlag/auto-org.git
 cd auto-org
 
 # Verify a 45-line zero-LLM expense checker (static checks + SMT + BFS)
-dotnet run --project src/core/AutoOrg.Cli -- verify examples/learning-curve/01-hello-actor.aorg
+aorg verify examples/learning-curve/01-hello-actor.aorg
 
 # Run an interactive human approval gate in the browser at http://127.0.0.1:5180
-dotnet run --project src/core/AutoOrg.Cli -- viz examples/learning-curve/02-human-gate.aorg --mock-tools --port 5180
+aorg viz examples/learning-curve/02-human-gate.aorg --mock-tools --port 5180
 ```
-
-To get a standalone `aorg` that matches this clone, build it with `dotnet publish` ([Installing, Option A](https://danielgerlag.github.io/auto-org/installing#option-a-standalone-binary-built-from-your-clone)). With a released `aorg` (standalone binary from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) or `dotnet tool install -g AutoOrg.Cli --prerelease`; see [Installing](https://danielgerlag.github.io/auto-org/installing)), clone the examples from the matching release tag instead, for example `git clone --branch v0.1.0-preview.12 https://github.com/danielgerlag/auto-org.git` for `aorg` `0.1.0-preview.12`, and run the same commands with `aorg`.
 
 Running pre-compiled bundles in Python requires no `.NET SDK`:
 

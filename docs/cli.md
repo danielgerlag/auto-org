@@ -9,26 +9,11 @@ description: Complete aorg CLI reference and AI agent authoring/implementation s
 
 ### Install
 
-The examples on `main` use the current `.aorg` grammar, which can be newer than a released CLI. Use a CLI built from the same clone as your examples, or pair a released CLI with that release's examples. See [Installing](/installing#aorg-cli) for Homebrew, winget, and Windows commands.
+Prefer Homebrew or Chocolatey in [Installing](/installing#aorg-cli), or use one of the standalone options below.
 
-**Option 1: Standalone binary built from your clone (matches the current examples)**
+**Option 1: Prebuilt release binary (no `.NET SDK` required)**
 
-Building needs the `.NET 10 SDK` once. The resulting self-contained `aorg` runs without `.NET`:
-
-```bash
-# macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
-git clone https://github.com/danielgerlag/auto-org.git && cd auto-org
-RID="osx-arm64"
-dotnet publish src/core/AutoOrg.Cli -c Release -r "$RID" --self-contained \
-  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None \
-  -o ~/.local/bin
-```
-
-Rebuild after `git pull`. To skip installing, run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`.
-
-**Option 2: Prebuilt release binary (no `.NET SDK` required)**
-
-Download the archive for your platform (`linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, or `win-x64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases). Each block also clones the examples from the same release:
+Download the archive for your platform (`linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, or `win-x64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases):
 
 ```bash
 # macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
@@ -40,7 +25,6 @@ curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION
 chmod +x ~/.local/bin/aorg
 # macOS only (if Gatekeeper blocks the unsigned binary):
 # xattr -d com.apple.quarantine ~/.local/bin/aorg
-git clone --depth 1 --branch "$VERSION" https://github.com/danielgerlag/auto-org.git "auto-org-$VERSION"
 ```
 
 ```powershell
@@ -49,18 +33,28 @@ $Version = "v0.1.0-preview.12"
 New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
 Invoke-WebRequest "https://github.com/danielgerlag/auto-org/releases/download/$Version/aorg-win-x64.zip" -OutFile aorg.zip
 Expand-Archive aorg.zip -DestinationPath "$HOME\.local\bin" -Force
-git clone --depth 1 --branch $Version https://github.com/danielgerlag/auto-org.git "auto-org-$Version"
 ```
 
-Verify checksums against `SHA256SUMS.txt` using `sha256sum -c` (Linux) or `shasum -a 256 -c` (macOS). For stable (non-prerelease) releases you can also use `/releases/latest/download/aorg-<rid>.tar.gz`, then clone the tag reported by `aorg --version`.
+Verify checksums against `SHA256SUMS.txt` using `sha256sum -c` (Linux) or `shasum -a 256 -c` (macOS). For stable (non-prerelease) releases you can also use `/releases/latest/download/aorg-<rid>.tar.gz`.
 
-**Option 3: `.NET 10` global tool (NuGet.org)**
+**Option 2: `.NET 10` global tool (NuGet.org)**
 
 ```bash
 dotnet tool install -g AutoOrg.Cli --prerelease
 ```
 
-This installs a released CLI, so clone the tag that matches `aorg --version`, as in Option 2.
+**Option 3: Build from source (requires `.NET 10 SDK`)**
+
+```bash
+# macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
+git clone https://github.com/danielgerlag/auto-org.git && cd auto-org
+RID="osx-arm64"
+dotnet publish src/core/AutoOrg.Cli -c Release -r "$RID" --self-contained \
+  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None \
+  -o ~/.local/bin
+```
+
+To skip installing, run directly with `dotnet run --project src/core/AutoOrg.Cli -- <command>`.
 
 ### Commands
 
@@ -68,7 +62,7 @@ Use `aorg ui [--connect <origin>]... [--config fleet.json] [--port 5180]` for a 
 
 | Command | Purpose |
 | :--- | :--- |
-| `aorg fmt <file> [--check]` | Format an organization or library in place. `--check` leaves the file unchanged and exits `1` if it needs formatting. [Update older syntax](/language#updating-existing-specs) first; formatting is not a substitute for `aorg verify`. |
+| `aorg fmt <file> [--check]` | Format an organization or library in place. `--check` leaves the file unchanged and exits `1` if it needs formatting. Formatting is not a substitute for `aorg verify`. |
 | `aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs\|tlc\|apalache\|z3\|induction] [--fail-on-vacuity] [--show-domains] [--refine-domains [--refine-depth N]] [--trace-json <file>] [--mutate] [--json]` | Parses `.aorg`, runs static policy/taint checks, proves `decision` tables and continuous `tunable` bounds, checks multi-domain assume-guarantee contracts, runs bounded model checking with the built-in BFS checker, then the extra engine named by `--backend` (`tlc` adds an exhaustive TLC run, `apalache` emits a Snowcat-typed TLA+ module with per-message-type bag mailboxes and runs bounded `apalache-mc check`, `z3` an external SMT check of decision tables, `induction` the unbounded proofs of `aorg prove`), and optionally emits `.tla` and `.cfg` files. Prints a `[COVER]` line, a `[REDUCE]` line per state-space reduction applied, and warnings for scope bounds that were hit (`Bound:`), handlers/branches/decision rows never exercised, and vacuous properties. `--fail-on-vacuity` fails on unexercised invariant antecedents or domains and `eventually` goals already true at initialization; `--show-domains` prints the auto-derived value domains; `--refine-domains` adds SMT-harvested boundary values to them, re-runs BFS and reports `[DOMAIN]` findings the derived domains missed (see [Refining domains with the prover](/verification/model-checking#refining-domains-with-the-prover)). `--emit-test` writes each counterexample as `<Org>_<Verify>.replay.json` plus an xUnit test, `<Org>_<Verify>_CounterexampleTests.cs`, that replays it against the runtime and fails until the bug is fixed (see [Replaying counterexamples on the runtime](/verification/model-checking#replaying-counterexamples-on-the-runtime)). Counterexamples (BFS and TLC) are printed as `.aorg`-level steps with source lines, the guards that let each step through, and per-step state diffs, with the loop of a BFS liveness lasso marked; `--trace-json` also writes the structured trace. `--mutate` runs `aorg mutate` instead. Ends with an [assurance matrix](/verification/unbounded-proofs#assurance-matrix) giving each declared property's strongest evidence and, when it is not the strongest level, the main reason and a fix. `--json` prints only `{ OrgName, Passed, AssuranceMatrix }` on stdout. See [Reading a counterexample](/verification/model-checking#reading-a-counterexample). |
 | `aorg report [path\|glob]... [--out <dir>] [--json [file]] [--sarif <file>] [--markdown <file>] [--history <file>] [--backend bfs\|tlc\|apalache\|z3\|induction] [--mutate] [--fail-on-vacuity] [--strict] [--allow-failures] [--exclude <glob>]... [--expected-fail <glob>]...` | Discovers all matching `.aorg` specs across a repository, runs verification/certification (and optional `--mutate`), and emits a normalized JSON report (`https://auto-org.dev/verification-report/v1`), SARIF 2.1.0 diagnostics for GitHub Code Scanning, a GitHub-flavored Markdown summary, rolling `history.json` trend data, and a self-contained static HTML Verification Dashboard (`index.html` + `report.json` + interactive topology SVG and step-by-step counterexample debugger). Use `danielgerlag/auto-org/actions/verify-dashboard@main` in GitHub Actions to run this automatically on PRs and publish to GitHub Pages. |
 | `aorg discover <spec.aorg> [--max-states N] [--json]` | Suggests pasteable actor invariants and reviews irreversible operations. Reports [evidence levels and limits](/verification/model-checking#invariant-discovery) separately. Read-only; exit 0 means a report was produced, not that verification passed. |
