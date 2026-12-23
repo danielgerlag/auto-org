@@ -202,7 +202,7 @@ app.MapPost("/api/tickets", async (CustomerTicket ticket, CancellationToken ct) 
         correlationId: ticket.TicketId,
         externalSender: "Customer",
         target: SimpleSupportDeskNames.Actors.RefundGateActor,
-        msgType: SimpleSupportDeskNames.Messages.CustomerTicket,
+        msgType: nameof(CustomerTicket),
         payload: new Dictionary<string, object?>
         {
             ["ticket_id"] = ticket.TicketId,

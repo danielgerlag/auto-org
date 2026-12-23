@@ -461,11 +461,13 @@ sealed class RoleTaskInbox : IRoleTaskInbox
             self.python, "-m", "pytest", str(ROOT / "src/langgraph/tests/test_documented_examples.py"), "-v",
         ], expected=(
             "test_testing_guide_approval_example_executes_offline PASSED",
+            "test_langgraph_guide_main_example_executes_offline PASSED",
             "test_fastapi_guide_owns_checkpointer_and_resumes_real_human_gate PASSED",
         )):
             for block in blocks:
                 if block["language"] == "python" and (
                     block["source"].startswith("docs/testing.md:")
+                    or "SimpleSupportDeskNames" in block["code"]
                     or "async def lifespan" in block["code"]
                 ):
                     block["status"] = "executed"

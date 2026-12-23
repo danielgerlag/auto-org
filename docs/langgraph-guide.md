@@ -124,7 +124,7 @@ engine.submit_external(
     correlation_id="T-250",
     external_sender="Customer",
     target=SimpleSupportDeskNames.Actors.RefundGateActor,
-    msg_type=SimpleSupportDeskNames.Messages.CustomerTicket,
+    msg_type="CustomerTicket",
     payload=dict(ticket),
 )
 
