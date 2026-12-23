@@ -206,7 +206,7 @@ header, .file, .caption { justify-content: space-between; }
 .pg li + li::before { content: ''; width: 18px; border-top: 1px solid var(--vp-c-divider); }
 li span { display: grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--vp-c-default-soft); }
 .pg li[aria-current] { font-weight: 650; color: var(--vp-c-text-1); }
-li[aria-current] span, .primary { background: var(--vp-button-brand-bg); color: white; }
+li[aria-current] span, .primary { background: var(--vp-button-brand-bg); color: var(--vp-button-brand-text); }
 .pg li.done { color: var(--vp-c-green-1); }
 .workspace { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 5fr); gap: 16px; align-items: start; }
 .panel, .source { background: var(--vp-c-bg); border: 1px solid var(--vp-c-divider); border-radius: 12px; min-width: 0; }

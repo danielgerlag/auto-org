@@ -63,11 +63,9 @@ export default defineConfig({
   srcExclude: ['README.md'],
 
   head: [
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/auto-org-icon-light.svg', media: '(prefers-color-scheme: light)' }],
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/auto-org-icon-dark.svg', media: '(prefers-color-scheme: dark)' }],
-    ['link', { rel: 'icon', type: 'image/png', href: '/auto-org-icon-dark-256.png' }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/auto-org-icon-dark.svg' }],
     ['link', { rel: 'apple-touch-icon', href: '/auto-org-icon-dark-256.png' }],
-    ['meta', { name: 'theme-color', content: '#07142B' }]
+    ['meta', { name: 'theme-color', content: '#080d18' }]
   ],
 
   markdown: {

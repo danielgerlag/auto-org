@@ -7,7 +7,9 @@ description: Build organizations where AI agents, stateful actors, and people wo
 hero:
   name: auto-org
   text: Program an autonomous organization.
-  tagline: Define how AI agents, stateful actors, and people work together in .aorg. Give them tools and memory. Verify their behavior offline and watch them work in Mission Control.
+  tagline: >-
+    Build entire teams, departments, and companies that collaborate, operate autonomously, and learn from experience.
+    <strong>A declarative language and distributed runtime with built-in formal verification and simulation.</strong>
   image:
     light: /auto-org-mark-light.svg
     dark: /auto-org-mark-dark.svg
@@ -30,34 +32,34 @@ import { data as refundDesk } from './playground.data'
 <div class="home-showcase-card">
 <span class="home-badge">PulseMetrics · Software company demo</span>
 
-## Watch five departments work together {#company}
+## Five departments, one product launch {#company}
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="/demos/whole-company.png" />
   <img src="/demos/whole-company.gif" width="960" height="540" alt="PulseMetrics activity replay showing messages between agents, actors, people, and tools across Support, Engineering, Growth Marketing, Finance, and Operations." style="width: 100%; height: auto; border-radius: 10px;" />
 </picture>
 
-Follow the lights from **Support Desk** to **Release Gate** as a customer request reaches Engineering. Once a release is live, Marketing can propose a campaign. Finance checks the budget, and Operations tracks whether the ads pay off.
+Follow a feature request from **Support Desk** to Engineering's **Release Gate**. Once the feature ships, Marketing proposes a campaign, Finance checks the budget, and Operations tracks whether the ads pay off.
 
-The sandbox runs five departments against seven local services. The default demo scripts model replies, so you can play the customer or tech lead without an API key.
+Play the customer or the tech lead. The demo uses seven local services and scripted AI replies, so you don't need an API key.
 
 [Run PulseMetrics](/micro-saas-company) · [Read company.live.aorg](https://github.com/danielgerlag/auto-org/blob/main/examples/MicroSaaSCompany/company.live.aorg)
 </div>
 
 <div class="home-features-grid">
   <a class="home-feature-card" href="/core-concepts">
-    <h3>Design the team</h3>
-    <p>Give agents responsibilities, connect them with messages, and decide where people take part.</p>
+    <h3>Decide who does what</h3>
+    <p>See how an agent prepares a patch, an actor tracks each build, and a tech lead reviews it.</p>
     <span class="home-feature-link">Core concepts →</span>
   </a>
   <a class="home-feature-card" href="/language-tutorial">
-    <h3>Build a working desk</h3>
-    <p>Write your first .aorg file. Send two requests and see how the desk handles each one.</p>
+    <h3>Build a support desk</h3>
+    <p>Write your first .aorg file. Send two tickets and see why only one needs your approval.</p>
     <span class="home-feature-link">Language Basics →</span>
   </a>
   <a class="home-feature-card" href="/observability">
-    <h3>Follow a request</h3>
-    <p>Inspect messages, state changes, and tool calls in Mission Control. Replay a recorded request under a different rule.</p>
+    <h3>Trace a request</h3>
+    <p>Inspect each message and tool call. Replay the request to see what a different rule would change.</p>
     <span class="home-feature-link">Mission Control →</span>
   </a>
 </div>
@@ -65,9 +67,9 @@ The sandbox runs five departments against seven local services. The default demo
 <div class="home-showcase-card">
 <span class="home-badge">From source to production</span>
 
-## Run the same organization on different hosts
+## One organization, three ways to run it
 
-Write the organization once. Compile it into a bundle that `aorg-server`, .NET, and Python can run. Select a stage to see the commands and files involved.
+Run the same compiled bundle with `aorg-server` or embed it in a .NET or Python app. Select a stage to see the commands and files it uses.
 
 <OrgWorkflowDiagram />
 </div>
@@ -75,9 +77,9 @@ Write the organization once. Compile it into a bundle that `aorg-server`, .NET, 
 <div class="home-showcase-card">
 <span class="home-badge">Interactive playground · No install</span>
 
-## Can an agent pay a refund without approval? {#try-it}
+## What happens if you raise the refund limit? {#try-it}
 
-Try a smaller organization. Its agent proposes refunds, but a finance lead must approve anything over $1,000. Raise the automatic limit and see the verifier find a payment that would slip through. The playground uses recorded `aorg verify` and `aorg replay` results.
+Finance must approve refunds over $1,000. Let the desk pay up to $10,000 automatically and see which refund the verifier catches first. The playground uses recorded `aorg verify` and `aorg replay` results.
 
 <VerificationPlayground :trace="refundDesk" source-base="https://github.com/danielgerlag/auto-org/blob/main" />
 
