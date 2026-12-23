@@ -21,7 +21,7 @@ Define how AI agents, stateful actors, and people work together in `.aorg`. Give
 
 In [PulseMetrics](./examples/MicroSaaSCompany/README.md), a customer asks for CSV export. Support briefs Engineering, an agent prepares a patch, and a tech lead reviews the tested build. Once the feature goes live, Marketing can ask Finance to fund a campaign.
 
-[![PulseMetrics company dashboard](./docs/public/demos/microsaas-portal.png)](https://danielgerlag.github.io/auto-org/micro-saas-company)
+[![PulseMetrics activity replay showing messages across Support, Engineering, Growth Marketing, Finance, and Operations](./docs/public/demos/whole-company.gif)](https://danielgerlag.github.io/auto-org/micro-saas-company)
 
 ## What `.aorg` looks like
 
