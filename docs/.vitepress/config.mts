@@ -48,6 +48,7 @@ const startPages = [
   { text: 'Overview', link: '/overview' },
   { text: 'Core concepts', link: '/core-concepts' },
   { text: 'Installing', link: '/installing' },
+  { text: 'VS Code Extension (optional)', link: '/vscode-extension' },
   { text: 'Language Basics', link: '/language-tutorial' },
   { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
   { text: 'Running with aorg-server', link: '/server-tutorial' }
@@ -170,8 +171,7 @@ export default defineConfig({
               { text: 'Testing & Simulation', link: '/testing' },
               { text: 'Runtimes Overview', link: '/runtimes' },
               { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
-              { text: 'CLI & Authoring Skills', link: '/cli' },
-              { text: 'VS Code Extension', link: '/vscode-extension' }
+              { text: 'CLI & Authoring Skills', link: '/cli' }
             ]
           },
           {
@@ -347,8 +347,7 @@ export default defineConfig({
           },
           { text: 'Runtimes Overview', link: '/runtimes' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
-          { text: 'CLI & Authoring Skills', link: '/cli' },
-          { text: 'VS Code Extension', link: '/vscode-extension' }
+          { text: 'CLI & Authoring Skills', link: '/cli' }
         ]
       }
     ]

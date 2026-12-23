@@ -25,7 +25,7 @@ Verify your install:
 aorg --version
 ```
 
-If you see a version number, you're ready for [Language Basics: build and run a refund desk](/language-tutorial). You can skip the rest of this page for now.
+If you see a version number, you're ready to [build a refund desk in Language Basics](/language-tutorial). Any text editor works.
 
 To upgrade the CLI, run `brew upgrade aorg` or `choco upgrade aorg --pre`.
 
@@ -36,6 +36,10 @@ The `.NET` global-tool installation and a source build require the .NET 10 SDK. 
 Examples on `main` can use features newer than the latest released CLI or Python package. If you installed a release, check out the matching repository release tag before running an example. If you use an example from `main`, install the matching `main` CLI or build from source.
 
 ---
+
+## VS Code extension (optional)
+
+If you use VS Code, [install Autonomous Organization Language (.aorg) from the Marketplace](https://marketplace.visualstudio.com/items?itemName=auto-org.aorg) for syntax highlighting and live verification. The [extension guide](/vscode-extension) shows how to edit an organization visually and step through a failed check.
 
 ## Install `aorg-server` (optional) {#aorg-server}
 

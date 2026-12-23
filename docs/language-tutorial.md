@@ -8,6 +8,10 @@ You need only the [installed CLI](/installing#aorg-cli). You'll enter the amount
 
 Create an empty file called `refund.aorg`. Append each of the five `.aorg` blocks below to that file in order.
 
+::: tip Using VS Code?
+The optional [VS Code extension](/vscode-extension#installation) highlights `.aorg` syntax and checks your file as you type. Once you've added all five blocks, select the graph icon in the editor title bar to see how the desk fits together.
+:::
+
 ## 1. Organizations and messages
 
 The `org` header names and versions the whole file. Declarations follow it directly. `msg` describes the fields each sender must supply.

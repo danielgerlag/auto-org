@@ -15,6 +15,10 @@ Expect `RefundSafety: FAIL` and `VIOLATION: [EffectViolation] LargeRefundApprove
 
 That's a counterexample. The decision now allows a payment that the guarantee forbids. The verifier found it without running the payment service.
 
+::: tip See the counterexample in VS Code
+If you have the [VS Code extension](/vscode-extension#step-by-step-counterexample-debugger), select **Debug Counterexample** above `verify RefundSafety`. Use **Next** to follow the $1,001 request from `Customer` to `RefundGate` before you fix the rule.
+:::
+
 Restore `usd > 1000 => NeedsApproval`, save, and run `aorg verify refund.aorg` again. Look for `RefundSafety: PASS` and `[OK]`.
 
 You can now [host your refund desk with `aorg-server`](/server-tutorial) or explore the checks below using the [verification examples](https://github.com/danielgerlag/auto-org/tree/main/examples/VerificationWalkthrough).
