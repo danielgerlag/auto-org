@@ -1,11 +1,11 @@
 ---
 title: Installing
-description: Install the aorg CLI, aorg-server, and optional .NET 10 or Python 3.12 SDKs via Homebrew or Chocolatey.
+description: Install the aorg CLI and aorg-server, then choose optional .NET 10 or Python 3.12 SDKs for custom hosts.
 ---
 
 # Installing
 
-Install the **`aorg`** CLI to verify and compile `.aorg` specs and **`aorg-server`** to host them with Mission Control. No `.NET SDK` required.
+Install the **`aorg`** CLI to verify and compile `.aorg` specs and **`aorg-server`** to host them with Mission Control. Homebrew, Chocolatey, and the standalone release binaries include the runtime, so these install methods require no .NET SDK.
 
 ## Install `aorg` and `aorg-server` {#aorg-cli}
 
@@ -34,6 +34,10 @@ aorg --version
 ```
 
 > Using winget, Scoop, `.NET` global tools, Docker, or building from `main`? See **[Other install methods](/installing-other)**.
+
+The `.NET` global-tool installation and a source build require the .NET 10 SDK. The Python package can run a pre-compiled `*.orgir.json` bundle without the .NET SDK, but it still needs `aorg` when you change `.aorg` source.
+
+Examples on `main` can use features newer than the latest released CLI or Python package. If you installed a release, check out the matching repository release tag before running an example. If you use an example from `main`, install the matching `main` CLI or build from source.
 
 ---
 

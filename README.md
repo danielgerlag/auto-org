@@ -33,7 +33,9 @@
 
 ## Quick start (offline, no API keys)
 
-Install the `aorg` CLI (standalone binary from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) or `dotnet tool install -g AutoOrg.Cli --prerelease`; see [Installing](https://danielgerlag.github.io/auto-org/installing)), then verify and run a zero-LLM example:
+Install `aorg` from a package manager or a [GitHub Release](https://github.com/danielgerlag/auto-org/releases). Those self-contained distributions do not require the .NET SDK. The NuGet global tool and a build from source require the .NET 10 SDK. See [Installing](https://danielgerlag.github.io/auto-org/installing) for every option, including a [standalone binary built from a clone](https://danielgerlag.github.io/auto-org/installing-other#option-a-standalone-binary-built-from-your-clone).
+
+Clone the repository only to run the checked-in examples or work on auto-org itself:
 
 ```bash
 git clone https://github.com/danielgerlag/auto-org.git
@@ -46,7 +48,9 @@ aorg verify examples/learning-curve/01-hello-actor.aorg
 aorg viz examples/learning-curve/02-human-gate.aorg --mock-tools --port 5180
 ```
 
-Running pre-compiled bundles in Python requires no `.NET SDK`:
+Examples on `main` can use commands or `.aorg` syntax newer than the latest release. With a released `aorg` CLI, check out the matching release tag before running examples from the repository. For unreleased examples, install the CLI from `main` instead.
+
+Running a pre-compiled bundle in Python requires no .NET SDK:
 
 ```bash
 pip install --pre autoorg-langgraph

@@ -9,7 +9,7 @@ This guide walks through running a `.aorg` organization in Python 3.12 and LangG
 
 > **Do I need `.NET 10` to use `autoorg-langgraph`?**
 > - **To run a pre-compiled `*.orgir.json` bundle** (including every example in `examples/*/langgraph/`): **No**—Python 3.12 and `pip install --pre autoorg-langgraph` are all you need.
-> - **To edit `.aorg` specs and recompile bundles** (`aorg verify` / `aorg build` / `aorg contracts`): **Yes**—the `aorg` compiler CLI is a `.NET 10` tool (`dotnet tool install -g AutoOrg.Cli --prerelease`). Python never parses `.aorg` syntax directly.
+> - **To edit `.aorg` specs and recompile bundles** (`aorg verify` / `aorg build` / `aorg contracts`): **You need the `aorg` CLI.** Python does not parse `.aorg` syntax directly. A package manager or standalone release installs the CLI without the .NET SDK. The NuGet global tool and a source build require the .NET 10 SDK. See [Installing](/installing).
 
 > **Working reference apps.** Start offline with `examples/ExternContractGate/langgraph` or `examples/SelfTuningFraudDesk/langgraph`, or try live LLM apps like `examples/SimpleSupportDesk/langgraph`, `examples/RememberingChatBot/langgraph`, `examples/MemoryCompartments/langgraph`, and `examples/MiniSoftwareFactory/langgraph`.
 
