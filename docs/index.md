@@ -29,6 +29,30 @@ import { data as refundDesk } from './playground.data'
 
 <div class="home-showcase vp-doc">
 
+## What is an autonomous organization?
+
+An autonomous organization is a team of AI agents and software components that work toward a shared goal without waiting for a person to direct every step. Each participant has a job, tools it can use, and decisions it can make.
+
+**Autonomy is a spectrum, not a switch.** In a semi-autonomous team, you choose where people step in. A software team might handle a bug report all the way through testing, then wait for a person to approve the release.
+
+<div class="home-features-grid">
+  <a class="home-feature-card" href="/github-factory-tutorial">
+    <h3>A software factory</h3>
+    <p>Triage GitHub issues, write and test patches, and open pull requests after review.</p>
+    <span class="home-feature-link">Explore the software factory →</span>
+  </a>
+  <a class="home-feature-card" href="/live-treasury-bank">
+    <h3>A finance department</h3>
+    <p>Settle routine transfers automatically and bring unusual requests to a controller.</p>
+    <span class="home-feature-link">Explore the treasury desk →</span>
+  </a>
+  <a class="home-feature-card" href="/micro-saas-company">
+    <h3>An entire company</h3>
+    <p>Coordinate support, engineering, marketing, finance, and operations to launch a product.</p>
+    <span class="home-feature-link">Explore PulseMetrics →</span>
+  </a>
+</div>
+
 <div class="home-showcase-card">
 <span class="home-badge">PulseMetrics · Software company demo</span>
 
