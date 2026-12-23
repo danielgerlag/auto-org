@@ -49,7 +49,7 @@ Always authenticate the approving user (OIDC/JWT role claim or signed webhook HM
 
 ## 4. Forward `IdempotencyKey` on irreversible tools
 
-For every `irreversible` tool, the runtime commits actor state first and flushes the call from the post-commit durable outbox with a deterministic `IdempotencyKey` (`ctx.IdempotencyKey` in .NET, `ctx["idempotency_key"]` in Python). Forward that key to your payment, email, or external API so crash-replays never double-execute.
+For every `irreversible` tool, the runtime commits actor state first and flushes the call from the post-commit durable outbox with a deterministic `IdempotencyKey` (`ctx.IdempotencyKey` in .NET, `ctx["idempotency_key"]` in Python). Delivery is at least once. Forward that key to your payment, email, or external API, which must deduplicate retries.
 
 ## 5. Multi-replica clustering and network gotchas
 

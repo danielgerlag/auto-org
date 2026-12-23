@@ -65,7 +65,7 @@ irreversible tool PaymentApi {
 }
 ```
 
-Implement the generated `IPaymentApiTool` interface. Look at `OrgCallContext ctx`. For `irreversible` tools, `OrgStepKernel` commits actor state first and then flushes the call from the post-commit outbox with a deterministic `ctx.IdempotencyKey`. Pass that key directly to Stripe, Adyen, SQL, or your downstream API so crash-replays never double-charge:
+Implement the generated `IPaymentApiTool` interface. For `irreversible` tools, `OrgStepKernel` commits actor state first and then flushes the call from the post-commit outbox with a deterministic `ctx.IdempotencyKey`. Pass that key to Stripe, Adyen, SQL, or your downstream API. Delivery is at least once, so the adapter or downstream API must deduplicate retries with that key to prevent a repeated charge:
 
 ```csharp
 using AutoOrg.Core;

@@ -107,7 +107,7 @@ The .NET runner prints the primary decision for each transaction:
 Charges settled (primary only): 6 | Quarantine staged: 2
 ```
 
-The Python runner prints the transaction details without the primary decision and ends with the same charge and quarantine counts. Both runners simulate the `RiskLead` response and use a local ledger stub. No actual charges are made.
+The Python runner prints the transaction details without the primary decision and ends with the same charge and quarantine counts. Both runners simulate the `RiskLead` response and use a local ledger stub. The stub records each invocation but does not implement retry deduplication. No actual charges are made.
 
 At `0.85`, `TX-103` and `TX-104` are auto-approved. The runners also stage two sample analyst proposals without promoting either to canonical memory.
 

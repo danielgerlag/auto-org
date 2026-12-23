@@ -23,7 +23,7 @@ Think about how a real company works. A support rep can draft a reply and recomm
   <div class="piece-card piece-actor">
     <div class="piece-head"><span class="piece-title">Actors</span><span class="piece-kw">actor</span></div>
     <div class="piece-sub">Deterministic state &amp; gates</div>
-    <p>Own state keyed by entity ID (ticket, order, PR), guard irreversible API calls in a crash-safe outbox so they never double-fire, and handle out-of-order messages cleanly.</p>
+    <p>Own state keyed by entity ID (ticket, order, PR), commit irreversible API calls to a post-commit outbox with stable idempotency keys, and handle out-of-order messages cleanly. The external adapter must deduplicate retried calls.</p>
   </div>
   <div class="piece-card piece-agent">
     <div class="piece-head"><span class="piece-title">Agents</span><span class="piece-kw">agent</span></div>

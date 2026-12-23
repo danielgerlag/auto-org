@@ -56,7 +56,7 @@ Tools declared as `irreversible tool` cannot be called pre-commit and cannot bin
 1. The runtime commits the new actor state and the outbound call intent atomically in one transaction.
 2. A background outbox worker executes the external API call with a deterministic `idempotency_key` derived from `(org, actor, key, envelope_id, call_index)`.
 
-If the process crashes mid-call, the outbox retries with the exact same idempotency key so the external side effect never double-fires.
+Delivery is at least once. If the process crashes before acknowledging a call, the outbox retries it with the same `idempotency_key`. The tool adapter or downstream API must deduplicate that key to prevent a repeated side effect.
 
 ## Related
 
