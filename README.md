@@ -1,5 +1,7 @@
 # auto-org (`.aorg`)
 
+**[Documentation at auto-org.io](https://auto-org.io/)** · [Get started](https://auto-org.io/overview)
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./assets/icons/auto-org-icon-dark.svg">
@@ -10,18 +12,19 @@
 
 > **Program an autonomous organization.**
 
-[![Docs](https://img.shields.io/badge/docs-danielgerlag.github.io%2Fauto--org-38bdf8)](https://danielgerlag.github.io/auto-org/)
 [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/danielgerlag/auto-org)
 [![NuGet](https://img.shields.io/badge/NuGet-AutoOrg.Cli-004880)](https://www.nuget.org/packages/AutoOrg.Cli)
 [![PyPI](https://img.shields.io/badge/PyPI-autoorg--langgraph-3775A9)](https://pypi.org/project/autoorg-langgraph/)
 
 Define how AI agents, stateful actors, and people work together in `.aorg`. Give them tools and memory, verify their behavior offline, and follow each request in Mission Control.
 
-**[Get started](https://danielgerlag.github.io/auto-org/overview)** · [Explore a working software company](https://danielgerlag.github.io/auto-org/micro-saas-company)
+## Example: PulseMetrics, a fictional software company
 
-In [PulseMetrics](./examples/MicroSaaSCompany/README.md), a customer asks for CSV export. Support briefs Engineering, an agent prepares a patch, and a tech lead reviews the tested build. Once the feature goes live, Marketing can ask Finance to fund a campaign.
+A customer asks PulseMetrics for CSV export. Support briefs Engineering, an agent prepares a patch, and a tech lead reviews the tested build. Once the feature goes live, Marketing can ask Finance to fund a campaign.
 
-[![PulseMetrics activity replay showing messages across Support, Engineering, Growth Marketing, Finance, and Operations](./docs/public/demos/whole-company.gif)](https://danielgerlag.github.io/auto-org/micro-saas-company)
+[Run the demo](https://auto-org.io/micro-saas-company) · [View the example](./examples/MicroSaaSCompany/README.md)
+
+[![PulseMetrics activity replay showing messages across Support, Engineering, Growth Marketing, Finance, and Operations](./docs/public/demos/whole-company.gif)](https://auto-org.io/micro-saas-company)
 
 ## What `.aorg` looks like
 
