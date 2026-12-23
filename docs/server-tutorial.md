@@ -1,6 +1,20 @@
 # Running an Org with `aorg-server`
 
-Once an `.aorg` spec passes `aorg verify`, you can run it directly as an HTTP service with `aorg-server` without writing host code. This tutorial starts the multi-actor payout spec from the [Verification Walkthrough](/verification-walkthrough), sends both an auto-approved payout and a human-gated payout, and shows both the **Mission Control UI** track and the **`curl` / HTTP** track.
+## Host your refund desk
+
+If you built `refund.aorg` in [Language Basics](/language-tutorial), [install `aorg-server`](/installing#aorg-server). Check that `aorg-server --version` matches `aorg --version`. Older servers may not recognize the file syntax.
+
+Run this from the folder containing your verified file:
+
+```sh
+aorg-server --spec refund.aorg --mock-tools --ui --port 8080
+```
+
+Open [Mission Control](http://127.0.0.1:8080/mission/) and repeat the two refund requests from [Language Basics](/language-tutorial#_6-run-the-desk-in-mission-control). The server parks the second request until you approve it. In **Flights**, look for `ROLE_TASK_PARKED`, then `World:FinanceLead` before `Tool:PaymentsApi.refund` for `T-2`.
+
+Stop the server with `Ctrl+C` before reusing port 8080.
+
+The rest of this tutorial uses a different example from the [Verification Walkthrough](/verification-walkthrough) to show how to send payouts through Mission Control or `curl`.
 
 ## 1. Start `aorg-server`
 

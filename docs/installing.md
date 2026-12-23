@@ -5,33 +5,29 @@ description: Install the aorg CLI and aorg-server, then choose optional .NET 10 
 
 # Installing
 
-Install the **`aorg`** CLI to verify and compile `.aorg` specs and **`aorg-server`** to host them with Mission Control. Homebrew, Chocolatey, and the standalone release binaries include the runtime, so these install methods require no .NET SDK.
+## Install the `aorg` CLI {#aorg-cli}
 
-## Install `aorg` and `aorg-server` {#aorg-cli}
+The CLI verifies and compiles `.aorg` files and runs Mission Control locally. Homebrew, Chocolatey, and the standalone release binaries include the runtime, so you don't need the .NET SDK.
 
-### macOS & Linux (Homebrew)
-
-```bash
+::: code-group
+```bash [macOS or Linux (Homebrew)]
 brew install autonomous-organization/tap/aorg
-brew install autonomous-organization/tap/aorg-server
 ```
 
-Upgrade anytime with `brew upgrade aorg aorg-server`.
-
-### Windows (Chocolatey)
-
-```powershell
+```powershell [Windows (Chocolatey)]
 choco install aorg --pre
-choco install aorg-server --pre
 ```
-
-Upgrade anytime with `choco upgrade aorg aorg-server --pre`. *(Once a stable release is published, omit `--pre`.)*
+:::
 
 Verify your install:
 
 ```bash
 aorg --version
 ```
+
+If you see a version number, you're ready for [Language Basics: build and run a refund desk](/language-tutorial). You can skip the rest of this page for now.
+
+To upgrade the CLI, run `brew upgrade aorg` or `choco upgrade aorg --pre`.
 
 > Using winget, Scoop, `.NET` global tools, Docker, or building from `main`? See **[Other install methods](/installing-other)**.
 
@@ -40,6 +36,22 @@ The `.NET` global-tool installation and a source build require the .NET 10 SDK. 
 Examples on `main` can use features newer than the latest released CLI or Python package. If you installed a release, check out the matching repository release tag before running an example. If you use an example from `main`, install the matching `main` CLI or build from source.
 
 ---
+
+## Install `aorg-server` (optional) {#aorg-server}
+
+Install the server to [host an organization as a service](/server-tutorial).
+
+::: code-group
+```bash [macOS or Linux (Homebrew)]
+brew install autonomous-organization/tap/aorg-server
+```
+
+```powershell [Windows (Chocolatey)]
+choco install aorg-server --pre
+```
+:::
+
+To upgrade the server, run `brew upgrade aorg-server` or `choco upgrade aorg-server --pre`. Once a stable release is published, omit `--pre` from Chocolatey commands.
 
 ## Create a new project
 

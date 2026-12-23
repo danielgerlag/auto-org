@@ -8,24 +8,35 @@
   </picture>
 </p>
 
-> **Prompting is advice. Topology is law.**
+> **Program an autonomous organization.**
 
 [![Docs](https://img.shields.io/badge/docs-danielgerlag.github.io%2Fauto--org-38bdf8)](https://danielgerlag.github.io/auto-org/)
 [![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/danielgerlag/auto-org)
 [![NuGet](https://img.shields.io/badge/NuGet-AutoOrg.Cli-004880)](https://www.nuget.org/packages/AutoOrg.Cli)
 [![PyPI](https://img.shields.io/badge/PyPI-autoorg--langgraph-3775A9)](https://pypi.org/project/autoorg-langgraph/)
 
-**An AI agent can recommend a refund. It cannot issue one without the required approval.**
+Define how AI agents, stateful actors, and people work together in `.aorg`. Give them tools and memory, verify their behavior offline, and follow each request in Mission Control.
 
-`auto-org` separates organizational rules (tool permissions, human approval gates, memory compartments, and state invariants) from prompts and application code. Write the rules in one `.aorg` file, verify them offline before spending an LLM token, and run the same compiled bundle (`*.orgir.json`) on `aorg-server`, `.NET 10` (MAF / Orleans), or `Python 3.12` (LangGraph / Deep Agents).
+**[Get started](https://danielgerlag.github.io/auto-org/overview)** · [Explore a working software company](https://danielgerlag.github.io/auto-org/micro-saas-company)
 
-![SimpleSupportDesk flow: CustomerTicket through ScreenTicket judge, SupportAgent, RefundGateActor, Manager approval gate, and PaymentApi outbox](./docs/public/diagrams/support-desk-flow.svg)
+In [PulseMetrics](./examples/MicroSaaSCompany/README.md), a customer asks for CSV export. Support briefs Engineering, an agent prepares a patch, and a tech lead reviews the tested build. Once the feature goes live, Marketing can ask Finance to fund a campaign.
+
+[![PulseMetrics company dashboard](./docs/public/demos/microsaas-portal.png)](https://danielgerlag.github.io/auto-org/micro-saas-company)
 
 ## What `.aorg` looks like
 
-![Syntax-highlighted desk.aorg snippet showing FinancialControls policy, RefundTier decision table, and SupportGuarantees verification block](./docs/public/diagrams/aorg-snippet.svg)
+When Support sends a ticket summary, the release actor opens a work order for the engineering agent:
 
-*Excerpt from [`examples/SimpleSupportDesk/desk.aorg`](./examples/SimpleSupportDesk/desk.aorg).*
+```aorg
+on t: TicketBrief from SupportDeskActor {
+  require revision == 0
+  brief = t.summary
+  revision = 1
+  emit WorkOrder(ticket_id, brief, revision) -> EngineerAgent
+}
+```
+
+See the [full organization](./examples/MicroSaaSCompany/company.live.aorg). The same compiled bundle (`*.orgir.json`) runs on `aorg-server`, .NET, or Python.
 
 ## Try it in your browser (no install)
 
@@ -33,19 +44,20 @@
 
 ## Quick start (offline, no API keys)
 
-Install `aorg` from a package manager or a [GitHub Release](https://github.com/danielgerlag/auto-org/releases). Those self-contained distributions do not require the .NET SDK. The NuGet global tool and a build from source require the .NET 10 SDK. See [Installing](https://danielgerlag.github.io/auto-org/installing) for every option, including a [standalone binary built from a clone](https://danielgerlag.github.io/auto-org/installing-other#option-a-standalone-binary-built-from-your-clone).
+[Install the CLI](https://danielgerlag.github.io/auto-org/installing#aorg-cli), then follow [Language Basics](https://danielgerlag.github.io/auto-org/language-tutorial) to build `refund.aorg` one block at a time. Verify it and run it with mock payments:
 
-Clone the repository only to run the checked-in examples or work on auto-org itself:
+```bash
+aorg verify refund.aorg
+aorg viz refund.aorg --mock-tools --port 5180
+```
+
+Open [Mission Control](http://127.0.0.1:5180/mission/) to approve a refund. Then [break the rule and inspect the counterexample](https://danielgerlag.github.io/auto-org/verification-walkthrough).
+
+## Run other examples from a clone
 
 ```bash
 git clone https://github.com/danielgerlag/auto-org.git
 cd auto-org
-
-# Verify a 45-line zero-LLM expense checker (static checks + SMT + BFS)
-aorg verify examples/learning-curve/01-hello-actor.aorg
-
-# Run an interactive human approval gate in the browser at http://127.0.0.1:5180
-aorg viz examples/learning-curve/02-human-gate.aorg --mock-tools --port 5180
 ```
 
 Examples on `main` can use commands or `.aorg` syntax newer than the latest release. With a released `aorg` CLI, check out the matching release tag before running examples from the repository. For unreleased examples, install the CLI from `main` instead.
@@ -78,7 +90,7 @@ python examples/ExternContractGate/langgraph/app.py
 
 Full documentation lives at **[danielgerlag.github.io/auto-org](https://danielgerlag.github.io/auto-org/)**:
 
-- **Start:** [Overview](https://danielgerlag.github.io/auto-org/overview) · [Installing](https://danielgerlag.github.io/auto-org/installing) · [Language Basics](https://danielgerlag.github.io/auto-org/language-tutorial) · [Verification Walkthrough](https://danielgerlag.github.io/auto-org/verification-walkthrough) · [Running with `aorg-server`](https://danielgerlag.github.io/auto-org/server-tutorial)
+- **Start:** [Overview](https://danielgerlag.github.io/auto-org/overview) · [Core concepts](https://danielgerlag.github.io/auto-org/core-concepts) · [Installing](https://danielgerlag.github.io/auto-org/installing) · [Language Basics](https://danielgerlag.github.io/auto-org/language-tutorial) · [Verification Walkthrough](https://danielgerlag.github.io/auto-org/verification-walkthrough) · [Running with `aorg-server`](https://danielgerlag.github.io/auto-org/server-tutorial)
 - **Examples:** [All Examples](https://danielgerlag.github.io/auto-org/examples) · [6-Level Learning Curve](https://danielgerlag.github.io/auto-org/learning-curve) · [Live Treasury Bank](https://danielgerlag.github.io/auto-org/live-treasury-bank) · [MicroSaaS Company](https://danielgerlag.github.io/auto-org/micro-saas-company) · [Memory Compartments](https://danielgerlag.github.io/auto-org/memory-compartments) · [SLA Reminder Desk](https://danielgerlag.github.io/auto-org/sla-reminder-desk) · [GitHub Software Factory](https://danielgerlag.github.io/auto-org/github-factory-tutorial) · [Self-Learning Loop](https://danielgerlag.github.io/auto-org/self-learning-tutorial)
 - **Reference:** [Language Reference](https://danielgerlag.github.io/auto-org/language) · [Tool Libraries & MCP](https://danielgerlag.github.io/auto-org/tool-libraries) · [Formal Verification](https://danielgerlag.github.io/auto-org/verification) · [Runtimes](https://danielgerlag.github.io/auto-org/runtimes) · [CLI](https://danielgerlag.github.io/auto-org/cli) · [VS Code Extension](https://danielgerlag.github.io/auto-org/vscode-extension)
 - **Deployment:** [AWS](https://danielgerlag.github.io/auto-org/deploy-aws) · [Azure](https://danielgerlag.github.io/auto-org/deploy-azure) · [Google Cloud](https://danielgerlag.github.io/auto-org/deploy-gcp) · [Kubernetes](https://danielgerlag.github.io/auto-org/deploy-kubernetes) · [Custom SDK Apps](https://danielgerlag.github.io/auto-org/deploy-sdk)

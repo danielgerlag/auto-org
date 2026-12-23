@@ -44,9 +44,18 @@ const aorgLightTheme = {
   ]
 }
 
+const startPages = [
+  { text: 'Overview', link: '/overview' },
+  { text: 'Core concepts', link: '/core-concepts' },
+  { text: 'Installing', link: '/installing' },
+  { text: 'Language Basics', link: '/language-tutorial' },
+  { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
+  { text: 'Running with aorg-server', link: '/server-tutorial' }
+]
+
 export default defineConfig({
   title: 'auto-org',
-  description: 'Autonomous Organization Language (.aorg). Rules enforced by math, not prompts.',
+  description: 'Program autonomous organizations with AI agents, stateful actors, and human teams.',
   base: '/',
   appearance: 'dark',
   lastUpdated: true,
@@ -103,13 +112,7 @@ export default defineConfig({
     nav: [
       {
         text: 'Start',
-        items: [
-          { text: 'Overview', link: '/overview' },
-          { text: 'Installing', link: '/installing' },
-          { text: 'Language Basics', link: '/language-tutorial' },
-          { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
-          { text: 'Running with aorg-server', link: '/server-tutorial' }
-        ]
+        items: startPages
       },
       {
         text: 'SDKs',
@@ -204,16 +207,10 @@ export default defineConfig({
       {
         text: 'Start',
         collapsed: false,
-        items: [
-          { text: 'Overview', link: '/overview' },
-          { text: 'Installing', link: '/installing' },
-          { text: 'Language Basics', link: '/language-tutorial' },
-          { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
-          { text: 'Running with aorg-server', link: '/server-tutorial' }
-        ]
+        items: startPages
       },
       {
-        text: 'Core Concepts',
+        text: 'Concepts in depth',
         collapsed: false,
         items: [
           { text: 'Actors & the Outbox', link: '/concepts/actors-and-outbox' },

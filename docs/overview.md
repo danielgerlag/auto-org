@@ -1,23 +1,27 @@
 ---
 title: Overview
-description: A 10,000-foot view of what auto-org is, how an autonomous organization runs, and where it fits in your stack.
+description: How to organize agents, actors, and people around a shared task and run them alongside your existing services.
 ---
 
 # Overview
 
-`auto-org` is a language (`.aorg`), a verifier, and a runtime for building systems where AI agents, deterministic code, and human approvers work together without trusting prompts to hold security boundaries.
+`auto-org` is a language and runtime for building organizations out of AI agents, stateful actors, and people. In a `.aorg` file, you describe who does each job, which messages connect them, and what they can do with the tools and memory you give them.
 
-If you are building a single chatbot or a three-step script, you probably do not need `auto-org`. Once a system handles real money, customer data, concurrent work, or multiple agents passing tasks around, two things break fast: system prompts fail under pressure, and wiring rules across C# or Python classes makes it impossible to know what the whole system can actually do.
+## How a team ships a feature
 
-`auto-org` pulls the rules of the organization out of prompts and scattered application code and puts them into one small `.aorg` file that you can read, verify mathematically, simulate, and run on `.NET` or `Python`.
+In [PulseMetrics](/micro-saas-company), a customer asks to export data as CSV. Support sends a ticket summary to Engineering. An actor opens a work order, an agent prepares a patch, and a test service checks the build.
 
----
+What happens if the tests fail? The actor remembers the revision and sends the work back to the engineer. If the tests pass, it asks the tech lead to review that build. Other tickets can move ahead while the team waits.
 
-## The core idea: separate creative work from enforceable rules
+Once the release is live, Marketing can start its own work. It receives a `FeatureShipped` message, not the customer's private support ticket.
 
-Think about how a real company works. A support rep can draft a reply and recommend a refund, but they do not have root access to the bank wire API. Finance has a rule: under $100 goes through automatically, over $100 waits for a manager's sign-off. Legal has a rule: customer PII does not leave internal systems. Nobody enforces those rules by asking employees nicely in a memo and hoping for the best. They enforce them with permissions, queues, and approval gates.
+[Follow the messages in Core concepts →](/core-concepts)
 
-`auto-org` structures software the same way. Every organization in `.aorg` is built from **five plain pieces**:
+## When to use auto-org
+
+For a single chatbot or a short script, ordinary application code may be enough. A `.aorg` file becomes useful when work crosses teams, outlives a single request, or needs to resume after a human responds. You can change how the team coordinates without rewriting the services it calls.
+
+These are the building blocks you can combine:
 
 <div class="pieces-grid">
   <div class="piece-card piece-actor">
@@ -27,8 +31,8 @@ Think about how a real company works. A support rep can draft a reply and recomm
   </div>
   <div class="piece-card piece-agent">
     <div class="piece-head"><span class="piece-title">Agents</span><span class="piece-kw">agent</span></div>
-    <div class="piece-sub">Capability-jailed LLM workers</div>
-    <p>Handle open-ended work (reading code, drafting replies, researching, negotiating) while staying jailed to declared tools, memory groups, and outbound message routes.</p>
+    <div class="piece-sub">Open-ended work</div>
+    <p>Read tickets, prepare patches, or draft campaign copy using the tools and shared memory you choose for each agent.</p>
   </div>
   <div class="piece-card piece-judge">
     <div class="piece-head"><span class="piece-title">Judges</span><span class="piece-kw">judge</span></div>
@@ -69,7 +73,7 @@ You write one `.aorg` file (or split a large company into `domain` files with ex
 
 Run `aorg verify org.aorg`. Static analysis checks every permission wall, taint path, and decision table. Then the model checker explores every reachable interleaving of messages, timeouts, and approvals.
 
-The important detail is how `auto-org` models AI agents during verification: it treats every agent as adversarial. The prover assumes an agent might emit the worst valid message allowed by its schema, at the worst time. If your invariant ("no refund over $100 without Manager approval", or "correlation spend never exceeds $2.00") passes, it holds even if the LLM hallucinates or gets prompt-injected.
+For example, `CompanyLaws` checks whether a deployment could use a build that didn't pass tests or lacked the tech lead's approval. The verifier considers even a faulty agent's proposals. A bounded check covers only the cases within its stated limits.
 
 Before launching, you can also run `aorg simulate org.aorg` against a `world` traffic profile to estimate p50/p95/p99 latency, human approval queue load, SLA breaches, and average cost per request.
 
@@ -111,6 +115,4 @@ Once the org is running, you can change how it behaves without redeploying from 
 
 ## Where to go next
 
-- **[Installing](/installing):** Install `aorg`, `aorg-server`, and the `.NET` or `Python` SDKs, then scaffold a project with `aorg init`.
-- **[Progressive examples](/examples):** Walk from a 45-line zero-LLM actor (`examples/learning-curve/01-hello-actor.aorg`) up to 13 dual-runtime apps and multi-domain order flows.
-- **[Language reference](/language):** Full grammar, reserved words, declarations, expressions, and diagnostic codes (`AORG001`-`AORG025`).
+Next, [follow a work order through Engineering](/core-concepts) and see how a few lines of `.aorg` connect an agent to the rest of the team.
