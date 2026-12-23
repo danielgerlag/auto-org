@@ -21,7 +21,7 @@ Self-contained single-file `aorg-server` binaries for `linux-x64`, `linux-arm64`
 
 ```bash
 # macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
-VERSION="v0.1.0-preview.10"
+VERSION="v0.1.0-preview.12"
 RID="linux-x64"
 mkdir -p ~/.local/bin
 curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION}/aorg-server-${RID}.tar.gz" \
@@ -33,7 +33,7 @@ chmod +x ~/.local/bin/aorg-server
 
 ```powershell
 # Windows (PowerShell, win-x64)
-$Version = "v0.1.0-preview.10"
+$Version = "v0.1.0-preview.12"
 New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
 Invoke-WebRequest "https://github.com/danielgerlag/auto-org/releases/download/$Version/aorg-server-win-x64.zip" -OutFile aorg-server.zip
 Expand-Archive aorg-server.zip -DestinationPath "$HOME\.local\bin" -Force

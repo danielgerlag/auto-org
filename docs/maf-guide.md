@@ -34,9 +34,9 @@ Keep your `.aorg` spec and `bindings/aorg.<env>.toml` at the app root and pass t
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="AutoOrg.Runtime.Maf" Version="0.1.0-preview.11" />
-    <PackageReference Include="AutoOrg.Runtime.Foundry" Version="0.1.0-preview.11" />
-    <PackageReference Include="AutoOrg.Contracts.Generator" Version="0.1.0-preview.11" PrivateAssets="all" />
+    <PackageReference Include="AutoOrg.Runtime.Maf" Version="0.1.0-preview.12" />
+    <PackageReference Include="AutoOrg.Runtime.Foundry" Version="0.1.0-preview.12" />
+    <PackageReference Include="AutoOrg.Contracts.Generator" Version="0.1.0-preview.12" PrivateAssets="all" />
   </ItemGroup>
 
   <!-- Feeds desk.aorg into the Roslyn generator at compile time -->

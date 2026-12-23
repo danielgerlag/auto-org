@@ -2,7 +2,7 @@ apiVersion: v2
 name: auto-org
 description: aorg-server, the auto-org runtime, on any Kubernetes cluster. One replica with file or PostgreSQL state, or an Orleans silo mesh on PostgreSQL or Redis.
 type: application
-version: 0.1.0
+version: 0.1.1
 appVersion: "latest"
 kubeVersion: ">=1.25.0-0"
 home: https://github.com/danielgerlag/auto-org

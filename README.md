@@ -48,7 +48,7 @@ dotnet run --project src/core/AutoOrg.Cli -- verify examples/learning-curve/01-h
 dotnet run --project src/core/AutoOrg.Cli -- viz examples/learning-curve/02-human-gate.aorg --mock-tools --port 5180
 ```
 
-To get a standalone `aorg` that matches this clone, build it with `dotnet publish` ([Installing, Option A](https://danielgerlag.github.io/auto-org/installing#option-a-standalone-binary-built-from-your-clone)). With a released `aorg` (standalone binary from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) or `dotnet tool install -g AutoOrg.Cli --prerelease`; see [Installing](https://danielgerlag.github.io/auto-org/installing)), clone the examples from the matching release tag instead, for example `git clone --branch v0.1.0-preview.10 https://github.com/danielgerlag/auto-org.git` for `aorg` `0.1.0-preview.10`, and run the same commands with `aorg`.
+To get a standalone `aorg` that matches this clone, build it with `dotnet publish` ([Installing, Option A](https://danielgerlag.github.io/auto-org/installing#option-a-standalone-binary-built-from-your-clone)). With a released `aorg` (standalone binary from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases) or `dotnet tool install -g AutoOrg.Cli --prerelease`; see [Installing](https://danielgerlag.github.io/auto-org/installing)), clone the examples from the matching release tag instead, for example `git clone --branch v0.1.0-preview.12 https://github.com/danielgerlag/auto-org.git` for `aorg` `0.1.0-preview.12`, and run the same commands with `aorg`.
 
 Running pre-compiled bundles in Python requires no `.NET SDK`:
 
