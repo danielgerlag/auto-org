@@ -400,6 +400,9 @@ sealed class RoleTaskInbox : IRoleTaskInbox
         skills = self.work / "skills"
         skills.mkdir(exist_ok=True)
         (skills / "code-review.md").write_text("Review the proposed change.\n", encoding="utf-8")
+        shared_skills = shared / "skills"
+        shared_skills.mkdir(exist_ok=True)
+        (shared_skills / "code-review.md").write_text("Review the proposed change.\n", encoding="utf-8")
         declarations: dict[str, list[str]] = {}
         for index, block in enumerate(blocks):
             if block["language"] != "aorg":
