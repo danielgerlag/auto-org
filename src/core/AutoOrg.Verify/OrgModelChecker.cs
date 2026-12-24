@@ -21,6 +21,7 @@ public sealed record VerificationCoverage(
     IReadOnlyList<string> VacuousInvariants,
     IReadOnlyDictionary<string, int>? ActorKeyCounts = null)
 {
+    public IReadOnlySet<int> VacuousInvariantIndices { get; init; } = new HashSet<int>();
     public IReadOnlyList<TemporalVacuity> VacuousTemporals { get; init; } = [];
     public IReadOnlyDictionary<string, int>? EffectTriggers { get; init; }
     public IReadOnlyList<string> UnprotectedOperations { get; init; } = [];
@@ -150,7 +151,7 @@ public static partial class OrgModelChecker
         if (rep.ExploredAllStates)
             warnings.AddRange(coverage.Findings);
         else
-            coverage = coverage with { Findings = [], VacuousInvariants = [], VacuousTemporals = [], TriggerCounts = new Dictionary<string, int>(), EffectTriggers = null };
+            coverage = coverage with { Findings = [], VacuousInvariants = [], VacuousInvariantIndices = new HashSet<int>(), VacuousTemporals = [], TriggerCounts = new Dictionary<string, int>(), EffectTriggers = null };
         rep = rep with { Coverage = coverage, Warnings = warnings, DerivedDomains = domains.DerivedDomains };
 
         bool strictVacuity = failOnVacuity

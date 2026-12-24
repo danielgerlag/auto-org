@@ -549,6 +549,16 @@ def _monitor_blockers(cert: dict[str, Any], monitors: list[dict[str, Any]]) -> l
     return b
 
 
+def has_duplicate_property_results(cert: dict[str, Any]) -> bool:
+    properties = cert.get("properties")
+    if not isinstance(properties, list):
+        return False
+    fields = ("verify", "name", "kind", "engine")
+    identities = [tuple(p.get(key) for key in fields) for p in properties
+                  if isinstance(p, dict) and all(isinstance(p.get(key), str) for key in fields)]
+    return len(identities) != len(set(identities))
+
+
 def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
     """Reasons a certificate cannot support `strict_formal`, ignoring its own tier claim (mirrors `.NET`)."""
     missing = [f for f in _REQUIRED_CERT_FIELDS if f not in cert or cert[f] is None]
@@ -584,6 +594,8 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
     if decisions_skipped < 0 or decisions_proved < 0 or decisions_total != decisions_proved + decisions_skipped:
         b.append("inconsistent decision coverage; rebuild the certificate")
     props = cert["properties"] if isinstance(cert["properties"], list) else []
+    if has_duplicate_property_results(cert):
+        b.append("duplicate property results; rebuild the certificate")
     if any(isinstance(p, dict) and p.get("kind") == "conservation" for p in props):
         b.append("conservation proofs are outside the fuzz-validated fragment")
     if any(isinstance(p, dict) and p.get("kind") == "key_invariant" for p in props):
@@ -697,13 +709,11 @@ def _claim_binding_errors(cert: dict[str, Any], ir: dict[str, Any]) -> list[str]
     results = _bounded_claims(props)
     if not isinstance(blocks, list):
         return ["missing verify claims in the IR"]
-    monitored = [v for v in blocks if isinstance(v, dict) and (v.get("responses") or v.get("precedences") or v.get("effects"))]
-
     # Compare to the IR even when the signed bounds and coverage totals agree with the signed results.
     claims: list[tuple[str, str, str]] = []
     rankings: dict[tuple[str, str], Any] = {}
     for v in blocks:
-        if not isinstance(v, dict) or not isinstance(v.get("name"), str):
+        if not isinstance(v, dict) or not isinstance(v.get("name"), str) or not v["name"].strip() or "." in v["name"]:
             return ["malformed verify block in the IR"]
         names: set[str] = set()
         for kind in _BOUNDED_KINDS:
@@ -715,8 +725,8 @@ def _claim_binding_errors(cert: dict[str, Any], ir: dict[str, Any]) -> list[str]
             for entry in entries:
                 if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
                     return [f"malformed {kind} claim in the IR"]
-                if kind in (*_MONITOR_KINDS, "effect") and (not entry["name"].strip() or entry["name"] in names):
-                    return [f"empty or duplicate {kind} claim in the IR: {v['name']}.{entry['name']}"]
+                if not entry["name"].strip() or "." in entry["name"] or entry["name"] in names:
+                    return [f"empty, qualified or duplicate property name in the IR: {v['name']}.{entry['name']}"]
                 names.add(entry["name"])
                 claims.append((v["name"], kind, entry["name"]))
                 if kind == "response" and entry.get("ranking") is not None:
@@ -724,8 +734,8 @@ def _claim_binding_errors(cert: dict[str, Any], ir: dict[str, Any]) -> list[str]
                         return ["ranked responses cannot have step deadlines"]
                     rankings[v["name"], entry["name"]] = entry["ranking"]
     block_counts = Counter(v["name"] for v in blocks)
-    if any(block_counts[v["name"]] != 1 for v in monitored):
-        return ["duplicate verify block name for response, precedence or effect in the IR"]
+    if len(block_counts) != len(blocks):
+        return ["duplicate verify block name in the IR"]
     coverage = cert.get("coverage")
     actual = [(p["verify"], p["kind"], p["name"]) for p in results
               if isinstance(p.get("verify"), str) and isinstance(p.get("name"), str)]

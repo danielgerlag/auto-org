@@ -149,8 +149,8 @@ public sealed class ConservationProofTests
     public void ConservationDoesNotShiftBoundedDeclarationIndices()
     {
         var spec = AorgParser.Parse(Source.Replace("conservation Balanced:", """
-            temporal Goal: eventually agent_steps == 0
-            temporal Goal: eventually agent_steps > 0
+            temporal Initially: eventually agent_steps == 0
+            temporal Later: eventually agent_steps > 0
             conservation Balanced:
             """));
         var result = ProofCertifier.Certify(spec, "induction");
@@ -620,7 +620,7 @@ public sealed class ConservationProofTests
         Assert.True(bounded.Passed, bounded.ViolatedProperty);
         Assert.True(bounded.Coverage!.EffectTriggers!["Positive"] > 0);
         Assert.Contains(StaticAnalyzer.Analyze(AorgParser.Parse(source.Replace("Positive:", "Balanced:"))),
-            d => d.Code == "AORG030" && d.Message.Contains("ambiguous"));
+            d => d.Code == "AORG030" && d.Message.Contains("duplicate property name"));
         var result = ProofCertifier.Certify(spec, "induction");
         Assert.Null(result.Certificate);
         var report = Assert.IsType<InductionReport>(result.FailedInduction);

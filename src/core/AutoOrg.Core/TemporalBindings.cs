@@ -9,20 +9,8 @@ public static class TemporalBindings
         var errors = new List<StaticDiagnostic>();
         void Error(string message) => errors.Add(new("ERROR", "AORG031", $"Verify '{verify.Name}': {message}"));
 
-        if (spec.Verifications.Count(v => v.Name == verify.Name) > 1)
-            Error("duplicate verify block name.");
-
-        var names = verify.Invariants.Concat(verify.Temporals).Select(p => p.Name).ToHashSet(StringComparer.Ordinal);
-        names.UnionWith(verify.EffectList.Select(e => e.Name));
-        void CheckName(string name)
-        {
-            if (string.IsNullOrWhiteSpace(name) || !names.Add(name))
-                Error($"empty or duplicate property name '{name}'.");
-        }
-
         foreach (var claim in verify.Responses ?? [])
         {
-            CheckName(claim.Name);
             if (claim.WithinSteps is < 0)
                 Error($"temporal '{claim.Name}' requires a nonnegative deadline in steps.");
             if (spec.Actors.Where(a => a.Name == claim.TargetCollection).ToList() is not [var actor])
@@ -50,10 +38,7 @@ public static class TemporalBindings
         }
 
         foreach (var claim in verify.Precedences ?? [])
-        {
-            CheckName(claim.Name);
             ValidatePrecedence(spec, claim, reason => Error($"temporal '{claim.Name}': {reason}"));
-        }
         return errors;
     }
 

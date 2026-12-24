@@ -352,12 +352,10 @@ public static class ProofCertifier
     public static IEnumerable<ProofPropertyResult> BoundedResults(VerifyDecl v, VerificationReport rep)
     {
         var coverage = rep.Coverage ?? throw new InvalidOperationException($"Missing BFS coverage for {v.Name}.");
-        // Entries read "<Name> (vacuous: ...)"; invariant names are identifiers.
-        var vacuous = coverage.VacuousInvariants.Select(entry => entry.Split(' ', 2)[0]).ToHashSet(StringComparer.Ordinal);
         for (int index = 0; index < v.Invariants.Count; index++)
         {
             var i = v.Invariants[index];
-            var result = vacuous.Contains(i.Name) ? ProofPropertyResults.Vacuous
+            var result = coverage.VacuousInvariantIndices.Contains(index) ? ProofPropertyResults.Vacuous
                 : rep.FailureKind == "SafetyInvariant" && rep.ViolatedPropertyIndex == index ? ProofPropertyResults.Violated
                 : rep.ExploredAllStates ? ProofPropertyResults.Proved
                 : ProofPropertyResults.Skipped;

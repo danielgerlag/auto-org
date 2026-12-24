@@ -234,7 +234,7 @@ public sealed class ProofCertificateTests
         Assert.Null(cert.Mutation);
         var invariant = cert.Properties.Single(p => p.Kind == "invariant");
         var forged = cert with { Properties = [invariant, invariant] };
-        Assert.Empty(forged.StrictFormalBlockers());
+        Assert.Contains(forged.StrictFormalBlockers(), b => b.Contains("duplicate property results"));
         Assert.Contains(OrgBundle.Build(spec, "").CertificateBindingErrors(forged), b => b.Contains("Jobs.Starts"));
         var noProgress = spec with { Verifications = [spec.Verifications.Single() with { Temporals = [] }] };
         Assert.Contains(ProofCertifier.Certify(noProgress).Failures, f => f.Contains("verified liveness"));
@@ -709,7 +709,26 @@ public sealed class ProofCertificateTests
     }
 
     [Fact]
-    public async Task Cli_BuildReportsTheFailingSameNamedVerifyBlock()
+    public void BoundedResults_AttributeVacuityToSecondSameNamedInvariant()
+    {
+        var spec = AorgParser.Parse(Spec.Replace("a.total >= 0", """
+            a.total >= 0
+            invariant NonNeg: forall a in PayActor: a.total < 0 implies a.total == 1
+            """));
+        var verify = spec.Verifications.Single();
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.True(report.Passed);
+        Assert.Collection(ProofCertifier.BoundedResults(verify, report),
+            first => Assert.Equal("proved", first.Result),
+            second => Assert.Equal("vacuous", second.Result));
+
+        var certification = ProofCertifier.Certify(spec, "induction");
+        Assert.Null(certification.Certificate);
+        Assert.Contains(certification.Failures, error => error.Contains("duplicate property name 'NonNeg'"));
+    }
+
+    [Fact]
+    public async Task Cli_BuildRejectsDuplicateVerifyBlocksBeforeExploration()
     {
         var tmp = Directory.CreateTempSubdirectory("aorg-duplicate-block-");
         try
@@ -724,9 +743,9 @@ public sealed class ProofCertificateTests
                 """).Replace("!j.started || j.done", "j.done"));
             var result = await RunCliAsync(["build", path]);
             Assert.Equal(1, result.Code);
-            Assert.Contains("Id={J1}", result.Stderr);
-            Assert.Contains("Jobs.Finishes (temporal, bfs, exhaustive finite): VIOLATED", result.Stderr);
-            Assert.DoesNotContain("Jobs.Ready", result.Stderr);
+            Assert.Contains("AORG031", result.Stderr);
+            Assert.Contains("duplicate verify block name", result.Stderr);
+            Assert.DoesNotContain("[PROPERTY]", result.Stderr);
         }
         finally { tmp.Delete(recursive: true); }
     }
@@ -789,6 +808,23 @@ public sealed class ProofCertificateTests
         Assert.NotEmpty((plain with { Coverage = plain.Coverage with { PropertiesProved = 0 } }).StrictFormalBlockers());
         Assert.NotEmpty((cert with { Coverage = cert.Coverage with { PropertiesChecked = 1 } }).StrictFormalBlockers());
         Assert.NotEmpty((cert with { Properties = [invariant with { Engine = "other" }, cert.Properties.Single(p => p.Kind == "temporal")] }).StrictFormalBlockers());
+    }
+
+    [Theory]
+    [InlineData(ProofPolicy.DevBfs)]
+    [InlineData(ProofPolicy.StrictFormal)]
+    public void BundleLoaderRejectsDuplicatePropertyResults(ProofPolicy policy)
+    {
+        var (key, trust) = NewKey();
+        using var _ = key;
+        var bundle = SignedBundle(key);
+        var cert = bundle.Attestation!.Certificate!;
+        var result = Assert.Single(cert.Properties, p => p.Kind == "invariant");
+        var duplicate = cert with { Properties = [.. cert.Properties, result with { Detail = "another result" }] };
+        var manifest = ProofCertifier.Seal(bundle.Spec, Spec, duplicate, key).ToManifestJson();
+
+        var error = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(manifest, policy, trust));
+        Assert.Contains("duplicate property results", error.Message);
     }
 
     [Fact]
