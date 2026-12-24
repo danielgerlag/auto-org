@@ -245,6 +245,10 @@ public sealed class ValueDomains
         return scalar(element) is { } elements ? Collections(key, type, element, elements) : null;
     }
 
+    /// <summary>Whether a (possibly optional) type is `Set&lt;T&gt;` or `List&lt;T&gt;`.</summary>
+    private static bool IsCollectionType(string? type) =>
+        type is not null && CollectionElement(OrgFile.UnwrapOptionalType(type).Trim()) is not null;
+
     /// <summary>The element type of `Set&lt;T&gt;` or `List&lt;T&gt;`, else null.</summary>
     private static string? CollectionElement(string type)
     {
@@ -257,10 +261,18 @@ public sealed class ValueDomains
     /// <summary>Most fresh elements a collection domain generates to reach a compared size.</summary>
     private const int MaxCollectionSize = 256;
 
+    /// <summary>Most members whose every combination (2^n subsets) a collection domain enumerates.</summary>
+    internal const int MaxCollectionSubsetMembers = 8;
+
+    /// <summary>Most collections one collection domain may contain.</summary>
+    internal const int MaxCollectionCandidates = 4096;
+
     /// <summary>
-    /// Representative collections over <paramref name="elements"/>: the empty collection, a singleton of every element
-    /// (so each compared member is present and absent), all compared members together, and for every size the spec
-    /// compares (`size(m.tags) == 2`) collections of that size and its neighbours, with and without compared members.
+    /// Representative collections over <paramref name="elements"/>: the empty collection, a singleton of every element,
+    /// every subset of the compared members (`"admin" in m.tags && "user" in m.tags`; for Bool, enum and other finite
+    /// element types small enough, every subset of all values), and each of those subsets filled up to every size the
+    /// spec compares (`size(m.tags) == 2`) and its neighbours. Sets are filled with distinct other elements; lists may
+    /// also repeat elements. A domain whose subsets or collections exceed the exploration limits fails closed.
     /// </summary>
     private IReadOnlyList<object> Collections(string key, string type, string elementType, IReadOnlyList<object> elements)
     {
@@ -279,8 +291,16 @@ public sealed class ValueDomains
 
         var (nums, strs) = ConstsOf(key);
         bool IsCompared(object e) => e is string s ? strs.Contains(s) : ExprEvaluator.IsNumeric(e) && nums.Contains(ExprEvaluator.ToDouble(e));
-        var compared = distinct.Where(IsCompared).ToList();
-        var fresh = distinct.Where(e => !IsCompared(e)).ToList();
+        bool unbounded = elementType is "Int" or "Int64" or "Float" or "Double" or "Decimal" or "Str";
+        // Members of finite element types (Bool, enums) are not always recorded as compared (`true in m.flags`), so
+        // their combinations are enumerated outright when there are few enough.
+        var members = !unbounded && distinct.Count <= MaxCollectionSubsetMembers ? distinct.ToList() : distinct.Where(IsCompared).ToList();
+        if (members.Count > MaxCollectionSubsetMembers)
+            throw new OrgModelChecker.ExpansionException(
+                $"The collection '{key}' ({type}) is compared against {members.Count} distinct members; enumerating their combinations exceeds the limit of {MaxCollectionSubsetMembers}. Compare fewer members or split the collection to check it.",
+                "Unsupported");
+        var memberKeys = members.Select(Canon).ToHashSet(StringComparer.Ordinal);
+        var others = distinct.Where(e => !memberKeys.Contains(Canon(e))).ToList();
 
         var sizes = new SortedSet<int>();
         foreach (var field in _setFields.Where(f => Find(f) == root))
@@ -290,46 +310,56 @@ public sealed class ValueDomains
                     else if (n > MaxCollectionSize)
                         AddNote($"Collection size for '{key}' is compared against {c}; automatic generation is limited to {MaxCollectionSize} elements. Add explicit bounds.");
 
-        // Extra distinct elements when the element domain is smaller than a compared size.
+        // Extra distinct non-member elements when the element domain is smaller than a compared size.
         int extra = 0;
         object? Fresh()
         {
-            while (extra < 4 * MaxCollectionSize)
+            while (unbounded && extra < 4 * MaxCollectionSize)
             {
                 object candidate = elementType switch
                 {
                     "Int" or "Int64" => (object)(int)(1_000_000 + extra),
                     "Float" or "Double" or "Decimal" => 1_000_000.5 + extra,
-                    "Str" => $"{key[(key.LastIndexOf('.') + 1)..]}_{extra}",
-                    _ => null!
+                    _ => $"{key[(key.LastIndexOf('.') + 1)..]}_{extra}"
                 };
                 extra++;
-                if (candidate is null) return null;
                 if (seen.Add(Canon(candidate))) return candidate;
             }
             return null;
         }
-        List<object> Take(IEnumerable<object> pool, int n)
+        // Fills `subset` to `n` elements without adding another member, so its membership pattern is kept.
+        List<object>? Fill(List<object> subset, int n)
         {
-            var picked = pool.Take(n).ToList();
-            while (picked.Count < n && Fresh() is { } f) { picked.Add(f); fresh.Add(f); }
-            return picked;
+            var items = subset.ToList();
+            for (int i = 0; items.Count < n; i++)
+            {
+                if (i < others.Count) items.Add(others[i]);
+                else if (Fresh() is { } f) { others.Add(f); items.Add(f); }
+                else if (!isSet && subset.Count > 0) items.Add(subset[(items.Count - subset.Count) % subset.Count]);
+                else if (!isSet && others.Count > 0) items.Add(others[(items.Count - subset.Count) % others.Count]);
+                else return null;
+            }
+            return items;
         }
+
+        var subsets = new List<List<object>>();
+        for (int mask = 0; mask < 1 << members.Count; mask++)
+            subsets.Add(members.Where((_, j) => (mask & (1 << j)) != 0).ToList());
+        if ((long)subsets.Count * (sizes.Count + 1) + distinct.Count > MaxCollectionCandidates)
+            throw new OrgModelChecker.ExpansionException(
+                $"The collection '{key}' ({type}) needs {subsets.Count} member combinations at {sizes.Count + 1} sizes, more than the limit of {MaxCollectionCandidates} collections. Compare fewer members or sizes to check it.",
+                "Unsupported");
 
         var candidates = new List<List<object>> { new() };
         candidates.AddRange(distinct.Select(e => new List<object> { e }));
-        if (compared.Count > 1) candidates.Add(compared.ToList());
+        candidates.AddRange(subsets);
         foreach (var n in sizes)
-        {
-            var withCompared = Take(compared.Concat(fresh), n);
-            if (withCompared.Count < n)
+            foreach (var subset in subsets.Where(s => s.Count < n))
             {
-                AddNote($"Not enough distinct elements for a size-{n} collection in '{key}'. Add explicit bounds.");
-                continue;
+                if (Fill(subset, n) is { } filled) candidates.Add(filled);
+                else if (unbounded)
+                    AddNote($"Not enough distinct elements for a size-{n} collection in '{key}'. Add explicit bounds.");
             }
-            candidates.Add(withCompared);
-            if (compared.Count > 0 && Take(fresh, n) is { } freshOnly && freshOnly.Count == n) candidates.Add(freshOnly);
-        }
 
         var result = new List<object>();
         var keys = new HashSet<string>(StringComparer.Ordinal);
@@ -958,11 +988,17 @@ public sealed class ValueDomains
                 _setFields.Add($"state:{actor.Name}.{f.Name}");
         // Generated message collections take their sizes from `size(m.field)` comparisons.
         foreach (var msg in _spec.Messages)
-            foreach (var f in msg.Fields.Where(f => CollectionElement(OrgFile.UnwrapOptionalType(f.TypeName).Trim()) is not null))
+            foreach (var f in msg.Fields.Where(f => IsCollectionType(f.TypeName)))
                 _setFields.Add($"msg:{msg.Name}.{f.Name}");
         foreach (var rt in _spec.RoleTaskDecls)
-            foreach (var rf in rt.ResponseFields.Where(f => CollectionElement(OrgFile.UnwrapOptionalType(f.TypeName).Trim()) is not null))
+            foreach (var rf in rt.ResponseFields.Where(f => IsCollectionType(f.TypeName)))
                 _setFields.Add($"msg:{rt.Name}.{rf.Name}");
+        // So do collection results of externs and tools (`size(xs) == 2` after `let xs = lookup(...)`).
+        foreach (var ext in _spec.ExternFunctions.Where(e => IsCollectionType(e.ReturnType)))
+            _setFields.Add($"extret:{ext.Name}");
+        foreach (var tool in _spec.Tools)
+            foreach (var op in tool.OpDecls.Where(o => IsCollectionType(o.ReturnType)))
+                _setFields.Add($"toolret:{tool.Name}.{op.Name}");
         foreach (var actor in _spec.Actors)
         {
             foreach (var sf in actor.StateFields)

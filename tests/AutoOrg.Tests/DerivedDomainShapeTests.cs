@@ -71,6 +71,43 @@ public sealed class DerivedDomainShapeTests
     }
 
     [Theory]
+    // Lists may repeat elements: `[false, false, false]` has size 3.
+    [InlineData("tags: List<Bool>", "if size(m.tags) == 3 { bad = true }")]
+    [InlineData("tags: Set<Bool>", "if true in m.tags && false in m.tags { bad = true }")]
+    // Only the subset {admin, user} of the compared members takes the branch.
+    [InlineData("tags: Set<Str>", """if "admin" in m.tags && "user" in m.tags && !("blocked" in m.tags) { bad = true }""")]
+    [InlineData("tags: List<Str>", """if "admin" in m.tags && "user" in m.tags && size(m.tags) == 3 { bad = true }""")]
+    public void CollectionDomain_CoversRepeatedElementsAndMemberCombinations(string field, string body)
+    {
+        var rep = Verify(Spec(field, body));
+        Assert.Equal("SafetyInvariant", rep.FailureKind);
+    }
+
+    [Fact]
+    public void SetOfAFiniteType_CannotExceedItsCardinality()
+    {
+        Assert.True(Verify(Spec("tags: Set<Bool>", "if size(m.tags) == 3 { bad = true }")).Passed);
+    }
+
+    [Fact]
+    public void CollectionDomain_FailsClosedWhenMemberCombinationsExceedTheLimit()
+    {
+        var members = Enumerable.Range(0, ValueDomains.MaxCollectionSubsetMembers + 1).Select(i => $"\"t{i}\" in m.tags");
+        var rep = Verify(Spec("tags: Set<Str>", $"if {string.Join(" && ", members)} {{ bad = true }}"));
+        Assert.False(rep.Passed);
+        Assert.Equal("Unsupported", rep.FailureKind);
+    }
+
+    [Theory]
+    [InlineData("extern lookup(id: Id) -> List<Str>", "let xs = extern lookup(m.id)")]
+    [InlineData("readonly tool Dir { lookup(id: Id) -> List<Str> }", "let xs = call Dir.lookup(m.id)")]
+    public void CollectionResultsOfExternsAndTools_ReachComparedSizes(string decl, string let)
+    {
+        var rep = Verify(Spec("n: Int", $"{let}\n      if size(xs) == 2 {{ bad = true }}", decl));
+        Assert.Equal("SafetyInvariant", rep.FailureKind);
+    }
+
+    [Theory]
     [InlineData("p: Foo")]
     [InlineData("p: Set<Set<Str>>")]
     public void FieldWithoutAFiniteDomain_IsUnsupportedUnlessBounded(string field)
