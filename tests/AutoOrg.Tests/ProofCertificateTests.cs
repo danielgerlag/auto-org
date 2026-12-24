@@ -1225,7 +1225,16 @@ public sealed class ProofCertificateTests
             """;
         var lf = OrgBundle.Build(AorgParser.Parse(src), src);
         Assert.Equal(Hash("ORG:Tiny\nMSG:Ping(id:Id)\n"), lf.ContractSha256);
-        Assert.Equal(Hash("VERSION:1.0.0\n"), lf.LawSha256);
+        var legacyManifest = JsonNode.Parse(lf.ToManifestJson())!;
+        legacyManifest["bundleVersion"] = "1.0";
+        legacyManifest["lawSha256"] = Hash("VERSION:1.0.0\n");
+        var legacyLf = OrgBundle.FromManifestJson(legacyManifest.ToJsonString(), ProofPolicy.UnsafeUnverified);
+        Assert.NotEqual(legacyLf.LawSha256, lf.LawSha256);
+        Assert.True(lf.CanHotSwapFrom(legacyLf, ProofPolicy.UnsafeUnverified, out var reason), reason);
+        legacyManifest["lawSha256"] = Hash("VERSION:1.0.0\r\n");
+        Assert.Contains("law_sha256 mismatch", Assert.Throws<OrgBundleIntegrityException>(() =>
+            OrgBundle.FromManifestJson(legacyManifest.ToJsonString(), ProofPolicy.UnsafeUnverified)).Message);
+
         var legacy = lf with
         {
             ContractSha256 = Hash("ORG:Tiny\r\nMSG:Ping(id:Id)\r\n"),
@@ -1239,7 +1248,7 @@ public sealed class ProofCertificateTests
         var wrongLaw = lf with { LawSha256 = legacy.LawSha256 };
         Assert.Contains("law_sha256 mismatch", Assert.Throws<OrgBundleIntegrityException>(() =>
             wrongLaw.VerifyIntegrity(ProofPolicy.UnsafeUnverified)).Message);
-        Assert.True(lf.CanHotSwapFrom(legacy, ProofPolicy.UnsafeUnverified, out var reason), reason);
+        Assert.True(lf.CanHotSwapFrom(legacy, ProofPolicy.UnsafeUnverified, out reason), reason);
     }
 
     [Fact]

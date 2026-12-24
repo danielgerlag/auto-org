@@ -335,7 +335,7 @@ public static class ProofCertifier
         v.ExternalEmits.Select(e => $"{e.ExternalName}:{e.MsgType}->{e.TargetActor}").ToList(),
         v.Invariants.Select(i => i.Name).ToList(),
         v.Temporals.Select(t => t.Name).ToList(),
-        AutoDomains: !(v.Bounds.TryGetValue(ValueDomains.AutoDomainsBound, out var ad) && ad.Count > 0 && !ExprEvaluator.ToBool(ad[0])),
+        AutoDomains: ValueDomains.UsesAutoDomains(v),
         DerivedDomains: rep.DerivedDomains is { } dd ? new SortedDictionary<string, string>(dd.ToDictionary(), StringComparer.Ordinal) : null,
         Reductions: rep.Reductions ?? [],
         LimitsHit: (rep.Warnings ?? []).Where(w => w.StartsWith("Bound: ", StringComparison.Ordinal)).Select(w => w["Bound: ".Length..]).ToList(),

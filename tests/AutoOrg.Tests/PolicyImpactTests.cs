@@ -212,6 +212,146 @@ public sealed class PolicyImpactTests
             Assert.Contains(report.Findings, f => f.Title == title && f.Status == ImpactStatus.Potential);
     }
 
+    private const string Ledger = """
+        org Ledger
+        msg Entry(id: Id, amount: Int)
+        irreversible tool Journal { record(id: Id, amount: Int) -> Str }
+        memory Notes: kv Restricted
+        policy Private { deny classification(Restricted) ~> external }
+        actor Recorder[id: Id] {
+          state { n = 0 }
+          on e: Entry from Client {
+            require e.amount <= 100
+            n = 1
+            call Journal.record(id, e.amount)
+          }
+        }
+        verify Checks {
+          bounds { Id: {"A"} }
+          input Client: Entry -> Recorder
+          for Recorder { invariant Count: n <= 1 }
+        }
+        """;
+
+    [Theory]
+    [InlineData("require e.amount <= 100", "", "effect-guard", "removed or changed an effect guard")]
+    [InlineData("require e.amount <= 100", "require e.amount <= 200", "effect-guard", "removed or changed an effect guard")]
+    [InlineData("require e.amount <= 100", "if e.amount <= 100 { require e.amount <= 100 }", "effect-guard", "removed or changed an effect guard")]
+    [InlineData("kv Restricted", "kv Public", "permission", "classification lowered")]
+    [InlineData("Id: {\"A\"}", "Id: {\"A\"} amount: {5} auto_domains: false", "proof-scope", "domain `amount` newly restricted")]
+    [InlineData("Id: {\"A\"}", "Id: {\"A\"} auto_domains: false", "proof-scope", "automatic domains disabled")]
+    [InlineData("n = 1", "n = 0", "comparison", "Executable law changed")]
+    public async Task UnprovenImpact_StillRequiresReview(string before, string after, string category, string title)
+    {
+        var candidate = Ledger.Replace(before, after);
+        var report = Analyze(Ledger, candidate);
+
+        Assert.Equal(ImpactVerdicts.ReviewRequired, report.Verdict);
+        Assert.Contains(report.Findings, f => f.Status == ImpactStatus.Potential && f.Category == category && f.Title.Contains(title));
+        Assert.Equal(ImpactStatus.Bounded, Assert.Single(report.Guarantees).Status);
+        var (code, output) = await RunImpact(Ledger, candidate, "review");
+        Assert.Equal(1, code);
+        Assert.Contains($"Behavioral impact: {ImpactVerdicts.ReviewRequired}", output);
+    }
+
+    [Fact]
+    public void RemovedStashUntilGuard_IsReportedEvenWithOtherFindings()
+    {
+        var baseline = Ledger.Replace("require e.amount <= 100", "stash_until e.amount <= 100");
+        var candidate = baseline.Replace("stash_until e.amount <= 100", "").Replace("kv Restricted", "kv Public");
+
+        var report = Analyze(baseline, candidate);
+
+        Assert.Contains(report.Findings, f => f.Category == "effect-guard" && f.Detail.Contains("stash_until"));
+        Assert.Contains(report.Findings, f => f.Category == "permission" && f.Title.Contains("classification lowered"));
+    }
+
+    [Fact]
+    public void AdditionalDomainRepresentatives_AreNotRestrictionsWhenAutoDomainsAreEnabled()
+    {
+        var report = Analyze(Ledger, Ledger.Replace("Id: {\"A\"}", "Id: {\"A\"} amount: {5}"));
+
+        Assert.Equal("NO_SEMANTIC_CHANGE", report.UpgradeClassification);
+        Assert.Equal(ImpactVerdicts.NoChangeFound, report.Verdict);
+    }
+
+    private const string Monitors = """
+        org Workflow
+        msg Start(id: Id)
+        msg Recorded(id: Id)
+        msg Done(id: Id)
+        actor Recorder[id: Id] {
+          state { started = false ready = false }
+          on s: Start from Client {
+            started = true
+            ready = true
+            emit Recorded(id) -> Finisher
+          }
+        }
+        actor Finisher[id: Id] {
+          on r: Recorded from Recorder { emit Done(id) -> External }
+        }
+        verify Checks {
+          bounds { Id: {"A"} }
+          input Client: Start -> Recorder
+          temporal InOrder: Done must_be_preceded_by Recorded matching id
+          for Recorder {
+            whenever OnTime: started eventually ready within 0 steps
+            invariant Stable: started implies started
+          }
+        }
+        """;
+
+    [Theory]
+    [InlineData("emit Recorded(id) -> Finisher", "emit Recorded(id) -> Finisher\n    emit Done(id) -> External", "InOrder", "TemporalPrecedence")]
+    [InlineData("ready = true", "ready = false", "OnTime", "TemporalDeadline")]
+    public async Task Cli_FailOnConfirmed_ReportsTemporalViolationAndStillChecksOtherClaims(
+        string before, string after, string name, string failureKind)
+    {
+        var candidate = Monitors.Replace(before, after);
+        var report = Analyze(Monitors, candidate);
+        var violation = Assert.Single(report.Guarantees, g => g.Status == ImpactStatus.Confirmed);
+        Assert.Equal(name, violation.Name);
+        Assert.Equal(failureKind, violation.Trace?.FailureKind);
+        Assert.NotEmpty(violation.Trace!.Steps);
+        Assert.All(report.Guarantees.Where(g => g.Name != name), g => Assert.Equal(ImpactStatus.Bounded, g.Status));
+
+        var (code, output) = await RunImpact(Monitors, candidate, "confirmed");
+        Assert.Equal(1, code);
+        Assert.Contains($"CONFIRMED Checks.{name}", output);
+    }
+
+    [Fact]
+    public void TemporalEvaluation_IsUnsupportedOnlyForTheAffectedClaim()
+    {
+        var report = Analyze(Monitors, Monitors.Replace("ready = true", "ready = 1"));
+
+        var onTime = Assert.Single(report.Guarantees, g => g.Name == "OnTime");
+        Assert.Equal(ImpactStatus.Unsupported, onTime.Status);
+        Assert.Contains("TemporalEvaluation", onTime.Detail);
+        Assert.All(report.Guarantees.Where(g => g.Name != "OnTime"), g => Assert.Equal(ImpactStatus.Bounded, g.Status));
+    }
+
+    private static async Task<(int Code, string Output)> RunImpact(string baseline, string candidate, string failOn)
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-impact-");
+        try
+        {
+            var oldPath = Path.Combine(dir.FullName, "old.aorg");
+            var newPath = Path.Combine(dir.FullName, "new.aorg");
+            await File.WriteAllTextAsync(oldPath, baseline);
+            await File.WriteAllTextAsync(newPath, candidate);
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+
+            var code = await AorgCliRunner.RunAsync(
+                ["diff", oldPath, newPath, "--impact", "--fail-on", failOn, "--no-color"], output, error);
+            Assert.Equal("", error.ToString());
+            return (code, output.ToString());
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
     [Fact]
     public void Markdown_NeutralisesUntrustedSpecText()
     {

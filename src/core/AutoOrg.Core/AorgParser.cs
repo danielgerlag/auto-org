@@ -697,6 +697,7 @@ public sealed partial class AorgParser
 
     private MemoryDecl ParseMemory(bool isPrivate = false)
     {
+        var start = Peek();
         if (!isPrivate) Expect("memory");
         var name = ExpectIdent();
         Expect(":");
@@ -710,7 +711,7 @@ public sealed partial class AorgParser
             var k => throw new FormatException($"Unknown memory kind '{k}'")
         };
         var classification = isPrivate ? "Private" : ExpectIdent();
-        return new MemoryDecl(name, kind, classification);
+        return Mark(new MemoryDecl(name, kind, classification), start);
     }
 
     private MemoryGroupDecl ParseMemoryGroup()
