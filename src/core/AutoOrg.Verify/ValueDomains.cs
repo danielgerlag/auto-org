@@ -46,6 +46,10 @@ public sealed class ValueDomains
     private readonly HashSet<string> _relational = new(StringComparer.Ordinal);
     private readonly HashSet<string> _comparedValues = new(StringComparer.Ordinal);
     private readonly HashSet<string> _setFields = new(StringComparer.Ordinal);
+    // Collections tested for membership of a non-literal value (`m.x in m.tags`), and values compared with `==`/`!=`
+    // (which make list order observable); resolve with Find.
+    private readonly HashSet<string> _valueMembership = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _equalityOperands = new(StringComparer.Ordinal);
     private readonly Dictionary<string, HashSet<int>> _checkedEdges = new(StringComparer.Ordinal);
     // Per relational class: constant differences `d` (from `x op y + d`) and sums `s` (from `x op -y + s`) between two
     // of its members, which its domain must straddle (see ConstsOf).
@@ -272,7 +276,9 @@ public sealed class ValueDomains
     /// every subset of the compared members (`"admin" in m.tags && "user" in m.tags`; for Bool, enum and other finite
     /// element types small enough, every subset of all values), and each of those subsets filled up to every size the
     /// spec compares (`size(m.tags) == 2`) and its neighbours. Sets are filled with distinct other elements; lists may
-    /// also repeat elements. A domain whose subsets or collections exceed the exploration limits fails closed.
+    /// also repeat elements. A membership test of another value makes every element a member, and a list compared with
+    /// `==`/`!=` also gets every ordering and member sequence. A domain whose subsets or collections exceed the
+    /// exploration limits fails closed.
     /// </summary>
     private IReadOnlyList<object> Collections(string key, string type, string elementType, IReadOnlyList<object> elements)
     {
@@ -293,11 +299,17 @@ public sealed class ValueDomains
         bool IsCompared(object e) => e is string s ? strs.Contains(s) : ExprEvaluator.IsNumeric(e) && nums.Contains(ExprEvaluator.ToDouble(e));
         bool unbounded = elementType is "Int" or "Int64" or "Float" or "Double" or "Decimal" or "Str";
         // Members of finite element types (Bool, enums) are not always recorded as compared (`true in m.flags`), so
-        // their combinations are enumerated outright when there are few enough.
-        var members = !unbounded && distinct.Count <= MaxCollectionSubsetMembers ? distinct.ToList() : distinct.Where(IsCompared).ToList();
+        // their combinations are enumerated outright when there are few enough. A membership test of another value
+        // (`m.x in m.tags`) can hold for any element, so then every element value is a member.
+        bool valueMembership = _valueMembership.Any(k => Find(k) == root);
+        var members = (!unbounded && distinct.Count <= MaxCollectionSubsetMembers) || valueMembership
+            ? distinct.ToList()
+            : distinct.Where(IsCompared).ToList();
         if (members.Count > MaxCollectionSubsetMembers)
             throw new OrgModelChecker.ExpansionException(
-                $"The collection '{key}' ({type}) is compared against {members.Count} distinct members; enumerating their combinations exceeds the limit of {MaxCollectionSubsetMembers}. Compare fewer members or split the collection to check it.",
+                valueMembership
+                    ? $"The collection '{key}' ({type}) is tested for membership of other values, so all {members.Count} of its element values are combined; enumerating their combinations exceeds the limit of {MaxCollectionSubsetMembers}. Bound the element values in `bounds` to check it."
+                    : $"The collection '{key}' ({type}) is compared against {members.Count} distinct members; enumerating their combinations exceeds the limit of {MaxCollectionSubsetMembers}. Compare fewer members or split the collection to check it.",
                 "Unsupported");
         var memberKeys = members.Select(Canon).ToHashSet(StringComparer.Ordinal);
         var others = distinct.Where(e => !memberKeys.Contains(Canon(e))).ToList();
@@ -363,14 +375,69 @@ public sealed class ValueDomains
 
         var result = new List<object>();
         var keys = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var items in candidates)
+        void Add(List<object> items)
         {
             var canon = items.Select(Canon).ToList();
             if (isSet) canon.Sort(StringComparer.Ordinal);
-            if (!keys.Add(string.Join("\u0001", canon))) continue;
+            // Length-prefixed, so the empty collection and `{""}` have different keys.
+            if (!keys.Add(string.Concat(canon.Select(s => $"{s.Length}:{s};")))) return;
+            if (result.Count >= MaxCollectionCandidates)
+                throw new OrgModelChecker.ExpansionException(
+                    $"The list '{key}' ({type}) is compared with `==`/`!=`, so the order of its elements matters; enumerating its orderings exceeds the limit of {MaxCollectionCandidates} collections. Compare fewer members or sizes, or bound the list in `bounds`, to check it.",
+                    "Unsupported");
             result.Add(OrgValueTypes.Coerce(items.Cast<object?>().ToList(), type)!);
         }
+        foreach (var items in candidates) Add(items);
+
+        // `==`/`!=` compares lists positionally, so a list compared that way gets every ordering of its candidates and
+        // every sequence (with repetition) of its members, and one non-member, up to the compared sizes.
+        bool ordered = !isSet && _equalityOperands.Any(k => Find(k) == root && IsCollectionClass(k));
+        if (ordered)
+        {
+            foreach (var items in candidates)
+                foreach (var ordering in Orderings(items, Canon))
+                    Add(ordering);
+            var alphabet = members.Concat(others.Take(1)).ToList();
+            var lengths = new SortedSet<int>(sizes);
+            for (int n = 0; n <= members.Count; n++) lengths.Add(n);
+            foreach (var n in lengths)
+            {
+                if (alphabet.Count == 0 && n > 0) break;
+                var digits = new int[n];
+                while (true)
+                {
+                    Add(digits.Select(d => alphabet[d]).ToList());
+                    int i = n - 1;
+                    while (i >= 0 && ++digits[i] == alphabet.Count) digits[i--] = 0;
+                    if (i < 0) break;
+                }
+            }
+        }
         return result;
+    }
+
+    /// <summary>Whether a value class key can hold a collection: a collection field or result, a local or a state field.</summary>
+    private bool IsCollectionClass(string key) =>
+        _setFields.Contains(key) || key.StartsWith("local:", StringComparison.Ordinal) || key.StartsWith("state:", StringComparison.Ordinal);
+
+    /// <summary>Every distinct ordering of <paramref name="items"/>, in lexicographic order of their canonical keys.</summary>
+    private static IEnumerable<List<object>> Orderings(List<object> items, Func<object?, string> canon)
+    {
+        var arr = items.OrderBy(canon, StringComparer.Ordinal).ToArray();
+        var keys = arr.Select(canon).ToArray();
+        while (true)
+        {
+            yield return arr.ToList();
+            int i = keys.Length - 2;
+            while (i >= 0 && string.CompareOrdinal(keys[i], keys[i + 1]) >= 0) i--;
+            if (i < 0) yield break;
+            int j = keys.Length - 1;
+            while (string.CompareOrdinal(keys[j], keys[i]) <= 0) j--;
+            (arr[i], arr[j]) = (arr[j], arr[i]);
+            (keys[i], keys[j]) = (keys[j], keys[i]);
+            Array.Reverse(arr, i + 1, arr.Length - i - 1);
+            Array.Reverse(keys, i + 1, keys.Length - i - 1);
+        }
     }
 
     /// <summary>
@@ -1537,6 +1604,7 @@ public sealed class ValueDomains
                     _comparisonCounts[root] = _comparisonCounts.GetValueOrDefault(root) + 1;
                     if (b.Op is "==" or "!=") _equality.Add(root);
                 }
+                if (b.Op is "==" or "!=") _equalityOperands.UnionWith(l.Classes.Concat(r.Classes));
                 if (l.Classes.Count > 0 && r.Classes.Count > 0)
                 {
                     var root = Find(l.Classes[0]);
@@ -1573,7 +1641,11 @@ public sealed class ValueDomains
                 var r = Collect(b.Right, c);
                 // Element and collection values share a domain: literals added to the set must be tried as elements.
                 UnionAll(l.Classes.Concat(r.Classes));
-                if (l.Classes.Count > 0 && r.Classes.Count > 0) _relational.Add(Find(l.Classes[0]));
+                if (l.Classes.Count > 0 && r.Classes.Count > 0)
+                {
+                    _relational.Add(Find(l.Classes[0]));
+                    if (b.Op == "in") _valueMembership.UnionWith(r.Classes);
+                }
                 foreach (var cls in l.Classes)
                     foreach (var k in r.Consts) AddConst(cls, k);
                 foreach (var cls in r.Classes)

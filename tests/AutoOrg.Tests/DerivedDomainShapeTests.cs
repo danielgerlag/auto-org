@@ -83,6 +83,22 @@ public sealed class DerivedDomainShapeTests
         Assert.Equal("SafetyInvariant", rep.FailureKind);
     }
 
+    [Theory]
+    // Elements compared through other fields: `x=0, y=1, tags={0,1}` takes the branch.
+    [InlineData("x: Int, y: Int, tags: Set<Int>", "if m.x != m.y && m.x in m.tags && m.y in m.tags { bad = true }")]
+    [InlineData("x: Str, y: Str, tags: List<Str>", "if m.x != m.y && m.x in m.tags && m.y in m.tags { bad = true }")]
+    // Lists compare positionally: `[false, true]` and `[true, false]` differ.
+    [InlineData("a: List<Bool>, b: List<Bool>",
+        "if size(m.a) == 2 && size(m.b) == 2 && true in m.a && false in m.a && true in m.b && false in m.b && m.a != m.b { bad = true }")]
+    // The empty collection and `{""}` are different candidates.
+    [InlineData("tags: Set<Str>", """if "" in m.tags { bad = true }""")]
+    [InlineData("tags: List<Str>", """if "" in m.tags { bad = true }""")]
+    public void CollectionDomain_CoversRelationalMembersOrderingsAndEmptyStrings(string fields, string body)
+    {
+        var rep = Verify(Spec(fields, body));
+        Assert.Equal("SafetyInvariant", rep.FailureKind);
+    }
+
     [Fact]
     public void SetOfAFiniteType_CannotExceedItsCardinality()
     {
@@ -94,6 +110,18 @@ public sealed class DerivedDomainShapeTests
     {
         var members = Enumerable.Range(0, ValueDomains.MaxCollectionSubsetMembers + 1).Select(i => $"\"t{i}\" in m.tags");
         var rep = Verify(Spec("tags: Set<Str>", $"if {string.Join(" && ", members)} {{ bad = true }}"));
+        Assert.False(rep.Passed);
+        Assert.Equal("Unsupported", rep.FailureKind);
+    }
+
+    [Theory]
+    // Every one of the ten compared values of `m.x` may be a member.
+    [InlineData("x: Str, tags: Set<Str>", "if m.x in m.tags && (m.x == \"a\" || m.x == \"b\" || m.x == \"c\" || m.x == \"d\" || m.x == \"e\" || m.x == \"f\" || m.x == \"g\" || m.x == \"h\" || m.x == \"i\" || m.x == \"j\") { bad = true }")]
+    // Orderings of size-12 Bool lists exceed the candidate limit.
+    [InlineData("a: List<Bool>, b: List<Bool>", "if size(m.a) == 12 && m.a != m.b { bad = true }")]
+    public void CollectionDomain_FailsClosedWhenRelationalMembersOrOrderingsExceedTheLimit(string fields, string body)
+    {
+        var rep = Verify(Spec(fields, body));
         Assert.False(rep.Passed);
         Assert.Equal("Unsupported", rep.FailureKind);
     }
