@@ -662,13 +662,13 @@ public static partial class OrgModelChecker
     {
         if (a.TargetCollection == "__global__")
         {
-            var gEnv = new Dictionary<string, object?>(StringComparer.Ordinal)
+            // Spend is per request, so the predicate must hold for each request's own tally.
+            foreach (var tally in state.CorrelationTallies())
             {
-                ["correlation_cost"] = state.CorrelationCostUsd,
-                ["correlation_tokens"] = state.CorrelationTokens,
-                ["agent_steps"] = state.AgentStepCount
-            };
-            return Holds(a.Predicate, gEnv) ? null : (null, gEnv);
+                var gEnv = WorldState.GlobalEnvironment(tally);
+                if (!Holds(a.Predicate, gEnv)) return (null, gEnv);
+            }
+            return null;
         }
         if (!state.ActorStates.TryGetValue(a.TargetCollection, out var instances)) return null;
         foreach (var (key, fields) in instances)
@@ -963,12 +963,8 @@ public static partial class OrgModelChecker
         {
             if (a.TargetCollection == "__global__")
             {
-                yield return new Dictionary<string, object?>(StringComparer.Ordinal)
-                {
-                    ["correlation_cost"] = state.CorrelationCostUsd,
-                    ["correlation_tokens"] = state.CorrelationTokens,
-                    ["agent_steps"] = state.AgentStepCount
-                };
+                foreach (var tally in state.CorrelationTallies())
+                    yield return WorldState.GlobalEnvironment(tally);
                 yield break;
             }
             if (!state.ActorStates.TryGetValue(a.TargetCollection, out var instances)) yield break;

@@ -1,3 +1,4 @@
+using AutoOrg.Cli;
 using AutoOrg.Core;
 using AutoOrg.Verify;
 using Xunit;
@@ -822,31 +823,79 @@ public sealed class ModelCheckerKernelTests
     [InlineData("0.0", false)]
     [InlineData("4.0", false)]
     [InlineData("4.25", true)]
-    public void VoluntaryEscalation_ChargesTheStepAndToolCallsOnEveryTurn(string limit, bool passes)
+    public async Task VoluntaryEscalation_ChargesTheStepAndToolCallsOnEveryTurn(string limit, bool passes)
     {
         // One $0.25 step plus up to four $1.00 searches (all four turns) before giving up.
-        var rep = VerifySource(ResearchThenEscalate.Replace("__LIMIT__", limit, StringComparison.Ordinal));
+        var src = ResearchThenEscalate.Replace("__LIMIT__", limit, StringComparison.Ordinal);
+        var rep = VerifySource(src);
         Assert.Equal(passes, rep.Passed);
         if (passes) return;
         var escalation = rep.CounterexampleTrace!.Select(s => s.Event).OfType<AgentEscalateEvent>().Single();
         Assert.Equal("voluntary", escalation.Reason);
         Assert.Equal(limit == "0.0" ? 0.0 : 4.0, escalation.ToolSpendUsd);
+        // Four calls use every turn, so the runtime charges the step on the last call rather than a fifth response.
+        var replay = await ReplayCounterexample(src, rep);
+        Assert.True(replay.Reproduced, replay.Describe());
+    }
+
+    private static async Task<CounterexampleReplayResult> ReplayCounterexample(string src, VerificationReport rep)
+    {
+        var spec = AorgParser.Parse(src);
+        return await CounterexampleReplayer.ReplayAsync(spec, CounterexampleScenario.FromReport(rep, spec.Name, null, src));
     }
 
     [Fact]
-    public void VoluntaryEscalation_CountsAsAnAgentStep()
+    public async Task VoluntaryEscalation_CountsAsAnAgentStep()
     {
-        var rep = VerifySource("""
+        const string src = """
             org EscStep
               msg Ask(id: Id)
               role Lead sla 1h timeout expire
               agent Bot { model "m" turns 1 receives Ask escalates Lead "Escalate." }
               verify V {
                 input Client: Ask -> Bot
-                invariant Free: agent_steps <= 0 && correlation_tokens <= 0
+                invariant Free: agent_steps <= 0
+              }
+            """;
+        var rep = VerifySource(src);
+        Assert.Equal("Free", rep.ViolatedProperty);
+        var replay = await ReplayCounterexample(src, rep);
+        Assert.True(replay.Reproduced, replay.Describe());
+    }
+
+    [Fact]
+    public void GlobalSpendInvariants_DoNotCombineDifferentRequestsTallies()
+    {
+        // One request can make a $1.00 call and emit once ($1.25, one step), or emit twice without calls ($0.50, two
+        // steps), but no single request does both. (Escalating after two calls costs $2.25 in one step.)
+        var rep = VerifySource("""
+            org Mixed version "1"
+              msg Ask(id: Id)
+              msg Reply(id: Id)
+              role Lead sla 1h timeout expire
+              readonly tool Search { query(q: Str) -> Str cost_usd: 1.00 }
+              agent Bot { model "m" turns 2 tools Search receives Ask emits Reply -> External escalates Lead "x" }
+              verify V {
+                bounds { Id: {"K1"} max_agent_steps: 2 max_world_inputs_per_key: 2 }
+                input Client: Ask -> Bot
+                invariant CostlyIsShort: correlation_cost > 1.0 implies agent_steps <= 1
               }
             """);
-        Assert.Equal("Free", rep.ViolatedProperty);
+        Assert.True(rep.Passed, rep.ViolatedProperty);
+        Assert.True(rep.MaxObservedCostUsd > 1.0);
+        Assert.Equal(2, rep.MaxObservedAgentSteps);
+    }
+
+    [Fact]
+    public async Task Replay_IsInconclusiveWhenRequestsTogetherExceedOneRequestsStepCap()
+    {
+        var src = BudgetAcrossRequests.Replace("__BUDGET__", "", StringComparison.Ordinal)
+            .Replace("__INPUTS__", "2", StringComparison.Ordinal)
+            .Replace("max_agent_steps: 8", "max_agent_steps: 1", StringComparison.Ordinal);
+        var rep = VerifySource(src);
+        Assert.Equal("AtMostOneReply", rep.ViolatedProperty);
+        var replay = await ReplayCounterexample(src, rep);
+        Assert.Equal(ReplayVerdict.Inconclusive, replay.Verdict);
     }
 
     private const string BudgetAcrossRequests = """
@@ -944,6 +993,14 @@ public sealed class ModelCheckerKernelTests
     {
         var rep = VerifySource(Nagger.Replace("__PROPERTY__", "temporal ThreeNags: eventually forall n in Nagger: n.nags >= 3", StringComparison.Ordinal));
         Assert.Equal("ThreeNags", rep.ViolatedProperty);
+        Assert.Contains(rep.Warnings!, w => w.Contains("scope limit suppressed further steps", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void RepeatTickLimit_FlagsAPendingResponseStopItCaused()
+    {
+        var rep = VerifySource(Nagger.Replace("__PROPERTY__", "temporal ThreeNags: forall n in Nagger: whenever n.started eventually n.nags >= 3", StringComparison.Ordinal));
+        Assert.Equal("TemporalLiveness", rep.FailureKind);
         Assert.Contains(rep.Warnings!, w => w.Contains("scope limit suppressed further steps", StringComparison.Ordinal));
     }
 

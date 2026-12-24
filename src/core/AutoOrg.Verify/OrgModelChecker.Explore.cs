@@ -160,6 +160,8 @@ public static partial class OrgModelChecker
             {
                 var (trace, tunables) = ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ci));
                 var reason = successors.Count == 0 ? "terminal state" : "only optional steps remain (world inputs or timer loss)";
+                if (ctx.CutByLimit)
+                    reason += "; a scope limit suppressed further steps (see the `Bound:` warnings), so the runtime could continue and this may be a false alarm. Raise the limit to check it";
                 return MonitorReport(new(curr.PendingResponses.Keys.First(), "TemporalLiveness",
                     $"response still pending ({reason})"), trace, tunables: tunables);
             }

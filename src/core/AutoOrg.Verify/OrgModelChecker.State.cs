@@ -115,7 +115,7 @@ public static partial class OrgModelChecker
         public ImmutableList<CorrTally> Finished { get => _finished; set { _finished = value; _peak = null; } }
         private CorrTally? _peak;
 
-        /// <summary>The largest spend of any one correlation, per component; what global invariants check.</summary>
+        /// <summary>The largest spend of any one correlation, per component. Only for reporting: the maxima can come from different requests.</summary>
         public CorrTally Peak
         {
             get
@@ -133,6 +133,24 @@ public static partial class OrgModelChecker
         public double CorrelationCostUsd => Peak.CostUsd;
         public int CorrelationTokens => Peak.Tokens;
         public CorrTally Tally(int corr) => _tallies.GetValueOrDefault(corr);
+
+        /// <summary>
+        /// Every request's spend that global invariants must hold for: each live tally, each one that ended on the step
+        /// into this state, and the zero tally of a request that hasn't spent anything.
+        /// </summary>
+        public IEnumerable<CorrTally> CorrelationTallies()
+        {
+            yield return default;
+            foreach (var t in _tallies.Values) yield return t;
+            foreach (var t in _finished) yield return t;
+        }
+
+        public static Dictionary<string, object?> GlobalEnvironment(CorrTally t) => new(StringComparer.Ordinal)
+        {
+            ["correlation_cost"] = t.CostUsd,
+            ["correlation_tokens"] = t.Tokens,
+            ["agent_steps"] = t.Steps
+        };
         /// <summary>Whether a correlation that has since ended spent anything on the path to this state.</summary>
         public bool SpendClosed { get; set; }
 
