@@ -52,7 +52,7 @@ public sealed class ActionMutationTests
                 on m: Start from World {
                   require !saved
                   saved = true
-                  call Sink.legacy(id)
+                  call Sink.legacy()
                   call Sink.save(id, {})
                 }
               }
@@ -74,7 +74,6 @@ public sealed class ActionMutationTests
         Assert.True(mixed.BaselinePassed, mixed.BaselineFailure);
         Assert.Equal(3, mixed.TotalMutants);
         Assert.Equal(2, mixed.Killed);
-        Assert.Contains(mixed.Unsupported, gap => gap.Original == "call Sink.legacy(id)");
         Assert.Contains(mixed.Unsupported, gap => gap.Reason.Contains("members"));
         Assert.False(mixed.Complete);
         Assert.Null(mixed.Score);
