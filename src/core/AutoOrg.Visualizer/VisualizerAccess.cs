@@ -59,10 +59,14 @@ public static class VisualizerAccess
     {
         if (!Uri.TryCreate(origin, UriKind.Absolute, out var originUri) || originUri.Scheme is not ("http" or "https"))
             return false;
+        // Compare against the effective request origin (scheme, host and port). A proxy's X-Forwarded-Host is paired
+        // with its X-Forwarded-Proto; a browser cannot set either header on a cross-site request without a preflight.
         var forwardedHost = request.Headers["X-Forwarded-Host"].ToString().Split(',')[0].Trim();
-        foreach (var host in new[] { request.Host.Value, forwardedHost })
+        var forwardedProto = request.Headers["X-Forwarded-Proto"].ToString().Split(',')[0].Trim();
+        foreach (var (scheme, host) in new[] { (request.Scheme, request.Host.Value), (forwardedProto.Length > 0 ? forwardedProto : request.Scheme, forwardedHost) })
         {
             if (string.IsNullOrEmpty(host)
+                || !string.Equals(scheme, originUri.Scheme, StringComparison.OrdinalIgnoreCase)
                 || !Uri.TryCreate($"{originUri.Scheme}://{host}", UriKind.Absolute, out var hostUri))
                 continue;
             if (string.Equals(hostUri.Host, originUri.Host, StringComparison.OrdinalIgnoreCase) && hostUri.Port == originUri.Port)

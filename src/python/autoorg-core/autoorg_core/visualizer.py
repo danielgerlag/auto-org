@@ -28,6 +28,7 @@ from .ingress import validate_external_ingress, validate_external_ingress_target
 from .memory_backends import InMemoryStoreBackend
 
 MAX_VIZ_BODY_BYTES = 1024 * 1024  # 1 MiB
+VIZ_BODY_READ_TIMEOUT_SEC = 10.0
 
 _FORWARDING_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP")
 
@@ -87,8 +88,11 @@ def _origin_matches_host(origin: str, handler: BaseHTTPRequestHandler) -> bool:
         return False
     default_port = 443 if parsed.scheme == "https" else 80
     origin_port = parsed.port or default_port
-    for host in (handler.headers.get("Host"), (handler.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()):
-        if not host:
+    # The server speaks plain HTTP; a proxy's X-Forwarded-Host is paired with its X-Forwarded-Proto.
+    forwarded_proto = (handler.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower() or "http"
+    forwarded_host = (handler.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+    for scheme, host in (("http", handler.headers.get("Host")), (forwarded_proto, forwarded_host)):
+        if not host or scheme != parsed.scheme:
             continue
         try:
             candidate = urlsplit(f"{parsed.scheme}://{host}")
@@ -621,7 +625,22 @@ class AutoOrgVisualizerServer:
                 if length > MAX_VIZ_BODY_BYTES:
                     self._json(413, {"error": "Request body exceeds 1 MiB limit"})
                     return None
-                return self.rfile.read(length) if length > 0 else b""
+                if length == 0:
+                    return b""
+                # Bound how long a client can hold this thread before authorization runs.
+                previous = self.connection.gettimeout()
+                self.connection.settimeout(VIZ_BODY_READ_TIMEOUT_SEC)
+                try:
+                    raw = self.rfile.read(length)
+                except (TimeoutError, OSError):
+                    raw = None
+                finally:
+                    self.connection.settimeout(previous)
+                if raw is None or len(raw) != length:
+                    self.close_connection = True
+                    self._json(408, {"error": "Request body was not received in time"})
+                    return None
+                return raw
 
             def _reject_unsafe_write(self, raw: bytes, require_json: bool) -> bool:
                 """Blocks cross-site request forgery and unauthorized writes; mirrors .NET `RejectUnsafeBrowserWrite`.

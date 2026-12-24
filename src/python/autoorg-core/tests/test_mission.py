@@ -214,6 +214,19 @@ def test_anonymous_loopback_opt_in_allows_only_direct_same_origin_loopback():
             assert _status(mode, "POST", b"{}", {"Origin": origin}) == 403, origin
         assert _status(mode, "POST", b'{"interactive": true}', {"Content-Type": "text/plain"}) == 415
         assert _status(mode, "POST", b'{"interactive": true}', {"Origin": server.base_url}) == 200
+        https_origin = server.base_url.replace("http://", "https://")
+        assert _status(mode, "POST", b'{"interactive": true}', {"Origin": https_origin}) == 403
+
+
+def test_stalled_body_times_out_before_authorization(monkeypatch):
+    import socket
+    monkeypatch.setattr(visualizer, "VIZ_BODY_READ_TIMEOUT_SEC", 0.5)
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+        for method in ("DELETE", "POST"):
+            with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+                sock.sendall(f"{method} /v1/sandboxes/a/t HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\n".encode())
+                assert sock.recv(64).startswith(b"HTTP/1.0 408"), method
 
 
 def test_missing_callbacks_deny_everything_by_default():

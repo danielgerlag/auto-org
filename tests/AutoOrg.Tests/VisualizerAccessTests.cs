@@ -96,6 +96,11 @@ public sealed class VisualizerAccessTests
             Assert.Equal(HttpStatusCode.Unauthorized, await SendAsync(http, HttpMethod.Post, "/v1/sandboxes/a/t/snapshot", CrossSite));
             Assert.Equal(HttpStatusCode.Unauthorized, await SendAsync(http, HttpMethod.Post, "/v1/sandboxes/lease/revoke-identity?agent=a&thread=t", CrossSite));
             Assert.Equal(HttpStatusCode.Forbidden, await SendAsync(http, HttpMethod.Post, "/api/role-tasks/mode", CrossSite));
+            void SchemeMismatch(HttpRequestMessage r) => r.Headers.Add("Origin", $"https://{http.BaseAddress!.Authority}");
+            Assert.Equal(HttpStatusCode.Forbidden, await SendAsync(http, HttpMethod.Post, "/api/role-tasks/mode", SchemeMismatch));
+            Assert.Equal(HttpStatusCode.Unauthorized, await SendAsync(http, HttpMethod.Post, "/v1/sandboxes/a/t/snapshot", SchemeMismatch));
+            void SameOrigin(HttpRequestMessage r) => r.Headers.Add("Origin", $"http://{http.BaseAddress!.Authority}");
+            Assert.Equal(HttpStatusCode.OK, await SendAsync(http, HttpMethod.Post, "/api/role-tasks/mode", SameOrigin));
 
             void Proxied(HttpRequestMessage r) => r.Headers.Add("X-Forwarded-For", "203.0.113.9");
             void Rebound(HttpRequestMessage r) => r.Headers.Host = "attacker.example";
