@@ -907,6 +907,31 @@ public sealed class ModelCheckerKernelTests
     }
 
     [Fact]
+    public async Task Replay_IsInconclusiveWhenAnActorSpendsAfterAnotherRequestSpent()
+    {
+        // Each request pays $0.30, so no single request reaches $0.50; replay would sum both payments to $0.60.
+        const string src = """
+            org Spends version "1"
+              msg Go(id: Id)
+              irreversible tool Pay { pay(id: Id) -> Str cost_usd: 0.30 }
+              actor A[id: Id] {
+                state { paid: Bool = false }
+                on g: Go from Client { require !paid call Pay.pay(g.id) paid = true }
+              }
+              verify V {
+                bounds { Id: {"K1", "K2"} max_world_inputs_per_key: 1 }
+                input Client: Go -> A
+                temporal Costly: eventually correlation_cost > 0.50
+              }
+            """;
+        var rep = VerifySource(src);
+        Assert.Equal("Costly", rep.ViolatedProperty);
+        var replay = await ReplayCounterexample(src, rep);
+        Assert.Equal(ReplayVerdict.Inconclusive, replay.Verdict);
+        Assert.Contains("after another request has spent", replay.Explanation, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Replay_IsInconclusiveWhenRequestsTogetherExceedOneRequestsStepCap()
     {
         var src = BudgetAcrossRequests.Replace("__BUDGET__", "", StringComparison.Ordinal)

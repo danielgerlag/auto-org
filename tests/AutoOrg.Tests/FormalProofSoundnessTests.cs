@@ -57,14 +57,17 @@ public sealed class FormalProofSoundnessTests
     }
 
     [Theory]
-    [InlineData("""if "admin" in m.tags { bad = true }""", false)]
-    [InlineData("""if "admin" in m.tags && !("admin" in m.tags) { bad = true }""", true)]
-    [InlineData("""if m.tags subset_of m.tags && size(m.tags) == 2 { bad = true }""", false)]
-    public void ListMembership_IsCheckedOnTheListElementsInBfsAndTlc(string body, bool safe)
+    [InlineData("Str", """if "admin" in m.tags { bad = true }""", false)]
+    [InlineData("Str", """if "admin" in m.tags && !("admin" in m.tags) { bad = true }""", true)]
+    [InlineData("Str", """if m.tags subset_of m.tags && size(m.tags) == 2 { bad = true }""", false)]
+    // The runtime compares members by their string form, so integer elements match an integer member.
+    [InlineData("Int", "if 7 in m.tags { bad = true }", false)]
+    [InlineData("Bool", """if "True" in m.tags { bad = true }""", false)]
+    public void ListMembership_IsCheckedOnTheListElementsInBfsAndTlc(string element, string body, bool safe)
     {
         var src = $$"""
             org ListMembership version "1.0"
-              msg Go(id: Id, tags: List<Str>)
+              msg Go(id: Id, tags: List<{{element}}>)
               actor A[id: Id] {
                 state { bad = false }
                 on m: Go from Ext {
@@ -1186,7 +1189,9 @@ public sealed class FormalProofSoundnessTests
 
         var routed = AorgParser.Parse(CorrectDomainSpecs["UndeclaredImport"]);
         var routedReport = CompositionalVerifier.Verify(routed, routed.Verifications[0]);
-        Assert.True(routedReport.Passed, routedReport.FailureSummary);
+        // D2 cannot assume Intake ever sends Bill (peer stubs are not fair), so the whole-org check decides `Arrives`.
+        Assert.True(routedReport.Inconclusive, routedReport.FailureSummary);
+        Assert.Contains(routedReport.InconclusiveReasons, r => r.Contains("Arrives", StringComparison.Ordinal));
         Assert.Contains(routedReport.Warnings, w => w.Contains("D2 receives Bill from Intake", StringComparison.Ordinal)
             && w.Contains("imports", StringComparison.Ordinal));
     }
@@ -1317,6 +1322,37 @@ public sealed class FormalProofSoundnessTests
         var comp = CompositionalVerifier.Verify(spec, spec.Verifications[0]);
         Assert.False(comp.Passed, comp.FailureSummary);
         Assert.Contains(comp.Domains, d => d.DomainName == "D1" && !d.Passed);
+        Assert.False(SymbolicBackends.RunZ3Symbolic(spec, spec.Verifications[0]).Passed);
+    }
+
+    [Fact]
+    public void DomainComposition_PeerStubsAreNotFairInputs()
+    {
+        // A emits X only when s.go, so a run whose every Start has go=false never sets done. P's projection must not
+        // assume that X always arrives.
+        var spec = AorgParser.Parse("""
+            org Cond version "1.0"
+            msg Start(id: Id, go: Bool)
+            msg X(id: Id)
+            actor A[id: Id] {
+              on s: Start from Ext { if s.go { emit X(id) -> P } }
+            }
+            actor P[id: Id] {
+              state { done: Bool = false }
+              on x: X from A { done = true }
+            }
+            domain D1 { actors: [A] exports: [X] }
+            domain D2 { actors: [P] imports: [X] }
+            verify V {
+              bounds { Id: {"K1"} }
+              input Ext: Start -> A
+              temporal Done: eventually forall p in P: p.done
+            }
+            """);
+        Assert.False(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        var comp = CompositionalVerifier.Verify(spec, spec.Verifications[0]);
+        Assert.False(comp.Passed, comp.FailureSummary);
+        Assert.Contains(comp.Domains, d => d.DomainName == "D2" && !d.Passed);
         Assert.False(SymbolicBackends.RunZ3Symbolic(spec, spec.Verifications[0]).Passed);
     }
     // ---- Tier 0: fail closed (auto-derived domains, judge dataflow + status, agent model, coverage/vacuity) ----

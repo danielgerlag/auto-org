@@ -97,6 +97,10 @@ public sealed class DerivedDomainShapeTests
     [InlineData("tags: List<Str>", "let xs = m.tags\n      if size(xs) == 2 { bad = true }")]
     [InlineData("a: List<Str>, b: List<Str>", "if size(m.a) > 0 && size(m.b) > 0 && size(m.a) != size(m.b) { bad = true }")]
     [InlineData("a: Set<Str>, b: Set<Str>", "if non_empty(m.a) && non_empty(m.b) && m.a subset_of m.b && m.a != m.b { bad = true }")]
+    // A compared member plus a non-member, and non-string literals matched by their string form.
+    [InlineData("tags: Set<Str>", """if "admin" in m.tags && m.tags != {"admin"} { bad = true }""")]
+    [InlineData("tags: Set<Str>", "if true in m.tags { bad = true }")]
+    [InlineData("tags: List<Str>", "if 7 in m.tags { bad = true }")]
     public void CollectionDomain_CoversRelationalMembersOrderingsAndEmptyStrings(string fields, string body)
     {
         var rep = Verify(Spec(fields, body));

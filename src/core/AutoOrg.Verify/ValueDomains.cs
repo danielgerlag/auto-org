@@ -374,7 +374,9 @@ public sealed class ValueDomains
         var subsets = new List<List<object>>();
         for (int mask = 0; mask < 1 << members.Count; mask++)
             subsets.Add(members.Where((_, j) => (mask & (1 << j)) != 0).ToList());
-        if ((long)subsets.Count * (sizes.Count + 1) + distinct.Count > MaxCollectionCandidates)
+        // `m.tags != {"admin"}` observes elements beyond the members, so each subset is also tried with one non-member.
+        bool equality = _equalityOperands.Any(k => Find(k) == root && IsCollectionClass(k));
+        if ((long)subsets.Count * (sizes.Count + (equality ? 2 : 1)) + distinct.Count > MaxCollectionCandidates)
             throw new OrgModelChecker.ExpansionException(
                 $"The collection '{key}' ({type}) needs {subsets.Count} member combinations at {sizes.Count + 1} sizes, more than the limit of {MaxCollectionCandidates} collections. Compare fewer members or sizes to check it.",
                 "Unsupported");
@@ -382,6 +384,9 @@ public sealed class ValueDomains
         var candidates = new List<List<object>> { new() };
         candidates.AddRange(distinct.Select(e => new List<object> { e }));
         candidates.AddRange(subsets);
+        if (equality)
+            foreach (var subset in subsets)
+                if (Fill(subset, subset.Count + 1) is { } extended) candidates.Add(extended);
         foreach (var n in sizes)
             foreach (var subset in subsets.Where(s => s.Count < n))
             {
@@ -408,7 +413,7 @@ public sealed class ValueDomains
 
         // `==`/`!=` compares lists positionally, so a list compared that way gets every ordering of its candidates and
         // every sequence (with repetition) of its members, and one non-member, up to the compared sizes.
-        bool ordered = !isSet && _equalityOperands.Any(k => Find(k) == root && IsCollectionClass(k));
+        bool ordered = !isSet && equality;
         if (ordered)
         {
             foreach (var items in candidates)
@@ -1003,6 +1008,16 @@ public sealed class ValueDomains
             }
         }
         else AddConst(cls, k);
+    }
+
+    /// <summary>
+    /// Records a constant compared by `in`/`subset_of`. The runtime compares members by their string form
+    /// (`true in m.tags` matches "True"), so a non-string constant is also kept as that string.
+    /// </summary>
+    private void AddMembershipConst(string cls, object? value)
+    {
+        AddConst(cls, value);
+        if (value is not (null or string) && Convert.ToString(value) is { } s) AddConst(cls, s);
     }
 
     private void AddConst(string cls, object? value, double offset = 0.0, bool flow = false)
@@ -1670,9 +1685,9 @@ public sealed class ValueDomains
                     else _valueMembership.UnionWith(l.Classes.Concat(r.Classes));
                 }
                 foreach (var cls in l.Classes)
-                    foreach (var k in r.Consts) AddConst(cls, k);
+                    foreach (var k in r.Consts) AddMembershipConst(cls, k);
                 foreach (var cls in r.Classes)
-                    foreach (var k in l.Consts) AddConst(cls, k);
+                    foreach (var k in l.Consts) AddMembershipConst(cls, k);
                 break;
             }
             case BinaryExpr { Op: "+" or "-" }:

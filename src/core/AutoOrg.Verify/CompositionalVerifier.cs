@@ -327,7 +327,8 @@ public static class CompositionalVerifier
         {
             // Handler selection depends on the sender, so a stub is distinct per sender, message and target.
             if (emits.Any(e => e.ExternalName == source && e.MsgType == msg && e.TargetActor == target)) return;
-            var stub = new ExternalEmitSpec(source, msg, target);
+            // A peer may never produce this message, so the stub is not a fair input: liveness must not depend on it.
+            var stub = new ExternalEmitSpec(source, msg, target) { Optional = true };
             emits.Add(stub);
             peerStubs.Add(stub);
         }

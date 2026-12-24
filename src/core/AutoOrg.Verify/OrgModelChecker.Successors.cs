@@ -140,7 +140,7 @@ public static partial class OrgModelChecker
         public required WorldState Next { get; init; }
         public required string Principal { get; init; }
         public required string Action { get; init; }
-        public required TraceEvent Event { get; init; }
+        public required TraceEvent Event { get; set; }
         public IReadOnlyList<OutboxEffect>? Outbox { get; init; }
         public MonitorFailure? MonitorFailure { get; set; }
         /// <summary>Fairness class of the transition, or -1 when none applies.</summary>
@@ -215,6 +215,17 @@ public static partial class OrgModelChecker
         ExpandResumes(ctx, curr, successors);
         if (ctx.TrackCorrelations)
         {
+            // Flag any step that spends after another request spent: replay runs every request in one correlation.
+            foreach (var s in successors.Steps)
+            {
+                if (s.Event.OtherRequestsSpent || ReferenceEquals(s.Next, curr)) continue;
+                foreach (var (id, tally) in s.Next.Tallies)
+                    if (curr.Tally(id) != tally)
+                    {
+                        if (curr.OtherCorrelationsSpent(id)) s.Event = s.Event with { OtherRequestsSpent = true };
+                        break;
+                    }
+            }
             var closed = new HashSet<WorldState>(ReferenceEqualityComparer.Instance) { curr };
             foreach (var s in successors.Steps)
                 if (closed.Add(s.Next)) s.Next.NormalizeCorrelations();

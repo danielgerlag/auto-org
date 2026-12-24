@@ -187,9 +187,9 @@ internal sealed partial class ReplaySession
         // them is observed or the trace has more agent steps than one correlation's cap allows.
         int traceAgentSteps = _scenario.Steps.Count(s => s.Event is AgentEmitEvent or AgentEscalateEvent { Reason: "voluntary" });
         if ((_spec.Budgets.Count > 0 || _property?.TargetCollection == "__global__" || traceAgentSteps > _maxAgentSteps)
-            && _scenario.Steps.Select((s, i) => (s.Event, Index: i)).FirstOrDefault(s => s.Event is AgentEmitEvent { OtherRequestsSpent: true } or AgentEscalateEvent { OtherRequestsSpent: true }) is { Event: not null } separate)
+            && _scenario.Steps.Select((s, i) => (s.Event, Index: i)).FirstOrDefault(s => s.Event is { OtherRequestsSpent: true }) is { Event: not null } separate)
             return Finish(ReplayVerdict.Inconclusive,
-                $"step {separate.Index + 1} runs an agent after another request has spent. Budgets, spend and `max_agent_steps` are per request (correlation), but replay runs every input in one correlation, so it cannot reproduce this counterexample.");
+                $"step {separate.Index + 1} spends or runs an agent after another request has spent. Budgets, spend and `max_agent_steps` are per request (correlation), but replay runs every input in one correlation, so it cannot reproduce this counterexample.");
 
         BuildScripts();
 

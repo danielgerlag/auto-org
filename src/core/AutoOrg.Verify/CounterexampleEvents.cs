@@ -5,7 +5,14 @@ namespace AutoOrg.Verify;
 /// <see cref="VerificationStep.Action"/> are for people; this is for tools that re-run the step against a runtime.
 /// </summary>
 [System.Text.Json.Serialization.JsonConverter(typeof(TraceEventJsonConverter))]
-public abstract record TraceEvent;
+public abstract record TraceEvent
+{
+    /// <summary>
+    /// This step spent (or ran an agent) after another request (correlation) had already spent. Budgets, spend and
+    /// agent steps are per correlation, so a replay that runs every input in one correlation cannot reproduce it.
+    /// </summary>
+    public bool OtherRequestsSpent { get; init; }
+}
 
 /// <summary>A message as the checker saw it. <c>Payload</c> values are strings, ints, doubles, bools or string sets.</summary>
 public sealed record TraceMessage(string Sender, string Target, string MsgType, IReadOnlyDictionary<string, object?> Payload);
@@ -41,11 +48,7 @@ public sealed record TickEvent(string Actor, string Key, string Name, bool IsRem
 /// One agent emit. <c>Emitted.Target</c> may be <c>External</c>. <c>ActivationContinues</c> means the same activation
 /// emits again later in the trace; <c>Turn</c> is the 0-based emit index within the activation.
 /// </summary>
-public sealed record AgentEmitEvent(string Agent, TraceMessage Inbound, TraceMessage Emitted, int Turn, double ToolSpendUsd, bool ActivationContinues) : TraceEvent
-{
-    /// <summary>Another request (correlation) had already spent when this step ran. Budgets and spend are per correlation.</summary>
-    public bool OtherRequestsSpent { get; init; }
-}
+public sealed record AgentEmitEvent(string Agent, TraceMessage Inbound, TraceMessage Emitted, int Turn, double ToolSpendUsd, bool ActivationContinues) : TraceEvent;
 
 /// <summary>
 /// An agent activation ended in escalation. <c>Reason</c> is <c>voluntary</c>, <c>max_agent_steps</c>, or
@@ -55,8 +58,7 @@ public sealed record AgentEmitEvent(string Agent, TraceMessage Inbound, TraceMes
 public sealed record AgentEscalateEvent(string Agent, TraceMessage Inbound, int Turn, string? Role, string Reason) : TraceEvent
 {
     public double ToolSpendUsd { get; init; }
-    /// <inheritdoc cref="AgentEmitEvent.OtherRequestsSpent"/>
-    public bool OtherRequestsSpent { get; init; }
+
 }
 
 /// <summary>

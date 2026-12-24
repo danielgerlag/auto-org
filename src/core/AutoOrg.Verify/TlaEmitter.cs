@@ -2963,11 +2963,15 @@ public static class TlaEmitter
             if (b.Op is "==" or "!=" && (lt.Kind == VKind.Str) != (rt.Kind == VKind.Str) && lt.Kind is VKind.Str or VKind.Int or VKind.Bool && rt.Kind is VKind.Str or VKind.Int or VKind.Bool)
                 return $"({ToStr(RenderExpr(b.Left, ctx), lt, "a comparison")} {MapOp(b.Op)} {ToStr(RenderExpr(b.Right, ctx), rt, "a comparison")})";
         }
-        // Lists are TLA+ sequences; membership and subset tests compare against their element set.
+        // Lists are TLA+ sequences; membership and subset tests compare against their element set. The runtime compares
+        // members by their string form, so elements are converted like the left operand of `in`.
         string AsSet(Expr e)
         {
             var rendered = RenderExpr(e, ctx);
-            return TypeOf(e, ctx).Kind == VKind.Seq ? $"{{({rendered})[_ao_si] : _ao_si \\in DOMAIN ({rendered})}}" : rendered;
+            var type = TypeOf(e, ctx);
+            if (type.Kind != VKind.Seq) return rendered;
+            var element = ToStr($"({rendered})[_ao_si]", type.Element ?? VType.Str, "a list element");
+            return $"{{{element} : _ao_si \\in DOMAIN ({rendered})}}";
         }
         if (b.Op == "in")
             return $"({ToStr(RenderExpr(b.Left, ctx), TypeOf(b.Left, ctx), "an `in` test")} \\in {AsSet(b.Right)})";
