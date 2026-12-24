@@ -128,6 +128,9 @@ class Verifier:
         }
         for spec in (ROOT / name for name in tracked.stdout.splitlines()):
             relative = spec.relative_to(ROOT).as_posix()
+            # These modules are checked through the two composed Order Flow specs.
+            if relative.startswith("examples/EnterpriseOrderFlow/domains/"):
+                continue
             if relative in refined_negative_specs:
                 self.run(f"refined-counterexample:{relative}", self.cli + ["verify", str(spec), "--refine-domains"],
                          expected=refined_negative_specs[relative], code=1)
