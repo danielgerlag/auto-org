@@ -15,11 +15,12 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import ipaddress
 from pathlib import Path
 import queue
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import unquote
 import uuid
 
@@ -27,6 +28,41 @@ from .ingress import validate_external_ingress, validate_external_ingress_target
 from .memory_backends import InMemoryStoreBackend
 
 MAX_VIZ_BODY_BYTES = 1024 * 1024  # 1 MiB
+
+_FORWARDING_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP")
+
+
+def _is_loopback_host_name(host: str | None) -> bool:
+    value = (host or "").strip()
+    if not value:
+        return False
+    if value.startswith("["):
+        end = value.find("]")
+        value = value[1:end] if end > 0 else value
+    elif value.count(":") == 1:
+        value = value.split(":", 1)[0]
+    if value.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def is_direct_loopback_request(handler: BaseHTTPRequestHandler) -> bool:
+    """Default policy when no authorization callback is supplied. Mirrors .NET `VisualizerAccess.IsDirectLoopbackRequest`:
+    the peer address is loopback, the Host header names a loopback host (blocking DNS rebinding), and no proxy
+    forwarding header is present. Anything else is denied, so exposure beyond loopback fails closed."""
+    try:
+        peer = ipaddress.ip_address(str(handler.client_address[0]).split("%", 1)[0])
+    except (ValueError, IndexError, TypeError):
+        return False
+    mapped = getattr(peer, "ipv4_mapped", None)
+    if not (mapped or peer).is_loopback:
+        return False
+    if any(handler.headers.get(h) is not None for h in _FORWARDING_HEADERS):
+        return False
+    return _is_loopback_host_name(handler.headers.get("Host"))
 
 
 def _place_vertical(items: list[Any], x: float, y_start: float, y_end: float) -> list[tuple[Any, float, float]]:
@@ -280,8 +316,18 @@ class AutoOrgVisualizerServer:
         port: int = 5179,
         scenarios: list[dict[str, Any]] | None = None,
         inbox: Any = None,
+        authorize_read: Callable[[BaseHTTPRequestHandler], bool] | None = None,
+        authorize_write: Callable[[BaseHTTPRequestHandler, bytes], bool] | None = None,
+        allow_anonymous_loopback: bool = True,
     ) -> None:
+        """`authorize_read` gates every GET route (UI, Mission Control, bootstrap, SSE, sandboxes); `authorize_write`
+        gates every POST/DELETE route and receives the raw body. When a callback is omitted, only direct loopback
+        requests are allowed (see `is_direct_loopback_request`), or none when `allow_anonymous_loopback` is False."""
         self.engine = engine
+        anonymous: Callable[[BaseHTTPRequestHandler], bool] = (
+            is_direct_loopback_request if allow_anonymous_loopback else (lambda _h: False))
+        self._authorize_read = authorize_read or anonymous
+        self._authorize_write = authorize_write or (lambda h, _raw: anonymous(h))
         self.scenarios = scenarios or []
         self.interactive_mode = True
         self._lock = threading.Lock()
@@ -513,8 +559,14 @@ class AutoOrgVisualizerServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def _unauthorized(self) -> None:
+                self._json(401, {"ok": False, "error": "Unauthorized."})
+
             def do_GET(self) -> None:
                 path = self.path.split("?", 1)[0]
+                if not parent._authorize_read(self):
+                    self._unauthorized()
+                    return
                 if path == "/":
                     self._send(200, "text/html; charset=utf-8", parent._ui_html.encode("utf-8"))
                     return
@@ -644,6 +696,13 @@ class AutoOrgVisualizerServer:
                         return
                     try:
                         raw = self.rfile.read(length) if length > 0 else b""
+                    except Exception:
+                        self._json(400, {"error": "Malformed JSON body"})
+                        return
+                    if not parent._authorize_write(self, raw):
+                        self._unauthorized()
+                        return
+                    try:
                         body = json.loads(raw.decode("utf-8")) if raw else {}
                     except Exception:
                         self._json(400, {"error": "Malformed JSON body"})
@@ -792,6 +851,9 @@ class AutoOrgVisualizerServer:
             def do_DELETE(self) -> None:
                 try:
                     path = self.path.split("?", 1)[0]
+                    if not parent._authorize_write(self, b""):
+                        self._unauthorized()
+                        return
                     if path.startswith("/v1/sandboxes/"):
                         self._handle_sandbox_delete(path)
                         return

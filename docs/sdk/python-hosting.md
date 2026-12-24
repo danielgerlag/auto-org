@@ -153,4 +153,6 @@ python -m autoorg.visualizer dist/org.orgir.json \
   --port 5179
 ```
 
+Every route is authorized. `authorize_read(handler)` gates `GET` routes (UI, Mission Control, bootstrap, SSE, sandboxes) and `authorize_write(handler, raw_body)` gates `POST` and `DELETE` routes. When a callback is omitted, the route fails closed: only a *direct loopback* request is allowed — the peer address is loopback, the `Host` header is `localhost`, `127.0.0.1` or `[::1]`, and no `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` header is present. Binding `host="0.0.0.0"` therefore does not expose the UI without callbacks. Pass `allow_anonymous_loopback=False` to deny anonymous access entirely. This matches the .NET visualizer.
+
 To aggregate multiple Python SDK apps, .NET SDK apps, or `aorg-server` hosts in a single read-only Fleet view, run `aorg ui --connect http://127.0.0.1:5179 --connect http://127.0.0.1:8080`.

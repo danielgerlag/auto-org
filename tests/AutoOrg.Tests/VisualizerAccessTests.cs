@@ -1,0 +1,120 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Net.Sockets;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime.Maf;
+using AutoOrg.Visualizer;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+
+namespace AutoOrg.Tests;
+
+public sealed class VisualizerAccessTests
+{
+    private const string Spec = """
+        org AccessDemo version "1.0"
+          msg Pay(id: Id, amount: Int)
+          actor PayActor[id: Id] {
+            state { paid: Bool = false }
+            on ev: Pay from Customer { paid = true }
+          }
+        """;
+
+    private static readonly string[] ReadRoutes =
+    [
+        "/", "/api/bootstrap", "/api/role-tasks/pending", "/api/telemetry", "/api/correlations", "/api/flights",
+        "/api/state/PayActor/keys", "/api/stream", "/api/counterfactual", "/v1/sandboxes", "/mission/discovery", "/mission/index.html"
+    ];
+
+    private static int GetFreePort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    private static async Task<(WebApplication App, OrgFabricEngine Engine, HttpClient Http)> StartAsync(bool allowAnonymousLoopback)
+    {
+        var spec = AorgParser.Parse(Spec);
+        var bundle = OrgBundle.Build(spec, Spec, new ProofAttestation("dev_bfs", false, 0, 0, [], "test"));
+        var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        var broker = new InteractiveRoleTaskBroker();
+        var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], broker);
+        var port = GetFreePort();
+        var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
+            spec, Spec, "", null, null, engine, cfg, broker, [], port, AllowAnonymousLoopback: allowAnonymousLoopback));
+        await app.StartAsync();
+        return (app, engine, new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(10) });
+    }
+
+    private static async Task<HttpStatusCode> SendAsync(HttpClient http, HttpMethod method, string path, Action<HttpRequestMessage>? configure = null)
+    {
+        using var request = new HttpRequestMessage(method, path);
+        if (method == HttpMethod.Post)
+            request.Content = JsonContent.Create(new { interactive = true });
+        configure?.Invoke(request);
+        using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+        return response.StatusCode;
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1", "127.0.0.1", null, true)]
+    [InlineData("::1", "localhost", null, true)]
+    [InlineData("::ffff:127.0.0.1", "[::1]", null, true)]
+    [InlineData("10.0.0.5", "127.0.0.1", null, false)]
+    [InlineData(null, "127.0.0.1", null, false)]
+    [InlineData("127.0.0.1", "viz.example.com", null, false)]
+    [InlineData("127.0.0.1", "127.0.0.1", "X-Forwarded-For", false)]
+    [InlineData("127.0.0.1", "127.0.0.1", "Forwarded", false)]
+    public void DirectLoopbackRequest_RequiresLoopbackPeerHostAndNoProxyHeaders(string? remote, string host, string? forwardingHeader, bool expected)
+    {
+        var ctx = new DefaultHttpContext();
+        ctx.Connection.RemoteIpAddress = remote is null ? null : IPAddress.Parse(remote);
+        ctx.Request.Host = new HostString(host, 5179);
+        if (forwardingHeader is not null)
+            ctx.Request.Headers[forwardingHeader] = "203.0.113.9";
+        Assert.Equal(expected, VisualizerAccess.IsDirectLoopbackRequest(ctx));
+    }
+
+    [Fact]
+    public async Task MissingCallbacks_AllowDirectLoopbackButRejectProxiedOrRebound()
+    {
+        var (app, engine, http) = await StartAsync(allowAnonymousLoopback: true);
+        await using (app)
+        await using (engine)
+        using (http)
+        {
+            Assert.Equal(HttpStatusCode.OK, await SendAsync(http, HttpMethod.Get, "/api/telemetry"));
+            Assert.Equal(HttpStatusCode.OK, await SendAsync(http, HttpMethod.Post, "/api/role-tasks/mode"));
+
+            void Proxied(HttpRequestMessage r) => r.Headers.Add("X-Forwarded-For", "203.0.113.9");
+            void Rebound(HttpRequestMessage r) => r.Headers.Host = "attacker.example";
+            foreach (var configure in new Action<HttpRequestMessage>[] { Proxied, Rebound })
+            {
+                foreach (var route in ReadRoutes)
+                    Assert.True(HttpStatusCode.Unauthorized == await SendAsync(http, HttpMethod.Get, route, configure), route);
+                Assert.Equal(HttpStatusCode.Unauthorized, await SendAsync(http, HttpMethod.Post, "/api/role-tasks/mode", configure));
+                Assert.Equal(HttpStatusCode.Unauthorized, await SendAsync(http, HttpMethod.Post, "/v1/sandboxes/a/t/snapshot", configure));
+                Assert.Equal(HttpStatusCode.Unauthorized, await SendAsync(http, HttpMethod.Delete, "/v1/sandboxes/a/t", configure));
+            }
+        }
+    }
+
+    [Fact]
+    public async Task MissingCallbacks_WithoutAnonymousLoopback_DenyEveryRoute()
+    {
+        var (app, engine, http) = await StartAsync(allowAnonymousLoopback: false);
+        await using (app)
+        await using (engine)
+        using (http)
+        {
+            foreach (var route in ReadRoutes)
+                Assert.True(HttpStatusCode.Unauthorized == await SendAsync(http, HttpMethod.Get, route), route);
+            foreach (var route in new[] { "/api/dispatch", "/api/role-tasks/mode", "/api/role-tasks/x/respond", "/api/memory/Notes/curate", "/v1/sandboxes/a/t/snapshot" })
+                Assert.True(HttpStatusCode.Unauthorized == await SendAsync(http, HttpMethod.Post, route), route);
+            Assert.Equal(HttpStatusCode.Unauthorized, await SendAsync(http, HttpMethod.Delete, "/v1/sandboxes/a/t"));
+        }
+    }
+}

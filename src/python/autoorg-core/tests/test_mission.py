@@ -174,3 +174,69 @@ def test_unsupported_backend_does_not_offer_conditional_curation():
         with pytest.raises(HTTPError) as unsupported:
             urlopen(server.base_url + "/api/memory/notes/curate", data=json.dumps(body).encode(), timeout=5)
         assert unsupported.value.code == 409
+
+def _status(url, method="GET", data=None, headers=None):
+    from urllib.request import Request
+    try:
+        with urlopen(Request(url, data=data, method=method, headers=headers or {}), timeout=5) as response:
+            return response.status
+    except HTTPError as exc:
+        return exc.code
+
+
+_READ_ROUTES = ["/", "/api/bootstrap", "/api/role-tasks/pending", "/api/stream", "/mission/discovery", "/mission/index.html", "/v1/sandboxes"]
+_WRITE_ROUTES = [("POST", "/api/role-tasks/mode"), ("POST", "/api/dispatch"), ("POST", "/v1/sandboxes/a/t/snapshot"), ("DELETE", "/v1/sandboxes/a/t")]
+
+
+def test_missing_callbacks_allow_only_direct_loopback():
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+        assert _status(server.base_url + "/mission/discovery") == 200
+        assert _status(server.base_url + "/api/role-tasks/mode", "POST", b'{"interactive": true}') == 200
+        for headers in ({"X-Forwarded-For": "203.0.113.9"}, {"Host": "attacker.example"}):
+            for route in _READ_ROUTES:
+                assert _status(server.base_url + route, headers=headers) == 401, (route, headers)
+            for method, route in _WRITE_ROUTES:
+                assert _status(server.base_url + route, method, b"{}", headers) == 401, (route, headers)
+
+
+def test_missing_callbacks_without_anonymous_loopback_deny_everything():
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=False) as server:
+        for route in _READ_ROUTES:
+            assert _status(server.base_url + route) == 401, route
+        for method, route in _WRITE_ROUTES:
+            assert _status(server.base_url + route, method, b"not json") == 401, route
+
+
+def test_explicit_callbacks_override_loopback_default():
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    with visualizer.AutoOrgVisualizerServer(
+        engine, port=0,
+        authorize_read=lambda h: h.headers.get("X-Reader") == "yes",
+        authorize_write=lambda h, raw: h.headers.get("X-Writer") == "yes" and raw.startswith(b"{"),
+    ) as server:
+        assert _status(server.base_url + "/mission/discovery") == 401
+        assert _status(server.base_url + "/mission/discovery", headers={"X-Reader": "yes", "X-Forwarded-For": "203.0.113.9"}) == 200
+        mode = server.base_url + "/api/role-tasks/mode"
+        assert _status(mode, "POST", b'{"interactive": true}') == 401
+        assert _status(mode, "POST", b'{"interactive": true}', {"X-Writer": "yes"}) == 200
+
+
+@pytest.mark.parametrize(("peer", "host", "header", "expected"), [
+    ("127.0.0.1", "127.0.0.1:5179", None, True),
+    ("::1", "[::1]:5179", None, True),
+    ("::ffff:127.0.0.1", "localhost", None, True),
+    ("10.0.0.5", "127.0.0.1:5179", None, False),
+    ("127.0.0.1", "viz.example.com", None, False),
+    ("127.0.0.1", None, None, False),
+    ("127.0.0.1", "127.0.0.1", "Forwarded", False),
+])
+def test_is_direct_loopback_request(peer, host, header, expected):
+    headers = {}
+    if host is not None:
+        headers["Host"] = host
+    if header is not None:
+        headers[header] = "for=203.0.113.9"
+    handler = SimpleNamespace(client_address=(peer, 1234), headers=headers)
+    assert visualizer.is_direct_loopback_request(handler) is expected

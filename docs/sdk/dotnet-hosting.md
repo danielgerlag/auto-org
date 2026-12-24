@@ -231,9 +231,13 @@ await vizApp.StartAsync();
 // Open http://127.0.0.1:5179/mission
 ```
 
+#### Access control
+
+Every visualizer, Mission Control, SSE and sandbox route is authorized. `AuthorizeRead` gates reads, `AuthorizeWrite` gates `POST`s (dispatch, role-task responses, mode, memory curation), and `AuthorizeAdmin` gates sandbox snapshot, revoke and destroy (falling back to `AuthorizeWrite`). When a callback is omitted, the route fails closed: only a *direct loopback* request is allowed — the peer address is loopback, the `Host` header is `localhost`, `127.0.0.1` or `[::1]`, and no `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` header is present. Requests arriving through a reverse proxy, from another machine or with a rebound DNS name get `401`. Set `AllowAnonymousLoopback: false` to deny anonymous access entirely, and supply the callbacks (plus TLS) before exposing the visualizer beyond loopback.
+
 ### Mounting onto an existing ASP.NET Core app
 
-To serve Mission Control on your existing `WebApplication` instead of a second port, call `AutoOrgVisualizerHost.MapVisualizerEndpoints` and `MissionHost.Map` (passing `AuthorizeRead` and `AuthorizeWrite` when exposed beyond loopback):
+To serve Mission Control on your existing `WebApplication` instead of a second port, call `AutoOrgVisualizerHost.MapVisualizerEndpoints` and `MissionHost.Map`. Pass `AuthorizeRead` and `AuthorizeWrite` when exposed beyond loopback; without them, only direct loopback requests are served (see [Access control](#access-control)):
 
 ```csharp
 AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOptions, uiPath: "/ui");

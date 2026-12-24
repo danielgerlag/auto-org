@@ -64,9 +64,10 @@ public static class MissionHost
         string[] capabilities, Func<HttpContext, bool>? authorizeRead, string? loginPath, string runtime = "dotnet",
         Func<HttpContext, bool>? authorizeMutation = null)
     {
+        var canRead = VisualizerAccess.OrLoopbackOnly(authorizeRead);
         app.MapGet("/mission/discovery", (HttpContext ctx) =>
         {
-            if (authorizeRead is not null && !authorizeRead(ctx))
+            if (!canRead(ctx))
                 return Unauthorized();
 
             ctx.Response.Headers.CacheControl = "no-store";
@@ -93,7 +94,7 @@ public static class MissionHost
         app.MapGet("/mission/{file?}", (HttpContext ctx, string? file) =>
         {
             file ??= "index.html";
-            if (authorizeRead is not null && !authorizeRead(ctx))
+            if (!canRead(ctx))
             {
                 if (file == "index.html" && loginPath is not null
                     && ctx.Request.Headers.Accept.ToString().Contains("text/html", StringComparison.OrdinalIgnoreCase))

@@ -36,7 +36,8 @@ public sealed record VisualizerOptions(
     TimeSpan? SseHeartbeatInterval = null,
     IngressInbox? Inbox = null,
     Func<HttpContext, bool>? AuthorizeAdmin = null,
-    object? InductionCounterexample = null);
+    object? InductionCounterexample = null,
+    bool AllowAnonymousLoopback = true);
 
 public static class AutoOrgVisualizerHost
 {
@@ -51,37 +52,38 @@ public static class AutoOrgVisualizerHost
 
         var app = builder.Build();
         MapVisualizerEndpoints(app, options, uiPath: "/");
+        var canRead = AuthorizeReadOrDefault(options);
         app.MapGet("/api/role-tasks/pending", (HttpContext ctx) =>
         {
-            if (options.AuthorizeRead is not null && !options.AuthorizeRead(ctx))
+            if (!canRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             return Results.Json(new { pending = options.RoleTaskBroker.GetPending() }, SnapshotJson);
         });
         app.MapGet("/api/telemetry", (HttpContext ctx) =>
-            options.AuthorizeRead is not null && !options.AuthorizeRead(ctx)
+            !canRead(ctx)
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                 : Results.Json(options.Engine.GetTelemetrySnapshot()));
         app.MapGet("/api/correlations", (HttpContext ctx) =>
-            options.AuthorizeRead is not null && !options.AuthorizeRead(ctx)
+            !canRead(ctx)
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                 : MissionHost.QueryCorrelations(ctx, options.Engine));
         app.MapGet("/api/flights", (HttpContext ctx) =>
-            options.AuthorizeRead is not null && !options.AuthorizeRead(ctx)
+            !canRead(ctx)
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                 : MissionHost.QueryFlights(ctx, options.Engine));
         app.MapGet("/api/state/{actor}/keys", (string actor, HttpContext ctx) =>
-            options.AuthorizeRead is not null && !options.AuthorizeRead(ctx)
+            !canRead(ctx)
                 ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                 : MissionHost.QueryActorKeys(ctx, options.Engine, actor));
-        Func<HttpContext, bool>? sandboxAdminAuth = options.AuthorizeAdmin
+        Func<HttpContext, bool> sandboxAdminAuth = options.AuthorizeAdmin
             ?? (options.AuthorizeWrite is not null ? ctx => options.AuthorizeWrite(ctx, "sandbox")
             : options.AuthorizeRead is not null ? _ => false
-            : null);
-        SandboxHttp.Map(app, "/v1", () => options.Engine.Sandboxes, options.AuthorizeRead, sandboxAdminAuth);
+            : AnonymousAccess(options));
+        SandboxHttp.Map(app, "/v1", () => options.Engine.Sandboxes, canRead, sandboxAdminAuth);
         MissionHost.Map(app, "visualizer", "none", Environment.MachineName,
             ["bootstrap", "dispatch", "roleTasks", "roleTaskQueue", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream", "counterfactual",
                 .. options.Engine.Sandboxes is not null ? new[] { "sandboxes" } : Array.Empty<string>()],
-            options.AuthorizeRead, options.LoginPath);
+            canRead, options.LoginPath);
         return app;
     }
 
@@ -118,10 +120,24 @@ public static class AutoOrgVisualizerHost
         }
     }
 
+    /// <summary>
+    /// The anonymous policy used when an authorization callback is omitted: direct loopback requests only
+    /// (see <see cref="VisualizerAccess.IsDirectLoopbackRequest"/>), or nothing when
+    /// <see cref="VisualizerOptions.AllowAnonymousLoopback"/> is false.
+    /// </summary>
+    private static Func<HttpContext, bool> AnonymousAccess(VisualizerOptions options) =>
+        options.AllowAnonymousLoopback ? VisualizerAccess.IsDirectLoopbackRequest : _ => false;
+
+    private static Func<HttpContext, bool> AuthorizeReadOrDefault(VisualizerOptions options) =>
+        options.AuthorizeRead ?? AnonymousAccess(options);
+
     public static void MapVisualizerEndpoints(WebApplication app, VisualizerOptions options, string uiPath = "/")
     {
         var stoppingToken = app.Lifetime.ApplicationStopping;
-        var stream = new MissionStream(app, options.AuthorizeRead, options.SseHeartbeatInterval ?? TimeSpan.FromSeconds(15));
+        var canRead = AuthorizeReadOrDefault(options);
+        var anonymous = AnonymousAccess(options);
+        Func<HttpContext, string, bool> canWrite = options.AuthorizeWrite ?? ((ctx, _) => anonymous(ctx));
+        var stream = new MissionStream(app, canRead, options.SseHeartbeatInterval ?? TimeSpan.FromSeconds(15));
         const string orgId = "local";
         stoppingToken.Register(stream.Attach(orgId, options.Engine, options.RoleTaskBroker, notifyHotSwap: true));
 
@@ -135,7 +151,7 @@ public static class AutoOrgVisualizerHost
 
         app.MapGet(uiPath, (HttpContext ctx) =>
         {
-            if (options.AuthorizeRead is not null && !options.AuthorizeRead(ctx))
+            if (!canRead(ctx))
             {
                 if (options.LoginPath is not null
                     && ctx.Request.Headers.Accept.ToString().Contains("text/html", StringComparison.OrdinalIgnoreCase))
@@ -147,7 +163,7 @@ public static class AutoOrgVisualizerHost
 
         app.MapGet("/api/bootstrap", (HttpContext ctx) =>
         {
-            if (options.AuthorizeRead is not null && !options.AuthorizeRead(ctx))
+            if (!canRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             var bundle = options.Engine.ActiveBundle;
             var activeSpec = bundle.Spec;
@@ -193,7 +209,7 @@ public static class AutoOrgVisualizerHost
                 return (unsafeWrite, "");
             using var reader = new StreamReader(ctx.Request.Body);
             var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
-            if (options.AuthorizeWrite is not null && !options.AuthorizeWrite(ctx, rawBody))
+            if (!canWrite(ctx, rawBody))
                 return (Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401), rawBody);
             return (null, rawBody);
         }
@@ -424,7 +440,7 @@ public static class AutoOrgVisualizerHost
         });
 
         CounterfactualHttp.Map(app, "/api/counterfactual", () => options.Engine, () => options.FoundryConfig.TunableOverrides,
-            () => options.GetRawAorgSource?.Invoke() ?? options.RawAorgSource, options.AuthorizeRead);
+            () => options.GetRawAorgSource?.Invoke() ?? options.RawAorgSource, canRead);
     }
 
     /// <summary>
