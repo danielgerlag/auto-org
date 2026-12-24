@@ -236,7 +236,7 @@ When authenticating via `endpoint` against accounts with `disableLocalAuth: true
 
 ### Durable ingress inbox (`IInboxStore`)
 
-With the durable ingress inbox on (the default; `docs/server.md`, "Durable ingress inbox") admitted external envelopes are stored before any actor runs. The store follows `[actors]` through `InboxStoreFactory` (.NET) and `create_inbox_store` (Python), like reminders. The contract is receiver-centric: entries are keyed by `(scope, envelopeId)` and ordered in *lanes* keyed by the receiver's serialization key, so a later internal mailbox can reuse it; ingress is its first producer. Every backend is lease-then-complete: a claim never deletes an entry, every transition after a claim is fenced on the lane's `(owner, epoch)`, and only the lane head can be claimed.
+With the durable ingress inbox on (the default; see [Durable ingress inbox](/server/http-api#durable-ingress-inbox-ingress-inbox)) admitted external envelopes are stored before any actor runs. The store follows `[actors]` through `InboxStoreFactory` (.NET) and `create_inbox_store` (Python), like reminders. The contract is receiver-centric: entries are keyed by `(scope, envelopeId)` and ordered in *lanes* keyed by the receiver's serialization key, so a later internal mailbox can reuse it; ingress is its first producer. Every backend is lease-then-complete: a claim never deletes an entry, every transition after a claim is fenced on the lane's `(owner, epoch)`, and only the lane head can be claimed.
 
 | Inbox backend | Admission and claim | FIFO | Wakeup | Durability |
 | :--- | :--- | :--- | :--- | :--- |

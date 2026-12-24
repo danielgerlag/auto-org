@@ -9,52 +9,17 @@ description: Complete aorg CLI reference and AI agent authoring/implementation s
 
 ### Install
 
-Prefer Homebrew or Chocolatey in [Installing](/installing#aorg-cli), or use one of the standalone options below.
-
-**Option 1: Prebuilt release binary (no `.NET SDK` required)**
-
-Download the archive for your platform (`linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, or `win-x64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases):
-
-```bash
-# macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
-VERSION="v0.1.0-preview.12"
-RID="osx-arm64"
-mkdir -p ~/.local/bin
-curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION}/aorg-${RID}.tar.gz" \
-  | tar -xz -C ~/.local/bin
-chmod +x ~/.local/bin/aorg
-# macOS only (if Gatekeeper blocks the unsigned binary):
-# xattr -d com.apple.quarantine ~/.local/bin/aorg
+::: code-group
+```bash [macOS or Linux (Homebrew)]
+brew install autonomous-organization/tap/aorg
 ```
 
-```powershell
-# Windows (PowerShell, win-x64)
-$Version = "v0.1.0-preview.12"
-New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
-Invoke-WebRequest "https://github.com/danielgerlag/auto-org/releases/download/$Version/aorg-win-x64.zip" -OutFile aorg.zip
-Expand-Archive aorg.zip -DestinationPath "$HOME\.local\bin" -Force
+```powershell [Windows (Chocolatey)]
+choco install aorg --pre
 ```
+:::
 
-Verify checksums against `SHA256SUMS.txt` using `sha256sum -c` (Linux) or `shasum -a 256 -c` (macOS). For stable (non-prerelease) releases you can also use `/releases/latest/download/aorg-<rid>.tar.gz`.
-
-**Option 2: `.NET 10` global tool (NuGet.org)**
-
-```bash
-dotnet tool install -g AutoOrg.Cli --prerelease
-```
-
-**Option 3: Build from source (requires `.NET 10 SDK`)**
-
-```bash
-# macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
-git clone https://github.com/danielgerlag/auto-org.git && cd auto-org
-RID="osx-arm64"
-dotnet publish src/core/AutoOrg.Cli -c Release -r "$RID" --self-contained \
-  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None \
-  -o ~/.local/bin
-```
-
-To skip installing, run directly with `dotnet run --project src/core/AutoOrg.Cli -- <command>`.
+Using winget, Scoop, `.NET` global tools, GitHub Releases archives, or building from source? See [Other install methods](/installing-other). To skip installing from a local clone, run `dotnet run --project src/core/AutoOrg.Cli -- <command>`.
 
 ### Commands
 

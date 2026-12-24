@@ -51,7 +51,7 @@ With the durable inbox on (the default; `[ingress] inbox`), the same meter also 
 
 Inbox spans (published in both .NET and Python via `AutoOrg.Runtime`): `org.ingress.admit` (`org.lane`, `org.ingress.decision` = `admitted|duplicate|conflict|rejected`, `org.ingress.depth`; its `traceparent` is stored in the entry), `org.ingress.dispatch` (`org.attempt`, `org.outcome`), and `org.ingress.cascade`. Both runtimes publish the same `aorg.ingress.*` meter instruments (`admitted`, `rejected`, `depth`, `oldest_age_seconds`, `queue_wait`, `handoff_latency`, `end_to_end`, `attempts`, `dead_lettered`, `lease_lost`, `inflight`, `sync_waiters`). Flight events: `INGRESS_QUEUED`, `INGRESS_DEDUP`, `INGRESS_REJECTED`, `INGRESS_HANDOFF`, `INGRESS_RETRY`, `INGRESS_FAILED`, `INGRESS_DEAD`, `INGRESS_LEASE_LOST`, `INGRESS_CASCADE_DEFERRED`, `AGENT_DUPLICATE_IGNORED`. Suggested alerts: `oldest_age_seconds` well above the p99 handoff latency, any `dead_lettered`, and the `rejected{reason=lane_full}` rate. Readiness should never depend on depth; shed with `429` instead.
 
-See `docs/server.md` ("Ingress admission control") for the limits behind these metrics.
+See [Ingress admission control](/server/http-api#ingress-admission-control-ingress-429) for the limits behind these metrics.
 
 ### Internal delivery metrics
 

@@ -150,6 +150,11 @@ export default defineConfig({
             text: 'Deployment',
             items: [
               { text: 'No-Code Server (aorg-server)', link: '/server' },
+              { text: 'Server: Bindings & WASM', link: '/server/bindings' },
+              { text: 'Server: HTTP API & Durable Inbox', link: '/server/http-api' },
+              { text: 'Server: Clustering & Security', link: '/server/clustering-and-security' },
+              { text: 'Server: Multi-Org (--mode api)', link: '/server/multi-org' },
+              { text: 'Server: Inbound MCP ([mcp_server])', link: '/server/mcp' },
               { text: 'Deploying Custom SDK Apps', link: '/deploy-sdk' },
               { text: 'Deploying to Azure', link: '/deploy-azure' },
               { text: 'Deploying to AWS', link: '/deploy-aws' },
@@ -326,7 +331,18 @@ export default defineConfig({
             text: 'Deployment',
             collapsed: false,
             items: [
-              { text: 'No-Code Server (aorg-server)', link: '/server' },
+              {
+                text: 'No-Code Server (aorg-server)',
+                collapsed: false,
+                items: [
+                  { text: 'Overview & Appliance Mode', link: '/server' },
+                  { text: 'Bindings & WebAssembly Externs', link: '/server/bindings' },
+                  { text: 'HTTP API, Ingress & Durable Inbox', link: '/server/http-api' },
+                  { text: 'Clustering & Security', link: '/server/clustering-and-security' },
+                  { text: 'Multi-Org Control Plane (--mode api)', link: '/server/multi-org' },
+                  { text: 'Inbound MCP Server ([mcp_server])', link: '/server/mcp' }
+                ]
+              },
               { text: 'Deploying Custom SDK Apps', link: '/deploy-sdk' },
               { text: 'Deploying to Azure', link: '/deploy-azure' },
               { text: 'Deploying to AWS', link: '/deploy-aws' },

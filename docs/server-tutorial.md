@@ -154,7 +154,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/role-tasks/rt_c451df4aa983af91f74fa511
 ```
 
 ::: tip Authenticating roles in production
-Unauthenticated `/respond` calls are allowed only when every listener is bound to localhost (`127.0.0.1`). In production, configure OIDC/JWT (`oidc_authority` / `jwt_hmac_secret` + `role_principal.<Role>`), signed HMAC callbacks (`role_task_hmac_secret`), or `admin_api_key`. See the [Endpoint security matrix](/server#endpoint-security-matrix) for exact rules.
+Unauthenticated `/respond` calls are allowed only when every listener is bound to localhost (`127.0.0.1`). In production, configure OIDC/JWT (`oidc_authority` / `jwt_hmac_secret` + `role_principal.<Role>`), signed HMAC callbacks (`role_task_hmac_secret`), or `admin_api_key`. See the [Endpoint security matrix](/server/clustering-and-security#endpoint-security-matrix) for exact rules.
 :::
 
 Check `PayoutGate[ORD-200]` again to confirm the payout settled:
