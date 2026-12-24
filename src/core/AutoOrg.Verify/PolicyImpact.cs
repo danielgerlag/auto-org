@@ -152,7 +152,7 @@ public static class PolicyImpactAnalyzer
                     "The candidate no longer declares this verify block; its guarantees are re-checked below from the baseline.",
                     loc.Baseline(bv)));
             else
-                findings.AddRange(CompareScope(bv, cv, loc));
+                findings.AddRange(CompareScope(candidate, bv, cv, loc));
 
             var scenario = SharedDomain(baseline, candidate, bv);
             var onBaseline = CheckAll(baseline, scenario, options.MaxStates);
@@ -470,18 +470,18 @@ public static class PolicyImpactAnalyzer
 
     // ------------------------------------------------------------------ proof scope
 
-    private static IEnumerable<ImpactFinding> CompareScope(VerifyDecl bv, VerifyDecl cv, Locator loc)
+    private static IEnumerable<ImpactFinding> CompareScope(OrgSpec candidate, VerifyDecl bv, VerifyDecl cv, Locator loc)
     {
-        if (!ValueDomains.UsesAutoDomains(cv))
-        {
-            if (ValueDomains.UsesAutoDomains(bv))
-                yield return new("proof-scope", ImpactStatus.Potential, $"`{bv.Name}` automatic domains disabled",
-                    "Explicitly bounded fields now use only the listed values.", loc.Baseline(bv), loc.Candidate(cv));
-            foreach (var (key, values) in cv.Bounds.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-                if (values.Count > 0 && !AorgParser.IsScalarVerifyBound(key) && !bv.Bounds.ContainsKey(key))
-                    yield return new("proof-scope", ImpactStatus.Potential, $"`{bv.Name}` domain `{key}` newly restricted",
-                        $"The candidate checks only {Show(values)} for this bound instead of deriving its values.", loc.Baseline(bv), loc.Candidate(cv));
-        }
+        bool autoDomains = ValueDomains.UsesAutoDomains(cv);
+        if (!autoDomains && ValueDomains.UsesAutoDomains(bv))
+            yield return new("proof-scope", ImpactStatus.Potential, $"`{bv.Name}` automatic domains disabled",
+                "Explicitly bounded fields now use only the listed values.", loc.Baseline(bv), loc.Candidate(cv));
+        foreach (var (key, values) in cv.Bounds.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+            if (values.Count > 0 && bv.Bounds.GetValueOrDefault(key) is not { Count: > 0 } &&
+                !AorgParser.IsScalarVerifyBound(key) && (!autoDomains || ReplacesDerivedDomain(candidate, key)))
+                yield return new("proof-scope", ImpactStatus.Potential, $"`{bv.Name}` domain `{key}` newly restricted",
+                    $"The candidate supplies {Show(values)} in place of the default or derived domain for this bound.",
+                    loc.Baseline(bv), loc.Candidate(cv));
 
         foreach (var (key, limit) in new (string, int)[]
         {
@@ -500,7 +500,7 @@ public static class PolicyImpactAnalyzer
         }
         foreach (var (key, oldValues) in bv.Bounds.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
-            if (key == ValueDomains.AutoDomainsBound) continue;
+            if (key == ValueDomains.AutoDomainsBound || oldValues.Count == 0) continue;
             if (!cv.Bounds.TryGetValue(key, out var newValues))
             {
                 yield return new("proof-scope", ImpactStatus.Potential, $"`{bv.Name}` bound `{key}` removed",
@@ -533,6 +533,13 @@ public static class PolicyImpactAnalyzer
                     "Liveness claims no longer assume this input is delivered.", loc.Baseline(bv), loc.Candidate(cv));
         }
     }
+
+    // These bounds pin the key universe or the pre-commit return values rather than adding representatives.
+    private static bool ReplacesDerivedDomain(OrgSpec spec, string key) =>
+        spec.Actors.Any(a => a.KeyBy is { } field &&
+            (key == ValueDomains.ActorKeysBound(a.Name) || key == field.Name || key == "Id")) ||
+        spec.ExternFunctions.Any(f => f.Name == key) ||
+        spec.Tools.Any(t => t.Effect != EffectKind.ExternalIrreversible && t.OpDecls.Any(op => op.Name == key));
 
     private static string Fmt(object v) => TraceValue.Format(v);
     private static string Show(IReadOnlyList<object> values) => "{" + string.Join(", ", values.Select(Fmt)) + "}";

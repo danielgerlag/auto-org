@@ -275,6 +275,26 @@ public sealed class PolicyImpactTests
         Assert.Equal(ImpactVerdicts.NoChangeFound, report.Verdict);
     }
 
+    [Theory]
+    [InlineData("", "Keys_Recorder: {\"A\"}", "Keys_Recorder")]
+    [InlineData("", "read: {true}", "read")]
+    [InlineData("", "Confirmed: {true}", "Confirmed")]
+    [InlineData("auto_domains: false amount: {}", "auto_domains: false amount: {5}", "amount")]
+    public async Task NewlyPinnedDomains_RequireReview(string oldBounds, string newBounds, string key)
+    {
+        var baseline = Ledger
+            .Replace("memory Notes", "readonly tool Probe { read(id: Id) -> Bool }\nextern Confirmed(id: Id) -> Bool\nmemory Notes")
+            .Replace("n = 1", "let available = call Probe.read(id)\n    let approved = extern Confirmed(id)\n    n = 1");
+        const string ids = "Id: {\"A\", \"B\"}";
+        var oldSpec = baseline.Replace("Id: {\"A\"}", $"{ids} {oldBounds}");
+        var newSpec = baseline.Replace("Id: {\"A\"}", $"{ids} {newBounds}");
+
+        var (code, output) = await RunImpact(oldSpec, newSpec, "review");
+
+        Assert.Equal(1, code);
+        Assert.Contains($"domain `{key}` newly restricted", output);
+    }
+
     private const string Monitors = """
         org Workflow
         msg Start(id: Id)
