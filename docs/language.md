@@ -26,7 +26,7 @@ role Manager sla 4h timeout escalate(Ctrl.SecurityLead)
 | [Core Declarations](/language/declarations) | `import`, `lib`, `enum`, `msg`, `task`, `approval`, `tool` (effect classes & `cost_usd`), `extern ... ensures`, `memory`, `group`, `skill`, `role`, and `policy`. |
 | [Judges, Decisions, Agents & Actors](/language/cognition-and-actors) | `judge`, `decision` (`first`, `unique`, `collect`, `utility`, `protocol`), `agent` (threads, model limits, private memory, attenuation), and `actor` (keys, `state`, `on`, `action`, `do`, `match`). |
 | [Verification, Learning & Enterprise Blocks](/language/verification-and-enterprise) | `verify` (`bounds`, `input`, `invariant`, `temporal`), `learn`, `budget`, `domain` (assume-guarantee modules), `world` (stochastic simulation), and `migrate`. |
-| [Expressions, Operators & Diagnostics](/language/expressions-and-diagnostics) | Operator precedence, built-in functions, evaluation semantics, and the `AORG001`-`AORG035` static diagnostic reference. |
+| [Expressions, Operators & Diagnostics](/language/expressions-and-diagnostics) | Operator precedence, built-in functions, evaluation semantics, and the `AORG001`-`AORG037` static diagnostic reference. |
 
 ## Top-level declaration summary
 
@@ -35,8 +35,8 @@ role Manager sla 4h timeout escalate(Ctrl.SecurityLead)
 | `import` | Yes (before header) | Yes (before header) | Via merged items | Via merged items |
 | `enum` | Yes | Yes | Yes | No |
 | `msg` | Yes | Yes | Yes | No |
-| `task`, `approval` | Yes | Yes | Yes (schema) | Yes (prompt and authorization) |
-| `tool` | Yes | Yes | Yes | No |
+| `task`, `approval` | Yes | Yes | Yes (schema) | Yes (prompt, defaults and authorization) |
+| `tool` | Yes | Yes | Yes (signature and effect kind) | Yes (`cost_usd`) |
 | `extern` | Yes | Yes | Yes | Yes (`ensures`) |
 | `memory` | Yes | No | No | Yes |
 | `group` | Yes | No | No | Yes |
@@ -52,6 +52,8 @@ role Manager sla 4h timeout escalate(Ctrl.SecurityLead)
 | `world` | Yes | No | No | No (simulation profile) |
 | `learn` | Yes | No | No | Yes |
 | `migrate` | Yes | No | No | Yes |
-| `verify` | Yes | No | No | Yes |
+| `verify` | Yes | No | No (except conservation) | Yes (claims, not bounds or input scenarios) |
 
 Changing any declaration under `contract_sha256` requires a full redeploy (`REDEPLOY_REQUIRED` in `aorg diff`). Changing only declarations under `law_sha256` qualifies for zero-downtime hot-swap (`HOT_SWAP_SAFE`) or declarative migration (`MIGRATION_SAFE`).
+
+OrgBundle format **1.1** uses canonical IR for `law_sha256`, including decision protocols and utility terms, role SLAs, judge parameters, and actor and agent capabilities. The law digest changes when a bundle is rebuilt in this format, even if the source is unchanged. The contract digest is unchanged by the format upgrade. Older bundles remain readable under their original integrity checks; rebuild and re-sign to get the new coverage. Update the runtime before deploying a 1.1 bundle.

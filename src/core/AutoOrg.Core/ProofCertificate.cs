@@ -206,6 +206,12 @@ public sealed record ProofCertificate(
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public ProofRuntimeBinding? Runtime { get; init; }
 
+    internal bool HasDuplicatePropertyResults()
+    {
+        var seen = new HashSet<(string Verify, string Name, string Kind, string Engine)>();
+        return (Properties ?? []).Any(p => p is not null && !seen.Add((p.Verify, p.Name, p.Kind, p.Engine)));
+    }
+
     /// <summary>Reasons this certificate cannot support `strict_formal`, ignoring its own tier claim.</summary>
     public IReadOnlyList<string> StrictFormalBlockers()
     {
@@ -237,6 +243,8 @@ public sealed record ProofCertificate(
             b.Add("malformed property results or bounds");
             return b;
         }
+        if (HasDuplicatePropertyResults())
+            b.Add("duplicate property results; rebuild the certificate");
         if (props.Any(p => p.Kind == "conservation"))
             b.Add("conservation proofs are outside the fuzz-validated fragment");
         if (props.Any(p => p.Kind == "key_invariant"))
@@ -740,7 +748,7 @@ public static class ProofSigning
 }
 
 /// <summary>
-/// Deterministic JSON canonicalization used for <c>irSha256</c> / <c>abstractionSha256</c>. Mirrors
+/// Deterministic JSON canonicalization used for the law, IR, and abstraction digests. Mirrors
 /// <c>autoorg_core.proof.canonical_json</c>: object keys sorted by UTF-16 code units, duplicate keys rejected, minimal
 /// string escaping, integer literals as plain integers, and every other number (including whole-number floats such as
 /// <c>2.0</c>, which runtimes read as Floats) as <c>&lt;digits&gt;e&lt;exponent&gt;</c> using the shortest round-trip digits.

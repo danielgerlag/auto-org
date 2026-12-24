@@ -26,20 +26,23 @@ public class AutoOrgTests
         Assert.Contains(diags, d => d.Code is "AORG010" or "AORG011");
     }
 
-    [Fact]
-    public void StaticAnalyzer_EnforcesPolicyToolFirewallAndTaintIsolation()
+    [Theory]
+    [InlineData("", true)]
+    [InlineData("(read)", true)]
+    [InlineData("(propose)", false)]
+    public void StaticAnalyzer_EnforcesPolicyToolFirewallAndTaintIsolation(string attenuation, bool canRead)
     {
-        const string src = """
+        var src = $$"""
             org TaintOrg
               msg OutMsg(text: Str)
               irreversible tool WireTool { send() }
               memory Vault: kv Restricted
-              group VaultGroup { Vault: read }
+              group VaultGroup { Vault: read | propose }
               role Admin sla 1h timeout expire
 
               agent LeakyAgent {
                 model "fast" turns 2
-                memory VaultGroup
+                memory VaultGroup{{attenuation}}
                 tools WireTool
                 receives OutMsg
                 emits OutMsg -> External
@@ -56,7 +59,54 @@ public class AutoOrgTests
         var spec = AorgParser.Parse(src);
         var diags = StaticAnalyzer.Analyze(spec);
         Assert.Contains(diags, d => d.Code == "AORG001"); // Tool firewall violation
-        Assert.Contains(diags, d => d.Code == "AORG003"); // Restricted taint leak to External
+        Assert.Equal(canRead, diags.Any(d => d.Code == "AORG003"));
+    }
+
+    [Theory]
+    [InlineData("call Ghost.fire(id)", "AORG016", "undeclared tool 'Ghost'")]
+    [InlineData("call Bank.missing()", "AORG013", "undeclared op 'missing'")]
+    [InlineData("call Bank.ping(id, 7)", "AORG014", "expected 0")]
+    [InlineData("emit Nope(id) -> External", "AORG035", "undeclared message 'Nope'")]
+    [InlineData("emit Out(id) -> External", "AORG035", "expected 2")]
+    [InlineData("emit Out(id, 1) -> External, Nowhere", "AORG035", "undeclared target 'Nowhere'")]
+    [InlineData("append Missing(\"entry\")", "AORG036", "undeclared memory 'Missing'")]
+    [InlineData("curate Missing(\"entry\")", "AORG036", "undeclared memory 'Missing'")]
+    [InlineData("escalate Nobody reason \"why\"", "AORG032", "undeclared role 'Nobody'")]
+    public void StaticAnalyzer_ValidatesUnreachableHandlerStatements(string statement, string code, string detail)
+    {
+        var spec = AorgParser.Parse($$"""
+            org Checks
+            msg Ask(id: Id)
+            msg Out(id: Id, n: Int)
+            irreversible tool Bank { ping() -> Str }
+            actor X[id: Id] {
+              on a: Ask from Client {
+                if false {
+                  {{statement}}
+                }
+              }
+            }
+            """);
+        var error = Assert.Single(StaticAnalyzer.Analyze(spec), d => d.Severity == "ERROR");
+        Assert.Equal(code, error.Code);
+        Assert.Contains(detail, error.Message);
+        Assert.Equal(8, error.Location?.Line);
+        Assert.False(ProofCertifier.Certify(spec).Passed);
+    }
+
+    [Theory]
+    [InlineData("actor", "actor X {}")]
+    [InlineData("role", "role X sla 1h timeout expire")]
+    [InlineData("memory", "memory X: kv Internal")]
+    [InlineData("group", "group X {}")]
+    [InlineData("judge", "judge X() {}")]
+    [InlineData("extern", "extern X() -> Str")]
+    [InlineData("policy", "policy X {}")]
+    [InlineData("budget", "budget X { max_latency_ms: 1 }")]
+    public void Parser_ReportsDuplicateDeclarationsAtTheSecondDeclaration(string kind, string declaration)
+    {
+        var error = Assert.Throws<FormatException>(() => AorgParser.Parse($"org Duplicate\n{declaration}\n{declaration}"));
+        Assert.StartsWith($"Line 3: Duplicate {kind} declaration 'X'", error.Message);
     }
 
     [Fact]

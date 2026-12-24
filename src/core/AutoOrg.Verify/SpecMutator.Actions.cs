@@ -14,6 +14,8 @@ public static partial class SpecMutator
     {
         public string Context { get; } = $"{actor.Name}.on {DisplayMsgType(handler)}";
 
+        public bool WritesState(AssignStmt assignment) => actor.StateFields.Any(f => f.Name == assignment.TargetField);
+
         private ToolOpDecl? IrreversibleOp(LetCallStmt call)
         {
             if (call.VarName is not null) return null;

@@ -308,16 +308,39 @@ public static class ReportCommand
             };
         }
 
-        var (contractHash, lawHash) = OrgBundle.ComputeHashes(spec);
-        var staticDiags = StaticAnalyzer.Analyze(spec)
-            .Select(d => new ReportDiagnostic(
-                d.Severity,
-                d.Code,
-                d.Message,
-                FormatSpanFile(d.Location?.File, baseDir, relPath),
-                d.Location?.Line,
-                d.Location?.Column))
-            .ToList();
+        string contractHash, lawHash;
+        List<ReportDiagnostic> staticDiags;
+        try
+        {
+            (contractHash, lawHash) = OrgBundle.ComputeHashes(spec);
+            staticDiags = StaticAnalyzer.Analyze(spec)
+                .Select(d => new ReportDiagnostic(
+                    d.Severity,
+                    d.Code,
+                    d.Message,
+                    FormatSpanFile(d.Location?.File, baseDir, relPath),
+                    d.Location?.Line,
+                    d.Location?.Column))
+                .ToList();
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            return new ReportSpecEntry
+            {
+                Path = relPath,
+                OrgName = spec.Name,
+                OrgVersion = spec.Version,
+                AssuranceName = spec.Assurance?.Name,
+                Status = expectedFail ? "expected_fail" : "failed",
+                Tier = "failed",
+                Stage = "static",
+                ExpectedFail = expectedFail,
+                ElapsedMs = sw.ElapsedMilliseconds,
+                Failures = [ex.Message],
+                Diagnostics = [new ReportDiagnostic("ERROR", "AORG_STATIC", ex.Message, relPath, null, null)]
+            };
+        }
 
         object? topology = null;
         try

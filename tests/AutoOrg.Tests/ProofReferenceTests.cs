@@ -149,7 +149,7 @@ public sealed class ProofReferenceTests
                 invariant Calls: min(abs(-1), max(2, 3)) == 1 && size({Ready}) == len("x")
                   && count({}) == 0 && is_empty({}) && non_empty({Waiting}) && not_empty("ok")
             """));
-        Assert.Equal(["AORG035"], StaticAnalyzer.Analyze(valid).Select(d => d.Code));
+        Assert.Equal(["AORG037"], StaticAnalyzer.Analyze(valid).Select(d => d.Code));
         Assert.True(OrgModelChecker.Verify(valid, valid.Verifications.Single()).Passed);
         Assert.True(ProofCertifier.Certify(valid).Passed);
     }

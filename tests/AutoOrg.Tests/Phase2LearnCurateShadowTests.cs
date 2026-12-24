@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Text.Json;
 using AutoOrg.Cli;
 using AutoOrg.Core;
@@ -245,6 +246,130 @@ public sealed class Phase2LearnCurateShadowTests
         {
             if (Directory.Exists(tmpDir)) Directory.Delete(tmpDir, recursive: true);
         }
+    }
+
+    [Theory]
+    [InlineData("0.6124", "0.61236", "0.61237")]
+    [InlineData("0.85", "0.61234", "0.61235")]
+    [InlineData("0.85", "0.6123604", "0.6123605")]
+    [InlineData("0.85", "0.000000005", "0.000000006")]
+    public async Task Learn_Publishes_The_Exact_Scored_Tunable(string baseline, string lowerBound, string score)
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-learn-precision-");
+        try
+        {
+            var spec = Path.Combine(dir.FullName, "org.aorg");
+            var trace = Path.Combine(dir.FullName, "trace.jsonl");
+            var labels = Path.Combine(dir.FullName, "labels.jsonl");
+            var candidate = Path.Combine(dir.FullName, "candidate.toml");
+            File.WriteAllText(spec, SpecWithLearnAndCurate
+                .Replace("tunable(0.80, 0.40..0.90)", $"tunable({baseline}, {lowerBound}..0.90)", StringComparison.Ordinal)
+                .Replace("step_size: 0.05", "step_size: 0.5", StringComparison.Ordinal));
+            File.WriteAllText(trace, $$$"""
+                {"envelopeId":"e1","correlationId":"r1","sender":"Client","target":"GateActor","msgType":"ReviewReq","payload":{"req_id":"r1","score":{{{score}}}}}
+                {"envelopeId":"e2","correlationId":"r2","sender":"Client","target":"GateActor","msgType":"ReviewReq","payload":{"req_id":"r2","score":0.0}}
+                """);
+            File.WriteAllText(labels, """
+                {"correlationId":"r1","expectedVerdict":"Escalate"}
+                {"correlationId":"r2","expectedVerdict":"Auto"}
+                """);
+
+            string[] args = ["learn", spec, "--trace", trace, "--labels", labels];
+            var stdout = new StringWriter();
+            var stderr = new StringWriter();
+            Assert.True(await AorgCliRunner.RunAsync([.. args, "--out", candidate], stdout, stderr) == 0, stderr.ToString());
+            var expected = double.Parse(lowerBound, CultureInfo.InvariantCulture);
+            Assert.Equal(expected, OrgBindingsLoader.LoadFile(candidate).Tunables["RiskGate#0"]);
+            Assert.Contains($"RiskGate#0 = {expected.ToString("R", CultureInfo.InvariantCulture)} (was {baseline})", stdout.ToString());
+            Assert.Contains("Candidate score: 100.0%", stdout.ToString());
+
+            stdout.GetStringBuilder().Clear();
+            Assert.True(await AorgCliRunner.RunAsync([.. args, "--bindings", candidate], stdout, stderr) == 0, stderr.ToString());
+            Assert.Contains("Baseline score : 100.0%", stdout.ToString());
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
+    public void Learn_Grid_Hits_Decimal_Step_Boundary()
+    {
+        var spec = AorgParser.Parse(SpecWithLearnAndCurate.Replace("tunable(0.80,", "tunable(0.85,", StringComparison.Ordinal));
+        ReplayTraceRecord[] trace =
+        [
+            new("e1", "r1", "Client", "GateActor", "ReviewReq", new() { ["req_id"] = "r1", ["score"] = 0.59 }),
+            new("e2", "r2", "Client", "GateActor", "ReviewReq", new() { ["req_id"] = "r2", ["score"] = 0.60 })
+        ];
+        FrozenEvalLabel[] labels = [new("r1", "Auto"), new("r2", "Escalate")];
+
+        var report = LearnLoopEngine.Optimize(spec, trace, labels, learnDecl: Assert.Single(spec.LearnLoops));
+
+        Assert.Equal(1.0, report.CandidateScore);
+        Assert.Equal(0.60, report.CandidateTunables["RiskGate#0"]);
+    }
+
+    [Theory]
+    [InlineData("learn")]
+    [InlineData("replay")]
+    public async Task Trace_Commands_Restore_Int_Payloads_For_Effect_Contracts(string command)
+    {
+        const string source = """
+            org TypedTrace version "1.0.0"
+            msg Pay(id: Id, usd: Int, risk: Float)
+            irreversible tool Bank { send(id: Id, usd: Int) -> Str }
+            decision Route(risk: Float) -> Str first {
+              risk >= tunable(0.85, 0.45..0.90) => "Review"
+              else => "Auto"
+            }
+            actor Till[id: Id] {
+              state { paid = 0 }
+              on p: Pay from Client {
+                require paid == 0 && p.usd > 0
+                let r = Route(p.risk)
+                if r == "Auto" {
+                  paid = p.usd
+                  call Bank.send(id, p.usd)
+                }
+              }
+            }
+            verify V {
+              bounds { Id: {"T1"} usd: {50} risk: {0.2, 0.7} }
+              input Client: Pay -> Till
+              effect Bank.send from Till { invariant Exact: usd == state.paid }
+            }
+            """;
+        var dir = Directory.CreateTempSubdirectory("aorg-typed-trace-");
+        try
+        {
+            var spec = Path.Combine(dir.FullName, "org.aorg");
+            var bundle = Path.Combine(dir.FullName, "bundle.orgir.json");
+            var trace = Path.Combine(dir.FullName, "trace.jsonl");
+            var labels = Path.Combine(dir.FullName, "labels.jsonl");
+            File.WriteAllText(spec, source);
+            File.WriteAllText(trace, """
+                {"envelopeId":"e1","correlationId":"r1","sender":"Client","target":"Till","msgType":"Pay","payload":{"id":"T1","usd":50,"risk":0.7}}
+                {"envelopeId":"e2","correlationId":"r2","sender":"Client","target":"Till","msgType":"Pay","payload":{"id":"T2","usd":60.0,"risk":0.2}}
+                """);
+            File.WriteAllText(labels, """
+                {"correlationId":"r1","expectedVerdict":"Review"}
+                {"correlationId":"r2","expectedVerdict":"Auto"}
+                """);
+
+            var stdout = new StringWriter();
+            var stderr = new StringWriter();
+            if (command == "learn")
+            {
+                Assert.True(await AorgCliRunner.RunAsync(["learn", spec, "--trace", trace, "--labels", labels], stdout, stderr) == 0, stderr.ToString());
+                Assert.Contains("Candidate score: 100.0%", stdout.ToString());
+                Assert.Contains("Zero violations: True", stdout.ToString());
+            }
+            else
+            {
+                Assert.True(await AorgCliRunner.RunAsync(["build", spec, "-o", bundle], TextWriter.Null, stderr) == 0, stderr.ToString());
+                Assert.True(await AorgCliRunner.RunAsync(["replay", bundle, trace], stdout, stderr) == 0, stderr.ToString());
+                Assert.Contains("Replayed 2 envelope(s) with 0 invariant violations.", stdout.ToString());
+            }
+        }
+        finally { dir.Delete(recursive: true); }
     }
 
     [Fact]

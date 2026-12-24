@@ -507,7 +507,7 @@ public sealed class ModelCheckerKernelTests
             """;
         var spec = Parse(src);
         Assert.True(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
-        Assert.Contains(StaticAnalyzer.Analyze(spec), d => d.Code == "AORG035" && d.Severity == "WARNING" && d.Message.Contains("ParkedIsEscalated"));
+        Assert.Contains(StaticAnalyzer.Analyze(spec), d => d.Code == "AORG037" && d.Severity == "WARNING" && d.Message.Contains("ParkedIsEscalated"));
 
         var actor = spec.Actors[0];
         var env = new OrgEnvelope("e1", "c1", "Client", "Desk", "Claim", new Dictionary<string, object?> { ["id"] = "K1" });
@@ -516,7 +516,7 @@ public sealed class ModelCheckerKernelTests
 
         // An actor that declares its own `escalated` field is still guarded on that stored field.
         var own = Parse(src.Replace("state { parked = false }", "state { parked = false  escalated = false }"));
-        Assert.DoesNotContain(StaticAnalyzer.Analyze(own), d => d.Code == "AORG035");
+        Assert.DoesNotContain(StaticAnalyzer.Analyze(own), d => d.Code == "AORG037");
         var ownActor = own.Actors[0];
         var violation = Assert.IsType<ContractViolation>(new OrgStepKernel(own).BeginTurn(ownActor, "K1", ActorInstanceState.CreateInitial(ownActor), env).Advance());
         Assert.Equal("INVARIANT_VIOLATION", violation.Code);

@@ -76,6 +76,10 @@ public sealed record OrgBundle(
     string LawSha256,
     ProofAttestation? Attestation)
 {
+    private const string LegacyBundleVersion = "1.0";
+    private const string CurrentBundleVersion = "1.1";
+    private string BundleVersion { get; init; } = CurrentBundleVersion;
+
     private static readonly JsonSerializerOptions ManifestJsonOptions = new()
     {
         WriteIndented = true,
@@ -133,10 +137,12 @@ public sealed record OrgBundle(
     }
 
     /// <summary>
-    /// Contract and law hashes of <paramref name="spec"/>. Canonical lines always end in <c>\n</c>, whatever the OS, so
-    /// bundles built on Windows and Linux agree (and hot-swap) for the same spec.
+    /// Contract and law hashes of <paramref name="spec"/> in the current bundle format.
     /// </summary>
     public static (string ContractSha256, string LawSha256) ComputeHashes(OrgSpec spec)
+        => (ComputeContractSha256(spec), ComputeLawSha256(spec));
+
+    private static string ComputeContractSha256(OrgSpec spec)
     {
         const char newline = '\n';
         var contractCanonical = new StringBuilder();
@@ -171,15 +177,50 @@ public sealed record OrgBundle(
         if (spec.Verifications.Any(v => v.ConservationClaims.Count > 0))
             contractCanonical.Append("REQUIRES:conservation-v1:").Append(ComputeIrSha256(spec)).Append(newline);
 
-        var lawCanonical = new StringBuilder();
-        lawCanonical.Append("VERSION:").Append(spec.Version).Append(newline);
         if (spec.Assurance is { } assurance)
         {
             // Changing the admission floor also requires a new deployment, not a law-only hot swap.
             var digest = CanonicalJson.Sha256(JsonSerializer.SerializeToElement(assurance, ManifestJsonOptions));
             contractCanonical.Append("ASSURANCE:").Append(digest).Append(newline);
-            lawCanonical.Append("ASSURANCE:").Append(digest).Append(newline);
         }
+        return Sha256Hex(contractCanonical.ToString());
+    }
+
+    private static string ComputeLawSha256(OrgSpec spec)
+    {
+        // Keep this projection in sync with autoorg_core.bundle.compute_law_sha256.
+        var ir = JsonSerializer.SerializeToElement(spec, ManifestJsonOptions);
+        var law = Except(ir, "name", "enums", "messages", "imports", "worldDecls");
+        Project(law, "tools", t => Except(t, "effect", "opDecls"));
+        Project(law, "externFns", f => Except(f, "params", "returnType"));
+        Project(law, "roleTasks", t =>
+        {
+            var task = Except(t, "params");
+            Project(task, "responseFields", f => Except(f, "typeName", "isOptional"));
+            return task;
+        });
+        Project(law, "domainDecls", d => Except(d, "sourcePath"));
+        Project(law, "verifications", v => Except(v, "bounds", "externalEmits"));
+        return CanonicalJson.Sha256(JsonSerializer.SerializeToElement(law));
+
+        static Dictionary<string, object> Except(JsonElement element, params string[] excluded) =>
+            element.EnumerateObject().Where(p => !excluded.Contains(p.Name, StringComparer.Ordinal))
+                .ToDictionary(p => p.Name, p => (object)p.Value, StringComparer.Ordinal);
+
+        static void Project(Dictionary<string, object> parent, string field, Func<JsonElement, object> project)
+        {
+            if (parent.TryGetValue(field, out var value) && value is JsonElement { ValueKind: JsonValueKind.Array } array)
+                parent[field] = array.EnumerateArray().Select(project).ToArray();
+        }
+    }
+
+    private static string ComputeLegacyLawSha256(OrgSpec spec)
+    {
+        const char newline = '\n';
+        var lawCanonical = new StringBuilder();
+        lawCanonical.Append("VERSION:").Append(spec.Version).Append(newline);
+        if (spec.Assurance is { } assurance)
+            lawCanonical.Append("ASSURANCE:").Append(CanonicalJson.Sha256(JsonSerializer.SerializeToElement(assurance, ManifestJsonOptions))).Append(newline);
         foreach (var m in spec.Memories.OrderBy(x => x.Name, StringComparer.Ordinal))
             lawCanonical.Append("MEM:").Append(m.Name).Append(':').Append(m.Kind).Append(':').Append(m.Classification).Append(newline);
         foreach (var g in spec.MemoryGroups.OrderBy(x => x.Name, StringComparer.Ordinal))
@@ -277,7 +318,7 @@ public sealed record OrgBundle(
                 .Append(string.Join(";", m.ActorRules.OrderBy(r => r.ActorName, StringComparer.Ordinal)
                     .Select(r => $"{r.ActorName}({string.Join(",", r.Ops.Select(o => $"{o.Kind}:{o.SourceField}->{o.TargetField}={(o.InitExpr is null ? "" : LawCanonical.Expr(o.InitExpr))}"))})"))).Append(newline);
 
-        return (Sha256Hex(contractCanonical.ToString()), Sha256Hex(lawCanonical.ToString()));
+        return Sha256Hex(lawCanonical.ToString());
     }
 
     /// <summary>Canonical SHA-256 of the spec's serialized IR (what a manifest's <c>ir</c> field carries).</summary>
@@ -310,10 +351,11 @@ public sealed record OrgBundle(
 
     private AcceptedProof? CheckIntegrity(ProofPolicy policy, ProofTrustOptions? trust)
     {
-        var (expectedContract, expectedLaw) = ComputeHashes(Spec);
+        var expectedContract = ComputeContractSha256(Spec);
         if (!string.Equals(ContractSha256, expectedContract, StringComparison.Ordinal))
             throw new OrgBundleIntegrityException(
                 $"OrgBundle contract_sha256 mismatch for '{Spec.Name}': expected {expectedContract}, got {ContractSha256}.");
+        var expectedLaw = BundleVersion == LegacyBundleVersion ? ComputeLegacyLawSha256(Spec) : ComputeLawSha256(Spec);
         if (!string.Equals(LawSha256, expectedLaw, StringComparison.Ordinal))
             throw new OrgBundleIntegrityException(
                 $"OrgBundle law_sha256 mismatch for '{Spec.Name}': expected {expectedLaw}, got {LawSha256}.");
@@ -325,6 +367,9 @@ public sealed record OrgBundle(
 
         if (Spec.Assurance is not null) policy = ProofPolicy.StrictFormal;
         if (policy == ProofPolicy.UnsafeUnverified) return null;
+
+        if (policy != ProofPolicy.StrictFormal && Attestation?.Certificate?.HasDuplicatePropertyResults() == true)
+            throw new OrgBundleIntegrityException($"OrgBundle '{Spec.Name}' has duplicate property results; rebuild the certificate.");
 
         if (Spec.Assurance is not null && Spec.Verifications.Any(v => v.KeyRelationClaims.Count > 0))
             throw new OrgBundleIntegrityException(AssurancePolicy.KeyRelationsUnsupported);
@@ -607,7 +652,7 @@ public sealed record OrgBundle(
         }
 
         // Only the candidate was verified here. Compare against the contract actually running.
-        var activeContract = ComputeHashes(current.Spec).ContractSha256;
+        var activeContract = ComputeContractSha256(current.Spec);
         if (!string.Equals(ContractSha256, activeContract, StringComparison.Ordinal))
         {
             reason = $"Hot-swap rejected: contract_sha256 changed ({activeContract[..12]} -> {ContractSha256[..12]}). Redeploy Plane 3 adapters.";
@@ -621,7 +666,7 @@ public sealed record OrgBundle(
     public string ToManifestJson()
     {
         var dto = new OrgBundleDiskDto(
-            BundleVersion: "1.0",
+            BundleVersion: BundleVersion,
             OrgName: Spec.Name,
             OrgVersion: Spec.Version,
             ContractSha256: ContractSha256,
@@ -671,6 +716,11 @@ public sealed record OrgBundle(
             {
                 throw new OrgBundleIntegrityException($"Invalid OrgBundle manifest: {ex.Message}");
             }
+            var version = dto.BundleVersion ?? LegacyBundleVersion;
+            if (version is not (CurrentBundleVersion or LegacyBundleVersion))
+                throw new OrgBundleIntegrityException($"Unsupported OrgBundle version '{version}'.");
+            if (version == CurrentBundleVersion && normalizedIr is null)
+                throw new OrgBundleIntegrityException($"OrgBundle version '{version}' requires structured IR.");
             var spec = normalizedIr ?? AorgParser.Parse(dto.RawSource);
 
             if (dto.Ir is not null && irElement is { } ir)
@@ -688,7 +738,7 @@ public sealed record OrgBundle(
                 }
             }
 
-            var bundle = new OrgBundle(spec, dto.RawSource, dto.ContractSha256, dto.LawSha256, dto.Attestation);
+            var bundle = new OrgBundle(spec, dto.RawSource, dto.ContractSha256, dto.LawSha256, dto.Attestation) { BundleVersion = version };
             accepted = bundle.CheckIntegrity(policy, trust);
             return bundle;
         }
@@ -698,8 +748,24 @@ public sealed record OrgBundle(
 
     private static OrgSpec NormalizeSpec(OrgSpec s)
     {
-        if (s.Verifications is null || s.Verifications.Any(v => v is null))
-            throw new JsonException("Expected a list of verification blocks.");
+        static void RequireDeclarations<T>(IReadOnlyList<T>? declarations, string name)
+        {
+            if (declarations is null || declarations.Any(d => d is null))
+                throw new JsonException($"Expected IR '{name}' to be an array without null entries.");
+        }
+
+        RequireDeclarations(s.Enums, "enums");
+        RequireDeclarations(s.Messages, "messages");
+        RequireDeclarations(s.Tools, "tools");
+        RequireDeclarations(s.Memories, "memories");
+        RequireDeclarations(s.MemoryGroups, "memoryGroups");
+        RequireDeclarations(s.Judges, "judges");
+        RequireDeclarations(s.Decisions, "decisions");
+        RequireDeclarations(s.Roles, "roles");
+        RequireDeclarations(s.Actors, "actors");
+        RequireDeclarations(s.Agents, "agents");
+        RequireDeclarations(s.Policies, "policies");
+        RequireDeclarations(s.Verifications, "verifications");
         foreach (var claim in s.Verifications.SelectMany(v => v.ConservationClaims))
         {
             if (claim is null || string.IsNullOrWhiteSpace(claim.Name) || claim.Left is null || claim.Right is null ||
@@ -767,6 +833,7 @@ public sealed record OrgBundle(
             {
                 Bounds = v.Bounds.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<object>)kv.Value.Select(x => Unwrap(x)!).ToList(), StringComparer.Ordinal),
                 Invariants = v.Invariants.Select(inv => inv with { Predicate = NormExpr(inv.Predicate) }).ToList(),
+                KeyRelations = v.KeyRelations?.Select(inv => inv with { Predicate = NormExpr(inv.Predicate) }).ToList(),
                 Temporals = v.Temporals.Select(t => t with { Predicate = NormExpr(t.Predicate) }).ToList(),
                 Effects = v.Effects?.Select(e => e with { Predicate = e.Predicate is null ? null : NormExpr(e.Predicate) }).ToList(),
                 Responses = v.Responses?.Select(r => r with { Trigger = NormExpr(r.Trigger), Response = NormExpr(r.Response) }).ToList()
@@ -798,7 +865,7 @@ public sealed record OrgBundle(
     }
 
     private sealed record OrgBundleDiskDto(
-        string BundleVersion,
+        string? BundleVersion,
         string OrgName,
         string OrgVersion,
         string ContractSha256,

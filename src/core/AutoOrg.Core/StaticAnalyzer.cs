@@ -75,7 +75,8 @@ public static class StaticAnalyzer
         foreach (var agent in spec.Agents)
         {
             var readableClasses = agent.MemoryGroups
-                .Where(mg => groups.ContainsKey(mg.GroupName))
+                .Where(mg => (mg.AttenuatedPerms is null || mg.AttenuatedPerms.Contains("read"))
+                    && groups.ContainsKey(mg.GroupName))
                 .SelectMany(mg => groups[mg.GroupName].Grants)
                 .Where(kv => kv.Value.Contains("read") && memories.ContainsKey(kv.Key))
                 .Select(kv => memories[kv.Key].Classification)
@@ -92,38 +93,9 @@ public static class StaticAnalyzer
             }
         }
 
-        // 3. Two-Phase Effect Split check: irreversible tool calls must be fire-and-forget post-commit outbox calls
-        foreach (var actor in spec.Actors)
-        {
-            foreach (var h in actor.Handlers)
-            {
-                foreach (var lc in FlattenStmts(h.Body).OfType<LetCallStmt>())
-                {
-                    if (tools.TryGetValue(lc.ToolName, out var tdecl))
-                    {
-                        if (tdecl.Effect == EffectKind.ExternalIrreversible && lc.VarName is not null)
-                        {
-                            diags.Add(new StaticDiagnostic("ERROR", "AORG012",
-                                $"Actor '{actor.Name}' binds return value '{lc.VarName}' from irreversible tool '{lc.ToolName}.{lc.OpName}'. " +
-                                "Irreversible calls must run in the post-commit durable Outbox without pre-commit return reads."));
-                        }
-
-                        var opDecl = tdecl.OpDecls.FirstOrDefault(o => o.Name == lc.OpName);
-                        if (opDecl is null)
-                        {
-                            diags.Add(new StaticDiagnostic("ERROR", "AORG013",
-                                $"Actor '{actor.Name}' calls undeclared op '{lc.OpName}' on tool '{lc.ToolName}'."));
-                        }
-                        else if (lc.Args.Count != opDecl.Params.Count && (opDecl.Params.Count > 0 ||
-                            spec.Verifications.SelectMany(v => v.EffectList).Any(e => e.ToolName == lc.ToolName && e.OpName == lc.OpName)))
-                        {
-                            diags.Add(new StaticDiagnostic("ERROR", "AORG014",
-                                $"Actor '{actor.Name}' calls '{lc.ToolName}.{lc.OpName}' with {lc.Args.Count} arg(s), expected {opDecl.Params.Count}."));
-                        }
-                    }
-                }
-            }
-        }
+        var roleNames = spec.Roles.Select(r => r.Name).ToHashSet(StringComparer.Ordinal);
+        var roleTaskNames = spec.RoleTaskDecls.Select(rt => rt.Name).ToHashSet(StringComparer.Ordinal);
+        ValidateActorStatements(spec, tools, memories, groups, roleNames, roleTaskNames, diags);
 
         // 4. Decision Table Completeness & Unique Overlap Verification (including `tunable` bounds!)
         var enums = spec.Enums.ToDictionary(e => e.Name, e => e.Values, StringComparer.Ordinal);
@@ -133,32 +105,7 @@ public static class StaticAnalyzer
                 VerifyDecisionTable(dec, enums, diags);
         }
 
-        // 5. In-spec `curate <Memory>(...)` capability enforcement (`AORG021`)
-        var memGroupMap = spec.MemoryGroups.ToDictionary(g => g.Name, StringComparer.Ordinal);
-        foreach (var actor in spec.Actors)
-        {
-            foreach (var h in actor.Handlers)
-            {
-                foreach (var st in FlattenStmts(h.Body))
-                {
-                    if (st is CurateMemoryStmt cm)
-                    {
-                        bool hasCurate = actor.MemoryGroups.Any(gn =>
-                            memGroupMap.TryGetValue(gn, out var grp)
-                            && grp.Grants.TryGetValue(cm.MemoryName, out var modes)
-                            && modes.Contains("curate"));
-                        if (!hasCurate)
-                            diags.Add(new StaticDiagnostic("ERROR", "AORG021",
-                                $"Actor '{actor.Name}' executes 'curate {cm.MemoryName}(...)' without a 'curate' grant in its memory groups."));
-                    }
-                }
-            }
-        }
-
-        // 6. Bounded `learn` loop anti-wireheading & tunable checks (`AORG018`-`AORG020`)
         var declaredTunables = OrgBindingsLoader.ExtractTunableBounds(spec);
-        var memoryNames = spec.Memories.Select(m => m.Name).ToHashSet(StringComparer.Ordinal);
-        var roleNames = spec.Roles.Select(r => r.Name).ToHashSet(StringComparer.Ordinal);
         foreach (var role in spec.Roles)
         {
             if (role.TimeoutAction == "escalate")
@@ -173,22 +120,13 @@ public static class StaticAnalyzer
                     $"Role '{role.Name}' has invalid timeout action '{role.TimeoutAction}' (expected 'expire' or 'escalate(Role)')."));
             }
         }
-        var roleTaskNamesSet = spec.RoleTaskDecls.Select(rt => rt.Name).ToHashSet(StringComparer.Ordinal);
         foreach (var ag in spec.Agents)
         {
-            foreach (var em in ag.Emits.Where(e => roleTaskNamesSet.Contains(e.MsgType)))
+            foreach (var em in ag.Emits.Where(e => roleTaskNames.Contains(e.MsgType)))
                 diags.Add(new StaticDiagnostic("ERROR", "AORG033",
                     $"Agent '{ag.Name}' cannot emit task '{em.MsgType}'; task responses are reserved for role principals."));
         }
-        foreach (var actor in spec.Actors)
-        {
-            foreach (var h in actor.Handlers)
-            {
-                foreach (var em in FlattenStmts(h.Body).OfType<EmitStmt>().Where(e => roleTaskNamesSet.Contains(e.MsgType)))
-                    diags.Add(new StaticDiagnostic("ERROR", "AORG033",
-                        $"Actor '{actor.Name}' cannot emit task '{em.MsgType}'; use `assign {em.MsgType}(...) -> {{Role}}`."));
-            }
-        }
+        // 6. Bounded `learn` loop anti-wireheading & tunable checks (`AORG018`-`AORG020`)
         foreach (var learn in spec.LearnLoops)
         {
             if (learn.Targets.Count == 0)
@@ -202,7 +140,7 @@ public static class StaticAnalyzer
                         $"Learn loop '{learn.Name}' target '{t}' is not a declared tunable(default, min..max) in '{spec.Name}'."));
             }
 
-            if (!learn.EvaluatorIsFrozen || string.IsNullOrWhiteSpace(learn.FrozenEvaluatorPath) || memoryNames.Contains(learn.FrozenEvaluatorPath))
+            if (!learn.EvaluatorIsFrozen || string.IsNullOrWhiteSpace(learn.FrozenEvaluatorPath) || memories.ContainsKey(learn.FrozenEvaluatorPath))
                 diags.Add(new StaticDiagnostic("ERROR", "AORG019",
                     $"Learn loop '{learn.Name}' evaluator must use frozen(\"path\") and cannot reference writable org memory (anti-wireheading)."));
 
@@ -424,11 +362,11 @@ public static class StaticAnalyzer
             }
         }
 
-        // AORG035: actor invariants over the checker's built-in `escalated` view are not enforced by the live guard
+        // AORG037: actor invariants over the checker's built-in `escalated` view are not enforced by the live guard
         foreach (var v in spec.Verifications)
             foreach (var inv in v.Invariants)
                 if (spec.Actors.FirstOrDefault(a => a.Name == inv.TargetCollection) is { } invActor && OrgStepKernel.ReadsBuiltInEscalated(inv, invActor))
-                    diags.Add(new StaticDiagnostic("WARNING", "AORG035",
+                    diags.Add(new StaticDiagnostic("WARNING", "AORG037",
                         $"Invariant '{v.Name}.{inv.Name}' reads the built-in '{inv.QuantifierVar}.escalated'; it is verified but not enforced by the runtime's live invariant guard."));
 
         // AORG034: Validate member accesses on File-typed fields/locals
@@ -436,6 +374,73 @@ public static class StaticAnalyzer
 
         diags.AddRange(ProofReferenceBinder.Analyze(spec).Select(e => e.Diagnostic));
         return diags;
+    }
+
+    private static void ValidateActorStatements(
+        OrgSpec spec,
+        IReadOnlyDictionary<string, ToolDecl> tools,
+        IReadOnlyDictionary<string, MemoryDecl> memories,
+        IReadOnlyDictionary<string, MemoryGroupDecl> groups,
+        IReadOnlySet<string> roles,
+        IReadOnlySet<string> roleTasks,
+        List<StaticDiagnostic> diags)
+    {
+        var messages = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
+        var targets = spec.Actors.Select(a => a.Name).Concat(spec.Agents.Select(a => a.Name))
+            .Append(ExternalIngressGuard.ExternalTarget).ToHashSet(StringComparer.Ordinal);
+
+        foreach (var actor in spec.Actors)
+        foreach (var stmt in actor.Handlers.SelectMany(h => FlattenStmts(h.Body)))
+        {
+            void Error(string code, string detail)
+            {
+                var span = AorgSourceMap.Get(stmt);
+                var message = $"Actor '{actor.Name}' {detail}";
+                diags.Add(new("ERROR", code, span is null ? message : $"{span}: {message}") { Location = span });
+            }
+
+            switch (stmt)
+            {
+                case LetCallStmt call:
+                    if (!tools.TryGetValue(call.ToolName, out var tool))
+                    {
+                        Error("AORG016", $"calls undeclared tool '{call.ToolName}'.");
+                        break;
+                    }
+                    if (tool.Effect == EffectKind.ExternalIrreversible && call.VarName is not null)
+                        Error("AORG012", $"binds return value '{call.VarName}' from irreversible tool '{call.ToolName}.{call.OpName}'. " +
+                            "Irreversible calls must run in the post-commit durable Outbox without pre-commit return reads.");
+                    var op = tool.OpDecls.FirstOrDefault(o => o.Name == call.OpName);
+                    if (op is null)
+                        Error("AORG013", $"calls undeclared op '{call.OpName}' on tool '{call.ToolName}'.");
+                    else if (call.Args.Count != op.Params.Count)
+                        Error("AORG014", $"calls '{call.ToolName}.{call.OpName}' with {call.Args.Count} arg(s), expected {op.Params.Count}.");
+                    break;
+                case EmitStmt emit:
+                    if (roleTasks.Contains(emit.MsgType))
+                        Error("AORG033", $"cannot emit task '{emit.MsgType}'; use `assign {emit.MsgType}(...) -> {{Role}}`.");
+                    else if (!messages.TryGetValue(emit.MsgType, out var msg))
+                        Error("AORG035", $"emits undeclared message '{emit.MsgType}'.");
+                    else if (emit.Args.Count != msg.Fields.Count)
+                        Error("AORG035", $"emits '{emit.MsgType}' with {emit.Args.Count} arg(s), expected {msg.Fields.Count}.");
+                    foreach (var target in emit.Targets.Where(t => !targets.Contains(t)))
+                        Error("AORG035", $"emits '{emit.MsgType}' to undeclared target '{target}'.");
+                    break;
+                case EscalateStmt escalate when !roles.Contains(escalate.RoleName):
+                    Error("AORG032", $"escalates to undeclared role '{escalate.RoleName}'.");
+                    break;
+                case AppendMemoryStmt append when !memories.ContainsKey(append.MemoryName):
+                    Error("AORG036", $"appends to undeclared memory '{append.MemoryName}'.");
+                    break;
+                case CurateMemoryStmt curate:
+                    if (!memories.ContainsKey(curate.MemoryName))
+                        Error("AORG036", $"curates undeclared memory '{curate.MemoryName}'.");
+                    else if (!actor.MemoryGroups.Any(group => groups.TryGetValue(group, out var declaration)
+                        && declaration.Grants.TryGetValue(curate.MemoryName, out var modes) && modes.Contains("curate")))
+                        Error("AORG021", $"executes 'curate {curate.MemoryName}(...)' without a 'curate' grant in its memory groups.");
+                    break;
+            }
+        }
     }
 
     private static void ValidateFileMemberAccesses(OrgSpec spec, List<StaticDiagnostic> diags)

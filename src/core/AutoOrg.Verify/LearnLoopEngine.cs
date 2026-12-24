@@ -11,7 +11,16 @@ public sealed record ReplayTraceRecord(
     string Target,
     string MsgType,
     Dictionary<string, object?> Payload,
-    List<object?>? EffectResults = null);
+    List<object?>? EffectResults = null)
+{
+    public OrgEnvelope RestoreEnvelope(IReadOnlyDictionary<string, MsgDecl> messages)
+    {
+        var payload = messages.TryGetValue(MsgType, out var message)
+            ? OrgValueTypes.CoercePayload(Payload, message)
+            : Payload.ToDictionary(p => p.Key, p => OrgValueTypes.Coerce(p.Value, null), StringComparer.Ordinal);
+        return new OrgEnvelope(EnvelopeId, CorrelationId, Sender, Target, MsgType, payload);
+    }
+}
 
 public sealed record FrozenEvalLabel(
     string CorrelationId,
@@ -103,7 +112,9 @@ public static class LearnLoopEngine
             baseline[k] = Math.Clamp(v, b.MinVal, b.MaxVal);
         }
 
-        var (baseScore, baseMatches, baseViolations, baseOutcomes) = EvaluateProfile(spec, traces, labels, baseline);
+        var messages = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
+        var turns = traces.Select(t => (Env: t.RestoreEnvelope(messages), Effects: (IReadOnlyList<object?>?)t.EffectResults)).ToArray();
+        var (baseScore, baseMatches, baseViolations, baseOutcomes) = EvaluateProfile(spec, turns, labels, baseline);
         var best = new Dictionary<string, double>(baseline, StringComparer.Ordinal);
         double bestScore = baseScore;
         int bestMatches = baseMatches;
@@ -121,7 +132,7 @@ public static class LearnLoopEngine
                 foreach (var val in grid)
                 {
                     var trial = new Dictionary<string, double>(best, StringComparer.Ordinal) { [key] = val };
-                    var (score, matches, viols, outcomes) = EvaluateProfile(spec, traces, labels, trial);
+                    var (score, matches, viols, outcomes) = EvaluateProfile(spec, turns, labels, trial);
                     if (viols == 0 && (!bestZeroViol || score > bestScore + 1e-9))
                     {
                         best = trial;
@@ -162,7 +173,11 @@ public static class LearnLoopEngine
     {
         var lines = new List<string> { "[tunables]" };
         foreach (var (k, v) in tunables.OrderBy(kv => kv.Key, StringComparer.Ordinal))
-            lines.Add($"\"{k}\" = {v.ToString("0.####", CultureInfo.InvariantCulture)}");
+        {
+            var text = v.ToString("R", CultureInfo.InvariantCulture);
+            if (text.IndexOfAny(['.', 'E', 'e']) < 0) text += ".0";
+            lines.Add($"\"{k}\" = {text}");
+        }
         return string.Join(Environment.NewLine, lines) + Environment.NewLine;
     }
 
@@ -170,26 +185,46 @@ public static class LearnLoopEngine
     {
         var lo = Math.Min(minVal, maxVal);
         var hi = Math.Max(minVal, maxVal);
-        var set = new SortedSet<double> { Math.Round(lo, 6), Math.Round(hi, 6), Math.Round(Math.Clamp(current, lo, hi), 6) };
+        var set = new SortedSet<double> { lo, hi, Math.Clamp(current, lo, hi) };
         if (step > 0 && hi > lo)
         {
             const int maxPoints = 200;
             double rawSteps = Math.Ceiling((hi - lo) / step);
             int steps = rawSteps > maxPoints ? maxPoints : (int)rawSteps;
             double effectiveStep = rawSteps > maxPoints ? (hi - lo) / maxPoints : step;
-            for (int i = 0; i <= steps; i++)
+
+            // Decimal steps keep a boundary like 0.40 + 4 * 0.05 at 0.60 without rounding the bounds.
+            if (TryGridDecimal(lo, out var point) && TryGridDecimal(hi, out var end)
+                && TryGridDecimal(effectiveStep, out var increment))
             {
-                var v = Math.Min(hi, lo + i * effectiveStep);
-                set.Add(Math.Round(v, 6));
+                var lastSafeStart = decimal.MaxValue - increment;
+                for (int i = 0; i < steps && point <= lastSafeStart; i++)
+                {
+                    point += increment;
+                    if (point >= end) break;
+                    set.Add(GridDouble(point));
+                }
+            }
+            else
+            {
+                for (int i = 1; i <= steps; i++)
+                    set.Add(Math.Min(hi, lo + i * effectiveStep));
             }
         }
         return set.ToList();
     }
 
+    private static bool TryGridDecimal(double value, out decimal number)
+        => decimal.TryParse(value.ToString("R", CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out number)
+            && GridDouble(number) == value;
+
+    private static double GridDouble(decimal value)
+        => double.Parse(value.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
+
     private static (double WeightedAccuracy, int ExactMatches, int ContractViolations, Dictionary<string, string> Outcomes)
         EvaluateProfile(
             OrgSpec spec,
-            IReadOnlyList<ReplayTraceRecord> traces,
+            IReadOnlyList<(OrgEnvelope Env, IReadOnlyList<object?>? Effects)> turns,
             IReadOnlyList<FrozenEvalLabel> labels,
             IReadOnlyDictionary<string, double> tunables)
     {
@@ -198,14 +233,7 @@ public static class LearnLoopEngine
         var outcomes = new Dictionary<string, string>(StringComparer.Ordinal);
         int violations = 0;
 
-        var queue = new Queue<(OrgEnvelope Env, IReadOnlyList<object?>? Effects)>();
-        foreach (var entry in traces)
-        {
-            var normPayload = entry.Payload.ToDictionary(p => p.Key, p => Unwrap(p.Value), StringComparer.Ordinal);
-            queue.Enqueue((
-                new OrgEnvelope(entry.EnvelopeId, entry.CorrelationId, entry.Sender, entry.Target, entry.MsgType, normPayload),
-                entry.EffectResults));
-        }
+        var queue = new Queue<(OrgEnvelope Env, IReadOnlyList<object?>? Effects)>(turns);
 
         while (queue.Count > 0)
         {
@@ -222,7 +250,7 @@ public static class LearnLoopEngine
             while (step is NeedPreCommitEffect need)
             {
                 var val = effList is not null && effIdx < effList.Count
-                    ? Unwrap(effList[effIdx++])
+                    ? OrgValueTypes.Coerce(effList[effIdx++], null)
                     : null;
                 step = session.Resume(need.ContinuationId, val);
             }
@@ -269,18 +297,4 @@ public static class LearnLoopEngine
         var output = turn.Outbox.OfType<EmitMessageOutbox>().FirstOrDefault(e => e.Target == ExternalIngressGuard.ExternalTarget);
         return output?.Payload.GetValueOrDefault("status")?.ToString() ?? output?.MsgType;
     }
-
-    private static object? Unwrap(object? v) => v is JsonElement je
-        ? je.ValueKind switch
-        {
-            JsonValueKind.String => je.GetString(),
-            JsonValueKind.Number => je.TryGetInt32(out var iv) ? iv : je.TryGetInt64(out var lv) ? lv : je.GetDouble(),
-            JsonValueKind.True => true,
-            JsonValueKind.False => false,
-            JsonValueKind.Null or JsonValueKind.Undefined => null,
-            JsonValueKind.Array => je.EnumerateArray().Select(item => Unwrap(item)).ToList(),
-            JsonValueKind.Object => je.EnumerateObject().ToDictionary(p => p.Name, p => Unwrap(p.Value), StringComparer.Ordinal),
-            _ => je.GetRawText()
-        }
-        : v;
 }

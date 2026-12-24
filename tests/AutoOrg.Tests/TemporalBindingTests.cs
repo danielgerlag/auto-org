@@ -105,11 +105,12 @@ public sealed class TemporalBindingTests
     }
 
     [Fact]
-    public void DuplicateBlockNameChecksApplyOnlyToBlocksWithMonitors()
+    public void DuplicateBlockNameChecksApplyWithoutMonitors()
     {
         var monitored = Parse("temporal Order: Paid must_be_preceded_by Approved matching id", "verify Check {}");
         Assert.Contains(StaticAnalyzer.Analyze(monitored), d => d.Code == "AORG031" && d.Message.Contains("duplicate verify"));
         var legacy = Parse("temporal Old: eventually true", "verify Check {}");
-        Assert.DoesNotContain(StaticAnalyzer.Analyze(legacy), d => d.Code == "AORG031");
+        Assert.Contains(StaticAnalyzer.Analyze(legacy), d => d is { Code: "AORG031", Location: not null } &&
+            d.Message.Contains("duplicate verify"));
     }
 }

@@ -1,9 +1,9 @@
 {
-  "bundleVersion": "1.0",
+  "bundleVersion": "1.1",
   "orgName": "MemoryCompartments",
   "orgVersion": "0.1.0",
   "contractSha256": "c4a34702ed238da66f8fcfc02d173913edd8692d3b8443b7c8e90bedb61ee579",
-  "lawSha256": "3d7a2c5072cb4129d98ea8e4720a1b21f09a28638da62ce5107d5365eb6816ae",
+  "lawSha256": "06fbda20503cc6a490eb90188098b30aabfeecbe8542c5ccd8feac17e906d7c7",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
@@ -12,13 +12,13 @@
     "propertiesProved": [
       "SuspectedExploitAlwaysCheckedBySecurity"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B09d54e3a27a72b70d3e4567333b626aaa50f3564\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.12\u002Bd274a3964aac155008d22fd6f41f625e7b323925\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "MemoryCompartments",
       "orgVersion": "0.1.0",
       "contractSha256": "c4a34702ed238da66f8fcfc02d173913edd8692d3b8443b7c8e90bedb61ee579",
-      "lawSha256": "3d7a2c5072cb4129d98ea8e4720a1b21f09a28638da62ce5107d5365eb6816ae",
+      "lawSha256": "06fbda20503cc6a490eb90188098b30aabfeecbe8542c5ccd8feac17e906d7c7",
       "irSha256": "dbd59903a7879dd990bf1f453df6e008ff50009a1f255b322e0bbb24dfe5d5da",
       "abstractionSha256": "ea2635364e4f728f59c7b108ac1705f7042f27509b01ba2e90db74b78cdf2f16",
       "tier": "strict_formal",
@@ -27,8 +27,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002B09d54e3a27a72b70d3e4567333b626aaa50f3564",
-        "assemblySha256": "cc9d5b4918b728bedff9f444b59936ca842fe10ce3ee5f667d2a2b4f572713e4"
+        "version": "0.1.0-preview.12\u002Bd274a3964aac155008d22fd6f41f625e7b323925",
+        "assemblySha256": "897daa3a278af5f27ba05aa86eaa3d495b5470bb25ff3c4522454c0e9e8565dc"
       },
       "bounds": [
         {
@@ -148,7 +148,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-19T19:31:56.6089643\u002B00:00",
+      "issuedAt": "2026-12-24T21:08:26.6530701\u002B00:00",
       "runtime": {
         "suite": "https://auto-org.dev/kernel-conformance/v1",
         "kernel": "aorg-step-kernel",
