@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 from html.parser import HTMLParser
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -77,7 +78,7 @@ def _read_page(url: str) -> tuple[str, str, str]:
         return resp.geturl(), ctype, raw
 
 
-def _page_error(url: str, exc: HTTPError | URLError | TimeoutError) -> str:
+def _page_error(url: str, exc: URLError | TimeoutError | IncompleteRead) -> str:
     error = {"url": url, "message": str(exc)}
     if isinstance(exc, HTTPError):
         exc.close()
@@ -91,7 +92,7 @@ def fetch_page(url: str) -> str:
         return f"UNSUPPORTED_URL_SCHEME: {url} (only http/https supported)"
     try:
         final_url, ctype, raw = _read_page(url)
-    except (URLError, TimeoutError) as exc:
+    except (URLError, TimeoutError, IncompleteRead) as exc:
         return _page_error(url, exc)
     if "html" in ctype or "<html" in raw[:500].lower():
         ext = _PageExtractor(final_url)
@@ -108,7 +109,7 @@ def list_links(url: str) -> str:
         return "[]"
     try:
         final_url, _, raw = _read_page(url)
-    except (URLError, TimeoutError) as exc:
+    except (URLError, TimeoutError, IncompleteRead) as exc:
         return _page_error(url, exc)
     parsed = urlparse(final_url)
     ext = _PageExtractor(final_url)

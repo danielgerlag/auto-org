@@ -1,3 +1,4 @@
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -37,6 +38,15 @@ class WebDocsTests(unittest.TestCase):
                 self.assertEqual((result["error"], result["status"], result["url"]), ("HTTP_ERROR", 404, url))
                 urlopen.side_effect = URLError("connection refused")
                 self.assertEqual(json.loads(tool(url))["error"], "NETWORK_ERROR")
+
+    def test_incomplete_response_is_not_treated_as_page_content(self):
+        response = Mock(headers={"Content-Type": "text/html"})
+        response.read.side_effect = IncompleteRead(b"<html>", 100)
+        with patch.object(studio_media, "urlopen") as urlopen:
+            urlopen.return_value.__enter__.return_value = response
+            for tool in (studio_media.fetch_page, studio_media.list_links):
+                with self.subTest(tool=tool.__name__):
+                    self.assertEqual(json.loads(tool("https://docs.example.org/"))["error"], "NETWORK_ERROR")
 
 
 class VoiceoverTests(unittest.TestCase):
