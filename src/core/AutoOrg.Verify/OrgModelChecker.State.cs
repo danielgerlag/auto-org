@@ -135,12 +135,13 @@ public static partial class OrgModelChecker
         public CorrTally Tally(int corr) => _tallies.GetValueOrDefault(corr);
 
         /// <summary>
-        /// Every request's spend that global invariants must hold for: each live tally, each one that ended on the step
-        /// into this state, and the zero tally of a request that hasn't spent anything.
+        /// Every request's spend that global properties must hold for: each live tally, each one that ended on the step
+        /// into this state, and a zero tally when nothing has spent yet or a live request hasn't spent anything.
         /// </summary>
         public IEnumerable<CorrTally> CorrelationTallies()
         {
-            yield return default;
+            if ((_tallies.IsEmpty && _finished.IsEmpty) || ReferencedCorrelations().Any(id => !_tallies.ContainsKey(id)))
+                yield return default;
             foreach (var t in _tallies.Values) yield return t;
             foreach (var t in _finished) yield return t;
         }

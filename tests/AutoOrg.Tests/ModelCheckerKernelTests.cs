@@ -887,6 +887,26 @@ public sealed class ModelCheckerKernelTests
     }
 
     [Fact]
+    public void GlobalSpendTemporal_HoldsOnceEveryRequestHasSpent()
+    {
+        var rep = VerifySource("""
+            org Spends version "1"
+              msg Go(id: Id)
+              irreversible tool Pay { pay(id: Id) -> Str cost_usd: 0.30 }
+              actor A[id: Id] {
+                state { paid: Bool = false }
+                on g: Go from Client { require !paid call Pay.pay(g.id) paid = true }
+              }
+              verify V {
+                bounds { Id: {"K1"} max_world_inputs_per_key: 1 }
+                input Client: Go -> A
+                temporal Spent: eventually correlation_cost > 0
+              }
+            """);
+        Assert.True(rep.Passed, rep.ViolatedProperty);
+    }
+
+    [Fact]
     public async Task Replay_IsInconclusiveWhenRequestsTogetherExceedOneRequestsStepCap()
     {
         var src = BudgetAcrossRequests.Replace("__BUDGET__", "", StringComparison.Ordinal)
