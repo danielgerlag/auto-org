@@ -102,18 +102,7 @@ def _origin_matches_host(origin: str, handler: BaseHTTPRequestHandler) -> bool:
         if same_port and (candidate.hostname or "").lower() == parsed.hostname.lower():
             return True
     return False
-    default_port = 443 if parsed.scheme == "https" else 80
-    for host in (handler.headers.get("Host"), (handler.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()):
-        if not host:
-            continue
-        candidate = urlsplit(f"{parsed.scheme}://{host}")
-        try:
-            same_port = (candidate.port or default_port) == (parsed.port or default_port)
-        except ValueError:
-            continue
-        if (candidate.hostname or "").lower() == parsed.hostname.lower() and same_port:
-            return False
-    return True
+
 
 
 def _place_vertical(items: list[Any], x: float, y_start: float, y_end: float) -> list[tuple[Any, float, float]]:
