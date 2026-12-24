@@ -35,7 +35,7 @@ public sealed class VisualizerAccessTests
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
-    private static async Task<(WebApplication App, OrgFabricEngine Engine, HttpClient Http)> StartAsync(bool allowAnonymousLoopback)
+    private static async Task<(WebApplication App, OrgFabricEngine Engine, HttpClient Http)> StartAsync(bool? allowAnonymousLoopback)
     {
         var spec = AorgParser.Parse(Spec);
         var bundle = OrgBundle.Build(spec, Spec, new ProofAttestation("dev_bfs", false, 0, 0, [], "test"));
@@ -43,8 +43,10 @@ public sealed class VisualizerAccessTests
         var broker = new InteractiveRoleTaskBroker();
         var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], broker);
         var port = GetFreePort();
-        var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
-            spec, Spec, "", null, null, engine, cfg, broker, [], port, AllowAnonymousLoopback: allowAnonymousLoopback));
+        var options = new VisualizerOptions(spec, Spec, "", null, null, engine, cfg, broker, [], port);
+        if (allowAnonymousLoopback is { } allow)
+            options = options with { AllowAnonymousLoopback = allow };
+        var app = AutoOrgVisualizerHost.BuildApp(options);
         await app.StartAsync();
         return (app, engine, new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(10) });
     }
@@ -79,7 +81,7 @@ public sealed class VisualizerAccessTests
     }
 
     [Fact]
-    public async Task MissingCallbacks_AllowDirectLoopbackButRejectProxiedOrRebound()
+    public async Task AnonymousLoopbackOptIn_AllowsDirectLoopbackButRejectsCrossSiteProxiedOrRebound()
     {
         var (app, engine, http) = await StartAsync(allowAnonymousLoopback: true);
         await using (app)
@@ -88,6 +90,11 @@ public sealed class VisualizerAccessTests
         {
             Assert.Equal(HttpStatusCode.OK, await SendAsync(http, HttpMethod.Get, "/api/telemetry"));
             Assert.Equal(HttpStatusCode.OK, await SendAsync(http, HttpMethod.Post, "/api/role-tasks/mode"));
+
+            void CrossSite(HttpRequestMessage r) => r.Headers.Add("Origin", "http://attacker.example");
+            Assert.Equal(HttpStatusCode.Unauthorized, await SendAsync(http, HttpMethod.Post, "/v1/sandboxes/a/t/snapshot", CrossSite));
+            Assert.Equal(HttpStatusCode.Unauthorized, await SendAsync(http, HttpMethod.Post, "/v1/sandboxes/lease/revoke-identity?agent=a&thread=t", CrossSite));
+            Assert.Equal(HttpStatusCode.Forbidden, await SendAsync(http, HttpMethod.Post, "/api/role-tasks/mode", CrossSite));
 
             void Proxied(HttpRequestMessage r) => r.Headers.Add("X-Forwarded-For", "203.0.113.9");
             void Rebound(HttpRequestMessage r) => r.Headers.Host = "attacker.example";
@@ -103,9 +110,9 @@ public sealed class VisualizerAccessTests
     }
 
     [Fact]
-    public async Task MissingCallbacks_WithoutAnonymousLoopback_DenyEveryRoute()
+    public async Task MissingCallbacks_ByDefault_DenyEveryRoute()
     {
-        var (app, engine, http) = await StartAsync(allowAnonymousLoopback: false);
+        var (app, engine, http) = await StartAsync(allowAnonymousLoopback: null);
         await using (app)
         await using (engine)
         using (http)

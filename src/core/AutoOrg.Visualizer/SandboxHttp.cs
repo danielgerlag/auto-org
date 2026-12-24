@@ -170,7 +170,9 @@ public static class SandboxHttp
     {
         var basePath = prefix.TrimEnd('/');
         var canRead = VisualizerAccess.OrLoopbackOnly(authorizeRead);
-        var canAdmin = VisualizerAccess.OrLoopbackOnly(authorizeAdmin);
+        var adminPolicy = VisualizerAccess.OrLoopbackOnly(authorizeAdmin);
+        // Sandbox mutations accept bodyless clients, so they are guarded by origin rather than content type.
+        bool canAdmin(HttpContext ctx) => !VisualizerAccess.IsCrossOriginBrowserRequest(ctx.Request) && adminPolicy(ctx);
 
         app.MapGet($"{basePath}/sandboxes", (HttpContext ctx, CancellationToken ct) =>
             !canRead(ctx) ? Task.FromResult(Unauthorized()) : HandleListAsync(getManager(), ctx, ct));
@@ -211,7 +213,9 @@ public static class SandboxHttp
         Func<HttpContext, bool>? authorizeAdmin)
     {
         var canRead = VisualizerAccess.OrLoopbackOnly(authorizeRead);
-        var canAdmin = VisualizerAccess.OrLoopbackOnly(authorizeAdmin);
+        var adminPolicy = VisualizerAccess.OrLoopbackOnly(authorizeAdmin);
+        // Sandbox mutations accept bodyless clients, so they are guarded by origin rather than content type.
+        bool canAdmin(HttpContext ctx) => !VisualizerAccess.IsCrossOriginBrowserRequest(ctx.Request) && adminPolicy(ctx);
         app.MapGet("/v1/orgs/{orgId}/sandboxes", async (string orgId, HttpContext ctx, CancellationToken ct) =>
             !canRead(ctx) ? Unauthorized() : await HandleListAsync(await resolveManager(orgId, ct).ConfigureAwait(false), ctx, ct).ConfigureAwait(false));
 

@@ -520,7 +520,7 @@ public sealed class CounterfactualComparerTests
 
             var port = GetFreePort();
             await using var app = AutoOrg.Visualizer.AutoOrgVisualizerHost.BuildApp(new AutoOrg.Visualizer.VisualizerOptions(
-                spec, source, "", null, null, engine, cfg, broker, [], port));
+                spec, source, "", null, null, engine, cfg, broker, [], port, AllowAnonymousLoopback: true));
             await app.StartAsync();
             using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
 

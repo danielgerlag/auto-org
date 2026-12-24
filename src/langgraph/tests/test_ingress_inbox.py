@@ -310,7 +310,7 @@ def test_http_server_and_visualizer_share_one_inbox_and_both_see_parked_gates(tm
     from autoorg_core.visualizer import AutoOrgVisualizerServer
     actors = '[actors]\nbackend = "sqlite"\npath = "data/actors.db"\n'
     with AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path, actors + INBOX_ON)) as engine:
-        with OrgHttpIngressServer(engine) as srv, AutoOrgVisualizerServer(engine, port=0) as viz:
+        with OrgHttpIngressServer(engine) as srv, AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as viz:
             assert viz.inbox is srv.inbox
             events = []
             viz.broadcast = lambda event_type, payload: events.append(event_type)

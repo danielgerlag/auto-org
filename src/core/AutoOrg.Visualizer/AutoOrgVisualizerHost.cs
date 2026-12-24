@@ -37,7 +37,7 @@ public sealed record VisualizerOptions(
     IngressInbox? Inbox = null,
     Func<HttpContext, bool>? AuthorizeAdmin = null,
     object? InductionCounterexample = null,
-    bool AllowAnonymousLoopback = true);
+    bool AllowAnonymousLoopback = false);
 
 public static class AutoOrgVisualizerHost
 {
@@ -121,9 +121,9 @@ public static class AutoOrgVisualizerHost
     }
 
     /// <summary>
-    /// The anonymous policy used when an authorization callback is omitted: direct loopback requests only
-    /// (see <see cref="VisualizerAccess.IsDirectLoopbackRequest"/>), or nothing when
-    /// <see cref="VisualizerOptions.AllowAnonymousLoopback"/> is false.
+    /// The anonymous policy used when an authorization callback is omitted: deny, unless the host opts in with
+    /// <see cref="VisualizerOptions.AllowAnonymousLoopback"/> for local development, which then allows direct
+    /// loopback requests only (see <see cref="VisualizerAccess.IsDirectLoopbackRequest"/>).
     /// </summary>
     private static Func<HttpContext, bool> AnonymousAccess(VisualizerOptions options) =>
         options.AllowAnonymousLoopback ? VisualizerAccess.IsDirectLoopbackRequest : _ => false;
@@ -453,32 +453,9 @@ public static class AutoOrgVisualizerHost
         if (!request.HasJsonContentType())
             return Results.Json(new { ok = false, error = "Content-Type must be application/json." }, statusCode: 415);
 
-        var fetchSite = request.Headers["Sec-Fetch-Site"].ToString();
-        if (fetchSite.Length > 0
-            && !fetchSite.Equals("same-origin", StringComparison.OrdinalIgnoreCase)
-            && !fetchSite.Equals("none", StringComparison.OrdinalIgnoreCase))
-            return Results.Json(new { ok = false, error = "Cross-origin requests are not allowed." }, statusCode: 403);
-
-        var origin = request.Headers.Origin.ToString();
-        if (origin.Length > 0 && !IsSameOrigin(origin, request))
-            return Results.Json(new { ok = false, error = "Cross-origin requests are not allowed." }, statusCode: 403);
-        return null;
-    }
-
-    private static bool IsSameOrigin(string origin, HttpRequest request)
-    {
-        if (!Uri.TryCreate(origin, UriKind.Absolute, out var originUri) || originUri.Scheme is not ("http" or "https"))
-            return false;
-        var forwardedHost = request.Headers["X-Forwarded-Host"].ToString().Split(',')[0].Trim();
-        foreach (var host in new[] { request.Host.Value, forwardedHost })
-        {
-            if (string.IsNullOrEmpty(host)
-                || !Uri.TryCreate($"{originUri.Scheme}://{host}", UriKind.Absolute, out var hostUri))
-                continue;
-            if (string.Equals(hostUri.Host, originUri.Host, StringComparison.OrdinalIgnoreCase) && hostUri.Port == originUri.Port)
-                return true;
-        }
-        return false;
+        return VisualizerAccess.IsCrossOriginBrowserRequest(request)
+            ? Results.Json(new { ok = false, error = "Cross-origin requests are not allowed." }, statusCode: 403)
+            : null;
     }
 
     private sealed record DispatchRoute(string ExternalSender, string TargetActor, string MsgType);

@@ -40,6 +40,37 @@ public static class VisualizerAccess
         return IPAddress.TryParse(value, out var address) && IPAddress.IsLoopback(address);
     }
 
+    /// <summary>
+    /// True when a browser's <c>Sec-Fetch-Site</c> or <c>Origin</c> header shows the request came from another site.
+    /// Requests without either header (curl, SDK clients) are not browser cross-origin requests.
+    /// </summary>
+    public static bool IsCrossOriginBrowserRequest(HttpRequest request)
+    {
+        var fetchSite = request.Headers["Sec-Fetch-Site"].ToString();
+        if (fetchSite.Length > 0
+            && !fetchSite.Equals("same-origin", StringComparison.OrdinalIgnoreCase)
+            && !fetchSite.Equals("none", StringComparison.OrdinalIgnoreCase))
+            return true;
+        var origin = request.Headers.Origin.ToString();
+        return origin.Length > 0 && !IsSameOrigin(origin, request);
+    }
+
+    private static bool IsSameOrigin(string origin, HttpRequest request)
+    {
+        if (!Uri.TryCreate(origin, UriKind.Absolute, out var originUri) || originUri.Scheme is not ("http" or "https"))
+            return false;
+        var forwardedHost = request.Headers["X-Forwarded-Host"].ToString().Split(',')[0].Trim();
+        foreach (var host in new[] { request.Host.Value, forwardedHost })
+        {
+            if (string.IsNullOrEmpty(host)
+                || !Uri.TryCreate($"{originUri.Scheme}://{host}", UriKind.Absolute, out var hostUri))
+                continue;
+            if (string.Equals(hostUri.Host, originUri.Host, StringComparison.OrdinalIgnoreCase) && hostUri.Port == originUri.Port)
+                return true;
+        }
+        return false;
+    }
+
     /// <summary>Returns <paramref name="authorize"/>, or the loopback-only default when it is null.</summary>
     public static Func<HttpContext, bool> OrLoopbackOnly(Func<HttpContext, bool>? authorize) =>
         authorize ?? IsDirectLoopbackRequest;
