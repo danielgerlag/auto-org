@@ -56,8 +56,8 @@ domain Fulfillment from "./domains/fulfillment.aorg" {
 
 - **Boundary checks (`AORG023` and `AORG024`).** Every `assume` clause must be discharged by a peer domain's `guarantee`. Domains cannot export `Restricted` memory across boundaries.
 - **Assume-guarantee verification (`CompositionalVerifier`).** `aorg verify` and `aorg build` check each domain in isolation and print per-domain results (`[DOMAIN]` and `[COMP]`) before the whole-org model check. In a domain model:
-  - every message that an actor or agent outside the domain routes to a member arrives as a free stimulus (a stub), whether or not it is listed in `imports`. A cross-domain route missing from `imports` prints a `[WARN]`;
-  - stubbed payloads are restricted by the domain's predicate `assume` clauses that a peer exporter guarantees, unless a member of the domain also emits that message;
+  - every message that an actor or agent outside the domain routes to a member arrives as a free stimulus (a stub), one per sender, message and target, whether or not it is listed in `imports`. A cross-domain route missing from `imports` prints a `[WARN]`;
+  - payloads from peer stubs (not declared `verify` inputs) are restricted by the domain's predicate `assume` clauses that a peer exporter guarantees, unless a member of the domain also emits that message. The domain check does not prove that the guarantee entails the assumption, so a domain that passes under such an assumption makes the composition **inconclusive**;
   - messages addressed to actors or agents outside the domain are dropped, so they never fill mailboxes or count toward `max_mailboxes`;
   - actors and agents in no domain are checked together as `__unassigned__`, with the same stubs.
 

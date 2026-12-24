@@ -178,7 +178,7 @@ public static class CompositionalVerifier
         int totalWorstCaseAgentSteps = 0;
         var routes = EmitRoutes(spec);
 
-        void Record(string name, VerificationReport rep)
+        void Record(string name, VerificationReport rep, IReadOnlyList<string> assumed)
         {
             totalWorstCaseCostUsd = Math.Round(totalWorstCaseCostUsd + rep.MaxObservedCostUsd, 6);
             totalWorstCaseTokens += rep.MaxObservedTokens;
@@ -187,6 +187,10 @@ public static class CompositionalVerifier
             domainReports.Add(result);
             if (!result.Passed)
                 inconclusive.Add($"domain {name} failed {result.ViolatedProperty ?? result.FailureKind ?? "verification"}");
+            else if (assumed.Count > 0)
+                // Neither this check nor the static checks prove a peer guarantee entails these assumptions, so a pass
+                // under them is not a proof: only the whole-org check may decide.
+                inconclusive.Add($"domain {name} passed only under unproven assumption(s) {string.Join(", ", assumed)}");
         }
 
         foreach (var dom in spec.Domains)
@@ -202,8 +206,8 @@ public static class CompositionalVerifier
             var localTemps = verify.Temporals
                 .Where(t => t.TargetCollection == "__global__" || domActorSet.Contains(t.TargetCollection))
                 .ToList();
-            var (domSpec, domVerify) = Project(spec, verify, routes, dom.Name, domActorSet, domAgentSet, dom, localInvs, localTemps, warnings);
-            Record(dom.Name, OrgModelChecker.Verify(domSpec, domVerify, maxStatesPerDomain));
+            var (domSpec, domVerify, domAssumed) = Project(spec, verify, routes, dom.Name, domActorSet, domAgentSet, dom, localInvs, localTemps, warnings);
+            Record(dom.Name, OrgModelChecker.Verify(domSpec, domVerify, maxStatesPerDomain), domAssumed);
         }
 
         // 3. Residual check for any actors/agents NOT assigned to any domain (never silently skip invariants!)
@@ -213,9 +217,9 @@ public static class CompositionalVerifier
         {
             var uaInvs = verify.Invariants.Where(inv => uaSet.Contains(inv.TargetCollection)).ToList();
             var uaTemps = verify.Temporals.Where(t => uaSet.Contains(t.TargetCollection)).ToList();
-            var (uaSpec, uaVerify) = Project(spec, verify, routes, "__unassigned__", uaSet, uagSet, null, uaInvs, uaTemps, warnings);
+            var (uaSpec, uaVerify, uaAssumed) = Project(spec, verify, routes, "__unassigned__", uaSet, uagSet, null, uaInvs, uaTemps, warnings);
             if (uaInvs.Count > 0 || uaTemps.Count > 0 || uaVerify.ExternalEmits.Count > 0)
-                Record("__unassigned__", OrgModelChecker.Verify(uaSpec, uaVerify, maxStatesPerDomain));
+                Record("__unassigned__", OrgModelChecker.Verify(uaSpec, uaVerify, maxStatesPerDomain), uaAssumed);
         }
 
         // 4. Cross-domain global budgets: each domain may reach its own maximum on a different path, so a summed bound
@@ -282,9 +286,11 @@ public static class CompositionalVerifier
     /// <summary>
     /// Projects the org onto one domain: keeps only its actors and agents, drops messages addressed to members outside it
     /// (they would never be delivered and would only fill mailboxes), stubs every message that an outside member actually
-    /// routes to a local member, and restricts stubbed payloads by the domain's discharged predicate assumptions.
+    /// routes to a local member (one stub per sender, message and target), and restricts peer-stub payloads by the domain's
+    /// predicate assumptions. Returns the assumptions that restricted a handler: composition does not prove them, so a
+    /// domain that passes under them only proves the projection, not the org.
     /// </summary>
-    private static (OrgSpec Spec, VerifyDecl Verify) Project(
+    private static (OrgSpec Spec, VerifyDecl Verify, IReadOnlyList<string> Assumed) Project(
         OrgSpec spec, VerifyDecl verify, List<EmitRoute> routes, string name,
         HashSet<string> actorSet, HashSet<string> agentSet, DomainDecl? dom,
         List<NamedAssertion> invariants, List<NamedAssertion> temporals, List<string> warnings)
@@ -304,14 +310,7 @@ public static class CompositionalVerifier
 
         var actors = spec.Actors.Where(a => actorSet.Contains(a.Name)).Select(a => a with
         {
-            Handlers = a.Handlers.Select(h =>
-            {
-                var body = DropOutside(h.Body, outside);
-                if (h.HandlerKind == "message")
-                    foreach (var c in filters.Where(c => c.MsgType == h.MsgType))
-                        body = [new IfStmt(Rename(c.Predicate, c.QuantifierVar, h.ParamName), body, [])];
-                return h with { Body = body };
-            }).ToList()
+            Handlers = a.Handlers.Select(h => h with { Body = DropOutside(h.Body, outside) }).ToList()
         }).ToList();
         var agents = spec.Agents.Where(a => agentSet.Contains(a.Name)).Select(a => a with
         {
@@ -321,11 +320,16 @@ public static class CompositionalVerifier
             }).ToList()
         }).ToList();
 
-        var emits = verify.ExternalEmits.Where(e => actorSet.Contains(e.TargetActor) || agentSet.Contains(e.TargetActor)).ToList();
+        var worldInputs = verify.ExternalEmits.Where(e => actorSet.Contains(e.TargetActor) || agentSet.Contains(e.TargetActor)).ToList();
+        var emits = worldInputs.ToList();
+        var peerStubs = new List<ExternalEmitSpec>();
         void Stub(string source, string msg, string target)
         {
-            if (!emits.Any(e => e.MsgType == msg && e.TargetActor == target))
-                emits.Add(new ExternalEmitSpec(source, msg, target));
+            // Handler selection depends on the sender, so a stub is distinct per sender, message and target.
+            if (emits.Any(e => e.ExternalName == source && e.MsgType == msg && e.TargetActor == target)) return;
+            var stub = new ExternalEmitSpec(source, msg, target);
+            emits.Add(stub);
+            peerStubs.Add(stub);
         }
 
         // Declared imports keep their historical stubs, even without a matching emit route.
@@ -358,10 +362,45 @@ public static class CompositionalVerifier
             }
         }
 
-        var domVerify = new VerifyDecl($"{verify.Name}_{name}", verify.Bounds, emits, invariants, temporals);
-        return (spec with { Actors = actors, Agents = agents, Verifications = [domVerify] }, domVerify);
-    }
+        // Assumptions constrain only peer-origin deliveries: a handler is split so that peer senders get the guarded body
+        // and declared world inputs (or a peer sender that is also a world sender) keep the unconstrained one.
+        var assumed = new List<string>();
+        if (filters.Count > 0)
+        {
+            for (int ai = 0; ai < actors.Count; ai++)
+            {
+                var act = actors[ai];
+                var handlers = new List<ActorHandler>();
+                foreach (var h in act.Handlers)
+                {
+                    var guards = h.HandlerKind == "message" ? filters.Where(c => c.MsgType == h.MsgType).ToList() : [];
+                    var peerSenders = guards.Count == 0 ? [] : peerStubs
+                        .Where(s => s.TargetActor == act.Name && s.MsgType == h.MsgType
+                            && (h.AllowedSources.Contains(s.ExternalName) || h.AllowedSources.Contains("*"))
+                            && !worldInputs.Any(w => w.TargetActor == act.Name && w.MsgType == h.MsgType && w.ExternalName == s.ExternalName))
+                        .Select(s => s.ExternalName).Distinct(StringComparer.Ordinal).ToList();
+                    if (peerSenders.Count == 0)
+                    {
+                        handlers.Add(h);
+                        continue;
+                    }
+                    var body = h.Body;
+                    foreach (var c in guards)
+                    {
+                        body = [new IfStmt(Rename(c.Predicate, c.QuantifierVar, h.ParamName), body, [])];
+                        if (!assumed.Contains(c.Name)) assumed.Add(c.Name);
+                    }
+                    handlers.Add(h with { AllowedSources = peerSenders, Body = body });
+                    var rest = h.AllowedSources.Where(s => !peerSenders.Contains(s)).ToList();
+                    if (rest.Count > 0) handlers.Add(h with { AllowedSources = rest });
+                }
+                actors[ai] = act with { Handlers = handlers };
+            }
+        }
 
+        var domVerify = new VerifyDecl($"{verify.Name}_{name}", verify.Bounds, emits, invariants, temporals);
+        return (spec with { Actors = actors, Agents = agents, Verifications = [domVerify] }, domVerify, assumed);
+    }
     private static IReadOnlyList<ActorStmt> DropOutside(IReadOnlyList<ActorStmt> stmts, HashSet<string> outside)
     {
         var result = new List<ActorStmt>(stmts.Count);

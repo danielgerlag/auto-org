@@ -1146,7 +1146,10 @@ public sealed class FormalProofSoundnessTests
     public void DomainComposition_FiltersAssumedPayloads_DropsOutsideMessages_AndStubsEmitRoutes()
     {
         var assumed = AorgParser.Parse(CorrectDomainSpecs["PredicateAssume"]);
-        Assert.True(CompositionalVerifier.Verify(assumed, assumed.Verifications[0]).Passed);
+        var assumedReport = CompositionalVerifier.Verify(assumed, assumed.Verifications[0]);
+        Assert.True(assumedReport.Inconclusive, assumedReport.FailureSummary);
+        Assert.All(assumedReport.Domains, d => Assert.True(d.Passed));
+        Assert.Contains(assumedReport.InconclusiveReasons, r => r.Contains("PosIn", StringComparison.Ordinal));
 
         var outside = AorgParser.Parse(CorrectDomainSpecs["OutsideMailbox"]);
         Assert.True(CompositionalVerifier.Verify(outside, outside.Verifications[0]).Passed);
@@ -1183,6 +1186,85 @@ public sealed class FormalProofSoundnessTests
         Assert.Equal(1, build);
     }
 
+    private const string ShipDomains = """
+        domain D1 {
+          exports: [Approved]
+          actors: [Intake, Audit]
+          guarantee Pos: forall m in Approved: m.amount >= 0
+        }
+        domain D2 {
+          imports: [Approved]
+          actors: [Ship]
+          assume PosIn: forall m in Approved: m.amount > 0
+        }
+        """;
+
+    private static OrgSpec ShipOrg(string shipHandlers, string auditEmit, string inputs, string intakeOp = ">") => AorgParser.Parse($$"""
+        org Ship1 version "1.0"
+        msg Order(id: Id, amount: Int)
+        msg Approved(id: Id, amount: Int)
+        actor Intake[id: Id] {
+          state { done: Bool = false }
+          on o: Order from Customer {
+            require !done && o.amount {{intakeOp}} 0
+            done = true
+            emit Approved(id, o.amount) -> Ship
+          }
+        }
+        actor Audit[id: Id] {
+          state { done: Bool = false }
+          on o: Order from Auditor { require !done done = true {{auditEmit}} }
+        }
+        actor Ship[id: Id] {
+          state { shipped: Int = 1 }
+          {{shipHandlers}}
+        }
+        {{ShipDomains}}
+        verify V {
+          input Customer: Order -> Intake
+          input Auditor: Order -> Audit
+          {{inputs}}
+          invariant ShippedPos: forall s in Ship: s.shipped > 0
+        }
+        """);
+
+    [Fact]
+    public void DomainComposition_UnprovenAssumption_IsNeverAPass()
+    {
+        // Peer guarantees `amount >= 0` but the consumer assumes `amount > 0`: a zero payload breaks the whole org.
+        var spec = ShipOrg("on a: Approved from Intake { shipped = a.amount }", "", "", intakeOp: ">=");
+        Assert.False(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        var comp = CompositionalVerifier.Verify(spec, spec.Verifications[0]);
+        Assert.False(comp.Passed);
+        Assert.True(comp.Inconclusive, comp.FailureSummary);
+        Assert.False(SymbolicBackends.RunZ3Symbolic(spec, spec.Verifications[0]).Passed);
+    }
+
+    [Fact]
+    public void DomainComposition_AssumptionsDoNotFilterDeclaredWorldInputs()
+    {
+        // Only Intake's deliveries are covered by the peer guarantee; the client's negative payloads must still arrive.
+        var spec = ShipOrg("on a: Approved from Intake | Client { shipped = a.amount }", "", "input Client: Approved -> Ship");
+        Assert.False(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        var comp = CompositionalVerifier.Verify(spec, spec.Verifications[0]);
+        Assert.False(comp.Passed);
+        Assert.Contains(comp.Domains, d => d.DomainName == "D2" && !d.Passed && d.ViolatedProperty == "ShippedPos");
+        Assert.False(SymbolicBackends.RunZ3Symbolic(spec, spec.Verifications[0]).Passed);
+    }
+
+    [Theory]
+    [InlineData("on a: Approved from Intake { shipped = 1 }", "")]
+    [InlineData("on a: Approved from Client { shipped = 1 }", "input Client: Approved -> Ship")]
+    public void DomainComposition_StubsEverySenderOfAMessage(string firstHandler, string inputs)
+    {
+        // Audit's Approved selects a different handler than Intake's (or the client's), so it needs its own stub.
+        var spec = ShipOrg(firstHandler + "\n  on a: Approved from Audit { shipped = 0 }", "emit Approved(id, 1) -> Ship", inputs);
+        Assert.False(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        var comp = CompositionalVerifier.Verify(spec, spec.Verifications[0]);
+        Assert.False(comp.Passed);
+        Assert.Contains(comp.Domains, d => d.DomainName == "D2" && !d.Passed && d.ViolatedProperty == "ShippedPos");
+        Assert.False(SymbolicBackends.RunZ3Symbolic(spec, spec.Verifications[0]).Passed);
+    }
     // ---- Tier 0: fail closed (auto-derived domains, judge dataflow + status, agent model, coverage/vacuity) ----
 
     private const string ExpenseGateTemplate = """
