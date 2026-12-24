@@ -40,6 +40,19 @@ class WebDocsTests(unittest.TestCase):
 
 
 class VoiceoverTests(unittest.TestCase):
+    def test_foundry_voice_does_not_leak_into_say_fallback(self):
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.dict(os.environ, {"MACOS_SAY_VOICE": "Samantha"}), \
+             patch.object(studio_media, "_load_tts_config", return_value={"backend": "foundry", "endpoint": ""}), \
+             patch.object(studio_media.shutil, "which", return_value="/usr/bin/say"), \
+             patch.object(studio_media, "_run", side_effect=[(0, "", ""), (0, "", ""), (0, "2.0", "")]) as run:
+            result = studio_media.render_voiceover(
+                Path(directory), "scene_1", "Five words take two seconds",
+                backend_override="foundry", voice_override="coral",
+            )
+        self.assertEqual((result["backend"], result["voice"]), ("macos_say", "Samantha"))
+        self.assertEqual(run.call_args_list[0].args[0][:3], ["say", "-v", "Samantha"])
+
     def test_project_can_select_silence_when_foundry_is_configured(self):
         config = {"backend": "foundry", "endpoint": "https://tts.example.org"}
         with tempfile.TemporaryDirectory() as directory, \

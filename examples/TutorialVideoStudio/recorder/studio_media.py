@@ -202,6 +202,7 @@ def render_voiceover(
     backend = str(backend_override or tts["backend"]).strip().lower()
     endpoint = str(tts.get("endpoint", "")).strip()
     voice = voice_override or str(tts.get("voice", "nova"))
+    say_voice = (voice_override if backend == "macos_say" else None) or os.environ.get("MACOS_SAY_VOICE", "Samantha")
     if backend not in ("foundry", "macos_say", "silence"):
         raise ValueError(f"Unsupported TTS backend: {backend!r}")
     if backend == "macos_say" or (backend == "foundry" and not endpoint):
@@ -234,7 +235,7 @@ def render_voiceover(
                 narration.write_text(text, encoding="utf-8")
                 if backend == "macos_say":
                     audio = scratch / "voice.aiff"
-                    voice = voice_override or os.environ.get("MACOS_SAY_VOICE", "Samantha")
+                    voice = say_voice
                     rate = os.environ.get("MACOS_SAY_RATE", "182")
                     cmd = ["say", "-v", voice, "-r", rate, "-o", str(audio), "-f", str(narration)]
                 else:
@@ -527,6 +528,8 @@ def main() -> None:
     p_vo.add_argument("--work-dir", required=True)
     p_vo.add_argument("--scene-id", required=True)
     p_vo.add_argument("--text-file", required=True)
+    p_vo.add_argument("--tts-backend")
+    p_vo.add_argument("--tts-voice")
 
     p_dg = sub.add_parser("record-diagram")
     p_dg.add_argument("--work-dir", required=True)
@@ -575,7 +578,10 @@ def main() -> None:
 
     wdir = Path(args.work_dir)
     if args.cmd == "render-voiceover":
-        res = render_voiceover(wdir, args.scene_id, Path(args.text_file).read_text(encoding="utf-8"))
+        res = render_voiceover(
+            wdir, args.scene_id, Path(args.text_file).read_text(encoding="utf-8"),
+            backend_override=args.tts_backend, voice_override=args.tts_voice,
+        )
     elif args.cmd == "record-diagram":
         res = record_animated_diagram(wdir, args.scene_id, Path(args.html_file).read_text(encoding="utf-8"), args.duration, args.caption)
     elif args.cmd == "record-screen":
