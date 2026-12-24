@@ -74,9 +74,30 @@ def is_cross_origin_browser_request(handler: BaseHTTPRequestHandler) -> bool:
     origin = (handler.headers.get("Origin") or "").strip()
     if not origin:
         return False
+    try:
+        return not _origin_matches_host(origin, handler)
+    except ValueError:
+        # A malformed Origin or Host cannot prove a same-origin request.
+        return True
+
+
+def _origin_matches_host(origin: str, handler: BaseHTTPRequestHandler) -> bool:
     parsed = urlsplit(origin)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
-        return True
+        return False
+    default_port = 443 if parsed.scheme == "https" else 80
+    origin_port = parsed.port or default_port
+    for host in (handler.headers.get("Host"), (handler.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()):
+        if not host:
+            continue
+        try:
+            candidate = urlsplit(f"{parsed.scheme}://{host}")
+            same_port = (candidate.port or default_port) == origin_port
+        except ValueError:
+            continue
+        if same_port and (candidate.hostname or "").lower() == parsed.hostname.lower():
+            return True
+    return False
     default_port = 443 if parsed.scheme == "https" else 80
     for host in (handler.headers.get("Host"), (handler.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()):
         if not host:

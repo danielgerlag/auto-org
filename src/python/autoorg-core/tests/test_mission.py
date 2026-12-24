@@ -210,6 +210,8 @@ def test_anonymous_loopback_opt_in_allows_only_direct_same_origin_loopback():
             assert _status(server.base_url + route, method, b"{}", cross_site) == 403, route
             assert _status(server.base_url + route, method, b"{}", {"Sec-Fetch-Site": "cross-site"}) == 403, route
         mode = server.base_url + "/api/role-tasks/mode"
+        for origin in ("http://[::1", "http://127.0.0.1:99999", "not a url"):
+            assert _status(mode, "POST", b"{}", {"Origin": origin}) == 403, origin
         assert _status(mode, "POST", b'{"interactive": true}', {"Content-Type": "text/plain"}) == 415
         assert _status(mode, "POST", b'{"interactive": true}', {"Origin": server.base_url}) == 200
 
