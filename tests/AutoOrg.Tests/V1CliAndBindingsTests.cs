@@ -8,6 +8,38 @@ namespace AutoOrg.Tests;
 
 public class V1CliAndBindingsTests
 {
+    [Theory]
+    [InlineData("verify-bundle", "--require-tlogs", "Did you mean '--require-tlog'?")]
+    [InlineData("verify-bundle", "--require-check", "Did you mean '--require-checked'?")]
+    [InlineData("verify-bundle", "--min-verifier-versn", "Did you mean '--min-verifier-version'?")]
+    [InlineData("verify-bundle", "--min-verifier-version", "--min-verifier-version requires a value.")]
+    [InlineData("verify", "--backend=induction", "Use '--backend <value>' instead.")]
+    [InlineData("init", "--targt", "Did you mean '--target'?")]
+    public async Task Cli_Rejects_Bad_Options_Before_Command_Execution(string command, string option, string expectedError)
+    {
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        var path = Path.Combine(Path.GetTempPath(), $"aorg-unused-{Guid.NewGuid():N}");
+        var exit = await AorgCliRunner.RunAsync([command, path, option], stdout, stderr);
+        Assert.Equal(1, exit);
+        Assert.Contains(expectedError, stderr.ToString());
+        Assert.Empty(stdout.ToString());
+        Assert.False(Directory.Exists(path));
+    }
+
+    [Theory]
+    [InlineData("confirmed")]
+    [InlineData("review")]
+    public async Task Diff_Requires_Impact_When_FailOn_Is_Specified(string gate)
+    {
+        var stdout = new StringWriter();
+        var stderr = new StringWriter();
+        var exit = await AorgCliRunner.RunAsync(["diff", "old.aorg", "new.aorg", "--fail-on", gate], stdout, stderr);
+        Assert.Equal(1, exit);
+        Assert.Contains("--fail-on requires --impact.", stderr.ToString());
+        Assert.Empty(stdout.ToString());
+    }
+
     [Fact]
     public void BindingsLoader_ParsesToml_AndRejectsOutOfBoundsTunableOverride()
     {

@@ -197,7 +197,7 @@ A passing proof only means something if the properties would fail for a wrong im
 ```bash
 aorg mutate examples/SimpleSupportDesk/desk.aorg
 aorg mutate examples/SimpleSupportDesk/desk.aorg --operators change-tool-argument,duplicate-tool-call --json
-aorg mutate my-org.aorg --operators drop-require,drop-request-approval --json
+aorg mutate my-org.aorg --operators drop-require,drop-assign-role-task --json
 aorg verify my-org.aorg --mutate --allow-survivors   # tolerate survivors, not incomplete checks
 ```
 
@@ -206,10 +206,10 @@ aorg verify my-org.aorg --mutate --allow-survivors   # tolerate survivors, not i
 | Operator | Mutation |
 | :--- | :--- |
 | `drop-require`, `drop-stash-until` | Remove a guard. |
-| `drop-request-approval`, `drop-emit`, `drop-escalate`, `drop-assign` | Remove a governance or effect statement. |
+| `drop-assign-role-task`, `drop-emit`, `drop-escalate`, `drop-assign` | Remove a governance or effect statement. |
 | `change-tool-argument` | Replace one argument of an `irreversible` call using its declared parameter type. Tries numeric upper bounds from the source field, parameter or type, small constants, alternate strings/IDs/hashes, booleans and declared enum values. |
 | `duplicate-tool-call` | Queue the same irreversible call twice in one turn. Each call gets its own outbox idempotency key. |
-| `drop-approval-requirement` | Remove one role from a multi-role request or `Set<Role>` decision result, or bypass an `in`/`subset_of` check against a declared role set. Use `drop-request-approval` to remove a whole request. |
+| `drop-approval-requirement` | Remove one role from a multi-role request or `Set<Role>` decision result, or bypass an `in`/`subset_of` check against a declared role set. Use `drop-assign-role-task` to remove a whole request. |
 | `change-approval-payload` | Change the `on_hash` value without changing the requested roles. |
 | `stale-revision` | Bypass a freshness comparison between an incoming field and stored value (`==` becomes true, `!=` false). Matches integer pairs and hashes compared with hashes or strings, not field names. Inspect the site to confirm it represents a revision. |
 | `change-recipient` | Redirect one `emit` target to a compatible actor (message, sender and key), a receiving agent, or `External`, without duplicating targets. |

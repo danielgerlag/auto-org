@@ -7,7 +7,7 @@ public static class ImpactStatus
 {
     /// <summary>A concrete model-checker trace shows the candidate doing something a baseline guarantee forbade.</summary>
     public const string Confirmed = "confirmed";
-    /// <summary>A structural change that widens what can happen, without a confirming trace.</summary>
+    /// <summary>A structural change that could affect behavior or proof coverage, without a confirming trace.</summary>
     public const string Potential = "potential";
     /// <summary>The baseline guarantee still holds on the candidate, but only within the baseline's finite bounds.</summary>
     public const string Bounded = "bounded";
@@ -61,7 +61,7 @@ public sealed record GuaranteeImpact(
 
 /// <summary>A structural change (permission, approval gate, routing, proof scope or coverage) between two versions.</summary>
 public sealed record ImpactFinding(
-    string Category, // permission | approval-gate | routing | proof-scope | coverage | comparison
+    string Category, // permission | approval-gate | effect-guard | routing | proof-scope | coverage | comparison | replay
     string Status,
     string Title,
     string Detail,
@@ -152,7 +152,7 @@ public static class PolicyImpactAnalyzer
                     "The candidate no longer declares this verify block; its guarantees are re-checked below from the baseline.",
                     loc.Baseline(bv)));
             else
-                findings.AddRange(CompareScope(bv, cv, loc));
+                findings.AddRange(CompareScope(candidate, bv, cv, loc));
 
             var scenario = SharedDomain(baseline, candidate, bv);
             var onBaseline = CheckAll(baseline, scenario, options.MaxStates);
@@ -169,6 +169,7 @@ public static class PolicyImpactAnalyzer
 
         findings.AddRange(ComparePermissions(baseline, candidate, loc));
         findings.AddRange(CompareApprovalGates(baseline, candidate, loc));
+        findings.AddRange(CompareEffectGuards(baseline, candidate, loc));
         findings.AddRange(CompareRouting(baseline, candidate, loc));
         findings.AddRange(CompareCoverage(baseline, candidate, options.MaxStates, loc));
 
@@ -185,6 +186,13 @@ public static class PolicyImpactAnalyzer
                 findings.Add(new("replay", ImpactStatus.Unsupported, "Historical comparison is partial",
                     "The trace is truncated or some requests cannot be fully replayed."));
         }
+
+        if (upgrade.Classification != "NO_SEMANTIC_CHANGE" &&
+            !findings.Any(f => f.Status == ImpactStatus.Potential) &&
+            !guarantees.Any(g => g.Status is ImpactStatus.Confirmed or ImpactStatus.Potential) &&
+            OrgBundle.ComputeHashes(baseline).LawSha256 != OrgBundle.ComputeHashes(candidate).LawSha256)
+            findings.Add(new("comparison", ImpactStatus.Potential, "Executable law changed",
+                "The law hash changed, but the bounded checks and structural comparisons did not identify its impact."));
 
         if (guarantees.Any(g => g.Kind is "conservation" or "key_relation"))
             limitations.Add("Conservation and same-key relational claims need induction (`aorg prove`); --impact lists them but does not re-check them.");
@@ -317,8 +325,8 @@ public static class PolicyImpactAnalyzer
                 if (rep.Coverage is { } cov) foreach (var name in VacuousClaims(cov)) outcome.Vacuous.Add(name);
                 break;
             }
-            var violated = ViolatedClaim(current, rep);
-            if (violated is null || !remaining.Any(c => (c.Kind, c.Name) == violated.Value))
+            var failed = FailedClaim(current, rep);
+            if (failed is null || !remaining.Any(c => (c.Kind, c.Name) == failed.Value))
             {
                 var reason = rep.FailureKind switch
                 {
@@ -334,26 +342,40 @@ public static class PolicyImpactAnalyzer
                 }
                 break;
             }
-            outcome.Results[violated.Value] = Violated;
-            outcome.Violations[violated.Value] = (rep, current);
-            drop.Add(violated.Value);
-            remaining.RemoveAll(c => (c.Kind, c.Name) == violated.Value);
+            if (rep.FailureKind == "TemporalEvaluation")
+            {
+                outcome.Results[failed.Value] = NotChecked;
+                outcome.Reasons[failed.Value] = $"TemporalEvaluation: {rep.ViolatedProperty}";
+            }
+            else
+            {
+                outcome.Results[failed.Value] = Violated;
+                outcome.Violations[failed.Value] = (rep, current);
+            }
+            drop.Add(failed.Value);
+            remaining.RemoveAll(c => (c.Kind, c.Name) == failed.Value);
         }
         return outcome;
     }
 
-    private static (string Kind, string Name)? ViolatedClaim(VerifyDecl v, VerificationReport rep)
+    private static (string Kind, string Name)? FailedClaim(VerifyDecl v, VerificationReport rep)
     {
+        if (rep.MonitorViolation is { } monitor)
+            return rep.FailureKind switch
+            {
+                "TemporalPrecedence" => ("precedence", monitor.Property),
+                "TemporalDeadline" or "TemporalLiveness" => ("response", monitor.Property),
+                "TemporalEvaluation" when v.Responses?.Any(r => r.Name == monitor.Property) == true => ("response", monitor.Property),
+                "TemporalEvaluation" => ("precedence", monitor.Property),
+                _ => null
+            };
+
         switch (rep.FailureKind)
         {
             case "SafetyInvariant":
                 return Pick("invariant", v.Invariants.Select(i => i.Name).ToList());
             case "EffectViolation":
                 return Pick("effect", v.EffectList.Select(e => e.Name).ToList());
-            case "TemporalLiveness" when rep.MonitorViolation is { } m:
-                if (v.Responses?.Any(r => r.Name == m.Property) == true) return ("response", m.Property);
-                if (v.Precedences?.Any(p => p.Name == m.Property) == true) return ("precedence", m.Property);
-                return null;
             case "TemporalLiveness":
                 return Pick("temporal", v.Temporals.Select(t => t.Name).ToList());
             default:
@@ -448,8 +470,19 @@ public static class PolicyImpactAnalyzer
 
     // ------------------------------------------------------------------ proof scope
 
-    private static IEnumerable<ImpactFinding> CompareScope(VerifyDecl bv, VerifyDecl cv, Locator loc)
+    private static IEnumerable<ImpactFinding> CompareScope(OrgSpec candidate, VerifyDecl bv, VerifyDecl cv, Locator loc)
     {
+        bool autoDomains = ValueDomains.UsesAutoDomains(cv);
+        if (!autoDomains && ValueDomains.UsesAutoDomains(bv))
+            yield return new("proof-scope", ImpactStatus.Potential, $"`{bv.Name}` automatic domains disabled",
+                "Explicitly bounded fields now use only the listed values.", loc.Baseline(bv), loc.Candidate(cv));
+        foreach (var (key, values) in cv.Bounds.OrderBy(kv => kv.Key, StringComparer.Ordinal))
+            if (values.Count > 0 && bv.Bounds.GetValueOrDefault(key) is not { Count: > 0 } &&
+                !AorgParser.IsScalarVerifyBound(key) && (!autoDomains || ReplacesDerivedDomain(candidate, key)))
+                yield return new("proof-scope", ImpactStatus.Potential, $"`{bv.Name}` domain `{key}` newly restricted",
+                    $"The candidate supplies {Show(values)} in place of the default or derived domain for this bound.",
+                    loc.Baseline(bv), loc.Candidate(cv));
+
         foreach (var (key, limit) in new (string, int)[]
         {
             ("MaxMailboxes", VerificationDefaults.MaxMailboxes),
@@ -467,6 +500,7 @@ public static class PolicyImpactAnalyzer
         }
         foreach (var (key, oldValues) in bv.Bounds.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
+            if (key == ValueDomains.AutoDomainsBound || oldValues.Count == 0) continue;
             if (!cv.Bounds.TryGetValue(key, out var newValues))
             {
                 yield return new("proof-scope", ImpactStatus.Potential, $"`{bv.Name}` bound `{key}` removed",
@@ -500,6 +534,19 @@ public static class PolicyImpactAnalyzer
         }
     }
 
+    // Id fields and pre-commit returns are pinned by these bounds instead of gaining representatives.
+    private static bool ReplacesDerivedDomain(OrgSpec spec, string key) =>
+        spec.Actors.Any(a => a.KeyBy is { } field &&
+            (key == ValueDomains.ActorKeysBound(a.Name) || key == field.Name || key == "Id")) ||
+        spec.Messages.Any(m => m.Fields.Any(f => PinsId(key, f.Name, f.TypeName))) ||
+        spec.RoleTaskDecls.Any(t => t.ResponseFields.Any(f => PinsId(key, f.Name, f.TypeName))) ||
+        spec.ExternFunctions.Any(f => f.Name == key || key == "Id" && f.ReturnType == "Id") ||
+        spec.Tools.Any(t => t.Effect != EffectKind.ExternalIrreversible &&
+            t.OpDecls.Any(op => op.Name == key || key == "Id" && op.ReturnType == "Id"));
+
+    private static bool PinsId(string key, string fieldName, string type) =>
+        type == "Id" && (key == fieldName || key == "Id");
+
     private static string Fmt(object v) => TraceValue.Format(v);
     private static string Show(IReadOnlyList<object> values) => "{" + string.Join(", ", values.Select(Fmt)) + "}";
     private static double? Num(object v) => v switch
@@ -511,6 +558,9 @@ public static class PolicyImpactAnalyzer
 
     private static IEnumerable<ImpactFinding> ComparePermissions(OrgSpec b, OrgSpec c, Locator loc)
     {
+        foreach (var change in ClassificationDowngrades(b.Memories, c.Memories, loc))
+            yield return change;
+
         var bAgents = b.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
         foreach (var ca in c.Agents)
         {
@@ -647,6 +697,84 @@ public static class PolicyImpactAnalyzer
 
     private static IEnumerable<(string Call, ActorHandler Handler)> Calls(ActorDecl actor) =>
         actor.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body).OfType<LetCallStmt>().Select(s => ($"{s.ToolName}.{s.OpName}", h)));
+
+    private static IEnumerable<ImpactFinding> ClassificationDowngrades(IReadOnlyList<MemoryDecl> baseline,
+        IReadOnlyList<MemoryDecl> candidate, Locator loc)
+    {
+        foreach (var old in baseline)
+            if (candidate.FirstOrDefault(m => m.Name == old.Name) is { } next &&
+                Rank(next.Classification) is int to && Rank(old.Classification) is int from && to < from)
+                yield return new("permission", ImpactStatus.Potential, $"Memory `{old.Name}` classification lowered",
+                    $"{old.Classification} -> {next.Classification}: policies targeting the old classification may no longer apply.",
+                    loc.Baseline(old), loc.Candidate(next));
+
+        static int? Rank(string classification) => classification.ToUpperInvariant() switch
+        {
+            "PUBLIC" => 0,
+            "INTERNAL" => 1,
+            "CONFIDENTIAL" => 2,
+            "RESTRICTED" => 3,
+            _ => null
+        };
+    }
+
+    private static IEnumerable<ImpactFinding> CompareEffectGuards(OrgSpec b, OrgSpec c, Locator loc)
+    {
+        var actors = c.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        foreach (var oldActor in b.Actors)
+        {
+            if (!actors.TryGetValue(oldActor.Name, out var nextActor)) continue;
+            var oldEffectHandlers = Calls(oldActor).Where(x => IsIrreversible(b, x.Call)).Select(x => x.Handler).ToHashSet();
+            var nextEffectHandlers = Calls(nextActor).Where(x => IsIrreversible(c, x.Call)).Select(x => x.Handler).ToHashSet();
+            foreach (var group in oldActor.Handlers.GroupBy(h => (h.MsgType, h.HandlerKind)))
+            {
+                if (!group.Any(oldEffectHandlers.Contains)) continue;
+                var nextGroup = nextActor.Handlers.Where(h => (h.MsgType, h.HandlerKind) == group.Key).ToList();
+                // Each named sender and the wildcard's catch-all use the first matching handler at dispatch.
+                IEnumerable<string> sources = group.Key.HandlerKind == "message"
+                    ? group.Concat(nextGroup).SelectMany(h => h.AllowedSources).Distinct(StringComparer.Ordinal)
+                    : ["*"];
+                var pairs = sources.Select(source => (
+                    Old: group.FirstOrDefault(h => Accepts(h, source)),
+                    Next: nextGroup.FirstOrDefault(h => Accepts(h, source)))).Distinct();
+                foreach (var (old, next) in pairs)
+                {
+                    if (old is null || next is null ||
+                        !oldEffectHandlers.Contains(old) || !nextEffectHandlers.Contains(next)) continue;
+                    var guards = Guards(old.Body).ToList();
+                    if (guards.Count == 0) continue;
+                    var counts = Guards(next.Body).CountBy(g => (g.Text, g.Branch)).ToDictionary();
+                    foreach (var guard in guards)
+                    {
+                        var key = (guard.Text, guard.Branch);
+                        if (counts.TryGetValue(key, out int count) && count > 0)
+                        {
+                            counts[key] = count - 1;
+                            continue;
+                        }
+                        yield return new("effect-guard", ImpactStatus.Potential, $"`{oldActor.Name}` `on {old.MsgType}` removed or changed an effect guard",
+                            $"`{guard.Text}` no longer applies in the same branch of this handler with irreversible calls.",
+                            loc.Baseline(guard.Stmt) ?? loc.Baseline(old), loc.Candidate(next));
+                    }
+                }
+            }
+        }
+
+        static bool Accepts(ActorHandler handler, string sender) =>
+            handler.HandlerKind != "message" || handler.AllowedSources.Contains(sender) || handler.AllowedSources.Contains("*");
+
+        static IEnumerable<(string Text, string Branch, ActorStmt Stmt)> Guards(IReadOnlyList<ActorStmt> body, string branch = "")
+        {
+            foreach (var stmt in body)
+            {
+                if (stmt is RequireStmt or StashUntilStmt) yield return (AorgSyntax.Print(stmt), branch, stmt);
+                if (stmt is not IfStmt conditional) continue;
+                var condition = AorgSyntax.Print(conditional.Condition);
+                foreach (var guard in Guards(conditional.ThenBranch, $"{branch} then({condition})")) yield return guard;
+                foreach (var guard in Guards(conditional.ElseBranch, $"{branch} else({condition})")) yield return guard;
+            }
+        }
+    }
 
     // ------------------------------------------------------------------ approval gates
 

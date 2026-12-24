@@ -71,6 +71,16 @@ class VerificationTests(unittest.TestCase):
             self.assertTrue(verifier.run("negative example", command, code=1, expected=("expected diagnostic",)))
             self.assertFalse(verifier.run("wrong failure", command, code=1, expected=("different diagnostic",)))
 
+    def test_enterprise_specs_are_verified_through_the_composed_roots(self):
+        roots = ["examples/EnterpriseOrderFlow/order-flow.aorg", "examples/EnterpriseOrderFlow/order-flow-v2.aorg"]
+        module = "examples/EnterpriseOrderFlow/domains/intake.aorg"
+        listing = subprocess.CompletedProcess([], 0, stdout="\n".join([module, *roots]))
+        with tempfile.TemporaryDirectory() as directory, \
+                patch("verify_examples.subprocess.run", return_value=listing), \
+                patch.object(Verifier, "run", return_value=False) as run:
+            Verifier(Path(directory), sys.executable, 10).verify_specs()
+            self.assertEqual([f"verify:{root}" for root in roots], [call.args[0] for call in run.call_args_list])
+
     def test_missing_executable_and_timeout_are_reported_as_failures(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
             verifier = Verifier(Path(directory), sys.executable, 1)

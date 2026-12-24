@@ -26,6 +26,9 @@ public sealed class ValueDomains
     public const string ActorKeysBoundPrefix = VerifyDecl.ActorKeysBoundPrefix;
     public static string ActorKeysBound(string actorName) => $"{ActorKeysBoundPrefix}{actorName}";
 
+    internal static bool UsesAutoDomains(VerifyDecl verify) =>
+        !(verify.Bounds.TryGetValue(AutoDomainsBound, out var ad) && ad.Count > 0 && !ExprEvaluator.ToBool(ad[0]));
+
     private static readonly ConditionalWeakTable<OrgSpec, ConditionalWeakTable<VerifyDecl, ValueDomains>> Cache = new();
 
     public static ValueDomains For(OrgSpec spec, VerifyDecl verify) =>
@@ -86,7 +89,7 @@ public sealed class ValueDomains
         _spec = spec;
         _verify = verify;
         _decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
-        AutoDerive = !(verify.Bounds.TryGetValue(AutoDomainsBound, out var ad) && ad.Count > 0 && !ExprEvaluator.ToBool(ad[0]));
+        AutoDerive = UsesAutoDomains(verify);
         if (!AutoDerive)
             _notes.Add("AutoDomains disabled: explicitly bounded fields use only the listed `bounds` values, so the result only holds for those values.");
         Analyze();

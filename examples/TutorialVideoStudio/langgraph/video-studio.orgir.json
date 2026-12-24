@@ -1,9 +1,9 @@
 {
-  "bundleVersion": "1.0",
+  "bundleVersion": "1.1",
   "orgName": "TutorialVideoStudio",
   "orgVersion": "0.3.0",
   "contractSha256": "447d2dc8ccc5aaaee65b6011294784e338ba753636f3eae8f990660d081c2b64",
-  "lawSha256": "db93841cfeeb56bd20b6d56482739cd122bbc0b3bce5f6c3ebccc5aead4806bc",
+  "lawSha256": "a30fd914e6422da6193e6145dda5d09efc146dda4024f6e1a946feadd15d5c72",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
@@ -12,13 +12,13 @@
     "propertiesProved": [
       "NeverPublishWithoutProducerAndQA"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.12\u002Bb2e09554dfd66edcdcfa7807cb0f3c98da67a0c8\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.12\u002B2c1f2f05972bce7343b2c4c2fffe66910db0a9be\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "TutorialVideoStudio",
       "orgVersion": "0.3.0",
       "contractSha256": "447d2dc8ccc5aaaee65b6011294784e338ba753636f3eae8f990660d081c2b64",
-      "lawSha256": "db93841cfeeb56bd20b6d56482739cd122bbc0b3bce5f6c3ebccc5aead4806bc",
+      "lawSha256": "a30fd914e6422da6193e6145dda5d09efc146dda4024f6e1a946feadd15d5c72",
       "irSha256": "851129d7f9147a892cd837b4905338f86214df3a1caf9e35d776401b0617f483",
       "abstractionSha256": "e9c43a9adc380c6cbfd2e6cf2a49c2fb666bf1ebbd13aea5209d8090dbc2d490",
       "tier": "strict_formal",
@@ -27,8 +27,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.12\u002Bb2e09554dfd66edcdcfa7807cb0f3c98da67a0c8",
-        "assemblySha256": "333724f5bdcf5c6a0da040c9a4bdddac73032927965c9d4d9ec875ad226abb12"
+        "version": "0.1.0-preview.12\u002B2c1f2f05972bce7343b2c4c2fffe66910db0a9be",
+        "assemblySha256": "20e2445edcaa5ca1b4de7176fce70bcc6c9b0dcbb12e12c30d3ca8ee7105c6af"
       },
       "bounds": [
         {
@@ -214,7 +214,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-24T20:53:29.8659105\u002B00:00",
+      "issuedAt": "2026-12-24T22:23:49.6996614\u002B00:00",
       "runtime": {
         "suite": "https://auto-org.dev/kernel-conformance/v1",
         "kernel": "aorg-step-kernel",

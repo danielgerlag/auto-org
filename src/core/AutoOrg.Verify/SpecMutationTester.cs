@@ -209,7 +209,7 @@ public static partial class SpecMutator
                 AssignRoleTaskStmt => DropAssignRoleTask,
                 EmitStmt => DropEmit,
                 EscalateStmt => DropEscalate,
-                AssignStmt => DropAssign,
+                AssignStmt a when scope.WritesState(a) => DropAssign,
                 _ => null
             };
             if (dropOp is not null && on(dropOp))
