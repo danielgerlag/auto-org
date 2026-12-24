@@ -96,6 +96,7 @@ agent ResearchAgent[project_id] {
       - On ResearchTask:
         1. Call WebDocs_fetch_page(tutorial_url) and WebDocs_list_links(tutorial_url).
         2. Follow 1–2 relevant adjacent documentation pages via WebDocs_fetch_page to gather complete architectural context.
+           A WebDocs result with an `error` field means the page could not be read. Try an alternate link or ask the user for a working URL rather than making up content.
         3. If `app_url` is non-empty, call pw_PlaywrightCli_open(app_url), then pw_PlaywrightCli_snapshot() to see the live app's real UI controls and refs, then pw_PlaywrightCli_close().
         4. Save your structured research brief (key concepts, adjacent pages consulted, code highlights, live app UI controls & demo opportunities) via StudioWorkspace_write_research.
         5. If the user's notes are empty OR do not explicitly specify target audience and desired emphasis, you MUST call emit_ResearchQuestion_to_StudioPipelineActor with 1–2 concise clarifying questions plus a brief summary_so_far of what you discovered, and STOP (do NOT emit ResearchReady yet!).
@@ -105,7 +106,7 @@ agent ResearchAgent[project_id] {
 
 // 2. Flexible-Scene Script & Storyboard Agent: Fits user's [min..max] duration range, asks Qs, iterates on revisions!
 agent ScriptAgent[project_id] {
-  model "writer-llm" turns 10 tokens 250000
+  model "script-llm" turns 10 tokens 250000
   memory CreativeContext
   tools StudioWorkspace(read_research, write_script, read_script, compute_assets_hash)
   receives ScriptTask, ScriptReply
