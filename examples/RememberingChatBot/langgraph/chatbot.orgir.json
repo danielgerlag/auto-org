@@ -1,9 +1,9 @@
 {
-  "bundleVersion": "1.0",
+  "bundleVersion": "1.1",
   "orgName": "RememberingChatBot",
   "orgVersion": "0.1.0",
   "contractSha256": "6986c7fccf332abfd73a95cdc82f692b4c00d787e23fb1ab9d777253b159786d",
-  "lawSha256": "9d2f572fa845b49ee15711dadb27c2099b7e6a26cddfb2f00cabd5486757299b",
+  "lawSha256": "302dad36bde6925c4008a9b0823eefb7e76eafeec9f629aca5c652d946eb820b",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
@@ -12,13 +12,13 @@
     "propertiesProved": [
       "BlockedNeverLeaksUnblockedReply"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.12\u002Bd274a3964aac155008d22fd6f41f625e7b323925\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "RememberingChatBot",
       "orgVersion": "0.1.0",
       "contractSha256": "6986c7fccf332abfd73a95cdc82f692b4c00d787e23fb1ab9d777253b159786d",
-      "lawSha256": "9d2f572fa845b49ee15711dadb27c2099b7e6a26cddfb2f00cabd5486757299b",
+      "lawSha256": "302dad36bde6925c4008a9b0823eefb7e76eafeec9f629aca5c652d946eb820b",
       "irSha256": "bee6c3dbc6577cb019b0efbf8a0feece93d3acbbd92e386b2ebd3a432ea8d023",
       "abstractionSha256": "61a174413324c0120ae29405b6e7a164800c96d17724fb85c0ab1167ac02d7aa",
       "tier": "strict_formal",
@@ -27,8 +27,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4",
-        "assemblySha256": "d37f680bd146501121f73c4c261cc75dc2bbb3247513195f4fa89cb7bb21f8af"
+        "version": "0.1.0-preview.12\u002Bd274a3964aac155008d22fd6f41f625e7b323925",
+        "assemblySha256": "897daa3a278af5f27ba05aa86eaa3d495b5470bb25ff3c4522454c0e9e8565dc"
       },
       "bounds": [
         {
@@ -159,7 +159,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-19T18:22:38.5929816\u002B00:00",
+      "issuedAt": "2026-12-24T21:08:47.2026733\u002B00:00",
       "runtime": {
         "suite": "https://auto-org.dev/kernel-conformance/v1",
         "kernel": "aorg-step-kernel",

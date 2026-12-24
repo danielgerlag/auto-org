@@ -740,7 +740,7 @@ public static class ProofSigning
 }
 
 /// <summary>
-/// Deterministic JSON canonicalization used for <c>irSha256</c> / <c>abstractionSha256</c>. Mirrors
+/// Deterministic JSON canonicalization used for the law, IR, and abstraction digests. Mirrors
 /// <c>autoorg_core.proof.canonical_json</c>: object keys sorted by UTF-16 code units, duplicate keys rejected, minimal
 /// string escaping, integer literals as plain integers, and every other number (including whole-number floats such as
 /// <c>2.0</c>, which runtimes read as Floats) as <c>&lt;digits&gt;e&lt;exponent&gt;</c> using the shortest round-trip digits.

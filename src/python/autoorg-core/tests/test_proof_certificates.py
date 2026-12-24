@@ -14,6 +14,7 @@ from autoorg_core.bundle import (
     ProofPolicy,
     can_hot_swap,
     compute_contract_sha256,
+    compute_law_sha256,
     verify_bundle_integrity,
 )
 from autoorg_core.kernel import PythonOrgStepKernel
@@ -99,6 +100,8 @@ def _sign(bundle: dict, cert: dict) -> list[str]:
     bundle["contractSha256"] = compute_contract_sha256(ir)
     cert.update(contractSha256=bundle["contractSha256"], irSha256=compute_ir_sha256(ir),
                 abstractionSha256=compute_abstraction_sha256(ir))
+    if bundle.get("bundleVersion") == "1.1":
+        bundle["lawSha256"] = cert["lawSha256"] = compute_law_sha256(ir)
     bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
     return [pub]
 

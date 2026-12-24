@@ -21,6 +21,7 @@ from autoorg import (
     verify_decision_table_z3,
 )
 from autoorg.bindings import OrgBindingsValidationError
+from autoorg_core.bundle import ProofPolicy, compute_law_sha256
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -136,6 +137,7 @@ def test_langgraph_interrupt_and_quarantined_memory_end_to_end(monkeypatch):
 @pytest.mark.parametrize("new_input,request_approval", [(False, False), (True, False), (True, True)])
 def test_engine_commits_before_adapter_and_recovers_pending_effects(tmp_path, new_input, request_approval):
     bundle = json.loads((BINDINGS_PATH.parents[1] / "langgraph/desk.orgir.json").read_text())
+    proof_policy = ProofPolicy.DEV_BFS
     if request_approval:
         handler = next(h for h in bundle["ir"]["actors"][0]["handlers"] if h["msgType"] == "DraftResolution")
         auto_pay = handler["body"][-1]["elseBranch"][0]["thenBranch"]
@@ -145,6 +147,9 @@ def test_engine_commits_before_adapter_and_recovers_pending_effects(tmp_path, ne
             "rolesExpr": {"$type": "lit", "value": "Manager"},
             "payloadHashExpr": {"$type": "lit", "value": "follow-up"},
         })
+        bundle["lawSha256"] = compute_law_sha256(bundle["ir"])
+        del bundle["attestation"]
+        proof_policy = ProofPolicy.UNSAFE_UNVERIFIED
     attempts = []
 
     def deliver(_op, ctx, _args):
@@ -154,7 +159,7 @@ def test_engine_commits_before_adapter_and_recovers_pending_effects(tmp_path, ne
 
     bindings = tmp_path / "bindings.toml"
     bindings.write_text("")
-    with AutoOrgLangGraphEngine(bundle, bindings, tools={"PaymentApi": deliver}) as engine:
+    with AutoOrgLangGraphEngine(bundle, bindings, tools={"PaymentApi": deliver}, proof_policy=proof_policy) as engine:
         draft = {"ticket_id": "A", "reply": "ok", "refund_usd": 40}
         with pytest.raises(IOError, match="adapter outage"):
             engine.submit_external("A", "SupportAgent", "RefundGateActor", "DraftResolution", draft, "draft")

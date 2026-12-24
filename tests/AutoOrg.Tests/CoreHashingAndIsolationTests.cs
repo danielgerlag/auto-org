@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Text.Json.Nodes;
 using AutoOrg.Core;
 
 namespace AutoOrg.Tests;
@@ -41,6 +42,89 @@ public class CoreHashingAndIsolationTests
         Assert.NotEqual(baseline, LawHash(GateOrg("paid = true", "paid = true")));
         Assert.NotEqual(baseline, LawHash(GateOrg("paid = true", emitTargets: "Other")));
         Assert.NotEqual(baseline, LawHash(GateOrg("paid = true", tags: "\"b\"")));
+    }
+
+    private const string Governance = """
+        org Governance
+        msg Request(id: Id, amount: Int)
+        msg Alternate(id: Id)
+        role Reviewer sla 24h timeout expire
+        role Lead sla 8h timeout expire
+        memory History: kv Internal
+        group Context { History: read | propose }
+        judge Check(text: Str) { questions { Ready: noul("Ready?") } }
+        decision Approvers(amount: Int) -> Set<Role> protocol(signoff) { approvers: {Reviewer} }
+        decision Rank(amount: Int) -> Float utility {
+          require amount > 0
+          maximize 1.0 * linear(amount, 0.0..100.0)
+        }
+        actor Desk[id: Id] {
+          memory Context
+          state { count = 0 }
+          on r: Request from Client { count = r.amount }
+        }
+        agent Worker {
+          memory Context(read)
+          private_memory { Notebook: kv }
+          decisions Rank
+          receives Request
+          escalates Reviewer
+        }
+        verify Checks {
+          bounds { Id: {"A"} }
+          input Client: Request -> Desk
+          for Desk { invariant Sane: count == count }
+        }
+        """;
+
+    [Theory]
+    [InlineData("approvers: {Reviewer}", "approvers: {Lead}")]
+    [InlineData("Approvers(amount: Int)", "Approvers(amount: Float)")]
+    [InlineData("require amount > 0", "require amount > 50")]
+    [InlineData("maximize 1.0", "maximize 0.5")]
+    [InlineData("sla 24h", "sla 48h")]
+    [InlineData("Check(text: Str)", "Check(text: Int)")]
+    [InlineData("memory Context\n", "\n")]
+    [InlineData("memory Context(read)", "memory Context")]
+    [InlineData("Notebook: kv", "Notebook: log")]
+    [InlineData("decisions Rank", "decisions Approvers")]
+    [InlineData("receives Request", "receives Alternate")]
+    [InlineData("escalates Reviewer", "escalates Lead")]
+    public void ExecutableGovernanceChanges_ChangeOnlyTheLawHash(string before, string after)
+    {
+        var oldSpec = AorgParser.Parse(Governance);
+        var newSpec = AorgParser.Parse(Governance.ReplaceLineEndings("\n").Replace(before, after));
+        var oldHashes = OrgBundle.ComputeHashes(oldSpec);
+        var newHashes = OrgBundle.ComputeHashes(newSpec);
+        Assert.Equal(oldHashes.ContractSha256, newHashes.ContractSha256);
+        Assert.NotEqual(oldHashes.LawSha256, newHashes.LawSha256);
+        Assert.Equal("HOT_SWAP_SAFE", StateMigrator.ClassifyUpgrade(oldSpec, newSpec).Classification);
+    }
+
+    [Fact]
+    public void LawHash_ExcludesContractOnlyFieldsAndProofScenarios()
+    {
+        var baseline = AorgParser.Parse(Governance);
+        var proofOnly = AorgParser.Parse(Governance.Replace("Id: {\"A\"}", "Id: {\"B\"} auto_domains: false").Replace("input Client", "input Other"));
+        Assert.Equal(OrgBundle.ComputeHashes(baseline), OrgBundle.ComputeHashes(proofOnly));
+        Assert.NotEqual(OrgBundle.ComputeAbstractionSha256(baseline), OrgBundle.ComputeAbstractionSha256(proofOnly));
+
+        var schemaOnly = AorgParser.Parse(Governance.Replace("Alternate(id: Id)", "Alternate(id: Id, label: Str)"));
+        Assert.NotEqual(OrgBundle.ComputeHashes(baseline).ContractSha256, OrgBundle.ComputeHashes(schemaOnly).ContractSha256);
+        Assert.Equal(OrgBundle.ComputeHashes(baseline).LawSha256, OrgBundle.ComputeHashes(schemaOnly).LawSha256);
+    }
+
+    [Fact]
+    public void BundleIntegrity_RejectsStaleGovernanceDigest()
+    {
+        var bundle = OrgBundle.Build(AorgParser.Parse(Governance), Governance);
+        var manifest = JsonNode.Parse(bundle.ToManifestJson())!;
+        Assert.Equal("1.1", (string?)manifest["bundleVersion"]);
+        Assert.Equal(bundle.LawSha256, OrgBundle.FromManifestJson(manifest.ToJsonString(), ProofPolicy.UnsafeUnverified).LawSha256);
+
+        manifest["ir"]!["decisions"]![0]!["protocol"]!["staticApprovers"]![0] = "Lead";
+        var error = Assert.Throws<OrgBundleIntegrityException>(() => OrgBundle.FromManifestJson(manifest.ToJsonString(), ProofPolicy.UnsafeUnverified));
+        Assert.Contains("law_sha256 mismatch", error.Message);
     }
 
     [Fact]

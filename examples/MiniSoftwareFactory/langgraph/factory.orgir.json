@@ -1,9 +1,9 @@
 {
-  "bundleVersion": "1.0",
+  "bundleVersion": "1.1",
   "orgName": "MiniSoftwareFactory",
   "orgVersion": "0.1.0",
   "contractSha256": "5cd0b3e51ca7ceea5fa95b337add50397b6f1f4d180a511ce3163f369a4e0379",
-  "lawSha256": "d34e83d0bb9c01582462b83d62572cba199d20026d70dd79c440cdbd9d9653f6",
+  "lawSha256": "3ec363f32182c78e277404203fec636206dcc9ec26bb16c45bf4200a7bf6c263",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
@@ -15,13 +15,13 @@
       "IssueTriaged",
       "NoTaskWedgedSilently"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B09d54e3a27a72b70d3e4567333b626aaa50f3564\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.12\u002Bd274a3964aac155008d22fd6f41f625e7b323925\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "MiniSoftwareFactory",
       "orgVersion": "0.1.0",
       "contractSha256": "5cd0b3e51ca7ceea5fa95b337add50397b6f1f4d180a511ce3163f369a4e0379",
-      "lawSha256": "d34e83d0bb9c01582462b83d62572cba199d20026d70dd79c440cdbd9d9653f6",
+      "lawSha256": "3ec363f32182c78e277404203fec636206dcc9ec26bb16c45bf4200a7bf6c263",
       "irSha256": "1f8949c337ca3928855dc6c5493eaaf106a4020ef8ef063414e8a9ce0d908c8a",
       "abstractionSha256": "c0d17c1872a90424eed1ac4d493190aac63b107d27d7f8ea9c1a2de8bd0e5be2",
       "tier": "strict_formal",
@@ -30,8 +30,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002B09d54e3a27a72b70d3e4567333b626aaa50f3564",
-        "assemblySha256": "cc9d5b4918b728bedff9f444b59936ca842fe10ce3ee5f667d2a2b4f572713e4"
+        "version": "0.1.0-preview.12\u002Bd274a3964aac155008d22fd6f41f625e7b323925",
+        "assemblySha256": "897daa3a278af5f27ba05aa86eaa3d495b5470bb25ff3c4522454c0e9e8565dc"
       },
       "bounds": [
         {
@@ -251,7 +251,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-19T19:32:17.8153755\u002B00:00",
+      "issuedAt": "2026-12-24T21:08:46.3196069\u002B00:00",
       "runtime": {
         "suite": "https://auto-org.dev/kernel-conformance/v1",
         "kernel": "aorg-step-kernel",

@@ -1,9 +1,9 @@
 {
-  "bundleVersion": "1.0",
+  "bundleVersion": "1.1",
   "orgName": "SocialGraph",
   "orgVersion": "0.1.0",
   "contractSha256": "be23de91b5c53f6d2855f433150e8f5b6217969e6a876868b99907abddbbc200",
-  "lawSha256": "864046fd32aa65129195e5ffe51043d9b10821b86d24f3786c8b1144fe9485c1",
+  "lawSha256": "3458dad864cd25a0d631d9647f32a8e597aa9cd9cdb5448d545381cc7b417c76",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
@@ -13,13 +13,13 @@
       "BoundedChatterStorm",
       "NeverTalksToSelf"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B09d54e3a27a72b70d3e4567333b626aaa50f3564\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.12\u002Bd274a3964aac155008d22fd6f41f625e7b323925\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "SocialGraph",
       "orgVersion": "0.1.0",
       "contractSha256": "be23de91b5c53f6d2855f433150e8f5b6217969e6a876868b99907abddbbc200",
-      "lawSha256": "864046fd32aa65129195e5ffe51043d9b10821b86d24f3786c8b1144fe9485c1",
+      "lawSha256": "3458dad864cd25a0d631d9647f32a8e597aa9cd9cdb5448d545381cc7b417c76",
       "irSha256": "b6a07975c9043cfd4df93f1ba4ef0514138f1895e9b4d655eb5aee0ddb2415ce",
       "abstractionSha256": "451375aa88a5ee0f2bd85343546d33f61e7a735bd71b77ee79fb7de56b127264",
       "tier": "strict_formal",
@@ -28,8 +28,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002B09d54e3a27a72b70d3e4567333b626aaa50f3564",
-        "assemblySha256": "cc9d5b4918b728bedff9f444b59936ca842fe10ce3ee5f667d2a2b4f572713e4"
+        "version": "0.1.0-preview.12\u002Bd274a3964aac155008d22fd6f41f625e7b323925",
+        "assemblySha256": "897daa3a278af5f27ba05aa86eaa3d495b5470bb25ff3c4522454c0e9e8565dc"
       },
       "bounds": [
         {
@@ -169,7 +169,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-19T19:32:24.2437790\u002B00:00",
+      "issuedAt": "2026-12-24T21:09:04.9648375\u002B00:00",
       "runtime": {
         "suite": "https://auto-org.dev/kernel-conformance/v1",
         "kernel": "aorg-step-kernel",
