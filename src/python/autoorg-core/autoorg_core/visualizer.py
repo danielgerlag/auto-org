@@ -378,8 +378,8 @@ class AutoOrgVisualizerServer:
         self.engine = engine
         anonymous: Callable[[BaseHTTPRequestHandler], bool] = (
             is_direct_loopback_request if allow_anonymous_loopback else (lambda _h: False))
-        self._authorize_read = authorize_read or anonymous
-        self._authorize_write = authorize_write or (lambda h, _raw: anonymous(h))
+        self._authorize_read = authorize_read if authorize_read is not None else anonymous
+        self._authorize_write = authorize_write if authorize_write is not None else (lambda h, _raw: anonymous(h))
         self.scenarios = scenarios or []
         self.interactive_mode = True
         self._lock = threading.Lock()

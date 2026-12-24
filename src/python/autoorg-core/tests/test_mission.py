@@ -286,3 +286,18 @@ def test_is_direct_loopback_request(peer, host, header, expected):
         headers[header] = "for=203.0.113.9"
     handler = SimpleNamespace(client_address=(peer, 1234), headers=headers)
     assert visualizer.is_direct_loopback_request(handler) is expected
+
+
+def test_falsey_callable_callbacks_are_not_replaced_by_anonymous_access():
+    class DenyAll:
+        def __bool__(self):
+            return False
+
+        def __call__(self, *args):
+            return False
+
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True,
+                                            authorize_read=DenyAll(), authorize_write=DenyAll()) as server:
+        assert _status(server.base_url + "/mission/discovery") == 401
+        assert _status(server.base_url + "/api/role-tasks/mode", "POST", b'{"interactive": true}') == 401
