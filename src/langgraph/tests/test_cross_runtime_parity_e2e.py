@@ -68,6 +68,59 @@ def test_actor_features_certify_across_runtimes():
         assert python[check] == dotnet[check]
 
 
+@pytest.mark.parametrize("task", [
+    'approval Check(id: Id) { prompt "Proceed?" }',
+    'task Check(id: Id) { prompt "Proceed?" response { approved: Bool } authorizes when approved }',
+])
+def test_assured_precedence_accepts_task_payloads_in_both_runtimes(tmp_path, task):
+    from autoorg_core import verify_bundle_integrity
+
+    source = tmp_path / "task-gate.aorg"
+    source.write_text("""
+        org TaskGate version "1.0.0"
+        msg Ask(id: Id)
+        msg Done(id: Id, role: Str, principal: Str, hash: Hash, approved: Bool)
+        TASK
+        role Reviewer sla 24h timeout expire
+        actor Desk[id: Id] {
+          state { opened = false closed = false }
+          on a: Ask from Client {
+            require !opened
+            opened = true
+            assign Check(id) -> Reviewer on_hash id
+          }
+          on r: Check from Reviewer {
+            require opened && !closed && r.approved
+            closed = true
+            emit Done(id, r.role, r.principal, r.hash, r.approved) -> External
+          }
+        }
+        verify Flow {
+          bounds { Id: {"D1"} }
+          input Client: Ask -> Desk
+          temporal TaskAfterRequest: Check must_be_preceded_by Ask matching id
+          temporal DoneAfterTask: Done must_be_preceded_by Check matching id, role, principal, hash, approved
+        }
+        assurance Production { require no_vacuity }
+        """.replace("TASK", task), encoding="utf-8")
+    bundle = tmp_path / "task-gate.orgir.json"
+    key = tmp_path / "proof"
+
+    def aorg(*args):
+        response = subprocess.run(
+            ["dotnet", "run", "--no-build", "--project", str(CLI), "--", *map(str, args)],
+            capture_output=True, text=True, timeout=90,
+        )
+        assert response.returncode == 0, response.stdout + response.stderr
+
+    aorg("keygen", "-o", key)
+    aorg("build", source, "-o", bundle, "--strict", "--sign-key", key.with_suffix(".key.pem"))
+    public_key = key.with_suffix(".pub.pem")
+    aorg("verify-bundle", bundle, "--trusted-key", public_key)
+    verify_bundle_integrity(json.loads(bundle.read_bytes()), "strict_formal",
+                            trusted_keys=[public_key.read_text(encoding="utf-8")])
+
+
 @pytest.mark.parametrize("name", ["len", "count", "size"])
 def test_string_length_uses_utf16_but_lists_count_elements(name):
     from autoorg_core.kernel import eval_expr

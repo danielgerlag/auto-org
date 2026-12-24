@@ -9,6 +9,8 @@ This offline-verifiable example combines all four Phase 3 capabilities:
 
 ## Run offline commands
 
+Verify `order-flow.aorg`, the composed spec. The files in `domains/` are composition inputs, not standalone specs: the intake module emits to an actor supplied by the fulfillment module.
+
 ```bash
 # 1. Compositional + formal verification (built-in BFS)
 aorg verify examples/EnterpriseOrderFlow/order-flow.aorg

@@ -893,6 +893,35 @@ def test_signed_but_ineligible_certificates_are_rejected(mutate, expected: str) 
         verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
 
 
+@pytest.mark.parametrize("policy", [ProofPolicy.DEV_BFS, ProofPolicy.STRICT_FORMAL])
+@pytest.mark.parametrize("engine_form", ["present", "null", "missing"])
+def test_load_rejects_duplicate_property_results(policy, engine_form) -> None:
+    bundle = _signed_bundle()
+    cert = _signed_cert(bundle)
+    result = cert["properties"][-1]
+    duplicate = dict(result, detail="another result")
+    if engine_form != "present":
+        result["engine"] = duplicate["engine"] = None
+        if engine_form == "missing":
+            del duplicate["engine"]
+    cert["properties"].append(duplicate)
+    bundle["attestation"]["certificate"] = cert
+    with pytest.raises(OrgBundleIntegrityError, match="duplicate property results"):
+        verify_bundle_integrity(bundle, policy, trusted_keys=_sign(bundle, cert))
+
+
+@pytest.mark.parametrize("change, expected", [
+    (lambda blocks: blocks.append(copy.deepcopy(blocks[0])), "duplicate verify block name"),
+    (lambda blocks: blocks[0].update(temporals=[copy.deepcopy(blocks[0]["invariants"][0])]), "duplicate property name"),
+])
+def test_signed_bundle_rejects_duplicate_ir_names_without_assurance(change, expected) -> None:
+    bundle = _signed_bundle()
+    cert = _signed_cert(bundle)
+    change(bundle["ir"]["verifications"])
+    with pytest.raises(OrgBundleIntegrityError, match=expected):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_sign(bundle, cert))
+
+
 def test_python_signature_round_trips_and_matches_cryptography_when_available() -> None:
     priv, pub = generate_key_pair()
     bundle = _signed_bundle()

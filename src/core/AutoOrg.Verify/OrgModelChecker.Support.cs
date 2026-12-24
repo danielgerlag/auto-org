@@ -829,7 +829,7 @@ public static partial class OrgModelChecker
         private readonly HashSet<IfStmt> _elseTaken = new(ReferenceEqualityComparer.Instance);
         private readonly HashSet<string> _evaluatedDecisions = new(StringComparer.Ordinal);
         private readonly Dictionary<string, HashSet<int>> _rowsHit = new(StringComparer.Ordinal);
-        private readonly List<(NamedAssertion Assertion, Expr Antecedent)> _antecedents = [];
+        private readonly List<(int InvariantIndex, Expr Antecedent)> _antecedents = [];
         private readonly HashSet<int> _antecedentHeld = [];
         private readonly List<TemporalVacuity> _vacuousTemporals = [];
         private readonly Dictionary<string, (int Matches, int Triggers)> _effectCounts = new(StringComparer.Ordinal);
@@ -845,9 +845,9 @@ public static partial class OrgModelChecker
             _verify = verify;
             foreach (var r in verify.Responses ?? []) _triggers.Add(r.Name, []);
             foreach (var p in verify.Precedences ?? []) _triggers.Add(p.Name, []);
-            foreach (var inv in verify.Invariants)
-                foreach (var ante in Antecedents(inv.Predicate))
-                    _antecedents.Add((inv, ante));
+            for (int index = 0; index < verify.Invariants.Count; index++)
+                foreach (var ante in Antecedents(verify.Invariants[index].Predicate))
+                    _antecedents.Add((index, ante));
         }
 
         private static IEnumerable<Expr> Antecedents(Expr e) => e switch
@@ -931,10 +931,10 @@ public static partial class OrgModelChecker
             for (int i = 0; i < _antecedents.Count; i++)
             {
                 if (_antecedentHeld.Contains(i)) continue;
-                var (a, ante) = _antecedents[i];
+                var (index, ante) = _antecedents[i];
                 try
                 {
-                    foreach (var env in AssertionEnvs(state, a))
+                    foreach (var env in AssertionEnvs(state, _verify.Invariants[index]))
                     {
                         if (ExprEvaluator.ToBool(ExprEvaluator.Evaluate(ante, env)))
                         {
@@ -1015,14 +1015,23 @@ public static partial class OrgModelChecker
             }
 
             var vacuous = new List<string>();
-            foreach (var inv in _verify.Invariants)
+            var vacuousIndices = new HashSet<int>();
+            for (int index = 0; index < _verify.Invariants.Count; index++)
+            {
+                var inv = _verify.Invariants[index];
                 if (_actorKeys.TryGetValue(inv.TargetCollection, out var keys) && keys.Count == 0)
+                {
+                    vacuousIndices.Add(index);
                     vacuous.Add($"{inv.Name} (vacuous: `forall` over {inv.TargetCollection} was always empty; check the actor key bounds)");
+                }
+            }
             for (int i = 0; i < _antecedents.Count; i++)
             {
                 if (_antecedentHeld.Contains(i)) continue;
-                var (a, ante) = _antecedents[i];
+                var (index, ante) = _antecedents[i];
+                var a = _verify.Invariants[index];
                 if (_actorKeys.TryGetValue(a.TargetCollection, out var keys) && keys.Count == 0) continue;
+                vacuousIndices.Add(index);
                 vacuous.Add($"{a.Name} (vacuous: antecedent `{ExprText(ante)}` never held in any reachable state)");
             }
             findings.AddRange(vacuous.Select(v => $"Vacuity: invariant {v}"));
@@ -1054,6 +1063,7 @@ public static partial class OrgModelChecker
             return new VerificationCoverage(
                 handlersTotal, _completed.Count, branchesTotal, branchesTaken, rowsTotal, rowsHit, findings, vacuous, actorKeyCounts)
             {
+                VacuousInvariantIndices = vacuousIndices,
                 VacuousTemporals = _vacuousTemporals,
                 EffectTriggers = effectTriggers.Count == 0 ? null : effectTriggers,
                 UnprotectedOperations = unprotected,

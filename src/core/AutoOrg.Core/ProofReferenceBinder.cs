@@ -90,8 +90,34 @@ public static class ProofReferenceBinder
                 }
             }
         }
+        var verifyNameCounts = spec.Verifications.ToLookup(v => v.Name, StringComparer.Ordinal);
+        var seenVerifyNames = new HashSet<string>(StringComparer.Ordinal);
         foreach (var verify in scenario is null ? spec.Verifications : [scenario])
         {
+            // Standalone legacy BFS scenarios report by position; certificates and named monitors/effects need unique names.
+            if (scenario is null || verify.HasMonitors || verify.EffectList.Count > 0 || verify.ConservationClaims.Count > 0)
+            {
+                var verifySite = new Site(verify, verify.Name, $"verify '{verify.Name}'");
+                var nameCode = verify.HasMonitors || !verifyNameCounts[verify.Name].Append(verify)
+                    .Any(v => v.EffectList.Count > 0 || v.ConservationClaims.Count > 0) ? "AORG031" : "AORG030";
+                if (string.IsNullOrWhiteSpace(verify.Name) || verify.Name.Contains('.'))
+                    errors.Add(verifySite.Error("expected a nonempty, unqualified verify block name.", code: nameCode));
+                else if (scenario is null ? !seenVerifyNames.Add(verify.Name) : verifyNameCounts[verify.Name].Count() > 1)
+                    errors.Add(verifySite.Error("duplicate verify block name.", code: nameCode));
+
+                var claims = verify.Invariants.Concat(verify.Temporals).Select(p => (p.Name, Declaration: (object)p))
+                    .Concat(verify.EffectList.Select(p => (p.Name, (object)p)))
+                    .Concat((verify.Responses ?? []).Select(p => (p.Name, (object)p)))
+                    .Concat((verify.Precedences ?? []).Select(p => (p.Name, (object)p)))
+                    .Concat(verify.ConservationClaims.Select(p => (p.Name, (object)p)))
+                    .Concat(verify.KeyRelationClaims.Select(p => (p.Name, (object)p)));
+                var names = new HashSet<string>(StringComparer.Ordinal);
+                foreach (var (name, declaration) in claims)
+                    if (string.IsNullOrWhiteSpace(name) || name.Contains('.') || !names.Add(name))
+                        errors.Add((verifySite with { Declaration = declaration, Subject = $"{verify.Name}.{name}" }).Error(
+                            $"empty, qualified or duplicate property name '{name}'.",
+                            code: declaration is EffectAssertion or ConservationDecl ? "AORG030" : "AORG031"));
+            }
             if (verify.Bounds.TryGetValue(VerifyDecl.FairDeliveryPerKeyBound, out var delivery) && delivery is not [bool])
                 errors.Add(new Site(verify, verify.Name, $"verify '{verify.Name}'")
                     .Error($"'{VerifyDecl.FairDeliveryPerKeyBound}' requires exactly one Boolean (true or false)."));
@@ -145,11 +171,6 @@ public static class ProofReferenceBinder
         static IEnumerable<ProofReferenceError> AnalyzeEffect(OrgSpec spec, VerifyDecl verify, EffectAssertion effect)
         {
             var site = new Site(effect, $"{verify.Name}.{effect.Name}", $"verify '{verify.Name}' effect '{effect.Name}'");
-            if (spec.Verifications.Count(v => v.Name == verify.Name) > 1 ||
-                verify.EffectList.Count(e => e.Name == effect.Name) > 1 ||
-                verify.Invariants.Concat(verify.Temporals).Any(a => a.Name == effect.Name))
-                yield return site.Error("ambiguous verify or property name.");
-
             var tool = spec.Tools.FirstOrDefault(t => t.Name == effect.ToolName);
             var operation = $"{effect.ToolName}.{effect.OpName}";
             if (tool?.Effect != EffectKind.ExternalIrreversible || tool.OpDecls.Count(o => o.Name == effect.OpName) != 1)
@@ -230,16 +251,6 @@ public static class ProofReferenceBinder
     private static IEnumerable<ProofReferenceError> BindConservation(OrgSpec spec, VerifyDecl verify, ConservationDecl claim)
     {
         var site = new Site(claim, $"{verify.Name}.{claim.Name}", $"verify '{verify.Name}' conservation '{claim.Name}'");
-        if (string.IsNullOrWhiteSpace(verify.Name) || verify.Name.Contains('.') ||
-            string.IsNullOrWhiteSpace(claim.Name) || claim.Name.Contains('.') ||
-            spec.Verifications.Count(v => v.Name == verify.Name) > 1 ||
-            verify.ConservationClaims.Count(c => c.Name == claim.Name) != 1 ||
-            verify.EffectList.Any(e => e.Name == claim.Name) ||
-            verify.Invariants.Concat(verify.Temporals).Any(p => p.Name == claim.Name) ||
-            (verify.Responses ?? []).Any(p => p.Name == claim.Name) ||
-            (verify.Precedences ?? []).Any(p => p.Name == claim.Name))
-            yield return site.Error("ambiguous block or property name.");
-
         var terms = claim.Left.Concat(claim.Right);
         if (claim.Left.Count == 0 || claim.Right.Count == 0 || !terms.Any(t => !t.InTransit))
             yield return site.Error("expected two nonempty sums and at least one actor field.");

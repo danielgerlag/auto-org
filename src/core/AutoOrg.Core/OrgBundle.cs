@@ -368,6 +368,9 @@ public sealed record OrgBundle(
         if (Spec.Assurance is not null) policy = ProofPolicy.StrictFormal;
         if (policy == ProofPolicy.UnsafeUnverified) return null;
 
+        if (policy != ProofPolicy.StrictFormal && Attestation?.Certificate?.HasDuplicatePropertyResults() == true)
+            throw new OrgBundleIntegrityException($"OrgBundle '{Spec.Name}' has duplicate property results; rebuild the certificate.");
+
         if (Spec.Assurance is not null && Spec.Verifications.Any(v => v.KeyRelationClaims.Count > 0))
             throw new OrgBundleIntegrityException(AssurancePolicy.KeyRelationsUnsupported);
         if (policy == ProofPolicy.StrictFormal && Spec.Verifications.Any(v => v.KeyRelationClaims.Count > 0))
@@ -814,6 +817,7 @@ public sealed record OrgBundle(
             {
                 Bounds = v.Bounds.ToDictionary(kv => kv.Key, kv => (IReadOnlyList<object>)kv.Value.Select(x => Unwrap(x)!).ToList(), StringComparer.Ordinal),
                 Invariants = v.Invariants.Select(inv => inv with { Predicate = NormExpr(inv.Predicate) }).ToList(),
+                KeyRelations = v.KeyRelations?.Select(inv => inv with { Predicate = NormExpr(inv.Predicate) }).ToList(),
                 Temporals = v.Temporals.Select(t => t with { Predicate = NormExpr(t.Predicate) }).ToList(),
                 Effects = v.Effects?.Select(e => e with { Predicate = e.Predicate is null ? null : NormExpr(e.Predicate) }).ToList(),
                 Responses = v.Responses?.Select(r => r with { Trigger = NormExpr(r.Trigger), Response = NormExpr(r.Response) }).ToList()

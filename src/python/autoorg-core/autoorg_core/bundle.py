@@ -24,6 +24,7 @@ from .proof import (
     canonical_sha256,
     certificate_binding_errors,
     coerce_trusted_keys,
+    has_duplicate_property_results,
     min_verifier_version_from_env,
     open_envelope,
 )
@@ -324,6 +325,10 @@ def verify_bundle_integrity(
             f"OrgBundle for '{name}' has attestation tier '{tier}', which does not satisfy ProofPolicy 'dev_bfs'."
         )
     cert = att.get("certificate")
+    if isinstance(cert, dict) and has_duplicate_property_results(cert):
+        raise OrgBundleIntegrityError(
+            f"OrgBundle for '{name}' has duplicate property results; rebuild the certificate."
+        )
     if isinstance(cert, dict) and (
         str(cert.get("contractSha256") or "").lower() != claimed_contract
         or str(cert.get("lawSha256") or "").lower() != claimed_law
