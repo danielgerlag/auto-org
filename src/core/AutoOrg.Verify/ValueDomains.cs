@@ -149,45 +149,37 @@ public sealed class ValueDomains
             return explicitKeys;
         }
         var byName = UserBound(f.Name);
-        var byType = UserBound(f.TypeName);
         // `Msg.field` bounds add values to one message's field only (and are how `--refine-domains` records its values).
         var byField = UserBound(QualifiedBound(msg.Name, f.Name));
-        IReadOnlyList<object> result;
-        switch (f.TypeName)
+
+        IReadOnlyList<object>? Scalar(string type)
         {
-            case "Int":
-            case "Int64":
-            case "Float":
-            case "Double":
-            case "Decimal":
-                result = Numeric(key, f.TypeName, Concat(Concat(byName, byType), byField));
-                break;
-            case "Str":
-                result = Strings(key, Concat(Concat(byName, byType), byField), $"{f.Name}_val");
-                break;
-            case "Id":
-                // `Id` bounds are the verified key universe (same default as the TLA+ emitter's `Ids` constant).
-                result = byName ?? byType ?? ["K1"];
-                break;
-            default:
+            var byType = UserBound(type);
+            var user = Concat(Concat(byName, byType), byField);
+            switch (type)
             {
-                // Like numeric and string bounds, bounds on Bool/enum/Hash fields add values but never remove any.
-                var user = Concat(Concat(byName, byType), byField);
-                if (!AutoDerive && user.Count > 0) { result = user; break; }
-                IReadOnlyList<object> full;
-                if (f.TypeName == "Bool") full = [false, true];
-                else if (_spec.Enums.FirstOrDefault(e => e.Name == f.TypeName) is { Values.Count: > 0 } en) full = en.Values.Cast<object>().ToList();
-                // Same default as the TLA+ emitter's `Hashes` constant.
-                else if (f.TypeName == "Hash") full = ["H1", "H2"];
-                else if (OrgFile.IsFileType(f.TypeName)) full = [OrgFile.Synthetic(1), OrgFile.Synthetic(2)];
-                else if (OrgFile.IsFileListType(f.TypeName)) full = [new List<object?>(), new List<object?> { OrgFile.Synthetic(1) }];
-                else full = [$"{f.Name}_val"];
-                var merged = full.ToList();
-                foreach (var u in user)
-                    if (!merged.Any(m => Equals(m, u) || string.Equals(m.ToString(), u.ToString(), StringComparison.Ordinal))) merged.Add(u);
-                result = merged;
-                break;
+                case "Int" or "Int64" or "Float" or "Double" or "Decimal":
+                    return Numeric(key, type, user);
+                case "Str":
+                    return Strings(key, user, $"{f.Name}_val");
+                case "Id":
+                    // `Id` bounds are the verified key universe (same default as the TLA+ emitter's `Ids` constant).
+                    return byName ?? byType ?? ["K1"];
             }
+            // Like numeric and string bounds, bounds on Bool/enum/Hash fields add values but never remove any.
+            if (!AutoDerive && user.Count > 0) return user;
+            IReadOnlyList<object>? full = type == "Bool" ? [false, true] : TypeValues(type);
+            return full is null ? null : Merge(full, user);
+        }
+
+        var result = Composite(key, f.TypeName, Scalar);
+        if (result is null)
+        {
+            // Values listed for the field are explored as given; without them there is no value of the right type to try.
+            var listed = Concat(Concat(byName, UserBound(f.TypeName)), byField);
+            if (listed.Count == 0)
+                throw Unsupported($"message field {msg.Name}.{f.Name}", f.TypeName, $"`{f.Name}: {{...}}`");
+            result = listed;
         }
         Record(key, result);
         return result;
@@ -197,15 +189,9 @@ public sealed class ValueDomains
     {
         var key = $"extret:{fnName}";
         // Bounds on an extern/tool return state the external system's contract (like `ensures`), so they are used as-is.
-        var user = UserBound(fnName);
         var type = ext?.ReturnType ?? "Str";
-        IReadOnlyList<object> result = user ?? type switch
-        {
-            "Int" or "Int64" or "Float" or "Double" or "Decimal" => Numeric(key, type, []),
-            "Bool" => [false, true],
-            "Str" => Strings(key, [], "extern_ok"),
-            _ => TypeValues(type) ?? ["extern_ok"]
-        };
+        var result = UserBound(fnName) ?? Composite(key, type, t => ResultScalar(key, t, [], "extern_ok"))
+            ?? throw Unsupported($"extern {fnName} result", type, $"`{fnName}: {{...}}`");
         Record(key, result);
         return result;
     }
@@ -213,15 +199,147 @@ public sealed class ValueDomains
     private IReadOnlyList<object> ComputeToolReturnDomain(string toolName, string opName, string returnType)
     {
         var key = $"toolret:{toolName}.{opName}";
-        var user = UserBound(opName);
-        IReadOnlyList<object> result = user ?? returnType switch
-        {
-            "Int" or "Int64" or "Float" or "Double" or "Decimal" => Numeric(key, returnType, []),
-            "Bool" => [false, true],
-            "Str" => Strings(key, ["Passed", "Failed"], $"{opName}_other"),
-            _ => TypeValues(returnType) ?? ["Passed", "Failed"]
-        };
+        var result = UserBound(opName) ?? Composite(key, returnType, t => ResultScalar(key, t, ["Passed", "Failed"], $"{opName}_other"))
+            ?? throw Unsupported($"tool {toolName}.{opName} result", returnType, $"`{opName}: {{...}}`");
         Record(key, result);
+        return result;
+    }
+
+    /// <summary>Values of a scalar external result (or collection element) type; null for a type without a finite domain.</summary>
+    private IReadOnlyList<object>? ResultScalar(string key, string type, IReadOnlyList<object> strings, string otherValue) => type switch
+    {
+        "Int" or "Int64" or "Float" or "Double" or "Decimal" => Numeric(key, type, []),
+        "Bool" => [false, true],
+        "Str" => Strings(key, strings, otherValue),
+        _ => TypeValues(type)
+    };
+
+    private static OrgModelChecker.ExpansionException Unsupported(string subject, string type, string bound) =>
+        new($"The {subject} has type `{type}`, which the bounded checker cannot enumerate. List its values in `bounds` ({bound}) to check them.", "Unsupported");
+
+    private static List<object> Merge(IReadOnlyList<object> full, IReadOnlyList<object> user)
+    {
+        var merged = full.ToList();
+        foreach (var u in user)
+            if (!merged.Any(m => Equals(m, u) || string.Equals(m?.ToString(), u.ToString(), StringComparison.Ordinal))) merged.Add(u);
+        return merged;
+    }
+
+    /// <summary>
+    /// The domain of a possibly optional or collection type: `T?`/`Option&lt;T&gt;` adds null to the values of `T`, and
+    /// `Set&lt;T&gt;`/`List&lt;T&gt;` builds collections (in the runtime representation) from the element values
+    /// <paramref name="scalar"/> gives for `T`. Null when some part of the type has no finite domain.
+    /// </summary>
+    private IReadOnlyList<object>? Composite(string key, string type, Func<string, IReadOnlyList<object>?> scalar)
+    {
+        type = type.Trim();
+        if (OrgFile.IsOptionalType(type))
+        {
+            if (Composite(key, OrgFile.UnwrapOptionalType(type), scalar) is not { } inner) return null;
+            return inner.Contains(null!) ? inner : [.. inner, null!];
+        }
+        if (OrgFile.IsFileListType(type)) return scalar(type);
+        if (CollectionElement(type) is not { } element) return scalar(type);
+        // Nested collections and optional elements have no runtime coercion the checker could mirror.
+        if (OrgFile.IsOptionalType(element) || CollectionElement(element) is not null || OrgFile.IsFileListType(element)) return null;
+        return scalar(element) is { } elements ? Collections(key, type, element, elements) : null;
+    }
+
+    /// <summary>The element type of `Set&lt;T&gt;` or `List&lt;T&gt;`, else null.</summary>
+    private static string? CollectionElement(string type)
+    {
+        foreach (var generic in new[] { "Set<", "List<" })
+            if (type.Length > generic.Length + 1 && type.StartsWith(generic, StringComparison.Ordinal) && type[^1] == '>')
+                return type[generic.Length..^1].Trim();
+        return null;
+    }
+
+    /// <summary>Most fresh elements a collection domain generates to reach a compared size.</summary>
+    private const int MaxCollectionSize = 256;
+
+    /// <summary>
+    /// Representative collections over <paramref name="elements"/>: the empty collection, a singleton of every element
+    /// (so each compared member is present and absent), all compared members together, and for every size the spec
+    /// compares (`size(m.tags) == 2`) collections of that size and its neighbours, with and without compared members.
+    /// </summary>
+    private IReadOnlyList<object> Collections(string key, string type, string elementType, IReadOnlyList<object> elements)
+    {
+        var root = Find(key);
+        bool isSet = type.StartsWith("Set<", StringComparison.Ordinal);
+        string Canon(object? v) => v switch
+        {
+            null => "",
+            IFormattable fmt => fmt.ToString(null, CultureInfo.InvariantCulture),
+            _ => v.ToString() ?? ""
+        };
+        var distinct = new List<object>();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var e in elements)
+            if (e is not null && seen.Add(Canon(e))) distinct.Add(e);
+
+        var (nums, strs) = ConstsOf(key);
+        bool IsCompared(object e) => e is string s ? strs.Contains(s) : ExprEvaluator.IsNumeric(e) && nums.Contains(ExprEvaluator.ToDouble(e));
+        var compared = distinct.Where(IsCompared).ToList();
+        var fresh = distinct.Where(e => !IsCompared(e)).ToList();
+
+        var sizes = new SortedSet<int>();
+        foreach (var field in _setFields.Where(f => Find(f) == root))
+            foreach (var c in ConstsOf($"card:{field}").Nums)
+                for (var n = (long)Math.Floor(c) - 1; n <= (long)Math.Ceiling(c) + 1; n++)
+                    if (n >= 2 && n <= MaxCollectionSize) sizes.Add((int)n);
+                    else if (n > MaxCollectionSize)
+                        AddNote($"Collection size for '{key}' is compared against {c}; automatic generation is limited to {MaxCollectionSize} elements. Add explicit bounds.");
+
+        // Extra distinct elements when the element domain is smaller than a compared size.
+        int extra = 0;
+        object? Fresh()
+        {
+            while (extra < 4 * MaxCollectionSize)
+            {
+                object candidate = elementType switch
+                {
+                    "Int" or "Int64" => (object)(int)(1_000_000 + extra),
+                    "Float" or "Double" or "Decimal" => 1_000_000.5 + extra,
+                    "Str" => $"{key[(key.LastIndexOf('.') + 1)..]}_{extra}",
+                    _ => null!
+                };
+                extra++;
+                if (candidate is null) return null;
+                if (seen.Add(Canon(candidate))) return candidate;
+            }
+            return null;
+        }
+        List<object> Take(IEnumerable<object> pool, int n)
+        {
+            var picked = pool.Take(n).ToList();
+            while (picked.Count < n && Fresh() is { } f) { picked.Add(f); fresh.Add(f); }
+            return picked;
+        }
+
+        var candidates = new List<List<object>> { new() };
+        candidates.AddRange(distinct.Select(e => new List<object> { e }));
+        if (compared.Count > 1) candidates.Add(compared.ToList());
+        foreach (var n in sizes)
+        {
+            var withCompared = Take(compared.Concat(fresh), n);
+            if (withCompared.Count < n)
+            {
+                AddNote($"Not enough distinct elements for a size-{n} collection in '{key}'. Add explicit bounds.");
+                continue;
+            }
+            candidates.Add(withCompared);
+            if (compared.Count > 0 && Take(fresh, n) is { } freshOnly && freshOnly.Count == n) candidates.Add(freshOnly);
+        }
+
+        var result = new List<object>();
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var items in candidates)
+        {
+            var canon = items.Select(Canon).ToList();
+            if (isSet) canon.Sort(StringComparer.Ordinal);
+            if (!keys.Add(string.Join("\u0001", canon))) continue;
+            result.Add(OrgValueTypes.Coerce(items.Cast<object?>().ToList(), type)!);
+        }
         return result;
     }
 
@@ -677,6 +795,7 @@ public sealed class ValueDomains
             IReadOnlyDictionary<string, object?> d when d.TryGetValue("id", out var fid) && d.ContainsKey("sha256")
                 => $"File({fid}, {d.GetValueOrDefault("media_type")}, {d.GetValueOrDefault("size_bytes")}B)",
             System.Collections.IList list => "[" + string.Join(", ", list.Cast<object?>().Select(RenderVal)) + "]",
+            IEnumerable<string> set => "Set(" + string.Join(", ", set.OrderBy(s => s, StringComparer.Ordinal).Select(RenderVal)) + ")",
             IFormattable fmt => fmt.ToString(null, CultureInfo.InvariantCulture),
             _ => v?.ToString() ?? "null"
         };
@@ -837,6 +956,13 @@ public sealed class ValueDomains
         foreach (var actor in _spec.Actors)
             foreach (var f in actor.StateFields.Where(f => f.TypeName.StartsWith("Set<", StringComparison.Ordinal)))
                 _setFields.Add($"state:{actor.Name}.{f.Name}");
+        // Generated message collections take their sizes from `size(m.field)` comparisons.
+        foreach (var msg in _spec.Messages)
+            foreach (var f in msg.Fields.Where(f => CollectionElement(OrgFile.UnwrapOptionalType(f.TypeName).Trim()) is not null))
+                _setFields.Add($"msg:{msg.Name}.{f.Name}");
+        foreach (var rt in _spec.RoleTaskDecls)
+            foreach (var rf in rt.ResponseFields.Where(f => CollectionElement(OrgFile.UnwrapOptionalType(f.TypeName).Trim()) is not null))
+                _setFields.Add($"msg:{rt.Name}.{rf.Name}");
         foreach (var actor in _spec.Actors)
         {
             foreach (var sf in actor.StateFields)
@@ -859,6 +985,7 @@ public sealed class ValueDomains
             }
         }
 
+        var utilityTerms = new List<(DecisionDecl Dec, UtilityTerm Term, Info Info)>();
         foreach (var dec in _spec.Decisions)
         {
             var tunExprs = dec.Utility is not null
@@ -891,6 +1018,7 @@ public sealed class ValueDomains
                         AddConst(cls, term.MinVal);
                         AddConst(cls, term.MaxVal);
                     }
+                    utilityTerms.Add((dec, term, info));
                 }
             }
         }
@@ -929,6 +1057,55 @@ public sealed class ValueDomains
             foreach (var rf in rt.ResponseFields)
                 ctx.Locals[rf.Name] = $"msg:{rt.Name}.{rf.Name}";
             Walk(rt.AuthorizesWhen, ctx);
+        }
+
+        AnalyzeUtilityThresholds(utilityTerms);
+    }
+
+    /// <summary>Most other terms whose weight corners are combined when inverting a utility threshold.</summary>
+    private const int MaxUtilityCornerTerms = 4;
+
+    /// <summary>
+    /// Utility scores are `sum(weight * clamp((x - min) / (max - min), 0, 1))`, so a comparison of a score with
+    /// a threshold `t` does not reach the term inputs through dataflow. For each compared threshold the input of a
+    /// term is solved with the other terms at their extremes (`x = min + (t - c) / weight * (max - min)`); the input
+    /// classes are approximate because the other terms can take any contribution in between.
+    /// </summary>
+    private void AnalyzeUtilityThresholds(List<(DecisionDecl Dec, UtilityTerm Term, Info Info)> utilityTerms)
+    {
+        foreach (var group in utilityTerms.GroupBy(t => t.Dec.Name, StringComparer.Ordinal))
+        {
+            var resKey = $"dres:{group.Key}";
+            var thresholds = ConstsOf(resKey).Nums;
+            if (thresholds.Count == 0 && _comparisonCounts.GetValueOrDefault(Find(resKey)) == 0) continue;
+            var terms = group.ToList();
+            for (int i = 0; i < terms.Count; i++)
+            {
+                var (dec, term, info) = terms[i];
+                foreach (var cls in info.Classes)
+                    MarkApprox(cls, "utility", () => $"{dec.Name} utility term {Print(term.ValueExpr)}");
+                var span = term.MaxVal - term.MinVal;
+                if (term.Weight == 0 || span <= 0 || info.Classes.Distinct().Count() != 1 || info.Approx || info.Abs) continue;
+                var others = terms.Where((_, j) => j != i).Select(t => t.Term.Weight).ToList();
+                var corners = new SortedSet<double> { 0.0 };
+                if (others.Count <= MaxUtilityCornerTerms)
+                    for (int mask = 1; mask < 1 << others.Count; mask++)
+                        corners.Add(others.Where((_, j) => (mask & (1 << j)) != 0).Sum());
+                else
+                {
+                    corners.Add(others.Where(w => w > 0).Sum());
+                    corners.Add(others.Where(w => w < 0).Sum());
+                }
+                var cls0 = info.Classes[0];
+                foreach (var t in thresholds)
+                    foreach (var c in corners)
+                    {
+                        var r = (t - c) / term.Weight;
+                        if (r < 0 || r > 1 || !double.IsFinite(r)) continue;
+                        var raw = term.MinVal + r * span;
+                        foreach (var o in info.Offsets) AddConst(cls0, info.Solve(raw, o));
+                    }
+            }
         }
     }
 
@@ -1229,13 +1406,30 @@ public sealed class ValueDomains
                     }
                     case "min" or "max" or "abs":
                     {
-                        var classes = args.SelectMany(a => a.Classes).ToList();
+                        // Each argument is `±x + o` for its class x; min/max equals one argument, so a constant
+                        // compared with the result (or a constant argument where min/max switches) is solved through
+                        // every argument's sign and offset.
+                        var classArgs = args.Where(a => a.Classes.Count > 0).ToList();
+                        var classes = classArgs.SelectMany(a => a.Classes).ToList();
                         UnionAll(classes);
-                        foreach (var cls in classes)
-                            foreach (var k in args.SelectMany(a => a.Consts)) AddConst(cls, k);
+                        var constArgs = args.Where(a => a.Classes.Count == 0).SelectMany(a => a.Consts).ToList();
+                        foreach (var a in classArgs)
+                            foreach (var cls in a.Classes)
+                                foreach (var k in constArgs)
+                                {
+                                    if (!ExprEvaluator.IsNumeric(k)) { AddConst(cls, k); continue; }
+                                    foreach (var o in a.Offsets) AddConst(cls, a.Solve(ExprEvaluator.ToDouble(k), o));
+                                }
                         info.Classes.AddRange(classes);
-                        if (classes.Count == 0) info.Consts.AddRange(args.SelectMany(a => a.Consts));
-                        info.Approx = call.FuncName == "abs" || args.Any(a => a.Approx || a.Abs);
+                        if (classes.Count == 0) info.Consts.AddRange(constArgs);
+                        bool sameSign = classArgs.Select(a => a.Negated).Distinct().Count() <= 1;
+                        if (classArgs.Count > 0 && sameSign)
+                        {
+                            info.Negated = classArgs[0].Negated;
+                            info.Offsets = classArgs.SelectMany(a => a.Offsets).Distinct().ToList();
+                        }
+                        // Mixed signs keep only the unnegated solution of a compared constant.
+                        info.Approx = call.FuncName == "abs" || args.Any(a => a.Approx || a.Abs) || !sameSign;
                         break;
                     }
                     case "size" or "len" or "count" when args.Count == 1:

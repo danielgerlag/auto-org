@@ -1,0 +1,106 @@
+using AutoOrg.Core;
+using AutoOrg.Verify;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+/// <summary>
+/// Derived domains for optional, collection and unsupported field types (#248), and thresholds reached through
+/// `min`/`max` offsets and utility scores (#250).
+/// </summary>
+public sealed class DerivedDomainShapeTests
+{
+    private static string Spec(string fields, string body, string extra = "", string bounds = "") => $$"""
+        org Shapes version "1.0.0"
+          msg Go(id: Id, {{fields}})
+          {{extra}}
+          actor A[id: Id] {
+            state { bad = false }
+            on m: Go from Client {
+              {{body}}
+            }
+          }
+          verify V {
+            {{bounds}}
+            input Client: Go -> A
+            invariant Never: forall a in A: !a.bad
+          }
+        """;
+
+    private static VerificationReport Verify(string src)
+    {
+        var spec = AorgParser.Parse(src);
+        return OrgModelChecker.Verify(spec, spec.Verifications[0]);
+    }
+
+    [Theory]
+    [InlineData("tags: Set<Str>", """if "admin" in m.tags { bad = true }""")]
+    [InlineData("tags: List<Str>", """if "admin" in m.tags { bad = true }""")]
+    [InlineData("tags: Set<Str>", "if size(m.tags) == 2 { bad = true }")]
+    [InlineData("tags: List<Str>", "if size(m.tags) == 3 { bad = true }")]
+    [InlineData("tags: Set<Int>", "if 7 in m.tags { bad = true }")]
+    [InlineData("tags: Set<Str>", "if is_empty(m.tags) { bad = true }")]
+    [InlineData("note: Str?", "if is_empty(m.note) { bad = true }")]
+    [InlineData("note: Option<Str>", """if m.note == "x" { bad = true }""")]
+    [InlineData("n: Int?", "if m.n == 3 { bad = true }")]
+    public void OptionalAndCollectionFields_ReachTheComparedValues(string field, string body)
+    {
+        var rep = Verify(Spec(field, body));
+        Assert.False(rep.Passed);
+        Assert.Equal("SafetyInvariant", rep.FailureKind);
+    }
+
+    [Fact]
+    public void OptionalField_IncludesNullAndKeepsItsPayloadType()
+    {
+        var rep = Verify(Spec("n: Int?", "if m.n == 3 { bad = true }"));
+        Assert.Equal("SafetyInvariant", rep.FailureKind);
+        Assert.Contains("null", rep.DerivedDomains!["msg:Go.n"], StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CollectionDomain_UsesTheRuntimeRepresentation()
+    {
+        var spec = AorgParser.Parse(Spec("tags: Set<Str>", """if "admin" in m.tags { bad = true }"""));
+        var msg = spec.Messages.Single(m => m.Name == "Go");
+        var domain = ValueDomains.For(spec, spec.Verifications[0]).MessageFieldDomain(msg, msg.Fields.Single(f => f.Name == "tags"));
+        Assert.All(domain, v => Assert.IsType<HashSet<string>>(v));
+        Assert.Contains(domain, v => ((HashSet<string>)v).Count == 0);
+        Assert.Contains(domain, v => ((HashSet<string>)v).SetEquals(["admin"]));
+        Assert.Contains(domain, v => !((HashSet<string>)v).Contains("admin") && ((HashSet<string>)v).Count > 0);
+    }
+
+    [Theory]
+    [InlineData("p: Foo")]
+    [InlineData("p: Set<Set<Str>>")]
+    public void FieldWithoutAFiniteDomain_IsUnsupportedUnlessBounded(string field)
+    {
+        var rep = Verify(Spec(field, "bad = false"));
+        Assert.False(rep.Passed);
+        Assert.Equal("Unsupported", rep.FailureKind);
+
+        Assert.True(Verify(Spec(field, "bad = false", bounds: """bounds { p: {"a"} }""")).Passed);
+    }
+
+    [Theory]
+    // min equals `m.x + 100` below 1000: the threshold 500 is at x = 400.
+    [InlineData("if min(m.x + 100, 1000) <= 500 { bad = true }")]
+    // Only negative x make `-m.x` exceed 1.
+    [InlineData("if min(-m.x, 3) > 1 { bad = true }")]
+    [InlineData("if max(m.x - 1000, 0) > 5 { bad = true }")]
+    public void MinMax_SolveComparedConstantsThroughArgumentOffsets(string body)
+    {
+        var rep = Verify(Spec("x: Int", body));
+        Assert.Equal("SafetyInvariant", rep.FailureKind);
+    }
+
+    [Fact]
+    public void UtilityScoreThreshold_IsInvertedToTheTermInput()
+    {
+        var rep = Verify(Spec("x: Int", "let s = Score(m.x)\n    if s > 0.6 && s < 0.7 { bad = true }",
+            "decision Score(x: Int) -> Float utility { maximize 1.0 * linear(x, 0..100) }"));
+        Assert.Equal("SafetyInvariant", rep.FailureKind);
+        // Other terms can shift the score, so the domain is reported as approximate.
+        Assert.Contains(rep.Warnings!, w => w.Contains("msg:Go.x", StringComparison.Ordinal) && w.Contains("utility", StringComparison.Ordinal));
+    }
+}

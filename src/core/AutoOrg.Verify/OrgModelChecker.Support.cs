@@ -813,7 +813,17 @@ public static partial class OrgModelChecker
     private static string FormatPayload(Dictionary<string, object?> p) =>
         string.Join(", ", p.Select(kv => kv.Value is IReadOnlyDictionary<string, object?> sub
             ? $"{kv.Key}={sub.GetValueOrDefault("value") ?? sub.GetValueOrDefault("score")}(c={sub.GetValueOrDefault("confidence")})"
-            : $"{kv.Key}={kv.Value}"));
+            : $"{kv.Key}={FormatPayloadValue(kv.Value)}"));
+
+    private static string FormatPayloadValue(object? v) => v switch
+    {
+        null => "null",
+        string s => s,
+        IEnumerable<string> set when v is not System.Collections.IList => "{" + string.Join(", ", set.Order(StringComparer.Ordinal)) + "}",
+        System.Collections.IList list => "[" + string.Join(", ", list.Cast<object?>().Select(FormatPayloadValue)) + "]",
+        IFormattable f => f.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
+        _ => v.ToString() ?? ""
+    };
 
     /// <summary>
     /// Records which handlers, `if` branches and decision rows the exploration exercised, and which invariant implication

@@ -380,6 +380,12 @@ internal sealed class SymbolicEncoder
     /// <summary>Use z3's `(_ map and)` array extension instead of a quantifier for `subset_of`.</summary>
     private readonly bool _arrayMaps;
 
+    /// <summary>
+    /// Encode utility scores as the unrounded weighted sum of their clamped terms instead of an arbitrary double.
+    /// Only for searches whose models are hints (domain boundary probes), never for proofs.
+    /// </summary>
+    public bool ExactUtilityScores { get; init; }
+
     public SymbolicEncoder(OrgSpec spec, SmtScript script, bool arrayMaps = true)
     {
         _arrayMaps = arrayMaps;
@@ -979,10 +985,19 @@ internal sealed class SymbolicEncoder
             }
             // score = Math.Round(Σ w * clamp((raw - min) / span, 0, 1), 6). Exact IEEE multiplication/division would make
             // queries intractable, so the score is over-approximated as an arbitrary double; the terms are still encoded
-            // because evaluating them can abort the turn (e.g. int overflow).
+            // because evaluating them can abort the turn (e.g. int overflow). Boundary probes, which only harvest
+            // candidate inputs, can ask for the unrounded score so comparisons on it reach the term inputs.
+            var score = Smt.Num(0.0);
             foreach (var term in dec.Utility.Terms)
-                Under(hard, () => ToDouble(Encode(term.ValueExpr, Lookup, tun)));
-            var rounded = Fresh(SSort.Real, $"{dec.Name}.score").Term;
+            {
+                var raw = Under(hard, () => ToDouble(Encode(term.ValueExpr, Lookup, tun)));
+                var span = term.MaxVal - term.MinVal;
+                if (!ExactUtilityScores || span <= 0) continue;
+                var ratio = $"(fp.div RNE (fp.sub RNE {raw} {Smt.Num(term.MinVal)}) {Smt.Num(span)})";
+                var clamped = $"(fp.min (fp.max {ratio} {Smt.Num(0.0)}) {Smt.Num(1.0)})";
+                score = $"(fp.add RNE {score} (fp.mul RNE {Smt.Num(term.Weight)} {clamped}))";
+            }
+            var rounded = ExactUtilityScores ? _s.Define($"{dec.Name}.score", Smt.SortName(SSort.Real), score) : Fresh(SSort.Real, $"{dec.Name}.score").Term;
             return SVal.Real(Smt.Ite(hard, rounded, Smt.Num(-1.0)));
         }
 
