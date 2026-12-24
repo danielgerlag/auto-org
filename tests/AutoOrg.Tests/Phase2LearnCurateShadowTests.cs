@@ -290,6 +290,23 @@ public sealed class Phase2LearnCurateShadowTests
         finally { dir.Delete(recursive: true); }
     }
 
+    [Fact]
+    public void Learn_Grid_Hits_Decimal_Step_Boundary()
+    {
+        var spec = AorgParser.Parse(SpecWithLearnAndCurate.Replace("tunable(0.80,", "tunable(0.85,", StringComparison.Ordinal));
+        ReplayTraceRecord[] trace =
+        [
+            new("e1", "r1", "Client", "GateActor", "ReviewReq", new() { ["req_id"] = "r1", ["score"] = 0.59 }),
+            new("e2", "r2", "Client", "GateActor", "ReviewReq", new() { ["req_id"] = "r2", ["score"] = 0.60 })
+        ];
+        FrozenEvalLabel[] labels = [new("r1", "Auto"), new("r2", "Escalate")];
+
+        var report = LearnLoopEngine.Optimize(spec, trace, labels, learnDecl: Assert.Single(spec.LearnLoops));
+
+        Assert.Equal(1.0, report.CandidateScore);
+        Assert.Equal(0.60, report.CandidateTunables["RiskGate#0"]);
+    }
+
     [Theory]
     [InlineData("learn")]
     [InlineData("replay")]

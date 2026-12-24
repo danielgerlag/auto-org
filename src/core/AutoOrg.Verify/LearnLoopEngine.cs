@@ -192,14 +192,34 @@ public static class LearnLoopEngine
             double rawSteps = Math.Ceiling((hi - lo) / step);
             int steps = rawSteps > maxPoints ? maxPoints : (int)rawSteps;
             double effectiveStep = rawSteps > maxPoints ? (hi - lo) / maxPoints : step;
-            for (int i = 0; i <= steps; i++)
+
+            // Decimal steps keep a boundary like 0.40 + 4 * 0.05 at 0.60 without rounding the bounds.
+            if (TryGridDecimal(lo, out var point) && TryGridDecimal(hi, out var end)
+                && TryGridDecimal(effectiveStep, out var increment))
             {
-                var v = Math.Min(hi, lo + i * effectiveStep);
-                set.Add(v);
+                var lastSafeStart = decimal.MaxValue - increment;
+                for (int i = 0; i < steps && point <= lastSafeStart; i++)
+                {
+                    point += increment;
+                    if (point >= end) break;
+                    set.Add(GridDouble(point));
+                }
+            }
+            else
+            {
+                for (int i = 1; i <= steps; i++)
+                    set.Add(Math.Min(hi, lo + i * effectiveStep));
             }
         }
         return set.ToList();
     }
+
+    private static bool TryGridDecimal(double value, out decimal number)
+        => decimal.TryParse(value.ToString("R", CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture, out number)
+            && GridDouble(number) == value;
+
+    private static double GridDouble(decimal value)
+        => double.Parse(value.ToString(CultureInfo.InvariantCulture), NumberStyles.Float, CultureInfo.InvariantCulture);
 
     private static (double WeightedAccuracy, int ExactMatches, int ContractViolations, Dictionary<string, string> Outcomes)
         EvaluateProfile(
