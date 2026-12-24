@@ -190,15 +190,18 @@ def _load_tts_config() -> dict:
     return cfg
 
 
-def render_voiceover(work_dir: Path, scene_id: str, text: str) -> dict:
+def render_voiceover(
+    work_dir: Path, scene_id: str, text: str, *,
+    backend_override: str | None = None, voice_override: str | None = None,
+) -> dict:
     audio_dir = work_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     out_m4a = audio_dir / f"{scene_id}.m4a"
 
     tts = _load_tts_config()
-    backend = str(tts["backend"]).strip().lower()
+    backend = str(backend_override or tts["backend"]).strip().lower()
     endpoint = str(tts.get("endpoint", "")).strip()
-    voice = str(tts.get("voice", "nova"))
+    voice = voice_override or str(tts.get("voice", "nova"))
     if backend not in ("foundry", "macos_say", "silence"):
         raise ValueError(f"Unsupported TTS backend: {backend!r}")
     if backend == "macos_say" or (backend == "foundry" and not endpoint):
@@ -231,7 +234,7 @@ def render_voiceover(work_dir: Path, scene_id: str, text: str) -> dict:
                 narration.write_text(text, encoding="utf-8")
                 if backend == "macos_say":
                     audio = scratch / "voice.aiff"
-                    voice = os.environ.get("MACOS_SAY_VOICE", "Samantha")
+                    voice = voice_override or os.environ.get("MACOS_SAY_VOICE", "Samantha")
                     rate = os.environ.get("MACOS_SAY_RATE", "182")
                     cmd = ["say", "-v", voice, "-r", rate, "-o", str(audio), "-f", str(narration)]
                 else:

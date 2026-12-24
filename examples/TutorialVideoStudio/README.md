@@ -17,7 +17,7 @@ An interactive web app built on `auto-org` (available on **both MAF `.NET 10` an
 
 For the default Foundry model bindings, configure `FOUNDRY_ENDPOINT`, sign in with `az login`, and match the model deployments in `bindings/aorg.dev.toml` to your Foundry resource. Rendering also needs `ffmpeg`, `ffprobe`, and Playwright's browser dependencies.
 
-Narration is independent of the model provider. Set `FOUNDRY_TTS_ENDPOINT` (and optionally `FOUNDRY_TTS_DEPLOYMENT` and `FOUNDRY_TTS_VOICE`) to use Foundry speech. Without the endpoint, the recorder tries macOS `say`, then `espeak-ng` if installed, then generates a timed silent audio track so the video can still render. Set `TTS_BACKEND=silence` to choose that track explicitly. The render tool reports which backend it used.
+Narration is independent of the model provider. Set `FOUNDRY_TTS_ENDPOINT` (and optionally `FOUNDRY_TTS_DEPLOYMENT` and `FOUNDRY_TTS_VOICE`) to use Foundry speech. Without the endpoint, the recorder tries macOS `say`, then `espeak-ng` if installed, then generates a timed silent audio track so the video can still render. Select **No narration (timed silence)** for a project, or set `TTS_BACKEND=silence` for the server and leave **Use studio default** selected. The render tool reports which backend it used.
 
 On a fresh clone, restore the pinned Playwright skill before verifying or starting the MAF app:
 

@@ -40,6 +40,16 @@ class WebDocsTests(unittest.TestCase):
 
 
 class VoiceoverTests(unittest.TestCase):
+    def test_project_can_select_silence_when_foundry_is_configured(self):
+        config = {"backend": "foundry", "endpoint": "https://tts.example.org"}
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(studio_media, "_load_tts_config", return_value=config), \
+             patch.object(studio_media, "_run", side_effect=[(0, "", ""), (0, "2.0", "")]):
+            result = studio_media.render_voiceover(
+                Path(directory), "scene_1", "Five words take two seconds", backend_override="silence",
+            )
+        self.assertEqual(result["backend"], "silence")
+
     def test_missing_foundry_endpoint_renders_timed_silence_without_local_tts(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
             root = Path(directory)
