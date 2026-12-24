@@ -698,8 +698,24 @@ public sealed record OrgBundle(
 
     private static OrgSpec NormalizeSpec(OrgSpec s)
     {
-        if (s.Verifications is null || s.Verifications.Any(v => v is null))
-            throw new JsonException("Expected a list of verification blocks.");
+        static void RequireDeclarations<T>(IReadOnlyList<T>? declarations, string name)
+        {
+            if (declarations is null || declarations.Any(d => d is null))
+                throw new JsonException($"Expected IR '{name}' to be an array without null entries.");
+        }
+
+        RequireDeclarations(s.Enums, "enums");
+        RequireDeclarations(s.Messages, "messages");
+        RequireDeclarations(s.Tools, "tools");
+        RequireDeclarations(s.Memories, "memories");
+        RequireDeclarations(s.MemoryGroups, "memoryGroups");
+        RequireDeclarations(s.Judges, "judges");
+        RequireDeclarations(s.Decisions, "decisions");
+        RequireDeclarations(s.Roles, "roles");
+        RequireDeclarations(s.Actors, "actors");
+        RequireDeclarations(s.Agents, "agents");
+        RequireDeclarations(s.Policies, "policies");
+        RequireDeclarations(s.Verifications, "verifications");
         foreach (var claim in s.Verifications.SelectMany(v => v.ConservationClaims))
         {
             if (claim is null || string.IsNullOrWhiteSpace(claim.Name) || claim.Left is null || claim.Right is null ||

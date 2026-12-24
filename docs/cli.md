@@ -23,6 +23,8 @@ Using winget, Scoop, `.NET` global tools, GitHub Releases archives, or building 
 
 ### Commands
 
+Use separate arguments for options and their values, such as `--backend induction`. Unknown options and `--option=value` syntax are errors. `aorg diff --fail-on confirmed|review` requires `--impact`.
+
 Use `aorg ui [--connect <origin>]... [--config fleet.json] [--port 5180]` for a read-only [Mission Control fleet](/server#mission-control). It listens on loopback and defaults to `http://127.0.0.1:8080` as its source. This is separate from `aorg viz`, which runs a spec.
 
 | Command | Purpose |
