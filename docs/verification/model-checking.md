@@ -226,7 +226,7 @@ aorg verify my-org.aorg --mutate --allow-survivors   # tolerate survivors, not i
 
 A mutant is **killed** only by an invariant, temporal or effect property violation (for example `by V.ManagerOver100`). It **survived** if the selected checks passed. The path might be unreachable within the bounds, the edit might be equivalent, or the properties might miss the behavior. Use the source location, before/after text and survivor hint to investigate. JSON `coverage` identifies the concern: `effect`, `approval-or-freshness`, `delivery` or `actor-state`. It is not a claim that a path ran.
 
-For multi-domain specs, summing the separate worst cases can exceed a global cap even if no execution reaches that total. When the domains pass individually but the sum exceeds the cap, `mutate` checks the whole spec for a counterexample. Without one, the result is **inconclusive**, not a kill or a survivor.
+For multi-domain specs, a domain checked in isolation sees more inputs than the whole org sends it, and summing the separate worst cases can exceed a global cap even if no execution reaches that total. So a domain failure or a summed-cost failure never kills a mutant on its own: `mutate` checks the whole spec for a counterexample. Without one, the result is **inconclusive**, not a kill or a survivor.
 
 If `change-tool-argument` cannot generate a supported alternative for a parameter, the report lists the site under `unsupported` (`MutationReport.Unsupported`) with a source location and reason. These gaps make the run incomplete and unscored without adding fictitious mutants. Select `--operators duplicate-tool-call,reorder-actions` to check only call count and order.
 

@@ -230,7 +230,7 @@ budget OrderBudget {
 
 ## Domains (`domain`)
 
-Splits large organizations across versioned `.aorg` bounded-context modules with explicit message/memory boundaries and assume-guarantee contracts. `CompositionalVerifier` verifies each domain in isolation (`aorg verify`); `aorg prove` proves predicate contracts unboundedly.
+Splits large organizations across versioned `.aorg` bounded-context modules with explicit message/memory boundaries and assume-guarantee contracts. `CompositionalVerifier` checks each domain in isolation before the whole-org model check (`aorg verify`, `aorg build`); a domain failure is inconclusive and the whole-org check decides (see [Enterprise-scale composition](/enterprise-scale#_2-multi-domain-composition-domain)). `aorg prove` proves predicate contracts unboundedly.
 
 ```aorg
 // File-backed domain (merges declarations from ./domains/intake.aorg)

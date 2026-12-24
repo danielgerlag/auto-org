@@ -27,13 +27,29 @@ public sealed record CompositionalVerificationReport(
     long ElapsedMs)
 {
     public string? UnsupportedReason { get; init; }
+
+    /// <summary>Domain or summed-budget failures that only the whole-org model check can confirm or refute.</summary>
+    public IReadOnlyList<string> InconclusiveReasons { get; init; } = [];
+
+    /// <summary>Non-fatal composition diagnostics, such as a cross-domain message missing from `imports`.</summary>
+    public IReadOnlyList<string> Warnings { get; init; } = [];
+
+    /// <summary>The composition failed only on over-approximated domain models; run the whole-org check to decide.</summary>
+    public bool Inconclusive => !Passed && UnsupportedReason is null && UnmatchedAssumptions.Count == 0 && InconclusiveReasons.Count > 0;
+
+    public string FailureSummary => UnsupportedReason
+        ?? string.Join("; ", UnmatchedAssumptions.Concat(InconclusiveReasons).DefaultIfEmpty(
+            Domains.FirstOrDefault(d => !d.Passed) is { } failed
+                ? $"domain {failed.DomainName} failed {failed.ViolatedProperty ?? failed.FailureKind ?? "verification"}"
+                : "composition failed"));
 }
 
 /// <summary>
 /// Assume-Guarantee Compositional Verifier for multi-domain `.aorg` organizations:
-/// Proves each domain in isolation (stubbing peer imports as bounded external stimuli to prevent
-/// cross-domain state-space explosion), verifies that all `assume` contracts are discharged by
-/// peer `guarantee` declarations, and rolls up a unified compositional proof certificate.
+/// Checks each domain in isolation (stubbing messages routed in from other domains as bounded external stimuli),
+/// verifies that all `assume` contracts are discharged by peer `guarantee` declarations, and rolls up the result.
+/// Contract errors are fatal; domain and summed-budget failures are <see cref="CompositionalVerificationReport.Inconclusive"/>
+/// because a projection over-approximates the org, so callers must let the whole-org check decide.
 /// </summary>
 public static class CompositionalVerifier
 {
@@ -149,13 +165,29 @@ public static class CompositionalVerifier
                 HasCycle(d.Name, []);
         }
 
-        // 2. Verify each domain independently against its local actors, agents, and stubbed imported messages
+        // 2. Verify each domain against its local actors and agents. A projection over-approximates the whole org (peer
+        // inputs are free stubs), so a domain failure or summed-cost failure is inconclusive: callers must let the
+        // whole-org model check decide the verdict.
         var domainReports = new List<DomainProofResult>();
+        var inconclusive = new List<string>();
+        var warnings = new List<string>();
         var assignedActors = new HashSet<string>(StringComparer.Ordinal);
         var assignedAgents = new HashSet<string>(StringComparer.Ordinal);
         double totalWorstCaseCostUsd = 0.0;
         int totalWorstCaseTokens = 0;
         int totalWorstCaseAgentSteps = 0;
+        var routes = EmitRoutes(spec);
+
+        void Record(string name, VerificationReport rep)
+        {
+            totalWorstCaseCostUsd = Math.Round(totalWorstCaseCostUsd + rep.MaxObservedCostUsd, 6);
+            totalWorstCaseTokens += rep.MaxObservedTokens;
+            totalWorstCaseAgentSteps += rep.MaxObservedAgentSteps;
+            var result = DomainProofResult.FromReport(name, rep);
+            domainReports.Add(result);
+            if (!result.Passed)
+                inconclusive.Add($"domain {name} failed {result.ViolatedProperty ?? result.FailureKind ?? "verification"}");
+        }
 
         foreach (var dom in spec.Domains)
         {
@@ -163,30 +195,6 @@ public static class CompositionalVerifier
             var domAgentSet = dom.Agents.ToHashSet(StringComparer.Ordinal);
             foreach (var a in domActorSet) assignedActors.Add(a);
             foreach (var ag in domAgentSet) assignedAgents.Add(ag);
-            var domActors = spec.Actors.Where(a => domActorSet.Contains(a.Name)).ToList();
-            var domAgents = spec.Agents.Where(a => domAgentSet.Contains(a.Name)).ToList();
-
-            var localExtEmits = new List<ExternalEmitSpec>(
-                verify.ExternalEmits.Where(e => domActorSet.Contains(e.TargetActor) || domAgentSet.Contains(e.TargetActor)));
-
-            // Stub peer-imported messages as bounded stimuli targeting local actors/agents that handle them
-            foreach (var impMsg in dom.ImportsMsgs)
-            {
-                foreach (var act in domActors)
-                {
-                    var handler = act.Handlers.FirstOrDefault(h => h.MsgType == impMsg);
-                    if (handler is null) continue;
-                    var src = handler.AllowedSources.FirstOrDefault(s => s != "*") ?? "PeerDomain";
-                    if (!localExtEmits.Any(e => e.MsgType == impMsg && e.TargetActor == act.Name))
-                        localExtEmits.Add(new ExternalEmitSpec(src, impMsg, act.Name));
-                }
-                foreach (var ag in domAgents)
-                {
-                    if (!ag.Receives.Contains(impMsg)) continue;
-                    if (!localExtEmits.Any(e => e.MsgType == impMsg && e.TargetActor == ag.Name))
-                        localExtEmits.Add(new ExternalEmitSpec("PeerDomain", impMsg, ag.Name));
-                }
-            }
 
             var localInvs = verify.Invariants
                 .Where(inv => inv.TargetCollection == "__global__" || domActorSet.Contains(inv.TargetCollection))
@@ -194,51 +202,24 @@ public static class CompositionalVerifier
             var localTemps = verify.Temporals
                 .Where(t => t.TargetCollection == "__global__" || domActorSet.Contains(t.TargetCollection))
                 .ToList();
-
-            var domVerify = new VerifyDecl($"{verify.Name}_{dom.Name}", verify.Bounds, localExtEmits, localInvs, localTemps);
-            var domSpec = spec with
-            {
-                Actors = domActors,
-                Agents = domAgents,
-                Verifications = [domVerify]
-            };
-
-            var rep = OrgModelChecker.Verify(domSpec, domVerify, maxStatesPerDomain);
-            totalWorstCaseCostUsd = Math.Round(totalWorstCaseCostUsd + rep.MaxObservedCostUsd, 6);
-            totalWorstCaseTokens += rep.MaxObservedTokens;
-            totalWorstCaseAgentSteps += rep.MaxObservedAgentSteps;
-            domainReports.Add(DomainProofResult.FromReport(dom.Name, rep));
+            var (domSpec, domVerify) = Project(spec, verify, routes, dom.Name, domActorSet, domAgentSet, dom, localInvs, localTemps, warnings);
+            Record(dom.Name, OrgModelChecker.Verify(domSpec, domVerify, maxStatesPerDomain));
         }
 
         // 3. Residual check for any actors/agents NOT assigned to any domain (never silently skip invariants!)
-        var unassignedActors = spec.Actors.Where(a => !assignedActors.Contains(a.Name)).ToList();
-        var unassignedAgents = spec.Agents.Where(a => !assignedAgents.Contains(a.Name)).ToList();
-        if (unassignedActors.Count > 0 || unassignedAgents.Count > 0)
+        var uaSet = spec.Actors.Where(a => !assignedActors.Contains(a.Name)).Select(a => a.Name).ToHashSet(StringComparer.Ordinal);
+        var uagSet = spec.Agents.Where(a => !assignedAgents.Contains(a.Name)).Select(a => a.Name).ToHashSet(StringComparer.Ordinal);
+        if (uaSet.Count > 0 || uagSet.Count > 0)
         {
-            var uaSet = unassignedActors.Select(a => a.Name).ToHashSet(StringComparer.Ordinal);
-            var uagSet = unassignedAgents.Select(a => a.Name).ToHashSet(StringComparer.Ordinal);
-            var uaEmits = verify.ExternalEmits
-                .Where(e => uaSet.Contains(e.TargetActor) || uagSet.Contains(e.TargetActor))
-                .ToList();
-            var uaInvs = verify.Invariants
-                .Where(inv => uaSet.Contains(inv.TargetCollection))
-                .ToList();
-            var uaTemps = verify.Temporals
-                .Where(t => uaSet.Contains(t.TargetCollection))
-                .ToList();
-            if (uaInvs.Count > 0 || uaTemps.Count > 0 || uaEmits.Count > 0)
-            {
-                var uaVerify = new VerifyDecl($"{verify.Name}___unassigned__", verify.Bounds, uaEmits, uaInvs, uaTemps);
-                var uaSpec = spec with { Actors = unassignedActors, Agents = unassignedAgents, Verifications = [uaVerify] };
-                var uaRep = OrgModelChecker.Verify(uaSpec, uaVerify, maxStatesPerDomain);
-                totalWorstCaseCostUsd = Math.Round(totalWorstCaseCostUsd + uaRep.MaxObservedCostUsd, 6);
-                totalWorstCaseTokens += uaRep.MaxObservedTokens;
-                totalWorstCaseAgentSteps += uaRep.MaxObservedAgentSteps;
-                domainReports.Add(DomainProofResult.FromReport("__unassigned__", uaRep));
-            }
+            var uaInvs = verify.Invariants.Where(inv => uaSet.Contains(inv.TargetCollection)).ToList();
+            var uaTemps = verify.Temporals.Where(t => uaSet.Contains(t.TargetCollection)).ToList();
+            var (uaSpec, uaVerify) = Project(spec, verify, routes, "__unassigned__", uaSet, uagSet, null, uaInvs, uaTemps, warnings);
+            if (uaInvs.Count > 0 || uaTemps.Count > 0 || uaVerify.ExternalEmits.Count > 0)
+                Record("__unassigned__", OrgModelChecker.Verify(uaSpec, uaVerify, maxStatesPerDomain));
         }
 
-        // 4. Sound cross-domain global budget/cost composition: verify global invariants on the summed worst-case across domains!
+        // 4. Cross-domain global budgets: each domain may reach its own maximum on a different path, so a summed bound
+        // that breaks a global invariant does not prove a violation. Only the whole-org check can decide it.
         var globalInvs = verify.Invariants.Where(i => i.TargetCollection == "__global__").ToList();
         if (globalInvs.Count > 0 && domainReports.Count > 1)
         {
@@ -252,19 +233,165 @@ public static class CompositionalVerifier
             {
                 if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(ginv.Predicate, sumEnv)))
                 {
-                    unmatched.Add($"Cross-domain global invariant '{ginv.Name}' violated by summed domain bounds (cost=${totalWorstCaseCostUsd:F2}, tokens={totalWorstCaseTokens}, agent_steps={totalWorstCaseAgentSteps})");
+                    inconclusive.Add($"global invariant '{ginv.Name}' is not established by summed domain bounds (cost=${totalWorstCaseCostUsd:F2}, tokens={totalWorstCaseTokens}, agent_steps={totalWorstCaseAgentSteps})");
                 }
             }
         }
 
         sw.Stop();
-        bool allPassed = unmatched.Count == 0 && domainReports.All(r => r.Passed);
+        bool allPassed = unmatched.Count == 0 && inconclusive.Count == 0;
         return new CompositionalVerificationReport(
             spec.Name,
             allPassed,
             domainReports,
             unmatched,
             domainReports.Sum(r => r.ExploredStates),
-            sw.ElapsedMilliseconds);
+            sw.ElapsedMilliseconds)
+        {
+            InconclusiveReasons = inconclusive,
+            Warnings = warnings
+        };
     }
+
+    private sealed record EmitRoute(string Emitter, string MsgType, string Target);
+
+    private static List<EmitRoute> EmitRoutes(OrgSpec spec)
+    {
+        var routes = new List<EmitRoute>();
+        foreach (var actor in spec.Actors)
+            foreach (var handler in actor.Handlers)
+                foreach (var em in Emits(handler.Body))
+                    routes.AddRange(em.Targets.Select(t => new EmitRoute(actor.Name, em.MsgType, t)));
+        foreach (var agent in spec.Agents)
+            foreach (var route in agent.Emits)
+                routes.AddRange(route.Targets.Select(t => new EmitRoute(agent.Name, route.MsgType, t)));
+        return routes;
+    }
+
+    private static IEnumerable<EmitStmt> Emits(IReadOnlyList<ActorStmt> stmts)
+    {
+        foreach (var s in stmts)
+        {
+            if (s is EmitStmt em) yield return em;
+            else if (s is IfStmt ifs)
+                foreach (var nested in Emits(ifs.ThenBranch).Concat(Emits(ifs.ElseBranch)))
+                    yield return nested;
+        }
+    }
+
+    /// <summary>
+    /// Projects the org onto one domain: keeps only its actors and agents, drops messages addressed to members outside it
+    /// (they would never be delivered and would only fill mailboxes), stubs every message that an outside member actually
+    /// routes to a local member, and restricts stubbed payloads by the domain's discharged predicate assumptions.
+    /// </summary>
+    private static (OrgSpec Spec, VerifyDecl Verify) Project(
+        OrgSpec spec, VerifyDecl verify, List<EmitRoute> routes, string name,
+        HashSet<string> actorSet, HashSet<string> agentSet, DomainDecl? dom,
+        List<NamedAssertion> invariants, List<NamedAssertion> temporals, List<string> warnings)
+    {
+        var outside = spec.Actors.Select(a => a.Name).Concat(spec.Agents.Select(a => a.Name))
+            .Where(n => !actorSet.Contains(n) && !agentSet.Contains(n))
+            .ToHashSet(StringComparer.Ordinal);
+        var localEmitted = routes.Where(r => actorSet.Contains(r.Emitter) || agentSet.Contains(r.Emitter))
+            .Select(r => r.MsgType).ToHashSet(StringComparer.Ordinal);
+
+        // Predicate assumptions whose message no local member produces and that a peer exporter guarantees.
+        var filters = dom is null ? [] : dom.ContractList
+            .Where(c => c.Kind == DomainContract.AssumeKind && !localEmitted.Contains(c.MsgType)
+                && spec.Domains.Any(p => p.Name != dom.Name && p.ExportsMsgs.Contains(c.MsgType)
+                    && p.ContractList.Any(g => g.Kind == DomainContract.GuaranteeKind && g.MsgType == c.MsgType)))
+            .ToList();
+
+        var actors = spec.Actors.Where(a => actorSet.Contains(a.Name)).Select(a => a with
+        {
+            Handlers = a.Handlers.Select(h =>
+            {
+                var body = DropOutside(h.Body, outside);
+                if (h.HandlerKind == "message")
+                    foreach (var c in filters.Where(c => c.MsgType == h.MsgType))
+                        body = [new IfStmt(Rename(c.Predicate, c.QuantifierVar, h.ParamName), body, [])];
+                return h with { Body = body };
+            }).ToList()
+        }).ToList();
+        var agents = spec.Agents.Where(a => agentSet.Contains(a.Name)).Select(a => a with
+        {
+            Emits = a.Emits.Select(r => r with
+            {
+                Targets = r.Targets.Select(t => outside.Contains(t) ? "External" : t).Distinct(StringComparer.Ordinal).ToList()
+            }).ToList()
+        }).ToList();
+
+        var emits = verify.ExternalEmits.Where(e => actorSet.Contains(e.TargetActor) || agentSet.Contains(e.TargetActor)).ToList();
+        void Stub(string source, string msg, string target)
+        {
+            if (!emits.Any(e => e.MsgType == msg && e.TargetActor == target))
+                emits.Add(new ExternalEmitSpec(source, msg, target));
+        }
+
+        // Declared imports keep their historical stubs, even without a matching emit route.
+        foreach (var impMsg in dom?.ImportsMsgs ?? [])
+        {
+            foreach (var act in actors)
+            {
+                var handler = act.Handlers.FirstOrDefault(h => h.MsgType == impMsg);
+                if (handler is not null)
+                    Stub(handler.AllowedSources.FirstOrDefault(s => s != "*") ?? "PeerDomain", impMsg, act.Name);
+            }
+            foreach (var ag in agents.Where(ag => ag.Receives.Contains(impMsg)))
+                Stub("PeerDomain", impMsg, ag.Name);
+        }
+
+        // Every message an outside member routes to a local member arrives as a stub, whether or not it is imported.
+        foreach (var route in routes.Where(r => outside.Contains(r.Emitter)))
+        {
+            bool accepted = actors.FirstOrDefault(a => a.Name == route.Target) is { } act
+                ? act.Handlers.Any(h => h.HandlerKind == "message" && h.MsgType == route.MsgType
+                    && h.AllowedSources.Any(s => s == "*" || s == route.Emitter))
+                : agents.FirstOrDefault(a => a.Name == route.Target) is { } ag && ag.Receives.Contains(route.MsgType);
+            if (!accepted) continue;
+            Stub(route.Emitter, route.MsgType, route.Target);
+            if (dom is not null && !dom.ImportsMsgs.Contains(route.MsgType)
+                && spec.Domains.FirstOrDefault(d => d.Actors.Contains(route.Emitter) || d.Agents.Contains(route.Emitter)) is { } peer)
+            {
+                var warning = $"Domain {name} receives {route.MsgType} from {route.Emitter} (domain {peer.Name}) but does not list it in `imports`.";
+                if (!warnings.Contains(warning)) warnings.Add(warning);
+            }
+        }
+
+        var domVerify = new VerifyDecl($"{verify.Name}_{name}", verify.Bounds, emits, invariants, temporals);
+        return (spec with { Actors = actors, Agents = agents, Verifications = [domVerify] }, domVerify);
+    }
+
+    private static IReadOnlyList<ActorStmt> DropOutside(IReadOnlyList<ActorStmt> stmts, HashSet<string> outside)
+    {
+        var result = new List<ActorStmt>(stmts.Count);
+        foreach (var s in stmts)
+        {
+            switch (s)
+            {
+                case EmitStmt em when em.Targets.Any(outside.Contains):
+                    var kept = em.Targets.Where(t => !outside.Contains(t)).ToList();
+                    if (kept.Count > 0) result.Add(em with { Targets = kept });
+                    break;
+                case IfStmt ifs:
+                    result.Add(ifs with { ThenBranch = DropOutside(ifs.ThenBranch, outside), ElseBranch = DropOutside(ifs.ElseBranch, outside) });
+                    break;
+                default:
+                    result.Add(s);
+                    break;
+            }
+        }
+        return result;
+    }
+
+    private static Expr Rename(Expr e, string from, string to) => from == to ? e : e switch
+    {
+        IdentExpr id when id.Name == from => new IdentExpr(to),
+        MemberExpr m => m with { Target = Rename(m.Target, from, to) },
+        SetLiteralExpr s => s with { Elements = s.Elements.Select(x => Rename(x, from, to)).ToList() },
+        UnaryExpr u => u with { Operand = Rename(u.Operand, from, to) },
+        BinaryExpr b => b with { Left = Rename(b.Left, from, to), Right = Rename(b.Right, from, to) },
+        CallExpr c => c with { Args = c.Args.Select(x => Rename(x, from, to)).ToList() },
+        _ => e
+    };
 }

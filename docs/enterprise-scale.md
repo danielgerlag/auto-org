@@ -55,7 +55,13 @@ domain Fulfillment from "./domains/fulfillment.aorg" {
 ```
 
 - **Boundary checks (`AORG023` and `AORG024`).** Every `assume` clause must be discharged by a peer domain's `guarantee`. Domains cannot export `Restricted` memory across boundaries.
-- **Assume-guarantee verification (`CompositionalVerifier`).** `aorg verify` proves each domain in isolation by stubbing imported peer messages as bounded external stimuli, preventing cross-domain state-space explosion, and prints per-domain results (`[DOMAIN]` and `[COMP]`).
+- **Assume-guarantee verification (`CompositionalVerifier`).** `aorg verify` and `aorg build` check each domain in isolation and print per-domain results (`[DOMAIN]` and `[COMP]`) before the whole-org model check. In a domain model:
+  - every message that an actor or agent outside the domain routes to a member arrives as a free stimulus (a stub), whether or not it is listed in `imports`. A cross-domain route missing from `imports` prints a `[WARN]`;
+  - stubbed payloads are restricted by the domain's predicate `assume` clauses that a peer exporter guarantees, unless a member of the domain also emits that message;
+  - messages addressed to actors or agents outside the domain are dropped, so they never fill mailboxes or count toward `max_mailboxes`;
+  - actors and agents in no domain are checked together as `__unassigned__`, with the same stubs.
+
+  Unmatched or circular assumptions fail the check. A domain failure, or a global invariant (such as `correlation_cost <= 0.25`) broken by the sum of the per-domain maxima, is **inconclusive**: a domain model over-approximates the org, and each domain may reach its maximum on a different path. `[COMP] INCONCLUSIVE` names the violated property or invariant, and the whole-org check decides the verdict. Certificates then record the `compositional` engine as not completed.
 - **Unbounded contract proofs (`aorg prove`).** Predicate guarantees are proven at every `emit` of the producing domain for all keys and payload values; predicate assumptions are discharged by solver-checked entailment from the peers' proven guarantees and then constrain imported payloads in the consumer's inductive invariant proofs. See [Unbounded proofs](/verification/unbounded-proofs).
 - **Visualizer metadata.** `OrgTopologyBuilder` (.NET) and `build_topology` (Python) include `domains` cluster metadata alongside nodes and edges.
 
