@@ -295,6 +295,33 @@ public sealed class PolicyImpactTests
         Assert.Contains($"domain `{key}` newly restricted", output);
     }
 
+    [Theory]
+    [InlineData("Id: {\"A\", \"B\"}", "subject")]
+    [InlineData("Id: {\"A\", \"B\"}", "reviewed_id")]
+    [InlineData("", "Id")]
+    public async Task NewlyPinnedIdFields_RequireReviewWithoutKeyedActors(string oldBounds, string key)
+    {
+        var baseline = """
+            org Registry
+            msg Entry(subject: Id)
+            task Review() { prompt "Review entry" response { reviewed_id: Id } }
+            actor Recorder {
+              state { n = 0 }
+              on e: Entry from Client { n = 1 }
+            }
+            verify Checks {
+              bounds { max_world_inputs_per_key: 1 }
+              input Client: Entry -> Recorder
+              for Recorder { invariant Count: n <= 1 }
+            }
+            """;
+        string WithBounds(string bounds) => baseline.Replace("max_world_inputs_per_key: 1", $"max_world_inputs_per_key: 1 {bounds}");
+        var (code, output) = await RunImpact(WithBounds(oldBounds), WithBounds($"{oldBounds} {key}: {{\"A\"}}"), "review");
+
+        Assert.Equal(1, code);
+        Assert.Contains($"domain `{key}` newly restricted", output);
+    }
+
     private const string Monitors = """
         org Workflow
         msg Start(id: Id)

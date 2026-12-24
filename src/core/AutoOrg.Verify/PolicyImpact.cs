@@ -534,12 +534,18 @@ public static class PolicyImpactAnalyzer
         }
     }
 
-    // These bounds pin the key universe or the pre-commit return values rather than adding representatives.
+    // Id fields and pre-commit returns are pinned by these bounds instead of gaining representatives.
     private static bool ReplacesDerivedDomain(OrgSpec spec, string key) =>
         spec.Actors.Any(a => a.KeyBy is { } field &&
             (key == ValueDomains.ActorKeysBound(a.Name) || key == field.Name || key == "Id")) ||
-        spec.ExternFunctions.Any(f => f.Name == key) ||
-        spec.Tools.Any(t => t.Effect != EffectKind.ExternalIrreversible && t.OpDecls.Any(op => op.Name == key));
+        spec.Messages.Any(m => m.Fields.Any(f => PinsId(key, f.Name, f.TypeName))) ||
+        spec.RoleTaskDecls.Any(t => t.ResponseFields.Any(f => PinsId(key, f.Name, f.TypeName))) ||
+        spec.ExternFunctions.Any(f => f.Name == key || key == "Id" && f.ReturnType == "Id") ||
+        spec.Tools.Any(t => t.Effect != EffectKind.ExternalIrreversible &&
+            t.OpDecls.Any(op => op.Name == key || key == "Id" && op.ReturnType == "Id"));
+
+    private static bool PinsId(string key, string fieldName, string type) =>
+        type == "Id" && (key == fieldName || key == "Id");
 
     private static string Fmt(object v) => TraceValue.Format(v);
     private static string Show(IReadOnlyList<object> values) => "{" + string.Join(", ", values.Select(Fmt)) + "}";
