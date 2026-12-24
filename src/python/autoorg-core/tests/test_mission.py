@@ -240,6 +240,10 @@ def test_stalled_body_times_out_before_authorization(monkeypatch):
                     continue
             assert response.startswith(b"HTTP/1.0 408")
             assert time.monotonic() - started < 2
+        for method in ("DELETE", "POST"):
+            with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+                sock.sendall(f"{method} /v1/sandboxes/a/t HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{{}}\r\n0\r\n\r\n".encode())
+                assert sock.recv(64).startswith(b"HTTP/1.0 411"), method
 
 
 def test_missing_callbacks_deny_everything_by_default():

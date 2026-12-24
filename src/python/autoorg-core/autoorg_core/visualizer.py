@@ -615,6 +615,11 @@ class AutoOrgVisualizerServer:
                 self._json(401, {"ok": False, "error": "Unauthorized."})
 
             def _read_body(self) -> bytes | None:
+                if self.headers.get("Transfer-Encoding") is not None:
+                    # Bodies are read by Content-Length only, so authorization always sees the exact bytes sent.
+                    self.close_connection = True
+                    self._json(411, {"error": "Transfer-Encoding is not supported; send Content-Length"})
+                    return None
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
                 except ValueError:
