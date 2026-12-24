@@ -227,6 +227,19 @@ def test_stalled_body_times_out_before_authorization(monkeypatch):
             with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
                 sock.sendall(f"{method} /v1/sandboxes/a/t HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\n".encode())
                 assert sock.recv(64).startswith(b"HTTP/1.0 408"), method
+        with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+            sock.sendall(b"POST /api/role-tasks/mode HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\n\r\n")
+            started = time.monotonic()
+            sock.settimeout(0.2)
+            response = b""
+            while not response and time.monotonic() - started < 5:
+                try:
+                    sock.sendall(b" ")
+                    response = sock.recv(64)
+                except socket.timeout:
+                    continue
+            assert response.startswith(b"HTTP/1.0 408")
+            assert time.monotonic() - started < 2
 
 
 def test_missing_callbacks_deny_everything_by_default():

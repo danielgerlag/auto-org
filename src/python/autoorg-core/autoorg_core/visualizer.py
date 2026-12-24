@@ -627,16 +627,28 @@ class AutoOrgVisualizerServer:
                     return None
                 if length == 0:
                     return b""
-                # Bound how long a client can hold this thread before authorization runs.
+                # Bound the whole body read (not each recv) so a trickling client cannot hold this thread.
                 previous = self.connection.gettimeout()
-                self.connection.settimeout(VIZ_BODY_READ_TIMEOUT_SEC)
+                deadline = time.monotonic() + VIZ_BODY_READ_TIMEOUT_SEC
+                chunks: list[bytes] = []
+                received = 0
                 try:
-                    raw = self.rfile.read(length)
+                    while received < length:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self.connection.settimeout(remaining)
+                        chunk = self.rfile.read1(min(65536, length - received))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        received += len(chunk)
                 except (TimeoutError, OSError):
-                    raw = None
+                    pass
                 finally:
                     self.connection.settimeout(previous)
-                if raw is None or len(raw) != length:
+                raw = b"".join(chunks)
+                if len(raw) != length:
                     self.close_connection = True
                     self._json(408, {"error": "Request body was not received in time"})
                     return None
