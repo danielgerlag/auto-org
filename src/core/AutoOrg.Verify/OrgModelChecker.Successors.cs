@@ -53,6 +53,8 @@ public static partial class OrgModelChecker
         public bool PinAgentKeys { get; init; }
         public double AgentStepCostUsd { get; init; }
         public int AgentStepTokens { get; init; }
+        /// <summary>Whether anything can spend (an agent step or a priced tool). If not, every request shares correlation 0.</summary>
+        public bool TrackCorrelations { get; init; }
         public required FairnessClasses Fairness { get; init; }
         public Dictionary<IReadOnlyList<ActorStmt>, int> BlockIds { get; } = new(ReferenceEqualityComparer.Instance);
         /// <summary>Each payload remains a choice until its declaration's budget for this key runs out.</summary>
@@ -189,6 +191,7 @@ public static partial class OrgModelChecker
             AgentStepTokens = verify.Bounds.TryGetValue("AgentStepTokens", out var tokVals) && tokVals.Count > 0
                 ? Convert.ToInt32(tokVals[0], CultureInfo.InvariantCulture)
                 : 1000,
+            TrackCorrelations = spec.Agents.Count > 0 || spec.Tools.Any(t => t.CostUsd != 0),
             Fairness = new FairnessClasses(spec, verify)
         };
     }
@@ -210,9 +213,12 @@ public static partial class OrgModelChecker
         ExpandTimers(ctx, curr, successors);
         ExpandReminders(ctx, curr, successors);
         ExpandResumes(ctx, curr, successors);
-        var closed = new HashSet<WorldState>(ReferenceEqualityComparer.Instance) { curr };
-        foreach (var s in successors.Steps)
-            if (closed.Add(s.Next)) s.Next.NormalizeCorrelations();
+        if (ctx.TrackCorrelations)
+        {
+            var closed = new HashSet<WorldState>(ReferenceEqualityComparer.Instance) { curr };
+            foreach (var s in successors.Steps)
+                if (closed.Add(s.Next)) s.Next.NormalizeCorrelations();
+        }
         if (ctx.Verify.HasMonitors)
             foreach (var s in successors.Steps)
                 if (s.Failure is null) s.MonitorFailure = AdvanceMonitors(ctx, s.Next, s);
@@ -252,7 +258,7 @@ public static partial class OrgModelChecker
                 var ns = curr.Clone();
                 ns.WorldCounts = ns.WorldCounts.SetItem(group, count + 1);
                 // Each request starts its own correlation, so it gets its own budget.
-                ns.Mailbox.Add(new MsgEnvelope(ext.ExternalName, ext.TargetActor, ext.MsgType, payload, Corr: ns.NewCorrelation()));
+                ns.Mailbox.Add(new MsgEnvelope(ext.ExternalName, ext.TargetActor, ext.MsgType, payload, Corr: ctx.TrackCorrelations ? ns.NewCorrelation() : 0));
                 successors.Add(new Successor
                 {
                     Next = ns,

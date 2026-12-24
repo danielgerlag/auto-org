@@ -425,9 +425,10 @@ public static partial class OrgModelChecker
                 if (map is null) _tailRendered = tb.ToString();
                 sb.Append(tb);
             }
-            if (!_tallies.IsEmpty || !_finished.IsEmpty || SpendClosed)
+            // SpendClosed only annotates trace events on the path that reached this state, so it isn't part of the key.
+            if (!_tallies.IsEmpty || !_finished.IsEmpty)
             {
-                sb.Append(SpendClosed ? "|Spend+:" : "|Spend:");
+                sb.Append("|Spend:");
                 items.Clear();
                 foreach (var (id, t) in _tallies) items.Add($"{id}={RenderTally(t)}");
                 foreach (var t in _finished) items.Add($"done={RenderTally(t)}");

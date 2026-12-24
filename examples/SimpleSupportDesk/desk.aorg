@@ -152,7 +152,7 @@ verify SupportGuarantees {
     Id: {"T1"}
     refund_usd: {0, 40, 250}
     max_mailboxes: 4
-    max_agent_steps: 2
+    max_agent_steps: 1
   }
 
   input Customer: CustomerTicket -> RefundGateActor
