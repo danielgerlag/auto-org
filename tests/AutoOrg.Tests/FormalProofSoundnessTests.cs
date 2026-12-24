@@ -1265,6 +1265,36 @@ public sealed class FormalProofSoundnessTests
         Assert.Contains(comp.Domains, d => d.DomainName == "D2" && !d.Passed && d.ViolatedProperty == "ShippedPos");
         Assert.False(SymbolicBackends.RunZ3Symbolic(spec, spec.Verifications[0]).Passed);
     }
+
+    [Fact]
+    public void DomainComposition_OutsideEmitStillEvaluatesItsArguments()
+    {
+        // The emit's target is outside D1, but its overflowing argument is an EVAL_ERROR the projection must keep.
+        var spec = AorgParser.Parse("""
+            org Ovf version "1.0"
+            msg Start(id: Id)
+            msg X(id: Id, v: Int)
+            actor A[id: Id] {
+              state { n: Int = 2147483647 }
+              on s: Start from Ext { emit X(id, n + 1) -> P }
+            }
+            actor P[id: Id] {
+              state { got: Bool = false }
+              on x: X from A { got = true }
+            }
+            domain D1 { actors: [A] exports: [X] }
+            domain D2 { actors: [P] imports: [X] }
+            verify V {
+              input Ext: Start -> A
+              invariant T: forall p in P: p.got || !p.got
+            }
+            """);
+        Assert.False(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        var comp = CompositionalVerifier.Verify(spec, spec.Verifications[0]);
+        Assert.False(comp.Passed, comp.FailureSummary);
+        Assert.Contains(comp.Domains, d => d.DomainName == "D1" && !d.Passed);
+        Assert.False(SymbolicBackends.RunZ3Symbolic(spec, spec.Verifications[0]).Passed);
+    }
     // ---- Tier 0: fail closed (auto-derived domains, judge dataflow + status, agent model, coverage/vacuity) ----
 
     private const string ExpenseGateTemplate = """

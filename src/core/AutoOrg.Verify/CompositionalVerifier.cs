@@ -284,8 +284,8 @@ public static class CompositionalVerifier
     }
 
     /// <summary>
-    /// Projects the org onto one domain: keeps only its actors and agents, drops messages addressed to members outside it
-    /// (they would never be delivered and would only fill mailboxes), stubs every message that an outside member actually
+    /// Projects the org onto one domain: keeps only its actors and agents, redirects messages addressed to members outside
+    /// it to `External` (their arguments are still evaluated, but they are never delivered so cannot fill mailboxes), stubs every message that an outside member actually
     /// routes to a local member (one stub per sender, message and target), and restricts peer-stub payloads by the domain's
     /// predicate assumptions. Returns the assumptions that restricted a handler: composition does not prove them, so a
     /// domain that passes under them only proves the projection, not the org.
@@ -409,8 +409,8 @@ public static class CompositionalVerifier
             switch (s)
             {
                 case EmitStmt em when em.Targets.Any(outside.Contains):
-                    var kept = em.Targets.Where(t => !outside.Contains(t)).ToList();
-                    if (kept.Count > 0) result.Add(em with { Targets = kept });
+                    // Redirect rather than drop: the arguments must still be evaluated (EVAL_ERROR, payload contracts).
+                    result.Add(em with { Targets = em.Targets.Select(t => outside.Contains(t) ? "External" : t).Distinct(StringComparer.Ordinal).ToList() });
                     break;
                 case IfStmt ifs:
                     result.Add(ifs with { ThenBranch = DropOutside(ifs.ThenBranch, outside), ElseBranch = DropOutside(ifs.ElseBranch, outside) });
