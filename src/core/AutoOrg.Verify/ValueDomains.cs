@@ -318,12 +318,26 @@ public sealed class ValueDomains
         var others = distinct.Where(e => !memberKeys.Contains(Canon(e))).ToList();
 
         var sizes = new SortedSet<int>();
-        foreach (var field in _setFields.Where(f => Find(f) == root))
-            foreach (var c in ConstsOf($"card:{field}").Nums)
+        // Cardinality classes of this collection, of its fields and of local/state aliases of it (`let xs = m.tags`).
+        var allCardKeys = _parent.Keys.Where(k => k.StartsWith("card:", StringComparison.Ordinal)).ToList();
+        var cardKeys = allCardKeys.Where(k => Find(k[5..]) == root).ToList();
+        foreach (var cardKey in cardKeys)
+        {
+            var cardConsts = ConstsOf(cardKey).Nums;
+            foreach (var c in cardConsts)
                 for (var n = (long)Math.Floor(c) - 1; n <= (long)Math.Ceiling(c) + 1; n++)
                     if (n >= 2 && n <= MaxCollectionSize) sizes.Add((int)n);
                     else if (n > MaxCollectionSize)
                         AddNote($"Collection size for '{key}' is compared against {c}; automatic generation is limited to {MaxCollectionSize} elements. Add explicit bounds.");
+            // `size(m.a) != size(m.b)`: compared cardinalities need as many distinct sizes as compared collections.
+            var cardRoot = Find(cardKey);
+            if (_relational.Contains(cardRoot))
+            {
+                int width = allCardKeys.Count(k => Find(k) == cardRoot);
+                var top = Math.Min(MaxCollectionSize, (cardConsts.Count > 0 ? Math.Max(0, (long)Math.Ceiling(cardConsts.Max)) : 0) + width);
+                for (var n = 2; n <= top; n++) sizes.Add(n);
+            }
+        }
 
         // Extra distinct non-member elements when the element domain is smaller than a compared size.
         int extra = 0;
@@ -1539,9 +1553,13 @@ public sealed class ValueDomains
                         break;
                     }
                     case "size" or "len" or "count" when args.Count == 1:
-                        // Set elements flow into the set's class; do not mistake cardinality for element length.
+                        // Set elements flow into the set's class; do not mistake cardinality for element length. A
+                        // local or state value may alias a collection (`let xs = m.tags`), so it gets both classes.
                         foreach (var cls in args[0].Classes)
-                            info.Classes.Add(_setFields.Contains(cls) ? $"card:{cls}" : LenClass(cls));
+                        {
+                            if (IsCollectionClass(cls)) info.Classes.Add($"card:{cls}");
+                            if (!_setFields.Contains(cls)) info.Classes.Add(LenClass(cls));
+                        }
                         if (args[0].Classes.Count == 0)
                             info.Consts.AddRange(args[0].Consts.OfType<string>().Select(s => (object)s.Length));
                         break;
@@ -1648,6 +1666,8 @@ public sealed class ValueDomains
                 {
                     _relational.Add(Find(l.Classes[0]));
                     if (b.Op == "in") _valueMembership.UnionWith(r.Classes);
+                    // `a subset_of b` depends on which values each side holds together, so both enumerate combinations.
+                    else _valueMembership.UnionWith(l.Classes.Concat(r.Classes));
                 }
                 foreach (var cls in l.Classes)
                     foreach (var k in r.Consts) AddConst(cls, k);

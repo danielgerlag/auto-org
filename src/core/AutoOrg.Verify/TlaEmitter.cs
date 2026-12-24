@@ -2963,8 +2963,16 @@ public static class TlaEmitter
             if (b.Op is "==" or "!=" && (lt.Kind == VKind.Str) != (rt.Kind == VKind.Str) && lt.Kind is VKind.Str or VKind.Int or VKind.Bool && rt.Kind is VKind.Str or VKind.Int or VKind.Bool)
                 return $"({ToStr(RenderExpr(b.Left, ctx), lt, "a comparison")} {MapOp(b.Op)} {ToStr(RenderExpr(b.Right, ctx), rt, "a comparison")})";
         }
+        // Lists are TLA+ sequences; membership and subset tests compare against their element set.
+        string AsSet(Expr e)
+        {
+            var rendered = RenderExpr(e, ctx);
+            return TypeOf(e, ctx).Kind == VKind.Seq ? $"{{({rendered})[_ao_si] : _ao_si \\in DOMAIN ({rendered})}}" : rendered;
+        }
         if (b.Op == "in")
-            return $"({ToStr(RenderExpr(b.Left, ctx), TypeOf(b.Left, ctx), "an `in` test")} \\in {RenderExpr(b.Right, ctx)})";
+            return $"({ToStr(RenderExpr(b.Left, ctx), TypeOf(b.Left, ctx), "an `in` test")} \\in {AsSet(b.Right)})";
+        if (b.Op == "subset_of")
+            return $"({AsSet(b.Left)} {MapOp(b.Op)} {AsSet(b.Right)})";
         return $"({RenderExpr(b.Left, ctx)} {MapOp(b.Op)} {RenderExpr(b.Right, ctx)})";
     }
 

@@ -93,6 +93,10 @@ public sealed class DerivedDomainShapeTests
     // The empty collection and `{""}` are different candidates.
     [InlineData("tags: Set<Str>", """if "" in m.tags { bad = true }""")]
     [InlineData("tags: List<Str>", """if "" in m.tags { bad = true }""")]
+    // Sizes compared through a local alias, against another collection's size, and subsets of non-literal members.
+    [InlineData("tags: List<Str>", "let xs = m.tags\n      if size(xs) == 2 { bad = true }")]
+    [InlineData("a: List<Str>, b: List<Str>", "if size(m.a) > 0 && size(m.b) > 0 && size(m.a) != size(m.b) { bad = true }")]
+    [InlineData("a: Set<Str>, b: Set<Str>", "if non_empty(m.a) && non_empty(m.b) && m.a subset_of m.b && m.a != m.b { bad = true }")]
     public void CollectionDomain_CoversRelationalMembersOrderingsAndEmptyStrings(string fields, string body)
     {
         var rep = Verify(Spec(fields, body));

@@ -56,6 +56,30 @@ public sealed class FormalProofSoundnessTests
         AssertBfsAndTlc(src, expectedSafe: true);
     }
 
+    [Theory]
+    [InlineData("""if "admin" in m.tags { bad = true }""", false)]
+    [InlineData("""if "admin" in m.tags && !("admin" in m.tags) { bad = true }""", true)]
+    [InlineData("""if m.tags subset_of m.tags && size(m.tags) == 2 { bad = true }""", false)]
+    public void ListMembership_IsCheckedOnTheListElementsInBfsAndTlc(string body, bool safe)
+    {
+        var src = $$"""
+            org ListMembership version "1.0"
+              msg Go(id: Id, tags: List<Str>)
+              actor A[id: Id] {
+                state { bad = false }
+                on m: Go from Ext {
+                  {{body}}
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} max_mailboxes: 2 }
+                input Ext: Go -> A
+                invariant Never: forall a in A: !a.bad
+              }
+            """;
+        AssertBfsAndTlc(src, expectedSafe: safe);
+    }
+
     [Fact]
     public void ReentrantDoubleSpend_CaughtByBothBfsAndTlc_AndFixedByPostYieldRequire()
     {
