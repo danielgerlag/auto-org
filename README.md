@@ -142,22 +142,9 @@ PulseMetrics is a five-department example org (Support, Engineering, Growth Mark
 
 ---
 
-## Capabilities
-
-| Capability | What it does | Learn more |
-| --- | --- | --- |
-| **No-code server (`aorg-server`)** | Host any `.aorg` spec or signed `.orgir.json` bundle with durable ingress inbox, OpenAPI 3.1, Mission Control UI, Rendezvous/Orleans clustering, or multi-org `--mode api`. | [No-Code Server](https://auto-org.io/server) |
-| **Inbound MCP gateway (`[mcp_server]`)** | Expose verified org workflows as typed MCP tools at `POST /mcp` so external agents (Claude, Copilot, VS Code) invoke governed workflows instead of raw irreversible tools. | [Verified Workflows as MCP Tools](https://auto-org.io/server/mcp) |
-| **Behavioral policy diffs** | Re-check every baseline guarantee against a candidate PR and flag newly reachable violations, lost approval gates, or changed routing. | [`aorg diff --impact`](https://auto-org.io/cli#behavioral-policy-diffs) |
-| **Counterfactual replay ("What if")** | Replay recorded production traces under a tweaked `tunable` or edited law side by side in Mission Control — zero live tool or LLM calls. | [Mission Control → What if](https://auto-org.io/observability#counterfactual-replay-in-mission-control-what-if) |
-| **Bounded self-learning** | Optimize `tunable` thresholds against labeled traces strictly inside formally proven `[min..max]` bounds. | [Learning & Curation](https://auto-org.io/learning-and-curation) |
-| **Structural redesign** | Propose a redesigned org route, prove it preserves the original guarantees, and gate rollout on signed approval. | [Offline redesign example](./examples/RefundDeskRedesign/README.md) |
-
----
-
 ## Runtimes, providers & ecosystem
 
-- **Hosts:** Turnkey [`aorg-server`](https://auto-org.io/server) with Mission Control UI, [`.NET 10` SDK (MAF & Orleans)](https://auto-org.io/maf-guide), and [`Python 3.12` SDK (LangGraph & Deep Agents)](https://auto-org.io/langgraph-guide).
+- **Hosts:** Turnkey [`aorg-server`](https://auto-org.io/server) (Mission Control UI, durable inbox, [inbound MCP](https://auto-org.io/server/mcp)), [`.NET 10` SDK (MAF & Orleans)](https://auto-org.io/maf-guide), and [`Python 3.12` SDK (LangGraph & Deep Agents)](https://auto-org.io/langgraph-guide).
 - **Model providers:** [Microsoft Foundry](https://auto-org.io/foundry), [Amazon Bedrock](https://auto-org.io/bedrock), [Google Vertex AI](https://auto-org.io/vertex), [OpenRouter](https://auto-org.io/openrouter), and [GitHub Copilot](https://auto-org.io/copilot) — switched in `bindings/aorg.<env>.toml` with zero `.aorg` changes.
 - **Sandboxes:** [Local directory, Docker, Kubernetes (`agent-sandbox`), Azure Container Apps, Daytona, and E2B](https://auto-org.io/sandboxes) with zero-secret egress credential injection.
 - **Editor & coding agents:** [VS Code extension](https://auto-org.io/vscode-extension) (syntax highlighting, live verification, counterexample stepping), [`aorg mcp import`](https://auto-org.io/tool-libraries), and Agent Skills via `aorg skill install` or `npx skills add danielgerlag/auto-org` ([Installing](https://auto-org.io/installing#install-coding-agent-skills)).
