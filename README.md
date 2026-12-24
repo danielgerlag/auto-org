@@ -1,112 +1,198 @@
+<div align="center">
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/icons/auto-org-icon-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="./assets/icons/auto-org-icon-light.svg">
+  <img src="./assets/icons/auto-org-icon-dark-256.png" alt="auto-org" width="112" height="112">
+</picture>
+
 # auto-org (`.aorg`)
 
-**[Documentation at auto-org.io](https://auto-org.io/)** · [Get started](https://auto-org.io/overview)
+**Program autonomous organizations — with rules enforced by math, not prompts.**
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./assets/icons/auto-org-icon-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="./assets/icons/auto-org-icon-light.svg">
-    <img src="./assets/icons/auto-org-icon-dark-256.png" alt="auto-org" width="128" height="128">
-  </picture>
-</p>
-
-> **Program an autonomous organization.**
-
-[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/danielgerlag/auto-org)
+[![Docs](https://img.shields.io/badge/Docs-auto--org.io-2563eb)](https://auto-org.io/)
 [![NuGet](https://img.shields.io/badge/NuGet-AutoOrg.Cli-004880)](https://www.nuget.org/packages/AutoOrg.Cli)
 [![PyPI](https://img.shields.io/badge/PyPI-autoorg--langgraph-3775A9)](https://pypi.org/project/autoorg-langgraph/)
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/danielgerlag/auto-org)
 
-Define how AI agents, stateful actors, and people work together in `.aorg`. Give them tools and memory, verify their behavior offline, and follow each request in Mission Control.
+[Documentation](https://auto-org.io/) · [Try in browser](https://auto-org.io/#try-it) · [Quick start](#quick-start-offline-no-api-keys) · [Examples](https://auto-org.io/examples)
 
-## Example: PulseMetrics, a fictional software company
+</div>
 
-A customer asks PulseMetrics for CSV export. Support briefs Engineering, an agent prepares a patch, and a tech lead reviews the tested build. Once the feature goes live, Marketing can ask Finance to fund a campaign.
+---
 
-[Run the demo](https://auto-org.io/micro-saas-company) · [View the example](./examples/MicroSaaSCompany/README.md)
+AI agents are great at reasoning and drafting, and unreliable at enforcing hard operational guarantees. **auto-org** is a declarative language (`.aorg`), formal verifier, and distributed runtime for building teams where **AI agents**, **deterministic stateful actors**, **typed tools**, and **human roles** collaborate safely.
 
-[![PulseMetrics activity replay showing messages across Support, Engineering, Growth Marketing, Finance, and Operations](./docs/public/demos/whole-company.gif)](https://auto-org.io/micro-saas-company)
+- **Deterministic gates around LLMs:** Stateful actors enforce routing ACLs, state guards, budgets, and postconditions (`ensures`) around probabilistic agents.
+- **Formally verified before deployment:** Built-in static analysis, SMT checks, bounded model checking (`aorg verify`), and unbounded proofs (`aorg prove`) catch broken approval gates and produce concrete counterexamples offline.
+- **Safe side effects & human roles:** `irreversible` tools execute only in a post-commit durable outbox with deterministic idempotency keys; human `approval` and structured `task` gates park cleanly with SLAs and escalation.
+- **Compile once, run anywhere:** One proof-carrying bundle (`*.orgir.json`) runs on the no-code [`aorg-server`](https://auto-org.io/server), [`.NET 10` (MAF & Orleans)](https://auto-org.io/maf-guide), or [`Python 3.12` (LangGraph)](https://auto-org.io/langgraph-guide).
+
+---
 
 ## What `.aorg` looks like
 
-When Support sends a ticket summary, the release actor opens a work order for the engineering agent:
+Declare messages, human roles, `irreversible` tools, decision tables, stateful actors, and the invariants they must satisfy in one file:
 
 ```aorg
-on t: TicketBrief from SupportDeskActor {
-  require revision == 0
-  brief = t.summary
-  revision = 1
-  emit WorkOrder(ticket_id, brief, revision) -> EngineerAgent
+org ExpenseDesk version "0.1.0"
+
+msg ExpenseClaim(claim_id: Id, amount_usd: Int)
+msg ExpensePaid(claim_id: Id, amount_usd: Int)
+
+role FinanceLead sla 8h timeout expire
+
+approval ApproveExpense(claim_id: Id, amount_usd: Int) {
+  prompt "Approve expense claim over $50"
+}
+
+irreversible tool PayoutApi {
+  transfer(claim_id: Id, amount_usd: Int) -> Str
+}
+
+decision ApprovalTier(amount_usd: Int) first {
+  amount_usd <= 50 => Auto
+  else             => NeedsFinanceLead
+}
+
+actor ExpenseGateActor[claim_id: Id] {
+  state {
+    paid = false
+    paid_usd = 0
+    pending_usd = 0
+    approvals: Set<Role> = {}
+  }
+
+  action pay(amount: Int) {
+    paid = true
+    paid_usd = amount
+    call PayoutApi.transfer(claim_id, amount)
+    emit ExpensePaid(claim_id, amount) -> External
+  }
+
+  on ExpenseClaim {amount_usd} from Employee {
+    require !paid && pending_usd == 0 && amount_usd > 0
+    match ApprovalTier(amount_usd) {
+      Auto => do pay(amount_usd)
+      NeedsFinanceLead => {
+        pending_usd = amount_usd
+        assign ApproveExpense(claim_id, pending_usd) -> FinanceLead
+          for PayoutApi.transfer(claim_id, pending_usd)
+      }
+    }
+  }
+
+  on sig: ApproveExpense from FinanceLead {
+    require !paid && pending_usd > 0
+    if sig.approved {
+      approvals += sig.role
+      do pay(pending_usd)
+    }
+    pending_usd = 0
+  }
+}
+
+verify HumanGateProof {
+  bounds { Id: {"C1"} amount_usd: {25, 300} max_mailboxes: 4 max_agent_steps: 0 }
+  input Employee: ExpenseClaim -> ExpenseGateActor
+
+  effect PayoutApi.transfer from ExpenseGateActor {
+    invariant ExactApproval: amount_usd > 50 implies approved_by(FinanceLead)
+  }
 }
 ```
 
-See the [full organization](./examples/MicroSaaSCompany/company.live.aorg). The same compiled bundle (`*.orgir.json`) runs on `aorg-server`, .NET, or Python.
+Change `amount_usd <= 50` to `amount_usd <= 500`, run `aorg verify`, and the model checker immediately prints the exact counterexample trace showing how a $300 claim reaches `PayoutApi.transfer` without `FinanceLead`.
 
-## Try it in your browser (no install)
+**[Try breaking an approval gate in the browser (no install) →](https://auto-org.io/#try-it)**
 
-**[Break an approval gate in the playground →](https://danielgerlag.github.io/auto-org/#try-it)** Send a scripted agent a $10,000 refund request and watch the gate hold it for approval. Then weaken the rule, inspect the verifier's counterexample, and repair it. Every result is recorded from real `aorg verify` and `aorg replay` runs of [`examples/RefundPlayground`](./examples/RefundPlayground/README.md).
+---
 
 ## Quick start (offline, no API keys)
 
-[Install the CLI](https://danielgerlag.github.io/auto-org/installing#aorg-cli), then follow [Language Basics](https://danielgerlag.github.io/auto-org/language-tutorial) to build `refund.aorg` one block at a time. Verify it and run it with mock payments:
+Install the `aorg` CLI with Homebrew or Chocolatey ([other install methods](https://auto-org.io/installing-other)):
 
 ```bash
-aorg verify refund.aorg
-aorg viz refund.aorg --mock-tools --port 5180
+# macOS / Linux (Homebrew)
+brew install autonomous-organization/tap/aorg
+
+# Windows (Chocolatey)
+choco install aorg --pre
 ```
 
-Open [Mission Control](http://127.0.0.1:5180/mission/) to approve a refund. Then [break the rule and inspect the counterexample](https://danielgerlag.github.io/auto-org/verification-walkthrough).
+Scaffold a starter organization, verify it offline, and open **Mission Control**:
 
-## Run other examples from a clone
+```bash
+aorg init my-org --target maf
+aorg verify my-org/specs/org.aorg
+aorg viz my-org/specs/org.aorg --mock-tools --port 5180
+```
+
+Open `http://127.0.0.1:5180/mission/` to dispatch messages, inspect live actor state, and resolve parked role tasks. Ready to host as a service? Install [`aorg-server`](https://auto-org.io/installing#aorg-server) and follow [Running with `aorg-server`](https://auto-org.io/server-tutorial).
+
+---
+
+## See a full company in action: PulseMetrics
+
+PulseMetrics is a five-department example org (Support, Engineering, Growth Marketing, Finance, and Operations) running locally with scripted AI replies and no API keys required. A customer requests CSV export; Support briefs Engineering, an agent prepares a patch, a tech lead reviews the tested build, and once live, Marketing asks Finance to fund a launch campaign.
+
+[![PulseMetrics activity replay showing messages across Support, Engineering, Growth Marketing, Finance, and Operations](./docs/public/demos/whole-company.gif)](https://auto-org.io/micro-saas-company)
+
+[Run the PulseMetrics demo](https://auto-org.io/micro-saas-company) · [Read `company.live.aorg`](./examples/MicroSaaSCompany/company.live.aorg) · [View example README](./examples/MicroSaaSCompany/README.md)
+
+---
+
+## Capabilities
+
+| Capability | What it does | Learn more |
+| --- | --- | --- |
+| **No-code server (`aorg-server`)** | Host any `.aorg` spec or signed `.orgir.json` bundle with durable ingress inbox, OpenAPI 3.1, Mission Control UI, Rendezvous/Orleans clustering, or multi-org `--mode api`. | [No-Code Server](https://auto-org.io/server) |
+| **Inbound MCP gateway (`[mcp_server]`)** | Expose verified org workflows as typed MCP tools at `POST /mcp` so external agents (Claude, Copilot, VS Code) invoke governed workflows instead of raw irreversible tools. | [Verified Workflows as MCP Tools](https://auto-org.io/server/mcp) |
+| **Behavioral policy diffs** | Re-check every baseline guarantee against a candidate PR and flag newly reachable violations, lost approval gates, or changed routing. | [`aorg diff --impact`](https://auto-org.io/cli#behavioral-policy-diffs) |
+| **Counterfactual replay ("What if")** | Replay recorded production traces under a tweaked `tunable` or edited law side by side in Mission Control — zero live tool or LLM calls. | [Mission Control → What if](https://auto-org.io/observability#counterfactual-replay-in-mission-control-what-if) |
+| **Bounded self-learning** | Optimize `tunable` thresholds against labeled traces strictly inside formally proven `[min..max]` bounds. | [Learning & Curation](https://auto-org.io/learning-and-curation) |
+| **Structural redesign** | Propose a redesigned org route, prove it preserves the original guarantees, and gate rollout on signed approval. | [Offline redesign example](./examples/RefundDeskRedesign/README.md) |
+
+---
+
+## Runtimes, providers & ecosystem
+
+- **Hosts:** Turnkey [`aorg-server`](https://auto-org.io/server) with Mission Control UI, [`.NET 10` SDK (MAF & Orleans)](https://auto-org.io/maf-guide), and [`Python 3.12` SDK (LangGraph & Deep Agents)](https://auto-org.io/langgraph-guide).
+- **Model providers:** [Microsoft Foundry](https://auto-org.io/foundry), [Amazon Bedrock](https://auto-org.io/bedrock), [Google Vertex AI](https://auto-org.io/vertex), [OpenRouter](https://auto-org.io/openrouter), and [GitHub Copilot](https://auto-org.io/copilot) — switched in `bindings/aorg.<env>.toml` with zero `.aorg` changes.
+- **Sandboxes:** [Local directory, Docker, Kubernetes (`agent-sandbox`), Azure Container Apps, Daytona, and E2B](https://auto-org.io/sandboxes) with zero-secret egress credential injection.
+- **Editor & coding agents:** [VS Code extension](https://auto-org.io/vscode-extension) (syntax highlighting, live verification, counterexample stepping), [`aorg mcp import`](https://auto-org.io/tool-libraries), and Agent Skills via `aorg skill install` or `npx skills add danielgerlag/auto-org` ([Installing](https://auto-org.io/installing#install-coding-agent-skills)).
+
+---
+
+## Documentation
+
+Full documentation lives at **[auto-org.io](https://auto-org.io/)**:
+
+- **Start:** [Overview](https://auto-org.io/overview) · [Core concepts](https://auto-org.io/core-concepts) · [Installing](https://auto-org.io/installing) · [Language Basics](https://auto-org.io/language-tutorial) · [Verification Walkthrough](https://auto-org.io/verification-walkthrough) · [Running with `aorg-server`](https://auto-org.io/server-tutorial)
+- **Examples:** [All Examples](https://auto-org.io/examples) · [6-Level Learning Curve](https://auto-org.io/learning-curve) · [Live Treasury Bank](https://auto-org.io/live-treasury-bank) · [MicroSaaS Company](https://auto-org.io/micro-saas-company) · [Memory Compartments](https://auto-org.io/memory-compartments) · [SLA Reminder Desk](https://auto-org.io/sla-reminder-desk) · [GitHub Software Factory](https://auto-org.io/github-factory-tutorial) · [Self-Learning Loop](https://auto-org.io/self-learning-tutorial)
+- **Reference:** [Language Reference](https://auto-org.io/language) · [No-Code Server](https://auto-org.io/server) · [Tool Libraries & MCP](https://auto-org.io/tool-libraries) · [Formal Verification](https://auto-org.io/verification) · [Runtimes](https://auto-org.io/runtimes) · [CLI](https://auto-org.io/cli) · [VS Code Extension](https://auto-org.io/vscode-extension)
+- **Deployment:** [AWS](https://auto-org.io/deploy-aws) · [Azure](https://auto-org.io/deploy-azure) · [Google Cloud](https://auto-org.io/deploy-gcp) · [Kubernetes](https://auto-org.io/deploy-kubernetes) · [Custom SDK Apps](https://auto-org.io/deploy-sdk)
+
+---
+
+## Development & running from a clone
 
 ```bash
 git clone https://github.com/danielgerlag/auto-org.git
 cd auto-org
-```
 
-Examples on `main` can use commands or `.aorg` syntax newer than the latest release. With a released `aorg` CLI, check out the matching release tag before running examples from the repository. For unreleased examples, install the CLI from `main` instead.
-
-Running a pre-compiled bundle in Python requires no .NET SDK:
-
-```bash
-pip install --pre autoorg-langgraph
-python examples/ExternContractGate/langgraph/app.py
-```
-
-## Put one workflow under review
-
-| Goal | Start here |
-| --- | --- |
-| Give an existing agent access to the expense workflow, not the payout tool | [Expose a verified input over MCP](https://danielgerlag.github.io/auto-org/server#_9-verified-workflows-as-mcp-tools-mcp-server) |
-| Approve a release, see the product change and trace the first ad purchase across seven simulated vendors | [Run PulseMetrics locally, no model key required](./examples/MicroSaaSCompany/README.md) |
-| Find out what a pull request allows that the old rules forbade | [`aorg diff --impact`](https://danielgerlag.github.io/auto-org/cli#behavioral-policy-diffs) |
-| Try a different rule on recorded traffic without making new tool or model calls | [Mission Control → What if](https://danielgerlag.github.io/auto-org/observability#counterfactual-replay-in-mission-control-what-if) |
-| Propose a better route, preserve the original guarantees and require signed approval | [Offline redesign example](./examples/RefundDeskRedesign/README.md) |
-
-## Runtimes and providers
-
-- **Hosts:** No-code [`aorg-server`](https://danielgerlag.github.io/auto-org/server) with Mission Control UI, [`.NET 10` (MAF & Orleans)](https://danielgerlag.github.io/auto-org/maf-guide), and [`Python 3.12` (LangGraph & Deep Agents)](https://danielgerlag.github.io/auto-org/langgraph-guide).
-- **Model providers:** [Microsoft Foundry](https://danielgerlag.github.io/auto-org/foundry), [OpenRouter](https://danielgerlag.github.io/auto-org/openrouter), [Amazon Bedrock](https://danielgerlag.github.io/auto-org/bedrock), [Google Vertex AI](https://danielgerlag.github.io/auto-org/vertex), and [GitHub Copilot](https://danielgerlag.github.io/auto-org/copilot), configured in `bindings/aorg.<env>.toml` with no `.aorg` changes.
-- **Sandboxes:** [Local directory, Docker, Kubernetes (`agent-sandbox`), and Azure Container Apps](https://danielgerlag.github.io/auto-org/sandboxes) with zero-secret egress credential injection.
-- **Coding-agent skills:** Install `auto-org-author` and `auto-org-implement` with `aorg skill install` (offline, version-matched) or `npx skills add danielgerlag/auto-org` ([Installing](https://danielgerlag.github.io/auto-org/installing#install-coding-agent-skills)).
-
-## Documentation
-
-Full documentation lives at **[danielgerlag.github.io/auto-org](https://danielgerlag.github.io/auto-org/)**:
-
-- **Start:** [Overview](https://danielgerlag.github.io/auto-org/overview) · [Core concepts](https://danielgerlag.github.io/auto-org/core-concepts) · [Installing](https://danielgerlag.github.io/auto-org/installing) · [Language Basics](https://danielgerlag.github.io/auto-org/language-tutorial) · [Verification Walkthrough](https://danielgerlag.github.io/auto-org/verification-walkthrough) · [Running with `aorg-server`](https://danielgerlag.github.io/auto-org/server-tutorial)
-- **Examples:** [All Examples](https://danielgerlag.github.io/auto-org/examples) · [6-Level Learning Curve](https://danielgerlag.github.io/auto-org/learning-curve) · [Live Treasury Bank](https://danielgerlag.github.io/auto-org/live-treasury-bank) · [MicroSaaS Company](https://danielgerlag.github.io/auto-org/micro-saas-company) · [Memory Compartments](https://danielgerlag.github.io/auto-org/memory-compartments) · [SLA Reminder Desk](https://danielgerlag.github.io/auto-org/sla-reminder-desk) · [GitHub Software Factory](https://danielgerlag.github.io/auto-org/github-factory-tutorial) · [Self-Learning Loop](https://danielgerlag.github.io/auto-org/self-learning-tutorial)
-- **Reference:** [Language Reference](https://danielgerlag.github.io/auto-org/language) · [Tool Libraries & MCP](https://danielgerlag.github.io/auto-org/tool-libraries) · [Formal Verification](https://danielgerlag.github.io/auto-org/verification) · [Runtimes](https://danielgerlag.github.io/auto-org/runtimes) · [CLI](https://danielgerlag.github.io/auto-org/cli) · [VS Code Extension](https://danielgerlag.github.io/auto-org/vscode-extension)
-- **Deployment:** [AWS](https://danielgerlag.github.io/auto-org/deploy-aws) · [Azure](https://danielgerlag.github.io/auto-org/deploy-azure) · [Google Cloud](https://danielgerlag.github.io/auto-org/deploy-gcp) · [Kubernetes](https://danielgerlag.github.io/auto-org/deploy-kubernetes) · [Custom SDK Apps](https://danielgerlag.github.io/auto-org/deploy-sdk)
-
-## Development
-
-```bash
 # .NET 10 test suite (run `mise install` once for local TLA+ TLC tests)
 dotnet test AutoOrg.slnx
 
 # Python 3.12 test suite
 cd src/langgraph && python3.12 -m venv .venv && .venv/bin/pip install -e ".[dev,deepagents]" && .venv/bin/pytest -v
 
+# Run a pre-compiled Python example without the .NET SDK
+pip install --pre autoorg-langgraph
+python examples/ExternContractGate/langgraph/app.py
+
 # Local docs preview
 cd docs && npm install && npm run docs:dev
 ```
+
+*Note: Examples on `main` can use `.aorg` syntax newer than the latest release. If you installed a released `aorg` CLI, check out the matching release tag before running repository examples.*
