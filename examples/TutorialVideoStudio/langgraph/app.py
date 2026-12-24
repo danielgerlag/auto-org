@@ -3,6 +3,7 @@ TutorialVideoStudio — Interactive Producer Web App (LangGraph / Python 3.12).
 Serves the shared Web UI (`../web/index.html`) + live SSE `/api/stream`, `/api/projects`,
 Q&A `/reply`, `/revise`, `/approve`, and `/video` MP4 streaming!
 """
+import argparse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -32,6 +33,9 @@ from tools import build_video_studio_tools
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Run TutorialVideoStudio.")
+    parser.add_argument("--bindings", type=Path, default=EXAMPLE_DIR / "bindings" / "aorg.dev.toml")
+    args = parser.parse_args()
     port = int(os.environ.get("PORT", "8084"))
     subscribers: set[queue.Queue] = set()
     sub_lock = threading.Lock()
@@ -87,7 +91,7 @@ def main() -> None:
     tools_map = build_video_studio_tools(EXAMPLE_DIR, voice_overrides, on_activity=on_activity)
     engine = AutoOrgLangGraphEngine.from_files(
         bundle_path=HERE / "video-studio.orgir.json",
-        bindings_path=EXAMPLE_DIR / "bindings" / "aorg.dev.toml",
+        bindings_path=args.bindings,
         tools=tools_map,
         on_external_output=on_external_out,
     )

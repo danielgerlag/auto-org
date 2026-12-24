@@ -37,7 +37,15 @@ IOrgToolAdapter[] tools =
     TypedContractBridge.AdaptTool<IVideoCompositorTool>(new VideoCompositorTool(mgr))
 ];
 
-var config = OrgRuntimeConfig.FromBindingsFile(Path.Combine(exampleDir, "bindings", "aorg.dev.toml"), spec);
+var bindingsFile = Path.Combine(exampleDir, "bindings", "aorg.dev.toml");
+var bindingsArg = Array.IndexOf(args, "--bindings");
+if (bindingsArg >= 0)
+{
+    if (bindingsArg + 1 == args.Length || args[bindingsArg + 1].StartsWith("--", StringComparison.Ordinal))
+        throw new ArgumentException("--bindings requires a TOML file path.");
+    bindingsFile = Path.GetFullPath(args[bindingsArg + 1]);
+}
+var config = OrgRuntimeConfig.FromBindingsFile(bindingsFile, spec);
 var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, config, tools, new AutoRespondRoleTaskHandler());
 
 engine.Memory.SeedCanonical(TutorialVideoStudioNames.Memories.StyleGuide,
