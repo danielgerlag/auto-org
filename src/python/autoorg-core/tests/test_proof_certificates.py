@@ -891,10 +891,17 @@ def test_signed_but_ineligible_certificates_are_rejected(mutate, expected: str) 
 
 
 @pytest.mark.parametrize("policy", [ProofPolicy.DEV_BFS, ProofPolicy.STRICT_FORMAL])
-def test_load_rejects_duplicate_property_results(policy) -> None:
+@pytest.mark.parametrize("engine_form", ["present", "null", "missing"])
+def test_load_rejects_duplicate_property_results(policy, engine_form) -> None:
     bundle = _signed_bundle()
     cert = _signed_cert(bundle)
-    cert["properties"].append(dict(cert["properties"][-1], detail="another result"))
+    result = cert["properties"][-1]
+    duplicate = dict(result, detail="another result")
+    if engine_form != "present":
+        result["engine"] = duplicate["engine"] = None
+        if engine_form == "missing":
+            del duplicate["engine"]
+    cert["properties"].append(duplicate)
     bundle["attestation"]["certificate"] = cert
     with pytest.raises(OrgBundleIntegrityError, match="duplicate property results"):
         verify_bundle_integrity(bundle, policy, trusted_keys=_sign(bundle, cert))

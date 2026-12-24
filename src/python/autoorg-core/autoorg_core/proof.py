@@ -555,7 +555,7 @@ def has_duplicate_property_results(cert: dict[str, Any]) -> bool:
         return False
     fields = ("verify", "name", "kind", "engine")
     identities = [tuple(p.get(key) for key in fields) for p in properties
-                  if isinstance(p, dict) and all(isinstance(p.get(key), str) for key in fields)]
+                  if isinstance(p, dict) and all(p.get(key) is None or isinstance(p[key], str) for key in fields)]
     return len(identities) != len(set(identities))
 
 
