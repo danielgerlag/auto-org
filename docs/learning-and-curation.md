@@ -105,7 +105,7 @@ aorg learn specs/org.aorg \
   --out bindings/candidate-tunables.toml
 ```
 
-The optimizer runs coordinate ascent strictly clamped to `[min..max]` by replaying recorded pre-commit `effectResults` through `OrgStepKernel` (zero LLM calls). It prints baseline vs candidate score, per-correlation outcome diffs, and verifies zero contract violations before writing `candidate-tunables.toml`.
+The optimizer runs coordinate ascent strictly clamped to `[min..max]` by replaying recorded pre-commit `effectResults` through `OrgStepKernel` (zero LLM calls). It prints baseline vs candidate score, per-correlation outcome diffs, and verifies zero contract violations before writing `candidate-tunables.toml`. The displayed and saved tunables preserve the values used for scoring.
 
 To promote the candidate directly into your bindings file after review, pass `--apply` together with the required approval role:
 

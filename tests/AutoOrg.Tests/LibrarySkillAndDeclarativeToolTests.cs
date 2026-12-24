@@ -168,6 +168,14 @@ public sealed class LibrarySkillAndDeclarativeToolTests
     }
 
     [Fact]
+    public void DeclarativeToolResult_Preserves_Integer_Numbers()
+    {
+        Assert.Equal(50, Assert.IsType<int>(DeclarativeJsonHelpers.ExtractScalarResult("""{"result":50}""")));
+        Assert.Equal(9007199254740993L, Assert.IsType<long>(DeclarativeJsonHelpers.ExtractScalarResult("9007199254740993")));
+        Assert.Equal(0.5, Assert.IsType<double>(DeclarativeJsonHelpers.ExtractScalarResult("0.5")));
+    }
+
+    [Fact]
     public async Task DeclarativeToolAdapters_ExecuteRealCliAndMcpStdioServers()
     {
         var toml = """

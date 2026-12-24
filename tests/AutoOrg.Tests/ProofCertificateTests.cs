@@ -1575,6 +1575,28 @@ public sealed class ProofCertificateTests
         }
     }
 
+    [Theory]
+    [InlineData("roles")]
+    [InlineData("actors")]
+    public async Task VerifyBundle_Reports_Malformed_Ir_As_Rejected(string section)
+    {
+        var manifest = JsonNode.Parse(UnsignedDevBundleJson(Spec))!;
+        var ir = manifest["ir"]!;
+        if (section == "actors") ir[section]![0] = null;
+        else ir[section] = null;
+
+        var path = Path.GetTempFileName();
+        try
+        {
+            await File.WriteAllTextAsync(path, manifest.ToJsonString());
+            var result = await RunCliAsync(["verify-bundle", path, "--policy", "unsafe"]);
+            Assert.Equal(1, result.Code);
+            Assert.Contains($"REJECTED Invalid OrgBundle manifest: Expected IR '{section}' to be an array without null entries.", result.Stderr);
+            Assert.Empty(result.Stdout);
+        }
+        finally { File.Delete(path); }
+    }
+
     [Fact]
     public void StrictFormal_RejectsLegacyCrlfDirectiveIrSha256()
     {
