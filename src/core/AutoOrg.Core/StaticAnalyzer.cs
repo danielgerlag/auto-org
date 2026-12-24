@@ -424,6 +424,13 @@ public static class StaticAnalyzer
             }
         }
 
+        // AORG035: actor invariants over the checker's built-in `escalated` view are not enforced by the live guard
+        foreach (var v in spec.Verifications)
+            foreach (var inv in v.Invariants)
+                if (spec.Actors.FirstOrDefault(a => a.Name == inv.TargetCollection) is { } invActor && OrgStepKernel.ReadsBuiltInEscalated(inv, invActor))
+                    diags.Add(new StaticDiagnostic("WARNING", "AORG035",
+                        $"Invariant '{v.Name}.{inv.Name}' reads the built-in '{inv.QuantifierVar}.escalated'; it is verified but not enforced by the runtime's live invariant guard."));
+
         // AORG034: Validate member accesses on File-typed fields/locals
         ValidateFileMemberAccesses(spec, diags);
 

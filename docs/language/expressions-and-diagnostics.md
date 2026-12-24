@@ -1,6 +1,6 @@
 ---
 title: Expressions, Operators & Diagnostics
-description: .aorg expression precedence, built-in evaluation rules, and AORG001-AORG034 static analyzer diagnostic index.
+description: .aorg expression precedence, built-in evaluation rules, and AORG001-AORG035 static analyzer diagnostic index.
 ---
 
 # Expressions, operators, and diagnostic codes
@@ -35,7 +35,7 @@ Listed from **lowest** precedence (binds loosest) to **highest** precedence (bin
 
 ---
 
-## Static diagnostic code index (`AORG001`-`AORG034`)
+## Static diagnostic code index (`AORG001`-`AORG035`)
 
 All codes below are emitted by `StaticAnalyzer.Analyze` (`src/core/AutoOrg.Core/StaticAnalyzer.cs`) during `aorg verify`, `aorg build`, `aorg diff`, and live in VS Code via `aorg lsp`.
 
@@ -69,3 +69,4 @@ All codes below are emitted by `StaticAnalyzer.Analyze` (`src/core/AutoOrg.Core/
 | `AORG032` | ERROR | Role | A timeout action is unknown or refers to an undeclared role. | Use `timeout expire` or `timeout escalate(Backup)` with a declared backup role. |
 | `AORG033` | ERROR | Task | An actor or agent tries to emit a task response. | Use `assign` and let the role respond through the task broker. |
 | `AORG034` | ERROR | File | A `File` value is accessed through an unknown member. | Use a declared file descriptor field such as `size_bytes`. |
+| `AORG035` | WARNING | Verification | An actor `invariant` reads the built-in `<var>.escalated` view. The verifier checks it, but the runtime's live invariant guard does not enforce it. | Expected when the invariant relates state to escalation. To enforce it at runtime, track escalation in a declared state field. |

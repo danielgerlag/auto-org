@@ -483,6 +483,45 @@ public sealed class ModelCheckerKernelTests
     }
 
     [Fact]
+    public void InvariantOverBuiltInEscalated_IsVerified_ButNotEnforcedByTheLiveGuard()
+    {
+        // The checker exposes `d.escalated`; the live guard sees stored fields only, so it used to roll back every
+        // turn that satisfied `d.parked implies d.escalated`.
+        const string src = """
+            org EscInv version "1.0.0"
+              msg Claim(id: Id)
+              role Lead sla 1h timeout expire
+              actor Desk[id: Id] {
+                state { parked = false }
+                on c: Claim from Client {
+                  require !parked
+                  parked = true
+                  escalate Lead reason "over limit"
+                }
+              }
+              verify Safety {
+                input Client: Claim -> Desk
+                invariant ParkedIsEscalated: forall d in Desk: d.parked implies d.escalated
+              }
+            """;
+        var spec = Parse(src);
+        Assert.True(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        Assert.Contains(StaticAnalyzer.Analyze(spec), d => d.Code == "AORG035" && d.Severity == "WARNING" && d.Message.Contains("ParkedIsEscalated"));
+
+        var actor = spec.Actors[0];
+        var env = new OrgEnvelope("e1", "c1", "Client", "Desk", "Claim", new Dictionary<string, object?> { ["id"] = "K1" });
+        var outcome = new OrgStepKernel(spec).BeginTurn(actor, "K1", ActorInstanceState.CreateInitial(actor), env).Advance();
+        Assert.Equal(true, Assert.IsType<Committed>(outcome).NewState.Fields["parked"]);
+
+        // An actor that declares its own `escalated` field is still guarded on that stored field.
+        var own = Parse(src.Replace("state { parked = false }", "state { parked = false  escalated = false }"));
+        Assert.DoesNotContain(StaticAnalyzer.Analyze(own), d => d.Code == "AORG035");
+        var ownActor = own.Actors[0];
+        var violation = Assert.IsType<ContractViolation>(new OrgStepKernel(own).BeginTurn(ownActor, "K1", ActorInstanceState.CreateInitial(ownActor), env).Advance());
+        Assert.Equal("INVARIANT_VIOLATION", violation.Code);
+    }
+
+    [Fact]
     public void ReentrantTurn_KeepsEmitsMadeBeforeItYields_LikeTheRuntimeKernel()
     {
         // The kernel stages `emit` in the turn's outbox and flushes it at commit, even when the turn yielded at the
