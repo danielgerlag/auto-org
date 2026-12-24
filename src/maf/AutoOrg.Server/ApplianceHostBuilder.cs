@@ -669,18 +669,18 @@ public static class ApplianceHostBuilder
             InboxHttp.MapEndpoints(app, inbox, security);
         OutboxHttp.MapEndpoints(app, engine, security);
         McpGateway.Create(config.McpServerBinding, () => engine.ActiveBundle.Spec, inbox, security, options.PodIp,
-            async (correlationId, rootEnvelopeId, approvalsCt) =>
+            async (correlationId, rootEnvelopeId, roleTasksCt) =>
             {
-                var pending = new List<McpPendingApproval>();
+                var pending = new List<McpPendingRoleTask>();
                 if (webhookBroker is not null)
                     pending.AddRange(webhookBroker.ListPending().Where(r => r.CorrelationId == correlationId && r.RootEnvelopeId == rootEnvelopeId)
-                        .Select(r => new McpPendingApproval(r.RoleName, r.TaskName, null, r.ExpiresAt)));
+                        .Select(r => new McpPendingRoleTask(r.RoleName, r.TaskName, null, r.ExpiresAt)));
                 if (deferredInbox is not null)
-                    pending.AddRange((await deferredInbox.ListAsync(approvalsCt).ConfigureAwait(false))
+                    pending.AddRange((await deferredInbox.ListAsync(roleTasksCt).ConfigureAwait(false))
                         .Where(r => r.CorrelationId == correlationId && r.RootEnvelopeId == rootEnvelopeId)
-                        .Select(r => new McpPendingApproval(r.RoleName, r.TaskName, r.RequestedAt, r.ExpiresAt)));
+                        .Select(r => new McpPendingRoleTask(r.RoleName, r.TaskName, r.RequestedAt, r.ExpiresAt)));
                 pending.AddRange(roleTaskBroker.GetPending().Where(r => r.CorrelationId == correlationId && r.RootEnvelopeId == rootEnvelopeId)
-                    .Select(r => new McpPendingApproval(r.RoleName, r.TaskName, r.RequestedAt, null)));
+                    .Select(r => new McpPendingRoleTask(r.RoleName, r.TaskName, r.RequestedAt, null)));
                 return pending;
             }, app.Logger)?.Map(app);
 
@@ -1436,9 +1436,9 @@ public static class ApplianceHostBuilder
 
         var roleTaskGateway = app.Services.GetRequiredService<OrleansRoleTaskGateway>();
         McpGateway.Create(config.McpServerBinding, () => bundle.Spec, inbox, security, options.PodIp,
-            async (correlationId, rootEnvelopeId, approvalsCt) => (await roleTaskGateway.Inbox.ListAsync(approvalsCt).ConfigureAwait(false))
+            async (correlationId, rootEnvelopeId, roleTasksCt) => (await roleTaskGateway.Inbox.ListAsync(roleTasksCt).ConfigureAwait(false))
                 .Where(r => r.CorrelationId == correlationId && r.RootEnvelopeId == rootEnvelopeId)
-                .Select(r => new McpPendingApproval(r.RoleName, r.TaskName, r.RequestedAt, r.ExpiresAt))
+                .Select(r => new McpPendingRoleTask(r.RoleName, r.TaskName, r.RequestedAt, r.ExpiresAt))
                 .ToList(), app.Logger)?.Map(app);
         roleTaskGateway.Inbox.OnTimeout = ev =>
         {

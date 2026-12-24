@@ -114,10 +114,10 @@ public sealed class McpGatewayTests
 
         // Over the limit: the actor parks on FinanceLead. The MCP client learns who must act, but cannot act for them.
         var big = (await Call(app.Http, "submit_expense_claim", new JsonObject { ["claim_id"] = "C-BIG", ["amount_usd"] = 300 }))["structuredContent"]!;
-        Assert.Equal("awaiting_approval", big["status"]!.GetValue<string>());
+        Assert.Equal("awaiting_role_task", big["status"]!.GetValue<string>());
         Assert.False(big["outputs_complete"]!.GetValue<bool>());
-        Assert.Equal("FinanceLead", big["pending_approvals"]![0]!["role"]!.GetValue<string>());
-        Assert.Equal("ApproveExpense", big["pending_approvals"]![0]!["task"]!.GetValue<string>());
+        Assert.Equal("FinanceLead", big["pending_role_tasks"]![0]!["role"]!.GetValue<string>());
+        Assert.Equal("ApproveExpense", big["pending_role_tasks"]![0]!["task"]!.GetValue<string>());
         Assert.Empty(big["outputs"]!.AsArray());
         var receiptId = big["receipt_id"]!.GetValue<string>();
         Assert.Contains(receiptId, big["next"]!.GetValue<string>());
@@ -223,11 +223,11 @@ public sealed class McpGatewayTests
             File.ReadAllText(Path.Combine(root, "examples", "learning-curve", "aorg.mcp.toml")));
 
         var big = (await Call(app.Http, "submit_expense_claim", new JsonObject { ["claim_id"] = "C-ROOT", ["amount_usd"] = 300 }))["structuredContent"]!;
-        Assert.Equal("awaiting_approval", big["status"]!.GetValue<string>());
+        Assert.Equal("awaiting_role_task", big["status"]!.GetValue<string>());
         var receiptId = big["receipt_id"]!.GetValue<string>();
         var correlationId = big["correlation_id"]!.GetValue<string>();
 
-        // Unrelated HTTP work on the same correlation, while the MCP approval is pending: one paid claim and one parked claim.
+        // Unrelated HTTP work on the same correlation, while the MCP role task is pending: one paid claim and one parked claim.
         foreach (var (claim, amount) in new[] { ("C-HTTP-SMALL", 7), ("C-HTTP-BIG", 400) })
         {
             using var http = await app.Http.PostAsync("/v1/ingress/ExpenseGateActor/ExpenseClaim", new StringContent(
@@ -236,8 +236,8 @@ public sealed class McpGatewayTests
             Assert.True(http.IsSuccessStatusCode, await http.Content.ReadAsStringAsync());
         }
         var stillPending = (await Call(app.Http, McpGateway.StatusToolName, new JsonObject { ["receipt_id"] = receiptId }))["structuredContent"]!;
-        Assert.Equal("awaiting_approval", stillPending["status"]!.GetValue<string>());
-        Assert.Single(stillPending["pending_approvals"]!.AsArray());
+        Assert.Equal("awaiting_role_task", stillPending["status"]!.GetValue<string>());
+        Assert.Single(stillPending["pending_role_tasks"]!.AsArray());
         Assert.Empty(stillPending["outputs"]!.AsArray());
 
         // Approving the MCP claim attributes the resumed cascade to the original MCP entry, not to the fresh rtr_ envelope.
