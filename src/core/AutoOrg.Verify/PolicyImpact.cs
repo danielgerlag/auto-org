@@ -724,16 +724,25 @@ public static class PolicyImpactAnalyzer
         foreach (var oldActor in b.Actors)
         {
             if (!actors.TryGetValue(oldActor.Name, out var nextActor)) continue;
-            var nextHandlers = Calls(nextActor).Where(x => IsIrreversible(c, x.Call)).Select(x => x.Handler).Distinct().ToList();
-            foreach (var old in Calls(oldActor).Where(x => IsIrreversible(b, x.Call)).Select(x => x.Handler).Distinct())
+            var oldEffectHandlers = Calls(oldActor).Where(x => IsIrreversible(b, x.Call)).Select(x => x.Handler).ToHashSet();
+            var nextEffectHandlers = Calls(nextActor).Where(x => IsIrreversible(c, x.Call)).Select(x => x.Handler).ToHashSet();
+            foreach (var group in oldActor.Handlers.GroupBy(h => (h.MsgType, h.HandlerKind)))
             {
-                var guards = Guards(old.Body).ToList();
-                if (guards.Count == 0) continue;
-                foreach (var next in nextHandlers)
+                if (!group.Any(oldEffectHandlers.Contains)) continue;
+                var nextGroup = nextActor.Handlers.Where(h => (h.MsgType, h.HandlerKind) == group.Key).ToList();
+                // Each named sender and the wildcard's catch-all use the first matching handler at dispatch.
+                IEnumerable<string> sources = group.Key.HandlerKind == "message"
+                    ? group.Concat(nextGroup).SelectMany(h => h.AllowedSources).Distinct(StringComparer.Ordinal)
+                    : ["*"];
+                var pairs = sources.Select(source => (
+                    Old: group.FirstOrDefault(h => Accepts(h, source)),
+                    Next: nextGroup.FirstOrDefault(h => Accepts(h, source)))).Distinct();
+                foreach (var (old, next) in pairs)
                 {
-                    if (old.MsgType != next.MsgType || old.HandlerKind != next.HandlerKind ||
-                        (old.HandlerKind == "message" && !old.AllowedSources.Contains("*") && !next.AllowedSources.Contains("*") &&
-                            !old.AllowedSources.Intersect(next.AllowedSources).Any())) continue;
+                    if (old is null || next is null ||
+                        !oldEffectHandlers.Contains(old) || !nextEffectHandlers.Contains(next)) continue;
+                    var guards = Guards(old.Body).ToList();
+                    if (guards.Count == 0) continue;
                     var counts = Guards(next.Body).CountBy(g => (g.Text, g.Branch)).ToDictionary();
                     foreach (var guard in guards)
                     {
@@ -750,6 +759,9 @@ public static class PolicyImpactAnalyzer
                 }
             }
         }
+
+        static bool Accepts(ActorHandler handler, string sender) =>
+            handler.HandlerKind != "message" || handler.AllowedSources.Contains(sender) || handler.AllowedSources.Contains("*");
 
         static IEnumerable<(string Text, string Branch, ActorStmt Stmt)> Guards(IReadOnlyList<ActorStmt> body, string branch = "")
         {

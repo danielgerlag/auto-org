@@ -322,6 +322,25 @@ public sealed class PolicyImpactTests
         Assert.Contains($"domain `{key}` newly restricted", output);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task EffectGuards_CompareOnlyHandlersSelectedForTheSameSender(bool removeClientGuard)
+    {
+        var baseline = Ledger.Replace("on e: Entry from Client {", """
+            on e: Entry from Client {
+                require e.amount >= 0
+                call Journal.record(id, e.amount)
+              }
+              on e: Entry from Client | Auditor {
+            """);
+        var candidate = removeClientGuard ? baseline.Replace("require e.amount >= 0", "") : baseline;
+        var (code, output) = await RunImpact(baseline, candidate, "review");
+
+        Assert.Equal(removeClientGuard ? 1 : 0, code);
+        Assert.Equal(removeClientGuard, output.Contains("removed or changed an effect guard", StringComparison.Ordinal));
+    }
+
     private const string Monitors = """
         org Workflow
         msg Start(id: Id)
