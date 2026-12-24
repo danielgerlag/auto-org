@@ -328,10 +328,13 @@ public sealed class FormalProofSoundnessTests
               verify V {
                 bounds { Id: {"K1", "K2"} max_mailboxes: 4 max_agent_steps: 1 }
                 input Ext: Run -> Desk
-                invariant Under1: correlation_cost <= 1.00
+                invariant Under1: correlation_cost <= 0.50
               }
             """;
         AssertBfsAndTlc(multiKeyCostBug, expectedSafe: false, expectedViolation: "Under1");
+        // Each key's request is its own correlation, so the two $0.60 calls never add up to one $1.20 correlation.
+        // (The TLA+ backend still sums spend across requests; see the per-correlation follow-up.)
+        Assert.True(VerifyBfs(multiKeyCostBug.Replace("<= 0.50", "<= 1.00")).Passed);
 
         const string multiKeyLiveness = """
             org MultiKeyLive version "1.0"
@@ -1531,13 +1534,14 @@ public sealed class FormalProofSoundnessTests
               verify V {
                 bounds { Id: {"K1", "K2"} max_mailboxes: 3 max_agent_steps: 3 }
                 input Client: Task -> Worker
-                invariant Bounded: forall s in Sink: s.done <= 3
+                invariant Bounded: forall s in Sink: s.done <= 4
               }
             """;
         // Four tasks across two keys can fill three slots before a continuing activation emits again.
         AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "MailboxLimitExceeded");
-        // At most five real pending messages, even with two additional in-progress activations.
-        AssertBfsAndTlc(src.Replace("max_mailboxes: 3", "max_mailboxes: 5"), expectedSafe: true);
+        // Each task becomes at most two Done messages, so eight slots hold every real pending message even while
+        // activations are still in progress.
+        AssertBfsAndTlc(src.Replace("max_mailboxes: 3", "max_mailboxes: 8"), expectedSafe: true);
     }
 
     private static VerificationReport VerifyBfs(string source)

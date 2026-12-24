@@ -67,6 +67,16 @@ public static partial class OrgModelChecker
         /// <summary>Where the kernel's condition observer appends guards for the kernel call currently running.</summary>
         public List<GuardEvaluation>? GuardSink { get; set; }
 
+        /// <summary>Set while expanding a state when a scope limit suppressed a fairly scheduled step.</summary>
+        public bool CutByLimit { get; set; }
+
+        /// <summary>Records that a scope limit cut off exploration, so the `Bound:` warning and certificate say so.</summary>
+        public void Limit(string note, bool suppressesFairStep = false)
+        {
+            if (suppressesFairStep) CutByLimit = true;
+            Cov?.LimitReached(note);
+        }
+
         public int BlockId(IReadOnlyList<ActorStmt> block)
         {
             if (!BlockIds.TryGetValue(block, out var id)) BlockIds[block] = id = BlockIds.Count;
@@ -200,6 +210,9 @@ public static partial class OrgModelChecker
         ExpandTimers(ctx, curr, successors);
         ExpandReminders(ctx, curr, successors);
         ExpandResumes(ctx, curr, successors);
+        var closed = new HashSet<WorldState>(ReferenceEqualityComparer.Instance) { curr };
+        foreach (var s in successors.Steps)
+            if (closed.Add(s.Next)) s.Next.NormalizeCorrelations();
         if (ctx.Verify.HasMonitors)
             foreach (var s in successors.Steps)
                 if (s.Failure is null) s.MonitorFailure = AdvanceMonitors(ctx, s.Next, s);
@@ -208,7 +221,7 @@ public static partial class OrgModelChecker
 
     private static void ExpandWorldInputs(CheckerContext ctx, WorldState curr, SuccessorBatch successors)
     {
-        if (curr.PendingCount >= ctx.MaxMailbox) return;
+        bool mailboxFull = curr.PendingCount >= ctx.MaxMailbox;
         for (int ei = 0; ei < ctx.Verify.ExternalEmits.Count; ei++)
         {
             var ext = ctx.Verify.ExternalEmits[ei];
@@ -230,10 +243,16 @@ public static partial class OrgModelChecker
                     LimitReached();
                     continue;
                 }
+                if (mailboxFull)
+                {
+                    ctx.Limit(MailboxLimitNote(ctx));
+                    continue;
+                }
 
                 var ns = curr.Clone();
                 ns.WorldCounts = ns.WorldCounts.SetItem(group, count + 1);
-                ns.Mailbox.Add(new MsgEnvelope(ext.ExternalName, ext.TargetActor, ext.MsgType, payload));
+                // Each request starts its own correlation, so it gets its own budget.
+                ns.Mailbox.Add(new MsgEnvelope(ext.ExternalName, ext.TargetActor, ext.MsgType, payload, Corr: ns.NewCorrelation()));
                 successors.Add(new Successor
                 {
                     Next = ns,
@@ -261,6 +280,8 @@ public static partial class OrgModelChecker
         public required OrgEnvelope Envelope { get; init; }
         public int? SuspendedIndex { get; init; }
         public string TickName { get; init; } = "";
+        /// <summary>Correlation the turn runs in; its spend and outputs belong to it.</summary>
+        public required int Corr { get; init; }
         public bool AllowYield => Actor.IsReentrant || Handler.IsReentrant;
     }
 
@@ -319,7 +340,8 @@ public static partial class OrgModelChecker
             Handler = handler,
             Kind = TurnKind.Message,
             ActionPrefix = $"on {env.MsgType} from {env.Sender}",
-            Envelope = orgEnv
+            Envelope = orgEnv,
+            Corr = env.Corr
         };
         StartTurn(ctx, run, successors);
     }
@@ -416,8 +438,8 @@ public static partial class OrgModelChecker
                     }
                     var parked = run.PreTurn.Clone();
                     parked.Tunables = stateTunables;
-                    parked.CorrelationCostUsd = Math.Round(parked.CorrelationCostUsd + extraCost + cost, 6);
-                    parked.SuspendedTurns = parked.SuspendedTurns.Add(new SuspendedTurn(session.Fork(), need, kind, name));
+                    parked.Charge(run.Corr, extraCost + cost);
+                    parked.SuspendedTurns = parked.SuspendedTurns.Add(new SuspendedTurn(session.Fork(), need, kind, name, run.Corr));
                     Emit(ctx, run, parked, $"{desc} [reentrant-yield {yieldTag}]", effects, TurnOutcome.Suspended, guards, successors);
                 }
                 foreach (var (value, label, tunables, nextStateTunables, evalError) in candidates)
@@ -454,7 +476,7 @@ public static partial class OrgModelChecker
                 var blocked = run.PreTurn.Clone();
                 blocked.Tunables = stateTunables;
                 blocked.Tunables = PruneDeadTunables(ctx, blocked);
-                blocked.CorrelationCostUsd = Math.Round(blocked.CorrelationCostUsd + extraCost, 6);
+                blocked.Charge(run.Corr, extraCost);
                 Emit(ctx, run, blocked, $"{desc} [guard-blocked]", effects, TurnOutcome.GuardBlocked, guards, successors);
                 break;
             }
@@ -463,10 +485,10 @@ public static partial class OrgModelChecker
             {
                 var next = run.PreTurn.Clone();
                 next.Tunables = stateTunables;
-                next.CorrelationCostUsd = Math.Round(next.CorrelationCostUsd + extraCost, 6);
+                next.Charge(run.Corr, extraCost);
                 var env = stashed.Envelope;
                 next.Stash = next.Stash.Add((run.Key, new MsgEnvelope(env.Sender, env.Target, env.MsgType,
-                    new Dictionary<string, object?>(env.Payload, StringComparer.Ordinal))));
+                    new Dictionary<string, object?>(env.Payload, StringComparer.Ordinal), Corr: run.Corr)));
                 Emit(ctx, run, next, $"{desc} [stashed]", effects, TurnOutcome.Stashed, guards, successors);
                 break;
             }
@@ -506,26 +528,26 @@ public static partial class OrgModelChecker
                         if (message.Target == run.Actor.Name && key == run.Key) next.Mailbox.Add(message);
                     next.Stash = next.Stash.RemoveAll(s => s.Message.Target == run.Actor.Name && s.Key == run.Key);
                 }
-                ApplyOutbox(ctx, next, run.Actor, run.Key, c.Outbox, ref cost);
+                ApplyOutbox(ctx, next, run.Actor, run.Key, run.Corr, c.Outbox, ref cost);
                 next.Tunables = PruneDeadTunables(ctx, next);
-                next.CorrelationCostUsd = Math.Round(next.CorrelationCostUsd + cost, 6);
+                next.Charge(run.Corr, cost);
                 Emit(ctx, run, next, desc, effects, TurnOutcome.Committed, guards, successors, c.Outbox);
                 break;
             }
         }
     }
 
-    private static void ApplyOutbox(CheckerContext ctx, WorldState next, ActorDecl actor, string key, IReadOnlyList<OutboxEffect> outbox, ref double cost)
+    private static void ApplyOutbox(CheckerContext ctx, WorldState next, ActorDecl actor, string key, int corr, IReadOnlyList<OutboxEffect> outbox, ref double cost)
     {
         foreach (var effect in outbox)
         {
             switch (effect)
             {
                 case EmitMessageOutbox em when em.Target != "External":
-                    next.Mailbox.Add(new MsgEnvelope(actor.Name, em.Target, em.MsgType, em.Payload));
+                    next.Mailbox.Add(new MsgEnvelope(actor.Name, em.Target, em.MsgType, em.Payload, Corr: corr));
                     break;
                 case RoleTaskOutbox rt:
-                    var prt = new PendingRoleTask(actor.Name, key, rt.RoleName, rt.TaskName, rt.BoundHash);
+                    var prt = new PendingRoleTask(actor.Name, key, rt.RoleName, rt.TaskName, rt.BoundHash, corr);
                     next.RoleTasks = next.RoleTasks.Add(prt);
                     break;
                 case EscalateOutbox esc:
@@ -537,7 +559,7 @@ public static partial class OrgModelChecker
                 case ScheduleTimerOutbox st:
                     next.ActiveTimers = next.ActiveTimers.Except(next.ActiveTimers.Where(t => t.ActorName == actor.Name && t.Key == key && t.Name == st.TimerName));
                     next.RepeatingTickCounts = next.RepeatingTickCounts.Remove(new TickCounter(false, actor.Name, key, st.TimerName));
-                    next.ActiveTimers = next.ActiveTimers.Add(new ScheduledTick(actor.Name, key, st.TimerName, st.EveryDuration is not null));
+                    next.ActiveTimers = next.ActiveTimers.Add(new ScheduledTick(actor.Name, key, st.TimerName, st.EveryDuration is not null, corr));
                     break;
                 case CancelTimerOutbox ct:
                     next.ActiveTimers = next.ActiveTimers.Except(next.ActiveTimers.Where(t => t.ActorName == actor.Name && t.Key == key && t.Name == ct.TimerName));
@@ -546,7 +568,7 @@ public static partial class OrgModelChecker
                 case ScheduleReminderOutbox sr:
                     next.ActiveReminders = next.ActiveReminders.Except(next.ActiveReminders.Where(r => r.ActorName == actor.Name && r.Key == key && r.Name == sr.ReminderName));
                     next.RepeatingTickCounts = next.RepeatingTickCounts.Remove(new TickCounter(true, actor.Name, key, sr.ReminderName));
-                    next.ActiveReminders = next.ActiveReminders.Add(new ScheduledTick(actor.Name, key, sr.ReminderName, sr.EveryDuration is not null));
+                    next.ActiveReminders = next.ActiveReminders.Add(new ScheduledTick(actor.Name, key, sr.ReminderName, sr.EveryDuration is not null, corr));
                     break;
                 case CancelReminderOutbox cr:
                     next.ActiveReminders = next.ActiveReminders.Except(next.ActiveReminders.Where(r => r.ActorName == actor.Name && r.Key == key && r.Name == cr.ReminderName));
@@ -784,9 +806,14 @@ public static partial class OrgModelChecker
         var baseNext = curr.Clone();
         baseNext.Mailbox.RemoveAt(mi);
 
+        // Steps, cost and budgets are per correlation: this request's own spend, not other requests'.
+        var tally = curr.Tally(env.Corr);
+        bool othersSpent = curr.OtherCorrelationsSpent(env.Corr);
+
         // Harness turn/step cap ensures bounded execution -> deterministic escalation.
-        if (curr.AgentStepCount >= ctx.MaxAgentSteps)
+        if (tally.Steps >= ctx.MaxAgentSteps)
         {
+            ctx.Limit(AgentStepLimitNote(ctx));
             baseNext.Escalations = baseNext.Escalations.Add(new Escalation(agent.EscalatesToRole, corrKey));
             successors.Add(new Successor
             {
@@ -801,8 +828,8 @@ public static partial class OrgModelChecker
         }
 
         // Formal budget cap: if the next agent step would breach a declared `budget`, halt/escalate instead.
-        double nextCost = Math.Round(curr.CorrelationCostUsd + ctx.AgentStepCostUsd, 6);
-        int nextTokens = curr.CorrelationTokens + ctx.AgentStepTokens;
+        double nextCost = Math.Round(tally.CostUsd + ctx.AgentStepCostUsd, 6);
+        int nextTokens = tally.Tokens + ctx.AgentStepTokens;
         var breached = ctx.Spec.Budgets.FirstOrDefault(b =>
             (b.MaxUsdPerCorrelation is double mu && nextCost > mu + 1e-9)
             || (b.MaxTokensPerCorrelation is int mt && nextTokens > mt));
@@ -815,7 +842,7 @@ public static partial class OrgModelChecker
                 Next = baseNext,
                 Principal = $"Budget:{breached.Name}",
                 Action = $"budget_cap -> {breached.OnExceededAction}({breached.EscalateRole ?? "halt"})",
-                Event = new AgentEscalateEvent(agent.Name, inbound, env.AgentTurn, escalates ? breached.EscalateRole : null, $"budget:{breached.Name}"),
+                Event = new AgentEscalateEvent(agent.Name, inbound, env.AgentTurn, escalates ? breached.EscalateRole : null, $"budget:{breached.Name}") { OtherRequestsSpent = othersSpent },
                 FairClass = cls,
                 Component = corrKey
             });
@@ -837,7 +864,12 @@ public static partial class OrgModelChecker
                 foreach (var spend in toolSpends.TakeWhile(s => s.Calls < remaining))
                 foreach (var keepActive in new[] { false, true })
                 {
-                    if (keepActive && (spend.Calls + 1 >= remaining || curr.AgentStepCount + 1 >= ctx.MaxAgentSteps)) continue;
+                    if (keepActive && spend.Calls + 1 >= remaining) continue;
+                    if (keepActive && tally.Steps + 1 >= ctx.MaxAgentSteps)
+                    {
+                        ctx.Limit(AgentStepLimitNote(ctx));
+                        continue;
+                    }
                     if (keepActive && env.AgentTurn + 1 >= ctx.MaxEmitsPerActivation)
                     {
                         ctx.Cov?.LimitReached($"Agent activations were limited to {ctx.MaxEmitsPerActivation} emits each; raise `max_agent_emits_per_activation` (runtime limit: the agent's `turns`) to explore longer emit sequences.");
@@ -846,11 +878,9 @@ public static partial class OrgModelChecker
                     double toolSpend = spend.Usd;
                     var ns = keepActive ? curr.Clone() : baseNext.Clone();
                     if (keepActive) ns.Mailbox[mi] = env with { AgentTurn = env.AgentTurn + 1, AgentToolCalls = env.AgentToolCalls + spend.Calls };
-                    ns.AgentStepCount = curr.AgentStepCount + 1;
-                    ns.CorrelationCostUsd = Math.Round(nextCost + toolSpend, 6);
-                    ns.CorrelationTokens = nextTokens;
+                    ns.Tallies = ns.Tallies.SetItem(env.Corr, new CorrTally(Math.Round(nextCost + toolSpend, 6), nextTokens, tally.Steps + 1));
                     if (tgt != "External")
-                        ns.Mailbox.Add(new MsgEnvelope(agent.Name, tgt, route.MsgType, outPayload));
+                        ns.Mailbox.Add(new MsgEnvelope(agent.Name, tgt, route.MsgType, outPayload, Corr: env.Corr));
                     string? failure = ns.PendingCount > ctx.MaxMailbox
                         ? $"MailboxLimitExceeded (maxMailboxes={ctx.MaxMailbox}, produced={ns.PendingCount})"
                         : null;
@@ -861,7 +891,7 @@ public static partial class OrgModelChecker
                         Action = $"nondet emit {route.MsgType}({FormatPayload(outPayload)}) -> {tgt}" +
                                  (toolSpend > 0 ? $" [tool spend ${toolSpend.ToString(CultureInfo.InvariantCulture)}]" : "") +
                                  (keepActive ? " [activation continues]" : ""),
-                        Event = new AgentEmitEvent(agent.Name, inbound, new TraceMessage(agent.Name, tgt, route.MsgType, outPayload), env.AgentTurn, toolSpend, keepActive),
+                        Event = new AgentEmitEvent(agent.Name, inbound, new TraceMessage(agent.Name, tgt, route.MsgType, outPayload), env.AgentTurn, toolSpend, keepActive) { OtherRequestsSpent = othersSpent },
                         FairClass = cls,
                         Component = corrKey,
                         Failure = failure,
@@ -871,19 +901,41 @@ public static partial class OrgModelChecker
             }
         }
 
-        // Demonic choice B: the agent escalates to its declared human role.
-        var esc = baseNext.Clone();
-        esc.Escalations = esc.Escalations.Add(new Escalation(agent.EscalatesToRole, corrKey));
-        successors.Add(new Successor
+        // Demonic choice B: the agent escalates to its declared human role. The activation's model call is a paid step,
+        // and it may have spent its remaining turns on priced tool calls before giving up. The runtime only escalates
+        // activations that never emitted; escalating after an emit is a checker shortcut that ends the activation, so
+        // it costs nothing more.
+        bool paidEscalation = env.AgentTurn == 0;
+        if (!ctx.AgentSpends.TryGetValue(agent.Name + "|escalate", out var escalationSpends))
+            ctx.AgentSpends[agent.Name + "|escalate"] = escalationSpends = AgentToolSpends(agent, ctx.Spec, ctx.MaxStates, agent.MaxTurns);
+        foreach (var spend in paidEscalation ? escalationSpends.TakeWhile(s => s.Calls <= Math.Max(remaining, 0)) : escalationSpends.Take(1))
         {
-            Next = esc,
-            Principal = $"Agent:{agent.Name}",
-            Action = $"escalate -> {agent.EscalatesToRole}",
-            Event = new AgentEscalateEvent(agent.Name, inbound, env.AgentTurn, agent.EscalatesToRole, "voluntary"),
-            FairClass = cls,
-            Component = corrKey
-        });
+            double toolSpend = spend.Usd;
+            var esc = baseNext.Clone();
+            esc.Escalations = esc.Escalations.Add(new Escalation(agent.EscalatesToRole, corrKey));
+            if (paidEscalation)
+                esc.Tallies = esc.Tallies.SetItem(env.Corr, new CorrTally(Math.Round(nextCost + toolSpend, 6), nextTokens, tally.Steps + 1));
+            successors.Add(new Successor
+            {
+                Next = esc,
+                Principal = $"Agent:{agent.Name}",
+                Action = $"escalate -> {agent.EscalatesToRole}" +
+                         (toolSpend > 0 ? $" [tool spend ${toolSpend.ToString(CultureInfo.InvariantCulture)}]" : ""),
+                Event = new AgentEscalateEvent(agent.Name, inbound, env.AgentTurn, agent.EscalatesToRole, "voluntary") { ToolSpendUsd = toolSpend, OtherRequestsSpent = othersSpent },
+                FairClass = cls,
+                Component = corrKey
+            });
+        }
     }
+
+    private static string MailboxLimitNote(CheckerContext ctx) =>
+        $"Pending messages were limited to {ctx.MaxMailbox}; while that many were waiting, further world inputs, role responses and role-task timeouts were not explored. Raise `max_mailboxes` to explore them.";
+
+    private static string AgentStepLimitNote(CheckerContext ctx) =>
+        $"Agent steps were limited to {ctx.MaxAgentSteps} per correlation (the runtime does not enforce this limit); later activations were explored only as a harness escalation. Raise `max_agent_steps` to explore more agent steps.";
+
+    private static string RepeatTickLimitNote(CheckerContext ctx) =>
+        $"Repeating timers and reminders were limited to {ctx.MaxRepeatTicks} ticks each; raise `max_repeat_ticks` to explore later ticks.";
 
     private static List<Dictionary<string, object?>> AgentEmitPayloads(CheckerContext ctx, MsgDecl outDecl, Dictionary<string, object?> inbound, string? targetActor)
     {
@@ -915,7 +967,9 @@ public static partial class OrgModelChecker
             var actor = ctx.Actors.GetValueOrDefault(pending.ActorName);
 
             // Choice 1: the role responds with any valid typed response from the task's finite domain.
-            if (curr.PendingCount < ctx.MaxMailbox && ctx.RoleTaskDecls.TryGetValue(pending.TaskName, out var taskDecl))
+            if (curr.PendingCount >= ctx.MaxMailbox)
+                ctx.Limit(MailboxLimitNote(ctx), suppressesFairStep: true);
+            else if (ctx.RoleTaskDecls.TryGetValue(pending.TaskName, out var taskDecl))
             {
                 foreach (var resp in EnumerateRoleTaskResponses(taskDecl, ctx))
                 {
@@ -923,7 +977,7 @@ public static partial class OrgModelChecker
                     respState.RoleTasks = respState.RoleTasks.RemoveAt(ai);
                     var payload = RoleTaskCodec.MaterializeResponsePayload(
                         actor, pending.Key, pending.RoleName, $"role:{pending.RoleName}", pending.BoundHash, resp);
-                    respState.Mailbox.Add(new MsgEnvelope(pending.RoleName, pending.ActorName, pending.TaskName, payload));
+                    respState.Mailbox.Add(new MsgEnvelope(pending.RoleName, pending.ActorName, pending.TaskName, payload, Corr: pending.Corr));
                     successors.Add(new Successor
                     {
                         Next = respState,
@@ -936,7 +990,11 @@ public static partial class OrgModelChecker
                 }
             }
 
-            // Choice 2: the role hits its SLA timeout (escalate or expire).
+            // Choice 2: the role hits its SLA timeout (escalate or expire). Hosts also time out roles without an `sla`,
+            // using their own default, so the choice exists either way.
+            string hostDefault = ctx.Roles.TryGetValue(pending.RoleName, out var slaRole) && DurationParser.TryParse(slaRole.SlaDuration, out _)
+                ? ""
+                : " [host default timeout]";
             var timeoutState = curr.Clone();
             timeoutState.RoleTasks = timeoutState.RoleTasks.RemoveAt(ai);
             if (ctx.Roles.TryGetValue(pending.RoleName, out var rdecl) && rdecl.TimeoutAction == "escalate" && rdecl.EscalateTarget is not null)
@@ -946,7 +1004,7 @@ public static partial class OrgModelChecker
                 {
                     Next = timeoutState,
                     Principal = $"Role:{pending.RoleName}",
-                    Action = $"sla_timeout -> escalate({rdecl.EscalateTarget})",
+                    Action = $"sla_timeout -> escalate({rdecl.EscalateTarget}){hostDefault}",
                     Event = new RoleTaskEvent(pending.RoleName, pending.ActorName, pending.Key, pending.TaskName, pending.BoundHash, "escalate", rdecl.EscalateTarget),
                     FairClass = cls,
                     Component = pending.Key
@@ -962,17 +1020,18 @@ public static partial class OrgModelChecker
                     if (curr.PendingCount < ctx.MaxMailbox)
                     {
                         var tPayload = RoleTaskCodec.MaterializeTimeoutPayload(actor, pending.Key, pending.RoleName, pending.TaskName, pending.BoundHash);
-                        timeoutState.Mailbox.Add(new MsgEnvelope(OrgStepKernel.RoleTaskTimeoutSender, pending.ActorName, timeoutMsgType, tPayload));
+                        timeoutState.Mailbox.Add(new MsgEnvelope(OrgStepKernel.RoleTaskTimeoutSender, pending.ActorName, timeoutMsgType, tPayload, Corr: pending.Corr));
                         successors.Add(new Successor
                         {
                             Next = timeoutState,
                             Principal = $"Role:{pending.RoleName}",
-                            Action = $"sla_expire({pending.TaskName}, {pending.Key})",
+                            Action = $"sla_expire({pending.TaskName}, {pending.Key}){hostDefault}",
                             Event = new RoleTaskEvent(pending.RoleName, pending.ActorName, pending.Key, pending.TaskName, pending.BoundHash, "expire", null),
                             FairClass = cls,
                             Component = pending.Key
                         });
                     }
+                    else ctx.Limit(MailboxLimitNote(ctx), suppressesFairStep: true);
                 }
                 else
                 {
@@ -981,7 +1040,7 @@ public static partial class OrgModelChecker
                     {
                         Next = timeoutState,
                         Principal = $"Role:{pending.RoleName}",
-                        Action = $"sla_expire({pending.TaskName}, {pending.Key})",
+                        Action = $"sla_expire({pending.TaskName}, {pending.Key}){hostDefault}",
                         Event = new RoleTaskEvent(pending.RoleName, pending.ActorName, pending.Key, pending.TaskName, pending.BoundHash, "expire", null),
                         FairClass = cls,
                         Component = pending.Key
@@ -1030,6 +1089,8 @@ public static partial class OrgModelChecker
                 else fire.RepeatingTickCounts = fire.RepeatingTickCounts.SetItem(counter, firedCount + 1);
                 StartTick(ctx, curr, fire, actor, tm, handler, TurnKind.Timer, successors);
             }
+            else if (handler is not null)
+                ctx.Limit(RepeatTickLimitNote(ctx)); // an ephemeral timer may stop anyway (see choice B)
 
             // Choice B: the ephemeral timer is silently lost on actor deactivation / pod crash.
             var drop = curr.Clone();
@@ -1055,7 +1116,11 @@ public static partial class OrgModelChecker
             if (handler is null) continue;
             var counter = new TickCounter(true, rm.ActorName, rm.Key, rm.Name);
             int firedCount = curr.RepeatingTickCounts.GetValueOrDefault(counter);
-            if (rm.IsRepeating && firedCount >= ctx.MaxRepeatTicks) continue;
+            if (rm.IsRepeating && firedCount >= ctx.MaxRepeatTicks)
+            {
+                ctx.Limit(RepeatTickLimitNote(ctx), suppressesFairStep: true);
+                continue;
+            }
 
             var fire = curr.Clone();
             if (!rm.IsRepeating) fire.ActiveReminders = fire.ActiveReminders.Remove(rm);
@@ -1078,7 +1143,8 @@ public static partial class OrgModelChecker
             Kind = kind,
             TickName = tick.Name,
             ActionPrefix = kind == TurnKind.Timer ? $"on timer {tick.Name}" : $"on reminder {tick.Name}",
-            Envelope = new OrgEnvelope("m", "c", sender, actor.Name, handler.MsgType, new Dictionary<string, object?>(StringComparer.Ordinal))
+            Envelope = new OrgEnvelope("m", "c", sender, actor.Name, handler.MsgType, new Dictionary<string, object?>(StringComparer.Ordinal)),
+            Corr = tick.Corr
         };
         StartTurn(ctx, run, successors);
     }
@@ -1126,7 +1192,8 @@ public static partial class OrgModelChecker
                     Kind = TurnKind.Resume,
                     SuspendedIndex = si,
                     ActionPrefix = $"resume reentrant {session0.Envelope.MsgType} [{(label.Length > 0 ? label.Trim(' ', '[', ']') : name)}]",
-                    Envelope = session0.Envelope
+                    Envelope = session0.Envelope,
+                    Corr = susp.Corr
                 };
                 var guards = ctx.RecordGuards ? new List<GuardEvaluation>() : null;
                 var first = Observe(ctx, guards, () => session.Resume(susp.Pending.ContinuationId, value));

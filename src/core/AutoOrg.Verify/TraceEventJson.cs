@@ -52,7 +52,8 @@ public static class TraceEventJson
             ["emitted"] = WriteMessage(e.Emitted),
             ["turn"] = e.Turn,
             ["toolSpendUsd"] = e.ToolSpendUsd,
-            ["activationContinues"] = e.ActivationContinues
+            ["activationContinues"] = e.ActivationContinues,
+            ["otherRequestsSpent"] = e.OtherRequestsSpent
         },
         AgentEscalateEvent x => new JsonObject
         {
@@ -61,7 +62,9 @@ public static class TraceEventJson
             ["inbound"] = WriteMessage(x.Inbound),
             ["turn"] = x.Turn,
             ["role"] = x.Role,
-            ["reason"] = x.Reason
+            ["reason"] = x.Reason,
+            ["toolSpendUsd"] = x.ToolSpendUsd,
+            ["otherRequestsSpent"] = x.OtherRequestsSpent
         },
         RoleTaskEvent rt => new JsonObject
         {
@@ -92,9 +95,11 @@ public static class TraceEventJson
                 o["isReminder"]?.GetValue<bool>() ?? false, o["lost"]?.GetValue<bool>() ?? false,
                 ReadEffects(o["effects"]), ReadOutcome(S("outcome"))),
             "agent_emit" => new AgentEmitEvent(S("agent"), ReadMessage(o["inbound"]), ReadMessage(o["emitted"]),
-                o["turn"]?.GetValue<int>() ?? 0, ReadDouble(o["toolSpendUsd"]), o["activationContinues"]?.GetValue<bool>() ?? false),
+                o["turn"]?.GetValue<int>() ?? 0, ReadDouble(o["toolSpendUsd"]), o["activationContinues"]?.GetValue<bool>() ?? false)
+                { OtherRequestsSpent = o["otherRequestsSpent"]?.GetValue<bool>() ?? false },
             "agent_escalate" => new AgentEscalateEvent(S("agent"), ReadMessage(o["inbound"]), o["turn"]?.GetValue<int>() ?? 0,
-                TraceEventJson.Str(o, "role"), S("reason")),
+                TraceEventJson.Str(o, "role"), S("reason"))
+                { ToolSpendUsd = ReadDouble(o["toolSpendUsd"]), OtherRequestsSpent = o["otherRequestsSpent"]?.GetValue<bool>() ?? false },
             "role_task" => new RoleTaskEvent(S("role"), S("actor"), S("key"), S("taskName"), TraceEventJson.Str(o, "boundHash") ?? "",
                 S("decision"), TraceEventJson.Str(o, "escalatedTo"),
                 o["response"] is null ? null : ReplayValues.Read(o["response"]) as Dictionary<string, object?>),

@@ -183,6 +183,10 @@ internal sealed partial class ReplaySession
         if (_scenario.StepsWithoutEvent is int missing and > 0)
             return Finish(ReplayVerdict.Inconclusive,
                 $"{missing} of {_scenario.Steps.Count} counterexample steps carry no replayable event; re-run `aorg verify --emit-test` with a checker that records trace events.");
+        if ((_spec.Budgets.Count > 0 || _property?.TargetCollection == "__global__")
+            && _scenario.Steps.Select((s, i) => (s.Event, Index: i)).FirstOrDefault(s => s.Event is AgentEmitEvent { OtherRequestsSpent: true } or AgentEscalateEvent { OtherRequestsSpent: true }) is { Event: not null } separate)
+            return Finish(ReplayVerdict.Inconclusive,
+                $"step {separate.Index + 1} runs an agent after another request has spent. Budgets and spend are per request (correlation), but replay runs every input in one correlation, so it cannot reproduce this counterexample's spend.");
 
         BuildScripts();
 
@@ -1061,6 +1065,13 @@ internal sealed partial class ReplaySession
             if (script.Emits.Count > 0 && esc.Event.Reason == "voluntary")
                 Divergence(esc.TraceIndex + 1, $"{agent.Name} escalates after emitting; the runtime only escalates an activation that never emitted");
             var reason = esc.Event.Reason;
+            if (reason == "voluntary" && script.Emits.Count == 0)
+            {
+                // The activation's model calls are paid even though it ends without emitting.
+                plan.AddRange(ToolSpend(agent, esc.ExecIndex, esc.TraceIndex, esc.Event.ToolSpendUsd, escalation: true));
+                plan.Add(new AgentAction("paid_end", ExecIndex: esc.ExecIndex, TraceIndex: esc.TraceIndex));
+                return plan;
+            }
             plan.Add(reason switch
             {
                 "max_agent_steps" when script.Emits.Count > 0 => new AgentAction("step_cap_continuation", ExecIndex: esc.ExecIndex, TraceIndex: esc.TraceIndex),
@@ -1072,10 +1083,10 @@ internal sealed partial class ReplaySession
         return plan;
     }
 
-    private IEnumerable<AgentAction> ToolSpend(AgentDecl agent, int execIndex, int traceIndex, double spendUsd)
+    private IEnumerable<AgentAction> ToolSpend(AgentDecl agent, int execIndex, int traceIndex, double spendUsd, bool escalation = false)
     {
         if (spendUsd == 0) yield break;
-        var calls = OrgModelChecker.ResolveAgentToolSpend(agent, _spec, spendUsd);
+        var calls = OrgModelChecker.ResolveAgentToolSpend(agent, _spec, spendUsd, escalation);
         if (calls is null)
         {
             Divergence(traceIndex + 1, $"{agent.Name} cannot reproduce ${spendUsd.ToString(CultureInfo.InvariantCulture)} with its allowed priced tools within max_turns");
@@ -1544,6 +1555,8 @@ internal sealed partial class ReplaySession
                     return Call(action.Function!, action.Args!, session._stepTokens);
                 case "spend":
                     return Call(action.Function!, action.Args!, 0);
+                case "paid_end":
+                    return Text("Done.", session._stepTokens);
                 case "idle" when ++_idleCalls <= MaxIdleCalls:
                     return Call(IdleFunctionName, new Dictionary<string, object?>(), 0);
                 case "budget_continuation":

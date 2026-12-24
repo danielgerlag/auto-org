@@ -41,13 +41,23 @@ public sealed record TickEvent(string Actor, string Key, string Name, bool IsRem
 /// One agent emit. <c>Emitted.Target</c> may be <c>External</c>. <c>ActivationContinues</c> means the same activation
 /// emits again later in the trace; <c>Turn</c> is the 0-based emit index within the activation.
 /// </summary>
-public sealed record AgentEmitEvent(string Agent, TraceMessage Inbound, TraceMessage Emitted, int Turn, double ToolSpendUsd, bool ActivationContinues) : TraceEvent;
+public sealed record AgentEmitEvent(string Agent, TraceMessage Inbound, TraceMessage Emitted, int Turn, double ToolSpendUsd, bool ActivationContinues) : TraceEvent
+{
+    /// <summary>Another request (correlation) had already spent when this step ran. Budgets and spend are per correlation.</summary>
+    public bool OtherRequestsSpent { get; init; }
+}
 
 /// <summary>
 /// An agent activation ended in escalation. <c>Reason</c> is <c>voluntary</c>, <c>max_agent_steps</c>, or
 /// <c>budget:&lt;BudgetName&gt;</c> (then <c>Role</c> is null when the budget halts instead of escalating).
+/// <c>ToolSpendUsd</c> is what a voluntary escalation spent on priced tool calls before giving up.
 /// </summary>
-public sealed record AgentEscalateEvent(string Agent, TraceMessage Inbound, int Turn, string? Role, string Reason) : TraceEvent;
+public sealed record AgentEscalateEvent(string Agent, TraceMessage Inbound, int Turn, string? Role, string Reason) : TraceEvent
+{
+    public double ToolSpendUsd { get; init; }
+    /// <inheritdoc cref="AgentEmitEvent.OtherRequestsSpent"/>
+    public bool OtherRequestsSpent { get; init; }
+}
 
 /// <summary>
 /// A role resolved a pending role task. <c>Decision</c> is <c>respond</c>, <c>expire</c> (SLA expiry),

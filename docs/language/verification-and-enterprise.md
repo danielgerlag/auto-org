@@ -153,7 +153,7 @@ Values you list for a message field are **added** to the derived domain; they ca
 | `<operation>` / `<extern name>` | derived | Exact return values for that tool operation or extern function. |
 | `max_mailboxes` | `4` | Pending messages, including stashed envelopes (identical copies count separately). World inputs and approvals wait while it's full; an actor, timer, reminder or agent step that exceeds it fails with `MailboxLimitExceeded`. |
 | `max_suspended_turns` | `4` | Simultaneous reentrant turns waiting on pre-commit effects across all instances. Verification fails if another turn could suspend beyond this limit; raise it to check that schedule. |
-| `max_agent_steps` | `4` | Agent steps per correlation before the harness escalates. |
+| `max_agent_steps` | `4` | Agent steps per correlation before the harness escalates. The runtime doesn't enforce this limit, so reaching it prints a `Bound:` warning. |
 | `max_world_inputs_per_key` | `2` | Total inputs per `input` declaration and key, including repeats. The key is the target actor's instance key or, for an agent, the tuple of `Id` fields (one shared budget if there are none). |
 | `fair_delivery_per_key` | `false` | Split weak fairness for actor message handlers by instance key in BFS liveness checks. Supply exactly one Boolean. |
 | `max_agent_emits_per_activation` | `2` | Messages one agent activation may emit before it finishes. |
