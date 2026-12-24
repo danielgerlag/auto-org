@@ -29,7 +29,7 @@ public static class CounterfactualHttp
     public static void Map(WebApplication app, string path, Func<OrgFabricEngine> engine,
         Func<IReadOnlyDictionary<string, double>?> baselineTunables, Func<string?> rawSource, Func<HttpContext, bool>? authorizeRead)
     {
-        var canRead = VisualizerAccess.OrLoopbackOnly(authorizeRead);
+        var canRead = VisualizerAccess.OrDeny(authorizeRead);
         app.MapGet(path, (HttpContext ctx) =>
         {
             if (!canRead(ctx))

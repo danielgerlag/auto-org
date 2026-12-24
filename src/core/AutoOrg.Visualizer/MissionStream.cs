@@ -24,7 +24,7 @@ public sealed class MissionStream
 
     public MissionStream(WebApplication app, Func<HttpContext, bool>? authorizeRead, TimeSpan heartbeat)
     {
-        var canRead = VisualizerAccess.OrLoopbackOnly(authorizeRead);
+        var canRead = VisualizerAccess.OrDeny(authorizeRead);
         app.MapGet("/api/stream", async (HttpContext ctx) =>
         {
             if (!canRead(ctx))

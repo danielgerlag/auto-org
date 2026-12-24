@@ -4,10 +4,10 @@ using Microsoft.AspNetCore.Http;
 namespace AutoOrg.Visualizer;
 
 /// <summary>
-/// Default access policy for visualizer, Mission Control and sandbox routes when the host supplies no
-/// authorization callback. Anonymous access is allowed only for a direct loopback request: the peer address is
+/// Access policy helpers for visualizer, Mission Control and sandbox routes. A missing authorization callback denies
+/// every request. Local-development hosts may opt in to <see cref="IsDirectLoopbackRequest"/>: the peer address is
 /// loopback, the <c>Host</c> header names a loopback host (blocking DNS rebinding), and no proxy forwarding header
-/// is present. Any other request is denied, so exposing the routes beyond loopback fails closed.
+/// is present.
 /// </summary>
 public static class VisualizerAccess
 {
@@ -71,7 +71,10 @@ public static class VisualizerAccess
         return false;
     }
 
-    /// <summary>Returns <paramref name="authorize"/>, or the loopback-only default when it is null.</summary>
-    public static Func<HttpContext, bool> OrLoopbackOnly(Func<HttpContext, bool>? authorize) =>
-        authorize ?? IsDirectLoopbackRequest;
+    /// <summary>
+    /// Returns <paramref name="authorize"/>, or a policy that denies every request when it is null. Local-development
+    /// hosts opt in to anonymous access explicitly by passing <see cref="IsDirectLoopbackRequest"/>.
+    /// </summary>
+    public static Func<HttpContext, bool> OrDeny(Func<HttpContext, bool>? authorize) =>
+        authorize ?? (_ => false);
 }

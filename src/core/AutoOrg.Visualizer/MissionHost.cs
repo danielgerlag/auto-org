@@ -64,7 +64,7 @@ public static class MissionHost
         string[] capabilities, Func<HttpContext, bool>? authorizeRead, string? loginPath, string runtime = "dotnet",
         Func<HttpContext, bool>? authorizeMutation = null)
     {
-        var canRead = VisualizerAccess.OrLoopbackOnly(authorizeRead);
+        var canRead = VisualizerAccess.OrDeny(authorizeRead);
         app.MapGet("/mission/discovery", (HttpContext ctx) =>
         {
             if (!canRead(ctx))

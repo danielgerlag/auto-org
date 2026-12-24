@@ -7,6 +7,7 @@ using AutoOrg.Runtime.Foundry;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Visualizer;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 
 namespace AutoOrg.Tests;
@@ -107,6 +108,28 @@ public sealed class VisualizerAccessTests
                 Assert.Equal(HttpStatusCode.Unauthorized, await SendAsync(http, HttpMethod.Delete, "/v1/sandboxes/a/t", configure));
             }
         }
+    }
+
+    [Fact]
+    public async Task StandaloneMappers_WithoutCallbacks_DenyEvenDirectLoopback()
+    {
+        var port = GetFreePort();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
+        await using var app = builder.Build();
+        MissionHost.Map(app, "test", "none", null, ["stream"], null, null);
+        _ = new MissionStream(app, null, TimeSpan.FromSeconds(15));
+        CounterfactualHttp.Map(app, "/api/counterfactual", () => throw new InvalidOperationException(), () => null, () => null, null);
+        SandboxHttp.Map(app, "/v1", () => null, null, null);
+        SandboxHttp.MapPerOrg(app, (_, _) => Task.FromResult<AutoOrg.Runtime.AgentSandboxManager?>(null), null, null);
+        await app.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(10) };
+
+        foreach (var route in new[] { "/mission/discovery", "/mission/index.html", "/api/stream", "/api/counterfactual", "/v1/sandboxes", "/v1/orgs/o/sandboxes" })
+            Assert.True(HttpStatusCode.Unauthorized == await SendAsync(http, HttpMethod.Get, route), route);
+        foreach (var route in new[] { "/v1/sandboxes/a/t/snapshot", "/v1/orgs/o/sandboxes/a/t/revoke-identity" })
+            Assert.True(HttpStatusCode.Unauthorized == await SendAsync(http, HttpMethod.Post, route), route);
+        Assert.Equal(HttpStatusCode.Unauthorized, await SendAsync(http, HttpMethod.Delete, "/v1/orgs/o/sandboxes/a/t"));
     }
 
     [Fact]
