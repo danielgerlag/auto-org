@@ -68,6 +68,17 @@ public sealed class RoleTaskTests
     }
 
     [Fact]
+    public void ResponseFieldsCannotOverwriteEnvelopeRouting()
+    {
+        var actor = Assert.Single(AorgParser.Parse("org Review actor Reviewer[id: Id] { state { count: Int = 0 } }").Actors);
+        var payload = RoleTaskCodec.MaterializeResponsePayload(actor, "K", "Lead", "reviewer", "digest",
+            new Dictionary<string, object?> { ["id"] = "L", ["role"] = "Other", ["principal"] = "x", ["hash"] = "y", ["note"] = "ok" });
+        Assert.Equal("K", payload["id"]);
+        Assert.Equal(("Lead", "reviewer", "digest", "ok"), ((string)payload["role"]!, (string)payload["principal"]!, (string)payload["hash"]!, (string)payload["note"]!));
+        Assert.Equal("K", OrgStepKernel.ResolveEntityKey(actor, payload));
+    }
+
+    [Fact]
     public void KernelNormalizesPersistedRoleTaskKeysBeforeEvaluation()
     {
         var spec = AorgParser.Parse("""

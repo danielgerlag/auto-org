@@ -118,6 +118,16 @@ def test_role_task_payloads_restore_keys_without_changing_the_address(type_decl,
         assert actor_instance_key(actor, payload) == address
 
 
+def test_response_fields_cannot_overwrite_envelope_routing():
+    actor = {"keyBy": {"name": "id", "typeName": "Id"}}
+    payload = materialize_response_payload(
+        actor, "K", "Lead", "reviewer", "digest",
+        {"id": "L", "role": "Other", "principal": "x", "hash": "y", "note": "ok"},
+    )
+    assert payload == {"id": "K", "role": "Lead", "principal": "reviewer", "hash": "digest", "note": "ok"}
+    assert actor_instance_key(actor, payload) == "K"
+
+
 def test_kernel_normalizes_persisted_role_task_keys_before_evaluation():
     bundle = _synthetic_bundle(
         [{"$type": "assign", "targetField": "recorded", "value": _member("req", "key")}],
