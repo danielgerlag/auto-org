@@ -19,6 +19,14 @@ internal static class DesktopCommands
           aorg-server service status | uninstall [--keep-data | --delete-data]
           aorg-server notifications on | off
                                            Tell you when something needs your decision (on by default)
+
+        Hosted (the same tools for several people, on your own server; see docs/ai-apps-remote.md):
+          aorg-server --profile hosted     Run a replica. Settings come from the environment
+          aorg-server --profile hosted --routes
+                                           Print every route and who may use it
+          aorg-server hosted users         List the people who have signed in
+          aorg-server owner reset --user <id>
+                                           Remove one person's approval passkeys
         """;
 
     public static async Task<int?> TryRunAsync(string[] args)
@@ -30,15 +38,21 @@ internal static class DesktopCommands
             {
                 case ["--profile", "desktop", .. var rest] when rest is [] or [DesktopHost.DetachedFlag]:
                     return await DesktopHost.RunAsync(home, detached: rest.Length > 0);
+                case ["--profile", "hosted", .. var rest] when rest is [] or ["--routes"]:
+                    return await HostedHost.RunAsync(listRoutes: rest.Length > 0);
                 case [DesktopHost.LaunchFlag, var command, .. var rest]:
                     return DesktopHost.Launch(command, rest);
                 case ["--profile", ..]:
-                    Console.Error.WriteLine("error: --profile accepts only `desktop`, with no other options.");
+                    Console.Error.WriteLine("error: --profile accepts only `desktop` or `hosted`, with no other options.");
                     return 1;
                 case ["mcp"]:
                     return await McpStdioServer.RunAsync(home);
                 case ["open"]:
                     return await OpenAsync(home);
+                case ["hosted", "users"]:
+                    return await HostedHost.ListUsersAsync();
+                case ["owner", "reset", "--user", var user, .. var flags] when flags is [] or ["--yes"]:
+                    return await HostedHost.ResetAsync(user, confirmed: flags.Length > 0);
                 case ["owner", "reset", .. var flags]:
                     return await ResetOwnerAsync(home, flags is ["--yes"]);
                 case ["service", .. var rest] when rest is not ["--help" or "-h"]:
@@ -47,7 +61,7 @@ internal static class DesktopCommands
                     return ClientConnect.Run(rest);
                 case ["notifications", "on" or "off"]:
                     return DesktopNotifier.Switch(home, args[1] == "on");
-                case ["mcp" or "open" or "owner" or "notifications" or "service" or "connect", .. var other]:
+                case ["mcp" or "open" or "owner" or "notifications" or "service" or "connect" or "hosted", .. var other]:
                     if (other is ["--help" or "-h"])
                     {
                         Console.WriteLine(Usage);
@@ -77,10 +91,6 @@ internal static class DesktopCommands
         return 0;
     }
 
-    /// <summary>
-    /// Removing the passkey must never approve anything: live orgs go back to draft, and whatever was waiting for the old
-    /// owner is discarded, so a new passkey can't answer it.
-    /// </summary>
     private static async Task<int> ResetOwnerAsync(string home, bool confirmed)
     {
         if (!confirmed)
@@ -94,20 +104,8 @@ internal static class DesktopCommands
         {
             var profile = new DesktopProfile(home, DesktopProfile.PreferredPort);
             using var registry = new JsonDirOrgRegistryStore(profile.RegistryDirectory);
-            var tasks = new JsonFileDeferredRoleTaskStore(DesktopProfile.ActorsDirectoryIn(home));
-            foreach (var org in await registry.ListAsync())
-            {
-                foreach (var mode in new[] { OrgDeploymentRecord.DraftMode, OrgDeploymentRecord.LiveMode })
-                {
-                    var scope = DesktopProfile.StateScope(org, mode);
-                    foreach (var task in await tasks.ListAsync(scope, default)) await tasks.TryRemoveAsync(scope, task.TaskId, default);
-                }
-                if (org.ToolMode == OrgDeploymentRecord.LiveMode)
-                    await registry.SaveAsync(org with { ToolMode = OrgDeploymentRecord.DraftMode }, "owner_reset");
-            }
-            var proposals = new ChangeProposalStore(profile.OwnerDirectory);
-            foreach (var p in proposals.List()) proposals.Close(p.Id, ChangeProposal.Superseded, "The owner passkey was reset.");
-            File.Delete(OwnerPasskey.PathIn(profile.OwnerDirectory));
+            profile.Registry = registry;
+            await OwnerReset.RunAsync(profile.Owner, registry, new JsonFileDeferredRoleTaskStore(DesktopProfile.ActorsDirectoryIn(home)), TimeSpan.Zero);
         }
         await DesktopService.TryStartAsync(home);
         Console.WriteLine("Passkey removed. You'll set up a new one at the next approval.");

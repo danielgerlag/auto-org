@@ -31,7 +31,7 @@ public sealed class DeploymentConflictException() : Exception(
 public sealed record OrgDeploymentRecord(
     string OrgId,
     long Generation,
-    string Status, // "active" | "paused"
+    string Status, // "active", "paused", or one of the constants below
     string OrgName,
     string OrgVersion,
     string ContractSha256,
@@ -54,6 +54,15 @@ public sealed record OrgDeploymentRecord(
     public string? ConservationStoreId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ConservationInboxLocator { get; init; }
+    /// <summary>Stopped to be moved to another host, given to it for good, being received from one, or received but missing something it needs.</summary>
+    public const string Moving = "moving", Moved = "moved", Arriving = "arriving", NeedsSetup = "needs_setup";
+    /// <summary>Runs on no replica of this host.</summary>
+    [JsonIgnore]
+    public bool IsStopped => Status is Moving or Moved or Arriving or NeedsSetup;
+    /// <summary>Only the move itself may change it, whatever else is asked for at the same time.</summary>
+    [JsonIgnore]
+    public bool IsMoving => Status is Moving or Moved or Arriving;
+    internal static bool IsMoveAction(string action) => action.StartsWith("move:", StringComparison.Ordinal);
     public const string DraftMode = "draft";
     public const string LiveMode = "live";
     /// <summary>Whether tools reach the outside world: `draft` (all simulated), `live`, or null when the host decides (`--mock-tools`).</summary>
@@ -68,6 +77,7 @@ public sealed record OrgDeploymentRecord(
     {
         if (action != "deploy" && (previous is null || Generation != previous.Generation))
             throw new DeploymentConflictException();
+        if (previous is { IsMoving: true } && !IsMoveAction(action)) throw new DeploymentConflictException();
         if (previous is null || !(RequiresFreshState || previous.RequiresFreshState)) return;
         if (ContractSha256 != previous.ContractSha256 || ConservationStoreId != previous.ConservationStoreId ||
             ConservationInboxLocator != previous.ConservationInboxLocator ||
@@ -98,6 +108,9 @@ public interface IOrgRegistryStore : IDisposable
     /// including ordinary replacements, and preserves the incarnation until deletion.</summary>
     bool SupportsAtomicConservationSave => false;
     Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default);
+    /// <summary>The organizations whose id starts with <paramref name="prefix"/>.</summary>
+    async Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(string prefix, CancellationToken ct = default)
+        => (await ListAsync(ct).ConfigureAwait(false)).Where(o => o.OrgId.StartsWith(prefix, StringComparison.Ordinal)).ToList();
     Task<OrgDeploymentRecord?> GetAsync(string orgId, CancellationToken ct = default);
     Task<IReadOnlyList<OrgDeploymentHistoryEntry>> GetHistoryAsync(string orgId, CancellationToken ct = default);
     Task<OrgDeploymentRecord> SaveAsync(OrgDeploymentRecord record, string action, CancellationToken ct = default);
@@ -372,9 +385,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     public PostgresOrgRegistryStore(PostgresConnectionSource db)
     {
         _db = db;
-        using var conn = _db.OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        PostgresPersistence.ExecuteSchemaDdl(_db, """
             CREATE TABLE IF NOT EXISTS autoorg_orgs (
                 org_id TEXT PRIMARY KEY,
                 generation BIGINT NOT NULL DEFAULT 1,
@@ -409,17 +420,19 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
                     ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS tool_mode TEXT NULL;
                 END IF;
             END $$;
-            """;
-        cmd.ExecuteNonQuery();
+            """);
     }
 
-    public async Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default)
+    public Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default) => ListAsync("", ct);
+
+    public async Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(string prefix, CancellationToken ct = default)
     {
         var list = new List<OrgDeploymentRecord>();
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator, tool_mode FROM autoorg_orgs ORDER BY org_id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator, tool_mode FROM autoorg_orgs WHERE STARTS_WITH(org_id, @prefix) ORDER BY org_id",
             conn);
+        cmd.Parameters.AddWithValue("prefix", prefix);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
             list.Add(ReadRecord(r));
@@ -477,11 +490,12 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
                 upgrade_policy = EXCLUDED.upgrade_policy,
                 tool_mode = EXCLUDED.tool_mode,
                 updated_at = NOW()
-            WHERE (autoorg_orgs.conservation_store_id IS NULL AND EXCLUDED.conservation_store_id IS NULL)
+            WHERE (@move OR autoorg_orgs.status NOT IN ('moving', 'moved', 'arriving'))
+              AND ((autoorg_orgs.conservation_store_id IS NULL AND EXCLUDED.conservation_store_id IS NULL)
                OR (autoorg_orgs.conservation_store_id = EXCLUDED.conservation_store_id
                    AND autoorg_orgs.conservation_inbox_locator IS NOT DISTINCT FROM EXCLUDED.conservation_inbox_locator
                    AND autoorg_orgs.contract_sha256 = EXCLUDED.contract_sha256
-                   AND (@deploy OR autoorg_orgs.incarnation = @expected_inc))
+                   AND (@deploy OR autoorg_orgs.incarnation = @expected_inc)))
             RETURNING generation, incarnation
             """, conn, tx))
         {
@@ -500,6 +514,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
             cmd.Parameters.AddWithValue("inbox", (object?)record.ConservationInboxLocator ?? DBNull.Value);
             cmd.Parameters.AddWithValue("tmode", (object?)record.ToolMode ?? DBNull.Value);
             cmd.Parameters.AddWithValue("deploy", action == "deploy");
+            cmd.Parameters.AddWithValue("move", OrgDeploymentRecord.IsMoveAction(action));
             cmd.Parameters.AddWithValue("generation", record.Generation);
             cmd.Parameters.AddWithValue("expected_inc", (object?)record.Incarnation ?? DBNull.Value);
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);

@@ -1,6 +1,6 @@
 // Outside services for the connection tests: an AI service with a sign-in page, and an MCP server protected by OAuth.
 // Both answer with the credential they were sent, as careless real ones do.
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, generateKeyPairSync, randomBytes, randomUUID, sign } from 'node:crypto';
 import { createServer } from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -150,4 +150,79 @@ export async function protectedTool({ expiresIn = 3600 } = {}) {
   self.expire = () => { for (const item of access.values()) item.until = 0; };
   self.revoke = () => { grant++; };
   return Object.assign(self, http, { url: `${http.origin}/mcp` });
+}
+
+const base64 = value => Buffer.from(typeof value === 'string' ? value : JSON.stringify(value)).toString('base64url');
+
+/** Signs a token with any header and key, including the ways an attacker would. */
+export function signToken(header, claims, key) {
+  const data = `${base64(header)}.${base64(claims)}`;
+  const signature = header.alg === 'none' ? '' : header.alg.startsWith('HS') ? createHmac('sha256', key).update(data).digest('base64url')
+    : sign('sha256', Buffer.from(data), header.alg.startsWith('ES') ? { key, dsaEncoding: 'ieee-p1363' } : key).toString('base64url');
+  return `${data}.${signature}`;
+}
+
+/** An OpenID provider: people sign in on its page, AI apps register themselves, and both get signed tokens. */
+export async function identityProvider() {
+  const rsa = { kid: 'rsa-1', alg: 'RS256', ...generateKeyPairSync('rsa', { modulusLength: 2048 }) }, ec = { kid: 'ec-1', alg: 'ES256', ...generateKeyPairSync('ec', { namedCurve: 'P-256' }) };
+  const people = {
+    ana: { sub: 'person-ana', name: 'Ana Example', email: 'shared@example.com' },
+    ben: { sub: 'person-ben', name: 'Ben Example', email: 'shared@example.com' },
+  };
+  const codes = new Map(), refresh = new Map();
+  const web = { client_id: 'approval-pages', client_secret: token('cs-') };
+  const clients = new Map([[web.client_id, web]]);
+  const self = { people, web, keys: { rsa, ec }, signWith: rsa, revoked: new Set(), introspections: 0, introspectionFails: false, authorizations: [], lifetime: 600 };
+  self.issue = (person, claims = {}, key = self.signWith) => signToken({ alg: key.alg, kid: key.kid, typ: 'at+jwt' }, {
+    iss: self.origin, sub: people[person].sub, aud: self.audience, azp: 'test-client', iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + self.lifetime, jti: randomUUID(), ...claims,
+  }, key.privateKey);
+  const http = await listen(async (request, reply) => {
+    const { pathname, searchParams, origin } = request.url;
+    if (pathname === '/.well-known/openid-configuration' || pathname === '/.well-known/oauth-authorization-server') return reply.json(200, {
+      issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`, jwks_uri: `${origin}/jwks`, registration_endpoint: `${origin}/register`,
+      introspection_endpoint: `${origin}/introspect`, response_types_supported: ['code'], subject_types_supported: ['public'], id_token_signing_alg_values_supported: ['RS256', 'ES256'],
+      code_challenge_methods_supported: ['S256'], grant_types_supported: ['authorization_code', 'refresh_token'], token_endpoint_auth_methods_supported: ['none', 'client_secret_basic'],
+      scopes_supported: ['openid', 'profile', 'email', 'offline_access'] });
+    if (pathname === '/jwks') return reply.json(200, { keys: [rsa, ec].map(key => ({ ...key.publicKey.export({ format: 'jwk' }), kid: key.kid, alg: key.alg, use: 'sig' })) });
+    if (pathname === '/register') {
+      const client = { ...JSON.parse(request.body), client_id: randomUUID(), token_endpoint_auth_method: 'none' };
+      clients.set(client.client_id, client);
+      return reply.json(201, client);
+    }
+    if (pathname === '/authorize') {
+      const asked = Object.fromEntries(searchParams);
+      self.authorizations.push(asked);
+      if (!clients.has(asked.client_id) || !asked.code_challenge) return reply.json(400, { error: 'invalid_request' });
+      return reply.page(Object.keys(people).map(person => {
+        const code = token('code-');
+        codes.set(code, { ...asked, person });
+        const back = new URL(asked.redirect_uri);
+        for (const [key, value] of Object.entries({ code, state: asked.state, iss: origin })) back.searchParams.set(key, value);
+        return `<a href="${back.href.replace(/&/g, '&amp;')}">Sign in as ${person}</a>`;
+      }).join(' '));
+    }
+    if (pathname === '/token') {
+      const form = Object.fromEntries(new URLSearchParams(request.body));
+      const [id, secret] = request.headers.authorization?.startsWith('Basic ') ? Buffer.from(request.headers.authorization.slice(6), 'base64').toString().split(':').map(decodeURIComponent) : [form.client_id];
+      const client = clients.get(id);
+      if (!client || client.client_secret !== secret) return reply.json(401, { error: 'invalid_client' });
+      const asked = form.grant_type === 'refresh_token' ? refresh.get(form.refresh_token) : codes.get(form.code);
+      codes.delete(form.code);
+      refresh.delete(form.refresh_token);
+      if (!asked || asked.client_id !== id || (form.code && (challengeOf(form.code_verifier) !== asked.code_challenge || form.redirect_uri !== asked.redirect_uri))) return reply.json(400, { error: 'invalid_grant' });
+      const now = Math.floor(Date.now() / 1000), next = token('rt-');
+      refresh.set(next, asked);
+      return reply.json(200, {
+        access_token: self.issue(asked.person, { aud: form.resource ?? asked.resource ?? 'nothing', azp: id }), token_type: 'Bearer', expires_in: self.lifetime, refresh_token: next,
+        id_token: signToken({ alg: self.signWith.alg, kid: self.signWith.kid, typ: 'JWT' }, { iss: origin, aud: id, iat: now, exp: now + 300, nonce: asked.nonce, auth_time: now - (self.signedInAgo ?? 0), ...people[asked.person], ...self.idClaims }, self.signWith.privateKey),
+      });
+    }
+    if (pathname === '/introspect') {
+      self.introspections++;
+      if (self.introspectionFails) return reply.empty(500);
+      return reply.json(200, { active: !self.revoked.has(new URLSearchParams(request.body).get('token')) });
+    }
+    return reply.empty(404);
+  });
+  return Object.assign(self, http);
 }

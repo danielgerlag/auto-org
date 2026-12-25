@@ -70,6 +70,15 @@ internal sealed partial class DesktopTools
         return Result(text.ToString().TrimEnd(), body);
     }
 
+    [Description("Connects an outside tool that speaks MCP and returns its `.aorg` declaration and bindings, ready to paste. Every operation that isn't marked read-only is declared irreversible. This server can't run programs or reach private networks.")]
+    private Task<CallToolResult> ConnectWebToolAsync(
+        [Description("A short name for the tool, such as `Notes`. It becomes the tool's name in `.aorg`.")] string name,
+        [Description("Web address of the MCP server, starting with https://.")] string url,
+        [Description("HTTP headers. Refer to a stored secret as ${secret:name}; never write its value.")] Dictionary<string, string>? headers = null,
+        [Description("Only these operations: exact names, or patterns with *. Omit for all of them.")] string[]? operations = null,
+        CancellationToken ct = default)
+        => ConnectToolAsync(name, url, headers: headers, operations: operations, ct: ct);
+
     [Description("Lists starter organizations with what each is for. Offer a fitting one before writing your own.")]
     private static CallToolResult ListTemplates()
     {

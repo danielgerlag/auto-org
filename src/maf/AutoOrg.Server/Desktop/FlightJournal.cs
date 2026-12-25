@@ -34,15 +34,16 @@ internal sealed class FlightJournal : IDisposable
     public static FlightJournal Open(string path, OrgFabricEngine engine, Func<string, string>? redact = null)
     {
         var journal = new FlightJournal(path, engine, redact);
-        engine.RestoreFlightLog(journal.ReadRecent());
+        engine.RestoreFlightLog(Read(path));
         engine.OnSignal += journal.Append;
         return journal;
     }
 
-    private List<FlightEvent> ReadRecent()
+    /// <summary>The recorded events, oldest first.</summary>
+    public static List<FlightEvent> Read(string path)
     {
         var events = new List<FlightEvent>();
-        foreach (var file in new[] { PreviousPath, _path })
+        foreach (var file in new[] { path + ".1", path })
         {
             if (!File.Exists(file)) continue;
             using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);

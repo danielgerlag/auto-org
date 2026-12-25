@@ -1,13 +1,17 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net;
+using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Web;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using ModelContextProtocol.Authentication;
+using ModelContextProtocol.Protocol;
 
 namespace AutoOrg.Server;
 
@@ -49,55 +53,53 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     /// <summary>Package runners download a program the first time it is used.</summary>
     private static readonly TimeSpan ProgramTimeout = TimeSpan.FromMinutes(3);
 
-    private sealed record SignIn(string Name, bool Approved, DateTimeOffset ExpiresAt, TaskCompletionSource<AuthorizationResult> Answer, Task Completion);
+    private const string Document = "tools";
 
-    private readonly object _gate = new();
-    private readonly string _path;
+    private sealed record SignIn(string Name, bool Approved);
+    private sealed record Answer(string? Code, string? Issuer);
+    private sealed record Outcome(string? Problem);
+
+    private readonly IHostStore _store;
     private readonly SecretVault _secrets;
     private readonly SecretRedactor _redactor;
+    private readonly OutboundHttp _outbound;
     private readonly string _origin;
-    private readonly Dictionary<string, ToolConnection> _all;
     private readonly ConcurrentDictionary<string, RemoteMcpServer> _servers = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, SignIn> _signIns = new(StringComparer.Ordinal);
 
-    public ToolConnections(string directory, SecretVault secrets, SecretRedactor redactor, string origin)
+    public ToolConnections(IHostStore store, SecretVault secrets, SecretRedactor redactor, string origin, OutboundHttp outbound)
     {
-        _path = Path.Combine(directory, "tools.json");
+        _store = store;
         _secrets = secrets;
         _redactor = redactor;
+        _outbound = outbound;
         _origin = origin;
-        _all = (DesktopFiles.ReadJson<List<ToolConnection>>(_path) ?? []).ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
     }
 
     [GeneratedRegex(@"^[A-Za-z][A-Za-z0-9_-]{0,39}\z")]
     private static partial Regex ValidName();
 
-    public static ToolTarget Validate(ToolTarget target)
+    public ToolTarget Validate(ToolTarget target)
     {
         if (!ValidName().IsMatch(target.Name)) throw new ArgumentException("Give a short name: 1 to 40 letters, digits, - or _, starting with a letter.");
         if (string.IsNullOrWhiteSpace(target.Url) == string.IsNullOrWhiteSpace(target.Command)) throw new ArgumentException("Give either url or command.");
-        if (string.IsNullOrWhiteSpace(target.Url)) return target with { Url = null, Headers = null };
+        if (string.IsNullOrWhiteSpace(target.Url)) return ProgramsAllowed ? target with { Url = null, Headers = null }
+            : throw new ArgumentException("This server doesn't run programs for you. Give the url of an MCP server instead.");
         if (target.Url.Contains("${", StringComparison.Ordinal)) throw new ArgumentException("Put secrets in headers, not in the address.");
         if (!Uri.TryCreate(target.Url, UriKind.Absolute, out var uri)) throw new ArgumentException("url must be a full web address, such as https://example.com/mcp.");
-        OutboundHttp.Check(uri);
+        _outbound.Check(uri);
         return target with { Command = null, Args = null, Env = null };
     }
 
-    public IReadOnlyList<ToolConnection> List()
-    {
-        lock (_gate) return _all.Values.OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ToList();
-    }
+    /// <summary>Whether a tool may be a program that runs next to the host. Never on a server that several people use.</summary>
+    public bool ProgramsAllowed { get; init; } = true;
 
-    public ToolConnection? Find(string name)
-    {
-        lock (_gate) return _all.GetValueOrDefault(name);
-    }
+    private List<ToolConnection> All() => _store.Read<List<ToolConnection>>(Document) ?? [];
 
-    public ToolConnection? ForUrl(string? url)
-    {
-        if (url is null) return null;
-        lock (_gate) return _all.Values.FirstOrDefault(c => c.Target.Url is { } known && Key(known) == Key(url));
-    }
+    public IReadOnlyList<ToolConnection> List() => All().OrderBy(c => c.Name, StringComparer.OrdinalIgnoreCase).ToList();
+
+    public ToolConnection? Find(string name) => All().FirstOrDefault(c => c.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+
+    public ToolConnection? ForUrl(string? url) => url is null ? null : All().FirstOrDefault(c => c.Target.Url is { } known && Key(known) == Key(url));
 
     public static bool IsUsedBy(ToolConnection connection, OrgBindingsConfig? bindings)
         => bindings?.ToolBindings.Values.Any(b => connection.Target.Url is { } url
@@ -109,15 +111,15 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     /// <summary>The name an address's sign-in is stored under.</summary>
     public static string GrantName(string url) => "tool." + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Key(url))))[..24];
 
-    private void Save(ToolConnection connection)
+    private void Save(ToolConnection connection) => _store.Update<List<ToolConnection>>(Document, all =>
     {
-        lock (_gate)
-        {
-            if (!_all.ContainsKey(connection.Name) && _all.Count >= MaxConnections) throw new InvalidOperationException("Too many tools are connected. Remove one first.");
-            _all[connection.Name] = connection;
-            DesktopFiles.WritePrivateJson(_path, _all.Values.ToList());
-        }
-    }
+        all ??= [];
+        var at = all.FindIndex(c => c.Name.Equals(connection.Name, StringComparison.OrdinalIgnoreCase));
+        if (at < 0 && all.Count >= MaxConnections) throw new InvalidOperationException("Too many tools are connected. Remove one first.");
+        if (at < 0) all.Add(connection);
+        else all[at] = connection;
+        return all;
+    });
 
     // ---------------------------------------------------------------- connecting
 
@@ -165,7 +167,7 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     }
 
     private string Resolve(string value) => DesktopProfile.ResolveSecrets(value,
-        name => _secrets.Find(name) ?? throw new ArgumentException($"Secret '{name}' is not stored on this computer yet."));
+        name => _secrets.Find(name) ?? throw new ArgumentException($"Secret '{name}' is not stored yet."));
 
     private string Explain(Exception ex)
     {
@@ -184,29 +186,26 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     public async Task<string> BeginSignInAsync(string name, string? clientId, string? clientSecret, bool approved, Func<bool, Action, Task> change, CancellationToken ct)
     {
         if (Find(name) is not { Target.Url: { } url } connection) throw new ArgumentException($"There is no connected web tool '{name}'.");
-        foreach (var (key, old) in _signIns)
-            if (old.ExpiresAt < DateTimeOffset.UtcNow) _signIns.TryRemove(key, out _);
         _redactor.Add(clientSecret, GrantName(url));
 
         var page = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var tokens = new NewTokens();
+        string? started = null;
         async Task<AuthorizationResult?> AskOwnerAsync(AuthorizationCallbackContext context, CancellationToken cancel)
         {
-            OutboundHttp.Check(context.AuthorizationUri);
-            var state = HttpUtility.ParseQueryString(context.AuthorizationUri.Query)["state"]!;
-            var signIn = new SignIn(name, approved, DateTimeOffset.UtcNow + SignInLifetime, new(TaskCreationOptions.RunContinuationsAsynchronously), completion.Task);
-            _signIns[state] = signIn;
+            _outbound.Check(context.AuthorizationUri);
+            started = HttpUtility.ParseQueryString(context.AuthorizationUri.Query)["state"]!;
+            _store.Keep($"tool-sign-in/{started}", new SignIn(name, approved), SignInLifetime);
             page.TrySetResult(context.AuthorizationUri.AbsoluteUri);
-            try { return await signIn.Answer.Task.WaitAsync(SignInLifetime, cancel).ConfigureAwait(false); }
-            finally { _signIns.TryRemove(state, out _); }
+            var answer = await WaitForAsync<Answer>($"tool-answer/{started}", SignInLifetime, cancel).ConfigureAwait(false) ?? throw new TimeoutException();
+            return new AuthorizationResult { Code = answer.Code, State = started, Iss = answer.Issuer };
         }
         async Task RunAsync()
         {
             var options = Options(tokens, AskOwnerAsync);
             options.ClientId = string.IsNullOrWhiteSpace(clientId) ? null : clientId.Trim();
             options.ClientSecret = string.IsNullOrWhiteSpace(clientSecret) ? null : clientSecret.Trim();
-            await using var server = new RemoteMcpServer(url, null, _redactor, () => options, SignInLifetime + CallTimeout);
+            await using var server = new RemoteMcpServer(url, null, _redactor, _outbound, () => options, SignInLifetime + CallTimeout);
             var catalog = await server.ListToolsAsync(CancellationToken.None).ConfigureAwait(false);
             await change(approved, () =>
             {
@@ -219,19 +218,28 @@ internal sealed partial class ToolConnections : IAsyncDisposable
         // Outlives this request: it waits for the owner to come back from the sign-in page.
         _ = Task.Run(async () =>
         {
-            try
-            {
-                await RunAsync().ConfigureAwait(false);
-                completion.SetResult();
-            }
+            Outcome outcome = new(Problem: null);
+            try { await RunAsync().ConfigureAwait(false); }
             catch (Exception ex)
             {
-                page.TrySetException(new InvalidOperationException($"Could not start signing in to {url}: {Explain(ex)}"));
-                completion.SetException(ex);
-                _ = completion.Task.Exception;
+                outcome = new(Explain(ex));
+                page.TrySetException(new InvalidOperationException($"Could not start signing in to {url}: {outcome.Problem}"));
             }
+            if (started is not null) _store.Keep($"tool-outcome/{started}", outcome, CallTimeout);
         }, CancellationToken.None);
         return await page.Task.WaitAsync(CallTimeout, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>The browser can come back to another process than the one that waits for it, so the two talk through the store.</summary>
+    private async Task<T?> WaitForAsync<T>(string id, TimeSpan limit, CancellationToken ct) where T : class
+    {
+        var waited = Stopwatch.StartNew();
+        while (waited.Elapsed < limit)
+        {
+            if (_store.Take<T>(id) is { } found) return found;
+            await Task.Delay(waited.Elapsed < TimeSpan.FromSeconds(10) ? 100 : 500, ct).ConfigureAwait(false);
+        }
+        return null;
     }
 
     /// <summary>Finishes a sign-in. Returns `connected`, or why nothing was stored: `declined`, `expired` or `failed`.</summary>
@@ -239,31 +247,21 @@ internal sealed partial class ToolConnections : IAsyncDisposable
         Func<string, Task<bool>> reachesLive, CancellationToken ct)
     {
         // The state is random and used once, so a page elsewhere can't finish a sign-in it didn't start.
-        if (string.IsNullOrEmpty(state) || !_signIns.TryRemove(state, out var signIn) || signIn.ExpiresAt < DateTimeOffset.UtcNow) return "expired";
+        if (string.IsNullOrEmpty(state) || _store.Take<SignIn>($"tool-sign-in/{state}") is not { } signIn) return "expired";
         var unapproved = !signIn.Approved && await reachesLive(signIn.Name).ConfigureAwait(false);
         var declined = unapproved || !string.IsNullOrEmpty(error) || string.IsNullOrEmpty(code);
         _redactor.Add(code);
-        signIn.Answer.TrySetResult(new AuthorizationResult { Code = declined ? null : code, State = state, Iss = issuer });
-        try
-        {
-            await signIn.Completion.WaitAsync(CallTimeout, ct).ConfigureAwait(false);
-            return "connected";
-        }
-        catch (Exception ex) when (!ct.IsCancellationRequested)
-        {
-            if (!declined && Find(signIn.Name) is { } connection) Save(connection with { Problem = $"The last sign-in failed: {Explain(ex)}" });
-            return unapproved ? "expired" : declined ? "declined" : "failed";
-        }
+        _store.Keep($"tool-answer/{state}", new Answer(declined ? null : code, issuer), CallTimeout);
+        var outcome = await WaitForAsync<Outcome>($"tool-outcome/{state}", CallTimeout, ct).ConfigureAwait(false) ?? new("it did not answer in time.");
+        if (outcome.Problem is null) return "connected";
+        if (!declined && Find(signIn.Name) is { } connection) Save(connection with { Problem = $"The last sign-in failed: {outcome.Problem}" });
+        return unapproved ? "expired" : declined ? "declined" : "failed";
     }
 
     public async Task RemoveAsync(string name)
     {
         if (Find(name) is not { } connection) return;
-        lock (_gate)
-        {
-            _all.Remove(name);
-            DesktopFiles.WritePrivateJson(_path, _all.Values.ToList());
-        }
+        _store.Update<List<ToolConnection>>(Document, all => all?.Where(c => !c.Name.Equals(name, StringComparison.OrdinalIgnoreCase)).ToList());
         if (connection.Target.Url is not { } url) return;
         _secrets.Remove(GrantName(url));
         await ForgetServerAsync(url).ConfigureAwait(false);
@@ -274,12 +272,52 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     /// <summary>The adapter for a live MCP tool at a web address.</summary>
     public IOrgToolAdapter Adapter(string toolName, ToolBindingEntry binding) => new RemoteMcpTool(toolName, binding, () => ServerFor(binding.Url!, binding.Headers));
 
+    /// <summary>Calls something on a connected server that isn't part of an organization's work.</summary>
+    public Task<CallToolResult> CallAsync(string url, string tool, IReadOnlyDictionary<string, object?> arguments, CancellationToken ct)
+        => ServerFor(url, null).CallAsync(tool, arguments, new OrgCallContext("", ""), CallTimeout, ct);
+
     private RemoteMcpServer ServerFor(string url, IReadOnlyDictionary<string, string>? headers)
-        => _servers.GetOrAdd(ServerKey(url, headers), _ => new RemoteMcpServer(url, headers, _redactor,
+        => _servers.GetOrAdd(ServerKey(url, headers), _ => new RemoteMcpServer(url, headers, _redactor, _outbound,
             () => headers is { Count: > 0 } || _secrets.UpdatedAt(GrantName(url)) is null ? null
                 // The SDK asks only when the grant can't be renewed. Nobody is at a browser, so the call fails and the owner is told.
                 : Options(new StoredTokens(this, url), (_, _) => throw Lapsed(url)),
-            CallTimeout, headers is { Count: > 0 } ? null : () => Lapsed(url)));
+            CallTimeout, headers is { Count: > 0 } ? null : () => Lapsed(url), (request, send, ct) => RenewOnceAsync(url, request, send, ct)));
+
+    /// <summary>
+    /// A refresh token works once: a second process that used it too would make the service withdraw the sign-in. So one
+    /// renews and stores the result, and the others are handed what it got.
+    /// </summary>
+    private async Task<HttpResponseMessage> RenewOnceAsync(string url, HttpRequestMessage request, Func<Task<HttpResponseMessage>> send, CancellationToken ct)
+    {
+        var form = HttpUtility.ParseQueryString(await request.Content!.ReadAsStringAsync(ct).ConfigureAwait(false));
+        if (form["grant_type"] != "refresh_token") return await send().ConfigureAwait(false);
+        await using var turn = await _store.LockAsync(GrantName(url), ct).ConfigureAwait(false);
+        var stored = Grant(url);
+        if (stored is not null && stored.RefreshToken != form["refresh_token"])
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                RequestMessage = request,
+                Content = JsonContent.Create(new
+                {
+                    access_token = stored.AccessToken, refresh_token = stored.RefreshToken, token_type = "Bearer", scope = stored.Scope,
+                    expires_in = stored.ExpiresIn is { } lifetime ? Math.Max(1, lifetime - (int)(DateTimeOffset.UtcNow - stored.ObtainedAt).TotalSeconds) : (int?)null
+                })
+            };
+        var reply = await send().ConfigureAwait(false);
+        if (stored is null || !reply.IsSuccessStatusCode) return reply;
+        await reply.Content.LoadIntoBufferAsync(ct).ConfigureAwait(false);
+        if (JsonNode.Parse(await reply.Content.ReadAsStringAsync(ct).ConfigureAwait(false)) is JsonObject renewed && renewed.Text("access_token") is { } access)
+        {
+            stored.AccessToken = access;
+            stored.RefreshToken = renewed.Text("refresh_token") ?? stored.RefreshToken;
+            stored.ExpiresIn = renewed["expires_in"]?.GetValue<int>();
+            stored.ObtainedAt = DateTimeOffset.UtcNow;
+            TryStoreGrant(url, stored);
+        }
+        return reply;
+    }
+
+    private TokenContainer? Grant(string url) => _secrets.Find(GrantName(url)) is { } json ? JsonSerializer.Deserialize<TokenContainer>(json) : null;
 
     private async Task ForgetServerAsync(string url)
     {
@@ -335,26 +373,36 @@ internal sealed partial class ToolConnections : IAsyncDisposable
         }
     }
 
+    /// <summary>False when it can't be stored. The service may already have retired the old token, so the new one is used anyway.</summary>
+    private bool TryStoreGrant(string url, TokenContainer tokens)
+    {
+        try
+        {
+            StoreGrant(url, tokens);
+            return true;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
+        {
+            Console.Error.WriteLine($"[aorg-server] could not store the renewed sign-in for {url}: {ex.Message}");
+            return false;
+        }
+    }
+
     private sealed class StoredTokens(ToolConnections owner, string url) : ITokenCache
     {
-        private TokenContainer? _latest;
+        private TokenContainer? _unstored;
 
         public ValueTask<TokenContainer?> GetTokensAsync(CancellationToken cancellationToken)
         {
-            if (_latest is null && owner._secrets.Find(GrantName(url)) is { } json) _latest = JsonSerializer.Deserialize<TokenContainer>(json);
-            owner.Register(url, _latest);
-            return new(_latest);
+            // Read every time: another process may have renewed it.
+            var latest = _unstored ?? owner.Grant(url);
+            owner.Register(url, latest);
+            return new(latest);
         }
 
         public ValueTask StoreTokensAsync(TokenContainer tokens, CancellationToken cancellationToken)
         {
-            // The server may already have retired the old token, so the new one is used even if it can't be stored.
-            _latest = tokens;
-            try { owner.StoreGrant(url, tokens); }
-            catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
-            {
-                Console.Error.WriteLine($"[aorg-server] could not store the renewed sign-in for {url}: {ex.Message}");
-            }
+            _unstored = owner.TryStoreGrant(url, tokens) ? null : tokens;
             return ValueTask.CompletedTask;
         }
     }

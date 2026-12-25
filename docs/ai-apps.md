@@ -9,6 +9,8 @@ Ask your AI app for an organization and it builds one that keeps working after t
 
 > "Set up an expense desk. Pay small claims automatically, and ask me about anything over $50."
 
+To use it from the web or a phone, or with several people, [run it on a server](/ai-apps-remote).
+
 ## Install
 
 Install `aorg-server`, then let it register itself with the apps you have:
@@ -100,6 +102,7 @@ An AI app that can run any command on your computer is running as you. It can't 
 | `propose_change` | Changes a draft, or asks you to change a live organization or take one live |
 | `connect_model`, `connect_tool` | Shows what is connected and gives you the link to connect more |
 | `pause_org`, `delete_org` | Stops intake, or removes an organization |
+| `move_org` | Moves an organization to [a server](/ai-apps-remote) |
 
 `send_work` accepts only messages declared as an `input` in a `verify` block that checks at least one rule.
 

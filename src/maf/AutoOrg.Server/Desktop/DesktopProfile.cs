@@ -13,18 +13,21 @@ namespace AutoOrg.Server;
 /// The per-user host behind `aorg-server mcp`: one durable, loopback-only control plane per user. The agent authenticates
 /// with <see cref="AgentToken"/>; consequential actions additionally need the owner (<see cref="OwnerGate"/>).
 /// Draft orgs simulate every tool and only take model settings from their bindings.
+/// With <see cref="Hosted"/> set it is the same host for many people, on a public address and a database.
 /// </summary>
 public sealed partial class DesktopProfile
 {
     public const int PreferredPort = 47822;
     private const string SecretPrefix = "AORG_SECRET_";
 
-    private readonly Func<string, string?> _resolveSecret;
+    private readonly Func<string, string?>? _resolveSecret;
+    private readonly HostOwner? _owner;
 
     public string DataDirectory { get; }
+    /// <summary>What the routes behind <see cref="OwnerGate"/> accept. On a hosted server it never leaves the process.</summary>
     public string AgentToken { get; }
     public int Port { get; }
-    public string Origin => $"http://localhost:{Port}";
+    public string Origin { get; }
     public OrgBindingsConfig HostBindings { get; }
 
     private string OrgsDirectory => Path.Combine(DataDirectory, "orgs");
@@ -32,7 +35,12 @@ public sealed partial class DesktopProfile
     internal string OwnerDirectory => Path.Combine(DataDirectory, "owner");
     internal static string ActorsDirectoryIn(string home) => Path.Combine(home, "actors");
 
-    internal DesktopConnections Connections { get; }
+    internal HostedServer? Hosted { get; }
+    internal OutboundHttp Outbound => Hosted?.Outbound ?? OutboundHttp.ForDesktop;
+    /// <summary>The one person a desktop host is for.</summary>
+    internal HostOwner Owner => _owner ?? throw new InvalidOperationException("A hosted server has no single owner.");
+    internal IOrgRegistryStore Registry { get; set; } = new InMemoryOrgRegistryStore();
+    internal HostOwner OwnerOf(string orgId) => _owner ?? Hosted!.OwnerOf(orgId);
 
     public DesktopProfile(string dataDirectory, int port, Func<string, string?>? resolveSecret = null) : this(dataDirectory, port, resolveSecret, null) { }
 
@@ -40,21 +48,36 @@ public sealed partial class DesktopProfile
     {
         DataDirectory = Path.GetFullPath(dataDirectory);
         Port = port;
+        Origin = $"http://localhost:{port}";
         foreach (var dir in new[] { DataDirectory, OrgsDirectory, RegistryDirectory, OwnerDirectory, ActorsDirectoryIn(DataDirectory) })
             DesktopFiles.CreatePrivateDirectory(dir);
-        Connections = new DesktopConnections(this, store);
-        _resolveSecret = resolveSecret ?? Connections.Secrets.Find;
+        _owner = new HostOwner(this, "", new FileHostStore(OwnerDirectory), store ?? SecretStores.ForThisComputer(OwnerDirectory));
+        _resolveSecret = resolveSecret;
         AgentToken = LoadOrCreateToken(Path.Combine(DataDirectory, "agent-token"));
-        HostBindings = new OrgBindingsConfig(
-            new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase),
-            new Dictionary<string, ModelTierEntry>(StringComparer.Ordinal),
-            new Dictionary<string, DecisionTierEntry>(StringComparer.Ordinal),
-            new Dictionary<string, double>(StringComparer.Ordinal),
-            Threads: new ThreadStoreBindingEntry("json_dir"),
-            Actors: new ActorStoreBindingEntry("json_dir", ActorsDirectoryIn(DataDirectory)),
-            Files: new FileStoreBindingEntry("local", Path.Combine(DataDirectory, "files")),
-            Server: new ServerBindingEntry(AdminApiKey: AgentToken));
+        HostBindings = Bindings(
+            new ThreadStoreBindingEntry("json_dir"),
+            new ActorStoreBindingEntry("json_dir", ActorsDirectoryIn(DataDirectory)),
+            new FileStoreBindingEntry("local", Path.Combine(DataDirectory, "files")));
     }
+
+    internal DesktopProfile(HostedServer hosted)
+    {
+        Hosted = hosted;
+        // Deliberately doesn't exist: nothing on a hosted server may come from its files.
+        DataDirectory = Path.Combine(AppContext.BaseDirectory, "no-files-on-a-hosted-server");
+        Port = hosted.Options.Port;
+        Origin = hosted.Options.Origin;
+        AgentToken = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+        HostBindings = Bindings(new ThreadStoreBindingEntry("postgres", Options: hosted.Options.Postgres), new ActorStoreBindingEntry("postgres", Options: hosted.Options.Postgres), null);
+        hosted.Use(this);
+    }
+
+    private OrgBindingsConfig Bindings(ThreadStoreBindingEntry threads, ActorStoreBindingEntry actors, FileStoreBindingEntry? files) => new(
+        new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase),
+        new Dictionary<string, ModelTierEntry>(StringComparer.Ordinal),
+        new Dictionary<string, DecisionTierEntry>(StringComparer.Ordinal),
+        new Dictionary<string, double>(StringComparer.Ordinal),
+        Threads: threads, Actors: actors, Files: files, Server: new ServerBindingEntry(AdminApiKey: AgentToken));
 
     public AutoOrgServerOptions ToOptions() => new()
     {
@@ -64,7 +87,7 @@ public sealed partial class DesktopProfile
         BindingsPath = null,
         ProofPolicyOverride = ProofPolicy.DevBfs,
         ClusterMode = "none",
-        BindHost = "127.0.0.1",
+        BindHost = Hosted?.Options.BindHost ?? "127.0.0.1",
         Port = Port,
         AdminPort = null,
         EnableUi = true,
@@ -72,10 +95,12 @@ public sealed partial class DesktopProfile
         RoleTaskModeOverride = "deferred",
         IngressInboxOverride = "on",
         IngressModeOverride = null,
-        PodIp = "127.0.0.1",
+        // Names this replica where work is claimed. Replicas of a hosted server don't call each other.
+        PodIp = Hosted is null ? "127.0.0.1" : $"replica-{Hosted.Database.Writer[..12]}",
         PodIpOrigin = "loopback",
-        RegistryDir = RegistryDirectory,
+        RegistryDir = Hosted is null ? RegistryDirectory : null,
         RegistryPostgresConn = null,
+        RegistryStoreOverride = Hosted is null ? null : new PostgresOrgRegistryStore(Hosted.Database.Db),
         Desktop = this
     };
 
@@ -92,12 +117,17 @@ public sealed partial class DesktopProfile
     {
         var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(StateScope(rec))))[..12];
         var dir = Path.Combine(OrgsDirectory, $"{rec.OrgId}-{hash}");
+        if (Hosted is not null) return dir;
         DesktopFiles.CreatePrivateDirectory(dir);
         return dir;
     }
 
-    internal FlightJournal OpenJournal(OrgDeploymentRecord rec, OrgFabricEngine engine)
-        => FlightJournal.Open(Path.Combine(ScopeDirectory(rec), "flights.jsonl"), engine, Connections.RedactorFor(rec).Redact);
+    internal IDisposable OpenJournal(OrgDeploymentRecord rec, OrgFabricEngine engine)
+    {
+        var redactor = OwnerOf(rec.OrgId).Connections.RedactorFor(rec);
+        return Hosted is null ? FlightJournal.Open(Path.Combine(ScopeDirectory(rec), "flights.jsonl"), engine, redactor.Redact)
+            : Hosted.History.Open(StateScope(rec), rec.OrgId, engine, redactor.Redact);
+    }
 
     [GeneratedRegex(@"\$\{(?!secret:[A-Za-z0-9_-]+\})")]
     private static partial Regex NonSecretReference();
@@ -114,10 +144,19 @@ public sealed partial class DesktopProfile
     /// Parses an org's bindings without expanding the host's environment: an org written by an agent must not be able to
     /// read it. Secrets are referenced as `${secret:name}` and stay unresolved here.
     /// </summary>
-    public static OrgBindingsConfig ParseDeployedBindings(string toml) => Parse(toml, name => $"<secret {name}>");
+    public OrgBindingsConfig ParseDeployedBindings(string toml) => Parse(toml, name => $"<secret {name}>");
 
-    private static OrgBindingsConfig Parse(string toml, Func<string, string> secret)
+    private OrgBindingsConfig Parse(string toml, Func<string, string> secret)
     {
+        var parsed = ParseAnywhere(toml, secret);
+        if (Hosted is not null) HostedBindings.Check(parsed, Outbound);
+        return parsed;
+    }
+
+    /// <summary>The rules that hold on every host. A server for several people has more.</summary>
+    internal static OrgBindingsConfig ParseAnywhere(string toml, Func<string, string>? secret = null)
+    {
+        secret ??= name => $"<secret {name}>";
         if (NonSecretReference().IsMatch(toml))
             throw new OrgBindingsValidationException(
                 "Environment variables are not available to organizations here. Store the value as a secret and reference it as ${secret:name}.");
@@ -142,26 +181,32 @@ public sealed partial class DesktopProfile
     /// What an org actually runs with: the host's storage, what its mode allows from its own bindings, and the connected
     /// model for tiers those don't define.
     /// </summary>
-    internal OrgBindingsConfig EffectiveBindings(OrgDeploymentRecord rec, OrgSpec spec) => Connections.Model.ApplyTo(OwnEffectiveBindings(rec, spec), spec);
+    internal OrgBindingsConfig EffectiveBindings(OrgDeploymentRecord rec, OrgSpec spec)
+    {
+        var effective = OwnerOf(rec.OrgId).Connections.Model.ApplyTo(OwnEffectiveBindings(rec, spec), spec);
+        return Hosted is null ? effective : HostedBindings.WithoutServerKeys(effective);
+    }
 
     private OrgBindingsConfig OwnEffectiveBindings(OrgDeploymentRecord rec, OrgSpec spec)
     {
         var memories = new Dictionary<string, MemoryBindingEntry>(StringComparer.Ordinal);
         foreach (var (name, kind) in spec.Memories.Select(m => (m.Name, m.Kind))
                      .Concat(spec.Agents.SelectMany(a => a.PrivateMemoryDecls.Select(p => ($"{a.Name}.{p.Name}", p.Kind)))))
-            memories[name] = new MemoryBindingEntry(kind switch
-            {
-                MemoryKind.Log => "jsonl_hash_log",
-                MemoryKind.Artifact => "artifact_dir",
-                _ => "json_kv"
-            });
+            memories[name] = Hosted is not null
+                ? new MemoryBindingEntry(kind == MemoryKind.Log ? "postgres_log" : "postgres_kv", Options: new Dictionary<string, string>(Hosted.Options.Postgres) { ["scope"] = StateScope(rec) })
+                : new MemoryBindingEntry(kind switch
+                {
+                    MemoryKind.Log => "jsonl_hash_log",
+                    MemoryKind.Artifact => "artifact_dir",
+                    _ => "json_kv"
+                });
         var effective = HostBindings with { Memories = memories };
         if (string.IsNullOrWhiteSpace(rec.BindingsToml)) return effective;
 
         var deployed = rec.IsDraft
             ? ParseDeployedBindings(rec.BindingsToml)
-            : Parse(rec.BindingsToml, name => _resolveSecret(name)
-                ?? throw new OrgBindingsValidationException($"Secret '{name}' is not stored on this computer."));
+            : Parse(rec.BindingsToml, name => (_resolveSecret ?? OwnerOf(rec.OrgId).Connections.Secrets.Find)(name)
+                ?? throw new OrgBindingsValidationException($"Secret '{name}' is not stored here."));
         effective = effective with
         {
             ModelTiers = rec.IsDraft ? PlainChatOnly(deployed.ModelTiers) : deployed.ModelTiers,

@@ -2,7 +2,9 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
+using AutoOrg.Runtime.GitHubCopilot;
 using AutoOrg.Runtime.Maf;
+using AutoOrg.Runtime.OpenRouter;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 
@@ -18,15 +20,18 @@ internal sealed class DesktopConnections
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     private readonly DesktopProfile _profile;
-    private Func<CancellationToken, Task<IReadOnlyList<OrgDeploymentRecord>>> _orgs = _ => Task.FromResult<IReadOnlyList<OrgDeploymentRecord>>([]);
+    private readonly HostOwner _owner;
 
-    public DesktopConnections(DesktopProfile profile, ISecretStore? store = null)
+    public DesktopConnections(DesktopProfile profile, HostOwner owner, ISecretStore secrets)
     {
         _profile = profile;
-        Secrets = new SecretVault(store ?? SecretStores.ForThisComputer(profile.OwnerDirectory), profile.OwnerDirectory, Redactor);
-        Model = new ModelConnections(profile.OwnerDirectory, Secrets, profile.Origin);
-        Tools = new ToolConnections(profile.OwnerDirectory, Secrets, Redactor, profile.Origin);
-        Spend = new SpendMeter(Path.Combine(profile.OwnerDirectory, "spend.json"), TimeProvider.System);
+        _owner = owner;
+        var testing = profile.Hosted?.Options.IsLocal ?? DesktopFiles.IsCustomHome;
+        Secrets = new SecretVault(secrets, owner.Store, Redactor);
+        Model = new ModelConnections(owner.Store, Secrets, profile.Origin, profile.Outbound, testing);
+        Tools = new ToolConnections(owner.Store, Secrets, Redactor, profile.Origin, profile.Outbound) { ProgramsAllowed = profile.Hosted is null };
+        Spend = new SpendMeter(owner.Store, TimeProvider.System);
+        Spend.RequireReadable();
     }
 
     public SecretRedactor Redactor { get; } = new();
@@ -42,7 +47,7 @@ internal sealed class DesktopConnections
     {
         var parts = new List<string>();
         if (spec.Agents.Count + spec.Judges.Count > 0) parts.Add($"model {Model.Current?.ConnectedAt:O}");
-        if (!org.IsDraft) parts.AddRange(DesktopProfile.SecretNames(org.BindingsToml).Select(n => $"{n} {Secrets.UpdatedAt(n):O}"));
+        if (!org.IsDraft) parts.AddRange(Secrets.UpdatedAt(DesktopProfile.SecretNames(org.BindingsToml)).OrderBy(s => s.Key, StringComparer.Ordinal).Select(s => $"{s.Key} {s.Value:O}"));
         return string.Join('\n', parts);
     }
 
@@ -59,14 +64,11 @@ internal sealed class DesktopConnections
             .Prepend(Stamp(org with { ToolMode = OrgDeploymentRecord.LiveMode }, spec)));
     }
 
-    private readonly SemaphoreSlim _changes = new(1, 1);
-
-    /// <summary>Runs with every connection held as it is.</summary>
+    /// <summary>Runs with every connection held as it is, on every replica.</summary>
     public async Task WhileUnchangedAsync(Func<Task> action, CancellationToken ct)
     {
-        await _changes.WaitAsync(ct).ConfigureAwait(false);
-        try { await action().ConfigureAwait(false); }
-        finally { _changes.Release(); }
+        await using var turn = await _owner.Store.LockAsync("connections", ct).ConfigureAwait(false);
+        await action().ConfigureAwait(false);
     }
 
     /// <summary>
@@ -95,15 +97,23 @@ internal sealed class DesktopConnections
 
     public IOrgExternDispatcher? LiveExterns(OrgDeploymentRecord org, IOrgExternDispatcher? externs) => externs is null ? null : new RedactedExterns(externs, RedactorFor(org));
 
+    /// <summary>The services on a hosted server that connect only to the public internet, with a key that somebody gave.</summary>
+    private IEnumerable<IOrgModelDriver> AvailableDrivers(OrgRuntimeConfig config)
+    {
+        if (_profile.Hosted is null) return OrgModelDriverRegistry.CreateAll(config);
+        var http = _profile.Outbound.Create(TimeSpan.FromMinutes(10));
+        return [new OpenRouterChatDriver(config, http, http), new GitHubCopilotChatDriver(config, http)];
+    }
+
     public IReadOnlyList<IOrgModelDriver> Drivers(OrgDeploymentRecord org, OrgRuntimeConfig config) =>
     [
         Model.Unconnected(_profile.Origin + Page),
-        .. OrgModelDriverRegistry.CreateAll(config).Select(d => new MeteredModelDriver(d, Spend, Model, RedactorFor(org), org.OrgId, org.InboxScope, org.IsDraft, config, OwnBindings(org)?.Providers))
+        .. AvailableDrivers(config).Select(d => new MeteredModelDriver(d, Spend, Model, RedactorFor(org), org.OrgId, org.InboxScope, org.IsDraft, config, OwnBindings(org)?.Providers))
     ];
 
     // ---------------------------------------------------------------- facts for people
 
-    private OrgBindingsConfig? OwnBindings(OrgDeploymentRecord org) => string.IsNullOrWhiteSpace(org.BindingsToml) ? null : DesktopProfile.ParseDeployedBindings(org.BindingsToml);
+    private OrgBindingsConfig? OwnBindings(OrgDeploymentRecord org) => string.IsNullOrWhiteSpace(org.BindingsToml) ? null : _profile.ParseDeployedBindings(org.BindingsToml);
 
     private string? ModelProblem(OrgDeploymentRecord org, OrgSpec spec, bool live)
         => Model.ProblemFor(spec, OrgRuntimeConfig.FromParsed(_profile.EffectiveBindings(org with { ToolMode = live ? OrgDeploymentRecord.LiveMode : org.ToolMode }, spec), spec, null));
@@ -154,7 +164,7 @@ internal sealed class DesktopConnections
 
     // ---------------------------------------------------------------- who may change what
 
-    private async Task<List<OrgDeploymentRecord>> LiveOrgsAsync(CancellationToken ct) => (await _orgs(ct)).Where(o => !o.IsDraft).ToList();
+    private async Task<List<OrgDeploymentRecord>> LiveOrgsAsync(CancellationToken ct) => (await _owner.OrgsAsync(ct)).Where(o => !o.IsDraft).ToList();
 
     private static List<string> Users(IEnumerable<OrgDeploymentRecord> orgs, Func<OrgDeploymentRecord, bool> uses) => orgs.Where(uses).Select(o => o.OrgName).ToList();
 
@@ -180,7 +190,7 @@ internal sealed class DesktopConnections
         switch (segs)
         {
             case ["desktop", "orgs", var orgId, "spend"]:
-                if ((await _orgs(ct)).FirstOrDefault(o => o.OrgId == orgId) is not { } org || ReadLimit(body) is not { } next) return null;
+                if ((await _owner.OrgsAsync(ct)).FirstOrDefault(o => o.OrgId == orgId) is not { } org || ReadLimit(body) is not { } next) return null;
                 return next > Spend.LimitFor(orgId, org.InboxScope) ? "Raising a spending limit needs your passkey." : null;
             case ["desktop", var kind, .. var rest]:
                 // Removing something in use is refused outright, so it never needs a signature.
@@ -194,7 +204,7 @@ internal sealed class DesktopConnections
     /// <summary>The owner's approval an inspection needs: running a program, or sending a stored secret somewhere. Null when it needs none.</summary>
     public (string Title, List<ProposalPoint> Points)? InspectionConsent(string body)
     {
-        var target = ToolConnections.Validate(Read<ToolTarget>(body));
+        var target = Tools.Validate(Read<ToolTarget>(body));
         Tools.RequireFree(target);
         var secrets = target.Secrets();
         if (target.Url is not null && secrets.Count == 0) return null;
@@ -212,31 +222,30 @@ internal sealed class DesktopConnections
 
     /// <summary>True when the owner already approved this exact tool and it answered.</summary>
     public bool IsInspected(string body) => Read<ToolTarget>(body) is var asked && Tools.Find(asked.Name) is { Status: ToolConnection.Connected, Catalog: not null } known
-        && known.Target.SameAs(ToolConnections.Validate(asked));
+        && known.Target.SameAs(Tools.Validate(asked));
 
     // ---------------------------------------------------------------- endpoints
 
-    public void Map(WebApplication app, IOrgRegistryStore registry, Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link,
-        Func<HttpContext, bool> approved, Action<object> audit)
+    private async Task RemountAsync(Func<string, CancellationToken, Task<DesktopOrg?>> resolve)
     {
-        _orgs = async ct => await registry.ListAsync(ct);
+        foreach (var org in await _owner.OrgsAsync(CancellationToken.None))
+            try { await resolve(org.OrgId, CancellationToken.None); }
+            catch (Exception ex) { Console.Error.WriteLine($"[aorg-server] could not restart {org.OrgId} with its new connection: {Redactor.Redact(ex.Message)}"); }
+    }
+
+    /// <param name="of">Whose connections a request is about.</param>
+    public static void Map(WebApplication app, Func<HttpContext, HostOwner> of, Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link,
+        Func<HttpContext, bool> approved, Action<HttpContext, string, string?> audit)
+    {
         string PageLink() => link(Page);
 
-        async Task RemountAsync()
+        async Task<IResult> TryAsync(HttpContext ctx, Func<DesktopConnections, Task<IResult>> work)
         {
-            foreach (var org in await registry.ListAsync(CancellationToken.None))
-                try { await resolve(org.OrgId, CancellationToken.None); }
-                catch (Exception ex) { Console.Error.WriteLine($"[aorg-server] could not restart {org.OrgId} with its new connection: {Redactor.Redact(ex.Message)}"); }
-        }
-
-        void Record(string action, string? name = null) => audit(new { at = DateTimeOffset.UtcNow, action, name });
-
-        async Task<IResult> TryAsync(Func<Task<IResult>> work)
-        {
-            try { return await work(); }
+            var mine = of(ctx).Connections;
+            try { return await work(mine); }
             catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or JsonException or OrgBindingsValidationException or IOException or TimeoutException)
             {
-                return Results.Json(new { ok = false, code = ex is ReconnectException ? "reconnect" : "invalid", error = Redactor.Redact(ex.Message), connectionsUrl = PageLink() }, statusCode: 422);
+                return Results.Json(new { ok = false, code = ex is ReconnectException ? "reconnect" : "invalid", error = mine.Redactor.Redact(ex.Message), connectionsUrl = PageLink() }, statusCode: 422);
             }
         }
 
@@ -245,19 +254,19 @@ internal sealed class DesktopConnections
             ok = false, code = "in_use", error = $"{string.Join(", ", users)} is live and uses this. Return it to draft or connect something else first."
         }, statusCode: 409);
 
-        app.MapGet("/desktop/connections", async (CancellationToken ct) =>
+        app.MapGet("/desktop/connections", async (HttpContext ctx, CancellationToken ct) =>
         {
-            var orgs = await registry.ListAsync(ct);
-            var known = orgs.Select(o => (Org: o, Spec: AorgParser.Parse(o.RawAorgSource), Own: OwnBindings(o))).ToList();
+            var mine = of(ctx).Connections;
+            var known = (await of(ctx).OrgsAsync(ct)).Select(o => (Org: o, Spec: AorgParser.Parse(o.RawAorgSource), Own: mine.OwnBindings(o))).ToList();
             var spending = new List<object>();
             foreach (var (org, spec, _) in known.Where(k => k.Spec.Agents.Count + k.Spec.Judges.Count > 0))
-                spending.Add(new { org.OrgId, org.OrgName, live = !org.IsDraft, status = Spend.For(org.OrgId, org.InboxScope, org.IsDraft), note = await PriceNoteAsync(org, spec, ct) });
+                spending.Add(new { org.OrgId, org.OrgName, live = !org.IsDraft, status = mine.Spend.For(org.OrgId, org.InboxScope, org.IsDraft), note = await mine.PriceNoteAsync(org, spec, ct) });
             return Results.Json(new
             {
-                model = Model.Current is { } m ? new { m.Kind, m.Label, m.AgentModel, m.JudgeModel, m.ConnectedAt, problem = Model.Problem } : null,
-                store = new { Secrets.Store.Description, Secrets.Store.Warning },
-                secrets = Secrets.List().Select(s => new { s.Name, s.UpdatedAt, usedBy = known.Where(k => DesktopProfile.SecretNames(k.Org.BindingsToml).Contains(s.Name)).Select(k => k.Org.OrgName) }),
-                tools = Tools.List().Select(t => new
+                model = mine.Model.Current is { } m ? new { m.Kind, m.Label, m.AgentModel, m.JudgeModel, m.ConnectedAt, problem = mine.Model.Problem } : null,
+                store = new { mine.Secrets.Store.Description, mine.Secrets.Store.Warning },
+                secrets = mine.Secrets.List().Select(s => new { s.Name, s.UpdatedAt, usedBy = known.Where(k => DesktopProfile.SecretNames(k.Org.BindingsToml).Contains(s.Name)).Select(k => k.Org.OrgName) }),
+                tools = mine.Tools.List().Select(t => new
                 {
                     t.Name, target = t.Target.Describe(), remote = t.Target.Url is not null, t.Status, t.SignIn, t.Problem, t.UpdatedAt,
                     operations = t.Catalog?.Tools.Select(o => new { o.Name, readOnly = o.Annotations?.ReadOnlyHint == true }),
@@ -267,63 +276,63 @@ internal sealed class DesktopConnections
             }, Json);
         });
 
-        app.MapPut("/desktop/secrets/{name}", (string name, HttpContext ctx, CancellationToken ct) => TryAsync(async () =>
+        app.MapPut("/desktop/secrets/{name}", (string name, HttpContext ctx, CancellationToken ct) => TryAsync(ctx, async mine =>
         {
             var value = (await ReadAsync<JsonObject>(ctx, ct))["value"]?.GetValue<string>() ?? "";
             SecretVault.Validate(name, value);
-            var replaced = Secrets.UpdatedAt(name) is not null;
-            await ChangeAsync("secrets", name, approved(ctx), () => Secrets.Set(name, value));
-            Record(replaced ? "secret_replaced" : "secret_added", name);
-            await RemountAsync();
-            return Results.Json(new { ok = true, warning = Secrets.Store.Warning });
+            var replaced = mine.Secrets.UpdatedAt(name) is not null;
+            await mine.ChangeAsync("secrets", name, approved(ctx), () => mine.Secrets.Set(name, value));
+            audit(ctx, replaced ? "secret_replaced" : "secret_added", name);
+            await mine.RemountAsync(resolve);
+            return Results.Json(new { ok = true, warning = mine.Secrets.Store.Warning });
         }));
 
-        app.MapDelete("/desktop/secrets/{name}", (string name, CancellationToken ct) => TryAsync(async () =>
+        app.MapDelete("/desktop/secrets/{name}", (string name, HttpContext ctx, CancellationToken ct) => TryAsync(ctx, async mine =>
         {
             SecretVault.Validate(name, null);
-            if (await UsersAsync("secrets", name, ct) is { Count: > 0 } users) return InUse(users);
-            await ChangeAsync("secrets", name, false, () => { if (Secrets.Remove(name)) Record("secret_removed", name); });
+            if (await mine.UsersAsync("secrets", name, ct) is { Count: > 0 } users) return InUse(users);
+            await mine.ChangeAsync("secrets", name, false, () => { if (mine.Secrets.Remove(name)) audit(ctx, "secret_removed", name); });
             return Results.Json(new { ok = true });
         }));
 
-        app.MapPost("/desktop/model", (HttpContext ctx, CancellationToken ct) => TryAsync(async () =>
+        app.MapPost("/desktop/model", (HttpContext ctx, CancellationToken ct) => TryAsync(ctx, async mine =>
         {
             var request = await ReadAsync<ModelConnectionRequest>(ctx, ct);
-            if (request.Provider == ModelConnections.OpenRouter) return Results.Json(new { ok = true, url = Model.BeginOpenRouter(request, approved(ctx)) });
-            await Model.ConnectAsync(request, save => ChangeAsync("model", "", approved(ctx), save), ct);
-            Record("model_connected", Model.Current!.Label);
-            await RemountAsync();
+            if (request.Provider == ModelConnections.OpenRouter) return Results.Json(new { ok = true, url = mine.Model.BeginOpenRouter(request, approved(ctx)) });
+            await mine.Model.ConnectAsync(request, save => mine.ChangeAsync("model", "", approved(ctx), save), ct);
+            audit(ctx, "model_connected", mine.Model.Current!.Label);
+            await mine.RemountAsync(resolve);
             return Results.Json(new { ok = true });
         }));
 
-        app.MapDelete("/desktop/model", (CancellationToken ct) => TryAsync(async () =>
+        app.MapDelete("/desktop/model", (HttpContext ctx, CancellationToken ct) => TryAsync(ctx, async mine =>
         {
-            if (await UsersAsync("model", "", ct) is { Count: > 0 } users) return InUse(users);
-            await ChangeAsync("model", "", false, Model.Disconnect);
-            Record("model_disconnected");
-            await RemountAsync();
+            if (await mine.UsersAsync("model", "", ct) is { Count: > 0 } users) return InUse(users);
+            await mine.ChangeAsync("model", "", false, mine.Model.Disconnect);
+            audit(ctx, "model_disconnected", null);
+            await mine.RemountAsync(resolve);
             return Results.Json(new { ok = true });
         }));
 
-        app.MapPut("/desktop/orgs/{orgId}/spend", (string orgId, HttpContext ctx, CancellationToken ct) => TryAsync(async () =>
+        app.MapPut("/desktop/orgs/{orgId}/spend", (string orgId, HttpContext ctx, CancellationToken ct) => TryAsync(ctx, async mine =>
         {
-            if (await registry.GetAsync(orgId, ct) is not { } org) throw new ArgumentException($"There is no organization '{orgId}'.");
+            if ((await of(ctx).OrgsAsync(ct)).FirstOrDefault(o => o.OrgId == orgId) is not { } org) throw new ArgumentException($"There is no organization '{orgId}'.");
             using var reader = new StreamReader(ctx.Request.Body);
             if (ReadLimit(await reader.ReadToEndAsync(ct)) is not { } limit) throw new ArgumentException($"Give an amount in US dollars from 0 to {SpendMeter.MaxDailyUsd:0}.");
-            Spend.SetLimit(orgId, org.InboxScope, limit);
-            Record("spend_limit_set", $"{orgId} {limit}");
-            return Results.Json(new { ok = true, status = Spend.For(orgId, org.InboxScope, org.IsDraft) }, Json);
+            mine.Spend.SetLimit(orgId, org.InboxScope, limit);
+            audit(ctx, "spend_limit_set", $"{orgId} {limit}");
+            return Results.Json(new { ok = true, status = mine.Spend.For(orgId, org.InboxScope, org.IsDraft) }, Json);
         }));
 
-        app.MapPost("/desktop/tools/inspect", (HttpContext ctx, CancellationToken ct) => TryAsync(async () =>
+        app.MapPost("/desktop/tools/inspect", (HttpContext ctx, CancellationToken ct) => TryAsync(ctx, async mine =>
         {
             using var reader = new StreamReader(ctx.Request.Body);
             var body = await reader.ReadToEndAsync(ct);
-            var target = ToolConnections.Validate(Read<ToolTarget>(body));
+            var target = mine.Tools.Validate(Read<ToolTarget>(body));
             // Only an approved request may run a program again; anyone may read what it answered last time.
-            var again = InspectionConsent(body) is null || approved(ctx);
-            var tool = again ? await Tools.InspectAsync(target, ct) : Tools.Find(target.Name)!;
-            if (again) Record("tool_connected", target.Name);
+            var again = mine.InspectionConsent(body) is null || approved(ctx);
+            var tool = again ? await mine.Tools.InspectAsync(target, ct) : mine.Tools.Find(target.Name)!;
+            if (again) audit(ctx, "tool_connected", target.Name);
             if (tool.Catalog is not { } catalog)
                 return Results.Json(new { ok = true, tool.Status, tool.Name, connectionsUrl = link($"{Page}?tool={Uri.EscapeDataString(tool.Name)}") });
             var include = Read<JsonObject>(body)["operations"]?.Deserialize<List<string>>(Json);
@@ -337,39 +346,41 @@ internal sealed class DesktopConnections
             });
         }));
 
-        app.MapPost("/desktop/tools/{name}/sign-in", (string name, HttpContext ctx, CancellationToken ct) => TryAsync(async () =>
+        app.MapPost("/desktop/tools/{name}/sign-in", (string name, HttpContext ctx, CancellationToken ct) => TryAsync(ctx, async mine =>
         {
             var body = await ReadAsync<JsonObject>(ctx, ct);
-            return Results.Json(new { ok = true, url = await Tools.BeginSignInAsync(name, body["clientId"]?.GetValue<string>(), body["clientSecret"]?.GetValue<string>(), approved(ctx), (signedIn, save) => ChangeAsync("tools", name, signedIn, save), ct) });
+            return Results.Json(new { ok = true, url = await mine.Tools.BeginSignInAsync(name, body["clientId"]?.GetValue<string>(), body["clientSecret"]?.GetValue<string>(), approved(ctx), (signedIn, save) => mine.ChangeAsync("tools", name, signedIn, save), ct) });
         }));
 
-        app.MapDelete("/desktop/tools/{name}", (string name, CancellationToken ct) => TryAsync(async () =>
+        app.MapDelete("/desktop/tools/{name}", (string name, HttpContext ctx, CancellationToken ct) => TryAsync(ctx, async mine =>
         {
             IResult? answer = null;
-            await WhileUnchangedAsync(async () =>
+            await mine.WhileUnchangedAsync(async () =>
             {
-                if (await UsersAsync("tools", name, ct) is { Count: > 0 } users) answer = InUse(users);
-                else await Tools.RemoveAsync(name);
+                if (await mine.UsersAsync("tools", name, ct) is { Count: > 0 } users) answer = InUse(users);
+                else await mine.Tools.RemoveAsync(name);
             }, ct);
-            if (answer is null) Record("tool_removed", name);
+            if (answer is null) audit(ctx, "tool_removed", name);
             return answer ?? Results.Json(new { ok = true });
         }));
 
         // Where sign-in pages send the browser back to. They answer only to a random, single-use state started here.
-        app.MapGet(ModelConnections.CallbackPath, async (string? code, string? state, string? error, CancellationToken ct) =>
+        app.MapGet(ModelConnections.CallbackPath, async (string? code, string? state, string? error, HttpContext ctx, CancellationToken ct) =>
         {
-            var outcome = await Model.CompleteOpenRouterAsync(code, state, error, (signedIn, save) => ChangeAsync("model", "", signedIn, save), ct);
+            var mine = of(ctx).Connections;
+            var outcome = await mine.Model.CompleteOpenRouterAsync(code, state, error, (signedIn, save) => mine.ChangeAsync("model", "", signedIn, save), ct);
             if (outcome == "connected")
             {
-                Record("model_connected", Model.Current!.Label);
-                await RemountAsync();
+                audit(ctx, "model_connected", mine.Model.Current!.Label);
+                await mine.RemountAsync(resolve);
             }
             return Results.LocalRedirect($"{Page}#model-{outcome}");
         });
-        app.MapGet(ToolConnections.CallbackPath, async (string? code, string? state, string? iss, string? error, CancellationToken ct) =>
+        app.MapGet(ToolConnections.CallbackPath, async (string? code, string? state, string? iss, string? error, HttpContext ctx, CancellationToken ct) =>
         {
-            var outcome = await Tools.CompleteSignInAsync(code, state, iss, error, async name => (await UsersAsync("tools", name, ct)).Count > 0, ct);
-            if (outcome == "connected") Record("tool_signed_in");
+            var mine = of(ctx).Connections;
+            var outcome = await mine.Tools.CompleteSignInAsync(code, state, iss, error, async name => (await mine.UsersAsync("tools", name, ct)).Count > 0, ct);
+            if (outcome == "connected") audit(ctx, "tool_signed_in", null);
             return Results.LocalRedirect($"{Page}#tool-{outcome}");
         });
     }

@@ -94,7 +94,7 @@ public sealed class DesktopConnectionsTests : IDisposable
     {
         var redactor = new SecretRedactor();
         var store = new FileSecretStore(Path.Combine(_dir, "values.json"));
-        var vault = new SecretVault(store, _dir, redactor);
+        var vault = new SecretVault(store, new FileHostStore(_dir), redactor);
         vault.Set("mail", "first-long-value");
         vault.Set("model.key", "host-long-value");
         Assert.Equal(["mail"], vault.List().Select(s => s.Name));
@@ -104,7 +104,7 @@ public sealed class DesktopConnectionsTests : IDisposable
         foreach (var (name, value) in new[] { ("a.b", "long-enough"), ("", "long-enough"), ("ok", "short"), ("../x", "long-enough") })
             Assert.Throws<ArgumentException>(() => SecretVault.Validate(name, value));
 
-        var restarted = new SecretVault(store, _dir, new SecretRedactor());
+        var restarted = new SecretVault(store, new FileHostStore(_dir), new SecretRedactor());
         Assert.Equal("first-long-value", restarted.Find("mail"));
         restarted.RemoveAll();
         Assert.Null(store.Get("mail"));
@@ -195,8 +195,8 @@ public sealed class DesktopConnectionsTests : IDisposable
     [Fact]
     public async Task Making_more_drafts_does_not_buy_more_spending()
     {
-        var path = Path.Combine(_dir, "spend.json");
-        var meter = new SpendMeter(path, TimeProvider.System);
+        var store = new FileHostStore(_dir);
+        var meter = new SpendMeter(store, TimeProvider.System);
         foreach (var org in new[] { "d1", "d2" }) (await meter.ReserveAsync(org, "1", 2m, default, draft: true)).Settle(2m);
         var running = await meter.ReserveAsync("d3", "1", 1m, default, draft: true);
         var waits = meter.ReserveAsync("d4", "1", 1m, default, draft: true);
@@ -204,7 +204,7 @@ public sealed class DesktopConnectionsTests : IDisposable
         running.Settle(1m);
         await Assert.ThrowsAsync<SpendLimitException>(() => waits);
 
-        var restarted = new SpendMeter(path, TimeProvider.System);
+        var restarted = new SpendMeter(store, TimeProvider.System);
         await Assert.ThrowsAsync<SpendLimitException>(() => restarted.ReserveAsync("d5", "1", 0.5m, default, draft: true));
         Assert.True(restarted.For("d5", "1", draft: true).Reached);
         (await restarted.ReserveAsync("live", "1", 2m, default)).Settle(2m);
@@ -216,8 +216,8 @@ public sealed class DesktopConnectionsTests : IDisposable
     public async Task Spending_resets_with_the_local_day_and_an_interrupted_call_counts()
     {
         var time = new Clock { Now = new(2026, 3, 1, 22, 0, 0, TimeSpan.Zero), Hours = 1 };
-        var path = Path.Combine(_dir, "spend.json");
-        var meter = new SpendMeter(path, time);
+        var store = new FileHostStore(_dir);
+        var meter = new SpendMeter(store, time);
         (await meter.ReserveAsync("a", "1", 1.5m, default)).Settle(0.4m);
         var late = await meter.ReserveAsync("a", "1", 1.5m, default);
         Assert.Equal(1.9m, meter.For("a", "1").TodayUsd);
@@ -225,24 +225,24 @@ public sealed class DesktopConnectionsTests : IDisposable
         Assert.False(meter.For("b", "1").Reached);
 
         // As after a crash: the call may have been billed.
-        var restarted = new SpendMeter(path, time);
+        var restarted = new SpendMeter(store, time);
         Assert.Equal((1.9m, true), (restarted.For("a", "1").TodayUsd, restarted.For("a", "1").Reached));
 
         time.Now += TimeSpan.FromHours(1.5);
         Assert.Equal((0m, false), (meter.For("a", "1").TodayUsd, meter.For("a", "1").Reached));
         late.Settle(1m);
         Assert.Equal(0m, meter.For("a", "1").TodayUsd);
-        Assert.Equal(0m, new SpendMeter(path, time).For("a", "1").TodayUsd);
+        Assert.Equal(0m, new SpendMeter(store, time).For("a", "1").TodayUsd);
 
         time.Hours = -8;
         (await meter.ReserveAsync("a", "1", 1m, default)).Settle(1m);
-        Assert.Equal(1m, new SpendMeter(path, time).For("a", "1").TodayUsd);
+        Assert.Equal(1m, new SpendMeter(store, time).For("a", "1").TodayUsd);
     }
 
     [Fact]
     public async Task A_call_waits_for_the_ones_running_and_never_passes_the_limit()
     {
-        var meter = new SpendMeter(Path.Combine(_dir, "spend.json"), TimeProvider.System);
+        var meter = new SpendMeter(new FileHostStore(_dir), TimeProvider.System);
         meter.SetLimit("a", "1", 1m);
         var first = await meter.ReserveAsync("a", "1", 0.8m, default);
         var second = meter.ReserveAsync("a", "1", 0.8m, default);
@@ -326,9 +326,9 @@ public sealed class DesktopConnectionsTests : IDisposable
     private ModelConnections Connected(ModelConnection connection)
     {
         DesktopFiles.WritePrivateJson(Path.Combine(_dir, "model.json"), connection);
-        var vault = new SecretVault(new FileSecretStore(Path.Combine(_dir, "values.json")), _dir, new SecretRedactor());
+        var vault = new SecretVault(new FileSecretStore(Path.Combine(_dir, "values.json")), new FileHostStore(_dir), new SecretRedactor());
         vault.Set(ModelConnections.SecretName, "the-connected-key");
-        return new ModelConnections(_dir, vault, "http://localhost:1");
+        return new ModelConnections(new FileHostStore(_dir), vault, "http://localhost:1", OutboundHttp.ForDesktop, testing: false);
     }
 
     // ---------------------------------------------------------------- outside addresses
@@ -359,7 +359,7 @@ public sealed class DesktopConnectionsTests : IDisposable
     [InlineData("ftp://example.com/", false)]
     public void Only_encrypted_or_local_addresses_are_used(string url, bool allowed)
     {
-        var error = Record.Exception(() => OutboundHttp.Check(new Uri(url)));
+        var error = Record.Exception(() => OutboundHttp.ForDesktop.Check(new Uri(url)));
         Assert.Equal(allowed, error is null);
     }
 

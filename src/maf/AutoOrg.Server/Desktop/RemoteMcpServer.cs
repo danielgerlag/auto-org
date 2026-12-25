@@ -22,8 +22,9 @@ internal sealed class ReconnectException(string message) : InvalidOperationExcep
 }
 
 /// <summary>One MCP server at a web address, connected on first use and shared by its callers.</summary>
-internal sealed class RemoteMcpServer(string url, IReadOnlyDictionary<string, string>? headers, SecretRedactor redactor,
-    Func<ClientOAuthOptions?> signIn, TimeSpan patience, Func<ReconnectException>? lapsed = null) : IAsyncDisposable
+internal sealed class RemoteMcpServer(string url, IReadOnlyDictionary<string, string>? headers, SecretRedactor redactor, OutboundHttp outbound,
+    Func<ClientOAuthOptions?> signIn, TimeSpan patience, Func<ReconnectException>? lapsed = null,
+    Func<HttpRequestMessage, Func<Task<HttpResponseMessage>>, CancellationToken, Task<HttpResponseMessage>>? askForTokens = null) : IAsyncDisposable
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
     private McpClient? _client;
@@ -37,7 +38,7 @@ internal sealed class RemoteMcpServer(string url, IReadOnlyDictionary<string, st
             if (_client is { Completion.IsCompleted: false } ready) return ready;
             await CloseAsync().ConfigureAwait(false);
             // Every call has its own time limit; this only ends one that hangs without one.
-            _http = OutboundHttp.Create(TimeSpan.FromMinutes(5), new CallHeaders());
+            _http = outbound.Create(TimeSpan.FromMinutes(5), new CallHeaders(askForTokens));
             var transport = new HttpClientTransport(new HttpClientTransportOptions
             {
                 Endpoint = new Uri(url), TransportMode = HttpTransportMode.StreamableHttp, EnableStandaloneGetStream = false,
@@ -107,7 +108,8 @@ internal sealed class RemoteMcpServer(string url, IReadOnlyDictionary<string, st
     }
 
     /// <summary>Says which piece of work a call belongs to, so a server can recognise one it already did.</summary>
-    private sealed class CallHeaders : DelegatingHandler
+    private sealed class CallHeaders(
+        Func<HttpRequestMessage, Func<Task<HttpResponseMessage>>, CancellationToken, Task<HttpResponseMessage>>? askForTokens) : DelegatingHandler
     {
         public static readonly AsyncLocal<OrgCallContext?> Current = new();
 
@@ -121,7 +123,9 @@ internal sealed class RemoteMcpServer(string url, IReadOnlyDictionary<string, st
                 request.Headers.TryAddWithoutValidation("X-AutoOrg-Correlation-Id", call.CorrelationId);
                 if (!string.IsNullOrWhiteSpace(call.IdempotencyKey)) request.Headers.TryAddWithoutValidation("Idempotency-Key", call.IdempotencyKey);
             }
-            return base.SendAsync(request, cancellationToken);
+            return request.Content is FormUrlEncodedContent && askForTokens is not null
+                ? askForTokens(request, () => base.SendAsync(request, cancellationToken), cancellationToken)
+                : base.SendAsync(request, cancellationToken);
         }
     }
 }

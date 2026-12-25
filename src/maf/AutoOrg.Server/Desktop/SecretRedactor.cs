@@ -4,7 +4,6 @@ using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Http.Features;
 
 namespace AutoOrg.Server;
 
@@ -91,7 +90,7 @@ internal sealed class SecretRedactor
         return ex is HttpRequestException http ? new HttpRequestException(http.HttpRequestError, message, null, http.StatusCode) : new InvalidOperationException(message);
     }
 
-    public TextWriter Wrap(TextWriter writer) => new Writer(this, writer);
+    public static TextWriter Wrap(TextWriter writer, Func<string, string> redact) => new Writer(redact, writer);
     internal ResponseStream WrapResponse(Stream stream) => new(this, stream);
 
     /// <summary>
@@ -103,89 +102,34 @@ internal sealed class SecretRedactor
         var path = ctx.Request.Path;
         if (!ctx.Request.Headers.ContainsKey("Authorization")
             && (path.StartsWithSegments("/owner") || path == "/desktop/connections" || (path.StartsWithSegments("/mission") && Path.HasExtension(path))))
-        {
             await next(ctx);
-            return;
-        }
-        var original = ctx.Features.Get<IHttpResponseBodyFeature>()!;
-        await using var stream = WrapResponse(original.Stream);
-        var body = new StreamResponseBodyFeature(stream, original);
-        ctx.Features.Set<IHttpResponseBodyFeature>(body);
-        try
-        {
-            await next(ctx);
-            await body.CompleteAsync();
-            await stream.FinishAsync();
-        }
-        finally { ctx.Features.Set(original); }
+        else await FilteredStream.ApplyAsync(ctx, WrapResponse, () => next(ctx));
     });
 
-    private sealed class Writer(SecretRedactor redactor, TextWriter inner) : TextWriter
+    private sealed class Writer(Func<string, string> redact, TextWriter inner) : TextWriter
     {
         public override Encoding Encoding => inner.Encoding;
         public override void Write(char value) => inner.Write(value);
-        public override void Write(char[] buffer, int index, int count) => inner.Write(redactor.Redact(new string(buffer, index, count)));
-        public override void Write(string? value) => inner.Write(value is null ? null : redactor.Redact(value));
-        public override void WriteLine(string? value) => inner.WriteLine(value is null ? null : redactor.Redact(value));
+        public override void Write(char[] buffer, int index, int count) => inner.Write(redact(new string(buffer, index, count)));
+        public override void Write(string? value) => inner.Write(value is null ? null : redact(value));
+        public override void WriteLine(string? value) => inner.WriteLine(value is null ? null : redact(value));
         public override void Flush() => inner.Flush();
     }
 
-    /// <summary>
-    /// Overwrites secrets with asterisks of the same length, so a declared content length stays right. The end of a write that
-    /// could be the start of a secret is held until the next one.
-    /// </summary>
-    internal sealed class ResponseStream(SecretRedactor redactor, Stream inner) : Stream
+    /// <summary>Overwrites secrets with asterisks of the same length, so a declared content length stays right.</summary>
+    internal sealed class ResponseStream(SecretRedactor redactor, Stream inner) : FilteredStream(inner)
     {
-        private byte[] _held = [];
-
-        private (byte[] Data, int Length) Filter(ReadOnlySpan<byte> chunk)
+        protected override (byte[] Data, int Hold) Filter(byte[] data)
         {
-            var data = new byte[_held.Length + chunk.Length];
-            _held.CopyTo(data, 0);
-            chunk.CopyTo(data.AsSpan(_held.Length));
             var hold = 0;
             foreach (var pattern in redactor.Current().Patterns)
             {
                 for (var at = 0; data.AsSpan(at).IndexOf(pattern) is >= 0 and var found; at += found + pattern.Length)
                     data.AsSpan(at + found, pattern.Length).Fill((byte)'*');
-                for (var n = Math.Min(pattern.Length - 1, data.Length); n > hold; n--)
-                    if (data.AsSpan(data.Length - n).SequenceEqual(pattern.AsSpan(0, n))) hold = n;
+                hold = Math.Max(hold, StartOf(pattern, data));
             }
-            _held = data[^hold..];
-            return (data, data.Length - hold);
+            return (data, hold);
         }
-
-        public async ValueTask FinishAsync()
-        {
-            if (_held.Length > 0) await inner.WriteAsync(_held);
-            _held = [];
-        }
-
-        public override void Write(ReadOnlySpan<byte> buffer)
-        {
-            var (data, length) = Filter(buffer);
-            inner.Write(data, 0, length);
-        }
-
-        public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            var (data, length) = Filter(buffer.Span);
-            await inner.WriteAsync(data.AsMemory(0, length), cancellationToken);
-        }
-
-        public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
-        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-            => WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
-        public override void Flush() => inner.Flush();
-        public override Task FlushAsync(CancellationToken cancellationToken) => inner.FlushAsync(cancellationToken);
-        public override bool CanRead => false;
-        public override bool CanSeek => false;
-        public override bool CanWrite => true;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
     }
 }
 

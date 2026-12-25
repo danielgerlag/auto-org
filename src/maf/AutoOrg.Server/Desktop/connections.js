@@ -6,6 +6,7 @@ export async function connections({ el, show, action, api, approve, when, needsS
     const request = { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined };
     const response = await fetch(url, request);
     const data = await response.json().catch(() => ({}));
+    if (data.signIn) { location.assign(`${data.signIn}?next=${encodeURIComponent(location.pathname)}`); return new Promise(() => {}); }
     if (response.ok) return data;
     if (data.code !== 'owner_required') throw Object.assign(new Error(data.error ?? `Request failed (${response.status}).`), { status: response.status });
     // This one reaches a live organization: sign exactly this request.
@@ -123,6 +124,7 @@ export async function connections({ el, show, action, api, approve, when, needsS
 
   async function render(message) {
     const response = await fetch(path, { cache: 'no-store' });
+    if (response.status === 401) await api('items');
     if (!response.ok) throw Object.assign(new Error(`Request failed (${response.status}).`), { status: response.status });
     const { model, store, secrets, tools, spending: orgs } = await response.json();
     const query = new URLSearchParams(location.search);

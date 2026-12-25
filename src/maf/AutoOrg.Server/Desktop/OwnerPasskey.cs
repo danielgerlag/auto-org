@@ -1,32 +1,35 @@
-using System.Collections.Concurrent;
-using System.Text.Json;
 using Fido2NetLib;
 using Fido2NetLib.Objects;
 
 namespace AutoOrg.Server;
 
 /// <summary>
-/// The owner's passkey. Only its public key is stored, so nothing on disk or in the agent's hands can sign an approval.
-/// First enrollment is trusted on first use; replacing a passkey needs `aorg-server owner reset`.
+/// The owner's passkeys. Only public keys are stored, so nothing the host keeps or the agent holds can sign an approval.
+/// First enrollment is trusted on first use. Adding or replacing one afterwards needs a signature from one already there,
+/// or a reset by whoever runs the host.
 /// </summary>
 internal sealed class OwnerPasskey
 {
-    public sealed record Credential(string Id, string PublicKey, uint SignCount, string OwnerName, DateTimeOffset EnrolledAt);
-    private sealed record Pending<T>(T Options, DateTimeOffset ExpiresAt);
+    /// <param name="Others">Further passkeys of the same owner, for their other devices.</param>
+    /// <param name="Resetting">The passkeys are gone but the reset isn't finished, so a new one must wait.</param>
+    public sealed record Credential(string Id, string PublicKey, uint SignCount, string OwnerName, DateTimeOffset EnrolledAt,
+        IReadOnlyList<Credential>? Others = null, bool? Resetting = null)
+    {
+        public IEnumerable<Credential> All() => [this, .. Others ?? []];
+    }
 
+    public const string DocumentName = "passkey";
+    public const string Add = "add", Replace = "replace";
+    private const string EnrollmentId = "passkey-enrollment", ChangeId = "passkey-change";
+    private const int MaxPasskeys = 10;
     private static readonly TimeSpan CeremonyLifetime = TimeSpan.FromMinutes(5);
 
-    private readonly string _path;
+    private readonly IHostStore _store;
     private readonly Fido2 _fido;
-    private readonly SemaphoreSlim _gate = new(1, 1);
-    private readonly ConcurrentDictionary<string, Pending<AssertionOptions>> _assertions = new(StringComparer.Ordinal);
-    private Pending<CredentialCreateOptions>? _enrollment;
-    private Credential? _credential;
 
-    public OwnerPasskey(string directory, string origin)
+    public OwnerPasskey(IHostStore store, string origin)
     {
-        _path = PathIn(directory);
-        _credential = DesktopFiles.ReadJson<Credential>(_path);
+        _store = store;
         _fido = new Fido2(new Fido2Configuration
         {
             // The relying party id ignores the port, so the passkey survives a port change.
@@ -36,16 +39,17 @@ internal sealed class OwnerPasskey
         });
     }
 
-    public static string PathIn(string ownerDirectory) => Path.Combine(ownerDirectory, "passkey.json");
+    public Credential? Current => _store.Read<Credential>(DocumentName) is { Resetting: not true } found ? found : null;
 
-    public Credential? Current => Volatile.Read(ref _credential);
+    /// <summary>Lets the next enrollment add to or replace the existing passkeys. Call only for a signed request.</summary>
+    public void AllowChange(string kind) => _store.Keep(ChangeId, kind is Add or Replace ? kind : throw new ArgumentException("Choose add or replace."), CeremonyLifetime);
 
     public CredentialCreateOptions BeginEnrollment(string ownerName)
     {
-        if (Current is not null) throw new InvalidOperationException("A passkey is already set up.");
         var options = _fido.RequestNewCredential(new RequestNewCredentialParams
         {
             User = new Fido2User { Id = Guid.NewGuid().ToByteArray(), Name = ownerName, DisplayName = ownerName },
+            ExcludeCredentials = Current?.All().Select(Describe).ToList() ?? [],
             AuthenticatorSelection = new AuthenticatorSelection
             {
                 ResidentKey = ResidentKeyRequirement.Preferred,
@@ -53,72 +57,75 @@ internal sealed class OwnerPasskey
             },
             AttestationPreference = AttestationConveyancePreference.None
         });
-        _enrollment = new(options, DateTimeOffset.UtcNow + CeremonyLifetime);
+        _store.Keep(EnrollmentId, options.ToJson(), CeremonyLifetime);
         return options;
     }
 
-    public async Task CompleteEnrollmentAsync(AuthenticatorAttestationRawResponse response, CancellationToken ct)
+    /// <summary>Stores a new passkey and returns it. Without an allowed change it can only be the first.</summary>
+    public async Task<Credential> CompleteEnrollmentAsync(AuthenticatorAttestationRawResponse response, CancellationToken ct)
     {
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        if (_store.Take(EnrollmentId) is not { } pending) throw new InvalidOperationException("This setup request expired. Start again.");
+        var options = CredentialCreateOptions.FromJson(pending);
+        var created = await _fido.MakeNewCredentialAsync(new MakeNewCredentialParams
         {
-            if (Current is not null) throw new InvalidOperationException("A passkey is already set up.");
-            var pending = Interlocked.Exchange(ref _enrollment, null);
-            if (pending is null || pending.ExpiresAt < DateTimeOffset.UtcNow)
-                throw new InvalidOperationException("This setup request expired. Start again.");
-            var created = await _fido.MakeNewCredentialAsync(new MakeNewCredentialParams
-            {
-                AttestationResponse = response,
-                OriginalOptions = pending.Options,
-                IsCredentialIdUniqueToUserCallback = (_, _) => Task.FromResult(true)
-            }, ct).ConfigureAwait(false);
-            Save(new Credential(Convert.ToBase64String(created.Id), Convert.ToBase64String(created.PublicKey), created.SignCount,
-                pending.Options.User.Name, DateTimeOffset.UtcNow));
-        }
-        finally { _gate.Release(); }
+            AttestationResponse = response,
+            OriginalOptions = options,
+            IsCredentialIdUniqueToUserCallback = (_, _) => Task.FromResult(true)
+        }, ct).ConfigureAwait(false);
+        var added = new Credential(Convert.ToBase64String(created.Id), Convert.ToBase64String(created.PublicKey), created.SignCount, options.User.Name, DateTimeOffset.UtcNow);
+        var change = _store.Take(ChangeId);
+        return _store.Update<Credential>(DocumentName, current => (current, change) switch
+        {
+            ({ Resetting: true }, _) => throw new InvalidOperationException("The passkey is being reset. Try again in a moment."),
+            (null, _) or (_, Replace) => added,
+            (_, Add) when current.All().Count() < MaxPasskeys => added with { Others = [.. current.All().Select(c => c with { Others = null })] },
+            (_, Add) => throw new InvalidOperationException("There are already too many passkeys. Replace them instead."),
+            _ => throw new InvalidOperationException("A passkey is already set up.")
+        })!;
     }
+
+    private static PublicKeyCredentialDescriptor Describe(Credential credential) => new(Convert.FromBase64String(credential.Id));
 
     /// <summary>Asks for a signature over <paramref name="challenge"/>, a digest of exactly what the owner is agreeing to.</summary>
     public AssertionOptions BeginAssertion(string ceremonyId, byte[] challenge)
     {
-        var credential = Current ?? throw new InvalidOperationException("No passkey is set up yet.");
-        foreach (var (id, stale) in _assertions)
-            if (stale.ExpiresAt < DateTimeOffset.UtcNow) _assertions.TryRemove(id, out _);
+        var current = Current ?? throw new InvalidOperationException("No passkey is set up yet.");
         var options = _fido.GetAssertionOptions(new GetAssertionOptionsParams
         {
-            AllowedCredentials = [new PublicKeyCredentialDescriptor(Convert.FromBase64String(credential.Id))],
+            AllowedCredentials = current.All().Select(Describe).ToList(),
             UserVerification = UserVerificationRequirement.Required
         });
         options.Challenge = challenge;
-        _assertions[ceremonyId] = new(options, DateTimeOffset.UtcNow + CeremonyLifetime);
+        _store.Keep($"assertion/{ceremonyId}", options.ToJson(), CeremonyLifetime);
         return options;
     }
 
-    public async Task VerifyAssertionAsync(string ceremonyId, AuthenticatorAssertionRawResponse response, CancellationToken ct)
+    /// <summary>Returns the passkey that signed.</summary>
+    public async Task<Credential> VerifyAssertionAsync(string ceremonyId, AuthenticatorAssertionRawResponse response, CancellationToken ct)
     {
-        // Removed before verification: one ceremony gets one attempt.
-        if (!_assertions.TryRemove(ceremonyId, out var pending) || pending.ExpiresAt < DateTimeOffset.UtcNow)
+        // Taken before verification: one ceremony gets one attempt.
+        if (_store.Take($"assertion/{ceremonyId}") is not { } pending)
             throw new InvalidOperationException("This approval request expired or was already used.");
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        var id = Convert.ToBase64String(response.RawId);
+        var used = Current?.All().FirstOrDefault(c => c.Id == id) ?? throw new InvalidOperationException("That passkey isn't set up here.");
+        var result = await _fido.MakeAssertionAsync(new MakeAssertionParams
         {
-            var credential = Current ?? throw new InvalidOperationException("No passkey is set up yet.");
-            var result = await _fido.MakeAssertionAsync(new MakeAssertionParams
-            {
-                AssertionResponse = response,
-                OriginalOptions = pending.Options,
-                StoredPublicKey = Convert.FromBase64String(credential.PublicKey),
-                StoredSignatureCounter = credential.SignCount,
-                IsUserHandleOwnerOfCredentialIdCallback = (_, _) => Task.FromResult(true)
-            }, ct).ConfigureAwait(false);
-            Save(credential with { SignCount = result.SignCount });
-        }
-        finally { _gate.Release(); }
+            AssertionResponse = response,
+            OriginalOptions = AssertionOptions.FromJson(pending),
+            StoredPublicKey = Convert.FromBase64String(used.PublicKey),
+            StoredSignatureCounter = used.SignCount,
+            IsUserHandleOwnerOfCredentialIdCallback = (_, _) => Task.FromResult(true)
+        }, ct).ConfigureAwait(false);
+
+        Credential Counted(Credential c) => c.Id == id ? c with { SignCount = Math.Max(c.SignCount, result.SignCount) } : c;
+        // Also proves the passkey wasn't removed while it was being checked.
+        return _store.Update<Credential>(DocumentName, current => current is { Resetting: not true } && current.All().Any(c => c.Id == id)
+            ? Counted(current) with { Others = current.Others?.Select(Counted).ToList() } : null) is null
+            ? throw new InvalidOperationException("That passkey isn't set up any more.") : used;
     }
 
-    private void Save(Credential credential)
-    {
-        DesktopFiles.WritePrivateJson(_path, credential);
-        Volatile.Write(ref _credential, credential);
-    }
+    /// <summary>Removes every passkey at once. Until <see cref="FinishReset"/>, nothing can be approved and none can be added.</summary>
+    public void BeginReset() => _store.Update<Credential>(DocumentName, _ => new("", "", 0, "", DateTimeOffset.UtcNow, Resetting: true));
+
+    public void FinishReset() => _store.Delete(DocumentName);
 }

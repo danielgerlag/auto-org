@@ -57,8 +57,8 @@ internal static class DesktopHost
         for (var attempt = 1; ; attempt++)
         {
             var profile = new DesktopProfile(home, DesktopProfile.ChoosePort());
-            Console.SetOut(profile.Connections.Redactor.Wrap(output));
-            Console.SetError(profile.Connections.Redactor.Wrap(error));
+            Console.SetOut(SecretRedactor.Wrap(output, profile.Owner.Connections.Redactor.Redact));
+            Console.SetError(SecretRedactor.Wrap(error, profile.Owner.Connections.Redactor.Redact));
             var server = await ApplianceHostBuilder.BuildAsync(profile.ToOptions()).ConfigureAwait(false);
             try
             {

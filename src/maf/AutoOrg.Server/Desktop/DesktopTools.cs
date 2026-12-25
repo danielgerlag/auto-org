@@ -15,7 +15,7 @@ namespace AutoOrg.Server;
 /// The tools an AI app gets. Each returns a plain-language answer plus the same facts as structured content. Nothing here is
 /// an authority: the host enforces what an agent may do, and these tools relay its answer.
 /// </summary>
-internal sealed partial class DesktopTools(string home)
+internal sealed partial class DesktopTools(IHostLink host)
 {
     private const int MaxReadBytes = 900_000;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
@@ -38,9 +38,11 @@ internal sealed partial class DesktopTools(string home)
         yield return Tool(ListApprovalsAsync, "list_approvals", "See what waits for the user", readOnly: true);
         yield return Tool(ProposeChangeAsync, "propose_change", "Change an organization or take it live", destructive: true);
         yield return Tool(ConnectModelAsync, "connect_model", "Connect an AI model", readOnly: true);
-        yield return Tool(ConnectToolAsync, "connect_tool", "Connect an outside tool", openWorld: true);
+        yield return Tool(host.IsLocal ? ConnectToolAsync : ConnectWebToolAsync, "connect_tool", "Connect an outside tool", openWorld: true);
         yield return Tool(PauseOrgAsync, "pause_org", "Pause or resume an organization");
         yield return Tool(DeleteOrgAsync, "delete_org", "Delete an organization", destructive: true);
+        yield return host.IsLocal ? Tool(MoveOrgAsync, "move_org", "Move an organization to a server", destructive: true)
+            : Tool(ReceiveOrgAsync, OutgoingMoves.RemoteTool, "Take in an organization", meta: new JsonObject { ["ui"] = new JsonObject { ["visibility"] = new JsonArray("app") } });
         if (mapUri is not null)
             yield return Tool(MissionReadAsync, "mission_read", "Read data for the map", readOnly: true, meta: MapApp.AppOnlyToolMeta(mapUri));
     }
@@ -150,6 +152,8 @@ internal sealed partial class DesktopTools(string home)
         if (string.IsNullOrWhiteSpace(org_id)) return await ListOrgsAsync(ct);
         using var http = await ConnectAsync(ct);
         var (status, org) = await SendAsync(http, HttpMethod.Get, OrgPath(org_id), null, ct);
+        // Stopped, which isn't a mistake in the question.
+        if (status == 409) return Result(Text(org, "error")!, new { orgId = org_id, title = Text(org, "orgName"), status = Text(org, "status"), summary = Text(org, "error") });
         if (status >= 300) return Relay(status, org);
 
         var mode = Text(org, "mode")!;
@@ -210,7 +214,7 @@ internal sealed partial class DesktopTools(string home)
             if (!compatible)
             {
                 if (change.bindingsToml is { Length: > 0 } toml)
-                    try { DesktopProfile.ParseDeployedBindings(toml); }
+                    try { DesktopProfile.ParseAnywhere(toml); }
                     catch (Exception ex) when (ex is OrgBindingsValidationException or FormatException) { return Error("invalid_bindings", $"{ex.Message} The draft is unchanged."); }
                 // The new messages or fields don't fit what the draft stored, so it starts over.
                 var waiting = org["waitingForOwner"]!.AsArray().Count;
@@ -253,6 +257,58 @@ internal sealed partial class DesktopTools(string home)
         using var http = await ConnectAsync(ct);
         var (status, body) = await SendAsync(http, HttpMethod.Delete, $"/v1/orgs/{Uri.EscapeDataString(org_id)}", null, ct);
         return status == 200 ? Result($"'{org_id}' was deleted.", new { orgId = org_id, deleted = true }) : Relay(status, body);
+    }
+
+    [Description("Moves an organization, with its records and waiting decisions, from this computer to a hosted aorg server the user has an account on. The user signs in there, approves here, and accepts it there. It never runs in both places. Call it again to see how far it is.")]
+    private async Task<CallToolResult> MoveOrgAsync(
+        [Description("The organization's id.")] string org_id,
+        [Description("Address of the hosted server, such as https://host.")] string? to = null,
+        [Description("The id it gets there. Omit to keep its id.")] string? new_id = null,
+        [Description("True to keep it here after all. Possible until the user accepts it there.")] bool cancel = false,
+        CancellationToken ct = default)
+    {
+        using var http = await ConnectAsync(ct);
+        if (cancel)
+        {
+            var (status, body) = await SendAsync(http, HttpMethod.Delete, $"/v1/orgs/{Uri.EscapeDataString(org_id)}/move", null, ct);
+            return Relay(status, body);
+        }
+        var (found, org) = await SendAsync(http, HttpMethod.Get, OrgPath(org_id), null, ct);
+        if (found == 409) return Result(Text(org, "error")!, new { orgId = org_id, status = Text(org, "status") });
+        if (found >= 300) return Relay(found, org);
+        if (!Uri.TryCreate(to, UriKind.Absolute, out var server)) return Error("invalid_address", "Give the server's address in `to`, starting with https://.");
+        // The server is connected like any other tool: its owner signs in on the connections page.
+        var name = "aorg-" + string.Concat(server.Authority.Select(c => char.IsAsciiLetterOrDigit(c) ? c : '-'));
+        if (name.Length > 40) name = name[..40];
+        var (connected, connection) = await PostAsync(http, "/desktop/tools/inspect", new { name, url = OutgoingMoves.Address(server.GetLeftPart(UriPartial.Authority)) }, ct);
+        if (connected >= 300) return Relay(connected, connection);
+        if (Text(connection, "status") != ToolConnection.Connected)
+            return Result($"The user has to sign in to {server.Host} first. Give them this link, then call move_org again with the same arguments: {Text(connection, "connectionsUrl")}", connection);
+        var (moving, reply) = await PostAsync(http, $"/v1/orgs/{Uri.EscapeDataString(org_id)}/move", new { to, @as = new_id }, ct);
+        var asked = Relay(moving, reply);
+        if (moving == 202) ((TextContentBlock)asked.Content[0]).Text += "\nAfter they approve, call move_org again: it gives the link where they accept it on the other server.";
+        return asked;
+    }
+
+    [Description("Used by aorg on a user's computer to hand over an organization. Not for models: use move_org there.")]
+    private async Task<CallToolResult> ReceiveOrgAsync(
+        [Description("check, offer, status, activate or withdraw.")] string step,
+        string? transfer_id = null, string? name = null, string? source = null, string? bindings = null, string? parcel = null, string? sha256 = null, string? release_sha256 = null, string? withdrawal_sha256 = null, string? release = null,
+        CancellationToken ct = default)
+    {
+        using var http = await ConnectAsync(ct);
+        var path = $"/desktop/moves/{Uri.EscapeDataString(transfer_id ?? "")}";
+        if (step != "check" && string.IsNullOrEmpty(transfer_id)) return Error("invalid_arguments", "transfer_id is missing.");
+        var (status, body) = step switch
+        {
+            "check" => await PostAsync(http, "/desktop/moves/check", new { name, source, bindings }, ct),
+            "offer" => await SendAsync(http, HttpMethod.Put, path, new { name, parcel, sha256, releaseSha256 = release_sha256, withdrawalSha256 = withdrawal_sha256 }, ct),
+            "status" => await SendAsync(http, HttpMethod.Get, path, null, ct),
+            "activate" => await PostAsync(http, $"{path}/activate", new { release }, ct),
+            "withdraw" => await PostAsync(http, $"{path}/withdraw", new { release }, ct),
+            _ => (400, new JsonObject { ["error"] = "step must be check, offer, status, activate or withdraw." })
+        };
+        return status < 300 ? Result(Text(body, "phase") ?? "ok", body) : Relay(status, body);
     }
 
     // ---------------------------------------------------------------- work
@@ -377,7 +433,7 @@ internal sealed partial class DesktopTools(string home)
 
     private async Task<HttpClient> ConnectAsync(CancellationToken ct)
     {
-        var http = DesktopHost.CreateClient(await DesktopHost.EnsureAsync(home, ct));
+        var http = await host.ConnectAsync(ct);
         http.Timeout = TimeSpan.FromMinutes(2);
         return http;
     }
@@ -406,6 +462,7 @@ internal sealed partial class DesktopTools(string home)
     /// <summary>Passes on the host's answer. Needing the user's consent is a normal outcome, not an error.</summary>
     private static CallToolResult Relay(int status, JsonObject body)
     {
+        if (status == 200) return Result("Done.", body);
         if (status != 202) return Result(Text(body, "error") ?? $"The host answered HTTP {status}.", body, isError: true);
         var points = string.Concat(body["points"]!.AsArray().Select(p => $"\n- {Text(p, "text")}"));
         return Result($"{Text(body, "title")}: the user must approve this, and nothing has changed yet.{points}\nThe user decides here: {Text(body, "consentUrl")}", body);

@@ -17,8 +17,8 @@ internal static class McpStdioServer
     public const string UiExtension = "io.modelcontextprotocol/ui";
     public const string AppMimeType = "text/html;profile=mcp-app";
 
-    private const string Instructions = """
-        aorg builds and runs small organizations on this computer: people, AI agents and rules that keep working after this chat closes.
+    private static string Instructions(string where) => $"""
+        aorg builds and runs small organizations on {where}: people, AI agents and rules that keep working after this chat closes.
         To build one, call list_templates first and offer what fits. Start from a template's source, or call get_authoring_guide and write your own,
         then call verify_org until it passes, then create_org.
         A new organization is a draft: it runs for real but every outside tool is simulated. Show it with show_org and try it with send_work.
@@ -36,7 +36,7 @@ internal static class McpStdioServer
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
 
         var app = MapApp.Load();
-        var options = CreateOptions(new DesktopTools(home), app);
+        var options = CreateOptions(new DesktopTools(new DesktopLink(home)), app);
         using var log = LoggerFactory.Create(b => b.AddSimpleConsole(c => c.SingleLine = true).AddFilter(_ => false));
         await using var transport = new StreamServerTransport(Console.OpenStandardInput(), stdout, options.ServerInfo!.Name, log);
         await using var server = McpServer.Create(transport, options, log);
@@ -57,16 +57,20 @@ internal static class McpStdioServer
             + $"It takes {string.Join(", ", names.Select(n => required.Contains(n) ? n : $"{n} (optional)"))}.";
     }
 
-    internal static McpServerOptions CreateOptions(DesktopTools tools, MapApp? app)
+    internal static McpServerOptions CreateOptions(DesktopTools tools, MapApp? app, string where = "this computer")
     {
-        var options = new McpServerOptions
-        {
-            ServerInfo = new Implementation { Name = "aorg", Title = "aorg organizations", Version = AutoOrgServerOptions.ServerVersion },
-            ServerInstructions = Instructions,
-            ToolCollection = [],
-            ResourceCollection = [],
-            Capabilities = new ServerCapabilities { Tools = new(), Resources = new() }
-        };
+        var options = new McpServerOptions();
+        Configure(options, tools, app, where);
+        return options;
+    }
+
+    internal static void Configure(McpServerOptions options, DesktopTools tools, MapApp? app, string where)
+    {
+        options.ServerInfo = new Implementation { Name = "aorg", Title = "aorg organizations", Version = AutoOrgServerOptions.ServerVersion };
+        options.ServerInstructions = Instructions(where);
+        options.ToolCollection = [];
+        options.ResourceCollection = [];
+        options.Capabilities = new ServerCapabilities { Tools = new(), Resources = new() };
 #pragma warning disable MCPEXP001 // Extension negotiation is the published way to announce MCP Apps.
         if (app is not null) options.Capabilities.Extensions = new Dictionary<string, object> { [UiExtension] = new JsonObject() };
 #pragma warning restore MCPEXP001
@@ -89,7 +93,6 @@ internal static class McpStdioServer
                     UriTemplate = app.Uri, Name = "aorg-map", Title = "Organization map", MimeType = AppMimeType, Meta = MapApp.ResourceMeta()
                 }));
         }
-        return options;
     }
 }
 

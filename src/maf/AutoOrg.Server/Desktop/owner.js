@@ -29,6 +29,13 @@ async function api(path, body) {
     headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined,
   });
   const data = await response.json().catch(() => ({}));
+  if (data.signIn) {
+    // Only a server that people sign in to says this. Come back here afterwards.
+    const to = new URL(data.signIn, location.origin);
+    if (!to.searchParams.has('next')) to.searchParams.set('next', location.pathname + location.search);
+    location.assign(to);
+    return new Promise(() => {});
+  }
   if (!response.ok) throw Object.assign(new Error(data.error ?? `Request failed (${response.status}).`), { code: data.code, status: response.status });
   return data;
 }
@@ -88,7 +95,9 @@ async function approve(request) {
   return api('complete', { ceremonyId, credential: await sign(publicKey) });
 }
 
-const manage = () => el('p', {}, el('a', { href: '/owner/connections' }, 'AI model, tools and spending limits'));
+const manage = owner => [el('p', {}, el('a', { href: '/owner/connections' }, 'AI model, tools and spending limits')),
+  owner.signedInAs ? el('p', { class: 'muted' }, `Signed in as ${owner.signedInAs}. `, el('a', { href: '/owner/history' }, 'What happened here'), ' · ',
+    el('a', { href: '/owner/setup' }, 'Passkeys')) : null];
 const back = () => el('p', {}, el('a', { href: '/owner/approvals' }, 'See everything waiting for you'));
 const words = name => name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/_/g, ' ');
 const sentence = name => { const text = words(name).toLowerCase(); return text[0].toUpperCase() + text.slice(1); };
@@ -109,30 +118,53 @@ function needsSetup() {
     el('p', {}, 'Your AI app can build and run organizations, but it can’t approve anything for you. Approvals use your fingerprint, face or computer PIN.'),
     el('p', { class: 'muted' }, 'You do this once. A setup page opens in your browser.'),
     el('div', { class: 'actions' }, action('Set up passkey', async () => {
-      const { ok, error } = await api('setup/start', {});
+      const { ok, error, url } = await api('setup/start', {});
       if (!ok) throw new Error(error);
+      if (url) return location.assign(url);
       show('Finish in the setup page', el('p', {}, 'When you’re done there, come back and reload this page.'),
         el('div', { class: 'actions' }, action('Reload', () => location.reload(), 'primary')));
     }, 'primary')));
 }
 
-function setup() {
+async function setup() {
   const code = location.hash.slice(1);
   history.replaceState(null, '', location.pathname);
+  // Without a code this is a server people sign in to, where one passkey can let in another.
+  const owner = code ? {} : (await api('items')).owner;
+  const create = async () => {
+    const { publicKey } = await api('setup/options', { code });
+    await api('setup/complete', { code, credential: await createPasskey(publicKey) });
+    show('Passkey ready', el('p', {}, 'You can close this page and go back to the approval.'), owner.signedInAs ? back() : null);
+  };
+  if (owner.enrolled) {
+    const change = kind => async () => { await approve({ action: { method: 'POST', path: '/owner/api/setup/change', body: { kind } } }); await create(); };
+    return show('Your approval passkeys', el('p', {}, 'Your current passkey has to agree to a new one. Lost it? Ask whoever runs this server to reset it.'),
+      el('div', { class: 'actions' }, action('Add a passkey', change('add'), 'primary'), action('Replace all with a new one', change('replace')),
+        action('Sign out', async () => { await fetch('/owner/logout', { method: 'POST' }); location.assign('/owner/approvals'); })), back());
+  }
   show('Set up your approval passkey',
     el('p', {}, 'This lets you, and only you, approve what your AI app’s organizations do.'),
-    el('div', { class: 'actions' }, action('Create passkey', async () => {
-      const { publicKey } = await api('setup/options', { code });
-      await api('setup/complete', { code, credential: await createPasskey(publicKey) });
-      show('Passkey ready', el('p', {}, 'You can close this page and go back to the approval.'));
-    }, 'primary')));
+    el('div', { class: 'actions' }, action('Create passkey', create, 'primary')));
+}
+
+const happened = {
+  signed_in: 'Signed in', approved: 'Approved', carried_out: 'Carried out', declined: 'Declined', passkey_enrolled: 'Set up a passkey', passkey_reset: 'Passkeys were reset',
+  deploy: 'Created or changed', upgrade: 'Changed', mode: 'Asked to go live or back to draft', respond: 'Answered a decision', work: 'Sent work', inspect: 'Looked at a tool',
+};
+
+async function past() {
+  const { entries } = await api('history');
+  show('What happened here', el('p', { class: 'muted' }, 'The newest first. Nobody can change this list.'),
+    entries.map(entry => el('div', { class: 'card' }, el('strong', {}, happened[entry.action] ?? sentence(entry.action)),
+      [entry.org, entry.what, entry.result].filter(Boolean).length ? el('p', {}, [entry.org, entry.what, entry.result].filter(Boolean).join(' · ')) : null,
+      el('span', { class: 'muted' }, `${when(entry.at)} · ${entry.name ?? ''} · ${entry.through ?? ''}`))), back());
 }
 
 async function list() {
   const { owner, proposals, tasks } = await api('items');
   if (!proposals.length && !tasks.length) {
     show('Nothing is waiting for you', el('p', { class: 'muted' }, 'When an organization needs your decision, it appears here.'),
-      owner.enrolled ? null : el('p', {}, 'You haven’t set up a passkey yet. You’ll be asked to when you first approve something.'), manage());
+      owner.enrolled ? null : el('p', {}, 'You haven’t set up a passkey yet. You’ll be asked to when you first approve something.'), manage(owner));
     return;
   }
   show('Waiting for you',
@@ -141,13 +173,14 @@ async function list() {
       el('span', { class: 'muted' }, `${words(task.orgName)}${task.draft ? ' (draft)' : ''} · asks ${words(task.roleName)} · ${when(task.requestedAt)}`))),
     proposals.length ? el('h2', {}, 'Changes your AI app wants to make') : null,
     proposals.map(item => el('a', { class: 'card', href: item.url }, el('strong', {}, item.title),
-      el('span', { class: 'muted' }, when(item.createdAt)))), manage());
+      el('span', { class: 'muted' }, when(item.createdAt)))), manage(owner));
 }
 
 async function proposal(id) {
   const [item, { owner }] = await Promise.all([api(`proposals/${encodeURIComponent(id)}`), api('items')]);
   if (item.status !== 'pending') {
     const text = { applied: 'You approved this and it’s done.', declined: 'This was declined.', superseded: 'A newer request replaced this one.',
+      applying: 'You approved this and it’s being carried out.',
       stale: 'The organization changed after this was requested, so it no longer applies.', failed: 'This was approved but could not be carried out.' };
     show(item.title, el('p', {}, text[item.status] ?? item.status), back());
     return;
@@ -208,7 +241,8 @@ async function task(orgId, taskId) {
 
 const [, , page, first, second] = location.pathname.split('/').map(decodeURIComponent);
 try {
-  if (page === 'setup') setup();
+  if (page === 'setup') await setup();
+  else if (page === 'history') await past();
   else if (page === 'proposals') await proposal(first);
   else if (page === 'tasks') await task(first, second);
   else if (page === 'connections') await (await import('/owner/connections.js')).connections({ el, show, action, api, approve, when, needsSetup });

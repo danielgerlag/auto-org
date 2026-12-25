@@ -1,0 +1,10 @@
+{$AORG_DOMAIN} {
+	header Strict-Transport-Security "max-age=31536000"
+	# Caddy passes the Host header on unchanged, which the server insists on.
+	reverse_proxy aorg-1:8080 aorg-2:8080 {
+		health_uri /healthz
+		health_interval 5s
+		# Live updates are streams, and waiting for a result takes up to a minute.
+		flush_interval -1
+	}
+}

@@ -5,6 +5,7 @@ using Microsoft.Extensions.AI;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace AutoOrg.Server;
 
@@ -13,153 +14,158 @@ internal sealed class SpendLimitException(string message) : Exception(message);
 /// <summary>
 /// Limits what each organization can spend on AI models in a day. A call first reserves the most it could cost, so calls
 /// running at the same time can't pass the limit together, then settles to what it did cost. Reservations are written down
-/// before the call: after a crash they count as spent.
+/// before the call: one that is never settled, because its process stopped, counts as spent.
 /// </summary>
-internal sealed class SpendMeter(string path, TimeProvider time)
+internal sealed class SpendMeter(IHostStore store, TimeProvider time)
 {
     public const decimal DefaultDailyUsd = 2m;
     public const decimal MaxDailyUsd = 10_000m;
     public const decimal DraftPoolDailyUsd = 5m;
+    private const string Document = "spend";
     /// <summary>Not a valid organization id, so nothing else can use it.</summary>
     private const string DraftPool = "~drafts";
+    /// <summary>Longer than any model call may take.</summary>
+    private static readonly TimeSpan CallLimit = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan LookAgain = TimeSpan.FromSeconds(1);
 
-    public sealed record Spent(string Day, decimal Usd, bool Refused = false);
+    /// <param name="Usd">Everything counted so far, including calls still running.</param>
+    public sealed record Spent(string Day, decimal Usd, bool Refused = false, Dictionary<string, Hold>? Running = null)
+    {
+        [JsonIgnore]
+        public decimal Settled => Usd - (Running?.Values.Sum(h => h.Usd) ?? 0);
+    }
+    public sealed record Hold(decimal Usd, DateTimeOffset Until);
     public sealed record Limit(string Incarnation, decimal DailyUsd);
     public sealed record State(Dictionary<string, Spent> Spent, Dictionary<string, Limit> Limits);
     public sealed record Status(decimal TodayUsd, decimal DailyUsd, bool Reached, DateTimeOffset ResetsAt);
 
-    private sealed class Account(string day)
-    {
-        public string Day => day;
-        public decimal Settled;
-        public decimal Reserved;
-        public bool Refused;
-        public TaskCompletionSource Changed = NewSignal();
-    }
-
-    private readonly object _gate = new();
-    private readonly State _state = DesktopFiles.ReadJson<State>(path) ?? new([], []);
-    private readonly Dictionary<string, Account> _accounts = new(StringComparer.Ordinal);
+    private readonly string _process = Guid.NewGuid().ToString("N");
+    private TaskCompletionSource _changed = NewSignal();
 
     private static TaskCompletionSource NewSignal() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-    /// <summary>Limits belong to one deployment: a new organization under a reused id starts at the default. What was spent today carries over.</summary>
-    public decimal LimitFor(string orgId, string incarnation)
-    {
-        lock (_gate) return _state.Limits.TryGetValue(orgId, out var limit) && limit.Incarnation == incarnation ? limit.DailyUsd : DefaultDailyUsd;
-    }
+    /// <summary>Better not to start than to find out, at the first call, that the limits are gone.</summary>
+    public void RequireReadable() => Load();
 
-    public void SetLimit(string orgId, string incarnation, decimal dailyUsd)
+    private State Load() => store.Read<State>(Document) ?? new([], []);
+
+    private void Change(Func<State, bool> change) => store.Update<State>(Document, current =>
     {
-        lock (_gate)
-        {
-            _state.Limits[orgId] = new(incarnation, dailyUsd);
-            var account = Today(orgId);
-            account.Refused = false;
-            Save([(orgId, account)]);
-        }
-    }
+        var state = current ?? new([], []);
+        return change(state) ? state : null;
+    });
+
+    /// <summary>Limits belong to one deployment: a new organization under a reused id starts at the default. What was spent today carries over.</summary>
+    public decimal LimitFor(string orgId, string incarnation) => LimitIn(Load(), orgId, incarnation);
+
+    private static decimal LimitIn(State state, string orgId, string incarnation)
+        => state.Limits.TryGetValue(orgId, out var limit) && limit.Incarnation == incarnation ? limit.DailyUsd : DefaultDailyUsd;
+
+    public void SetLimit(string orgId, string incarnation, decimal dailyUsd) => Change(state =>
+    {
+        state.Limits[orgId] = new(incarnation, dailyUsd);
+        state.Spent[orgId] = Today(state, orgId) with { Refused = false };
+        return true;
+    });
 
     /// <summary>Drafts are free to create, so those the owner gave no higher limit share one more.</summary>
-    private bool IsPooled(string orgId, string incarnation, bool draft) => draft && LimitFor(orgId, incarnation) <= DefaultDailyUsd;
+    private static bool IsPooled(State state, string orgId, string incarnation, bool draft) => draft && LimitIn(state, orgId, incarnation) <= DefaultDailyUsd;
 
     public Status For(string orgId, string incarnation, bool draft = false)
     {
-        lock (_gate)
-        {
-            var account = Today(orgId);
-            var limit = LimitFor(orgId, incarnation);
-            var midnight = time.GetLocalNow().Date.AddDays(1);
-            var poolReached = IsPooled(orgId, incarnation, draft) && Today(DraftPool) is var pool && (pool.Refused || pool.Settled >= DraftPoolDailyUsd);
-            return new(account.Settled + account.Reserved, limit, account.Refused || account.Settled >= limit || poolReached,
-                new DateTimeOffset(midnight, time.LocalTimeZone.GetUtcOffset(midnight)));
-        }
+        var state = Load();
+        var account = Today(state, orgId);
+        var limit = LimitIn(state, orgId, incarnation);
+        var midnight = time.GetLocalNow().Date.AddDays(1);
+        var poolReached = IsPooled(state, orgId, incarnation, draft) && Today(state, DraftPool) is var pool && (pool.Refused || pool.Settled >= DraftPoolDailyUsd);
+        return new(account.Usd, limit, account.Refused || account.Settled >= limit || poolReached,
+            new DateTimeOffset(midnight, time.LocalTimeZone.GetUtcOffset(midnight)));
     }
 
     public async Task<Reservation> ReserveAsync(string orgId, string incarnation, decimal usd, CancellationToken ct, bool draft = false)
     {
         while (true)
         {
-            Task changed;
-            lock (_gate)
+            var changed = Volatile.Read(ref _changed).Task;
+            string? refusal = null;
+            Reservation? made = null;
+            Change(state =>
             {
-                var limit = LimitFor(orgId, incarnation);
-                List<(string Key, Account Account, decimal Limit)> charged = [(orgId, Today(orgId), limit)];
-                if (IsPooled(orgId, incarnation, draft)) charged.Add((DraftPool, Today(DraftPool), DraftPoolDailyUsd));
+                (refusal, made) = (null, null);
+                var limit = LimitIn(state, orgId, incarnation);
+                List<(string Key, Spent Account, decimal Limit)> charged = [(orgId, Today(state, orgId), limit)];
+                if (IsPooled(state, orgId, incarnation, draft)) charged.Add((DraftPool, Today(state, DraftPool), DraftPoolDailyUsd));
                 if (charged.FirstOrDefault(c => c.Account.Settled + usd > c.Limit) is { Account: not null } over)
                 {
-                    over.Account.Refused = true;
-                    Save([(over.Key, over.Account)]);
-                    throw new SpendLimitException(
-                        $"The daily AI spending limit {(over.Key == DraftPool ? "that drafts share, " : "of ")}{Money(over.Limit)}{(over.Key == DraftPool ? "," : "")} is reached: "
+                    state.Spent[over.Key] = over.Account with { Refused = true };
+                    refusal = $"The daily AI spending limit {(over.Key == DraftPool ? "that drafts share, " : "of ")}{Money(over.Limit)}{(over.Key == DraftPool ? "," : "")} is reached: "
                         + $"{Money(over.Account.Settled)} is spent and this call could cost up to {Money(usd)}. "
-                        + $"AI calls start again tomorrow, or when the owner raises {(over.Key == DraftPool ? "this draft's own" : "the")} limit.");
+                        + $"AI calls start again tomorrow, or when the owner raises {(over.Key == DraftPool ? "this draft's own" : "the")} limit.";
+                    return true;
                 }
-                if (charged.FirstOrDefault(c => c.Account.Settled + c.Account.Reserved + usd > c.Limit) is { Account: { } busy })
-                    // Only calls still running are in the way, and they usually cost less than they reserved.
-                    changed = busy.Changed.Task;
-                else
-                {
-                    var accounts = charged.Select(c => (c.Key, c.Account)).ToList();
-                    foreach (var (_, account) in accounts) account.Reserved += usd;
-                    try { Save(accounts); }
-                    catch
+                // Only calls still running are in the way, and they usually cost less than they reserved.
+                if (charged.Any(c => c.Account.Usd + usd > c.Limit)) return false;
+                var id = Guid.NewGuid().ToString("N");
+                foreach (var (key, account, _) in charged)
+                    state.Spent[key] = account with
                     {
-                        foreach (var (_, account) in accounts) account.Reserved -= usd;
-                        throw;
-                    }
-                    return new Reservation(this, accounts, usd);
-                }
-            }
-            await changed.WaitAsync(ct).ConfigureAwait(false);
+                        Usd = account.Usd + usd, Running = new(account.Running ?? []) { [$"{_process}/{id}"] = new(usd, time.GetUtcNow() + CallLimit) }
+                    };
+                made = new Reservation(this, id, charged.Select(c => (c.Key, c.Account.Day)).ToList(), usd);
+                return true;
+            });
+            if (refusal is not null) throw new SpendLimitException(refusal);
+            if (made is not null) return made;
+            await Task.WhenAny(changed, Task.Delay(LookAgain, ct)).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
         }
     }
 
     public static string Money(decimal usd) => usd is > 0 and < 0.01m ? "less than $0.01" : string.Create(System.Globalization.CultureInfo.InvariantCulture, $"${usd:0.00}");
 
-    private Account Today(string orgId)
+    private Spent Today(State state, string orgId)
     {
         var day = time.GetLocalNow().ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
-        var known = _accounts.GetValueOrDefault(orgId);
         // Never back: travelling west must not start a day over.
-        if (known is not null && string.CompareOrdinal(known.Day, day) >= 0) return known;
-        var saved = known is null ? _state.Spent.GetValueOrDefault(orgId) : null;
-        return _accounts[orgId] = saved is not null && string.CompareOrdinal(saved.Day, day) >= 0
-            ? new Account(saved.Day) { Settled = Math.Max(0, saved.Usd), Refused = saved.Refused }
-            : new Account(day);
+        if (state.Spent.GetValueOrDefault(orgId) is not { } known || string.CompareOrdinal(known.Day, day) < 0) return new(day, 0);
+        // A call nobody will settle any more stays counted, but no longer has to be waited for.
+        return known with
+        {
+            Usd = Math.Max(0, known.Usd),
+            Running = known.Running?.Where(r => r.Value.Until > time.GetUtcNow() && !IsAbandoned(r.Key)).ToDictionary() is { Count: > 0 } running ? running : null
+        };
     }
 
-    private void Save(IEnumerable<(string Key, Account Account)> accounts)
-    {
-        foreach (var (key, account) in accounts) _state.Spent[key] = new(account.Day, account.Settled + account.Reserved, account.Refused);
-        DesktopFiles.WritePrivateJson(path, _state);
-    }
+    /// <summary>The one process that owns a private store knows that reservations from before it started are over.</summary>
+    private bool IsAbandoned(string reservation) => store is FileHostStore && !reservation.StartsWith(_process, StringComparison.Ordinal);
 
     internal sealed class Reservation
     {
         private readonly SpendMeter _meter;
-        private readonly List<(string Key, Account Account)> _accounts;
+        private readonly string _id;
+        private readonly List<(string Key, string Day)> _accounts;
         private readonly decimal _usd;
-        private bool _closed;
+        private int _closed;
 
-        internal Reservation(SpendMeter meter, object accounts, decimal usd) => (_meter, _accounts, _usd) = (meter, (List<(string, Account)>)accounts, usd);
+        internal Reservation(SpendMeter meter, string id, List<(string Key, string Day)> accounts, decimal usd) => (_meter, _id, _accounts, _usd) = (meter, id, accounts, usd);
 
         /// <summary>Replaces the reservation with the real cost. Without one, the whole reservation counts as spent.</summary>
         public void Settle(decimal? cost)
         {
-            lock (_meter._gate)
+            if (Interlocked.Exchange(ref _closed, 1) != 0) return;
+            _meter.Change(state =>
             {
-                if (_closed) return;
-                _closed = true;
-                foreach (var (_, account) in _accounts)
-                {
-                    account.Reserved -= _usd;
-                    account.Settled += Math.Max(0, cost ?? _usd);
-                    (var changed, account.Changed) = (account.Changed, NewSignal());
-                    changed.SetResult();
-                }
-                _meter.Save(_accounts.Where(a => ReferenceEquals(_meter._accounts.GetValueOrDefault(a.Key), a.Account)));
-            }
+                var changed = false;
+                foreach (var (key, day) in _accounts)
+                    if (state.Spent.GetValueOrDefault(key) is { } account && account.Day == day && account.Running?.Remove($"{_meter._process}/{_id}") == true)
+                    {
+                        state.Spent[key] = account with { Usd = account.Usd - _usd + Math.Max(0, cost ?? _usd), Running = account.Running.Count > 0 ? account.Running : null };
+                        state.Spent[key] = _meter.Today(state, key);
+                        changed = true;
+                    }
+                return changed;
+            });
+            Interlocked.Exchange(ref _meter._changed, NewSignal()).SetResult();
         }
     }
 }

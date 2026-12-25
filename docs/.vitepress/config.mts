@@ -50,6 +50,7 @@ const startPages = [
   { text: 'Installing', link: '/installing' },
   { text: 'VS Code Extension (optional)', link: '/vscode-extension' },
   { text: 'Use from Your AI App', link: '/ai-apps' },
+  { text: 'AI Apps on a Server', link: '/ai-apps-remote' },
   { text: 'Language Basics', link: '/language-tutorial' },
   { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
   { text: 'Running with aorg-server', link: '/server-tutorial' }

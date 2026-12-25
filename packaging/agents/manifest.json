@@ -52,7 +52,8 @@
     { "name": "connect_model", "description": "Show which AI model is used and where the owner connects one" },
     { "name": "connect_tool", "description": "Connect an outside MCP tool to use in an organization" },
     { "name": "pause_org", "description": "Stop an organization from taking new work, or resume it" },
-    { "name": "delete_org", "description": "Delete a draft, or ask the owner to delete a live organization" }
+    { "name": "delete_org", "description": "Delete a draft, or ask the owner to delete a live organization" },
+    { "name": "move_org", "description": "Move an organization to a server, with the owner's approval on both sides" }
   ],
   "marketplace": {
     "name": "auto-org",

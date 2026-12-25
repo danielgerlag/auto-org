@@ -13,12 +13,19 @@ internal static class DesktopApi
     private const double MaxWaitSeconds = 55;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
-    public static void Map(WebApplication app, DesktopProfile profile, Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link)
+    public static void Map(WebApplication app, DesktopProfile profile, Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link,
+        Func<OrgDeploymentRecord, string> whyStopped)
     {
         async Task<(DesktopOrg? Org, IResult? Error)> FindAsync(string orgId, CancellationToken ct)
-            => OrgIdValidator.IsValid(orgId) && await resolve(orgId, ct) is { } org
-                ? (org, null)
-                : (null, Results.Json(new { ok = false, code = "unknown_org", error = $"There is no organization '{orgId}'." }, statusCode: 404));
+        {
+            if (OrgIdValidator.IsValid(orgId))
+            {
+                if (await resolve(orgId, ct) is { } org) return (org, null);
+                if (await profile.Registry.GetAsync(orgId, ct) is { IsStopped: true } stopped)
+                    return (null, Results.Json(new { ok = false, code = stopped.Status, status = stopped.Status, orgName = stopped.OrgName, error = whyStopped(stopped) }, statusCode: 409));
+            }
+            return (null, Results.Json(new { ok = false, code = "unknown_org", error = $"There is no organization '{orgId}'." }, statusCode: 404));
+        }
 
         app.MapGet("/desktop/orgs/{orgId}", async (string orgId, CancellationToken ct) =>
         {
@@ -26,7 +33,7 @@ internal static class DesktopApi
             if (org is null) return error!;
             var record = org.Record;
             var spec = org.Engine.ActiveBundle.Spec;
-            var bindings = string.IsNullOrWhiteSpace(record.BindingsToml) ? null : DesktopProfile.ParseDeployedBindings(record.BindingsToml);
+            var bindings = string.IsNullOrWhiteSpace(record.BindingsToml) ? null : profile.ParseDeployedBindings(record.BindingsToml);
             var unconnected = ConsentSummary.Unconnected(spec, bindings);
             var waiting = org.RoleTasks is null ? [] : await org.RoleTasks.ListAsync(ct);
             return Results.Json(new
@@ -38,7 +45,7 @@ internal static class DesktopApi
                 {
                     t.Name, operations = t.Ops, irreversible = t.Effect == EffectKind.ExternalIrreversible, connected = !unconnected.Contains(t.Name)
                 }),
-                connections = await profile.Connections.DescribeAsync(record, spec, ct),
+                connections = await profile.OwnerOf(record.OrgId).Connections.DescribeAsync(record, spec, ct),
                 connectionsUrl = link(DesktopConnections.Page),
                 roles = spec.Roles.Select(r => r.Name),
                 agents = spec.Agents.Select(a => new { a.Name, a.ModelTier }),

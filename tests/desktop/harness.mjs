@@ -76,7 +76,7 @@ appendFileSync(${JSON.stringify(notified)}, JSON.stringify({ title, body, url, e
     async start() {
       const child = spawn(server, ['--profile', 'desktop', '--detached'], { env, stdio: 'ignore', detached: true });
       child.unref();
-      return until('the host', async () => (await self.alive()) && endpoint());
+      return until('the host', async () => (await self.alive()) && endpoint()).catch(error => { throw new Error(`${error.message}\n${self.log().slice(-2000)}`); });
     },
     async alive() {
       const at = endpoint();
@@ -154,7 +154,7 @@ export async function connect(on, { legacy = false } = {}) {
     async call(name, args = {}, { fails = false } = {}) {
       const result = await client.callTool({ name, arguments: args });
       const text = result.content.map(part => part.text ?? '').join('\n');
-      assert.equal(Boolean(result.isError), fails, `${name}: ${text}`);
+      if (fails !== null) assert.equal(Boolean(result.isError), fails, `${name}: ${text}`);
       return { ...result, text, data: result.structuredContent };
     },
     close: () => client.close(),
@@ -178,11 +178,13 @@ export async function owner(on) {
   } });
   return {
     page, context, cdp, authenticatorId, problems,
+    open: link => page.goto(link),
     /** First use: ask for setup, then finish in the page the host opened. */
     async enroll(link) {
+      const before = on.opened().filter(url => url.includes('/owner/setup')).length;
       await page.goto(link);
       await page.getByRole('button', { name: 'Set up passkey' }).click();
-      const setup = await until('the setup page', () => on.opened().find(url => url.includes('/owner/setup')));
+      const setup = await until('the setup page', () => on.opened().filter(url => url.includes('/owner/setup'))[before]);
       await page.goto(setup);
       await page.getByRole('button', { name: 'Create passkey' }).click();
       await page.getByRole('heading', { name: 'Passkey ready' }).waitFor();

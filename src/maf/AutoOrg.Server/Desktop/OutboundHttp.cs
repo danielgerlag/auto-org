@@ -5,32 +5,60 @@ namespace AutoOrg.Server;
 
 /// <summary>
 /// HTTP to addresses an AI app or an outside server chose. Encrypted unless it stays on this computer, no redirects, and
-/// never to the link-local addresses where clouds hand out credentials. The address is checked when connecting, so a name
-/// can't pass the check and then resolve to something else.
+/// never to the link-local addresses where clouds hand out credentials. A server that several people use only reaches the
+/// public internet: its own network belongs to whoever runs it. The address is checked when connecting, so a name can't
+/// pass the check and then resolve to something else.
 /// </summary>
-internal static class OutboundHttp
+/// <param name="publicOnly">Refuse this computer and every private network.</param>
+/// <param name="exceptions">Exact `host:port` pairs that are let through anyway, for tests.</param>
+internal sealed class OutboundHttp(bool publicOnly, IReadOnlySet<string>? exceptions = null, Func<string, CancellationToken, Task<IPAddress[]>>? resolve = null)
 {
+    public static readonly OutboundHttp ForDesktop = new(publicOnly: false);
+
     private static readonly IPAddress[] Metadata =
         [IPAddress.Parse("100.100.100.200"), IPAddress.Parse("168.63.129.16"), IPAddress.Parse("fd00:ec2::254"), IPAddress.Parse("fd20:ce::254")];
 
-    public static HttpClient Create(TimeSpan timeout, DelegatingHandler? outer = null)
+    public HttpClient Create(TimeSpan timeout, DelegatingHandler? outer = null)
     {
-        HttpMessageHandler handler = new Checked(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false, ConnectCallback = ConnectAsync });
+        HttpMessageHandler handler = new Checked(this, new SocketsHttpHandler { UseProxy = !publicOnly, AllowAutoRedirect = false, UseCookies = false, ConnectCallback = ConnectAsync });
         if (outer is not null)
         {
             outer.InnerHandler = handler;
             handler = outer;
         }
-        return new HttpClient(handler) { Timeout = timeout };
+        var client = new HttpClient(handler) { Timeout = timeout };
+        // One person's service mustn't be able to fill a memory that others share.
+        if (publicOnly) client.MaxResponseContentBufferSize = 10 * 1024 * 1024;
+        return client;
     }
 
-    public static void Check(Uri uri)
+    private bool IsException(string host, int port) => exceptions?.Contains($"{host}:{port}") == true;
+
+    public void Check(Uri uri)
     {
-        if (!uri.IsAbsoluteUri || uri.Scheme != Uri.UriSchemeHttps && !(uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback))
-            throw new InvalidOperationException($"{uri} isn't allowed: the address must start with https://. Only addresses on this computer can use http://.");
+        if (uri.IsAbsoluteUri && IsException(uri.DnsSafeHost, uri.Port)) return;
+        if (!uri.IsAbsoluteUri || uri.Scheme != Uri.UriSchemeHttps && !(uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback && !publicOnly))
+            throw new InvalidOperationException($"{uri} isn't allowed: the address must start with https://.{(publicOnly ? "" : " Only addresses on this computer can use http://.")}");
         if (uri.UserInfo.Length > 0)
             throw new InvalidOperationException("Don't put a user name or password in the address. Store it as a secret and send it as a header.");
-        if (IPAddress.TryParse(uri.DnsSafeHost, out var ip) && IsBlocked(ip)) throw Blocked(uri.Host);
+        if (IPAddress.TryParse(uri.DnsSafeHost, out var ip) && Refuses(ip)) throw Blocked(uri.Host);
+    }
+
+    private bool Refuses(IPAddress ip) => publicOnly ? !IsPublic(ip) : IsBlocked(ip);
+
+    /// <summary>Whether an address belongs to the public internet, seeing through the forms that carry an IPv4 address inside an IPv6 one.</summary>
+    internal static bool IsPublic(IPAddress ip)
+    {
+        if (ip.IsIPv4MappedToIPv6) ip = ip.MapToIPv4();
+        if (Metadata.Contains(ip)) return false;
+        var bytes = ip.GetAddressBytes();
+        if (ip.AddressFamily == AddressFamily.InterNetwork)
+            return bytes is not ([0 or 10 or 127, ..] or [100, >= 64 and < 128, ..] or [169, 254, ..] or [172, >= 16 and < 32, ..] or [192, 168, ..]
+                or [192, 0, 0 or 2, _] or [192, 88, 99, _] or [198, 18 or 19, ..] or [198, 51, 100, _] or [203, 0, 113, _] or [>= 224, ..]);
+        if (bytes is [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0, ..]) return IsPublic(new IPAddress(bytes.AsSpan(12)));
+        if (bytes is [0x20, 0x02, ..]) return IsPublic(new IPAddress(bytes.AsSpan(2, 4)));
+        // Only 2000::/3 is routed, less Teredo, ORCHID and documentation.
+        return bytes is [>= 0x20 and < 0x40, ..] and not ([0x20, 0x01, 0, ..] or [0x20, 0x01, 0x0d, 0xb8, ..] or [0x3f, 0xff, < 0x10, ..]);
     }
 
     internal static bool IsBlocked(IPAddress ip)
@@ -46,12 +74,13 @@ internal static class OutboundHttp
 
     private static InvalidOperationException Blocked(string host) => new($"{host} isn't allowed: it is an internal network address, not a service.");
 
-    private static async ValueTask<Stream> ConnectAsync(SocketsHttpConnectionContext context, CancellationToken ct)
+    private async ValueTask<Stream> ConnectAsync(SocketsHttpConnectionContext context, CancellationToken ct)
     {
         var host = context.DnsEndPoint.Host;
-        var addresses = IPAddress.TryParse(host, out var literal) ? [literal] : await Dns.GetHostAddressesAsync(host, ct).ConfigureAwait(false);
+        var addresses = IPAddress.TryParse(host, out var literal) ? [literal]
+            : await (resolve ?? Dns.GetHostAddressesAsync)(host, ct).ConfigureAwait(false);
         var plain = context.InitialRequestMessage.RequestUri?.Scheme == Uri.UriSchemeHttp;
-        if (addresses.Any(a => IsBlocked(a) || (plain && !IPAddress.IsLoopback(a)))) throw Blocked(host);
+        if (!IsException(host, context.DnsEndPoint.Port) && addresses.Any(a => Refuses(a) || (plain && !IPAddress.IsLoopback(a)))) throw Blocked(host);
         var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
         try
         {
@@ -65,11 +94,11 @@ internal static class OutboundHttp
         }
     }
 
-    private sealed class Checked(HttpMessageHandler inner) : DelegatingHandler(inner)
+    private sealed class Checked(OutboundHttp owner, HttpMessageHandler inner) : DelegatingHandler(inner)
     {
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
-            Check(request.RequestUri!);
+            owner.Check(request.RequestUri!);
             var response = await base.SendAsync(request, cancellationToken).ConfigureAwait(false);
             // A sign-in server that is briefly down is not a withdrawn permission: fail this call so it is tried again.
             if (request.Content is FormUrlEncodedContent && response.StatusCode is >= HttpStatusCode.InternalServerError or HttpStatusCode.TooManyRequests)

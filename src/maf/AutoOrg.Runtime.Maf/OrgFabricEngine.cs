@@ -387,7 +387,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         TimeProvider? timeProvider = null,
         IEnumerable<IOrgModelDriver>? modelDrivers = null,
         ProofTrustOptions? proofTrust = null,
-        IFileStore? fileStore = null)
+        IFileStore? fileStore = null,
+        IAgentThreadStore? threadStore = null)
     {
         bundle.VerifyIntegrity(proofPolicy, proofTrust);
         _bundle = bundle;
@@ -416,7 +417,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             if (embedder is not null) break;
         }
         Memory = new ScopedMemoryBroker(_spec, config.MemoryBindings, config.BaseDirectory, embedder);
-        Threads = AgentThreadStoreFactory.Create(config.ThreadBinding, config.BaseDirectory);
+        Threads = threadStore ?? AgentThreadStoreFactory.Create(config.ThreadBinding, config.BaseDirectory);
         ActorStore = actorStateStore ?? ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
         Files = fileStore ?? FileStoreFactory.Create(config.FileBinding, config.BaseDirectory);
         FileScope = _spec.Name;
@@ -961,6 +962,35 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         lock (_flightLog)
             _flightLog.InsertRange(0, events.TakeLast(Math.Max(0, MaxInMemoryLogEntries - _flightLog.Count)));
         foreach (var ev in events) _telemetry.Record(ev);
+    }
+
+    /// <summary>Adds events that another process of the same organization recorded. No signals are raised.</summary>
+    public void AddFlights(IReadOnlyList<FlightEvent> events)
+    {
+        ArgumentNullException.ThrowIfNull(events);
+        lock (_flightLog)
+        {
+            foreach (var ev in events)
+            {
+                // Clocks differ a little and news travels late: keep the log in time order.
+                var at = _flightLog.Count;
+                while (at > 0 && _flightLog[at - 1].Timestamp > ev.Timestamp) at--;
+                _flightLog.Insert(at, ev);
+            }
+            if (_flightLog.Count > MaxInMemoryLogEntries) _flightLog.RemoveRange(0, _flightLog.Count - MaxInMemoryLogEntries);
+        }
+        foreach (var ev in events) _telemetry.Record(ev);
+    }
+
+    /// <summary>
+    /// Reads every actor's state from a store that other processes also write to, for a caller about to show it. Turns read
+    /// their own state under a lock and don't depend on this.
+    /// </summary>
+    public async Task RefreshActorStatesAsync(CancellationToken ct = default)
+    {
+        if (!ActorStore.IsDistributed) return;
+        foreach (var entry in await ActorStore.LoadAllAsync(_actors, ct).ConfigureAwait(false))
+            if (_actorStates.TryGetValue(entry.ActorName, out var byKey)) byKey[entry.Key] = entry.State;
     }
 
     private void RecordFlight(string corrId, string principal, string kind, string detail, long ms = 0, int inTok = 0, int outTok = 0, double? costUsd = null)

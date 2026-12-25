@@ -15,20 +15,15 @@ internal sealed partial class SecretVault
 
     public sealed record Entry(string Name, DateTimeOffset UpdatedAt);
 
-    private readonly object _gate = new();
-    private readonly ISecretStore _store;
-    private readonly string _index;
-    private readonly SecretRedactor _redactor;
-    private readonly Dictionary<string, Entry> _entries;
-    private readonly Dictionary<string, string> _values = new(StringComparer.Ordinal);
+    private const string Index = "secrets";
 
-    public SecretVault(ISecretStore store, string directory, SecretRedactor redactor)
-    {
-        _store = store;
-        _index = Path.Combine(directory, "secrets.json");
-        _redactor = redactor;
-        _entries = (DesktopFiles.ReadJson<List<Entry>>(_index) ?? []).ToDictionary(e => e.Name, StringComparer.Ordinal);
-    }
+    private readonly Lock _gate = new();
+    private readonly ISecretStore _store;
+    private readonly IHostStore _host;
+    private readonly SecretRedactor _redactor;
+    private readonly Dictionary<string, (DateTimeOffset UpdatedAt, string Value)> _values = new(StringComparer.Ordinal);
+
+    public SecretVault(ISecretStore store, IHostStore host, SecretRedactor redactor) => (_store, _host, _redactor) = (store, host, redactor);
 
     public ISecretStore Store => _store;
 
@@ -45,25 +40,27 @@ internal sealed partial class SecretVault
         if (value.Any(c => c is '\0')) throw new ArgumentException("That secret contains a character that can't be stored.");
     }
 
-    /// <summary>The secrets the owner stored by name.</summary>
-    public IReadOnlyList<Entry> List()
-    {
-        lock (_gate) return _entries.Values.Where(e => !e.Name.Contains('.')).OrderBy(e => e.Name, StringComparer.Ordinal).ToList();
-    }
+    private List<Entry> Entries() => _host.Read<List<Entry>>(Index) ?? [];
 
-    public DateTimeOffset? UpdatedAt(string name)
-    {
-        lock (_gate) return _entries.GetValueOrDefault(name)?.UpdatedAt;
-    }
+    /// <summary>The secrets the owner stored by name.</summary>
+    public IReadOnlyList<Entry> List() => Entries().Where(e => !e.Name.Contains('.')).OrderBy(e => e.Name, StringComparer.Ordinal).ToList();
+
+    public DateTimeOffset? UpdatedAt(string name) => Entries().FirstOrDefault(e => e.Name == name)?.UpdatedAt;
+
+    /// <summary>When each of these was stored, read together.</summary>
+    public IReadOnlyDictionary<string, DateTimeOffset> UpdatedAt(IReadOnlyCollection<string> names)
+        => names.Count == 0 ? new Dictionary<string, DateTimeOffset>() : Entries().Where(e => names.Contains(e.Name)).ToDictionary(e => e.Name, e => e.UpdatedAt, StringComparer.Ordinal);
 
     public string? Find(string name)
     {
+        // Another process may have replaced it, so a value is remembered only for as long as its date stays the same.
+        if (UpdatedAt(name) is not { } updatedAt) return null;
         lock (_gate)
         {
-            if (!_entries.ContainsKey(name)) return null;
-            if ((_values.TryGetValue(name, out var known) ? known : _store.Get(name)) is not { } value) return null;
+            if ((_values.TryGetValue(name, out var known) && known.UpdatedAt == updatedAt ? known.Value : _store.Get(name)) is not { } value) return null;
             _redactor.Add(value, name);
-            return _values[name] = value;
+            _values[name] = (updatedAt, value);
+            return value;
         }
     }
 
@@ -71,31 +68,30 @@ internal sealed partial class SecretVault
     {
         lock (_gate)
         {
-            if (!_entries.ContainsKey(name) && _entries.Count >= MaxSecrets) throw new InvalidOperationException("Too many secrets are stored. Remove one first.");
+            var known = Entries();
+            if (known.All(e => e.Name != name) && known.Count >= MaxSecrets) throw new InvalidOperationException("Too many secrets are stored. Remove one first.");
             _redactor.Add(value, name);
             _store.Set(name, value);
-            _values[name] = value;
-            _entries[name] = new Entry(name, DateTimeOffset.UtcNow);
-            DesktopFiles.WritePrivateJson(_index, _entries.Values.ToList());
+            var entry = new Entry(name, DateTimeOffset.UtcNow);
+            _values[name] = (entry.UpdatedAt, value);
+            _host.Update<List<Entry>>(Index, all => [.. (all ?? []).Where(e => e.Name != name), entry]);
         }
     }
 
     /// <summary>Forgets everything, including the host's own credentials.</summary>
     public void RemoveAll()
     {
-        lock (_gate)
-            foreach (var name in _entries.Keys.ToList()) Remove(name);
+        foreach (var entry in Entries()) Remove(entry.Name);
     }
 
     public bool Remove(string name)
     {
         lock (_gate)
         {
-            if (!_entries.ContainsKey(name)) return false;
+            if (Entries().All(e => e.Name != name)) return false;
             _store.Delete(name);
             _values.Remove(name);
-            _entries.Remove(name);
-            DesktopFiles.WritePrivateJson(_index, _entries.Values.ToList());
+            _host.Update<List<Entry>>(Index, all => all?.Where(e => e.Name != name).ToList());
             return true;
         }
     }

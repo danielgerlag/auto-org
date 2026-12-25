@@ -59,6 +59,7 @@
     <PackageReference Include="Microsoft.Orleans.Persistence.Redis" Version="10.4.2" />
     <PackageReference Include="Microsoft.Orleans.Reminders.Redis" Version="10.4.2" />
     <PackageReference Include="ModelContextProtocol" Version="2.4.1" />
+    <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.4.1" />
     <PackageReference Include="Tomlyn" Version="2.11.1" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
     <PackageReference Include="Wasmtime" Version="50.0.1" />

@@ -203,6 +203,8 @@ public static class ControlPlaneHostBuilder
         var builder = WebApplication.CreateBuilder();
         ServerSecurityPolicy.ConfigureBuilder(builder, options, baseBindings?.Server);
         builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(5));
+        var hosted = desktop?.Hosted;
+        if (hosted is not null) HostedMcp.AddTo(builder.Services, hosted);
         var app = builder.Build();
         serverSecurity.ConfigureMiddleware(app, options);
         var gate = desktop is null ? null : new OwnerGate(desktop, registry, app);
@@ -225,7 +227,8 @@ public static class ControlPlaneHostBuilder
         if (options.RegistryStoreOverride is null) disposables.Add(registry);
 
         var mounted = new ConcurrentDictionary<string, MountedOrg>(StringComparer.Ordinal);
-        var stream = options.EnableUi ? new MissionStream(app, serverSecurity.AuthorizeRead, options.SseHeartbeatInterval) : null;
+        var stream = options.EnableUi ? new MissionStream(app, serverSecurity.AuthorizeRead, options.SseHeartbeatInterval,
+            hosted is null ? null : ctx => OwnerGate.CallerOf(ctx).Owner.Owns) : null;
         var mountLocks = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
         var currentIngressPod = new AsyncLocal<string>();
 
@@ -323,7 +326,7 @@ public static class ControlPlaneHostBuilder
             var policy = options.EffectiveProofPolicy;
             var bundle = OrgBundle.FromManifestJson(rec.BundleJson, policy, proofTrust);
             // Read before the bindings: a connection that changes in between causes one more mount, not a stale one.
-            var connections = desktop?.Connections.Stamp(rec, bundle.Spec);
+            var connections = desktop?.OwnerOf(rec.OrgId).Connections.Stamp(rec, bundle.Spec);
             var parsedBindings = desktop?.EffectiveBindings(rec, bundle.Spec) ?? baseBindings;
             if (desktop is null && !string.IsNullOrWhiteSpace(rec.BindingsToml))
             {
@@ -346,8 +349,9 @@ public static class ControlPlaneHostBuilder
             // [ingress] limits are host-level: every mounted org gets the server bindings' values.
             cfg = cfg with { IngressBinding = ingressBinding };
 
-            var tools = DeclarativeToolFactory.CreateFromBindings(cfg).ToList();
-            var externs = CompositeExternDispatcher.CreateFromBindings(cfg, bundle.Spec, restrictWasmToBaseDir: true);
+            var connected = desktop?.OwnerOf(rec.OrgId).Connections;
+            var tools = (hosted is not null ? HostedBindings.Tools(cfg, hosted.Outbound, connected!.Tools.Adapter) : DeclarativeToolFactory.CreateFromBindings(cfg)).ToList();
+            var externs = hosted is not null ? HostedBindings.Externs(cfg, hosted.Outbound) : CompositeExternDispatcher.CreateFromBindings(cfg, bundle.Spec, restrictWasmToBaseDir: true);
             var mockSpecSource = new EngineActiveSpecSource(bundle.Spec);
             if (rec.IsDraft || (options.MockTools && rec.ToolMode is null))
             {
@@ -362,10 +366,10 @@ public static class ControlPlaneHostBuilder
                 }
             }
 
-            if (desktop is not null)
+            if (connected is not null)
             {
-                tools = desktop.Connections.LiveTools(rec, tools, cfg);
-                externs = desktop.Connections.LiveExterns(rec, externs);
+                tools = connected.LiveTools(rec, tools, cfg);
+                externs = connected.LiveExterns(rec, externs);
             }
 
             var srvCfg = cfg.ServerBinding ?? baseBindings?.Server;
@@ -392,13 +396,13 @@ public static class ControlPlaneHostBuilder
 
             // The registry pins a conservation deployment to this program and actor store.
             var proofScope = desktop?.StateScope(rec) ?? (rec.RequiresFreshState ? rec.InboxScope : null);
-            var baseActorStore = ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
+            var baseActorStore = hosted?.Actors ?? ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
             var nsActorStore = new NamespacedActorStateStore(proofScope ?? rec.OrgId, baseActorStore);
-            var baseReminderStore = ReminderStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
+            var baseReminderStore = hosted?.Reminders ?? ReminderStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
             var nsReminderStore = new NamespacedReminderStore(proofScope ?? rec.OrgId, baseReminderStore);
 
             var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore, proofTrust: proofTrust,
-                modelDrivers: desktop?.Connections.Drivers(rec, cfg));
+                modelDrivers: connected?.Drivers(rec, cfg), threadStore: hosted is null ? null : new NamespacedThreadStore(proofScope!, hosted.Threads));
             engine.FileScope = rec.OrgId;
             var journal = desktop?.OpenJournal(rec, engine);
             if (deferredInbox is not null)
@@ -469,7 +473,7 @@ public static class ControlPlaneHostBuilder
             if (externs is IDisposable ed) m.Disposables.Add(ed);
             if (whBroker is not null) m.Disposables.Add(whBroker);
             if (journal is not null) m.Disposables.Add(journal);
-            if (baseReminderStore is IDisposable dispBaseRem) m.Disposables.Add(dispBaseRem);
+            if (hosted is null && baseReminderStore is IDisposable dispBaseRem) m.Disposables.Add(dispBaseRem);
             if (srvCfg is not null && !string.IsNullOrWhiteSpace(srvCfg.EgressWebhookUrl))
                 m.Disposables.Add(new WebhookEgressDispatcher(engine, srvCfg.EgressWebhookUrl, srvCfg.EgressHmacSecret));
             if (inbox is not null)
@@ -617,7 +621,7 @@ public static class ControlPlaneHostBuilder
         // Version-fenced sync (matches ExecuteFencedTurn + PollRegistry + ReceiveNotify in MultiOrgControlPlane.tla!)
         async Task<MountedOrg?> EnsureOrgUpToDateAsync(string orgId, CancellationToken syncCt)
         {
-            bool ConnectionsCurrent(MountedOrg m) => desktop is null || m.Connections == desktop.Connections.Stamp(m.Record, m.Engine.ActiveBundle.Spec);
+            bool ConnectionsCurrent(MountedOrg m) => desktop is null || m.Connections == desktop.OwnerOf(m.OrgId).Connections.Stamp(m.Record, m.Engine.ActiveBundle.Spec);
             var rec = await registry.GetAsync(orgId, syncCt).ConfigureAwait(false);
             if (rec is null && !mounted.ContainsKey(orgId)) return null;
             if (rec is not null && mounted.TryGetValue(orgId, out var existing) && existing.Incarnation == rec.InboxScope
@@ -632,6 +636,15 @@ public static class ControlPlaneHostBuilder
                 if (rec is null)
                 {
                     await PurgeDeletedOrgAsync(orgId).ConfigureAwait(false);
+                    return null;
+                }
+                if (rec.IsStopped)
+                {
+                    // Its state is what gets moved, so unlike after a deletion everything stays.
+                    if (!mounted.TryRemove(orgId, out var stopped)) return null;
+                    stopped.DetachStream();
+                    stream?.Publish(orgId, "deployment", new { rec.Generation, rec.Status });
+                    await stopped.DisposeAsync().ConfigureAwait(false);
                     return null;
                 }
                 // A delete and redeploy retires the old incarnation, whatever the generation numbers say.
@@ -703,6 +716,15 @@ public static class ControlPlaneHostBuilder
                 app.Logger.LogError(ex, "Could not mount org {OrgId}; will retry during reconciliation", orgId);
             }
         }
+
+        if (hosted is not null)
+        {
+            hosted.History.OnElsewhere = (orgId, ev) => stream?.Publish(orgId, "flight", new { correlationId = ev.CorrelationId, data = ev }, ev.CorrelationId);
+            hosted.History.Start(app.Lifetime.ApplicationStopping);
+        }
+
+        // Another replica may have written what a page is about to show.
+        Task CurrentAsync(MountedOrg m, CancellationToken token) => hosted is null ? Task.CompletedTask : m.Engine.RefreshActorStatesAsync(token);
 
         // A single unavailable store must not prevent other organizations from mounting.
         foreach (var rec in await registry.ListAsync(ct).ConfigureAwait(false))
@@ -789,7 +811,7 @@ public static class ControlPlaneHostBuilder
         });
 
         // ==================== HEALTH & RING ====================
-        app.MapGet("/healthz", () => Results.Json(new
+        app.MapGet("/healthz", () => hosted is not null ? Results.Json(new { ok = true }) : Results.Json(new
         {
             ok = true,
             mode = "api",
@@ -839,7 +861,7 @@ public static class ControlPlaneHostBuilder
         {
             if (!serverSecurity.AuthorizeRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            var orgs = await registry.ListAsync(reqCt);
+            var orgs = await (gate is null ? registry.ListAsync(reqCt) : OwnerGate.CallerOf(ctx).Owner.OrgsAsync(reqCt));
             return Results.Json(new
             {
                 orgs = orgs.Select(o => new
@@ -888,7 +910,7 @@ public static class ControlPlaneHostBuilder
                 var parsedBindings = baseBindings;
                 if (!string.IsNullOrWhiteSpace(bindingsToml))
                 {
-                    parsedBindings = desktop is null ? ParseDeployedBindings(bindingsToml) : DesktopProfile.ParseDeployedBindings(bindingsToml);
+                    parsedBindings = desktop?.ParseDeployedBindings(bindingsToml) ?? ParseDeployedBindings(bindingsToml);
                     ValidateApiModeBindings(parsedBindings, baseBindingsDir);
                     FoundryModelDriver.ValidateAuthentication(ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir));
                 }
@@ -997,7 +1019,7 @@ public static class ControlPlaneHostBuilder
                 var parsedBindings = baseBindings;
                 if (!string.IsNullOrWhiteSpace(bindingsToml))
                 {
-                    parsedBindings = desktop is null ? ParseDeployedBindings(bindingsToml) : DesktopProfile.ParseDeployedBindings(bindingsToml);
+                    parsedBindings = desktop?.ParseDeployedBindings(bindingsToml) ?? ParseDeployedBindings(bindingsToml);
                     ValidateApiModeBindings(parsedBindings, baseBindingsDir);
                     FoundryModelDriver.ValidateAuthentication(ToFoundryConfig(parsedBindings, nextBundle.Spec, baseBindingsDir));
                 }
@@ -1363,7 +1385,9 @@ public static class ControlPlaneHostBuilder
             if (!OrgIdValidator.IsValid(orgId))
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
-            return m is null ? Results.NotFound(new { error = $"Org '{orgId}' not found." }) : Results.Json(m.Engine.GetAllActorStates());
+            if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            await CurrentAsync(m, reqCt);
+            return Results.Json(m.Engine.GetAllActorStates());
         });
 
         app.MapGet("/v1/orgs/{orgId}/state/{actor}/keys", async (string orgId, string actor, HttpContext ctx, CancellationToken reqCt) =>
@@ -1373,7 +1397,9 @@ public static class ControlPlaneHostBuilder
             if (!OrgIdValidator.IsValid(orgId))
                 return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
             var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
-            return m is null ? Results.NotFound(new { error = $"Org '{orgId}' not found." }) : MissionHost.QueryActorKeys(ctx, m.Engine, actor);
+            if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+            await CurrentAsync(m, reqCt);
+            return MissionHost.QueryActorKeys(ctx, m.Engine, actor);
         });
 
         app.MapGet("/v1/orgs/{orgId}/state/{actor}/{key}", async (string orgId, string actor, string key, HttpContext ctx, CancellationToken reqCt) =>
@@ -1815,7 +1841,8 @@ public static class ControlPlaneHostBuilder
         if (options.EnableUi)
         {
             serverSecurity.MapUiLogin(app);
-            MissionHost.Map(app, "control", clusterMode, options.PodIp,
+            MissionHost.Map(app, "control", clusterMode, hosted is null ? options.PodIp : null,
+                hosted is not null ? ["orgs", "topology", "roleTasks", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream"] :
                 ["orgs", "topology", "ring", "health", "lifecycle", "verify", "roleTasks", "state", "stateKeys", "flights", "correlations", "telemetry", "memories", "stream", "sandboxes",
                     .. inboxEnabled ? new[] { "inbox" } : Array.Empty<string>(),
                     .. KubernetesScale.MapIfConfigured(app, serverSecurity)], serverSecurity.AuthorizeRead,
@@ -1832,6 +1859,7 @@ public static class ControlPlaneHostBuilder
                     return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
                 var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
                 if (m is null) return Results.NotFound(new { error = $"Org '{orgId}' not found." });
+                await CurrentAsync(m, reqCt);
                 var bundle = m.Engine.ActiveBundle;
                 var topology = OrgTopologyBuilder.BuildTopology(bundle.Spec, m.Config, null);
                 return Results.Json(new
@@ -1849,6 +1877,8 @@ public static class ControlPlaneHostBuilder
                     ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
                     : Results.Redirect("/ui"));
         }
+
+        if (hosted is not null) HostedMcp.Map(app);
 
         disposables.Add(new ActionDisposable(() =>
         {

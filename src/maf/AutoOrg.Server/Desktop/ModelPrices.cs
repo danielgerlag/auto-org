@@ -36,7 +36,7 @@ internal sealed class ModelPrices(Func<ModelConnection?> connection, string list
     {
         var price = Assumed;
         // An organization with its own account pays that service's prices, whatever is connected for the others.
-        var endpoint = ownProvider?.GetValueOrDefault("endpoint");
+        var endpoint = ownProvider?.GetValueOrDefault("endpoint") ?? ownProvider?.GetValueOrDefault("base_url");
         var listedThere = endpoint is null || (Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) && uri.Host == new Uri(OpenRouterProviders.DefaultEndpoint).Host);
         if (ownProvider is null && connection() is { InputUsdPer1M: { } input, OutputUsdPer1M: { } output } own && own.Uses(provider, model)) price = new(input, output);
         else if (listedThere && OpenRouterProviders.IsOpenRouter(provider) && (await ListAsync(ct).ConfigureAwait(false)).TryGetValue(model, out var listed)) price = listed;

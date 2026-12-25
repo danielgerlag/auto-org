@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -51,38 +50,37 @@ internal sealed class ModelConnections
     private const string CopilotModelDefault = "claude-haiku-5.5";
     private static readonly TimeSpan SignInLifetime = TimeSpan.FromMinutes(10);
 
-    private sealed record SignIn(string Verifier, string AgentModel, string JudgeModel, DateTimeOffset ExpiresAt, bool Approved);
+    private const string Document = "model", ProblemDocument = "model-problem";
 
-    private readonly string _path;
+    private sealed record SignIn(string Verifier, string AgentModel, string JudgeModel, bool Approved);
+    private sealed record Rejection(string Text);
+
+    private readonly IHostStore _store;
     private readonly SecretVault _secrets;
     private readonly string _origin;
     private readonly string _openRouter;
     private readonly string _copilot;
-    private readonly HttpClient _http = new(new SocketsHttpHandler { AllowAutoRedirect = false }) { Timeout = TimeSpan.FromSeconds(30) };
-    private readonly ConcurrentDictionary<string, SignIn> _signIns = new(StringComparer.Ordinal);
-    private volatile ModelConnection? _current;
-    private volatile string? _problem;
+    private readonly OutboundHttp _outbound;
+    private readonly HttpClient _http;
 
-    public ModelConnections(string directory, SecretVault secrets, string origin)
+    public ModelConnections(IHostStore store, SecretVault secrets, string origin, OutboundHttp outbound, bool testing)
     {
-        _path = Path.Combine(directory, "model.json");
+        _store = store;
         _secrets = secrets;
         _origin = origin;
+        _outbound = outbound;
+        _http = outbound.Create(TimeSpan.FromSeconds(30));
+        // Only when testing: a stray variable must not send a real key elsewhere.
+        string? TestEndpoint(string variable) => testing && Environment.GetEnvironmentVariable(variable) is { Length: > 0 } url ? url.TrimEnd('/') : null;
         _openRouter = TestEndpoint("AORG_OPENROUTER_URL") ?? new Uri(OpenRouterProviders.DefaultEndpoint).GetLeftPart(UriPartial.Authority);
         _copilot = TestEndpoint("AORG_COPILOT_URL") ?? GitHubCopilotProviders.DefaultEndpoint;
-        _current = DesktopFiles.ReadJson<ModelConnection>(_path);
-        Prices = new ModelPrices(() => _current, $"{_openRouter}/api/v1/models");
+        Prices = new ModelPrices(() => Current, $"{_openRouter}/api/v1/models");
     }
 
     public ModelPrices Prices { get; }
-    public ModelConnection? Current => _current;
+    public ModelConnection? Current => _store.Read<ModelConnection>(Document);
     /// <summary>Why the connection doesn't work any more, when the service said so.</summary>
-    public string? Problem => _problem;
-
-    /// <summary>Only with a separate data directory: a stray variable must not send a real key elsewhere.</summary>
-    private static string? TestEndpoint(string variable)
-        => !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(DesktopFiles.HomeVariable))
-            && Environment.GetEnvironmentVariable(variable) is { Length: > 0 } url ? url.TrimEnd('/') : null;
+    public string? Problem => _store.Read<Rejection>(ProblemDocument)?.Text;
 
     // ---------------------------------------------------------------- connecting
 
@@ -90,11 +88,9 @@ internal sealed class ModelConnections
     /// <param name="approved">The owner signed for changing live organizations, so finishing may reach them.</param>
     public string BeginOpenRouter(ModelConnectionRequest request, bool approved)
     {
-        foreach (var (key, old) in _signIns)
-            if (old.ExpiresAt < DateTimeOffset.UtcNow) _signIns.TryRemove(key, out _);
         var state = Random();
         var verifier = Random();
-        _signIns[state] = new(verifier, Model(request.AgentModel, AgentModelDefault), Model(request.JudgeModel, JudgeModelDefault), DateTimeOffset.UtcNow + SignInLifetime, approved);
+        _store.Keep($"model-sign-in/{state}", new SignIn(verifier, Model(request.AgentModel, AgentModelDefault), Model(request.JudgeModel, JudgeModelDefault), approved), SignInLifetime);
         var challenge = Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
         return $"{_openRouter}/auth?callback_url={Uri.EscapeDataString(_origin + CallbackPath)}&code_challenge={challenge}&code_challenge_method=S256&state={state}&key_label=aorg";
     }
@@ -103,9 +99,9 @@ internal sealed class ModelConnections
     public async Task<string> CompleteOpenRouterAsync(string? code, string? state, string? error, Func<bool, Action, Task> change, CancellationToken ct)
     {
         // One use, whatever happens next. OpenRouter doesn't send the state back when the person declines.
-        var known = !string.IsNullOrEmpty(state) && _signIns.TryRemove(state, out var signIn) ? signIn : null;
+        var known = string.IsNullOrEmpty(state) ? null : _store.Take<SignIn>($"model-sign-in/{state}");
         if (!string.IsNullOrEmpty(error)) return "declined";
-        if (known is null || known.ExpiresAt < DateTimeOffset.UtcNow) return "expired";
+        if (known is null) return "expired";
         if (string.IsNullOrEmpty(code)) return "declined";
         try
         {
@@ -131,7 +127,7 @@ internal sealed class ModelConnections
         else if (request.Provider == ApiKey)
         {
             var endpoint = string.IsNullOrWhiteSpace(request.Endpoint) ? $"{_openRouter}/api/v1" : request.Endpoint.Trim().TrimEnd('/');
-            OutboundHttp.Check(Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) ? uri : throw new ArgumentException("Give the service's full web address, starting with https://."));
+            _outbound.Check(Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) ? uri : throw new ArgumentException("Give the service's full web address, starting with https://."));
             var own = !IsOpenRouter(endpoint);
             if (own && string.IsNullOrWhiteSpace(request.AgentModel)) throw new ArgumentException("Name the model agents should use on that service.");
             if (request.InputUsdPer1M is < 0 or > 10_000 || request.OutputUsdPer1M is < 0 or > 10_000 || request.InputUsdPer1M is null != request.OutputUsdPer1M is null)
@@ -161,27 +157,30 @@ internal sealed class ModelConnections
 
     public void Disconnect()
     {
-        File.Delete(_path);
-        _current = null;
-        _problem = null;
+        _store.Delete(Document);
+        _store.Delete(ProblemDocument);
         _secrets.Remove(SecretName);
     }
 
     private void Save(ModelConnection connection, string key)
     {
         _secrets.Set(SecretName, key);
-        DesktopFiles.WritePrivateJson(_path, connection);
-        _problem = null;
-        _current = connection;
+        _store.Update<ModelConnection>(Document, _ => connection);
+        _store.Delete(ProblemDocument);
     }
 
     /// <summary>Remembers when the service rejects the connection's key, so the owner hears "connect again" instead of a stream of failures.</summary>
     public void Report(string provider, Exception? failure)
     {
-        if (_current is not { } current || !string.Equals(provider, current.Driver, StringComparison.OrdinalIgnoreCase)) return;
-        if (failure is null) _problem = null;
-        else if (Status(failure) is 401) _problem = $"{current.Label} no longer accepts the stored key. Connect it again.";
-        else if (Status(failure) is 402) _problem = $"{current.Label} says the account is out of credit.";
+        if (Current is not { } current || !string.Equals(provider, current.Driver, StringComparison.OrdinalIgnoreCase)) return;
+        var problem = Status(failure) switch
+        {
+            401 => $"{current.Label} no longer accepts the stored key. Connect it again.",
+            402 => $"{current.Label} says the account is out of credit.",
+            _ => null
+        };
+        if (problem is not null) _store.Update<Rejection>(ProblemDocument, known => known?.Text == problem ? null : new(problem));
+        else if (failure is null && Problem is not null) _store.Delete(ProblemDocument);
     }
 
     private static int? Status(Exception? ex) => ex switch
@@ -205,7 +204,7 @@ internal sealed class ModelConnections
     public OrgBindingsConfig ApplyTo(OrgBindingsConfig config, OrgSpec spec)
     {
         if (spec.Agents.Count + spec.Judges.Count == 0) return config;
-        var current = _current;
+        var current = Current;
         var key = current is null ? null : _secrets.Find(SecretName);
         var models = new Dictionary<string, ModelTierEntry>(config.ModelTiers, StringComparer.Ordinal);
         var judges = new Dictionary<string, DecisionTierEntry>(config.DecisionTiers, StringComparer.Ordinal);
@@ -243,7 +242,8 @@ internal sealed class ModelConnections
         if (spec.Agents.Count == 0 && spec.Judges.Count == 0) return null;
         var agents = spec.Agents.Where(a => !config.TryResolveModelTier(a.ModelTier, out var tier) || tier.Provider == UnconnectedModelDriver.Provider).Select(a => a.Name).ToList();
         var judges = spec.Judges.Where(j => !config.TryResolveDecisionTier(j.DecisionTier, out var tier) || tier.Provider == UnconnectedModelDriver.Provider).Select(j => j.Name).ToList();
-        if (_current is not null && agents.Count == 0 && judges.Count > 0) return JudgeMessage(string.Join(", ", judges));
+        var current = Current;
+        if (current is not null && agents.Count == 0 && judges.Count > 0) return JudgeMessage(string.Join(", ", judges));
         if (agents.Count + judges.Count > 0) return $"It uses AI ({string.Join(", ", agents.Concat(judges))}) and no AI model is connected.";
         var used = spec.Agents.Select(a => config.TryResolveModelTier(a.ModelTier, out var tier) ? tier.Provider : null)
             .Concat(spec.Judges.Select(j => config.TryResolveDecisionTier(j.DecisionTier, out var tier) ? tier.Provider : null)).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -251,14 +251,14 @@ internal sealed class ModelConnections
         foreach (var driver in OrgModelDriverRegistry.CreateAll(config).Where(d => used.Contains(d.Name)))
             try { driver.Validate(config); }
             catch (Exception ex) when (ex is OrgBindingsValidationException or InvalidOperationException) { return ex.Message; }
-        return used.Contains(_current?.Driver) ? _problem : null;
+        return used.Contains(current?.Driver) ? Problem : null;
     }
 
     public UnconnectedModelDriver Unconnected(string link) => new(
         $"No AI model is connected, so this agent can't run. The owner can connect one at {link}",
-        _current is null ? $"No AI model is connected, so this judge can't run. The owner can connect one at {link}" : JudgeMessage("This judge"));
+        Current is null ? $"No AI model is connected, so this judge can't run. The owner can connect one at {link}" : JudgeMessage("This judge"));
 
-    private string JudgeMessage(string who) => $"{who} can't run on {_current?.Label}, which doesn't support judges. Connect OpenRouter or another service with a key instead.";
+    private string JudgeMessage(string who) => $"{who} can't run on {Current?.Label}, which doesn't support judges. Connect OpenRouter or another service with a key instead.";
 
     private static string Model(string? chosen, string fallback)
     {
