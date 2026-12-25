@@ -5,18 +5,31 @@ description: Syntax highlighting, live formal verification, interactive topology
 
 # VS Code Extension
 
-The `editors/vscode-aorg` extension adds `.aorg` language intelligence, an interactive topology graph, and a visual formal debugger to Visual Studio Code. It has zero npm dependencies and communicates directly with `aorg lsp` over stdio JSON-RPC.
+The **Autonomous Organization Language (.aorg)** extension adds syntax highlighting, live verification, an interactive topology graph, and a visual debugger to Visual Studio Code.
+
+Using another editor? Go straight to [Language Basics](/language-tutorial). The CLI is all you need for the tutorial.
 
 ## Installation
 
-1. Ensure the `aorg` CLI is installed or built on your machine. The extension automatically resolves `aorg` from a local workspace build first (`src/core/AutoOrg.Cli/bin/Debug|Release/net10.0/aorg`), then `~/.local/bin/aorg`, `~/.dotnet/tools/aorg`, Homebrew, or `PATH`.
-2. Symlink the extension into your VS Code extensions directory:
+1. [Install the `aorg` CLI](/installing#aorg-cli) for live verification and language features.
+2. Open [Autonomous Organization Language (.aorg) on the Visual Studio Marketplace](https://marketplace.visualstudio.com/items?itemName=auto-org.aorg) and select **Install**. Or search for `@id:auto-org.aorg` in the VS Code **Extensions** view.
+3. Open a `.aorg` file. If VS Code can't find `aorg`, set `aorg.lsp.command` to the full path of the executable.
+
+To install the same extension from a terminal, run:
 
 ```sh
-ln -sfn "$(pwd)/editors/vscode-aorg" "$HOME/.vscode/extensions/auto-org.aorg-1.3.0"
+code --install-extension auto-org.aorg
 ```
 
-3. Run **Developer: Reload Window** (`Cmd+Shift+P` / `Ctrl+Shift+P`) in VS Code and open any `.aorg` file.
+### Install from source for development
+
+If you're developing the extension on macOS or Linux, run this from the repository root instead of installing from the Marketplace:
+
+```sh
+ln -sfn "$(pwd)/editors/vscode-aorg" "$HOME/.vscode/extensions/auto-org.aorg"
+```
+
+Run **Developer: Reload Window** from the Command Palette, then open a `.aorg` file.
 
 ## Visual Drag-and-Drop Designer and Node Inspector
 
@@ -56,7 +69,7 @@ Larger specifications with multiple domains, judges, decision tables, actors, ag
 
 ## Formatting and snippets
 
-Use **Format Document** for `.aorg` files. The editor and `aorg fmt <file>` use the same formatter. Run `aorg fmt <file> --check` in CI to detect formatting changes without rewriting the file. Declaration snippets include `actor`, `approval`, `decision`, and `verify`. See [Updating existing specs](/language#updating-existing-specs) before formatting an older file.
+Use **Format Document** for `.aorg` files. The editor and `aorg fmt <file>` use the same formatter. Run `aorg fmt <file> --check` in CI to detect formatting changes without rewriting the file. Declaration snippets include `actor`, `approval`, `decision`, and `verify`.
 
 ## In-Editor Formal Indicators
 

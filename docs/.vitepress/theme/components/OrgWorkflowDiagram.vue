@@ -20,7 +20,7 @@ const stages: StageInfo[] = [
     artifact: 'org.aorg + libs/*.aorg + aorg.lock',
     summary:
       'Declare messages, agents, deterministic actors, memory groups, human roles, policies, and invariants in one .aorg file. Import reusable tool libraries and pin remote GitHub skills into aorg.lock.',
-    color: '#38bdf8'
+    color: 'var(--vp-c-brand-1)'
   },
   {
     id: 1,
@@ -30,7 +30,7 @@ const stages: StageInfo[] = [
     artifact: 'Static taint pass + Z3 SMT proofs + BFS / TLA+ TLC check',
     summary:
       'Run static policy and taint checks, prove decision tables across continuous tunable bounds with Z3 SMT, and exhaustively model-check adversarial agents with built-in BFS or external TLA+ TLC.',
-    color: '#a78bfa'
+    color: 'var(--vp-c-accent-purple)'
   },
   {
     id: 2,
@@ -40,7 +40,7 @@ const stages: StageInfo[] = [
     artifact: '*.orgir.json (contract_sha256 + law_sha256) + I*Tool / TypedDict contracts',
     summary:
       'Compile verified law into a portable OrgBundle carrying cryptographic hashes and proof attestation, plus optional zero-logic C# (Roslyn) or Python contracts for tool adapters.',
-    color: '#34d399'
+    color: 'var(--vp-c-accent-emerald)'
   },
   {
     id: 3,
@@ -50,7 +50,7 @@ const stages: StageInfo[] = [
     artifact: 'Validated bindings (Foundry, Copilot SDK, Orleans, LangGraph, Deep Agents)',
     summary:
       'Map abstract model tiers, System-1 judges, memory backends, thread compaction, and MCP or CLI tools in environment-specific TOML without editing .aorg or re-proving invariants.',
-    color: '#fbbf24'
+    color: 'var(--aorg-amber)'
   },
   {
     id: 4,
@@ -60,7 +60,7 @@ const stages: StageInfo[] = [
     artifact: 'Two-phase outbox effects, hash-pinned human approvals, live SSE topology',
     summary:
       'Inbound events enter deterministic actors (OrgStepKernel), wake capability-jailed agents and System-1 judges, pause on hash-pinned human role gates, and flush idempotent post-commit side effects.',
-    color: '#38bdf8'
+    color: 'var(--vp-c-brand-1)'
   }
 ]
 
@@ -121,12 +121,12 @@ onBeforeUnmount(stopAutoTour)
       <svg viewBox="0 0 1080 500" width="100%" role="img" aria-label="End-to-end auto-org workflow diagram">
         <defs>
           <linearGradient id="aorgGradCyan" x1="0%" y1="0%" x2="100%" y2="0%">
-            <stop offset="0%" stop-color="#38bdf8" />
-            <stop offset="100%" stop-color="#818cf8" />
+            <stop offset="0%" stop-color="var(--vp-c-brand-1)" />
+            <stop offset="100%" stop-color="var(--vp-c-accent-indigo)" />
           </linearGradient>
           <linearGradient id="aorgGradGreen" x1="0%" y1="0%" x2="100%" y2="0%">
-            <stop offset="0%" stop-color="#34d399" />
-            <stop offset="100%" stop-color="#38bdf8" />
+            <stop offset="0%" stop-color="var(--vp-c-accent-emerald)" />
+            <stop offset="100%" stop-color="var(--vp-c-brand-1)" />
           </linearGradient>
           <filter id="aorgGlow" x="-30%" y="-30%" width="160%" height="160%">
             <feGaussianBlur stdDeviation="3.5" result="blur" />
@@ -136,16 +136,16 @@ onBeforeUnmount(stopAutoTour)
             </feMerge>
           </filter>
           <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--vp-c-brand-1)" />
           </marker>
           <marker id="arrPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa" />
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--vp-c-accent-purple)" />
           </marker>
           <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399" />
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--vp-c-accent-emerald)" />
           </marker>
           <marker id="arrAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--aorg-amber)" />
           </marker>
         </defs>
 
@@ -160,18 +160,18 @@ onBeforeUnmount(stopAutoTour)
         <path id="p45" d="M 824 96 L 854 96" class="wire" :class="{ lit: activeStage >= 4 }" marker-end="url(#arrCyan)" />
 
         <!-- Animated packets along top pipeline -->
-        <circle r="4.5" fill="#38bdf8" filter="url(#aorgGlow)">
+        <circle r="4.5" fill="var(--vp-c-brand-1)" filter="url(#aorgGlow)">
           <animateMotion dur="1.8s" repeatCount="indefinite" path="M 206 96 L 236 96" />
         </circle>
-        <circle r="4.5" fill="#a78bfa" filter="url(#aorgGlow)" opacity="0">
+        <circle r="4.5" fill="var(--vp-c-accent-purple)" filter="url(#aorgGlow)" opacity="0">
           <set attributeName="opacity" to="1" begin="0.4s" />
           <animateMotion dur="1.8s" begin="0.4s" repeatCount="indefinite" path="M 412 96 L 442 96" />
         </circle>
-        <circle r="4.5" fill="#34d399" filter="url(#aorgGlow)" opacity="0">
+        <circle r="4.5" fill="var(--vp-c-accent-emerald)" filter="url(#aorgGlow)" opacity="0">
           <set attributeName="opacity" to="1" begin="0.8s" />
           <animateMotion dur="1.8s" begin="0.8s" repeatCount="indefinite" path="M 618 96 L 648 96" />
         </circle>
-        <circle r="4.5" fill="#fbbf24" filter="url(#aorgGlow)" opacity="0">
+        <circle r="4.5" fill="var(--aorg-amber)" filter="url(#aorgGlow)" opacity="0">
           <set attributeName="opacity" to="1" begin="1.2s" />
           <animateMotion dur="1.8s" begin="1.2s" repeatCount="indefinite" path="M 824 96 L 854 96" />
         </circle>
@@ -224,10 +224,10 @@ onBeforeUnmount(stopAutoTour)
         <!-- Handoff wires down from Seal & Bind into Runtime Execution -->
         <path d="M 530 138 C 530 176, 446 174, 446 218" class="wire-down" :class="{ lit: activeStage >= 2 }" marker-end="url(#arrGreen)" />
         <path d="M 736 138 C 736 176, 645 174, 645 218" class="wire-down" :class="{ lit: activeStage >= 3 }" marker-end="url(#arrAmber)" />
-        <circle r="4" fill="#34d399" filter="url(#aorgGlow)">
+        <circle r="4" fill="var(--vp-c-accent-emerald)" filter="url(#aorgGlow)">
           <animateMotion dur="2.6s" repeatCount="indefinite" path="M 530 138 C 530 176, 446 174, 446 218" />
         </circle>
-        <circle r="4" fill="#fbbf24" filter="url(#aorgGlow)" opacity="0">
+        <circle r="4" fill="var(--aorg-amber)" filter="url(#aorgGlow)" opacity="0">
           <set attributeName="opacity" to="1" begin="0.7s" />
           <animateMotion dur="2.6s" begin="0.7s" repeatCount="indefinite" path="M 736 138 C 736 176, 645 174, 645 218" />
         </circle>
@@ -299,42 +299,42 @@ onBeforeUnmount(stopAutoTour)
         <!-- Runtime wires + live animated packets -->
         <!-- World -> Actors -->
         <path d="M 200 294 L 248 294" class="rt-wire" marker-end="url(#arrCyan)" />
-        <circle r="4.5" fill="#38bdf8" filter="url(#aorgGlow)">
+        <circle r="4.5" fill="var(--vp-c-brand-1)" filter="url(#aorgGlow)">
           <animateMotion dur="1.9s" repeatCount="indefinite" path="M 200 294 L 248 294" />
         </circle>
 
         <!-- Actors -> Agents (top) and Agents -> Actors (return) -->
         <path d="M 478 262 L 528 262" class="rt-wire" marker-end="url(#arrPurple)" />
         <path d="M 528 296 L 478 296" class="rt-wire dashed" marker-end="url(#arrGreen)" />
-        <circle r="4.2" fill="#a78bfa" filter="url(#aorgGlow)">
+        <circle r="4.2" fill="var(--vp-c-accent-purple)" filter="url(#aorgGlow)">
           <animateMotion dur="2.1s" repeatCount="indefinite" path="M 478 262 L 528 262" />
         </circle>
-        <circle r="4.2" fill="#34d399" filter="url(#aorgGlow)" opacity="0">
+        <circle r="4.2" fill="var(--vp-c-accent-emerald)" filter="url(#aorgGlow)" opacity="0">
           <set attributeName="opacity" to="1" begin="1.05s" />
           <animateMotion dur="2.1s" begin="1.05s" repeatCount="indefinite" path="M 528 296 L 478 296" />
         </circle>
 
         <!-- Agents <-> Memory -->
         <path d="M 645 338 L 645 360" class="rt-wire" marker-end="url(#arrCyan)" />
-        <circle r="3.8" fill="#38bdf8" filter="url(#aorgGlow)">
+        <circle r="3.8" fill="var(--vp-c-brand-1)" filter="url(#aorgGlow)">
           <animateMotion dur="1.7s" repeatCount="indefinite" path="M 645 338 L 645 360" />
         </circle>
 
         <!-- Actors -> Human Role (curved above agents or clean route) -->
         <path d="M 762 256 L 816 256" class="rt-wire" marker-end="url(#arrAmber)" />
-        <circle r="4.2" fill="#fbbf24" filter="url(#aorgGlow)">
+        <circle r="4.2" fill="var(--aorg-amber)" filter="url(#aorgGlow)">
           <animateMotion dur="2.3s" repeatCount="indefinite" path="M 762 256 L 816 256" />
         </circle>
 
         <!-- Actors -> Plane 3 Outbox -->
         <path d="M 363 366 C 363 458, 510 472, 790 472 C 804 472, 810 454, 816 426" class="rt-wire" marker-end="url(#arrGreen)" />
-        <circle r="4.5" fill="#34d399" filter="url(#aorgGlow)">
+        <circle r="4.5" fill="var(--vp-c-accent-emerald)" filter="url(#aorgGlow)">
           <animateMotion dur="3.4s" repeatCount="indefinite" path="M 363 366 C 363 458, 510 472, 790 472 C 804 472, 810 454, 816 426" />
         </circle>
 
         <!-- Agents -> Safe Tools (MCP/CLI) -->
         <path d="M 762 310 C 788 310, 788 378, 816 378" class="rt-wire dashed" marker-end="url(#arrPurple)" />
-        <circle r="3.8" fill="#a78bfa" filter="url(#aorgGlow)" opacity="0">
+        <circle r="3.8" fill="var(--vp-c-accent-purple)" filter="url(#aorgGlow)" opacity="0">
           <set attributeName="opacity" to="1" begin="0.5s" />
           <animateMotion dur="2.5s" begin="0.5s" repeatCount="indefinite" path="M 762 310 C 788 310, 788 378, 816 378" />
         </circle>
@@ -403,32 +403,32 @@ onBeforeUnmount(stopAutoTour)
 }
 
 .aorg-flow-pill.active {
-  background: rgba(56, 189, 248, 0.1);
+  background: rgba(var(--aorg-highlight-rgb), 0.1);
 }
 .aorg-flow-pill.pill-0.active,
 .aorg-flow-pill.pill-4.active {
-  border-color: #38bdf8;
-  color: #38bdf8;
+  border-color: var(--vp-c-brand-1);
+  color: var(--vp-c-brand-1);
 }
 .aorg-flow-pill.pill-1.active {
-  border-color: #a78bfa;
-  color: #a78bfa;
+  border-color: var(--vp-c-accent-purple);
+  color: var(--vp-c-accent-purple);
 }
 .aorg-flow-pill.pill-2.active {
-  border-color: #34d399;
-  color: #34d399;
+  border-color: var(--vp-c-accent-emerald);
+  color: var(--vp-c-accent-emerald);
 }
 .aorg-flow-pill.pill-3.active {
-  border-color: #fbbf24;
-  color: #fbbf24;
+  border-color: var(--aorg-amber);
+  color: var(--aorg-amber);
 }
 
 .aorg-flow-canvas {
   width: 100%;
   overflow-x: auto;
   border-radius: 10px;
-  background: #080d18;
-  border: 1px solid #1e293b;
+  background: var(--vp-c-bg);
+  border: 1px solid var(--vp-c-border);
   padding: 6px;
 }
 
@@ -439,20 +439,20 @@ onBeforeUnmount(stopAutoTour)
 }
 
 .band {
-  fill: rgba(15, 23, 42, 0.72);
-  stroke: #1e293b;
+  fill: var(--vp-c-bg-soft);
+  stroke: var(--vp-c-border);
   stroke-width: 1.2;
 }
 
 .runtime-band.lit {
-  stroke: rgba(56, 189, 248, 0.55);
+  stroke: rgba(var(--aorg-highlight-rgb), 0.55);
 }
 
 .band-label {
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.08em;
-  fill: #64748b;
+  fill: var(--vp-c-text-2);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
@@ -461,19 +461,19 @@ onBeforeUnmount(stopAutoTour)
 }
 
 .node-box {
-  fill: #0f172a;
+  fill: var(--vp-c-bg);
   stroke-width: 1.6;
   transition: fill 0.25s, stroke-width 0.25s, filter 0.25s;
 }
 
-.node-box.cyan { stroke: rgba(56, 189, 248, 0.55); }
+.node-box.cyan { stroke: rgba(var(--aorg-highlight-rgb), 0.55); }
 .node-box.purple { stroke: rgba(167, 139, 250, 0.55); }
 .node-box.green { stroke: rgba(52, 211, 153, 0.55); }
 .node-box.amber { stroke: rgba(251, 191, 36, 0.55); }
 .node-box.slate { stroke: rgba(148, 163, 184, 0.45); }
 
 .stage-node.active .node-box {
-  fill: #162238;
+  fill: var(--vp-c-brand-soft);
   stroke-width: 2.6;
   filter: url(#aorgGlow);
 }
@@ -484,21 +484,21 @@ onBeforeUnmount(stopAutoTour)
   letter-spacing: 0.07em;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
-.cyan-txt { fill: #38bdf8; }
-.purple-txt { fill: #a78bfa; }
-.green-txt { fill: #34d399; }
-.amber-txt { fill: #fbbf24; }
+.cyan-txt { fill: var(--vp-c-brand-1); }
+.purple-txt { fill: var(--vp-c-accent-purple); }
+.green-txt { fill: var(--vp-c-accent-emerald); }
+.amber-txt { fill: var(--aorg-amber); }
 
 .node-title {
   font-size: 14px;
   font-weight: 700;
-  fill: #f1f5f9;
+  fill: var(--vp-c-text-1);
   font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
 }
 
 .node-sub {
   font-size: 11.5px;
-  fill: #94a3b8;
+  fill: var(--vp-c-text-2);
   font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
 }
 
@@ -506,7 +506,7 @@ onBeforeUnmount(stopAutoTour)
   font-size: 9.5px;
   font-weight: 700;
   letter-spacing: 0.06em;
-  fill: #34d399;
+  fill: var(--vp-c-accent-emerald);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
@@ -534,18 +534,18 @@ onBeforeUnmount(stopAutoTour)
 .legend-title {
   font-size: 11px;
   font-weight: 700;
-  fill: #cbd5e1;
+  fill: var(--vp-c-text-2);
   font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
 }
 
 .legend-sub {
   font-size: 11px;
-  fill: #64748b;
+  fill: var(--vp-c-text-2);
   font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
 }
 
 .aorg-flow-detail {
-  border-left: 3px solid #38bdf8;
+  border-left: 3px solid var(--vp-c-brand-1);
   background: var(--vp-c-bg);
   border-radius: 8px;
   padding: 12px 14px;

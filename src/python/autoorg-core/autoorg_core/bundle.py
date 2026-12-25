@@ -2,7 +2,7 @@
 Plane 1 `OrgBundle` integrity and `ProofPolicy` verification for `autoorg-langgraph`.
 Mirrors `.NET` `AutoOrg.Core.OrgBundle.VerifyIntegrity` and `CanHotSwapFrom`:
   1. Recomputes canonical `contractSha256` directly from `bundle["ir"]` and rejects tampering.
-  2. Validates `lawSha256` format (64-char lowercase hex SHA-256).
+  2. Recomputes `lawSha256` from the canonical law IR for bundles version 1.1 and checks its format for legacy bundles.
   3. Enforces `ProofPolicy` (`unsafe_unverified`, `dev_bfs`, `strict_formal`) on `bundle["attestation"]`.
      `strict_formal` trusts only a DSSE-signed proof certificate from a trusted key that binds this exact contract,
      law, IR (`irSha256`), and bounded abstraction (`abstractionSha256`) with zero strict-formal blockers, and then
@@ -17,13 +17,14 @@ import base64
 import hashlib
 import os
 import re
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .proof import (
     TrustedProofKey,
     canonical_sha256,
     certificate_binding_errors,
     coerce_trusted_keys,
+    has_duplicate_property_results,
     min_verifier_version_from_env,
     open_envelope,
 )
@@ -108,6 +109,32 @@ def compute_contract_sha256(ir: dict[str, Any]) -> str:
     return hashlib.sha256(_build_contract_canonical(ir).encode("utf-8")).hexdigest()
 
 
+def compute_law_sha256(ir: dict[str, Any]) -> str:
+    """Compute the canonical law SHA-256 for OrgBundle 1.1, matching .NET."""
+    def excluding(item: dict[str, Any], *excluded: str) -> dict[str, Any]:
+        return {key: value for key, value in item.items() if key not in excluded}
+
+    def project(parent: dict[str, Any], field: str, select: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
+        if field in parent and parent[field] is not None:
+            if not isinstance(parent[field], list):
+                raise ValueError(f"Expected an array for '{field}'.")
+            parent[field] = [select(item) for item in parent[field]]
+
+    def role_task(task: dict[str, Any]) -> dict[str, Any]:
+        task = excluding(task, "params")
+        project(task, "responseFields", lambda f: excluding(f, "typeName", "isOptional"))
+        return task
+
+    # Keep this projection in sync with .NET OrgBundle.ComputeLawSha256.
+    law = excluding(ir, "name", "enums", "messages", "imports", "worldDecls")
+    project(law, "tools", lambda t: excluding(t, "effect", "opDecls"))
+    project(law, "externFns", lambda f: excluding(f, "params", "returnType"))
+    project(law, "roleTasks", role_task)
+    project(law, "domainDecls", lambda d: excluding(d, "sourcePath"))
+    project(law, "verifications", lambda v: excluding(v, "bounds", "externalEmits"))
+    return canonical_sha256(law)
+
+
 def _normalize_policy(policy: ProofPolicy | str) -> ProofPolicy:
     if isinstance(policy, ProofPolicy):
         return policy
@@ -182,7 +209,7 @@ def verify_bundle_integrity(
     """
     Verify Plane 1 OrgBundle integrity before execution or hot-swap:
       - `contractSha256` must match the canonical IR contract hash (LF on every platform).
-      - `lawSha256` must be a valid 64-char hex SHA-256 digest.
+      - `lawSha256` must match the canonical law IR for version 1.1. Legacy bundles are checked for format only.
       - `dev_bfs` requires an attestation with `passed=True` and tier `dev_bfs|strict_formal` (an unsigned claim).
       - `strict_formal` requires `attestation.envelope` signed by one of `trusted_keys` (PEM strings or
         `TrustedProofKey`; default `AORG_PROOF_TRUSTED_KEYS`) whose certificate binds this bundle, meets
@@ -200,6 +227,9 @@ def verify_bundle_integrity(
     ir = bundle.get("ir")
     if not isinstance(ir, dict) or not ir.get("name"):
         raise OrgBundleIntegrityError("OrgBundle is missing a valid 'ir' specification object.")
+    version = bundle.get("bundleVersion", "1.0")
+    if version not in ("1.0", "1.1"):
+        raise OrgBundleIntegrityError(f"Unsupported OrgBundle version {version!r}.")
     check_supported_verifications(ir)
 
     name = str(ir["name"])
@@ -220,6 +250,15 @@ def verify_bundle_integrity(
         raise OrgBundleIntegrityError(
             f"OrgBundle law_sha256 for '{name}' is missing or not a valid SHA-256 hex digest (got '{claimed_law}')."
         )
+    if version == "1.1":
+        try:
+            expected_law = compute_law_sha256(ir)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise OrgBundleIntegrityError(f"Malformed IR law for '{name}': {exc}") from exc
+        if claimed_law != expected_law:
+            raise OrgBundleIntegrityError(
+                f"OrgBundle law_sha256 mismatch for '{name}': expected {expected_law}, got '{claimed_law}'."
+            )
 
     if policy == ProofPolicy.UNSAFE_UNVERIFIED:
         return
@@ -286,6 +325,10 @@ def verify_bundle_integrity(
             f"OrgBundle for '{name}' has attestation tier '{tier}', which does not satisfy ProofPolicy 'dev_bfs'."
         )
     cert = att.get("certificate")
+    if isinstance(cert, dict) and has_duplicate_property_results(cert):
+        raise OrgBundleIntegrityError(
+            f"OrgBundle for '{name}' has duplicate property results; rebuild the certificate."
+        )
     if isinstance(cert, dict) and (
         str(cert.get("contractSha256") or "").lower() != claimed_contract
         or str(cert.get("lawSha256") or "").lower() != claimed_law

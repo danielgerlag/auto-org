@@ -297,16 +297,31 @@ def _check_response(subject: str, rule: dict, actor: dict, enums: dict[str, set[
 def _check_precedences(ir: dict, blocks: dict[str, dict], enums: dict[str, set[str]]) -> None:
     """Bind ordering keys as in .NET TemporalBindings.ValidatePrecedence."""
     messages = _index(ir["messages"], "precedence message")
+    tasks = _index(ir.get("roleTasks") or [], "precedence task")
     scalars = _MONITOR_SCALARS | enums.keys()
+
+    def payload_fields(name: str, subject: str) -> dict:
+        if name in messages:
+            return _index(messages[name]["fields"], f"{subject} message field")
+        if name not in tasks:
+            raise ValueError(f"{subject} requires a declared message or task, got '{name}'")
+        fields = _index([
+            {"name": "role", "typeName": "Str"},
+            {"name": "principal", "typeName": "Str"},
+            {"name": "hash", "typeName": "Hash"},
+            *tasks[name]["responseFields"],
+        ], f"{subject} task response field")
+        for actor in ir["actors"]:
+            key = actor.get("keyBy")
+            if key is not None and any(h["msgType"] == name for h in actor["handlers"]):
+                fields.setdefault(key["name"], key)
+        return fields
+
     for verify, block in blocks.items():
         for rule in block.get("precedences") or []:
             subject = f"{verify}.{rule['name']}: precedence"
-            message = messages.get(rule.get("message"))
-            prerequisite = messages.get(rule.get("prerequisite"))
-            if message is None or prerequisite is None:
-                raise ValueError(f"{subject} requires a declared message and prerequisite")
-            left = _index(message["fields"], f"{subject} message field")
-            right = _index(prerequisite["fields"], f"{subject} prerequisite field")
+            left = payload_fields(rule["message"], subject)
+            right = payload_fields(rule["prerequisite"], subject)
             matching = rule.get("matching")
             if (not isinstance(matching, list) or not matching
                     or not all(isinstance(f, str) and f.strip() for f in matching)

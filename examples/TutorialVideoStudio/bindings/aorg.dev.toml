@@ -7,6 +7,11 @@ provider = "foundry"
 deployment = "gpt-6.2-astra"
 protocol = "responses"
 
+[models.tiers."script-llm"]
+provider = "foundry"
+deployment = "gpt-6.2-astra"
+protocol = "responses"
+
 [models.tiers."director-llm"]
 provider = "foundry"
 deployment = "gpt-6.2-astra"
@@ -38,7 +43,7 @@ backend = "json_dir"
 path = "../data/threads"
 
 [tts]
-backend = "auto"
+backend = "foundry"
 endpoint = "${FOUNDRY_TTS_ENDPOINT}"
 deployment = "gpt-4o-mini-tts"
 voice = "nova"

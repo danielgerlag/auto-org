@@ -1,0 +1,85 @@
+// Reusable Auto-Org Library: Official GitHub MCP Server (`github/github-mcp-server`)
+// Import into any organization with:
+//   import "../../libs/github/github.aorg" as gh
+//
+// Security defaults:
+//   - `GitHubRead` (`readonly`) is safe on agents and actors (pre-commit repo/issue/PR/CI reads).
+//   - `GitHubMutate` (`sandboxed`) covers non-destructive collaboration (branches, commits on
+//     feature branches, issues, comments, draft/review PRs) when explicitly granted to an agent.
+//   - `GitHubIrreversible` (`irreversible`) covers merging PRs, deleting files, and triggering or
+//     cancelling CI/CD workflows; blocked on all agents by `policy GitHubControls` and gated via actor.
+//
+// Regenerate or inspect live server tools with:
+//   aorg mcp import --url https://api.githubcopilot.com/mcp/ --header "Authorization: Bearer $GITHUB_TOKEN" --name GitHub
+
+lib GitHub version "1.0.0"
+
+readonly tool GitHubRead {
+  // Read a file or directory listing at `path` (optional `ref`: branch, tag, or commit SHA).
+  get_file_contents(owner: Str, repo: Str, path: Str, ref: Option<Str>) -> Str
+
+  // Search code across repositories using GitHub search syntax.
+  search_code(q: Str, perPage: Option<Int>, page: Option<Int>) -> Str
+
+  // List issues in a repository filtered by state ("open", "closed", "all") or labels.
+  list_issues(owner: Str, repo: Str, state: Option<Str>, labels: Option<List<Str>>, perPage: Option<Int>, page: Option<Int>) -> Str
+
+  // Fetch full details for a single issue.
+  get_issue(owner: Str, repo: Str, issue_number: Int) -> Str
+
+  // List pull requests in a repository.
+  list_pull_requests(owner: Str, repo: Str, state: Option<Str>, base: Option<Str>, perPage: Option<Int>, page: Option<Int>) -> Str
+
+  // Fetch metadata for a single pull request.
+  get_pull_request(owner: Str, repo: Str, pullNumber: Int) -> Str
+
+  // Fetch the unified diff for a pull request.
+  get_pull_request_diff(owner: Str, repo: Str, pullNumber: Int) -> Str
+
+  // Fetch combined commit status / check state for a pull request.
+  get_pull_request_status(owner: Str, repo: Str, pullNumber: Int) -> Str
+
+  // List GitHub Actions workflow runs for a workflow ID or filename.
+  list_workflow_runs(owner: Str, repo: Str, workflow_id: Str, status: Option<Str>, perPage: Option<Int>) -> Str
+
+  // Fetch details for a single GitHub Actions workflow run.
+  get_workflow_run(owner: Str, repo: Str, run_id: Int) -> Str
+}
+
+sandboxed tool GitHubMutate {
+  // Create a new git branch from `from_branch` (or the repository default branch).
+  create_branch(owner: Str, repo: Str, branch: Str, from_branch: Option<Str>) -> Str
+
+  // Create or update a single file on `branch` (pass existing blob `sha` when updating).
+  create_or_update_file(owner: Str, repo: Str, path: Str, content: Str, message: Str, branch: Str, sha: Option<Str>) -> Str
+
+  // Open a new issue.
+  create_issue(owner: Str, repo: Str, title: Str, body: Option<Str>, labels: Option<List<Str>>, assignees: Option<List<Str>>) -> Str
+
+  // Post a Markdown comment on an issue or pull request.
+  add_issue_comment(owner: Str, repo: Str, issue_number: Int, body: Str) -> Str
+
+  // Open a pull request from `head` into `base`.
+  create_pull_request(owner: Str, repo: Str, title: Str, head: Str, base: Str, body: Option<Str>, draft: Option<Bool>) -> Str
+
+  // Submit a pull request review (`event`: "APPROVE", "REQUEST_CHANGES", or "COMMENT").
+  create_pull_request_review(owner: Str, repo: Str, pullNumber: Int, event: Str, body: Option<Str>) -> Str
+}
+
+irreversible tool GitHubIrreversible {
+  // Merge an open pull request (`merge_method`: "merge", "squash", or "rebase").
+  merge_pull_request(owner: Str, repo: Str, pullNumber: Int, merge_method: Option<Str>, commit_title: Option<Str>, commit_message: Option<Str>) -> Str
+
+  // Delete a file from `branch`.
+  delete_file(owner: Str, repo: Str, path: Str, message: Str, branch: Str, sha: Str) -> Str
+
+  // Trigger a `workflow_dispatch` GitHub Actions workflow (`inputs` as JSON Str).
+  run_workflow(owner: Str, repo: Str, workflow_id: Str, ref: Str, inputs: Option<Str>) -> Str
+
+  // Cancel an in-progress workflow run.
+  cancel_workflow_run(owner: Str, repo: Str, run_id: Int) -> Str
+}
+
+policy GitHubControls {
+  deny agent(*) -> tool(GitHubIrreversible)
+}

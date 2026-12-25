@@ -37,7 +37,8 @@ public static class AorgCliRunner
         ["advisories"] = "aorg advisories sign <advisories.json> --sign-key <key.pem> [-o <out.json>]\n  DSSE-sign a verifier soundness advisory list (trust its key with AORG_PROOF_ADVISORY_KEYS or --advisory-key).",
         ["simulate"] = "aorg simulate <spec.aorg> [--world <Name>] [--runs N] [--seed N] [--bindings <aorg.dev.toml>] [--json]\n  Run deterministic seeded Monte Carlo world simulation against OrgStepKernel.",
         ["fetch"] = "aorg fetch <spec.aorg> [--update]\n  Resolve remote `github:` / `https:` imports and skills, pin digests in `aorg.lock`, and populate `.aorg/cache/`.",
-        ["skill"] = "aorg skill add <github:...|https://...> [--dir <org-dir>] [--name <SkillName>]\n  Fetch and pin a single remote skill into `aorg.lock` and print its `.aorg` snippet.",
+        ["skill"] = "aorg skill install [--target agents|copilot|claude|codex|all] [--global] [--dir <path>] [--only author|implement]\n  Install bundled coding-agent skills (`auto-org-author`, `auto-org-implement`) matching this CLI version.\n" +
+                    "aorg skill add <github:...|https://...> [--dir <org-dir>] [--name <SkillName>]\n  Fetch and pin a single remote skill into `aorg.lock` and print its `.aorg` snippet.",
         ["mcp"] = McpImportCommand.Usage,
         ["contracts"] = "aorg contracts <spec.aorg> --lang <csharp|python> [-o <output-file>]\n  Project Plane 2 zero-logic DTOs and typed tool/extern interfaces.",
         ["diff"] = DiffImpactCommand.Usage,
@@ -112,6 +113,8 @@ public static class AorgCliRunner
                 stdout.WriteLine(cmdHelp);
                 return 0;
             }
+
+            CliOptions.Validate(cmd, rest);
 
             int exitCode = cmd switch
             {
@@ -252,6 +255,7 @@ public static class AorgCliRunner
         w.WriteLine("      Scaffold a clean starter autonomous organization project.");
         w.WriteLine(Cmd("fetch", "<spec.aorg> [--update]"));
         w.WriteLine("      Resolve and pin remote `github:` / `https:` imports & skills in `aorg.lock`.");
+        w.WriteLine(Cmd("skill", "install [--target agents|copilot|claude|codex|all] [--global] [--dir <path>] [--only author|implement]"));
         w.WriteLine(Cmd("skill", "add <github:...|https://...> [--dir <org-dir>] [--name <SkillName>]"));
         w.WriteLine("      Fetch and pin a single remote skill into `aorg.lock`.");
         w.WriteLine(Cmd("mcp", "import (--url <url> | --cmd <cmd> | --stdio \"<cmd>\" | --bindings <toml> --tool <Name> | --mcp-json <json>) [-o <file.aorg>] [--emit-bindings <toml>]"));
@@ -346,11 +350,20 @@ public static class AorgCliRunner
         return 0;
     }
 
+    private static readonly (string Key, string DirName, string ResourceName)[] BundledCodingSkills =
+    [
+        ("author", "auto-org-author", "skills/auto-org-author/SKILL.md"),
+        ("implement", "auto-org-implement", "skills/auto-org-implement/SKILL.md"),
+    ];
+
     private static async Task<int> CmdSkillAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
     {
+        if (args.Length >= 1 && args[0].Equals("install", StringComparison.OrdinalIgnoreCase))
+            return await CmdSkillInstallAsync(args[1..], stdout, stderr, ct);
+
         if (args.Length < 2 || !args[0].Equals("add", StringComparison.OrdinalIgnoreCase))
         {
-            stderr.WriteLine("Usage: aorg skill add <github:owner/repo/path@ref|https://...> [--dir <org-dir>] [--name <SkillName>]");
+            stderr.WriteLine("Usage:\n  aorg skill install [--target agents|copilot|claude|codex|all] [--global] [--dir <path>] [--only author|implement]\n  aorg skill add <github:owner/repo/path@ref|https://...> [--dir <org-dir>] [--name <SkillName>]");
             return 1;
         }
         var uri = args[1];
@@ -372,6 +385,74 @@ public static class AorgCliRunner
         stdout.WriteLine($"  skill {skillName} {{");
         stdout.WriteLine($"    source: \"{uri}\"");
         stdout.WriteLine("  }");
+        return 0;
+    }
+
+    private static async Task<int> CmdSkillInstallAsync(string[] args, TextWriter stdout, TextWriter stderr, CancellationToken ct)
+    {
+        var target = (GetOption(args, "--target") ?? "agents").Trim().ToLowerInvariant();
+        if (target is not ("agents" or "copilot" or "claude" or "codex" or "all"))
+        {
+            stderr.WriteLine($"Unknown --target '{target}'. Expected 'agents', 'copilot', 'claude', 'codex', or 'all'.");
+            return 1;
+        }
+
+        var only = GetOption(args, "--only")?.Trim().ToLowerInvariant();
+        if (only is not null && only is not ("author" or "implement"))
+        {
+            stderr.WriteLine($"Unknown --only '{only}'. Expected 'author' or 'implement'.");
+            return 1;
+        }
+
+        bool isGlobal = args.Contains("--global");
+        var customDir = GetOption(args, "--dir");
+        if (isGlobal && customDir is not null)
+        {
+            stderr.WriteLine("Cannot combine --global with --dir.");
+            return 1;
+        }
+
+        var baseDir = isGlobal
+            ? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+            : Path.GetFullPath(customDir ?? Directory.GetCurrentDirectory());
+
+        var targetRoots = new List<string>();
+        if (target is "agents" or "all")
+            targetRoots.Add(Path.Combine(baseDir, ".agents", "skills"));
+        if (target is "copilot" or "all")
+            targetRoots.Add(isGlobal
+                ? Path.Combine(baseDir, ".copilot", "skills")
+                : Path.Combine(baseDir, ".github", "skills"));
+        if (target is "claude" or "all")
+            targetRoots.Add(Path.Combine(baseDir, ".claude", "skills"));
+        if (target == "codex" || (target == "all" && isGlobal))
+            targetRoots.Add(isGlobal
+                ? Path.Combine(baseDir, ".codex", "skills")
+                : Path.Combine(baseDir, ".agents", "skills"));
+
+        var uniqueRoots = targetRoots.Distinct(StringComparer.Ordinal).ToList();
+        var selectedSkills = only is null
+            ? BundledCodingSkills
+            : BundledCodingSkills.Where(s => s.Key == only).ToArray();
+
+        var asm = typeof(AorgCliRunner).Assembly;
+        foreach (var root in uniqueRoots)
+        {
+            foreach (var (_, dirName, resourceName) in selectedSkills)
+            {
+                await using var stream = asm.GetManifestResourceStream(resourceName)
+                    ?? throw new InvalidOperationException($"Embedded skill resource '{resourceName}' is missing from AutoOrg.Cli.");
+                using var reader = new StreamReader(stream, System.Text.Encoding.UTF8);
+                var content = await reader.ReadToEndAsync(ct);
+
+                var destDir = Path.Combine(root, dirName);
+                Directory.CreateDirectory(destDir);
+                var destPath = Path.Combine(destDir, "SKILL.md");
+                await File.WriteAllTextAsync(destPath, content, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false), ct);
+                stdout.WriteLine($"Installed {dirName} -> {destPath}");
+            }
+        }
+
         return 0;
     }
 
@@ -1048,7 +1129,12 @@ public static class AorgCliRunner
         if (args.Length < 2) { stderr.WriteLine("Usage: aorg diff <old.aorg> <new.aorg> [--impact]"); return 1; }
         bool impact = args.Contains("--impact");
         var failOn = GetOption(args, "--fail-on");
-        if (impact && args.Contains("--fail-on") && failOn is not ("confirmed" or "review"))
+        if (failOn is not null && !impact)
+        {
+            stderr.WriteLine("--fail-on requires --impact.");
+            return 1;
+        }
+        if (failOn is not (null or "confirmed" or "review"))
         {
             stderr.WriteLine("--fail-on must be `confirmed` or `review`.");
             return 1;
@@ -1214,85 +1300,57 @@ public static class AorgCliRunner
         return 0;
     }
 
-    private sealed record ReplayTraceEntry(
-        string EnvelopeId,
-        string CorrelationId,
-        string Sender,
-        string Target,
-        string MsgType,
-        Dictionary<string, object?> Payload,
-        List<object?>? EffectResults = null);
-
     private static async Task<int> CmdReplayAsync(string[] args, TextWriter stdout, TextWriter stderr)
     {
         if (args.Length == 1 || (args.Length > 0 && args[0].EndsWith(CounterexampleScenario.FileSuffix, StringComparison.OrdinalIgnoreCase)))
             return await CmdReplayCounterexampleAsync(args[0], stdout);
         if (args.Length < 2) { stderr.WriteLine("Usage: aorg replay <bundle.orgir.json> <trace.json|trace.jsonl> | aorg replay <scenario.replay.json>"); return 1; }
         var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(args[0]), ProofPolicy.DevBfs);
-        var traceRaw = (await File.ReadAllTextAsync(args[1])).Trim();
-        var jsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
-        List<ReplayTraceEntry> entries;
-        if (traceRaw.StartsWith('['))
-        {
-            entries = JsonSerializer.Deserialize<List<ReplayTraceEntry>>(traceRaw, jsonOpts) ?? [];
-        }
-        else
-        {
-            entries = [];
-            foreach (var line in traceRaw.Split('\n'))
-            {
-                var trimmed = line.Trim();
-                if (trimmed.Length == 0) continue;
-                var item = JsonSerializer.Deserialize<ReplayTraceEntry>(trimmed, jsonOpts);
-                if (item is not null) entries.Add(item);
-            }
-        }
-
+        var entries = LearnLoopEngine.LoadTraces(args[1]);
+        var messages = bundle.Spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
         var kernel = new OrgStepKernel(bundle.Spec);
         var states = new Dictionary<string, ActorInstanceState>(StringComparer.Ordinal);
-        var queue = new Queue<ReplayTraceEntry>(entries);
+        var queue = new Queue<(OrgEnvelope Env, IReadOnlyList<object?>? Effects)>(
+            entries.Select(e => (e.RestoreEnvelope(messages), (IReadOnlyList<object?>?)e.EffectResults)));
         int idx = 0;
 
         while (queue.Count > 0)
         {
-            var entry = queue.Dequeue();
+            var (env, effects) = queue.Dequeue();
             idx++;
-            var actor = bundle.Spec.Actors.First(a => a.Name == entry.Target);
-            var normPayload = entry.Payload.ToDictionary(p => p.Key, p => UnwrapJson(p.Value), StringComparer.Ordinal);
-            var key = actor.KeyBy is not null && normPayload.TryGetValue(actor.KeyBy.Name, out var kv) ? kv?.ToString() ?? entry.CorrelationId : entry.CorrelationId;
+            var actor = bundle.Spec.Actors.First(a => a.Name == env.Target);
+            var key = actor.KeyBy is not null && env.Payload.TryGetValue(actor.KeyBy.Name, out var kv) ? kv?.ToString() ?? env.CorrelationId : env.CorrelationId;
             var skey = $"{actor.Name}::{key}";
             if (!states.TryGetValue(skey, out var st)) st = ActorInstanceState.CreateInitial(actor);
 
-            var normEnv = new OrgEnvelope(entry.EnvelopeId, entry.CorrelationId, entry.Sender, entry.Target, entry.MsgType, normPayload);
-            var session = kernel.BeginTurn(actor, key, st, normEnv);
+            var session = kernel.BeginTurn(actor, key, st, env);
             var step = session.Advance();
             int effIdx = 0;
             while (step is NeedPreCommitEffect need)
             {
-                if (entry.EffectResults is null || effIdx >= entry.EffectResults.Count)
+                if (effects is null || effIdx >= effects.Count)
                 {
-                    stderr.WriteLine($"  [{idx}] MISSING_EFFECT {skey}: recorded EffectResults required for {need.Effect.GetType().Name} (envelope={entry.EnvelopeId})");
+                    stderr.WriteLine($"  [{idx}] MISSING_EFFECT {skey}: recorded EffectResults required for {need.Effect.GetType().Name} (envelope={env.EnvelopeId})");
                     return 1;
                 }
-                step = session.Resume(need.ContinuationId, UnwrapJson(entry.EffectResults[effIdx++]));
+                step = session.Resume(need.ContinuationId, OrgValueTypes.Coerce(effects[effIdx++], null));
             }
 
             if (step is Committed c)
             {
                 states[skey] = c.NewState;
-                stdout.WriteLine($"  [{idx}] COMMIT {skey} on {entry.MsgType} -> outbox={c.Outbox.Count}");
+                stdout.WriteLine($"  [{idx}] COMMIT {skey} on {env.MsgType} -> outbox={c.Outbox.Count}");
                 foreach (var unstashed in c.UnstashedToReplay)
-                    queue.Enqueue(new ReplayTraceEntry(unstashed.EnvelopeId, unstashed.CorrelationId, unstashed.Sender, unstashed.Target, unstashed.MsgType,
-                        new Dictionary<string, object?>(unstashed.Payload, StringComparer.Ordinal)));
+                    queue.Enqueue((unstashed, null));
             }
             else if (step is Stashed s)
             {
                 states[skey] = s.UpdatedState;
-                stdout.WriteLine($"  [{idx}] STASH  {skey} deferred {entry.EnvelopeId}");
+                stdout.WriteLine($"  [{idx}] STASH  {skey} deferred {env.EnvelopeId}");
             }
             else if (step is DuplicateEnvelopeIgnored)
             {
-                stdout.WriteLine($"  [{idx}] DEDUP  {skey} ignored {entry.EnvelopeId}");
+                stdout.WriteLine($"  [{idx}] DEDUP  {skey} ignored {env.EnvelopeId}");
             }
             else if (step is ContractViolation cv)
             {
@@ -1471,6 +1529,7 @@ public static class AorgCliRunner
 
         stdout.WriteLine($"Initialized auto-org ({target}) starter project in {targetDir}");
         stdout.WriteLine($"  Next: aorg verify {Path.Combine(targetDir, "specs", "org.aorg")}");
+        stdout.WriteLine($"  Skills: aorg skill install --dir {targetDir}");
         return 0;
     }
 
@@ -1910,8 +1969,8 @@ public static class AorgCliRunner
         foreach (var (k, v) in report.CandidateTunables.OrderBy(kv => kv.Key, StringComparer.Ordinal))
         {
             var bv = report.BaselineTunables.GetValueOrDefault(k);
-            var delta = Math.Abs(v - bv) > 1e-9 ? $" (was {bv.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture)})" : " (unchanged)";
-            stdout.WriteLine($"    {k} = {v.ToString("0.####", System.Globalization.CultureInfo.InvariantCulture)}{delta}");
+            var delta = v != bv ? $" (was {bv.ToString("R", CultureInfo.InvariantCulture)})" : " (unchanged)";
+            stdout.WriteLine($"    {k} = {v.ToString("R", CultureInfo.InvariantCulture)}{delta}");
         }
         if (report.Diffs.Count > 0)
         {
@@ -2140,18 +2199,4 @@ public static class AorgCliRunner
             if (args[i] == flag) values.Add(args[++i]);
         return values;
     }
-
-    private static object? UnwrapJson(object? v) => v is JsonElement je
-        ? je.ValueKind switch
-        {
-            JsonValueKind.String => je.GetString(),
-            JsonValueKind.Number => je.TryGetInt32(out var iv) ? iv : je.TryGetInt64(out var lv) ? lv : je.GetDouble(),
-            JsonValueKind.True => true,
-            JsonValueKind.False => false,
-            JsonValueKind.Null or JsonValueKind.Undefined => null,
-            JsonValueKind.Array => je.EnumerateArray().Select(item => UnwrapJson(item)).ToList(),
-            JsonValueKind.Object => je.EnumerateObject().ToDictionary(p => p.Name, p => UnwrapJson(p.Value), StringComparer.Ordinal),
-            _ => je.GetRawText()
-        }
-        : v;
 }

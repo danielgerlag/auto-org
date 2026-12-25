@@ -2,23 +2,25 @@
 layout: home
 title: Autonomous Organization Language
 titleTemplate: auto-org
-description: The .aorg language, formal verifier, and runtime for autonomous and semi-autonomous organizations. Rules enforced by math, not prompts.
+description: Build organizations where AI agents, stateful actors, and people work together. Verify their behavior offline and follow each request in Mission Control.
 
 hero:
   name: auto-org
-  text: The language for autonomous organizations.
-  tagline: Define autonomous and semi-autonomous organizations in .aorg, prove their rules offline, and run them anywhere.
+  text: Program an autonomous organization.
+  tagline: >-
+    Build entire teams, departments, and companies that collaborate, operate autonomously, and learn from experience.
+    <strong>A declarative language and distributed runtime with built-in formal verification and simulation.</strong>
   image:
     light: /auto-org-mark-light.svg
     dark: /auto-org-mark-dark.svg
     alt: auto-org Cobalt mark
   actions:
     - theme: brand
-      text: Try it in your browser
-      link: '#try-it'
-    - theme: alt
       text: Get started
       link: /overview
+    - theme: alt
+      text: See a company in action
+      link: '#company'
 ---
 
 <script setup>
@@ -27,97 +29,95 @@ import { data as refundDesk } from './playground.data'
 
 <div class="home-showcase vp-doc">
 
+## What is an autonomous organization?
+
+An autonomous organization is a team of AI agents and software components that work toward a shared goal without waiting for a person to direct every step. Each participant has a job, tools it can use, and decisions it can make.
+
+**Autonomy is a spectrum, not a switch.** In a semi-autonomous team, you choose where people step in. A software team might handle a bug report all the way through testing, then wait for a person to approve the release.
+
+<div class="home-features-grid">
+  <a class="home-feature-card" href="/github-factory-tutorial">
+    <h3>A software factory</h3>
+    <p>Triage GitHub issues, write and test patches, and open pull requests after review.</p>
+    <span class="home-feature-link">Explore the software factory →</span>
+  </a>
+  <a class="home-feature-card" href="/live-treasury-bank">
+    <h3>A finance department</h3>
+    <p>Settle routine transfers automatically and bring unusual requests to a controller.</p>
+    <span class="home-feature-link">Explore the treasury desk →</span>
+  </a>
+  <a class="home-feature-card" href="/micro-saas-company">
+    <h3>An entire company</h3>
+    <p>Coordinate support, engineering, marketing, finance, and operations to launch a product.</p>
+    <span class="home-feature-link">Explore PulseMetrics →</span>
+  </a>
+</div>
+
 <div class="home-showcase-card">
-<span class="home-badge">Rules enforced by math, not prompts</span>
+<span class="home-badge">PulseMetrics · Software company demo</span>
 
-## One `.aorg` file defines the organization and proves its laws
+## Five departments, one product launch {#company}
 
-Declare who can talk to whom, which tools agents cannot touch, and where humans must sign off. `aorg verify` treats every agent as adversarial and checks the invariants offline in milliseconds.
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="/demos/whole-company.png" />
+  <img src="/demos/whole-company.gif" width="960" height="540" alt="PulseMetrics activity replay showing messages between agents, actors, people, and tools across Support, Engineering, Growth Marketing, Finance, and Operations." style="width: 100%; height: auto; border-radius: 10px;" />
+</picture>
 
-<div class="home-split">
-<div>
-<div class="home-split-label">1. Law · desk.aorg</div>
+Follow a feature request from **Support Desk** to Engineering's **Release Gate**. Once the feature ships, Marketing proposes a campaign, Finance checks the budget, and Operations tracks whether the ads pay off.
 
-```aorg
-policy FinancialControls {
-  deny agent(*) -> tool(PaymentApi)
-}
+Play the customer or the tech lead. The demo uses seven local services and scripted AI replies, so you don't need an API key.
 
-decision RefundTier(usd: Int) -> Str first {
-  usd <= 100 => "AutoPay"
-  else       => "NeedsManager"
-}
-
-verify SupportGuarantees {
-  effect PaymentApi.issue_refund from RefundGateActor {
-    invariant RefundRequiresApproval:
-      amount_usd > 100 implies approved_by(Manager)
-    at_most_once OneRefundPerTicket by ticket_id
-  }
-}
-```
+[Run PulseMetrics](/micro-saas-company) · [Read company.live.aorg](https://github.com/danielgerlag/auto-org/blob/main/examples/MicroSaaSCompany/company.live.aorg)
 </div>
-<div>
-<div class="home-split-label">2. Offline proof · aorg verify desk.aorg</div>
 
-```aorg-output
-[PARSE]  SimpleSupportDesk v0.1.0 | law=9f4a21c8e301
-[STATIC] PASS (0 warning(s))
-[SMT]    RefundTier.UniversalCompleteness: PROVED
-[MODEL]  SupportGuarantees: PASS (states=412, 18ms)
-  [PROPERTY] RefundRequiresApproval: PROVED
-  [PROPERTY] OneRefundPerTicket:     PROVED
-[OK]     Verification completed.
-```
+<div class="home-features-grid">
+  <a class="home-feature-card" href="/core-concepts">
+    <h3>Decide who does what</h3>
+    <p>See how an agent prepares a patch, an actor tracks each build, and a tech lead reviews it.</p>
+    <span class="home-feature-link">Core concepts →</span>
+  </a>
+  <a class="home-feature-card" href="/language-tutorial">
+    <h3>Build a support desk</h3>
+    <p>Write your first .aorg file. Send two tickets and see why only one needs your approval.</p>
+    <span class="home-feature-link">Language Basics →</span>
+  </a>
+  <a class="home-feature-card" href="/observability">
+    <h3>Trace a request</h3>
+    <p>Inspect each message and tool call. Replay the request to see what a different rule would change.</p>
+    <span class="home-feature-link">Mission Control →</span>
+  </a>
 </div>
-</div>
+
+<div class="home-showcase-card">
+<span class="home-badge">From source to production</span>
+
+## One organization, three ways to run it
+
+Run the same compiled bundle with `aorg-server` or embed it in a .NET or Python app. Select a stage to see the commands and files it uses.
+
+<OrgWorkflowDiagram />
 </div>
 
 <div class="home-showcase-card">
 <span class="home-badge">Interactive playground · No install</span>
 
-## Break the approval gate. Watch the verifier catch it. {#try-it}
+## What happens if you raise the refund limit? {#try-it}
 
-Refunds over $1,000 require `FinanceLead` approval. Toggle the bug below to see `aorg verify` find the exact counterexample path before deployment.
+Finance must approve refunds over $1,000. Let the desk pay up to $10,000 automatically and see which refund the verifier catches first. The playground uses recorded `aorg verify` and `aorg replay` results.
 
 <VerificationPlayground :trace="refundDesk" source-base="https://github.com/danielgerlag/auto-org/blob/main" />
-</div>
 
-<div class="home-features-grid">
-  <a class="home-feature-card" href="/language">
-    <h3>1. Define the organization</h3>
-    <p>Model AI <code>agent</code>s, deterministic <code>actor</code> gates, human <code>role</code>s, System-1 <code>judge</code>s, pure <code>decision</code> tables, and compartmentalized <code>memory</code> in <code>.aorg</code>, or visually in the VS Code designer.</p>
-    <span class="home-feature-link">Language reference →</span>
-  </a>
-  <a class="home-feature-card" href="/verification">
-    <h3>2. Prove safety offline</h3>
-    <p>Static capability firewalls, Z3 SMT decision proofs, bounded BFS model checking, and unbounded SMT induction run offline before a single LLM token is spent.</p>
-    <span class="home-feature-link">Verification guide →</span>
-  </a>
-  <a class="home-feature-card" href="/runtimes">
-    <h3>3. Run anywhere</h3>
-    <p>Deploy the same sealed <code>OrgBundle</code> on <code>aorg-server</code> (with Mission Control), <code>.NET 10</code> MAF/Orleans, or <code>Python 3.12</code> LangGraph/Deep Agents across Foundry, Bedrock, Vertex AI, Copilot, and OpenRouter.</p>
-    <span class="home-feature-link">Runtimes & providers →</span>
-  </a>
-</div>
-
-<div class="home-showcase-card">
-<span class="home-badge">From spec to production</span>
-
-## How an organization ships
-
-Click any stage to inspect the command, artifact, and execution path.
-
-<OrgWorkflowDiagram />
+[Inspect the counterexample in the Verification Walkthrough →](/verification-walkthrough)
 </div>
 
 <div class="home-strip">
   <div class="home-strip-meta">
-    <strong>Ready to explore?</strong> Run the live <strong>PulseMetrics MicroSaaS</strong> company in GitHub Codespaces or browse the 6-level learning curve.
+    <strong>What would you build?</strong> Explore a software company, a treasury desk, or a team that learns from past work.
   </div>
   <div class="home-cta-row">
     <a class="home-cta-link" href="/micro-saas-company">MicroSaaS Live Demo →</a>
-    <a class="home-cta-link" href="/overview">Plain-English Overview →</a>
+    <a class="home-cta-link" href="/live-treasury-bank">Treasury desk →</a>
+    <a class="home-cta-link" href="/self-learning-tutorial">Self-learning team →</a>
     <a class="home-cta-link" href="/examples">All Examples →</a>
   </div>
 </div>

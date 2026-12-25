@@ -1,0 +1,28 @@
+# Starter bindings for `libs/playwright/playwright.aorg` (imported `as pw`).
+# Copy into your org's `bindings/aorg.<env>.toml`.
+#
+# Uses the official Microsoft `@playwright/cli` package with session isolation per correlation
+# (`-s={correlation_id}`). Works identically on MAF (.NET) and LangGraph (Python).
+# In chiseled `aorg-server` containers, set `sandbox_profile = "..."` so `npx` runs in a sandbox.
+
+[tools."pw.PlaywrightCli"]
+backend = "cli"
+command = "npx"
+args = ["--yes", "@playwright/cli@latest", "-s={correlation_id}"]
+# cwd = "./work"
+timeout_sec = 90
+subcommand.open = "open {url} --browser=chrome"
+subcommand.goto = "goto {url}"
+subcommand.resize = "resize {width} {height}"
+subcommand.snapshot = "snapshot"
+subcommand.click = "click {ref}"
+subcommand.fill = "fill {ref} {text}"
+subcommand.press = "press {key}"
+subcommand.highlight = "highlight {ref}"
+subcommand.scroll = "mousewheel {dx} {dy}"
+subcommand.screenshot = "screenshot --filename={filename}"
+subcommand.video_start = "video-start {filename}"
+subcommand.video_chapter = "video-chapter {title} --duration={duration_ms}"
+subcommand.video_show_actions = "video-show-actions --duration=600 --position=top-right"
+subcommand.video_stop = "video-stop"
+subcommand.close = "close"

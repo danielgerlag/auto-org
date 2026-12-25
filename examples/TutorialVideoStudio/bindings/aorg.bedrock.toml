@@ -1,0 +1,66 @@
+# Use AWS credentials and set AWS_REGION to a region supporting these inference profiles.
+[bedrock]
+region = "${AWS_REGION}"
+
+[models.tiers."writer-llm"]
+provider = "bedrock"
+deployment = "us.amazon.nova-pro-v1:0"
+protocol = "converse"
+
+# Use a separate tool-capable model for the script-writing tool sequence.
+[models.tiers."script-llm"]
+provider = "bedrock"
+deployment = "us.anthropic.claude-sonnet-4-6"
+protocol = "converse"
+
+[models.tiers."director-llm"]
+provider = "bedrock"
+deployment = "us.amazon.nova-pro-v1:0"
+protocol = "converse"
+
+[models.tiers."qa-llm"]
+provider = "bedrock"
+deployment = "us.amazon.nova-lite-v1:0"
+protocol = "converse"
+
+[judges.decision_tiers."fast-judge"]
+provider = "bedrock"
+deployment = "us.amazon.nova-lite-v1:0"
+mode = "constrained_token"
+
+[tunables]
+"ScriptGate#0" = 0.65
+
+[memories.StyleGuide]
+backend = "artifact_dir"
+path = "../data/style-guide"
+
+[memories.StudioAuditLog]
+backend = "jsonl_hash_log"
+path = "../data/studio-audit.jsonl"
+
+[threads]
+backend = "json_dir"
+path = "../data/threads"
+
+[tools."pw.PlaywrightCli"]
+backend = "cli"
+command = "npx"
+args = ["--yes", "@playwright/cli@latest", "-s={correlation_id}"]
+cwd = "../output/work"
+timeout_sec = 90
+subcommand.open = "open {url} --browser=chrome"
+subcommand.goto = "goto {url}"
+subcommand.resize = "resize {width} {height}"
+subcommand.snapshot = "snapshot"
+subcommand.click = "click {ref}"
+subcommand.fill = "fill {ref} {text}"
+subcommand.press = "press {key}"
+subcommand.highlight = "highlight {ref}"
+subcommand.scroll = "mousewheel {dx} {dy}"
+subcommand.screenshot = "screenshot --filename={filename}"
+subcommand.video_start = "video-start {filename}"
+subcommand.video_chapter = "video-chapter {title} --duration={duration_ms}"
+subcommand.video_show_actions = "video-show-actions --duration=600 --position=top-right"
+subcommand.video_stop = "video-stop"
+subcommand.close = "close"

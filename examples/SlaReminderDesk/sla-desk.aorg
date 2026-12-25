@@ -1,0 +1,82 @@
+// SlaReminderDesk: ephemeral timers vs. durable actor reminders (no LLMs).
+// - timer soft_nudge: ephemeral in-memory callback, may be lost on restart.
+// - reminder sla_breach: durable repeating callback, survives restarts.
+// - cancel timer / cancel reminder: stops pending callbacks on close or escalation cap.
+// - temporal liveness: passes with `reminder`; fails if changed to `timer`.
+
+org SlaReminderDesk version "1.0.0"
+
+enum Severity {Sev1, Sev2}
+
+msg IncidentOpened(incident_id: Id, severity: Severity)
+msg IncidentResolved(incident_id: Id, summary: Str)
+msg NudgeSent(incident_id: Id, nudge_count: Int)
+msg SlaBreached(incident_id: Id, escalation_level: Int)
+msg IncidentClosed(incident_id: Id, escalated: Bool, escalation_level: Int)
+
+role OnCallLead sla 1h timeout expire
+
+actor IncidentSlaActor[incident_id: Id] {
+  state {
+    opened = false
+    resolved = false
+    escalated = false
+    nudge_count = 0
+    escalation_level = 0
+  }
+
+  on o: IncidentOpened from Monitor {
+    require !opened && !resolved
+    opened = true
+    timer soft_nudge after 5s
+    reminder sla_breach after 15s every 10s
+  }
+
+  on timer soft_nudge {
+    require opened && !resolved
+    nudge_count = nudge_count + 1
+    emit NudgeSent(incident_id, nudge_count) -> External
+  }
+
+  on reminder sla_breach {
+    require opened && !resolved && escalation_level < 2
+    escalation_level = escalation_level + 1
+    escalated = true
+    emit SlaBreached(incident_id, escalation_level) -> External
+    if escalation_level >= 2 {
+      cancel reminder sla_breach
+      cancel timer soft_nudge
+      escalate OnCallLead reason "Incident breached SLA twice without resolution"
+    }
+  }
+
+  on r: IncidentResolved from Responder {
+    require opened && !resolved
+    resolved = true
+    cancel timer soft_nudge
+    cancel reminder sla_breach
+    emit IncidentClosed(incident_id, escalated, escalation_level) -> External
+  }
+}
+
+verify SlaGuarantees {
+  bounds {
+    Id: {"INC-1"}
+    max_mailboxes: 4
+    max_repeat_ticks: 2
+    max_world_inputs_per_key: 1
+  }
+
+  input Monitor: IncidentOpened -> IncidentSlaActor
+  input Responder: IncidentResolved -> IncidentSlaActor
+
+  for IncidentSlaActor {
+    invariant EscalationCapped: escalation_level <= 2
+    invariant EscalatedConsistent: (escalation_level > 0) == escalated
+    invariant NoEscalationBeforeOpen: escalation_level > 0 implies opened
+    invariant NoNudgeBeforeOpen: nudge_count > 0 implies opened
+  }
+
+  temporal EveryIncidentResolvesOrEscalates:
+    eventually forall i in IncidentSlaActor: i.resolved || i.escalated
+}

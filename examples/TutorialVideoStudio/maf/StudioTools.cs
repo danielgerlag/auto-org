@@ -47,20 +47,13 @@ public sealed class StudioWorkspaceManager(string repoRoot, string exampleDir)
             RedirectStandardError = true,
             UseShellExecute = false
         };
-        if (projectId is not null && VoiceOverrides.TryGetValue(projectId, out var vo))
-        {
-            if (!string.IsNullOrWhiteSpace(vo.Backend)) psi.Environment["TTS_BACKEND"] = vo.Backend;
-            if (!string.IsNullOrWhiteSpace(vo.Voice))
-            {
-                var backend = vo.Backend.Trim().ToLowerInvariant().Replace('-', '_');
-                if (backend is "" or "auto" or "foundry")
-                    psi.Environment["FOUNDRY_TTS_VOICE"] = vo.Voice;
-                else if (backend is "macos_say" or "say")
-                    psi.Environment["MACOS_SAY_VOICE"] = vo.Voice;
-            }
-        }
         psi.ArgumentList.Add(RecorderScript);
         foreach (var a in args) psi.ArgumentList.Add(a);
+        if (args[0] == "render-voiceover" && projectId is not null && VoiceOverrides.TryGetValue(projectId, out var vo))
+        {
+            if (!string.IsNullOrWhiteSpace(vo.Backend)) psi.ArgumentList.Add($"--tts-backend={vo.Backend}");
+            if (!string.IsNullOrWhiteSpace(vo.Voice)) psi.ArgumentList.Add($"--tts-voice={vo.Voice}");
+        }
         using var proc = Process.Start(psi)!;
         var outTask = proc.StandardOutput.ReadToEndAsync();
         var errTask = proc.StandardError.ReadToEndAsync();

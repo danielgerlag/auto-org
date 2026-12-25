@@ -1,9 +1,9 @@
 {
-  "bundleVersion": "1.0",
+  "bundleVersion": "1.1",
   "orgName": "GitKnowledgeDesk",
   "orgVersion": "1.0.0",
   "contractSha256": "3cae62f56c0159fda0a8eec1220e76c17d04bb96abcd2ccf2e76a6b7cf318e27",
-  "lawSha256": "0597b1bd4bcc3394a07fee4061662e04b641ffd7fae37acd75b108b0cdec9703",
+  "lawSha256": "76719aba66456b99aa38a2b613d97f8f5fb51d6f0046053ab19bf8beb316ae08",
   "attestation": {
     "tier": "strict_formal",
     "passed": true,
@@ -12,13 +12,13 @@
     "propertiesProved": [
       "NonNegativePublished"
     ],
-    "verifierVersion": "aorg-verify/0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4\u002Bbfs",
+    "verifierVersion": "aorg-verify/0.1.0-preview.12\u002Bd274a3964aac155008d22fd6f41f625e7b323925\u002Bbfs",
     "certificate": {
       "schema": "https://auto-org.dev/proof-certificate/v1",
       "orgName": "GitKnowledgeDesk",
       "orgVersion": "1.0.0",
       "contractSha256": "3cae62f56c0159fda0a8eec1220e76c17d04bb96abcd2ccf2e76a6b7cf318e27",
-      "lawSha256": "0597b1bd4bcc3394a07fee4061662e04b641ffd7fae37acd75b108b0cdec9703",
+      "lawSha256": "76719aba66456b99aa38a2b613d97f8f5fb51d6f0046053ab19bf8beb316ae08",
       "irSha256": "b687440c711ccbaaade4d1216b9be9f7d67d272fb2ee3b68f94ba8b2a3ce8742",
       "abstractionSha256": "144e1479cc08e53621ad32c8d6b4c93caa8c9f5e85e2c4b25d77d527ac5380a9",
       "tier": "strict_formal",
@@ -27,8 +27,8 @@
       "passed": true,
       "verifier": {
         "tool": "aorg-verify",
-        "version": "0.1.0-preview.5\u002B29b9fd91ee4cc78f2dc142ab00f05e373b6a21d4",
-        "assemblySha256": "d37f680bd146501121f73c4c261cc75dc2bbb3247513195f4fa89cb7bb21f8af"
+        "version": "0.1.0-preview.12\u002Bd274a3964aac155008d22fd6f41f625e7b323925",
+        "assemblySha256": "897daa3a278af5f27ba05aa86eaa3d495b5470bb25ff3c4522454c0e9e8565dc"
       },
       "bounds": [
         {
@@ -144,7 +144,7 @@
           "fuzzValidatedFragment": null
         }
       ],
-      "issuedAt": "2026-12-19T18:21:32.0270585\u002B00:00",
+      "issuedAt": "2026-12-24T21:08:25.5707133\u002B00:00",
       "runtime": {
         "suite": "https://auto-org.dev/kernel-conformance/v1",
         "kernel": "aorg-step-kernel",

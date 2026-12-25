@@ -7,7 +7,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from autoorg import AutoOrgLangGraphEngine
-from fastapi.testclient import TestClient
 import pytest
 
 
@@ -25,7 +24,48 @@ def test_testing_guide_approval_example_executes_offline(monkeypatch):
     exec(compile(code, "docs/testing.md", "exec"), {})
 
 
+def test_langgraph_guide_main_example_executes_offline(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "examples/SimpleSupportDesk/langgraph"))
+    bundle = json.loads((ROOT / "examples/SimpleSupportDesk/langgraph/desk.orgir.json").read_text())
+    bindings = tmp_path / "aorg.toml"
+    bindings.write_text("")
+    payouts = []
+
+    def fake_from_files(*, bundle_path, bindings_path, tools, role_task_handler):
+        engine = AutoOrgLangGraphEngine(
+            bundle,
+            bindings,
+            tools=tools,
+            role_task_handler=role_task_handler,
+        )
+        engine.judge_driver = SimpleNamespace(
+            evaluate=lambda *args: ({"status": "Ok", "prompt_injection": 0.01}, "safe", 0),
+        )
+        engine.agent_runner = SimpleNamespace(
+            run_agent=lambda corr, sender, agent, message, payload, **_: ([{
+                "envelope_id": f"draft-{corr}", "sender": agent["name"], "target": "RefundGateActor",
+                "msg_type": "DraftResolution",
+                "payload": {"ticket_id": corr, "reply": "Approved refund", "refund_usd": 250},
+            }], False),
+        )
+        return engine
+
+    code = python_snippet("docs/langgraph-guide.md", "SimpleSupportDeskNames")
+    scope = {
+        "__file__": str(ROOT / "examples/SimpleSupportDesk/langgraph/app.py"),
+        "payment_api_tool": lambda op, ctx, args: payouts.append((op, args)) or "OK",
+    }
+    with patch.object(AutoOrgLangGraphEngine, "from_files", side_effect=fake_from_files):
+        exec(compile(code, "docs/langgraph-guide.md", "exec"), scope)
+
+    assert payouts == [("issue_refund", {"ticket_id": "T-250", "amount_usd": 250})]
+    outputs = scope["engine"].get_external_outputs("T-250")
+    assert len(outputs) == 1
+    assert outputs[0]["msg_type"] == "TicketResolved"
+
+
 def test_fastapi_guide_owns_checkpointer_and_resumes_real_human_gate(tmp_path):
+    TestClient = pytest.importorskip("fastapi.testclient").TestClient
     pytest.importorskip("langgraph.checkpoint.sqlite", reason="Durable FastAPI fixture requires the sqlite extra")
     bundle = json.loads((ROOT / "examples/SimpleSupportDesk/langgraph/desk.orgir.json").read_text())
     bindings = tmp_path / "aorg.toml"

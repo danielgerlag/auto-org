@@ -59,6 +59,8 @@ jobs:
         uses: ./actions/verify-dashboard
         with:
           paths: examples
+          # Domain modules can reference actors supplied only by the composed root spec.
+          exclude: examples/EnterpriseOrderFlow/domains/*.aorg
           aorg-bin: dotnet run --no-build -c Release --project src/core/AutoOrg.Cli --
           dashboard-dir: verification-dashboard
           sarif-file: verification-dashboard/results.sarif

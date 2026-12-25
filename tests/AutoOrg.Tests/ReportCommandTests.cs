@@ -45,6 +45,32 @@ public sealed class ReportCommandTests
         """;
 
     [Fact]
+    public async Task Report_RecordsDuplicateActorWithoutSkippingOtherSpecs()
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-report-duplicate-");
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(dir.FullName, "a-duplicate.aorg"), PassingSpec + "\nactor Counter {}");
+            await File.WriteAllTextAsync(Path.Combine(dir.FullName, "b-good.aorg"), PassingSpec);
+            var report = Path.Combine(dir.FullName, "report.json");
+            using var stdout = new StringWriter();
+            using var stderr = new StringWriter();
+            Assert.Equal(1, await AorgCliRunner.RunAsync(["report", dir.FullName, "--json", report], stdout, stderr));
+
+            using var document = JsonDocument.Parse(await File.ReadAllTextAsync(report));
+            Assert.Collection(document.RootElement.GetProperty("specs").EnumerateArray(), duplicate =>
+            {
+                Assert.Equal("failed", duplicate.GetProperty("status").GetString());
+                var diagnostic = duplicate.GetProperty("diagnostics")[0];
+                Assert.Equal("AORG_PARSE", diagnostic.GetProperty("code").GetString());
+                Assert.Contains("Duplicate actor declaration 'Counter'", diagnostic.GetProperty("message").GetString());
+                Assert.Equal(PassingSpec.Split('\n').Length + 1, diagnostic.GetProperty("line").GetInt32());
+            }, good => Assert.Equal("strict_formal", good.GetProperty("status").GetString()));
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
+    [Fact]
     public async Task Report_GeneratesDashboardSarifSummaryAndHistory_WithExpectedFail()
     {
         var tempDir = Path.Combine(Path.GetTempPath(), $"aorg-report-test-{Guid.NewGuid():N}");

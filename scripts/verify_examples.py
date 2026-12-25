@@ -37,7 +37,7 @@ def documentation_blocks(root: Path) -> list[dict]:
     )
     blocks = []
     for name in tracked.stdout.splitlines():
-        if not (name.startswith("docs/") or Path(name).name.lower() == "readme.md"):
+        if not (name.startswith("docs/") or name.startswith("skills/") or Path(name).name.lower() == "readme.md"):
             continue
         fence = None
         for line_number, line in enumerate((root / name).read_text(encoding="utf-8").splitlines(), 1):
@@ -128,6 +128,9 @@ class Verifier:
         }
         for spec in (ROOT / name for name in tracked.stdout.splitlines()):
             relative = spec.relative_to(ROOT).as_posix()
+            # These modules are checked through the two composed Order Flow specs.
+            if relative.startswith("examples/EnterpriseOrderFlow/domains/"):
+                continue
             if relative in refined_negative_specs:
                 self.run(f"refined-counterexample:{relative}", self.cli + ["verify", str(spec), "--refine-domains"],
                          expected=refined_negative_specs[relative], code=1)
@@ -400,6 +403,9 @@ sealed class RoleTaskInbox : IRoleTaskInbox
         skills = self.work / "skills"
         skills.mkdir(exist_ok=True)
         (skills / "code-review.md").write_text("Review the proposed change.\n", encoding="utf-8")
+        shared_skills = shared / "skills"
+        shared_skills.mkdir(exist_ok=True)
+        (shared_skills / "code-review.md").write_text("Review the proposed change.\n", encoding="utf-8")
         declarations: dict[str, list[str]] = {}
         for index, block in enumerate(blocks):
             if block["language"] != "aorg":
@@ -411,19 +417,29 @@ sealed class RoleTaskInbox : IRoleTaskInbox
                 code = code.replace("github:org/aorg-libs/common.aorg@v1.2.0", "./shared/common.aorg")
                 code = code.replace("github:org/agent-skills/triage/SKILL.md@main", "./skills/code-review.md")
                 block["execution_context"] = "Placeholder GitHub URLs replaced by local library and skill fixtures."
-            # A reference page can build on a decision or enum introduced in an earlier fence.
+            # A reference page can build on a decision, message, role, or enum introduced in an earlier fence.
             prior = declarations.setdefault(source.rsplit(":", 1)[0], [])
             if code.lstrip().startswith(("decision ", "enum ")):
                 prior.append(code)
+            elif re.search(r"^\s*org ", code, re.MULTILINE) and source.startswith("skills/"):
+                for line in code.splitlines():
+                    if line.lstrip().startswith(("msg ", "role ", "enum ")):
+                        prior.append(line)
+                m_dec = re.search(r"decision\s+\w+\([^)]*\)[^{]*\{[^}]*\}", code, re.S)
+                if m_dec:
+                    prior.append(m_dec.group(0))
             elif not re.search(r"^\s*(org|lib) ", code, re.MULTILINE):
                 for declaration in prior:
-                    name = declaration.split()[1].split("(")[0]
-                    if re.search(rf"\b{re.escape(name)}\b", code):
+                    tokens = declaration.split()
+                    name = tokens[1].split("(")[0] if len(tokens) > 1 else ""
+                    if name and re.search(rf"\b{re.escape(name)}\b", code):
                         code = declaration + "\n" + code
             if re.search(r'domain \w+ from "\./domains/', code):
                 domains = self.work / "domains"
                 if not domains.exists():
                     shutil.copytree(ROOT / "examples/EnterpriseOrderFlow/domains", domains)
+            if re.search(r'import "\.\./\.\./libs/', code):
+                code = code.replace("../../libs/", str(ROOT / "libs") + "/")
             if re.search(r"^\s*lib ", code, re.MULTILINE):
                 library = shared / "controls.aorg"
                 library.write_text(code, encoding="utf-8")
@@ -448,11 +464,13 @@ sealed class RoleTaskInbox : IRoleTaskInbox
             self.python, "-m", "pytest", str(ROOT / "src/langgraph/tests/test_documented_examples.py"), "-v",
         ], expected=(
             "test_testing_guide_approval_example_executes_offline PASSED",
+            "test_langgraph_guide_main_example_executes_offline PASSED",
             "test_fastapi_guide_owns_checkpointer_and_resumes_real_human_gate PASSED",
         )):
             for block in blocks:
                 if block["language"] == "python" and (
                     block["source"].startswith("docs/testing.md:")
+                    or "SimpleSupportDeskNames" in block["code"]
                     or "async def lifespan" in block["code"]
                 ):
                     block["status"] = "executed"

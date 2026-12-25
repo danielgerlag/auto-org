@@ -1,6 +1,6 @@
 """
 Shared deterministic media engine for TutorialVideoStudio (used by both MAF .NET and LangGraph Python):
-  • render-voiceover : Foundry/local speech/ffmpeg silence auto-fallback -> .m4a + ffprobe duration
+  • render-voiceover : Foundry, local speech, or a timed silent track -> .m4a + ffprobe duration
   • record-diagram   : Playwright headless Chrome 1280x720 recording of animated HTML5/SVG + muxed voiceover -> .mp4
   • record-screen    : Playwright headless Chrome 1280x720 live walkthrough of app_url + muxed voiceover -> .mp4
   • inspect-clips    : ffprobe + mid-frame visual check for VideoQAAgent
@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 from html.parser import HTMLParser
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -69,23 +70,30 @@ class _PageExtractor(HTMLParser):
         self.text_chunks.append(data)
 
 
+def _read_page(url: str) -> tuple[str, str, str]:
+    req = Request(url, headers={"User-Agent": "AutoOrg-TutorialVideoStudio/0.2"})
+    with urlopen(req, timeout=20) as resp:
+        ctype = (resp.headers.get("Content-Type") or "").lower()
+        raw = resp.read(300_000).decode("utf-8", errors="replace")
+        return resp.geturl(), ctype, raw
+
+
+def _page_error(url: str, exc: URLError | TimeoutError | IncompleteRead) -> str:
+    error = {"url": url, "message": str(exc)}
+    if isinstance(exc, HTTPError):
+        exc.close()
+        return json.dumps({"error": "HTTP_ERROR", "status": exc.code, **error})
+    return json.dumps({"error": "NETWORK_ERROR", **error})
+
+
 def fetch_page(url: str) -> str:
-    clean_url = url.strip()
-    parsed = urlparse(clean_url)
-    if parsed.scheme not in ("http", "https"):
+    url = url.strip()
+    if urlparse(url).scheme not in ("http", "https"):
         return f"UNSUPPORTED_URL_SCHEME: {url} (only http/https supported)"
-    req = Request(clean_url, headers={"User-Agent": "AutoOrg-TutorialVideoStudio/0.2"})
     try:
-        with urlopen(req, timeout=20) as resp:
-            final_url = resp.geturl()
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            raw = resp.read(300_000).decode("utf-8", errors="replace")
-    except HTTPError as exc:
-        return json.dumps({"error": "HTTP_ERROR", "status": exc.code, "message": exc.reason, "url": clean_url})
-    except URLError as exc:
-        return json.dumps({"error": "URL_ERROR", "message": str(exc.reason), "url": clean_url})
-    except TimeoutError:
-        return json.dumps({"error": "TIMEOUT", "message": "Request timed out after 20 seconds", "url": clean_url})
+        final_url, ctype, raw = _read_page(url)
+    except (URLError, TimeoutError, IncompleteRead) as exc:
+        return _page_error(url, exc)
     if "html" in ctype or "<html" in raw[:500].lower():
         ext = _PageExtractor(final_url)
         ext.feed(raw)
@@ -96,23 +104,14 @@ def fetch_page(url: str) -> str:
 
 
 def list_links(url: str) -> str:
-    clean_url = url.strip()
-    parsed = urlparse(clean_url)
-    if parsed.scheme not in ("http", "https"):
-        return json.dumps({"error": "UNSUPPORTED_URL_SCHEME", "url": clean_url})
-    req = Request(clean_url, headers={"User-Agent": "AutoOrg-TutorialVideoStudio/0.2"})
+    url = url.strip()
+    if urlparse(url).scheme not in ("http", "https"):
+        return "[]"
     try:
-        with urlopen(req, timeout=20) as resp:
-            final_url = resp.geturl()
-            raw = resp.read(300_000).decode("utf-8", errors="replace")
-    except HTTPError as exc:
-        return json.dumps({"error": "HTTP_ERROR", "status": exc.code, "message": exc.reason, "url": clean_url})
-    except URLError as exc:
-        return json.dumps({"error": "URL_ERROR", "message": str(exc.reason), "url": clean_url})
-    except TimeoutError:
-        return json.dumps({"error": "TIMEOUT", "message": "Request timed out after 20 seconds", "url": clean_url})
-
-    final_parsed = urlparse(final_url)
+        final_url, _, raw = _read_page(url)
+    except (URLError, TimeoutError, IncompleteRead) as exc:
+        return _page_error(url, exc)
+    parsed = urlparse(final_url)
     ext = _PageExtractor(final_url)
     ext.feed(raw)
     seen: set[str] = set()
@@ -122,10 +121,9 @@ def list_links(url: str) -> str:
         if hp.scheme not in ("http", "https"):
             continue
         clean_url = f"{hp.scheme}://{hp.netloc}{hp.path}"
-        final_page = f"{final_parsed.scheme}://{final_parsed.netloc}{final_parsed.path}"
-        if clean_url in seen or clean_url.rstrip("/") == final_page.rstrip("/"):
+        if clean_url in seen or clean_url.rstrip("/") == f"{parsed.scheme}://{parsed.netloc}{parsed.path}".rstrip("/"):
             continue
-        if hp.netloc == final_parsed.netloc:
+        if hp.netloc == parsed.netloc:
             seen.add(clean_url)
             adjacent.append({"url": clean_url, "label": label[:80]})
     return json.dumps(adjacent[:25], indent=2)
@@ -148,7 +146,7 @@ def _ffprobe_duration(path: Path) -> float:
 
 def _load_tts_config() -> dict:
     cfg = {
-        "backend": "auto",
+        "backend": "macos_say",
         "endpoint": "",
         "deployment": "gpt-4o-mini-tts",
         "voice": "nova",
@@ -180,11 +178,7 @@ def _load_tts_config() -> dict:
         data = tomllib.loads(bindings.read_text(encoding="utf-8"))
         for k, v in (data.get("tts") or {}).items():
             if isinstance(v, str) and "${" in v:
-                v = re.sub(
-                    r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}",
-                    lambda m: os.environ.get(m.group(1)) or dotenv.get(m.group(1), ""),
-                    v,
-                )
+                v = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", lambda m: os.environ.get(m.group(1)) or dotenv.get(m.group(1), ""), v)
             cfg[k] = v
     if os.environ.get("TTS_BACKEND"):
         cfg["backend"] = os.environ["TTS_BACKEND"]
@@ -197,100 +191,65 @@ def _load_tts_config() -> dict:
     return cfg
 
 
-def _select_tts_backend(tts: dict) -> tuple[str, str]:
-    requested = str(tts.get("backend", "auto")).strip().lower().replace("-", "_")
-    endpoint = str(tts.get("endpoint", "")).strip()
-
-    if "${" in endpoint:
-        endpoint = ""
-    if requested == "foundry" and endpoint:
-        return "foundry", ""
-    if requested == "silent":
-        return "silent", ""
-    if requested in ("macos_say", "say") and shutil.which("say"):
-        return "macos_say", ""
-    if requested == "espeak_ng" and shutil.which("espeak-ng"):
-        return "espeak_ng", "espeak-ng"
-    if requested == "espeak" and shutil.which("espeak"):
-        return "espeak", "espeak"
-    if requested not in ("auto", "foundry", "macos_say", "say", "espeak_ng", "espeak"):
-        raise ValueError(f"Unsupported TTS backend '{requested}'")
-    if endpoint:
-        return "foundry", ""
-    if shutil.which("say"):
-        return "macos_say", ""
-    if shutil.which("espeak-ng"):
-        return "espeak_ng", "espeak-ng"
-    if shutil.which("espeak"):
-        return "espeak", "espeak"
-    return "silent", ""
-
-
-def render_voiceover(work_dir: Path, scene_id: str, text: str) -> dict:
+def render_voiceover(
+    work_dir: Path, scene_id: str, text: str, *,
+    backend_override: str | None = None, voice_override: str | None = None,
+) -> dict:
     audio_dir = work_dir / "audio"
     audio_dir.mkdir(parents=True, exist_ok=True)
     out_m4a = audio_dir / f"{scene_id}.m4a"
 
     tts = _load_tts_config()
-    backend, speech_bin = _select_tts_backend(tts)
+    backend = str(backend_override or tts["backend"]).strip().lower()
     endpoint = str(tts.get("endpoint", "")).strip()
-    voice = str(tts.get("voice", "nova"))
+    voice = voice_override or str(tts.get("voice", "nova"))
+    say_voice = (voice_override if backend == "macos_say" else None) or os.environ.get("MACOS_SAY_VOICE", "Samantha")
+    if backend not in ("foundry", "macos_say", "silence"):
+        raise ValueError(f"Unsupported TTS backend: {backend!r}")
+    if backend == "macos_say" or (backend == "foundry" and not endpoint):
+        backend = "macos_say" if shutil.which("say") else "espeak_ng" if shutil.which("espeak-ng") else "silence"
 
-    if backend == "foundry":
-        from azure.identity import DefaultAzureCredential, get_bearer_token_provider
-        from openai import OpenAI
-        tp = get_bearer_token_provider(DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default")
-        client = OpenAI(base_url=f"{endpoint.rstrip('/')}/openai/v1/", api_key=tp)
-        mp3_tmp = audio_dir / f"{scene_id}.mp3"
-        kwargs = {
-            "model": str(tts.get("deployment", "gpt-4o-mini-tts")),
-            "voice": voice,
-            "input": text,
-            "response_format": "mp3",
-        }
-        if tts.get("instructions"):
-            kwargs["instructions"] = str(tts["instructions"])
-        resp = client.audio.speech.create(**kwargs)
-        mp3_tmp.write_bytes(resp.read())
-        rc, _, err = _run(["ffmpeg", "-y", "-i", str(mp3_tmp), "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", str(out_m4a)])
-        mp3_tmp.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory() as temp_dir:
+        if backend == "silence":
+            voice = ""
+            duration = max(1.0, len(text.split()) / 2.5)
+            inputs = ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100", "-t", f"{duration:.2f}"]
+        else:
+            scratch = Path(temp_dir)
+            if backend == "foundry":
+                from azure.identity import DefaultAzureCredential, get_bearer_token_provider
+                from openai import OpenAI
+                tp = get_bearer_token_provider(DefaultAzureCredential(), "https://cognitiveservices.azure.com/.default")
+                client = OpenAI(base_url=f"{endpoint.rstrip('/')}/openai/v1/", api_key=tp)
+                audio = scratch / "voice.mp3"
+                kwargs = {
+                    "model": str(tts.get("deployment", "gpt-4o-mini-tts")),
+                    "voice": voice,
+                    "input": text,
+                    "response_format": "mp3",
+                }
+                if tts.get("instructions"):
+                    kwargs["instructions"] = str(tts["instructions"])
+                audio.write_bytes(client.audio.speech.create(**kwargs).read())
+            else:
+                narration = scratch / "narration.txt"
+                narration.write_text(text, encoding="utf-8")
+                if backend == "macos_say":
+                    audio = scratch / "voice.aiff"
+                    voice = say_voice
+                    rate = os.environ.get("MACOS_SAY_RATE", "182")
+                    cmd = ["say", "-v", voice, "-r", rate, "-o", str(audio), "-f", str(narration)]
+                else:
+                    audio = scratch / "voice.wav"
+                    voice = "en"
+                    cmd = ["espeak-ng", "-v", voice, "-w", str(audio), "-f", str(narration)]
+                rc, _, err = _run(cmd)
+                if rc != 0:
+                    raise RuntimeError(f"{backend} failed: {err}")
+            inputs = ["-i", str(audio)]
+        rc, _, err = _run(["ffmpeg", "-y", *inputs, "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", str(out_m4a)])
         if rc != 0:
-            raise RuntimeError(f"ffmpeg audio convert failed: {err}")
-    elif backend == "macos_say":
-        aiff_tmp = audio_dir / f"{scene_id}.aiff"
-        say_voice = os.environ.get("MACOS_SAY_VOICE", "Samantha")
-        rate = os.environ.get("MACOS_SAY_RATE", "182")
-        rc, _, err = _run(["say", "-v", say_voice, "-r", rate, "-o", str(aiff_tmp), text])
-        if rc != 0:
-            raise RuntimeError(f"macOS say failed: {err}")
-        rc, _, err = _run(["ffmpeg", "-y", "-i", str(aiff_tmp), "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", str(out_m4a)])
-        aiff_tmp.unlink(missing_ok=True)
-        if rc != 0:
-            raise RuntimeError(f"ffmpeg aiff->m4a failed: {err}")
-        voice = say_voice
-    elif backend in ("espeak", "espeak_ng"):
-        wav_tmp = audio_dir / f"{scene_id}.wav"
-        espeak_voice = os.environ.get("ESPEAK_VOICE", "en-us")
-        rc, _, err = _run([speech_bin, "-v", espeak_voice, "-s", os.environ.get("ESPEAK_RATE", "180"), "-w", str(wav_tmp), text])
-        if rc != 0:
-            raise RuntimeError(f"{speech_bin} failed: {err}")
-        rc, _, err = _run(["ffmpeg", "-y", "-i", str(wav_tmp), "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k", str(out_m4a)])
-        wav_tmp.unlink(missing_ok=True)
-        if rc != 0:
-            raise RuntimeError(f"ffmpeg {speech_bin}->m4a failed: {err}")
-        voice = espeak_voice
-    else:
-        duration = max(1.5, len(text.split()) / 2.5 + 0.25)
-        rc, _, err = _run([
-            "ffmpeg", "-y", "-f", "lavfi",
-            "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-            "-t", f"{duration:.2f}",
-            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
-            str(out_m4a),
-        ])
-        if rc != 0:
-            raise RuntimeError(f"ffmpeg silence fallback failed: {err}")
-        voice = "silent"
+            raise RuntimeError(f"ffmpeg audio render failed ({backend}): {err}")
 
     dur = _ffprobe_duration(out_m4a)
     return {"scene_id": scene_id, "audio_path": str(out_m4a), "duration_sec": dur, "backend": backend, "voice": voice}
@@ -580,6 +539,8 @@ def main() -> None:
     p_vo.add_argument("--work-dir", required=True)
     p_vo.add_argument("--scene-id", required=True)
     p_vo.add_argument("--text-file", required=True)
+    p_vo.add_argument("--tts-backend")
+    p_vo.add_argument("--tts-voice")
 
     p_dg = sub.add_parser("record-diagram")
     p_dg.add_argument("--work-dir", required=True)
@@ -631,7 +592,10 @@ def main() -> None:
 
     wdir = Path(args.work_dir)
     if args.cmd == "render-voiceover":
-        res = render_voiceover(wdir, args.scene_id, Path(args.text_file).read_text(encoding="utf-8"))
+        res = render_voiceover(
+            wdir, args.scene_id, Path(args.text_file).read_text(encoding="utf-8"),
+            backend_override=args.tts_backend, voice_override=args.tts_voice,
+        )
     elif args.cmd == "record-diagram":
         res = record_animated_diagram(wdir, args.scene_id, Path(args.html_file).read_text(encoding="utf-8"), args.duration, args.caption)
     elif args.cmd == "record-screen":

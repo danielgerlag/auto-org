@@ -119,7 +119,7 @@ migrate from "1.0.0" {
 
 - **Static checks (`AORG025`).** Verifies that every referenced actor and target field exists, rejects duplicate target operations, and prevents dropping fields still present in the new schema.
 - **Upgrade classification (`aorg diff`).** Running `aorg diff order-flow.aorg order-flow-v2.aorg` reports `MIGRATION_SAFE` when `contract_sha256` is unchanged and a matching `migrate from "<old_version>"` plan covers the schema evolution.
-- **Two runtime upgrade policies across MAF (.NET), Orleans, and LangGraph (Python):**
+- **Two runtime upgrade policies across `.NET` (MAF, including Orleans actor grains) and `Python` (LangGraph):**
   - **`MigrateInPlace` (`"migrate_in_place"`):** Atomically transforms every live actor instance via `StateMigrator` (applying `map`, `init`, `drop`, and preserving envelope deduplication and stashed envelopes), persists the migrated state to the configured actor store, and swaps kernels.
   - **`DrainInFlight` (`"drain_in_flight"`):** Pins already-active actor keys onto the previous kernel so in-flight workflows finish cleanly on v1 while all new keys start immediately on v2.
 
@@ -138,4 +138,4 @@ engine.upgrade_bundle(next_bundle, policy="migrate_in_place")
 engine.upgrade_bundle(next_bundle, policy="drain_in_flight")
 ```
 
-**Queued ingress across upgrades.** With the durable ingress inbox on, an entry admitted before an upgrade keeps its admission-time lane (so per-key order holds), and is checked again against the bundle that is active when it runs: a target the upgrade removed ends `failed(target_removed)` instead of running. In `--mode api` the dispatcher re-reads the org's registry generation before every claim, so no entry is claimed against a stale bundle on any replica; pausing an org holds its queue (with `accept_while_paused`) until it resumes. On Orleans, lane and receipt grains carry the inbox; there is no grain per org. Details: [Durable ingress inbox](./server.md#durable-ingress-inbox-ingress-inbox).
+**Queued ingress across upgrades.** With the durable ingress inbox on, an entry admitted before an upgrade keeps its admission-time lane (so per-key order holds), and is checked again against the bundle that is active when it runs: a target the upgrade removed ends `failed(target_removed)` instead of running. In `--mode api` the dispatcher re-reads the org's registry generation before every claim, so no entry is claimed against a stale bundle on any replica; pausing an org holds its queue (with `accept_while_paused`) until it resumes. On Orleans, lane and receipt grains carry the inbox; there is no grain per org. Details: [Durable ingress inbox](/server/http-api#durable-ingress-inbox-ingress-inbox).

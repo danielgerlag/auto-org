@@ -34,9 +34,9 @@ Keep your `.aorg` spec and `bindings/aorg.<env>.toml` at the app root and pass t
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="AutoOrg.Runtime.Maf" Version="0.1.0-preview.11" />
-    <PackageReference Include="AutoOrg.Runtime.Foundry" Version="0.1.0-preview.11" />
-    <PackageReference Include="AutoOrg.Contracts.Generator" Version="0.1.0-preview.11" PrivateAssets="all" />
+    <PackageReference Include="AutoOrg.Runtime.Maf" Version="0.1.0-preview.12" />
+    <PackageReference Include="AutoOrg.Runtime.Foundry" Version="0.1.0-preview.12" />
+    <PackageReference Include="AutoOrg.Contracts.Generator" Version="0.1.0-preview.12" PrivateAssets="all" />
   </ItemGroup>
 
   <!-- Feeds desk.aorg into the Roslyn generator at compile time -->
@@ -65,7 +65,7 @@ irreversible tool PaymentApi {
 }
 ```
 
-Implement the generated `IPaymentApiTool` interface. Look at `OrgCallContext ctx`. For `irreversible` tools, `OrgStepKernel` commits actor state first and then flushes the call from the post-commit outbox with a deterministic `ctx.IdempotencyKey`. Pass that key directly to Stripe, Adyen, SQL, or your downstream API so crash-replays never double-charge:
+Implement the generated `IPaymentApiTool` interface. For `irreversible` tools, `OrgStepKernel` commits actor state first and then flushes the call from the post-commit outbox with a deterministic `ctx.IdempotencyKey`. Pass that key to Stripe, Adyen, SQL, or your downstream API. Delivery is at least once, so the adapter or downstream API must deduplicate retries with that key to prevent a repeated charge:
 
 ```csharp
 using AutoOrg.Core;
@@ -202,7 +202,7 @@ app.MapPost("/api/tickets", async (CustomerTicket ticket, CancellationToken ct) 
         correlationId: ticket.TicketId,
         externalSender: "Customer",
         target: SimpleSupportDeskNames.Actors.RefundGateActor,
-        msgType: SimpleSupportDeskNames.Messages.CustomerTicket,
+        msgType: nameof(CustomerTicket),
         payload: new Dictionary<string, object?>
         {
             ["ticket_id"] = ticket.TicketId,

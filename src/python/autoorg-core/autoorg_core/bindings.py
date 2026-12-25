@@ -13,6 +13,47 @@ class OrgBindingsValidationError(ValueError):
     pass
 
 
+VALID_COMPACTION_STRATEGIES = frozenset({"none", "sliding_window", "summarize", "prune_tools"})
+
+
+def parse_compaction_binding(raw: dict[str, Any], section: str) -> dict[str, Any]:
+    strategy = str(raw.get("strategy", "none")).strip().lower()
+    if strategy not in VALID_COMPACTION_STRATEGIES:
+        raise OrgBindingsValidationError(
+            f"[{section}].strategy '{strategy}' is invalid "
+            "(expected none|sliding_window|summarize|prune_tools)."
+        )
+
+    trigger_tokens = int(raw.get("trigger_tokens", 60_000))
+    if trigger_tokens <= 0:
+        raise OrgBindingsValidationError(f"[{section}].trigger_tokens must be > 0 (got {trigger_tokens}).")
+
+    trigger_ratio = float(raw.get("trigger_ratio", 0.80))
+    if not math.isfinite(trigger_ratio) or trigger_ratio <= 0.0 or trigger_ratio > 1.0:
+        raise OrgBindingsValidationError(f"[{section}].trigger_ratio must be in (0.0, 1.0] (got {trigger_ratio}).")
+
+    keep_last_turns = int(raw.get("keep_last_turns", 6))
+    if keep_last_turns < 1:
+        raise OrgBindingsValidationError(f"[{section}].keep_last_turns must be >= 1 (got {keep_last_turns}).")
+
+    max_tool_result_chars: int | None = None
+    if raw.get("max_tool_result_chars") is not None:
+        max_tool_result_chars = int(raw["max_tool_result_chars"])
+        if max_tool_result_chars <= 0:
+            raise OrgBindingsValidationError(
+                f"[{section}].max_tool_result_chars must be > 0 (got {max_tool_result_chars})."
+            )
+
+    return {
+        "strategy": strategy,
+        "trigger_tokens": trigger_tokens,
+        "trigger_ratio": trigger_ratio,
+        "keep_last_turns": keep_last_turns,
+        "summarizer_tier": raw.get("summarizer_tier"),
+        "max_tool_result_chars": max_tool_result_chars,
+    }
+
+
 def resolve_model_provider(tier_cfg: dict[str, Any] | None) -> str:
     """Which model vendor actually serves a tier.
 
@@ -197,17 +238,7 @@ def validate_bindings_config(bindings: dict[str, Any], bundle: dict[str, Any] | 
             raise OrgBindingsValidationError(f"[shadow].sample_rate must be a finite number in [0.0, 1.0] (got {sr}).")
 
     for section_name, comp in _iter_compaction_sections(bindings):
-        strategy = str(comp.get("strategy", "sliding_window")).strip().lower()
-        if strategy not in ("none", "sliding_window", "summarize"):
-            raise OrgBindingsValidationError(f"[{section_name}].strategy '{strategy}' is invalid (expected none|sliding_window|summarize).")
-        if comp.get("trigger_tokens") is not None and int(comp["trigger_tokens"]) <= 0:
-            raise OrgBindingsValidationError(f"[{section_name}].trigger_tokens must be > 0.")
-        if comp.get("trigger_ratio") is not None:
-            tr = float(comp["trigger_ratio"])
-            if not math.isfinite(tr) or tr <= 0.0 or tr > 1.0:
-                raise OrgBindingsValidationError(f"[{section_name}].trigger_ratio must be in (0.0, 1.0].")
-        if comp.get("keep_recent_turns") is not None and int(comp["keep_recent_turns"]) < 0:
-            raise OrgBindingsValidationError(f"[{section_name}].keep_recent_turns must be >= 0.")
+        parse_compaction_binding(comp, section_name)
 
     # Phase 3: validate model tier & tool cost pricing fields (finite numbers >= 0) matching .NET BindingsConfig
     tiers = (bindings.get("models") or {}).get("tiers") or {}

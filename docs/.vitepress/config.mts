@@ -44,9 +44,19 @@ const aorgLightTheme = {
   ]
 }
 
+const startPages = [
+  { text: 'Overview', link: '/overview' },
+  { text: 'Core concepts', link: '/core-concepts' },
+  { text: 'Installing', link: '/installing' },
+  { text: 'VS Code Extension (optional)', link: '/vscode-extension' },
+  { text: 'Language Basics', link: '/language-tutorial' },
+  { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
+  { text: 'Running with aorg-server', link: '/server-tutorial' }
+]
+
 export default defineConfig({
   title: 'auto-org',
-  description: 'Autonomous Organization Language (.aorg). Rules enforced by math, not prompts.',
+  description: 'Program autonomous organizations with AI agents, stateful actors, and human teams.',
   base: '/',
   appearance: 'dark',
   lastUpdated: true,
@@ -54,11 +64,9 @@ export default defineConfig({
   srcExclude: ['README.md'],
 
   head: [
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/auto-org-icon-light.svg', media: '(prefers-color-scheme: light)' }],
-    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/auto-org-icon-dark.svg', media: '(prefers-color-scheme: dark)' }],
-    ['link', { rel: 'icon', type: 'image/png', href: '/auto-org-icon-dark-256.png' }],
+    ['link', { rel: 'icon', type: 'image/svg+xml', href: '/auto-org-icon-dark.svg' }],
     ['link', { rel: 'apple-touch-icon', href: '/auto-org-icon-dark-256.png' }],
-    ['meta', { name: 'theme-color', content: '#07142B' }]
+    ['meta', { name: 'theme-color', content: '#080d18' }]
   ],
 
   markdown: {
@@ -103,13 +111,7 @@ export default defineConfig({
     nav: [
       {
         text: 'Start',
-        items: [
-          { text: 'Overview', link: '/overview' },
-          { text: 'Installing', link: '/installing' },
-          { text: 'Language Basics', link: '/language-tutorial' },
-          { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
-          { text: 'Running with aorg-server', link: '/server-tutorial' }
-        ]
+        items: startPages
       },
       {
         text: 'SDKs',
@@ -148,6 +150,11 @@ export default defineConfig({
             text: 'Deployment',
             items: [
               { text: 'No-Code Server (aorg-server)', link: '/server' },
+              { text: 'Server: Bindings & WASM', link: '/server/bindings' },
+              { text: 'Server: HTTP API & Durable Inbox', link: '/server/http-api' },
+              { text: 'Server: Clustering & Security', link: '/server/clustering-and-security' },
+              { text: 'Server: Multi-Org (--mode api)', link: '/server/multi-org' },
+              { text: 'Server: Inbound MCP ([mcp_server])', link: '/server/mcp' },
               { text: 'Deploying Custom SDK Apps', link: '/deploy-sdk' },
               { text: 'Deploying to Azure', link: '/deploy-azure' },
               { text: 'Deploying to AWS', link: '/deploy-aws' },
@@ -159,6 +166,7 @@ export default defineConfig({
             text: 'Platform & Runtimes',
             items: [
               { text: 'Memory & Bindings', link: '/memory' },
+              { text: 'Tool Libraries & MCP Import', link: '/tool-libraries' },
               { text: 'Persistence & Recovery', link: '/persistence' },
               { text: 'Portable Agent Sandboxes', link: '/sandboxes' },
               { text: 'OpenTelemetry & Replay', link: '/observability' },
@@ -168,8 +176,7 @@ export default defineConfig({
               { text: 'Testing & Simulation', link: '/testing' },
               { text: 'Runtimes Overview', link: '/runtimes' },
               { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
-              { text: 'CLI & Authoring Skills', link: '/cli' },
-              { text: 'VS Code Extension', link: '/vscode-extension' }
+              { text: 'CLI & Authoring Skills', link: '/cli' }
             ]
           },
           {
@@ -192,6 +199,7 @@ export default defineConfig({
           { text: 'Live Treasury Bank', link: '/live-treasury-bank' },
           { text: 'MicroSaaS Company', link: '/micro-saas-company' },
           { text: 'Memory Compartments', link: '/memory-compartments' },
+          { text: 'SLA Reminder Desk', link: '/sla-reminder-desk' },
           { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
           { text: 'Self-Learning Loop', link: '/self-learning-tutorial' }
         ]
@@ -202,16 +210,10 @@ export default defineConfig({
       {
         text: 'Start',
         collapsed: false,
-        items: [
-          { text: 'Overview', link: '/overview' },
-          { text: 'Installing', link: '/installing' },
-          { text: 'Language Basics', link: '/language-tutorial' },
-          { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
-          { text: 'Running with aorg-server', link: '/server-tutorial' }
-        ]
+        items: startPages
       },
       {
-        text: 'Core Concepts',
+        text: 'Concepts in depth',
         collapsed: false,
         items: [
           { text: 'Actors & the Outbox', link: '/concepts/actors-and-outbox' },
@@ -230,6 +232,7 @@ export default defineConfig({
           { text: 'Live Treasury Bank', link: '/live-treasury-bank' },
           { text: 'MicroSaaS Company', link: '/micro-saas-company' },
           { text: 'Memory Compartments', link: '/memory-compartments' },
+          { text: 'SLA Reminder Desk', link: '/sla-reminder-desk' },
           { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
           { text: 'Self-Learning Loop', link: '/self-learning-tutorial' }
         ]
@@ -299,6 +302,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Memory & Bindings', link: '/memory' },
+          { text: 'Tool Libraries & MCP Import', link: '/tool-libraries' },
           { text: 'Persistence & Recovery', link: '/persistence' },
           { text: 'Portable Agent Sandboxes', link: '/sandboxes' },
           { text: 'OpenTelemetry & Replay', link: '/observability' },
@@ -327,7 +331,18 @@ export default defineConfig({
             text: 'Deployment',
             collapsed: false,
             items: [
-              { text: 'No-Code Server (aorg-server)', link: '/server' },
+              {
+                text: 'No-Code Server (aorg-server)',
+                collapsed: false,
+                items: [
+                  { text: 'Overview & Appliance Mode', link: '/server' },
+                  { text: 'Bindings & WebAssembly Externs', link: '/server/bindings' },
+                  { text: 'HTTP API, Ingress & Durable Inbox', link: '/server/http-api' },
+                  { text: 'Clustering & Security', link: '/server/clustering-and-security' },
+                  { text: 'Multi-Org Control Plane (--mode api)', link: '/server/multi-org' },
+                  { text: 'Inbound MCP Server ([mcp_server])', link: '/server/mcp' }
+                ]
+              },
               { text: 'Deploying Custom SDK Apps', link: '/deploy-sdk' },
               { text: 'Deploying to Azure', link: '/deploy-azure' },
               { text: 'Deploying to AWS', link: '/deploy-aws' },
@@ -348,8 +363,7 @@ export default defineConfig({
           },
           { text: 'Runtimes Overview', link: '/runtimes' },
           { text: 'Runtime Target Spec', link: '/runtime-target-spec' },
-          { text: 'CLI & Authoring Skills', link: '/cli' },
-          { text: 'VS Code Extension', link: '/vscode-extension' }
+          { text: 'CLI & Authoring Skills', link: '/cli' }
         ]
       }
     ]

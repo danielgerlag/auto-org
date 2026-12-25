@@ -6,6 +6,7 @@
     <ProjectReference Include="..\..\..\src\maf\AutoOrg.Runtime.Maf\AutoOrg.Runtime.Maf.csproj" />
     <ProjectReference Include="..\..\..\src\core\AutoOrg.Runtime\AutoOrg.Runtime.csproj" />
     <ProjectReference Include="..\..\..\src\maf\AutoOrg.Runtime.Foundry\AutoOrg.Runtime.Foundry.csproj" />
+    <ProjectReference Include="..\..\..\src\maf\AutoOrg.Runtime.Bedrock\AutoOrg.Runtime.Bedrock.csproj" />
     <ProjectReference Include="..\..\..\src\maf\AutoOrg.Contracts.Generator\AutoOrg.Contracts.Generator.csproj"
                       OutputItemType="Analyzer"
                       ReferenceOutputAssembly="false" />

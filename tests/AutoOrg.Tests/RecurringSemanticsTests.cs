@@ -457,7 +457,7 @@ public sealed class RecurringSemanticsTests
     [Fact]
     public void LegacyWitnessSkipsUnexaminedResponseCyclesEvenWithPositiveCoverage()
     {
-        var spec = AorgParser.Parse(Mixed.Replace("temporal Immediate:", "temporal Started: eventually false temporal Immediate:"));
+        var spec = AorgParser.Parse(Mixed.Replace("temporal Immediate:", "temporal Never: eventually false temporal Immediate:"));
         var verify = spec.Verifications.Single();
         var report = OrgModelChecker.Verify(spec, verify);
         Assert.Equal(1, report.ViolatedPropertyIndex);

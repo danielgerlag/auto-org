@@ -14,6 +14,7 @@ from autoorg_core.bundle import (
     ProofPolicy,
     can_hot_swap,
     compute_contract_sha256,
+    compute_law_sha256,
     verify_bundle_integrity,
 )
 from autoorg_core.kernel import PythonOrgStepKernel
@@ -99,6 +100,8 @@ def _sign(bundle: dict, cert: dict) -> list[str]:
     bundle["contractSha256"] = compute_contract_sha256(ir)
     cert.update(contractSha256=bundle["contractSha256"], irSha256=compute_ir_sha256(ir),
                 abstractionSha256=compute_abstraction_sha256(ir))
+    if bundle.get("bundleVersion") == "1.1":
+        bundle["lawSha256"] = cert["lawSha256"] = compute_law_sha256(ir)
     bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
     return [pub]
 
@@ -888,6 +891,35 @@ def test_signed_but_ineligible_certificates_are_rejected(mutate, expected: str) 
     bundle["attestation"]["envelope"] = sign_certificate(cert, priv)
     with pytest.raises(OrgBundleIntegrityError, match=expected):
         verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=[pub])
+
+
+@pytest.mark.parametrize("policy", [ProofPolicy.DEV_BFS, ProofPolicy.STRICT_FORMAL])
+@pytest.mark.parametrize("engine_form", ["present", "null", "missing"])
+def test_load_rejects_duplicate_property_results(policy, engine_form) -> None:
+    bundle = _signed_bundle()
+    cert = _signed_cert(bundle)
+    result = cert["properties"][-1]
+    duplicate = dict(result, detail="another result")
+    if engine_form != "present":
+        result["engine"] = duplicate["engine"] = None
+        if engine_form == "missing":
+            del duplicate["engine"]
+    cert["properties"].append(duplicate)
+    bundle["attestation"]["certificate"] = cert
+    with pytest.raises(OrgBundleIntegrityError, match="duplicate property results"):
+        verify_bundle_integrity(bundle, policy, trusted_keys=_sign(bundle, cert))
+
+
+@pytest.mark.parametrize("change, expected", [
+    (lambda blocks: blocks.append(copy.deepcopy(blocks[0])), "duplicate verify block name"),
+    (lambda blocks: blocks[0].update(temporals=[copy.deepcopy(blocks[0]["invariants"][0])]), "duplicate property name"),
+])
+def test_signed_bundle_rejects_duplicate_ir_names_without_assurance(change, expected) -> None:
+    bundle = _signed_bundle()
+    cert = _signed_cert(bundle)
+    change(bundle["ir"]["verifications"])
+    with pytest.raises(OrgBundleIntegrityError, match=expected):
+        verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=_sign(bundle, cert))
 
 
 def test_python_signature_round_trips_and_matches_cryptography_when_available() -> None:
