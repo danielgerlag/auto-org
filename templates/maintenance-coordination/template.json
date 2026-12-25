@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "id": "maintenance-coordination",
+  "title": "Maintenance coordination",
+  "description": "Turns a reported problem into a plan, gets the cost approved before booking anyone, and keeps asking until the person who reported it says it is fixed.",
+  "whenToUse": [
+    "repairs at home or in the office",
+    "report something broken",
+    "book a contractor",
+    "hand over to a backup when nobody answers",
+    "property or facilities problems"
+  ],
+  "needsModel": false,
+  "tools": [
+    {
+      "name": "Contractors",
+      "purpose": "Books a contractor visit at the approved cost.",
+      "irreversible": true
+    }
+  ],
+  "start": {
+    "sender": "Reporter",
+    "message": "ProblemReported",
+    "target": "RepairDesk",
+    "payload": {
+      "job_id": "J-31",
+      "place": "Kitchen",
+      "problem": "The tap is leaking"
+    },
+    "note": "When it is sorted, send ProblemFixed with the same job_id to close the job."
+  },
+  "roles": [
+    {
+      "name": "Coordinator",
+      "decides": "Whether a contractor is needed, who, and the quoted cost."
+    },
+    {
+      "name": "Backup",
+      "decides": "The same as the coordinator, when the coordinator has not answered in 4 hours."
+    },
+    {
+      "name": "BudgetHolder",
+      "decides": "Whether to book that contractor at that cost."
+    }
+  ]
+}

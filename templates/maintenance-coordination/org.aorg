@@ -1,0 +1,119 @@
+org MaintenanceCoordination version "1.0.0"
+
+msg ProblemReported(job_id: Id, place: Str, problem: Str)
+msg ProblemFixed(job_id: Id)
+msg VisitBooked(job_id: Id, contractor: Str, cost: Int)
+msg StillBroken(job_id: Id, place: Str, problem: Str)
+msg JobClosed(job_id: Id, outcome: Str)
+
+// If the coordinator has not answered in 4 hours, the backup is asked instead.
+role Coordinator sla 4h timeout escalate(Backup)
+role Backup sla 1d timeout expire
+role BudgetHolder sla 3d timeout expire
+
+task PlanRepair(job_id: Id, place: Str, problem: Str) {
+  prompt "Does this need a contractor? If so, who, and at what quoted cost?"
+  response {
+    needs_contractor: Bool
+    optional contractor: Str = ""
+    optional cost: Int = 0
+  }
+}
+
+approval ApproveVisit(job_id: Id, contractor: Str, cost: Int, problem: Str) {
+  prompt "Book this contractor at this cost?"
+}
+
+irreversible tool Contractors {
+  book_visit(job_id: Id, contractor: Str, cost: Int) -> Str
+}
+
+actor RepairDesk[job_id: Id] {
+  state {
+    open = false
+    planned = false
+    closed = false
+    place = ""
+    problem = ""
+    contractor = ""
+    cost = 0
+  }
+
+  action close(outcome: Str) {
+    closed = true
+    cancel reminder check_in
+    emit JobClosed(job_id, outcome) -> External
+  }
+
+  on r: ProblemReported from Reporter {
+    require !open
+    open = true
+    place = r.place
+    problem = r.problem
+    assign PlanRepair(job_id, place, problem) -> Coordinator
+  }
+
+  on plan: PlanRepair from Coordinator | Backup {
+    require open && !planned && !closed
+    planned = true
+    if plan.needs_contractor {
+      contractor = plan.contractor
+      cost = plan.cost
+      assign ApproveVisit(job_id, contractor, cost, problem) -> BudgetHolder
+        for Contractors.book_visit(job_id, contractor, cost)
+    } else {
+      reminder check_in after 2d every 2d
+    }
+  }
+
+  on timeout late: PlanRepair {
+    require !planned && !closed
+    do close("Nobody was available. Please report it again.")
+  }
+
+  on answer: ApproveVisit from BudgetHolder {
+    require planned && !closed
+    if answer.approved {
+      call Contractors.book_visit(job_id, contractor, cost)
+      emit VisitBooked(job_id, contractor, cost) -> External
+      reminder check_in after 2d every 2d
+    } else {
+      do close("Visit not approved")
+    }
+  }
+
+  on timeout late: ApproveVisit {
+    require !closed
+    do close("Visit not approved in time")
+  }
+
+  on reminder check_in {
+    require open && !closed
+    emit StillBroken(job_id, place, problem) -> External
+  }
+
+  // The job stays open until the person who reported it says it is fixed.
+  on ProblemFixed from Reporter {
+    require open && !closed
+    do close("Fixed")
+  }
+}
+
+verify JobsAreFinished {
+  bounds {
+    Id: {"J1"}
+    max_world_inputs_per_key: 1
+  }
+  input Reporter: ProblemReported -> RepairDesk
+  input Reporter: ProblemFixed -> RepairDesk optional
+
+  effect Contractors.book_visit from RepairDesk {
+    invariant BudgetHolderApprovesExactVisit: approved_by(BudgetHolder)
+    at_most_once BookedOnce by job_id
+  }
+
+  for RepairDesk {
+    invariant OnlyReportedJobsClose: closed implies open
+    whenever SomeoneAlwaysResponds: open eventually planned || closed
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "schemaVersion": 1,
+  "id": "hiring-pipeline",
+  "title": "Hiring pipeline",
+  "description": "Collects feedback from two interviewers at the same time, then asks the hiring manager before any offer goes out.",
+  "whenToUse": [
+    "hire someone",
+    "collect interview feedback",
+    "send a job offer",
+    "several people review the same thing at once",
+    "choose volunteers or contractors"
+  ],
+  "needsModel": false,
+  "tools": [
+    {
+      "name": "OfferMail",
+      "purpose": "Sends the job offer to the candidate.",
+      "irreversible": true
+    }
+  ],
+  "start": {
+    "sender": "Recruiter",
+    "message": "CandidateReady",
+    "target": "CandidateDesk",
+    "payload": {
+      "candidate_id": "H-12",
+      "name": "Sam Rivera",
+      "position": "Office manager",
+      "salary": 52000
+    },
+    "note": "Send this once the interviews are booked. Salary is the yearly amount the offer would state."
+  },
+  "roles": [
+    {
+      "name": "SkillsInterviewer",
+      "decides": "Whether they recommend the candidate on skills."
+    },
+    {
+      "name": "TeamInterviewer",
+      "decides": "Whether they recommend the candidate as a teammate."
+    },
+    {
+      "name": "HiringManager",
+      "decides": "Whether to send the offer, after seeing both answers."
+    }
+  ]
+}

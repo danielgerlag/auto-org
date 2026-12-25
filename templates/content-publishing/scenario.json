@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "scenarios": [
+    {
+      "name": "The editor approves and the piece is published",
+      "path": "happy",
+      "steps": [
+        {
+          "send": {
+            "sender": "Requester",
+            "message": "BriefSubmitted",
+            "target": "PublishingDesk",
+            "payload": {
+              "piece_id": "P-9",
+              "topic": "How to prepare your garden for winter",
+              "audience": "New gardeners"
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "Editor",
+            "task": "ApprovePublication"
+          }
+        },
+        {
+          "respond": {
+            "role": "Editor",
+            "task": "ApprovePublication",
+            "response": {
+              "approved": true,
+              "keep_lesson": true
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "Published",
+            "fields": {
+              "piece_id": "P-9"
+            }
+          }
+        }
+      ],
+      "irreversibleCalls": [
+        "Website.publish"
+      ]
+    },
+    {
+      "name": "The editor says no and nothing is published",
+      "path": "refusal",
+      "steps": [
+        {
+          "send": {
+            "sender": "Requester",
+            "message": "BriefSubmitted",
+            "target": "PublishingDesk",
+            "payload": {
+              "piece_id": "P-10",
+              "topic": "How to prepare your garden for winter",
+              "audience": "New gardeners"
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "Editor",
+            "task": "ApprovePublication"
+          }
+        },
+        {
+          "respond": {
+            "role": "Editor",
+            "task": "ApprovePublication",
+            "response": {
+              "approved": false,
+              "reason": "Not the right season"
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "NotPublished",
+            "fields": {
+              "piece_id": "P-10",
+              "reason": "Not the right season"
+            }
+          }
+        }
+      ],
+      "irreversibleCalls": []
+    }
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "id": "expense-approvals",
+  "title": "Expense approvals",
+  "description": "Small expenses are paid straight away, bigger ones wait for a manager, and the biggest also need the owner.",
+  "whenToUse": [
+    "approve expenses",
+    "reimburse staff or volunteers",
+    "stop money going out without a yes",
+    "purchase approval",
+    "spending limits"
+  ],
+  "needsModel": false,
+  "tools": [
+    {
+      "name": "Payments",
+      "purpose": "Pays the expense.",
+      "irreversible": true
+    }
+  ],
+  "start": {
+    "sender": "Requester",
+    "message": "ExpenseSubmitted",
+    "target": "ExpenseDesk",
+    "payload": {
+      "expense_id": "E-101",
+      "amount": 240,
+      "purpose": "Train tickets for the client visit"
+    },
+    "note": "Amounts are whole units of your currency. Up to 50 is paid without asking; above 1000 needs two people."
+  },
+  "roles": [
+    {
+      "name": "Manager",
+      "decides": "Whether to pay an expense above 50."
+    },
+    {
+      "name": "Owner",
+      "decides": "Whether to pay an expense above 1000, after the manager has said yes."
+    }
+  ]
+}

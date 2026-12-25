@@ -1,0 +1,117 @@
+org HiringPipeline version "1.0.0"
+
+msg CandidateReady(candidate_id: Id, name: Str, position: Str, salary: Int)
+msg OfferSent(candidate_id: Id, name: Str)
+msg NoOffer(candidate_id: Id, name: Str, reason: Str)
+
+role SkillsInterviewer sla 7d timeout expire
+role TeamInterviewer sla 7d timeout expire
+role HiringManager sla 7d timeout expire
+
+task InterviewFeedback(candidate_id: Id, name: Str, position: Str) {
+  prompt "How did the interview go? The other interviewer cannot see your answer."
+  response {
+    recommend: Bool
+    notes: Str
+  }
+}
+
+approval ApproveOffer(candidate_id: Id, name: Str, position: Str, salary: Int, recommendations: Int, skills_notes: Str, team_notes: Str) {
+  prompt "Send this offer? Recommendations is how many of the two interviewers said yes."
+  optional reason: Str = "Not moving forward"
+}
+
+irreversible tool OfferMail {
+  send_offer(candidate_id: Id, name: Str, position: Str, salary: Int) -> Str
+}
+
+actor CandidateDesk[candidate_id: Id] {
+  state {
+    started = false
+    closed = false
+    offer_sent = false
+    name = ""
+    position = ""
+    salary = 0
+    finished: Set<Role> = {}
+    recommendations = 0
+    skills_notes = "No feedback received"
+    team_notes = "No feedback received"
+  }
+
+  action ask_manager_when_ready() {
+    if size(finished) == 2 {
+      assign ApproveOffer(candidate_id, name, position, salary, recommendations, skills_notes, team_notes) -> HiringManager
+        for OfferMail.send_offer(candidate_id, name, position, salary)
+    }
+  }
+
+  on c: CandidateReady from Recruiter {
+    require !started && c.salary > 0
+    started = true
+    name = c.name
+    position = c.position
+    salary = c.salary
+    // Both interviewers are asked at once and can answer in any order.
+    assign InterviewFeedback(candidate_id, name, position) -> {SkillsInterviewer, TeamInterviewer}
+  }
+
+  on f: InterviewFeedback from SkillsInterviewer | TeamInterviewer {
+    require started && !closed && !(f.role in finished)
+    finished += f.role
+    if f.recommend {
+      recommendations = recommendations + 1
+    }
+    if f.role == SkillsInterviewer {
+      skills_notes = f.notes
+    } else {
+      team_notes = f.notes
+    }
+    do ask_manager_when_ready()
+  }
+
+  // A missing interviewer does not block the candidate. The manager sees that no feedback arrived.
+  on timeout late: InterviewFeedback {
+    require started && !closed && !(late.role in finished)
+    finished += late.role
+    do ask_manager_when_ready()
+  }
+
+  on answer: ApproveOffer from HiringManager {
+    require !closed && size(finished) == 2
+    closed = true
+    if answer.approved {
+      offer_sent = true
+      call OfferMail.send_offer(candidate_id, name, position, salary)
+      emit OfferSent(candidate_id, name) -> External
+    } else {
+      emit NoOffer(candidate_id, name, answer.reason) -> External
+    }
+  }
+
+  on timeout late: ApproveOffer {
+    require !closed
+    closed = true
+    emit NoOffer(candidate_id, name, "No decision within 7 days") -> External
+  }
+}
+
+verify FairAndApproved {
+  bounds {
+    Id: {"C1"}
+    salary: {50000}
+    max_world_inputs_per_key: 1
+  }
+  input Recruiter: CandidateReady -> CandidateDesk
+
+  effect OfferMail.send_offer from CandidateDesk {
+    invariant ManagerApprovesExactOffer: approved_by(HiringManager)
+    at_most_once OneOffer by candidate_id
+  }
+
+  for CandidateDesk {
+    invariant NoOfferBeforeBothInterviews:
+      offer_sent implies (SkillsInterviewer in finished && TeamInterviewer in finished)
+    whenever EveryCandidateGetsAnAnswer: started eventually closed
+  }
+}

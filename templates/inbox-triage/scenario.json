@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "scenarios": [
+    {
+      "name": "A drafted reply is approved and sent",
+      "path": "happy",
+      "steps": [
+        {
+          "send": {
+            "sender": "Mailbox",
+            "message": "EmailReceived",
+            "target": "InboxDesk",
+            "payload": {
+              "email_id": "M-55",
+              "from_address": "jo@example.com",
+              "subject": "Opening hours",
+              "body": "Hi, are you open on Saturday mornings? Thanks, Jo"
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "InboxOwner",
+            "task": "ApproveReply",
+            "context": {
+              "to": "jo@example.com"
+            }
+          }
+        },
+        {
+          "respond": {
+            "role": "InboxOwner",
+            "task": "ApproveReply",
+            "response": {
+              "approved": true
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "ReplySent",
+            "fields": {
+              "email_id": "M-55",
+              "from_address": "jo@example.com"
+            }
+          }
+        }
+      ],
+      "irreversibleCalls": [
+        "Mail.send_reply"
+      ]
+    },
+    {
+      "name": "The draft is refused and nothing is sent",
+      "path": "refusal",
+      "steps": [
+        {
+          "send": {
+            "sender": "Mailbox",
+            "message": "EmailReceived",
+            "target": "InboxDesk",
+            "payload": {
+              "email_id": "M-56",
+              "from_address": "jo@example.com",
+              "subject": "Opening hours",
+              "body": "Hi, are you open on Saturday mornings? Thanks, Jo"
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "InboxOwner",
+            "task": "ApproveReply"
+          }
+        },
+        {
+          "respond": {
+            "role": "InboxOwner",
+            "task": "ApproveReply",
+            "response": {
+              "approved": false
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "EmailFiled",
+            "fields": {
+              "email_id": "M-56",
+              "folder": "Reply yourself"
+            }
+          }
+        }
+      ],
+      "irreversibleCalls": []
+    }
+  ]
+}

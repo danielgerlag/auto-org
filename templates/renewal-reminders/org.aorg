@@ -1,0 +1,101 @@
+org RenewalReminders version "1.0.0"
+
+enum Choice {Renew, Cancel}
+
+// weeks_left: whole weeks until the last day you can cancel.
+msg ContractAdded(contract_id: Id, name: Str, yearly_cost: Int, weeks_left: Int)
+msg DecisionDue(contract_id: Id, name: Str, weeks_left: Int)
+msg DeadlinePassed(contract_id: Id, name: Str)
+msg ContractRenewed(contract_id: Id, name: Str)
+msg ContractCancelled(contract_id: Id, name: Str)
+
+role Owner
+
+task RenewOrCancel(contract_id: Id, name: Str, yearly_cost: Int) {
+  prompt "Renew this contract, or cancel it?"
+  response {
+    choice: Choice
+  }
+  authorizes when choice == Cancel
+}
+
+irreversible tool VendorMail {
+  send_cancellation(contract_id: Id, name: Str) -> Str
+}
+
+actor ContractWatch[contract_id: Id] {
+  state {
+    tracking = false
+    asked = false
+    closed = false
+    name = ""
+    yearly_cost = 0
+    weeks_left = 0
+  }
+
+  action ask_when_due() {
+    if !asked && weeks_left <= 4 {
+      asked = true
+      assign RenewOrCancel(contract_id, name, yearly_cost) -> Owner
+        for VendorMail.send_cancellation(contract_id, name)
+    }
+  }
+
+  on c: ContractAdded from Requester {
+    require !tracking && c.weeks_left > 0
+    tracking = true
+    name = c.name
+    yearly_cost = c.yearly_cost
+    weeks_left = c.weeks_left
+    reminder weekly after 7d every 7d
+    do ask_when_due()
+  }
+
+  on reminder weekly {
+    require tracking && !closed && weeks_left > 0
+    weeks_left = weeks_left - 1
+    do ask_when_due()
+    if weeks_left == 0 {
+      // Reminders stop here, but the question stays open so a late answer still counts.
+      cancel reminder weekly
+      emit DeadlinePassed(contract_id, name) -> External
+    } else if asked {
+      emit DecisionDue(contract_id, name, weeks_left) -> External
+    }
+  }
+
+  on answer: RenewOrCancel from Owner {
+    require asked && !closed
+    closed = true
+    cancel reminder weekly
+    if answer.choice == Cancel {
+      call VendorMail.send_cancellation(contract_id, name)
+      emit ContractCancelled(contract_id, name) -> External
+    } else {
+      emit ContractRenewed(contract_id, name) -> External
+    }
+  }
+}
+
+verify NothingSlipsBy {
+  bounds {
+    Id: {"C1"}
+    weeks_left: {1, 4, 6}
+    // Long enough to run a whole countdown.
+    auto_domains: false
+    max_world_inputs_per_key: 1
+    max_repeat_ticks: 6
+  }
+  input Requester: ContractAdded -> ContractWatch
+
+  effect VendorMail.send_cancellation from ContractWatch {
+    invariant OwnerChoseToCancel: approved_by(Owner)
+    at_most_once CancelledOnce by contract_id
+  }
+
+  for ContractWatch {
+    invariant AskedInTime: (tracking && weeks_left <= 4) implies asked
+    invariant CountdownNeverNegative: weeks_left >= 0
+    whenever EveryContractIsRaised: tracking eventually asked
+  }
+}
