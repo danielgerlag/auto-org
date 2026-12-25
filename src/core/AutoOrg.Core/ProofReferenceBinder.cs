@@ -66,7 +66,7 @@ public static class ProofReferenceBinder
             if (rt.AuthorizesWhen is { } authExpr)
                 errors.AddRange(Bind(spec, site, authExpr, rt.ResponseFields.Select(f => f.Name)));
         }
-        var roleTasksByName = spec.RoleTaskDecls.ToDictionary(rt => rt.Name, StringComparer.Ordinal);
+        var roleTasksByName = spec.RoleTaskDecls.ToLookup(rt => rt.Name, StringComparer.Ordinal);
         foreach (var actor in spec.Actors)
         {
             foreach (var h in actor.Handlers)
@@ -76,17 +76,26 @@ public static class ProofReferenceBinder
                     var taskName = h.MsgType.StartsWith(OrgStepKernel.RoleTaskTimeoutSender + ":", StringComparison.Ordinal)
                         ? h.MsgType[(OrgStepKernel.RoleTaskTimeoutSender.Length + 1)..]
                         : h.MsgType;
-                    if (!roleTasksByName.ContainsKey(taskName))
+                    if (!roleTasksByName.Contains(taskName))
                         errors.Add(new Site(h, $"{actor.Name}.timeout.{taskName}", $"actor '{actor.Name}' on timeout '{taskName}'")
                             .Error($"undeclared task '{taskName}'."));
+                    if (actor.KeyBy is { Name: "role" or "task" or "hash" } timeoutKey)
+                        errors.Add(new Site(h, $"{actor.Name}.timeout.{taskName}", $"actor '{actor.Name}' on timeout '{taskName}'")
+                            .Error($"actor key '{timeoutKey.Name}' conflicts with timeout metadata."));
                 }
                 foreach (var stmt in StaticAnalyzer.FlattenStmts(h.Body).OfType<AssignRoleTaskStmt>())
                 {
                     var site = new Site(stmt, $"{actor.Name}.{stmt.TaskName}", $"actor '{actor.Name}' assign '{stmt.TaskName}'");
-                    if (!roleTasksByName.TryGetValue(stmt.TaskName, out var taskDecl))
+                    if (roleTasksByName[stmt.TaskName].FirstOrDefault() is not { } taskDecl)
                         errors.Add(site.Error($"undeclared task '{stmt.TaskName}'."));
-                    else if (stmt.Args.Count != taskDecl.Params.Count)
-                        errors.Add(site.Error($"expected {taskDecl.Params.Count} context argument(s), got {stmt.Args.Count}."));
+                    else
+                    {
+                        if (stmt.Args.Count != taskDecl.Params.Count)
+                            errors.Add(site.Error($"expected {taskDecl.Params.Count} context argument(s), got {stmt.Args.Count}."));
+                        if (actor.KeyBy is { } key && (RoleTaskCodec.ReservedResponseFieldNames.Contains(key.Name)
+                            || taskDecl.ResponseFields.Any(f => f.Name == key.Name)))
+                            errors.Add(site.Error($"actor key '{key.Name}' conflicts with a task response field or response metadata."));
+                    }
                 }
             }
         }
@@ -162,6 +171,8 @@ public static class ProofReferenceBinder
                 errors.AddRange(AnalyzeAssertion(spec, temporal, $"verify '{verify.Name}' temporal"));
             foreach (var claim in verify.ConservationClaims)
                 errors.AddRange(BindConservation(spec, verify, claim));
+            foreach (var relation in verify.KeyRelationClaims)
+                errors.AddRange(BindKeyRelation(spec, verify, relation));
             foreach (var effect in verify.EffectList)
                 errors.AddRange(AnalyzeEffect(spec, verify, effect));
             foreach (var diagnostic in TemporalBindings.Validate(spec, verify))
@@ -282,8 +293,25 @@ public static class ProofReferenceBinder
             actor.StateFields.Select(f => f.Name).Append("escalated"));
     }
 
+    private static IReadOnlyList<ProofReferenceError> BindKeyRelation(OrgSpec spec, VerifyDecl verify, KeyRelationDecl relation)
+    {
+        var site = new Site(relation, $"{verify.Name}.{relation.Name}", $"verify '{verify.Name}' invariant '{relation.Name}'");
+        var errors = new List<ProofReferenceError>();
+        var records = new Dictionary<string, IEnumerable<string>>(StringComparer.Ordinal);
+        foreach (var binder in relation.Binders)
+        {
+            var actor = spec.Actors.FirstOrDefault(a => a.Name == binder.Actor);
+            if (actor is null)
+                errors.Add(site.Error($"'forall' requires a declared actor, got '{binder.Actor}'."));
+            if (!records.TryAdd(binder.Variable, actor?.StateFields.Select(f => f.Name) ?? []))
+                errors.Add(site.Error($"duplicate 'forall' variable '{binder.Variable}'."));
+        }
+        return errors.Count > 0 ? errors : Bind(spec, site, relation.Predicate, records.Keys, keyRelationRecords: records);
+    }
+
     private static IReadOnlyList<ProofReferenceError> Bind(OrgSpec spec, Site site, Expr predicate,
-        IEnumerable<string> names, string? variable = null, IEnumerable<string>? fields = null, EffectAssertion? effect = null)
+        IEnumerable<string> names, string? variable = null, IEnumerable<string>? fields = null, EffectAssertion? effect = null,
+        IReadOnlyDictionary<string, IEnumerable<string>>? keyRelationRecords = null)
     {
         var errors = new List<ProofReferenceError>();
         Visit(predicate);
@@ -310,6 +338,11 @@ public static class ProofReferenceBinder
                     if (!fields.Contains(member.Member))
                         errors.Add(site.Error($"unknown field '{variable}.{member.Member}'. Available fields: {string.Join(", ", fields)}.", member));
                     break;
+                case MemberExpr { Target: IdentExpr target } member when keyRelationRecords is not null &&
+                    keyRelationRecords.TryGetValue(target.Name, out var actorFields):
+                    if (!actorFields.Contains(member.Member))
+                        errors.Add(site.Error($"unknown field '{target.Name}.{member.Member}'. Available fields: {string.Join(", ", actorFields)}.", member));
+                    break;
                 case MemberExpr member:
                     var before = errors.Count;
                     Visit(member.Target);
@@ -322,6 +355,20 @@ public static class ProofReferenceBinder
                         errors.Add(site.Error("approved_by requires an unshadowed declared role as its first argument.", call));
                     if (!call.Args.Skip(1).Select(a => (a as IdentExpr)?.Name).SequenceEqual(effect.Arguments))
                         errors.Add(site.Error("approved_by must bind every operation argument in declaration order.", call));
+                    break;
+                case CallExpr { FuncName: KeyRelationDecl.InFlight } call when keyRelationRecords is not null:
+                    var (messageName, fieldName) = call.Args switch
+                    {
+                        [IdentExpr id] => (id.Name, (string?)null),
+                        [MemberExpr { Target: IdentExpr id, Member: var field }] => (id.Name, field),
+                        _ => (null, null)
+                    };
+                    if (messageName is null)
+                        errors.Add(site.Error("in_flight takes a message type `M` or an Int field `M.f`.", call));
+                    else if (spec.Messages.FirstOrDefault(m => m.Name == messageName) is not { } msg)
+                        errors.Add(site.Error($"in_flight({messageName}): unknown message type.", call));
+                    else if (fieldName is not null && !msg.Fields.Any(f => f.Name == fieldName && f.TypeName == "Int"))
+                        errors.Add(site.Error($"in_flight({messageName}.{fieldName}): expected an Int field of {messageName}.", call));
                     break;
                 case CallExpr call:
                     int arity = AorgSyntax.ScalarBuiltinArity(call.FuncName);

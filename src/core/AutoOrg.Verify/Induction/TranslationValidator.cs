@@ -111,13 +111,14 @@ internal sealed class TranslationValidator
         public required Dictionary<ActorStmt, BranchSite> Branches { get; init; }
     }
 
+    private sealed record PlannedEffect(ActorStmt Statement, object? Value, Dictionary<string, object?>? Rebase);
+
     private sealed record SampleInput(
         Dictionary<string, object?> Pre,
         Dictionary<string, object?>? Payload,
         string Key,
         Dictionary<string, double> Tunables,
-        IReadOnlyList<object?>? EffectValues,
-        IReadOnlyList<Dictionary<string, object?>?>? Rebases);
+        IReadOnlyList<PlannedEffect>? Effects);
 
     private void ValidateHandler(ActorDecl actor, int index, Tally tally)
     {
@@ -193,6 +194,7 @@ internal sealed class TranslationValidator
         HashSet<(ActorStmt, bool)> covered, bool solverGenerated, Random rng)
     {
         if (input is null) return;
+        solverGenerated &= input.Effects is not null;
         bool reentrant = actor.IsReentrant || h.IsReentrant;
         var payload = input.Payload ?? new Dictionary<string, object?>(StringComparer.Ordinal);
         if (hs.Decl is not null)
@@ -204,6 +206,12 @@ internal sealed class TranslationValidator
             : h.HandlerKind != "timer" && h.HandlerKind != "reminder" && hs.Decl?.Fields.Any(f => f.Name == actor.KeyBy.Name) == true
                 ? OrgStepKernel.ResolveEntityKey(actor, payload)
                 : input.Key;
+        if (_spec.RoleTaskDecls.Any(t => t.Name == h.MsgType))
+            payload = RoleTaskCodec.MaterializeResponsePayload(actor, entityKey,
+                (string)payload["role"]!, (string)payload["principal"]!, (string)payload["hash"]!, payload);
+        else if (h.HandlerKind == "role_task_timeout")
+            payload = RoleTaskCodec.MaterializeTimeoutPayload(actor, entityKey,
+                (string)payload["role"]!, (string)payload["task"]!, (string)payload["hash"]!);
 
         var kernelSpec = KernelSpec ?? _spec;
         var kernelActor = ReferenceEquals(kernelSpec, _spec) ? actor : kernelSpec.Actors.Single(a => a.Name == actor.Name);
@@ -228,6 +236,7 @@ internal sealed class TranslationValidator
         // Rebase: the committed state a suspended turn resumes on (the latest rebase, else the pre-state).
         var effects = new List<(PreCommitEffect Effect, object? Value, Dictionary<string, object?> Rebase)>();
         var committedBasis = input.Pre;
+        var plan = input.Effects;
         StepOutcome outcome;
         try
         {
@@ -236,12 +245,18 @@ internal sealed class TranslationValidator
             {
                 if (effects.Count >= MaxEffectsPerTurn) return;
                 int k = effects.Count;
-                var value = input.EffectValues is { } given && k < given.Count && Fits(need.Effect, given[k])
-                    ? given[k] : RandomEffectValue(need.Effect, rng);
+                var planned = plan is not null && k < plan.Count && Matches(plan[k].Statement, need.Effect)
+                    ? plan[k] : null;
+                if (planned is null)
+                {
+                    plan = null;
+                    solverGenerated = false;
+                }
+                var value = planned is not null ? planned.Value : RandomEffectValue(need.Effect, rng);
                 Dictionary<string, object?>? rebase = null;
                 if (reentrant)
                 {
-                    rebase = input.Rebases is { } rs && k < rs.Count ? rs[k]
+                    rebase = planned is not null ? planned.Rebase
                         : rng.Next(2) == 0 ? RandomState(actor, rng) : null;
                     if (rebase is not null)
                     {
@@ -257,6 +272,7 @@ internal sealed class TranslationValidator
         {
             return;
         }
+        solverGenerated &= plan?.Count == effects.Count;
         foreach (var o in observed) covered.Add(o);
 
         _session.Send("(push 1)");
@@ -564,7 +580,7 @@ internal sealed class TranslationValidator
         if (hs.Decl is not null)
         {
             payload = new Dictionary<string, object?>(StringComparer.Ordinal);
-            foreach (var f in hs.Decl.Fields) payload[f.Name] = Gen(f.TypeName, rng, mayBeInt: false, finite: true);
+            foreach (var f in hs.Decl.Fields) payload[f.Name] = Gen(PayloadSampleType(actor, f), rng, mayBeInt: false, finite: true);
             if (_spec.RoleTaskDecls.Any(rt => rt.Name == h.MsgType) && h.AllowedSources.Count > 0)
                 payload["role"] = h.AllowedSources[rng.Next(h.AllowedSources.Count)];
         }
@@ -572,8 +588,13 @@ internal sealed class TranslationValidator
         foreach (var (name, t) in _tunables)
             if (rng.Next(3) == 0)
                 tunables[name] = rng.Next(3) switch { 0 => t.MinVal, 1 => t.MaxVal, _ => t.MinVal + rng.NextDouble() * (t.MaxVal - t.MinVal) };
-        return new SampleInput(pre, payload, Pick(_strings, rng), tunables, null, null);
+        return new SampleInput(pre, payload, Pick(_strings, rng), tunables, null);
     }
+
+    private static string PayloadSampleType(ActorDecl actor, FieldDecl field) =>
+        actor.KeyBy is { } key && field.TypeName == SymbolicEncoder.RoleTaskRoutingKeyType
+            ? key.TypeName
+            : field.TypeName;
 
     private Dictionary<string, object?> RandomState(ActorDecl actor, Random rng)
     {
@@ -663,12 +684,6 @@ internal sealed class TranslationValidator
         double Probability(Random r) => r.Next(4) switch { 0 => 0.0, 1 => 1.0, 2 => PickDouble(r), _ => Math.Round(r.NextDouble(), 3) };
     }
 
-    private static bool Fits(PreCommitEffect effect, object? value) => effect switch
-    {
-        EvalJudgeEffect => value is IReadOnlyDictionary<string, object?>,
-        _ => true
-    };
-
     /// <summary>The value a `let` binds after the kernel's return-type coercion.</summary>
     private object? SmtView(PreCommitEffect effect, object? value)
     {
@@ -718,30 +733,32 @@ internal sealed class TranslationValidator
                 payload = new Dictionary<string, object?>(StringComparer.Ordinal);
                 foreach (var f in hs.Decl.Fields)
                     payload[f.Name] = hs.Payload.Fields!.TryGetValue(f.Name, out var sv) && reader.Read(sv, false) is { } v
-                        ? v : Gen(f.TypeName, rng, mayBeInt: false, finite: true);
+                        ? v : Gen(PayloadSampleType(actor, f), rng, mayBeInt: false, finite: true);
             }
             var key = reader.Read(hs.Key, false) as string ?? Pick(_strings, rng);
             var tunables = new Dictionary<string, double>(StringComparer.Ordinal);
             foreach (var (name, sval) in hs.Encoder.DecisionTunables)
                 if (reader.Read(sval, false) is double d && double.IsFinite(d)) tunables[name] = d;
 
-            var effectValues = new List<object?>();
-            var rebases = new List<Dictionary<string, object?>?>();
+            var effects = new List<PlannedEffect>();
             var active = _session.GetValues(hs.Run.ReplayInputs.Select(r => r.Path).ToList());
             for (int i = 0; i < hs.Run.ReplayInputs.Count; i++)
             {
                 if (!active[i].TryGetBool(out var on) || !on) continue;
-                effectValues.Add(hs.Run.ReplayInputs[i].Result is { } result ? reader.Read(result, false) : null);
+                var request = hs.Run.ReplayInputs[i];
+                var value = request.Result is { } result ? reader.Read(result, false) : null;
+                Dictionary<string, object?>? rebase = null;
                 if (i < hs.Yields.Count)
                 {
                     var ys = new Dictionary<string, object?>(StringComparer.Ordinal);
                     foreach (var f in actor.StateFields)
                         ys[f.Name] = reader.Read(hs.Yields[i][f.Name], initial.GetValueOrDefault(f.Name) is int)
                                      ?? Gen(f.TypeName, rng, initial.GetValueOrDefault(f.Name) is int, finite: true);
-                    rebases.Add(ys);
+                    rebase = ys;
                 }
+                effects.Add(new PlannedEffect(request.Statement, value, rebase));
             }
-            return (new SampleInput(pre, payload, key, tunables, effectValues, hs.Yields.Count > 0 ? rebases : null), sat);
+            return (new SampleInput(pre, payload, key, tunables, reader.Approximate ? null : effects), sat);
         }
         catch (Exception ex) when (ex is FormatException or OverflowException)
         {
@@ -761,6 +778,7 @@ internal sealed class TranslationValidator
         private readonly Random _rng;
         private readonly Dictionary<string, string> _strings = new(StringComparer.Ordinal);
         private readonly HashSet<string> _used;
+        public bool Approximate { get; private set; }
 
         public ModelReader(SmtSession session, SmtScript script, Random rng)
         {
@@ -799,10 +817,11 @@ internal sealed class TranslationValidator
                 case SSort.Set:
                 {
                     var lits = _script.Literals.ToList();
-                    var members = _session.GetValues(lits.Select(l => $"(select {v.Term} {l.Value})").ToList());
+                    var members = _session.GetValues(lits.Select(l => $"(select {v.Term} {l.Value})").Append(v.Card!).ToList());
                     var set = new HashSet<string>(StringComparer.Ordinal);
                     for (int i = 0; i < lits.Count; i++)
                         if (members[i].TryGetBool(out var m) && m) set.Add(lits[i].Key);
+                    Approximate |= !int.TryParse(members[^1].Render(), out var count) || count != set.Count;
                     return set;
                 }
                 case SSort.Record:

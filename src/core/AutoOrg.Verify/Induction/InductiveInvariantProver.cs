@@ -565,7 +565,7 @@ public static partial class InductiveInvariantProver
                     new("principal", "Str"),
                     new("hash", "Hash")
                 };
-                if (actor.KeyBy is not null) fields.Add(actor.KeyBy);
+                if (RoleTaskKey(actor) is { } responseKey) fields.Add(responseKey);
                 foreach (var rf in rt.ResponseFields) fields.Add(new(rf.Name, rf.TypeName));
                 return new MsgDecl(rt.Name, fields);
             }
@@ -577,11 +577,20 @@ public static partial class InductiveInvariantProver
                     new("task", "Str"),
                     new("hash", "Hash")
                 };
-                if (actor.KeyBy is not null) fields.Add(actor.KeyBy);
+                if (RoleTaskKey(actor) is { } timeoutKey) fields.Add(timeoutKey);
                 return new MsgDecl(h.MsgType, fields);
             }
             return null;
         }
+
+        private static FieldDecl? RoleTaskKey(ActorDecl actor) => actor.KeyBy switch
+        {
+            null => null,
+            { TypeName: "Id" or "Str" } key => key,
+            // Non-text keys can also be opaque routing strings (including the singleton key).
+            // Do not model their payload field as a total scalar until the mixed representation is supported.
+            var key => key with { TypeName = SymbolicEncoder.RoleTaskRoutingKeyType }
+        };
 
         /// <summary>
         /// Declared `task` responses from role principals are materialized by the runtime (RoleTaskCodec)
@@ -1833,7 +1842,7 @@ public static partial class InductiveInvariantProver
                 if (!isProposal && builtIn++ >= options.MaxCandidates) break;
                 var text = AorgExprPrinter.Print(e);
                 if (!seen.Add(text)) continue;
-                var p = new Pred($"cand{result.Count}", v, e, false);
+                var p = new Pred($"@cand{result.Count}", v, e, false);
                 if (HoldsInState(p, initial)) result.Add(p);
             }
             return result;

@@ -12,6 +12,66 @@ namespace AutoOrg.Tests;
 public sealed class InductiveProofReviewRegressionTests
 {
     [SmtSolverFact]
+    public void UserInvariantNameCannotReplaceGeneratedCandidate()
+    {
+        var spec = AorgParser.Parse("""
+            org Candidates
+              msg Arm(id: Id)
+              msg Go(id: Id)
+              actor A[id: Id] {
+                state { never: Bool = false x: Int = 0 }
+                on a: Arm from Client { x = 5 }
+                on g: Go from Client { require x > 0 x = 3 }
+              }
+              verify V { invariant cand0: forall a in A: a.x != 5 }
+            """);
+        var obligation = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.Equal("A.cand0", obligation.Subject);
+        Assert.Equal(InductionStatus.Violated, obligation.Status);
+    }
+
+    [SmtSolverFact]
+    public void SetInsertionPreservesNonnegativeCardinality()
+    {
+        var spec = AorgParser.Parse("""
+            org SetSize
+              msg Tag(id: Id, tag: Str)
+              actor A[id: Id] {
+                state { tags: Set<Str> = {} }
+                on t: Tag from Client { tags += t.tag }
+              }
+              verify V { invariant NonNegative: forall a in A: size(a.tags) >= 0 }
+            """);
+        Assert.Equal(InductionStatus.Proved, Assert.Single(InductiveInvariantProver.Prove(spec).Obligations).Status);
+    }
+
+    [SmtSolverFact]
+    public void TranslationValidationKeepsToolResultsWithTheirRequests()
+    {
+        var spec = AorgParser.Parse("""
+            org ToolResults
+              msg Go(id: Id)
+              readonly tool Lookup { count(id: Id) -> Int label(id: Id) -> Str }
+              actor A[id: Id] {
+                state { tags: Set<Str> = {} n: Int = 0 }
+                on m: Go from Client {
+                  if size(tags) > 1 { let c = call Lookup.count(id) }
+                  else { let l = call Lookup.label(id) }
+                }
+              }
+              verify V {
+                input Client: Go -> A
+                invariant Zero: forall a in A: a.n == 0
+              }
+            """);
+        var obligation = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.Equal(InductionStatus.Proved, obligation.Status);
+        Assert.NotNull(obligation.Validation);
+        Assert.Equal(0, obligation.Validation.Mismatches);
+        Assert.True(obligation.FuzzValidated);
+    }
+
+    [SmtSolverFact]
     public void WitnessReplay_UsesTheSameSolverSelectedTunableOnEveryTurn()
     {
         var spec = AorgParser.Parse("""

@@ -9,7 +9,7 @@ import json
 import math
 import re
 from decimal import Decimal
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .bundle import check_supported_verifications
@@ -508,6 +508,15 @@ class PythonOrgStepKernel:
         )
         if handler is None:
             raise OrgAclDeniedError(f"Routing ACL deny: '{env.sender}' cannot send '{env.msg_type}' to '{actor_name}'")
+        key = actor.get("keyBy")
+        if key and key["name"] in env.payload and (
+            handler.get("handlerKind") == "role_task_timeout" or env.msg_type in self.role_tasks
+        ):
+            from .role_tasks import decode_actor_key
+            raw_key = env.payload[key["name"]]
+            typed_key = decode_actor_key(key, raw_key)
+            if type(typed_key) is not type(raw_key):
+                env = replace(env, payload={**env.payload, key["name"]: typed_key})
         return TurnSession(self, actor, entity_key, handler, committed, env)
 
 

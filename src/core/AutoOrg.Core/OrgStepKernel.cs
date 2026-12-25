@@ -193,6 +193,13 @@ public sealed class OrgStepKernel
     public TurnSession BeginTurn(ActorDecl actor, string entityKey, ActorInstanceState committedState, OrgEnvelope env)
     {
         var handler = AuthorizeInboundRoute(actor, env);
+        if (actor.KeyBy is { } key && (handler.HandlerKind == "role_task_timeout" || _roleTasks.ContainsKey(env.MsgType))
+            && env.Payload.TryGetValue(key.Name, out var rawKey))
+        {
+            var typedKey = RoleTaskCodec.DecodeActorKey(key, rawKey);
+            if (!Equals(rawKey, typedKey))
+                env = env with { Payload = new Dictionary<string, object?>(env.Payload, StringComparer.Ordinal) { [key.Name] = typedKey } };
+        }
         return new TurnSession(this, actor, entityKey, handler, committedState, env);
     }
 

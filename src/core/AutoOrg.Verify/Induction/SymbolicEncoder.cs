@@ -438,6 +438,7 @@ internal sealed class SymbolicEncoder
     public static string? UnsupportedTypeReason(string typeName)
     {
         var t = typeName.Trim();
+        if (t == RoleTaskRoutingKeyType) return "role-task payload key may be a typed value or an opaque routing string (not modelled)";
         if (t.EndsWith('?')) return $"nullable type {t} (null values are not modelled)";
         if (t.StartsWith("Option<", StringComparison.Ordinal)) return $"optional type {t} (null values are not modelled)";
         if (t == "Int64") return "type Int64 (the runtime keeps int-range values as checked ints and computes larger ones in doubles; not modelled)";
@@ -445,6 +446,8 @@ internal sealed class SymbolicEncoder
         if (t.StartsWith("List<", StringComparison.Ordinal)) return $"list type {t} (not modelled)";
         return null;
     }
+
+    internal const string RoleTaskRoutingKeyType = "@role-task-key";
 
     public SVal Fresh(SSort sort, string hint)
     {
@@ -1293,7 +1296,10 @@ internal sealed class SymbolicEncoder
                     {
                         var elem = _s.Define($"{ctx.Prefix}.{asg.TargetField}.elem", Smt.StrSort, ToStr(v));
                         var arr = _s.Define($"{ctx.Prefix}.{asg.TargetField}", Smt.SortName(SSort.Set), $"(store {current.Term} {elem} true)");
-                        var card = _s.Define($"{ctx.Prefix}.{asg.TargetField}.card", Smt.Bv, $"(bvadd {current.Card} (ite (select {current.Term} {elem}) {Smt.Zero} {Smt.Int(1)}))");
+                        var present = $"(select {current.Term} {elem})";
+                        // A concrete set cannot grow beyond an Int32 Count.
+                        AbortsWhen(Smt.And(Smt.Not(present), $"(= {current.Card} {Smt.Int(int.MaxValue)})"));
+                        var card = _s.Define($"{ctx.Prefix}.{asg.TargetField}.card", Smt.Bv, $"(bvadd {current.Card} (ite {present} {Smt.Zero} {Smt.Int(1)}))");
                         next.Fields[asg.TargetField] = SVal.Set(arr, card);
                         if (next.Adds.TryGetValue(asg.TargetField, out var adds)) adds.Add(new SetAdd(elem, "true"));
                     }
