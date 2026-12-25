@@ -161,6 +161,13 @@ internal static class DesktopService
             Console.WriteLine("The background service was not installed.");
         }
 
+        // The process that restarts the host ends just after it, and until then has files open.
+        for (var waited = Stopwatch.StartNew(); hasData && waited.Elapsed < TimeSpan.FromSeconds(10); await Task.Delay(50))
+            if (DesktopHost.TryLock(Path.Combine(home, "supervisor.lock")) is { } ended)
+            {
+                ended.Dispose();
+                break;
+            }
         if (deleteData == true && hasData) DeleteData(home);
         else if (hasData) Console.WriteLine($"Your data is still in {home}.");
         Console.WriteLine("AI apps you connected still start aorg when they need it. To disconnect them, run `aorg-server connect --undo`.");

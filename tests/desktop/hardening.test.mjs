@@ -130,3 +130,13 @@ test('two ids that differ only in letter case never share an organization', asyn
   if (other.status === 200) assert.equal((await ai.call('show_org', { org_id: 'EXPENSES' })).data.mode, 'draft');
   else assert.match(other.text, /letter case/);
 });
+
+test('Windows line endings are not marked as something odd', async () => {
+  await ai.call('create_org', { org_id: org, source: source.replaceAll('\n', '\r\n'), bindings: bindings(bank.url) });
+  const proposal = await ai.call('propose_change', { org_id: org, go_live: true });
+  await user.enroll(proposal.data.consentUrl);
+  await user.page.goto(proposal.data.consentUrl);
+  await user.page.getByText('The whole organization, as written').click();
+  await user.page.getByText('decision ApprovalTier').first().waitFor();
+  assert.doesNotMatch(await user.page.locator('body').innerText(), /U\+000D/);
+});

@@ -6,7 +6,7 @@ import { createServer, request as forward } from 'node:http';
 import { createServer as listen } from 'node:net';
 import pg from 'pg';
 import { identityProvider } from './fakes.mjs';
-import { browserFor, server, sleep, until } from './harness.mjs';
+import { browserFor, call, server, sleep, until } from './harness.mjs';
 
 const docker = (...args) => execFileSync('docker', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
@@ -16,8 +16,14 @@ export async function database() {
   if (!url) {
     try { docker('ps', '-q'); }
     catch { return { missing: 'needs Postgres: start docker, or set AORG_TEST_POSTGRES to the address of an empty server' }; }
-    container = docker('run', '-d', '--rm', '-e', 'POSTGRES_PASSWORD=test', '-p', '127.0.0.1::5432', 'postgres:17-alpine', '-c', 'max_connections=300', '-c', 'fsync=off');
-    url = `postgres://postgres:test@${docker('port', container, '5432/tcp').split('\n')[0]}/postgres`;
+    try {
+      container = docker('run', '-d', '--rm', '-e', 'POSTGRES_PASSWORD=test', '-p', '127.0.0.1::5432', 'postgres:17-alpine', '-c', 'max_connections=300', '-c', 'fsync=off');
+      url = `postgres://postgres:test@${docker('port', container, '5432/tcp').split('\n')[0]}/postgres`;
+    } catch (error) {
+      // Docker on Windows machines can run Windows images only. Where it should work, a failure is one.
+      if (process.platform === 'linux') throw error;
+      return { missing: `needs Postgres, and docker can't run it here: ${String(error.stderr ?? error.message).trim().split('\n')[0]}` };
+    }
   }
   const query = async (sql, values, address = url) => {
     const client = new pg.Client({ connectionString: address });
@@ -76,7 +82,7 @@ export async function hosted(db, { replicas = 1, env = {}, outbound = [], provid
       child.on('exit', () => { node.running = false; });
       await until('a hosted replica', async () => {
         if (!node.running) throw new Error(`The replica stopped:\n${node.output.slice(-3000)}`);
-        return fetch(`http://127.0.0.1:${own}/healthz`).then(r => r.ok, () => false);
+        return call(`http://127.0.0.1:${own}/healthz`).then(r => r.ok, () => false);
       }, 40_000);
       return node;
     },
@@ -94,7 +100,7 @@ export async function hosted(db, { replicas = 1, env = {}, outbound = [], provid
     log: () => nodes.map(n => n.output).join('\n'),
     /** A raw call to the public address. */
     async http(method, path, body, { token, headers, cookie, origin: from } = {}) {
-      const response = await fetch(origin + path, {
+      const response = await call(origin + path, {
         method, redirect: 'manual', headers: {
           ...(token ? { Authorization: `Bearer ${token}` } : {}), ...(cookie ? { Cookie: cookie } : {}), ...(from ? { Origin: from } : {}),
           ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
@@ -181,7 +187,7 @@ const wrap = client => ({
 export async function signIn(on, person, path = '/owner/approvals', { fresh = false } = {}) {
   const jar = new Map();
   const visit = async url => {
-    const reply = await fetch(url, { redirect: 'manual', headers: url.startsWith(on.origin) ? { Cookie: [...jar].map(c => c.join('=')).join('; ') } : {} });
+    const reply = await call(url, { headers: url.startsWith(on.origin) ? { Cookie: [...jar].map(c => c.join('=')).join('; ') } : {} });
     for (const line of reply.headers.getSetCookie()) { const [name, value] = line.split(';')[0].split('='); value ? jar.set(name, value) : jar.delete(name); }
     return reply;
   };

@@ -79,6 +79,8 @@ if (args[0] === 'launchctl') {
 else if (!existsSync(loaded)) fail(1);
 else if (has('delete')) rmSync(loaded);
 `);
+  // On Windows a process of ours restarts the host, and would go on doing so.
+  closers.push(async () => { if (existsSync(join(on.home, 'service.json'))) run('service', 'uninstall', '--keep-data'); });
   return { calls: () => lines(calls), loaded: () => existsSync(loaded) };
 }
 
@@ -297,7 +299,7 @@ describe('phase 2: notifications', () => {
     await until('the notification', () => on.notified().length === 1);
   });
 
-  test('P2-13e a hostile organization name stays text', { skip: windows && 'cmd.exe rewrites the arguments of the recording command' }, async () => {
+  test('P2-13e a hostile organization name stays text', async () => {
     await on.start();
     await deploy('expenses', desk);
     await on.kill();

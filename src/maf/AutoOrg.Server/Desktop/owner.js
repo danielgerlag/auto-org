@@ -2,7 +2,8 @@ const main = document.getElementById('main');
 
 // Text here comes from an AI app. Characters that hide or reorder text are shown as what they are.
 const hidden = /(?![\n\t ])[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]/gu;
-const visible = text => String(text).replace(hidden, c => `[U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}]`);
+// A Windows line ending is one everybody reads the same way.
+const visible = text => String(text).replace(/\r\n/g, '\n').replace(hidden, c => `[U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}]`);
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);

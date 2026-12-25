@@ -1,8 +1,8 @@
 // Drives the real aorg-server binary the way an AI app and its user do: MCP over stdio on one side, a browser with a passkey on the other.
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:http';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -35,11 +35,44 @@ export function endTree(pid) {
   for (const found of tree) try { process.kill(found, 'SIGTERM'); } catch { /* already gone */ }
 }
 
+/** Like fetch, on a connection of its own. fetch keeps them, and one to a host that was replaced since fails. */
+export const call = (url, { method = 'GET', headers = {}, body } = {}) => new Promise((done, fail) => {
+  const sent = request(url, { method, headers, agent: false }, reply => {
+    const chunks = [];
+    reply.on('data', chunk => chunks.push(chunk));
+    reply.on('error', fail);
+    reply.on('end', () => {
+      const found = new Headers();
+      for (const [name, values] of Object.entries(reply.headersDistinct)) for (const value of values) found.append(name, value);
+      done(new Response([204, 304].includes(reply.statusCode) ? null : Buffer.concat(chunks), { status: reply.statusCode, headers: found }));
+    });
+  });
+  sent.on('error', fail);
+  sent.end(body);
+});
+
+/** A small program for Windows that runs the script of the same name. A .cmd file would cut its arguments at every `&`. */
+let runner;
+function windowsRunner() {
+  if (runner) return runner;
+  const folder = mkdtempSync(join(tmpdir(), 'aorg-runner-')), source = join(folder, 'runner.cs');
+  runner = join(folder, 'runner.exe');
+  writeFileSync(source, `using System; using System.Diagnostics; using System.IO; using System.Reflection;
+class Runner { static int Main() {
+  string self = Assembly.GetExecutingAssembly().Location, line = Environment.CommandLine;
+  int end = line.StartsWith("\\"") ? line.IndexOf('"', 1) + 1 : (line + " ").IndexOf(' ');
+  var start = new ProcessStartInfo(@"${process.execPath}", "\\"" + Path.ChangeExtension(self, ".mjs") + "\\" " + line.Substring(end)) { UseShellExecute = false };
+  using (var node = Process.Start(start)) { node.WaitForExit(); return node.ExitCode; } } }`);
+  execFileSync(join(process.env.WINDIR, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'), ['/nologo', `/out:${runner}`, source]);
+  return runner;
+}
+
 /** Writes a command that runs `source` with node, for the environment variables that replace a system program. */
 export function program(directory, name, source) {
-  const script = join(directory, `${name}.mjs`), command = join(directory, windows ? `${name}.cmd` : `${name}.sh`);
+  const script = join(directory, `${name}.mjs`), command = join(directory, windows ? `${name}.exe` : `${name}.sh`);
   writeFileSync(script, source);
-  writeFileSync(command, windows ? `@"${process.execPath}" "${script}" %*\r\n` : `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`);
+  if (windows) copyFileSync(windowsRunner(), command);
+  else writeFileSync(command, `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`);
   chmodSync(command, 0o755);
   return command;
 }
@@ -82,7 +115,7 @@ appendFileSync(${JSON.stringify(notified)}, JSON.stringify({ title, body, url, e
       const at = endpoint();
       if (!at) return false;
       try { process.kill(at.processId, 0); } catch { return false; } // another host may have its port by now
-      try { return (await fetch(`http://127.0.0.1:${at.port}/healthz`)).ok; } catch { return false; }
+      try { return (await call(`http://127.0.0.1:${at.port}/healthz`)).ok; } catch { return false; }
     },
     async kill() {
       const at = endpoint();
@@ -95,7 +128,7 @@ appendFileSync(${JSON.stringify(notified)}, JSON.stringify({ title, body, url, e
     async http(method, path, body, { token, headers } = {}) {
       const at = endpoint();
       const auth = token === null ? {} : { Authorization: `Bearer ${token ?? at.token}` };
-      const response = await fetch(`http://127.0.0.1:${at.port}${path}`, {
+      const response = await call(`http://127.0.0.1:${at.port}${path}`, {
         method, redirect: 'manual', headers: { ...auth, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
         body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
       });
@@ -198,4 +231,5 @@ export async function owner(on) {
   };
 }
 
-export const fixture = name => readFileSync(join(root, 'tests/desktop/fixtures', name), 'utf8');
+/** With the line endings tests are written for, whatever git made of them. */
+export const fixture = name => readFileSync(join(root, 'tests/desktop/fixtures', name), 'utf8').replaceAll('\r\n', '\n');

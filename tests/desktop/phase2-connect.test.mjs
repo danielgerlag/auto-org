@@ -77,7 +77,8 @@ function filesWith(value) {
   const walk = folder => { for (const name of readdirSync(folder)) {
     const path = join(folder, name);
     if (statSync(path).isDirectory()) walk(path);
-    else if (path !== secretsFile() && readFileSync(path).includes(value)) found.push(path);
+    // Windows doesn't let anyone read a file that is locked, and these are empty.
+    else if (path !== secretsFile() && !name.endsWith('.lock') && readFileSync(path).includes(value)) found.push(path);
   } };
   walk(on.home);
   return found;

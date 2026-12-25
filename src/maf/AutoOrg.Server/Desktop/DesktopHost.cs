@@ -250,6 +250,7 @@ internal static class DesktopHost
         // Only when it differs: the variable also switches on the overrides meant for tests.
         if (home != DesktopFiles.ResolveHome()) start.Environment[DesktopFiles.HomeVariable] = home;
         DesktopFiles.CreatePrivateDirectory(home);
+        KeepOwnPipes();
         var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start {command}.");
         process.StandardInput.Close();
         return process;
@@ -258,6 +259,7 @@ internal static class DesktopHost
     /// <summary>The process in between, on Windows.</summary>
     internal static int Launch(string command, string[] arguments)
     {
+        KeepOwnPipes();
         using var program = Process.Start(new ProcessStartInfo(command, arguments)
         {
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true
@@ -305,6 +307,23 @@ internal static class DesktopHost
         Console.SetOut(writer);
         Console.SetError(writer);
     }
+
+    /// <summary>
+    /// Windows hands every inheritable handle to a new process, also when it gets pipes of its own. The host would then keep
+    /// open what this program was given, and whoever reads that would wait for as long as the host runs.
+    /// </summary>
+    private static void KeepOwnPipes()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        foreach (var standard in new[] { -10, -11, -12 })
+            if (GetStdHandle(standard) is var handle && handle != 0 && handle != -1) _ = SetHandleInformation(handle, mask: 1, flags: 0);
+    }
+
+    [DllImport("kernel32")]
+    private static extern nint GetStdHandle(int standard);
+
+    [DllImport("kernel32")]
+    private static extern int SetHandleInformation(nint handle, uint mask, uint flags);
 
     [DllImport("libc", EntryPoint = "setsid")]
     private static extern int SetSid();
