@@ -306,7 +306,10 @@ public static class TlaEmitter
         if (actor.KeyBy is null || !payloadFieldExprs.TryGetValue(actor.KeyBy.Name, out var k))
             return Quote(OrgStepKernel.SingletonKey);
         var typeName = msg?.Fields.FirstOrDefault(f => f.Name == actor.KeyBy.Name)?.TypeName ?? actor.KeyBy.TypeName;
-        return TypeOfDecl(typeName).Kind switch
+        // A null key (an absent optional field) routes to the singleton instance, as in the kernel.
+        if (k == NullValue) return Quote(OrgStepKernel.SingletonKey);
+        var type = TypeOfDecl(typeName);
+        var converted = type.Kind switch
         {
             VKind.Int => $"ToString({k})",
             // The runtime keys by `value.ToString()`, which TLA+ cannot reproduce for scaled floats or booleans.
@@ -314,6 +317,8 @@ public static class TlaEmitter
                 $"actor '{actor.Name}' is addressed by the {typeName} field '{actor.KeyBy.Name}' of '{msg?.Name}'; the TLA+ backend only supports Id, Str, enum and Int instance keys."),
             _ => k
         };
+        bool literal = k.StartsWith('"') || k.All(c => char.IsAsciiDigit(c) || c == '-');
+        return literal ? converted : $"(IF {IsNullTest(k, type)} THEN {Quote(OrgStepKernel.SingletonKey)} ELSE {converted})";
     }
 
     private static string RoleTaskPayloadRecord(ActorDecl actor, RoleTaskDecl task, Dictionary<string, string> respFields)
@@ -3228,10 +3233,10 @@ public static class TlaEmitter
         _ => true
     };
 
-    // A local copied from the message parameter (`let copy = q`) holds the very same payload type instance.
+    // A local copied from the message parameter (`let copy = q`) holds the very same type instance (in both encodings).
     private static bool IsMsgAlias(string name, ExprRenderContext ctx) =>
         ctx.MsgParam is { } mp && ctx.Types is { } types && types.TryGetValue(name, out var at) && types.TryGetValue(mp, out var pt)
-        && pt.IsPayload && ReferenceEquals(at, pt);
+        && pt.Kind == VKind.Record && ReferenceEquals(at, pt);
 
     private static bool MayHaveFloatRounding(Expr e, ExprRenderContext ctx) => e switch
     {
@@ -3345,7 +3350,7 @@ public static class TlaEmitter
             // An untyped operand next to a number may be a scaled Float or judge probability; comparing it unscaled
             // would silently disagree with the kernel.
             if ((lt.Kind == VKind.Unknown && enc.ScaleOf(rt) is not null) || (rt.Kind == VKind.Unknown && enc.ScaleOf(lt) is not null)
-                || (lt.Kind == VKind.Unknown && rt.Kind == VKind.Unknown && b.Op is "<" or "<=" or ">" or ">=" or "+" or "-"))
+                || (lt.Kind == VKind.Unknown && rt.Kind == VKind.Unknown && b.Op is "<" or "<=" or ">" or ">=" or "+" or "-" or "==" or "!="))
                 throw new TlaEmitException($"`{b.Op}` on a value the TLA+ backend can't type; cannot represent it exactly; use the BFS checker");
         }
         // Lists are TLA+ sequences; membership and subset tests compare against their element set. The runtime compares

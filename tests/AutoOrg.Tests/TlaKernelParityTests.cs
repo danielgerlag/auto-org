@@ -108,6 +108,25 @@ public sealed class TlaKernelParityTests
             }
             """, expectedPass, "NotBad");
 
+    [Fact]
+    public void ANullActorKey_RoutesToTheSingleton()
+        => Agrees("""
+            org NullKey version "1.0"
+            msg Go(id: Int?)
+            msg H(x: Int)
+            actor A[id: Id] {
+              state { g: Bool = false h: Bool = false }
+              on m: Go from Ext { g = true }
+              on m: H from Ext { h = true }
+            }
+            verify V {
+              bounds { Go.id: {1} H.x: {1} auto_domains: false }
+              input Ext: Go -> A
+              input Ext: H -> A
+              invariant Apart: forall a in A: !(a.g && a.h)
+            }
+            """, expectedPass: false, "Apart");
+
     // --- #255: valid specs that stopped TLC with a backend error ---
 
     [Fact]
@@ -462,7 +481,8 @@ public sealed class TlaKernelParityTests
     [InlineData("emit Q(id, p.x + 0.2) -> B")]
     [InlineData("let y = Same(p.x + 0.2) emit Q(id, y) -> B")]
     [InlineData("emit Q(id, p.x + 0.2) -> B", "let c = q if c.t > 0.3 { over = true }")]
-    public void FloatRoundingThroughAMessageField_IsABackendError(string body, string check = "if q.t > 0.3 { over = true }")
+    [InlineData("emit Q(id, p.x + 0.2) -> B", "let c = q if c.t > 0.3 { over = true }", true)]
+    public void FloatRoundingThroughAMessageField_IsABackendError(string body, string check = "if q.t > 0.3 { over = true }", bool typed = false)
     {
         var spec = AorgParser.Parse($$"""
             org FMsg version "1.0"
@@ -487,7 +507,7 @@ public sealed class TlaKernelParityTests
             """);
         Assert.False(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
         if (!TlcRunner.IsAvailable()) return;
-        var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0], workers: 1);
+        var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0], workers: 1, snowcatTyped: typed);
         Assert.False(tlc.Passed);
         Assert.True(tlc.BackendError is not null, tlc.RawOutput);
         Assert.Contains("rounding", tlc.BackendError, StringComparison.OrdinalIgnoreCase);
@@ -759,4 +779,38 @@ public sealed class TlaKernelParityTests
               invariant NeverPage: forall a in A: a.r != "Page"
             }
             """, expectedPass: false, "NeverPage");
+
+    [Fact]
+    public void JudgmentDecision_FromTwoJudges_RefusesUntypedEquality()
+    {
+        var spec = AorgParser.Parse("""
+            org TwoJ version "1.0"
+            msg P1(id: Id, body: Str)
+            judge Ja(body: Str) {
+              questions { p: noul("p") s: score ["a", "b"] }
+            }
+            judge Jb(body: Str) {
+              questions { p: score ["a", "b"] s: noul("s") }
+            }
+            decision Gate(j: Judgment) -> Str first {
+              j.p == j.s => "Eq"
+              else => "Ne"
+            }
+            actor A[id: Id] {
+              state { r: Str = "" }
+              on p: P1 from Ext {
+                let a = judge Ja(p.body)
+                let b = judge Jb(p.body)
+                r = Gate(a)
+                r = Gate(b)
+              }
+            }
+            verify V {
+              input Ext: P1 -> A
+              invariant T: forall a in A: a.r != "x"
+            }
+            """);
+        var ex = Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]));
+        Assert.Contains("can't type", ex.Message);
+    }
 }
