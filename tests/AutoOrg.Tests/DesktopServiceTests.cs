@@ -1,3 +1,7 @@
+using ModelContextProtocol;
+using System.Text;
+using System.Net.Sockets;
+using System.Net;
 using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -236,5 +240,60 @@ public class DesktopServiceTests
         Assert.Equal(["/h/Library/Application Support/Claude/claude_desktop_config.json", .. shared], Paths(DesktopOs.MacOS));
         Assert.Equal(["/h/config/Claude/claude_desktop_config.json", .. shared], Paths(DesktopOs.Linux));
         Assert.Equal(["/h/roaming/Claude/claude_desktop_config.json", .. shared], Paths(DesktopOs.Windows));
+    }
+
+    [Theory]
+    [InlineData("GET", false, true)]
+    [InlineData("POST", false, true)]
+    [InlineData("GET", true, true)]
+    [InlineData("POST", true, false)]
+    public async Task A_request_follows_a_replaced_host_unless_it_may_already_have_worked(string method, bool arrived, bool followed)
+    {
+        using var old = new TcpListener(IPAddress.Loopback, 0);
+        using var next = new TcpListener(IPAddress.Loopback, 0);
+        old.Start();
+        next.Start();
+        var stopped = new DesktopEndpoint(((IPEndPoint)old.LocalEndpoint).Port, 1, "old-token", "1.0.0");
+        var running = new DesktopEndpoint(((IPEndPoint)next.LocalEndpoint).Port, 2, "new-token", "1.1.0");
+        var cut = arrived ? AnswerAsync(old, null) : Task.FromResult("");
+        if (!arrived) old.Stop();
+        var answered = AnswerAsync(next, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+
+        using var http = DesktopHost.CreateClient(stopped, inner => new FollowHost(_ => Task.FromResult(running), inner));
+        using var request = new HttpRequestMessage(new HttpMethod(method), "/v1/orgs?a=b");
+        if (method == "POST") request.Content = new StringContent("the work");
+        var sent = http.SendAsync(request);
+        if (!followed)
+        {
+            Assert.Contains("may or may not have happened", (await Assert.ThrowsAsync<McpException>(() => sent)).Message);
+            Assert.False(answered.IsCompleted);
+            return;
+        }
+        using var reply = await sent;
+        Assert.Equal("ok", await reply.Content.ReadAsStringAsync());
+        var received = await answered;
+        Assert.StartsWith($"{method} /v1/orgs?a=b ", received);
+        Assert.Contains("Bearer new-token", received);
+        Assert.DoesNotContain("old-token", received);
+        if (method == "POST") Assert.EndsWith("the work", received);
+        await cut;
+    }
+
+    /// <summary>Reads one request, then answers it or stops as a host does: no new connections, then hang up. Returns what it read.</summary>
+    private static async Task<string> AnswerAsync(TcpListener listener, string? answer)
+    {
+        try
+        {
+            using var client = await listener.AcceptTcpClientAsync();
+            var stream = client.GetStream();
+            var received = "";
+            var buffer = new byte[4096];
+            while (!received.Contains("\r\n\r\n") || (received.StartsWith("POST") && !received.EndsWith("the work")))
+                received += Encoding.UTF8.GetString(buffer, 0, await stream.ReadAsync(buffer));
+            if (answer is not null) await stream.WriteAsync(Encoding.UTF8.GetBytes(answer));
+            else listener.Stop();
+            return received;
+        }
+        catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { return ""; }
     }
 }

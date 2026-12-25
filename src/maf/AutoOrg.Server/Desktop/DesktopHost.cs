@@ -151,9 +151,10 @@ internal static class DesktopHost
         catch (System.ComponentModel.Win32Exception) { return true; }
     }
 
-    public static HttpClient CreateClient(DesktopEndpoint endpoint)
+    public static HttpClient CreateClient(DesktopEndpoint endpoint, Func<HttpMessageHandler, HttpMessageHandler>? through = null)
     {
-        var http = new HttpClient(new SocketsHttpHandler { UseProxy = false, UseCookies = false, AllowAutoRedirect = false })
+        var handler = new SocketsHttpHandler { UseProxy = false, UseCookies = false, AllowAutoRedirect = false };
+        var http = new HttpClient(through?.Invoke(handler) ?? handler)
         {
             BaseAddress = new Uri(endpoint.ApiBase)
         };

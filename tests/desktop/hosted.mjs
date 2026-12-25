@@ -132,6 +132,8 @@ export async function hosted(db, { replicas = 1, env = {}, outbound = [], provid
     outgoing.on('close', () => passed.destroy());
     incoming.pipe(passed);
   });
+  // `run` holds up this process, and after that an idle connection would be closed just as the next request uses it.
+  proxy.keepAliveTimeout = 0;
   await new Promise(done => proxy.listen(port, '127.0.0.1', done));
   try { await Promise.all(Array.from({ length: replicas }, (_, i) => self.start(i))); }
   catch (error) { await self.close(); throw error; }

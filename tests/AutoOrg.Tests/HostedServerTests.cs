@@ -84,8 +84,9 @@ public sealed class HostedServerTests
         Assert.Equal("the value", sealer.Open(box, "ana\nbank"));
         Assert.NotEqual(box, sealer.Seal("the value", "ana\nbank"));
         foreach (var other in new[] { "ben\nbank", "ana\nother" }) Assert.ThrowsAny<CryptographicException>(() => sealer.Open(box, other));
-        var changed = box[..^3] + (box[^3] == 'A' ? 'B' : 'A') + box[^2..];
-        Assert.ThrowsAny<Exception>(() => sealer.Open(changed, "ana\nbank"));
+        var (id, data) = (box[..(box.IndexOf('.') + 1)], Convert.FromBase64String(box[(box.IndexOf('.') + 1)..]));
+        data[^1] ^= 1;
+        Assert.ThrowsAny<CryptographicException>(() => sealer.Open(id + Convert.ToBase64String(data), "ana\nbank"));
 
         var rotated = new SecretSealer([next, old]);
         Assert.Equal("the value", rotated.Open(box, "ana\nbank"));

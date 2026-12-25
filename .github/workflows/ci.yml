@@ -518,12 +518,12 @@ jobs:
           export AORG_COMMAND="$PWD/src/core/AutoOrg.Cli/bin/Debug/net10.0/aorg$EXE"
           export AORG_SERVER_COMMAND="$PWD/src/maf/AutoOrg.Server/bin/Debug/net10.0/aorg-server$EXE"
           python scripts/verify_templates.py
-          python -m unittest scripts/test_verify_templates.py
+          python -m unittest discover -s scripts -p 'test_verify_templates.py'
       - name: Build and check the client packages
         run: |
           EXE=""; if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
-          python -m unittest scripts/test_build_agent_packages.py
-          python -m unittest scripts/test_server_dockerfiles.py
+          python -m unittest discover -s scripts -p 'test_build_agent_packages.py'
+          python -m unittest discover -s scripts -p 'test_server_dockerfiles.py'
           python scripts/build_agent_packages.py --check --server "src/maf/AutoOrg.Server/bin/Debug/net10.0/aorg-server$EXE"
 
   ci:
