@@ -55,7 +55,8 @@ async function authorize(method, path, signal) {
     }
 }
 
-export async function connect(signal, base = '') {
+// `transport` takes fetch's arguments and returns { ok, status, statusText, text() }.
+export async function connect(signal, base = '', transport = (url, options) => fetch(url, options)) {
     if (typeof base !== 'string' || base.includes('?')) throw new TypeError('Invalid API prefix');
     const prefix = base.replace(/\/$/, '');
     if (prefix) checkPath(prefix);
@@ -71,7 +72,7 @@ export async function connect(signal, base = '') {
             /^\/v1\/orgs\/[\w-]+(?:\?|\/(?:deploy|upgrade|pause|resume|memories\/[^/]+\/curate)$)/.test(path))) {
             headers.Authorization = await authorize(method, path, signal);
         }
-        const response = await fetch(url, {
+        const response = await transport(url, {
             method, signal, mode: 'same-origin', redirect: 'error', cache: 'no-store',
             headers, body: method === 'POST' ? JSON.stringify(body) : undefined,
         });
@@ -287,7 +288,7 @@ export async function connect(signal, base = '') {
 
     async function readSandboxFileText(orgId, agent, threadKey, relPath, signal) {
         signal?.throwIfAborted();
-        const response = await fetch(sandboxFileUrl(orgId, agent, threadKey, relPath, false), {
+        const response = await transport(sandboxFileUrl(orgId, agent, threadKey, relPath, false), {
             method: 'GET', signal, mode: 'same-origin', redirect: 'error', cache: 'no-store',
         });
         const text = await response.text();

@@ -1,6 +1,6 @@
 import { button, el } from './ui.js';
 
-export function camera(graph, width, height, selectedNode, playback = false) {
+export function camera(graph, width, height, selectedNode, playback = false, autofit = false) {
   const canvas = el('div', 'mc-canvas', graph);
   const zoom = el('input');
   zoom.type = 'range';
@@ -37,14 +37,27 @@ export function camera(graph, width, height, selectedNode, playback = false) {
     if (!canvas.clientWidth) return;
     resize(Math.floor(100 * Math.min(1.25, canvas.clientWidth / width, canvas.clientHeight / height)));
   }
-  zoom.oninput = () => resize(Number(zoom.value));
+  let manual = false;
+  zoom.oninput = () => {
+    manual = true;
+    resize(Number(zoom.value));
+  };
   resize(100);
-  globalThis.requestAnimationFrame?.(() => {
+  if (autofit) new ResizeObserver(() => {
+    if (manual || !canvas.clientWidth) return;
+    const widest = Math.min(1.25, canvas.clientWidth / width);
+    canvas.style.setProperty('--fit-height', `${Math.ceil(height * widest)}px`);
+    // Tall maps scroll instead of shrinking until their labels are unreadable.
+    resize(Math.floor(100 * Math.min(widest, Math.max(.8, canvas.clientHeight / height))));
+    canvas.scrollTop = 0;
+  }).observe(canvas);
+  else globalThis.requestAnimationFrame?.(() => {
     if (canvas.isConnected && width > canvas.clientWidth && canvas.clientWidth >= 560) fit();
   });
   const focus = button('Center node', () => {
     const node = selectedNode();
     if (!node) return;
+    manual = true;
     resize(Math.max(100, Number(zoom.value)));
     const rect = node.getBoundingClientRect(), frame = canvas.getBoundingClientRect();
     canvas.scrollLeft += rect.left + rect.width / 2 - frame.left - canvas.clientWidth / 2;
@@ -53,6 +66,7 @@ export function camera(graph, width, height, selectedNode, playback = false) {
   canvas.onwheel = event => {
     if (!event.ctrlKey && !event.metaKey) return;
     event.preventDefault();
+    manual = true;
     const rect = canvas.getBoundingClientRect();
     resize(zoom.value * Math.exp(-event.deltaY * .004), event.clientX - rect.left, event.clientY - rect.top);
   };
@@ -69,7 +83,10 @@ export function camera(graph, width, height, selectedNode, playback = false) {
     canvas.scrollTop = drag.y - event.clientY;
   };
   canvas.onlostpointercapture = () => { drag = null; };
-  const controls = el('div', 'row mc-camera', button('Fit', fit), focus, el('label', 'row', 'Zoom', zoom, scale));
+  const controls = el('div', 'row mc-camera', button('Fit', () => {
+    manual = true;
+    fit();
+  }), focus, el('label', 'row', 'Zoom', zoom, scale));
   if (playback) controls.append(el('label', 'row', tracking, 'Follow active node'));
   controls.title = 'Drag the canvas to pan. Ctrl or Command + scroll to zoom.';
   return { canvas, controls, follow, setHeight(value) {

@@ -166,3 +166,21 @@ test('rejects incompatible discovery before using endpoints', async t => {
     host(t, 'control', ['orgs'], {}, { protocolVersion: 2 });
     await assert.rejects(connect(), /Unsupported mission discovery/);
 });
+
+test('a supplied transport replaces fetch for every request and keeps error handling', async t => {
+    t.mock.method(globalThis, 'fetch', () => assert.fail('fetch must not be used'));
+    const reply = (status, body) => ({ ok: status === 200, status, statusText: '', text: async () => JSON.stringify(body) });
+    const calls = [];
+    const api = await connect(undefined, '/west', async (url, { method, signal }) => {
+        calls.push([method, url, signal]);
+        if (url.endsWith('/mission/discovery')) return reply(200, { protocolVersion: 1, mode: 'control', capabilities: ['orgs', 'telemetry'] });
+        if (url.endsWith('/v1/orgs')) return reply(200, { orgs: [{ orgId: 'shop', orgName: 'Shop' }] });
+        if (url.includes('/files?')) return reply(200, 'content');
+        return reply(404, { error: 'Not found' });
+    });
+    const { signal } = new AbortController();
+    assert.equal((await api.orgs(signal))[0].name, 'Shop');
+    await assert.rejects(api.telemetry('shop', signal), { status: 404, message: 'HTTP 404: Not found' });
+    assert.equal(await api.readSandboxFileText('shop', 'Coder', 'run', 'a.txt', signal), '"content"');
+    assert.deepEqual(calls.slice(1, 3), [['GET', '/west/v1/orgs', signal], ['GET', '/west/v1/orgs/shop/telemetry', signal]]);
+});
