@@ -191,10 +191,11 @@ def evaluates_authorizes_when(task: dict[str, Any], response: dict[str, Any]) ->
 
 
 def decode_actor_key(key: dict[str, Any], value: Any) -> Any:
-    type_name = unwrap_optional_type(key["typeName"])
+    from .value_types import coerce, decl_type_name
+
+    type_name = unwrap_optional_type(decl_type_name(key))
     if not isinstance(value, str):
         if type_name in ("Int", "Int64", "Float", "Double", "Decimal") and type(value) in (int, float):
-            from .value_types import coerce
             typed = coerce(value, type_name)
             if canonical_key(typed) == canonical_key(value):
                 return typed

@@ -98,15 +98,17 @@ def _synthetic_bundle(body, state_fields=None, tools=None, decisions=None, reent
     }}
 
 
-@pytest.mark.parametrize(("type_name", "address", "expected"), [
-    ("Bool", "false", False),
-    ("Int", "2147483647", 2147483647),
-    ("Float", "2.5", 2.5),
-    ("Int", "__singleton__", "__singleton__"),
-    ("Str", "007", "007"),
+@pytest.mark.parametrize(("type_decl", "address", "expected"), [
+    ({"typeName": "Bool"}, "false", False),
+    ({"typeName": "Int"}, "2147483647", 2147483647),
+    ({"typeName": "Float"}, "2.5", 2.5),
+    ({"typeName": "Int"}, "__singleton__", "__singleton__"),
+    ({"typeName": "Str"}, "007", "007"),
+    ({"type": {"name": "Id"}}, "007", "007"),
+    ({"type": "Int"}, "42", 42),
 ])
-def test_role_task_payloads_restore_keys_without_changing_the_address(type_name, address, expected):
-    actor = {"keyBy": {"name": "key", "typeName": type_name}}
+def test_role_task_payloads_restore_keys_without_changing_the_address(type_decl, address, expected):
+    actor = {"keyBy": {"name": "key", **type_decl}}
     for payload in (
         materialize_response_payload(actor, address, "Lead", "reviewer", "digest", {"approved": True}),
         materialize_timeout_payload(actor, address, "Lead", "Approve", "digest"),
