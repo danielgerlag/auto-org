@@ -101,6 +101,10 @@ public sealed class DerivedDomainShapeTests
     [InlineData("tags: Set<Str>", """if "admin" in m.tags && m.tags != {"admin"} { bad = true }""")]
     [InlineData("tags: Set<Str>", "if true in m.tags { bad = true }")]
     [InlineData("tags: List<Str>", "if 7 in m.tags { bad = true }")]
+    // Numeric strings match numeric elements; lists can reach a size by repeating only their members; file lists.
+    [InlineData("tags: Set<Int>", """if "7" in m.tags { bad = true }""")]
+    [InlineData("tags: List<Str>", """if size(m.tags) == 3 && m.tags subset_of {"admin", "user"} && "admin" in m.tags && "user" in m.tags { bad = true }""")]
+    [InlineData("files: List<File>", "if size(m.files) == 2 { bad = true }")]
     public void CollectionDomain_CoversRelationalMembersOrderingsAndEmptyStrings(string fields, string body)
     {
         var rep = Verify(Spec(fields, body));

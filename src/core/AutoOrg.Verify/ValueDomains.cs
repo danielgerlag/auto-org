@@ -245,7 +245,13 @@ public sealed class ValueDomains
             if (Composite(key, OrgFile.UnwrapOptionalType(type), scalar) is not { } inner) return null;
             return inner.Contains(null!) ? inner : [.. inner, null!];
         }
-        if (OrgFile.IsFileListType(type)) return scalar(type);
+        if (OrgFile.IsFileListType(type))
+        {
+            // Lists of distinct synthetic files at every compared size (`size(m.files) == 2`).
+            if (scalar(type) is not { } files) return null;
+            var sized = ComparedSizes(key).Select(n => (object)Enumerable.Range(1, n).Select(i => (object?)OrgFile.Synthetic(i)).ToList());
+            return [.. files, .. sized];
+        }
         if (CollectionElement(type) is not { } element) return scalar(type);
         // Nested collections and optional elements have no runtime coercion the checker could mirror.
         if (OrgFile.IsOptionalType(element) || CollectionElement(element) is not null || OrgFile.IsFileListType(element)) return null;
@@ -317,27 +323,7 @@ public sealed class ValueDomains
         var memberKeys = members.Select(Canon).ToHashSet(StringComparer.Ordinal);
         var others = distinct.Where(e => !memberKeys.Contains(Canon(e))).ToList();
 
-        var sizes = new SortedSet<int>();
-        // Cardinality classes of this collection, of its fields and of local/state aliases of it (`let xs = m.tags`).
-        var allCardKeys = _parent.Keys.Where(k => k.StartsWith("card:", StringComparison.Ordinal)).ToList();
-        var cardKeys = allCardKeys.Where(k => Find(k[5..]) == root).ToList();
-        foreach (var cardKey in cardKeys)
-        {
-            var cardConsts = ConstsOf(cardKey).Nums;
-            foreach (var c in cardConsts)
-                for (var n = (long)Math.Floor(c) - 1; n <= (long)Math.Ceiling(c) + 1; n++)
-                    if (n >= 2 && n <= MaxCollectionSize) sizes.Add((int)n);
-                    else if (n > MaxCollectionSize)
-                        AddNote($"Collection size for '{key}' is compared against {c}; automatic generation is limited to {MaxCollectionSize} elements. Add explicit bounds.");
-            // `size(m.a) != size(m.b)`: compared cardinalities need as many distinct sizes as compared collections.
-            var cardRoot = Find(cardKey);
-            if (_relational.Contains(cardRoot))
-            {
-                int width = allCardKeys.Count(k => Find(k) == cardRoot);
-                var top = Math.Min(MaxCollectionSize, (cardConsts.Count > 0 ? Math.Max(0, (long)Math.Ceiling(cardConsts.Max)) : 0) + width);
-                for (var n = 2; n <= top; n++) sizes.Add(n);
-            }
-        }
+        var sizes = ComparedSizes(key);
 
         // Extra distinct non-member elements when the element domain is smaller than a compared size.
         int extra = 0;
@@ -376,7 +362,7 @@ public sealed class ValueDomains
             subsets.Add(members.Where((_, j) => (mask & (1 << j)) != 0).ToList());
         // `m.tags != {"admin"}` observes elements beyond the members, so each subset is also tried with one non-member.
         bool equality = _equalityOperands.Any(k => Find(k) == root && IsCollectionClass(k));
-        if ((long)subsets.Count * (sizes.Count + (equality ? 2 : 1)) + distinct.Count > MaxCollectionCandidates)
+        if ((long)subsets.Count * (sizes.Count * (isSet ? 1 : 2) + (equality ? 2 : 1)) + distinct.Count > MaxCollectionCandidates)
             throw new OrgModelChecker.ExpansionException(
                 $"The collection '{key}' ({type}) needs {subsets.Count} member combinations at {sizes.Count + 1} sizes, more than the limit of {MaxCollectionCandidates} collections. Compare fewer members or sizes to check it.",
                 "Unsupported");
@@ -393,6 +379,9 @@ public sealed class ValueDomains
                 if (Fill(subset, n) is { } filled) candidates.Add(filled);
                 else if (unbounded)
                     AddNote($"Not enough distinct elements for a size-{n} collection in '{key}'. Add explicit bounds.");
+                // A list may also reach the size by repeating only its members (`["admin", "user", "admin"]`).
+                if (!isSet && subset.Count > 0)
+                    candidates.Add(Enumerable.Range(0, n).Select(i => subset[i % subset.Count]).ToList());
             }
 
         var result = new List<object>();
@@ -436,6 +425,36 @@ public sealed class ValueDomains
             }
         }
         return result;
+    }
+
+    /// <summary>
+    /// Collection sizes of at least 2 the spec compares <paramref name="key"/>'s cardinality with (and their neighbours),
+    /// through the collection's fields and local/state aliases of it (`let xs = m.tags`).
+    /// </summary>
+    private SortedSet<int> ComparedSizes(string key)
+    {
+        var root = Find(key);
+        var sizes = new SortedSet<int>();
+        var allCardKeys = _parent.Keys.Where(k => k.StartsWith("card:", StringComparison.Ordinal)).ToList();
+        var cardKeys = allCardKeys.Where(k => Find(k[5..]) == root).ToList();
+        foreach (var cardKey in cardKeys)
+        {
+            var cardConsts = ConstsOf(cardKey).Nums;
+            foreach (var c in cardConsts)
+                for (var n = (long)Math.Floor(c) - 1; n <= (long)Math.Ceiling(c) + 1; n++)
+                    if (n >= 2 && n <= MaxCollectionSize) sizes.Add((int)n);
+                    else if (n > MaxCollectionSize)
+                        AddNote($"Collection size for '{key}' is compared against {c}; automatic generation is limited to {MaxCollectionSize} elements. Add explicit bounds.");
+            // `size(m.a) != size(m.b)`: compared cardinalities need as many distinct sizes as compared collections.
+            var cardRoot = Find(cardKey);
+            if (_relational.Contains(cardRoot))
+            {
+                int width = allCardKeys.Count(k => Find(k) == cardRoot);
+                var top = Math.Min(MaxCollectionSize, (cardConsts.Count > 0 ? Math.Max(0, (long)Math.Ceiling(cardConsts.Max)) : 0) + width);
+                for (var n = 2; n <= top; n++) sizes.Add(n);
+            }
+        }
+        return sizes;
     }
 
     /// <summary>Whether a value class key can hold a collection: a collection field or result, a local or a state field.</summary>
@@ -1012,12 +1031,15 @@ public sealed class ValueDomains
 
     /// <summary>
     /// Records a constant compared by `in`/`subset_of`. The runtime compares members by their string form
-    /// (`true in m.tags` matches "True"), so a non-string constant is also kept as that string.
+    /// (`true in m.tags` matches "True"), so a non-string constant is also kept as that string, and a numeric string as a number.
     /// </summary>
     private void AddMembershipConst(string cls, object? value)
     {
         AddConst(cls, value);
         if (value is not (null or string) && Convert.ToString(value) is { } s) AddConst(cls, s);
+        // `"7" in m.tags` matches the integer element 7, so a numeric string is also a numeric constant.
+        else if (value is string str && double.TryParse(str, NumberStyles.Float, CultureInfo.CurrentCulture, out var number))
+            AddConst(cls, double.IsInteger(number) && Math.Abs(number) <= long.MaxValue ? (object)(long)number : number);
     }
 
     private void AddConst(string cls, object? value, double offset = 0.0, bool flow = false)
