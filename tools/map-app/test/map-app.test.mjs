@@ -34,6 +34,7 @@ test('P1-15: renders in a sandbox with no requests, no console errors and no mar
   fake.current['expense-desk'] = 'parked';
   const { app, frame, appRequests, problems } = await open(t, { fake });
   await app.getByRole('heading', { level: 1 }).getByText(`Org ${markup}`).waitFor();
+  await app.locator('.mc-node').nth(5).waitFor();
   assert.equal(await app.locator('.mc-node').count(), 6);
   await node(app, '<b>FinanceLead').click();
   await app.locator('.mc-inspector h2').getByText(`<b>FinanceLead</b>${markup}`).waitFor();

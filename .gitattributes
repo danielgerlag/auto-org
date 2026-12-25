@@ -1,0 +1,6 @@
+# scripts/build_agent_packages.py packs or compares these byte for byte, so they need the same line endings on every system.
+/skills/** text=auto eol=lf
+/packaging/agents/** text=auto eol=lf
+/.claude-plugin/** text=auto eol=lf
+/.agents/** text=auto eol=lf
+/LICENSE text eol=lf
