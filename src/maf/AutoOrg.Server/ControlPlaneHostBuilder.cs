@@ -572,6 +572,16 @@ public static class ControlPlaneHostBuilder
             await PurgePendingAsync().ConfigureAwait(false);
         }
 
+        async Task RecoverInBackgroundAsync(MountedOrg m)
+        {
+            try { await m.Engine.RecoverPendingOutboxesAsync(app.Lifetime.ApplicationStopping, isolateFailures: true).ConfigureAwait(false); }
+            catch (Exception ex) when (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
+            {
+                app.Logger.LogWarning(ex, "Could not finish earlier deliveries of org {OrgId}; they are retried", m.OrgId);
+            }
+            catch (OperationCanceledException) { }
+        }
+
         async Task<MountedOrg> StartMountAsync(OrgDeploymentRecord record, CancellationToken startCt, MountedOrg? previous = null)
         {
             var m = await BuildMountedOrgAsync(record, startCt).ConfigureAwait(false);
@@ -579,7 +589,9 @@ public static class ControlPlaneHostBuilder
             {
                 if (previous?.DeferredInbox is { } oldInbox && previous.Record.ToolMode == record.ToolMode && m.DeferredInbox is { } inbox)
                     await inbox.ApplyChangesFromAsync(oldInbox, startCt).ConfigureAwait(false);
-                await m.Engine.RecoverPendingOutboxesAsync(startCt, isolateFailures: true).ConfigureAwait(false);
+                if (desktop is null) await m.Engine.RecoverPendingOutboxesAsync(startCt, isolateFailures: true).ConfigureAwait(false);
+                // One outside service that doesn't answer must not keep a person's whole host from starting.
+                else _ = RecoverInBackgroundAsync(m);
                 m.Inbox?.Start();
                 return m;
             }

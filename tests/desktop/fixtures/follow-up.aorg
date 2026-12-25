@@ -1,0 +1,48 @@
+org FollowUp version "0.1.0"
+
+msg RequestOpened(request_id: Id)
+msg FollowedUp(request_id: Id, times: Int)
+msg RequestClosed(request_id: Id)
+
+role Reviewer sla 20s timeout expire
+
+approval CloseRequest(request_id: Id) {
+  prompt "Close this request?"
+}
+
+actor Request[request_id: Id] {
+  state {
+    opened = false
+    closed = false
+    times = 0
+  }
+
+  on RequestOpened from Requester {
+    require !opened
+    opened = true
+    reminder follow_up after 3s
+    assign CloseRequest(request_id) -> Reviewer
+  }
+
+  on reminder follow_up {
+    require opened && !closed
+    times = times + 1
+    emit FollowedUp(request_id, times) -> External
+  }
+
+  on answer: CloseRequest from Reviewer {
+    require opened && !closed
+    if answer.approved {
+      closed = true
+      emit RequestClosed(request_id) -> External
+    }
+  }
+}
+
+verify OnlyClosedWhenAsked {
+  bounds { Id: {"R1"} max_mailboxes: 4 }
+  input Requester: RequestOpened -> Request
+  for Request {
+    invariant ClosedWasOpened: closed implies opened
+  }
+}

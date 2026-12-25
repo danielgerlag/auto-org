@@ -1,0 +1,240 @@
+using System.Diagnostics;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AutoOrg.Core;
+using AutoOrg.Server;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+public class DesktopServiceTests
+{
+    private const string Hostile = "a\" & (do shell script \"x\") $(x) `x` ${x} %x% '; x\n-e <b>&amp;\\n";
+
+    private static ServiceSpec Spec(string command = "/opt/aorg-server", string home = "/data", params (string, string)[] environment)
+        => new("aorg", "1.0.0", command, [], home, environment.ToDictionary(e => e.Item1, e => e.Item2));
+
+    private static async Task<string> RunAsync(string command, params string[] arguments)
+    {
+        var result = await Commands.RunAsync(new ProcessStartInfo(command, arguments), TimeSpan.FromSeconds(20));
+        Assert.True(result.ExitCode == 0, result.Output);
+        return result.Output;
+    }
+
+    [Fact]
+    public async Task Launchd_definition_restarts_only_after_a_crash_and_keeps_odd_paths_intact()
+    {
+        var command = "/Users/a b/<x>&\"y\"/aorg-server";
+        var plist = LaunchdSupervisor.Plist(Spec(command, "/Users/a b/data", ("PATH", "/bin:/opt/&")));
+        Assert.Contains("<string>io.github.danielgerlag.aorg</string>", plist);
+        if (!File.Exists("/usr/bin/plutil")) return;
+
+        var file = Path.Combine(Directory.CreateTempSubdirectory("aorg-plist-").FullName, "service.plist");
+        try
+        {
+            File.WriteAllText(file, plist);
+            await RunAsync("/usr/bin/plutil", "-lint", file);
+            var parsed = JsonNode.Parse(await RunAsync("/usr/bin/plutil", "-convert", "json", "-o", "-", file))!;
+            Assert.Equal([command, "--profile", "desktop", "--detached"], parsed["ProgramArguments"]!.AsArray().Select(a => a!.GetValue<string>()));
+            Assert.Equal("/bin:/opt/&", parsed["EnvironmentVariables"]!["PATH"]!.GetValue<string>());
+            Assert.True(parsed["RunAtLoad"]!.GetValue<bool>());
+            Assert.Equal("""{"SuccessfulExit":false}""", parsed["KeepAlive"]!.ToJsonString());
+        }
+        finally { Directory.Delete(Path.GetDirectoryName(file)!, recursive: true); }
+    }
+
+    [Fact]
+    public void Systemd_unit_escapes_what_systemd_would_expand()
+    {
+        var spec = Spec("/home/a b/50%/$x/aorg-server", environment: ("PATH", "/bin:/$y/\"q\"\\z")) with { Prefix = ["/lib/$z/aorg-server.dll"] };
+        var unit = SystemdSupervisor.UnitFile(spec).Split('\n');
+        Assert.Contains("ExecStart=\"/home/a b/50%%/$x/aorg-server\" \"/lib/$$z/aorg-server.dll\" \"--profile\" \"desktop\" \"--detached\"", unit);
+        Assert.Contains("Environment=\"PATH=/bin:/$y/\\\"q\\\"\\\\z\"", unit);
+        Assert.Contains("Restart=on-failure", unit);
+        Assert.Contains("WantedBy=default.target", unit);
+        Assert.Throws<InvalidOperationException>(() => SystemdSupervisor.UnitFile(Spec("/a\nExecStartPre=/bin/x")));
+    }
+
+    [Fact]
+    public void Windows_login_entry_quotes_paths_and_fits_the_registry_limit()
+    {
+        Assert.Equal(@"""C:\Users\A B\aorg-server.exe"" service run ""C:\Users\A B\data""",
+            WindowsRunKeySupervisor.CommandLine(Spec(@"C:\Users\A B\aorg-server.exe", @"C:\Users\A B\data")));
+        Assert.Equal(@"C:\aorg-server.exe service run ""D:\my data\\""", WindowsRunKeySupervisor.CommandLine(Spec(@"C:\aorg-server.exe", @"D:\my data\")));
+        Assert.Throws<InvalidOperationException>(() => WindowsRunKeySupervisor.CommandLine(Spec(@"C:\" + new string('a', 250), @"C:\data")));
+    }
+
+    [Theory]
+    [InlineData("MacOS", "launchctl bootstrap", "launchctl bootout")]
+    [InlineData("Linux", "systemctl --user restart", "systemctl --user disable --now")]
+    [InlineData("Windows", "reg add", "reg delete")]
+    public async Task Every_supervisor_installs_starts_and_removes(string os, string install, string remove)
+    {
+        var home = Directory.CreateTempSubdirectory("aorg-service-").FullName;
+        try
+        {
+            var calls = new List<string>();
+            var started = 0;
+            var folders = new UserFolders(Enum.Parse<DesktopOs>(os), home, home, home, Path.Combine(home, ".config"));
+            var busy = 2;
+            var supervisor = ServiceSupervisor.Create(folders, (command, arguments) =>
+            {
+                calls.Add($"{command} {string.Join(' ', arguments)}");
+                // launchd refuses a new job while it is still removing the old one.
+                return Task.FromResult(new CommandResult(arguments[0] == "bootstrap" && busy-- > 0 ? 5 : 0, ""));
+            }, _ => started++);
+            var spec = Spec("aorg-server", home);
+
+            await supervisor.InstallAsync(spec);
+            await supervisor.InstallAsync(spec);
+            Assert.Contains(calls, c => c.StartsWith(install, StringComparison.Ordinal));
+            Assert.Equal(os == "Windows" ? 2 : 0, started);
+            var definition = supervisor.DefinitionOf("aorg");
+            Assert.Equal(os != "Windows", File.Exists(definition));
+
+            await supervisor.RemoveAsync("aorg");
+            await supervisor.RemoveAsync("aorg");
+            Assert.Contains(calls, c => c.StartsWith(remove, StringComparison.Ordinal));
+            Assert.False(File.Exists(definition));
+        }
+        finally { Directory.Delete(home, recursive: true); }
+    }
+
+    [Fact]
+    public void A_host_is_replaced_only_when_both_versions_are_known()
+    {
+        Assert.True(DesktopHost.IsOlder("0.1.0-preview.9", "0.1.0-preview.12"));
+        Assert.False(DesktopHost.IsOlder("0.1.0", "0.1.0-preview.12"));
+        Assert.False(DesktopHost.IsOlder("1.0.0", "1.0.0"));
+        Assert.False(DesktopHost.IsOlder("custom", "1.0.0"));
+        Assert.False(DesktopHost.IsOlder(null, "1.0.0"));
+    }
+
+    // ---------------------------------------------------------------- notifications
+
+    [Fact]
+    public void Notification_text_never_becomes_part_of_a_script()
+    {
+        var mac = OsNotification.MacOS(Hostile, Hostile).ArgumentList;
+        Assert.Equal(OsNotification.MacOS("t", "b").ArgumentList.Take(7), mac.Take(7));
+        Assert.Equal("--", mac[6]);
+        Assert.Equal(Hostile, mac[7]);
+
+        var windows = OsNotification.Windows(Hostile, Hostile, "http://localhost:1/" + Hostile);
+        Assert.Equal(OsNotification.Windows("t", "b", "u").ArgumentList, windows.ArgumentList);
+        Assert.Equal(Hostile, windows.Environment["AORG_NOTIFY_TITLE"]);
+
+        var linux = OsNotification.Linux("--action=x", Hostile, clickable: true).ArgumentList;
+        Assert.Equal(["--app-name=aorg", "--action=default=Open", "--", "--action=x"], linux.Take(4));
+        Assert.DoesNotContain("<b>", linux[4]);
+        Assert.Contains(@"\\n", linux[4]);
+    }
+
+    [Fact]
+    public async Task AppleScript_receives_the_text_unchanged()
+    {
+        if (!OperatingSystem.IsMacOS()) return;
+        // The same command line, returning the text instead of showing it.
+        var arguments = OsNotification.MacOS(Hostile, "-e return 1").ArgumentList
+            .Select(a => a.StartsWith("display notification", StringComparison.Ordinal) ? "return (item 1 of argv) & \"|\" & (item 2 of argv)" : a).ToArray();
+        Assert.StartsWith(Hostile + "|-e return 1", await RunAsync("/usr/bin/osascript", arguments));
+    }
+
+    [Fact]
+    public void Names_are_one_line_without_hidden_characters()
+    {
+        Assert.Equal("a b c", DesktopNotifier.Plain("a\nb\u202Ec"));
+        Assert.Equal(81, DesktopNotifier.Plain(new string('x', 500)).Length);
+    }
+
+    [Theory]
+    [InlineData(0.5, "Decision needed")]
+    [InlineData(0.81, "Decision due soon")]
+    [InlineData(1.1, null)]
+    public void A_deadline_is_worth_a_message_from_80_percent_until_it_passes(double share, string? title)
+    {
+        var asked = DateTimeOffset.UtcNow;
+        var org = new OrgDeploymentRecord("o", 1, "active", "Desk", "1", "", "", "", "", null, asked) { ToolMode = OrgDeploymentRecord.LiveMode };
+        var task = new DeferredRoleTaskRecord("t", "o", "c", "A", "k", null, "Lead", "ApproveIt", "h", new Dictionary<string, object?> { ["amount"] = "SECRET" }, null,
+            new Dictionary<string, object?>(), asked, ExpiresAt: asked.AddHours(1));
+        var notices = new List<DesktopNotice>();
+        DesktopNotifier.AddTask(notices, [], org, task, asked.AddHours(share));
+        Assert.Equal(title, notices.SingleOrDefault()?.Title);
+        Assert.DoesNotContain("SECRET", string.Concat(notices));
+    }
+
+    // ---------------------------------------------------------------- app settings
+
+    private static readonly ServerCommand Server = new(@"C:\Program Files\aorg\aorg-server.exe", ["mcp"]);
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("{}")]
+    [InlineData("{\n}\n")]
+    [InlineData("{ // note\n}")]
+    [InlineData("{\n  \"mcpServers\": {}\n}\n")]
+    [InlineData("{\n  \"mcpServers\": {\n    // none yet\n  },\n  \"z\": 1\n}\n")]
+    [InlineData("{\"mcpServers\":{\"x\":{\"command\":\"a,}\"}}}")]
+    [InlineData("{ \"mcpServers\": { \"x\": 1 /* , } */ } }")]
+    [InlineData("{\n\t\"é\": \"日本, }\", /* , */\n\t\"mcpServers\": {\n\t\t\"x\": { \"url\": \"http://a//b\" }, // , }\n\t},\n}\n")]
+    [InlineData("{\r\n    \"a\": [1, 2],\r\n    \"b\": { \"mcpServers\": { \"aorg\": 1 } }\r\n}\r\n")]
+    public void Json_settings_gain_and_lose_only_our_entry(string original)
+    {
+        var entries = ClientConnect.Clients(new UserFolders(DesktopOs.Linux, "/h", "/h/r", "/h/l", "/h/c")).Single(c => c.Id == "claude").Entries;
+        var added = entries.Set(original, Server);
+        Assert.True(entries.Find(added)!.SameAs(Server));
+        Assert.Equal(added, entries.Set(added, Server));
+
+        static JsonNode Parse(string text) => string.IsNullOrWhiteSpace(text) ? new JsonObject()
+            : JsonNode.Parse(text, documentOptions: new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true })!;
+        var others = Parse(added);
+        others["mcpServers"]!.AsObject().Remove("aorg");
+        var expected = Parse(original);
+        expected["mcpServers"] ??= new JsonObject();
+        Assert.True(JsonNode.DeepEquals(expected, others), added);
+
+        var removed = entries.Remove(added);
+        Assert.Null(entries.Find(removed));
+        var left = Parse(removed);
+        left["mcpServers"] ??= new JsonObject();
+        Assert.True(JsonNode.DeepEquals(expected, left), removed);
+        foreach (var comment in new[] { "// note", "// none yet", "/* , } */", "/* , */", "// , }" }.Where(original.Contains)) Assert.Contains(comment, removed);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("a = 1")]
+    [InlineData("a = 1\r\n[mcp_servers.x]\r\ncommand = 'y'\r\n")]
+    [InlineData("s = \"\"\"\n[mcp_servers.aorg]\n\"\"\"\n[[list]]\nx = 1 # last")]
+    public void Toml_settings_gain_and_lose_only_our_table(string original)
+    {
+        var entries = new TomlServerEntries();
+        var added = entries.Set(original, Server);
+        Assert.StartsWith(original, added);
+        Assert.True(entries.Find(added)!.SameAs(Server));
+        Assert.Equal(added, entries.Set(added, Server));
+        Assert.Equal(original.TrimEnd(), entries.Remove(added).TrimEnd());
+        var moved = Server with { Command = "/usr/bin/aorg-server" };
+        Assert.True(entries.Find(entries.Set(added, moved))!.SameAs(moved));
+    }
+
+    [Theory]
+    [InlineData("mcp_servers = { x = { command = 'y' } }\n")]
+    [InlineData("mcp_servers.aorg = { command = '/old/aorg-server', args = ['mcp'] }\n")]
+    [InlineData("a = 1\na = 2\n")]
+    public void Toml_layouts_that_cannot_be_edited_are_refused(string original)
+    {
+        var refused = Assert.Throws<ConfigFileException>(() => new TomlServerEntries().Set(original, Server));
+        Assert.Contains(original.StartsWith("a = ", StringComparison.Ordinal) ? "valid TOML (line 2)" : "can't be edited safely", refused.Message);
+    }
+
+    [Fact]
+    public void Settings_are_found_where_each_system_keeps_them()
+    {
+        string[] Paths(DesktopOs os) => [.. ClientConnect.Clients(new UserFolders(os, "/h", "/h/roaming", "/h/local", "/h/config")).Select(c => c.ConfigPath.Replace('\\', '/'))];
+        string[] shared = ["/h/.copilot/mcp-config.json", "/h/.gemini/config/mcp_config.json", "/h/.codex/config.toml"];
+        Assert.Equal(["/h/Library/Application Support/Claude/claude_desktop_config.json", .. shared], Paths(DesktopOs.MacOS));
+        Assert.Equal(["/h/config/Claude/claude_desktop_config.json", .. shared], Paths(DesktopOs.Linux));
+        Assert.Equal(["/h/roaming/Claude/claude_desktop_config.json", .. shared], Paths(DesktopOs.Windows));
+    }
+}

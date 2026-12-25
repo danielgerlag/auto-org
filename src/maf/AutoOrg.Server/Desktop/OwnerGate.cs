@@ -362,6 +362,7 @@ internal sealed class OwnerGate
     {
         _resolve = resolve;
         DesktopApi.Map(_app, _profile, resolve, Link);
+        DesktopNotifier.Start(_profile.DataDirectory, _registry, _proposals, resolve, Link, _app.Lifetime.ApplicationStopping);
 
         _app.MapPost("/v1/orgs/{orgId}/mode", async (string orgId, HttpContext ctx, CancellationToken ct) =>
         {

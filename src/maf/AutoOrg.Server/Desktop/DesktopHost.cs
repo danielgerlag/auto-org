@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Text;
+using AutoOrg.Runtime;
 using Microsoft.Extensions.Hosting;
 
 namespace AutoOrg.Server;
@@ -11,6 +12,13 @@ internal static class DesktopHost
 {
     public const string DetachedFlag = "--detached";
     private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(8);
+
+    /// <summary>The version clients compare to decide who runs the host.</summary>
+    public static string Version => DesktopFiles.TestVariable("AORG_DESKTOP_VERSION") ?? AutoOrgServerOptions.ServerVersion;
+
+    /// <summary>False when either version can't be read: an unknown version is never a reason to replace something.</summary>
+    public static bool IsOlder(string? version, string? than) => SemVer.TryParse(version, out var a) && SemVer.TryParse(than, out var b) && a < b;
 
     public static string LogPath(string home) => Path.Combine(home, "host.log");
 
@@ -29,8 +37,14 @@ internal static class DesktopHost
         await using var server = await ApplianceHostBuilder.BuildAsync(profile.ToOptions()).ConfigureAwait(false);
         await server.App.StartAsync().ConfigureAwait(false);
         DesktopFiles.WritePrivateJson(DesktopEndpoint.PathIn(home),
-            new DesktopEndpoint(profile.Port, Environment.ProcessId, profile.AgentToken, AutoOrgServerOptions.ServerVersion));
+            new DesktopEndpoint(profile.Port, Environment.ProcessId, profile.AgentToken, Version));
         Console.Error.WriteLine($"[aorg-server] desktop host ready at {profile.Origin} (data: {home})");
+        // A tool that never answers must not hold up an upgrade or a logout. Everything unfinished is stored and retried, as after a crash.
+        server.App.Lifetime.ApplicationStopping.Register(() => _ = Task.Delay(StopTimeout).ContinueWith(_ =>
+        {
+            File.Delete(DesktopEndpoint.PathIn(home));
+            Environment.Exit(0);
+        }, TaskScheduler.Default));
         await server.App.WaitForShutdownAsync().ConfigureAwait(false);
         File.Delete(DesktopEndpoint.PathIn(home));
         return 0;
@@ -40,8 +54,47 @@ internal static class DesktopHost
     internal static FileStream? TryOwn(string home)
     {
         DesktopFiles.CreatePrivateDirectory(home);
-        try { return new FileStream(Path.Combine(home, "host.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        return TryLock(Path.Combine(home, "host.lock"));
+    }
+
+    internal static FileStream? TryLock(string path)
+    {
+        try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
         catch (IOException) { return null; }
+    }
+
+    /// <summary>
+    /// One process at a time starts, replaces or removes the host. Without this, an older client could start its own version
+    /// in the moment a newer client has stopped it, and the two would keep replacing each other.
+    /// </summary>
+    internal static async Task<FileStream> TakeTurnAsync(string home, CancellationToken ct)
+    {
+        DesktopFiles.CreatePrivateDirectory(home);
+        var waited = Stopwatch.StartNew();
+        while (true)
+        {
+            if (TryLock(Path.Combine(home, "start.lock")) is { } turn) return turn;
+            if (waited.Elapsed > 3 * StartTimeout) throw new InvalidOperationException("Another aorg process is starting or stopping the host and hasn't finished. Try again.");
+            await Task.Delay(100, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>Asks the running host to finish, then takes its place. What it was working on is stored and continues with the next host.</summary>
+    internal static async Task<FileStream> StopAndOwnAsync(string home, CancellationToken ct)
+    {
+        if (await FindAsync(home, ct).ConfigureAwait(false) is { } running)
+        {
+            using var http = CreateClient(running);
+            try { using var _ = await http.PostAsync("/desktop/shutdown", null, ct).ConfigureAwait(false); }
+            catch (HttpRequestException) { }
+        }
+        var waited = Stopwatch.StartNew();
+        while (waited.Elapsed < StartTimeout)
+        {
+            if (TryOwn(home) is { } ownership) return ownership;
+            await Task.Delay(100, ct).ConfigureAwait(false);
+        }
+        throw new InvalidOperationException("The desktop host is still running. Stop it, then try again.");
     }
 
     public static async Task<DesktopEndpoint?> FindAsync(string home, CancellationToken ct)
@@ -67,31 +120,64 @@ internal static class DesktopHost
         return http;
     }
 
-    /// <summary>Returns the running host, starting one in its own session when there is none so it outlives this process.</summary>
+    /// <summary>
+    /// Returns the running host. Starts one when there is none, so it outlives this process, and replaces one that is older
+    /// than this program. A newer one is used as it is.
+    /// </summary>
     public static async Task<DesktopEndpoint> EnsureAsync(string home, CancellationToken ct)
     {
-        if (await FindAsync(home, ct).ConfigureAwait(false) is { } running) return running;
-        using var child = Start(home);
+        if (await FindAsync(home, ct).ConfigureAwait(false) is { } running && !IsOlder(running.Version, Version)) return running;
+        using var turn = await TakeTurnAsync(home, ct).ConfigureAwait(false);
+        if (await FindAsync(home, ct).ConfigureAwait(false) is { } current)
+        {
+            if (!IsOlder(current.Version, Version)) return current;
+            (await StopAndOwnAsync(home, ct).ConfigureAwait(false)).Dispose();
+        }
+        if (await DesktopService.TryStartAsync(home).ConfigureAwait(false)
+            && await WaitForHostAsync(home, TimeSpan.FromSeconds(15), ct).ConfigureAwait(false) is { } supervised) return supervised;
+
         var deadline = Stopwatch.StartNew();
         while (deadline.Elapsed < StartTimeout)
         {
-            if (await FindAsync(home, ct).ConfigureAwait(false) is { } started) return started;
-            await Task.Delay(100, ct).ConfigureAwait(false);
+            // It can lose its port to another program between choosing and opening it, so one failure isn't final.
+            using var child = Start(home);
+            while (deadline.Elapsed < StartTimeout && !child.HasExited)
+            {
+                if (await FindAsync(home, ct).ConfigureAwait(false) is { } started) return started;
+                await Task.Delay(100, ct).ConfigureAwait(false);
+            }
+            if (await WaitForHostAsync(home, TimeSpan.FromSeconds(1), ct).ConfigureAwait(false) is { } other) return other;
         }
         throw new InvalidOperationException($"The aorg host did not start. See {LogPath(home)}.");
     }
 
-    private static Process Start(string home)
+    internal static async Task<DesktopEndpoint?> WaitForHostAsync(string home, TimeSpan limit, CancellationToken ct)
+    {
+        var waited = Stopwatch.StartNew();
+        while (true)
+        {
+            if (await FindAsync(home, ct).ConfigureAwait(false) is { } found) return found;
+            if (waited.Elapsed > limit) return null;
+            await Task.Delay(100, ct).ConfigureAwait(false);
+        }
+    }
+
+    internal static Process Start(string home)
     {
         var (command, prefix) = SelfCommand();
+        return StartDetached(command, [.. prefix, "--profile", "desktop", DetachedFlag], home);
+    }
+
+    internal static Process StartDetached(string command, IReadOnlyList<string> arguments, string home)
+    {
         // Own pipes, closed at once: inheriting ours would hold the MCP client's stdio open after we exit.
-        var start = new ProcessStartInfo(command)
+        var start = new ProcessStartInfo(command, arguments)
         {
             RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
             CreateNoWindow = true, WorkingDirectory = home
         };
-        foreach (var arg in prefix.Concat(["--profile", "desktop", DetachedFlag])) start.ArgumentList.Add(arg);
-        start.Environment[DesktopFiles.HomeVariable] = home;
+        // Only when it differs: the variable also switches on the overrides meant for tests.
+        if (home != DesktopFiles.ResolveHome()) start.Environment[DesktopFiles.HomeVariable] = home;
         DesktopFiles.CreatePrivateDirectory(home);
         var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the aorg host.");
         process.StandardInput.Close();
@@ -107,7 +193,24 @@ internal static class DesktopHost
             : (path, []);
     }
 
-    private static void Detach(string logPath)
+    /// <summary>
+    /// The same, for commands that are stored. A package manager's own link keeps working after an upgrade; the versioned
+    /// file it points to doesn't.
+    /// </summary>
+    internal static (string Command, IReadOnlyList<string> Prefix) StableSelfCommand()
+    {
+        var (command, prefix) = SelfCommand();
+        if (prefix.Count > 0) return (command, prefix);
+        foreach (var directory in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            var candidate = Path.Combine(directory, Path.GetFileName(command));
+            if (Path.IsPathFullyQualified(directory) && File.Exists(candidate) && File.ResolveLinkTarget(candidate, returnFinalTarget: true)?.FullName == command)
+                return (candidate, prefix);
+        }
+        return (command, prefix);
+    }
+
+    internal static void Detach(string logPath)
     {
         if (File.Exists(logPath) && new FileInfo(logPath).Length > 10 * 1024 * 1024) File.Move(logPath, logPath + ".1", overwrite: true);
         var options = new FileStreamOptions { Mode = FileMode.Append, Access = FileAccess.Write, Share = FileShare.ReadWrite | FileShare.Delete };
@@ -116,6 +219,7 @@ internal static class DesktopHost
             options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             _ = SetSid();
         }
+        else _ = FreeConsole();
         var writer = TextWriter.Synchronized(new StreamWriter(new FileStream(logPath, options), new UTF8Encoding(false)) { AutoFlush = true });
         Console.SetOut(writer);
         Console.SetError(writer);
@@ -123,4 +227,8 @@ internal static class DesktopHost
 
     [DllImport("libc", EntryPoint = "setsid")]
     private static extern int SetSid();
+
+    /// <summary>Closes the console window that Windows opens for a program started at login.</summary>
+    [DllImport("kernel32")]
+    private static extern int FreeConsole();
 }

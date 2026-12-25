@@ -13,6 +13,12 @@ internal static class DesktopCommands
           aorg-server --profile desktop    Run the durable per-user desktop host in the foreground
           aorg-server open                 Open the approvals page in your browser
           aorg-server owner reset          Remove your approval passkey; every live organization returns to draft
+          aorg-server connect [claude | vscode | antigravity | chatgpt | all] [--dry-run] [--undo]
+                                           Add aorg to the AI apps on this computer, or remove it again
+          aorg-server service install      Keep organizations running from login, with no AI app open
+          aorg-server service status | uninstall [--keep-data | --delete-data]
+          aorg-server notifications on | off
+                                           Tell you when something needs your decision (on by default)
         """;
 
     public static async Task<int?> TryRunAsync(string[] args)
@@ -33,7 +39,13 @@ internal static class DesktopCommands
                     return await OpenAsync(home);
                 case ["owner", "reset", .. var flags]:
                     return await ResetOwnerAsync(home, flags is ["--yes"]);
-                case ["mcp" or "open" or "owner", .. var other]:
+                case ["service", .. var rest] when rest is not ["--help" or "-h"]:
+                    return await DesktopService.RunAsync(home, rest);
+                case ["connect", .. var rest] when rest is not ["--help" or "-h"]:
+                    return ClientConnect.Run(rest);
+                case ["notifications", "on" or "off"]:
+                    return DesktopNotifier.Switch(home, args[1] == "on");
+                case ["mcp" or "open" or "owner" or "notifications" or "service" or "connect", .. var other]:
                     if (other is ["--help" or "-h"])
                     {
                         Console.WriteLine(Usage);
@@ -75,15 +87,8 @@ internal static class DesktopCommands
             Console.Error.Write("Type RESET to continue: ");
             if (Console.ReadLine() != "RESET") return 1;
         }
-        if (await DesktopHost.FindAsync(home, CancellationToken.None) is { } running)
-        {
-            using var http = DesktopHost.CreateClient(running);
-            using var _ = await http.PostAsync("/desktop/shutdown", null);
-        }
-        FileStream? ownership = null;
-        for (var i = 0; i < 100 && (ownership = DesktopHost.TryOwn(home)) is null; i++) await Task.Delay(100);
-        if (ownership is null) throw new InvalidOperationException("The desktop host is still running. Stop it, then try again.");
-        using (ownership)
+        using var turn = await DesktopHost.TakeTurnAsync(home, CancellationToken.None);
+        using (await DesktopHost.StopAndOwnAsync(home, CancellationToken.None))
         {
             var profile = new DesktopProfile(home, DesktopProfile.PreferredPort);
             using var registry = new JsonDirOrgRegistryStore(profile.RegistryDirectory);
@@ -102,6 +107,7 @@ internal static class DesktopCommands
             foreach (var p in proposals.List()) proposals.Close(p.Id, ChangeProposal.Superseded, "The owner passkey was reset.");
             File.Delete(OwnerPasskey.PathIn(profile.OwnerDirectory));
         }
+        await DesktopService.TryStartAsync(home);
         Console.WriteLine("Passkey removed. You'll set up a new one at the next approval.");
         return 0;
     }

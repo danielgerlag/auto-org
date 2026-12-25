@@ -11,6 +11,12 @@ internal static class DesktopFiles
 
     public static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
 
+    public static bool IsCustomHome => !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(HomeVariable));
+
+    /// <summary>A test's override. Ignored for the real data directory.</summary>
+    public static string? TestVariable(string name)
+        => IsCustomHome && Environment.GetEnvironmentVariable(name) is { Length: > 0 } value ? value : null;
+
     public static string ResolveHome()
     {
         var configured = Environment.GetEnvironmentVariable(HomeVariable);

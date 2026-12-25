@@ -1,7 +1,7 @@
 // Drives the real aorg-server binary the way an AI app and its user do: MCP over stdio on one side, a browser with a passkey on the other.
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -26,17 +26,40 @@ export async function until(what, check, timeout = 15_000) {
   }
 }
 
-/** One user's computer: a private data directory, and a browser command that records what it was asked to open. */
+/** Writes a command that runs `source` with node, for the environment variables that replace a system program. */
+export function program(directory, name, source) {
+  const script = join(directory, `${name}.mjs`), command = join(directory, windows ? `${name}.cmd` : `${name}.sh`);
+  writeFileSync(script, source);
+  writeFileSync(command, windows ? `@"${process.execPath}" "${script}" %*\r\n` : `#!/bin/sh\nexec '${process.execPath}' '${script}' "$@"\n`);
+  chmodSync(command, 0o755);
+  return command;
+}
+
+export const lines = path => existsSync(path) ? readFileSync(path, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
+
+/** One user's computer: a private data directory, and commands that record what the browser and the notifications were asked to show. */
 export function machine() {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'aorg-desktop-')));
   const opened = join(home, 'opened.txt');
   const browser = join(home, windows ? 'browser.cmd' : 'browser.sh');
   writeFileSync(browser, windows ? `@echo %~1>>"${opened}"\r\n` : `#!/bin/sh\nprintf '%s\\n' "$1" >> '${opened}'\n`);
   chmodSync(browser, 0o755);
-  const env = { ...process.env, AORG_DESKTOP_HOME: home, BROWSER: browser };
+  const tools = realpathSync(mkdtempSync(join(tmpdir(), 'aorg-tools-'))), notified = join(tools, 'notified.jsonl');
+  const notify = program(tools, 'notify', `import { appendFileSync } from 'node:fs';
+const [title, body, url] = process.argv.slice(2);
+appendFileSync(${JSON.stringify(notified)}, JSON.stringify({ title, body, url, extra: process.argv.length - 5 }) + '\\n');`);
+  // Every place an app's settings can be, so that no test reaches the real ones.
+  const user = join(tools, 'user');
+  mkdirSync(user);
+  const env = {
+    ...process.env, AORG_DESKTOP_HOME: home, BROWSER: browser, AORG_NOTIFY_COMMAND: notify,
+    HOME: user, USERPROFILE: user, APPDATA: join(user, 'AppData', 'Roaming'), LOCALAPPDATA: join(user, 'AppData', 'Local'),
+    XDG_CONFIG_HOME: join(user, '.config'), XDG_DATA_HOME: join(user, '.local', 'share'), CODEX_HOME: join(user, '.codex'), COPILOT_HOME: join(user, '.copilot'),
+  };
   const endpoint = () => existsSync(join(home, 'endpoint.json')) ? JSON.parse(readFileSync(join(home, 'endpoint.json'), 'utf8')) : null;
   const self = {
-    home, env, endpoint,
+    home, tools, user, env, endpoint,
+    notified: () => lines(notified),
     opened: () => existsSync(opened) ? readFileSync(opened, 'utf8').trim().split(/\r?\n/) : [],
     log: () => existsSync(join(home, 'host.log')) ? readFileSync(join(home, 'host.log'), 'utf8') : '',
     run: (...args) => execFileSync(server, args, { env, encoding: 'utf8' }),
@@ -71,7 +94,7 @@ export function machine() {
       try { json = JSON.parse(text); } catch { json = null; }
       return { status: response.status, json, text, headers: response.headers };
     },
-    async dispose() { await self.kill(); rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); },
+    async dispose() { await self.kill(); for (const dir of [home, tools]) rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); },
   };
   return self;
 }
@@ -92,6 +115,8 @@ export async function sink() {
   });
   await new Promise(done => http.listen(0, '127.0.0.1', done));
   self.url = `http://127.0.0.1:${http.address().port}`;
+  /** Answers again, after dropping the requests it never answered. */
+  self.release = () => { self.hold = false; http.closeAllConnections(); };
   self.close = () => { http.closeAllConnections(); http.close(); };
   return self;
 }
