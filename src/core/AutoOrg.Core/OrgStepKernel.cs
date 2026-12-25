@@ -204,6 +204,8 @@ public sealed class OrgStepKernel
             {
                 if (!string.Equals(inv.TargetCollection, actor.Name, StringComparison.Ordinal))
                     continue;
+                if (ReadsBuiltInEscalated(inv, actor))
+                    continue;
                 var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [inv.QuantifierVar] = candidateState.Fields };
                 bool holds;
                 try { holds = ExprEvaluator.ToBool(ExprEvaluator.Evaluate(inv.Predicate, env, _tunableOverrides)); }
@@ -214,6 +216,19 @@ public sealed class OrgStepKernel
             }
         }
         return null;
+    }
+
+    /// <summary>
+    /// Whether an actor invariant reads the checker's built-in <c>&lt;var&gt;.escalated</c> view, which is not part of the
+    /// actor's stored state. The live guard cannot evaluate such an invariant, so it is verified but not enforced at
+    /// runtime. An actor that declares its own <c>escalated</c> state field is unaffected.
+    /// </summary>
+    public static bool ReadsBuiltInEscalated(NamedAssertion invariant, ActorDecl actor)
+    {
+        if (actor.StateFields.Any(f => f.Name == "escalated")) return false;
+        bool found = false;
+        AorgSyntax.Walk(invariant.Predicate, e => found |= e is MemberExpr { Member: "escalated", Target: IdentExpr id } && id.Name == invariant.QuantifierVar);
+        return found;
     }
 
     public sealed class TurnSession

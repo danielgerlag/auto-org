@@ -23,6 +23,8 @@ public static partial class OrgModelChecker
         public List<List<Edge>> Edges { get; } = [];
         public List<ulong> Holds { get; } = [];
         public Dictionary<Slot, List<int>> Pending { get; } = [];
+        /// <summary>States where a scope limit suppressed a step the runtime could take.</summary>
+        public HashSet<int> LimitCut { get; } = [];
 
         public int Count => Parent.Count;
 
@@ -150,6 +152,7 @@ public static partial class OrgModelChecker
             }
 
             List<Successor> successors;
+            ctx.CutByLimit = false;
             try { successors = Expand(ctx, curr); }
             catch (ExpansionException ex) { return Report(false, ex.Message, ex.Kind, null); }
             // A stop here is shorter than a missed deadline on an edge out of this BFS layer.
@@ -157,9 +160,12 @@ public static partial class OrgModelChecker
             {
                 var (trace, tunables) = ReplayPath(ctx, reductions, graph, initial, graph.PathTo(ci));
                 var reason = successors.Count == 0 ? "terminal state" : "only optional steps remain (world inputs or timer loss)";
+                if (ctx.CutByLimit)
+                    reason += "; a scope limit suppressed further steps (see the `Bound:` warnings), so the runtime could continue and this may be a false alarm. Raise the limit to check it";
                 return MonitorReport(new(curr.PendingResponses.Keys.First(), "TemporalLiveness",
                     $"response still pending ({reason})"), trace, tunables: tunables);
             }
+            if (ctx.CutByLimit && graph.KeepEdges) graph.LimitCut.Add(ci);
             if (failedEdge is not null) continue;
             foreach (var s in successors)
             {
@@ -293,15 +299,19 @@ public static partial class OrgModelChecker
             return path;
         }
 
-        // Witness (a): the path may stop in a state with no fairly scheduled step enabled.
-        foreach (var u in order)
+        // Witness (a): the path may stop in a state with no fairly scheduled step enabled. Prefer a state where no
+        // scope limit suppressed a step: there, the stop is real rather than an artifact of the bounds.
+        foreach (var u in order.Where(u => !g.LimitCut.Contains(u)).Concat(order.Where(g.LimitCut.Contains)))
         {
             if (g.Edges[u].Any(e => e.Class >= 0)) continue;
             var (trace, tunables) = ReplayPath(ctx, plan, g, initial, PrefixTo(u));
             var note = g.Edges[u].Count == 0
                 ? $"Liveness: the trace ends in a terminal state where `{ctx.Verify.Temporals[t].Name}` never holds."
                 : $"Liveness: the trace may stop where `{ctx.Verify.Temporals[t].Name}` never holds: only optional steps remain (world inputs or timer loss).";
-            return new LivenessWitness(trace, null, [note], tunables);
+            var notes = new List<string> { note };
+            if (g.LimitCut.Contains(u))
+                notes.Add("Liveness: the trace stops only because a scope limit suppressed further steps (see the `Bound:` warnings); the runtime could continue, so this may be a false alarm. Raise the limit to check it.");
+            return new LivenessWitness(trace, null, notes, tunables);
         }
 
         // Witness (b): a fair cycle of P-false states.

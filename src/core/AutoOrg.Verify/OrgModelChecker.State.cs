@@ -6,7 +6,7 @@ namespace AutoOrg.Verify;
 
 public static partial class OrgModelChecker
 {
-    private sealed record MsgEnvelope(string Sender, string Target, string MsgType, Dictionary<string, object?> Payload, int AgentTurn = 0, int AgentToolCalls = 0)
+    private sealed record MsgEnvelope(string Sender, string Target, string MsgType, Dictionary<string, object?> Payload, int AgentTurn = 0, int AgentToolCalls = 0, int Corr = 0)
     {
         // The cached core excludes both activation counters, which change on continuation.
         private string? _rendered;
@@ -41,13 +41,20 @@ public static partial class OrgModelChecker
             }
         }
     }
-    private sealed record PendingRoleTask(string ActorName, string Key, string RoleName, string TaskName, string BoundHash);
-    private sealed record ScheduledTick(string ActorName, string Key, string Name, bool IsRepeating);
+    private sealed record PendingRoleTask(string ActorName, string Key, string RoleName, string TaskName, string BoundHash, int Corr = 0);
+    private sealed record ScheduledTick(string ActorName, string Key, string Name, bool IsRepeating, int Corr = 0);
     private sealed record TickCounter(bool IsReminder, string ActorName, string Key, string Name);
     private sealed record Escalation(string Role, string Key);
 
     /// <summary>A reentrant actor turn parked at a pre-commit effect while other turns interleave.</summary>
-    private sealed record SuspendedTurn(OrgStepKernel.TurnSession Session, NeedPreCommitEffect Pending, string PendingKind, string PendingName);
+    private sealed record SuspendedTurn(OrgStepKernel.TurnSession Session, NeedPreCommitEffect Pending, string PendingKind, string PendingName, int Corr = 0);
+
+    /// <summary>What one correlation (one request and everything it causes) has spent so far.</summary>
+    private readonly record struct CorrTally(double CostUsd, int Tokens, int Steps)
+    {
+        public static CorrTally Max(CorrTally a, CorrTally b) =>
+            new(Math.Max(a.CostUsd, b.CostUsd), Math.Max(a.Tokens, b.Tokens), Math.Max(a.Steps, b.Steps));
+    }
 
     /// <summary>One input budget. Keep agent Id tuples ordered and individually renameable under symmetry.</summary>
     private sealed class WorldInputGroup(int declaration, string[] keys) : IEquatable<WorldInputGroup>
@@ -100,9 +107,140 @@ public static partial class OrgModelChecker
         public ImmutableList<SuspendedTurn> SuspendedTurns { get => _suspended; set { _suspended = value; _tailRendered = null; } }
         public ImmutableDictionary<WorldInputGroup, int> WorldCounts { get => _worldCounts; set { _worldCounts = value; _tailRendered = null; } }
         public ImmutableHashSet<Escalation> Escalations { get => _escalations; set { _escalations = value; _tailRendered = null; } }
-        public int AgentStepCount { get; set; }
-        public double CorrelationCostUsd { get; set; }
-        public int CorrelationTokens { get; set; }
+        // Spend per live correlation (absent = nothing spent yet). Correlations that ended on the step into this state
+        // keep their final tally in Finished until the next step, so global invariants still see it.
+        private ImmutableDictionary<int, CorrTally> _tallies = ImmutableDictionary<int, CorrTally>.Empty;
+        public ImmutableDictionary<int, CorrTally> Tallies { get => _tallies; set { _tallies = value; _peak = null; } }
+        private ImmutableList<CorrTally> _finished = [];
+        public ImmutableList<CorrTally> Finished { get => _finished; set { _finished = value; _peak = null; } }
+        private CorrTally? _peak;
+
+        /// <summary>The largest spend of any one correlation, per component. Only for reporting: the maxima can come from different requests.</summary>
+        public CorrTally Peak
+        {
+            get
+            {
+                if (_peak is { } p) return p;
+                var max = default(CorrTally);
+                foreach (var t in _tallies.Values) max = CorrTally.Max(max, t);
+                foreach (var t in _finished) max = CorrTally.Max(max, t);
+                _peak = max;
+                return max;
+            }
+        }
+
+        public int AgentStepCount => Peak.Steps;
+        public double CorrelationCostUsd => Peak.CostUsd;
+        public int CorrelationTokens => Peak.Tokens;
+        public CorrTally Tally(int corr) => _tallies.GetValueOrDefault(corr);
+
+        /// <summary>
+        /// Every request's spend that global properties must hold for: each live tally, each one that ended on the step
+        /// into this state, and a zero tally when nothing has spent yet or a live request hasn't spent anything.
+        /// </summary>
+        public IEnumerable<CorrTally> CorrelationTallies()
+        {
+            if ((_tallies.IsEmpty && _finished.IsEmpty) || ReferencedCorrelations().Any(id => !_tallies.ContainsKey(id)))
+                yield return default;
+            foreach (var t in _tallies.Values) yield return t;
+            foreach (var t in _finished) yield return t;
+        }
+
+        public static Dictionary<string, object?> GlobalEnvironment(CorrTally t) => new(StringComparer.Ordinal)
+        {
+            ["correlation_cost"] = t.CostUsd,
+            ["correlation_tokens"] = t.Tokens,
+            ["agent_steps"] = t.Steps
+        };
+        /// <summary>Whether a correlation that has since ended spent anything on the path to this state.</summary>
+        public bool SpendClosed { get; set; }
+
+        public bool OtherCorrelationsSpent(int corr)
+        {
+            if (SpendClosed) return true;
+            foreach (var (id, _) in _tallies) if (id != corr) return true;
+            return false;
+        }
+
+        public void Charge(int corr, double costUsd = 0, int tokens = 0, int steps = 0)
+        {
+            if (costUsd == 0 && tokens == 0 && steps == 0) return;
+            var t = Tally(corr);
+            Tallies = _tallies.SetItem(corr, new CorrTally(Math.Round(t.CostUsd + costUsd, 6), t.Tokens + tokens, t.Steps + steps));
+        }
+
+        private HashSet<int> ReferencedCorrelations()
+        {
+            var refs = new HashSet<int>();
+            foreach (var m in Mailbox) refs.Add(m.Corr);
+            foreach (var (_, m) in Stash) refs.Add(m.Corr);
+            foreach (var rt in RoleTasks) refs.Add(rt.Corr);
+            foreach (var t in ActiveTimers) refs.Add(t.Corr);
+            foreach (var r in ActiveReminders) refs.Add(r.Corr);
+            foreach (var s in SuspendedTurns) refs.Add(s.Corr);
+            return refs;
+        }
+
+        /// <summary>A correlation id for a new request: the smallest one nothing refers to any more.</summary>
+        public int NewCorrelation()
+        {
+            var used = ReferencedCorrelations();
+            int id = 1;
+            while (used.Contains(id) || _tallies.ContainsKey(id)) id++;
+            return id;
+        }
+
+        /// <summary>
+        /// Moves the tallies of correlations nothing refers to any more into <see cref="Finished"/>, then renumbers the
+        /// live correlations in a canonical order. Ids only tell requests apart, so states that differ just by how their
+        /// requests are numbered behave the same and should be explored once.
+        /// </summary>
+        public void NormalizeCorrelations()
+        {
+            var refs = ReferencedCorrelations();
+            foreach (var (id, t) in _tallies)
+            {
+                if (refs.Contains(id)) continue;
+                Tallies = _tallies.Remove(id);
+                Finished = _finished.Add(t);
+                SpendClosed = true;
+            }
+            refs.Remove(0);
+            if (refs.Count == 0 || (refs.Count == 1 && refs.Contains(1))) return;
+
+            // Order by what each correlation holds (ties keep their current order); this doesn't merge every renaming,
+            // but it never merges states that aren't renamings of each other.
+            var signatures = refs.ToDictionary(id => id, _ => new List<string>());
+            void Add(int id, string s) { if (id != 0) signatures[id].Add(s); }
+            foreach (var m in Mailbox) Add(m.Corr, $"M{m.RenderedCore}#{m.AgentTurn}:{m.AgentToolCalls}");
+            foreach (var (k, m) in Stash) Add(m.Corr, $"S{k}:{m.RenderedCore}");
+            foreach (var rt in RoleTasks) Add(rt.Corr, $"R{rt.ActorName}:{rt.Key}:{rt.RoleName}:{rt.TaskName}:{rt.BoundHash}");
+            foreach (var t in ActiveTimers) Add(t.Corr, $"T{t.ActorName}:{t.Key}:{t.Name}:{t.IsRepeating}");
+            foreach (var t in ActiveReminders) Add(t.Corr, $"N{t.ActorName}:{t.Key}:{t.Name}:{t.IsRepeating}");
+            foreach (var s in SuspendedTurns) Add(s.Corr, $"U{s.Session.Actor.Name}:{s.Session.EntityKey}:{s.Session.Envelope.MsgType}:{s.PendingKind}:{s.PendingName}");
+            foreach (var (id, t) in _tallies) Add(id, "$" + RenderTally(t));
+            var order = refs
+                .Select(id => (Id: id, Sig: string.Join("\n", signatures[id].OrderBy(x => x, StringComparer.Ordinal))))
+                .OrderBy(x => x.Sig, StringComparer.Ordinal).ThenBy(x => x.Id)
+                .Select(x => x.Id).ToList();
+            var rename = new Dictionary<int, int> { [0] = 0 };
+            bool identity = true;
+            for (int i = 0; i < order.Count; i++)
+            {
+                rename[order[i]] = i + 1;
+                identity &= order[i] == i + 1;
+            }
+            if (identity) return;
+
+            for (int i = 0; i < Mailbox.Count; i++)
+                if (Mailbox[i].Corr != 0) Mailbox[i] = Mailbox[i] with { Corr = rename[Mailbox[i].Corr] };
+            if (!Stash.IsEmpty) Stash = Stash.Select(e => (e.Key, e.Message with { Corr = rename[e.Message.Corr] })).ToImmutableList();
+            if (!RoleTasks.IsEmpty) RoleTasks = RoleTasks.Select(rt => rt with { Corr = rename[rt.Corr] }).ToImmutableList();
+            if (!ActiveTimers.IsEmpty) ActiveTimers = ActiveTimers.Select(t => t with { Corr = rename[t.Corr] }).ToImmutableHashSet();
+            if (!ActiveReminders.IsEmpty) ActiveReminders = ActiveReminders.Select(t => t with { Corr = rename[t.Corr] }).ToImmutableHashSet();
+            if (!SuspendedTurns.IsEmpty) SuspendedTurns = SuspendedTurns.Select(s => s with { Corr = rename[s.Corr] }).ToImmutableList();
+            if (!_tallies.IsEmpty) Tallies = _tallies.ToImmutableDictionary(kv => rename[kv.Key], kv => kv.Value);
+        }
         public ImmutableDictionary<Slot, int?> PendingResponses { get; set; } = ImmutableDictionary<Slot, int?>.Empty;
         public ImmutableHashSet<Slot> Prerequisites { get; set; } = [];
 
@@ -143,9 +281,8 @@ public static partial class OrgModelChecker
                 Escalations = Escalations,
                 PendingResponses = PendingResponses,
                 Prerequisites = Prerequisites,
-                AgentStepCount = AgentStepCount,
-                CorrelationCostUsd = CorrelationCostUsd,
-                CorrelationTokens = CorrelationTokens
+                Tallies = Tallies,
+                SpendClosed = SpendClosed
             };
             copy._tailRendered = _tailRendered;
             return copy;
@@ -185,11 +322,12 @@ public static partial class OrgModelChecker
             {
                 if (map is null)
                 {
-                    items.Add(m.AgentTurn > 0 ? $"{m.RenderedCore}#{m.AgentTurn}:{m.AgentToolCalls}" : m.RenderedCore);
+                    items.Add(m.AgentTurn > 0 ? $"{m.RenderedCore}@{m.Corr}#{m.AgentTurn}:{m.AgentToolCalls}" : $"{m.RenderedCore}@{m.Corr}");
                     continue;
                 }
                 item.Clear();
                 RenderMessageCore(item, m, map);
+                item.Append('@').Append(m.Corr);
                 if (m.AgentTurn > 0) item.Append('#').Append(m.AgentTurn).Append(':').Append(m.AgentToolCalls);
                 items.Add(item.ToString());
             }
@@ -203,7 +341,8 @@ public static partial class OrgModelChecker
                 {
                     item.Clear();
                     AppendString(item, key, map);
-                    items.Add(RenderMessageCore(item, message, map));
+                    RenderMessageCore(item, message, map);
+                    items.Add(item.Append('@').Append(message.Corr).ToString());
                 }
                 AppendSorted(sb, items);
             }
@@ -226,6 +365,7 @@ public static partial class OrgModelChecker
                         AppendString(item, rt.Key, map);
                         item.Append(':').Append(rt.RoleName).Append(':').Append(rt.TaskName).Append(':');
                         AppendString(item, rt.BoundHash, map);
+                        item.Append('@').Append(rt.Corr);
                         items.Add(item.ToString());
                     }
                     AppendSorted(tb, items);
@@ -258,7 +398,7 @@ public static partial class OrgModelChecker
                         AppendString(item, s.Session.EntityKey, map);
                         item.Append(':').Append(env.Sender).Append(':').Append(env.MsgType);
                         AppendMap(item, env.Payload, map);
-                        item.Append(s.PendingKind).Append(':').Append(s.PendingName);
+                        item.Append(s.PendingKind).Append(':').Append(s.PendingName).Append('@').Append(s.Corr);
                         s.Session.DescribeContinuation(item, blockId, (b, v) => AppendValue(b, v, map));
                         // A lasso reuses the same resume indices on every iteration, so it must close in order.
                         if (preserveSuspensionOrder) tb.Append(item).Append(';');
@@ -304,9 +444,15 @@ public static partial class OrgModelChecker
                 if (map is null) _tailRendered = tb.ToString();
                 sb.Append(tb);
             }
-            sb.Append("|S:").Append(AgentStepCount);
-            sb.Append("|C:").Append(CorrelationCostUsd.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
-            sb.Append("|T:").Append(CorrelationTokens);
+            // SpendClosed only annotates trace events on the path that reached this state, so it isn't part of the key.
+            if (!_tallies.IsEmpty || !_finished.IsEmpty)
+            {
+                sb.Append("|Spend:");
+                items.Clear();
+                foreach (var (id, t) in _tallies) items.Add($"{id}={RenderTally(t)}");
+                foreach (var t in _finished) items.Add($"done={RenderTally(t)}");
+                AppendSorted(sb, items);
+            }
             if (PendingResponses.Count != 0 || Prerequisites.Count != 0)
             {
                 items.Clear();
@@ -319,6 +465,9 @@ public static partial class OrgModelChecker
             }
         }
 
+        private static string RenderTally(CorrTally t) =>
+            $"{t.Steps}:{t.CostUsd.ToString("R", System.Globalization.CultureInfo.InvariantCulture)}:{t.Tokens}";
+
         private static void RenderTicks(StringBuilder sb, string tag, ImmutableHashSet<ScheduledTick> ticks, Func<string, string>? map, List<string> items, StringBuilder item)
         {
             if (ticks.Count == 0) return;
@@ -329,7 +478,7 @@ public static partial class OrgModelChecker
                 item.Clear();
                 item.Append(t.ActorName).Append(':');
                 AppendString(item, t.Key, map);
-                item.Append(':').Append(t.Name).Append(t.IsRepeating ? ":1" : ":0");
+                item.Append(':').Append(t.Name).Append(t.IsRepeating ? ":1" : ":0").Append('@').Append(t.Corr);
                 items.Add(item.ToString());
             }
             AppendSorted(sb, items);

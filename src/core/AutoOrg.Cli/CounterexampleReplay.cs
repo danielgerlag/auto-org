@@ -183,6 +183,13 @@ internal sealed partial class ReplaySession
         if (_scenario.StepsWithoutEvent is int missing and > 0)
             return Finish(ReplayVerdict.Inconclusive,
                 $"{missing} of {_scenario.Steps.Count} counterexample steps carry no replayable event; re-run `aorg verify --emit-test` with a checker that records trace events.");
+        // Replay shares one correlation's budget, step cap and spend between requests; that only matters when one of
+        // them is observed or the trace has more agent steps than one correlation's cap allows.
+        int traceAgentSteps = _scenario.Steps.Count(s => s.Event is AgentEmitEvent or AgentEscalateEvent { Reason: "voluntary" });
+        if ((_spec.Budgets.Count > 0 || _property?.TargetCollection == "__global__" || traceAgentSteps > _maxAgentSteps)
+            && _scenario.Steps.Select((s, i) => (s.Event, Index: i)).FirstOrDefault(s => s.Event is { OtherRequestsSpent: true }) is { Event: not null } separate)
+            return Finish(ReplayVerdict.Inconclusive,
+                $"step {separate.Index + 1} spends or runs an agent after another request has spent. Budgets, spend and `max_agent_steps` are per request (correlation), but replay runs every input in one correlation, so it cannot reproduce this counterexample.");
 
         BuildScripts();
 
@@ -1061,6 +1068,18 @@ internal sealed partial class ReplaySession
             if (script.Emits.Count > 0 && esc.Event.Reason == "voluntary")
                 Divergence(esc.TraceIndex + 1, $"{agent.Name} escalates after emitting; the runtime only escalates an activation that never emitted");
             var reason = esc.Event.Reason;
+            if (reason == "voluntary" && script.Emits.Count == 0)
+            {
+                // The activation's model calls are paid even though it ends without emitting. If its tool calls use every
+                // turn, the last one carries the step's usage and the harness's turn cap ends the activation.
+                var spends = ToolSpend(agent, esc.ExecIndex, esc.TraceIndex, esc.Event.ToolSpendUsd, escalation: true).ToList();
+                if (spends.Count >= agent.MaxTurns)
+                    spends[^1] = spends[^1] with { Kind = "paid_spend" };
+                else
+                    spends.Add(new AgentAction("paid_end", ExecIndex: esc.ExecIndex, TraceIndex: esc.TraceIndex));
+                plan.AddRange(spends);
+                return plan;
+            }
             plan.Add(reason switch
             {
                 "max_agent_steps" when script.Emits.Count > 0 => new AgentAction("step_cap_continuation", ExecIndex: esc.ExecIndex, TraceIndex: esc.TraceIndex),
@@ -1072,10 +1091,10 @@ internal sealed partial class ReplaySession
         return plan;
     }
 
-    private IEnumerable<AgentAction> ToolSpend(AgentDecl agent, int execIndex, int traceIndex, double spendUsd)
+    private IEnumerable<AgentAction> ToolSpend(AgentDecl agent, int execIndex, int traceIndex, double spendUsd, bool escalation = false)
     {
         if (spendUsd == 0) yield break;
-        var calls = OrgModelChecker.ResolveAgentToolSpend(agent, _spec, spendUsd);
+        var calls = OrgModelChecker.ResolveAgentToolSpend(agent, _spec, spendUsd, escalation);
         if (calls is null)
         {
             Divergence(traceIndex + 1, $"{agent.Name} cannot reproduce ${spendUsd.ToString(CultureInfo.InvariantCulture)} with its allowed priced tools within max_turns");
@@ -1099,6 +1118,12 @@ internal sealed partial class ReplaySession
         ISet<string> set => JsonSerializer.SerializeToElement(set.Order(StringComparer.Ordinal).ToArray()),
         _ => JsonSerializer.SerializeToElement(value)
     };
+
+    /// <summary>A voluntary escalation is a paid agent step, like an emit.</summary>
+    private void OnPaidEscalationStep()
+    {
+        lock (_gate) _agentSteps++;
+    }
 
     private void OnAgentEmitResult(ScriptedAgentClient client, AgentAction action, object? result)
     {
@@ -1544,6 +1569,12 @@ internal sealed partial class ReplaySession
                     return Call(action.Function!, action.Args!, session._stepTokens);
                 case "spend":
                     return Call(action.Function!, action.Args!, 0);
+                case "paid_spend":
+                    session.OnPaidEscalationStep();
+                    return Call(action.Function!, action.Args!, session._stepTokens);
+                case "paid_end":
+                    session.OnPaidEscalationStep();
+                    return Text("Done.", session._stepTokens);
                 case "idle" when ++_idleCalls <= MaxIdleCalls:
                     return Call(IdleFunctionName, new Dictionary<string, object?>(), 0);
                 case "budget_continuation":

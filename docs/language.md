@@ -26,7 +26,7 @@ role Manager sla 4h timeout escalate(Ctrl.SecurityLead)
 | [Core Declarations](/language/declarations) | `import`, `lib`, `enum`, `msg`, `task`, `approval`, `tool` (effect classes & `cost_usd`), `extern ... ensures`, `memory`, `group`, `skill`, `role`, and `policy`. |
 | [Judges, Decisions, Agents & Actors](/language/cognition-and-actors) | `judge`, `decision` (`first`, `unique`, `collect`, `utility`, `protocol`), `agent` (threads, model limits, private memory, attenuation), and `actor` (keys, `state`, `on`, `action`, `do`, `match`). |
 | [Verification, Learning & Enterprise Blocks](/language/verification-and-enterprise) | `verify` (`bounds`, `input`, `invariant`, `temporal`), `learn`, `budget`, `domain` (assume-guarantee modules), `world` (stochastic simulation), and `migrate`. |
-| [Expressions, Operators & Diagnostics](/language/expressions-and-diagnostics) | Operator precedence, built-in functions, evaluation semantics, and the `AORG001`-`AORG034` static diagnostic reference. |
+| [Expressions, Operators & Diagnostics](/language/expressions-and-diagnostics) | Operator precedence, built-in functions, evaluation semantics, and the `AORG001`-`AORG037` static diagnostic reference. |
 
 ## Top-level declaration summary
 

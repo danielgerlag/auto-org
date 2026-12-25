@@ -154,7 +154,8 @@ public class Phase3EnterpriseTests
         Assert.Equal(0, rc1);
         Assert.Contains("[DOMAIN] Intake: PASS", sw1.ToString());
         Assert.Contains("[DOMAIN] Fulfillment: PASS", sw1.ToString());
-        Assert.Contains("[COMP]   PASS", sw1.ToString());
+        // Fulfillment passes only under its `PositiveOrders` assumption, which composition does not prove.
+        Assert.Contains("[COMP]   INCONCLUSIVE (domain Fulfillment passed only under unproven assumption(s) PositiveOrders)", sw1.ToString());
 
         // 2. aorg verify --backend z3
         var sw2 = new StringWriter();

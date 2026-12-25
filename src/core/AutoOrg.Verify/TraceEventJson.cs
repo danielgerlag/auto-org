@@ -23,7 +23,14 @@ public static class TraceEventJson
 {
     internal static string? Str(JsonObject o, string name) => o[name]?.GetValue<string>();
 
-    public static JsonObject Write(TraceEvent ev) => ev switch
+    public static JsonObject Write(TraceEvent ev)
+    {
+        var o = WriteFields(ev);
+        if (ev.OtherRequestsSpent) o["otherRequestsSpent"] = true;
+        return o;
+    }
+
+    private static JsonObject WriteFields(TraceEvent ev) => ev switch
     {
         WorldInputEvent w => new JsonObject
         {
@@ -52,7 +59,8 @@ public static class TraceEventJson
             ["emitted"] = WriteMessage(e.Emitted),
             ["turn"] = e.Turn,
             ["toolSpendUsd"] = e.ToolSpendUsd,
-            ["activationContinues"] = e.ActivationContinues
+            ["activationContinues"] = e.ActivationContinues,
+            ["otherRequestsSpent"] = e.OtherRequestsSpent
         },
         AgentEscalateEvent x => new JsonObject
         {
@@ -61,7 +69,9 @@ public static class TraceEventJson
             ["inbound"] = WriteMessage(x.Inbound),
             ["turn"] = x.Turn,
             ["role"] = x.Role,
-            ["reason"] = x.Reason
+            ["reason"] = x.Reason,
+            ["toolSpendUsd"] = x.ToolSpendUsd,
+            ["otherRequestsSpent"] = x.OtherRequestsSpent
         },
         RoleTaskEvent rt => new JsonObject
         {
@@ -80,6 +90,12 @@ public static class TraceEventJson
 
     public static TraceEvent Read(JsonObject o)
     {
+        var ev = ReadFields(o);
+        return o["otherRequestsSpent"]?.GetValue<bool>() == true ? ev with { OtherRequestsSpent = true } : ev;
+    }
+
+    private static TraceEvent ReadFields(JsonObject o)
+    {
         string S(string name) => TraceEventJson.Str(o, name) ?? throw new FormatException($"Trace event is missing '{name}'.");
         var type = S("type");
         return type switch
@@ -94,7 +110,8 @@ public static class TraceEventJson
             "agent_emit" => new AgentEmitEvent(S("agent"), ReadMessage(o["inbound"]), ReadMessage(o["emitted"]),
                 o["turn"]?.GetValue<int>() ?? 0, ReadDouble(o["toolSpendUsd"]), o["activationContinues"]?.GetValue<bool>() ?? false),
             "agent_escalate" => new AgentEscalateEvent(S("agent"), ReadMessage(o["inbound"]), o["turn"]?.GetValue<int>() ?? 0,
-                TraceEventJson.Str(o, "role"), S("reason")),
+                TraceEventJson.Str(o, "role"), S("reason"))
+                { ToolSpendUsd = ReadDouble(o["toolSpendUsd"]) },
             "role_task" => new RoleTaskEvent(S("role"), S("actor"), S("key"), S("taskName"), TraceEventJson.Str(o, "boundHash") ?? "",
                 S("decision"), TraceEventJson.Str(o, "escalatedTo"),
                 o["response"] is null ? null : ReplayValues.Read(o["response"]) as Dictionary<string, object?>),

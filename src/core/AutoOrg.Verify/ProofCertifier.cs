@@ -97,6 +97,7 @@ public static class ProofCertifier
         var unreachable = new List<string>();
         bool truncated = false;
         int bfsStates = 0, bfsTrans = 0, tlcStates = 0, tlcTrans = 0, compStates = 0, propsChecked = 0, propsProved = 0;
+        var compInconclusive = new List<string>();
         bool tlcRan = false, apalacheRan = false, z3Ran = false, z3UsedSolver = false;
         int z3Checked = 0, z3Skipped = 0;
         string z3Detail = "not run", apalacheDetail = "not run";
@@ -109,12 +110,13 @@ public static class ProofCertifier
             if (spec.Domains.Count > 0)
             {
                 var comp = CompositionalVerifier.Verify(spec, bounded);
-                if (!comp.Passed)
+                if (!comp.Passed && !comp.Inconclusive)
                 {
-                    var reason = comp.UnsupportedReason ?? $"unmatched assumptions [{string.Join(", ", comp.UnmatchedAssumptions)}]";
-                    failures.Add($"[COMP FAIL] {v.Name}: {reason}");
+                    failures.Add($"[COMP FAIL] {v.Name}: {comp.FailureSummary}");
                     return new(null, failures);
                 }
+                // Domain projections over-approximate the org; the whole-org BFS below decides inconclusive results.
+                if (comp.Inconclusive) compInconclusive.AddRange(comp.InconclusiveReasons.Select(r => $"{v.Name}: {r}"));
                 compStates += comp.TotalExploredStates;
             }
 
@@ -254,7 +256,10 @@ public static class ProofCertifier
                 "Universal completeness and mutual exclusion by threshold intervals or structural proof.")
         };
         if (spec.Domains.Count > 0)
-            engines.Add(new("compositional", false, true, true, false, compStates, 0, 0, 0, "Assume-guarantee domain composition."));
+            engines.Add(compInconclusive.Count == 0
+                ? new("compositional", false, true, true, false, compStates, 0, 0, 0, "Assume-guarantee domain composition.")
+                : new("compositional", false, false, false, false, compStates, 0, 0, 0,
+                    $"Assume-guarantee domain composition was inconclusive ({string.Join("; ", compInconclusive)}); the whole-org BFS decided the verdict."));
         if (backend == "tlc")
             engines.Add(new("tlc", true, tlcRan, tlcRan, tlcRan, tlcStates, tlcTrans, 0, 0, tlcRan ? "TLA+ TLC exhaustive model checking." : "no verify block to check"));
         if (backend == "apalache")

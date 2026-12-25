@@ -573,13 +573,17 @@ public static class AorgCliRunner
                     var dStatus = dr.Passed ? t.Pass() : t.Fail($"FAIL ({dr.ViolatedProperty})");
                     stdout.WriteLine($"{t.Cyan("[DOMAIN]")} {dr.DomainName}: {dStatus} {t.Dim($"(states={dr.ExploredStates}, transitions={dr.TransitionsExplored}, {dr.ElapsedMs}ms)")}");
                 }
-                if (!comp.Passed)
+                if (!comp.Passed && !comp.Inconclusive)
                 {
-                    var reason = comp.UnsupportedReason ?? $"unmatched assumptions: {string.Join(", ", comp.UnmatchedAssumptions)}";
-                    stderr.WriteLine($"{et.Fail("FAIL:")} Compositional domain verification failed ({reason}).");
+                    stderr.WriteLine($"{et.Fail("FAIL:")} Compositional domain verification failed ({comp.FailureSummary}).");
                     return 1;
                 }
-                stdout.WriteLine($"{t.Cyan("[COMP]")}   {t.Pass()} {t.Dim($"({comp.Domains.Count} domains, total_states={comp.TotalExploredStates}, {comp.ElapsedMs}ms)")}");
+                foreach (var w in comp.Warnings)
+                    stdout.WriteLine($"  [{t.Warn("WARN")}] {w}");
+                if (comp.Inconclusive)
+                    stdout.WriteLine($"{t.Cyan("[COMP]")}   {t.Warn("INCONCLUSIVE")} ({string.Join("; ", comp.InconclusiveReasons)}); the whole-org check decides.");
+                else
+                    stdout.WriteLine($"{t.Cyan("[COMP]")}   {t.Pass()} {t.Dim($"({comp.Domains.Count} domains, total_states={comp.TotalExploredStates}, {comp.ElapsedMs}ms)")}");
             }
 
             var rep = assured is null ? OrgModelChecker.Verify(spec, bounded, failOnVacuity: failOnVacuity) : models[v];

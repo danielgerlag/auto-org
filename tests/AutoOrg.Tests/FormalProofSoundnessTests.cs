@@ -56,6 +56,33 @@ public sealed class FormalProofSoundnessTests
         AssertBfsAndTlc(src, expectedSafe: true);
     }
 
+    [Theory]
+    [InlineData("Str", """if "admin" in m.tags { bad = true }""", false)]
+    [InlineData("Str", """if "admin" in m.tags && !("admin" in m.tags) { bad = true }""", true)]
+    [InlineData("Str", """if m.tags subset_of m.tags && size(m.tags) == 2 { bad = true }""", false)]
+    // The runtime compares members by their string form, so integer elements match an integer member.
+    [InlineData("Int", "if 7 in m.tags { bad = true }", false)]
+    [InlineData("Bool", """if "True" in m.tags { bad = true }""", false)]
+    public void ListMembership_IsCheckedOnTheListElementsInBfsAndTlc(string element, string body, bool safe)
+    {
+        var src = $$"""
+            org ListMembership version "1.0"
+              msg Go(id: Id, tags: List<{{element}}>)
+              actor A[id: Id] {
+                state { bad = false }
+                on m: Go from Ext {
+                  {{body}}
+                }
+              }
+              verify V {
+                bounds { Id: {"K1"} max_mailboxes: 2 }
+                input Ext: Go -> A
+                invariant Never: forall a in A: !a.bad
+              }
+            """;
+        AssertBfsAndTlc(src, expectedSafe: safe);
+    }
+
     [Fact]
     public void ReentrantDoubleSpend_CaughtByBothBfsAndTlc_AndFixedByPostYieldRequire()
     {
@@ -328,10 +355,13 @@ public sealed class FormalProofSoundnessTests
               verify V {
                 bounds { Id: {"K1", "K2"} max_mailboxes: 4 max_agent_steps: 1 }
                 input Ext: Run -> Desk
-                invariant Under1: correlation_cost <= 1.00
+                invariant Under1: correlation_cost <= 0.50
               }
             """;
         AssertBfsAndTlc(multiKeyCostBug, expectedSafe: false, expectedViolation: "Under1");
+        // Each key's request is its own correlation, so the two $0.60 calls never add up to one $1.20 correlation.
+        // (The TLA+ backend still sums spend across requests; see the per-correlation follow-up.)
+        Assert.True(VerifyBfs(multiKeyCostBug.Replace("<= 0.50", "<= 1.00")).Passed);
 
         const string multiKeyLiveness = """
             org MultiKeyLive version "1.0"
@@ -980,7 +1010,9 @@ public sealed class FormalProofSoundnessTests
         var s2 = AorgParser.Parse(splitCost);
         var r2 = CompositionalVerifier.Verify(s2, s2.Verifications[0]);
         Assert.False(r2.Passed);
-        Assert.Contains(r2.UnmatchedAssumptions, u => u.Contains("Under1", StringComparison.Ordinal));
+        Assert.True(r2.Inconclusive);
+        Assert.Empty(r2.UnmatchedAssumptions);
+        Assert.Contains(r2.InconclusiveReasons, u => u.Contains("Under1", StringComparison.Ordinal));
 
         // 3. Unassigned actor invariant checked via residual pass
         const string orphan = """
@@ -1002,6 +1034,327 @@ public sealed class FormalProofSoundnessTests
         Assert.Contains(r3.Domains, d => d.DomainName == "__unassigned__" && !d.Passed);
     }
 
+    // Issue #260: domain projections over-approximate the org, so they must never reject a spec the whole-org check passes.
+    private static readonly Dictionary<string, string> CorrectDomainSpecs = new()
+    {
+        ["PredicateAssume"] = """
+            org Cmp1 version "1.0"
+            msg Order(id: Id, amount: Int)
+            msg Approved(id: Id, amount: Int)
+            actor Intake[id: Id] {
+              state { done: Bool = false }
+              on o: Order from Customer {
+                require !done && o.amount > 0
+                done = true
+                emit Approved(id, o.amount) -> Ship
+              }
+            }
+            actor Ship[id: Id] {
+              state { shipped: Int = 1 }
+              on a: Approved from Intake { shipped = a.amount }
+            }
+            domain D1 {
+              exports: [Approved]
+              actors: [Intake]
+              guarantee Pos: forall m in Approved: m.amount > 0
+            }
+            domain D2 {
+              imports: [Approved]
+              actors: [Ship]
+              assume PosIn: forall m in Approved: m.amount > 0
+            }
+            verify V {
+              input Customer: Order -> Intake
+              invariant ShippedPos: forall s in Ship: s.shipped > 0
+            }
+            """,
+        ["SummedBudgets"] = """
+            org CSum version "1.0"
+            msg Ask(id: Id, q: Str)
+            msg AskB(id: Id, q: Str)
+            msg Done(id: Id)
+            role Boss sla 1h timeout expire
+            agent G1 { model "fast" turns 1 receives Ask emits Done -> External escalates Boss "a" }
+            agent G2 { model "fast" turns 1 receives AskB emits Done -> External escalates Boss "b" }
+            domain D1 { agents: [G1] }
+            domain D2 { agents: [G2] }
+            verify V {
+              bounds { max_agent_steps: 1 }
+              input Ext: Ask -> G1
+              input Ext: AskB -> G2
+              invariant Cost: correlation_cost <= 0.25
+              invariant Steps: agent_steps <= 1
+            }
+            """,
+        ["OutsideMailbox"] = """
+            org Stuck version "1.0"
+            msg Start(id: Id)
+            msg X(id: Id)
+            msg Ack(id: Id)
+            msg Y(id: Id)
+            actor A[id: Id] {
+              state { n: Int = 0 }
+              on s: Start from Ext { emit X(id) -> P }
+              on a: Ack from P { emit Y(id) -> P  emit Y(id) -> P }
+            }
+            actor P[id: Id] {
+              state { n: Int = 0 }
+              on x: X from A { emit Ack(id) -> A }
+              on y: Y from A { n = 1 }
+            }
+            domain D1 { actors: [A] exports: [X, Y] imports: [Ack] }
+            domain D2 { actors: [P] exports: [Ack] imports: [X, Y] }
+            verify V {
+              bounds { max_mailboxes: 2 max_world_inputs_per_key: 1 }
+              input Ext: Start -> A
+              invariant T: forall p in P: p.n <= 1
+            }
+            """,
+        ["UndeclaredImport"] = """
+            org Cmp2 version "1.0"
+            msg Order(id: Id)
+            msg Bill(id: Id)
+            actor Intake[id: Id] {
+              state { done: Bool = false }
+              on o: Order from Customer { done = true emit Bill(id) -> Ledger }
+            }
+            actor Ledger[id: Id] {
+              state { arrived: Bool = false }
+              on b: Bill from Intake { arrived = true }
+            }
+            domain D1 { actors: [Intake] }
+            domain D2 { actors: [Ledger] }
+            verify V {
+              input Customer: Order -> Intake
+              temporal Arrives: eventually forall l in Ledger: l.arrived
+            }
+            """
+    };
+
+    private static async Task<(int Verify, int Build, string Output)> VerifyAndBuild(string source)
+    {
+        var path = Path.Combine(Path.GetTempPath(), $"comp-{Guid.NewGuid():N}.aorg");
+        var bundle = Path.ChangeExtension(path, ".json");
+        File.WriteAllText(path, source);
+        try
+        {
+            using var output = new StringWriter();
+            int verify = await AorgCliRunner.RunAsync(["verify", path], output, output);
+            int build = await AorgCliRunner.RunAsync(["build", path, "-o", bundle], output, output);
+            return (verify, build, output.ToString());
+        }
+        finally
+        {
+            File.Delete(path);
+            File.Delete(bundle);
+        }
+    }
+
+    [Theory]
+    [InlineData("PredicateAssume")]
+    [InlineData("SummedBudgets")]
+    [InlineData("OutsideMailbox")]
+    [InlineData("UndeclaredImport")]
+    public async Task DomainComposition_NeverRejectsASpecTheWholeOrgPasses(string name)
+    {
+        var spec = AorgParser.Parse(CorrectDomainSpecs[name]);
+        var comp = CompositionalVerifier.Verify(spec, spec.Verifications[0]);
+        Assert.True(comp.Passed || comp.Inconclusive, comp.FailureSummary);
+        Assert.Empty(comp.UnmatchedAssumptions);
+        Assert.True(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+
+        var (verify, build, output) = await VerifyAndBuild(CorrectDomainSpecs[name]);
+        Assert.True(verify == 0, output);
+        Assert.True(build == 0, output);
+        Assert.DoesNotContain("unmatched assumptions", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DomainComposition_FiltersAssumedPayloads_DropsOutsideMessages_AndStubsEmitRoutes()
+    {
+        var assumed = AorgParser.Parse(CorrectDomainSpecs["PredicateAssume"]);
+        var assumedReport = CompositionalVerifier.Verify(assumed, assumed.Verifications[0]);
+        Assert.True(assumedReport.Inconclusive, assumedReport.FailureSummary);
+        Assert.All(assumedReport.Domains, d => Assert.True(d.Passed));
+        Assert.Contains(assumedReport.InconclusiveReasons, r => r.Contains("PosIn", StringComparison.Ordinal));
+
+        var outside = AorgParser.Parse(CorrectDomainSpecs["OutsideMailbox"]);
+        Assert.True(CompositionalVerifier.Verify(outside, outside.Verifications[0]).Passed);
+
+        var summed = AorgParser.Parse(CorrectDomainSpecs["SummedBudgets"]);
+        var sumReport = CompositionalVerifier.Verify(summed, summed.Verifications[0]);
+        Assert.True(sumReport.Inconclusive);
+        Assert.All(sumReport.Domains, d => Assert.True(d.Passed));
+        Assert.Contains(sumReport.InconclusiveReasons, r => r.Contains("'Cost'", StringComparison.Ordinal));
+
+        var routed = AorgParser.Parse(CorrectDomainSpecs["UndeclaredImport"]);
+        var routedReport = CompositionalVerifier.Verify(routed, routed.Verifications[0]);
+        // D2 cannot assume Intake ever sends Bill (peer stubs are not fair), so the whole-org check decides `Arrives`.
+        Assert.True(routedReport.Inconclusive, routedReport.FailureSummary);
+        Assert.Contains(routedReport.InconclusiveReasons, r => r.Contains("Arrives", StringComparison.Ordinal));
+        Assert.Contains(routedReport.Warnings, w => w.Contains("D2 receives Bill from Intake", StringComparison.Ordinal)
+            && w.Contains("imports", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task DomainComposition_StillFailsRealWholeOrgViolations_AndNamesTheProperty()
+    {
+        var unguarded = CorrectDomainSpecs["PredicateAssume"].Replace("require !done && o.amount > 0", "require !done");
+        var (verify, build, _) = await VerifyAndBuild(unguarded);
+        Assert.Equal(1, verify);
+        Assert.Equal(1, build);
+
+        var ledgerBad = CorrectDomainSpecs["UndeclaredImport"]
+            .Replace("temporal Arrives: eventually forall l in Ledger: l.arrived", "invariant Never: forall l in Ledger: !l.arrived");
+        var spec = AorgParser.Parse(ledgerBad);
+        var comp = CompositionalVerifier.Verify(spec, spec.Verifications[0]);
+        Assert.True(comp.Inconclusive);
+        Assert.Contains("Never", comp.FailureSummary, StringComparison.Ordinal);
+        (verify, build, _) = await VerifyAndBuild(ledgerBad);
+        Assert.Equal(1, verify);
+        Assert.Equal(1, build);
+    }
+
+    private const string ShipDomains = """
+        domain D1 {
+          exports: [Approved]
+          actors: [Intake, Audit]
+          guarantee Pos: forall m in Approved: m.amount >= 0
+        }
+        domain D2 {
+          imports: [Approved]
+          actors: [Ship]
+          assume PosIn: forall m in Approved: m.amount > 0
+        }
+        """;
+
+    private static OrgSpec ShipOrg(string shipHandlers, string auditEmit, string inputs, string intakeOp = ">") => AorgParser.Parse($$"""
+        org Ship1 version "1.0"
+        msg Order(id: Id, amount: Int)
+        msg Approved(id: Id, amount: Int)
+        actor Intake[id: Id] {
+          state { done: Bool = false }
+          on o: Order from Customer {
+            require !done && o.amount {{intakeOp}} 0
+            done = true
+            emit Approved(id, o.amount) -> Ship
+          }
+        }
+        actor Audit[id: Id] {
+          state { done: Bool = false }
+          on o: Order from Auditor { require !done done = true {{auditEmit}} }
+        }
+        actor Ship[id: Id] {
+          state { shipped: Int = 1 }
+          {{shipHandlers}}
+        }
+        {{ShipDomains}}
+        verify V {
+          input Customer: Order -> Intake
+          input Auditor: Order -> Audit
+          {{inputs}}
+          invariant ShippedPos: forall s in Ship: s.shipped > 0
+        }
+        """);
+
+    [Fact]
+    public void DomainComposition_UnprovenAssumption_IsNeverAPass()
+    {
+        // Peer guarantees `amount >= 0` but the consumer assumes `amount > 0`: a zero payload breaks the whole org.
+        var spec = ShipOrg("on a: Approved from Intake { shipped = a.amount }", "", "", intakeOp: ">=");
+        Assert.False(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        var comp = CompositionalVerifier.Verify(spec, spec.Verifications[0]);
+        Assert.False(comp.Passed);
+        Assert.True(comp.Inconclusive, comp.FailureSummary);
+        Assert.False(SymbolicBackends.RunZ3Symbolic(spec, spec.Verifications[0]).Passed);
+    }
+
+    [Fact]
+    public void DomainComposition_AssumptionsDoNotFilterDeclaredWorldInputs()
+    {
+        // Only Intake's deliveries are covered by the peer guarantee; the client's negative payloads must still arrive.
+        var spec = ShipOrg("on a: Approved from Intake | Client { shipped = a.amount }", "", "input Client: Approved -> Ship");
+        Assert.False(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        var comp = CompositionalVerifier.Verify(spec, spec.Verifications[0]);
+        Assert.False(comp.Passed);
+        Assert.Contains(comp.Domains, d => d.DomainName == "D2" && !d.Passed && d.ViolatedProperty == "ShippedPos");
+        Assert.False(SymbolicBackends.RunZ3Symbolic(spec, spec.Verifications[0]).Passed);
+    }
+
+    [Theory]
+    [InlineData("on a: Approved from Intake { shipped = 1 }", "")]
+    [InlineData("on a: Approved from Client { shipped = 1 }", "input Client: Approved -> Ship")]
+    public void DomainComposition_StubsEverySenderOfAMessage(string firstHandler, string inputs)
+    {
+        // Audit's Approved selects a different handler than Intake's (or the client's), so it needs its own stub.
+        var spec = ShipOrg(firstHandler + "\n  on a: Approved from Audit { shipped = 0 }", "emit Approved(id, 1) -> Ship", inputs);
+        Assert.False(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        var comp = CompositionalVerifier.Verify(spec, spec.Verifications[0]);
+        Assert.False(comp.Passed);
+        Assert.Contains(comp.Domains, d => d.DomainName == "D2" && !d.Passed && d.ViolatedProperty == "ShippedPos");
+        Assert.False(SymbolicBackends.RunZ3Symbolic(spec, spec.Verifications[0]).Passed);
+    }
+
+    [Fact]
+    public void DomainComposition_OutsideEmitStillEvaluatesItsArguments()
+    {
+        // The emit's target is outside D1, but its overflowing argument is an EVAL_ERROR the projection must keep.
+        var spec = AorgParser.Parse("""
+            org Ovf version "1.0"
+            msg Start(id: Id)
+            msg X(id: Id, v: Int)
+            actor A[id: Id] {
+              state { n: Int = 2147483647 }
+              on s: Start from Ext { emit X(id, n + 1) -> P }
+            }
+            actor P[id: Id] {
+              state { got: Bool = false }
+              on x: X from A { got = true }
+            }
+            domain D1 { actors: [A] exports: [X] }
+            domain D2 { actors: [P] imports: [X] }
+            verify V {
+              input Ext: Start -> A
+              invariant T: forall p in P: p.got || !p.got
+            }
+            """);
+        Assert.False(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        var comp = CompositionalVerifier.Verify(spec, spec.Verifications[0]);
+        Assert.False(comp.Passed, comp.FailureSummary);
+        Assert.Contains(comp.Domains, d => d.DomainName == "D1" && !d.Passed);
+        Assert.False(SymbolicBackends.RunZ3Symbolic(spec, spec.Verifications[0]).Passed);
+    }
+
+    [Fact]
+    public void DomainComposition_PeerStubsAreNotFairInputs()
+    {
+        // A emits X only when s.go, so a run whose every Start has go=false never sets done. P's projection must not
+        // assume that X always arrives.
+        var spec = AorgParser.Parse("""
+            org Cond version "1.0"
+            msg Start(id: Id, go: Bool)
+            msg X(id: Id)
+            actor A[id: Id] {
+              on s: Start from Ext { if s.go { emit X(id) -> P } }
+            }
+            actor P[id: Id] {
+              state { done: Bool = false }
+              on x: X from A { done = true }
+            }
+            domain D1 { actors: [A] exports: [X] }
+            domain D2 { actors: [P] imports: [X] }
+            verify V {
+              bounds { Id: {"K1"} }
+              input Ext: Start -> A
+              temporal Done: eventually forall p in P: p.done
+            }
+            """);
+        Assert.False(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        var comp = CompositionalVerifier.Verify(spec, spec.Verifications[0]);
+        Assert.False(comp.Passed, comp.FailureSummary);
+        Assert.Contains(comp.Domains, d => d.DomainName == "D2" && !d.Passed);
+        Assert.False(SymbolicBackends.RunZ3Symbolic(spec, spec.Verifications[0]).Passed);
+    }
     // ---- Tier 0: fail closed (auto-derived domains, judge dataflow + status, agent model, coverage/vacuity) ----
 
     private const string ExpenseGateTemplate = """
@@ -1531,13 +1884,14 @@ public sealed class FormalProofSoundnessTests
               verify V {
                 bounds { Id: {"K1", "K2"} max_mailboxes: 3 max_agent_steps: 3 }
                 input Client: Task -> Worker
-                invariant Bounded: forall s in Sink: s.done <= 3
+                invariant Bounded: forall s in Sink: s.done <= 4
               }
             """;
         // Four tasks across two keys can fill three slots before a continuing activation emits again.
         AssertBfsAndTlc(src, expectedSafe: false, expectedViolation: "MailboxLimitExceeded");
-        // At most five real pending messages, even with two additional in-progress activations.
-        AssertBfsAndTlc(src.Replace("max_mailboxes: 3", "max_mailboxes: 5"), expectedSafe: true);
+        // Each task becomes at most two Done messages, so eight slots hold every real pending message even while
+        // activations are still in progress.
+        AssertBfsAndTlc(src.Replace("max_mailboxes: 3", "max_mailboxes: 8"), expectedSafe: true);
     }
 
     private static VerificationReport VerifyBfs(string source)

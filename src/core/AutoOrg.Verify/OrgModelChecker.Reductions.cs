@@ -75,8 +75,15 @@ public static partial class OrgModelChecker
 
         bool Partial(IEnumerable<object?> values)
         {
-            var hit = values.OfType<string>().Where(idSet.Contains).Distinct(StringComparer.Ordinal).Count();
+            var hit = values.SelectMany(v => v is IEnumerable<string> set ? set : v is System.Collections.IList list ? list.Cast<object?>() : [v])
+                .OfType<string>().Where(idSet.Contains).Distinct(StringComparer.Ordinal).Count();
             return hit != 0 && hit != idSet.Count;
+        }
+        // A domain the checker cannot build is reported when exploration needs it; here it only rules out the reduction.
+        bool PartialDomain(Func<IEnumerable<object?>> domain)
+        {
+            try { return Partial(domain()); }
+            catch (ExpansionException) { return true; }
         }
 
         foreach (var (key, values) in ctx.Verify.Bounds)
@@ -85,12 +92,12 @@ public static partial class OrgModelChecker
             if (Partial(ResolveBoundedActorKeys(actor, ctx.Verify, ctx.Msgs))) return null;
         foreach (var m in ctx.Spec.Messages)
             foreach (var f in m.Fields)
-                if (Partial(ctx.Domains.MessageFieldDomain(m, f))) return null;
+                if (PartialDomain(() => ctx.Domains.MessageFieldDomain(m, f))) return null;
         foreach (var t in ctx.Spec.Tools)
             foreach (var op in t.OpDecls)
-                if (Partial(ctx.Domains.ToolReturnDomain(t.Name, op.Name, op.ReturnType))) return null;
+                if (PartialDomain(() => ctx.Domains.ToolReturnDomain(t.Name, op.Name, op.ReturnType))) return null;
         foreach (var e in ctx.Spec.ExternFunctions)
-            if (Partial(ctx.Domains.ExternReturnDomain(e, e.Name))) return null;
+            if (PartialDomain(() => ctx.Domains.ExternReturnDomain(e, e.Name))) return null;
 
         var names = new HashSet<string>(StringComparer.Ordinal);
         names.UnionWith(ctx.Spec.Enums.SelectMany(e => e.Values));

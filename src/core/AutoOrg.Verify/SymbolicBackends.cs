@@ -188,14 +188,16 @@ public static class SymbolicBackends
         }
 
         var comp = CompositionalVerifier.Verify(spec, verify);
-        if (!comp.Passed)
+        // Domain projections over-approximate the org; an inconclusive composition is decided by the whole-org check.
+        var whole = comp.Inconclusive ? OrgModelChecker.Verify(spec, verify) : null;
+        if (!comp.Passed && whole is not { Passed: true })
         {
             sw.Stop();
             return new SymbolicBackendResult(
                 "z3",
                 Passed: false,
                 Available: true,
-                Summary: $"Failed: {(comp.UnsupportedReason ?? comp.UnmatchedAssumptions.FirstOrDefault() ?? comp.Domains.FirstOrDefault(d => !d.Passed)?.ViolatedProperty ?? "invariant violation")}",
+                Summary: $"Failed: {(whole is null ? comp.FailureSummary : whole.ViolatedProperty ?? whole.FailureKind ?? "invariant violation")}",
                 ElapsedMs: sw.ElapsedMilliseconds,
                 UsedExternalSolver: false);
         }
@@ -217,7 +219,7 @@ public static class SymbolicBackends
         }
 
         int proved = decProofs.Count(p => p.Proved);
-        var summary = $"Interval proofs ({proved} proved, {decProofs.Count - proved} skipped) + compositional check ({comp.TotalExploredStates} states across {comp.Domains.Count} domain(s))";
+        var summary = $"Interval proofs ({proved} proved, {decProofs.Count - proved} skipped) + compositional check ({comp.TotalExploredStates} states across {comp.Domains.Count} domain(s){(whole is null ? "" : $"; inconclusive, decided by whole-org BFS over {whole.ExploredStates} states")})";
         return new SymbolicBackendResult(
             "z3",
             Passed: true,

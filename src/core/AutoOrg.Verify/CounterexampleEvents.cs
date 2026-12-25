@@ -5,7 +5,14 @@ namespace AutoOrg.Verify;
 /// <see cref="VerificationStep.Action"/> are for people; this is for tools that re-run the step against a runtime.
 /// </summary>
 [System.Text.Json.Serialization.JsonConverter(typeof(TraceEventJsonConverter))]
-public abstract record TraceEvent;
+public abstract record TraceEvent
+{
+    /// <summary>
+    /// This step spent (or ran an agent) after another request (correlation) had already spent. Budgets, spend and
+    /// agent steps are per correlation, so a replay that runs every input in one correlation cannot reproduce it.
+    /// </summary>
+    public bool OtherRequestsSpent { get; init; }
+}
 
 /// <summary>A message as the checker saw it. <c>Payload</c> values are strings, ints, doubles, bools or string sets.</summary>
 public sealed record TraceMessage(string Sender, string Target, string MsgType, IReadOnlyDictionary<string, object?> Payload);
@@ -46,8 +53,13 @@ public sealed record AgentEmitEvent(string Agent, TraceMessage Inbound, TraceMes
 /// <summary>
 /// An agent activation ended in escalation. <c>Reason</c> is <c>voluntary</c>, <c>max_agent_steps</c>, or
 /// <c>budget:&lt;BudgetName&gt;</c> (then <c>Role</c> is null when the budget halts instead of escalating).
+/// <c>ToolSpendUsd</c> is what a voluntary escalation spent on priced tool calls before giving up.
 /// </summary>
-public sealed record AgentEscalateEvent(string Agent, TraceMessage Inbound, int Turn, string? Role, string Reason) : TraceEvent;
+public sealed record AgentEscalateEvent(string Agent, TraceMessage Inbound, int Turn, string? Role, string Reason) : TraceEvent
+{
+    public double ToolSpendUsd { get; init; }
+
+}
 
 /// <summary>
 /// A role resolved a pending role task. <c>Decision</c> is <c>respond</c>, <c>expire</c> (SLA expiry),
