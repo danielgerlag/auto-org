@@ -262,7 +262,9 @@ describe('phase 2: connections', () => {
 
     // Each call costs $0.10 but could cost over $1.60, so only one fits beside what is spent.
     await Promise.all(Array.from({ length: 12 }, (_, i) => work('desk', 'Ask', { ticket: `T${i}`, text: 'Hello?' }).catch(() => {})));
-    await until('the limit', async () => /The daily AI spending limit of \$1\.90 is reached/.test(await show('desk')), 30_000);
+    await until('the limit', async () => /daily limit is reached/.test(await show('desk')), 30_000);
+    // The summary shows only the latest events, so the reason is looked up in all of them.
+    await until('the reason', async () => /The daily AI spending limit of \$1\.90 is reached/.test((await on.http('GET', '/v1/orgs/desk/flights')).text));
     const made = models.calls.length;
     assert.ok(made >= 2 && models.cost() <= 1.9, `$${models.cost()} in ${made} calls`);
     assert.equal(models.mostRunning, 1, 'a call waits for the reservation of the one before it');
