@@ -159,19 +159,6 @@ public static class EngineDifferentialHarness
             else problems.Add($"Snowcat-typed emitter failed: {ex.Message}");
         }
 
-        // The TLA+ model still sums spend over every request, while BFS (like the runtime) checks each request's own
-        // spend. Until the TLA+ backend tracks correlations, a TLC-only violation of a global spend invariant is that
-        // known gap rather than a disagreement.
-        var globalSpendInvariants = verify.Invariants.Where(i => i.TargetCollection == "__global__").Select(i => i.Name).ToHashSet(StringComparer.Ordinal);
-        bool KnownSpendGap(EngineVerdict reference, EngineVerdict other)
-        {
-            if (other.Kind != "SafetyInvariant" || other.Property is null || !globalSpendInvariants.Contains(other.Property)
-                || (reference.Kind == "SafetyInvariant" && reference.Property == other.Property))
-                return false;
-            refused = true;
-            notes.Add($"TLA+ sums spend across requests (per-correlation parity follow-up): BFS {reference} vs TLC {other}");
-            return true;
-        }
         if (runTlc)
         {
             var reference = unreduced ?? bfs;
@@ -181,7 +168,7 @@ public static class EngineDifferentialHarness
                 tlc = Tlc(fuzz.Source, workDir, snowcatTyped: false);
                 if (tlc.Kind == "TlcError" && ExpectedRefusal(tlc.Property))
                     notes.Add($"TLA+ cannot represent this spec's values exactly (BFS {reference}): {tlc.Property}");
-                else if (!SameVerdict(reference, tlc, depth) && !KnownSpendGap(reference, tlc)
+                else if (!SameVerdict(reference, tlc, depth)
                     && ExplainOrderDifference(fuzz.Source, reference, tlc, src => Bfs(src, unreducedLeg: depth), src => Tlc(src, workDir, snowcatTyped: false), depth) is null)
                 {
                     problems.Add($"BFS{(depth ? " (unreduced)" : "")} vs TLC: {reference} vs {tlc}");
@@ -197,7 +184,7 @@ public static class EngineDifferentialHarness
                 tlcTyped = Tlc(fuzz.Source, workDir, snowcatTyped: true);
                 if (tlcTyped.Kind == "TlcError" && ExpectedRefusal(tlcTyped.Property))
                     notes.Add($"Typed TLA+ cannot represent this spec's values exactly (BFS {reference}): {tlcTyped.Property}");
-                else if (!SameVerdict(reference, tlcTyped, depth) && !KnownSpendGap(reference, tlcTyped)
+                else if (!SameVerdict(reference, tlcTyped, depth)
                     && ExplainOrderDifference(fuzz.Source, reference, tlcTyped, src => Bfs(src, unreducedLeg: depth), src => Tlc(src, workDir, snowcatTyped: true), depth) is null)
                 {
                     problems.Add($"BFS{(depth ? " (unreduced)" : "")} vs TLC (Snowcat-typed): {reference} vs {tlcTyped}");

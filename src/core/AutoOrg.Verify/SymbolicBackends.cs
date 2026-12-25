@@ -78,7 +78,7 @@ public static class SymbolicBackends
                 EmittedPath: null, UsedExternalSolver: false, Exhaustive: false);
         }
         File.WriteAllText(tlaPath, typed);
-        File.WriteAllText(cfgPath, TlaEmitter.EmitTlcConfig(spec, verify));
+        File.WriteAllText(cfgPath, TlaEmitter.EmitTlcConfig(spec, verify, snowcatTyped: true));
 
         var untyped = UntypedVariables(typed);
         if (untyped.Count > 0)

@@ -40,7 +40,7 @@ public abstract record TlaValue
         Str s => TraceValue.Quote(s.Value),
         Num n => n.Value.ToString(CultureInfo.InvariantCulture),
         Bool b => b.Value ? "true" : "false",
-        Atom a => a.Name,
+        Atom a => a.Name == TlaEmitter.NullValue ? "null" : a.Name,
         Rec r => "{" + string.Join(", ", r.Fields.OrderBy(f => f.Key, StringComparer.Ordinal).Select(f => $"{f.Key}: {f.Value.Render()}")) + "}",
         Set s => "{" + string.Join(", ", s.Items.Select(i => i.Render()).OrderBy(x => x, StringComparer.Ordinal)) + "}",
         Seq q => "<<" + string.Join(", ", q.Items.Select(i => i.Render())) + ">>",
@@ -68,7 +68,7 @@ public abstract record TlaValue
 /// <summary>
 /// Parses TLC's textual error trace (<c>Error: ... / State N: &lt;Action ...&gt; / /\ var = value</c>) and maps
 /// the states and `TlaEmitter` action names (<c>World_i_Ext_Msg_Step</c>, <c>Actor_A_Hi_Msg_Step</c>,
-/// <c>Actor_A_Hi_ResumeY_Step</c>, <c>Actor_A_Drop_Step</c>, <c>Agent_A_Step</c>, <c>Human_Approval_Step</c> /
+/// <c>Actor_A_Hi_ResumeY_Step</c>, <c>Unhandled_A_Step</c>, <c>Agent_A_Step</c>, <c>Human_Approval_Step</c> /
 /// <c>Human_Approval_Role_R</c>) back to `.aorg` principals/actions, structured <see cref="TraceState"/>s, diffs, and
 /// source locations. <c>mailboxes</c> is a bag (<c>(msg :&gt; n @@ ...)</c>, empty <c>&lt;&lt; &gt;&gt;</c>); timer and
 /// reminder ticks in it become the <c>timers</c>/<c>reminders</c> globals and in-progress agent activations
@@ -91,7 +91,7 @@ public static partial class TlcTraceParser
     [GeneratedRegex(@"^Back to state:?\s*(\d+):?\s*(.*)$")]
     private static partial Regex BackToStateRegex();
 
-    [GeneratedRegex(@"^Actor_(.+)_Drop_Step$")]
+    [GeneratedRegex(@"^Unhandled_(.+)_Step$")]
     private static partial Regex DropStepRegex();
 
     [GeneratedRegex(@"^Role_Task_(Step|Role_.+)$")]
@@ -206,7 +206,8 @@ public static partial class TlcTraceParser
         var props = verify.Invariants.Concat(verify.Temporals).ToList();
         // Exact names first (TlaEmitter prefixes identifiers that collide with reserved names with `u_`), so a property
         // whose name is a suffix of another's is never reported for it.
-        var match = props.FirstOrDefault(p => violated == $"Inv_{p.Name}" || violated == $"Prop_{p.Name}"
+        var match = props.FirstOrDefault(p => violated == $"Inv_{TlaEmitter.SafeId(p.Name)}" || violated == $"Prop_{TlaEmitter.SafeId(p.Name)}")
+                    ?? props.FirstOrDefault(p => violated == $"Inv_{p.Name}" || violated == $"Prop_{p.Name}"
                         || violated == $"Inv_u_{p.Name}" || violated == $"Prop_u_{p.Name}" || violated == p.Name)
                     ?? props.FirstOrDefault(p => violated.EndsWith("_" + p.Name, StringComparison.Ordinal));
         return match?.Name ?? violated;
@@ -285,12 +286,38 @@ public static partial class TlcTraceParser
         return vars;
     }
 
-    /// <summary>`TlaEmitter` prefixes identifiers that collide with TLA+ keywords/variables with <c>u_</c>; undo that for declared names.</summary>
-    private static string Unmangle(string name, IEnumerable<string>? declared)
+    /// <summary>
+    /// `TlaEmitter` renames identifiers (a <c>u_</c> prefix for TLA+ keywords, escapes for other characters, and a
+    /// type suffix on payload fields whose type differs between messages, listed in <paramref name="mangled"/>); undo
+    /// that for declared names.
+    /// </summary>
+    private static string Unmangle(string name, IEnumerable<string>? declared, IReadOnlyDictionary<string, string>? mangled = null)
     {
-        if (declared is null || !name.StartsWith("u_", StringComparison.Ordinal)) return name;
-        var bare = name[2..];
-        return declared.Contains(bare, StringComparer.Ordinal) ? bare : name;
+        if (declared is null) return name;
+        var list = declared as IReadOnlyCollection<string> ?? declared.ToList();
+        // Generated names never equal a declared payload field, so mapping them first is unambiguous.
+        if (mangled is not null && mangled.TryGetValue(name, out var id))
+            name = id;
+        // SafeId is injective, so its match wins over a declared name that merely looks like another's encoding.
+        foreach (var d in list)
+            if (TlaEmitter.SafeId(d) == name) return d;
+        if (list.Contains(name, StringComparer.Ordinal)) return name;
+        foreach (var d in list)
+            if (name == "u_" + d) return d;
+        return name;
+    }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<OrgSpec, IReadOnlyDictionary<string, string>> MangledNames = new();
+
+    /// <summary>The payload fields of a role-task response or timeout message, which have no `msg` declaration.</summary>
+    private static List<string>? RoleTaskPayloadFields(OrgSpec spec, string type, string? dst)
+    {
+        var key = spec.Actors.FirstOrDefault(a => a.Name == dst)?.KeyBy?.Name ?? "task_id";
+        if (spec.RoleTaskDecls.FirstOrDefault(t => t.Name == type) is { } task)
+            return [key, "role", "principal", "hash", .. task.ResponseFields.Select(f => f.Name)];
+        if (spec.RoleTaskDecls.Any(t => OrgStepKernel.RoleTaskTimeoutMsgType(t.Name) == type))
+            return [key, "role", "task", "hash"];
+        return null;
     }
 
     private static TraceState ToTraceState(RawState raw, OrgSpec? spec)
@@ -356,7 +383,10 @@ public static partial class TlcTraceParser
                 };
                 globals[key] = value is TlaValue.Set set
                     ? "{" + string.Join(", ", set.Items.Select(x => x.Raw()).OrderBy(x => x, StringComparer.Ordinal)) + "}"
-                    : value.Render();
+                    // Per-correlation tallies print as functions (empty: `<< >>`); report the largest, like BFS traces.
+                    : name is "agentSteps" or "correlationTokens" or "correlationCostCents" && value is TlaValue.Fn or TlaValue.Seq
+                        ? value.Entries().Select(e => e.Value is TlaValue.Num n ? n.Value : 0).DefaultIfEmpty(0).Max().ToString(CultureInfo.InvariantCulture)
+                        : value.Render();
             }
         }
         return new TraceState(actors, mailbox, globals);
@@ -365,10 +395,11 @@ public static partial class TlcTraceParser
     private static MailboxEntry ToMessage(TlaValue m, OrgSpec? spec)
     {
         var type = m.Field("type")?.Raw() ?? "?";
-        var declared = spec?.Messages.FirstOrDefault(d => d.Name == type)?.Fields.Select(f => f.Name).ToList();
+        var declared = spec?.Messages.FirstOrDefault(d => d.Name == type)?.Fields.Select(f => f.Name).ToList()
+            ?? (spec is null ? null : RoleTaskPayloadFields(spec, type, m.Field("dst")?.Raw()));
         var payload = (m.Field("payload")?.Entries() ?? [])
             .Where(p => p.Key is not ("_empty" or "_ao_turn"))
-            .ToDictionary(p => Unmangle(p.Key, declared), p => p.Value.Render(), StringComparer.Ordinal);
+            .ToDictionary(p => Unmangle(p.Key, declared, spec is null ? null : MangledNames.GetValue(spec, TlaEmitter.MangledPayloadNames)), p => p.Value.Render(), StringComparer.Ordinal);
         return new MailboxEntry(m.Field("src")?.Raw() ?? "?", m.Field("dst")?.Raw() ?? "?", type, payload);
     }
 
@@ -395,7 +426,7 @@ public static partial class TlcTraceParser
     private static (List<TlaValue> Removed, List<TlaValue> Added) SetDelta(RawState before, RawState after, string var)
     {
         IEnumerable<TlaValue> Items(RawState st) => st.Vars.TryGetValue(var, out var v)
-            ? (var == "mailboxes" ? BagElements(v).Where(m => !IsActivationBookkeeping(m)) : v.Elements())
+            ? (var == "mailboxes" ? BagElements(v).Where(m => !IsActivationBookkeeping(m)) : BagElements(v))
             : [];
         var b = Items(before).ToList();
         var a = Items(after).ToList();
@@ -518,7 +549,7 @@ public static partial class TlcTraceParser
         {
             var src = consumed?.Field("src")?.Raw();
             int hi = actor.Handlers.ToList().FindIndex(h => h.MsgType == type && (h.AllowedSources.Contains(src ?? "") || h.AllowedSources.Contains("*")));
-            return hi < 0 ? $"Actor_{actor.Name}_Drop_Step" : $"Actor_{actor.Name}_H{hi}_{type}_Step";
+            return hi < 0 ? $"Unhandled_{actor.Name}_Step" : $"Actor_{actor.Name}_H{hi}_{type}_Step";
         }
         if (dst is not null && spec.Agents.Any(a => a.Name == dst))
             return $"Agent_{dst}_Step";

@@ -287,7 +287,7 @@ public sealed class VerificationDxTests
             type |-> "Stray" ] :>
               1 )
 
-        State 3: <Actor_B_Drop_Step line 110, col 3 to line 115, col 156 of module PingPong_V>
+        State 3: <Unhandled_B_Step line 110, col 3 to line 115, col 156 of module PingPong_V>
         /\ approvals = {}
         /\ agentSteps = 0
         /\ stepParity = 0
