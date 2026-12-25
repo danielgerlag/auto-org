@@ -181,7 +181,7 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     /// Starts signing in and returns the page to open. New tokens replace the old ones only after the server accepted them,
     /// so a declined or failed attempt changes nothing.
     /// </summary>
-    public async Task<string> BeginSignInAsync(string name, string? clientId, string? clientSecret, bool approved, CancellationToken ct)
+    public async Task<string> BeginSignInAsync(string name, string? clientId, string? clientSecret, bool approved, Func<bool, Action, Task> change, CancellationToken ct)
     {
         if (Find(name) is not { Target.Url: { } url } connection) throw new ArgumentException($"There is no connected web tool '{name}'.");
         foreach (var (key, old) in _signIns)
@@ -208,8 +208,11 @@ internal sealed partial class ToolConnections : IAsyncDisposable
             options.ClientSecret = string.IsNullOrWhiteSpace(clientSecret) ? null : clientSecret.Trim();
             await using var server = new RemoteMcpServer(url, null, _redactor, () => options, SignInLifetime + CallTimeout);
             var catalog = await server.ListToolsAsync(CancellationToken.None).ConfigureAwait(false);
-            if (tokens.Current is { } granted) StoreGrant(url, granted);
-            Save(connection with { Status = ToolConnection.Connected, SignIn = tokens.Current is not null, Catalog = catalog, UpdatedAt = DateTimeOffset.UtcNow, Problem = null });
+            await change(approved, () =>
+            {
+                if (tokens.Current is { } granted) StoreGrant(url, granted);
+                Save(connection with { Status = ToolConnection.Connected, SignIn = tokens.Current is not null, Catalog = catalog, UpdatedAt = DateTimeOffset.UtcNow, Problem = null });
+            }).ConfigureAwait(false);
             await ForgetServerAsync(url).ConfigureAwait(false);
             page.TrySetResult($"{_origin}/owner/connections#tool-connected");
         }

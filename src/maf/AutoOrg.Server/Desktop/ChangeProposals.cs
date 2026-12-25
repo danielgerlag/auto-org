@@ -24,6 +24,9 @@ public sealed record ChangeProposal(
     string Status = ChangeProposal.Pending,
     string? Outcome = null)
 {
+    /// <summary>What the organization connects to, as the owner is shown it.</summary>
+    public string? Connections { get; init; }
+
     public const string Pending = "pending";
     public const string Applied = "applied";
     public const string Declined = "declined";

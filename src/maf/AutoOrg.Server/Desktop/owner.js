@@ -1,8 +1,8 @@
 const main = document.getElementById('main');
 
 // Text here comes from an AI app. Characters that hide or reorder text are shown as what they are.
-const hidden = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g;
-const visible = text => String(text).replace(hidden, c => `[U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}]`);
+const hidden = /(?![\n\t ])[\p{Cc}\p{Cf}\p{Co}\p{Cn}\p{Cs}\p{Z}\p{Default_Ignorable_Code_Point}\u2800]/gu;
+const visible = text => String(text).replace(hidden, c => `[U+${c.codePointAt(0).toString(16).toUpperCase().padStart(4, '0')}]`);
 
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);

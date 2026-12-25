@@ -51,6 +51,35 @@ internal sealed class DesktopConnections
         .Concat(UsesModel(org) ? [ModelConnections.SecretName] : [])
         .Concat((OwnBindings(org)?.ToolBindings.Values ?? []).Where(b => b.Url is not null).Select(b => ToolConnections.GrantName(b.Url!))).ToHashSet(StringComparer.Ordinal));
 
+    /// <summary>The stamp, and who the organization is signed in as. A sign-in is looked up at each call, so replacing it needs no new mount.</summary>
+    public string ApprovalStamp(OrgDeploymentRecord org, OrgSpec spec)
+    {
+        var own = OwnBindings(org);
+        return string.Join('\n', Tools.List().Where(t => ToolConnections.IsUsedBy(t, own)).Select(t => $"{t.Name} {t.SignIn} {t.UpdatedAt:O}")
+            .Prepend(Stamp(org with { ToolMode = OrgDeploymentRecord.LiveMode }, spec)));
+    }
+
+    private readonly SemaphoreSlim _changes = new(1, 1);
+
+    /// <summary>Runs with every connection held as it is.</summary>
+    public async Task WhileUnchangedAsync(Func<Task> action, CancellationToken ct)
+    {
+        await _changes.WaitAsync(ct).ConfigureAwait(false);
+        try { await action().ConfigureAwait(false); }
+        finally { _changes.Release(); }
+    }
+
+    /// <summary>
+    /// Makes a change that was allowed earlier. Signing in or checking a key takes time, and an organization that uses the
+    /// connection can go live meanwhile; then the change needs the owner after all.
+    /// </summary>
+    private Task ChangeAsync(string kind, string name, bool approved, Action change) => WhileUnchangedAsync(async () =>
+    {
+        if (!approved && await UsersAsync(kind, name, CancellationToken.None).ConfigureAwait(false) is { Count: > 0 } users)
+            throw new InvalidOperationException($"{string.Join(", ", users)} went live and uses this, so changing it needs your passkey. Start again.");
+        change();
+    }, CancellationToken.None);
+
     public List<IOrgToolAdapter> LiveTools(OrgDeploymentRecord org, IEnumerable<IOrgToolAdapter> tools, OrgRuntimeConfig config) => tools.Select(tool =>
     {
         var binding = config.ToolBindings?.GetValueOrDefault(tool.ToolName);
@@ -243,7 +272,7 @@ internal sealed class DesktopConnections
             var value = (await ReadAsync<JsonObject>(ctx, ct))["value"]?.GetValue<string>() ?? "";
             SecretVault.Validate(name, value);
             var replaced = Secrets.UpdatedAt(name) is not null;
-            Secrets.Set(name, value);
+            await ChangeAsync("secrets", name, approved(ctx), () => Secrets.Set(name, value));
             Record(replaced ? "secret_replaced" : "secret_added", name);
             await RemountAsync();
             return Results.Json(new { ok = true, warning = Secrets.Store.Warning });
@@ -253,7 +282,7 @@ internal sealed class DesktopConnections
         {
             SecretVault.Validate(name, null);
             if (await UsersAsync("secrets", name, ct) is { Count: > 0 } users) return InUse(users);
-            if (Secrets.Remove(name)) Record("secret_removed", name);
+            await ChangeAsync("secrets", name, false, () => { if (Secrets.Remove(name)) Record("secret_removed", name); });
             return Results.Json(new { ok = true });
         }));
 
@@ -261,7 +290,7 @@ internal sealed class DesktopConnections
         {
             var request = await ReadAsync<ModelConnectionRequest>(ctx, ct);
             if (request.Provider == ModelConnections.OpenRouter) return Results.Json(new { ok = true, url = Model.BeginOpenRouter(request, approved(ctx)) });
-            await Model.ConnectAsync(request, ct);
+            await Model.ConnectAsync(request, save => ChangeAsync("model", "", approved(ctx), save), ct);
             Record("model_connected", Model.Current!.Label);
             await RemountAsync();
             return Results.Json(new { ok = true });
@@ -270,7 +299,7 @@ internal sealed class DesktopConnections
         app.MapDelete("/desktop/model", (CancellationToken ct) => TryAsync(async () =>
         {
             if (await UsersAsync("model", "", ct) is { Count: > 0 } users) return InUse(users);
-            Model.Disconnect();
+            await ChangeAsync("model", "", false, Model.Disconnect);
             Record("model_disconnected");
             await RemountAsync();
             return Results.Json(new { ok = true });
@@ -311,21 +340,25 @@ internal sealed class DesktopConnections
         app.MapPost("/desktop/tools/{name}/sign-in", (string name, HttpContext ctx, CancellationToken ct) => TryAsync(async () =>
         {
             var body = await ReadAsync<JsonObject>(ctx, ct);
-            return Results.Json(new { ok = true, url = await Tools.BeginSignInAsync(name, body["clientId"]?.GetValue<string>(), body["clientSecret"]?.GetValue<string>(), approved(ctx), ct) });
+            return Results.Json(new { ok = true, url = await Tools.BeginSignInAsync(name, body["clientId"]?.GetValue<string>(), body["clientSecret"]?.GetValue<string>(), approved(ctx), (signedIn, save) => ChangeAsync("tools", name, signedIn, save), ct) });
         }));
 
         app.MapDelete("/desktop/tools/{name}", (string name, CancellationToken ct) => TryAsync(async () =>
         {
-            if (await UsersAsync("tools", name, ct) is { Count: > 0 } users) return InUse(users);
-            await Tools.RemoveAsync(name);
-            Record("tool_removed", name);
-            return Results.Json(new { ok = true });
+            IResult? answer = null;
+            await WhileUnchangedAsync(async () =>
+            {
+                if (await UsersAsync("tools", name, ct) is { Count: > 0 } users) answer = InUse(users);
+                else await Tools.RemoveAsync(name);
+            }, ct);
+            if (answer is null) Record("tool_removed", name);
+            return answer ?? Results.Json(new { ok = true });
         }));
 
         // Where sign-in pages send the browser back to. They answer only to a random, single-use state started here.
         app.MapGet(ModelConnections.CallbackPath, async (string? code, string? state, string? error, CancellationToken ct) =>
         {
-            var outcome = await Model.CompleteOpenRouterAsync(code, state, error, (await UsersAsync("model", "", ct)).Count > 0, ct);
+            var outcome = await Model.CompleteOpenRouterAsync(code, state, error, (signedIn, save) => ChangeAsync("model", "", signedIn, save), ct);
             if (outcome == "connected")
             {
                 Record("model_connected", Model.Current!.Label);

@@ -58,6 +58,18 @@ SAFEGUARDS = [
      "foreach (var form in Current().Forms)", "foreach (var form in Array.Empty<string>())", "P2-09"),
     ("the owner reads the consent page unmasked", DESKTOP + "SecretRedactor.cs",
      'path.StartsWithSegments("/owner") ||', "", "the consent page shows what is approved"),
+    ("paths are matched exactly", DESKTOP + "OwnerGate.cs",
+     "i < segs.Length && segs[i] == value;", "i < segs.Length && segs[i].Equals(value, StringComparison.OrdinalIgnoreCase);", "a path in another letter case"),
+    ("an approval covers the connections shown", DESKTOP + "OwnerGate.cs",
+     "connections != ConnectionsAfter(record!, body)", "false", "the model on the approval page"),
+    ("a slow connection change is checked again", DESKTOP + "DesktopConnections.cs",
+     "if (!approved && await UsersAsync(kind, name, CancellationToken.None)", "if (false && await UsersAsync(kind, name, CancellationToken.None)", "the model on the approval page"),
+    ("the diff shows every differing character", DESKTOP + "ConsentSummary.cs",
+     'var now = after.Replace("\\r\\n", "\\n").Split', 'var now = after.ReplaceLineEndings("\\n").Split', "a line ending that only"),
+    ("spending never goes down", DESKTOP + "ModelPrices.cs",
+     "(inputTokens, outputTokens) = (Math.Max(0, inputTokens), Math.Max(0, outputTokens));", "", "a service that reports impossible"),
+    ("invisible characters are marked", DESKTOP + "owner.js",
+     "\\p{Default_Ignorable_Code_Point}\\u2800", "", "invisible characters are shown"),
 ]
 
 

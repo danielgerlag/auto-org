@@ -1,6 +1,7 @@
 // Phase 2 acceptance: the owner connects a model and outside tools; keys never leave the secret store and spending stays limited.
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import { modelService, protectedTool } from './fakes.mjs';
@@ -301,6 +302,63 @@ describe('phase 2: connections', () => {
     assert.notEqual(stored()['model.key'], first);
     await work('desk', 'Ask', { ticket: 'T1', text: 'Hello?' });
     assert.equal(models.calls.at(-1).key, stored()['model.key']);
+  });
+
+  test('the model on the approval page is the one that goes live', async () => {
+    await signInToModel();
+    await ai.call('create_org', { org_id: 'desk', source: helpdesk });
+    const proposal = await ai.call('propose_change', { org_id: 'desk', go_live: true });
+    await user.enroll(proposal.data.consentUrl);
+    await user.page.goto(proposal.data.consentUrl);
+    const swap = { provider: 'api_key', key: models.issue(), endpoint: `${models.origin}/api/v1`, agentModel: 'someone/else' };
+    assert.equal((await on.http('POST', '/desktop/model', swap)).status, 200, 'only a draft uses it');
+    await press('Approve');
+    await user.page.getByText(/changed after this was proposed/).waitFor();
+    assert.equal((await ai.call('show_org', { org_id: 'desk' })).data.mode, 'draft');
+
+    // A change that was allowed for a draft, but finishes only after the organization went live.
+    let answer;
+    const slow = createServer((request, response) => { answer = () => { response.setHeader('Content-Type', 'application/json'); response.end('{"data":[]}'); }; });
+    await new Promise(done => slow.listen(0, '127.0.0.1', done));
+    closers.push(async () => { slow.closeAllConnections(); slow.close(); });
+    const kept = stored()['model.key'];
+    const late = on.http('POST', '/desktop/model', { ...swap, key: models.issue(), endpoint: `http://127.0.0.1:${slow.address().port}` });
+    await until('the key check', () => answer);
+    await goLive('desk', { enroll: false });
+    answer();
+    assert.notEqual((await late).status, 200);
+    assert.equal(stored()['model.key'], kept);
+  });
+
+  test('a path in another letter case is not a way around the passkey', async () => {
+    await signInToModel();
+    await ai.call('create_org', { org_id: 'desk', source: helpdesk });
+    await goLive('desk');
+    const calls = [
+      ['PUT', '/desktop/orgs/desk/spend', { dailyUsd: 500 }], ['POST', '/desktop/model', { provider: 'api_key', key: models.issue(), endpoint: `${models.origin}/api/v1` }],
+      ['DELETE', '/desktop/model'], ['PUT', '/desktop/secrets/some-key', { value: 'some-value' }], ['POST', '/desktop/tools/inspect', { name: 'X', command: '/usr/bin/true' }],
+      ['POST', '/v1/orgs/desk/mode', { mode: 'draft' }], ['POST', '/v1/orgs/desk/deploy', { aorgSource: helpdesk }], ['DELETE', '/v1/orgs/desk'],
+    ];
+    for (const [method, path, body] of calls) {
+      const segments = path.split('/');
+      for (let i = 1; i < segments.length; i++) {
+        if (['desk', 'some-key'].includes(segments[i])) continue; // names, where case makes it another one
+        const changed = segments.with(i, segments[i].toUpperCase()).join('/');
+        assert.equal((await on.http(method, changed, body)).status, 403, `${method} ${changed}`);
+      }
+    }
+    assert.equal((await on.http('GET', '/desktop/connections')).json.spending[0].status.dailyUsd, 2);
+    assert.equal((await ai.call('show_org', { org_id: 'desk' })).data.mode, 'live');
+  });
+
+  test('a service that reports impossible usage earns no credit', async () => {
+    models.price = { prompt: 10, completion: 100 };
+    models.usage = { prompt_tokens: 1000, completion_tokens: -1_000_000 };
+    await signInToModel();
+    await ai.call('create_org', { org_id: 'desk', source: helpdesk });
+    await work('desk', 'Ask', { ticket: 'T1', text: 'Hello?' });
+    assert.ok(models.calls.length > 0);
+    assert.ok((await on.http('GET', '/desktop/connections')).json.spending[0].status.todayUsd > 0);
   });
 
   test('P2-10 raising the limit needs the passkey, lowering it does not', async () => {

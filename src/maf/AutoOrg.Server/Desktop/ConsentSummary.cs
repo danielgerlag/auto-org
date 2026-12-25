@@ -96,8 +96,9 @@ internal static class ConsentSummary
     /// <summary>Removed and added lines in order, with a line of context. Moves show as both.</summary>
     internal static string LineChanges(string before, string after)
     {
-        var old = before.ReplaceLineEndings("\n").Split('\n');
-        var now = after.ReplaceLineEndings("\n").Split('\n');
+        // Only the line ending every parser agrees on. Anything else is a character that differs, and is shown.
+        var old = before.Replace("\r\n", "\n").Split('\n');
+        var now = after.Replace("\r\n", "\n").Split('\n');
         if (old.Length > DiffLimit || now.Length > DiffLimit) return $"Too long to compare. The new version:\n{after}";
         var common = new int[old.Length + 1, now.Length + 1];
         for (var i = old.Length - 1; i >= 0; i--)

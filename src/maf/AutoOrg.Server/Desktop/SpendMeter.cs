@@ -154,7 +154,7 @@ internal sealed class SpendMeter(string path, TimeProvider time)
                 foreach (var (_, account) in _accounts)
                 {
                     account.Reserved -= _usd;
-                    account.Settled += cost ?? _usd;
+                    account.Settled += Math.Max(0, cost ?? _usd);
                     (var changed, account.Changed) = (account.Changed, NewSignal());
                     changed.SetResult();
                 }

@@ -262,7 +262,7 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
             var path = FileFor(orgId);
             if (!File.Exists(path)) return null;
             var env = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
-            return env?.Current;
+            return env?.Current.OrgId == orgId ? env.Current : null;
         }
         finally { _gate.Release(); }
     }
@@ -275,7 +275,7 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
             var path = FileFor(orgId);
             if (!File.Exists(path)) return [];
             var env = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
-            return env?.History ?? [];
+            return env?.Current.OrgId == orgId ? env.History : [];
         }
         finally { _gate.Release(); }
     }
@@ -290,6 +290,9 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
             PersistedEnvelope? existing = File.Exists(path)
                 ? JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false))
                 : null;
+            // Some disks ignore case, so two ids can name the same file.
+            if (existing is not null && existing.Current.OrgId != record.OrgId)
+                throw new InvalidOperationException($"'{record.OrgId}' differs from the existing organization '{existing.Current.OrgId}' only in letter case. Choose another id.");
             record.ValidateSave(existing?.Current, action);
             var saved = record with
             {
@@ -317,15 +320,15 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         {
             var path = FileFor(orgId);
             using var writer = await AcquireWriterAsync(ct).ConfigureAwait(false);
-            if (!File.Exists(path))
+            var current = File.Exists(path) ? JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false)) : null;
+            if (current?.Current.OrgId != orgId)
             {
                 if (expected is not null) throw new DeploymentConflictException();
                 return false;
             }
             if (expected is not null)
             {
-                var current = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
-                if (current?.Current.Generation != expected.Generation || current.Current.Incarnation != expected.Incarnation)
+                if (current.Current.Generation != expected.Generation || current.Current.Incarnation != expected.Incarnation)
                     throw new DeploymentConflictException();
             }
             File.Delete(path);

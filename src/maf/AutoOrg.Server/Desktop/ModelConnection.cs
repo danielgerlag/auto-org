@@ -100,26 +100,27 @@ internal sealed class ModelConnections
     }
 
     /// <summary>Finishes the sign-in. Returns `connected`, or why nothing was stored: `declined`, `expired` or `failed`.</summary>
-    public async Task<string> CompleteOpenRouterAsync(string? code, string? state, string? error, bool reachesLive, CancellationToken ct)
+    public async Task<string> CompleteOpenRouterAsync(string? code, string? state, string? error, Func<bool, Action, Task> change, CancellationToken ct)
     {
         // One use, whatever happens next. OpenRouter doesn't send the state back when the person declines.
         var known = !string.IsNullOrEmpty(state) && _signIns.TryRemove(state, out var signIn) ? signIn : null;
         if (!string.IsNullOrEmpty(error)) return "declined";
-        if (known is null || known.ExpiresAt < DateTimeOffset.UtcNow || (reachesLive && !known.Approved)) return "expired";
+        if (known is null || known.ExpiresAt < DateTimeOffset.UtcNow) return "expired";
         if (string.IsNullOrEmpty(code)) return "declined";
         try
         {
             using var reply = await _http.PostAsJsonAsync($"{_openRouter}/api/v1/auth/keys", new { code, code_verifier = known.Verifier, code_challenge_method = "S256" }, ct).ConfigureAwait(false);
             if (!reply.IsSuccessStatusCode || (await reply.Content.ReadFromJsonAsync<JsonObject>(ct).ConfigureAwait(false))?["key"]?.GetValue<string>() is not { Length: >= SecretVault.MinLength } key)
                 return "failed";
-            Save(new ModelConnection(OpenRouter, $"{_openRouter}/api/v1", known.AgentModel, known.JudgeModel, DateTimeOffset.UtcNow), key);
+            var next = new ModelConnection(OpenRouter, $"{_openRouter}/api/v1", known.AgentModel, known.JudgeModel, DateTimeOffset.UtcNow);
+            await change(known.Approved, () => Save(next, key)).ConfigureAwait(false);
             return "connected";
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && ex is HttpRequestException or TaskCanceledException or JsonException or InvalidOperationException) { return "failed"; }
     }
 
     /// <summary>Connects with a key the owner typed. A key the service rejects is not stored.</summary>
-    public async Task ConnectAsync(ModelConnectionRequest request, CancellationToken ct)
+    public async Task ConnectAsync(ModelConnectionRequest request, Func<Action, Task> change, CancellationToken ct)
     {
         var key = request.Key?.Trim() ?? "";
         SecretVault.Validate("key", key);
@@ -153,7 +154,7 @@ internal sealed class ModelConnections
         {
             throw new ArgumentException($"{next.Label} can't be reached, so the key wasn't checked or stored.");
         }
-        Save(next, key);
+        await change(() => Save(next, key)).ConfigureAwait(false);
     }
 
     private bool IsOpenRouter(string endpoint) => new Uri(endpoint).GetLeftPart(UriPartial.Authority) == new Uri(_openRouter).GetLeftPart(UriPartial.Authority);

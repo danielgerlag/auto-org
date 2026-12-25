@@ -26,8 +26,8 @@ internal sealed class OwnerGate
 {
     private enum Access { Open, Agent, NewOrChanged, OwnerUnlessDraft, Owner, RoleTask, Connection, Refused }
 
-    private sealed record Grant(string Method, string PathAndQuery, string BodySha256, long? Generation, string? Incarnation);
-    private sealed record Ceremony(string Method, string PathAndQuery, string Body, long? Generation, string? Incarnation,
+    private sealed record Grant(string Method, string PathAndQuery, string BodySha256, long? Generation, string? Incarnation, string? Connections);
+    private sealed record Ceremony(string Method, string PathAndQuery, string Body, long? Generation, string? Incarnation, string? Connections,
         string? ProposalId, string Digest);
 
     private const string GrantHeader = "X-Aorg-Owner-Grant";
@@ -73,7 +73,8 @@ internal sealed class OwnerGate
 
     private static Access Classify(string method, string[] segs)
     {
-        bool Is(int i, string value) => i < segs.Length && segs[i].Equals(value, StringComparison.OrdinalIgnoreCase);
+        // Exact, although routing ignores case: everything after this decides by the same spelling, and any other one is refused.
+        bool Is(int i, string value) => i < segs.Length && segs[i] == value;
         var read = HttpMethods.IsGet(method) || HttpMethods.IsHead(method);
         if (Is(0, "internal")) return Access.Refused;
         if (Is(0, "healthz") && read) return Access.Open;
@@ -209,8 +210,12 @@ internal sealed class OwnerGate
             ctx.Items[ToolModeItem] = record?.ToolMode ?? OrgDeploymentRecord.DraftMode;
             if (ctx.Request.Headers.ContainsKey(GrantHeader))
             {
-                if (await ConsumeGrantAsync(ctx, body, record) is { } refusal) await refusal.ExecuteAsync(ctx);
-                else await next(ctx);
+                // Connections stay as they are from this check until the organization is live and claims them.
+                await _profile.Connections.WhileUnchangedAsync(async () =>
+                {
+                    if (await ConsumeGrantAsync(ctx, body, record) is { } refusal) await refusal.ExecuteAsync(ctx);
+                    else await next(ctx);
+                }, ctx.RequestAborted);
                 return;
             }
             var draft = record is null or { ToolMode: not OrgDeploymentRecord.LiveMode };
@@ -326,7 +331,8 @@ internal sealed class OwnerGate
             || grant.BodySha256 != Sha256(body))
             return Task.FromResult<IResult?>(Results.Json(new { ok = false, code = "owner_required", error = "This action needs the owner's approval." }, statusCode: 403));
         if (grant.Generation is { } generation && (record is null || record.Generation != generation || record.Incarnation != grant.Incarnation))
-            return Task.FromResult<IResult?>(Results.Json(new { ok = false, code = "stale", error = "The organization changed after this was proposed. Ask for a new proposal." }, statusCode: 409));
+            return Task.FromResult<IResult?>(Stale());
+        if (grant.Connections is { } connections && connections != ConnectionsAfter(record!, body)) return Task.FromResult<IResult?>(Stale());
         return Task.FromResult<IResult?>(null);
     }
 
@@ -403,8 +409,22 @@ internal sealed class OwnerGate
         await ProposeAsync(ctx, new ChangeProposal(
             ChangeProposalStore.NewId(), record.OrgId, kind, title, points, ctx.Request.Method,
             ctx.Request.Path.ToUriComponent() + ctx.Request.QueryString.ToUriComponent(), body,
-            record.Generation, record.Incarnation, DateTimeOffset.UtcNow));
+            record.Generation, record.Incarnation, DateTimeOffset.UtcNow) { Connections = ConnectionsAfter(record, body) });
     }
+
+    /// <summary>The model, tools and secrets the organization would use once the request is carried out.</summary>
+    private string ConnectionsAfter(OrgDeploymentRecord record, string body)
+    {
+        var next = ServerJsonHelpers.TryParseJsonObject(body, out var obj, out _) && obj?.Text("bindingsToml") is { } bindings
+            ? record with { BindingsToml = bindings } : record;
+        var source = obj?.Text("aorgSource") ?? record.RawAorgSource;
+        return _profile.Connections.ApprovalStamp(next, AorgParser.ParseSelfContained(source));
+    }
+
+    private static IResult Stale() => Results.Json(new
+    {
+        ok = false, code = "stale", error = "The organization, or something it connects to, changed after this was proposed. Ask for a new proposal."
+    }, statusCode: 409);
 
     private async Task ProposeAsync(HttpContext ctx, ChangeProposal proposal)
     {
@@ -560,9 +580,9 @@ internal sealed class OwnerGate
             if (forOrg && (current is null || current.Generation != p.Generation || current.Incarnation != p.Incarnation))
             {
                 _proposals.Close(p.Id, ChangeProposal.Stale);
-                return Results.Json(new { ok = false, code = "stale", error = "The organization changed after this was proposed. Ask for a new proposal." }, statusCode: 409);
+                return Stale();
             }
-            ceremony = new(p.Method, p.PathAndQuery, p.Body, forOrg ? p.Generation : null, p.Incarnation, p.Id, "");
+            ceremony = new(p.Method, p.PathAndQuery, p.Body, forOrg ? p.Generation : null, p.Incarnation, p.Connections, p.Id, "");
         }
         else if (obj["action"] is JsonObject action)
         {
@@ -570,7 +590,7 @@ internal sealed class OwnerGate
             var (method, path) = (action["method"]?.GetValue<string>() ?? "", action["path"]?.GetValue<string>() ?? "");
             if (Classify(method, path.Split('/', StringSplitOptions.RemoveEmptyEntries)) != Access.Connection || path.EndsWith("/inspect", StringComparison.OrdinalIgnoreCase))
                 return Results.Json(new { ok = false, error = "That can't be approved here." }, statusCode: 400);
-            ceremony = new(method, path, action["body"]?.ToJsonString() ?? "", null, null, null, "");
+            ceremony = new(method, path, action["body"]?.ToJsonString() ?? "", null, null, null, null, "");
         }
         else
         {
@@ -588,14 +608,14 @@ internal sealed class OwnerGate
                 ["boundHash"] = task.BoundHash
             }.ToJsonString();
             ceremony = new("POST", $"/v1/orgs/{Uri.EscapeDataString(orgId)}/role-tasks/{Uri.EscapeDataString(taskId)}/respond", body,
-                null, org!.Record.Incarnation, null, "");
+                null, org!.Record.Incarnation, null, null, "");
         }
 
         // What gets signed is a digest of the exact request, so a signature can't be moved to a different one.
         var id = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
         var statement = JsonSerializer.Serialize(new
         {
-            v = 1, id, ceremony.Method, path = ceremony.PathAndQuery, bodySha256 = Sha256(ceremony.Body), ceremony.Generation, ceremony.Incarnation
+            v = 1, id, ceremony.Method, path = ceremony.PathAndQuery, bodySha256 = Sha256(ceremony.Body), ceremony.Generation, ceremony.Incarnation, ceremony.Connections
         }, Json);
         var digest = SHA256.HashData(Encoding.UTF8.GetBytes(statement));
         foreach (var stale in _ceremonies.Keys.Take(Math.Max(0, _ceremonies.Count - 64))) _ceremonies.TryRemove(stale, out _);
@@ -627,7 +647,7 @@ internal sealed class OwnerGate
         });
 
         var grant = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
-        _grants[grant] = new(ceremony.Method, ceremony.PathAndQuery, Sha256(ceremony.Body), ceremony.Generation, ceremony.Incarnation);
+        _grants[grant] = new(ceremony.Method, ceremony.PathAndQuery, Sha256(ceremony.Body), ceremony.Generation, ceremony.Incarnation, ceremony.Connections);
         int status;
         string answer;
         try

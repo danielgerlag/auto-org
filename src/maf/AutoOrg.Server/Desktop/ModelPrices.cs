@@ -11,6 +11,8 @@ internal sealed record ModelPrice(decimal Input, decimal Output, decimal PerRequ
     public decimal Cost(long inputTokens, long outputTokens, int requests)
     {
         var (input, output) = inputTokens >= LongInputTokens ? (Math.Max(Input, LongInput), Math.Max(Output, LongOutput)) : (Input, Output);
+        // A service reports these numbers itself; none of them can earn money back.
+        (inputTokens, outputTokens) = (Math.Max(0, inputTokens), Math.Max(0, outputTokens));
         return (inputTokens * input + outputTokens * output) / 1_000_000m + PerRequest * requests;
     }
 }
