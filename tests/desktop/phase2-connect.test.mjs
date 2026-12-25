@@ -261,14 +261,13 @@ describe('phase 2: connections', () => {
 
     // Each call costs $0.10 but could cost over $1.60, so only one fits beside what is spent.
     await Promise.all(Array.from({ length: 12 }, (_, i) => work('desk', 'Ask', { ticket: `T${i}`, text: 'Hello?' }).catch(() => {})));
-    await until('the limit', async () => /daily limit is reached/.test(await show('desk')), 30_000);
+    await until('the limit', async () => /The daily AI spending limit of \$1\.90 is reached/.test(await show('desk')), 30_000);
     const made = models.calls.length;
     assert.ok(made >= 2 && models.cost() <= 1.9, `$${models.cost()} in ${made} calls`);
     assert.equal(models.mostRunning, 1, 'a call waits for the reservation of the one before it');
     for (const call of models.calls) assert.ok(call.limit > 0 && call.limit <= 16384);
     const text = await show('desk');
     assert.match(text, /AI spending today: \$\d\.\d\d of \$1\.90/);
-    assert.match(text, /The daily AI spending limit of \$1\.90 is reached/);
 
     await on.restart();
     await work('desk', 'Ask', { ticket: 'after', text: 'Hello?' });

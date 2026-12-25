@@ -55,6 +55,7 @@ test('P3-07 opened without a conversation, the map lists the organizations and o
   assert.equal(await app.locator('.app-org').count(), 2);
   await app.locator('.app-org', { hasText: 'second' }).click();
   await app.getByText('DRAFT').waitFor();
+  await app.locator('.mc-node').nth(5).waitFor();
   assert.equal(await app.locator('.mc-node').count(), 6);
   await app.getByRole('button', { name: 'All organizations' }).click();
   await app.locator('.app-org').nth(1).waitFor();

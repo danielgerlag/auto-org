@@ -30,6 +30,8 @@ internal static class DesktopCommands
             {
                 case ["--profile", "desktop", .. var rest] when rest is [] or [DesktopHost.DetachedFlag]:
                     return await DesktopHost.RunAsync(home, detached: rest.Length > 0);
+                case [DesktopHost.LaunchFlag, var command, .. var rest]:
+                    return DesktopHost.Launch(command, rest);
                 case ["--profile", ..]:
                     Console.Error.WriteLine("error: --profile accepts only `desktop`, with no other options.");
                     return 1;

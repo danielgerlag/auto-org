@@ -1,7 +1,7 @@
 // Phase 1 acceptance: an AI app builds an organization, it survives, and only its owner can make it consequential.
 import assert from 'node:assert/strict';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
-import { closeBrowser, connect, fixture, machine, owner, sink, sleep, until } from './harness.mjs';
+import { closeBrowser, connect, endTree, fixture, machine, owner, sink, sleep, until } from './harness.mjs';
 
 const source = fixture('expense-desk.aorg');
 const org = 'expenses';
@@ -78,9 +78,10 @@ describe('phase 1', () => {
     await ai.call('create_org', { org_id: org, source });
     const sent = await ai.call('send_work', claim('C1'));
     const before = on.endpoint().processId;
-    process.kill(ai.transport.pid, 'SIGKILL');
-    await sleep(500);
-    assert.ok(await on.alive());
+    // As AI apps do it: everything started below the MCP process, asked to stop.
+    endTree(ai.transport.pid);
+    await sleep(1500);
+    assert.ok(await on.alive(), 'the host must not be found below the app that started it');
     const next = await agent();
     assert.equal((await next.call('get_status', { org_id: org, receipt_id: sent.data.receipt_id })).data.status, 'awaiting_role_task');
     assert.equal(on.endpoint().processId, before);
@@ -108,6 +109,15 @@ describe('phase 1', () => {
     await a.call('create_org', { org_id: org, source });
     assert.match((await b.call('list_orgs')).text, /expenses/);
     assert.equal((on.log().match(/desktop host ready/g) ?? []).length, 1);
+  });
+
+  test('P1-04b hosts that start at the same moment don’t stop each other', async () => {
+    // Different users of one computer, whose services all start at login and want the same port.
+    const others = Array.from({ length: 5 }, () => machine());
+    try {
+      const ports = (await Promise.all(others.map(other => other.start()))).map(endpoint => endpoint.port);
+      assert.equal(new Set(ports).size, others.length);
+    } finally { for (const other of others) await other.dispose(); }
   });
 
   test('P1-05 history survives a restart', async () => {

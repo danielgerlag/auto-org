@@ -38,7 +38,7 @@ internal static class DesktopService
             var replacement = DesktopFiles.TestVariable(CommandVariable);
             return Commands.RunAsync(replacement is null ? new ProcessStartInfo(command, arguments) : new ProcessStartInfo(replacement, [command, .. arguments]),
                 TimeSpan.FromSeconds(30));
-        }, spec => DesktopHost.StartDetached(spec.Command, WindowsRunKeySupervisor.RunArguments(spec), spec.DataDirectory).Dispose());
+        }, spec => DesktopHost.StartDetached(spec.Command, WindowsRunKeySupervisor.RunArguments(spec), spec.DataDirectory));
 
     private static string NameFor(string home) => ServiceSpec.NameFor(home, !DesktopFiles.IsCustomHome);
 
@@ -201,7 +201,7 @@ internal static class DesktopService
         while (true)
         {
             var started = Stopwatch.StartNew();
-            using var host = DesktopHost.Start(home);
+            using var host = DesktopHost.StartSupervised(home);
             await host.WaitForExitAsync();
             if (host.ExitCode == 0) return 0;
             if (started.Elapsed > TimeSpan.FromMinutes(1)) delay = TimeSpan.FromSeconds(1);

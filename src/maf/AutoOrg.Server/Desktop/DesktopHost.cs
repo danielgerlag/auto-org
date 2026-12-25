@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Runtime.InteropServices;
 using System.Text;
 using AutoOrg.Runtime;
+using Microsoft.AspNetCore.Connections;
 using Microsoft.Extensions.Hosting;
 
 namespace AutoOrg.Server;
@@ -11,6 +12,7 @@ namespace AutoOrg.Server;
 internal static class DesktopHost
 {
     public const string DetachedFlag = "--detached";
+    public const string LaunchFlag = "--launch-detached";
     private static readonly TimeSpan StartTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan StopTimeout = TimeSpan.FromSeconds(8);
 
@@ -33,11 +35,8 @@ internal static class DesktopHost
             Console.Error.WriteLine("[aorg-server] a desktop host is already running.");
             return 0;
         }
-        var profile = new DesktopProfile(home, DesktopProfile.ChoosePort());
-        Console.SetOut(profile.Connections.Redactor.Wrap(Console.Out));
-        Console.SetError(profile.Connections.Redactor.Wrap(Console.Error));
-        await using var server = await ApplianceHostBuilder.BuildAsync(profile.ToOptions()).ConfigureAwait(false);
-        await server.App.StartAsync().ConfigureAwait(false);
+        var (profile, server) = await StartServerAsync(home).ConfigureAwait(false);
+        await using var running = server;
         DesktopFiles.WritePrivateJson(DesktopEndpoint.PathIn(home),
             new DesktopEndpoint(profile.Port, Environment.ProcessId, profile.AgentToken, Version));
         Console.Error.WriteLine($"[aorg-server] desktop host ready at {profile.Origin} (data: {home})");
@@ -50,6 +49,29 @@ internal static class DesktopHost
         await server.App.WaitForShutdownAsync().ConfigureAwait(false);
         File.Delete(DesktopEndpoint.PathIn(home));
         return 0;
+    }
+
+    private static async Task<(DesktopProfile, BuiltApplianceServer)> StartServerAsync(string home)
+    {
+        var (output, error) = (Console.Out, Console.Error);
+        for (var attempt = 1; ; attempt++)
+        {
+            var profile = new DesktopProfile(home, DesktopProfile.ChoosePort());
+            Console.SetOut(profile.Connections.Redactor.Wrap(output));
+            Console.SetError(profile.Connections.Redactor.Wrap(error));
+            var server = await ApplianceHostBuilder.BuildAsync(profile.ToOptions()).ConfigureAwait(false);
+            try
+            {
+                await server.App.StartAsync().ConfigureAwait(false);
+                return (profile, server);
+            }
+            // Another program, or another user's host, can take the port after it was found free.
+            catch (IOException ex) when (attempt < 5 && ex.InnerException is AddressInUseException)
+            {
+                Console.Error.WriteLine($"[aorg-server] port {profile.Port} was just taken; choosing another.");
+                await server.DisposeAsync().ConfigureAwait(false);
+            }
+        }
     }
 
     /// <summary>Exclusive for the life of the returned stream; the operating system releases it if the process dies.</summary>
@@ -101,7 +123,8 @@ internal static class DesktopHost
 
     public static async Task<DesktopEndpoint?> FindAsync(string home, CancellationToken ct)
     {
-        if (DesktopEndpoint.Read(home) is not { } endpoint) return null;
+        // After a crash the port can belong to someone else, who must not be sent the token.
+        if (DesktopEndpoint.Read(home) is not { } endpoint || !IsRunning(endpoint.ProcessId)) return null;
         using var http = CreateClient(endpoint);
         http.Timeout = TimeSpan.FromSeconds(5);
         try
@@ -110,6 +133,17 @@ internal static class DesktopHost
             return reply.IsSuccessStatusCode ? endpoint : null;
         }
         catch (Exception ex) when (ex is HttpRequestException || (ex is TaskCanceledException && !ct.IsCancellationRequested)) { return null; }
+    }
+
+    private static bool IsRunning(int processId)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(processId);
+            return !process.HasExited;
+        }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return false; }
+        catch (System.ComponentModel.Win32Exception) { return true; }
     }
 
     public static HttpClient CreateClient(DesktopEndpoint endpoint)
@@ -141,14 +175,9 @@ internal static class DesktopHost
         var deadline = Stopwatch.StartNew();
         while (deadline.Elapsed < StartTimeout)
         {
-            // It can lose its port to another program between choosing and opening it, so one failure isn't final.
-            using var child = Start(home);
-            while (deadline.Elapsed < StartTimeout && !child.HasExited)
-            {
-                if (await FindAsync(home, ct).ConfigureAwait(false) is { } started) return started;
-                await Task.Delay(100, ct).ConfigureAwait(false);
-            }
-            if (await WaitForHostAsync(home, TimeSpan.FromSeconds(1), ct).ConfigureAwait(false) is { } other) return other;
+            var (command, arguments) = HostCommand();
+            StartDetached(command, arguments, home);
+            if (await WaitForHostAsync(home, TimeSpan.FromSeconds(10), ct).ConfigureAwait(false) is { } started) return started;
         }
         throw new InvalidOperationException($"The aorg host did not start. See {LogPath(home)}.");
     }
@@ -164,13 +193,29 @@ internal static class DesktopHost
         }
     }
 
-    internal static Process Start(string home)
+    private static (string Command, IReadOnlyList<string> Arguments) HostCommand()
     {
         var (command, prefix) = SelfCommand();
-        return StartDetached(command, [.. prefix, "--profile", "desktop", DetachedFlag], home);
+        return (command, [.. prefix, "--profile", "desktop", DetachedFlag]);
     }
 
-    internal static Process StartDetached(string command, IReadOnlyList<string> arguments, string home)
+    /// <summary>Starts the host as a child of a process that watches over it.</summary>
+    internal static Process StartSupervised(string home) => Run(HostCommand().Command, HostCommand().Arguments, home);
+
+    /// <summary>
+    /// Starts a program that outlives this one. AI apps end everything below the MCP process when they close, found by who
+    /// started whom, so a process in between starts the program and exits: then it no longer belongs to anyone.
+    /// </summary>
+    internal static void StartDetached(string command, IReadOnlyList<string> arguments, string home)
+    {
+        var (self, prefix) = SelfCommand();
+        using var between = OperatingSystem.IsWindows()
+            ? Run(self, [.. prefix, LaunchFlag, command, .. arguments], home)
+            : Run("/bin/sh", ["-c", "\"$@\" </dev/null >/dev/null 2>&1 &", "sh", command, .. arguments], home);
+        between.WaitForExit(TimeSpan.FromSeconds(10));
+    }
+
+    private static Process Run(string command, IReadOnlyList<string> arguments, string home)
     {
         // Own pipes, closed at once: inheriting ours would hold the MCP client's stdio open after we exit.
         var start = new ProcessStartInfo(command, arguments)
@@ -181,9 +226,19 @@ internal static class DesktopHost
         // Only when it differs: the variable also switches on the overrides meant for tests.
         if (home != DesktopFiles.ResolveHome()) start.Environment[DesktopFiles.HomeVariable] = home;
         DesktopFiles.CreatePrivateDirectory(home);
-        var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start the aorg host.");
+        var process = Process.Start(start) ?? throw new InvalidOperationException($"Could not start {command}.");
         process.StandardInput.Close();
         return process;
+    }
+
+    /// <summary>The process in between, on Windows.</summary>
+    internal static int Launch(string command, string[] arguments)
+    {
+        using var program = Process.Start(new ProcessStartInfo(command, arguments)
+        {
+            RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true
+        });
+        return program is null ? 1 : 0;
     }
 
     /// <summary>How to run this program again: the single-file executable, or `dotnet aorg-server.dll`.</summary>

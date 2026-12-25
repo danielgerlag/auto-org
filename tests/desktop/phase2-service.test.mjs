@@ -277,8 +277,7 @@ describe('phase 2: notifications', () => {
     closers.push(user.close);
     await goLive(ai, user, 'expenses', `http://127.0.0.1:${broken.address().port}`);
     const proposal = await ai.call('propose_change', { org_id: 'expenses', bindings: bindings('http://127.0.0.1:9') });
-    const shown = await until('the proposal', () => on.notified().find(n => n.title === 'Approval needed'));
-    assert.match(shown.body, /change how ExpenseDesk works/);
+    const shown = await until('the proposal', () => on.notified().find(n => n.title === 'Approval needed' && /change how ExpenseDesk works/.test(n.body)));
     assert.ok(shown.url.includes(encodeURIComponent(`/owner/proposals/${proposal.data.proposalId}`)));
     await ai.call('send_work', { ...claim('expenses', 'C1', 20), wait_sec: 1 });
     await until('the stopped work', () => on.notified().some(n => n.title === 'Work stopped'), 70_000);

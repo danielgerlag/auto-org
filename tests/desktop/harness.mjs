@@ -26,6 +26,15 @@ export async function until(what, check, timeout = 15_000) {
   }
 }
 
+/** Ends a process and everything below it. */
+export function endTree(pid) {
+  if (windows) return execFileSync('taskkill', ['/PID', String(pid), '/T', '/F']);
+  const rows = execFileSync('ps', ['-A', '-o', 'pid=,ppid='], { encoding: 'utf8' }).trim().split('\n').map(row => row.trim().split(/\s+/).map(Number));
+  const tree = [pid];
+  for (const parent of tree) tree.push(...rows.filter(row => row[1] === parent).map(row => row[0]));
+  for (const found of tree) try { process.kill(found, 'SIGTERM'); } catch { /* already gone */ }
+}
+
 /** Writes a command that runs `source` with node, for the environment variables that replace a system program. */
 export function program(directory, name, source) {
   const script = join(directory, `${name}.mjs`), command = join(directory, windows ? `${name}.cmd` : `${name}.sh`);
@@ -72,6 +81,7 @@ appendFileSync(${JSON.stringify(notified)}, JSON.stringify({ title, body, url, e
     async alive() {
       const at = endpoint();
       if (!at) return false;
+      try { process.kill(at.processId, 0); } catch { return false; } // another host may have its port by now
       try { return (await fetch(`http://127.0.0.1:${at.port}/healthz`)).ok; } catch { return false; }
     },
     async kill() {
