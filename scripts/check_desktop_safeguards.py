@@ -74,7 +74,7 @@ SAFEGUARDS = [
      "\\p{Default_Ignorable_Code_Point}\\u2800", "", "invisible characters are shown"),
     ("a connection of either kind counts as used", DESKTOP + "ModelConnection.cs",
      "(OpenRouterProviders.IsOpenRouter(provider) || string.Equals(provider, GitHubCopilotProviders.Name, StringComparison.OrdinalIgnoreCase))",
-     "string.Equals(provider, _current?.Driver, StringComparison.OrdinalIgnoreCase)", "a model connection of another kind"),
+     "string.Equals(provider, Current?.Driver, StringComparison.OrdinalIgnoreCase)", "a model connection of another kind"),
     ("live work survives a return to draft", DESKTOP + "OwnerGate.cs",
      '&& await WasLiveAsync(orgId, ctx.RequestAborted)) draft = false;', "&& false) draft = false;", "work stored while live"),
     ("double slashes are refused", DESKTOP + "OwnerGate.cs",
