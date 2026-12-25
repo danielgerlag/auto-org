@@ -52,14 +52,19 @@ internal static class ConsentSummary
                 g.Declaration == "withdrawn" && g.CandidateResult != "violated"
                     ? $"Drops the rule {g.Name}."
                     : $"Breaks the rule {g.Name}.",
-                $"{g.BaselineText}\n{g.Detail}"));
+                Plain($"{g.BaselineText}\n{g.Detail}")));
         foreach (var g in impact.Guarantees.Where(g => g.Status is ImpactStatus.Potential or ImpactStatus.Unsupported))
-            points.Add(new("warning", $"May weaken the rule {g.Name}.", g.Detail));
+            points.Add(new("warning", $"May weaken the rule {g.Name}.", Plain(g.Detail)));
         foreach (var f in impact.Findings)
-            points.Add(new(f.Category is "approval-gate" or "permission" or "effect-guard" ? "danger" : "warning", f.Title.Replace("`", ""), f.Detail));
+            points.Add(new(f.Category is "approval-gate" or "permission" or "effect-guard" ? "danger" : "warning", Plain(f.Title), Plain(f.Detail)));
         if (points.Count == 0) points.Add(new("warning", "Changes its rules or wording. No weakened rule was found, within the limits of the check."));
         return points;
     }
+
+    /// <summary>The impact report compares a "baseline" with a "candidate"; an owner compares what runs now with what was asked for.</summary>
+    private static string Plain(string text) => text.Replace("`", "").Replace("re-checked below from the baseline", "checked against the new version")
+        .Replace("The baseline", "The current version").Replace("the baseline", "the current version")
+        .Replace("The candidate", "The new version").Replace("the candidate", "the new version");
 
     /// <summary>The names of every rule the model checker checks.</summary>
     public static IReadOnlyList<string> Rules(OrgSpec spec)

@@ -91,8 +91,9 @@ const when = time => new Date(time).toLocaleString([], { dateStyle: 'medium', ti
 const value = item => item == null ? '—' : typeof item === 'boolean' ? (item ? 'Yes' : 'No')
   : typeof item === 'object' ? JSON.stringify(item) : String(item);
 
+const severity = { danger: 0, warning: 1, info: 2 };
 function points(items) {
-  return el('ul', { class: 'points' }, items.map(item =>
+  return el('ul', { class: 'points' }, [...items].sort((a, b) => severity[a.level] - severity[b.level]).map(item =>
     el('li', { class: item.level }, item.text, item.detail ? el('pre', {}, item.detail) : null)));
 }
 
@@ -145,10 +146,12 @@ async function proposal(id) {
     return;
   }
   if (!owner.enrolled) return needsSetup();
+  // A change that breaks something shouldn't make agreeing the easy choice.
+  const risky = item.kind === 'change' && item.points.some(point => point.level === 'danger');
+  const yes = action('Approve', async () => { await approve({ proposalId: item.id }); show('Done', el('p', {}, `${item.title}: approved.`), back()); }, risky ? '' : 'primary');
+  const no = action('Decline', async () => { await api('decline', { proposalId: item.id }); show('Declined', el('p', {}, 'Nothing was changed.'), back()); }, risky ? 'primary' : '');
   show(item.title, el('p', { class: 'muted' }, `Requested ${when(item.createdAt)}. Nothing has changed yet.`), points(item.points),
-    el('div', { class: 'actions' },
-      action('Approve', async () => { await approve({ proposalId: item.id }); show('Done', el('p', {}, `${item.title}: approved.`), back()); }, 'primary'),
-      action('Decline', async () => { await api('decline', { proposalId: item.id }); show('Declined', el('p', {}, 'Nothing was changed.'), back()); })));
+    el('div', { class: 'actions' }, risky ? [no, yes] : [yes, no]));
 }
 
 function control(field) {

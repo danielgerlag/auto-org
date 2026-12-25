@@ -55,6 +55,15 @@ async function authorize(method, path, signal) {
     }
 }
 
+// A desktop host answers consequential actions with the page where the owner confirms them with a passkey.
+function openConsent(text) {
+    let answer;
+    try { answer = JSON.parse(text); } catch { return; }
+    if (typeof answer?.consentUrl !== 'string') return;
+    globalThis.location.assign(answer.consentUrl);
+    throw new Error(answer.error ?? 'Confirm this on the approval page.');
+}
+
 // `transport` takes fetch's arguments and returns { ok, status, statusText, text() }.
 export async function connect(signal, base = '', transport = (url, options) => fetch(url, options)) {
     if (typeof base !== 'string' || base.includes('?')) throw new TypeError('Invalid API prefix');
@@ -78,6 +87,7 @@ export async function connect(signal, base = '', transport = (url, options) => f
         });
         const text = await response.text();
         signal?.throwIfAborted();
+        if (method !== 'GET') openConsent(text);
         if (!response.ok) {
             let detail = text;
             let diagnostics;

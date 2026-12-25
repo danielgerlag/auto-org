@@ -184,3 +184,19 @@ test('a supplied transport replaces fetch for every request and keeps error hand
     assert.equal(await api.readSandboxFileText('shop', 'Coder', 'run', 'a.txt', signal), '"content"');
     assert.deepEqual(calls.slice(1, 3), [['GET', '/west/v1/orgs', signal], ['GET', '/west/v1/orgs/shop/telemetry', signal]]);
 });
+
+test('an action the owner must confirm opens the approval page instead of looking done', async t => {
+    const consentUrl = 'http://localhost:4711/owner/open?ticket=t&next=%2Fowner%2Fapprovals';
+    host(t, 'control', ['orgs', 'lifecycle', 'roleTasks'], {
+        'POST /v1/orgs/desk/resume': () => Response.json({ ok: false, status: 'consent_required', error: 'The owner must approve this.', consentUrl }, { status: 202 }),
+        'POST /v1/orgs/desk/role-tasks/t1/respond': () => Response.json({ resolved: false, error: 'Only the owner can answer this.', consentUrl }, { status: 403 }),
+    });
+    const opened = [];
+    globalThis.location = { assign: url => opened.push(url) };
+    t.after(() => { delete globalThis.location; });
+    const { signal } = new AbortController();
+    const api = await connect(signal);
+    await assert.rejects(api.post('/v1/orgs/desk/resume', {}, signal), /owner must approve/);
+    await assert.rejects(api.respondRoleTask('desk', 't1', { approved: true }, signal), /Only the owner/);
+    assert.deepEqual(opened, [consentUrl, consentUrl]);
+});
