@@ -289,16 +289,16 @@ public static class RoleTaskCodec
         string boundHash,
         IReadOnlyDictionary<string, object?> coercedResponse)
     {
-        var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
+        var payload = new Dictionary<string, object?>(coercedResponse, StringComparer.Ordinal);
+        if (actor?.KeyBy is { } key)
         {
-            ["role"] = resolvedRole,
-            ["principal"] = principalId,
-            ["hash"] = boundHash
-        };
-        if (actor?.KeyBy is not null)
-            payload[actor.KeyBy.Name] = actorKey;
-        foreach (var (k, v) in coercedResponse)
-            payload[k] = v;
+            if (ReservedResponseFieldNames.Contains(key.Name))
+                throw new InvalidOperationException($"Actor key '{key.Name}' conflicts with role-task response metadata.");
+            payload[key.Name] = DecodeActorKey(key, actorKey);
+        }
+        payload["role"] = resolvedRole;
+        payload["principal"] = principalId;
+        payload["hash"] = boundHash;
         return payload;
     }
 
@@ -309,15 +309,38 @@ public static class RoleTaskCodec
         string taskName,
         string boundHash)
     {
-        var payload = new Dictionary<string, object?>(StringComparer.Ordinal)
+        var payload = new Dictionary<string, object?>(StringComparer.Ordinal);
+        if (actor?.KeyBy is { } key)
         {
-            ["role"] = expiredRole,
-            ["task"] = taskName,
-            ["hash"] = boundHash
-        };
-        if (actor?.KeyBy is not null)
-            payload[actor.KeyBy.Name] = actorKey;
+            if (key.Name is "role" or "task" or "hash")
+                throw new InvalidOperationException($"Actor key '{key.Name}' conflicts with role-task timeout metadata.");
+            payload[key.Name] = DecodeActorKey(key, actorKey);
+        }
+        payload["role"] = expiredRole;
+        payload["task"] = taskName;
+        payload["hash"] = boundHash;
         return payload;
+    }
+
+    internal static object? DecodeActorKey(FieldDecl key, object? value)
+    {
+        var type = OrgFile.UnwrapOptionalType(key.TypeName);
+        if (value is not string text)
+        {
+            if (type is not ("Int" or "Int64" or "Float" or "Double" or "Decimal" or "Bool")) return value;
+            var coerced = OrgValueTypes.Coerce(value, type);
+            return IngressLane.CanonicalKey(coerced) == IngressLane.CanonicalKey(value) ? coerced : value;
+        }
+        object? typed = type switch
+        {
+            "Bool" when text is "true" or "false" => text == "true",
+            "Int" when int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var i) => i,
+            "Int64" when long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var l) => OrgValueTypes.Coerce(l, type),
+            "Float" or "Double" or "Decimal" when double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var d) => d,
+            _ => null
+        };
+        // Preserve singleton and opaque keys, and never change the addressed instance.
+        return typed is not null && IngressLane.CanonicalKey(typed) == text ? typed : text;
     }
 
     /// <summary>

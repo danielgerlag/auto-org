@@ -5,8 +5,8 @@ import hashlib
 import math
 from typing import Any
 
-from .file_store import OrgFile, is_file_list_type, is_file_type
-from .ingress_inbox import encode_length_prefixed
+from .file_store import OrgFile, is_file_list_type, is_file_type, unwrap_optional_type
+from .ingress_inbox import canonical_key, encode_length_prefixed
 
 RESPONSE_HASH_DOMAIN = "autoorg.role_task_response.v1"
 RESERVED_RESPONSE_FIELDS = frozenset({"role", "principal", "hash"})
@@ -190,6 +190,36 @@ def evaluates_authorizes_when(task: dict[str, Any], response: dict[str, Any]) ->
         return False
 
 
+def decode_actor_key(key: dict[str, Any], value: Any) -> Any:
+    from .value_types import coerce, decl_type_name
+
+    type_name = unwrap_optional_type(decl_type_name(key))
+    if not isinstance(value, str):
+        if type_name in ("Int", "Int64", "Float", "Double", "Decimal") and type(value) in (int, float):
+            typed = coerce(value, type_name)
+            if canonical_key(typed) == canonical_key(value):
+                return typed
+        return value
+
+    typed: Any = None
+    if type_name == "Bool" and value in ("true", "false"):
+        typed = value == "true"
+    elif type_name in ("Int", "Int64"):
+        try:
+            number = int(value)
+        except ValueError:
+            return value
+        bits = 32 if type_name == "Int" else 64
+        if -(1 << (bits - 1)) <= number < (1 << (bits - 1)):
+            typed = number
+    elif type_name in ("Float", "Double", "Decimal"):
+        try:
+            typed = float(value)
+        except ValueError:
+            return value
+    return typed if typed is not None and canonical_key(typed) == value else value
+
+
 def materialize_response_payload(
     actor: dict[str, Any] | None,
     actor_key: str,
@@ -198,14 +228,16 @@ def materialize_response_payload(
     bound_hash: str,
     coerced_response: dict[str, Any],
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
+    payload = dict(coerced_response)
+    if actor and (key := actor.get("keyBy")):
+        if key["name"] in RESERVED_RESPONSE_FIELDS:
+            raise ValueError(f"Actor key '{key['name']}' conflicts with role-task response metadata.")
+        payload[key["name"]] = decode_actor_key(key, actor_key)
+    payload.update({
         "role": resolved_role,
         "principal": principal_id,
         "hash": bound_hash,
-    }
-    if actor and actor.get("keyBy"):
-        payload[actor["keyBy"]["name"]] = actor_key
-    payload.update(coerced_response)
+    })
     return payload
 
 
@@ -216,13 +248,16 @@ def materialize_timeout_payload(
     task_name: str,
     bound_hash: str,
 ) -> dict[str, Any]:
-    payload: dict[str, Any] = {
+    payload: dict[str, Any] = {}
+    if actor and (key := actor.get("keyBy")):
+        if key["name"] in ("role", "task", "hash"):
+            raise ValueError(f"Actor key '{key['name']}' conflicts with role-task timeout metadata.")
+        payload[key["name"]] = decode_actor_key(key, actor_key)
+    payload.update({
         "role": expired_role,
         "task": task_name,
         "hash": bound_hash,
-    }
-    if actor and actor.get("keyBy"):
-        payload[actor["keyBy"]["name"]] = actor_key
+    })
     return payload
 
 

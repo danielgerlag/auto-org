@@ -4,6 +4,7 @@ using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Server;
 using AutoOrg.Verify;
+using AutoOrg.Verify.Induction;
 using Microsoft.Agents.AI;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.AI;
@@ -12,6 +13,96 @@ namespace AutoOrg.Tests;
 
 public sealed class RoleTaskTests
 {
+    [Fact]
+    public void AssignmentCannotReuseTheActorKeyAsAResponseField()
+    {
+        var spec = AorgParser.Parse("""
+            org Review
+              msg Start(id: Id)
+              role Lead sla 1h timeout expire
+              task Check(id: Id) { prompt "Review" response { id: Str } }
+              actor Reviewer[id: Id] {
+                on m: Start from Client { assign Check(m.id) -> Lead }
+              }
+            """);
+        Assert.Contains(StaticAnalyzer.Analyze(spec), d => d.Code == "AORG030" && d.Message.Contains("actor key 'id'"));
+    }
+
+    [Fact]
+    public void ResponseHandlerCannotReuseMetadataAsItsActorKeyEvenWithoutAnAssignment()
+    {
+        var spec = AorgParser.Parse("""
+            org Review
+              role Lead sla 1h timeout expire
+              approval Check() { prompt "Review" }
+              actor Reviewer[principal: Id] {
+                state { stable: Bool = true }
+                on r: Check from Lead { stable = true }
+              }
+              verify V { invariant Stable: forall a in Reviewer: a.stable }
+            """);
+        var obligation = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.Equal("binding", obligation.Kind);
+        Assert.Contains("AORG030", obligation.Detail);
+        Assert.Contains("actor key 'principal'", obligation.Detail);
+    }
+
+    [Theory]
+    [InlineData("Bool", "false", false)]
+    [InlineData("Int", "2147483647", int.MaxValue)]
+    [InlineData("Float", "2.5", 2.5)]
+    [InlineData("Int", "__singleton__", "__singleton__")]
+    [InlineData("Str", "007", "007")]
+    public void RoleTaskCodecsRestoreKeysWithoutChangingTheAddress(string type, string address, object expected)
+    {
+        var spec = AorgParser.Parse($"org Review actor Reviewer[key: {type}] {{ state {{ count: Int = 0 }} }}");
+        var actor = Assert.Single(spec.Actors);
+        var response = RoleTaskCodec.MaterializeResponsePayload(actor, address, "Lead", "reviewer", "digest",
+            new Dictionary<string, object?> { ["approved"] = true });
+        var timeout = RoleTaskCodec.MaterializeTimeoutPayload(actor, address, "Lead", "Check", "digest");
+        foreach (var payload in new[] { response, timeout })
+        {
+            Assert.Equal(expected, payload["key"]);
+            Assert.Equal(address, OrgStepKernel.ResolveEntityKey(actor, payload));
+        }
+    }
+
+    [Fact]
+    public void ResponseFieldsCannotOverwriteEnvelopeRouting()
+    {
+        var actor = Assert.Single(AorgParser.Parse("org Review actor Reviewer[id: Id] { state { count: Int = 0 } }").Actors);
+        var payload = RoleTaskCodec.MaterializeResponsePayload(actor, "K", "Lead", "reviewer", "digest",
+            new Dictionary<string, object?> { ["id"] = "L", ["role"] = "Other", ["principal"] = "x", ["hash"] = "y", ["note"] = "ok" });
+        Assert.Equal("K", payload["id"]);
+        Assert.Equal(("Lead", "reviewer", "digest", "ok"), ((string)payload["role"]!, (string)payload["principal"]!, (string)payload["hash"]!, (string)payload["note"]!));
+        Assert.Equal("K", OrgStepKernel.ResolveEntityKey(actor, payload));
+    }
+
+    [Fact]
+    public void KernelNormalizesPersistedRoleTaskKeysBeforeEvaluation()
+    {
+        var spec = AorgParser.Parse("""
+            org Review
+              role Lead sla 1h timeout expire
+              approval Check(key: Int) { prompt "Review" }
+              actor Reviewer[key: Int] {
+                state { recorded: Int = 0 }
+                on r: Check from Lead { recorded = r.key }
+                on timeout t: Check { recorded = t.key }
+              }
+            """);
+        var actor = Assert.Single(spec.Actors);
+        var kernel = new OrgStepKernel(spec);
+        foreach (var (sender, message) in new[] { ("Lead", "Check"), (OrgStepKernel.RoleTaskTimeoutSender, OrgStepKernel.RoleTaskTimeoutMsgType("Check")) })
+        {
+            var env = new OrgEnvelope("envelope", "correlation", sender, actor.Name, message,
+                new Dictionary<string, object?> { ["key"] = "7" });
+            var committed = Assert.IsType<Committed>(kernel.BeginTurn(actor, "7", ActorInstanceState.CreateInitial(actor), env).Advance());
+            Assert.Equal(7, Assert.IsType<int>(committed.NewState.Fields["recorded"]));
+        }
+        Assert.Contains(InductionFragment.OutsideReasons(spec), reason => reason.Contains("Int key in role-task deliveries"));
+    }
+
     private const string MultipleChoiceSpec = """
         org IncidentRouter version "1.0.0"
           enum Mitigation { Rollback, Failover, Monitor }

@@ -90,6 +90,23 @@ public sealed class KeyRelationProofTests
         Assert.Equal(0, proof.Validation!.Mismatches);
     }
 
+    [Theory]
+    [InlineData("paid implies i.approved", "unbound identifier 'paid'")]
+    [InlineData("g.paid implies Approoved", "unbound identifier 'Approoved'")]
+    [InlineData("g.piad implies i.approved", "unknown field 'g.piad'")]
+    [InlineData("in_flight(Unknown) == 0", "unknown message type")]
+    [InlineData("in_flight(Approve.order_id) == 0", "expected an Int field")]
+    public void BindsSameKeyReferencesBeforeSolving(string predicate, string diagnostic)
+    {
+        var spec = AorgParser.Parse(Source($"invariant Bound: forall i in Intake, g in PayoutGate same key: {predicate}"));
+        var report = InductiveInvariantProver.Prove(spec);
+        var failure = Assert.Single(report.Obligations);
+        Assert.Equal("Flow.Bound", failure.Subject);
+        Assert.Equal("binding", failure.Kind);
+        Assert.Contains("AORG030", failure.Detail);
+        Assert.Contains(diagnostic, failure.Detail);
+    }
+
     [SmtSolverTheory]
     [InlineData("emit Approve(order_id, o.amount) -> PayoutGate", "emit Approve(order_id, o.amount) -> PayoutGate, PayoutGate", InductionStatus.NotInductive, "committed turn")]
     [InlineData("require !approved", "", InductionStatus.NotInductive, "committed turn")]

@@ -94,7 +94,7 @@ Some inputs are handled conservatively instead of trusted:
 - A predicate whose evaluation fails (overflow, a non-finite or non-numeric operand) does not hold.
 - `migrate` blocks are not checked against invariants.
 
-Everything else is an over-approximation of the runtime: turns that the runtime rolls back (failed `require`/`stash_until`/`ensures`, evaluation errors) leave the state unchanged and are pruned or replaced by unconstrained values. `AORG_SMT_LOG=<file>` records the raw interactive SMT-LIB2 session for debugging. For standalone problems with expected results, see [Checking SMT artifacts](/verification/unbounded-proofs#checking-smt-artifacts).
+Everything else is an over-approximation of the runtime: turns that the runtime rolls back (failed `require`/`stash_until`/`ensures`, evaluation errors) leave the state unchanged and are pruned or replaced by unconstrained values. Set cardinalities are nonnegative `Int32` counts; inserting a distinct member at the maximum count cannot commit, rather than wrapping the count. Role-task response or timeout handlers with non-`Id`/`Str` actor keys are outside the fuzz-validated fragment, and induction does not model reads of those payload keys because they can also contain opaque routing strings. `AORG_SMT_LOG=<file>` records the raw interactive SMT-LIB2 session for debugging. For standalone problems with expected results, see [Checking SMT artifacts](/verification/unbounded-proofs#checking-smt-artifacts).
 
 ### Counterexamples to induction, strengthening, and real bugs
 
@@ -354,7 +354,7 @@ verify Flow {
 }
 ```
 
-For every key, the instances of `Intake` and `PayoutGate` at that key (their defaults before they exist) satisfy the predicate. `in_flight(M)` counts the pending envelopes of `M` that a bound actor emitted to a bound actor at the same key; `in_flight(M.f)` sums their `Int` field `f`. Both are mathematical integers, so no count, key or interleaving is bounded. Without `same key`, a multi-actor `forall` is a parse error.
+For every key, the instances of `Intake` and `PayoutGate` at that key (their defaults before they exist) satisfy the predicate. Qualify actor state fields with their bound variable, such as `i.approved`; unknown fields, names and `in_flight` references are rejected before solving. `in_flight(M)` counts the pending envelopes of `M` that a bound actor emitted to a bound actor at the same key; `in_flight(M.f)` sums their `Int` field `f`. Both are mathematical integers, so no count, key or interleaving is bounded. Without `same key`, a multi-actor `forall` is a parse error.
 
 **Proof rule.** The bound instances at one key plus their in-flight envelopes form a closed system. The solver checks that the claim holds for a fresh key (defaults, nothing in flight) and that every handler of every bound actor preserves it: for any pre-state satisfying the claim and every proven per-actor invariant (proved without assume/guarantee contracts), any payload routed to that key, and the aggregates updated by the consumed envelope and the turn's emits. A delivery that can roll back may discard its envelope, which must also preserve the claim. Soundness for every interleaving is machine-checked in `specs/tla/proofs/KeyedRelationInduction.tla`. A failure is `NOT INDUCTIVE` with a counterexample-to-induction, not necessarily a reachable bug; a violation by a fresh key is `VIOLATED`.
 

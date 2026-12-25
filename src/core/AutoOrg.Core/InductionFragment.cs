@@ -71,6 +71,9 @@ public static class InductionFragment
 
         foreach (var actor in actors)
         {
+            if (actor.KeyBy is { TypeName: not ("Id" or "Str") } key &&
+                actor.Handlers.Any(h => h.HandlerKind == "role_task_timeout" || spec.RoleTaskDecls.Any(t => t.Name == h.MsgType)))
+                reasons.Add($"actor {actor.Name} has a {key.TypeName} key in role-task deliveries");
             foreach (var f in actor.StateFields.Where(f => !StateTypes.Contains(f.TypeName) && !enums.Contains(f.TypeName)))
                 reasons.Add($"state field {actor.Name}.{f.Name} has type {f.TypeName}");
             foreach (var group in actor.Handlers.Where(h => h.HandlerKind == "message").GroupBy(h => h.MsgType))

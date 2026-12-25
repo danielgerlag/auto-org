@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import sys
 
+import pytest
+
 import autoorg_core
 from autoorg_core import (
     InMemoryThreadStore,
@@ -12,8 +14,11 @@ from autoorg_core import (
     ProofPolicy,
     PythonOrgStepKernel,
     build_topology,
+    materialize_response_payload,
+    materialize_timeout_payload,
     verify_bundle_integrity,
 )
+from autoorg_core.kernel import actor_instance_key, role_task_timeout_msg_type
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 FRAUD_BUNDLE = REPO_ROOT / "examples/SelfTuningFraudDesk/langgraph/fraud-desk.orgir.json"
@@ -91,6 +96,54 @@ def _synthetic_bundle(body, state_fields=None, tools=None, decisions=None, reent
             "handlers": [{"paramName": "req", "msgType": "Req", "allowedSources": ["*"], "body": body}],
         }],
     }}
+
+
+@pytest.mark.parametrize(("type_decl", "address", "expected"), [
+    ({"typeName": "Bool"}, "false", False),
+    ({"typeName": "Int"}, "2147483647", 2147483647),
+    ({"typeName": "Float"}, "2.5", 2.5),
+    ({"typeName": "Int"}, "__singleton__", "__singleton__"),
+    ({"typeName": "Str"}, "007", "007"),
+    ({"type": {"name": "Id"}}, "007", "007"),
+    ({"type": "Int"}, "42", 42),
+])
+def test_role_task_payloads_restore_keys_without_changing_the_address(type_decl, address, expected):
+    actor = {"keyBy": {"name": "key", **type_decl}}
+    for payload in (
+        materialize_response_payload(actor, address, "Lead", "reviewer", "digest", {"approved": True}),
+        materialize_timeout_payload(actor, address, "Lead", "Approve", "digest"),
+    ):
+        assert type(payload["key"]) is type(expected)
+        assert payload["key"] == expected
+        assert actor_instance_key(actor, payload) == address
+
+
+def test_response_fields_cannot_overwrite_envelope_routing():
+    actor = {"keyBy": {"name": "id", "typeName": "Id"}}
+    payload = materialize_response_payload(
+        actor, "K", "Lead", "reviewer", "digest",
+        {"id": "L", "role": "Other", "principal": "x", "hash": "y", "note": "ok"},
+    )
+    assert payload == {"id": "K", "role": "Lead", "principal": "reviewer", "hash": "digest", "note": "ok"}
+    assert actor_instance_key(actor, payload) == "K"
+
+
+def test_kernel_normalizes_persisted_role_task_keys_before_evaluation():
+    bundle = _synthetic_bundle(
+        [{"$type": "assign", "targetField": "recorded", "value": _member("req", "key")}],
+        [{"name": "recorded", "typeName": "Int", "defaultValue": _lit(0)}],
+    )
+    actor = bundle["ir"]["actors"][0]
+    actor["keyBy"] = {"name": "key", "typeName": "Int"}
+    handler = actor["handlers"][0]
+    handler.update(msgType="Approve", allowedSources=["Lead"])
+    timeout = role_task_timeout_msg_type("Approve")
+    actor["handlers"].append(dict(handler, msgType=timeout, handlerKind="role_task_timeout", allowedSources=["__role_task_timeout__"]))
+    kernel = PythonOrgStepKernel(bundle)
+    for sender, message in (("Lead", "Approve"), ("__role_task_timeout__", timeout)):
+        env = OrgEnvelope("envelope", "correlation", sender, "Gate", message, {"key": "7"})
+        result = kernel.begin_turn("Gate", "7", kernel.create_initial_state("Gate"), env).advance()
+        assert result["state"].fields["recorded"] == 7
 
 
 def _run(bundle, payload, st=None):
