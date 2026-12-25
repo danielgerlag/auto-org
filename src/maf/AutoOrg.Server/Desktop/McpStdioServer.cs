@@ -43,6 +43,18 @@ internal static class McpStdioServer
         return 0;
     }
 
+    private static string? ArgumentProblem(Tool tool, IDictionary<string, JsonElement>? given)
+    {
+        if (!tool.InputSchema.TryGetProperty("properties", out var known)) return null;
+        var names = known.EnumerateObject().Select(p => p.Name).ToList();
+        var required = tool.InputSchema.TryGetProperty("required", out var r) ? r.EnumerateArray().Select(n => n.GetString()!).ToList() : [];
+        var missing = required.Where(n => given?.ContainsKey(n) != true).ToList();
+        var unknown = (given?.Keys ?? []).Except(names).ToList();
+        if (missing.Count == 0 && unknown.Count == 0) return null;
+        return $"{tool.Name}: {(missing.Count > 0 ? $"missing {string.Join(", ", missing)}. " : "")}{(unknown.Count > 0 ? $"unknown {string.Join(", ", unknown)}. " : "")}"
+            + $"It takes {string.Join(", ", names.Select(n => required.Contains(n) ? n : $"{n} (optional)"))}.";
+    }
+
     internal static McpServerOptions CreateOptions(DesktopTools tools, MapApp? app)
     {
         var options = new McpServerOptions
@@ -57,6 +69,11 @@ internal static class McpStdioServer
         if (app is not null) options.Capabilities.Extensions = new Dictionary<string, object> { [UiExtension] = new JsonObject() };
 #pragma warning restore MCPEXP001
         foreach (var tool in tools.Create(app?.Uri)) options.ToolCollection.Add(tool);
+        // The SDK reports a missing argument as "an error occurred", which a model can't act on.
+        options.Filters.Request.CallToolFilters.Add(next => async (request, ct) =>
+            options.ToolCollection.TryGetPrimitive(request.Params?.Name ?? "", out var tool) && ArgumentProblem(tool.ProtocolTool, request.Params?.Arguments) is { } problem
+                ? new CallToolResult { IsError = true, Content = [new TextContentBlock { Text = problem }] }
+                : await next(request, ct));
         if (app is not null)
         {
             var html = app.Html;

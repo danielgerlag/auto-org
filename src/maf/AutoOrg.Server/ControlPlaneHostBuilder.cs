@@ -1640,7 +1640,7 @@ public static class ControlPlaneHostBuilder
             OrgSpec spec;
             try
             {
-                spec = AorgParser.Parse(aorgSource);
+                spec = AorgParser.ParseSelfContained(aorgSource);
                 parseSw.Stop();
             }
             catch (Exception ex)
@@ -1876,7 +1876,7 @@ public static class ControlPlaneHostBuilder
         if (string.IsNullOrWhiteSpace(aorgSource))
             throw new ArgumentException("Request must provide either 'aorgSource' or 'bundleJson'.");
 
-        var spec = AorgParser.Parse(aorgSource);
+        var spec = AorgParser.ParseSelfContained(aorgSource);
         if (spec.Assurance is not null)
             throw new InvalidOperationException("An assurance declaration requires a pre-sealed 'bundleJson' from `aorg build`, not raw 'aorgSource'.");
         var diags = StaticAnalyzer.Analyze(spec);

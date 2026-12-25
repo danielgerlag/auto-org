@@ -2,8 +2,8 @@ using System.Text.RegularExpressions;
 
 namespace AutoOrg.Server;
 
-/// <summary>One thing the owner should know before agreeing. Level: `danger`, `warning` or `info`.</summary>
-public sealed record ProposalPoint(string Level, string Text, string? Detail = null);
+/// <summary>One thing the owner should know before agreeing. Level: `danger`, `warning` or `info`. A long detail starts folded.</summary>
+public sealed record ProposalPoint(string Level, string Text, string? Detail = null, bool Long = false);
 
 /// <summary>
 /// A request the agent made that only the owner can carry out: the exact HTTP request, and the deployment it was made

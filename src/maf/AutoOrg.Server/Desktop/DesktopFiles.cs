@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace AutoOrg.Server;
 
@@ -61,4 +62,10 @@ public sealed record DesktopEndpoint(int Port, int ProcessId, string Token, stri
 
     internal static string PathIn(string home) => Path.Combine(home, "endpoint.json");
     internal static DesktopEndpoint? Read(string home) => DesktopFiles.ReadJson<DesktopEndpoint>(PathIn(home));
+}
+
+internal static class JsonText
+{
+    /// <summary>The named string, or null when it is missing or something else: request bodies aren't trusted to have the right types.</summary>
+    public static string? Text(this JsonObject obj, string name) => obj[name] is JsonValue v && v.TryGetValue<string>(out var text) ? text : null;
 }

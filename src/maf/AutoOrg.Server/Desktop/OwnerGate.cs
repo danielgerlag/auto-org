@@ -157,7 +157,19 @@ internal sealed class OwnerGate
         }
         if (access == Access.RoleTask)
         {
-            // Deciding is the owner's job from the start: the agent can't even draft the answer.
+            // Nothing in a draft is real, so an agent may play the people there to test the rest of the work. The mode is read
+            // under the lock that going live takes, so an answer can't slip across.
+            if (!ctx.Request.Headers.ContainsKey(GrantHeader))
+            {
+                var answered = false;
+                await WithOrgLock(orgId, ctx, async () =>
+                {
+                    if (await _registry.GetAsync(orgId, ctx.RequestAborted) is not { ToolMode: OrgDeploymentRecord.DraftMode }) return;
+                    answered = true;
+                    await next(ctx);
+                });
+                if (answered) return;
+            }
             if (await ConsumeGrantAsync(ctx, body) is null) await next(ctx);
             else
                 await Results.Json(new
@@ -260,9 +272,11 @@ internal sealed class OwnerGate
         var obj = ParseObject(body);
         if (obj["bundleJson"] is not null) throw new ArgumentException("Send 'aorgSource'; sealed bundles are not accepted here.");
         (candidate, _) = ControlPlaneHostBuilder.ParseBundleFromRequest(obj, ProofPolicy.DevBfs, ProofTrustOptions.None);
-        bindings = obj["bindingsToml"]?.GetValue<string>();
+        bindings = obj.Text("bindingsToml");
         if (action.Equals("upgrade", StringComparison.OrdinalIgnoreCase)) bindings ??= record.BindingsToml;
         if (!string.IsNullOrWhiteSpace(bindings)) _profile.ParseDeployedBindings(bindings);
+        // A deployment also reactivates, so on a paused organization it is a resume.
+        if (record.Status != "active" && !action.Equals("upgrade", StringComparison.OrdinalIgnoreCase)) return true;
         return candidate.LawSha256 != record.LawSha256 || candidate.ContractSha256 != record.ContractSha256
             || (bindings ?? "") != (record.BindingsToml ?? "");
     }
@@ -274,18 +288,21 @@ internal sealed class OwnerGate
         var kind = HttpMethods.IsDelete(ctx.Request.Method) && segs.Length == 3 ? "delete" : segs[3].ToLowerInvariant();
         string title;
         List<ProposalPoint> points = [];
-        var spec = AorgParser.Parse(record.RawAorgSource);
+        var spec = AorgParser.ParseSelfContained(record.RawAorgSource);
         switch (kind)
         {
             case "deploy" or "upgrade":
                 kind = "change";
                 title = $"Change how {record.OrgName} works";
                 points = ConsentSummary.ForChange(spec, candidate!.Spec, record.BindingsToml, bindings, ctx.RequestAborted);
+                if (record.Status != "active" && segs[3].Equals("deploy", StringComparison.OrdinalIgnoreCase))
+                    points.Add(new("warning", "Resumes this paused organization."));
+                points.Add(new("info", "Every changed line", ConsentSummary.LineChanges(record.RawAorgSource, candidate.RawSource), Long: true));
                 if (ConsentSummary.Unconnected(candidate.Spec, ParseOrNull(bindings)) is { Count: > 0 } missing)
                     throw new InvalidOperationException($"Connect {string.Join(", ", missing)} before changing this live organization.");
                 break;
             case "mode":
-                var target = ParseObject(body)["mode"]?.GetValue<string>();
+                var target = ParseObject(body).Text("mode");
                 if (target is not (OrgDeploymentRecord.LiveMode or OrgDeploymentRecord.DraftMode)) throw new ArgumentException("'mode' must be 'live' or 'draft'.");
                 if (target == record.ToolMode) throw new ArgumentException($"{record.OrgName} is already {target}.");
                 kind = target == OrgDeploymentRecord.LiveMode ? "go_live" : "go_draft";
@@ -294,6 +311,8 @@ internal sealed class OwnerGate
                 {
                     ValidateLive(record, spec);
                     points = ConsentSummary.ForGoLive(spec, _profile.ParseDeployedBindings(record.BindingsToml ?? ""), record.BindingsToml);
+                    points.Add(new("info", "The whole organization, as written", record.RawAorgSource, Long: true));
+                    if (!string.IsNullOrWhiteSpace(record.BindingsToml)) points.Add(new("info", "All its connections", record.BindingsToml, Long: true));
                 }
                 else points.Add(new("warning", "Its tools become simulated. Live work in progress stays stored and waits until it goes live again."));
                 break;
@@ -348,8 +367,8 @@ internal sealed class OwnerGate
         {
             var record = await _registry.GetAsync(orgId, ct);
             if (record is null) return Results.NotFound(new { ok = false, error = $"Org '{orgId}' not found." });
-            var mode = (await ReadObjectAsync(ctx, ct))["mode"]?.GetValue<string>();
-            if (mode == OrgDeploymentRecord.LiveMode) ValidateLive(record, AorgParser.Parse(record.RawAorgSource));
+            var mode = (await ReadObjectAsync(ctx, ct)).Text("mode");
+            if (mode == OrgDeploymentRecord.LiveMode) ValidateLive(record, AorgParser.ParseSelfContained(record.RawAorgSource));
             var saved = await _registry.SaveAsync(record with { ToolMode = mode, Status = "active" }, $"mode:{mode}", ct);
             await _resolve(orgId, ct);
             return Results.Json(new { ok = true, saved.OrgId, saved.Generation, saved.Status, saved.ToolMode });
@@ -399,11 +418,11 @@ internal sealed class OwnerGate
             : Results.NotFound(new { error = "This proposal doesn't exist." }));
 
         _app.MapPost("/owner/api/ticket", async (HttpContext ctx, CancellationToken ct) =>
-            Results.Json(new { url = Link((await ReadObjectAsync(ctx, ct))["next"]?.GetValue<string>() ?? "/owner/approvals") }));
+            Results.Json(new { url = Link((await ReadObjectAsync(ctx, ct)).Text("next") ?? "/owner/approvals") }));
 
         _app.MapPost("/owner/api/decline", async (HttpContext ctx, CancellationToken ct) =>
         {
-            var id = (await ReadObjectAsync(ctx, ct))["proposalId"]?.GetValue<string>() ?? "";
+            var id = (await ReadObjectAsync(ctx, ct)).Text("proposalId") ?? "";
             return _proposals.Close(id, ChangeProposal.Declined) is not null
                 ? Results.Json(new { ok = true })
                 : Results.Json(new { ok = false, error = "This proposal is no longer waiting." }, statusCode: 409);
@@ -451,7 +470,7 @@ internal sealed class OwnerGate
         if (_passkey.Current is null) return Results.Json(new { ok = false, code = "setup_required", error = "Set up your passkey first." }, statusCode: 409);
         var obj = await ReadObjectAsync(ctx, ct);
         Ceremony ceremony;
-        if (obj["proposalId"]?.GetValue<string>() is { } proposalId)
+        if (obj.Text("proposalId") is { } proposalId)
         {
             if (_proposals.Find(proposalId) is not { Status: ChangeProposal.Pending } p)
                 return Results.Json(new { ok = false, error = "This proposal is no longer waiting." }, statusCode: 409);
@@ -465,8 +484,8 @@ internal sealed class OwnerGate
         }
         else
         {
-            var orgId = obj["orgId"]?.GetValue<string>() ?? "";
-            var taskId = obj["taskId"]?.GetValue<string>() ?? "";
+            var orgId = obj.Text("orgId") ?? "";
+            var taskId = obj.Text("taskId") ?? "";
             if (obj["response"] is not JsonObject response) return Results.Json(new { ok = false, error = "Missing 'response'." }, statusCode: 400);
             var org = OrgIdValidator.IsValid(orgId) ? await _resolve(orgId, ct) : null;
             var task = org?.RoleTasks is { } inbox ? (await inbox.ListAsync(ct)).FirstOrDefault(t => t.TaskId == taskId) : null;
@@ -498,7 +517,7 @@ internal sealed class OwnerGate
     private async Task<IResult> CompleteApprovalAsync(HttpContext ctx, CancellationToken ct)
     {
         var obj = await ReadObjectAsync(ctx, ct);
-        var id = obj["ceremonyId"]?.GetValue<string>() ?? "";
+        var id = obj.Text("ceremonyId") ?? "";
         if (!_ceremonies.TryRemove(id, out var ceremony))
             return Results.Json(new { ok = false, error = "This approval request expired or was already used." }, statusCode: 409);
         try
@@ -538,7 +557,7 @@ internal sealed class OwnerGate
             _proposals.Close(proposalId, ok ? ChangeProposal.Applied : status == 409 ? ChangeProposal.Stale : ChangeProposal.Failed, ok ? null : answer);
         JsonNode? result = null;
         try { result = JsonNode.Parse(answer); } catch (JsonException) { }
-        return Results.Json(new { ok, result, error = ok ? null : result?["error"]?.GetValue<string>() ?? $"The action failed (HTTP {status})." },
+        return Results.Json(new { ok, result, error = ok ? null : (result as JsonObject)?.Text("error") ?? $"The action failed (HTTP {status})." },
             Json, statusCode: ok ? 200 : status);
     }
 
@@ -571,7 +590,7 @@ internal sealed class OwnerGate
             && expires >= DateTimeOffset.UtcNow.ToUnixTimeSeconds() && FixedTimeEquals(mac, TicketMac(expires));
 
     private bool SetupCodeValid(JsonObject obj)
-        => _setupCode is { } expected && obj["code"]?.GetValue<string>() is { } code && FixedTimeEquals(code, expected);
+        => _setupCode is { } expected && obj.Text("code") is { } code && FixedTimeEquals(code, expected);
 
     private static IResult SetupExpired()
         => Results.Json(new { ok = false, error = "This setup page expired. Open an approval again to restart setup." }, statusCode: 403);

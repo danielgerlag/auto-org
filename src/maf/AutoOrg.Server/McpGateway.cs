@@ -197,6 +197,12 @@ internal sealed class McpGateway
             .Select(t => TryResolve(spec, t.Key, t.Value, out var tool, out _) ? (t.Value, Schema: tool!.InputSchema) : (t.Value, Schema: null!))
             .Where(t => t.Schema is not null).ToList();
 
+    /// <summary>Why each `input` that nobody outside can send is refused, by route.</summary>
+    public static IReadOnlyList<(ExternalEmitSpec Input, string Reason)> UnsendableInputs(OrgSpec spec)
+        => spec.Verifications.SelectMany(v => v.ExternalEmits).Distinct()
+            .Select(i => (i, TryResolve(spec, "input", new McpServerToolEntry(i.TargetActor, i.MsgType, i.ExternalName), out _, out var error) ? "" : error))
+            .Where(r => r.Item2.Length > 0).ToList();
+
     /// <summary>Runs one exposed route for a host that speaks its own protocol to the caller. Null when the caller is gone.</summary>
     public async Task<JsonObject?> InvokeAsync(string name, JsonObject arguments, string principal, CancellationToken ct)
         => CurrentTools().FirstOrDefault(t => t.Name == name) is { } tool

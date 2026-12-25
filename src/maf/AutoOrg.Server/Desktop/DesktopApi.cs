@@ -53,13 +53,15 @@ internal static class DesktopApi
             if (org is null) return error!;
             if (org.Record.Status != "active")
                 return Results.Json(new { status = "rejected", code = "paused", error = $"{org.Record.OrgName} is paused." }, statusCode: 409);
-            if (await JsonNode.ParseAsync(ctx.Request.Body, cancellationToken: ct) is not JsonObject body || body["payload"] is not JsonObject payload)
+            JsonNode? sent;
+            try { sent = await JsonNode.ParseAsync(ctx.Request.Body, cancellationToken: ct); }
+            catch (JsonException) { sent = null; }
+            if (sent is not JsonObject body || body["payload"] is not JsonObject payload)
                 return Results.Json(new { status = "rejected", code = "invalid_arguments", error = "Send 'message' and an object 'payload'." }, statusCode: 400);
 
             var spec = org.Engine.ActiveBundle.Spec;
-            string? Text(string name) => body[name]?.GetValue<string>();
             var routes = McpGateway.VerifiedInputs(spec).Select(i => i.Route).ToList();
-            var matches = routes.Where(r => r.Message == Text("message") && (Text("sender") ?? r.Sender) == r.Sender && (Text("target") ?? r.Target) == r.Target).ToList();
+            var matches = routes.Where(r => r.Message == body.Text("message") && (body.Text("sender") ?? r.Sender) == r.Sender && (body.Text("target") ?? r.Target) == r.Target).ToList();
             if (matches.Count != 1)
                 return Results.Json(new
                 {
@@ -69,7 +71,7 @@ internal static class DesktopApi
                 }, Json, statusCode: 400);
 
             var arguments = (JsonObject)payload.DeepClone();
-            if (Text("idempotencyKey") is { } key) arguments[McpGateway.IdempotencyArgument] = key;
+            if (body.Text("idempotencyKey") is { } key) arguments[McpGateway.IdempotencyArgument] = key;
             var gateway = Gateway(app, profile, org, Wait(body["waitSec"]));
             var result = await gateway.InvokeAsync(McpGateway.RouteName(matches[0].Sender, matches[0].Message, matches[0].Target), arguments, Principal, ct);
             return result is null ? Results.Empty : Results.Json(result["structuredContent"]);

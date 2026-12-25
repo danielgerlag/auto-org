@@ -152,7 +152,7 @@ public sealed partial class DesktopProfile
                 ?? throw new OrgBindingsValidationException($"Secret '{name}' is not stored on this computer."));
         effective = effective with
         {
-            ModelTiers = deployed.ModelTiers,
+            ModelTiers = rec.IsDraft ? PlainChatOnly(deployed.ModelTiers) : deployed.ModelTiers,
             DecisionTiers = deployed.DecisionTiers,
             Tunables = deployed.Tunables,
             ThreadCompaction = deployed.ThreadCompaction,
@@ -175,6 +175,15 @@ public sealed partial class DesktopProfile
             AgentSandboxes = deployed.AgentSandboxes
         };
     }
+
+    /// <summary>
+    /// Some providers run an agent harness with its own shell and file tools, which a draft must not have. A tier that needs one
+    /// is left out, so that agent has no model until the organization goes live.
+    /// </summary>
+    private static Dictionary<string, ModelTierEntry> PlainChatOnly(IReadOnlyDictionary<string, ModelTierEntry> tiers)
+        => tiers.Where(t => PlainChatProviders.Contains(t.Value.Provider)).ToDictionary(t => t.Key, t => t.Value with { AllowBuiltinTools = null }, StringComparer.Ordinal);
+
+    private static readonly HashSet<string> PlainChatProviders = new(StringComparer.OrdinalIgnoreCase) { "foundry", "openrouter", "github_copilot", "bedrock", "vertex" };
 
     private static string LoadOrCreateToken(string path)
     {

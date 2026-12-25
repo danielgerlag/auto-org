@@ -31,6 +31,7 @@ internal sealed partial class DesktopTools(string home)
         yield return Tool(SendWorkAsync, "send_work", "Send work to an organization", openWorld: true);
         yield return Tool(GetStatusAsync, "get_status", "Follow sent work", readOnly: true);
         yield return Tool(ShowOrgAsync, "show_org", "Show an organization on a live map", readOnly: true, meta: mapUri is null ? null : MapApp.ToolMeta(mapUri));
+        yield return Tool(SimulateDecisionAsync, "simulate_decision", "Answer a decision in a draft");
         yield return Tool(ListApprovalsAsync, "list_approvals", "See what waits for the user", readOnly: true);
         yield return Tool(ProposeChangeAsync, "propose_change", "Change an organization or take it live", destructive: true);
         yield return Tool(PauseOrgAsync, "pause_org", "Pause or resume an organization");
@@ -50,19 +51,23 @@ internal sealed partial class DesktopTools(string home)
 
     [Description("Returns how to write an organization: the .aorg language, a complete example, and how drafts, tools and approvals work here. Read it before writing source.")]
     private static CallToolResult GetAuthoringGuide(
-        [Description("`author` (default) to write an organization, or `connect` to bind its tools to real services.")] string topic = "author")
+        [Description("`author` (default) to write an organization, `connect` to bind its tools to real services, or a reference page: `declarations`, `cognition-and-actors`, `verification-and-enterprise`, `expressions-and-diagnostics`, `lexical-and-keywords`.")] string topic = "author")
     {
-        var skill = topic == "connect" ? "auto-org-implement" : "auto-org-author";
-        using var reader = new StreamReader(typeof(DesktopTools).Assembly.GetManifestResourceStream($"skills/{skill}/SKILL.md")!);
-        var text = FrontMatter().Replace(reader.ReadToEnd(), "", 1);
-        return new CallToolResult { Content = [new TextContentBlock { Text = $"{DesktopGuide}\n\n{text}" }] };
+        var name = topic switch { "author" => "skills/auto-org-author/SKILL.md", "connect" => "skills/auto-org-implement/SKILL.md", _ => $"guide/{topic}.md" };
+        using var stream = typeof(DesktopTools).Assembly.GetManifestResourceStream(name);
+        if (stream is null)
+            return Error("unknown_topic", $"There is no topic '{topic}'. Use author, connect, declarations, cognition-and-actors, verification-and-enterprise, expressions-and-diagnostics or lexical-and-keywords.");
+        using var reader = new StreamReader(stream);
+        var text = FrontMatter().Replace(reader.ReadToEnd().ReplaceLineEndings("\n"), "", 1);
+        return new CallToolResult { Content = [new TextContentBlock { Text = topic is "author" or "connect" ? $"{DesktopGuide}\n\n{text}" : text }] };
     }
 
     private const string DesktopGuide = """
         # Using this here
-        Use the tools verify_org, create_org, propose_change and send_work instead of the `aorg` command line.
-        - Every message a person can send needs an `input Sender: Message -> Actor` line in a `verify` block that has at least one invariant. send_work accepts only those.
-        - Put a human `role` and an `approval` in front of each irreversible tool, and prove it with an `effect` block. Never give an irreversible tool to an agent.
+        Use the tools verify_org, create_org, propose_change and send_work instead of the `aorg` command line; the command-line steps below don't apply.
+        - Every message sent from outside needs an `input Sender: Message -> Actor` line in a `verify` block that has at least one invariant. send_work accepts only those. A `role` can't be a sender: roles only answer approvals and tasks.
+        - Decide with the user which actions need a person. For those, put a `role` and an `approval` in front of the irreversible tool and prove it with an `effect` block. Reminders and small amounts can run alone. Never give an irreversible tool to an agent.
+        - Try the whole path in the draft: send_work, then simulate_decision to answer as the person would, then get_status. Approvals expire, so handle `on timeout`.
         - Drafts simulate every tool, so no bindings are needed to try one. To go live, each tool needs a `[tools.<Name>]` section in `bindings` (topic `connect`).
         - Bindings can't read environment variables. Refer to stored secrets as `${secret:name}`. Storage, approvals and server settings are managed for you.
         - Prefer organizations without AI agents unless the work needs judgement or writing: they are cheaper, and run without a model.
@@ -74,7 +79,12 @@ internal sealed partial class DesktopTools(string home)
     private static CallToolResult Describe(SpecCheckResult check)
     {
         var text = new StringBuilder();
-        if (check.Ok) text.AppendLine($"Passed. Checked rules: {string.Join(", ", check.CheckedRules)} ({check.StatesExplored:N0} situations explored within the stated bounds).");
+        if (check.Ok)
+        {
+            text.AppendLine(check.UntestedRules.Count == 0 ? "Passed."
+                : $"Passed, but these rules were never put to the test, so they prove nothing yet: {string.Join(", ", check.UntestedRules)}. Check that the situation they describe can happen within the bounds.");
+            text.AppendLine($"Checked rules: {string.Join(", ", check.CheckedRules)} ({check.StatesExplored:N0} situations explored within the stated bounds).");
+        }
         else text.AppendLine($"{check.Problems.Count} problem{(check.Problems.Count == 1 ? "" : "s")} to fix.");
         foreach (var p in check.Problems)
         {
@@ -142,7 +152,7 @@ internal sealed partial class DesktopTools(string home)
             + (waiting.Count > 0 ? $"{Count(waiting.Count, "decision")} waiting for the user." : "Nothing waits for the user.");
 
         var text = new StringBuilder(summary).AppendLine();
-        text.AppendLine($"Accepts: {Join(org["inputs"]!.AsArray(), i => $"{Text(i, "message")} from {Text(i, "sender")}", "nothing")}");
+        text.AppendLine($"Accepts: {Join(org["inputs"]!.AsArray(), i => $"{Text(i, "message")} from {Text(i, "sender")} ({Fields(i)})", "nothing")}");
         text.AppendLine($"People: {Join(org["roles"]!.AsArray(), r => r!.GetValue<string>(), "none")}");
         text.AppendLine($"AI agents: {Join(agents, a => Text(a, "name")!, "none")}");
         text.AppendLine($"Tools: {Join(tools, t => Text(t, "name")
@@ -175,6 +185,7 @@ internal sealed partial class DesktopTools(string home)
         var (found, org) = await SendAsync(http, HttpMethod.Get, OrgPath(org_id), null, ct);
         if (found >= 300) return Relay(found, org);
         var draft = Text(org, "mode") == "draft";
+        string? restarted = null;
 
         if (source is not null || bindings is not null)
         {
@@ -188,7 +199,10 @@ internal sealed partial class DesktopTools(string home)
                 return Error("incompatible", $"This changes messages or stored data that live work depends on ({Text(diff, "detail")}). Create a new organization instead, then retire this one.");
             if (!compatible)
             {
-                // A draft's stored state has no value worth migrating.
+                // The new messages or fields don't fit what the draft stored, so it starts over.
+                var waiting = org["waitingForOwner"]!.AsArray().Count;
+                restarted = "This change doesn't fit what the draft had stored, so the draft started over: earlier test work"
+                    + (waiting > 0 ? $", {Count(waiting, "waiting decision")}" : "") + " and old receipts are gone.";
                 var (deleted, reason) = await SendAsync(http, HttpMethod.Delete, $"/v1/orgs/{org_id}", null, ct);
                 if (deleted >= 300) return Relay(deleted, reason);
             }
@@ -200,7 +214,9 @@ internal sealed partial class DesktopTools(string home)
             var (status, body) = await PostAsync(http, $"/v1/orgs/{org_id}/mode", new { mode = "live" }, ct);
             if (status != 200) return Relay(status, body);
         }
-        return await ShowOrgAsync(org_id, ct);
+        var shown = await ShowOrgAsync(org_id, ct);
+        if (restarted is not null) shown.Content.Insert(0, new TextContentBlock { Text = restarted });
+        return shown;
     }
 
     [Description("Stops an organization from taking new work, or lets it start again. Work it already accepted is kept. Resuming a live organization needs the user's approval.")]
@@ -264,7 +280,13 @@ internal sealed partial class DesktopTools(string home)
         var results = outputs.Count == 0 ? "" : " Results: " + string.Join("; ", outputs.Select(o => $"{Text(o, "msgType")} {o!["payload"]?.ToJsonString()}"));
         var text = state switch
         {
-            "completed" => outputs.Count == 0 ? "Finished. It produced no results." : $"Finished.{results}",
+            "completed" => Text(body, "outcome") switch
+            {
+                "guard_blocked" => "Ignored: a `require` in the handler was not met, so nothing happened. That is expected for a repeat or an out-of-order message.",
+                "stashed" => "Held: the organization keeps this message until it is ready for it (`stash_until`).",
+                "duplicate_ignored" => "Already handled: this repeats earlier work, so nothing was done again.",
+                _ => outputs.Count == 0 ? "Finished. It produced no results." : $"Finished.{results}"
+            },
             "awaiting_role_task" => $"Waiting for {Join(body["pending_role_tasks"]!.AsArray(), t => $"{Text(t, "role")} to decide {Text(t, "task")}", "a decision")}. "
                 + $"Only the user can decide; call list_approvals for the link, then get_status with receipt_id {receipt}.{results}",
             "pending" => $"Still working. Call get_status with receipt_id {receipt}.",
@@ -290,6 +312,28 @@ internal sealed partial class DesktopTools(string home)
             changes = proposals.Select(p => new { orgId = Text(p, "orgId"), title = Text(p, "title"), points = p!["points"] }),
             approvalsUrl = url
         });
+    }
+
+    [Description("Answers a waiting decision in a draft, so you can test what happens next. Nothing in a draft is real. In a live organization only the user can answer.")]
+    private async Task<CallToolResult> SimulateDecisionAsync(
+        [Description("The draft's id.")] string org_id,
+        [Description("The answer's fields, for example {\"approved\": true}.")] JsonElement response,
+        [Description("Which decision, by task name. Needed only when several wait.")] string? task = null,
+        [Description("Which role answers. Needed only when several roles were asked.")] string? role = null,
+        CancellationToken ct = default)
+    {
+        using var http = await ConnectAsync(ct);
+        var items = await GetAsync(http, "/owner/api/items", ct);
+        var waiting = items["tasks"]!.AsArray().Where(t => Text(t, "orgId") == org_id).ToList();
+        var matches = waiting.Where(t => (task ?? Text(t, "taskName")) == Text(t, "taskName") && (role ?? Text(t, "roleName")) == Text(t, "roleName")).ToList();
+        if (matches.Count != 1)
+            return Error(matches.Count == 0 ? "nothing_waiting" : "ambiguous", waiting.Count == 0
+                ? $"No decision is waiting in '{org_id}'."
+                : $"Name one of these with task and role: {string.Join("; ", waiting.Select(t => $"{Text(t, "taskName")} for {Text(t, "roleName")} {t!["contextArgs"]?.ToJsonString()}"))}.");
+        var (status, body) = await PostAsync(http, $"/v1/orgs/{org_id}/role-tasks/{Text(matches[0], "taskId")}/respond", new { response, principal = "simulated" }, ct);
+        return status == 200
+            ? Result($"Answered {Text(matches[0], "taskName")} as {Text(matches[0], "roleName")}. Call get_status to see what happened next.", new { orgId = org_id, answered = Text(matches[0], "taskName") })
+            : Relay(status, body);
     }
 
     // ---------------------------------------------------------------- map app
@@ -358,6 +402,9 @@ internal sealed partial class DesktopTools(string home)
         StructuredContent = JsonSerializer.SerializeToElement(structured, Json),
         IsError = isError
     };
+
+    private static string Fields(JsonNode? input) => input?["schema"]?["properties"] is JsonObject fields
+        ? string.Join(", ", fields.Where(f => f.Key != McpGateway.IdempotencyArgument).Select(f => $"{f.Key}: {Text(f.Value, "type") ?? "value"}")) : "";
 
     private static string? Text(JsonNode? node, string name) => node?[name] is JsonValue v && v.TryGetValue<string>(out var text) ? text : null;
     private static string Join(JsonArray items, Func<JsonNode?, string> select, string none) => items.Count == 0 ? none : string.Join(", ", items.Select(select));

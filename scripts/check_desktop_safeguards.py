@@ -41,6 +41,10 @@ SAFEGUARDS = [
      'ctx.Request.Host is not { Host: "localhost" or "127.0.0.1" } host || host.Port != _profile.Port', "false", "other sites"),
     ("history is restored", DESKTOP + "FlightJournal.cs",
      "engine.RestoreFlightLog(journal.ReadRecent());", "", "P1-05"),
+    ("a redeploy is not a resume", DESKTOP + "OwnerGate.cs",
+     'if (record.Status != "active" && !action.Equals("upgrade", StringComparison.OrdinalIgnoreCase)) return true;', "", "redeploying identical"),
+    ("source is self-contained", "src/core/AutoOrg.Core/AorgParser.cs",
+     "if (_selfContained)", "if (false)", "source can’t pull in"),
 ]
 
 
@@ -80,7 +84,7 @@ def main() -> int:
                     print(f"NO BUILD  {safeguard}\n{build.stdout[:400]}")
                     survivors.append(safeguard)
                     continue
-                run = subprocess.run(["node", "--test", "--test-timeout=60000", f"--test-name-pattern=^{test}\\b", "phase1.test.mjs"],
+                run = subprocess.run(["node", "--test", "--test-timeout=60000", f"--test-name-pattern=^{test}\\b", "phase1.test.mjs", "hardening.test.mjs"],
                                      cwd=ROOT / "tests/desktop", env={**os.environ, "AORG_SERVER": str(exe)}, capture_output=True, text=True)
                 caught = run.returncode != 0 and "✖" in run.stdout
                 print(f"{'caught' if caught else 'SURVIVED':<9} {safeguard} ({test})", flush=True)

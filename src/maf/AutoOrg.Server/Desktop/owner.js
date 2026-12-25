@@ -1,5 +1,9 @@
 const main = document.getElementById('main');
 
+// Text here comes from an AI app. Characters that hide or reorder text are shown as what they are.
+const hidden = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u180e\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff\ufff9-\ufffb]/g;
+const visible = text => String(text).replace(hidden, c => `[U+${c.charCodeAt(0).toString(16).toUpperCase().padStart(4, '0')}]`);
+
 function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(props)) {
@@ -8,12 +12,12 @@ function el(tag, props = {}, ...children) {
     else if (key in node) node[key] = value;
     else node.setAttribute(key, value);
   }
-  node.append(...children.flat().filter(child => child != null));
+  node.append(...children.flat().filter(child => child != null).map(child => child instanceof Node ? child : visible(child)));
   return node;
 }
 
 function show(title, ...content) {
-  document.title = title;
+  document.title = visible(title);
   const heading = el('h1', { tabIndex: -1 }, title);
   main.replaceChildren(heading, ...content.flat().filter(Boolean));
   heading.focus({ preventScroll: true });
@@ -94,7 +98,9 @@ const value = item => item == null ? '—' : typeof item === 'boolean' ? (item ?
 const severity = { danger: 0, warning: 1, info: 2 };
 function points(items) {
   return el('ul', { class: 'points' }, [...items].sort((a, b) => severity[a.level] - severity[b.level]).map(item =>
-    el('li', { class: item.level }, item.text, item.detail ? el('pre', {}, item.detail) : null)));
+    el('li', { class: item.level }, item.long
+      ? el('details', {}, el('summary', {}, item.text), el('pre', {}, item.detail))
+      : [item.text, item.detail ? el('pre', {}, item.detail) : null])));
 }
 
 function needsSetup() {

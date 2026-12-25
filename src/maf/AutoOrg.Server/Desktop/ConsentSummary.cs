@@ -20,7 +20,8 @@ internal static class ConsentSummary
             var target = bindings.ToolBindings.TryGetValue(tool.Name, out var b) ? Describe(b) : "nothing";
             points.Add(tool.Effect switch
             {
-                EffectKind.ExternalIrreversible => new("danger", $"{tool.Name} can take actions that can't be undone ({string.Join(", ", tool.Ops)}).", target),
+                EffectKind.ExternalIrreversible => new("danger", $"{tool.Name} can take actions that can't be undone ({string.Join(", ", tool.Ops)}).",
+                    $"{target}\n{string.Join('\n', tool.Ops.Select(op => ApprovalRule(spec, tool.Name, op)))}"),
                 EffectKind.SandboxedMutating => new("warning", $"{tool.Name} can change things ({string.Join(", ", tool.Ops)}).", target),
                 _ => new("info", $"{tool.Name} can read ({string.Join(", ", tool.Ops)}).", target)
             });
@@ -80,10 +81,46 @@ internal static class ConsentSummary
         _ => b.Backend
     };
 
-    private static string LineChanges(string before, string after)
+    /// <summary>What has been proven about asking a person first. Silence here would read as "it asks".</summary>
+    private static string ApprovalRule(OrgSpec spec, string tool, string op)
     {
-        var old = before.Split('\n').Select(l => l.TrimEnd()).ToList();
-        var now = after.Split('\n').Select(l => l.TrimEnd()).ToList();
-        return string.Join('\n', old.Except(now).Select(l => "- " + l).Concat(now.Except(old).Select(l => "+ " + l)));
+        var rules = spec.Verifications.SelectMany(v => v.EffectList).Where(e => e.ToolName == tool && e.OpName == op)
+            .Select(e => e.Predicate is null ? "" : AorgSyntax.Print(e.Predicate)).Where(text => text.Contains("approved_by(", StringComparison.Ordinal)).ToList();
+        return rules.Count > 0
+            ? $"{op} asks a person first when: {string.Join("; ", rules)}"
+            : $"{op}: no checked rule makes it ask a person first.";
+    }
+
+    private const int DiffLimit = 4_000;
+
+    /// <summary>Removed and added lines in order, with a line of context. Moves show as both.</summary>
+    internal static string LineChanges(string before, string after)
+    {
+        var old = before.ReplaceLineEndings("\n").Split('\n');
+        var now = after.ReplaceLineEndings("\n").Split('\n');
+        if (old.Length > DiffLimit || now.Length > DiffLimit) return $"Too long to compare. The new version:\n{after}";
+        var common = new int[old.Length + 1, now.Length + 1];
+        for (var i = old.Length - 1; i >= 0; i--)
+            for (var j = now.Length - 1; j >= 0; j--)
+                common[i, j] = old[i] == now[j] ? common[i + 1, j + 1] + 1 : Math.Max(common[i + 1, j], common[i, j + 1]);
+
+        var lines = new List<(char Kind, string Text)>();
+        for (int i = 0, j = 0; i < old.Length || j < now.Length;)
+        {
+            if (i < old.Length && j < now.Length && old[i] == now[j]) { lines.Add((' ', old[i])); i++; j++; }
+            else if (j == now.Length || (i < old.Length && common[i + 1, j] >= common[i, j + 1])) lines.Add(('-', old[i++]));
+            else lines.Add(('+', now[j++]));
+        }
+        bool Changed(int i) => i >= 0 && i < lines.Count && lines[i].Kind != ' ';
+        var shown = new List<string>();
+        var skipped = false;
+        for (var i = 0; i < lines.Count; i++)
+        {
+            if (!Changed(i) && !Changed(i - 1) && !Changed(i + 1)) { skipped = true; continue; }
+            if (skipped && shown.Count > 0) shown.Add("...");
+            skipped = false;
+            shown.Add($"{lines[i].Kind} {lines[i].Text}");
+        }
+        return string.Join('\n', shown);
     }
 }

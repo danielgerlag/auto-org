@@ -29,6 +29,8 @@ dd { margin: 0; overflow-wrap: anywhere; font-weight: 600; }
 .points .danger { border-color: var(--danger); background: var(--danger-bg); }
 .points .warning { border-color: var(--warning); background: var(--warning-bg); }
 .points pre { margin: 6px 0 0; font: 13px/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); }
+.points pre, dd { max-height: 45vh; overflow: auto; }
+summary { cursor: pointer; }
 .tag { display: inline-block; font-size: 13px; font-weight: 600; padding: 2px 9px; border-radius: 99px; border: 1px solid currentColor; color: var(--warning); margin: 0 0 12px; }
 label { display: block; margin: 0 0 14px; font-weight: 600; }
 input, select, textarea { display: block; width: 100%; margin-top: 5px; padding: 10px 12px; font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }

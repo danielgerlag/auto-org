@@ -66,7 +66,7 @@
     <EmbeddedResource Include="Desktop\owner.html;Desktop\owner.js;Desktop\owner.css" LogicalName="Desktop.%(Filename)%(Extension)" />
     <EmbeddedResource Include="..\..\..\skills\auto-org-author\SKILL.md" LogicalName="skills/auto-org-author/SKILL.md" />
     <EmbeddedResource Include="..\..\..\skills\auto-org-implement\SKILL.md" LogicalName="skills/auto-org-implement/SKILL.md" />
-    <EmbeddedResource Include="..\..\..\docs\language\expressions-and-diagnostics.md" LogicalName="Desktop.diagnostics.md" />
+    <EmbeddedResource Include="..\..\..\docs\language\*.md" LogicalName="guide/%(Filename).md" />
     <EmbeddedResource Include="Desktop\map-app.html" LogicalName="Desktop.map-app.html" Condition="Exists('Desktop\map-app.html')" />
   </ItemGroup>
 
