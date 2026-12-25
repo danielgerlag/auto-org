@@ -71,6 +71,36 @@ public sealed class InductiveProofReviewRegressionTests
         Assert.True(obligation.FuzzValidated);
     }
 
+    [SmtSolverTheory]
+    [InlineData("Int", "0", false, false)]
+    [InlineData("Bool", "false", false, false)]
+    [InlineData("Int", "0", true, false)]
+    [InlineData("Bool", "false", true, false)]
+    [InlineData("Int", "0", false, true)]
+    public void InductionRejectsReadsOfNonTextRoleTaskKeys(string type, string value, bool timeout, bool singleton)
+    {
+        var handler = timeout ? "on timeout r: Check" : "on r: Check from Lead";
+        var startField = singleton ? "context" : "key";
+        var spec = AorgParser.Parse($$"""
+            org Review
+              msg Start({{startField}}: {{type}})
+              role Lead sla 1h timeout expire
+              approval Check(context: {{type}}) { prompt "Review" }
+              actor Reviewer[key: {{type}}] {
+                state { stable: Bool = true recorded: Bool = false }
+                on m: Start from Client { assign Check(m.{{startField}}) -> Lead }
+                {{handler}} { recorded = r.key == {{value}} }
+              }
+              verify V {
+                input Client: Start -> Reviewer
+                invariant Stable: forall a in Reviewer: a.stable
+              }
+            """);
+        var obligation = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.Equal(InductionStatus.Unsupported, obligation.Status);
+        Assert.Contains("opaque routing string", obligation.Detail);
+    }
+
     [SmtSolverFact]
     public void WitnessReplay_UsesTheSameSolverSelectedTunableOnEveryTurn()
     {
