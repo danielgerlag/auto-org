@@ -1,0 +1,56 @@
+{
+  "name": "auto-org",
+  "displayName": "auto-org",
+  "versionSource": "src/Directory.Build.props",
+  "description": "Create, watch and steer organizations of AI agents and people whose rules are verified before anything runs.",
+  "longDescription": "auto-org turns a plain-language request into an organization of AI agents, deterministic steps and human approvals. The design is checked by a formal verifier before it runs, new organizations start as drafts with mock tools, and approvals always stay with you. Organizations run in a local background host, so they keep working after the chat closes.",
+  "author": {
+    "name": "Daniel Gerlag",
+    "url": "https://github.com/danielgerlag"
+  },
+  "homepage": "https://auto-org.io/",
+  "documentation": "https://auto-org.io/server",
+  "repository": "https://github.com/danielgerlag/auto-org",
+  "support": "https://github.com/danielgerlag/auto-org/issues",
+  "license": "MIT",
+  "category": "Productivity",
+  "keywords": ["ai-agents", "workflow", "approvals", "automation", "formal-verification"],
+  "icon": "assets/icons/auto-org-icon-dark-512.png",
+  "prompts": [
+    "Set up an organization for a process I describe, and show me its map",
+    "How are my organizations doing?",
+    "What is waiting for my approval?"
+  ],
+  "skills": ["skills/auto-org-author", "skills/auto-org-implement"],
+  "server": {
+    "name": "aorg",
+    "executable": "aorg-server",
+    "command": "mcp",
+    "downloadUrl": "https://github.com/danielgerlag/auto-org/releases/download/v{version}",
+    "installUrl": "https://auto-org.io/installing",
+    "assets": [
+      "aorg-server-osx-arm64.tar.gz",
+      "aorg-server-osx-x64.tar.gz",
+      "aorg-server-linux-arm64.tar.gz",
+      "aorg-server-linux-x64.tar.gz",
+      "aorg-server-win-x64.zip"
+    ]
+  },
+  "tools": [
+    { "name": "get_authoring_guide", "description": "Read the guide for writing organization specs" },
+    { "name": "verify_org", "description": "Check a spec and preview its structure without running it" },
+    { "name": "create_org", "description": "Verify a spec and start it as a draft with mock tools" },
+    { "name": "list_orgs", "description": "List organizations, their mode and what they are waiting for" },
+    { "name": "send_work", "description": "Send a message to an organization" },
+    { "name": "get_status", "description": "Follow a piece of work" },
+    { "name": "show_org", "description": "Show an organization on a live map" },
+    { "name": "list_approvals", "description": "List what is waiting for a person" },
+    { "name": "propose_change", "description": "Propose a change, or going live, for the owner to approve" },
+    { "name": "pause_org", "description": "Stop an organization from taking new work" }
+  ],
+  "marketplace": {
+    "name": "auto-org",
+    "gitUrl": "https://github.com/danielgerlag/auto-org.git",
+    "branch": "agent-plugins"
+  }
+}

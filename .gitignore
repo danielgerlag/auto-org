@@ -28,3 +28,6 @@ specs/tla/states/
 
 # tlapm proof caches
 .tlacache/
+
+# Built by scripts/build_agent_packages.py
+/dist-agents/
