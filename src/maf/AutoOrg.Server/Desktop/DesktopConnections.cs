@@ -46,7 +46,12 @@ internal sealed class DesktopConnections
         return string.Join('\n', parts);
     }
 
-    public List<IOrgToolAdapter> LiveTools(IEnumerable<IOrgToolAdapter> tools, OrgRuntimeConfig config) => tools.Select(tool =>
+    /// <summary>Masks the secrets this organization works with. None of them can change under a live organization without the owner.</summary>
+    public SecretRedactor RedactorFor(OrgDeploymentRecord org) => Redactor.For(DesktopProfile.SecretNames(org.BindingsToml)
+        .Concat(UsesModel(org) ? [ModelConnections.SecretName] : [])
+        .Concat((OwnBindings(org)?.ToolBindings.Values ?? []).Where(b => b.Url is not null).Select(b => ToolConnections.GrantName(b.Url!))).ToHashSet(StringComparer.Ordinal));
+
+    public List<IOrgToolAdapter> LiveTools(OrgDeploymentRecord org, IEnumerable<IOrgToolAdapter> tools, OrgRuntimeConfig config) => tools.Select(tool =>
     {
         var binding = config.ToolBindings?.GetValueOrDefault(tool.ToolName);
         // One client for MCP servers at a web address, whether or not they need signing in, so connecting and using agree.
@@ -56,15 +61,15 @@ internal sealed class DesktopConnections
             (tool as IDisposable)?.Dispose();
             tool = Tools.Adapter(tool.ToolName, binding);
         }
-        return (IOrgToolAdapter)new RedactedTool(tool, Redactor);
+        return (IOrgToolAdapter)new RedactedTool(tool, RedactorFor(org));
     }).ToList();
 
-    public IOrgExternDispatcher? LiveExterns(IOrgExternDispatcher? externs) => externs is null ? null : new RedactedExterns(externs, Redactor);
+    public IOrgExternDispatcher? LiveExterns(OrgDeploymentRecord org, IOrgExternDispatcher? externs) => externs is null ? null : new RedactedExterns(externs, RedactorFor(org));
 
     public IReadOnlyList<IOrgModelDriver> Drivers(OrgDeploymentRecord org, OrgRuntimeConfig config) =>
     [
         Model.Unconnected(_profile.Origin + Page),
-        .. OrgModelDriverRegistry.CreateAll(config).Select(d => new MeteredModelDriver(d, Spend, Model, Redactor, org.OrgId, org.InboxScope, org.IsDraft, config))
+        .. OrgModelDriverRegistry.CreateAll(config).Select(d => new MeteredModelDriver(d, Spend, Model, RedactorFor(org), org.OrgId, org.InboxScope, org.IsDraft, config))
     ];
 
     // ---------------------------------------------------------------- facts for people

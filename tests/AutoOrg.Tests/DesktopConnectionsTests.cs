@@ -112,6 +112,20 @@ public sealed class DesktopConnectionsTests : IDisposable
     }
 
     [Fact]
+    public void An_organization_masks_only_the_secrets_it_uses()
+    {
+        var redactor = new SecretRedactor();
+        var own = redactor.For(new HashSet<string> { "bank" });
+        redactor.Add("not approved", "planted");
+        redactor.Add("bank-key-1", "bank");
+        Assert.Equal("[secret]: not approved", own.Redact("bank-key-1: not approved"));
+        for (var i = 0; i < 1000; i++) redactor.Add($"flooding-{i}", "planted");
+        redactor.Add("bank-key-2", "bank");
+        Assert.Equal("[secret] [secret]", own.Redact("bank-key-1 bank-key-2"));
+        Assert.Equal("[secret]", redactor.Redact("bank-key-1"));
+    }
+
+    [Fact]
     public async Task Answers_hide_a_secret_split_over_writes_and_keep_their_length()
     {
         const string secret = "sk-secret-value";

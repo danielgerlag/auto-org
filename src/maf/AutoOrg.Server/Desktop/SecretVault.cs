@@ -11,6 +11,7 @@ internal sealed partial class SecretVault
 {
     public const int MinLength = 8;
     private const int MaxLength = 32 * 1024;
+    private const int MaxSecrets = 500;
 
     public sealed record Entry(string Name, DateTimeOffset UpdatedAt);
 
@@ -61,7 +62,7 @@ internal sealed partial class SecretVault
         {
             if (!_entries.ContainsKey(name)) return null;
             if ((_values.TryGetValue(name, out var known) ? known : _store.Get(name)) is not { } value) return null;
-            _redactor.Add(value);
+            _redactor.Add(value, name);
             return _values[name] = value;
         }
     }
@@ -70,7 +71,8 @@ internal sealed partial class SecretVault
     {
         lock (_gate)
         {
-            _redactor.Add(value);
+            if (!_entries.ContainsKey(name) && _entries.Count >= MaxSecrets) throw new InvalidOperationException("Too many secrets are stored. Remove one first.");
+            _redactor.Add(value, name);
             _store.Set(name, value);
             _values[name] = value;
             _entries[name] = new Entry(name, DateTimeOffset.UtcNow);

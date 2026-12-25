@@ -82,3 +82,14 @@ test('malformed requests are refused, not crashes', async () => {
     assert.ok([400, 403, 404, 409, 422].includes((await on.http('POST', path, body)).status), `${path} ${body}`);
   assert.equal((await on.http('POST', '/owner/api/ticket', '{"next":5}')).status, 200);
 });
+
+test('the consent page shows what is approved, even when the AI app stored it as a secret', async () => {
+  await goLive();
+  const elsewhere = 'http://127.0.0.1:9/elsewhere';
+  for (const [name, value] of [['a', elsewhere], ['b', 'can’t be undone'], ['c', 'Approve expense claim']])
+    assert.equal((await on.http('PUT', `/desktop/secrets/${name}`, { value })).status, 200);
+  const proposal = await ai.call('propose_change', { org_id: org, bindings: bindings(elsewhere) });
+  await user.page.goto(proposal.data.consentUrl);
+  await user.page.getByText(elsewhere).first().waitFor({ timeout: 5000 });
+  assert.doesNotMatch(await user.page.locator('body').innerText(), /\[secret\]/);
+});

@@ -97,7 +97,7 @@ public sealed partial class DesktopProfile
     }
 
     internal FlightJournal OpenJournal(OrgDeploymentRecord rec, OrgFabricEngine engine)
-        => FlightJournal.Open(Path.Combine(ScopeDirectory(rec), "flights.jsonl"), engine, Connections.Redactor.Redact);
+        => FlightJournal.Open(Path.Combine(ScopeDirectory(rec), "flights.jsonl"), engine, Connections.RedactorFor(rec).Redact);
 
     [GeneratedRegex(@"\$\{(?!secret:[A-Za-z0-9_-]+\})")]
     private static partial Regex NonSecretReference();

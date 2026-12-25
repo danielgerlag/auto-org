@@ -15,25 +15,55 @@ namespace AutoOrg.Server;
 internal sealed class SecretRedactor
 {
     private const string Mask = "[secret]";
-    private const int MaxValues = 300;
+    /// <summary>A renewed token replaces an old one that may still turn up for a while.</summary>
+    private const int MaxValuesPerSource = 20;
 
-    private readonly object _gate = new();
-    private readonly LinkedList<string> _known = [];
-    private volatile string[] _forms = [];
-    private volatile byte[][] _patterns = [];
+    private sealed record Known(string[] Forms, byte[][] Patterns);
 
-    public void Add(string? value)
+    private readonly Lock _gate = new();
+    private readonly SecretRedactor? _all;
+    private readonly IReadOnlySet<string>? _sources;
+    private readonly List<(string Value, string Source)> _values = [];
+    private volatile Known _known = new([], []);
+    private Known? _seen;
+
+    public SecretRedactor() { }
+
+    private SecretRedactor(SecretRedactor all, IReadOnlySet<string> sources) => (_all, _sources) = (all, sources);
+
+    /// <summary>
+    /// Only the values from these sources. An AI app can store a secret no live organization uses; masking it in everyone's
+    /// results would let that app edit what they say.
+    /// </summary>
+    public SecretRedactor For(IReadOnlySet<string> sources) => new(this, sources);
+
+    /// <param name="source">The secret's name, or empty for a value that is used once.</param>
+    public void Add(string? value, string source = "")
     {
         if (string.IsNullOrEmpty(value) || value.Length < SecretVault.MinLength) return;
         lock (_gate)
         {
-            var known = _known.Remove(value);
-            _known.AddLast(value);
-            if (known) return;
-            if (_known.Count > MaxValues) _known.RemoveFirst();
-            // Longest first, so a value inside another one doesn't leave the rest of it behind.
-            _forms = _known.SelectMany(Forms).Distinct(StringComparer.Ordinal).OrderByDescending(f => f.Length).ToArray();
-            _patterns = _forms.Select(Encoding.UTF8.GetBytes).ToArray();
+            if (_values.Contains((value, source))) return;
+            _values.Add((value, source));
+            if (_values.Where(v => v.Source == source).ToList() is { Count: > MaxValuesPerSource } many) _values.Remove(many[0]);
+            _known = Of(_values);
+        }
+    }
+
+    private static Known Of(IEnumerable<(string Value, string Source)> values)
+    {
+        // Longest first, so a value inside another one doesn't leave the rest of it behind.
+        var forms = values.SelectMany(v => Forms(v.Value)).Distinct(StringComparer.Ordinal).OrderByDescending(f => f.Length).ToArray();
+        return new(forms, forms.Select(Encoding.UTF8.GetBytes).ToArray());
+    }
+
+    private Known Current()
+    {
+        if (_all is null) return _known;
+        lock (_all._gate)
+        {
+            if (!ReferenceEquals(_seen, _all._known)) (_known, _seen) = (Of(_all._values.Where(v => _sources!.Contains(v.Source))), _all._known);
+            return _known;
         }
     }
 
@@ -45,7 +75,7 @@ internal sealed class SecretRedactor
 
     public string Redact(string text)
     {
-        foreach (var form in _forms)
+        foreach (var form in Current().Forms)
             if (text.Contains(form, StringComparison.Ordinal)) text = text.Replace(form, Mask, StringComparison.Ordinal);
         return text;
     }
@@ -64,9 +94,19 @@ internal sealed class SecretRedactor
     public TextWriter Wrap(TextWriter writer) => new Writer(this, writer);
     internal ResponseStream WrapResponse(Stream stream) => new(this, stream);
 
-    /// <summary>Applies to every answer of the host, so a value that reached a log, a state store or an error can't leave through it.</summary>
+    /// <summary>
+    /// Applies to every answer with data in it, so a value that reached a log, a state store or an error can't leave through
+    /// it. What the owner reads to decide, and the code of the pages, are exempt: an AI app could store part of either as a secret.
+    /// </summary>
     public void UseOn(WebApplication app) => app.Use(async (ctx, next) =>
     {
+        var path = ctx.Request.Path;
+        if (!ctx.Request.Headers.ContainsKey("Authorization")
+            && (path.StartsWithSegments("/owner") || path == "/desktop/connections" || (path.StartsWithSegments("/mission") && Path.HasExtension(path))))
+        {
+            await next(ctx);
+            return;
+        }
         var original = ctx.Features.Get<IHttpResponseBodyFeature>()!;
         await using var stream = WrapResponse(original.Stream);
         var body = new StreamResponseBodyFeature(stream, original);
@@ -104,7 +144,7 @@ internal sealed class SecretRedactor
             _held.CopyTo(data, 0);
             chunk.CopyTo(data.AsSpan(_held.Length));
             var hold = 0;
-            foreach (var pattern in redactor._patterns)
+            foreach (var pattern in redactor.Current().Patterns)
             {
                 for (var at = 0; data.AsSpan(at).IndexOf(pattern) is >= 0 and var found; at += found + pattern.Length)
                     data.AsSpan(at + found, pattern.Length).Fill((byte)'*');

@@ -106,7 +106,8 @@ internal sealed partial class ToolConnections : IAsyncDisposable
 
     private static string Key(string url) => Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.AbsoluteUri.TrimEnd('/') : url;
 
-    private static string GrantName(string url) => "tool." + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Key(url))))[..24];
+    /// <summary>The name an address's sign-in is stored under.</summary>
+    public static string GrantName(string url) => "tool." + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(Key(url))))[..24];
 
     private void Save(ToolConnection connection)
     {
@@ -185,7 +186,7 @@ internal sealed partial class ToolConnections : IAsyncDisposable
         if (Find(name) is not { Target.Url: { } url } connection) throw new ArgumentException($"There is no connected web tool '{name}'.");
         foreach (var (key, old) in _signIns)
             if (old.ExpiresAt < DateTimeOffset.UtcNow) _signIns.TryRemove(key, out _);
-        _redactor.Add(clientSecret);
+        _redactor.Add(clientSecret, GrantName(url));
 
         var page = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -301,16 +302,16 @@ internal sealed partial class ToolConnections : IAsyncDisposable
         return new($"{connection.Name} needs the owner to sign in again on the connections page.");
     }
 
-    private void Register(TokenContainer? tokens)
+    private void Register(string url, TokenContainer? tokens)
     {
-        _redactor.Add(tokens?.AccessToken);
-        _redactor.Add(tokens?.RefreshToken);
-        _redactor.Add(tokens?.ClientSecret);
+        _redactor.Add(tokens?.AccessToken, GrantName(url));
+        _redactor.Add(tokens?.RefreshToken, GrantName(url));
+        _redactor.Add(tokens?.ClientSecret, GrantName(url));
     }
 
     private void StoreGrant(string url, TokenContainer tokens)
     {
-        Register(tokens);
+        Register(url, tokens);
         _secrets.Set(GrantName(url), JsonSerializer.Serialize(tokens));
     }
 
@@ -338,7 +339,7 @@ internal sealed partial class ToolConnections : IAsyncDisposable
         public ValueTask<TokenContainer?> GetTokensAsync(CancellationToken cancellationToken)
         {
             if (_latest is null && owner._secrets.Find(GrantName(url)) is { } json) _latest = JsonSerializer.Deserialize<TokenContainer>(json);
-            owner.Register(_latest);
+            owner.Register(url, _latest);
             return new(_latest);
         }
 

@@ -38,15 +38,21 @@
   },
   "tools": [
     { "name": "get_authoring_guide", "description": "Read the guide for writing organization specs" },
+    { "name": "list_templates", "description": "List starter organizations" },
+    { "name": "get_template", "description": "Get a starter organization to use or change" },
     { "name": "verify_org", "description": "Check a spec and preview its structure without running it" },
     { "name": "create_org", "description": "Verify a spec and start it as a draft with mock tools" },
     { "name": "list_orgs", "description": "List organizations, their mode and what they are waiting for" },
     { "name": "send_work", "description": "Send a message to an organization" },
     { "name": "get_status", "description": "Follow a piece of work" },
     { "name": "show_org", "description": "Show an organization on a live map" },
+    { "name": "simulate_decision", "description": "Answer a decision in a draft, to test what happens next" },
     { "name": "list_approvals", "description": "List what is waiting for a person" },
     { "name": "propose_change", "description": "Propose a change, or going live, for the owner to approve" },
-    { "name": "pause_org", "description": "Stop an organization from taking new work" }
+    { "name": "connect_model", "description": "Show which AI model is used and where the owner connects one" },
+    { "name": "connect_tool", "description": "Connect an outside MCP tool to use in an organization" },
+    { "name": "pause_org", "description": "Stop an organization from taking new work, or resume it" },
+    { "name": "delete_org", "description": "Delete a draft, or ask the owner to delete a live organization" }
   ],
   "marketplace": {
     "name": "auto-org",

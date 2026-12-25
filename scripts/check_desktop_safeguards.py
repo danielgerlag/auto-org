@@ -45,6 +45,18 @@ SAFEGUARDS = [
      'if (record.Status != "active" && !action.Equals("upgrade", StringComparison.OrdinalIgnoreCase)) return true;', "", "redeploying identical"),
     ("source is self-contained", "src/core/AutoOrg.Core/AorgParser.cs",
      "if (_selfContained)", "if (false)", "source can’t pull in"),
+    ("running a program needs the owner", DESKTOP + "OwnerGate.cs",
+     "if (!_profile.Connections.IsInspected(body) &&", "if (false &&", "P2-11 running a program"),
+    ("raising a spending limit needs the owner", DESKTOP + "DesktopConnections.cs",
+     'return next > Spend.LimitFor(orgId, org.InboxScope) ? "Raising a spending limit needs your passkey." : null;', "return null;", "P2-10 raising"),
+    ("a live organization's secrets need the owner", DESKTOP + "DesktopConnections.cs",
+     '"secrets" => Users(live, o => DesktopProfile.SecretNames(o.BindingsToml).Contains(name)),', '"secrets" => [],', "a secret a live"),
+    ("spending is counted", DESKTOP + "SpendMeter.cs",
+     "account.Settled += cost ?? _usd;", "", "P2-10 calls stop"),
+    ("secrets are redacted", DESKTOP + "SecretRedactor.cs",
+     "foreach (var form in Current().Forms)", "foreach (var form in Array.Empty<string>())", "P2-09"),
+    ("the owner reads the consent page unmasked", DESKTOP + "SecretRedactor.cs",
+     'path.StartsWithSegments("/owner") ||', "", "even when the AI app"),
 ]
 
 

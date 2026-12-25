@@ -364,8 +364,8 @@ public static class ControlPlaneHostBuilder
 
             if (desktop is not null)
             {
-                tools = desktop.Connections.LiveTools(tools, cfg);
-                externs = desktop.Connections.LiveExterns(externs);
+                tools = desktop.Connections.LiveTools(rec, tools, cfg);
+                externs = desktop.Connections.LiveExterns(rec, externs);
             }
 
             var srvCfg = cfg.ServerBinding ?? baseBindings?.Server;

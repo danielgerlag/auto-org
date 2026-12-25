@@ -48,6 +48,20 @@ test('P1-15 and P1-16 a parked approval appears on the live map without a networ
   await page.close();
 });
 
+test('P3-07 opened without a conversation, the map lists the organizations and opens one', async () => {
+  for (const id of [org, 'second']) await ai.call('create_org', { org_id: id, source: fixture('expense-desk.aorg') });
+  const { app, page, problems } = await host.open({ org: null, fake: { call: params => ai.client.callTool(params) } });
+  await app.getByText('Choose an organization').waitFor();
+  assert.equal(await app.locator('.app-org').count(), 2);
+  await app.locator('.app-org', { hasText: 'second' }).click();
+  await app.getByText('DRAFT').waitFor();
+  assert.equal(await app.locator('.mc-node').count(), 6);
+  await app.getByRole('button', { name: 'All organizations' }).click();
+  await app.locator('.app-org').nth(1).waitFor();
+  assert.deepEqual(problems, []);
+  await page.close();
+});
+
 test('the map recovers when the host restarts', async () => {
   const { app, page } = await openMap();
   await app.getByText('DRAFT').waitFor();
