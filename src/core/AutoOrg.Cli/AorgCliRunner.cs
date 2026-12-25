@@ -657,7 +657,7 @@ public static class AorgCliRunner
                         ? SymbolicBackends.EmitTypedTlaModule(spec, checkedVerify)
                         : TlaEmitter.EmitTlaModule(spec, checkedVerify);
                     await File.WriteAllTextAsync(tlaFile, content);
-                    await File.WriteAllTextAsync(cfgFile, TlaEmitter.EmitTlcConfig(spec, checkedVerify));
+                    await File.WriteAllTextAsync(cfgFile, TlaEmitter.EmitTlcConfig(spec, checkedVerify, snowcatTyped: backend == "apalache"));
                     stdout.WriteLine($"{t.Cyan("[TLA+]")}   Emitted {tlaFile} + {cfgFile}");
                 }
                 catch (TlaEmitException ex)

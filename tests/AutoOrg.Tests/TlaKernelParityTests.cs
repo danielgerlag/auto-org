@@ -1,0 +1,570 @@
+using AutoOrg.Core;
+using AutoOrg.Verify;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+/// <summary>
+/// Specs where the emitted TLA+ module once disagreed with the kernel and BFS checker, or stopped TLC with a backend
+/// error (#254-#259). Each must now reach the BFS verdict under TLC.
+/// </summary>
+public sealed class TlaKernelParityTests
+{
+    private static void Agrees(string src, bool expectedPass, string? property = null)
+        => TlaVerificationTests.AssertTlcAgreesWithBfs(src, expectedPass, property);
+
+    // --- #254: strings and null stay distinct ---
+
+    [Fact]
+    public void NonAsciiStrings_StayDistinct()
+        => Agrees("""
+            org Uni version "1.0"
+            msg Put(id: Id, k: Int)
+            actor A[id: Id] {
+              state { s: Str = "é" }
+              on p: Put from Ext { s = "ü" }
+            }
+            verify V {
+              input Ext: Put -> A
+              invariant Keep: forall a in A: a.s == "é"
+            }
+            """, expectedPass: false, "Keep");
+
+    [Fact]
+    public void DashesAndCarriageReturns_StayDistinctAndKeepTheirLength()
+        => Agrees("""
+            org Dash version "1.0"
+            msg Put(id: Id, k: Int)
+            actor A[id: Id] {
+              state { s: Str = "a–b" t: Str = "x\r\ny" }
+              on p: Put from Ext { s = "a-b" }
+            }
+            verify V {
+              input Ext: Put -> A
+              invariant Keep: forall a in A: a.s == "a–b" && len(a.t) == 4
+            }
+            """, expectedPass: false, "Keep");
+
+    [Fact]
+    public void AMissingEmitArgument_IsNull_NotTheEmptyString()
+        => Agrees("""
+            org Ari version "1.0"
+            msg P1(id: Id, n: Int)
+            msg Q(id: Id, note: Str)
+            actor A[id: Id] {
+              state { n: Int = 0 }
+              on p: P1 from Ext { emit Q(id) -> B }
+            }
+            actor B[id: Id] {
+              state { empty: Bool = false }
+              on q: Q from A { empty = q.note == "" }
+            }
+            verify V {
+              input Ext: P1 -> A
+              invariant T: forall b in B: !b.empty
+            }
+            """, expectedPass: true);
+
+    [Fact]
+    public void AFirstDecisionWithNoMatchingRow_IsNull()
+        => Agrees("""
+            org NoRow version "1.0"
+            msg P1(id: Id, n: Int)
+            decision Tier(n: Int) -> Str first {
+              n > 100 => "big"
+            }
+            actor A[id: Id] {
+              state { empty: Bool = false }
+              on p: P1 from Ext { require p.n <= 100 let t = Tier(p.n) empty = t == "" }
+            }
+            verify V {
+              input Ext: P1 -> A
+              invariant T: forall a in A: !a.empty
+            }
+            """, expectedPass: true);
+
+    [Theory]
+    [InlineData("n: Int?", "m.n == 3", false)]
+    [InlineData("note: Str?", "is_empty(m.note) && m.note != \"\"", false)]
+    [InlineData("note: Str?", "len(m.note) > 0 && is_empty(m.note)", true)]
+    public void OptionalFields_CanBeNull(string field, string condition, bool expectedPass)
+        => Agrees($$"""
+            org Opt version "1.0"
+            msg Go(id: Id, {{field}})
+            actor A[id: Id] {
+              state { bad: Bool = false }
+              on m: Go from Ext { if {{condition}} { bad = true } }
+            }
+            verify V {
+              input Ext: Go -> A
+              invariant NotBad: forall a in A: !a.bad
+            }
+            """, expectedPass, "NotBad");
+
+    // --- #255: valid specs that stopped TLC with a backend error ---
+
+    [Fact]
+    public void SameFieldName_DifferentTypes_InTwoMessages()
+        => Agrees("""
+            org Mix version "1.0"
+            msg P1(id: Id, v: Int)
+            msg P2(id: Id, v: Str)
+            actor A[id: Id] {
+              state { n: Int = 0 }
+              on p: P1 from Ext { n = p.v }
+              on q: P2 from Ext { n = 1 }
+            }
+            verify V {
+              input Ext: P1 -> A
+              input Ext: P2 -> A
+              invariant Keep: forall a in A: a.n >= 0 || a.n < 0
+            }
+            """, expectedPass: true);
+
+    [Fact]
+    public void DecisionFromAnAliasedImport()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-tla-alias-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tmp);
+        try
+        {
+            File.WriteAllText(Path.Combine(tmp, "lib.aorg"), """
+                lib L version "1.0.0"
+                  decision Tier(n: Int) -> Str first {
+                    n > 5 => "big"
+                    else => "small"
+                  }
+                """);
+            File.WriteAllText(Path.Combine(tmp, "app.aorg"), """
+                import "./lib.aorg" as lib
+                org AliasT version "1.0"
+                msg P1(id: Id, n: Int)
+                actor A[id: Id] {
+                  state { big: Bool = false }
+                  on p: P1 from Ext { big = lib.Tier(p.n) == "big" }
+                }
+                verify V {
+                  bounds { P1.n: {1, 9} }
+                  input Ext: P1 -> A
+                  invariant Small: forall a in A: !a.big
+                }
+                """);
+            TlaVerificationTests.AssertTlcAgreesWithBfs(AorgParser.ParseFile(Path.Combine(tmp, "app.aorg")), expectedPass: false, "Small");
+        }
+        finally
+        {
+            try { Directory.Delete(tmp, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void FractionalThresholdOnATaskResponseField()
+        => Agrees("""
+            org Rev version "1.0"
+            msg P1(id: Id, n: Int)
+            role Boss sla 1h timeout expire
+            task Review(id: Id) { prompt "rate" response { ratio: Float } }
+            actor A[id: Id] {
+              state { low: Bool = false }
+              on p: P1 from Ext { assign Review(id) -> Boss }
+              on r: Review from Boss { if r.ratio < 0.5 { low = true } }
+            }
+            verify V {
+              input Ext: P1 -> A
+              invariant NotLow: forall a in A: !a.low
+            }
+            """, expectedPass: false, "NotLow");
+
+    [Fact]
+    public void BareChoiceOption()
+        => Agrees("""
+            org Bare version "1.0"
+            msg P1(id: Id, body: Str)
+            judge Intent(body: Str) {
+              questions { intent: choice { Refund: "refund", Other: "other" } }
+            }
+            actor A[id: Id] {
+              state { refund: Bool = false }
+              on p: P1 from Ext {
+                let j = judge Intent(p.body)
+                if j.intent.value == Refund { refund = true }
+              }
+            }
+            verify V {
+              input Ext: P1 -> A
+              invariant NoRefund: forall a in A: !a.refund
+            }
+            """, expectedPass: false, "NoRefund");
+
+    [Fact]
+    public void NumericKeys()
+        => Agrees("""
+            org NumKey version "1.0"
+            msg P1(id: Id, n: Int)
+            actor A[id: Id] {
+              state { n: Int = 0 }
+              on p: P1 from Ext { n = 1 }
+            }
+            verify V {
+              bounds { Id: {1, 2} }
+              input Ext: P1 -> A
+              invariant Zero: forall a in A: a.n == 0
+            }
+            """, expectedPass: false, "Zero");
+
+    [Fact]
+    public void FieldNamesThatLookLikeFairnessOperators()
+        => Agrees("""
+            org Fair version "1.0"
+            msg P1(id: Id, WF_x: Int, SF_y: Int)
+            actor A[id: Id] {
+              state { WF_n: Int = 0 }
+              on p: P1 from Ext { WF_n = p.WF_x + p.SF_y }
+            }
+            verify V {
+              bounds { P1.WF_x: {1} P1.SF_y: {2} }
+              input Ext: P1 -> A
+              invariant Small: forall a in A: a.WF_n < 3
+            }
+            """, expectedPass: false, "Small");
+
+    [Fact]
+    public void NonAsciiFieldNames()
+        => Agrees("""
+            org Umlaut version "1.0"
+            msg P1(id: Id, größe: Int)
+            actor A[id: Id] {
+              state { maß: Int = 0 }
+              on p: P1 from Ext { maß = p.größe }
+            }
+            verify V {
+              bounds { P1.größe: {1} }
+              input Ext: P1 -> A
+              invariant Small: forall a in A: a.maß < 1
+            }
+            """, expectedPass: false, "Small");
+
+    [Fact]
+    public void AnEnumWhoseNameStartsWithSet()
+        => Agrees("""
+            org SetEnum version "1.0"
+            enum SettlementStatus { Open, Closed }
+            msg P1(id: Id, st: SettlementStatus)
+            actor A[id: Id] {
+              state { closed: Bool = false }
+              on p: P1 from Ext { if p.st == Closed { closed = true } }
+            }
+            verify V {
+              input Ext: P1 -> A
+              invariant NeverClosed: forall a in A: !a.closed
+            }
+            """, expectedPass: false, "NeverClosed");
+
+    [Fact]
+    public void ComparisonWithMinusIntMaxValue()
+        => Agrees("""
+            org Edge version "1.0"
+            msg P1(id: Id, n: Int)
+            actor A[id: Id] {
+              state { low: Bool = false }
+              on p: P1 from Ext { if p.n < -2147483647 { low = true } }
+            }
+            verify V {
+              input Ext: P1 -> A
+              invariant NotLow: forall a in A: !a.low
+            }
+            """, expectedPass: false, "NotLow");
+
+    // --- #256: Float rounding through message fields is refused ---
+
+    [Fact]
+    public void FloatRoundingThroughAMessageField_IsABackendError()
+    {
+        var spec = AorgParser.Parse("""
+            org FMsg version "1.0"
+            msg P1(id: Id, x: Float)
+            msg Q(id: Id, t: Float)
+            actor A[id: Id] {
+              state { n: Int = 0 }
+              on p: P1 from Ext { emit Q(id, p.x + 0.2) -> B }
+            }
+            actor B[id: Id] {
+              state { over: Bool = false }
+              on q: Q from A { require q.t < 0.35 && q.t > 0.25 if q.t > 0.3 { over = true } }
+            }
+            verify V {
+              bounds { P1.x: {0.1} auto_domains: false }
+              input Ext: P1 -> A
+              invariant NotOver: forall b in B: !b.over
+            }
+            """);
+        Assert.False(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        if (!TlcRunner.IsAvailable()) return;
+        var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0], workers: 1);
+        Assert.False(tlc.Passed);
+        Assert.True(tlc.BackendError is not null, tlc.RawOutput);
+        Assert.Contains("rounding", tlc.BackendError, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // --- #257: trace labels ---
+
+    [Fact]
+    public void TraceLabels_ShowRoleResponsesAndHandledDropMessages()
+    {
+        if (!TlcRunner.IsAvailable()) return;
+        var spec = AorgParser.Parse("""
+            org DropN version "1.0"
+            msg Drop(id: Id, n: Int)
+            approval Ok(id: Id) { prompt "ok?" }
+            role Boss sla 1h timeout expire
+            actor A[id: Id] {
+              state { done: Bool = false }
+              on p: Drop from Ext { assign Ok(id) -> Boss }
+              on s: Ok from Boss { done = true }
+            }
+            verify V {
+              bounds { Id: {"K1"} }
+              input Ext: Drop -> A
+              invariant NotDone: forall a in A: !a.done
+            }
+            """);
+        var tlc = TlcRunner.VerifyOrgSpec(spec, spec.Verifications[0], workers: 1);
+        Assert.False(tlc.Passed, tlc.RawOutput);
+        var steps = tlc.Counterexample!.Steps.Select(s => $"[{s.Principal}] {s.Action}").ToList();
+        var text = string.Join("\n", steps);
+        Assert.DoesNotContain("drop unhandled Drop", text);
+        Assert.DoesNotContain("sla_expire(, )", text);
+        Assert.Contains(steps, s => s.Contains("on Drop"));
+        Assert.Contains(steps, s => s.StartsWith("[Role:Boss] respond Ok", StringComparison.Ordinal));
+    }
+
+    // --- #258: transitions match the kernel ---
+
+    [Fact]
+    public void OnlyTheFirstAcceptingHandlerRuns()
+        => Agrees("""
+            org Two version "1.0"
+            msg P1(id: Id, n: Int)
+            actor A[id: Id] {
+              state { s: Str = "" }
+              on p: P1 from Ext { s = "ext" }
+              on q: P1 from Ext | Other { s = "any" }
+            }
+            verify V {
+              input Ext: P1 -> A
+              invariant OnlyExt: forall a in A: a.s != "any"
+            }
+            """, expectedPass: true);
+
+    [Theory]
+    [InlineData("a.who == \"\" || a.who == \"role:Boss\"", true)]
+    [InlineData("a.who == \"\" || a.who == \"role\"", false)]
+    public void RoleResponsePrincipal_IsRoleColonName(string invariant, bool expectedPass)
+        => Agrees($$"""
+            org Prin version "1.0"
+            msg P1(id: Id, n: Int)
+            approval Ok(id: Id) { prompt "ok?" }
+            role Boss sla 1h timeout expire
+            actor A[id: Id] {
+              state { who: Str = "" }
+              on p: P1 from Ext { assign Ok(id) -> Boss }
+              on s: Ok from Boss { who = s.principal }
+            }
+            verify V {
+              input Ext: P1 -> A
+              invariant Who: forall a in A: {{invariant}}
+            }
+            """, expectedPass, "Who");
+
+    [Theory]
+    [InlineData("halt", true)]
+    [InlineData("escalate(Boss)", false)]
+    public void OnlyTheExceededBudgetsActionApplies(string hardAction, bool expectedPass)
+        => Agrees($$"""
+            org Bud version "1.0"
+            msg P1(id: Id, n: Int)
+            msg Q(id: Id)
+            role Boss sla 1h timeout expire
+            budget Hard { max_tokens_per_correlation: 500 on_exceeded: {{hardAction}} }
+            budget Soft { max_usd_per_correlation: 100.0 on_exceeded: {{(hardAction == "halt" ? "escalate(Boss)" : "halt")}} }
+            agent G {
+              model "fast" turns 2
+              receives P1
+              emits Q -> A
+              escalates Boss
+              "go"
+            }
+            actor A[id: Id] {
+              state { n: Int = 0 }
+              on p: P1 from Ext { emit P1(id, p.n) -> G }
+              on q: Q from G { n = 1 }
+            }
+            verify V {
+              bounds { Id: {"K1"} max_agent_steps: 1 }
+              input Ext: P1 -> A
+              invariant Inv: forall a in A: !a.escalated
+            }
+            """, expectedPass, "Inv");
+
+    // --- Spend is tallied per request (correlation), as in the kernel and the BFS checker ---
+
+    [Theory]
+    [InlineData("0.20", false)]
+    [InlineData("0.25", true)]
+    public void AnAgentThatOnlyEscalates_PaysForItsModelCall(string limit, bool expectedPass)
+        => Agrees($$"""
+            org EscPay version "1.0"
+            msg P1(id: Id, n: Int)
+            role Boss sla 1h timeout expire
+            agent G {
+              model "fast" turns 2
+              receives P1
+              escalates Boss
+              "go"
+            }
+            actor A[id: Id] {
+              state { n: Int = 0 }
+              on p: P1 from Ext { emit P1(id, p.n) -> G }
+            }
+            verify V {
+              bounds { Id: {"K1"} max_agent_steps: 1 }
+              input Ext: P1 -> A
+              invariant Cap: correlation_cost <= {{limit}}
+            }
+            """, expectedPass, "Cap");
+
+    [Fact]
+    public void BudgetsApplyToEachRequestsOwnSpend()
+        => Agrees("""
+            org PerReq version "1.0"
+            msg P1(id: Id, n: Int)
+            msg Q(id: Id)
+            role Boss sla 1h timeout expire
+            budget Small { max_usd_per_correlation: 0.30 on_exceeded: halt }
+            agent G {
+              model "fast" turns 1
+              receives P1
+              emits Q -> B
+              escalates Boss
+              "go"
+            }
+            actor A[id: Id] {
+              state { n: Int = 0 }
+              on p: P1 from Ext { emit P1(id, p.n) -> G }
+            }
+            actor B {
+              state { c: Int = 0 }
+              on q: Q from G { c = c + 1 }
+            }
+            verify V {
+              bounds { Id: {"K1", "K2"} max_agent_steps: 1 }
+              input Ext: P1 -> A
+              invariant AtMostOne: forall b in B: b.c < 2
+            }
+            """, expectedPass: false, "AtMostOne");
+
+    [Theory]
+    [InlineData("correlation_cost > 0", true)]
+    [InlineData("1 > 0", false)]
+    public void GlobalTemporalProperties_AreRefusedOnlyWhenTheyReadPerRequestSpend(string predicate, bool refused)
+    {
+        var spec = AorgParser.Parse($$"""
+            org TempSpend version "1.0"
+            msg P1(id: Id, n: Int)
+            role Boss sla 1h timeout expire
+            agent G {
+              model "fast" turns 1
+              receives P1
+              escalates Boss
+              "go"
+            }
+            actor A[id: Id] {
+              state { n: Int = 0 }
+              on p: P1 from Ext { emit P1(id, p.n) -> G }
+            }
+            verify V {
+              input Ext: P1 -> A
+              temporal Spends: eventually {{predicate}}
+            }
+            """);
+        string Emit() => TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]);
+        if (refused)
+            Assert.Contains("per-request spend", Assert.Throws<TlaEmitException>(Emit).Message);
+        else
+            Assert.Contains("Prop_Spends ==", Emit());
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    public void MaxRepeatTicksZero_AllowsNoTick(int ticks, bool expectedPass)
+        => Agrees($$"""
+            org Rep0 version "1.0"
+            msg P1(id: Id, n: Int)
+            actor A[id: Id] {
+              state { n: Int = 0 }
+              on p: P1 from Ext { reminder R after 1m every 1m }
+              on reminder R { n = 1 }
+            }
+            verify V {
+              bounds { max_repeat_ticks: {{ticks}} }
+              input Ext: P1 -> A
+              invariant T: forall a in A: a.n == 0
+            }
+            """, expectedPass, "T");
+
+    // --- #259: decisions over a Judgment ---
+
+    [Fact]
+    public void JudgmentDecision_ComparesProbabilitiesByValue()
+        => Agrees("""
+            org JInt version "1.0"
+            msg P1(id: Id, body: Str)
+            judge Scr(body: Str) {
+              questions { fraud: noul("fraud") }
+            }
+            decision Gate(j: Judgment) -> Str first {
+              j.fraud >= 1 => "Block"
+              else => "Pass"
+            }
+            actor A[id: Id] {
+              state { r: Str = "" f: Float = 0.0 }
+              on p: P1 from Ext {
+                let j = judge Scr(p.body)
+                let g = Gate(j)
+                r = g
+                f = j.fraud
+              }
+            }
+            verify V {
+              input Ext: P1 -> A
+              invariant BlockOnlyCertain: forall a in A: a.r == "Block" implies a.f >= 1.0
+            }
+            """, expectedPass: true);
+
+    [Fact]
+    public void JudgmentDecision_ComparesScoresWithTunables()
+        => Agrees("""
+            org ScoreT version "1.0"
+            msg P1(id: Id, body: Str)
+            judge Sev(body: Str) {
+              questions { sev: score ["low", "mid", "high"] }
+            }
+            decision Gate(j: Judgment) -> Str first {
+              j.sev.score >= tunable(2, 1..2) => "Page"
+              else => "Ignore"
+            }
+            actor A[id: Id] {
+              state { r: Str = "" }
+              on p: P1 from Ext {
+                let j = judge Sev(p.body)
+                let g = Gate(j)
+                r = g
+              }
+            }
+            verify V {
+              input Ext: P1 -> A
+              invariant NeverPage: forall a in A: a.r != "Page"
+            }
+            """, expectedPass: false, "NeverPage");
+}

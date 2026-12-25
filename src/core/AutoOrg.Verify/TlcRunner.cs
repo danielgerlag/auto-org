@@ -112,9 +112,15 @@ public static partial class TlcRunner
             WorkingDirectory = workDir,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
-            UseShellExecute = false
+            UseShellExecute = false,
+            StandardOutputEncoding = System.Text.Encoding.UTF8,
+            StandardErrorEncoding = System.Text.Encoding.UTF8
         };
         psi.ArgumentList.Add($"-Djava.io.tmpdir={jvmTmpDir}");
+        // The module is UTF-8; without these TLC reads it (and prints strings) in the platform charset.
+        psi.ArgumentList.Add("-Dfile.encoding=UTF-8");
+        psi.ArgumentList.Add("-Dstdout.encoding=UTF-8");
+        psi.ArgumentList.Add("-Dstderr.encoding=UTF-8");
         psi.ArgumentList.Add("-XX:+UseParallelGC");
         psi.ArgumentList.Add("-cp");
         psi.ArgumentList.Add(jar);
@@ -199,7 +205,7 @@ public static partial class TlcRunner
                 return new TlcRunResult(verify.Name, false, 0, 0, 0, null, "") { BackendError = $"The spec cannot be translated to TLA+ exactly: {ex.Message}" };
             }
             File.WriteAllText(tlaPath, module);
-            File.WriteAllText(cfgPath, TlaEmitter.EmitTlcConfig(spec, verify));
+            File.WriteAllText(cfgPath, TlaEmitter.EmitTlcConfig(spec, verify, snowcatTyped));
             var result = VerifyFile(tlaPath, cfgPath, verify.Name, timeoutSeconds, workers);
             return result.ViolatedProperty is null ? result : result with { Counterexample = TlcTraceParser.TryParse(result.RawOutput, spec, verify) };
         }

@@ -360,8 +360,7 @@ public sealed class FormalProofSoundnessTests
             """;
         AssertBfsAndTlc(multiKeyCostBug, expectedSafe: false, expectedViolation: "Under1");
         // Each key's request is its own correlation, so the two $0.60 calls never add up to one $1.20 correlation.
-        // (The TLA+ backend still sums spend across requests; see the per-correlation follow-up.)
-        Assert.True(VerifyBfs(multiKeyCostBug.Replace("<= 0.50", "<= 1.00")).Passed);
+        AssertBfsAndTlc(multiKeyCostBug.Replace("<= 0.50", "<= 1.00"), expectedSafe: true);
 
         const string multiKeyLiveness = """
             org MultiKeyLive version "1.0"

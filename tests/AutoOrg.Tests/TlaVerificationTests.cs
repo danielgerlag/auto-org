@@ -294,7 +294,7 @@ public sealed class TlaVerificationTests
         var verify = spec.Verifications[0];
         var tla = TlaEmitter.EmitTlaModule(spec, verify);
         Assert.Contains("Role_Task_Step", tla);
-        Assert.Contains("WF_vars(Actor_Gate_Drop_Step)", tla);
+        Assert.Contains("WF_vars(Unhandled_Gate_Step)", tla);
 
         var tlc = TlcRunner.VerifyOrgSpec(spec, verify);
         Assert.True(tlc.Passed, tlc.RawOutput);
@@ -336,9 +336,11 @@ public sealed class TlaVerificationTests
     /// Runs both engines; TLC must reach the same verdict (and property) without a backend error. With
     /// <paramref name="sameStateSpace"/> (for specs that turn reductions off) it must also reach exactly the BFS states.
     /// </summary>
-    private static void AssertTlcAgreesWithBfs(string src, bool expectedPass, string? property = null, bool sameStateSpace = false)
+    internal static void AssertTlcAgreesWithBfs(string src, bool expectedPass, string? property = null, bool sameStateSpace = false)
+        => AssertTlcAgreesWithBfs(AorgParser.Parse(src), expectedPass, property, sameStateSpace);
+
+    internal static void AssertTlcAgreesWithBfs(OrgSpec spec, bool expectedPass, string? property = null, bool sameStateSpace = false)
     {
-        var spec = AorgParser.Parse(src);
         var verify = spec.Verifications[0];
         var bfs = OrgModelChecker.Verify(spec, verify);
         Assert.True(expectedPass == bfs.Passed, $"BFS: {bfs.FailureKind} {bfs.ViolatedProperty}");
