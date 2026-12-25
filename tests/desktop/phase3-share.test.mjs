@@ -125,19 +125,21 @@ describe('phase 3: shared', { skip }, () => {
     // Alone at first, so that everything under way is on the replica that dies.
     await serve(1, [bank.url]);
     for (let i = 0; i < 6; i++) await clients.ben.call('create_org', { org_id: `letters${i}`, source: letters });
-    await clients.ana.call('create_org', { org_id: 'mail', source: letters });
+    // Two of hers, because each one hangs too: recovered in turn, one of them never is, whichever comes first.
+    const hers = ['A1', 'A2'];
+    for (const ticket of hers) await clients.ana.call('create_org', { org_id: `mail-${ticket}`, source: letters });
     await as('ana', 'POST', '/desktop/model', { provider: 'api_key', key: models.issue(), endpoint: `${models.origin}/api/v1`, agentModel: 'openai/gpt-4o-mini', inputUsdPer1M: 0.01, outputUsdPer1M: 0.01 });
     models.hold = 600_000;
     for (let i = 0; i < 6; i++) void start(`letters${i}`, 'R1').catch(() => {});
-    void clients.ana.call('send_work', { org_id: 'mail', message: 'Start', payload: { ticket: 'A1' }, wait_sec: 0 }, { fails: null }).catch(() => {});
-    const hers = [...models.keys].at(-1), count = () => models.calls.filter(call => call.key === hers).length;
-    await until('their calls', () => models.running >= 4 && count() > 0);
-    const before = count();
+    for (const ticket of hers) void clients.ana.call('send_work', { org_id: `mail-${ticket}`, message: 'Start', payload: { ticket }, wait_sec: 0 }, { fails: null }).catch(() => {});
+    const key = [...models.keys].at(-1), counts = () => hers.map(ticket => models.calls.filter(call => call.key === key && JSON.stringify(call.body).includes(ticket)).length);
+    await until('their calls', () => models.running >= 5 && counts().every(n => n > 0));
+    const before = counts();
     await on.start(1);
     await on.kill(0);
     on.pinned = 1;
     // The claim of the replica that died lasts 30 seconds.
-    await until('her work to go on', () => count() > before, 75_000);
+    await until('her work to go on', () => counts().every((n, i) => n > before[i]), 75_000);
   });
 
   test('a model connected on one replica is used by all of them at once', async () => {
