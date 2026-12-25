@@ -335,10 +335,14 @@ public static class TlaEmitter
 
     // Payload field names that hold values of different TLA+ types in different messages (set per emitted module).
     // TLC cannot compare a record field holding a string with one holding a number, even inside otherwise different
-    // messages, so these fields get a type suffix (`v__Int`, `v__Str`); the trace parser strips it.
-    [ThreadStatic] private static HashSet<string>? payloadConflicts;
+    // messages, so these fields get a type suffix (`v__Int`, `v__Str`, with more underscores when that name is already
+    // declared); the trace parser maps them back through <see cref="MangledPayloadNames"/>.
+    [ThreadStatic] private static PayloadNaming? payloadNaming;
 
-    internal const string PayloadTypeSeparator = "__";
+    // Whether null is the TLC model value `AoNull` (false in Snowcat-typed modules, where it is "").
+    [ThreadStatic] private static bool nullIsModelValue;
+
+    private sealed record PayloadNaming(HashSet<string> Conflicts, Dictionary<(string Id, string Tag), string> Names, HashSet<string> Used);
 
     private static string TypeTag(VType t) => t.Kind switch
     {
@@ -348,18 +352,33 @@ public static class TlaEmitter
     };
 
     /// <summary>The TLA+ name of message (or role-task response) payload field <paramref name="name"/> of type <paramref name="type"/>.</summary>
-    private static string PayloadId(string name, VType type) =>
-        payloadConflicts is { } c && c.Contains(SafeId(name)) ? $"{SafeId(name)}{PayloadTypeSeparator}{TypeTag(type)}" : SafeId(name);
+    private static string PayloadId(string name, VType type)
+    {
+        var id = SafeId(name);
+        if (payloadNaming is not { } n || !n.Conflicts.Contains(id)) return id;
+        var tag = TypeTag(type);
+        if (!n.Names.TryGetValue((id, tag), out var mangled))
+            n.Names[(id, tag)] = mangled = AllocatePayloadName(id, tag, n.Used);
+        return mangled;
+    }
 
     private static string PayloadId(string name, string typeName) => PayloadId(name, TypeOfDecl(typeName));
 
-    private static HashSet<string> CollectPayloadConflicts(OrgSpec spec)
+    private static string AllocatePayloadName(string id, string tag, HashSet<string> used)
     {
-        var tags = new Dictionary<string, HashSet<string>>(StringComparer.Ordinal);
+        var sep = "__";
+        while (used.Contains(id + sep + tag)) sep += "_";
+        used.Add(id + sep + tag);
+        return id + sep + tag;
+    }
+
+    private static PayloadNaming CollectPayloadNaming(OrgSpec spec)
+    {
+        var tags = new Dictionary<string, SortedSet<string>>(StringComparer.Ordinal);
         void Note(string name, VType t)
         {
             var id = SafeId(name);
-            if (!tags.TryGetValue(id, out var set)) tags[id] = set = new HashSet<string>(StringComparer.Ordinal);
+            if (!tags.TryGetValue(id, out var set)) tags[id] = set = new SortedSet<string>(StringComparer.Ordinal);
             set.Add(TypeTag(t));
         }
         foreach (var m in spec.Messages)
@@ -372,8 +391,19 @@ public static class TlaEmitter
         // Tick payloads keep their plain `tick`/`rep` names, so same-named message fields always get a suffix.
         Note("tick", VType.Int); Note("tick", VType.Unknown);
         Note("rep", VType.Bool); Note("rep", VType.Unknown);
-        return tags.Where(kv => kv.Value.Count > 1).Select(kv => kv.Key).ToHashSet(StringComparer.Ordinal);
+        // Generated names must not collide with any declared payload field (or each other).
+        var used = new HashSet<string>(tags.Keys, StringComparer.Ordinal);
+        var conflicts = tags.Where(kv => kv.Value.Count > 1).Select(kv => kv.Key).ToHashSet(StringComparer.Ordinal);
+        var names = new Dictionary<(string, string), string>();
+        foreach (var id in conflicts.Order(StringComparer.Ordinal))
+            foreach (var tag in tags[id])
+                names[(id, tag)] = AllocatePayloadName(id, tag, used);
+        return new PayloadNaming(conflicts, names, used);
     }
+
+    /// <summary>The generated TLA+ payload field names of <paramref name="spec"/>, each mapped to its field's TLA+ id.</summary>
+    internal static IReadOnlyDictionary<string, string> MangledPayloadNames(OrgSpec spec) =>
+        CollectPayloadNaming(spec).Names.ToDictionary(kv => kv.Value, kv => kv.Key.Id, StringComparer.Ordinal);
 
     /// <summary>
     /// The frame condition closing every step: variables not in <paramref name="modified"/> stay unchanged, and
@@ -590,10 +620,11 @@ public static class TlaEmitter
     /// </param>
     public static string EmitTlaModule(OrgSpec spec, VerifyDecl verify, ITlaValueDomains? domains = null, bool snowcatTyped = false)
     {
-        var saved = payloadConflicts;
-        payloadConflicts = snowcatTyped ? null : CollectPayloadConflicts(spec);
+        var (saved, savedNull) = (payloadNaming, nullIsModelValue);
+        payloadNaming = snowcatTyped ? null : CollectPayloadNaming(spec);
+        nullIsModelValue = !snowcatTyped;
         try { return EmitTlaModuleCore(spec, verify, domains, snowcatTyped); }
-        finally { payloadConflicts = saved; }
+        finally { (payloadNaming, nullIsModelValue) = (saved, savedNull); }
     }
 
     private static string EmitTlaModuleCore(OrgSpec spec, VerifyDecl verify, ITlaValueDomains? domains, bool snowcatTyped)
@@ -1811,7 +1842,35 @@ public static class TlaEmitter
         headerSb.Append(sb);
         var module = headerSb.ToString();
         // Snowcat has no untyped model values, so the typed module keeps the older encoding of null as "".
-        return snowcatTyped ? System.Text.RegularExpressions.Regex.Replace(module, $@"\b{NullValue}\b", "\"\"") : module;
+        return snowcatTyped ? ReplaceNullOutsideStrings(module) : module;
+    }
+
+    /// <summary>Replaces the <see cref="NullValue"/> token with <c>""</c>, leaving string literals untouched.</summary>
+    private static string ReplaceNullOutsideStrings(string module)
+    {
+        var token = new System.Text.RegularExpressions.Regex($@"\b{NullValue}\b");
+        var result = new StringBuilder(module.Length);
+        int segStart = 0, i = 0;
+        while (i < module.Length)
+        {
+            if (module[i] == '\\' && i + 1 < module.Length && module[i + 1] == '*')
+            {
+                // A line comment; a quote in it doesn't open a string.
+                var eol = module.IndexOf('\n', i);
+                i = eol < 0 ? module.Length : eol;
+                continue;
+            }
+            if (module[i] != '"') { i++; continue; }
+            result.Append(token.Replace(module[segStart..i], "\"\""));
+            int end = i + 1;
+            while (end < module.Length && module[end] != '"')
+                end += module[end] == '\\' ? 2 : 1;
+            end = Math.Min(end + 1, module.Length);
+            result.Append(module, i, end - i);
+            i = segStart = end;
+        }
+        result.Append(token.Replace(module[segStart..], "\"\""));
+        return result.ToString();
     }
 
     public static string EmitTlcConfig(OrgSpec spec, VerifyDecl verify, bool snowcatTyped = false)
@@ -2256,7 +2315,12 @@ public static class TlaEmitter
             {
                 var ssa = Fresh($"_ao_l_{SafeId(ld.VarName)}_");
                 var dec = env.DecisionByName.GetValueOrDefault(ld.DecisionName);
-                var np = p with { Aliases = p.Aliases.SetItem(ld.VarName, ssa), LocalTypes = p.LocalTypes.SetItem(ld.VarName, DecisionResultType(dec)) };
+                var np = p with
+                {
+                    Aliases = p.Aliases.SetItem(ld.VarName, ssa),
+                    LocalTypes = p.LocalTypes.SetItem(ld.VarName, DecisionResultType(dec)),
+                    DirtyLocals = env.Rounding.DecisionResults.Contains(ld.DecisionName) ? p.DirtyLocals.Add(ld.VarName) : p.DirtyLocals.Remove(ld.VarName)
+                };
                 var argsList = ld.Args.Select((arg, i) => dec is not null && i < dec.Params.Count
                     ? RenderAs(arg, TypeOfDecl(dec.Params[i].TypeName), ctx, $"argument {dec.Params[i].Name} of decision {dec.Name}")
                     : RenderExpr(arg, ctx)).ToList();
@@ -3148,6 +3212,24 @@ public static class TlaEmitter
 
     private static string RenderBinary(BinaryExpr b, ExprRenderContext ctx)
     {
+        // An optional (or missing) number is the model value null, which the kernel treats as equal only to null;
+        // rescaling or pair arithmetic on it would stop TLC, so test it first.
+        if (nullIsModelValue && b.Op is "==" or "!="
+            && ctx.FloatEnc.ScaleOf(TypeOf(b.Left, ctx)) is not null && ctx.FloatEnc.ScaleOf(TypeOf(b.Right, ctx)) is not null)
+        {
+            var nullable = new[] { b.Left, b.Right }.Where(e => e is IdentExpr or MemberExpr).Select(e => $"_ao_IsNull({RenderExpr(e, ctx)})").ToList();
+            if (nullable.Count > 0)
+            {
+                var whenNull = nullable.Count == 2 ? string.Join(" /\\ ", nullable) : "FALSE";
+                var eq = $"(IF {string.Join(" \\/ ", nullable)} THEN {whenNull} ELSE {RenderBinaryCore(b with { Op = "==" }, ctx)})";
+                return b.Op == "==" ? eq : $"~{eq}";
+            }
+        }
+        return RenderBinaryCore(b, ctx);
+    }
+
+    private static string RenderBinaryCore(BinaryExpr b, ExprRenderContext ctx)
+    {
         var enc = ctx.FloatEnc;
         if (b.Op is "<" or "<=" or ">" or ">=" or "+" or "-" or "==" or "!=")
         {
@@ -3767,13 +3849,15 @@ public static class TlaEmitter
 
     /// <summary>
     /// Where a `Float` value may carry binary64 rounding that TLA+'s exact decimals don't have: per-actor state fields,
-    /// message fields and decision parameters that ever receive an expression involving `+` or `-`, directly or through
-    /// locals, state fields, message fields or decision arguments (a fixpoint over the whole spec).
+    /// message fields, decision parameters and decision results that ever receive an expression involving `+` or `-`,
+    /// directly or through locals, state fields, message fields, decision arguments or decision results (a fixpoint over
+    /// the whole spec).
     /// </summary>
     private sealed record FloatRoundingFlow(
         Dictionary<string, HashSet<string>> StateFields,
         Dictionary<string, HashSet<string>> MsgFields,
-        Dictionary<string, HashSet<string>> DecisionParams);
+        Dictionary<string, HashSet<string>> DecisionParams,
+        HashSet<string> DecisionResults);
 
     private static FloatRoundingFlow CollectFloatRounding(OrgSpec spec)
     {
@@ -3801,13 +3885,22 @@ public static class TlaEmitter
             return set.Add(name);
         }
 
-        var flow = new FloatRoundingFlow(new(StringComparer.Ordinal), new(StringComparer.Ordinal), new(StringComparer.Ordinal));
+        var flow = new FloatRoundingFlow(new(StringComparer.Ordinal), new(StringComparer.Ordinal), new(StringComparer.Ordinal), new(StringComparer.Ordinal));
         var msgByName = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
         var decByName = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
         bool changed;
         do
         {
             changed = false;
+            foreach (var d in spec.Decisions)
+            {
+                if (TypeOfDecl(d.ReturnType).Kind != VKind.Fix) continue;
+                var dirtyParams = flow.DecisionParams.GetValueOrDefault(d.Name) ?? [];
+                bool resultDirty = d.Rows.Any(r => ContainsAddSub(r.Result) || MentionsAny(r.Result, dirtyParams, null, null))
+                    // A utility score sums its weighted terms in binary64.
+                    || d.Utility is { } u && (u.Terms.Count > 1 || u.Terms.Any(t => ContainsAddSub(t.ValueExpr) || MentionsAny(t.ValueExpr, dirtyParams, null, null)));
+                if (resultDirty) changed |= flow.DecisionResults.Add(d.Name);
+            }
             foreach (var a in spec.Actors)
             {
                 var floatFields = a.StateFields.Where(f => TypeOfDecl(f.TypeName).Kind == VKind.Fix).Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
@@ -3846,6 +3939,8 @@ public static class TlaEmitter
                                     for (int i = 0; i < ld.Args.Count && i < dec.Params.Count; i++)
                                         if (TypeOfDecl(dec.Params[i].TypeName).Kind == VKind.Fix && Dirty(ld.Args[i], dirtyLocals))
                                             changed |= Add(flow.DecisionParams, dec.Name, dec.Params[i].Name);
+                                    if (flow.DecisionResults.Contains(dec.Name)) dirtyLocals.Add(ld.VarName);
+                                    else dirtyLocals.Remove(ld.VarName);
                                     break;
                                 case IfStmt ifs:
                                 {

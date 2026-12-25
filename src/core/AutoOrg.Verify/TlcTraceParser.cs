@@ -287,23 +287,23 @@ public static partial class TlcTraceParser
 
     /// <summary>
     /// `TlaEmitter` renames identifiers (a <c>u_</c> prefix for TLA+ keywords, escapes for other characters, and a
-    /// <c>__Type</c> suffix on payload fields whose type differs between messages); undo that for declared names.
+    /// type suffix on payload fields whose type differs between messages, listed in <paramref name="mangled"/>); undo
+    /// that for declared names.
     /// </summary>
-    private static string Unmangle(string name, IEnumerable<string>? declared)
+    private static string Unmangle(string name, IEnumerable<string>? declared, IReadOnlyDictionary<string, string>? mangled = null)
     {
         if (declared is null) return name;
         var list = declared as IReadOnlyCollection<string> ?? declared.ToList();
+        // Generated names never equal a declared payload field, so mapping them first is unambiguous.
+        if (mangled is not null && mangled.TryGetValue(name, out var id))
+            name = id;
         if (list.Contains(name, StringComparer.Ordinal)) return name;
         foreach (var d in list)
             if (TlaEmitter.SafeId(d) == name || name == "u_" + d) return d;
-        foreach (var d in list)
-        {
-            var prefix = TlaEmitter.SafeId(d) + TlaEmitter.PayloadTypeSeparator;
-            if (name.StartsWith(prefix, StringComparison.Ordinal) && !name[prefix.Length..].Contains(TlaEmitter.PayloadTypeSeparator, StringComparison.Ordinal))
-                return d;
-        }
         return name;
     }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<OrgSpec, IReadOnlyDictionary<string, string>> MangledNames = new();
 
     private static TraceState ToTraceState(RawState raw, OrgSpec? spec)
     {
@@ -383,7 +383,7 @@ public static partial class TlcTraceParser
         var declared = spec?.Messages.FirstOrDefault(d => d.Name == type)?.Fields.Select(f => f.Name).ToList();
         var payload = (m.Field("payload")?.Entries() ?? [])
             .Where(p => p.Key is not ("_empty" or "_ao_turn"))
-            .ToDictionary(p => Unmangle(p.Key, declared), p => p.Value.Render(), StringComparer.Ordinal);
+            .ToDictionary(p => Unmangle(p.Key, declared, spec is null ? null : MangledNames.GetValue(spec, TlaEmitter.MangledPayloadNames)), p => p.Value.Render(), StringComparer.Ordinal);
         return new MailboxEntry(m.Field("src")?.Raw() ?? "?", m.Field("dst")?.Raw() ?? "?", type, payload);
     }
 

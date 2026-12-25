@@ -87,6 +87,8 @@ public sealed class TlaKernelParityTests
     [InlineData("n: Int?", "m.n == 3", false)]
     [InlineData("note: Str?", "is_empty(m.note) && m.note != \"\"", false)]
     [InlineData("note: Str?", "len(m.note) > 0 && is_empty(m.note)", true)]
+    [InlineData("n: Int?", "m.n == 0.5", true)]
+    [InlineData("x: Float?", "m.x != 0.5 && m.x != 0", false)]
     public void OptionalFields_CanBeNull(string field, string condition, bool expectedPass)
         => Agrees($$"""
             org Opt version "1.0"
@@ -120,6 +122,45 @@ public sealed class TlaKernelParityTests
               invariant Keep: forall a in A: a.n >= 0 || a.n < 0
             }
             """, expectedPass: true);
+
+    [Fact]
+    public void ATypeSuffixedName_NeverCollidesWithADeclaredField()
+        => Agrees("""
+            org Mix2 version "1.0"
+            msg P1(id: Id, v: Int, v__Int: Str)
+            msg P2(id: Id, v: Str)
+            actor A[id: Id] {
+              state { n: Int = 0 s: Str = "" }
+              on p: P1 from Ext { n = p.v s = p.v__Int }
+              on q: P2 from Ext { s = q.v }
+            }
+            verify V {
+              bounds { P1.v: {2} P1.v__Int: {"w"} P2.v: {"q"} auto_domains: false }
+              input Ext: P1 -> A
+              input Ext: P2 -> A
+              invariant NotBoth: forall a in A: !(a.n == 2 && a.s == "w")
+            }
+            """, expectedPass: false, "NotBoth");
+
+    [Fact]
+    public void SnowcatNullEncoding_LeavesStringLiteralsAlone()
+    {
+        var spec = AorgParser.Parse("""
+            org NullStr version "1.0"
+            msg P1(id: Id, n: Int)
+            actor A[id: Id] {
+              state { s: Str = "AoNull" t: Str = "x AoNull y" }
+              on p: P1 from Ext { s = "AoNull" }
+            }
+            verify V {
+              input Ext: P1 -> A
+              invariant Keep: forall a in A: a.s == "AoNull"
+            }
+            """);
+        var typed = SymbolicBackends.EmitTypedTlaModule(spec, spec.Verifications[0]);
+        Assert.Contains("\"AoNull\"", typed);
+        Assert.Contains("\"x AoNull y\"", typed);
+    }
 
     [Fact]
     public void DecisionFromAnAliasedImport()
@@ -277,16 +318,21 @@ public sealed class TlaKernelParityTests
 
     // --- #256: Float rounding through message fields is refused ---
 
-    [Fact]
-    public void FloatRoundingThroughAMessageField_IsABackendError()
+    [Theory]
+    [InlineData("emit Q(id, p.x + 0.2) -> B")]
+    [InlineData("let y = Same(p.x + 0.2) emit Q(id, y) -> B")]
+    public void FloatRoundingThroughAMessageField_IsABackendError(string body)
     {
-        var spec = AorgParser.Parse("""
+        var spec = AorgParser.Parse($$"""
             org FMsg version "1.0"
             msg P1(id: Id, x: Float)
             msg Q(id: Id, t: Float)
+            decision Same(x: Float) -> Float first {
+              true => x
+            }
             actor A[id: Id] {
               state { n: Int = 0 }
-              on p: P1 from Ext { emit Q(id, p.x + 0.2) -> B }
+              on p: P1 from Ext { {{body}} }
             }
             actor B[id: Id] {
               state { over: Bool = false }
