@@ -149,7 +149,11 @@ test('Mission Control works under a policy that allows only its own scripts', as
   user.page.on('console', message => { if (message.type() === 'error') problems.push(message.text()); });
   const { data } = await ai.call('show_org', { org_id: org });
   await user.page.goto(data.missionUrl);
-  await until('the map', async () => await user.page.locator('.mc-node').count() === 6);
+  const map = () => until('the map', async () => await user.page.locator('.mc-node').count() === 6);
+  await map();
+  await user.open(data.approvalsUrl);
+  await user.page.getByRole('link', { name: 'Your organizations on the map' }).click();
+  await map();
   assert.match((await user.page.request.get(`http://localhost:${on.endpoint().port}/mission/`)).headers()['content-security-policy'], /script-src 'self'/);
   assert.deepEqual(problems, []);
 });

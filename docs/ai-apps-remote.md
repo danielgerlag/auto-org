@@ -67,7 +67,7 @@ These menus change. Each app's own documentation is right if it disagrees.
 
 ## Approvals
 
-An app can do the same as [on a desktop](/ai-apps#approvals), and the same things need a passkey. The app gives you a plain link; you sign in with your browser and use your passkey there.
+An app can do the same as [on a desktop](/ai-apps/approvals), and the same things need a passkey. The app gives you a plain link; you sign in with your browser and use your passkey there.
 
 - The first passkey needs a sign-in made just for it. Your app's token can't set one up, sign you in, or open these pages.
 - Another passkey needs one you already have.

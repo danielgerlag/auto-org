@@ -41,10 +41,6 @@ Examples on `main` can use features newer than the latest released CLI or Python
 
 If you use VS Code, [install Autonomous Organization Language (.aorg) from the Marketplace](https://marketplace.visualstudio.com/items?itemName=auto-org.aorg) for syntax highlighting and live verification. The [extension guide](/vscode-extension) shows how to edit an organization visually and step through a failed check.
 
-## Use it from your AI app (optional)
-
-Claude Desktop, VS Code, Antigravity and other MCP apps can build and run organizations for you on this computer. Install `aorg-server` below, then see [Use aorg from your AI app](/ai-apps).
-
 ## Install `aorg-server` (optional) {#aorg-server}
 
 Install the server to [host an organization as a service](/server-tutorial).
@@ -127,3 +123,4 @@ See the [.NET SDK (MAF) guide](/maf-guide) and [Python SDK (LangGraph) guide](/l
 - **[Verification Walkthrough](/verification-walkthrough):** Run static checks, SMT proofs, and bounded model checking.
 - **[Running with `aorg-server`](/server-tutorial):** Host a verified spec with Mission Control.
 - **[Progressive Examples](/examples):** Try the 6-level learning curve and dual-runtime apps.
+- **[Use aorg from your AI app](/ai-apps) (preview):** Let Claude Desktop or another MCP app build and run organizations on your computer.

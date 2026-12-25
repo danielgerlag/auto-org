@@ -96,7 +96,8 @@ async function approve(request) {
   return api('complete', { ceremonyId, credential: await sign(publicKey) });
 }
 
-const manage = owner => [el('p', {}, el('a', { href: '/owner/connections' }, 'AI model, tools and spending limits')),
+const manage = owner => [el('p', {}, el('a', { href: '/mission/#map' }, 'Your organizations on the map')),
+  el('p', {}, el('a', { href: '/owner/connections' }, 'AI model, tools and spending limits')),
   owner.signedInAs ? el('p', { class: 'muted' }, `Signed in as ${owner.signedInAs}. `, el('a', { href: '/owner/history' }, 'What happened here'), ' · ',
     el('a', { href: '/owner/setup' }, 'Passkeys')) : null];
 const back = () => el('p', {}, el('a', { href: '/owner/approvals' }, 'See everything waiting for you'));
