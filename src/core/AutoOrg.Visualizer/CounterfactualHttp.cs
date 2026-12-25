@@ -29,9 +29,10 @@ public static class CounterfactualHttp
     public static void Map(WebApplication app, string path, Func<OrgFabricEngine> engine,
         Func<IReadOnlyDictionary<string, double>?> baselineTunables, Func<string?> rawSource, Func<HttpContext, bool>? authorizeRead)
     {
+        var canRead = VisualizerAccess.OrDeny(authorizeRead);
         app.MapGet(path, (HttpContext ctx) =>
         {
-            if (authorizeRead is not null && !authorizeRead(ctx))
+            if (!canRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             ctx.Response.Headers.CacheControl = "no-store";
             var eng = engine();
@@ -95,7 +96,7 @@ public static class CounterfactualHttp
         app.MapPost(path, async (HttpContext ctx) =>
         {
             if (AutoOrgVisualizerHost.RejectUnsafeBrowserWrite(ctx.Request) is { } unsafeWrite) return unsafeWrite;
-            if (authorizeRead is not null && !authorizeRead(ctx))
+            if (!canRead(ctx))
                 return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
             ctx.Response.Headers.CacheControl = "no-store";
             if (ctx.Request.ContentLength > MaxBodyBytes)

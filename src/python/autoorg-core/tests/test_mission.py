@@ -4,7 +4,7 @@ from pathlib import Path
 import time
 from types import SimpleNamespace
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 import pytest
 
@@ -15,7 +15,7 @@ from autoorg_core.memory_backends import ScopedMemoryBroker
 @pytest.fixture
 def host():
     engine = SimpleNamespace(bundle={"ir": {}}, bindings={}, on_signal=None)
-    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+    with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as server:
         yield server.base_url
 
 
@@ -41,7 +41,7 @@ def test_mission_discovery(host):
 
 def test_pending_approvals_match_bootstrap():
     engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
-    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+    with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as server:
         def get(path):
             with urlopen(server.base_url + path, timeout=5) as response:
                 return json.load(response)
@@ -98,7 +98,7 @@ def test_bootstrap_dispatch_schema_tracks_external_routes_after_reload():
         "enums": [{"name": "Priority", "values": ["Low", "High"]}],
     }
     engine = SimpleNamespace(bundle={"ir": ir}, ir=ir, bindings={}, on_signal=None, actor_states={}, flight_log=[])
-    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+    with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as server:
         def schema():
             with urlopen(server.base_url + "/api/bootstrap", timeout=5) as response:
                 return json.load(response)["dispatchSchema"]
@@ -133,10 +133,10 @@ def test_conditional_curation_rejects_index_drift():
     backend.propose("second", "other")
     engine = SimpleNamespace(bundle=bundle, ir=ir, memory=memory, bindings={}, on_signal=None,
                              actor_states={}, flight_log=[])
-    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+    with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as server:
         def curate(**body):
             url = server.base_url + "/api/memory/notes/curate"
-            with urlopen(url, data=json.dumps(body).encode(), timeout=5) as response:
+            with urlopen(_json_post(url, body), timeout=5) as response:
                 return json.load(response)["promoted"]
 
         with urlopen(server.base_url + "/api/bootstrap", timeout=5) as response:
@@ -166,11 +166,142 @@ def test_unsupported_backend_does_not_offer_conditional_curation():
     memory = SimpleNamespace(get_shared_backend=lambda name: backend)
     engine = SimpleNamespace(bundle={"ir": ir}, ir=ir, memory=memory, bindings={}, on_signal=None,
                              actor_states={}, flight_log=[])
-    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+    with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as server:
         with urlopen(server.base_url + "/api/bootstrap", timeout=5) as response:
             notes = json.load(response)["memories"]["notes"]
         assert "conditionalCuration" not in notes
         body = {"index": 0, "expectedProposal": notes["staged"][0]}
         with pytest.raises(HTTPError) as unsupported:
-            urlopen(server.base_url + "/api/memory/notes/curate", data=json.dumps(body).encode(), timeout=5)
+            urlopen(_json_post(server.base_url + "/api/memory/notes/curate", body), timeout=5)
         assert unsupported.value.code == 409
+
+
+def _json_post(url, body):
+    return Request(url, data=json.dumps(body).encode(), method="POST", headers={"Content-Type": "application/json"})
+
+
+def _status(url, method="GET", data=None, headers=None):
+    headers = dict(headers or {})
+    if data is not None:
+        headers.setdefault("Content-Type", "application/json")
+    try:
+        with urlopen(Request(url, data=data, method=method, headers=headers), timeout=5) as response:
+            return response.status
+    except HTTPError as exc:
+        return exc.code
+
+
+_READ_ROUTES = ["/", "/api/bootstrap", "/api/role-tasks/pending", "/api/stream", "/mission/discovery", "/mission/index.html", "/v1/sandboxes"]
+_WRITE_ROUTES = [("POST", "/api/role-tasks/mode"), ("POST", "/api/dispatch"), ("POST", "/v1/sandboxes/a/t/snapshot"), ("DELETE", "/v1/sandboxes/a/t")]
+
+
+def test_anonymous_loopback_opt_in_allows_only_direct_same_origin_loopback():
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as server:
+        assert _status(server.base_url + "/mission/discovery") == 200
+        assert _status(server.base_url + "/api/role-tasks/mode", "POST", b'{"interactive": true}') == 200
+        for headers in ({"X-Forwarded-For": "203.0.113.9"}, {"Host": "attacker.example"}):
+            for route in _READ_ROUTES:
+                assert _status(server.base_url + route, headers=headers) == 401, (route, headers)
+            for method, route in _WRITE_ROUTES:
+                assert _status(server.base_url + route, method, b"{}", headers) == 401, (route, headers)
+        for method, route in _WRITE_ROUTES:
+            cross_site = {"Origin": "http://attacker.example"}
+            assert _status(server.base_url + route, method, b"{}", cross_site) == 403, route
+            assert _status(server.base_url + route, method, b"{}", {"Sec-Fetch-Site": "cross-site"}) == 403, route
+        mode = server.base_url + "/api/role-tasks/mode"
+        for origin in ("http://[::1", "http://127.0.0.1:99999", "not a url"):
+            assert _status(mode, "POST", b"{}", {"Origin": origin}) == 403, origin
+        assert _status(mode, "POST", b'{"interactive": true}', {"Content-Type": "text/plain"}) == 415
+        assert _status(mode, "POST", b'{"interactive": true}', {"Origin": server.base_url}) == 200
+        https_origin = server.base_url.replace("http://", "https://")
+        assert _status(mode, "POST", b'{"interactive": true}', {"Origin": https_origin}) == 403
+
+
+def test_stalled_body_times_out_before_authorization(monkeypatch):
+    import socket
+    monkeypatch.setattr(visualizer, "VIZ_BODY_READ_TIMEOUT_SEC", 0.5)
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+        for method in ("DELETE", "POST"):
+            with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+                sock.sendall(f"{method} /v1/sandboxes/a/t HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\n".encode())
+                assert sock.recv(64).startswith(b"HTTP/1.0 408"), method
+        with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+            sock.sendall(b"POST /api/role-tasks/mode HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 50\r\n\r\n")
+            started = time.monotonic()
+            sock.settimeout(0.2)
+            response = b""
+            while not response and time.monotonic() - started < 5:
+                try:
+                    sock.sendall(b" ")
+                    response = sock.recv(64)
+                except socket.timeout:
+                    continue
+            assert response.startswith(b"HTTP/1.0 408")
+            assert time.monotonic() - started < 2
+        for method in ("DELETE", "POST"):
+            with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
+                sock.sendall(f"{method} /v1/sandboxes/a/t HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{{}}\r\n0\r\n\r\n".encode())
+                assert sock.recv(64).startswith(b"HTTP/1.0 411"), method
+
+
+def test_missing_callbacks_deny_everything_by_default():
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
+        for route in _READ_ROUTES:
+            assert _status(server.base_url + route) == 401, route
+        for method, route in _WRITE_ROUTES:
+            assert _status(server.base_url + route, method, b"not json") == 401, route
+
+
+def test_explicit_callbacks_override_loopback_default():
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    with visualizer.AutoOrgVisualizerServer(
+        engine, port=0,
+        authorize_read=lambda h: h.headers.get("X-Reader") == "yes",
+        authorize_write=lambda h, raw: h.headers.get("X-Writer") == "yes" and raw.startswith(b"{"),
+    ) as server:
+        assert _status(server.base_url + "/mission/discovery") == 401
+        assert _status(server.base_url + "/mission/discovery", headers={"X-Reader": "yes", "X-Forwarded-For": "203.0.113.9"}) == 200
+        mode = server.base_url + "/api/role-tasks/mode"
+        assert _status(mode, "POST", b'{"interactive": true}') == 401
+        assert _status(mode, "POST", b'{"interactive": true}', {"X-Writer": "yes"}) == 200
+        seen = []
+        server._authorize_write = lambda h, raw: seen.append(raw) or True
+        _status(server.base_url + "/v1/sandboxes/a/t", "DELETE", b'{"signed": 1}')
+        assert seen == [b'{"signed": 1}']
+
+
+@pytest.mark.parametrize(("peer", "host", "header", "expected"), [
+    ("127.0.0.1", "127.0.0.1:5179", None, True),
+    ("::1", "[::1]:5179", None, True),
+    ("::ffff:127.0.0.1", "localhost", None, True),
+    ("10.0.0.5", "127.0.0.1:5179", None, False),
+    ("127.0.0.1", "viz.example.com", None, False),
+    ("127.0.0.1", None, None, False),
+    ("127.0.0.1", "127.0.0.1", "Forwarded", False),
+])
+def test_is_direct_loopback_request(peer, host, header, expected):
+    headers = {}
+    if host is not None:
+        headers["Host"] = host
+    if header is not None:
+        headers[header] = "for=203.0.113.9"
+    handler = SimpleNamespace(client_address=(peer, 1234), headers=headers)
+    assert visualizer.is_direct_loopback_request(handler) is expected
+
+
+def test_falsey_callable_callbacks_are_not_replaced_by_anonymous_access():
+    class DenyAll:
+        def __bool__(self):
+            return False
+
+        def __call__(self, *args):
+            return False
+
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True,
+                                            authorize_read=DenyAll(), authorize_write=DenyAll()) as server:
+        assert _status(server.base_url + "/mission/discovery") == 401
+        assert _status(server.base_url + "/api/role-tasks/mode", "POST", b'{"interactive": true}') == 401

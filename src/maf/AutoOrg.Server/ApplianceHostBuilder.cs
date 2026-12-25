@@ -992,7 +992,7 @@ public static class ApplianceHostBuilder
                 GetRawAorgSource: () => Volatile.Read(ref latestRawSource),
                 AuthorizeWrite: IsAuthorizedWrite,
                 RoleTaskVerifier: roleTaskVerifier,
-                AuthorizeRead: security.ReadAuthRequired ? security.AuthorizeRead : null,
+                AuthorizeRead: security.AuthorizeRead,
                 AuthorizeUnsignedRoleTask: security.AuthorizeUnsignedRoleTask,
                 LoginPath: security.HasAdminApiKey ? "/ui/login" : null,
                 SseHeartbeatInterval: options.SseHeartbeatInterval,

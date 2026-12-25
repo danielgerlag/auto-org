@@ -1701,7 +1701,7 @@ public static class AorgCliRunner
 
         var app = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
             spec, src, tla, proof, null, engine, foundryConfig, broker, scenarios, port, prepare,
-            Inbox: inbox, InductionCounterexample: inductionCounterexample));
+            Inbox: inbox, InductionCounterexample: inductionCounterexample, AllowAnonymousLoopback: true));
         inbox?.Start();
 
         using var reg = ct.Register(() => app.Lifetime.StopApplication());

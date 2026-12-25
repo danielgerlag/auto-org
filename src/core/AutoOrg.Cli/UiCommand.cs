@@ -56,7 +56,7 @@ internal static class UiCommand
         });
 
         app.MapGet("/", () => Results.Redirect("/mission#fleet"));
-        MissionHost.Map(app, "fleet", "Fleet", null, ["fleet"], null, null, "AutoOrg");
+        MissionHost.Map(app, "fleet", "Fleet", null, ["fleet"], VisualizerAccess.IsDirectLoopbackRequest, null, "AutoOrg");
         app.MapGet("/mission/fleet", () => Results.Json(new { sources = sources.Values }));
         foreach (var path in new[] { "/mission/discovery", "/v1/orgs", "/healthz", "/ring" })
         {

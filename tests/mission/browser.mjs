@@ -34,7 +34,7 @@ engine = SimpleNamespace(bundle={"ir": ir}, ir=ir, bindings={}, on_signal=None,
                          actor_states={}, flight_log=[
     {"principal": "World:Client", "eventKind": "EXTERNAL_IN", "correlationId": "demo & review", "detail": "ExpenseClaim -> ExpenseActor"},
     {"principal": "ExpenseActor[1]", "eventKind": "ACTOR_TURN", "correlationId": "demo & review", "detail": "on ExpenseClaim from Client"}])
-with visualizer.AutoOrgVisualizerServer(engine, host="${host}", port=0) as server:
+with visualizer.AutoOrgVisualizerServer(engine, host="${host}", port=0, allow_anonymous_loopback=True) as server:
     print(server.base_url, flush=True)
     for line in sys.stdin:
         if line.startswith("approvals "):

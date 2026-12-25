@@ -15,18 +15,94 @@ import argparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import ipaddress
 from pathlib import Path
 import queue
 import threading
 import time
-from typing import Any
-from urllib.parse import unquote
+from typing import Any, Callable
+from urllib.parse import unquote, urlsplit
 import uuid
 
 from .ingress import validate_external_ingress, validate_external_ingress_target
 from .memory_backends import InMemoryStoreBackend
 
 MAX_VIZ_BODY_BYTES = 1024 * 1024  # 1 MiB
+VIZ_BODY_READ_TIMEOUT_SEC = 10.0
+
+_FORWARDING_HEADERS = ("Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP")
+
+
+def _is_loopback_host_name(host: str | None) -> bool:
+    value = (host or "").strip()
+    if not value:
+        return False
+    if value.startswith("["):
+        end = value.find("]")
+        value = value[1:end] if end > 0 else value
+    elif value.count(":") == 1:
+        value = value.split(":", 1)[0]
+    if value.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def is_direct_loopback_request(handler: BaseHTTPRequestHandler) -> bool:
+    """Default policy when no authorization callback is supplied. Mirrors .NET `VisualizerAccess.IsDirectLoopbackRequest`:
+    the peer address is loopback, the Host header names a loopback host (blocking DNS rebinding), and no proxy
+    forwarding header is present. Anything else is denied, so exposure beyond loopback fails closed."""
+    try:
+        peer = ipaddress.ip_address(str(handler.client_address[0]).split("%", 1)[0])
+    except (ValueError, IndexError, TypeError):
+        return False
+    mapped = getattr(peer, "ipv4_mapped", None)
+    if not (mapped or peer).is_loopback:
+        return False
+    if any(handler.headers.get(h) is not None for h in _FORWARDING_HEADERS):
+        return False
+    return _is_loopback_host_name(handler.headers.get("Host"))
+
+
+def is_cross_origin_browser_request(handler: BaseHTTPRequestHandler) -> bool:
+    """True when a browser's `Sec-Fetch-Site` or `Origin` header shows the request came from another site.
+    Mirrors .NET `VisualizerAccess.IsCrossOriginBrowserRequest`; clients sending neither header are not browsers."""
+    fetch_site = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower()
+    if fetch_site and fetch_site not in ("same-origin", "none"):
+        return True
+    origin = (handler.headers.get("Origin") or "").strip()
+    if not origin:
+        return False
+    try:
+        return not _origin_matches_host(origin, handler)
+    except ValueError:
+        # A malformed Origin or Host cannot prove a same-origin request.
+        return True
+
+
+def _origin_matches_host(origin: str, handler: BaseHTTPRequestHandler) -> bool:
+    parsed = urlsplit(origin)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    default_port = 443 if parsed.scheme == "https" else 80
+    origin_port = parsed.port or default_port
+    # The server speaks plain HTTP; a proxy's X-Forwarded-Host is paired with its X-Forwarded-Proto.
+    forwarded_proto = (handler.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower() or "http"
+    forwarded_host = (handler.headers.get("X-Forwarded-Host") or "").split(",")[0].strip()
+    for scheme, host in (("http", handler.headers.get("Host")), (forwarded_proto, forwarded_host)):
+        if not host or scheme != parsed.scheme:
+            continue
+        try:
+            candidate = urlsplit(f"{parsed.scheme}://{host}")
+            same_port = (candidate.port or default_port) == origin_port
+        except ValueError:
+            continue
+        if same_port and (candidate.hostname or "").lower() == parsed.hostname.lower():
+            return True
+    return False
+
 
 
 def _place_vertical(items: list[Any], x: float, y_start: float, y_end: float) -> list[tuple[Any, float, float]]:
@@ -280,8 +356,19 @@ class AutoOrgVisualizerServer:
         port: int = 5179,
         scenarios: list[dict[str, Any]] | None = None,
         inbox: Any = None,
+        authorize_read: Callable[[BaseHTTPRequestHandler], bool] | None = None,
+        authorize_write: Callable[[BaseHTTPRequestHandler, bytes], bool] | None = None,
+        allow_anonymous_loopback: bool = False,
     ) -> None:
+        """`authorize_read` gates every GET route (UI, Mission Control, bootstrap, SSE, sandboxes); `authorize_write`
+        gates every POST/DELETE route and receives the raw body. When a callback is omitted the route is denied, unless
+        `allow_anonymous_loopback=True` opts in for local development, which allows direct loopback requests only
+        (see `is_direct_loopback_request`). Cross-site browser writes are always rejected."""
         self.engine = engine
+        anonymous: Callable[[BaseHTTPRequestHandler], bool] = (
+            is_direct_loopback_request if allow_anonymous_loopback else (lambda _h: False))
+        self._authorize_read = authorize_read if authorize_read is not None else anonymous
+        self._authorize_write = authorize_write if authorize_write is not None else (lambda h, _raw: anonymous(h))
         self.scenarios = scenarios or []
         self.interactive_mode = True
         self._lock = threading.Lock()
@@ -513,8 +600,74 @@ class AutoOrgVisualizerServer:
                 self.end_headers()
                 self.wfile.write(raw)
 
+            def _unauthorized(self) -> None:
+                self._json(401, {"ok": False, "error": "Unauthorized."})
+
+            def _read_body(self) -> bytes | None:
+                if self.headers.get("Transfer-Encoding") is not None:
+                    # Bodies are read by Content-Length only, so authorization always sees the exact bytes sent.
+                    self.close_connection = True
+                    self._json(411, {"error": "Transfer-Encoding is not supported; send Content-Length"})
+                    return None
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    length = -1
+                if length < 0:
+                    self._json(400, {"error": "Invalid Content-Length"})
+                    return None
+                if length > MAX_VIZ_BODY_BYTES:
+                    self._json(413, {"error": "Request body exceeds 1 MiB limit"})
+                    return None
+                if length == 0:
+                    return b""
+                # Bound the whole body read (not each recv) so a trickling client cannot hold this thread.
+                previous = self.connection.gettimeout()
+                deadline = time.monotonic() + VIZ_BODY_READ_TIMEOUT_SEC
+                chunks: list[bytes] = []
+                received = 0
+                try:
+                    while received < length:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break
+                        self.connection.settimeout(remaining)
+                        chunk = self.rfile.read1(min(65536, length - received))
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        received += len(chunk)
+                except (TimeoutError, OSError):
+                    pass
+                finally:
+                    self.connection.settimeout(previous)
+                raw = b"".join(chunks)
+                if len(raw) != length:
+                    self.close_connection = True
+                    self._json(408, {"error": "Request body was not received in time"})
+                    return None
+                return raw
+
+            def _reject_unsafe_write(self, raw: bytes, require_json: bool) -> bool:
+                """Blocks cross-site request forgery and unauthorized writes; mirrors .NET `RejectUnsafeBrowserWrite`.
+                JSON routes require `application/json`, which a cross-site form or no-preflight fetch cannot send."""
+                content_type = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if require_json and content_type != "application/json":
+                    self._json(415, {"ok": False, "error": "Content-Type must be application/json."})
+                    return True
+                if is_cross_origin_browser_request(self):
+                    self._json(403, {"ok": False, "error": "Cross-origin requests are not allowed."})
+                    return True
+                if not parent._authorize_write(self, raw):
+                    self._unauthorized()
+                    return True
+                return False
+
             def do_GET(self) -> None:
                 path = self.path.split("?", 1)[0]
+                if not parent._authorize_read(self):
+                    self._unauthorized()
+                    return
                 if path == "/":
                     self._send(200, "text/html; charset=utf-8", parent._ui_html.encode("utf-8"))
                     return
@@ -631,19 +784,12 @@ class AutoOrgVisualizerServer:
             def do_POST(self) -> None:
                 try:
                     path = self.path.split("?", 1)[0]
-                    try:
-                        length = int(self.headers.get("Content-Length", "0"))
-                    except ValueError:
-                        self._json(400, {"error": "Invalid Content-Length"})
+                    raw = self._read_body()
+                    if raw is None:
                         return
-                    if length < 0:
-                        self._json(400, {"error": "Invalid Content-Length"})
-                        return
-                    if length > MAX_VIZ_BODY_BYTES:
-                        self._json(413, {"error": "Request body exceeds 1 MiB limit"})
+                    if self._reject_unsafe_write(raw, require_json=not path.startswith("/v1/sandboxes/")):
                         return
                     try:
-                        raw = self.rfile.read(length) if length > 0 else b""
                         body = json.loads(raw.decode("utf-8")) if raw else {}
                     except Exception:
                         self._json(400, {"error": "Malformed JSON body"})
@@ -792,6 +938,9 @@ class AutoOrgVisualizerServer:
             def do_DELETE(self) -> None:
                 try:
                     path = self.path.split("?", 1)[0]
+                    raw = self._read_body()
+                    if raw is None or self._reject_unsafe_write(raw, require_json=False):
+                        return
                     if path.startswith("/v1/sandboxes/"):
                         self._handle_sandbox_delete(path)
                         return
@@ -1012,7 +1161,7 @@ def main(engine_factory: Any = None) -> None:
         from autoorg.engine import AutoOrgLangGraphEngine
         engine_factory = AutoOrgLangGraphEngine.from_files
     engine = engine_factory(args.bundle, args.bindings)
-    with AutoOrgVisualizerServer(engine, port=args.port) as viz:
+    with AutoOrgVisualizerServer(engine, port=args.port, allow_anonymous_loopback=True) as viz:
         print(f"auto-org visualizer listening on {viz.base_url} (Ctrl+C to stop)")
         try:
             while True:

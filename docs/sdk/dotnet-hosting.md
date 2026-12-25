@@ -225,15 +225,22 @@ var vizApp = AutoOrgVisualizerHost.BuildApp(new VisualizerOptions(
     FoundryConfig: config,
     RoleTaskBroker: roleTaskBroker,
     PresetScenarios: [],
-    Port: 5179));
+    Port: 5179,
+    AllowAnonymousLoopback: true)); // local development only; see Access control
 
 await vizApp.StartAsync();
 // Open http://127.0.0.1:5179/mission
 ```
 
+#### Access control
+
+Every visualizer, Mission Control, SSE and sandbox route is authorized. `AuthorizeRead` gates reads, `AuthorizeWrite` gates `POST`s (dispatch, role-task responses, mode, memory curation), and `AuthorizeAdmin` gates sandbox snapshot, revoke and destroy (falling back to `AuthorizeWrite`). When a callback is omitted, the route is denied with `401`.
+
+For local development, `AllowAnonymousLoopback: true` (which `aorg viz` sets) lets anonymous *direct loopback* requests through: the peer address is loopback, the `Host` header is `localhost`, `127.0.0.1` or `[::1]` (blocking DNS rebinding), and no `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` header is present. Cross-site browser writes are always rejected. A local TCP port forward (for example `kubectl port-forward` or `ssh -L`) or a reverse proxy that strips forwarding headers is indistinguishable from direct access, so anyone who can reach that forward is treated as local. Never enable `AllowAnonymousLoopback` behind such a forward; supply the callbacks (plus TLS) before exposing the visualizer beyond the local machine.
+
 ### Mounting onto an existing ASP.NET Core app
 
-To serve Mission Control on your existing `WebApplication` instead of a second port, call `AutoOrgVisualizerHost.MapVisualizerEndpoints` and `MissionHost.Map` (passing `AuthorizeRead` and `AuthorizeWrite` when exposed beyond loopback):
+To serve Mission Control on your existing `WebApplication` instead of a second port, call `AutoOrgVisualizerHost.MapVisualizerEndpoints` and `MissionHost.Map`. Pass `AuthorizeRead` and `AuthorizeWrite` when exposed beyond loopback; without them, every route is denied (see [Access control](#access-control)):
 
 ```csharp
 AutoOrgVisualizerHost.MapVisualizerEndpoints(app, vizOptions, uiPath: "/ui");

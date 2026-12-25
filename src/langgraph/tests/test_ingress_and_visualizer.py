@@ -193,7 +193,7 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
                     "reason": "nope", "signatureHex": wrong_sig,
                 }).encode("utf-8")
                 try:
-                    urlopen(Request(f"{srv.base_url}/role-tasks/{task_id}/respond", data=wrong_body, method="POST"), timeout=5)
+                    urlopen(Request(f"{srv.base_url}/role-tasks/{task_id}/respond", data=wrong_body, method="POST", headers={"Content-Type": "application/json"}), timeout=5)
                     assert False, f"Expected 403 for {bad_principal}"
                 except HTTPError as e:
                     assert e.code == 403
@@ -207,7 +207,7 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
                 "reason": "Signed OK", "signatureHex": ok_sig,
             }).encode("utf-8")
             try:
-                urlopen(Request(f"{srv.base_url}/role-tasks/WRONG-ID/respond", data=ok_body, method="POST"), timeout=5)
+                urlopen(Request(f"{srv.base_url}/role-tasks/WRONG-ID/respond", data=ok_body, method="POST", headers={"Content-Type": "application/json"}), timeout=5)
                 assert False, "Expected 400 on path mismatch"
             except HTTPError as e:
                 assert e.code == 400
@@ -220,13 +220,13 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
                 "reason": "Tampered", "signatureHex": ok_sig,
             }).encode("utf-8")
             try:
-                urlopen(Request(f"{srv.base_url}/role-tasks/{task_id}/respond", data=tampered_body, method="POST"), timeout=5)
+                urlopen(Request(f"{srv.base_url}/role-tasks/{task_id}/respond", data=tampered_body, method="POST", headers={"Content-Type": "application/json"}), timeout=5)
                 assert False, "Expected 403 when response payload does not match responseSha256"
             except HTTPError as e:
                 assert e.code == 403
 
             # 4. Valid signed Manager response resumes interrupt() -> payout + HMAC-signed egress!
-            with urlopen(Request(f"{srv.base_url}/role-tasks/{task_id}/respond", data=ok_body, method="POST"), timeout=5) as resp:
+            with urlopen(Request(f"{srv.base_url}/role-tasks/{task_id}/respond", data=ok_body, method="POST", headers={"Content-Type": "application/json"}), timeout=5) as resp:
                 assert resp.status == 200
 
             assert paid == [250]
@@ -236,7 +236,7 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
 
             # 5. Replaying a consumed signature is refused
             try:
-                urlopen(Request(f"{srv.base_url}/role-tasks/{task_id}/respond", data=ok_body, method="POST"), timeout=5)
+                urlopen(Request(f"{srv.base_url}/role-tasks/{task_id}/respond", data=ok_body, method="POST", headers={"Content-Type": "application/json"}), timeout=5)
                 assert False, "Expected 404 or 409 for a reused signature"
             except HTTPError as e:
                 assert e.code in (404, 409)
@@ -252,7 +252,7 @@ def test_python_webhook_ingress_hmac_egress_and_signed_approvals(tmp_path: Path)
                                               "alice@mgr.test", resp_sha, exp),
             }).encode("utf-8")
             try:
-                urlopen(Request(f"{srv.base_url}/role-tasks/gate-lost/respond", data=v2_body, method="POST"), timeout=5)
+                urlopen(Request(f"{srv.base_url}/role-tasks/gate-lost/respond", data=v2_body, method="POST", headers={"Content-Type": "application/json"}), timeout=5)
                 assert False, "Expected 409 for a lost task"
             except HTTPError as e:
                 assert e.code == 409
@@ -323,7 +323,7 @@ def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path
         tools={"PayoutApi": lambda op, ctx, a: (paid.append(int(a["amount_usd"])), "ok")[1]},
     )
 
-    with AutoOrgVisualizerServer(engine, port=0) as viz:
+    with AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as viz:
         # 1. Shared HTML UI served at /
         with urlopen(f"{viz.base_url}/", timeout=5) as r:
             html = r.read().decode("utf-8")
@@ -365,7 +365,7 @@ def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path
             spoof = json.dumps({"correlationId": "VIZ-X", "externalSender": sender, "targetActor": "OrderActor",
                                 "msgType": msg, "payload": {"order_id": "VIZ-X"}}).encode("utf-8")
             try:
-                urlopen(Request(f"{viz.base_url}/api/dispatch", data=spoof, method="POST"), timeout=5)
+                urlopen(Request(f"{viz.base_url}/api/dispatch", data=spoof, method="POST", headers={"Content-Type": "application/json"}), timeout=5)
                 assert False, f"Expected 403 for {sender}/{msg}"
             except HTTPError as e:
                 assert e.code == 403
@@ -378,7 +378,7 @@ def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path
             "msgType": "SubmitOrder",
             "payload": {"order_id": "VIZ-300", "amount_usd": 300},
         }).encode("utf-8")
-        with urlopen(Request(f"{viz.base_url}/api/dispatch", data=disp_body, method="POST"), timeout=5) as r:
+        with urlopen(Request(f"{viz.base_url}/api/dispatch", data=disp_body, method="POST", headers={"Content-Type": "application/json"}), timeout=5) as r:
             assert r.status == 202
             # The inbox is on by default, so the UI's dispatch is admitted like server ingress and gets a receipt.
             dispatched = json.loads(r.read())
@@ -395,7 +395,7 @@ def test_python_langgraph_visualizer_sse_and_interactive_approval(tmp_path: Path
 
         # 5. Click Approve via `/api/role-tasks/{req_id}/respond` -> resumes LangGraph interrupt()!
         res_body = json.dumps({"response": {"approved": True}, "principal": "mgr@viz.test", "reason": "Looks good"}).encode("utf-8")
-        with urlopen(Request(f"{viz.base_url}/api/role-tasks/{req_id}/respond", data=res_body, method="POST"), timeout=5) as r:
+        with urlopen(Request(f"{viz.base_url}/api/role-tasks/{req_id}/respond", data=res_body, method="POST", headers={"Content-Type": "application/json"}), timeout=5) as r:
             assert r.status == 200
 
         for _ in range(60):
@@ -417,13 +417,13 @@ def test_visualizer_refuses_an_undeclared_target_with_404_and_completes_the_run(
     toml_path = tmp_path / "aorg.toml"
     toml_path.write_text('[actors]\nbackend = "in_memory"\n', encoding="utf-8")
     engine = AutoOrgLangGraphEngine(_make_cloud_bundle(), toml_path, tools={"PayoutApi": lambda op, ctx, a: "ok"})
-    with AutoOrgVisualizerServer(engine, port=0) as viz:
+    with AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as viz:
         events: list[tuple[str, dict]] = []
         viz.broadcast = lambda event_type, payload: events.append((event_type, payload))
         body = json.dumps({"correlationId": "VIZ-404", "externalSender": "Client", "targetActor": "NoSuchActor",
                            "msgType": "SubmitOrder", "payload": {"order_id": "VIZ-404"}}).encode("utf-8")
         try:
-            urlopen(Request(f"{viz.base_url}/api/dispatch", data=body, method="POST"), timeout=5)
+            urlopen(Request(f"{viz.base_url}/api/dispatch", data=body, method="POST", headers={"Content-Type": "application/json"}), timeout=5)
             assert False, "Expected 404 for an undeclared target"
         except HTTPError as e:
             assert e.code == 404
@@ -439,7 +439,7 @@ def test_visualizer_resolves_the_exact_gate_when_parked_gates_share_actor_role_a
     from test_persistence_delivery import _approval_bundle, _config
 
     engine = AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path))
-    with AutoOrgVisualizerServer(engine, port=0) as viz:
+    with AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as viz:
         for key in ("key", "other"):
             viz._handle_result("corr", engine.submit_external(
                 "corr", "Client", "OrderActor", "PayOrder", {"order_id": key, "amount_usd": 7}, envelope_id=key))
@@ -448,7 +448,7 @@ def test_visualizer_resolves_the_exact_gate_when_parked_gates_share_actor_role_a
         assert len(pending) == 2 and len({(p["actorName"], p["roleName"], p["boundHash"]) for p in pending}) == 1
         chosen = next(p for p in pending if by_gate[p["gateTaskId"]] == "other")
         body = json.dumps({"response": {"approved": True}}).encode("utf-8")
-        with urlopen(Request(f"{viz.base_url}/api/role-tasks/{chosen['taskId']}/respond", data=body, method="POST"), timeout=5) as r:
+        with urlopen(Request(f"{viz.base_url}/api/role-tasks/{chosen['taskId']}/respond", data=body, method="POST", headers={"Content-Type": "application/json"}), timeout=5) as r:
             assert r.status == 200
         for _ in range(100):
             if engine.actor_store.load_one("OrderActor", "other").state.fields.get("paid"):

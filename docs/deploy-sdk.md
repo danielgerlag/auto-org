@@ -78,9 +78,9 @@ Do not scale past 1 replica against `json_dir`, Azure Table Storage, or Cosmos D
 Custom SDK apps can serve the same Mission Control SPA (`/mission`) as `aorg-server`:
 
 - **.NET (MAF):** Reference `AutoOrg.Visualizer` and use `AutoOrgVisualizerHost.BuildApp` or `MapVisualizerEndpoints` + `MissionHost.Map` ([.NET SDK Mission Control setup](/sdk/dotnet-hosting#_3-attach-mission-control-ui)).
-- **Python (LangGraph):** Start `AutoOrgVisualizerServer(engine, host="127.0.0.1", port=5179)` ([Python SDK Mission Control setup](/sdk/python-hosting#_4-attach-mission-control-ui)).
+- **Python (LangGraph):** Start `AutoOrgVisualizerServer(engine, host="127.0.0.1", port=5179, allow_anonymous_loopback=True)` for local use, or pass `authorize_read`/`authorize_write` ([Python SDK Mission Control setup](/sdk/python-hosting#_4-attach-mission-control-ui)).
 
-Bind standalone visualizer listeners to loopback (`127.0.0.1`), or place `/mission` and `/api/*` behind HTTPS and administrator authentication (`AuthorizeRead` / `AuthorizeWrite` in .NET or an authenticating reverse proxy).
+Bind standalone visualizer listeners to loopback (`127.0.0.1`), or place `/mission` and `/api/*` behind HTTPS and administrator authentication (`AuthorizeRead` / `AuthorizeWrite` in .NET, `authorize_read` / `authorize_write` in Python). Without callbacks, both visualizers deny every request unless anonymous loopback access is explicitly enabled for local development.
 
 ## Related Docs
 

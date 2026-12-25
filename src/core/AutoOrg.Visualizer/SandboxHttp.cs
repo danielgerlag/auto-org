@@ -169,37 +169,41 @@ public static class SandboxHttp
         Func<HttpContext, bool>? authorizeAdmin)
     {
         var basePath = prefix.TrimEnd('/');
+        var canRead = VisualizerAccess.OrDeny(authorizeRead);
+        var adminPolicy = VisualizerAccess.OrDeny(authorizeAdmin);
+        // Sandbox mutations accept bodyless clients, so they are guarded by origin rather than content type.
+        bool canAdmin(HttpContext ctx) => !VisualizerAccess.IsCrossOriginBrowserRequest(ctx.Request) && adminPolicy(ctx);
 
         app.MapGet($"{basePath}/sandboxes", (HttpContext ctx, CancellationToken ct) =>
-            authorizeRead is not null && !authorizeRead(ctx) ? Task.FromResult(Unauthorized()) : HandleListAsync(getManager(), ctx, ct));
+            !canRead(ctx) ? Task.FromResult(Unauthorized()) : HandleListAsync(getManager(), ctx, ct));
 
         // Query-parameterized lease routes (supports composite threadKeys containing '/' or '\\' safely behind any proxy)
         app.MapGet($"{basePath}/sandboxes/lease", (HttpContext ctx, CancellationToken ct) =>
-            authorizeRead is not null && !authorizeRead(ctx) ? Task.FromResult(Unauthorized()) : HandleDetailAsync(getManager(), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ct));
+            !canRead(ctx) ? Task.FromResult(Unauthorized()) : HandleDetailAsync(getManager(), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ct));
         app.MapGet($"{basePath}/sandboxes/lease/files", (HttpContext ctx, CancellationToken ct) =>
-            authorizeRead is not null && !authorizeRead(ctx) ? Task.FromResult(Unauthorized()) : HandleFilesAsync(getManager(), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ctx, ct));
+            !canRead(ctx) ? Task.FromResult(Unauthorized()) : HandleFilesAsync(getManager(), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ctx, ct));
         app.MapGet($"{basePath}/sandboxes/lease/events", (HttpContext ctx) =>
-            authorizeRead is not null && !authorizeRead(ctx) ? Unauthorized() : HandleEvents(getManager(), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ctx));
+            !canRead(ctx) ? Unauthorized() : HandleEvents(getManager(), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ctx));
         app.MapPost($"{basePath}/sandboxes/lease/snapshot", (HttpContext ctx, CancellationToken ct) =>
-            authorizeAdmin is not null && !authorizeAdmin(ctx) ? Task.FromResult(Unauthorized()) : HandleSnapshotAsync(getManager(), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ct));
+            !canAdmin(ctx) ? Task.FromResult(Unauthorized()) : HandleSnapshotAsync(getManager(), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ct));
         app.MapPost($"{basePath}/sandboxes/lease/revoke-identity", (HttpContext ctx) =>
-            authorizeAdmin is not null && !authorizeAdmin(ctx) ? Unauthorized() : HandleRevoke(getManager(), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString()));
+            !canAdmin(ctx) ? Unauthorized() : HandleRevoke(getManager(), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString()));
         app.MapDelete($"{basePath}/sandboxes/lease", (HttpContext ctx, CancellationToken ct) =>
-            authorizeAdmin is not null && !authorizeAdmin(ctx) ? Task.FromResult(Unauthorized()) : HandleDestroyAsync(getManager(), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ctx, ct));
+            !canAdmin(ctx) ? Task.FromResult(Unauthorized()) : HandleDestroyAsync(getManager(), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ctx, ct));
 
         // RESTful path-segment routes
         app.MapGet($"{basePath}/sandboxes/{{agent}}/{{threadKey}}", (string agent, string threadKey, HttpContext ctx, CancellationToken ct) =>
-            authorizeRead is not null && !authorizeRead(ctx) ? Task.FromResult(Unauthorized()) : HandleDetailAsync(getManager(), agent, threadKey, ct));
+            !canRead(ctx) ? Task.FromResult(Unauthorized()) : HandleDetailAsync(getManager(), agent, threadKey, ct));
         app.MapGet($"{basePath}/sandboxes/{{agent}}/{{threadKey}}/files", (string agent, string threadKey, HttpContext ctx, CancellationToken ct) =>
-            authorizeRead is not null && !authorizeRead(ctx) ? Task.FromResult(Unauthorized()) : HandleFilesAsync(getManager(), agent, threadKey, ctx, ct));
+            !canRead(ctx) ? Task.FromResult(Unauthorized()) : HandleFilesAsync(getManager(), agent, threadKey, ctx, ct));
         app.MapGet($"{basePath}/sandboxes/{{agent}}/{{threadKey}}/events", (string agent, string threadKey, HttpContext ctx) =>
-            authorizeRead is not null && !authorizeRead(ctx) ? Unauthorized() : HandleEvents(getManager(), agent, threadKey, ctx));
+            !canRead(ctx) ? Unauthorized() : HandleEvents(getManager(), agent, threadKey, ctx));
         app.MapPost($"{basePath}/sandboxes/{{agent}}/{{threadKey}}/snapshot", (string agent, string threadKey, HttpContext ctx, CancellationToken ct) =>
-            authorizeAdmin is not null && !authorizeAdmin(ctx) ? Task.FromResult(Unauthorized()) : HandleSnapshotAsync(getManager(), agent, threadKey, ct));
+            !canAdmin(ctx) ? Task.FromResult(Unauthorized()) : HandleSnapshotAsync(getManager(), agent, threadKey, ct));
         app.MapPost($"{basePath}/sandboxes/{{agent}}/{{threadKey}}/revoke-identity", (string agent, string threadKey, HttpContext ctx) =>
-            authorizeAdmin is not null && !authorizeAdmin(ctx) ? Unauthorized() : HandleRevoke(getManager(), agent, threadKey));
+            !canAdmin(ctx) ? Unauthorized() : HandleRevoke(getManager(), agent, threadKey));
         app.MapDelete($"{basePath}/sandboxes/{{agent}}/{{threadKey}}", (string agent, string threadKey, HttpContext ctx, CancellationToken ct) =>
-            authorizeAdmin is not null && !authorizeAdmin(ctx) ? Task.FromResult(Unauthorized()) : HandleDestroyAsync(getManager(), agent, threadKey, ctx, ct));
+            !canAdmin(ctx) ? Task.FromResult(Unauthorized()) : HandleDestroyAsync(getManager(), agent, threadKey, ctx, ct));
     }
 
     public static void MapPerOrg(
@@ -208,36 +212,40 @@ public static class SandboxHttp
         Func<HttpContext, bool>? authorizeRead,
         Func<HttpContext, bool>? authorizeAdmin)
     {
+        var canRead = VisualizerAccess.OrDeny(authorizeRead);
+        var adminPolicy = VisualizerAccess.OrDeny(authorizeAdmin);
+        // Sandbox mutations accept bodyless clients, so they are guarded by origin rather than content type.
+        bool canAdmin(HttpContext ctx) => !VisualizerAccess.IsCrossOriginBrowserRequest(ctx.Request) && adminPolicy(ctx);
         app.MapGet("/v1/orgs/{orgId}/sandboxes", async (string orgId, HttpContext ctx, CancellationToken ct) =>
-            authorizeRead is not null && !authorizeRead(ctx) ? Unauthorized() : await HandleListAsync(await resolveManager(orgId, ct).ConfigureAwait(false), ctx, ct).ConfigureAwait(false));
+            !canRead(ctx) ? Unauthorized() : await HandleListAsync(await resolveManager(orgId, ct).ConfigureAwait(false), ctx, ct).ConfigureAwait(false));
 
         // Query-parameterized lease routes
         app.MapGet("/v1/orgs/{orgId}/sandboxes/lease", async (string orgId, HttpContext ctx, CancellationToken ct) =>
-            authorizeRead is not null && !authorizeRead(ctx) ? Unauthorized() : await HandleDetailAsync(await resolveManager(orgId, ct).ConfigureAwait(false), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ct).ConfigureAwait(false));
+            !canRead(ctx) ? Unauthorized() : await HandleDetailAsync(await resolveManager(orgId, ct).ConfigureAwait(false), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ct).ConfigureAwait(false));
         app.MapGet("/v1/orgs/{orgId}/sandboxes/lease/files", async (string orgId, HttpContext ctx, CancellationToken ct) =>
-            authorizeRead is not null && !authorizeRead(ctx) ? Unauthorized() : await HandleFilesAsync(await resolveManager(orgId, ct).ConfigureAwait(false), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ctx, ct).ConfigureAwait(false));
+            !canRead(ctx) ? Unauthorized() : await HandleFilesAsync(await resolveManager(orgId, ct).ConfigureAwait(false), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ctx, ct).ConfigureAwait(false));
         app.MapGet("/v1/orgs/{orgId}/sandboxes/lease/events", async (string orgId, HttpContext ctx, CancellationToken ct) =>
-            authorizeRead is not null && !authorizeRead(ctx) ? Unauthorized() : HandleEvents(await resolveManager(orgId, ct).ConfigureAwait(false), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ctx));
+            !canRead(ctx) ? Unauthorized() : HandleEvents(await resolveManager(orgId, ct).ConfigureAwait(false), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ctx));
         app.MapPost("/v1/orgs/{orgId}/sandboxes/lease/snapshot", async (string orgId, HttpContext ctx, CancellationToken ct) =>
-            authorizeAdmin is not null && !authorizeAdmin(ctx) ? Unauthorized() : await HandleSnapshotAsync(await resolveManager(orgId, ct).ConfigureAwait(false), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ct).ConfigureAwait(false));
+            !canAdmin(ctx) ? Unauthorized() : await HandleSnapshotAsync(await resolveManager(orgId, ct).ConfigureAwait(false), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ct).ConfigureAwait(false));
         app.MapPost("/v1/orgs/{orgId}/sandboxes/lease/revoke-identity", async (string orgId, HttpContext ctx, CancellationToken ct) =>
-            authorizeAdmin is not null && !authorizeAdmin(ctx) ? Unauthorized() : HandleRevoke(await resolveManager(orgId, ct).ConfigureAwait(false), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString()));
+            !canAdmin(ctx) ? Unauthorized() : HandleRevoke(await resolveManager(orgId, ct).ConfigureAwait(false), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString()));
         app.MapDelete("/v1/orgs/{orgId}/sandboxes/lease", async (string orgId, HttpContext ctx, CancellationToken ct) =>
-            authorizeAdmin is not null && !authorizeAdmin(ctx) ? Unauthorized() : await HandleDestroyAsync(await resolveManager(orgId, ct).ConfigureAwait(false), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ctx, ct).ConfigureAwait(false));
+            !canAdmin(ctx) ? Unauthorized() : await HandleDestroyAsync(await resolveManager(orgId, ct).ConfigureAwait(false), ctx.Request.Query["agent"].ToString(), ctx.Request.Query["thread"].ToString(), ctx, ct).ConfigureAwait(false));
 
         // RESTful path-segment routes
         app.MapGet("/v1/orgs/{orgId}/sandboxes/{agent}/{threadKey}", async (string orgId, string agent, string threadKey, HttpContext ctx, CancellationToken ct) =>
-            authorizeRead is not null && !authorizeRead(ctx) ? Unauthorized() : await HandleDetailAsync(await resolveManager(orgId, ct).ConfigureAwait(false), agent, threadKey, ct).ConfigureAwait(false));
+            !canRead(ctx) ? Unauthorized() : await HandleDetailAsync(await resolveManager(orgId, ct).ConfigureAwait(false), agent, threadKey, ct).ConfigureAwait(false));
         app.MapGet("/v1/orgs/{orgId}/sandboxes/{agent}/{threadKey}/files", async (string orgId, string agent, string threadKey, HttpContext ctx, CancellationToken ct) =>
-            authorizeRead is not null && !authorizeRead(ctx) ? Unauthorized() : await HandleFilesAsync(await resolveManager(orgId, ct).ConfigureAwait(false), agent, threadKey, ctx, ct).ConfigureAwait(false));
+            !canRead(ctx) ? Unauthorized() : await HandleFilesAsync(await resolveManager(orgId, ct).ConfigureAwait(false), agent, threadKey, ctx, ct).ConfigureAwait(false));
         app.MapGet("/v1/orgs/{orgId}/sandboxes/{agent}/{threadKey}/events", async (string orgId, string agent, string threadKey, HttpContext ctx, CancellationToken ct) =>
-            authorizeRead is not null && !authorizeRead(ctx) ? Unauthorized() : HandleEvents(await resolveManager(orgId, ct).ConfigureAwait(false), agent, threadKey, ctx));
+            !canRead(ctx) ? Unauthorized() : HandleEvents(await resolveManager(orgId, ct).ConfigureAwait(false), agent, threadKey, ctx));
         app.MapPost("/v1/orgs/{orgId}/sandboxes/{agent}/{threadKey}/snapshot", async (string orgId, string agent, string threadKey, HttpContext ctx, CancellationToken ct) =>
-            authorizeAdmin is not null && !authorizeAdmin(ctx) ? Unauthorized() : await HandleSnapshotAsync(await resolveManager(orgId, ct).ConfigureAwait(false), agent, threadKey, ct).ConfigureAwait(false));
+            !canAdmin(ctx) ? Unauthorized() : await HandleSnapshotAsync(await resolveManager(orgId, ct).ConfigureAwait(false), agent, threadKey, ct).ConfigureAwait(false));
         app.MapPost("/v1/orgs/{orgId}/sandboxes/{agent}/{threadKey}/revoke-identity", async (string orgId, string agent, string threadKey, HttpContext ctx, CancellationToken ct) =>
-            authorizeAdmin is not null && !authorizeAdmin(ctx) ? Unauthorized() : HandleRevoke(await resolveManager(orgId, ct).ConfigureAwait(false), agent, threadKey));
+            !canAdmin(ctx) ? Unauthorized() : HandleRevoke(await resolveManager(orgId, ct).ConfigureAwait(false), agent, threadKey));
         app.MapDelete("/v1/orgs/{orgId}/sandboxes/{agent}/{threadKey}", async (string orgId, string agent, string threadKey, HttpContext ctx, CancellationToken ct) =>
-            authorizeAdmin is not null && !authorizeAdmin(ctx) ? Unauthorized() : await HandleDestroyAsync(await resolveManager(orgId, ct).ConfigureAwait(false), agent, threadKey, ctx, ct).ConfigureAwait(false));
+            !canAdmin(ctx) ? Unauthorized() : await HandleDestroyAsync(await resolveManager(orgId, ct).ConfigureAwait(false), agent, threadKey, ctx, ct).ConfigureAwait(false));
     }
 
     public static object RedactProfile(SandboxProfileEntry p) => new

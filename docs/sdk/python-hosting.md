@@ -137,7 +137,8 @@ server.start()
 from autoorg import AutoOrgVisualizerServer
 
 # Start Mission Control on a background thread alongside your app (for example, FastAPI/Uvicorn)
-viz = AutoOrgVisualizerServer(engine, host="127.0.0.1", port=5179)
+# allow_anonymous_loopback=True is for local development only; see access control below.
+viz = AutoOrgVisualizerServer(engine, host="127.0.0.1", port=5179, allow_anonymous_loopback=True)
 viz.start()
 # Open http://127.0.0.1:5179/mission
 
@@ -145,12 +146,14 @@ viz.start()
 viz.stop()
 ```
 
-You can also use it as a context manager (`with AutoOrgVisualizerServer(engine, port=5179) as viz: ...`) or launch it directly from a compiled bundle on the command line:
+You can also use it as a context manager (`with AutoOrgVisualizerServer(engine, port=5179, allow_anonymous_loopback=True) as viz: ...`) or launch it directly from a compiled bundle on the command line:
 
 ```sh
 python -m autoorg.visualizer dist/org.orgir.json \
   --bindings bindings/aorg.dev.toml \
   --port 5179
 ```
+
+Every route is authorized. `authorize_read(handler)` gates `GET` routes (UI, Mission Control, bootstrap, SSE, sandboxes) and `authorize_write(handler, raw_body)` gates `POST` and `DELETE` routes. When a callback is omitted, the route is denied with `401`. `allow_anonymous_loopback=True` (which `python -m autoorg.visualizer` sets) opts in to anonymous *direct loopback* access for local development: the peer address is loopback, the `Host` header is `localhost`, `127.0.0.1` or `[::1]`, and no `Forwarded`, `X-Forwarded-For`, `X-Forwarded-Host` or `X-Real-IP` header is present. Writes must be `application/json` (sandbox routes excepted) and cross-site browser writes are always rejected. A local TCP port forward or a reverse proxy that strips forwarding headers is indistinguishable from direct access, so do not enable it behind one. This matches the .NET visualizer.
 
 To aggregate multiple Python SDK apps, .NET SDK apps, or `aorg-server` hosts in a single read-only Fleet view, run `aorg ui --connect http://127.0.0.1:5179 --connect http://127.0.0.1:8080`.
