@@ -24,6 +24,7 @@ jobs:
       snippets: ${{ steps.scope.outputs.snippets }}
       binaries: ${{ steps.scope.outputs.binaries }}
       tlaps: ${{ steps.scope.outputs.tlaps }}
+      desktop: ${{ steps.scope.outputs.desktop }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -464,6 +465,66 @@ jobs:
       - name: Check the verifier's proof rules with tlapm
         run: bash scripts/check_tla_proofs.sh
 
+  desktop-apps:
+    needs: changes
+    if: needs.changes.outputs.desktop == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-net10-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/NuGet.Config', '**/nuget.config', 'global.json') }}
+          restore-keys: ${{ runner.os }}-nuget-net10-
+      - name: Build aorg-server and aorg
+        run: |
+          dotnet build src/maf/AutoOrg.Server --nologo -v:q
+          dotnet build src/core/AutoOrg.Cli --nologo -v:q
+      - name: Install test tools
+        run: |
+          (cd tests/desktop && npm ci --no-audit --no-fund)
+          (cd tools/map-app && npm ci --no-audit --no-fund)
+          cd tests/desktop && npx playwright install --with-deps chromium-headless-shell
+      - name: Check and test the map app
+        run: |
+          cd tools/map-app
+          npm run check
+          npm test
+      - name: Build, run and approve organizations as an AI app and its user
+        run: cd tests/desktop && npm test
+      - name: Prove the acceptance tests notice a missing safeguard
+        if: runner.os == 'Linux'
+        run: python scripts/check_desktop_safeguards.py
+      - name: Verify and run the starter templates
+        run: |
+          EXE=""; if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
+          export AORG_COMMAND="$PWD/src/core/AutoOrg.Cli/bin/Debug/net10.0/aorg$EXE"
+          export AORG_SERVER_COMMAND="$PWD/src/maf/AutoOrg.Server/bin/Debug/net10.0/aorg-server$EXE"
+          python scripts/verify_templates.py
+          python -m unittest scripts/test_verify_templates.py
+      - name: Build and check the client packages
+        run: |
+          EXE=""; if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
+          python -m unittest scripts/test_build_agent_packages.py
+          python scripts/build_agent_packages.py --check --server "src/maf/AutoOrg.Server/bin/Debug/net10.0/aorg-server$EXE"
+
   ci:
     name: CI required
     if: always()
@@ -480,6 +541,7 @@ jobs:
       - documentation-snippets
       - build-binaries
       - tlaps-proofs
+      - desktop-apps
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

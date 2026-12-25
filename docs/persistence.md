@@ -357,6 +357,7 @@ The local `json_kv`, `artifact_dir`, and `foundry_embeddings` formats share atom
 | Deployment shape | Recommended setup |
 | :--- | :--- |
 | Local dev, CI tests, `aorg viz` | Default `in_memory` actors (or `json_dir`), `json_dir` threads, local `json_kv` / `jsonl_hash_log` memories |
+| [AI apps on one computer](/ai-apps) (`aorg-server mcp`) | Managed for you: `json_dir` actors, threads, inbox and approvals, plus flight history |
 | Single container / App Service (`.NET` MAF) | `[actors] backend = "json_dir"` on mounted volume, or a companion cloud adapter, plus `RecoverPendingOutboxesAsync()` on boot |
 | Single container / FastAPI (`Python` LangGraph) | `[actors] backend = "sqlite"` + LangGraph `SqliteSaver` or `PostgresSaver` checkpointer + `recover_pending_outboxes()` on boot |
 | Multi-node `.NET` or `Python` Rendezvous cluster (AKS) | `[actors] backend = "postgres"` + `OrgClusterRouter` over Kubernetes Headless DNS + 2s background stale-outbox reaper |

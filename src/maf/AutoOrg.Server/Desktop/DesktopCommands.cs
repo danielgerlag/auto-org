@@ -33,7 +33,12 @@ internal static class DesktopCommands
                     return await OpenAsync(home);
                 case ["owner", "reset", .. var flags]:
                     return await ResetOwnerAsync(home, flags is ["--yes"]);
-                case ["mcp" or "open" or "owner", ..]:
+                case ["mcp" or "open" or "owner", .. var other]:
+                    if (other is ["--help" or "-h"])
+                    {
+                        Console.WriteLine(Usage);
+                        return 0;
+                    }
                     Console.Error.WriteLine(Usage);
                     return 1;
                 default:

@@ -4,7 +4,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { start } from '../../tools/map-app/test/harness.mjs';
-import { connect, fixture, machine, root } from './harness.mjs';
+import { connect, fixture, machine, root, until } from './harness.mjs';
 
 const org = 'expenses';
 let host, on, ai;
@@ -40,7 +40,7 @@ test('P1-15 and P1-16 a parked approval appears on the live map without a networ
   await send('C1');
   await app.getByText('1 approval waiting').waitFor({ timeout: 3000 });
   await app.getByRole('button', { name: 'Open to approve' }).click();
-  const [link] = (await log()).links;
+  const link = await until('the link', async () => (await log()).links[0]);
   assert.match(link, /^http:\/\/localhost:\d+\/owner\/open\?ticket=.+approvals$/);
   assert.equal((await fetch(link.replace('localhost', '127.0.0.1'), { redirect: 'manual', headers: { Host: new URL(link).host } })).status, 302);
   assert.deepEqual(appRequests(), []);

@@ -392,6 +392,7 @@ public sealed record AutoOrgServerOptions
           aorg-server --bundle <file.orgir.json> [--bindings <aorg.toml>] [options]
           aorg-server --mode api [--bindings <server.toml>] [--registry-dir <dir> | --registry-postgres <conn>] [options]
           aorg-server upgrade [--check] [--version <tag>] [--prerelease | --stable]
+          aorg-server mcp                  Tools for AI apps on this computer (see `aorg-server mcp --help`)
 
         Options:
           -V, --version                         Print version and exit
