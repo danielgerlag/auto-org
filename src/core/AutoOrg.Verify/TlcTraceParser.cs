@@ -297,13 +297,27 @@ public static partial class TlcTraceParser
         // Generated names never equal a declared payload field, so mapping them first is unambiguous.
         if (mangled is not null && mangled.TryGetValue(name, out var id))
             name = id;
+        // SafeId is injective, so its match wins over a declared name that merely looks like another's encoding.
+        foreach (var d in list)
+            if (TlaEmitter.SafeId(d) == name) return d;
         if (list.Contains(name, StringComparer.Ordinal)) return name;
         foreach (var d in list)
-            if (TlaEmitter.SafeId(d) == name || name == "u_" + d) return d;
+            if (name == "u_" + d) return d;
         return name;
     }
 
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<OrgSpec, IReadOnlyDictionary<string, string>> MangledNames = new();
+
+    /// <summary>The payload fields of a role-task response or timeout message, which have no `msg` declaration.</summary>
+    private static List<string>? RoleTaskPayloadFields(OrgSpec spec, string type, string? dst)
+    {
+        var key = spec.Actors.FirstOrDefault(a => a.Name == dst)?.KeyBy?.Name ?? "task_id";
+        if (spec.RoleTaskDecls.FirstOrDefault(t => t.Name == type) is { } task)
+            return [key, "role", "principal", "hash", .. task.ResponseFields.Select(f => f.Name)];
+        if (spec.RoleTaskDecls.Any(t => OrgStepKernel.RoleTaskTimeoutMsgType(t.Name) == type))
+            return [key, "role", "task", "hash"];
+        return null;
+    }
 
     private static TraceState ToTraceState(RawState raw, OrgSpec? spec)
     {
@@ -380,7 +394,8 @@ public static partial class TlcTraceParser
     private static MailboxEntry ToMessage(TlaValue m, OrgSpec? spec)
     {
         var type = m.Field("type")?.Raw() ?? "?";
-        var declared = spec?.Messages.FirstOrDefault(d => d.Name == type)?.Fields.Select(f => f.Name).ToList();
+        var declared = spec?.Messages.FirstOrDefault(d => d.Name == type)?.Fields.Select(f => f.Name).ToList()
+            ?? (spec is null ? null : RoleTaskPayloadFields(spec, type, m.Field("dst")?.Raw()));
         var payload = (m.Field("payload")?.Entries() ?? [])
             .Where(p => p.Key is not ("_empty" or "_ao_turn"))
             .ToDictionary(p => Unmangle(p.Key, declared, spec is null ? null : MangledNames.GetValue(spec, TlaEmitter.MangledPayloadNames)), p => p.Value.Render(), StringComparer.Ordinal);

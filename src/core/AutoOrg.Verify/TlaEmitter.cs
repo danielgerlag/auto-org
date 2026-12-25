@@ -448,12 +448,20 @@ public static class TlaEmitter
     /// A name as the ASCII identifier characters TLA+ accepts: other ASCII characters become <c>_</c> and non-ASCII
     /// ones <c>_uXXXX_</c>, so distinct non-ASCII names stay distinct. For use inside a prefixed identifier.
     /// </summary>
+    private static readonly System.Text.RegularExpressions.Regex EscapeShaped = new("_u[0-9A-F]{4,}_", System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
     internal static string IdPart(string name)
     {
+        // Non-ASCII characters become `_uXXXX_`. So that no other name can produce the same text, a name with an
+        // escape (or a literal escape-shaped run) also escapes each `_` that precedes a `u`; plain ASCII names that
+        // contain no such run keep their spelling.
+        bool escapeUnderscores = name.Any(c => c >= 128) || EscapeShaped.IsMatch(name);
         var sb = new StringBuilder(name.Length);
-        foreach (var c in name)
+        for (int i = 0; i < name.Length; i++)
         {
-            if (char.IsAsciiLetterOrDigit(c) || c == '_') sb.Append(c);
+            var c = name[i];
+            if (c == '_' && escapeUnderscores && i + 1 < name.Length && name[i + 1] == 'u') sb.Append("_u005F_");
+            else if (char.IsAsciiLetterOrDigit(c) || c == '_') sb.Append(c);
             else if (c < 128) sb.Append('_');
             else sb.Append("_u").Append(((int)c).ToString("X4", CultureInfo.InvariantCulture)).Append('_');
         }
@@ -1429,6 +1437,11 @@ public static class TlaEmitter
                                 {
                                     if (!snowcatTyped)
                                     {
+                                        // The BFS checker pins the raw inbound value; a number in an Id slot would mix types in TLC.
+                                        if (PossibleInboundMsgTypes(spec, verify, ag.Name).Select(m => (m, fd: m.Fields.FirstOrDefault(x => x.Name == f.Name)))
+                                                .FirstOrDefault(p => p.fd is not null && TypeOfDecl(p.fd.TypeName).Kind != VKind.Str) is { fd: { } badField } bad)
+                                            throw new TlaEmitException(
+                                                $"agent '{ag.Name}' pins outbound Id field '{mdecl.Name}.{f.Name}' from non-string inbound field '{bad.m.Name}.{badField.Name}' ({badField.TypeName}); TLA+ cannot represent it exactly; use the BFS checker");
                                         // Correlation-key pinning: a same-named inbound field fixes the value; otherwise it is free.
                                         quantifiers.Add($"{qv} \\in (IF \"{sid}\" \\in DOMAIN _ao_msg.payload /\\ _ao_msg.payload.{sid} \\notin {{\"\", {NullValue}}} THEN {{_ao_msg.payload.{sid}}} ELSE {{{string.Join(", ", dom)}}})");
                                         fieldExprs.Add((f.Name, qv));
@@ -3137,13 +3150,17 @@ public static class TlaEmitter
     {
         var enc = ctx.FloatEnc;
         var src = TypeOf(e, ctx);
+        // A null (optional or missing) number stays null in any slot instead of being scaled.
+        string KeepNull(string converted) => nullIsModelValue && e is IdentExpr or MemberExpr
+            ? $"(IF _ao_IsNull({RenderExpr(e, ctx)}) THEN {NullValue} ELSE {converted})"
+            : converted;
         if (target.Kind == VKind.Fix && src.IsNumeric && src.Kind != VKind.Fix)
-            return Rescale(e, src, enc.Scale, ctx);
+            return KeepNull(Rescale(e, src, enc.Scale, ctx));
         if (enc.ScaleOf(target) is long ts && enc.ScaleOf(src) is long ss && ss != ts)
         {
             if (ss > ts || target.Kind != VKind.Fix)
                 throw new TlaEmitException($"{what} stores a {src} value in a {target} slot; the TLA+ backend cannot represent it exactly. Declare the slot as Float.");
-            return Rescale(e, src, ts, ctx);
+            return KeepNull(Rescale(e, src, ts, ctx));
         }
         return RenderExpr(e, ctx);
     }
@@ -3191,6 +3208,11 @@ public static class TlaEmitter
         _ => true
     };
 
+    // A local copied from the message parameter (`let copy = q`) holds the very same payload type instance.
+    private static bool IsMsgAlias(string name, ExprRenderContext ctx) =>
+        ctx.MsgParam is { } mp && ctx.Types is { } types && types.TryGetValue(name, out var at) && types.TryGetValue(mp, out var pt)
+        && pt.IsPayload && ReferenceEquals(at, pt);
+
     private static bool MayHaveFloatRounding(Expr e, ExprRenderContext ctx) => e switch
     {
         BinaryExpr { Op: "+" or "-" } b => TypeOf(b, ctx).Kind == VKind.Fix,
@@ -3198,7 +3220,7 @@ public static class TlaEmitter
         CallExpr { FuncName: "min" or "max" or "abs" } c => c.Args.Any(a => MayHaveFloatRounding(a, ctx)),
         IdentExpr id => (ctx.DirtyLocals is not null && ctx.DirtyLocals.Contains(id.Name))
             || (ctx.DirtyFloatFields is not null && ctx.DirtyFloatFields.Contains(id.Name)),
-        MemberExpr { Target: IdentExpr mp } pm when ctx.MsgParam is not null && mp.Name == ctx.MsgParam
+        MemberExpr { Target: IdentExpr mp } pm when ctx.MsgParam is not null && (mp.Name == ctx.MsgParam || IsMsgAlias(mp.Name, ctx))
             => ctx.DirtyMsgFields is not null && ctx.DirtyMsgFields.Contains(pm.Member),
         MemberExpr m => ctx.DirtyFloatFields is not null && m.Target is IdentExpr q && q.Name == ctx.QuantifierVar && ctx.DirtyFloatFields.Contains(m.Member),
         _ => false
@@ -3212,10 +3234,9 @@ public static class TlaEmitter
 
     private static string RenderBinary(BinaryExpr b, ExprRenderContext ctx)
     {
-        // An optional (or missing) number is the model value null, which the kernel treats as equal only to null;
-        // rescaling or pair arithmetic on it would stop TLC, so test it first.
-        if (nullIsModelValue && b.Op is "==" or "!="
-            && ctx.FloatEnc.ScaleOf(TypeOf(b.Left, ctx)) is not null && ctx.FloatEnc.ScaleOf(TypeOf(b.Right, ctx)) is not null)
+        // An optional (or missing) value is the model value null, which the kernel treats as equal only to null;
+        // rescaling, pair arithmetic or string conversion on it would stop TLC or misjudge it, so test it first.
+        if (nullIsModelValue && b.Op is "==" or "!=" && NeedsNullGuard(TypeOf(b.Left, ctx), TypeOf(b.Right, ctx), ctx.FloatEnc))
         {
             var nullable = new[] { b.Left, b.Right }.Where(e => e is IdentExpr or MemberExpr).Select(e => $"_ao_IsNull({RenderExpr(e, ctx)})").ToList();
             if (nullable.Count > 0)
@@ -3227,6 +3248,11 @@ public static class TlaEmitter
         }
         return RenderBinaryCore(b, ctx);
     }
+
+    // Numeric comparisons rescale both sides; a number or boolean compared with a string is converted to a string.
+    private static bool NeedsNullGuard(VType lt, VType rt, FloatEncoding enc) =>
+        (enc.ScaleOf(lt) is not null && enc.ScaleOf(rt) is not null)
+        || ((lt.Kind == VKind.Str) != (rt.Kind == VKind.Str) && lt.Kind is VKind.Str or VKind.Int or VKind.Bool && rt.Kind is VKind.Str or VKind.Int or VKind.Bool);
 
     private static string RenderBinaryCore(BinaryExpr b, ExprRenderContext ctx)
     {
@@ -3869,16 +3895,36 @@ public static class TlaEmitter
             CallExpr c => c.Args.Any(ContainsAddSub),
             _ => false
         };
-        static bool MentionsAny(Expr e, HashSet<string> names, string? param, HashSet<string>? paramMembers) => e switch
+        static bool MentionsAny(Expr e, HashSet<string> names, HashSet<string>? param, HashSet<string>? paramMembers) => e switch
         {
             IdentExpr id => names.Contains(id.Name),
             BinaryExpr b => MentionsAny(b.Left, names, param, paramMembers) || MentionsAny(b.Right, names, param, paramMembers),
             UnaryExpr u => MentionsAny(u.Operand, names, param, paramMembers),
             CallExpr c => c.Args.Any(a => MentionsAny(a, names, param, paramMembers)),
-            MemberExpr { Target: IdentExpr t } m when t.Name == param => paramMembers is not null && paramMembers.Contains(m.Member),
+            MemberExpr { Target: IdentExpr t } m when param is not null && param.Contains(t.Name) => paramMembers is not null && paramMembers.Contains(m.Member),
             MemberExpr m => MentionsAny(m.Target, names, param, paramMembers),
             _ => false
         };
+        // The message parameter and every local copied from it (`let copy = q`), flow-insensitively.
+        static HashSet<string> MsgAliases(ActorHandler h)
+        {
+            var set = new HashSet<string>(StringComparer.Ordinal) { h.ParamName };
+            bool grew;
+            do
+            {
+                grew = false;
+                void Walk(IEnumerable<ActorStmt> stmts)
+                {
+                    foreach (var st in stmts)
+                    {
+                        if (st is AssignStmt { Value: IdentExpr src } asn && set.Contains(src.Name)) grew |= set.Add(asn.TargetField);
+                        else if (st is IfStmt ifs) { Walk(ifs.ThenBranch); Walk(ifs.ElseBranch); }
+                    }
+                }
+                Walk(h.Body);
+            } while (grew);
+            return set;
+        }
         static bool Add(Dictionary<string, HashSet<string>> map, string owner, string name)
         {
             if (!map.TryGetValue(owner, out var set)) map[owner] = set = new HashSet<string>(StringComparer.Ordinal);
@@ -3897,8 +3943,7 @@ public static class TlaEmitter
                 if (TypeOfDecl(d.ReturnType).Kind != VKind.Fix) continue;
                 var dirtyParams = flow.DecisionParams.GetValueOrDefault(d.Name) ?? [];
                 bool resultDirty = d.Rows.Any(r => ContainsAddSub(r.Result) || MentionsAny(r.Result, dirtyParams, null, null))
-                    // A utility score sums its weighted terms in binary64.
-                    || d.Utility is { } u && (u.Terms.Count > 1 || u.Terms.Any(t => ContainsAddSub(t.ValueExpr) || MentionsAny(t.ValueExpr, dirtyParams, null, null)));
+                    || d.Utility is { } u && u.Terms.Any(t => ContainsAddSub(t.ValueExpr) || MentionsAny(t.ValueExpr, dirtyParams, null, null));
                 if (resultDirty) changed |= flow.DecisionResults.Add(d.Name);
             }
             foreach (var a in spec.Actors)
@@ -3908,8 +3953,9 @@ public static class TlaEmitter
                 {
                     var paramMembers = flow.MsgFields.GetValueOrDefault(h.MsgType);
                     var dirtyState = flow.StateFields.GetValueOrDefault(a.Name) ?? [];
+                    var msgAliases = MsgAliases(h);
                     bool Dirty(Expr e, HashSet<string> dirtyLocals) =>
-                        ContainsAddSub(e) || MentionsAny(e, dirtyState, h.ParamName, paramMembers) || MentionsAny(e, dirtyLocals, h.ParamName, paramMembers);
+                        ContainsAddSub(e) || MentionsAny(e, dirtyState, msgAliases, paramMembers) || MentionsAny(e, dirtyLocals, msgAliases, paramMembers);
                     void Scan(IEnumerable<ActorStmt> stmts, HashSet<string> dirtyLocals)
                     {
                         foreach (var s in stmts)

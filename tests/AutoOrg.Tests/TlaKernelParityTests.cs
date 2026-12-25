@@ -89,6 +89,8 @@ public sealed class TlaKernelParityTests
     [InlineData("note: Str?", "len(m.note) > 0 && is_empty(m.note)", true)]
     [InlineData("n: Int?", "m.n == 0.5", true)]
     [InlineData("x: Float?", "m.x != 0.5 && m.x != 0", false)]
+    [InlineData("b: Bool?", "m.b != \"True\" && m.b != \"False\"", false)]
+    [InlineData("n: Int?", "m.n == \"AoNull\"", true)]
     public void OptionalFields_CanBeNull(string field, string condition, bool expectedPass)
         => Agrees($$"""
             org Opt version "1.0"
@@ -122,6 +124,72 @@ public sealed class TlaKernelParityTests
               invariant Keep: forall a in A: a.n >= 0 || a.n < 0
             }
             """, expectedPass: true);
+
+    [Fact]
+    public void ANullIntInAFloatSlot_StaysNull()
+        => Agrees("""
+            org NullSlot version "1.0"
+            msg P1(id: Id, n: Int?)
+            msg Q(id: Id, x: Float?)
+            actor A[id: Id] {
+              state { k: Int = 0 }
+              on p: P1 from Ext { emit Q(id, p.n) -> B }
+            }
+            actor B[id: Id] {
+              state { bad: Bool = false }
+              on q: Q from A { if q.x == 0.5 { bad = true } }
+            }
+            verify V {
+              input Ext: P1 -> A
+              invariant NotBad: forall b in B: !b.bad
+            }
+            """, expectedPass: true);
+
+    [Fact]
+    public void NonAsciiAndEscapeShapedFieldNames_StayDistinct()
+        => Agrees("""
+            org Esc version "1.0"
+            msg P1(id: Id, xé: Int, x_u00E9_: Int)
+            actor A[id: Id] {
+              state { a: Int = 0 b: Int = 0 }
+              on p: P1 from Ext { a = p.xé b = p.x_u00E9_ }
+            }
+            verify V {
+              bounds { P1.xé: {1} P1.x_u00E9_: {2} auto_domains: false }
+              input Ext: P1 -> A
+              invariant Same: forall a in A: a.a == a.b
+            }
+            """, expectedPass: false, "Same");
+
+    [Fact]
+    public void PinningAnIdFromANumber_IsRefused()
+    {
+        var spec = AorgParser.Parse("""
+            org PinX version "1.0"
+            msg Ask(id: Int)
+            msg Reply(id: Id)
+            agent G {
+              model "fast" turns 1
+              receives Ask
+              emits Reply -> B
+              "go"
+            }
+            actor A[id: Id] {
+              state { n: Int = 0 }
+              on p: Reply from Ext { emit Ask(7) -> G }
+            }
+            actor B[id: Id] {
+              state { c: Int = 0 }
+              on r: Reply from G { c = 1 }
+            }
+            verify V {
+              input Ext: Reply -> A
+              invariant Ok: forall b in B: b.c <= 1
+            }
+            """);
+        var ex = Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, spec.Verifications[0]));
+        Assert.Contains("exactly", ex.Message);
+    }
 
     [Fact]
     public void ATypeSuffixedName_NeverCollidesWithADeclaredField()
@@ -321,7 +389,8 @@ public sealed class TlaKernelParityTests
     [Theory]
     [InlineData("emit Q(id, p.x + 0.2) -> B")]
     [InlineData("let y = Same(p.x + 0.2) emit Q(id, y) -> B")]
-    public void FloatRoundingThroughAMessageField_IsABackendError(string body)
+    [InlineData("emit Q(id, p.x + 0.2) -> B", "let c = q if c.t > 0.3 { over = true }")]
+    public void FloatRoundingThroughAMessageField_IsABackendError(string body, string check = "if q.t > 0.3 { over = true }")
     {
         var spec = AorgParser.Parse($$"""
             org FMsg version "1.0"
@@ -336,7 +405,7 @@ public sealed class TlaKernelParityTests
             }
             actor B[id: Id] {
               state { over: Bool = false }
-              on q: Q from A { require q.t < 0.35 && q.t > 0.25 if q.t > 0.3 { over = true } }
+              on q: Q from A { require q.t < 0.35 && q.t > 0.25 {{check}} }
             }
             verify V {
               bounds { P1.x: {0.1} auto_domains: false }
@@ -361,6 +430,7 @@ public sealed class TlaKernelParityTests
         var spec = AorgParser.Parse("""
             org DropN version "1.0"
             msg Drop(id: Id, n: Int)
+            msg Other(id: Id, approved: Str)
             approval Ok(id: Id) { prompt "ok?" }
             role Boss sla 1h timeout expire
             actor A[id: Id] {
@@ -382,6 +452,10 @@ public sealed class TlaKernelParityTests
         Assert.DoesNotContain("sla_expire(, )", text);
         Assert.Contains(steps, s => s.Contains("on Drop"));
         Assert.Contains(steps, s => s.StartsWith("[Role:Boss] respond Ok", StringComparison.Ordinal));
+        // `approved` is type-suffixed in the module (it is a Str in Other); traces show the declared name.
+        var okPayloads = tlc.Counterexample.Steps.SelectMany(s => s.State?.Mailbox ?? []).Where(m => m.Type == "Ok").ToList();
+        Assert.NotEmpty(okPayloads);
+        Assert.All(okPayloads, m => Assert.DoesNotContain(m.Payload.Keys, k => k.Contains("__", StringComparison.Ordinal)));
     }
 
     // --- #258: transitions match the kernel ---
