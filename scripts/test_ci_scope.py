@@ -88,6 +88,7 @@ class ScopeTests(unittest.TestCase):
             "tests/desktop/phase1.test.mjs": {"desktop"},
             "tools/map-app/main.js": {"desktop"},
             "templates/schema.json": {"desktop"},
+            "examples/LiveTreasuryBank/app/server.py": {"dotnet", "dotnet_examples", "python", "snippets", "desktop"},
             "packaging/agents/manifest.json": {"desktop"},
         }
         for path, expected in cases.items():

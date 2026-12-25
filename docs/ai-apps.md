@@ -63,7 +63,7 @@ If you only get text, open the **Full view** link in the answer. It shows the sa
 2. Ask the app to take the organization live.
 3. Read the approval page. It lists what the organization can do for real, what each tool connects to and which secrets it can use. Your AI app wrote those settings, so check the addresses.
 
-Try it with a service's test account first.
+Try it with a service's test account first. To see a live organization without connecting anything of your own, use the [Live Treasury Bank](/live-treasury-bank#drive-it-from-your-ai-app-preview), a pretend bank that runs on your computer.
 
 ## Keep it running
 
