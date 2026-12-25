@@ -452,17 +452,17 @@ public static class TlaEmitter
 
     internal static string IdPart(string name)
     {
-        // Non-ASCII characters become `_uXXXX_`. So that no other name can produce the same text, a name with an
-        // escape (or a literal escape-shaped run) also escapes each `_` that precedes a `u`; plain ASCII names that
-        // contain no such run keep their spelling.
-        bool escapeUnderscores = name.Any(c => c >= 128) || EscapeShaped.IsMatch(name);
+        // Characters other than ASCII letters, digits and `_` (such as the `.` of an imported name) become `_uXXXX_`.
+        // So that no other name can produce the same text, a name with an escape (or a literal escape-shaped run)
+        // also escapes each `_` that precedes a `u`; names made of identifier characters keep their spelling.
+        static bool Plain(char c) => char.IsAsciiLetterOrDigit(c) || c == '_';
+        bool escapeUnderscores = !name.All(Plain) || EscapeShaped.IsMatch(name);
         var sb = new StringBuilder(name.Length);
         for (int i = 0; i < name.Length; i++)
         {
             var c = name[i];
             if (c == '_' && escapeUnderscores && i + 1 < name.Length && name[i + 1] == 'u') sb.Append("_u005F_");
-            else if (char.IsAsciiLetterOrDigit(c) || c == '_') sb.Append(c);
-            else if (c < 128) sb.Append('_');
+            else if (Plain(c)) sb.Append(c);
             else sb.Append("_u").Append(((int)c).ToString("X4", CultureInfo.InvariantCulture)).Append('_');
         }
         return sb.ToString();
@@ -471,9 +471,10 @@ public static class TlaEmitter
     internal static string SafeId(string name)
     {
         var clean = IdPart(name);
-        if (string.IsNullOrEmpty(clean) || char.IsDigit(clean[0])) clean = "u_" + clean;
-        // `WF_` and `SF_` start a fairness operator, not an identifier.
-        if (ReservedTlaIds.Contains(clean) || clean.StartsWith("_ao_", StringComparison.Ordinal)
+        // `WF_` and `SF_` start a fairness operator, not an identifier. A name that already starts with `u_` gets
+        // the prefix too, so a prefixed name never equals a declared one.
+        if (string.IsNullOrEmpty(clean) || char.IsDigit(clean[0]) || ReservedTlaIds.Contains(clean)
+            || clean.StartsWith("_ao_", StringComparison.Ordinal) || clean.StartsWith("u_", StringComparison.Ordinal)
             || clean.StartsWith("WF_", StringComparison.Ordinal) || clean.StartsWith("SF_", StringComparison.Ordinal))
             return "u_" + clean;
         return clean;
@@ -1742,8 +1743,8 @@ public static class TlaEmitter
                 var gCtx = new ExprRenderContext(roleNames, enumValues, IsGlobalInvariant: true, FloatEnc: floatEnc, GlobalCorr: trackCorr ? "_ao_gc" : null);
                 // Each request's own spend must satisfy it (the zero tally stands for a request that hasn't spent yet).
                 sb.AppendLine(trackCorr
-                    ? $"  \\A _ao_gc \\in _ao_Corrs : {RenderExpr(inv.Predicate, gCtx)}"
-                    : $"  {RenderExpr(inv.Predicate, gCtx)}");
+                    ? $"  \\A _ao_gc \\in _ao_Corrs : {RenderCond(inv.Predicate, gCtx)}"
+                    : $"  {RenderCond(inv.Predicate, gCtx)}");
             }
             else
             {
@@ -1760,7 +1761,7 @@ public static class TlaEmitter
                 if (trackCorr && MentionsSpendTally(tmp.Predicate))
                     throw new TlaEmitException($"temporal property '{tmp.Name}' is over per-request spend, which the TLA+ backend cannot represent exactly for liveness; use the BFS checker");
                 var gCtx = new ExprRenderContext(roleNames, enumValues, IsGlobalInvariant: true, FloatEnc: floatEnc);
-                sb.AppendLine($"  <>({RenderExpr(tmp.Predicate, gCtx)})");
+                sb.AppendLine($"  <>({RenderCond(tmp.Predicate, gCtx)})");
             }
             else
             {
@@ -1940,7 +1941,7 @@ public static class TlaEmitter
         var ctx = new ExprRenderContext(roleNames, enumValues, QuantifierVar: quantVar, QuantifierAlias: qAlias, StateFields: stateFields,
             Types: new Dictionary<string, VType>(StringComparer.Ordinal) { [quantVar] = instanceType },
             FloatEnc: floatEnc, DirtyFloatFields: dirtyFloatFields.GetValueOrDefault(actorName));
-        return $"\\A _ao_k \\in DOMAIN actor_{actorName} : LET {qAlias} == actor_{actorName}[_ao_k] IN {RenderExpr(predicate, ctx)}";
+        return $"\\A _ao_k \\in DOMAIN actor_{actorName} : LET {qAlias} == actor_{actorName}[_ao_k] IN {RenderCond(predicate, ctx)}";
     }
 
     private static VType HandlerParamType(ActorHandler h, ActorDecl actor, Dictionary<string, MsgDecl> msgByName, Dictionary<string, RoleTaskDecl> roleTaskByName)
@@ -2264,14 +2265,14 @@ public static class TlaEmitter
         {
             case RequireStmt req:
             {
-                var cond = RenderExpr(req.Condition, ctx);
+                var cond = RenderCond(req.Condition, ctx);
                 var rest = Next(p, indent + "  ");
                 return $"{indent}(\\/ (({cond}) /\\\n{rest})\n{indent} \\/ (~({cond}) /\\\n{RenderBlocked(env, t, p, indent + "   ")}))";
             }
 
             case StashUntilStmt su:
             {
-                var cond = RenderExpr(su.Condition, ctx);
+                var cond = RenderCond(su.Condition, ctx);
                 return $"{indent}(\\/ (({cond}) /\\\n{Next(p, indent + "  ")})\n{indent} \\/ (~({cond}) /\\\n{RenderBlocked(env, t, p, indent + "   ", stash: true)}))";
             }
 
@@ -2598,7 +2599,7 @@ public static class TlaEmitter
             case IfStmt ifs:
             {
                 var tail = stmts.Skip(index + 1).ToList();
-                var condTla = RenderExpr(ifs.Condition, ctx);
+                var condTla = RenderCond(ifs.Condition, ctx);
                 var thenTla = RenderStmts(env, t, ifs.ThenBranch.Concat(tail).ToList(), 0, p, indent + "  ");
                 var elseTla = RenderStmts(env, t, ifs.ElseBranch.Concat(tail).ToList(), 0, p, indent + "  ");
                 return $"{indent}IF {condTla} THEN\n{thenTla}\n{indent}ELSE\n{elseTla}";
@@ -2857,7 +2858,7 @@ public static class TlaEmitter
             if (d.Rows.Count == 0) return "{}";
             return string.Join(" \\cup ", d.Rows.Select(r =>
             {
-                var cond = RenderExpr(r.Condition, ctx);
+                var cond = RenderCond(r.Condition, ctx);
                 var resType = TypeOf(r.Result, ctx);
                 var res = RenderExpr(r.Result, ctx);
                 var asSet = resType.Kind == VKind.Set ? res : $"{{{ToStr(res, resType, $"result of decision {d.Name}")}}}";
@@ -2883,7 +2884,7 @@ public static class TlaEmitter
         var terms = new List<string>(d.Rows.Count);
         foreach (var row in d.Rows)
         {
-            var cond = RenderExpr(row.Condition, ctx);
+            var cond = RenderCond(row.Condition, ctx);
             // Match ExprEvaluator.EvaluateDecision's tunable numbering: skip tunables in row.Result.
             if (ctx.NextTunableParam is not null)
                 foreach (var _ in ExprEvaluator.TunablesInEvaluationOrder(row.Result))
@@ -2898,7 +2899,7 @@ public static class TlaEmitter
         if (idx >= d.Rows.Count) return NullValue;
         var row = d.Rows[idx];
         // Conditions before results: tunable parameters are numbered in evaluation order.
-        var cond = row.Condition is LiteralExpr { Value: true } && idx == d.Rows.Count - 1 ? null : RenderExpr(row.Condition, ctx);
+        var cond = row.Condition is LiteralExpr { Value: true } && idx == d.Rows.Count - 1 ? null : RenderCond(row.Condition, ctx);
         var res = RenderAs(row.Result, TypeOfDecl(d.ReturnType), ctx, $"result of decision {d.Name}");
         if (cond is null) return res;
         return $"IF {cond} THEN {res} ELSE {RenderDecisionRows(d, idx + 1, ctx)}";
@@ -3189,7 +3190,7 @@ public static class TlaEmitter
         SetLiteralExpr s => "{" + string.Join(", ", s.Elements.Select(x => ToStr(RenderExpr(x, ctx), TypeOf(x, ctx), "a set element"))) + "}",
         UnaryExpr u => u.Op == "-"
             ? (TypeOf(u.Operand, ctx).Kind == VKind.Fix && ctx.FloatEnc.UsePairs ? ctx.FloatEnc.Neg(RenderExpr(u.Operand, ctx)) : $"(-({RenderExpr(u.Operand, ctx)}))")
-            : $"~({RenderExpr(u.Operand, ctx)})",
+            : $"~({RenderCond(u.Operand, ctx)})",
         BinaryExpr b => RenderBinary(b, ctx),
         CallExpr c => RenderCall(c, ctx),
         _ => "TRUE"
@@ -3231,6 +3232,15 @@ public static class TlaEmitter
 
     private const string EqBoundaryMsg =
         "aorg: Float equality comparison hit the 1e-9 tolerance boundary where IEEE double rounding may differ from TLA+ exact decimal; cannot represent it exactly; use the BFS checker";
+
+    /// <summary>
+    /// <paramref name="e"/> as a condition: an optional `Bool` may be null, which the kernel reads as false
+    /// (`ToBool(null)`), so it is compared with TRUE instead of used directly.
+    /// </summary>
+    private static string RenderCond(Expr e, ExprRenderContext ctx) =>
+        nullIsModelValue && e is IdentExpr or MemberExpr && TypeOf(e, ctx).Kind == VKind.Bool
+            ? $"({RenderExpr(e, ctx)} = TRUE)"
+            : RenderExpr(e, ctx);
 
     private static string RenderBinary(BinaryExpr b, ExprRenderContext ctx)
     {
@@ -3333,6 +3343,8 @@ public static class TlaEmitter
             return $"({ToStr(RenderExpr(b.Left, ctx), TypeOf(b.Left, ctx), "an `in` test")} \\in {AsSet(b.Right)})";
         if (b.Op == "subset_of")
             return $"({AsSet(b.Left)} {MapOp(b.Op)} {AsSet(b.Right)})";
+        if (b.Op is "&&" or "||" or "implies")
+            return $"({RenderCond(b.Left, ctx)} {MapOp(b.Op)} {RenderCond(b.Right, ctx)})";
         return $"({RenderExpr(b.Left, ctx)} {MapOp(b.Op)} {RenderExpr(b.Right, ctx)})";
     }
 
@@ -4145,10 +4157,11 @@ public static class TlaEmitter
 
     private static List<string> FormatDomain(IEnumerable<object> values, string typeName, string what, OrgSpec spec, VerifyDecl verify, FloatEncoding enc)
     {
-        // An absent optional field is the null model value.
+        // An absent optional field is the null model value. Snowcat-typed modules have no typed null, so they explore
+        // the present values only (the BFS checker, which runs first, also explores the absent one).
         var all = values.ToList();
         var list = all.Where(v => v is not null).ToList();
-        var nulls = all.Count > list.Count ? new List<string> { NullValue } : [];
+        var nulls = nullIsModelValue && all.Count > list.Count ? new List<string> { NullValue } : [];
         if (TypeOfDecl(typeName).Kind == VKind.Fix && list.All(ExprEvaluator.IsNumeric))
             return [.. ScaleDomain(list.Select(ExprEvaluator.ToDouble), enc, what, spec, verify), .. nulls];
         if (TypeOfDecl(typeName).Kind == VKind.Int)

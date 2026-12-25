@@ -91,6 +91,7 @@ public sealed class TlaKernelParityTests
     [InlineData("x: Float?", "m.x != 0.5 && m.x != 0", false)]
     [InlineData("b: Bool?", "m.b != \"True\" && m.b != \"False\"", false)]
     [InlineData("n: Int?", "m.n == \"AoNull\"", true)]
+    [InlineData("b: Bool?", "!m.b && m.b != false", false)]
     public void OptionalFields_CanBeNull(string field, string condition, bool expectedPass)
         => Agrees($$"""
             org Opt version "1.0"
@@ -160,6 +161,43 @@ public sealed class TlaKernelParityTests
               invariant Same: forall a in A: a.a == a.b
             }
             """, expectedPass: false, "Same");
+
+    [Theory]
+    [InlineData("WF_x", "u_WF_x")]
+    [InlineData("AoNull", "u_AoNull")]
+    public void PrefixedAndLiteralPrefixFieldNames_StayDistinct(string plain, string prefixed)
+        => Agrees($$"""
+            org Pre version "1.0"
+            msg P1(id: Id, {{plain}}: Int, {{prefixed}}: Int)
+            actor A[id: Id] {
+              state { a: Int = 0 b: Int = 0 }
+              on p: P1 from Ext { a = p.{{plain}} b = p.{{prefixed}} }
+            }
+            verify V {
+              bounds { P1.{{plain}}: {1} P1.{{prefixed}}: {2} auto_domains: false }
+              input Ext: P1 -> A
+              invariant Same: forall a in A: a.a == a.b
+            }
+            """, expectedPass: false, "Same");
+
+    [Fact]
+    public void SnowcatDomains_LeaveOutNullForOptionalNumbers()
+    {
+        var spec = AorgParser.Parse("""
+            org OptN version "1.0"
+            msg Go(id: Id, n: Int?)
+            actor A[id: Id] {
+              state { bad: Bool = false }
+              on m: Go from Ext { if m.n == 3 { bad = true } }
+            }
+            verify V {
+              input Ext: Go -> A
+              invariant NotBad: forall a in A: !a.bad
+            }
+            """);
+        var typed = SymbolicBackends.EmitTypedTlaModule(spec, spec.Verifications[0]);
+        Assert.DoesNotMatch(@"\{[^{}]*\d[^{}]*""""[^{}]*\}|\{[^{}]*""""[^{}]*\d[^{}]*\}", typed);
+    }
 
     [Fact]
     public void PinningAnIdFromANumber_IsRefused()
@@ -248,9 +286,12 @@ public sealed class TlaKernelParityTests
                 import "./lib.aorg" as lib
                 org AliasT version "1.0"
                 msg P1(id: Id, n: Int)
+                decision lib_Tier(n: Int) -> Str first {
+                  else => "local"
+                }
                 actor A[id: Id] {
                   state { big: Bool = false }
-                  on p: P1 from Ext { big = lib.Tier(p.n) == "big" }
+                  on p: P1 from Ext { big = lib.Tier(p.n) == "big" && lib_Tier(p.n) == "local" }
                 }
                 verify V {
                   bounds { P1.n: {1, 9} }

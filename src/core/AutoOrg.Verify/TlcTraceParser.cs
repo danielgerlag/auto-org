@@ -206,7 +206,8 @@ public static partial class TlcTraceParser
         var props = verify.Invariants.Concat(verify.Temporals).ToList();
         // Exact names first (TlaEmitter prefixes identifiers that collide with reserved names with `u_`), so a property
         // whose name is a suffix of another's is never reported for it.
-        var match = props.FirstOrDefault(p => violated == $"Inv_{p.Name}" || violated == $"Prop_{p.Name}"
+        var match = props.FirstOrDefault(p => violated == $"Inv_{TlaEmitter.SafeId(p.Name)}" || violated == $"Prop_{TlaEmitter.SafeId(p.Name)}")
+                    ?? props.FirstOrDefault(p => violated == $"Inv_{p.Name}" || violated == $"Prop_{p.Name}"
                         || violated == $"Inv_u_{p.Name}" || violated == $"Prop_u_{p.Name}" || violated == p.Name)
                     ?? props.FirstOrDefault(p => violated.EndsWith("_" + p.Name, StringComparison.Ordinal));
         return match?.Name ?? violated;
