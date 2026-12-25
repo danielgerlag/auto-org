@@ -122,7 +122,11 @@ public sealed class FileAttachmentTests
         Assert.Contains("media_type |->", tla);
         Assert.Contains("Len(", tla);
         Assert.DoesNotContain("Cardinality(m.attachments)", tla);
-        var snowcat = TlaEmitter.EmitTlaModule(spec, spec.Verifications[0], snowcatTyped: true);
+        // A Snowcat-typed module can't hold an absent File, so it refuses the optional `note` rather than drop null.
+        var refusal = Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, spec.Verifications[0], snowcatTyped: true));
+        Assert.Contains("SubmitClaim.note includes null", refusal.Message);
+        var required = AorgParser.Parse(DocWorkflowSpec.Replace("note: Option<File>", "note: File"));
+        var snowcat = TlaEmitter.EmitTlaModule(required, required.Verifications[0], snowcatTyped: true);
         Assert.Contains("Seq([id: Str, sha256: Str, media_type: Str, filename: Str, size_bytes: Int])", snowcat);
 
         // ExprEvaluator.size(File) returns 0 (matching Python kernel.py and TLA+ VKind.Record)

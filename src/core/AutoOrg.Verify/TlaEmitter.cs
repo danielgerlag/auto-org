@@ -722,15 +722,19 @@ public static class TlaEmitter
             ? "EXTENDS Integers, Sequences, FiniteSets, TLC"
             : "EXTENDS Integers, Sequences, FiniteSets, Bags, TLC");
         headerSb.AppendLine();
-        // `null` is a TLC model value: distinct from (and comparable with) every string, number and boolean.
+        // `null` is a TLC model value: distinct from (and comparable with) every string, number and boolean. A
+        // Snowcat-typed module has no untyped values; there null is a reserved string (see ReplaceNullOutsideStrings),
+        // which only string slots can hold, so `_ao_IsNullStr` is the only null test it can make.
         if (!snowcatTyped)
         {
             headerSb.AppendLine($"CONSTANT {NullValue}");
             headerSb.AppendLine($"_ao_IsNull(x) == x = {NullValue}");
+            headerSb.AppendLine("_ao_IsNullStr(x) == _ao_IsNull(x)");
         }
         else
         {
             headerSb.AppendLine("_ao_IsNull(x) == FALSE");
+            headerSb.AppendLine($"_ao_IsNullStr(x) == x = {NullValue}");
         }
         headerSb.AppendLine();
 
@@ -1855,15 +1859,31 @@ public static class TlaEmitter
         headerSb.Append(varsSb);
         headerSb.Append(sb);
         var module = headerSb.ToString();
-        // Snowcat has no untyped model values, so the typed module keeps the older encoding of null as "".
         return snowcatTyped ? ReplaceNullOutsideStrings(module) : module;
     }
 
-    /// <summary>Replaces the <see cref="NullValue"/> token with <c>""</c>, leaving string literals untouched.</summary>
+    /// <summary>
+    /// Replaces the <see cref="NullValue"/> token with a reserved string literal, leaving string literals untouched.
+    /// Every string a module can produce is one of its literals, a number's digits, <c>"True"</c>/<c>"False"</c> or a
+    /// <c>role:</c>-prefixed principal, so a string that equals none of its literals is a null distinct from them all.
+    /// </summary>
     private static string ReplaceNullOutsideStrings(string module)
     {
+        var literals = new HashSet<string>(StringComparer.Ordinal);
+        ScanOutsideStrings(module, (_, _) => { }, (s, e) => literals.Add(module[(s + 1)..(e - 1)]));
+        var sentinel = "_ao_null";
+        while (literals.Contains(sentinel)) sentinel += "_";
         var token = new System.Text.RegularExpressions.Regex($@"\b{NullValue}\b");
         var result = new StringBuilder(module.Length);
+        ScanOutsideStrings(module,
+            (s, e) => result.Append(token.Replace(module[s..e], $"\"{sentinel}\"")),
+            (s, e) => result.Append(module, s, e - s));
+        return result.ToString();
+    }
+
+    /// <summary>Splits <paramref name="module"/> into code (comments included) and string-literal segments, in order.</summary>
+    private static void ScanOutsideStrings(string module, Action<int, int> code, Action<int, int> literal)
+    {
         int segStart = 0, i = 0;
         while (i < module.Length)
         {
@@ -1875,16 +1895,15 @@ public static class TlaEmitter
                 continue;
             }
             if (module[i] != '"') { i++; continue; }
-            result.Append(token.Replace(module[segStart..i], "\"\""));
+            code(segStart, i);
             int end = i + 1;
             while (end < module.Length && module[end] != '"')
                 end += module[end] == '\\' ? 2 : 1;
             end = Math.Min(end + 1, module.Length);
-            result.Append(module, i, end - i);
+            literal(i, end);
             i = segStart = end;
         }
-        result.Append(token.Replace(module[segStart..], "\"\""));
-        return result.ToString();
+        code(segStart, module.Length);
     }
 
     public static string EmitTlcConfig(OrgSpec spec, VerifyDecl verify, bool snowcatTyped = false)
@@ -3187,7 +3206,7 @@ public static class TlaEmitter
         MemberExpr m => TypeOf(m.Target, ctx) is { IsPayload: true } pt
             ? $"{RenderExpr(m.Target, ctx)}.{PayloadId(m.Member, pt.Member(m.Member))}"
             : $"{RenderExpr(m.Target, ctx)}.{SafeId(m.Member)}",
-        SetLiteralExpr s => "{" + string.Join(", ", s.Elements.Select(x => ToStr(RenderExpr(x, ctx), TypeOf(x, ctx), "a set element"))) + "}",
+        SetLiteralExpr s => RenderSetLiteral(s, ctx),
         UnaryExpr u => u.Op == "-"
             ? (TypeOf(u.Operand, ctx).Kind == VKind.Fix && ctx.FloatEnc.UsePairs ? ctx.FloatEnc.Neg(RenderExpr(u.Operand, ctx)) : $"(-({RenderExpr(u.Operand, ctx)}))")
             : $"~({RenderCond(u.Operand, ctx)})",
@@ -3340,7 +3359,13 @@ public static class TlaEmitter
             return $"{{{element} : _ao_si \\in DOMAIN ({rendered})}}";
         }
         if (b.Op == "in")
-            return $"({ToStr(RenderExpr(b.Left, ctx), TypeOf(b.Left, ctx), "an `in` test")} \\in {AsSet(b.Right)})";
+        {
+            // The runtime tests a null member by the empty string.
+            var left = b.Left is IdentExpr or MemberExpr
+                ? $"(IF {IsNullTest(RenderExpr(b.Left, ctx), TypeOf(b.Left, ctx))} THEN \"\" ELSE {ToStr(RenderExpr(b.Left, ctx), TypeOf(b.Left, ctx), "an `in` test")})"
+                : ToStr(RenderExpr(b.Left, ctx), TypeOf(b.Left, ctx), "an `in` test");
+            return $"({left} \\in {AsSet(b.Right)})";
+        }
         if (b.Op == "subset_of")
             return $"({AsSet(b.Left)} {MapOp(b.Op)} {AsSet(b.Right)})";
         if (b.Op is "&&" or "||" or "implies")
@@ -3393,6 +3418,28 @@ public static class TlaEmitter
         return $"(LET _ao_cl == {l} _ao_cr == {r} IN IF {NearTiePred()} THEN Assert(FALSE, {msg}) ELSE {enc.Cmp(b.Op, "_ao_cl", "_ao_cr")})";
     }
 
+    /// <summary>The null test for a value of <paramref name="type"/> (only strings can be null in a Snowcat-typed module).</summary>
+    private static string IsNullTest(string rendered, VType type) =>
+        type.Kind == VKind.Str ? $"_ao_IsNullStr({rendered})" : $"_ao_IsNull({rendered})";
+
+    /// <summary>A set literal; like the runtime, it leaves out a null (optional or missing) element.</summary>
+    private static string RenderSetLiteral(SetLiteralExpr s, ExprRenderContext ctx)
+    {
+        var fixedElems = new List<string>();
+        var nullable = new List<string>();
+        foreach (var x in s.Elements)
+        {
+            var rendered = RenderExpr(x, ctx);
+            var str = ToStr(rendered, TypeOf(x, ctx), "a set element");
+            if (x is IdentExpr or MemberExpr)
+                nullable.Add($"(IF {IsNullTest(rendered, TypeOf(x, ctx))} THEN {{}} ELSE {{{str}}})");
+            else
+                fixedElems.Add(str);
+        }
+        var literal = "{" + string.Join(", ", fixedElems) + "}";
+        return nullable.Count == 0 ? literal : "(" + string.Join(" \\cup ", [literal, .. nullable]) + ")";
+    }
+
     private static string RenderCall(CallExpr c, ExprRenderContext ctx)
     {
         var enc = ctx.FloatEnc;
@@ -3411,13 +3458,14 @@ public static class TlaEmitter
         // (an optional or missing value) has size 0 and is empty.
         string Size(int i) => types[i].Kind switch
         {
-            VKind.Str or VKind.Seq => $"(IF _ao_IsNull({args[i]}) THEN 0 ELSE Len({args[i]}))",
+            VKind.Str => $"(IF _ao_IsNullStr({args[i]}) THEN 0 ELSE Len({args[i]}))",
+            VKind.Seq => $"(IF _ao_IsNull({args[i]}) THEN 0 ELSE Len({args[i]}))",
             VKind.Int or VKind.Fix or VKind.Cents or VKind.Bool or VKind.Record => "0",
             _ => $"(IF _ao_IsNull({args[i]}) THEN 0 ELSE Cardinality({args[i]}))"
         };
         string IsEmpty(int i) => types[i].Kind switch
         {
-            VKind.Str => $"(_ao_IsNull({args[i]}) \\/ {args[i]} = \"\")",
+            VKind.Str => $"(_ao_IsNullStr({args[i]}) \\/ {args[i]} = \"\")",
             VKind.Seq => $"(_ao_IsNull({args[i]}) \\/ {args[i]} = << >>)",
             VKind.Int or VKind.Fix or VKind.Cents or VKind.Bool or VKind.Record => $"_ao_IsNull({args[i]})",
             _ => $"(_ao_IsNull({args[i]}) \\/ {args[i]} = {{}})"
@@ -4157,11 +4205,14 @@ public static class TlaEmitter
 
     private static List<string> FormatDomain(IEnumerable<object> values, string typeName, string what, OrgSpec spec, VerifyDecl verify, FloatEncoding enc)
     {
-        // An absent optional field is the null model value. Snowcat-typed modules have no typed null, so they explore
-        // the present values only (the BFS checker, which runs first, also explores the absent one).
+        // An absent optional field is null. Snowcat-typed modules have no untyped null: a string slot holds the
+        // reserved null string, and any other slot cannot be absent, so such a domain is refused rather than narrowed.
         var all = values.ToList();
         var list = all.Where(v => v is not null).ToList();
-        var nulls = nullIsModelValue && all.Count > list.Count ? new List<string> { NullValue } : [];
+        bool hasNull = all.Count > list.Count;
+        if (hasNull && !nullIsModelValue && TypeOfDecl(typeName).Kind != VKind.Str)
+            throw new TlaEmitException($"{what} includes null (an absent `{typeName}`), which a Snowcat-typed module can only represent for string values. Use the TLC backend (`--backend tlc`), which explores null.");
+        var nulls = hasNull ? new List<string> { NullValue } : [];
         if (TypeOfDecl(typeName).Kind == VKind.Fix && list.All(ExprEvaluator.IsNumeric))
             return [.. ScaleDomain(list.Select(ExprEvaluator.ToDouble), enc, what, spec, verify), .. nulls];
         if (TypeOfDecl(typeName).Kind == VKind.Int)

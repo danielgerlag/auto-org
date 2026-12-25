@@ -92,6 +92,8 @@ public sealed class TlaKernelParityTests
     [InlineData("b: Bool?", "m.b != \"True\" && m.b != \"False\"", false)]
     [InlineData("n: Int?", "m.n == \"AoNull\"", true)]
     [InlineData("b: Bool?", "!m.b && m.b != false", false)]
+    [InlineData("note: Str?", "m.note in {\"\", \"x\"} && m.note != \"\"", false)]
+    [InlineData("n: Int?", "size({m.n}) == 0", false)]
     public void OptionalFields_CanBeNull(string field, string condition, bool expectedPass)
         => Agrees($$"""
             org Opt version "1.0"
@@ -181,7 +183,7 @@ public sealed class TlaKernelParityTests
             """, expectedPass: false, "Same");
 
     [Fact]
-    public void SnowcatDomains_LeaveOutNullForOptionalNumbers()
+    public void SnowcatTyped_RefusesAnAbsentNumber()
     {
         var spec = AorgParser.Parse("""
             org OptN version "1.0"
@@ -195,8 +197,37 @@ public sealed class TlaKernelParityTests
               invariant NotBad: forall a in A: !a.bad
             }
             """);
-        var typed = SymbolicBackends.EmitTypedTlaModule(spec, spec.Verifications[0]);
-        Assert.DoesNotMatch(@"\{[^{}]*\d[^{}]*""""[^{}]*\}|\{[^{}]*""""[^{}]*\d[^{}]*\}", typed);
+        var ex = Assert.Throws<TlaEmitException>(() => SymbolicBackends.EmitTypedTlaModule(spec, spec.Verifications[0]));
+        Assert.Contains("Go.n includes null", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("is_empty(m.note) && m.note != \"\"", false)]
+    [InlineData("len(m.note) > 0 && is_empty(m.note)", true)]
+    [InlineData("m.note in {\"\", \"x\"} && m.note != \"\"", false)]
+    [InlineData("size({m.note}) == 0", false)]
+    [InlineData("m.note == \"_ao_null\" && is_empty(m.note)", true)]
+    public void SnowcatTyped_ExploresAnAbsentString(string condition, bool expectedPass)
+    {
+        var spec = AorgParser.Parse($$"""
+            org OptS version "1.0"
+            msg Go(id: Id, note: Str?)
+            actor A[id: Id] {
+              state { bad: Bool = false }
+              on m: Go from Ext { if {{condition}} { bad = true } }
+            }
+            verify V {
+              input Ext: Go -> A
+              invariant NotBad: forall a in A: !a.bad
+            }
+            """);
+        var verify = spec.Verifications[0];
+        Assert.Equal(expectedPass, OrgModelChecker.Verify(spec, verify).Passed);
+        Assert.Empty(SymbolicBackends.UntypedVariables(SymbolicBackends.EmitTypedTlaModule(spec, verify)));
+        if (!TlcRunner.IsAvailable()) return;
+        var typed = TlcRunner.VerifyOrgSpec(spec, verify, workers: 1, snowcatTyped: true);
+        Assert.True(typed.BackendError is null, typed.BackendError);
+        Assert.True(expectedPass == typed.Passed, typed.RawOutput);
     }
 
     [Fact]
