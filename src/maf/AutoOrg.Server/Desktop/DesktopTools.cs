@@ -1,3 +1,4 @@
+using AutoOrg.Core;
 using System.ComponentModel;
 using System.Net;
 using System.Net.Http.Json;
@@ -208,6 +209,9 @@ internal sealed partial class DesktopTools(string home)
                 return Error("incompatible", $"This changes messages or stored data that live work depends on ({Text(diff, "detail")}). Create a new organization instead, then retire this one.");
             if (!compatible)
             {
+                if (change.bindingsToml is { Length: > 0 } toml)
+                    try { DesktopProfile.ParseDeployedBindings(toml); }
+                    catch (Exception ex) when (ex is OrgBindingsValidationException or FormatException) { return Error("invalid_bindings", $"{ex.Message} The draft is unchanged."); }
                 // The new messages or fields don't fit what the draft stored, so it starts over.
                 var waiting = org["waitingForOwner"]!.AsArray().Count;
                 restarted = "This change doesn't fit what the draft had stored, so the draft started over: earlier test work"
@@ -216,7 +220,11 @@ internal sealed partial class DesktopTools(string home)
                 if (deleted >= 300) return Relay(deleted, reason);
             }
             var (status, body) = await PostAsync(http, $"/v1/orgs/{org_id}/{(compatible ? "upgrade" : "deploy")}", change, ct);
-            if (status != 200) return Relay(status, body);
+            if (status != 200)
+            {
+                if (!compatible) await PostAsync(http, $"/v1/orgs/{org_id}/deploy", new { aorgSource = Text(org, "source"), bindingsToml = Text(org, "bindings") }, ct);
+                return Relay(status, body);
+            }
         }
         if (go_live)
         {

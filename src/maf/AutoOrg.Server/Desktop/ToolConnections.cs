@@ -69,7 +69,7 @@ internal sealed partial class ToolConnections : IAsyncDisposable
         _all = (DesktopFiles.ReadJson<List<ToolConnection>>(_path) ?? []).ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
     }
 
-    [GeneratedRegex("^[A-Za-z][A-Za-z0-9_-]{0,39}$")]
+    [GeneratedRegex(@"^[A-Za-z][A-Za-z0-9_-]{0,39}\z")]
     private static partial Regex ValidName();
 
     public static ToolTarget Validate(ToolTarget target)

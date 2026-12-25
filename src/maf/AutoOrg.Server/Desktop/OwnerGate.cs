@@ -76,13 +76,22 @@ internal sealed class OwnerGate
         // Exact, although routing ignores case: everything after this decides by the same spelling, and any other one is refused.
         bool Is(int i, string value) => i < segs.Length && segs[i] == value;
         var read = HttpMethods.IsGet(method) || HttpMethods.IsHead(method);
-        if (Is(0, "internal")) return Access.Refused;
+        // The first parts are always fixed names, so an unusual spelling of one is never an honest mistake.
+        if (segs.Take(2).Any(s => s.Any(char.IsAsciiLetterUpper))) return Access.Refused;
+        // Pages for developers, which run a script from another site.
+        if (Is(0, "internal") || Is(0, "ui") || Is(0, "docs") || (segs.Length == 4 && Is(0, "v1") && segs[3].Equals("docs", StringComparison.OrdinalIgnoreCase))) return Access.Refused;
         if (Is(0, "healthz") && read) return Access.Open;
         if (Is(0, "owner"))
         {
-            // Pages carry no data. Setup is authorized by its own single-use code.
-            if (!Is(1, "api")) return read ? Access.Open : Access.Refused;
-            return Is(2, "setup") && !Is(3, "start") ? Access.Open : Access.Agent;
+            // Pages carry no data. Setup is authorized by its own single-use code, a sign-in's return by its state.
+            var open = segs switch
+            {
+                [_, "approvals" or "connections" or "setup" or "open" or "app.js" or "app.css" or "connections.js"] => read,
+                [_, "proposals", _] or [_, "tasks", _, _] or [_, "model" or "tools", "callback"] => read,
+                [_, "api", "setup", not "start"] => !read,
+                _ => false
+            };
+            return open ? Access.Open : Is(1, "api") ? Access.Agent : Access.Refused;
         }
         if (read) return Access.Agent;
         if (HttpMethods.IsPost(method) && Is(0, "desktop") && (segs.Length == 2 && Is(1, "shutdown") || segs.Length == 4 && Is(1, "orgs") && Is(3, "work")))
@@ -137,7 +146,21 @@ internal sealed class OwnerGate
             await Refuse(ctx, 421, "wrong_host", "Unexpected host name.");
             return;
         }
-        var segs = (ctx.Request.Path.Value ?? "").Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var path = ctx.Request.Path.Value ?? "";
+        if (path is "" or "/")
+        {
+            ctx.Response.Redirect("/owner/approvals");
+            return;
+        }
+        // Two slashes in front make the next part a host name to anything that resolves it.
+        if (path.Contains("//", StringComparison.Ordinal) || path.Contains('\\'))
+        {
+            await Refuse(ctx, 400, "invalid_path", "This address isn't valid.");
+            return;
+        }
+        var segs = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segs[0] == "mission")
+            ctx.Response.Headers.ContentSecurityPolicy = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
         var access = Classify(ctx.Request.Method, segs);
         if (access == Access.Open)
         {
@@ -219,6 +242,9 @@ internal sealed class OwnerGate
                 return;
             }
             var draft = record is null or { ToolMode: not OrgDeploymentRecord.LiveMode };
+            // Back in draft, an organization keeps what it stored while it was live.
+            if (draft && record is not null && HttpMethods.IsDelete(ctx.Request.Method)
+                && (await _registry.GetHistoryAsync(orgId, ctx.RequestAborted)).Any(h => h.Action == $"mode:{OrgDeploymentRecord.LiveMode}")) draft = false;
             if (access != Access.Owner && draft)
             {
                 await next(ctx);
@@ -332,7 +358,7 @@ internal sealed class OwnerGate
             return Task.FromResult<IResult?>(Results.Json(new { ok = false, code = "owner_required", error = "This action needs the owner's approval." }, statusCode: 403));
         if (grant.Generation is { } generation && (record is null || record.Generation != generation || record.Incarnation != grant.Incarnation))
             return Task.FromResult<IResult?>(Stale());
-        if (grant.Connections is { } connections && connections != ConnectionsAfter(record!, body)) return Task.FromResult<IResult?>(Stale());
+        if (grant.Generation is not null && grant.Connections != ConnectionsAfter(record!, body)) return Task.FromResult<IResult?>(Stale());
         return Task.FromResult<IResult?>(null);
     }
 
@@ -347,7 +373,7 @@ internal sealed class OwnerGate
         (candidate, _) = ControlPlaneHostBuilder.ParseBundleFromRequest(obj, ProofPolicy.DevBfs, ProofTrustOptions.None);
         bindings = obj.Text("bindingsToml");
         if (action.Equals("upgrade", StringComparison.OrdinalIgnoreCase)) bindings ??= record.BindingsToml;
-        if (!string.IsNullOrWhiteSpace(bindings)) _profile.ParseDeployedBindings(bindings);
+        if (!string.IsNullOrWhiteSpace(bindings)) DesktopProfile.ParseDeployedBindings(bindings);
         // A deployment also reactivates, so on a paused organization it is a resume.
         if (record.Status != "active" && !action.Equals("upgrade", StringComparison.OrdinalIgnoreCase)) return true;
         return candidate.LawSha256 != record.LawSha256 || candidate.ContractSha256 != record.ContractSha256
@@ -358,6 +384,8 @@ internal sealed class OwnerGate
 
     private async Task ProposeAsync(HttpContext ctx, OrgDeploymentRecord record, string[] segs, string body, OrgBundle? candidate, string? bindings)
     {
+        // Read before the page is written and compared after: a model or tool that changes in between would not be the one shown.
+        var connections = ConnectionsAfter(record, body);
         var kind = HttpMethods.IsDelete(ctx.Request.Method) && segs.Length == 3 ? "delete" : segs[3].ToLowerInvariant();
         string title;
         List<ProposalPoint> points = [];
@@ -385,7 +413,7 @@ internal sealed class OwnerGate
                 if (target == OrgDeploymentRecord.LiveMode)
                 {
                     ValidateLive(record, spec);
-                    points = ConsentSummary.ForGoLive(spec, _profile.ParseDeployedBindings(record.BindingsToml ?? ""), record.BindingsToml);
+                    points = ConsentSummary.ForGoLive(spec, DesktopProfile.ParseDeployedBindings(record.BindingsToml ?? ""), record.BindingsToml);
                     points.Add(new("info", "The whole organization, as written", record.RawAorgSource, Long: true));
                     if (!string.IsNullOrWhiteSpace(record.BindingsToml)) points.Add(new("info", "All its connections", record.BindingsToml, Long: true));
                     points.AddRange(_profile.Connections.LivePoints(record, spec));
@@ -406,10 +434,12 @@ internal sealed class OwnerGate
                 break;
         }
 
+        if (connections != ConnectionsAfter(record, body))
+            throw new InvalidOperationException("A connection changed while this was prepared. Try again.");
         await ProposeAsync(ctx, new ChangeProposal(
             ChangeProposalStore.NewId(), record.OrgId, kind, title, points, ctx.Request.Method,
             ctx.Request.Path.ToUriComponent() + ctx.Request.QueryString.ToUriComponent(), body,
-            record.Generation, record.Incarnation, DateTimeOffset.UtcNow) { Connections = ConnectionsAfter(record, body) });
+            record.Generation, record.Incarnation, DateTimeOffset.UtcNow) { Connections = connections });
     }
 
     /// <summary>The model, tools and secrets the organization would use once the request is carried out.</summary>
@@ -437,7 +467,7 @@ internal sealed class OwnerGate
         }, Json, statusCode: 202).ExecuteAsync(ctx);
     }
 
-    private OrgBindingsConfig? ParseOrNull(string? toml) => string.IsNullOrWhiteSpace(toml) ? null : _profile.ParseDeployedBindings(toml);
+    private OrgBindingsConfig? ParseOrNull(string? toml) => string.IsNullOrWhiteSpace(toml) ? null : DesktopProfile.ParseDeployedBindings(toml);
 
     private void ValidateLive(OrgDeploymentRecord record, OrgSpec spec)
     {
@@ -577,7 +607,7 @@ internal sealed class OwnerGate
             // A proposal about this computer, such as running a program, has no organization to go out of date.
             var forOrg = p.OrgId.Length > 0;
             var current = forOrg ? await _registry.GetAsync(p.OrgId, ct) : null;
-            if (forOrg && (current is null || current.Generation != p.Generation || current.Incarnation != p.Incarnation))
+            if (forOrg && (current is null || current.Generation != p.Generation || current.Incarnation != p.Incarnation || p.Connections is null))
             {
                 _proposals.Close(p.Id, ChangeProposal.Stale);
                 return Stale();
@@ -588,7 +618,8 @@ internal sealed class OwnerGate
         {
             // Held in memory only, because it can contain a secret the owner just typed.
             var (method, path) = (action["method"]?.GetValue<string>() ?? "", action["path"]?.GetValue<string>() ?? "");
-            if (Classify(method, path.Split('/', StringSplitOptions.RemoveEmptyEntries)) != Access.Connection || path.EndsWith("/inspect", StringComparison.OrdinalIgnoreCase))
+            if (!path.StartsWith("/desktop/", StringComparison.Ordinal) || path.Contains("//", StringComparison.Ordinal) || path.Contains('\\') || path.Contains("..", StringComparison.Ordinal)
+                || Classify(method, path.Split('/', StringSplitOptions.RemoveEmptyEntries)) != Access.Connection || path.EndsWith("/inspect", StringComparison.OrdinalIgnoreCase))
                 return Results.Json(new { ok = false, error = "That can't be approved here." }, statusCode: 400);
             ceremony = new(method, path, action["body"]?.ToJsonString() ?? "", null, null, null, null, "");
         }
@@ -652,7 +683,7 @@ internal sealed class OwnerGate
         string answer;
         try
         {
-            using var request = new HttpRequestMessage(new HttpMethod(ceremony.Method), ceremony.PathAndQuery);
+            using var request = new HttpRequestMessage(new HttpMethod(ceremony.Method), $"http://127.0.0.1:{_profile.Port}{ceremony.PathAndQuery}");
             request.Headers.Add(GrantHeader, grant);
             if (ceremony.Body.Length > 0) request.Content = new StringContent(ceremony.Body, Encoding.UTF8, "application/json");
             // Not tied to the browser: an approved action finishes even if the page closes.

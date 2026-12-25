@@ -75,7 +75,7 @@ Approvals use a passkey: your fingerprint, face or computer PIN. You set it up t
 | Send work and read results | Answer a decision an organization asks for |
 | Change drafts | Change a live organization, unless the edit has no effect |
 | Pause an organization | Change what a live organization's tools connect to |
-| | Resume or delete a live organization |
+| | Resume or delete a live organization, or delete one that was live before |
 
 The computer stores only the passkey's public half, so neither your app nor anything it can read is able to approve. Each approval is tied to one exact request, works once, and stops working if the organization changes first.
 
@@ -130,7 +130,7 @@ Everything stays on your computer, readable only by your user account:
 | Windows | `%LOCALAPPDATA%\aorg` |
 | Linux | `$XDG_DATA_HOME/aorg`, or `~/.local/share/aorg` |
 
-Drafts and live organizations keep separate state, so a simulated payment never counts as a real one. State, approvals and history survive a crash or restart. If the computer stops while an outside call is in progress, that call is repeated with the same idempotency key, so connect services that honor one.
+Drafts and live organizations keep separate state, so a simulated payment never counts as a real one. State, approvals and history survive a crash or restart of the program. A sudden power cut can still lose the last moments of work. If the computer stops while an outside call is in progress, that call is repeated with the same idempotency key, so connect services that honor one.
 
 `host.log` in that folder has the host's log. Set `AORG_DESKTOP_HOME` to use another folder.
 

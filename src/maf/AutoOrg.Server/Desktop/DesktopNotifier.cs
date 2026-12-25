@@ -171,7 +171,7 @@ internal sealed class DesktopNotifier
     private static T ReadOr<T>(string path, T fallback) where T : class
     {
         try { return DesktopFiles.ReadJson<T>(path) ?? fallback; }
-        catch (Exception ex) when (ex is System.Text.Json.JsonException or IOException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException)
         {
             Console.Error.WriteLine($"[aorg-server] could not read {path}: {ex.Message}");
             return fallback;

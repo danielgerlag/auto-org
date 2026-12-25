@@ -169,7 +169,8 @@ function control(field) {
   if (type === 'Bool')
     return { field, node: el('label', {}, label, el('select', { name: field.name }, el('option', { value: 'true' }, 'Yes'), el('option', { value: 'false' }, 'No'))) };
   const numeric = type === 'Int' || type === 'Float';
-  return { field, node: el('label', {}, label, el('input', {
+  const odd = visible(field.defaultValue ?? '') !== String(field.defaultValue ?? '');
+  return { field, node: el('label', {}, label, odd ? el('small', {}, `Suggested: ${field.defaultValue}`) : null, el('input', {
     name: field.name, type: numeric ? 'number' : 'text', step: type === 'Float' ? 'any' : undefined, required: !field.optional,
     value: field.defaultValue ?? '' })) };
 }

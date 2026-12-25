@@ -31,11 +31,15 @@ internal sealed class ModelPrices(Func<ModelConnection?> connection, string list
     private IReadOnlyDictionary<string, ModelPrice> _list = new Dictionary<string, ModelPrice>();
     private DateTimeOffset _refreshAt;
 
-    public async Task<ModelPrice> ForAsync(string provider, string model, double leastInput, double leastOutput, CancellationToken ct)
+    public async Task<ModelPrice> ForAsync(string provider, string model, double leastInput, double leastOutput, CancellationToken ct,
+        IReadOnlyDictionary<string, string>? ownProvider = null)
     {
         var price = Assumed;
-        if (connection() is { InputUsdPer1M: { } input, OutputUsdPer1M: { } output } own && own.Uses(provider, model)) price = new(input, output);
-        else if (OpenRouterProviders.IsOpenRouter(provider) && (await ListAsync(ct).ConfigureAwait(false)).TryGetValue(model, out var listed)) price = listed;
+        // An organization with its own account pays that service's prices, whatever is connected for the others.
+        var endpoint = ownProvider?.GetValueOrDefault("endpoint");
+        var listedThere = endpoint is null || (Uri.TryCreate(endpoint, UriKind.Absolute, out var uri) && uri.Host == new Uri(OpenRouterProviders.DefaultEndpoint).Host);
+        if (ownProvider is null && connection() is { InputUsdPer1M: { } input, OutputUsdPer1M: { } output } own && own.Uses(provider, model)) price = new(input, output);
+        else if (listedThere && OpenRouterProviders.IsOpenRouter(provider) && (await ListAsync(ct).ConfigureAwait(false)).TryGetValue(model, out var listed)) price = listed;
         return price with { Input = Math.Max(price.Input, (decimal)leastInput), Output = Math.Max(price.Output, (decimal)leastOutput) };
     }
 

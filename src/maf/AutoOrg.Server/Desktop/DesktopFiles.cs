@@ -44,7 +44,11 @@ internal static class DesktopFiles
         try
         {
             using (var stream = new FileStream(tmp, options))
+            {
                 stream.Write(Encoding.UTF8.GetBytes(content));
+                // Otherwise a power cut can keep the new name and lose what is in it.
+                stream.Flush(flushToDisk: true);
+            }
             File.Move(tmp, path, overwrite: true);
         }
         finally { File.Delete(tmp); }
@@ -56,6 +60,7 @@ internal static class DesktopFiles
     {
         try { return JsonSerializer.Deserialize<T>(File.ReadAllText(path), Json); }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return null; }
+        catch (JsonException ex) { throw new InvalidOperationException($"{path} is damaged and can't be read. Restore it from a backup, or move it away to start without it.", ex); }
     }
 }
 
@@ -67,7 +72,10 @@ public sealed record DesktopEndpoint(int Port, int ProcessId, string Token, stri
     public string ApiBase => $"http://127.0.0.1:{Port}";
 
     internal static string PathIn(string home) => Path.Combine(home, "endpoint.json");
-    internal static DesktopEndpoint? Read(string home) => DesktopFiles.ReadJson<DesktopEndpoint>(PathIn(home));
+    internal static DesktopEndpoint? Read(string home) {
+        try { return DesktopFiles.ReadJson<DesktopEndpoint>(PathIn(home)); }
+        catch (InvalidOperationException) { return null; } // the next host writes a new one
+    }
 }
 
 internal static class JsonText

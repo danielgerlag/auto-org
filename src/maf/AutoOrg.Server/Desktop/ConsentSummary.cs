@@ -22,8 +22,8 @@ internal static class ConsentSummary
             {
                 EffectKind.ExternalIrreversible => new("danger", $"{tool.Name} can take actions that can't be undone ({string.Join(", ", tool.Ops)}).",
                     $"{target}\n{string.Join('\n', tool.Ops.Select(op => ApprovalRule(spec, tool.Name, op)))}"),
-                EffectKind.SandboxedMutating => new("warning", $"{tool.Name} can change things ({string.Join(", ", tool.Ops)}).", target),
-                _ => new("info", $"{tool.Name} can read ({string.Join(", ", tool.Ops)}).", target)
+                EffectKind.SandboxedMutating => new("warning", $"{tool.Name} is described as making changes that can be undone ({string.Join(", ", tool.Ops)}). That isn't checked.", target),
+                _ => new("warning", $"{tool.Name} is described as only reading ({string.Join(", ", tool.Ops)}). That isn't checked, and it can run without asking anyone.", target)
             });
         }
         foreach (var (name, ext) in bindings.ExternBindings) points.Add(new("warning", $"{name} runs outside the organization.", ext.Backend));
@@ -99,7 +99,13 @@ internal static class ConsentSummary
         // Only the line ending every parser agrees on. Anything else is a character that differs, and is shown.
         var old = before.Replace("\r\n", "\n").Split('\n');
         var now = after.Replace("\r\n", "\n").Split('\n');
-        if (old.Length > DiffLimit || now.Length > DiffLimit) return $"Too long to compare. The new version:\n{after}";
+        var same = 0;
+        while (same < old.Length && same < now.Length && old[same] == now[same]) same++;
+        var end = 0;
+        while (end < old.Length - same && end < now.Length - same && old[^(end + 1)] == now[^(end + 1)]) end++;
+        (old, now) = (old[same..^end], now[same..^end]);
+        if (old.Length > DiffLimit || now.Length > DiffLimit)
+            throw new InvalidOperationException("This changes too many lines to show the owner what is different. Make it in smaller steps.");
         var common = new int[old.Length + 1, now.Length + 1];
         for (var i = old.Length - 1; i >= 0; i--)
             for (var j = now.Length - 1; j >= 0; j--)

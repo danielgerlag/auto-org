@@ -11,7 +11,7 @@ namespace AutoOrg.Server;
 
 public static partial class OrgIdValidator
 {
-    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z")]
     private static partial Regex ValidOrgIdRegex();
 
     public static bool IsValid(string? orgId)
@@ -216,6 +216,12 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
     internal FileStream AcquireConservationOwner()
         => new(Path.Combine(_dir, ".conservation-owner.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
 
+    private static async Task<PersistedEnvelope?> ReadAsync(string path, CancellationToken ct)
+    {
+        try { return JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false)); }
+        catch (JsonException ex) { throw new InvalidDataException($"{path} is damaged and can't be read. Restore it from a backup.", ex); }
+    }
+
     private string FileFor(string orgId)
     {
         OrgIdValidator.ThrowIfInvalid(orgId);
@@ -246,8 +252,9 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
             var list = new List<OrgDeploymentRecord>();
             foreach (var path in Directory.EnumerateFiles(_dir, "*.org.json"))
             {
-                var env = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
-                if (env is not null) list.Add(env.Current);
+                // One damaged file must not take the other organizations down with it.
+                try { if (await ReadAsync(path, ct).ConfigureAwait(false) is { } env) list.Add(env.Current); }
+                catch (InvalidDataException ex) { Console.Error.WriteLine($"[aorg-server] skipped an organization: {ex.Message}"); }
             }
             return list.OrderBy(o => o.OrgId, StringComparer.Ordinal).ToList();
         }
@@ -261,7 +268,7 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         {
             var path = FileFor(orgId);
             if (!File.Exists(path)) return null;
-            var env = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
+            var env = await ReadAsync(path, ct).ConfigureAwait(false);
             return env?.Current.OrgId == orgId ? env.Current : null;
         }
         finally { _gate.Release(); }
@@ -274,7 +281,7 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         {
             var path = FileFor(orgId);
             if (!File.Exists(path)) return [];
-            var env = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
+            var env = await ReadAsync(path, ct).ConfigureAwait(false);
             return env?.Current.OrgId == orgId ? env.History : [];
         }
         finally { _gate.Release(); }
@@ -288,7 +295,7 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
             var path = FileFor(record.OrgId);
             using var writer = await AcquireWriterAsync(ct).ConfigureAwait(false);
             PersistedEnvelope? existing = File.Exists(path)
-                ? JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false))
+                ? await ReadAsync(path, ct).ConfigureAwait(false)
                 : null;
             // Some disks ignore case, so two ids can name the same file.
             if (existing is not null && existing.Current.OrgId != record.OrgId)
@@ -302,7 +309,12 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
             var hist = existing?.History ?? [];
             hist.Add(new OrgDeploymentHistoryEntry(saved.Generation, saved.OrgVersion, saved.ContractSha256, saved.LawSha256, action, saved.UpdatedAt));
             var tmp = $"{path}.{Guid.NewGuid():N}.tmp";
-            await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(new PersistedEnvelope(saved, hist)), ct).ConfigureAwait(false);
+            await using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write))
+            {
+                await JsonSerializer.SerializeAsync(stream, new PersistedEnvelope(saved, hist), cancellationToken: ct).ConfigureAwait(false);
+                // Otherwise a power cut can keep the new name and lose what is in it.
+                stream.Flush(flushToDisk: true);
+            }
             File.Move(tmp, path, overwrite: true);
             return saved;
         }
@@ -320,7 +332,7 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         {
             var path = FileFor(orgId);
             using var writer = await AcquireWriterAsync(ct).ConfigureAwait(false);
-            var current = File.Exists(path) ? JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false)) : null;
+            var current = File.Exists(path) ? await ReadAsync(path, ct).ConfigureAwait(false) : null;
             if (current?.Current.OrgId != orgId)
             {
                 if (expected is not null) throw new DeploymentConflictException();

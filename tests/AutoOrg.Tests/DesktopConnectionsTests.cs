@@ -274,6 +274,8 @@ public sealed class DesktopConnectionsTests : IDisposable
         var prices = new ModelPrices(() => new ModelConnection("api_key", "https://x.example", "mine", null, default, 1, 2), "http://127.0.0.1:9/");
         Assert.Equal(ModelPrices.Assumed, await prices.ForAsync("foundry", "m", 0.001, 0.001, default));
         Assert.Equal(99, (await prices.ForAsync("foundry", "m", 0, 99, default)).Output);
+        // An organization's own account isn't billed at the price someone gave the shared connection.
+        Assert.Equal(ModelPrices.Assumed, await prices.ForAsync("openrouter", "mine", 0, 0, default, new Dictionary<string, string> { ["api_key"] = "own" }));
         Assert.Equal((1m, 2m, true), await prices.ForAsync("openrouter", "mine", 0, 0, default) is var own ? (own.Input, own.Output, own.Known) : default);
     }
 

@@ -114,7 +114,7 @@ public sealed partial class DesktopProfile
     /// Parses an org's bindings without expanding the host's environment: an org written by an agent must not be able to
     /// read it. Secrets are referenced as `${secret:name}` and stay unresolved here.
     /// </summary>
-    public OrgBindingsConfig ParseDeployedBindings(string toml) => Parse(toml, name => $"<secret {name}>");
+    public static OrgBindingsConfig ParseDeployedBindings(string toml) => Parse(toml, name => $"<secret {name}>");
 
     private static OrgBindingsConfig Parse(string toml, Func<string, string> secret)
     {

@@ -888,7 +888,7 @@ public static class ControlPlaneHostBuilder
                 var parsedBindings = baseBindings;
                 if (!string.IsNullOrWhiteSpace(bindingsToml))
                 {
-                    parsedBindings = desktop?.ParseDeployedBindings(bindingsToml) ?? ParseDeployedBindings(bindingsToml);
+                    parsedBindings = desktop is null ? ParseDeployedBindings(bindingsToml) : DesktopProfile.ParseDeployedBindings(bindingsToml);
                     ValidateApiModeBindings(parsedBindings, baseBindingsDir);
                     FoundryModelDriver.ValidateAuthentication(ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir));
                 }
@@ -997,7 +997,7 @@ public static class ControlPlaneHostBuilder
                 var parsedBindings = baseBindings;
                 if (!string.IsNullOrWhiteSpace(bindingsToml))
                 {
-                    parsedBindings = desktop?.ParseDeployedBindings(bindingsToml) ?? ParseDeployedBindings(bindingsToml);
+                    parsedBindings = desktop is null ? ParseDeployedBindings(bindingsToml) : DesktopProfile.ParseDeployedBindings(bindingsToml);
                     ValidateApiModeBindings(parsedBindings, baseBindingsDir);
                     FoundryModelDriver.ValidateAuthentication(ToFoundryConfig(parsedBindings, nextBundle.Spec, baseBindingsDir));
                 }

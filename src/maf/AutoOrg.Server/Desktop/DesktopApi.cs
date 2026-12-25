@@ -26,7 +26,7 @@ internal static class DesktopApi
             if (org is null) return error!;
             var record = org.Record;
             var spec = org.Engine.ActiveBundle.Spec;
-            var bindings = string.IsNullOrWhiteSpace(record.BindingsToml) ? null : profile.ParseDeployedBindings(record.BindingsToml);
+            var bindings = string.IsNullOrWhiteSpace(record.BindingsToml) ? null : DesktopProfile.ParseDeployedBindings(record.BindingsToml);
             var unconnected = ConsentSummary.Unconnected(spec, bindings);
             var waiting = org.RoleTasks is null ? [] : await org.RoleTasks.ListAsync(ct);
             return Results.Json(new

@@ -70,6 +70,13 @@ SAFEGUARDS = [
      "(inputTokens, outputTokens) = (Math.Max(0, inputTokens), Math.Max(0, outputTokens));", "", "a service that reports impossible"),
     ("invisible characters are marked", DESKTOP + "owner.js",
      "\\p{Default_Ignorable_Code_Point}\\u2800", "", "invisible characters are shown"),
+    ("a connection of either kind counts as used", DESKTOP + "ModelConnection.cs",
+     "(OpenRouterProviders.IsOpenRouter(provider) || string.Equals(provider, GitHubCopilotProviders.Name, StringComparison.OrdinalIgnoreCase))",
+     "string.Equals(provider, _current?.Driver, StringComparison.OrdinalIgnoreCase)", "a model connection of another kind"),
+    ("live work survives a return to draft", DESKTOP + "OwnerGate.cs",
+     '.Any(h => h.Action == $"mode:{OrgDeploymentRecord.LiveMode}")) draft = false;', ".Any(h => false)) draft = false;", "work stored while live"),
+    ("double slashes are refused", DESKTOP + "OwnerGate.cs",
+     """if (path.Contains("//", StringComparison.Ordinal) || path.Contains('\\\\'))""", "if (false)", "an approved request can only go"),
 ]
 
 

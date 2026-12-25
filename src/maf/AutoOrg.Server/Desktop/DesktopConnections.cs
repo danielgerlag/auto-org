@@ -98,12 +98,12 @@ internal sealed class DesktopConnections
     public IReadOnlyList<IOrgModelDriver> Drivers(OrgDeploymentRecord org, OrgRuntimeConfig config) =>
     [
         Model.Unconnected(_profile.Origin + Page),
-        .. OrgModelDriverRegistry.CreateAll(config).Select(d => new MeteredModelDriver(d, Spend, Model, RedactorFor(org), org.OrgId, org.InboxScope, org.IsDraft, config))
+        .. OrgModelDriverRegistry.CreateAll(config).Select(d => new MeteredModelDriver(d, Spend, Model, RedactorFor(org), org.OrgId, org.InboxScope, org.IsDraft, config, OwnBindings(org)?.Providers))
     ];
 
     // ---------------------------------------------------------------- facts for people
 
-    private OrgBindingsConfig? OwnBindings(OrgDeploymentRecord org) => string.IsNullOrWhiteSpace(org.BindingsToml) ? null : _profile.ParseDeployedBindings(org.BindingsToml);
+    private OrgBindingsConfig? OwnBindings(OrgDeploymentRecord org) => string.IsNullOrWhiteSpace(org.BindingsToml) ? null : DesktopProfile.ParseDeployedBindings(org.BindingsToml);
 
     private string? ModelProblem(OrgDeploymentRecord org, OrgSpec spec, bool live)
         => Model.ProblemFor(spec, OrgRuntimeConfig.FromParsed(_profile.EffectiveBindings(org with { ToolMode = live ? OrgDeploymentRecord.LiveMode : org.ToolMode }, spec), spec, null));
@@ -147,7 +147,7 @@ internal sealed class DesktopConnections
             .Where(t => t.Provider is not null && t.Provider != UnconnectedModelDriver.Provider).Distinct();
         var unknown = new List<string>();
         foreach (var (provider, model) in used)
-            if (!(await Model.Prices.ForAsync(provider, model, 0, 0, ct)).Known) unknown.Add(model);
+            if (!(await Model.Prices.ForAsync(provider, model, 0, 0, ct, OwnBindings(org)?.Providers.GetValueOrDefault(provider))).Known) unknown.Add(model);
         return unknown.Count == 0 ? null
             : $"The price of {string.Join(", ", unknown)} isn't known, so it is counted at ${ModelPrices.Assumed.Input} per million tokens read and ${ModelPrices.Assumed.Output} per million written. The real cost is probably lower.";
     }

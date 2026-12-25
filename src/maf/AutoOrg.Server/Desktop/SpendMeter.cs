@@ -125,7 +125,7 @@ internal sealed class SpendMeter(string path, TimeProvider time)
         if (known is not null && string.CompareOrdinal(known.Day, day) >= 0) return known;
         var saved = known is null ? _state.Spent.GetValueOrDefault(orgId) : null;
         return _accounts[orgId] = saved is not null && string.CompareOrdinal(saved.Day, day) >= 0
-            ? new Account(saved.Day) { Settled = saved.Usd, Refused = saved.Refused }
+            ? new Account(saved.Day) { Settled = Math.Max(0, saved.Usd), Refused = saved.Refused }
             : new Account(day);
     }
 
@@ -169,7 +169,8 @@ internal sealed class SpendMeter(string path, TimeProvider time)
 /// answer. Drivers that talk to a model without the host seeing each call are refused: their cost can't be limited.
 /// </summary>
 internal sealed class MeteredModelDriver(IOrgModelDriver inner, SpendMeter meter, ModelConnections connection,
-    SecretRedactor redactor, string orgId, string incarnation, bool draft, OrgRuntimeConfig config) : IOrgModelDriver
+    SecretRedactor redactor, string orgId, string incarnation, bool draft, OrgRuntimeConfig config,
+    IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>>? ownProviders = null) : IOrgModelDriver
 {
     /// <summary>Set on calls that don't set their own limit, so the most a call can cost is known.</summary>
     private const int MaxOutputTokens = 16_384;
@@ -217,7 +218,7 @@ internal sealed class MeteredModelDriver(IOrgModelDriver inner, SpendMeter meter
     {
         if (_problem is not null) throw new InvalidOperationException(_problem);
         if (!config.TryResolveDecisionTier(judge.DecisionTier, out var tier)) throw new InvalidOperationException($"No model is set for judge '{judge.Name}'.");
-        var price = await connection.Prices.ForAsync(tier.Provider, tier.Deployment, tier.InputUsdPer1M, tier.OutputUsdPer1M, cancellationToken).ConfigureAwait(false);
+        var price = await connection.Prices.ForAsync(tier.Provider, tier.Deployment, tier.InputUsdPer1M, tier.OutputUsdPer1M, cancellationToken, Own(tier.Provider)).ConfigureAwait(false);
         var questions = Math.Max(1, judge.Questions.Count);
         var input = questions * (RequestOverheadTokens + evidence.Sum(e => Bytes(e?.ToString())) + Bytes(JsonSerializer.Serialize(judge.Questions.Cast<object>())));
         var reservation = await meter.ReserveAsync(orgId, incarnation, price.Cost(input, questions * JudgeOutputTokens, questions), cancellationToken, draft).ConfigureAwait(false);
@@ -243,7 +244,7 @@ internal sealed class MeteredModelDriver(IOrgModelDriver inner, SpendMeter meter
         if (inner.TryCreateEmbedder() is not { } embed) return null;
         return (deployment, text) =>
         {
-            var price = connection.Prices.ForAsync(Name, deployment, 0, 0, CancellationToken.None).GetAwaiter().GetResult();
+            var price = connection.Prices.ForAsync(Name, deployment, 0, 0, CancellationToken.None, Own(Name)).GetAwaiter().GetResult();
             var reservation = meter.ReserveAsync(orgId, incarnation, price.Cost(Bytes(text), 0, 1), CancellationToken.None, draft).GetAwaiter().GetResult();
             try { return embed(deployment, text); }
             finally { reservation.Settle(null); }
@@ -344,7 +345,9 @@ internal sealed class MeteredModelDriver(IOrgModelDriver inner, SpendMeter meter
     }
 
     private Task<ModelPrice> PriceAsync(ModelTierBinding tier, CancellationToken ct)
-        => connection.Prices.ForAsync(tier.Provider, tier.Deployment, tier.InputUsdPer1M, tier.OutputUsdPer1M, ct);
+        => connection.Prices.ForAsync(tier.Provider, tier.Deployment, tier.InputUsdPer1M, tier.OutputUsdPer1M, ct, Own(tier.Provider));
+
+    private IReadOnlyDictionary<string, string>? Own(string provider) => ownProviders?.GetValueOrDefault(provider);
 
     private Task<SpendMeter.Reservation> ReserveAsync(decimal usd, CancellationToken ct) => meter.ReserveAsync(orgId, incarnation, usd, ct, draft);
 

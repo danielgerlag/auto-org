@@ -49,7 +49,7 @@ internal sealed partial class ChangeProposalStore
 
     public static string DirectoryIn(string ownerDirectory) => Path.Combine(ownerDirectory, "proposals");
 
-    [GeneratedRegex("^p_[0-9a-f]{32}$")]
+    [GeneratedRegex(@"^p_[0-9a-f]{32}\z")]
     private static partial Regex ValidId();
 
     /// <summary>Adds a proposal. A newer request of the same kind for the same org replaces the one still waiting.</summary>
@@ -67,13 +67,24 @@ internal sealed partial class ChangeProposalStore
         }
     }
 
-    public ChangeProposal? Find(string id) => ValidId().IsMatch(id) ? DesktopFiles.ReadJson<ChangeProposal>(PathFor(id)) : null;
+    public ChangeProposal? Find(string id) => ValidId().IsMatch(id) ? Read(PathFor(id)) : null;
+
+    /// <summary>A proposal that can't be read can't be approved, and doesn't stand in the way of the others.</summary>
+    private static ChangeProposal? Read(string path)
+    {
+        try { return DesktopFiles.ReadJson<ChangeProposal>(path); }
+        catch (InvalidOperationException ex)
+        {
+            Console.Error.WriteLine($"[aorg-server] {ex.Message}");
+            return null;
+        }
+    }
 
     public IReadOnlyList<ChangeProposal> List()
     {
         lock (_gate)
             return Directory.EnumerateFiles(_dir, "p_*.json")
-                .Select(DesktopFiles.ReadJson<ChangeProposal>).OfType<ChangeProposal>()
+                .Select(Read).OfType<ChangeProposal>()
                 .OrderByDescending(p => p.CreatedAt).ToList();
     }
 

@@ -222,9 +222,13 @@ internal sealed class ModelConnections
     /// <summary>Whether an organization's AI depends on this connection, given its own bindings.</summary>
     public bool ServesOrg(OrgSpec spec, OrgBindingsConfig? own)
     {
+        if (spec.Agents.Count + spec.Judges.Count == 0) return false;
+        // Not only the service connected now: the next one can be of the other kind.
         bool Mine(string? provider) => provider is null
-            || string.Equals(provider, _current?.Driver, StringComparison.OrdinalIgnoreCase) && own?.Providers.ContainsKey(provider) != true;
-        return spec.Agents.Any(a => Mine(Resolve(own?.ModelTiers, a.ModelTier, "default-llm")?.Provider))
+            || (OpenRouterProviders.IsOpenRouter(provider) || string.Equals(provider, GitHubCopilotProviders.Name, StringComparison.OrdinalIgnoreCase))
+                && own?.Providers.ContainsKey(provider) != true;
+        var summarizers = (own?.AgentCompactions?.Values ?? []).Append(own?.ThreadCompaction).Select(c => c?.SummarizerTier).Where(t => !string.IsNullOrWhiteSpace(t));
+        return spec.Agents.Select(a => a.ModelTier).Concat(summarizers).Any(t => Mine(Resolve(own?.ModelTiers, t, "default-llm")?.Provider))
             || spec.Judges.Any(j => Mine(Resolve(own?.DecisionTiers, j.DecisionTier, "default-judge")?.Provider));
     }
 
