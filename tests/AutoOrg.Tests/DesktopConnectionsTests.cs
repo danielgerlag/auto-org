@@ -112,6 +112,15 @@ public sealed class DesktopConnectionsTests : IDisposable
     }
 
     [Fact]
+    public void A_taken_port_is_recognized_however_the_system_reports_it()
+    {
+        var taken = new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.AddressAlreadyInUse);
+        Assert.True(DesktopHost.IsPortTaken(taken));
+        Assert.True(DesktopHost.IsPortTaken(new IOException("Failed to bind", new Microsoft.AspNetCore.Connections.AddressInUseException("in use", taken))));
+        Assert.False(DesktopHost.IsPortTaken(new IOException("Disk full")));
+    }
+
+    [Fact]
     public void Replacing_a_secret_always_moves_its_time_forward()
     {
         var vault = new SecretVault(new FileSecretStore(Path.Combine(_dir, "values.json")), new FileHostStore(_dir), new SecretRedactor());

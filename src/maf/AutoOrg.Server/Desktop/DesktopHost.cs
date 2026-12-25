@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using AutoOrg.Runtime;
@@ -66,13 +67,17 @@ internal static class DesktopHost
                 return (profile, server);
             }
             // Another program, or another user's host, can take the port after it was found free.
-            catch (IOException ex) when (attempt < 5 && ex.InnerException is AddressInUseException)
+            catch (Exception ex) when (attempt < 5 && IsPortTaken(ex))
             {
                 Console.Error.WriteLine($"[aorg-server] port {profile.Port} was just taken; choosing another.");
                 await server.DisposeAsync().ConfigureAwait(false);
             }
         }
     }
+
+    /// <summary>On Linux two programs can both bind a port; the second one then fails when it starts to listen, with a plain socket error.</summary>
+    internal static bool IsPortTaken(Exception? ex)
+        => ex is AddressInUseException or SocketException { SocketErrorCode: SocketError.AddressAlreadyInUse } || ex is not null && IsPortTaken(ex.InnerException);
 
     /// <summary>Exclusive for the life of the returned stream; the operating system releases it if the process dies.</summary>
     internal static FileStream? TryOwn(string home)
