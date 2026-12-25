@@ -85,17 +85,33 @@ platform's secrets exist it warns and does not sign.
 
 | Secret | Value |
 |---|---|
-| `APPLE_CERTIFICATE_P12_BASE64` | Developer ID Application certificate and private key, as base64 |
+| `APPLE_CERTIFICATE` | `.p12` with the Developer ID Application certificate and its private key, as base64 |
 | `APPLE_CERTIFICATE_PASSWORD` | Password of that `.p12` |
-| `APPLE_NOTARY_KEY_P8_BASE64` | App Store Connect team API key, as base64 |
-| `APPLE_NOTARY_KEY_ID` | ID of that key |
-| `APPLE_NOTARY_ISSUER_ID` | Issuer ID of that key |
-| `WINDOWS_SIGNING_TENANT_ID` | Microsoft Entra tenant |
-| `WINDOWS_SIGNING_CLIENT_ID` | App registration with the Artifact Signing Certificate Profile Signer role |
-| `WINDOWS_SIGNING_CLIENT_SECRET` | Its client secret |
-| `WINDOWS_SIGNING_ENDPOINT` | For example `https://eus.codesigning.azure.net/` |
-| `WINDOWS_SIGNING_ACCOUNT` | Artifact Signing account name |
-| `WINDOWS_SIGNING_PROFILE` | Certificate profile name |
+| `APPLE_ID` | Apple account that submits for notarization |
+| `APPLE_TEAM_ID` | Its team ID |
+| `APPLE_ID_PASSWORD` | App-specific password of that account, from [account.apple.com](https://account.apple.com) |
+| `AZURE_TENANT_ID` | Microsoft Entra tenant |
+| `AZURE_CLIENT_ID` | App registration with the Artifact Signing Certificate Profile Signer role |
+| `AZURE_TRUSTED_SIGNING_ENDPOINT` | For example `https://eus.codesigning.azure.net/` |
+| `AZURE_TRUSTED_SIGNING_ACCOUNT` | Artifact Signing (formerly Trusted Signing) account name |
+| `AZURE_TRUSTED_SIGNING_CERT_PROFILE` | Certificate profile name |
+
+Azure needs no stored password. The app registration needs a federated credential for this repository's `release`
+environment instead:
+
+```bash
+az ad app federated-credential create --id <AZURE_CLIENT_ID> --parameters '{
+  "name": "auto-org-release",
+  "issuer": "https://token.actions.githubusercontent.com",
+  "subject": "repo:danielgerlag@2357007/auto-org@1491971422:environment:release",
+  "audiences": ["api://AzureADTokenExchange"]
+}'
+```
+
+GitHub puts numeric ids in the subject of this repository. Take the part before `:environment` from
+`gh api repos/danielgerlag/auto-org/actions/oidc/customization/sub`.
+
+To test signing without publishing anything, run the Release workflow by hand with `dry_run` on.
 
 Windows uses [Azure Artifact Signing](https://github.com/Azure/artifact-signing-action). It covers `aorg.exe`,
 `aorg-server.exe` and `aorg-mcp.exe`.

@@ -6,8 +6,8 @@ if [ "$#" -ne 1 ]; then
   echo "Usage: $0 <dir with *.tar.gz>" >&2
   exit 1
 fi
-: "${APPLE_CERTIFICATE_P12_BASE64:?}" "${APPLE_CERTIFICATE_PASSWORD:?}"
-: "${APPLE_NOTARY_KEY_P8_BASE64:?}" "${APPLE_NOTARY_KEY_ID:?}" "${APPLE_NOTARY_ISSUER_ID:?}"
+: "${APPLE_CERTIFICATE:?}" "${APPLE_CERTIFICATE_PASSWORD:?}"
+: "${APPLE_ID:?}" "${APPLE_TEAM_ID:?}" "${APPLE_ID_PASSWORD:?}"
 
 DIST="$(cd "$1" && pwd)"
 ENTITLEMENTS="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/packaging/agents/signing/entitlements.plist"
@@ -19,8 +19,7 @@ umask 077
 mkdir "$WORK"
 # Deleting the keychain also takes it off the search list.
 trap 'security delete-keychain "$KEYCHAIN" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
-printf '%s' "$APPLE_CERTIFICATE_P12_BASE64" | base64 --decode > "$WORK/certificate.p12"
-printf '%s' "$APPLE_NOTARY_KEY_P8_BASE64" | base64 --decode > "$WORK/notary.p8"
+printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$WORK/certificate.p12"
 security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
 security set-keychain-settings -lut 3600 "$KEYCHAIN"
 security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
@@ -32,7 +31,7 @@ while read -r existing; do KEYCHAINS+=("$existing"); done < <(security list-keyc
 security list-keychains -d user -s "${KEYCHAINS[@]}"
 IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/Developer ID Application/ { print $2; exit }')"
 if [ -z "$IDENTITY" ]; then
-  echo "error: APPLE_CERTIFICATE_P12_BASE64 holds no Developer ID Application identity" >&2
+  echo "error: APPLE_CERTIFICATE holds no Developer ID Application identity" >&2
   exit 1
 fi
 
@@ -50,7 +49,7 @@ for archive in "$DIST"/*.tar.gz; do
 done
 
 ditto -c -k "$WORK/signed" "$WORK/notarize.zip"
-NOTARY=(--key "$WORK/notary.p8" --key-id "$APPLE_NOTARY_KEY_ID" --issuer "$APPLE_NOTARY_ISSUER_ID")
+NOTARY=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_ID_PASSWORD")
 RESULT="$(xcrun notarytool submit "$WORK/notarize.zip" "${NOTARY[@]}" --wait --timeout 30m --output-format json)"
 echo "$RESULT"
 # notarytool can exit with 0 for a rejected submission.
