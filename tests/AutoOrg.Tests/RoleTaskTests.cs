@@ -4,6 +4,7 @@ using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Server;
 using AutoOrg.Verify;
+using AutoOrg.Verify.Induction;
 using Microsoft.Agents.AI;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.AI;
@@ -25,6 +26,25 @@ public sealed class RoleTaskTests
               }
             """);
         Assert.Contains(StaticAnalyzer.Analyze(spec), d => d.Code == "AORG030" && d.Message.Contains("actor key 'id'"));
+    }
+
+    [Fact]
+    public void ResponseHandlerCannotReuseMetadataAsItsActorKeyEvenWithoutAnAssignment()
+    {
+        var spec = AorgParser.Parse("""
+            org Review
+              role Lead sla 1h timeout expire
+              approval Check() { prompt "Review" }
+              actor Reviewer[principal: Id] {
+                state { stable: Bool = true }
+                on r: Check from Lead { stable = true }
+              }
+              verify V { invariant Stable: forall a in Reviewer: a.stable }
+            """);
+        var obligation = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.Equal("binding", obligation.Kind);
+        Assert.Contains("AORG030", obligation.Detail);
+        Assert.Contains("actor key 'principal'", obligation.Detail);
     }
 
     [Theory]

@@ -78,7 +78,7 @@ task ReviewOrder(order_id: Id, amount_usd: Int) {
 
 ```
 
-`approval` supplies `approved: Bool` and `authorizes when approved` automatically. Write extra response fields directly in its body. Both forms support optional fields with defaults and use the same role-task response path. Response fields cannot reuse `role`, `principal`, `hash`, or the assigning actor's key field. Responses and timeouts restore canonical scalar keys such as `Int` and `Bool` before the handler reads them; an opaque routing key remains text. Here is a complete approval gate:
+`approval` supplies `approved: Bool` and `authorizes when approved` automatically. Write extra response fields directly in its body. Both forms support optional fields with defaults and use the same role-task response path. Response fields cannot reuse `role`, `principal`, `hash`, or the key field of an actor that assigns the task or handles its response. Actor keys cannot shadow the envelope metadata for these deliveries. Responses and timeouts restore canonical scalar keys such as `Int` and `Bool` before the handler reads them; an opaque routing key remains text. Here is a complete approval gate:
 
 ```aorg
 org OrderReview version "1.0.0"

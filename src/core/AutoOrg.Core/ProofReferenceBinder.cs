@@ -69,6 +69,7 @@ public static class ProofReferenceBinder
         var roleTasksByName = spec.RoleTaskDecls.ToLookup(rt => rt.Name, StringComparer.Ordinal);
         foreach (var actor in spec.Actors)
         {
+            var checkedResponseKeys = new HashSet<string>(StringComparer.Ordinal);
             foreach (var h in actor.Handlers)
             {
                 if (h.HandlerKind == "role_task_timeout")
@@ -83,6 +84,9 @@ public static class ProofReferenceBinder
                         errors.Add(new Site(h, $"{actor.Name}.timeout.{taskName}", $"actor '{actor.Name}' on timeout '{taskName}'")
                             .Error($"actor key '{timeoutKey.Name}' conflicts with timeout metadata."));
                 }
+                else if (roleTasksByName[h.MsgType].FirstOrDefault() is { } responseTask)
+                    CheckResponseKey(responseTask, new Site(h, $"{actor.Name}.{h.MsgType}", $"actor '{actor.Name}' on '{h.MsgType}'"));
+
                 foreach (var stmt in StaticAnalyzer.FlattenStmts(h.Body).OfType<AssignRoleTaskStmt>())
                 {
                     var site = new Site(stmt, $"{actor.Name}.{stmt.TaskName}", $"actor '{actor.Name}' assign '{stmt.TaskName}'");
@@ -92,11 +96,16 @@ public static class ProofReferenceBinder
                     {
                         if (stmt.Args.Count != taskDecl.Params.Count)
                             errors.Add(site.Error($"expected {taskDecl.Params.Count} context argument(s), got {stmt.Args.Count}."));
-                        if (actor.KeyBy is { } key && (RoleTaskCodec.ReservedResponseFieldNames.Contains(key.Name)
-                            || taskDecl.ResponseFields.Any(f => f.Name == key.Name)))
-                            errors.Add(site.Error($"actor key '{key.Name}' conflicts with a task response field or response metadata."));
+                        CheckResponseKey(taskDecl, site);
                     }
                 }
+            }
+
+            void CheckResponseKey(RoleTaskDecl task, Site site)
+            {
+                if (actor.KeyBy is { } key && checkedResponseKeys.Add(task.Name)
+                    && (RoleTaskCodec.ReservedResponseFieldNames.Contains(key.Name) || task.ResponseFields.Any(f => f.Name == key.Name)))
+                    errors.Add(site.Error($"actor key '{key.Name}' conflicts with a task response field or response metadata."));
             }
         }
         var verifyNameCounts = spec.Verifications.ToLookup(v => v.Name, StringComparer.Ordinal);
