@@ -135,9 +135,13 @@ TLC traces carry no guard values, because TLC does not report which guard was ev
 
 ### Agent tool spend
 
-The checker adds `agent_step_cost_usd` and the chosen tool spend at each emit. With `turns 3`, a $0.10 step and a $0.30 tool, the first emit can bring `correlation_cost` from zero to $0.10, $0.40 or $0.70. Two emits in that activation leave room for just one tool call in total. The model uses the declared `cost_usd` of tools with an allowed operation; it does not model separate tool-only transitions, provider batching or binding price overrides.
+The checker adds `agent_step_cost_usd` and the chosen tool spend at each emit. With `turns 3`, a $0.10 step and a $0.30 tool, the first emit can bring `correlation_cost` from zero to $0.10, $0.40 or $0.70. Two emits in that activation leave room for just one tool call in total. A voluntary escalation is a paid step too: it adds `agent_step_cost_usd`, counts toward `agent_steps`, and can follow priced tool calls on every remaining turn, because the agent may spend all its turns researching before it gives up. The model uses the declared `cost_usd` of tools with an allowed operation; it does not model separate tool-only transitions, provider batching or binding price overrides.
 
 BFS requires tool prices representable to six decimal places. TLA+ requires every spend to be exactly representable in cents, even when the maximum alone would fit. If the spend search exceeds `max_states`, 10,000 distinct totals per agent or 1,000,000 attempts to extend those totals by one call, verification fails rather than sampling a subset.
+
+### Budgets across requests
+
+A `budget` caps each correlation, and the runtime starts a new correlation for every request that doesn't send `X-Correlation-Id`. The checker does the same: each world input starts its own correlation, and every message, role task, timer, reminder and suspended turn it causes stays in that correlation. Cost, tokens and agent steps are counted per correlation, so one request's spend never stops another request's agent, and `max_agent_steps` limits each correlation separately. Global invariants on `correlation_cost`, `correlation_tokens` and `agent_steps` are checked against the largest total of any one correlation, including one that ends on that step. The model assumes clients don't reuse a correlation id across requests. Because every request gets its own `max_agent_steps`, a spec with several world inputs explores more agent activity than a single shared cap would; if the search grows too large, lower `max_agent_steps` or `max_world_inputs_per_key`.
 
 ### Replaying counterexamples on the runtime
 
@@ -157,7 +161,7 @@ The replay runs the spec on the real `OrgFabricEngine`, not the checker:
 
 What it can't reproduce, and reports as a divergence or an inconclusive result:
 
-- Checker shortcuts the runtime doesn't take. An agent that voluntarily escalates after emitting doesn't escalate on the runtime. A turn that would break another actor-scoped invariant is rolled back by the kernel's live invariant guard, which stops the rest of that turn.
+- Checker shortcuts the runtime doesn't take. An agent that voluntarily escalates after emitting doesn't escalate on the runtime. Replay runs every input in one correlation, so when an agent step runs after another request has spent and the spec has a `budget` or the property is a global spend invariant (see [Budgets across requests](#budgets-across-requests)), it reports the counterexample as inconclusive. A turn that would break another actor-scoped invariant is rolled back by the kernel's live invariant guard, which stops the rest of that turn.
 - `MailboxLimitExceeded`, `StateLimitExceeded`, and `Vacuity` are checker bounds, not runtime properties, so `--emit-test` skips them (and `ContractViolation` failures) and `aorg replay` reports them as inconclusive. So is a trace whose steps carry no structured event.
 
 ---
@@ -197,7 +201,7 @@ A passing proof only means something if the properties would fail for a wrong im
 ```bash
 aorg mutate examples/SimpleSupportDesk/desk.aorg
 aorg mutate examples/SimpleSupportDesk/desk.aorg --operators change-tool-argument,duplicate-tool-call --json
-aorg mutate my-org.aorg --operators drop-require,drop-request-approval --json
+aorg mutate my-org.aorg --operators drop-require,drop-assign-role-task --json
 aorg verify my-org.aorg --mutate --allow-survivors   # tolerate survivors, not incomplete checks
 ```
 
@@ -206,10 +210,10 @@ aorg verify my-org.aorg --mutate --allow-survivors   # tolerate survivors, not i
 | Operator | Mutation |
 | :--- | :--- |
 | `drop-require`, `drop-stash-until` | Remove a guard. |
-| `drop-request-approval`, `drop-emit`, `drop-escalate`, `drop-assign` | Remove a governance or effect statement. |
+| `drop-assign-role-task`, `drop-emit`, `drop-escalate`, `drop-assign` | Remove a governance or effect statement. |
 | `change-tool-argument` | Replace one argument of an `irreversible` call using its declared parameter type. Tries numeric upper bounds from the source field, parameter or type, small constants, alternate strings/IDs/hashes, booleans and declared enum values. |
 | `duplicate-tool-call` | Queue the same irreversible call twice in one turn. Each call gets its own outbox idempotency key. |
-| `drop-approval-requirement` | Remove one role from a multi-role request or `Set<Role>` decision result, or bypass an `in`/`subset_of` check against a declared role set. Use `drop-request-approval` to remove a whole request. |
+| `drop-approval-requirement` | Remove one role from a multi-role request or `Set<Role>` decision result, or bypass an `in`/`subset_of` check against a declared role set. Use `drop-assign-role-task` to remove a whole request. |
 | `change-approval-payload` | Change the `on_hash` value without changing the requested roles. |
 | `stale-revision` | Bypass a freshness comparison between an incoming field and stored value (`==` becomes true, `!=` false). Matches integer pairs and hashes compared with hashes or strings, not field names. Inspect the site to confirm it represents a revision. |
 | `change-recipient` | Redirect one `emit` target to a compatible actor (message, sender and key), a receiving agent, or `External`, without duplicating targets. |
@@ -222,7 +226,7 @@ aorg verify my-org.aorg --mutate --allow-survivors   # tolerate survivors, not i
 
 A mutant is **killed** only by an invariant, temporal or effect property violation (for example `by V.ManagerOver100`). It **survived** if the selected checks passed. The path might be unreachable within the bounds, the edit might be equivalent, or the properties might miss the behavior. Use the source location, before/after text and survivor hint to investigate. JSON `coverage` identifies the concern: `effect`, `approval-or-freshness`, `delivery` or `actor-state`. It is not a claim that a path ran.
 
-For multi-domain specs, summing the separate worst cases can exceed a global cap even if no execution reaches that total. When the domains pass individually but the sum exceeds the cap, `mutate` checks the whole spec for a counterexample. Without one, the result is **inconclusive**, not a kill or a survivor.
+For multi-domain specs, a domain checked in isolation sees more inputs than the whole org sends it, and summing the separate worst cases can exceed a global cap even if no execution reaches that total. So a domain failure or a summed-cost failure never kills a mutant on its own: `mutate` checks the whole spec for a counterexample. Without one, the result is **inconclusive**, not a kill or a survivor.
 
 If `change-tool-argument` cannot generate a supported alternative for a parameter, the report lists the site under `unsupported` (`MutationReport.Unsupported`) with a source location and reason. These gaps make the run incomplete and unscored without adding fictitious mutants. Select `--operators duplicate-tool-call,reorder-actions` to check only call count and order.
 

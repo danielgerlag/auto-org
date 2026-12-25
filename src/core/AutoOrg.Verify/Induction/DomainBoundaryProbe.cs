@@ -130,7 +130,7 @@ public static partial class InductiveInvariantProver
             {
                 Session.Reset(produceUnsatCores: false);
                 var script = new SmtScript();
-                var enc = new SymbolicEncoder(spec, script, UseArrayMaps);
+                var enc = new SymbolicEncoder(spec, script, UseArrayMaps) { ExactUtilityScores = true };
                 var key = enc.Fresh(SSort.Str, "key");
                 var states = new List<Dictionary<string, SVal>> { enc.InitialState(actor) };
                 var steps = new List<(string Sel, List<HandlerEnc?> Runs)>();

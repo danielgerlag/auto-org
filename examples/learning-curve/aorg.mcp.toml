@@ -3,7 +3,7 @@
 #   aorg-server --spec examples/learning-curve/02-human-gate.aorg \
 #     --bindings examples/learning-curve/aorg.mcp.toml --mock-tools
 #
-# Then point an MCP client at http://127.0.0.1:8080/mcp (Streamable HTTP). See docs/server.md, section 9.
+# Then point an MCP client at http://127.0.0.1:8080/mcp (Streamable HTTP). See docs/server/mcp.md.
 #
 # Only the route below is exposed. It is the verified `input Employee: ExpenseClaim -> ExpenseGateActor`
 # of `verify HumanGateProof`, so the server refuses to start if the route is removed from the spec.

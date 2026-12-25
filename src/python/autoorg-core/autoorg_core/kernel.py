@@ -439,6 +439,27 @@ def eval_decision(
     return matches[0] if matches else None
 
 
+def reads_builtin_escalated(invariant: dict[str, Any], actor: dict[str, Any]) -> bool:
+    """Mirror of .NET OrgStepKernel.ReadsBuiltInEscalated: whether an actor invariant reads the checker's built-in
+    `<var>.escalated` view (not stored state). Such invariants are verified but not enforced by the live guard."""
+    if any(sf.get("name") == "escalated" for sf in actor.get("stateFields") or []):
+        return False
+    var = invariant["quantifierVar"]
+
+    def walk(node: Any) -> bool:
+        if isinstance(node, dict):
+            if node.get("$type") == "member" and node.get("member") == "escalated":
+                target = node.get("target") or {}
+                if target.get("$type") == "ident" and target.get("name") == var:
+                    return True
+            return any(walk(x) for x in node.values())
+        if isinstance(node, list):
+            return any(walk(x) for x in node)
+        return False
+
+    return walk(invariant["predicate"])
+
+
 class PythonOrgStepKernel:
     """Exact Python sibling of .NET AutoOrg.Core.OrgStepKernel consuming OrgBundle['ir'] JSON."""
 
@@ -463,9 +484,12 @@ class PythonOrgStepKernel:
         return ActorInstanceState(fields=fields)
 
     def check_local_invariants(self, actor_name: str, state: ActorInstanceState) -> str | None:
+        actor = self.actors.get(actor_name)
         for v in self.ir.get("verifications", []):
             for inv in v.get("invariants", []):
                 if inv["targetCollection"] != actor_name:
+                    continue
+                if actor is not None and reads_builtin_escalated(inv, actor):
                     continue
                 try:
                     holds = _to_bool(eval_expr(inv["predicate"], {inv["quantifierVar"]: state.fields}, self.tunable_overrides))

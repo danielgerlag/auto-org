@@ -1,3 +1,4 @@
+using AutoOrg.Cli;
 using AutoOrg.Core;
 using AutoOrg.Verify;
 using Xunit;
@@ -483,6 +484,45 @@ public sealed class ModelCheckerKernelTests
     }
 
     [Fact]
+    public void InvariantOverBuiltInEscalated_IsVerified_ButNotEnforcedByTheLiveGuard()
+    {
+        // The checker exposes `d.escalated`; the live guard sees stored fields only, so it used to roll back every
+        // turn that satisfied `d.parked implies d.escalated`.
+        const string src = """
+            org EscInv version "1.0.0"
+              msg Claim(id: Id)
+              role Lead sla 1h timeout expire
+              actor Desk[id: Id] {
+                state { parked = false }
+                on c: Claim from Client {
+                  require !parked
+                  parked = true
+                  escalate Lead reason "over limit"
+                }
+              }
+              verify Safety {
+                input Client: Claim -> Desk
+                invariant ParkedIsEscalated: forall d in Desk: d.parked implies d.escalated
+              }
+            """;
+        var spec = Parse(src);
+        Assert.True(OrgModelChecker.Verify(spec, spec.Verifications[0]).Passed);
+        Assert.Contains(StaticAnalyzer.Analyze(spec), d => d.Code == "AORG037" && d.Severity == "WARNING" && d.Message.Contains("ParkedIsEscalated"));
+
+        var actor = spec.Actors[0];
+        var env = new OrgEnvelope("e1", "c1", "Client", "Desk", "Claim", new Dictionary<string, object?> { ["id"] = "K1" });
+        var outcome = new OrgStepKernel(spec).BeginTurn(actor, "K1", ActorInstanceState.CreateInitial(actor), env).Advance();
+        Assert.Equal(true, Assert.IsType<Committed>(outcome).NewState.Fields["parked"]);
+
+        // An actor that declares its own `escalated` field is still guarded on that stored field.
+        var own = Parse(src.Replace("state { parked = false }", "state { parked = false  escalated = false }"));
+        Assert.DoesNotContain(StaticAnalyzer.Analyze(own), d => d.Code == "AORG037");
+        var ownActor = own.Actors[0];
+        var violation = Assert.IsType<ContractViolation>(new OrgStepKernel(own).BeginTurn(ownActor, "K1", ActorInstanceState.CreateInitial(ownActor), env).Advance());
+        Assert.Equal("INVARIANT_VIOLATION", violation.Code);
+    }
+
+    [Fact]
     public void ReentrantTurn_KeepsEmitsMadeBeforeItYields_LikeTheRuntimeKernel()
     {
         // The kernel stages `emit` in the turn's outbox and flushes it at commit, even when the turn yielded at the
@@ -755,5 +795,299 @@ public sealed class ModelCheckerKernelTests
         var rep = VerifySource(src);
         Assert.Equal("ContractViolation", rep.FailureKind);
         Assert.StartsWith("PAYLOAD_TYPE:", rep.ViolatedProperty);
+    }
+
+    private const string ResearchThenEscalate = """
+        org EscSpend version "1.0.0"
+          msg Ask(id: Id)
+          role Lead sla 1h timeout expire
+          readonly tool Search {
+            cost_usd: 1.00
+            query(q: Str) -> Str
+          }
+          agent Bot {
+            model "chat-llm" turns 4
+            tools Search
+            receives Ask
+            escalates Lead
+            "Research, then escalate."
+          }
+          verify Cost {
+            bounds { max_world_inputs_per_key: 1 }
+            input Client: Ask -> Bot
+            invariant Bound: correlation_cost <= __LIMIT__
+          }
+        """;
+
+    [Theory]
+    [InlineData("0.0", false)]
+    [InlineData("4.0", false)]
+    [InlineData("4.25", true)]
+    public async Task VoluntaryEscalation_ChargesTheStepAndToolCallsOnEveryTurn(string limit, bool passes)
+    {
+        // One $0.25 step plus up to four $1.00 searches (all four turns) before giving up.
+        var src = ResearchThenEscalate.Replace("__LIMIT__", limit, StringComparison.Ordinal);
+        var rep = VerifySource(src);
+        Assert.Equal(passes, rep.Passed);
+        if (passes) return;
+        var escalation = rep.CounterexampleTrace!.Select(s => s.Event).OfType<AgentEscalateEvent>().Single();
+        Assert.Equal("voluntary", escalation.Reason);
+        Assert.Equal(limit == "0.0" ? 0.0 : 4.0, escalation.ToolSpendUsd);
+        // Four calls use every turn, so the runtime charges the step on the last call rather than a fifth response.
+        var replay = await ReplayCounterexample(src, rep);
+        Assert.True(replay.Reproduced, replay.Describe());
+    }
+
+    private static async Task<CounterexampleReplayResult> ReplayCounterexample(string src, VerificationReport rep)
+    {
+        var spec = AorgParser.Parse(src);
+        return await CounterexampleReplayer.ReplayAsync(spec, CounterexampleScenario.FromReport(rep, spec.Name, null, src));
+    }
+
+    [Fact]
+    public async Task VoluntaryEscalation_CountsAsAnAgentStep()
+    {
+        const string src = """
+            org EscStep
+              msg Ask(id: Id)
+              role Lead sla 1h timeout expire
+              agent Bot { model "m" turns 1 receives Ask escalates Lead "Escalate." }
+              verify V {
+                input Client: Ask -> Bot
+                invariant Free: agent_steps <= 0
+              }
+            """;
+        var rep = VerifySource(src);
+        Assert.Equal("Free", rep.ViolatedProperty);
+        var replay = await ReplayCounterexample(src, rep);
+        Assert.True(replay.Reproduced, replay.Describe());
+    }
+
+    [Fact]
+    public void GlobalSpendInvariants_DoNotCombineDifferentRequestsTallies()
+    {
+        // One request can make a $1.00 call and emit once ($1.25, one step), or emit twice without calls ($0.50, two
+        // steps), but no single request does both. (Escalating after two calls costs $2.25 in one step.)
+        var rep = VerifySource("""
+            org Mixed version "1"
+              msg Ask(id: Id)
+              msg Reply(id: Id)
+              role Lead sla 1h timeout expire
+              readonly tool Search { query(q: Str) -> Str cost_usd: 1.00 }
+              agent Bot { model "m" turns 2 tools Search receives Ask emits Reply -> External escalates Lead "x" }
+              verify V {
+                bounds { Id: {"K1"} max_agent_steps: 2 max_world_inputs_per_key: 2 }
+                input Client: Ask -> Bot
+                invariant CostlyIsShort: correlation_cost > 1.0 implies agent_steps <= 1
+              }
+            """);
+        Assert.True(rep.Passed, rep.ViolatedProperty);
+        Assert.True(rep.MaxObservedCostUsd > 1.0);
+        Assert.Equal(2, rep.MaxObservedAgentSteps);
+    }
+
+    [Fact]
+    public void GlobalSpendTemporal_HoldsOnceEveryRequestHasSpent()
+    {
+        var rep = VerifySource("""
+            org Spends version "1"
+              msg Go(id: Id)
+              irreversible tool Pay { pay(id: Id) -> Str cost_usd: 0.30 }
+              actor A[id: Id] {
+                state { paid: Bool = false }
+                on g: Go from Client { require !paid call Pay.pay(g.id) paid = true }
+              }
+              verify V {
+                bounds { Id: {"K1"} max_world_inputs_per_key: 1 }
+                input Client: Go -> A
+                temporal Spent: eventually correlation_cost > 0
+              }
+            """);
+        Assert.True(rep.Passed, rep.ViolatedProperty);
+    }
+
+    [Fact]
+    public async Task Replay_IsInconclusiveWhenAnActorSpendsAfterAnotherRequestSpent()
+    {
+        // Each request pays $0.30, so no single request reaches $0.50; replay would sum both payments to $0.60.
+        const string src = """
+            org Spends version "1"
+              msg Go(id: Id)
+              irreversible tool Pay { pay(id: Id) -> Str cost_usd: 0.30 }
+              actor A[id: Id] {
+                state { paid: Bool = false }
+                on g: Go from Client { require !paid call Pay.pay(g.id) paid = true }
+              }
+              verify V {
+                bounds { Id: {"K1", "K2"} max_world_inputs_per_key: 1 }
+                input Client: Go -> A
+                temporal Costly: eventually correlation_cost > 0.50
+              }
+            """;
+        var rep = VerifySource(src);
+        Assert.Equal("Costly", rep.ViolatedProperty);
+        var replay = await ReplayCounterexample(src, rep);
+        Assert.Equal(ReplayVerdict.Inconclusive, replay.Verdict);
+        Assert.Contains("after another request has spent", replay.Explanation, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Replay_IsInconclusiveWhenRequestsTogetherExceedOneRequestsStepCap()
+    {
+        var src = BudgetAcrossRequests.Replace("__BUDGET__", "", StringComparison.Ordinal)
+            .Replace("__INPUTS__", "2", StringComparison.Ordinal)
+            .Replace("max_agent_steps: 8", "max_agent_steps: 1", StringComparison.Ordinal);
+        var rep = VerifySource(src);
+        Assert.Equal("AtMostOneReply", rep.ViolatedProperty);
+        var replay = await ReplayCounterexample(src, rep);
+        Assert.Equal(ReplayVerdict.Inconclusive, replay.Verdict);
+    }
+
+    private const string BudgetAcrossRequests = """
+        org BudgetScope version "1.0.0"
+          msg Ask(id: Id)
+          msg Reply(id: Id)
+          role Lead sla 1h timeout expire
+          __BUDGET__
+          agent Bot {
+            model "chat-llm" turns 1
+            receives Ask
+            emits Reply -> Desk
+            escalates Lead
+            "Reply once per request."
+          }
+          actor Desk[id: Id] {
+            state { replies = 0 }
+            on r: Reply from Bot { replies = replies + 1 }
+          }
+          verify Replies {
+            bounds { max_agent_steps: 8 max_world_inputs_per_key: __INPUTS__ }
+            input Client: Ask -> Bot
+            invariant AtMostOneReply: forall d in Desk: d.replies <= 1
+          }
+        """;
+
+    private const string PerRequestBudget = "budget PerRequest { max_usd_per_correlation: 0.30 on_exceeded: escalate(Lead) }";
+
+    [Fact]
+    public void Budget_DoesNotStopARequestBecauseOfAnotherRequestsSpend()
+    {
+        var rep = VerifySource(BudgetAcrossRequests.Replace("__INPUTS__", "2", StringComparison.Ordinal)
+            .Replace("__BUDGET__", PerRequestBudget, StringComparison.Ordinal));
+        Assert.Equal("AtMostOneReply", rep.ViolatedProperty);
+        var emits = rep.CounterexampleTrace!.Select(s => s.Event).OfType<AgentEmitEvent>().ToList();
+        Assert.Equal(2, emits.Count);
+        Assert.False(emits[0].OtherRequestsSpent);
+        Assert.True(emits[1].OtherRequestsSpent);
+    }
+
+    [Fact]
+    public void GlobalSpendInvariants_CheckEachRequestsOwnTotal()
+    {
+        // Both requests reply, but each stays within its own $0.30 budget, so no single correlation exceeds $0.25.
+        var rep = VerifySource(BudgetAcrossRequests.Replace("__INPUTS__", "2", StringComparison.Ordinal)
+            .Replace("__BUDGET__", PerRequestBudget, StringComparison.Ordinal)
+            .Replace("invariant AtMostOneReply: forall d in Desk: d.replies <= 1", "invariant PerRequest: correlation_cost <= 0.25 && agent_steps <= 1", StringComparison.Ordinal));
+        Assert.True(rep.Passed, rep.ViolatedProperty);
+        Assert.Equal(0.25, rep.MaxObservedCostUsd);
+    }
+
+    [Fact]
+    public void Budget_StopsDeterministicallyWithinOneRequest()
+    {
+        var rep = VerifySource(BudgetAcrossRequests.Replace("__INPUTS__", "1", StringComparison.Ordinal)
+            .Replace("__BUDGET__", "budget PerRequest { max_usd_per_correlation: 0.20 on_exceeded: halt }", StringComparison.Ordinal)
+            .Replace("invariant AtMostOneReply: forall d in Desk: d.replies <= 1", "invariant NoReply: forall d in Desk: d.replies == 0", StringComparison.Ordinal));
+        Assert.True(rep.Passed, rep.ViolatedProperty);
+    }
+
+    private const string Nagger = """
+        org RemindLimit version "1.0.0"
+          msg Start(id: Id)
+          actor Nagger[id: Id] {
+            state {
+              started = false
+              nags = 0
+            }
+            on s: Start from Client {
+              require !started
+              started = true
+              reminder nag after 5m every 5m
+            }
+            on reminder nag { nags = nags + 1 }
+          }
+          verify NagSafety {
+            input Client: Start -> Nagger
+            __PROPERTY__
+          }
+        """;
+
+    [Fact]
+    public void RepeatTickLimit_IsReportedAsABoundAndInTheCertificate()
+    {
+        var spec = Parse(Nagger.Replace("__PROPERTY__", "invariant AtMostTwoNags: forall n in Nagger: n.nags <= 2", StringComparison.Ordinal));
+        var rep = OrgModelChecker.Verify(spec, spec.Verifications.Single());
+        Assert.True(rep.Passed);
+        Assert.Contains(rep.Warnings!, w => w.StartsWith("Bound: Repeating timers and reminders were limited to 2", StringComparison.Ordinal));
+        var bounds = ProofCertifier.Certify(spec).Certificate!.Bounds.Single();
+        Assert.Contains(bounds.LimitsHit!, l => l.Contains("max_repeat_ticks", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void RepeatTickLimit_FlagsALivenessStopItCaused()
+    {
+        var rep = VerifySource(Nagger.Replace("__PROPERTY__", "temporal ThreeNags: eventually forall n in Nagger: n.nags >= 3", StringComparison.Ordinal));
+        Assert.Equal("ThreeNags", rep.ViolatedProperty);
+        Assert.Contains(rep.Warnings!, w => w.Contains("scope limit suppressed further steps", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void RepeatTickLimit_FlagsAPendingResponseStopItCaused()
+    {
+        var rep = VerifySource(Nagger.Replace("__PROPERTY__", "temporal ThreeNags: forall n in Nagger: whenever n.started eventually n.nags >= 3", StringComparison.Ordinal));
+        Assert.Equal("TemporalLiveness", rep.FailureKind);
+        Assert.Contains(rep.Warnings!, w => w.Contains("scope limit suppressed further steps", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void AgentStepAndMailboxLimits_AreReportedAsBounds()
+    {
+        var steps = VerifySource(BudgetAcrossRequests.Replace("__BUDGET__", "", StringComparison.Ordinal)
+            .Replace("turns 1", "turns 2", StringComparison.Ordinal)
+            .Replace("invariant AtMostOneReply: forall d in Desk: d.replies <= 1", "invariant AtMostOneStep: agent_steps <= 1", StringComparison.Ordinal)
+            .Replace("max_agent_steps: 8", "max_agent_steps: 1", StringComparison.Ordinal)
+            .Replace("__INPUTS__", "2", StringComparison.Ordinal));
+        Assert.True(steps.Passed);
+        Assert.Contains(steps.Warnings!, w => w.StartsWith("Bound: Agent steps were limited to 1", StringComparison.Ordinal));
+
+        var mailbox = VerifySource(Nagger.Replace("__PROPERTY__", "invariant Any: forall n in Nagger: n.nags >= 0", StringComparison.Ordinal)
+            .Replace("input Client: Start -> Nagger", "bounds { max_mailboxes: 1 max_world_inputs_per_key: 2 }\n            input Client: Start -> Nagger", StringComparison.Ordinal));
+        Assert.Contains(mailbox.Warnings!, w => w.StartsWith("Bound: Pending messages were limited to 1", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void RoleWithoutSla_TimesOutWithTheHostDefault()
+    {
+        var rep = VerifySource("""
+            org NoSla version "1.0.0"
+              msg Go(id: Id)
+              approval Ok(id: Id) { prompt "ok?" }
+              role Lead
+              actor A[id: Id] {
+                state { asked = false  done = false }
+                on m: Go from Client {
+                  require !asked
+                  asked = true
+                  assign Ok(id) -> Lead
+                }
+                on r: Ok from Lead { done = true }
+              }
+              verify V {
+                input Client: Go -> A
+                invariant NeverEscalates: forall a in A: !a.escalated
+              }
+            """);
+        Assert.Equal("NeverEscalates", rep.ViolatedProperty);
+        Assert.EndsWith("[host default timeout]", rep.CounterexampleTrace!.Last().Action, StringComparison.Ordinal);
     }
 }

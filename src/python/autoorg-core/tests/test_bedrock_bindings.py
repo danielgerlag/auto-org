@@ -1,4 +1,10 @@
+import tomllib
+from pathlib import Path
+
 from autoorg_core.bindings import resolve_model_provider, validate_bindings_config
+
+
+REPO_ROOT = Path(__file__).resolve().parents[4]
 
 
 def test_bedrock_tiers_default_converse_and_constrained_token():
@@ -26,3 +32,20 @@ def test_core_loader_does_not_interpret_bedrock_protocol():
         }}}
     })
     assert validated == {}
+
+
+def test_tool_using_example_tiers_use_tool_capable_bedrock_model():
+    bindings = [
+        ("SecurityScanner", "deepseek-scanner"),
+        ("GitHubSoftwareFactory", "reviewer-llm"),
+    ]
+
+    for example, tier in bindings:
+        path = REPO_ROOT / "examples" / example / "bindings" / "aorg.bedrock.toml"
+        with path.open("rb") as stream:
+            config = tomllib.load(stream)
+
+        model = config["models"]["tiers"][tier]
+        assert model["provider"] == "bedrock"
+        assert model["protocol"] == "converse"
+        assert model["deployment"] == "us.amazon.nova-pro-v1:0"

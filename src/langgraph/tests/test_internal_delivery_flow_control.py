@@ -85,7 +85,7 @@ def _compile_bundle(tmp_path: Path, name: str, source: str) -> dict:
     out_path = tmp_path / f"{name}.orgir.json"
     aorg_path.write_text(source, encoding="utf-8")
     res = subprocess.run(
-        ["dotnet", "run", "--no-build", "--project", str(CLI_PROJ), "--", "build", str(aorg_path), "--out", str(out_path)],
+        ["dotnet", "run", "--no-build", "--project", str(CLI_PROJ), "--", "build", str(aorg_path), "-o", str(out_path)],
         capture_output=True, text=True, check=False,
     )
     assert res.returncode == 0, f"compile failed: {res.stdout}\n{res.stderr}"

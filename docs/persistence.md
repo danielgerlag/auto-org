@@ -1,6 +1,6 @@
 ---
 title: Persistence & Crash Recovery
-description: How actor state, two-phase outboxes, agent threads, and organizational memory persist across MAF, Orleans, and LangGraph.
+description: How actor state, two-phase outboxes, agent threads, and organizational memory persist across .NET (MAF standalone and MAF + Orleans) and Python (LangGraph).
 ---
 
 # Persistence and crash recovery
@@ -73,7 +73,7 @@ Every deterministic actor runs inside the pure Sans-I/O kernel (`OrgStepKernel` 
 
 Each turn appends an immutable, identified batch to the actor's `pending_batches` in the same atomic write as the complete state. Later turns, stashed-input saves, and state upgrades preserve older undelivered batches. Batch creation time, correlation, emitted envelope IDs, and approval context do not change when newer state is saved. Unstashed envelopes are recorded for replay in the same commit that removes them from the stash.
 
-MAF, Orleans, and Python apply the same payload validation to `stash_until` replays as to new messages. An invalid payload, such as an `Int` outside the signed 32-bit range, fails validation before the replay handler runs. A failed replay is not acknowledged as delivered.
+.NET (both standalone MAF and MAF + Orleans) and Python apply the same payload validation to `stash_until` replays as to new messages. An invalid payload, such as an `Int` outside the signed 32-bit range, fails validation before the replay handler runs. A failed replay is not acknowledged as delivered.
 
 Recovery is **at least once**, not exactly once. It reuses recorded envelope IDs and the kernel's existing tool `IdempotencyKey`; receiving actors deduplicate processed input IDs. An external tool without effective idempotency, ordinary memory appends, or a nonpersistent human approval handler can observe retries. Merely enqueueing work in process memory is not durable delivery.
 
@@ -208,7 +208,7 @@ Pending batches remain inside the actor document. Azure Table property/entity li
 
 ### Durable actor reminders (`IReminderStore` & `ReminderScheduler`)
 
-Actor reminders (`reminder` / `cancel reminder` / `on reminder`) automatically follow the `[actors]` backend via `ReminderStoreFactory` (`.NET`) and `resolve_reminder_store` (`Python`) — zero extra infrastructure or separate reminder daemon required. Ephemeral timers (`timer`) stay in-process inside a single min-heap `ActorTimerScheduler` (`TimeProvider` in `.NET`, `heapq` + `Condition` in `Python`).
+Actor reminders (`reminder` / `cancel reminder` / `on reminder`) automatically follow the `[actors]` backend via `ReminderStoreFactory` (`.NET`) and `resolve_reminder_store` (`Python`), requiring no separate reminder daemon. Ephemeral timers (`timer`) stay in-process inside a single min-heap `ActorTimerScheduler` (`TimeProvider` in `.NET`, `heapq` + `Condition` in `Python`). See [SLA Reminder Desk](/sla-reminder-desk) for a runnable restart-recovery example.
 
 `ReminderScheduler` avoids busy-polling: it calls `PeekNextDueAsync()` to sleep until the exact next due timestamp, and wakes immediately when `StartWakeupListenerAsync()` delivers a push wakeup (or after `SafetyReconcileInterval` for stores without server-side push). Multi-org `aorg-server --mode api` isolates each tenant's reminders via `NamespacedReminderStore` (`{orgId}::` prefix).
 
@@ -236,7 +236,7 @@ When authenticating via `endpoint` against accounts with `disableLocalAuth: true
 
 ### Durable ingress inbox (`IInboxStore`)
 
-With the durable ingress inbox on (the default; `docs/server.md`, "Durable ingress inbox") admitted external envelopes are stored before any actor runs. The store follows `[actors]` through `InboxStoreFactory` (.NET) and `create_inbox_store` (Python), like reminders. The contract is receiver-centric: entries are keyed by `(scope, envelopeId)` and ordered in *lanes* keyed by the receiver's serialization key, so a later internal mailbox can reuse it; ingress is its first producer. Every backend is lease-then-complete: a claim never deletes an entry, every transition after a claim is fenced on the lane's `(owner, epoch)`, and only the lane head can be claimed.
+With the durable ingress inbox on (the default; see [Durable ingress inbox](/server/http-api#durable-ingress-inbox-ingress-inbox)) admitted external envelopes are stored before any actor runs. The store follows `[actors]` through `InboxStoreFactory` (.NET) and `create_inbox_store` (Python), like reminders. The contract is receiver-centric: entries are keyed by `(scope, envelopeId)` and ordered in *lanes* keyed by the receiver's serialization key, so a later internal mailbox can reuse it; ingress is its first producer. Every backend is lease-then-complete: a claim never deletes an entry, every transition after a claim is fenced on the lane's `(owner, epoch)`, and only the lane head can be claimed.
 
 | Inbox backend | Admission and claim | FIFO | Wakeup | Durability |
 | :--- | :--- | :--- | :--- | :--- |

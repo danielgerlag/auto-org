@@ -141,6 +141,11 @@ public sealed class KeyRelationProofTests
         Assert.Equal(("Flow.Consistent", AssuranceLevels.UnboundedNotCounted), (row.Property, row.Level));
 
         var bundle = ProofCertifier.Seal(spec, source, result.Certificate);
+        var loaded = OrgBundle.FromManifestJson(bundle.ToManifestJson(), ProofPolicy.DevBfs);
+        var loadedClaim = Assert.Single(loaded.Spec.Verifications.Single().KeyRelationClaims);
+        Assert.Equal(AorgSyntax.Print(spec.Verifications.Single().KeyRelationClaims[0].Predicate),
+            AorgSyntax.Print(loadedClaim.Predicate));
+        Assert.Equal(bundle.LawSha256, loaded.LawSha256);
         var error = Assert.Throws<OrgBundleIntegrityException>(() => bundle.VerifyIntegrity(ProofPolicy.StrictFormal, ProofTrustOptions.None));
         Assert.Contains("not eligible for strict_formal", error.Message);
     }

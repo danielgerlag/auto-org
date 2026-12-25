@@ -49,7 +49,7 @@ Always authenticate the approving user (OIDC/JWT role claim or signed webhook HM
 
 ## 4. Forward `IdempotencyKey` on irreversible tools
 
-For every `irreversible` tool, the runtime commits actor state first and flushes the call from the post-commit durable outbox with a deterministic `IdempotencyKey` (`ctx.IdempotencyKey` in .NET, `ctx["idempotency_key"]` in Python). Forward that key to your payment, email, or external API so crash-replays never double-execute.
+For every `irreversible` tool, the runtime commits actor state first and flushes the call from the post-commit durable outbox with a deterministic `IdempotencyKey` (`ctx.IdempotencyKey` in .NET, `ctx["idempotency_key"]` in Python). Delivery is at least once. Forward that key to your payment, email, or external API, which must deduplicate retries.
 
 ## 5. Multi-replica clustering and network gotchas
 
@@ -77,8 +77,8 @@ Do not scale past 1 replica against `json_dir`, Azure Table Storage, or Cosmos D
 
 Custom SDK apps can serve the same Mission Control SPA (`/mission`) as `aorg-server`:
 
-- **.NET (MAF):** Reference `AutoOrg.Visualizer` and use `AutoOrgVisualizerHost.BuildApp` or `MapVisualizerEndpoints` + `MissionHost.Map` ([.NET SDK Mission Control setup](/maf-guide#_8-attach-mission-control-ui)).
-- **Python (LangGraph):** Start `AutoOrgVisualizerServer(engine, host="127.0.0.1", port=5179, allow_anonymous_local_development=True)` ([Python SDK Mission Control setup](/langgraph-guide#_9-attach-mission-control-ui)).
+- **.NET (MAF):** Reference `AutoOrg.Visualizer` and use `AutoOrgVisualizerHost.BuildApp` or `MapVisualizerEndpoints` + `MissionHost.Map` ([.NET SDK Mission Control setup](/sdk/dotnet-hosting#_3-attach-mission-control-ui)).
+- **Python (LangGraph):** Start `AutoOrgVisualizerServer(engine, host="127.0.0.1", port=5179, allow_anonymous_local_development=True)` ([Python SDK Mission Control setup](/sdk/python-hosting#_4-attach-mission-control-ui)).
 
 Standalone visualizers deny requests unless read/write authorization callbacks are configured. For intentional loopback-only development, bind to `127.0.0.1` and set `AllowAnonymousLocalDevelopment` (.NET) or `allow_anonymous_local_development=True` (Python). Never use that opt-in on a remote listener; place `/mission`, `/api/*`, `/v1/sandboxes*`, and the SSE stream behind HTTPS and administrator authentication.
 

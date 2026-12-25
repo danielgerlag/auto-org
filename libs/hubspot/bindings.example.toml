@@ -1,0 +1,45 @@
+# Starter bindings for `libs/hubspot/hubspot.aorg` (imported `as hubspot`).
+# Copy the sections you use into your org's `bindings/aorg.<env>.toml`.
+#
+# Uses the official `@hubspot/mcp-server` package over stdio.
+# Requires `HUBSPOT_ACCESS_TOKEN` (HubSpot Private App token with least-privilege scopes).
+# In chiseled containers (`aorg-server`), set `sandbox_profile = "..."` or switch to
+# `transport = "http"` pointing at HubSpot's hosted remote MCP endpoint.
+
+[tools."hubspot.HubSpotRead"]
+backend = "mcp"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@hubspot/mcp-server"]
+env.PRIVATE_APP_ACCESS_TOKEN = "${HUBSPOT_ACCESS_TOKEN}"
+timeout_sec = 30
+map.get_user_details = "hubspot-get-user-details"
+map.list_objects = "hubspot-list-objects"
+map.search_objects = "hubspot-search-objects"
+map.batch_read_objects = "hubspot-batch-read-objects"
+map.list_associations = "hubspot-list-associations"
+map.list_properties = "hubspot-list-properties"
+map.get_property = "hubspot-get-property"
+
+[tools."hubspot.HubSpotMutate"]
+backend = "mcp"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@hubspot/mcp-server"]
+env.PRIVATE_APP_ACCESS_TOKEN = "${HUBSPOT_ACCESS_TOKEN}"
+timeout_sec = 30
+map.create_engagement = "hubspot-create-engagement"
+map.update_engagement = "hubspot-update-engagement"
+
+[tools."hubspot.HubSpotIrreversible"]
+backend = "mcp"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@hubspot/mcp-server"]
+env.PRIVATE_APP_ACCESS_TOKEN = "${HUBSPOT_ACCESS_TOKEN}"
+timeout_sec = 30
+map.batch_create_objects = "hubspot-batch-create-objects"
+map.batch_update_objects = "hubspot-batch-update-objects"
+map.batch_create_associations = "hubspot-batch-create-associations"
+map.create_property = "hubspot-create-property"
+map.update_property = "hubspot-update-property"

@@ -1357,7 +1357,7 @@ public static class TlaEmitter
                 var list = new List<Dictionary<string, string>> { new(StringComparer.Ordinal) };
                 foreach (var rf in rt.ResponseFields)
                 {
-                    var dom = FormatDomain(domains.RoleTaskFieldDomain(rt, rf), rf.TypeName, $"domain of {rt.Name}.{rf.Name}", spec, verify, floatEnc);
+                    var dom = FormatDomain(Checked(() => domains.RoleTaskFieldDomain(rt, rf)), rf.TypeName, $"domain of {rt.Name}.{rf.Name}", spec, verify, floatEnc);
                     var next = new List<Dictionary<string, string>>();
                     foreach (var p in list)
                     {
@@ -2963,8 +2963,20 @@ public static class TlaEmitter
             if (b.Op is "==" or "!=" && (lt.Kind == VKind.Str) != (rt.Kind == VKind.Str) && lt.Kind is VKind.Str or VKind.Int or VKind.Bool && rt.Kind is VKind.Str or VKind.Int or VKind.Bool)
                 return $"({ToStr(RenderExpr(b.Left, ctx), lt, "a comparison")} {MapOp(b.Op)} {ToStr(RenderExpr(b.Right, ctx), rt, "a comparison")})";
         }
+        // Lists are TLA+ sequences; membership and subset tests compare against their element set. The runtime compares
+        // members by their string form, so elements are converted like the left operand of `in`.
+        string AsSet(Expr e)
+        {
+            var rendered = RenderExpr(e, ctx);
+            var type = TypeOf(e, ctx);
+            if (type.Kind != VKind.Seq) return rendered;
+            var element = ToStr($"({rendered})[_ao_si]", type.Element ?? VType.Str, "a list element");
+            return $"{{{element} : _ao_si \\in DOMAIN ({rendered})}}";
+        }
         if (b.Op == "in")
-            return $"({ToStr(RenderExpr(b.Left, ctx), TypeOf(b.Left, ctx), "an `in` test")} \\in {RenderExpr(b.Right, ctx)})";
+            return $"({ToStr(RenderExpr(b.Left, ctx), TypeOf(b.Left, ctx), "an `in` test")} \\in {AsSet(b.Right)})";
+        if (b.Op == "subset_of")
+            return $"({AsSet(b.Left)} {MapOp(b.Op)} {AsSet(b.Right)})";
         return $"({RenderExpr(b.Left, ctx)} {MapOp(b.Op)} {RenderExpr(b.Right, ctx)})";
     }
 
@@ -3667,13 +3679,13 @@ public static class TlaEmitter
     /// into the type's values; Id fields range over the verified key universe).
     /// </summary>
     private static List<string> DomainForField(MsgDecl msg, FieldDecl f, VerifyDecl verify, OrgSpec spec, ITlaValueDomains domains, FloatEncoding enc, string? targetActor = null) =>
-        FormatDomain(domains.MessageFieldDomain(msg, f, targetActor), f.TypeName, $"domain of {msg.Name}.{f.Name}", spec, verify, enc);
+        FormatDomain(Checked(() => domains.MessageFieldDomain(msg, f, targetActor)), f.TypeName, $"domain of {msg.Name}.{f.Name}", spec, verify, enc);
 
     private static List<string> DomainForToolReturn(string toolName, string opName, string returnType, EmitEnv env) =>
-        FormatDomain(env.Domains.ToolReturnDomain(toolName, opName, returnType), returnType, $"domain of {toolName}.{opName}", env.Spec, env.Verify, env.FloatEnc);
+        FormatDomain(Checked(() => env.Domains.ToolReturnDomain(toolName, opName, returnType)), returnType, $"domain of {toolName}.{opName}", env.Spec, env.Verify, env.FloatEnc);
 
     private static List<string> DomainForExternReturn(ExternFnDecl? extDecl, string fnName, string returnType, EmitEnv env) =>
-        FormatDomain(env.Domains.ExternReturnDomain(extDecl, fnName), returnType, $"domain of {fnName}", env.Spec, env.Verify, env.FloatEnc);
+        FormatDomain(Checked(() => env.Domains.ExternReturnDomain(extDecl, fnName)), returnType, $"domain of {fnName}", env.Spec, env.Verify, env.FloatEnc);
 
     private static List<string> ExtractSetValues(VerifyDecl verify, string key, List<string> fallback)
     {
@@ -3693,9 +3705,18 @@ public static class TlaEmitter
     /// TLA+ literals for a value domain of a declared type: Float values at <paramref name="enc"/>'s scale (see
     /// <see cref="ScaleDomain"/>), Int values as is (a fractional value in an Int domain has no exact representation).
     /// </summary>
+    /// <summary>A value domain, with a type the bounded checker cannot enumerate reported as an emission error.</summary>
+    private static IReadOnlyList<object> Checked(Func<IReadOnlyList<object>> domain)
+    {
+        try { return domain(); }
+        catch (OrgModelChecker.ExpansionException ex) { throw new TlaEmitException(ex.Message); }
+    }
+
     private static List<string> FormatDomain(IEnumerable<object> values, string typeName, string what, OrgSpec spec, VerifyDecl verify, FloatEncoding enc)
     {
-        var list = values.ToList();
+        // The TLA+ model has no value for an absent optional field: it explores the present values only (the BFS
+        // checker, which runs first, also explores the absent one).
+        var list = values.Where(v => v is not null).ToList();
         if (TypeOfDecl(typeName).Kind == VKind.Fix && list.All(ExprEvaluator.IsNumeric))
             return ScaleDomain(list.Select(ExprEvaluator.ToDouble), enc, what, spec, verify);
         if (TypeOfDecl(typeName).Kind == VKind.Int)
@@ -3717,6 +3738,8 @@ public static class TlaEmitter
             "[" + string.Join(", ", dict.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key} |-> {FormatBoundValueForType(kv.Value ?? "", "", enc)}")) + "]",
         System.Collections.IList seq =>
             "<<" + string.Join(", ", seq.Cast<object?>().Select(x => FormatBoundValueForType(x ?? "", "", enc))) + ">>",
+        IEnumerable<string> set =>
+            "{" + string.Join(", ", set.Order(StringComparer.Ordinal).Select(Quote)) + "}",
         _ => Quote(v.ToString() ?? "")
     };
 

@@ -30,9 +30,9 @@ dotnet tool install -g AutoOrg.Cli --prerelease
 dotnet tool install -g AutoOrg.Server --prerelease
 ```
 
-## Build from source (tracks `main`)
+## Option A: build a standalone binary from your clone {#option-a-standalone-binary-built-from-your-clone}
 
-When running examples directly from a git clone of `main`, run the CLI from the repo or publish it locally so the grammar matches your checkout:
+This option requires the [`.NET 10 SDK`](https://dotnet.microsoft.com/download). Build and run the CLI directly from a local clone of `main`:
 
 ```bash
 git clone https://github.com/danielgerlag/auto-org.git
@@ -50,7 +50,9 @@ dotnet publish src/core/AutoOrg.Cli -c Release -r "$RID" --self-contained \
 
 ## GitHub Releases (manual download)
 
-Prebuilt self-contained archives (`linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, `win-x64`) and `SHA256SUMS.txt` are attached to each release on the [GitHub Releases page](https://github.com/danielgerlag/auto-org/releases). Download the archive for your platform, extract `aorg` / `aorg-server` onto your `PATH`, and check out the matching release tag if running repository examples.
+Prebuilt self-contained archives (`linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, `win-x64`) and `SHA256SUMS.txt` are attached to each release on the [GitHub Releases page](https://github.com/danielgerlag/auto-org/releases). These binaries need no .NET SDK. Download the archive for your platform and extract `aorg` / `aorg-server` onto your `PATH`.
+
+Examples on `main` can be newer than these binaries. Check out the repository tag that matches the release before running its examples.
 
 ## Container image (`aorg-server`)
 

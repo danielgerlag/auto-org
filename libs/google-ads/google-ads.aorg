@@ -1,0 +1,46 @@
+// Reusable Auto-Org Library: Official Google Ads MCP Server (`googleads/google-ads-mcp`)
+// Import into any organization with:
+//   import "../../libs/google-ads/google-ads.aorg" as gads
+//
+// Security defaults:
+//   - `GoogleAdsRead` (`readonly`) binds to the official `googleads/google-ads-mcp` server
+//     for account discovery, resource metadata lookup, and structured GAQL reporting queries.
+//   - `GoogleAdsIrreversible` (`irreversible`) is post-commit outbox only and blocked on all
+//     agents by `policy GoogleAdsControls`; gate spend-impacting budget, campaign status, and
+//     keyword/asset mutations through a verified actor with spend caps and human approval.
+//
+// Note: Official `googleads/google-ads-mcp` intentionally limits mutations to partial helpers
+// (labels, assets, negative keywords) and excludes campaign budget/status writes. See
+// `bindings.example.toml` for wiring `GoogleAdsRead` via MCP and `GoogleAdsIrreversible` via
+// declarative HTTP/API gateway or custom adapter.
+
+lib GoogleAds version "1.0.0"
+
+readonly tool GoogleAdsRead {
+  // List Google Ads customer IDs accessible under the active OAuth / ADC credential.
+  list_accessible_customers() -> Str
+
+  // Inspect selectable, filterable, and sortable GAQL fields for a resource (e.g. "campaign", "ad_group").
+  get_resource_metadata(resource_type: Str) -> Str
+
+  // Execute a structured GAQL query (resource, fields, optional conditions/orderings/limit).
+  search(customer_id: Str, resource: Str, fields: List<Str>, conditions: Option<List<Str>>, orderings: Option<List<Str>>, limit: Option<Int>, login_customer_id: Option<Str>) -> Str
+}
+
+irreversible tool GoogleAdsIrreversible {
+  // Update a campaign budget's daily amount in micros (1 USD = 1_000_000 micros).
+  update_campaign_budget(customer_id: Str, campaign_budget_id: Str, amount_micros: Int) -> Str
+
+  // Enable or pause a campaign (`status`: "ENABLED" or "PAUSED").
+  set_campaign_status(customer_id: Str, campaign_id: Str, status: Str) -> Str
+
+  // Add a campaign-level negative keyword (`match_type`: "EXACT", "PHRASE", or "BROAD").
+  add_negative_keyword(customer_id: Str, campaign_id: Str, keyword_text: Str, match_type: Str) -> Str
+
+  // Create and apply a label to a resource.
+  apply_label(customer_id: Str, resource_name: Str, label_name: Str) -> Str
+}
+
+policy GoogleAdsControls {
+  deny agent(*) -> tool(GoogleAdsIrreversible)
+}

@@ -1,6 +1,27 @@
 # Verification Walkthrough
 
-This walkthrough uses small `.aorg` specs from [`examples/VerificationWalkthrough/`](https://github.com/danielgerlag/auto-org/tree/main/examples/VerificationWalkthrough) to show how `aorg verify` checks an organization. Each step focuses on a different layer of the verifier: static policy rules, SMT decision completeness, bounded BFS model checking, counterexample traces, coverage reporting, durable outbox safety, unbounded proofs with inferred sender contracts, prover-refined value domains, and an unbounded cross-actor proof.
+## Break the refund gate
+
+Open `refund.aorg` from [Language Basics](/language-tutorial). Suppose finance wants fewer requests in the inbox. In `RefundTier`, change `usd > 1000 => NeedsApproval` to `usd > 10000 => NeedsApproval`. Leave the `LargeRefundApproved` invariant alone. Save the file and run:
+
+```bash
+aorg verify refund.aorg
+```
+
+Expect `RefundSafety: FAIL` and `VIOLATION: [EffectViolation] LargeRefundApproved`. Read the two steps below the violation:
+
+1. `Customer` sends `RefundRequested` with `amount_usd=1001`.
+2. `RefundGate` tries to call `PaymentsApi.refund` immediately. There's no approval between the request and the attempted payment.
+
+That's a counterexample. The decision now allows a payment that the guarantee forbids. The verifier found it without running the payment service.
+
+::: tip See the counterexample in VS Code
+If you have the [VS Code extension](/vscode-extension#step-by-step-counterexample-debugger), select **Debug Counterexample** above `verify RefundSafety`. Use **Next** to follow the $1,001 request from `Customer` to `RefundGate` before you fix the rule.
+:::
+
+Restore `usd > 1000 => NeedsApproval`, save, and run `aorg verify refund.aorg` again. Look for `RefundSafety: PASS` and `[OK]`.
+
+You can now [host your refund desk with `aorg-server`](/server-tutorial) or explore the checks below using the [verification examples](https://github.com/danielgerlag/auto-org/tree/main/examples/VerificationWalkthrough).
 
 Run the commands below from `examples/VerificationWalkthrough/`. You can also load any of these files into Mission Control under **Deploy -> Verify candidate**. Output excerpts are illustrative: hashes, timing, and search counts can vary by build. The CLI's `[LIMITS]` labels are not source syntax; for example, write `max_mailboxes: 2` in `bounds`.
 

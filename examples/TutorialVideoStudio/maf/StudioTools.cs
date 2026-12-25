@@ -47,17 +47,13 @@ public sealed class StudioWorkspaceManager(string repoRoot, string exampleDir)
             RedirectStandardError = true,
             UseShellExecute = false
         };
-        if (projectId is not null && VoiceOverrides.TryGetValue(projectId, out var vo))
-        {
-            if (!string.IsNullOrWhiteSpace(vo.Backend)) psi.Environment["TTS_BACKEND"] = vo.Backend;
-            if (!string.IsNullOrWhiteSpace(vo.Voice))
-            {
-                psi.Environment["FOUNDRY_TTS_VOICE"] = vo.Voice;
-                psi.Environment["MACOS_SAY_VOICE"] = vo.Voice;
-            }
-        }
         psi.ArgumentList.Add(RecorderScript);
         foreach (var a in args) psi.ArgumentList.Add(a);
+        if (args[0] == "render-voiceover" && projectId is not null && VoiceOverrides.TryGetValue(projectId, out var vo))
+        {
+            if (!string.IsNullOrWhiteSpace(vo.Backend)) psi.ArgumentList.Add($"--tts-backend={vo.Backend}");
+            if (!string.IsNullOrWhiteSpace(vo.Voice)) psi.ArgumentList.Add($"--tts-voice={vo.Voice}");
+        }
         using var proc = Process.Start(psi)!;
         var outTask = proc.StandardOutput.ReadToEndAsync();
         var errTask = proc.StandardError.ReadToEndAsync();
@@ -106,10 +102,18 @@ public sealed class StudioWorkspaceTool(StudioWorkspaceManager mgr) : IStudioWor
 
     public Task<string> WriteScriptAsync(OrgCallContext ctx, string jsonContent, CancellationToken ct = default)
     {
+        using (var scriptDoc = JsonDocument.Parse(jsonContent))
+        {
+            if (scriptDoc.RootElement.ValueKind != JsonValueKind.Array)
+                throw new ArgumentException("script JSON must be an array", nameof(jsonContent));
+        }
         var p = Path.Combine(mgr.GetWorkDir(ctx.CorrelationId), "script.json");
         File.WriteAllText(p, jsonContent);
+        var hashJson = mgr.RunMediaScript(ctx.CorrelationId, "compute-script-hash", "--work-dir", mgr.GetWorkDir(ctx.CorrelationId));
+        using var hashDoc = JsonDocument.Parse(hashJson);
+        var scriptHash = hashDoc.RootElement.GetProperty("script_hash").GetString()!;
         mgr.EmitActivity(ctx.CorrelationId, $"Saved script draft ({jsonContent.Length} chars)", "script");
-        return Task.FromResult($"Saved script ({jsonContent.Length} chars)");
+        return Task.FromResult(JsonSerializer.Serialize(new { saved_chars = jsonContent.Length, script_hash = scriptHash }));
     }
 
     public Task<string> ReadScriptAsync(OrgCallContext ctx, CancellationToken ct = default)

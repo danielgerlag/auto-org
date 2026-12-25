@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <Version Condition="'$(Version)' == ''">0.1.0-preview.5</Version>
+    <Version Condition="'$(Version)' == ''">0.1.0-preview.12</Version>
     <Authors>Daniel Gerlag</Authors>
     <Company>auto-org</Company>
     <PackageLicenseExpression>MIT</PackageLicenseExpression>

@@ -1143,7 +1143,7 @@ internal static class DeclarativeJsonHelpers
             {
                 JsonValueKind.True => true,
                 JsonValueKind.False => false,
-                JsonValueKind.Number => el.TryGetInt32(out var iv) ? iv : el.TryGetInt64(out var lv) ? lv : el.GetDouble(),
+                JsonValueKind.Number => OrgValueTypes.FromJson(el),
                 JsonValueKind.String => el.GetString(),
                 JsonValueKind.Null => null,
                 _ => el.GetRawText()

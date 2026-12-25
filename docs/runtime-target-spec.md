@@ -25,11 +25,15 @@ ENUM:<e.name>=<v1>,<v2>,...
 MSG:<m.name>(<f1.name>:<f1.typeName>,<f2.name>:<f2.typeName>,...)
 TOOL:<t.name>:<t.effect>{<op1.name>(<p1.name>:<p1.typeName>,...)->ReturnType;...}
 EXTERN:<fn.name>(<p1.name>:<p1.typeName>,...)->ReturnType
+ROLETASK:<rt.name>(<p1.name>:<p1.typeName>,...)->{[?]<f1.name>:<f1.typeName>,...}
+REQUIRES:conservation-v1:<irSha256>          # only when any verify block declares conservation claims
+ASSURANCE:<canonicalSha256(ir.assurance)>    # only when ir.assurance is present
 ```
 
 Reject the bundle if:
 - Recomputed `contractSha256` does not equal `bundle.contractSha256`.
 - `bundle.lawSha256` is missing or not a 64-character lowercase hex string.
+- `ir.assurance` is present and the bundle does not satisfy `strict_formal` admission (an `assurance` declaration forces `strict_formal` even if the caller passed `dev_bfs` or `unsafe_unverified`), declares unsupported `key_relation` or `conservation` claims, has a changed `abstractionSha256`, or triggers any `AssurancePolicy.Blockers` error.
 - `proof_policy == dev_bfs` and `attestation.passed != true` or `attestation.tier` is not `dev_bfs` or `strict_formal`, or `attestation.certificate` is present and names a different `contractSha256`/`lawSha256`.
 - `proof_policy == strict_formal` and the unsigned `attestation.tier` is the only evidence. A strict runtime must ignore unsigned fields. It accepts the bundle only when `attestation.envelope` (DSSE, in-toto Statement v1, ECDSA P-256/SHA-256) verifies against a configured trusted key and the signed certificate:
   - has `contractSha256` and `lawSha256` equal to the bundle's, `irSha256` equal to the canonical hash of `bundle.ir`, and `abstractionSha256` equal to the canonical hash of `bundle.ir.verifications`;
@@ -64,8 +68,8 @@ Given `(actorName, entityKey, committedState, envelope)`:
    - `need_effect(continuationId, effect)`: suspends execution before commit to request a pre-commit `judge`, `read_only`/`pure`/`sandboxed_mutating` tool, or `extern`. Calling `advance()` before `resume(continuationId, value)` must raise an error.
    - `guard_blocked`: a `require` expression evaluated to false; discard `draftState`.
    - `stashed(updatedState)`: a `stash_until` expression evaluated to false; append `envelope` to `committedState.stashedEnvelopes` (preserving pre-turn fields) and persist.
-   - `contract_violation(code, detail)`: evaluation error, failed `extern ... ensures` postcondition, or violated local actor `invariant`; discard `draftState` and emit zero outbox items.
-   - `committed(newState, outbox, unstashed, decisionsEvaluated)`: add `envelope.envelopeId` to `newState.processedEnvelopeIds`, drain `stashedEnvelopes` into `unstashed`, and return the committed state plus ordered post-commit outbox intents.
+   - `contract_violation(code, detail)`: evaluation error, failed `extern ... ensures` postcondition, violated local actor `invariant`, or violated committed `effect` contract (`approved_by`, `at_most_once`, or `effect` invariant); discard `draftState` and emit zero outbox items.
+   - `committed(newState, outbox, unstashed, decisionsEvaluated)`: evaluate committed `effect` contracts against `(actor, entityKey, envelope, draftState, outbox)` and update `newState.effectLedger`, add `envelope.envelopeId` to `newState.processedEnvelopeIds`, drain `stashedEnvelopes` into `unstashed`, and return the committed state plus ordered post-commit outbox intents.
 
 ### Expression, decision, and idempotency parity rules
 
@@ -94,7 +98,7 @@ Every stateful, non-reentrant actor turn must be serialized by a per-`(actorName
 
 ### Cross-runtime actor and reminder schemas
 
-- **Actor records.** `.NET` and `Python` share the same versioned actor document schema (`fields` with explicit set metadata, `processed_envelope_ids`, `stashed_envelopes`, `pending_batches`). Readers accept both `snake_case` and `PascalCase` keys and normalize outbox kind aliases (`emit` / `emit_message`).
+- **Actor records.** `.NET` and `Python` share the same versioned actor document schema (`fields` with explicit set metadata, `processed_envelope_ids`, `stashed_envelopes`, `effect_ledger`, `pending_batches`). Each pending batch may also carry a lease-fenced `delivered_through` cursor (omitted when `0`, advanced only under an active delivery lease) and `hop_count` for internal cycle breaking. Readers accept both `snake_case` and `PascalCase` keys, normalize outbox kind aliases (`emit` / `emit_message`), preserve `effect_ledger` in the same atomic write as state and outbox, and never clear `effect_ledger` when acknowledging a batch.
 - **Reminder records.** Cross-runtime cloud reminder stores (`azure_table`, `cosmos`) store due timestamps as integer Unix epoch milliseconds (`NextDueEpochMs` / `nextDueEpochMs`), avoiding IEEE-754 precision loss on 64-bit ticks in JSON/Cosmos, and claim due rows atomically with ETag optimistic concurrency (`HTTP 412` on Azure Table, `_etag` on Cosmos) or `FOR UPDATE SKIP LOCKED` on Postgres.
 
 ---
@@ -120,7 +124,7 @@ When dispatching a message to an `agent` declared in `ir.agents`, the host frame
 2. **Emit route allow-list.** Expose structured emit tool(s) that validate `(msgType, target)` against `agent.emits` and schema-validate required payload fields before enqueuing messages.
 3. **Memory tools.** Expose only memory stores granted via `agent.memoryGroups` (with attenuated permissions) plus the agent's own `privateMemory`.
 4. **Budgets.** Enforce `maxTurns` and `maxTokens` (when set). On budget exhaustion, terminate the run cleanly and emit an escalation to `agent.escalatesToRole`.
-5. **Conversation threads.** When `agent.threadByField` is set, load/save conversation history keyed by `(agent.name, payload[threadByField])` through a `ThreadStore` supporting `load`, `save`, `delete`, `list_keys`, optional `ttl_hours`, and declarative compaction (`sliding_window` or `summarize`).
+5. **Conversation threads.** When `agent.threadByField` is set, load/save conversation history keyed by `(agent.name, payload[threadByField])` through a `ThreadStore` supporting `load`, `save`, `delete`, `list_keys`, optional `ttl_hours`, and declarative compaction (`sliding_window`, `summarize`, or `prune_tools`, configurable globally under `[threads.compaction]` or per agent under `[agents.<Name>.compaction]`).
 
 ### System-1 neural judges (`judge`)
 
@@ -135,17 +139,20 @@ Runtimes must expand `${ENV_VAR}` references in TOML string values and validate 
 | Section | Required validation rules |
 | :--- | :--- |
 | `[tunables]` | Every key must exist as `DecisionName#idx` in `ir.decisions`; value must be finite and within `[minVal..maxVal]`. |
-| `[threads]` | `ttl_hours` (if set) must be finite and `> 0`; `compaction.strategy` must be `none`, `sliding_window`, or `summarize`; `trigger_tokens > 0`; `trigger_ratio` in `(0, 1]`; `keep_recent_turns >= 0`. |
+| `[threads]` & `[agents.<Name>.compaction]` | `ttl_hours` (if set) must be finite and `> 0`; `compaction.strategy` must be `none`, `sliding_window`, `summarize`, or `prune_tools`; `trigger_tokens > 0`; `trigger_ratio` in `(0, 1]`; `keep_recent_turns >= 0`; `max_tool_result_chars > 0` (when set). |
 | `[shadow]` | `sample_rate` must be finite and in `[0.0, 1.0]`. Candidate `bundle` (if set) must pass `verify_bundle_integrity` under the engine's active `ProofPolicy`. |
 | `[actors]` | `backend` must match a built-in or registered plugin store; unknown backends must fail closed. |
 | `[memories.*]` | Support local backends (`in_memory`, `json_kv`, `jsonl_hash_log`, `artifact_dir`, `foundry_embeddings`) and pluggable cloud registries. |
+| `[files]` | `backend` non-empty (`in_memory`, `local`, or cloud store); `max_bytes > 0`; `max_model_bytes > 0`. |
+| `[ingress]` & `[ingress.targets.<Target>]` | Reject unknown keys in `[ingress]`; `[ingress.targets.<Target>].lane_concurrency > 1` is allowed only on `reentrant` actors (or actors with a `reentrant on` handler). |
+| `[delivery]` & `[delivery.targets.<Target>]` | Reject unknown keys; `receiver_wait_ms >= 0`, `max_waiters_per_key >= 0`, `max_hops >= 0`, `internal_concurrency >= 1`, `retry_concurrency >= 1`, `retry_backoff_ms = [min, max]` with `0 <= min <= max`; `[delivery.targets.<Target>]` allows only `max_concurrency >= 0`. |
+| `[mcp_server]` & `[mcp_server.tools.<Name>]` | Reject unknown keys; `wait_sec` in `[0, 300]`; non-empty `token`/`jwt_role` when declared; tool name 1 to 64 chars of `A-Z`, `a-z`, `0-9`, `_`, `-` with required `target`, `message`, `sender`. |
 | `[bedrock]` | `region` (or `AWS_REGION` / `AWS_DEFAULT_REGION` / `BEDROCK_REGION`), optional `profile`, optional `endpoint_url`. Required when any model or judge tier sets `provider = "bedrock"`. |
-| `[models.tiers.*]` | `provider = "bedrock"` allows only `protocol = "converse"` and requires `deployment` (model id or inference profile id). |
-| `[judges.decision_tiers.*]` | `provider = "bedrock"` allows only `mode = "constrained_token"` and requires `deployment`. |
+| `[models.tiers.*]` | `provider = "bedrock"` allows only `protocol = "converse"`; `provider = "vertex"` allows only `protocol = "generate_content"`; `provider = "copilot"` supports optional `backend_provider` (BYOK); `provider = "openrouter"` uses `[openrouter]`; every tier requires `deployment`. |
+| `[judges.decision_tiers.*]` | `provider` in `bedrock`, `vertex`, `copilot`, or `openrouter` uses `mode = "constrained_token"` and requires `deployment`. `calibrated_logprobs` and `native_decisions` are Foundry-only. |
 | `[vertex]` | `project` (or `GOOGLE_CLOUD_PROJECT` / `GCLOUD_PROJECT`), optional `location` (or `GOOGLE_CLOUD_LOCATION`, default `global`), optional `endpoint` (or `VERTEX_ENDPOINT`). A project is required when any model or judge tier sets `provider = "vertex"`. |
-| `[models.tiers.*]` | `provider = "vertex"` allows only `protocol = "generate_content"` and requires `deployment` (Vertex AI model id). |
-| `[judges.decision_tiers.*]` | `provider = "vertex"` allows only `mode = "constrained_token"` and requires `deployment`. |
-| `[sandboxes]` & `[sandboxes.profiles.*]` & `[agents.*]` | `backend` non-empty; `idle_ttl_minutes > 0`; `workspace_archive` in `none \| filestore`; per-profile `cpu > 0`, `memory_mb > 0`, `disk_mb > 0`, `egress` in `deny_all \| proxy_only \| allow_all`; every `credentials[]` rule requires `name`, non-empty `hosts`, non-empty `header`, and `secret_env` (or `secret_value`); every `[agents.<Name>].sandbox_profile` must reference a defined profile. |
+| `[copilot]` & `[openrouter]` | `[copilot]` configures GitHub Copilot SDK token/CLI/BYOK settings; `[openrouter]` configures `api_key` and optional `base_url`. |
+| `[sandboxes]`, `[sandboxes.profiles.*]`, `[agents.*]` & `[tools.*]` | `backend` non-empty; `idle_ttl_minutes > 0`; `workspace_archive` in `none \| filestore`; per-profile `cpu > 0`, `memory_mb > 0`, `disk_mb > 0`, `egress` in `deny_all \| proxy_only \| allow_all`; every `credentials[]` rule requires `name`, non-empty `hosts`, non-empty `header`, and `secret_env` (or `secret_value`); every `[agents.<Name>].sandbox_profile` must reference a defined profile; `[tools.<Name>]` with `sandbox_scope = "caller"` cannot be called by actors and requires every calling agent to have a `sandbox_profile`; `sandbox_workspace` targeting an agent requires either a thread key (`agent A[field]`) or an explicit `sandbox_workspace` on `[agents.<Name>]`. |
 
 ---
 
@@ -202,7 +209,7 @@ If you are building a Python **Google ADK** target (`src/adk/autoorg_adk/`), ins
 
 ## 9. Runtime target certification checklist
 
-A new runtime target is considered conformant when all 12 suites pass:
+A new runtime target is considered conformant when all 14 suites pass:
 
 1. **Golden kernel conformance.** Passes 100% of vectors exported by `aorg conformance` for all example specs.
 2. **Bundle integrity.** Rejects tampered `contractSha256`, malformed `lawSha256`, unsigned or forged-tier bundles under `ProofPolicy.STRICT_FORMAL`, signatures from untrusted keys, signed bundles whose IR was changed (even with recomputed hashes), and signed certificates that are vacuous or skipped decision tables. Accepts a `strict_formal` certificate DSSE-signed by a trusted key.
@@ -276,7 +283,7 @@ For TypeScript, Go, Rust, or Java targets, implement a small CLI process that re
 {"id": 1, "ok": false, "error": {"code": "OrgBundleIntegrityError", "message": "..."}}
 ```
 
-The 19 protocol operations exercised by `aorg certify` are:
+The 25 protocol operations exercised by `aorg certify` are:
 
 | Operation | Suite(s) | Request `params` and required `result` fields |
 | :--- | :---: | :--- |
@@ -286,8 +293,8 @@ The 19 protocol operations exercised by `aorg certify` are:
 | `hot_swap` | 3 | Params: `{baseBundle, nextBundle, bindingsPath, proofPolicy, preSwapEnvelope, postSwapEnvelope?}`. Run `preSwapEnvelope`, hot-swap to `nextBundle`, run `postSwapEnvelope`, and return `{swapped, statePreserved, postSwapToolCalls}` (or `ok: false` on contract mismatch). |
 | `recover_outbox` | 4 | Params: `{bundle, bindingsPath}`. Boot against `[actors]` `json_dir` containing a `.NET` PascalCase `<actor>/<key>.actor.json` file, flush pending outbox, and return `{recoveredCount, toolCalls: [{tool, op, idempotencyKey}], remainingPendingOutboxCount}`. |
 | `memory_test` | 5 | Params: `{bundle, bindingsPath}`. Against `TckCertOrg` (`SharedPlaybook`, `OpsFull`, `OpsReadOnly`, `WorkerAgent`, `OtherAgent`, private `scratch`), seed `"canon-1"`, propose `"prop-a"` and `"prop-b"`, verify reloaded quarantine, selectively curate index `0` (`"prop-a"`), verify unauthorized write denial and cross-agent private read denial, and return `{proposeQuarantined, quarantineVerified, selectiveCurateOk, unauthorizedWriteDenied, privateMemoryIsolated}`. |
-| `validate_bindings` | 6 | Params: `{bundle, bindingsPath}`. Return `{valid: true}` or `ok: false` on out-of-range tunables, invalid `[shadow].sample_rate`, or non-positive `[threads].ttl_hours`. |
-| `verify_crypto` | 7 | Params: `{mode: "ingress", secret, method, path, sender, idempotencyKey, timestamp, rawBody, signature}` or `{mode: "approval", orgName, secret, allowedPrincipals, correlationId, actorName, roleName, boundHash, principalId, approved, signatureHex}`. Result: `{valid: true\|false}`. |
+| `validate_bindings` | 6, 13 | Params: `{bundle, bindingsPath}`. Return `{valid: true}` or `ok: false` on out-of-range tunables, invalid `[shadow].sample_rate`, non-positive `[threads].ttl_hours`, invalid `[sandboxes]` / egress settings, or invalid/unknown `[delivery]` keys. |
+| `verify_crypto` | 7 | Params: `{mode: "ingress", secret, method, path, sender, correlationId, idempotencyKey, timestamp, rawBody, signature}` or `{mode: "role_task", orgName, secret, allowedPrincipals, correlationId, actorName, actorKey, roleName, taskName, boundHash, taskId, principalId, responseSha256, expiresAtUnix, signatureHex}`. Result: `{valid: true\|false}`. |
 | `shadow_turn` | 8 | Params: `{bundle, bindingsPath, divergenceLogPath, envelopes: [...]}`. Boot engine with `[shadow]` bindings, dispatch every envelope in `envelopes` (recording `LedgerApi` calls), and return `{primaryToolCalls, divergedCount}` while persisting structured JSONL to `divergenceLogPath`. |
 | `build_topology` | 9 | Params: `{bundle}`. Result: `{orgName, nodes: [{id, ...}], edges: [{source, target, label, ...}], domains?: [...]}` including `GateActor`, `SharedPlaybook`, and the `curate` edge. |
 | `budget_test` | 10 | Params: `{bundle, bindingsPath}`. Initialize `CorrelationBudgetTracker`, record one `LedgerApi` tool call exceeding `max_usd_per_correlation`, and return `{breached, totalUsd, onExceededAction, escalateRole}`. |
@@ -301,4 +308,10 @@ The 19 protocol operations exercised by `aorg certify` are:
 | `inbox_admit` | 12 | Params: `{session, bundle, bindingsPath, envelope, bodySha256}`. The first call for a `session` boots an engine from `bindingsPath` (`[ingress] inbox = "on"`) with an in-memory inbox whose dispatcher is not started. Result: `{decision: admitted\|duplicate, receiptId, lanePosition, laneKey, status}` or `{decision: conflict\|lane_full\|scope_full, statusCode, code, retryAfter}`. |
 | `inbox_drain_step` | 12 | Params: `{session, envelopeIds, timeoutMs}`. Start the session's dispatcher and wait for each entry to reach a terminal status. Result: `{entries: [{envelopeId, status, outcome, attempts}]}`. |
 | `inbox_status` | 12 | Params: `{session, receiptId}`. Result: `{found: false}` or `{found: true}` plus the receipt document (`status`, `outcome`, `lanePosition`, `externalOutputs`, `outputsComplete`, ...). |
+| `internal_delivery_test` | 13 | Params: `{scenario, bundle}` where `scenario` is one of `fenced_cursor` (`{omittedWhenZero, fencedWriteAccepted, staleWriteRejected, persistedCursor}`), `checkpoint_defer_memory_once` (`{deferredCount, memoryAppends, receiverHits, remainingPendingBatches}`), `max_hops_cycle` (`{maxHopsExceeded, pingHits, pongHits, remainingPendingBatches}`), or `contended_cycle_no_deadlock` (`{completed, remainingPendingBatches}`). |
+| `sandbox_acquire` | 14 | Params: `{bindingsPath, agentName, threadKey, hostNode?}`. Acquire or rehydrate the per-`(agentName, threadKey)` sandbox workspace. Result: `{sandboxId, created, hydrated, migrationCount}`. |
+| `sandbox_op` | 14 | Params: `{bindingsPath, agentName, threadKey, action, path?, content?, cmd?}` where `action` is `write`, `read`, `list`, or `exec`. Result: `{ok: true, content?\|count?\|exitCode?, stdout?, stderr?}` or `{ok: false, errorCode, message}` on path-jail or read-only violations. |
+| `sandbox_snapshot` | 14 | Params: `{bindingsPath, agentName, threadKey}`. Archive the sandbox workspace to `[files]` and update its lease in `[threads]`. Result: `{snapshotId, archiveFileId}`. |
+| `sandbox_proxy_check` | 14 | Params: `{bindingsPath, agentName, threadKey, targetUrl, secretEnvName, secretValue}`. Verify `secretEnvName` is scrubbed inside the sandbox process and route an HTTP request to `targetUrl` through the host egress proxy. Result: `{statusCode, secretLeakedInEnv}`. |
+| `sandbox_destroy` | 14 | Params: `{bindingsPath, agentName, threadKey, purge?}`. Destroy the sandbox workspace (and remove its lease/archive when `purge` is `true`). Result: `{destroyed}`. |
 

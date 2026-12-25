@@ -12,6 +12,15 @@ An `actor` is a deterministic state machine that owns state and enforces organiz
 Every actor is keyed by an entity ID such as `ticket_id`, `order_id`, or `scan_id`:
 
 ```aorg
+msg DraftResolution(ticket_id: Id, refund_usd: Int)
+role Manager sla 4h timeout expire
+approval ApproveRefund(ticket_id: Id, amount_usd: Int) {
+  prompt "Approve this refund?"
+}
+irreversible tool PaymentApi {
+  issue_refund(ticket_id: Id, amount_usd: Int) -> Str
+}
+
 actor RefundGateActor[ticket_id: Id] {
   state {
     paid = false
@@ -47,7 +56,7 @@ Tools declared as `irreversible tool` cannot be called pre-commit and cannot bin
 1. The runtime commits the new actor state and the outbound call intent atomically in one transaction.
 2. A background outbox worker executes the external API call with a deterministic `idempotency_key` derived from `(org, actor, key, envelope_id, call_index)`.
 
-If the process crashes mid-call, the outbox retries with the exact same idempotency key so the external side effect never double-fires.
+Delivery is at least once. If the process crashes before acknowledging a call, the outbox retries it with the same `idempotency_key`. The tool adapter or downstream API must deduplicate that key to prevent a repeated side effect.
 
 ## Related
 

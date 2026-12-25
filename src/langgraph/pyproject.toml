@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "autoorg-langgraph"
-version = "0.1.0a1"
+version = "0.1.0a12"
 description = "LangGraph runtime, Foundry Agent/Judge Drivers, and Deep Agents harness built on autoorg-core for auto-org (.aorg) OrgBundles"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Daniel Gerlag" }]
 requires-python = ">=3.11"
 dependencies = [
-    "autoorg-core>=0.1.0a1",
+    "autoorg-core>=0.1.0a12",
     "langgraph>=0.2",
     "openai>=1.60",
     "azure-identity>=1.19",

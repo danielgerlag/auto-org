@@ -9,44 +9,16 @@ import hashlib
 import json
 from typing import Any, Callable
 
-from .bindings import OrgBindingsValidationError
+from .bindings import VALID_COMPACTION_STRATEGIES, parse_compaction_binding
 
-VALID_STRATEGIES = {"none", "sliding_window", "summarize", "prune_tools"}
+VALID_STRATEGIES = VALID_COMPACTION_STRATEGIES
 
 # Cache summaries by (agent_name, sha256(head_transcript)) so intra-turn tool loops never re-summarize the same prefix.
 _SUMMARY_CACHE: dict[tuple[str, str], str] = {}
 
 
 def _parse_compaction_entry(raw: dict[str, Any], section: str) -> dict[str, Any]:
-    strategy = str(raw.get("strategy", "none")).strip().lower()
-    if strategy not in VALID_STRATEGIES:
-        raise OrgBindingsValidationError(
-            f"Invalid compaction strategy '{strategy}' in [{section}]. Expected one of {sorted(VALID_STRATEGIES)}."
-        )
-    trigger_tokens = int(raw.get("trigger_tokens", 60_000))
-    if trigger_tokens <= 0:
-        raise OrgBindingsValidationError(f"[{section}].trigger_tokens must be > 0 (got {trigger_tokens}).")
-    trigger_ratio = float(raw.get("trigger_ratio", 0.80))
-    if trigger_ratio <= 0.0 or trigger_ratio > 1.0:
-        raise OrgBindingsValidationError(f"[{section}].trigger_ratio must be in (0.0, 1.0] (got {trigger_ratio}).")
-    keep_last_turns = int(raw.get("keep_last_turns", 6))
-    if keep_last_turns < 1:
-        raise OrgBindingsValidationError(f"[{section}].keep_last_turns must be >= 1 (got {keep_last_turns}).")
-    max_tool_result_chars: int | None = None
-    if raw.get("max_tool_result_chars") is not None:
-        max_tool_result_chars = int(raw["max_tool_result_chars"])
-        if max_tool_result_chars <= 0:
-            raise OrgBindingsValidationError(
-                f"[{section}].max_tool_result_chars must be > 0 (got {max_tool_result_chars})."
-            )
-    return {
-        "strategy": strategy,
-        "trigger_tokens": trigger_tokens,
-        "trigger_ratio": trigger_ratio,
-        "keep_last_turns": keep_last_turns,
-        "summarizer_tier": raw.get("summarizer_tier"),
-        "max_tool_result_chars": max_tool_result_chars,
-    }
+    return parse_compaction_binding(raw, section)
 
 
 def resolve_compaction(bindings: dict[str, Any], agent_name: str) -> dict[str, Any] | None:
@@ -206,7 +178,8 @@ def compact_messages(
     custom_compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """
-    Applies declarative thread compaction (`none` | `sliding_window` | `summarize`) to conversation messages.
+    Applies declarative thread compaction (`none` | `sliding_window` | `summarize` | `prune_tools`)
+    to conversation messages.
     Returns `(messages_out, detail_str_if_compacted)`.
     """
     if not policy or policy.get("strategy", "none") == "none":

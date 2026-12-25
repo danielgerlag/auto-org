@@ -18,16 +18,6 @@ msg ReviewRequested(id: Id)
 role Manager sla 4h timeout escalate(Ctrl.SecurityLead)
 ```
 
-## Updating existing specs
-
-This is a breaking **source** change. Update imported libraries and domain files as well as the root spec. Keep runtime API names, serialized IR, and TOML keys unchanged.
-
-1. Remove the outer pair of braces after the `org` or `lib` header. Put the effect before `tool` and write operation signatures directly. Use `extern name(...)`, `memory Store: kind Classification`, `group Name { ... }`, and a single-line `role` declaration. Use `approval` for yes/no sign-offs and `task` for custom responses.
-2. Put the decision mode directly after the signature. Write `condition => result`, using `else` only as the last row of `first`. Call `D(x)` directly. Keep an explicit return type to preserve an existing string or named enum contract.
-3. Move actor keys and agent thread fields into brackets. Give agents a `model "tier" turns N` clause, comma-separated capabilities without list brackets, and a final instruction string. Omit empty clauses. Use `timer`, `reminder`, `cancel timer` and `cancel reminder` in handlers.
-4. In `verify`, use `input` and direct invariant predicates. Keep domain values in sets, but write options as lower-case, underscore-separated scalars. Group effect rules by operation and writer. Only the role goes inside `approved_by`; use `assign ... for Tool.operation(...)` to bind the full instruction.
-5. Run `aorg fmt file.aorg` and `aorg verify file.aorg` with the matching CLI. `aorg fmt file.aorg --check` checks formatting without writing the file. Rebuild bundles after verifying the sources.
-
 ## Reference index
 
 | Page | Topics covered |
@@ -36,7 +26,7 @@ This is a breaking **source** change. Update imported libraries and domain files
 | [Core Declarations](/language/declarations) | `import`, `lib`, `enum`, `msg`, `task`, `approval`, `tool` (effect classes & `cost_usd`), `extern ... ensures`, `memory`, `group`, `skill`, `role`, and `policy`. |
 | [Judges, Decisions, Agents & Actors](/language/cognition-and-actors) | `judge`, `decision` (`first`, `unique`, `collect`, `utility`, `protocol`), `agent` (threads, model limits, private memory, attenuation), and `actor` (keys, `state`, `on`, `action`, `do`, `match`). |
 | [Verification, Learning & Enterprise Blocks](/language/verification-and-enterprise) | `verify` (`bounds`, `input`, `invariant`, `temporal`), `learn`, `budget`, `domain` (assume-guarantee modules), `world` (stochastic simulation), and `migrate`. |
-| [Expressions, Operators & Diagnostics](/language/expressions-and-diagnostics) | Operator precedence, built-in functions, evaluation semantics, and the `AORG001`-`AORG034` static diagnostic reference. |
+| [Expressions, Operators & Diagnostics](/language/expressions-and-diagnostics) | Operator precedence, built-in functions, evaluation semantics, and the `AORG001`-`AORG037` static diagnostic reference. |
 
 ## Top-level declaration summary
 
@@ -45,8 +35,8 @@ This is a breaking **source** change. Update imported libraries and domain files
 | `import` | Yes (before header) | Yes (before header) | Via merged items | Via merged items |
 | `enum` | Yes | Yes | Yes | No |
 | `msg` | Yes | Yes | Yes | No |
-| `task`, `approval` | Yes | Yes | Yes (schema) | Yes (prompt and authorization) |
-| `tool` | Yes | Yes | Yes | No |
+| `task`, `approval` | Yes | Yes | Yes (schema) | Yes (prompt, defaults and authorization) |
+| `tool` | Yes | Yes | Yes (signature and effect kind) | Yes (`cost_usd`) |
 | `extern` | Yes | Yes | Yes | Yes (`ensures`) |
 | `memory` | Yes | No | No | Yes |
 | `group` | Yes | No | No | Yes |
@@ -62,6 +52,8 @@ This is a breaking **source** change. Update imported libraries and domain files
 | `world` | Yes | No | No | No (simulation profile) |
 | `learn` | Yes | No | No | Yes |
 | `migrate` | Yes | No | No | Yes |
-| `verify` | Yes | No | No | Yes |
+| `verify` | Yes | No | No (except conservation) | Yes (claims, not bounds or input scenarios) |
 
 Changing any declaration under `contract_sha256` requires a full redeploy (`REDEPLOY_REQUIRED` in `aorg diff`). Changing only declarations under `law_sha256` qualifies for zero-downtime hot-swap (`HOT_SWAP_SAFE`) or declarative migration (`MIGRATION_SAFE`).
+
+OrgBundle format **1.1** uses canonical IR for `law_sha256`, including decision protocols and utility terms, role SLAs, judge parameters, and actor and agent capabilities. The law digest changes when a bundle is rebuilt in this format, even if the source is unchanged. The contract digest is unchanged by the format upgrade. Older bundles remain readable under their original integrity checks; rebuild and re-sign to get the new coverage. Update the runtime before deploying a 1.1 bundle.

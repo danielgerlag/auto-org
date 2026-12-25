@@ -5,7 +5,6 @@ Calls the exact same `../recorder/studio_media.py` Playwright/ffmpeg/Foundry-TTS
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -57,33 +56,25 @@ def build_video_studio_tools(
             return p.read_text(encoding="utf-8") if p.exists() else ""
         if op == "write_script":
             txt = str(args["json_content"])
+            script = json.loads(txt)
+            if not isinstance(script, list):
+                raise ValueError("script JSON must be an array")
             (wdir / "script.json").write_text(txt, encoding="utf-8")
+            script_hash = studio_media.compute_script_hash(wdir)
             emit(cid, f"Saved script draft ({len(txt)} chars)", "script")
-            return f"Saved script ({len(txt)} chars)"
+            return json.dumps({"saved_chars": len(txt), "script_hash": script_hash})
         if op == "read_script":
             p = wdir / "script.json"
             return p.read_text(encoding="utf-8") if p.exists() else "[]"
         if op == "render_voiceover":
             sid = str(args["scene_id"])
             emit(cid, f"Synthesizing voiceover for {sid}…")
-            vo = voice_overrides.get(cid)
-            prev_b, prev_v, prev_sv = os.environ.get("TTS_BACKEND"), os.environ.get("FOUNDRY_TTS_VOICE"), os.environ.get("MACOS_SAY_VOICE")
-            try:
-                if vo:
-                    if vo[0]:
-                        os.environ["TTS_BACKEND"] = vo[0]
-                    if vo[1]:
-                        os.environ["FOUNDRY_TTS_VOICE"] = vo[1]
-                        os.environ["MACOS_SAY_VOICE"] = vo[1]
-                res = json.dumps(studio_media.render_voiceover(wdir, sid, str(args["narration_text"])))
-                emit(cid, f"Voiceover ready for {sid} — preparing visuals…")
-                return res
-            finally:
-                for k, old in [("TTS_BACKEND", prev_b), ("FOUNDRY_TTS_VOICE", prev_v), ("MACOS_SAY_VOICE", prev_sv)]:
-                    if old is None:
-                        os.environ.pop(k, None)
-                    else:
-                        os.environ[k] = old
+            backend, voice = voice_overrides.get(cid, ("", ""))
+            res = json.dumps(studio_media.render_voiceover(
+                wdir, sid, str(args["narration_text"]), backend_override=backend, voice_override=voice,
+            ))
+            emit(cid, f"Voiceover ready for {sid} — preparing visuals…")
+            return res
         if op == "record_animated_diagram":
             sid = str(args["scene_id"])
             dur = float(args["duration_sec"])

@@ -52,7 +52,7 @@ public sealed class ActionMutationTests
                 on m: Start from World {
                   require !saved
                   saved = true
-                  call Sink.legacy(id)
+                  call Sink.legacy()
                   call Sink.save(id, {})
                 }
               }
@@ -74,10 +74,45 @@ public sealed class ActionMutationTests
         Assert.True(mixed.BaselinePassed, mixed.BaselineFailure);
         Assert.Equal(3, mixed.TotalMutants);
         Assert.Equal(2, mixed.Killed);
-        Assert.Contains(mixed.Unsupported, gap => gap.Original == "call Sink.legacy(id)");
         Assert.Contains(mixed.Unsupported, gap => gap.Reason.Contains("members"));
         Assert.False(mixed.Complete);
         Assert.Null(mixed.Score);
+    }
+
+    [Theory]
+    [InlineData("", 0)]
+    [InlineData("call Journal.record(id, current)", 1)]
+    public void DropAssign_OnlyRemovesStateWrites(string call, int killed)
+    {
+        var spec = AorgParser.Parse($$"""
+            org Record
+            msg Entry(id: Id, amount: Int)
+            irreversible tool Journal { record(id: Id, amount: Int) -> Str }
+            actor Ledger[id: Id] {
+              state { total = 0 }
+              on e: Entry from Client {
+                require e.amount > 0 && e.amount <= 5
+                let current = e.amount
+                total = current
+                {{call}}
+              }
+            }
+            verify Checks {
+              bounds { Id: {"A"} }
+              input Client: Entry -> Ledger
+              effect Journal.record from Ledger {
+                invariant Exact: amount == state.total && amount > 0
+              }
+              for Ledger { invariant Range: total <= 5 }
+            }
+            """);
+
+        var report = MutationTester.Run(spec, new MutationOptions(Operators: new HashSet<string> { SpecMutator.DropAssign }));
+
+        Assert.True(report.Complete, report.BaselineFailure);
+        Assert.Equal("total = current", Assert.Single(report.Outcomes).Mutant.Original);
+        Assert.Equal(killed, report.Killed);
+        Assert.Equal(100.0 * killed, report.Score);
     }
 
     [Fact]

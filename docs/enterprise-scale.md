@@ -55,7 +55,13 @@ domain Fulfillment from "./domains/fulfillment.aorg" {
 ```
 
 - **Boundary checks (`AORG023` and `AORG024`).** Every `assume` clause must be discharged by a peer domain's `guarantee`. Domains cannot export `Restricted` memory across boundaries.
-- **Assume-guarantee verification (`CompositionalVerifier`).** `aorg verify` proves each domain in isolation by stubbing imported peer messages as bounded external stimuli, preventing cross-domain state-space explosion, and prints per-domain results (`[DOMAIN]` and `[COMP]`).
+- **Assume-guarantee verification (`CompositionalVerifier`).** `aorg verify` and `aorg build` check each domain in isolation and print per-domain results (`[DOMAIN]` and `[COMP]`) before the whole-org model check. In a domain model:
+  - every message that an actor or agent outside the domain routes to a member arrives as a free stimulus (a stub), one per sender, message and target, whether or not it is listed in `imports`. A stub is optional, not a fair input: the peer may never send it, so a domain cannot prove liveness that depends on it. A cross-domain route missing from `imports` prints a `[WARN]`;
+  - payloads from peer stubs (not declared `verify` inputs) are restricted by the domain's predicate `assume` clauses that a peer exporter guarantees, unless a member of the domain also emits that message. The domain check does not prove that the guarantee entails the assumption, so a domain that passes under such an assumption makes the composition **inconclusive**;
+  - messages addressed to actors or agents outside the domain are redirected to `External`: their arguments are still evaluated (so overflows and other evaluation errors are reported), but they are never delivered, so they never fill mailboxes or count toward `max_mailboxes`;
+  - actors and agents in no domain are checked together as `__unassigned__`, with the same stubs.
+
+  Unmatched or circular assumptions fail the check. A domain failure, or a global invariant (such as `correlation_cost <= 0.25`) broken by the sum of the per-domain maxima, is **inconclusive**: a domain model over-approximates the org, and each domain may reach its maximum on a different path. `[COMP] INCONCLUSIVE` names the violated property or invariant, and the whole-org check decides the verdict. Certificates then record the `compositional` engine as not completed.
 - **Unbounded contract proofs (`aorg prove`).** Predicate guarantees are proven at every `emit` of the producing domain for all keys and payload values; predicate assumptions are discharged by solver-checked entailment from the peers' proven guarantees and then constrain imported payloads in the consumer's inductive invariant proofs. See [Unbounded proofs](/verification/unbounded-proofs).
 - **Visualizer metadata.** `OrgTopologyBuilder` (.NET) and `build_topology` (Python) include `domains` cluster metadata alongside nodes and edges.
 
@@ -119,7 +125,7 @@ migrate from "1.0.0" {
 
 - **Static checks (`AORG025`).** Verifies that every referenced actor and target field exists, rejects duplicate target operations, and prevents dropping fields still present in the new schema.
 - **Upgrade classification (`aorg diff`).** Running `aorg diff order-flow.aorg order-flow-v2.aorg` reports `MIGRATION_SAFE` when `contract_sha256` is unchanged and a matching `migrate from "<old_version>"` plan covers the schema evolution.
-- **Two runtime upgrade policies across MAF (.NET), Orleans, and LangGraph (Python):**
+- **Two runtime upgrade policies across `.NET` (MAF, including Orleans actor grains) and `Python` (LangGraph):**
   - **`MigrateInPlace` (`"migrate_in_place"`):** Atomically transforms every live actor instance via `StateMigrator` (applying `map`, `init`, `drop`, and preserving envelope deduplication and stashed envelopes), persists the migrated state to the configured actor store, and swaps kernels.
   - **`DrainInFlight` (`"drain_in_flight"`):** Pins already-active actor keys onto the previous kernel so in-flight workflows finish cleanly on v1 while all new keys start immediately on v2.
 
@@ -138,4 +144,4 @@ engine.upgrade_bundle(next_bundle, policy="migrate_in_place")
 engine.upgrade_bundle(next_bundle, policy="drain_in_flight")
 ```
 
-**Queued ingress across upgrades.** With the durable ingress inbox on, an entry admitted before an upgrade keeps its admission-time lane (so per-key order holds), and is checked again against the bundle that is active when it runs: a target the upgrade removed ends `failed(target_removed)` instead of running. In `--mode api` the dispatcher re-reads the org's registry generation before every claim, so no entry is claimed against a stale bundle on any replica; pausing an org holds its queue (with `accept_while_paused`) until it resumes. On Orleans, lane and receipt grains carry the inbox; there is no grain per org. Details: [Durable ingress inbox](./server.md#durable-ingress-inbox-ingress-inbox).
+**Queued ingress across upgrades.** With the durable ingress inbox on, an entry admitted before an upgrade keeps its admission-time lane (so per-key order holds), and is checked again against the bundle that is active when it runs: a target the upgrade removed ends `failed(target_removed)` instead of running. In `--mode api` the dispatcher re-reads the org's registry generation before every claim, so no entry is claimed against a stale bundle on any replica; pausing an org holds its queue (with `accept_while_paused`) until it resumes. On Orleans, lane and receipt grains carry the inbox; there is no grain per org. Details: [Durable ingress inbox](/server/http-api#durable-ingress-inbox-ingress-inbox).

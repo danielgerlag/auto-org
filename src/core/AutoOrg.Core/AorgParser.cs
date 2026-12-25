@@ -524,6 +524,15 @@ public sealed partial class AorgParser
         CheckNoDuplicates("skill", skills.Select(s => s.Name));
         CheckNoDuplicates("msg", msgs.Select(m => m.Name));
         CheckNoDuplicates("task", roleTasks.Select(rt => rt.Name));
+        CheckNoDuplicates("actor", actors.Select(a => (a.Name, AorgSourceMap.Get(a))));
+        CheckNoDuplicates("agent", agents.Select(a => (a.Name, AorgSourceMap.Get(a))));
+        CheckNoDuplicates("role", roles.Select(r => (r.Name, AorgSourceMap.Get(r))));
+        CheckNoDuplicates("memory", memories.Select(m => (m.Name, AorgSourceMap.Get(m))));
+        CheckNoDuplicates("group", groups.Select(g => (g.Name, AorgSourceMap.Get(g))));
+        CheckNoDuplicates("judge", judges.Select(j => (j.Name, AorgSourceMap.Get(j))));
+        CheckNoDuplicates("extern", externs.Select(e => (e.Name, AorgSourceMap.Get(e))));
+        CheckNoDuplicates("policy", policies.Select(p => (p.Name, AorgSourceMap.Get(p))));
+        CheckNoDuplicates("budget", budgets.Select(b => (b.Name, AorgSourceMap.Get(b))));
         ValidateDecisions(decisions, enums);
         foreach (var agent in agents)
             foreach (var decision in agent.Decisions)
@@ -589,12 +598,15 @@ public sealed partial class AorgParser
         return new(name, seen.Contains("unbounded"), seen.Contains("verified"), seen.Contains("protected"), seen.Contains("no_vacuity"), threshold);
     }
 
-    private static void CheckNoDuplicates(string kind, IEnumerable<string> names)
+    private static void CheckNoDuplicates(string kind, IEnumerable<string> names) =>
+        CheckNoDuplicates(kind, names.Select(n => (n, (SourceSpan?)null)));
+
+    private static void CheckNoDuplicates(string kind, IEnumerable<(string Name, SourceSpan? Span)> declarations)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var n in names)
-            if (!seen.Add(n))
-                throw new FormatException($"Duplicate {kind} declaration '{n}' (use an import alias `import \"...\" as alias` to disambiguate).");
+        foreach (var (name, span) in declarations)
+            if (!seen.Add(name))
+                throw new FormatException($"{(span is null ? "" : $"Line {span.Line}: ")}Duplicate {kind} declaration '{name}' (use an import alias `import \"...\" as alias` to disambiguate).");
     }
 
     private EnumDecl ParseEnum()
@@ -697,6 +709,7 @@ public sealed partial class AorgParser
 
     private MemoryDecl ParseMemory(bool isPrivate = false)
     {
+        var start = Peek();
         if (!isPrivate) Expect("memory");
         var name = ExpectIdent();
         Expect(":");
@@ -710,11 +723,12 @@ public sealed partial class AorgParser
             var k => throw new FormatException($"Unknown memory kind '{k}'")
         };
         var classification = isPrivate ? "Private" : ExpectIdent();
-        return new MemoryDecl(name, kind, classification);
+        return Mark(new MemoryDecl(name, kind, classification), start);
     }
 
     private MemoryGroupDecl ParseMemoryGroup()
     {
+        var start = Peek();
         Expect("group");
         var name = ExpectIdent();
         Expect("{");
@@ -728,11 +742,12 @@ public sealed partial class AorgParser
             grants[store] = perms;
         }
         Expect("}");
-        return new MemoryGroupDecl(name, grants);
+        return Mark(new MemoryGroupDecl(name, grants), start);
     }
 
     private JudgeDecl ParseJudge()
     {
+        var start = Peek();
         Expect("judge");
         var name = ExpectIdent();
         var pars = ParseParamList();
@@ -792,7 +807,7 @@ public sealed partial class AorgParser
             }
         }
         Expect("}");
-        return new JudgeDecl(name, pars, tier, questions);
+        return Mark(new JudgeDecl(name, pars, tier, questions), start);
     }
 
     private static void ValidateBuiltin(CallExpr call)
@@ -1614,6 +1629,7 @@ public sealed partial class AorgParser
 
     private PolicyDecl ParsePolicy()
     {
+        var start = Peek();
         Expect("policy");
         var name = ExpectIdent();
         Expect("{");
@@ -1635,7 +1651,7 @@ public sealed partial class AorgParser
             }
         }
         Expect("}");
-        return new PolicyDecl(name, rules);
+        return Mark(new PolicyDecl(name, rules), start);
     }
 
     private LearnDecl ParseLearn()
@@ -1715,6 +1731,7 @@ public sealed partial class AorgParser
 
     private BudgetDecl ParseBudget()
     {
+        var start = Peek();
         Expect("budget");
         var name = ExpectIdent();
         Expect("{");
@@ -1765,7 +1782,7 @@ public sealed partial class AorgParser
             Match(",");
         }
         Expect("}");
-        return new BudgetDecl(name, maxUsd, maxTokens, maxLatencyMs, onExceeded, escalateRole);
+        return Mark(new BudgetDecl(name, maxUsd, maxTokens, maxLatencyMs, onExceeded, escalateRole), start);
     }
 
     private DomainDecl ParseDomain(

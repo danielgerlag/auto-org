@@ -1,0 +1,10 @@
+# Durable local persistence for SlaReminderDesk (zero LLM keys, zero host code).
+# Actor state lives under `../data/actors/` and durable reminders persist automatically
+# alongside it under `../data/actors/_reminders/`.
+
+[actors]
+backend = "json_dir"
+path = "../data/actors"
+
+[server]
+role_task_mode = "deferred"

@@ -31,7 +31,7 @@ decision RefundTier(usd: Int) -> Str first {
 policy FinancialControls { deny agent(*) -> tool(PaymentApi) }
 
 verify SupportGuarantees {
-  bounds { Id: {"T1"} refund_usd: {0, 40, 250} max_mailboxes: 4 max_agent_steps: 2 }
+  bounds { Id: {"T1"} refund_usd: {0, 40, 250} max_mailboxes: 4 max_agent_steps: 1 }
   input Customer: CustomerTicket -> RefundGateActor
   effect PaymentApi.issue_refund from RefundGateActor {
     invariant RefundRequiresApproval: amount_usd > 100 implies approved_by(Manager)

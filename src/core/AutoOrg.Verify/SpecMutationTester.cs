@@ -209,7 +209,7 @@ public static partial class SpecMutator
                 AssignRoleTaskStmt => DropAssignRoleTask,
                 EmitStmt => DropEmit,
                 EscalateStmt => DropEscalate,
-                AssignStmt => DropAssign,
+                AssignStmt a when scope.WritesState(a) => DropAssign,
                 _ => null
             };
             if (dropOp is not null && on(dropOp))
@@ -391,23 +391,13 @@ public static class MutationTester
             foreach (var v in verifies)
             {
                 var comp = spec.Domains.Count > 0 ? CompositionalVerifier.Verify(spec, v, maxStates) : null;
-                if (comp is { Passed: false })
-                {
-                    if (comp.UnsupportedReason is { } unsupported)
-                        return ("inconclusive", null, $"{v.Name}:compositional: {unsupported}");
-                    foreach (var domain in comp.Domains.Where(d => !d.Passed))
-                    {
-                        if (!PropertyFailed(domain.FailureKind))
-                            return ("inconclusive", null, $"{v.Name}:{domain.DomainName}: {domain.FailureKind}: {domain.ViolatedProperty}");
-                    }
-                    if (comp.Domains.FirstOrDefault(d => !d.Passed) is { } failed)
-                        return ("killed", $"{v.Name}:{failed.DomainName}.{failed.ViolatedProperty}", failed.FailureKind);
-                }
+                if (comp?.UnsupportedReason is { } unsupported)
+                    return ("inconclusive", null, $"{v.Name}:compositional: {unsupported}");
 
-                // Summed domain maxima may not be jointly reachable. Look for a whole-spec witness first.
+                // Domain projections and summed domain maxima over-approximate the org. Look for a whole-spec witness.
                 var rep = OrgModelChecker.Verify(spec, v, maxStates);
                 if (rep.Passed && comp is { Passed: false })
-                    return ("inconclusive", null, $"{v.Name}:compositional: {string.Join(", ", comp.UnmatchedAssumptions)}");
+                    return ("inconclusive", null, $"{v.Name}:compositional: {comp.FailureSummary}");
                 if (rep.Passed) continue;
                 if (!PropertyFailed(rep.FailureKind))
                     return ("inconclusive", null, $"{v.Name}: {rep.FailureKind}: {rep.ViolatedProperty}");

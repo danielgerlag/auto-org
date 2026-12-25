@@ -12,13 +12,13 @@ using Microsoft.Extensions.Logging;
 namespace AutoOrg.Server;
 
 /// <summary>A role task the workflow is parked on. Only who must act is disclosed; never the task context or a way to answer it.</summary>
-internal sealed record McpPendingApproval(string Role, string Task, DateTimeOffset? RequestedAt, DateTimeOffset? ExpiresAt);
+internal sealed record McpPendingRoleTask(string Role, string Task, DateTimeOffset? RequestedAt, DateTimeOffset? ExpiresAt);
 
 /// <summary>
 /// Inbound MCP service (`[mcp_server]`, `docs/server.md` section 9): a stateless Streamable HTTP endpoint at <c>POST /mcp</c>
 /// that lists each explicitly configured, verified external route as a typed MCP tool and runs every call through the same
 /// durable-inbox ingress path as <c>POST /v1/ingress/{target}/{msgType}</c>: the spoof guard, the target check, route ACL
-/// preflight, idempotent admission, lanes, contracts and approvals. The sender of each tool is fixed by configuration, so a
+/// preflight, idempotent admission, lanes, contracts and role tasks. The sender of each tool is fixed by configuration, so a
 /// client can neither pick another identity nor reach raw tools, arbitrary actor messages or role-task responses.
 /// </summary>
 internal sealed class McpGateway
@@ -40,18 +40,18 @@ internal sealed class McpGateway
     private readonly IngressInbox _inbox;
     private readonly ServerSecurityPolicy _security;
     private readonly string _ingressPod;
-    private readonly Func<string, string, CancellationToken, Task<IReadOnlyList<McpPendingApproval>>>? _approvals;
+    private readonly Func<string, string, CancellationToken, Task<IReadOnlyList<McpPendingRoleTask>>>? _roleTasks;
     private readonly ILogger? _logger;
 
     private McpGateway(McpServerBindingEntry binding, Func<OrgSpec> spec, IngressInbox inbox, ServerSecurityPolicy security, string ingressPod,
-        Func<string, string, CancellationToken, Task<IReadOnlyList<McpPendingApproval>>>? approvals, ILogger? logger)
+        Func<string, string, CancellationToken, Task<IReadOnlyList<McpPendingRoleTask>>>? roleTasks, ILogger? logger)
     {
         _binding = binding;
         _spec = spec;
         _inbox = inbox;
         _security = security;
         _ingressPod = ingressPod;
-        _approvals = approvals;
+        _roleTasks = roleTasks;
         _logger = logger;
     }
 
@@ -61,12 +61,12 @@ internal sealed class McpGateway
         IngressInbox? inbox,
         ServerSecurityPolicy security,
         string ingressPod,
-        Func<string, string, CancellationToken, Task<IReadOnlyList<McpPendingApproval>>>? approvals,
+        Func<string, string, CancellationToken, Task<IReadOnlyList<McpPendingRoleTask>>>? roleTasks,
         ILogger? logger = null)
     {
         if (binding is null || !binding.Enabled) return null;
         ArgumentNullException.ThrowIfNull(inbox);
-        return new McpGateway(binding, spec, inbox, security, ingressPod, approvals, logger);
+        return new McpGateway(binding, spec, inbox, security, ingressPod, roleTasks, logger);
     }
 
     public static void Validate(McpServerBindingEntry binding, ServerBindingEntry? server, OrgSpec spec,
@@ -299,7 +299,7 @@ internal sealed class McpGateway
         var spec = _spec();
         var instructions = _binding.Instructions
             ?? $"Tools of the verified AutoOrg org '{spec.Name}'. Each tool submits one message through the org's ingress pipeline "
-               + "(ACLs, contracts, approvals). If a call returns status 'pending' or 'awaiting_approval', follow it with "
+               + "(ACLs, contracts, role tasks). If a call returns status 'pending' or 'awaiting_role_task', follow it with "
                + $"{StatusToolName} and the returned receipt_id.";
         return new JsonObject
         {
@@ -318,7 +318,7 @@ internal sealed class McpGateway
         foreach (var t in CurrentTools())
         {
             var description = (t.Entry.Description ?? $"Send '{t.Entry.Message}' to '{t.Entry.Target}' as '{t.Entry.Sender}' in org '{orgName}'.")
-                + $" Runs the verified route `{t.Entry.Sender}: {t.Entry.Message} -> {t.Entry.Target}` through the org's ingress, policies and approvals."
+                + $" Runs the verified route `{t.Entry.Sender}: {t.Entry.Message} -> {t.Entry.Target}` through the org's ingress, policies and role tasks."
                 + $" Returns the outcome, or a receipt_id to follow with {StatusToolName}.";
             var tool = new JsonObject
             {
@@ -344,7 +344,7 @@ internal sealed class McpGateway
         {
             ["name"] = StatusToolName,
             ["title"] = "Follow a workflow receipt",
-            ["description"] = "Returns the current status, outputs and any pending approvals of a workflow started by one of this server's tools. "
+            ["description"] = "Returns the current status, outputs and any pending role tasks of a workflow started by one of this server's tools. "
                 + "Pass the receipt_id from that call; wait_sec long-polls until it finishes.",
             ["inputSchema"] = new JsonObject
             {
@@ -478,9 +478,9 @@ internal sealed class McpGateway
     }
 
     /// <summary>
-    /// The honest state of one workflow: <c>pending</c> (queued or running), <c>awaiting_approval</c> (finished its turn and
+    /// The honest state of one workflow: <c>pending</c> (queued or running), <c>awaiting_role_task</c> (finished its turn and
     /// parked on a role task), <c>completed</c>, <c>incomplete</c> (finished, but some of its outputs cannot be confirmed),
-    /// <c>failed</c>, or <c>unknown</c> (its outputs or approvals could not be read right now). Outputs and approvals are only
+    /// <c>failed</c>, or <c>unknown</c> (its outputs or role tasks could not be read right now). Outputs and role tasks are only
     /// this entry's own (attributed to its envelope id), never other work sharing the correlation.
     /// </summary>
     private async Task<JsonObject> DescribeAsync(InboxEntry entry, string receiptId, CancellationToken ct)
@@ -491,15 +491,15 @@ internal sealed class McpGateway
         var outputsComplete = true;
         string? unavailable = null;
         // A deferred response can emit outputs and then remove its pending task. Read tasks
-        // first so we don't combine pre-approval outputs with a post-approval empty inbox.
-        IReadOnlyList<McpPendingApproval> approvals = [];
-        if (finished && _approvals is not null)
+        // first so we don't combine pre-response outputs with a post-response empty inbox.
+        IReadOnlyList<McpPendingRoleTask> roleTasks = [];
+        if (finished && _roleTasks is not null)
         {
-            try { approvals = await _approvals(correlationId, entry.EnvelopeId, ct).ConfigureAwait(false); }
+            try { roleTasks = await _roleTasks(correlationId, entry.EnvelopeId, ct).ConfigureAwait(false); }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
-                _logger?.LogWarning(ex, "Could not list pending approvals for {EnvelopeId}", entry.EnvelopeId);
-                unavailable = "approvals";
+                _logger?.LogWarning(ex, "Could not list pending role tasks for {EnvelopeId}", entry.EnvelopeId);
+                unavailable = "role tasks";
             }
         }
         if (finished)
@@ -522,7 +522,7 @@ internal sealed class McpGateway
             _ when !finished && InboxStatus.IsTerminal(entry.Status) => "failed",
             _ when !finished => "pending",
             _ when unavailable is not null => "unknown",
-            _ when approvals.Count > 0 => "awaiting_approval",
+            _ when roleTasks.Count > 0 => "awaiting_role_task",
             InboxStatus.Completed when outputsComplete => "completed",
             InboxStatus.Completed => "incomplete",
             _ => "pending"
@@ -544,17 +544,17 @@ internal sealed class McpGateway
         }
         else if (status == "incomplete")
             result["error"] = "The workflow finished, but not all of its outputs could be confirmed; the outputs listed may be partial.";
-        if (approvals.Count > 0)
-            result["pending_approvals"] = new JsonArray(approvals.Select(a => (JsonNode)new JsonObject
+        if (roleTasks.Count > 0)
+            result["pending_role_tasks"] = new JsonArray(roleTasks.Select(t => (JsonNode)new JsonObject
             {
-                ["role"] = a.Role,
-                ["task"] = a.Task,
-                ["requested_at"] = a.RequestedAt?.ToString("O", CultureInfo.InvariantCulture),
-                ["expires_at"] = a.ExpiresAt?.ToString("O", CultureInfo.InvariantCulture)
+                ["role"] = t.Role,
+                ["task"] = t.Task,
+                ["requested_at"] = t.RequestedAt?.ToString("O", CultureInfo.InvariantCulture),
+                ["expires_at"] = t.ExpiresAt?.ToString("O", CultureInfo.InvariantCulture)
             }).ToArray());
-        if (status is "pending" or "awaiting_approval" or "unknown")
+        if (status is "pending" or "awaiting_role_task" or "unknown")
             result["next"] = $"Call {StatusToolName} with receipt_id '{receiptId}' to follow this workflow"
-                + (status == "awaiting_approval" ? "; it continues once the listed role responds through the org's approval inbox." : ".");
+                + (status == "awaiting_role_task" ? "; it continues once the listed role responds through the org's role-task inbox." : ".");
         return result;
     }
 

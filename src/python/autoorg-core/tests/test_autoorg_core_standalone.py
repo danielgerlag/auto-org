@@ -133,6 +133,24 @@ def test_kernel_invariant_that_cannot_be_evaluated_rolls_the_turn_back_like_dotn
     assert st.fields["total"] == 1.7e308
 
 
+def test_kernel_live_guard_skips_invariants_over_builtin_escalated_like_dotnet() -> None:
+    # `d.escalated` is the checker's built-in view, not stored state: the live guard must not reject turns on it,
+    # unless the actor declares its own `escalated` field.
+    body = [{"$type": "assign", "targetField": "parked", "value": _lit(True), "setAdd": False}]
+    inv = {"name": "ParkedIsEscalated", "targetCollection": "Gate", "quantifierVar": "d",
+           "predicate": _bin("implies", _member("d", "parked"), _member("d", "escalated"))}
+    bundle = _synthetic_bundle(body, [{"name": "parked", "typeName": "Bool", "defaultValue": _lit(False)}])
+    bundle["ir"]["verifications"] = [{"invariants": [inv]}]
+    step = _run(bundle, {})
+    assert step["outcome"] == "committed" and step["state"].fields["parked"] is True
+
+    own = _synthetic_bundle(body, [{"name": "parked", "typeName": "Bool", "defaultValue": _lit(False)},
+                                   {"name": "escalated", "typeName": "Bool", "defaultValue": _lit(False)}])
+    own["ir"]["verifications"] = [{"invariants": [inv]}]
+    step = _run(own, {})
+    assert step["outcome"] == "contract_violation" and step["code"] == "INVARIANT_VIOLATION"
+
+
 def test_payload_int_outside_int32_is_rejected_at_decode_like_dotnet() -> None:
     # The kernel computes a wider integer in unchecked floats while the verifiers model Int as int32.
     from autoorg_core.value_types import OrgValueTypeError, coerce_payload

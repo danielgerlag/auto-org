@@ -7,6 +7,11 @@ provider = "foundry"
 deployment = "gpt-6.2-astra"
 protocol = "responses"
 
+[models.tiers."script-llm"]
+provider = "foundry"
+deployment = "gpt-6.2-astra"
+protocol = "responses"
+
 [models.tiers."director-llm"]
 provider = "foundry"
 deployment = "gpt-6.2-astra"

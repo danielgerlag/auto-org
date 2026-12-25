@@ -9,66 +9,27 @@ description: Complete aorg CLI reference and AI agent authoring/implementation s
 
 ### Install
 
-The examples on `main` use the current `.aorg` grammar, which can be newer than a released CLI. Use a CLI built from the same clone as your examples, or pair a released CLI with that release's examples. See [Installing](/installing#aorg-cli) for Homebrew, winget, and Windows commands.
-
-**Option 1: Standalone binary built from your clone (matches the current examples)**
-
-Building needs the `.NET 10 SDK` once. The resulting self-contained `aorg` runs without `.NET`:
-
-```bash
-# macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
-git clone https://github.com/danielgerlag/auto-org.git && cd auto-org
-RID="osx-arm64"
-dotnet publish src/core/AutoOrg.Cli -c Release -r "$RID" --self-contained \
-  -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None \
-  -o ~/.local/bin
+::: code-group
+```bash [macOS or Linux (Homebrew)]
+brew install autonomous-organization/tap/aorg
 ```
 
-Rebuild after `git pull`. To skip installing, run from source with `dotnet run --project src/core/AutoOrg.Cli -- <command>`.
-
-**Option 2: Prebuilt release binary (no `.NET SDK` required)**
-
-Download the archive for your platform (`linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, or `win-x64`) and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/danielgerlag/auto-org/releases). Each block also clones the examples from the same release:
-
-```bash
-# macOS / Linux (set RID to osx-arm64, osx-x64, linux-x64, or linux-arm64)
-VERSION="v0.1.0-preview.10"
-RID="osx-arm64"
-mkdir -p ~/.local/bin
-curl -fsSL "https://github.com/danielgerlag/auto-org/releases/download/${VERSION}/aorg-${RID}.tar.gz" \
-  | tar -xz -C ~/.local/bin
-chmod +x ~/.local/bin/aorg
-# macOS only (if Gatekeeper blocks the unsigned binary):
-# xattr -d com.apple.quarantine ~/.local/bin/aorg
-git clone --depth 1 --branch "$VERSION" https://github.com/danielgerlag/auto-org.git "auto-org-$VERSION"
+```powershell [Windows (Chocolatey)]
+choco install aorg --pre
 ```
+:::
 
-```powershell
-# Windows (PowerShell, win-x64)
-$Version = "v0.1.0-preview.10"
-New-Item -ItemType Directory -Force "$HOME\.local\bin" | Out-Null
-Invoke-WebRequest "https://github.com/danielgerlag/auto-org/releases/download/$Version/aorg-win-x64.zip" -OutFile aorg.zip
-Expand-Archive aorg.zip -DestinationPath "$HOME\.local\bin" -Force
-git clone --depth 1 --branch $Version https://github.com/danielgerlag/auto-org.git "auto-org-$Version"
-```
-
-Verify checksums against `SHA256SUMS.txt` using `sha256sum -c` (Linux) or `shasum -a 256 -c` (macOS). For stable (non-prerelease) releases you can also use `/releases/latest/download/aorg-<rid>.tar.gz`, then clone the tag reported by `aorg --version`.
-
-**Option 3: `.NET 10` global tool (NuGet.org)**
-
-```bash
-dotnet tool install -g AutoOrg.Cli --prerelease
-```
-
-This installs a released CLI, so clone the tag that matches `aorg --version`, as in Option 2.
+Using winget, Scoop, `.NET` global tools, GitHub Releases archives, or building from source? See [Other install methods](/installing-other). To skip installing from a local clone, run `dotnet run --project src/core/AutoOrg.Cli -- <command>`.
 
 ### Commands
+
+Use separate arguments for options and their values, such as `--backend induction`. Unknown options and `--option=value` syntax are errors. `aorg diff --fail-on confirmed|review` requires `--impact`.
 
 Use `aorg ui [--connect <origin>]... [--config fleet.json] [--port 5180]` for a read-only [Mission Control fleet](/server#mission-control). It listens on loopback and defaults to `http://127.0.0.1:8080` as its source. This is separate from `aorg viz`, which runs a spec.
 
 | Command | Purpose |
 | :--- | :--- |
-| `aorg fmt <file> [--check]` | Format an organization or library in place. `--check` leaves the file unchanged and exits `1` if it needs formatting. [Update older syntax](/language#updating-existing-specs) first; formatting is not a substitute for `aorg verify`. |
+| `aorg fmt <file> [--check]` | Format an organization or library in place. `--check` leaves the file unchanged and exits `1` if it needs formatting. Formatting is not a substitute for `aorg verify`. |
 | `aorg verify <spec.aorg> [--emit-tla <dir>] [--emit-test <dir>] [--backend bfs\|tlc\|apalache\|z3\|induction] [--fail-on-vacuity] [--show-domains] [--refine-domains [--refine-depth N]] [--trace-json <file>] [--mutate] [--json]` | Parses `.aorg`, runs static policy/taint checks, proves `decision` tables and continuous `tunable` bounds, checks multi-domain assume-guarantee contracts, runs bounded model checking with the built-in BFS checker, then the extra engine named by `--backend` (`tlc` adds an exhaustive TLC run, `apalache` emits a Snowcat-typed TLA+ module with per-message-type bag mailboxes and runs bounded `apalache-mc check`, `z3` an external SMT check of decision tables, `induction` the unbounded proofs of `aorg prove`), and optionally emits `.tla` and `.cfg` files. Prints a `[COVER]` line, a `[REDUCE]` line per state-space reduction applied, and warnings for scope bounds that were hit (`Bound:`), handlers/branches/decision rows never exercised, and vacuous properties. `--fail-on-vacuity` fails on unexercised invariant antecedents or domains and `eventually` goals already true at initialization; `--show-domains` prints the auto-derived value domains; `--refine-domains` adds SMT-harvested boundary values to them, re-runs BFS and reports `[DOMAIN]` findings the derived domains missed (see [Refining domains with the prover](/verification/model-checking#refining-domains-with-the-prover)). `--emit-test` writes each counterexample as `<Org>_<Verify>.replay.json` plus an xUnit test, `<Org>_<Verify>_CounterexampleTests.cs`, that replays it against the runtime and fails until the bug is fixed (see [Replaying counterexamples on the runtime](/verification/model-checking#replaying-counterexamples-on-the-runtime)). Counterexamples (BFS and TLC) are printed as `.aorg`-level steps with source lines, the guards that let each step through, and per-step state diffs, with the loop of a BFS liveness lasso marked; `--trace-json` also writes the structured trace. `--mutate` runs `aorg mutate` instead. Ends with an [assurance matrix](/verification/unbounded-proofs#assurance-matrix) giving each declared property's strongest evidence and, when it is not the strongest level, the main reason and a fix. `--json` prints only `{ OrgName, Passed, AssuranceMatrix }` on stdout. See [Reading a counterexample](/verification/model-checking#reading-a-counterexample). |
 | `aorg report [path\|glob]... [--out <dir>] [--json [file]] [--sarif <file>] [--markdown <file>] [--history <file>] [--backend bfs\|tlc\|apalache\|z3\|induction] [--mutate] [--fail-on-vacuity] [--strict] [--allow-failures] [--exclude <glob>]... [--expected-fail <glob>]...` | Discovers all matching `.aorg` specs across a repository, runs verification/certification (and optional `--mutate`), and emits a normalized JSON report (`https://auto-org.dev/verification-report/v1`), SARIF 2.1.0 diagnostics for GitHub Code Scanning, a GitHub-flavored Markdown summary, rolling `history.json` trend data, and a self-contained static HTML Verification Dashboard (`index.html` + `report.json` + interactive topology SVG and step-by-step counterexample debugger). Use `danielgerlag/auto-org/actions/verify-dashboard@main` in GitHub Actions to run this automatically on PRs and publish to GitHub Pages. |
 | `aorg discover <spec.aorg> [--max-states N] [--json]` | Suggests pasteable actor invariants and reviews irreversible operations. Reports [evidence levels and limits](/verification/model-checking#invariant-discovery) separately. Read-only; exit 0 means a report was produced, not that verification passed. |
@@ -79,8 +40,9 @@ Use `aorg ui [--connect <origin>]... [--config fleet.json] [--port 5180]` for a 
 | `aorg verify-bundle <bundle.orgir.json> [--policy dev\|strict\|unsafe] [--trusted-key <pub.pem\|dir>]... [--min-verifier-version <semver>] [--reverify]` | Checks a bundle exactly as a runtime would (default policy `strict`): hashes, signature, certificate binding, optional minimum verifier version (`--min-verifier-version` or `AORG_PROOF_MIN_VERIFIER_VERSION`), and strict-formal rules. It prints the digests and certificate summary. `--reverify` re-runs the BFS model checker instead of requiring a signature. Without `--trusted-key` it reads `AORG_PROOF_TRUSTED_KEYS`. |
 | `aorg simulate <spec.aorg> [--world <Name>] [--runs N] [--seed N] [--bindings <file.toml>] [--json]` | Runs deterministic seeded Monte Carlo traffic simulations offline to report p50/p95/p99 latency, human queue load, mean USD cost, and SLA/budget breach rates. |
 | `aorg fetch <spec.aorg> [--update]` | Resolves remote `github:` and `https:` `import`s and `skill`s, pins immutable commit SHAs and SHA-256 digests in `aorg.lock`, and populates `.aorg/cache/` so `verify`, `build`, and runtime stay offline. |
+| `aorg skill install [--target agents\|copilot\|claude\|codex\|all] [--global] [--dir <path>] [--only author\|implement]` | Installs the bundled `auto-org-author` and `auto-org-implement` coding-agent `SKILL.md` files matching this CLI version into project-local (`.agents/skills`, `.github/skills`, `.claude/skills`) or `--global` user skill directories. |
 | `aorg skill add <github:...\|https://...> [--dir <dir>] [--name <SkillName>]` | Fetches and pins a remote skill into `aorg.lock` and prints its `.aorg` declaration snippet. |
-| `aorg mcp import (--url <url> \| --cmd <cmd> \| --stdio "<cmd>" \| --bindings <toml> --tool <Name> \| --mcp-json <json> [--server <name>] \| -- <cmd> <args...>) [--name <Name>] [--snippet] [--single] [--effect <class>] [-o <file.aorg>] [--emit-bindings <file.toml>] [--json]` | Introspects any stdio or Streamable HTTP MCP server via JSON-RPC `tools/list` (with pagination) and generates an importable `.aorg` `lib` (or bare `--snippet` `tool` blocks) plus matching `[tools.<Name>]` TOML bindings (including `map.*` entries for sanitized op names). Splits tools by MCP `annotations` (`readOnlyHint` → `<Name>Read`, `destructiveHint` → `<Name>Irreversible`, otherwise `<Name>Mutate`) when annotations differ, unless `--single` or `--effect` is passed. |
+| `aorg mcp import (--url <url> \| --cmd <cmd> \| --stdio "<cmd>" \| --bindings <toml> --tool <Name> \| --mcp-json <json> [--server <name>] \| -- <cmd> <args...>) [--name <Name>] [--snippet] [--single] [--effect <class>] [-o <file.aorg>] [--emit-bindings <file.toml>] [--json]` | Introspects any stdio or Streamable HTTP MCP server via JSON-RPC `tools/list` (with pagination) and generates an importable `.aorg` `lib` (or bare `--snippet` `tool` blocks) plus matching `[tools.<Name>]` TOML bindings (including `map.*` entries for sanitized op names). Splits tools by MCP `annotations` (`readOnlyHint` → `<Name>Read`, `destructiveHint` → `<Name>Irreversible`, otherwise `<Name>Mutate`) when annotations differ, unless `--single` or `--effect` is passed. See [Tool Libraries & MCP Import](/tool-libraries). |
 | `aorg contracts <spec.aorg> --lang csharp\|python [-o <file>]` | Generates zero-logic typed message DTOs, enums, name constants, and tool interfaces (`I*Tool` in C# or `Protocol` in Python). |
 | `aorg diff <old.aorg> <new.aorg> [--impact [--trace [<flight.jsonl> [--bindings <file.toml>]]] [--json] [--json-out <file>] [--markdown <file>] [--max-states N] [--fail-on confirmed\|review] [--old-label <name>] [--new-label <name>]]` | Compares `contract_sha256`, `law_sha256`, and actor state schemas to classify an upgrade as `NO_SEMANTIC_CHANGE`, `HOT_SWAP_SAFE`, `MIGRATION_SAFE`, or `REDEPLOY_REQUIRED`. `--impact` adds a [behavioral policy diff](#behavioral-policy-diffs): re-check the old guarantees, flag changed authority or coverage, and optionally replay historical requests. |
 | `aorg conformance <spec.aorg> -o <vectors.json>` | Exports golden deterministic step-kernel execution vectors for cross-language runtime parity tests. |
@@ -134,6 +96,8 @@ Every result has one of four statuses, and anything that could not be compared i
 | `bounded` | The old guarantee still holds on the new org within the old verify block's finite bounds. This is bounded evidence, not an unbounded proof. |
 | `unsupported` | The comparison could not be made: the guarantee no longer binds to the new spec (for example a renamed actor or field), the old version did not establish it either, the state budget ran out (raise `--max-states`), or the claim needs induction (`conservation` and `same key` claims; use `aorg prove`). |
 
+Removed or edited `require` and `stash_until` guards in handlers with irreversible calls, lowered memory classifications, and new bounds that replace automatic proof domains also require review. Actor keys, `Id` fields, and tool or extern return values can be pinned even when `auto_domains` is enabled. A changed law hash without an identified impact is reported as `potential`, not as evidence of equivalence. A missed `within N steps` deadline or broken precedence can be confirmed by a counterexample; a monitor that cannot evaluate its property is instead unsupported, and other claims are still checked.
+
 The verdict is `BEHAVIOR_CHANGED` when anything is confirmed, `REVIEW_REQUIRED` when anything is potential or unsupported, and `NO_BEHAVIOR_CHANGE_FOUND` otherwise. The command exits 0 unless `--fail-on confirmed` (fail on confirmed changes) or `--fail-on review` (fail on anything but `NO_BEHAVIOR_CHANGE_FOUND`) is passed. `--json` prints the structured report instead of text; `--json-out` and `--markdown` write it, the Markdown as a pull-request summary in which every name and expression from the specs is escaped. `--old-label` and `--new-label` set the file names shown in output.
 
 To estimate operational impact too, supply a [recorded replay log](/observability#counterfactual-replay-in-mission-control-what-if):
@@ -173,12 +137,21 @@ Add `--sat-witness` for independently checked SAT premises over Booleans and uni
 
 ## AI agent skills (`skills/`)
 
-`auto-org` ships with two domain-agnostic agent skills for Copilot CLI and coding agents:
+`auto-org` ships with two domain-agnostic agent skills for Copilot, Claude Code, Codex, and other Agent Skills clients:
 
 1. **`skills/auto-org-author/SKILL.md`.**
-   Teaches coding agents the `.aorg` grammar, the four-part organization split (`judge`, `agent`, `decision`, `actor`), `stash_until`, `propose` quarantine, and counterexample-driven repair.
+   Teaches coding agents the `.aorg` grammar, the four-part organization split (`judge`, `agent`, `decision`, `actor`), `stash_until`, `propose` quarantine, durable reminders, starter `libs/`, and counterexample-driven repair.
 2. **`skills/auto-org-implement/SKILL.md`.**
-   Guides coding agents implementing leaf tool adapters (`I*Tool` and `Protocol` implementations using `ctx.IdempotencyKey`, `extern` hooks, `aorg.<env>.toml` overlays, and capability-jailed custom agents) without duplicating `.aorg` actor logic.
+   Guides coding agents wiring declarative `aorg.<env>.toml` bindings (providers, MCP/HTTP/CLI tools, persistence, sandboxes, compaction, `[mcp_server]`) and Plane 3 leaf adapters (`I*Tool` / `Protocol` using `ctx.IdempotencyKey`, `extern` hooks, and capability-jailed custom agents) without duplicating `.aorg` actor logic.
+
+Install both skills offline from your installed `aorg` binary (matching its exact grammar version) or via `npx skills`:
+
+```bash
+aorg skill install --target all          # project-local (.agents, .github, .claude)
+aorg skill install --target all --global # user-level (~/.agents, ~/.copilot, ~/.claude, ~/.codex)
+# or without installing aorg:
+npx skills add danielgerlag/auto-org
+```
 
 ---
 

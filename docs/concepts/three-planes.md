@@ -16,7 +16,7 @@ description: How auto-org separates verified organizational law (Plane 1), typed
 ## Why this separation matters
 
 - **Swap providers without touching law:** Moving an agent from Microsoft Foundry to Amazon Bedrock, Google Vertex AI, OpenRouter, or GitHub Copilot is a TOML edit in `bindings/aorg.<env>.toml`. Neither `contract_sha256` nor `law_sha256` changes, so your formal proofs remain valid.
-- **One bundle, every runtime:** `aorg-server`, `.NET 10` (MAF / Orleans), and `Python 3.12` (LangGraph / Deep Agents) all load the exact same `*.orgir.json` bundle and execute actors through the same deterministic step kernel.
+- **One bundle, every runtime:** `aorg-server`, `.NET 10` MAF (with optional Orleans), and `Python 3.12` LangGraph (with optional Deep Agents) all load the same `*.orgir.json` bundle and execute actors through the same deterministic step kernel.
 - **Keep native code where it belongs:** You never rewrite HTTP clients, SDK calls, or SQL queries in `.aorg`. `.aorg` stays small enough to verify in milliseconds while your leaf tools stay in idiomatic C# or Python.
 
 ## Related

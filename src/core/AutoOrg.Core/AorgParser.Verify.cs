@@ -23,6 +23,8 @@ public sealed partial class AorgParser
         ["partial_order_reduction"] = "PartialOrderReduction"
     };
 
+    internal static bool IsScalarVerifyBound(string name) => VerifyOptions.ContainsValue(name);
+
     private void ParseVerifyBounds(Dictionary<string, IReadOnlyList<object>> bounds)
     {
         Expect("{");
@@ -47,7 +49,7 @@ public sealed partial class AorgParser
                 continue;
             }
 
-            if (VerifyOptions.ContainsValue(name))
+            if (IsScalarVerifyBound(name))
                 throw new FormatException($"Line {start.Line}: Use a snake_case scalar option instead of '{name}'.");
             Expect("{");
             var values = new List<object>();
