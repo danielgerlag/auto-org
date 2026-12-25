@@ -31,7 +31,9 @@ class ScopeTests(unittest.TestCase):
             "src/maf/AutoOrg.Runtime.Orleans/OrgGrain.cs":
                 {"dotnet", "orleans", "persistence_tla", "binaries"},
             "src/maf/AutoOrg.Persistence.Postgres/PostgresActorStateStore.cs":
-                {"dotnet", "persistence", "persistence_tla", "binaries"},
+                {"dotnet", "persistence", "persistence_tla", "binaries", "desktop"},
+            "infra/hosted/docker-compose.yml": {"desktop"},
+            "infra/aws/ecs/Dockerfile": {"dotnet", "binaries", "desktop"},
             "src/maf/AutoOrg.Runtime.Bedrock/BedrockModelDriver.cs":
                 {"dotnet", "dotnet_examples", "python", "snippets", "binaries"},
             "src/python/autoorg-core/autoorg_core/kernel.py":
