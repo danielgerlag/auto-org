@@ -118,6 +118,8 @@ public interface IOrgRegistryStore : IDisposable
     Task<bool> DeleteIfCurrentAsync(OrgDeploymentRecord expected, CancellationToken ct = default)
         => throw new NotSupportedException("This registry does not support conditional retirement of a conservation deployment.");
     Task StartChangeListenerAsync(Func<string, long, Task> onOrgChanged, CancellationToken ct = default) => Task.CompletedTask;
+    /// <summary>Has every process look at these organizations again, for a change that isn't in their records.</summary>
+    Task AnnounceAsync(IReadOnlyCollection<string> orgIds, CancellationToken ct = default) => Task.CompletedTask;
 }
 
 public sealed class InMemoryOrgRegistryStore : IOrgRegistryStore
@@ -607,6 +609,15 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
 
         await tx.CommitAsync(ct).ConfigureAwait(false);
         return true;
+    }
+
+    public async Task AnnounceAsync(IReadOnlyCollection<string> orgIds, CancellationToken ct = default)
+    {
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("SELECT pg_notify(@ch, id || ':0') FROM UNNEST(@ids) AS ids(id)", conn);
+        cmd.Parameters.AddWithValue("ch", NotifyChannel);
+        cmd.Parameters.AddWithValue("ids", orgIds.ToArray());
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
     public Task StartChangeListenerAsync(Func<string, long, Task> onOrgChanged, CancellationToken ct = default)

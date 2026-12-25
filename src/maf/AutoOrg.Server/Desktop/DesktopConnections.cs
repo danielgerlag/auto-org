@@ -231,7 +231,11 @@ internal sealed class DesktopConnections
 
     private async Task RemountAsync(Func<string, CancellationToken, Task<DesktopOrg?>> resolve)
     {
-        foreach (var org in await _owner.OrgsAsync(CancellationToken.None))
+        var orgs = await _owner.OrgsAsync(CancellationToken.None);
+        // Other replicas run them too. Until they notice, their work would go on with what was connected before.
+        try { await _profile.Registry.AnnounceAsync(orgs.Select(o => o.OrgId).ToList(), CancellationToken.None); }
+        catch (Exception ex) { Console.Error.WriteLine($"[aorg-server] could not tell the other replicas: {ex.Message}"); }
+        foreach (var org in orgs)
             try { await resolve(org.OrgId, CancellationToken.None); }
             catch (Exception ex) { Console.Error.WriteLine($"[aorg-server] could not restart {org.OrgId} with its new connection: {Redactor.Redact(ex.Message)}"); }
     }

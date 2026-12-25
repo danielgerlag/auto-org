@@ -138,6 +138,15 @@ describe('phase 3: shared', { skip }, () => {
     await until('her work to go on', () => count() > before, 75_000);
   });
 
+  test('a model connected on one replica is used by all of them at once', async () => {
+    await serve(2);
+    for (let i = 0; i < 8; i++) await clients.ana.call('create_org', { org_id: `mail${i}`, source: letters });
+    await as('ana', 'POST', '/desktop/model', { provider: 'api_key', key: models.issue(), endpoint: `${models.origin}/api/v1`, agentModel: 'openai/gpt-4o-mini', inputUsdPer1M: 0.01, outputUsdPer1M: 0.01 });
+    await Promise.all(Array.from({ length: 8 }, (_, i) => clients.ana.call('send_work', { org_id: `mail${i}`, message: 'Start', payload: { ticket: 'A1' }, wait_sec: 1 }, { fails: null })));
+    await until('the letters', () => models.calls.length >= 8);
+    assert.doesNotMatch(on.log(), /No AI model is connected/);
+  });
+
   test('a secret that looks like the format of the history doesn’t break it', async () => {
     await serve(2);
     await clients.ana.call('create_org', { org_id: 'desk', source: desk });
