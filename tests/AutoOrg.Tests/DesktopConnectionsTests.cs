@@ -112,6 +112,20 @@ public sealed class DesktopConnectionsTests : IDisposable
     }
 
     [Fact]
+    public void Replacing_a_secret_always_moves_its_time_forward()
+    {
+        var vault = new SecretVault(new FileSecretStore(Path.Combine(_dir, "values.json")), new FileHostStore(_dir), new SecretRedactor());
+        var last = DateTimeOffset.MinValue;
+        for (var i = 0; i < 200; i++)
+        {
+            vault.Set("key", $"value-number-{i}");
+            var now = vault.UpdatedAt("key")!.Value;
+            Assert.True(now > last);
+            last = now;
+        }
+    }
+
+    [Fact]
     public void An_organization_masks_only_the_secrets_it_uses()
     {
         var redactor = new SecretRedactor();

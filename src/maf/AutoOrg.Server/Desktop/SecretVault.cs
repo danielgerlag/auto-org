@@ -72,7 +72,9 @@ internal sealed partial class SecretVault
             if (known.All(e => e.Name != name) && known.Count >= MaxSecrets) throw new InvalidOperationException("Too many secrets are stored. Remove one first.");
             _redactor.Add(value, name);
             _store.Set(name, value);
-            var entry = new Entry(name, DateTimeOffset.UtcNow);
+            // Always later than before: the time is how others notice that a value changed.
+            var (now, before) = (DateTimeOffset.UtcNow, known.FirstOrDefault(e => e.Name == name)?.UpdatedAt ?? default);
+            var entry = new Entry(name, now > before ? now : before.AddTicks(1));
             _values[name] = (entry.UpdatedAt, value);
             _host.Update<List<Entry>>(Index, all => [.. (all ?? []).Where(e => e.Name != name), entry]);
         }

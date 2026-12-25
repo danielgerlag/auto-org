@@ -42,11 +42,14 @@ internal sealed class DesktopConnections
 
     // ---------------------------------------------------------------- what a mounted organization gets
 
-    /// <summary>Changes when something an organization was mounted with is replaced, so it is mounted again with the new one.</summary>
+    /// <summary>
+    /// Changes when something an organization was mounted with is replaced, so it is mounted again with the new one. It says
+    /// what is connected and not only since when: two changes can happen at the same moment.
+    /// </summary>
     public string Stamp(OrgDeploymentRecord org, OrgSpec spec)
     {
         var parts = new List<string>();
-        if (spec.Agents.Count + spec.Judges.Count > 0) parts.Add($"model {Model.Current?.ConnectedAt:O}");
+        if (spec.Agents.Count + spec.Judges.Count > 0) parts.Add($"model {(Model.Current is { } model ? $"{model.ConnectedAt:O} {JsonSerializer.Serialize(model, Json)}" : "")}");
         if (!org.IsDraft) parts.AddRange(Secrets.UpdatedAt(DesktopProfile.SecretNames(org.BindingsToml)).OrderBy(s => s.Key, StringComparer.Ordinal).Select(s => $"{s.Key} {s.Value:O}"));
         return string.Join('\n', parts);
     }
@@ -60,7 +63,7 @@ internal sealed class DesktopConnections
     public string ApprovalStamp(OrgDeploymentRecord org, OrgSpec spec)
     {
         var own = OwnBindings(org);
-        return string.Join('\n', Tools.List().Where(t => ToolConnections.IsUsedBy(t, own)).Select(t => $"{t.Name} {t.SignIn} {t.UpdatedAt:O}")
+        return string.Join('\n', Tools.List().Where(t => ToolConnections.IsUsedBy(t, own)).Select(t => $"{t.Name} {t.Target.DescribeFully()} {t.SignIn} {t.UpdatedAt:O}")
             .Prepend(Stamp(org with { ToolMode = OrgDeploymentRecord.LiveMode }, spec)));
     }
 
