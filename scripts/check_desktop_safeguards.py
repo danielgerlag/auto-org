@@ -130,6 +130,8 @@ SAFEGUARDS = [
      "Count(int read) => (_read += read) <= Limited.MaxBytes", "Count(int read) => (_read += read) >= 0", "a service that never stops"),
     ("what arrives live follows the live rules", "src/maf/AutoOrg.Server/Moving/OrgParcel.cs",
      "if (parcel.ToolMode == OrgDeploymentRecord.LiveMode && ConsentSummary.NotForLive", "if (false && ConsentSummary.NotForLive", "what arrives is checked"),
+    ("organizations recover independently", "src/maf/AutoOrg.Server/ControlPlaneHostBuilder.cs",
+     "if (recovering.TryAdd(m.OrgId, true)) _ = RecoverAsync(m);", "await RecoverAsync(m);", "one person’s stuck deliveries"),
 ]
 
 

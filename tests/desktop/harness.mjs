@@ -16,7 +16,7 @@ const built = join(root, 'src/maf/AutoOrg.Server/bin/Debug/net10.0', windows ? '
 export const server = process.env.AORG_SERVER ?? built;
 export { sleep };
 
-export async function until(what, check, timeout = 15_000) {
+export async function until(what, check, timeout = 40_000) {
   const end = Date.now() + timeout;
   for (;;) {
     const value = await check();

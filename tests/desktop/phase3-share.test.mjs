@@ -122,7 +122,8 @@ describe('phase 3: shared', { skip }, () => {
   test('one person’s stuck deliveries don’t delay another’s recovery', async () => {
     const bank = await sink();
     closers.push(async () => bank.close());
-    await serve(2, [bank.url]);
+    // Alone at first, so that everything under way is on the replica that dies.
+    await serve(1, [bank.url]);
     for (let i = 0; i < 6; i++) await clients.ben.call('create_org', { org_id: `letters${i}`, source: letters });
     await clients.ana.call('create_org', { org_id: 'mail', source: letters });
     await as('ana', 'POST', '/desktop/model', { provider: 'api_key', key: models.issue(), endpoint: `${models.origin}/api/v1`, agentModel: 'openai/gpt-4o-mini', inputUsdPer1M: 0.01, outputUsdPer1M: 0.01 });
@@ -132,6 +133,7 @@ describe('phase 3: shared', { skip }, () => {
     const hers = [...models.keys].at(-1), count = () => models.calls.filter(call => call.key === hers).length;
     await until('their calls', () => models.running >= 4 && count() > 0);
     const before = count();
+    await on.start(1);
     await on.kill(0);
     on.pinned = 1;
     // The claim of the replica that died lasts 30 seconds.
