@@ -34,6 +34,8 @@ internal static class DesktopHost
             return 0;
         }
         var profile = new DesktopProfile(home, DesktopProfile.ChoosePort());
+        Console.SetOut(profile.Connections.Redactor.Wrap(Console.Out));
+        Console.SetError(profile.Connections.Redactor.Wrap(Console.Error));
         await using var server = await ApplianceHostBuilder.BuildAsync(profile.ToOptions()).ConfigureAwait(false);
         await server.App.StartAsync().ConfigureAwait(false);
         DesktopFiles.WritePrivateJson(DesktopEndpoint.PathIn(home),

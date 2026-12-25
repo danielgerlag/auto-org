@@ -38,6 +38,8 @@ internal static class DesktopApi
                 {
                     t.Name, operations = t.Ops, irreversible = t.Effect == EffectKind.ExternalIrreversible, connected = !unconnected.Contains(t.Name)
                 }),
+                connections = await profile.Connections.DescribeAsync(record, spec, ct),
+                connectionsUrl = link(DesktopConnections.Page),
                 roles = spec.Roles.Select(r => r.Name),
                 agents = spec.Agents.Select(a => new { a.Name, a.ModelTier }),
                 waitingForOwner = waiting.Where(t => !t.Resolving).Select(t => new { t.RoleName, t.TaskName, t.Schema?.Prompt, t.ContextArgs, t.RequestedAt, t.ExpiresAt }),

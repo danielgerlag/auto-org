@@ -88,6 +88,7 @@ async function approve(request) {
   return api('complete', { ceremonyId, credential: await sign(publicKey) });
 }
 
+const manage = () => el('p', {}, el('a', { href: '/owner/connections' }, 'AI model, tools and spending limits'));
 const back = () => el('p', {}, el('a', { href: '/owner/approvals' }, 'See everything waiting for you'));
 const words = name => name.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/_/g, ' ');
 const sentence = name => { const text = words(name).toLowerCase(); return text[0].toUpperCase() + text.slice(1); };
@@ -131,7 +132,7 @@ async function list() {
   const { owner, proposals, tasks } = await api('items');
   if (!proposals.length && !tasks.length) {
     show('Nothing is waiting for you', el('p', { class: 'muted' }, 'When an organization needs your decision, it appears here.'),
-      owner.enrolled ? null : el('p', {}, 'You haven’t set up a passkey yet. You’ll be asked to when you first approve something.'));
+      owner.enrolled ? null : el('p', {}, 'You haven’t set up a passkey yet. You’ll be asked to when you first approve something.'), manage());
     return;
   }
   show('Waiting for you',
@@ -140,7 +141,7 @@ async function list() {
       el('span', { class: 'muted' }, `${words(task.orgName)}${task.draft ? ' (draft)' : ''} · asks ${words(task.roleName)} · ${when(task.requestedAt)}`))),
     proposals.length ? el('h2', {}, 'Changes your AI app wants to make') : null,
     proposals.map(item => el('a', { class: 'card', href: item.url }, el('strong', {}, item.title),
-      el('span', { class: 'muted' }, when(item.createdAt)))));
+      el('span', { class: 'muted' }, when(item.createdAt)))), manage());
 }
 
 async function proposal(id) {
@@ -209,6 +210,7 @@ try {
   if (page === 'setup') setup();
   else if (page === 'proposals') await proposal(first);
   else if (page === 'tasks') await task(first, second);
+  else if (page === 'connections') await (await import('/owner/connections.js')).connections({ el, show, action, api, approve, when, needsSetup });
   else await list();
 } catch (error) {
   show(error.status === 401 ? 'Open this from your AI app' : 'Something went wrong',

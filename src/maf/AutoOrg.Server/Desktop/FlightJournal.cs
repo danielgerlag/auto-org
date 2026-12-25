@@ -19,19 +19,21 @@ internal sealed class FlightJournal : IDisposable
     private readonly object _gate = new();
     private readonly string _path;
     private readonly OrgFabricEngine _engine;
+    private readonly Func<string, string> _redact;
     private FileStream? _stream;
 
-    private FlightJournal(string path, OrgFabricEngine engine)
+    private FlightJournal(string path, OrgFabricEngine engine, Func<string, string>? redact)
     {
         _path = path;
         _engine = engine;
+        _redact = redact ?? (text => text);
     }
 
     private string PreviousPath => _path + ".1";
 
-    public static FlightJournal Open(string path, OrgFabricEngine engine)
+    public static FlightJournal Open(string path, OrgFabricEngine engine, Func<string, string>? redact = null)
     {
-        var journal = new FlightJournal(path, engine);
+        var journal = new FlightJournal(path, engine, redact);
         engine.RestoreFlightLog(journal.ReadRecent());
         engine.OnSignal += journal.Append;
         return journal;
@@ -61,7 +63,7 @@ internal sealed class FlightJournal : IDisposable
     private void Append(RealtimeOrgSignal signal)
     {
         if (signal.Data is not FlightEvent ev) return;
-        var line = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(ev, Json) + "\n");
+        var line = Encoding.UTF8.GetBytes(_redact(JsonSerializer.Serialize(ev, Json)) + "\n");
         lock (_gate)
         {
             try

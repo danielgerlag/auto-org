@@ -24,7 +24,7 @@ internal sealed record DesktopOrg(OrgDeploymentRecord Record, OrgFabricEngine En
 /// </summary>
 internal sealed class OwnerGate
 {
-    private enum Access { Open, Agent, NewOrChanged, OwnerUnlessDraft, Owner, RoleTask, Refused }
+    private enum Access { Open, Agent, NewOrChanged, OwnerUnlessDraft, Owner, RoleTask, Connection, Refused }
 
     private sealed record Grant(string Method, string PathAndQuery, string BodySha256, long? Generation, string? Incarnation);
     private sealed record Ceremony(string Method, string PathAndQuery, string Body, long? Generation, string? Incarnation,
@@ -32,6 +32,7 @@ internal sealed class OwnerGate
 
     private const string GrantHeader = "X-Aorg-Owner-Grant";
     private const string ToolModeItem = "aorg.toolMode";
+    private const string ApprovedItem = "aorg.approved";
     private const int MaxBodyBytes = 4 * 1024 * 1024;
     private static readonly TimeSpan TicketLifetime = TimeSpan.FromHours(12);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -85,6 +86,18 @@ internal sealed class OwnerGate
         if (read) return Access.Agent;
         if (HttpMethods.IsPost(method) && Is(0, "desktop") && (segs.Length == 2 && Is(1, "shutdown") || segs.Length == 4 && Is(1, "orgs") && Is(3, "work")))
             return Access.Agent;
+        if (Is(0, "desktop"))
+        {
+            var known = segs.Length switch
+            {
+                2 => Is(1, "model") && (HttpMethods.IsPost(method) || HttpMethods.IsDelete(method)),
+                3 => (Is(1, "secrets") && (HttpMethods.IsPut(method) || HttpMethods.IsDelete(method)))
+                    || (Is(1, "tools") && (HttpMethods.IsDelete(method) || (HttpMethods.IsPost(method) && Is(2, "inspect")))),
+                4 => (Is(1, "orgs") && Is(3, "spend") && HttpMethods.IsPut(method)) || (Is(1, "tools") && Is(3, "sign-in") && HttpMethods.IsPost(method)),
+                _ => false
+            };
+            return known ? Access.Connection : Access.Refused;
+        }
         if (!Is(0, "v1")) return Access.Refused;
         if (HttpMethods.IsPost(method) && segs.Length == 2 && Is(1, "verify")) return Access.Agent;
         if (!Is(1, "orgs") || segs.Length < 3) return Access.Refused;
@@ -109,7 +122,13 @@ internal sealed class OwnerGate
         return Access.Refused;
     }
 
-    public void UseMiddleware() => _app.Use(async (ctx, next) =>
+    public void UseMiddleware()
+    {
+        _profile.Connections.Redactor.UseOn(_app);
+        _app.Use(EnforceAsync);
+    }
+
+    private async Task EnforceAsync(HttpContext ctx, RequestDelegate next)
     {
         // A page on another site must not reach the host by rebinding its own name to loopback.
         if (ctx.Request.Host is not { Host: "localhost" or "127.0.0.1" } host || host.Port != _profile.Port)
@@ -138,6 +157,9 @@ internal sealed class OwnerGate
                 return;
             case Access.Agent:
                 await next(ctx);
+                return;
+            case Access.Connection:
+                await GateConnectionAsync(ctx, segs, next);
                 return;
             case Access.Refused:
                 await Refuse(ctx, 403, "not_available", "This action is not available in the desktop app.");
@@ -217,7 +239,52 @@ internal sealed class OwnerGate
             }
             if (passes) await next(ctx);
         });
-    });
+    }
+
+    /// <summary>
+    /// Changes to connections pass on their own unless they reach a live organization. Running a program to see what it
+    /// offers always waits for the owner.
+    /// </summary>
+    private async Task GateConnectionAsync(HttpContext ctx, string[] segs, RequestDelegate next)
+    {
+        if (await ReadBodyAsync(ctx) is not { } body)
+        {
+            await Refuse(ctx, 413, "too_large", "Request body is too large.");
+            return;
+        }
+        if (ctx.Request.Headers.ContainsKey(GrantHeader))
+        {
+            if (await ConsumeGrantAsync(ctx, body) is { } refusal)
+            {
+                await refusal.ExecuteAsync(ctx);
+                return;
+            }
+            ctx.Items[ApprovedItem] = true;
+        }
+        else if (segs is ["desktop", "tools", "inspect"])
+        {
+            try
+            {
+                if (!_profile.Connections.IsInspected(body) && _profile.Connections.InspectionConsent(body) is var (title, points))
+                {
+                    await ProposeAsync(ctx, new ChangeProposal(ChangeProposalStore.NewId(), "", $"connect:{title}", title, points,
+                        ctx.Request.Method, ctx.Request.Path.ToUriComponent(), body, 0, null, DateTimeOffset.UtcNow));
+                    return;
+                }
+            }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException)
+            {
+                await Results.Json(new { ok = false, code = "invalid", error = ex.Message, connectionsUrl = Link(DesktopConnections.Page) }, statusCode: 422).ExecuteAsync(ctx);
+                return;
+            }
+        }
+        else if (await _profile.Connections.NeedsOwnerAsync(ctx.Request.Method, segs, body, ctx.RequestAborted) is { } reason)
+        {
+            await Results.Json(new { ok = false, code = "owner_required", error = reason, connectionsUrl = Link(DesktopConnections.Page) }, statusCode: 403).ExecuteAsync(ctx);
+            return;
+        }
+        await next(ctx);
+    }
 
     private bool Authenticate(HttpContext ctx)
     {
@@ -300,6 +367,8 @@ internal sealed class OwnerGate
                 points.Add(new("info", "Every changed line", ConsentSummary.LineChanges(record.RawAorgSource, candidate.RawSource), Long: true));
                 if (ConsentSummary.Unconnected(candidate.Spec, ParseOrNull(bindings)) is { Count: > 0 } missing)
                     throw new InvalidOperationException($"Connect {string.Join(", ", missing)} before changing this live organization.");
+                if (_profile.Connections.LiveProblem(record with { BindingsToml = bindings }, candidate.Spec) is { } unready)
+                    throw new InvalidOperationException($"This change can't be made while {record.OrgName} is live: {unready}");
                 break;
             case "mode":
                 var target = ParseObject(body).Text("mode");
@@ -313,6 +382,7 @@ internal sealed class OwnerGate
                     points = ConsentSummary.ForGoLive(spec, _profile.ParseDeployedBindings(record.BindingsToml ?? ""), record.BindingsToml);
                     points.Add(new("info", "The whole organization, as written", record.RawAorgSource, Long: true));
                     if (!string.IsNullOrWhiteSpace(record.BindingsToml)) points.Add(new("info", "All its connections", record.BindingsToml, Long: true));
+                    points.AddRange(_profile.Connections.LivePoints(record, spec));
                 }
                 else points.Add(new("warning", "Its tools become simulated. Live work in progress stays stored and waits until it goes live again."));
                 break;
@@ -330,10 +400,15 @@ internal sealed class OwnerGate
                 break;
         }
 
-        var proposal = _proposals.Add(new ChangeProposal(
+        await ProposeAsync(ctx, new ChangeProposal(
             ChangeProposalStore.NewId(), record.OrgId, kind, title, points, ctx.Request.Method,
             ctx.Request.Path.ToUriComponent() + ctx.Request.QueryString.ToUriComponent(), body,
             record.Generation, record.Incarnation, DateTimeOffset.UtcNow));
+    }
+
+    private async Task ProposeAsync(HttpContext ctx, ChangeProposal proposal)
+    {
+        _proposals.Add(proposal);
         await Results.Json(new
         {
             ok = false, status = "consent_required", code = "owner_required", proposalId = proposal.Id, proposal.Title, proposal.Points,
@@ -354,6 +429,8 @@ internal sealed class OwnerGate
                 $"{record.OrgName} can't go live yet: {string.Join(", ", missing)} {(missing.Count == 1 ? "isn't" : "aren't")} connected to anything. Add a binding for each, then try again.");
         // Resolves secrets, so a missing one is reported now instead of at the first call.
         _profile.EffectiveBindings(record with { ToolMode = OrgDeploymentRecord.LiveMode }, spec);
+        if (_profile.Connections.LiveProblem(record, spec) is { } problem)
+            throw new InvalidOperationException($"{record.OrgName} can't go live yet: {problem}");
     }
 
     // ---------------------------------------------------------------- endpoints
@@ -363,6 +440,7 @@ internal sealed class OwnerGate
         _resolve = resolve;
         DesktopApi.Map(_app, _profile, resolve, Link);
         DesktopNotifier.Start(_profile.DataDirectory, _registry, _proposals, resolve, Link, _app.Lifetime.ApplicationStopping);
+        _profile.Connections.Map(_app, _registry, resolve, Link, ctx => ctx.Items.ContainsKey(ApprovedItem), Audit);
 
         _app.MapPost("/v1/orgs/{orgId}/mode", async (string orgId, HttpContext ctx, CancellationToken ct) =>
         {
@@ -381,9 +459,10 @@ internal sealed class OwnerGate
             return Results.Json(new { ok = true });
         });
 
-        foreach (var page in new[] { "/owner/approvals", "/owner/proposals/{id}", "/owner/tasks/{orgId}/{taskId}", "/owner/setup" })
+        foreach (var page in new[] { "/owner/approvals", DesktopConnections.Page, "/owner/proposals/{id}", "/owner/tasks/{orgId}/{taskId}", "/owner/setup" })
             _app.MapGet(page, (HttpContext ctx) => Asset(ctx, "owner.html", "text/html"));
         _app.MapGet("/owner/app.js", (HttpContext ctx) => Asset(ctx, "owner.js", "text/javascript"));
+        _app.MapGet("/owner/connections.js", (HttpContext ctx) => Asset(ctx, "connections.js", "text/javascript"));
         _app.MapGet("/owner/app.css", (HttpContext ctx) => Asset(ctx, "owner.css", "text/css"));
 
         _app.MapGet("/owner/open", (HttpContext ctx) =>
@@ -475,13 +554,23 @@ internal sealed class OwnerGate
         {
             if (_proposals.Find(proposalId) is not { Status: ChangeProposal.Pending } p)
                 return Results.Json(new { ok = false, error = "This proposal is no longer waiting." }, statusCode: 409);
-            var current = await _registry.GetAsync(p.OrgId, ct);
-            if (current is null || current.Generation != p.Generation || current.Incarnation != p.Incarnation)
+            // A proposal about this computer, such as running a program, has no organization to go out of date.
+            var forOrg = p.OrgId.Length > 0;
+            var current = forOrg ? await _registry.GetAsync(p.OrgId, ct) : null;
+            if (forOrg && (current is null || current.Generation != p.Generation || current.Incarnation != p.Incarnation))
             {
                 _proposals.Close(p.Id, ChangeProposal.Stale);
                 return Results.Json(new { ok = false, code = "stale", error = "The organization changed after this was proposed. Ask for a new proposal." }, statusCode: 409);
             }
-            ceremony = new(p.Method, p.PathAndQuery, p.Body, p.Generation, p.Incarnation, p.Id, "");
+            ceremony = new(p.Method, p.PathAndQuery, p.Body, forOrg ? p.Generation : null, p.Incarnation, p.Id, "");
+        }
+        else if (obj["action"] is JsonObject action)
+        {
+            // Held in memory only, because it can contain a secret the owner just typed.
+            var (method, path) = (action["method"]?.GetValue<string>() ?? "", action["path"]?.GetValue<string>() ?? "");
+            if (Classify(method, path.Split('/', StringSplitOptions.RemoveEmptyEntries)) != Access.Connection || path.EndsWith("/inspect", StringComparison.OrdinalIgnoreCase))
+                return Results.Json(new { ok = false, error = "That can't be approved here." }, statusCode: 400);
+            ceremony = new(method, path, action["body"]?.ToJsonString() ?? "", null, null, null, "");
         }
         else
         {

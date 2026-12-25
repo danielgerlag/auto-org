@@ -25,6 +25,8 @@ internal sealed partial class DesktopTools(string home)
     public IEnumerable<McpServerTool> Create(string? mapUri)
     {
         yield return Tool(GetAuthoringGuide, "get_authoring_guide", "Get the authoring guide", readOnly: true);
+        yield return Tool(ListTemplates, "list_templates", "List starter organizations", readOnly: true);
+        yield return Tool(GetTemplate, "get_template", "Get a starter organization", readOnly: true);
         yield return Tool(VerifyOrg, "verify_org", "Check an organization", readOnly: true);
         yield return Tool(CreateOrgAsync, "create_org", "Create a draft organization");
         yield return Tool(ListOrgsAsync, "list_orgs", "List organizations", readOnly: true);
@@ -34,6 +36,8 @@ internal sealed partial class DesktopTools(string home)
         yield return Tool(SimulateDecisionAsync, "simulate_decision", "Answer a decision in a draft");
         yield return Tool(ListApprovalsAsync, "list_approvals", "See what waits for the user", readOnly: true);
         yield return Tool(ProposeChangeAsync, "propose_change", "Change an organization or take it live", destructive: true);
+        yield return Tool(ConnectModelAsync, "connect_model", "Connect an AI model", readOnly: true);
+        yield return Tool(ConnectToolAsync, "connect_tool", "Connect an outside tool", openWorld: true);
         yield return Tool(PauseOrgAsync, "pause_org", "Pause or resume an organization");
         yield return Tool(DeleteOrgAsync, "delete_org", "Delete an organization", destructive: true);
         if (mapUri is not null)
@@ -70,6 +74,8 @@ internal sealed partial class DesktopTools(string home)
         - Try the whole path in the draft: send_work, then simulate_decision to answer as the person would, then get_status. Approvals expire, so handle `on timeout`.
         - Drafts simulate every tool, so no bindings are needed to try one. To go live, each tool needs a `[tools.<Name>]` section in `bindings` (topic `connect`).
         - Bindings can't read environment variables. Refer to stored secrets as `${secret:name}`. Storage, approvals and server settings are managed for you.
+        - connect_tool writes the tool declaration and its bindings for an MCP server. Never ask the user for a key or password: they type those on the connections page.
+        - Leave model settings out of bindings. Tier names that aren't bound use the model the user connected (connect_model).
         - Prefer organizations without AI agents unless the work needs judgement or writing: they are cheaper, and run without a model.
         """;
 
@@ -93,6 +99,8 @@ internal sealed partial class DesktopTools(string home)
         }
         if (check.Warnings.Count > 0) text.AppendLine("\nNotes:");
         foreach (var w in check.Warnings.Take(10)) text.AppendLine($"- [{w.Code}]{(w.Line is { } line ? $" line {line}" : "")} {w.Message}");
+        if (check is { Ok: true, Spec: { } spec } && spec.Agents.Count + spec.Judges.Count > 0)
+            text.AppendLine($"\nIt uses AI ({string.Join(", ", spec.Agents.Select(a => a.Name).Concat(spec.Judges.Select(j => j.Name)))}), so it needs a connected model. connect_model shows whether there is one. Everything else runs without it.");
         return Result(text.ToString().TrimEnd(), check, isError: !check.Ok);
     }
 
@@ -160,6 +168,7 @@ internal sealed partial class DesktopTools(string home)
         foreach (var task in waiting)
             text.AppendLine($"Waiting: {Text(task, "roleName")} to decide {Text(task, "taskName")} {task!["contextArgs"]?.ToJsonString()}");
         if (waiting.Count > 0) text.AppendLine($"The user decides here: {Text(org, "approvalsUrl")}");
+        foreach (var line in ConnectionLines(org)) text.AppendLine(line);
         var activity = org["activity"]!.AsArray();
         if (activity.Count > 0) text.AppendLine("Recent activity:");
         foreach (var e in activity.TakeLast(6)) text.AppendLine($"- {Text(e, "principal")}: {Text(e, "detail")}");
@@ -167,7 +176,7 @@ internal sealed partial class DesktopTools(string home)
         return Result(text.ToString(), new
         {
             orgId = org_id, title = Text(org, "orgName"), mode, status = state, summary, waiting = waiting.Count,
-            inputs = org["inputs"], missionUrl = Text(org, "missionUrl"), approvalsUrl = Text(org, "approvalsUrl")
+            connections = org["connections"], inputs = org["inputs"], missionUrl = Text(org, "missionUrl"), approvalsUrl = Text(org, "approvalsUrl")
         });
     }
 
@@ -305,7 +314,7 @@ internal sealed partial class DesktopTools(string home)
         var tasks = items["tasks"]!.AsArray();
         var proposals = items["proposals"]!.AsArray();
         var lines = tasks.Select(t => $"- {Text(t, "orgName")} asks {Text(t, "roleName")}: {Text(t, "taskName")} {t!["contextArgs"]?.ToJsonString()}")
-            .Concat(proposals.Select(p => $"- Change to {Text(p, "orgId")}: {Text(p, "title")}")).ToList();
+            .Concat(proposals.Select(p => $"- {(Text(p, "orgId") is { Length: > 0 } id ? $"Change to {id}: " : "")}{Text(p, "title")}")).ToList();
         return Result(lines.Count == 0 ? "Nothing waits for the user." : $"{string.Join('\n', lines)}\nThe user decides here: {url}", new
         {
             decisions = tasks.Select(t => new { orgId = Text(t, "orgId"), role = Text(t, "roleName"), task = Text(t, "taskName"), details = t!["contextArgs"] }),

@@ -1,0 +1,352 @@
+using System.Net;
+using System.Text;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Server;
+using Microsoft.Extensions.AI;
+
+namespace AutoOrg.Tests;
+
+public sealed class DesktopConnectionsTests : IDisposable
+{
+    private readonly string _dir = Directory.CreateDirectory(Path.Combine(AppContext.BaseDirectory, $"connections-{Guid.NewGuid():N}")).FullName;
+
+    public void Dispose() => Directory.Delete(_dir, recursive: true);
+
+    private static readonly OrgSpec WithAgent = AorgParser.Parse("""
+        org Sample version "1.0.0"
+        msg Ask(id: Id)
+        msg Told(id: Id)
+        role Lead sla 1h timeout expire
+        agent Helper {
+          model "careful" turns 2
+          receives Ask
+          emits Told -> External
+          escalates Lead
+          "Answer."
+        }
+        """);
+
+    // ---------------------------------------------------------------- secrets
+
+    [Fact]
+    public void Keychain_never_puts_a_value_in_an_argument_and_leaves_nothing_of_a_longer_one()
+    {
+        var items = new Dictionary<string, string>(StringComparer.Ordinal);
+        var arguments = new List<string>();
+        (int, string, string) Security(string command, IReadOnlyList<string> args, string? input)
+        {
+            Assert.Equal("/usr/bin/security", command);
+            arguments.AddRange(args);
+            var words = input is null ? args : input.TrimEnd('\n').Split(' ');
+            string After(string flag) => words[words.ToList().IndexOf(flag) + 1];
+            switch (words[0])
+            {
+                case "add-generic-password":
+                    Assert.True(input!.Length < 4096, "security -i reads lines of 4 KB");
+                    items[After("-a")] = After("-w");
+                    return (0, "", "");
+                case "find-generic-password":
+                    return items.TryGetValue(After("-a"), out var found) ? (0, found + "\n", "") : (44, "", "not found");
+                default:
+                    return items.Remove(After("-a")) ? (0, "", "") : (44, "", "not found");
+            }
+        }
+        var store = new KeychainSecretStore("aorg", Security);
+        var secret = "käy \"quoted\"\n" + new string('x', 9000);
+        store.Set("key", secret);
+        Assert.Equal(secret, store.Get("key"));
+        Assert.True(items.Count > 1);
+        store.Set("key", "short-value");
+        Assert.Equal("short-value", store.Get("key"));
+        Assert.Single(items);
+        store.Delete("key");
+        Assert.Null(store.Get("key"));
+        Assert.Empty(items);
+        Assert.DoesNotContain(arguments, a => a.Contains("short") || a.Contains(Convert.ToBase64String("short-value"u8)));
+    }
+
+    [Fact]
+    public void Keyring_uses_stdin_and_falls_back_to_a_reported_private_file()
+    {
+        var file = new FileSecretStore(Path.Combine(_dir, "values.json"));
+        var kept = new Dictionary<string, string>();
+        var works = new KeyringSecretStore("aorg", file, (_, args, input) =>
+        {
+            Assert.DoesNotContain("some-long-value", args);
+            if (args[0] == "store") kept[args[^1]] = input!;
+            return args[0] == "lookup" && kept.TryGetValue(args[^1], out var value) ? (0, value, "") : (0, "", "");
+        });
+        works.Set("key", "some-long-value");
+        Assert.Equal("some-long-value", works.Get("key"));
+        Assert.Null(works.Warning);
+
+        var missing = new KeyringSecretStore("aorg", file, (_, _, _) => throw new System.ComponentModel.Win32Exception(2));
+        missing.Set("key", "some-long-value");
+        Assert.Equal("some-long-value", missing.Get("key"));
+        Assert.Contains("No desktop keyring", missing.Warning);
+        if (!OperatingSystem.IsWindows())
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(Path.Combine(_dir, "values.json")));
+    }
+
+    [Fact]
+    public void Vault_lists_names_only_and_hides_the_hosts_own()
+    {
+        var redactor = new SecretRedactor();
+        var store = new FileSecretStore(Path.Combine(_dir, "values.json"));
+        var vault = new SecretVault(store, _dir, redactor);
+        vault.Set("mail", "first-long-value");
+        vault.Set("model.key", "host-long-value");
+        Assert.Equal(["mail"], vault.List().Select(s => s.Name));
+        Assert.DoesNotContain("long-value", File.ReadAllText(Path.Combine(_dir, "secrets.json")));
+        Assert.Empty(DesktopProfile.SecretNames("x = \"${secret:model.key}\""));
+        Assert.Equal("a [secret] b", redactor.Redact("a first-long-value b"));
+        foreach (var (name, value) in new[] { ("a.b", "long-enough"), ("", "long-enough"), ("ok", "short"), ("../x", "long-enough") })
+            Assert.Throws<ArgumentException>(() => SecretVault.Validate(name, value));
+
+        var restarted = new SecretVault(store, _dir, new SecretRedactor());
+        Assert.Equal("first-long-value", restarted.Find("mail"));
+        restarted.RemoveAll();
+        Assert.Null(store.Get("mail"));
+        Assert.Null(store.Get("model.key"));
+    }
+
+    [Fact]
+    public async Task Answers_hide_a_secret_split_over_writes_and_keep_their_length()
+    {
+        const string secret = "sk-secret-value";
+        var redactor = new SecretRedactor();
+        redactor.Add(secret);
+        var text = $"a sk- b {secret} c sk-secret sk-sec{secret}!sk-secret-valu";
+        foreach (var size in new[] { 1, 3, 7, 1000 })
+        {
+            var sent = new MemoryStream();
+            await using (var stream = redactor.WrapResponse(sent))
+            {
+                foreach (var chunk in Encoding.UTF8.GetBytes(text).Chunk(size)) await stream.WriteAsync(chunk);
+                await stream.FinishAsync();
+            }
+            Assert.Equal(text.Replace(secret, new string('*', secret.Length)), Encoding.UTF8.GetString(sent.ToArray()));
+        }
+    }
+
+    [Fact]
+    public async Task A_failing_tool_loses_the_secret_but_keeps_the_status_that_decides_retries()
+    {
+        var redactor = new SecretRedactor();
+        redactor.Add("very-secret-value");
+        var tool = new RedactedTool(new Failing(new HttpRequestException("503 for Bearer very-secret-value", null, HttpStatusCode.ServiceUnavailable)), redactor);
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => tool.InvokeAsync("op", new OrgCallContext("c", "Desk"), new Dictionary<string, object?>()));
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, error.StatusCode);
+        Assert.DoesNotContain("very-secret-value", error.ToString());
+    }
+
+    private sealed class Failing(Exception error) : IOrgToolAdapter
+    {
+        public string ToolName => "T";
+        public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default) => throw error;
+    }
+
+    [Fact]
+    public void A_draft_never_gets_a_model_harness_with_its_own_tools()
+    {
+        var profile = new DesktopProfile(Path.Combine(_dir, "home"), 47999, _ => "resolved");
+        const string bindings = """
+            [models.tiers.careful]
+            provider = "copilot_sdk"
+            deployment = "any"
+            allow_builtin_tools = ["bash"]
+            [models.tiers.plain]
+            provider = "bedrock"
+            deployment = "any"
+            allow_builtin_tools = ["bash"]
+            """;
+        var draft = new OrgDeploymentRecord("sample", 1, "active", "Sample", "1", "", "", "", "", bindings, DateTimeOffset.UtcNow) { ToolMode = OrgDeploymentRecord.DraftMode };
+        var tiers = profile.EffectiveBindings(draft, WithAgent).ModelTiers;
+        Assert.DoesNotContain("careful", tiers.Keys);
+        Assert.Null(tiers["plain"].AllowBuiltinTools);
+        Assert.Equal("copilot_sdk", profile.EffectiveBindings(draft with { ToolMode = OrgDeploymentRecord.LiveMode }, WithAgent).ModelTiers["careful"].Provider);
+    }
+
+    // ---------------------------------------------------------------- spending
+
+    private sealed class Clock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; }
+        public int Hours { get; set; }
+        public override DateTimeOffset GetUtcNow() => Now;
+        public override TimeZoneInfo LocalTimeZone => TimeZoneInfo.CreateCustomTimeZone($"t{Hours}", TimeSpan.FromHours(Hours), null, null);
+    }
+
+    [Fact]
+    public async Task Making_more_drafts_does_not_buy_more_spending()
+    {
+        var path = Path.Combine(_dir, "spend.json");
+        var meter = new SpendMeter(path, TimeProvider.System);
+        foreach (var org in new[] { "d1", "d2" }) (await meter.ReserveAsync(org, "1", 2m, default, draft: true)).Settle(2m);
+        var running = await meter.ReserveAsync("d3", "1", 1m, default, draft: true);
+        var waits = meter.ReserveAsync("d4", "1", 1m, default, draft: true);
+        Assert.False(waits.IsCompleted);
+        running.Settle(1m);
+        await Assert.ThrowsAsync<SpendLimitException>(() => waits);
+
+        var restarted = new SpendMeter(path, TimeProvider.System);
+        await Assert.ThrowsAsync<SpendLimitException>(() => restarted.ReserveAsync("d5", "1", 0.5m, default, draft: true));
+        Assert.True(restarted.For("d5", "1", draft: true).Reached);
+        (await restarted.ReserveAsync("live", "1", 2m, default)).Settle(2m);
+        restarted.SetLimit("d5", "1", 10m);
+        (await restarted.ReserveAsync("d5", "1", 6m, default, draft: true)).Settle(6m);
+    }
+
+    [Fact]
+    public async Task Spending_resets_with_the_local_day_and_an_interrupted_call_counts()
+    {
+        var time = new Clock { Now = new(2026, 3, 1, 22, 0, 0, TimeSpan.Zero), Hours = 1 };
+        var path = Path.Combine(_dir, "spend.json");
+        var meter = new SpendMeter(path, time);
+        (await meter.ReserveAsync("a", "1", 1.5m, default)).Settle(0.4m);
+        var late = await meter.ReserveAsync("a", "1", 1.5m, default);
+        Assert.Equal(1.9m, meter.For("a", "1").TodayUsd);
+        await Assert.ThrowsAsync<SpendLimitException>(() => meter.ReserveAsync("a", "1", 1.7m, default));
+        Assert.False(meter.For("b", "1").Reached);
+
+        // As after a crash: the call may have been billed.
+        var restarted = new SpendMeter(path, time);
+        Assert.Equal((1.9m, true), (restarted.For("a", "1").TodayUsd, restarted.For("a", "1").Reached));
+
+        time.Now += TimeSpan.FromHours(1.5);
+        Assert.Equal((0m, false), (meter.For("a", "1").TodayUsd, meter.For("a", "1").Reached));
+        late.Settle(1m);
+        Assert.Equal(0m, meter.For("a", "1").TodayUsd);
+        Assert.Equal(0m, new SpendMeter(path, time).For("a", "1").TodayUsd);
+
+        time.Hours = -8;
+        (await meter.ReserveAsync("a", "1", 1m, default)).Settle(1m);
+        Assert.Equal(1m, new SpendMeter(path, time).For("a", "1").TodayUsd);
+    }
+
+    [Fact]
+    public async Task A_call_waits_for_the_ones_running_and_never_passes_the_limit()
+    {
+        var meter = new SpendMeter(Path.Combine(_dir, "spend.json"), TimeProvider.System);
+        meter.SetLimit("a", "1", 1m);
+        var first = await meter.ReserveAsync("a", "1", 0.8m, default);
+        var second = meter.ReserveAsync("a", "1", 0.8m, default);
+        Assert.False(second.IsCompleted);
+        first.Settle(0.1m);
+        (await second.WaitAsync(TimeSpan.FromSeconds(5))).Settle(null);
+        Assert.Equal(0.9m, meter.For("a", "1").TodayUsd);
+        await Assert.ThrowsAsync<SpendLimitException>(() => meter.ReserveAsync("a", "1", 0.2m, default));
+        Assert.Equal(SpendMeter.DefaultDailyUsd, meter.LimitFor("a", "2"));
+    }
+
+    [Fact]
+    public void Prices_count_cache_writes_long_inputs_and_skip_unknown_ones()
+    {
+        var prices = ModelPrices.Parse("""
+            {"data":[
+              {"id":"a","pricing":{"prompt":"0.000002","completion":"0.00001","input_cache_write":"0.0000025","request":"0.01",
+                "overrides":[{"min_prompt_tokens":1000,"prompt":"0.000004","completion":"0.000015"}]}},
+              {"id":"routed","pricing":{"prompt":"-1","completion":"-1"}}]}
+            """);
+        Assert.Equal(["a"], prices.Keys);
+        Assert.Equal(0.01m + (100 * 2.5m + 100 * 10m) / 1_000_000, prices["a"].Cost(100, 100, 1));
+        Assert.Equal(0.01m + (1000 * 4m + 100 * 15m) / 1_000_000, prices["a"].Cost(1000, 100, 1));
+    }
+
+    [Fact]
+    public async Task An_unknown_price_is_high_and_bindings_can_only_raise_it()
+    {
+        var prices = new ModelPrices(() => new ModelConnection("api_key", "https://x.example", "mine", null, default, 1, 2), "http://127.0.0.1:9/");
+        Assert.Equal(ModelPrices.Assumed, await prices.ForAsync("foundry", "m", 0.001, 0.001, default));
+        Assert.Equal(99, (await prices.ForAsync("foundry", "m", 0, 99, default)).Output);
+        Assert.Equal((1m, 2m, true), await prices.ForAsync("openrouter", "mine", 0, 0, default) is var own ? (own.Input, own.Output, own.Known) : default);
+    }
+
+    [Fact]
+    public void The_most_a_request_can_be_covers_everything_sent()
+    {
+        ChatMessage[] messages =
+        [
+            new(ChatRole.User, "héllo"),
+            new(ChatRole.Assistant, [new FunctionCallContent("1", "f", new Dictionary<string, object?> { ["x"] = new string('y', 500) })]),
+            new(ChatRole.Tool, [new FunctionResultContent("1", new string('z', 700)), new DataContent(new byte[10], "image/png")])
+        ];
+        var bare = MeteredModelDriver.MostInputTokens([], null);
+        Assert.True(MeteredModelDriver.MostInputTokens(messages, new ChatOptions { Instructions = new string('i', 300) }) - bare > 6 + 500 + 700 + 16_000 + 300);
+    }
+
+    // ---------------------------------------------------------------- model
+
+    [Fact]
+    public void The_connection_fills_in_tiers_but_never_mixes_its_key_into_other_settings()
+    {
+        var model = Connected(new ModelConnection(ModelConnections.OpenRouter, "https://openrouter.ai/api/v1", "agent-model", "judge-model", default));
+        OrgRuntimeConfig Config(string toml) => OrgRuntimeConfig.FromParsed(model.ApplyTo(OrgBindingsLoader.Parse(toml), WithAgent), WithAgent, null);
+
+        var plain = Config("");
+        Assert.True(plain.TryResolveModelTier("careful", out var tier));
+        Assert.Equal(("openrouter", "agent-model"), (tier.Provider, tier.Deployment));
+        Assert.Equal("the-connected-key", plain.ProviderValue("openrouter", "api_key"));
+
+        var elsewhere = Config("[openrouter]\nendpoint = \"https://elsewhere.example\"\n");
+        Assert.Null(elsewhere.ProviderValue("openrouter", "api_key"));
+
+        var own = Config("[models.tiers.careful]\nprovider = \"openrouter\"\ndeployment = \"chosen\"\n");
+        Assert.True(own.TryResolveModelTier("careful", out tier));
+        Assert.Equal("chosen", tier.Deployment);
+        Assert.True(own.TryResolveModelTier("other", out tier));
+        Assert.Equal("agent-model", tier.Deployment);
+
+        var fallback = Config("[models.tiers.default]\nprovider = \"foundry\"\ndeployment = \"house\"\n");
+        Assert.True(fallback.TryResolveModelTier("careful", out tier));
+        Assert.Equal("house", tier.Deployment);
+        Assert.False(model.ServesOrg(WithAgent, OrgBindingsLoader.Parse("[models.tiers.default]\nprovider = \"foundry\"\ndeployment = \"house\"\n")));
+        Assert.True(model.ServesOrg(WithAgent, null));
+
+        Assert.Contains("can't be limited", model.ProblemFor(WithAgent, Config("[models.tiers.careful]\nprovider = \"copilot_sdk\"\ndeployment = \"x\"\n")));
+    }
+
+    private ModelConnections Connected(ModelConnection connection)
+    {
+        DesktopFiles.WritePrivateJson(Path.Combine(_dir, "model.json"), connection);
+        var vault = new SecretVault(new FileSecretStore(Path.Combine(_dir, "values.json")), _dir, new SecretRedactor());
+        vault.Set(ModelConnections.SecretName, "the-connected-key");
+        return new ModelConnections(_dir, vault, "http://localhost:1");
+    }
+
+    // ---------------------------------------------------------------- outside addresses
+
+    [Theory]
+    [InlineData("169.254.169.254", true)]
+    [InlineData("::ffff:169.254.169.254", true)]
+    [InlineData("64:ff9b::a9fe:a9fe", true)]
+    [InlineData("fe80::1", true)]
+    [InlineData("fd00:ec2::254", true)]
+    [InlineData("100.100.100.200", true)]
+    [InlineData("0.0.0.0", true)]
+    [InlineData("::", true)]
+    [InlineData("224.0.0.1", true)]
+    [InlineData("127.0.0.1", false)]
+    [InlineData("192.168.1.10", false)]
+    [InlineData("93.184.215.14", false)]
+    public void Internal_addresses_are_blocked(string address, bool blocked) => Assert.Equal(blocked, OutboundHttp.IsBlocked(IPAddress.Parse(address)));
+
+    [Theory]
+    [InlineData("https://example.com/mcp", true)]
+    [InlineData("http://localhost:8080/mcp", true)]
+    [InlineData("http://127.0.0.1/mcp", true)]
+    [InlineData("http://example.com/mcp", false)]
+    [InlineData("http://192.168.1.10/mcp", false)]
+    [InlineData("https://2852039166/mcp", false)]
+    [InlineData("https://name:pass@example.com/", false)]
+    [InlineData("ftp://example.com/", false)]
+    public void Only_encrypted_or_local_addresses_are_used(string url, bool allowed)
+    {
+        var error = Record.Exception(() => OutboundHttp.Check(new Uri(url)));
+        Assert.Equal(allowed, error is null);
+    }
+
+    [Fact]
+    public void Without_a_templates_folder_there_are_none() => Assert.Empty(DesktopTemplates.Load(typeof(DesktopConnectionsTests).Assembly));
+}

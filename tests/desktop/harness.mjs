@@ -52,7 +52,7 @@ appendFileSync(${JSON.stringify(notified)}, JSON.stringify({ title, body, url, e
   const user = join(tools, 'user');
   mkdirSync(user);
   const env = {
-    ...process.env, AORG_DESKTOP_HOME: home, BROWSER: browser, AORG_NOTIFY_COMMAND: notify,
+    ...process.env, AORG_DESKTOP_HOME: home, BROWSER: browser, AORG_NOTIFY_COMMAND: notify, AORG_SECRET_STORE: 'file',
     HOME: user, USERPROFILE: user, APPDATA: join(user, 'AppData', 'Roaming'), LOCALAPPDATA: join(user, 'AppData', 'Local'),
     XDG_CONFIG_HOME: join(user, '.config'), XDG_DATA_HOME: join(user, '.local', 'share'), CODEX_HOME: join(user, '.codex'), COPILOT_HOME: join(user, '.copilot'),
   };

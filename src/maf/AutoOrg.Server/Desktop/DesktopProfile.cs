@@ -32,13 +32,18 @@ public sealed partial class DesktopProfile
     internal string OwnerDirectory => Path.Combine(DataDirectory, "owner");
     internal static string ActorsDirectoryIn(string home) => Path.Combine(home, "actors");
 
-    public DesktopProfile(string dataDirectory, int port, Func<string, string?>? resolveSecret = null)
+    internal DesktopConnections Connections { get; }
+
+    public DesktopProfile(string dataDirectory, int port, Func<string, string?>? resolveSecret = null) : this(dataDirectory, port, resolveSecret, null) { }
+
+    internal DesktopProfile(string dataDirectory, int port, Func<string, string?>? resolveSecret, ISecretStore? store)
     {
         DataDirectory = Path.GetFullPath(dataDirectory);
         Port = port;
-        _resolveSecret = resolveSecret ?? (_ => null);
         foreach (var dir in new[] { DataDirectory, OrgsDirectory, RegistryDirectory, OwnerDirectory, ActorsDirectoryIn(DataDirectory) })
             DesktopFiles.CreatePrivateDirectory(dir);
+        Connections = new DesktopConnections(this, store);
+        _resolveSecret = resolveSecret ?? Connections.Secrets.Find;
         AgentToken = LoadOrCreateToken(Path.Combine(DataDirectory, "agent-token"));
         HostBindings = new OrgBindingsConfig(
             new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.OrdinalIgnoreCase),
@@ -92,7 +97,7 @@ public sealed partial class DesktopProfile
     }
 
     internal FlightJournal OpenJournal(OrgDeploymentRecord rec, OrgFabricEngine engine)
-        => FlightJournal.Open(Path.Combine(ScopeDirectory(rec), "flights.jsonl"), engine);
+        => FlightJournal.Open(Path.Combine(ScopeDirectory(rec), "flights.jsonl"), engine, Connections.Redactor.Redact);
 
     [GeneratedRegex(@"\$\{(?!secret:[A-Za-z0-9_-]+\})")]
     private static partial Regex NonSecretReference();
@@ -102,6 +107,8 @@ public sealed partial class DesktopProfile
 
     internal static IReadOnlyList<string> SecretNames(string? bindingsToml)
         => SecretReference().Matches(bindingsToml ?? "").Select(m => m.Groups[1].Value).Distinct(StringComparer.Ordinal).ToList();
+
+    internal static string ResolveSecrets(string text, Func<string, string> secret) => SecretReference().Replace(text, m => secret(m.Groups[1].Value));
 
     /// <summary>
     /// Parses an org's bindings without expanding the host's environment: an org written by an agent must not be able to
@@ -131,8 +138,13 @@ public sealed partial class DesktopProfile
         return parsed;
     }
 
-    /// <summary>What an org actually runs with: the host's storage, plus what its mode allows from its own bindings.</summary>
-    internal OrgBindingsConfig EffectiveBindings(OrgDeploymentRecord rec, OrgSpec spec)
+    /// <summary>
+    /// What an org actually runs with: the host's storage, what its mode allows from its own bindings, and the connected
+    /// model for tiers those don't define.
+    /// </summary>
+    internal OrgBindingsConfig EffectiveBindings(OrgDeploymentRecord rec, OrgSpec spec) => Connections.Model.ApplyTo(OwnEffectiveBindings(rec, spec), spec);
+
+    private OrgBindingsConfig OwnEffectiveBindings(OrgDeploymentRecord rec, OrgSpec spec)
     {
         var memories = new Dictionary<string, MemoryBindingEntry>(StringComparer.Ordinal);
         foreach (var (name, kind) in spec.Memories.Select(m => (m.Name, m.Kind))

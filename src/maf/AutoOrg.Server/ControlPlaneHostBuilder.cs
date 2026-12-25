@@ -127,6 +127,8 @@ public static class ControlPlaneHostBuilder
         public WebhookRoleTaskBroker? WebhookBroker { get; init; }
         public SignedRoleTaskVerifier? RoleTaskVerifier { get; init; }
         public required ServerSecurityPolicy OrgSecurity { get; init; }
+        /// <summary>The desktop connections this mount was built with.</summary>
+        public string? Connections { get; set; }
         private Action? _detachStream;
         public void AttachStream(MissionStream? stream) => _detachStream = stream?.Attach(OrgId, Engine, RoleTaskBroker);
         public void DetachStream()
@@ -320,6 +322,8 @@ public static class ControlPlaneHostBuilder
         {
             var policy = options.EffectiveProofPolicy;
             var bundle = OrgBundle.FromManifestJson(rec.BundleJson, policy, proofTrust);
+            // Read before the bindings: a connection that changes in between causes one more mount, not a stale one.
+            var connections = desktop?.Connections.Stamp(rec, bundle.Spec);
             var parsedBindings = desktop?.EffectiveBindings(rec, bundle.Spec) ?? baseBindings;
             if (desktop is null && !string.IsNullOrWhiteSpace(rec.BindingsToml))
             {
@@ -358,6 +362,12 @@ public static class ControlPlaneHostBuilder
                 }
             }
 
+            if (desktop is not null)
+            {
+                tools = desktop.Connections.LiveTools(tools, cfg);
+                externs = desktop.Connections.LiveExterns(externs);
+            }
+
             var srvCfg = cfg.ServerBinding ?? baseBindings?.Server;
             var roleTaskMode = (options.RoleTaskModeOverride ?? srvCfg?.RoleTaskMode ?? "deferred").ToLowerInvariant();
             SignedRoleTaskVerifier? verifier = !string.IsNullOrWhiteSpace(srvCfg?.RoleTaskHmacSecret)
@@ -387,7 +397,8 @@ public static class ControlPlaneHostBuilder
             var baseReminderStore = ReminderStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
             var nsReminderStore = new NamespacedReminderStore(proofScope ?? rec.OrgId, baseReminderStore);
 
-            var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore, proofTrust: proofTrust);
+            var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore, proofTrust: proofTrust,
+                modelDrivers: desktop?.Connections.Drivers(rec, cfg));
             engine.FileScope = rec.OrgId;
             var journal = desktop?.OpenJournal(rec, engine);
             if (deferredInbox is not null)
@@ -451,7 +462,8 @@ public static class ControlPlaneHostBuilder
                 DeferredInbox = deferredInbox,
                 WebhookBroker = whBroker,
                 RoleTaskVerifier = verifier,
-                OrgSecurity = new ServerSecurityPolicy(srvCfg)
+                OrgSecurity = new ServerSecurityPolicy(srvCfg),
+                Connections = connections
             };
             foreach (var t in tools) if (t is IDisposable d) m.Disposables.Add(d);
             if (externs is IDisposable ed) m.Disposables.Add(ed);
@@ -605,10 +617,11 @@ public static class ControlPlaneHostBuilder
         // Version-fenced sync (matches ExecuteFencedTurn + PollRegistry + ReceiveNotify in MultiOrgControlPlane.tla!)
         async Task<MountedOrg?> EnsureOrgUpToDateAsync(string orgId, CancellationToken syncCt)
         {
+            bool ConnectionsCurrent(MountedOrg m) => desktop is null || m.Connections == desktop.Connections.Stamp(m.Record, m.Engine.ActiveBundle.Spec);
             var rec = await registry.GetAsync(orgId, syncCt).ConfigureAwait(false);
             if (rec is null && !mounted.ContainsKey(orgId)) return null;
             if (rec is not null && mounted.TryGetValue(orgId, out var existing) && existing.Incarnation == rec.InboxScope
-                && existing.Generation >= rec.Generation && existing.Status == rec.Status)
+                && existing.Generation >= rec.Generation && existing.Status == rec.Status && ConnectionsCurrent(existing))
                 return existing;
 
             var gate = mountLocks.GetOrAdd(orgId, _ => new SemaphoreSlim(1, 1));
@@ -629,7 +642,7 @@ public static class ControlPlaneHostBuilder
 
                 if (mounted.TryGetValue(orgId, out existing))
                 {
-                    if (existing.Generation >= rec.Generation)
+                    if (existing.Generation >= rec.Generation && ConnectionsCurrent(existing))
                     {
                         var changed = existing.Status != rec.Status;
                         existing.Status = rec.Status;
@@ -645,7 +658,7 @@ public static class ControlPlaneHostBuilder
                         ? UpgradePolicy.DrainInFlight
                         : UpgradePolicy.MigrateInPlace;
                     if (string.Equals(existing.Record.BindingsToml ?? "", rec.BindingsToml ?? "", StringComparison.Ordinal)
-                        && existing.Record.ToolMode == rec.ToolMode
+                        && existing.Record.ToolMode == rec.ToolMode && ConnectionsCurrent(existing)
                         && nextBundle.CanHotSwapFrom(existing.Engine.ActiveBundle, policy, proofTrust, out _))
                     {
                         await existing.Engine.UpgradeBundleAsync(nextBundle, upgPolicy, syncCt).ConfigureAwait(false);

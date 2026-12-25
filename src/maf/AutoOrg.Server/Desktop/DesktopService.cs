@@ -173,6 +173,9 @@ internal static class DesktopService
     /// <summary>Deletes what the host created. Anything else someone keeps in the same directory stays.</summary>
     private static void DeleteData(string home)
     {
+        // First, while their names are still known: the values are in the operating system's own store.
+        var owner = Path.Combine(home, "owner");
+        new SecretVault(SecretStores.ForThisComputer(owner), owner, new SecretRedactor()).RemoveAll();
         foreach (var name in OwnedEntries)
         {
             var path = Path.Combine(home, name);

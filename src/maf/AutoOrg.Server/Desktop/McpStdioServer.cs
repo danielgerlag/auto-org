@@ -19,10 +19,12 @@ internal static class McpStdioServer
 
     private const string Instructions = """
         aorg builds and runs small organizations on this computer: people, AI agents and rules that keep working after this chat closes.
-        To build one: call get_authoring_guide, write the source, call verify_org until it passes, then create_org.
+        To build one, call list_templates first and offer what fits. Start from a template's source, or call get_authoring_guide and write your own,
+        then call verify_org until it passes, then create_org.
         A new organization is a draft: it runs for real but every outside tool is simulated. Show it with show_org and try it with send_work.
+        AI agents need a model: connect_model. Real tools: connect_tool. Keys and passwords are typed on the page those link to, never in this chat.
         Only the user can answer approvals, connect real tools (go live) or change a live organization. When a result has a
-        consentUrl or approvalsUrl, give the user that link and wait. Never try to approve on their behalf.
+        consentUrl, approvalsUrl or connectionsUrl, give the user that link and wait. Never try to approve on their behalf.
         """;
 
     public static async Task<int> RunAsync(string home)

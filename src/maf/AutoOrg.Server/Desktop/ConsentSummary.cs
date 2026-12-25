@@ -77,7 +77,7 @@ internal static class ConsentSummary
     private static string Describe(ToolBindingEntry b) => b.Backend switch
     {
         _ when !string.IsNullOrWhiteSpace(b.Url) => $"Connects to {b.Url}",
-        _ when !string.IsNullOrWhiteSpace(b.Command) => $"Runs on this computer: {string.Join(' ', new[] { b.Command }.Concat(b.Args ?? []))}",
+        _ when !string.IsNullOrWhiteSpace(b.Command) => $"Runs on this computer: {string.Join(' ', new[] { b.Command }.Concat(b.Args ?? []))}{string.Concat((b.Env ?? new Dictionary<string, string>()).Select(v => $"\n{v.Key} = {v.Value}"))}",
         _ => b.Backend
     };
 

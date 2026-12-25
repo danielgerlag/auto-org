@@ -1,0 +1,359 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+
+namespace AutoOrg.Server;
+
+/// <summary>
+/// What organizations on this computer can reach: an AI model, outside tools, and the secrets both need. Everything here is
+/// typed or signed in to by the owner on the connections page; an AI app only gets links, names and states.
+/// </summary>
+internal sealed class DesktopConnections
+{
+    public const string Page = "/owner/connections";
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    private readonly DesktopProfile _profile;
+    private Func<CancellationToken, Task<IReadOnlyList<OrgDeploymentRecord>>> _orgs = _ => Task.FromResult<IReadOnlyList<OrgDeploymentRecord>>([]);
+
+    public DesktopConnections(DesktopProfile profile, ISecretStore? store = null)
+    {
+        _profile = profile;
+        Secrets = new SecretVault(store ?? SecretStores.ForThisComputer(profile.OwnerDirectory), profile.OwnerDirectory, Redactor);
+        Model = new ModelConnections(profile.OwnerDirectory, Secrets, profile.Origin);
+        Tools = new ToolConnections(profile.OwnerDirectory, Secrets, Redactor, profile.Origin);
+        Spend = new SpendMeter(Path.Combine(profile.OwnerDirectory, "spend.json"), TimeProvider.System);
+    }
+
+    public SecretRedactor Redactor { get; } = new();
+    public SecretVault Secrets { get; }
+    public ModelConnections Model { get; }
+    public ToolConnections Tools { get; }
+    public SpendMeter Spend { get; }
+
+    // ---------------------------------------------------------------- what a mounted organization gets
+
+    /// <summary>Changes when something an organization was mounted with is replaced, so it is mounted again with the new one.</summary>
+    public string Stamp(OrgDeploymentRecord org, OrgSpec spec)
+    {
+        var parts = new List<string>();
+        if (spec.Agents.Count + spec.Judges.Count > 0) parts.Add($"model {Model.Current?.ConnectedAt:O}");
+        if (!org.IsDraft) parts.AddRange(DesktopProfile.SecretNames(org.BindingsToml).Select(n => $"{n} {Secrets.UpdatedAt(n):O}"));
+        return string.Join('\n', parts);
+    }
+
+    public List<IOrgToolAdapter> LiveTools(IEnumerable<IOrgToolAdapter> tools, OrgRuntimeConfig config) => tools.Select(tool =>
+    {
+        var binding = config.ToolBindings?.GetValueOrDefault(tool.ToolName);
+        // One client for MCP servers at a web address, whether or not they need signing in, so connecting and using agree.
+        if (binding is { UsesSandbox: false, Url.Length: > 0 } && binding.Backend.Equals("mcp", StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(binding.Transport, "stdio", StringComparison.OrdinalIgnoreCase))
+        {
+            (tool as IDisposable)?.Dispose();
+            tool = Tools.Adapter(tool.ToolName, binding);
+        }
+        return (IOrgToolAdapter)new RedactedTool(tool, Redactor);
+    }).ToList();
+
+    public IOrgExternDispatcher? LiveExterns(IOrgExternDispatcher? externs) => externs is null ? null : new RedactedExterns(externs, Redactor);
+
+    public IReadOnlyList<IOrgModelDriver> Drivers(OrgDeploymentRecord org, OrgRuntimeConfig config) =>
+    [
+        Model.Unconnected(_profile.Origin + Page),
+        .. OrgModelDriverRegistry.CreateAll(config).Select(d => new MeteredModelDriver(d, Spend, Model, Redactor, org.OrgId, org.InboxScope, org.IsDraft, config))
+    ];
+
+    // ---------------------------------------------------------------- facts for people
+
+    private OrgBindingsConfig? OwnBindings(OrgDeploymentRecord org) => string.IsNullOrWhiteSpace(org.BindingsToml) ? null : _profile.ParseDeployedBindings(org.BindingsToml);
+
+    private string? ModelProblem(OrgDeploymentRecord org, OrgSpec spec, bool live)
+        => Model.ProblemFor(spec, OrgRuntimeConfig.FromParsed(_profile.EffectiveBindings(org with { ToolMode = live ? OrgDeploymentRecord.LiveMode : org.ToolMode }, spec), spec, null));
+
+    private IEnumerable<ToolConnection> NeedingSignIn(OrgBindingsConfig? own)
+        => Tools.List().Where(t => t.Status != ToolConnection.Connected && ToolConnections.IsUsedBy(t, own));
+
+    /// <summary>Why an organization's connections aren't ready for real work, or null when they are.</summary>
+    public string? LiveProblem(OrgDeploymentRecord org, OrgSpec spec)
+        => NeedingSignIn(OwnBindings(org)).Select(t => t.Name).ToList() is { Count: > 0 } waiting
+            ? $"sign in to {string.Join(", ", waiting)} first, on the connections page"
+            : ModelProblem(org, spec, live: true);
+
+    public IEnumerable<ProposalPoint> LivePoints(OrgDeploymentRecord org, OrgSpec spec)
+    {
+        var own = OwnBindings(org);
+        if (Tools.List().Where(t => t.SignIn && ToolConnections.IsUsedBy(t, own)).Select(t => t.Name).ToList() is { Count: > 0 } signedIn)
+            yield return new("warning", $"It acts as you in: {string.Join(", ", signedIn)}.");
+        if (spec.Agents.Count + spec.Judges.Count == 0) yield break;
+        var model = Model.ServesOrg(spec, own) && Model.Current is { } current ? $" with {current.Label} ({current.AgentModel})" : "";
+        yield return new("info", $"It can spend up to {SpendMeter.Money(Spend.LimitFor(org.OrgId, org.InboxScope))} a day on AI{model}.");
+    }
+
+    /// <summary>The state of an organization's AI and tools, for `show_org`.</summary>
+    public async Task<object> DescribeAsync(OrgDeploymentRecord org, OrgSpec spec, CancellationToken ct)
+    {
+        var spend = spec.Agents.Count + spec.Judges.Count == 0 ? null : Spend.For(org.OrgId, org.InboxScope, org.IsDraft);
+        return new
+        {
+            modelProblem = ModelProblem(org, spec, live: !org.IsDraft),
+            spend = spend is null ? null : new { spend.TodayUsd, spend.DailyUsd, spend.Reached, spend.ResetsAt, note = await PriceNoteAsync(org, spec, ct) },
+            reconnect = NeedingSignIn(OwnBindings(org)).Select(t => t.Name)
+        };
+    }
+
+    private async Task<string?> PriceNoteAsync(OrgDeploymentRecord org, OrgSpec spec, CancellationToken ct)
+    {
+        var config = OrgRuntimeConfig.FromParsed(_profile.EffectiveBindings(org, spec), spec, null);
+        var used = spec.Agents.Select(a => config.TryResolveModelTier(a.ModelTier, out var tier) ? (tier.Provider, tier.Deployment) : default)
+            .Concat(spec.Judges.Select(j => config.TryResolveDecisionTier(j.DecisionTier, out var tier) ? (tier.Provider, tier.Deployment) : default))
+            .Where(t => t.Provider is not null && t.Provider != UnconnectedModelDriver.Provider).Distinct();
+        var unknown = new List<string>();
+        foreach (var (provider, model) in used)
+            if (!(await Model.Prices.ForAsync(provider, model, 0, 0, ct)).Known) unknown.Add(model);
+        return unknown.Count == 0 ? null
+            : $"The price of {string.Join(", ", unknown)} isn't known, so it is counted at ${ModelPrices.Assumed.Input} per million tokens read and ${ModelPrices.Assumed.Output} per million written. The real cost is probably lower.";
+    }
+
+    // ---------------------------------------------------------------- who may change what
+
+    private async Task<List<OrgDeploymentRecord>> LiveOrgsAsync(CancellationToken ct) => (await _orgs(ct)).Where(o => !o.IsDraft).ToList();
+
+    private static List<string> Users(IEnumerable<OrgDeploymentRecord> orgs, Func<OrgDeploymentRecord, bool> uses) => orgs.Where(uses).Select(o => o.OrgName).ToList();
+
+    private bool UsesModel(OrgDeploymentRecord org) => Model.ServesOrg(AorgParser.Parse(org.RawAorgSource), OwnBindings(org));
+
+    private async Task<List<string>> UsersAsync(string kind, string name, CancellationToken ct)
+    {
+        var live = await LiveOrgsAsync(ct);
+        return kind switch
+        {
+            "secrets" => Users(live, o => DesktopProfile.SecretNames(o.BindingsToml).Contains(name)),
+            "model" => Users(live, UsesModel),
+            _ => Tools.Find(name) is { } tool ? Users(live, o => ToolConnections.IsUsedBy(tool, OwnBindings(o))) : []
+        };
+    }
+
+    /// <summary>
+    /// Why a change needs the owner's passkey, or null when it doesn't: it reaches a live organization, or lets one spend
+    /// more. Drafts call real models too, so raising a limit always asks.
+    /// </summary>
+    public async Task<string?> NeedsOwnerAsync(string method, string[] segs, string body, CancellationToken ct)
+    {
+        switch (segs)
+        {
+            case ["desktop", "orgs", var orgId, "spend"]:
+                if ((await _orgs(ct)).FirstOrDefault(o => o.OrgId == orgId) is not { } org || ReadLimit(body) is not { } next) return null;
+                return next > Spend.LimitFor(orgId, org.InboxScope) ? "Raising a spending limit needs your passkey." : null;
+            case ["desktop", var kind, .. var rest]:
+                // Removing something in use is refused outright, so it never needs a signature.
+                if (HttpMethods.IsDelete(method)) return null;
+                return await UsersAsync(kind, rest.FirstOrDefault() ?? "", ct) is { Count: > 0 } users ? $"This changes {string.Join(", ", users)}, which is live." : null;
+            default:
+                return "This needs your passkey.";
+        }
+    }
+
+    /// <summary>The owner's approval an inspection needs: running a program, or sending a stored secret somewhere. Null when it needs none.</summary>
+    public (string Title, List<ProposalPoint> Points)? InspectionConsent(string body)
+    {
+        var target = ToolConnections.Validate(Read<ToolTarget>(body));
+        Tools.RequireFree(target);
+        var secrets = target.Secrets();
+        if (target.Url is not null && secrets.Count == 0) return null;
+        if (secrets.Where(s => Secrets.UpdatedAt(s) is null).ToList() is { Count: > 0 } missing)
+            throw new ArgumentException($"The owner has to store {string.Join(", ", missing)} on the connections page first.");
+        var points = new List<ProposalPoint>();
+        if (target.Url is null)
+        {
+            points.Add(new("danger", "Runs this program on your computer, to ask what it can do. Approve it only if you know where it comes from.", target.DescribeFully()));
+            points.Add(new("warning", "It runs as you: it can read your files and use your network."));
+        }
+        if (secrets.Count > 0) points.Add(new("danger", $"Gives it these stored secrets: {string.Join(", ", secrets)}.", target.Url is null ? null : target.DescribeFully()));
+        return ($"Connect the tool {target.Name}", points);
+    }
+
+    /// <summary>True when the owner already approved this exact tool and it answered.</summary>
+    public bool IsInspected(string body) => Read<ToolTarget>(body) is var asked && Tools.Find(asked.Name) is { Status: ToolConnection.Connected, Catalog: not null } known
+        && known.Target.SameAs(ToolConnections.Validate(asked));
+
+    // ---------------------------------------------------------------- endpoints
+
+    public void Map(WebApplication app, IOrgRegistryStore registry, Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link,
+        Func<HttpContext, bool> approved, Action<object> audit)
+    {
+        _orgs = async ct => await registry.ListAsync(ct);
+        string PageLink() => link(Page);
+
+        async Task RemountAsync()
+        {
+            foreach (var org in await registry.ListAsync(CancellationToken.None))
+                try { await resolve(org.OrgId, CancellationToken.None); }
+                catch (Exception ex) { Console.Error.WriteLine($"[aorg-server] could not restart {org.OrgId} with its new connection: {Redactor.Redact(ex.Message)}"); }
+        }
+
+        void Record(string action, string? name = null) => audit(new { at = DateTimeOffset.UtcNow, action, name });
+
+        async Task<IResult> TryAsync(Func<Task<IResult>> work)
+        {
+            try { return await work(); }
+            catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or JsonException or OrgBindingsValidationException or IOException or TimeoutException)
+            {
+                return Results.Json(new { ok = false, code = ex is ReconnectException ? "reconnect" : "invalid", error = Redactor.Redact(ex.Message), connectionsUrl = PageLink() }, statusCode: 422);
+            }
+        }
+
+        IResult InUse(IReadOnlyList<string> users) => Results.Json(new
+        {
+            ok = false, code = "in_use", error = $"{string.Join(", ", users)} is live and uses this. Return it to draft or connect something else first."
+        }, statusCode: 409);
+
+        app.MapGet("/desktop/connections", async (CancellationToken ct) =>
+        {
+            var orgs = await registry.ListAsync(ct);
+            var known = orgs.Select(o => (Org: o, Spec: AorgParser.Parse(o.RawAorgSource), Own: OwnBindings(o))).ToList();
+            var spending = new List<object>();
+            foreach (var (org, spec, _) in known.Where(k => k.Spec.Agents.Count + k.Spec.Judges.Count > 0))
+                spending.Add(new { org.OrgId, org.OrgName, live = !org.IsDraft, status = Spend.For(org.OrgId, org.InboxScope, org.IsDraft), note = await PriceNoteAsync(org, spec, ct) });
+            return Results.Json(new
+            {
+                model = Model.Current is { } m ? new { m.Kind, m.Label, m.AgentModel, m.JudgeModel, m.ConnectedAt, problem = Model.Problem } : null,
+                store = new { Secrets.Store.Description, Secrets.Store.Warning },
+                secrets = Secrets.List().Select(s => new { s.Name, s.UpdatedAt, usedBy = known.Where(k => DesktopProfile.SecretNames(k.Org.BindingsToml).Contains(s.Name)).Select(k => k.Org.OrgName) }),
+                tools = Tools.List().Select(t => new
+                {
+                    t.Name, target = t.Target.Describe(), remote = t.Target.Url is not null, t.Status, t.SignIn, t.Problem, t.UpdatedAt,
+                    operations = t.Catalog?.Tools.Select(o => new { o.Name, readOnly = o.Annotations?.ReadOnlyHint == true }),
+                    usedBy = known.Where(k => ToolConnections.IsUsedBy(t, k.Own)).Select(k => k.Org.OrgName)
+                }),
+                spending
+            }, Json);
+        });
+
+        app.MapPut("/desktop/secrets/{name}", (string name, HttpContext ctx, CancellationToken ct) => TryAsync(async () =>
+        {
+            var value = (await ReadAsync<JsonObject>(ctx, ct))["value"]?.GetValue<string>() ?? "";
+            SecretVault.Validate(name, value);
+            var replaced = Secrets.UpdatedAt(name) is not null;
+            Secrets.Set(name, value);
+            Record(replaced ? "secret_replaced" : "secret_added", name);
+            await RemountAsync();
+            return Results.Json(new { ok = true, warning = Secrets.Store.Warning });
+        }));
+
+        app.MapDelete("/desktop/secrets/{name}", (string name, CancellationToken ct) => TryAsync(async () =>
+        {
+            SecretVault.Validate(name, null);
+            if (await UsersAsync("secrets", name, ct) is { Count: > 0 } users) return InUse(users);
+            if (Secrets.Remove(name)) Record("secret_removed", name);
+            return Results.Json(new { ok = true });
+        }));
+
+        app.MapPost("/desktop/model", (HttpContext ctx, CancellationToken ct) => TryAsync(async () =>
+        {
+            var request = await ReadAsync<ModelConnectionRequest>(ctx, ct);
+            if (request.Provider == ModelConnections.OpenRouter) return Results.Json(new { ok = true, url = Model.BeginOpenRouter(request, approved(ctx)) });
+            await Model.ConnectAsync(request, ct);
+            Record("model_connected", Model.Current!.Label);
+            await RemountAsync();
+            return Results.Json(new { ok = true });
+        }));
+
+        app.MapDelete("/desktop/model", (CancellationToken ct) => TryAsync(async () =>
+        {
+            if (await UsersAsync("model", "", ct) is { Count: > 0 } users) return InUse(users);
+            Model.Disconnect();
+            Record("model_disconnected");
+            await RemountAsync();
+            return Results.Json(new { ok = true });
+        }));
+
+        app.MapPut("/desktop/orgs/{orgId}/spend", (string orgId, HttpContext ctx, CancellationToken ct) => TryAsync(async () =>
+        {
+            if (await registry.GetAsync(orgId, ct) is not { } org) throw new ArgumentException($"There is no organization '{orgId}'.");
+            using var reader = new StreamReader(ctx.Request.Body);
+            if (ReadLimit(await reader.ReadToEndAsync(ct)) is not { } limit) throw new ArgumentException($"Give an amount in US dollars from 0 to {SpendMeter.MaxDailyUsd:0}.");
+            Spend.SetLimit(orgId, org.InboxScope, limit);
+            Record("spend_limit_set", $"{orgId} {limit}");
+            return Results.Json(new { ok = true, status = Spend.For(orgId, org.InboxScope, org.IsDraft) }, Json);
+        }));
+
+        app.MapPost("/desktop/tools/inspect", (HttpContext ctx, CancellationToken ct) => TryAsync(async () =>
+        {
+            using var reader = new StreamReader(ctx.Request.Body);
+            var body = await reader.ReadToEndAsync(ct);
+            var target = ToolConnections.Validate(Read<ToolTarget>(body));
+            // Only an approved request may run a program again; anyone may read what it answered last time.
+            var again = InspectionConsent(body) is null || approved(ctx);
+            var tool = again ? await Tools.InspectAsync(target, ct) : Tools.Find(target.Name)!;
+            if (again) Record("tool_connected", target.Name);
+            if (tool.Catalog is not { } catalog)
+                return Results.Json(new { ok = true, tool.Status, tool.Name, connectionsUrl = link($"{Page}?tool={Uri.EscapeDataString(tool.Name)}") });
+            var include = Read<JsonObject>(body)["operations"]?.Deserialize<List<string>>(Json);
+            var made = McpAorgGenerator.Generate(catalog, target.ToBinding(), new McpImportOptions(target.Name, Snippet: true,
+                DefaultEffect: EffectKind.ExternalIrreversible, Include: include));
+            return Results.Json(new
+            {
+                ok = true, tool.Status, tool.Name, aorg = made.AorgSource, bindings = made.BindingsToml, offered = made.TotalServerTools,
+                operations = made.Tools.SelectMany(t => t.Ops.Select(o => new { tool = t.Name, name = o.AorgName, effect = McpAorgGenerator.FormatEffect(t.Effect) })),
+                connectionsUrl = PageLink()
+            });
+        }));
+
+        app.MapPost("/desktop/tools/{name}/sign-in", (string name, HttpContext ctx, CancellationToken ct) => TryAsync(async () =>
+        {
+            var body = await ReadAsync<JsonObject>(ctx, ct);
+            return Results.Json(new { ok = true, url = await Tools.BeginSignInAsync(name, body["clientId"]?.GetValue<string>(), body["clientSecret"]?.GetValue<string>(), approved(ctx), ct) });
+        }));
+
+        app.MapDelete("/desktop/tools/{name}", (string name, CancellationToken ct) => TryAsync(async () =>
+        {
+            if (await UsersAsync("tools", name, ct) is { Count: > 0 } users) return InUse(users);
+            await Tools.RemoveAsync(name);
+            Record("tool_removed", name);
+            return Results.Json(new { ok = true });
+        }));
+
+        // Where sign-in pages send the browser back to. They answer only to a random, single-use state started here.
+        app.MapGet(ModelConnections.CallbackPath, async (string? code, string? state, string? error, CancellationToken ct) =>
+        {
+            var outcome = await Model.CompleteOpenRouterAsync(code, state, error, (await UsersAsync("model", "", ct)).Count > 0, ct);
+            if (outcome == "connected")
+            {
+                Record("model_connected", Model.Current!.Label);
+                await RemountAsync();
+            }
+            return Results.LocalRedirect($"{Page}#model-{outcome}");
+        });
+        app.MapGet(ToolConnections.CallbackPath, async (string? code, string? state, string? iss, string? error, CancellationToken ct) =>
+        {
+            var outcome = await Tools.CompleteSignInAsync(code, state, iss, error, async name => (await UsersAsync("tools", name, ct)).Count > 0, ct);
+            if (outcome == "connected") Record("tool_signed_in");
+            return Results.LocalRedirect($"{Page}#tool-{outcome}");
+        });
+    }
+
+    private static decimal? ReadLimit(string body)
+    {
+        try
+        {
+            return JsonNode.Parse(body)?["dailyUsd"] is JsonValue value && value.TryGetValue<decimal>(out var usd) && usd is >= 0 and <= SpendMeter.MaxDailyUsd ? usd : null;
+        }
+        catch (Exception ex) when (ex is JsonException or InvalidOperationException) { return null; }
+    }
+
+    private static T Read<T>(string body) where T : class
+    {
+        try { return JsonSerializer.Deserialize<T>(body, Json) ?? throw new ArgumentException("Send a JSON object."); }
+        catch (JsonException) { throw new ArgumentException("The request isn't valid."); }
+    }
+
+    private static async Task<T> ReadAsync<T>(HttpContext ctx, CancellationToken ct) where T : class
+    {
+        using var reader = new StreamReader(ctx.Request.Body);
+        return Read<T>(await reader.ReadToEndAsync(ct));
+    }
+}
