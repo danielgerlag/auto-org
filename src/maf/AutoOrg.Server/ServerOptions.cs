@@ -150,6 +150,8 @@ public sealed record AutoOrgServerOptions
     public IOrgRegistryStore? RegistryStoreOverride { get; init; }
     /// <summary>The host-level inbox store every mounted org shares, instead of one created from `[actors]` (embedding and tests).</summary>
     public IInboxStore? InboxStoreOverride { get; init; }
+    /// <summary>Set by `--profile desktop`: a durable per-user host whose consequential actions need the owner's passkey.</summary>
+    public DesktopProfile? Desktop { get; init; }
     public bool ShowHelp { get; init; }
     public bool ShowVersion { get; init; }
 

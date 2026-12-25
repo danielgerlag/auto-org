@@ -1,0 +1,164 @@
+// Drives the real aorg-server binary the way an AI app and its user do: MCP over stdio on one side, a browser with a passkey on the other.
+import assert from 'node:assert/strict';
+import { spawn, execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { chromium } from 'playwright';
+
+export const root = fileURLToPath(new URL('../../', import.meta.url));
+const windows = process.platform === 'win32';
+const built = join(root, 'src/maf/AutoOrg.Server/bin/Debug/net10.0', windows ? 'aorg-server.exe' : 'aorg-server');
+/** AORG_SERVER runs the suite against another build, such as a released single-file binary. */
+export const server = process.env.AORG_SERVER ?? built;
+export { sleep };
+
+export async function until(what, check, timeout = 15_000) {
+  const end = Date.now() + timeout;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`);
+    await sleep(100);
+  }
+}
+
+/** One user's computer: a private data directory, and a browser command that records what it was asked to open. */
+export function machine() {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'aorg-desktop-')));
+  const opened = join(home, 'opened.txt');
+  const browser = join(home, windows ? 'browser.cmd' : 'browser.sh');
+  writeFileSync(browser, windows ? `@echo %~1>>"${opened}"\r\n` : `#!/bin/sh\nprintf '%s\\n' "$1" >> '${opened}'\n`);
+  chmodSync(browser, 0o755);
+  const env = { ...process.env, AORG_DESKTOP_HOME: home, BROWSER: browser };
+  const endpoint = () => existsSync(join(home, 'endpoint.json')) ? JSON.parse(readFileSync(join(home, 'endpoint.json'), 'utf8')) : null;
+  const self = {
+    home, env, endpoint,
+    opened: () => existsSync(opened) ? readFileSync(opened, 'utf8').trim().split(/\r?\n/) : [],
+    log: () => existsSync(join(home, 'host.log')) ? readFileSync(join(home, 'host.log'), 'utf8') : '',
+    run: (...args) => execFileSync(server, args, { env, encoding: 'utf8' }),
+    /** Starts the host the way an AI app's MCP process would, without a client. */
+    async start() {
+      const child = spawn(server, ['--profile', 'desktop', '--detached'], { env, stdio: 'ignore', detached: true });
+      child.unref();
+      return until('the host', async () => (await self.alive()) && endpoint());
+    },
+    async alive() {
+      const at = endpoint();
+      if (!at) return false;
+      try { return (await fetch(`http://127.0.0.1:${at.port}/healthz`)).ok; } catch { return false; }
+    },
+    async kill() {
+      const at = endpoint();
+      if (!at) return;
+      try { process.kill(at.processId, 'SIGKILL'); } catch { return; }
+      await until('the host to die', () => { try { process.kill(at.processId, 0); return false; } catch { return true; } });
+    },
+    async restart() { await self.kill(); return self.start(); },
+    /** A raw HTTP call, as an agent with a shell could make. `token: null` sends no credential. */
+    async http(method, path, body, { token, headers } = {}) {
+      const at = endpoint();
+      const auth = token === null ? {} : { Authorization: `Bearer ${token ?? at.token}` };
+      const response = await fetch(`http://127.0.0.1:${at.port}${path}`, {
+        method, redirect: 'manual', headers: { ...auth, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...headers },
+        body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+      });
+      const text = await response.text();
+      let json;
+      try { json = JSON.parse(text); } catch { json = null; }
+      return { status: response.status, json, text, headers: response.headers };
+    },
+    async dispose() { await self.kill(); rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); },
+  };
+  return self;
+}
+
+/** A real outside service that remembers every request. `hold` keeps requests unanswered. */
+export async function sink() {
+  const requests = [];
+  const self = { requests, hold: false };
+  const http = createServer((request, response) => {
+    let body = '';
+    request.on('data', chunk => body += chunk);
+    request.on('end', () => {
+      requests.push({ method: request.method, url: request.url, headers: request.headers, body });
+      if (self.hold) return;
+      response.setHeader('Content-Type', 'application/json');
+      response.end('"ok"');
+    });
+  });
+  await new Promise(done => http.listen(0, '127.0.0.1', done));
+  self.url = `http://127.0.0.1:${http.address().port}`;
+  self.close = () => { http.closeAllConnections(); http.close(); };
+  return self;
+}
+
+/** An MCP client on the current protocol, launched as an AI app would. */
+export async function connect(on, { legacy = false } = {}) {
+  const stderr = [];
+  let client, transport;
+  const command = { command: server, args: ['mcp'], env: on.env, stderr: 'pipe' };
+  if (legacy) {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { StdioClientTransport } = await import('@modelcontextprotocol/sdk/client/stdio.js');
+    client = new Client({ name: 'acceptance', version: '1' }, { capabilities: {} });
+    transport = new StdioClientTransport(command);
+  } else {
+    const { Client } = await import('@modelcontextprotocol/client');
+    const { StdioClientTransport } = await import('@modelcontextprotocol/client/stdio');
+    client = new Client({ name: 'acceptance', version: '1' }, { capabilities: { extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } } } });
+    transport = new StdioClientTransport(command);
+  }
+  transport.stderr?.on('data', chunk => stderr.push(chunk));
+  await client.connect(transport);
+  return {
+    client, transport, stderr: () => Buffer.concat(stderr).toString(),
+    async call(name, args = {}, { fails = false } = {}) {
+      const result = await client.callTool({ name, arguments: args });
+      const text = result.content.map(part => part.text ?? '').join('\n');
+      assert.equal(Boolean(result.isError), fails, `${name}: ${text}`);
+      return { ...result, text, data: result.structuredContent };
+    },
+    close: () => client.close(),
+  };
+}
+
+let shared;
+export async function browserFor() { return shared ??= await chromium.launch(); }
+export async function closeBrowser() { await shared?.close(); shared = undefined; }
+
+/** The person at the keyboard: a browser profile with a platform passkey. */
+export async function owner(on) {
+  const context = await (await browserFor()).newContext();
+  const page = await context.newPage();
+  const problems = [];
+  page.on('pageerror', error => problems.push(String(error)));
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
+    protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
+  } });
+  return {
+    page, context, cdp, authenticatorId, problems,
+    /** First use: ask for setup, then finish in the page the host opened. */
+    async enroll(link) {
+      await page.goto(link);
+      await page.getByRole('button', { name: 'Set up passkey' }).click();
+      const setup = await until('the setup page', () => on.opened().find(url => url.includes('/owner/setup')));
+      await page.goto(setup);
+      await page.getByRole('button', { name: 'Create passkey' }).click();
+      await page.getByRole('heading', { name: 'Passkey ready' }).waitFor();
+    },
+    async decide(link, button = 'Approve') {
+      await page.goto(link);
+      await page.getByRole('button', { name: button, exact: true }).click();
+      await page.getByRole('heading', { name: 'Done' }).waitFor();
+    },
+    close: () => context.close(),
+  };
+}
+
+export const fixture = name => readFileSync(join(root, 'tests/desktop/fixtures', name), 'utf8');

@@ -951,6 +951,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return null;
     }
 
+    /// <summary>
+    /// Seeds the in-memory flight log and telemetry with events a host persisted from <see cref="OnSignal"/> before a
+    /// restart. Call it before any traffic; no signals are raised.
+    /// </summary>
+    public void RestoreFlightLog(IReadOnlyList<FlightEvent> events)
+    {
+        ArgumentNullException.ThrowIfNull(events);
+        lock (_flightLog)
+            _flightLog.InsertRange(0, events.TakeLast(Math.Max(0, MaxInMemoryLogEntries - _flightLog.Count)));
+        foreach (var ev in events) _telemetry.Record(ev);
+    }
+
     private void RecordFlight(string corrId, string principal, string kind, string detail, long ms = 0, int inTok = 0, int outTok = 0, double? costUsd = null)
     {
         var ev = new FlightEvent(DateTimeOffset.UtcNow, corrId, principal, kind, detail, ms, inTok, outTok, costUsd);

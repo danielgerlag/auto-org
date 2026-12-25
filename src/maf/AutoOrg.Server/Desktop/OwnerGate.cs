@@ -1,0 +1,611 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+using AutoOrg.Verify;
+using Fido2NetLib;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+
+namespace AutoOrg.Server;
+
+internal sealed record DesktopOrg(OrgDeploymentRecord Record, OrgFabricEngine Engine, DeferredRoleTaskInbox? RoleTasks, IngressInbox? Inbox);
+
+/// <summary>
+/// Stands in front of the desktop control plane and separates the agent from the owner. The agent's token can read, verify,
+/// build drafts and send work. Anything consequential becomes a <see cref="ChangeProposal"/> (or, for a role task, a
+/// refusal) that only runs after the owner signs a digest of that exact request with their passkey. A signed request is
+/// re-dispatched through the normal routes with a single-use grant, so there is one implementation of every action.
+/// Routes that aren't classified are refused.
+/// </summary>
+internal sealed class OwnerGate
+{
+    private enum Access { Open, Agent, NewOrChanged, OwnerUnlessDraft, Owner, RoleTask, Refused }
+
+    private sealed record Grant(string Method, string PathAndQuery, string BodySha256, long? Generation, string? Incarnation);
+    private sealed record Ceremony(string Method, string PathAndQuery, string Body, long? Generation, string? Incarnation,
+        string? ProposalId, string Digest);
+
+    private const string GrantHeader = "X-Aorg-Owner-Grant";
+    private const string ToolModeItem = "aorg.toolMode";
+    private const int MaxBodyBytes = 4 * 1024 * 1024;
+    private static readonly TimeSpan TicketLifetime = TimeSpan.FromHours(12);
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+
+    private readonly DesktopProfile _profile;
+    private readonly IOrgRegistryStore _registry;
+    private readonly WebApplication _app;
+    private readonly ServerSecurityPolicy _security;
+    private readonly OwnerPasskey _passkey;
+    private readonly ChangeProposalStore _proposals;
+    private readonly ConcurrentDictionary<string, Grant> _grants = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Ceremony> _ceremonies = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _orgLocks = new(StringComparer.Ordinal);
+    private readonly HttpClient _self;
+    private readonly object _auditGate = new();
+    private string? _setupCode;
+    private Func<string, CancellationToken, Task<DesktopOrg?>> _resolve = (_, _) => Task.FromResult<DesktopOrg?>(null);
+
+    public OwnerGate(DesktopProfile profile, IOrgRegistryStore registry, WebApplication app)
+    {
+        _profile = profile;
+        _registry = registry;
+        _app = app;
+        _security = new ServerSecurityPolicy(profile.HostBindings.Server);
+        _passkey = new OwnerPasskey(profile.OwnerDirectory, profile.Origin);
+        _proposals = new ChangeProposalStore(profile.OwnerDirectory);
+        _self = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseProxy = false, UseCookies = false })
+        {
+            BaseAddress = new Uri($"http://127.0.0.1:{profile.Port}"),
+            Timeout = TimeSpan.FromMinutes(5)
+        };
+        _self.DefaultRequestHeaders.Authorization = new("Bearer", profile.AgentToken);
+    }
+
+    public string? ToolModeFor(HttpContext ctx) => ctx.Items[ToolModeItem] as string ?? OrgDeploymentRecord.DraftMode;
+
+    // ---------------------------------------------------------------- enforcement
+
+    private static Access Classify(string method, string[] segs)
+    {
+        bool Is(int i, string value) => i < segs.Length && segs[i].Equals(value, StringComparison.OrdinalIgnoreCase);
+        var read = HttpMethods.IsGet(method) || HttpMethods.IsHead(method);
+        if (Is(0, "internal")) return Access.Refused;
+        if (Is(0, "healthz") && read) return Access.Open;
+        if (Is(0, "owner"))
+        {
+            // Pages carry no data. Setup is authorized by its own single-use code.
+            if (!Is(1, "api")) return read ? Access.Open : Access.Refused;
+            return Is(2, "setup") && !Is(3, "start") ? Access.Open : Access.Agent;
+        }
+        if (read) return Access.Agent;
+        if (HttpMethods.IsPost(method) && Is(0, "desktop") && (segs.Length == 2 && Is(1, "shutdown") || segs.Length == 4 && Is(1, "orgs") && Is(3, "work")))
+            return Access.Agent;
+        if (!Is(0, "v1")) return Access.Refused;
+        if (HttpMethods.IsPost(method) && segs.Length == 2 && Is(1, "verify")) return Access.Agent;
+        if (!Is(1, "orgs") || segs.Length < 3) return Access.Refused;
+        if (HttpMethods.IsDelete(method) && segs.Length == 3) return Access.OwnerUnlessDraft;
+
+        if (HttpMethods.IsPost(method))
+        {
+            if (segs.Length == 4)
+            {
+                if (Is(3, "diff") || Is(3, "pause") || Is(3, "files")) return Access.Agent;
+                if (Is(3, "deploy") || Is(3, "upgrade")) return Access.NewOrChanged;
+                if (Is(3, "resume")) return Access.OwnerUnlessDraft;
+                if (Is(3, "mode")) return Access.Owner;
+            }
+            if (segs.Length == 6 && Is(3, "ingress")) return Access.Agent;
+            if (segs.Length == 6 && Is(3, "role-tasks") && Is(5, "respond")) return Access.RoleTask;
+            if (segs.Length == 6 && Is(3, "memories") && Is(5, "curate")) return Access.Owner;
+            if (segs.Length == 6 && Is(3, "inbox") && (Is(5, "requeue") || Is(5, "cancel"))) return Access.Owner;
+            if (segs.Length == 6 && Is(3, "outbox") && Is(5, "requeue")) return Access.Owner;
+        }
+        if (HttpMethods.IsDelete(method) && segs.Length == 5 && (Is(3, "inbox") || Is(3, "outbox"))) return Access.Owner;
+        return Access.Refused;
+    }
+
+    public void UseMiddleware() => _app.Use(async (ctx, next) =>
+    {
+        // A page on another site must not reach the host by rebinding its own name to loopback.
+        if (ctx.Request.Host is not { Host: "localhost" or "127.0.0.1" } host || host.Port != _profile.Port)
+        {
+            await Refuse(ctx, 421, "wrong_host", "Unexpected host name.");
+            return;
+        }
+        var segs = (ctx.Request.Path.Value ?? "").Split('/', StringSplitOptions.RemoveEmptyEntries);
+        var access = Classify(ctx.Request.Method, segs);
+        if (access == Access.Open)
+        {
+            await next(ctx);
+            return;
+        }
+        if (!Authenticate(ctx))
+        {
+            await Refuse(ctx, 401, "unauthorized", "Unauthorized. Open this from your AI app, or run `aorg-server open`.");
+            return;
+        }
+        // Authenticated here, by token or by the owner's browser session. The routes behind this only know the token.
+        ctx.Request.Headers.Authorization = $"Bearer {_profile.AgentToken}";
+        switch (access)
+        {
+            case Access.Agent when segs is ["v1", "orgs", _, "pause"]:
+                await WithOrgLock(segs[2], ctx, () => next(ctx));
+                return;
+            case Access.Agent:
+                await next(ctx);
+                return;
+            case Access.Refused:
+                await Refuse(ctx, 403, "not_available", "This action is not available in the desktop app.");
+                return;
+        }
+
+        var orgId = segs[2];
+        if (!OrgIdValidator.IsValid(orgId))
+        {
+            await Refuse(ctx, 400, "invalid_org_id", $"Invalid orgId '{orgId}'.");
+            return;
+        }
+        if (await ReadBodyAsync(ctx) is not { } body)
+        {
+            await Refuse(ctx, 413, "too_large", "Request body is too large.");
+            return;
+        }
+        if (access == Access.RoleTask)
+        {
+            // Deciding is the owner's job from the start: the agent can't even draft the answer.
+            if (await ConsumeGrantAsync(ctx, body) is null) await next(ctx);
+            else
+                await Results.Json(new
+                {
+                    resolved = false, code = "owner_required",
+                    error = "Only the owner can answer this. Ask them to open the approval page.",
+                    consentUrl = Link($"/owner/tasks/{Uri.EscapeDataString(orgId)}/{Uri.EscapeDataString(segs[4])}")
+                }, statusCode: 403).ExecuteAsync(ctx);
+            return;
+        }
+
+        await WithOrgLock(orgId, ctx, async () =>
+        {
+            var record = await _registry.GetAsync(orgId, ctx.RequestAborted);
+            ctx.Items[ToolModeItem] = record?.ToolMode ?? OrgDeploymentRecord.DraftMode;
+            if (ctx.Request.Headers.ContainsKey(GrantHeader))
+            {
+                if (await ConsumeGrantAsync(ctx, body, record) is { } refusal) await refusal.ExecuteAsync(ctx);
+                else await next(ctx);
+                return;
+            }
+            var draft = record is null or { ToolMode: not OrgDeploymentRecord.LiveMode };
+            if (access != Access.Owner && draft)
+            {
+                await next(ctx);
+                return;
+            }
+            if (record is null)
+            {
+                await Results.NotFound(new { ok = false, error = $"Org '{orgId}' not found." }).ExecuteAsync(ctx);
+                return;
+            }
+            var passes = false;
+            try
+            {
+                OrgBundle? candidate = null;
+                string? bindings = null;
+                passes = access == Access.NewOrChanged && !NeedsOwner(record, segs[3], body, out candidate, out bindings);
+                if (!passes) await ProposeAsync(ctx, record, segs, body, candidate, bindings);
+            }
+            catch (Exception ex) when (ex is FormatException or InvalidOperationException or OrgBundleIntegrityException
+                or OrgBindingsValidationException or ArgumentException or UnauthorizedAccessException or JsonException)
+            {
+                await Results.Json(new { ok = false, error = ex.Message }, statusCode: 422).ExecuteAsync(ctx);
+            }
+            if (passes) await next(ctx);
+        });
+    });
+
+    private bool Authenticate(HttpContext ctx)
+    {
+        var bearer = ctx.Request.Headers.Authorization.FirstOrDefault();
+        var token = bearer?.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) == true
+            ? bearer["Bearer ".Length..].Trim()
+            : ctx.Request.Headers["X-AutoOrg-Api-Key"].FirstOrDefault();
+        if (token is not null) return FixedTimeEquals(token, _profile.AgentToken);
+        if (!ctx.Request.Cookies.TryGetValue(ServerSecurityPolicy.SessionCookieName, out var cookie) || !_security.SessionCookieAuthorizes(cookie))
+            return false;
+        // Cookies ride along on cross-site requests; only this host's own pages may write with one.
+        return HttpMethods.IsGet(ctx.Request.Method) || HttpMethods.IsHead(ctx.Request.Method)
+            || string.Equals(ctx.Request.Headers.Origin.FirstOrDefault(), _profile.Origin, StringComparison.Ordinal);
+    }
+
+    private async Task WithOrgLock(string orgId, HttpContext ctx, Func<Task> action)
+    {
+        var gate = _orgLocks.GetOrAdd(orgId, _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ctx.RequestAborted);
+        try { await action(); }
+        finally { gate.Release(); }
+    }
+
+    private static async Task<string?> ReadBodyAsync(HttpContext ctx)
+    {
+        var (tooLarge, body) = await ServerSecurityPolicy.TryReadBoundedBodyAsync(ctx, ctx.RequestAborted, MaxBodyBytes);
+        if (tooLarge) return null;
+        ctx.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(body));
+        return body;
+    }
+
+    /// <summary>Returns null when the request carries a valid grant, else why not.</summary>
+    private Task<IResult?> ConsumeGrantAsync(HttpContext ctx, string body, OrgDeploymentRecord? record = null)
+    {
+        var id = ctx.Request.Headers[GrantHeader].FirstOrDefault();
+        if (string.IsNullOrEmpty(id) || !_grants.TryRemove(id, out var grant)
+            || grant.Method != ctx.Request.Method
+            || grant.PathAndQuery != ctx.Request.Path.ToUriComponent() + ctx.Request.QueryString.ToUriComponent()
+            || grant.BodySha256 != Sha256(body))
+            return Task.FromResult<IResult?>(Results.Json(new { ok = false, code = "owner_required", error = "This action needs the owner's approval." }, statusCode: 403));
+        if (grant.Generation is { } generation && (record is null || record.Generation != generation || record.Incarnation != grant.Incarnation))
+            return Task.FromResult<IResult?>(Results.Json(new { ok = false, code = "stale", error = "The organization changed after this was proposed. Ask for a new proposal." }, statusCode: 409));
+        return Task.FromResult<IResult?>(null);
+    }
+
+    /// <summary>
+    /// A change to a live org passes without the owner only when it provably changes nothing: same contract, same law, same
+    /// bindings. Even a tightened limit is a decision about how the org behaves.
+    /// </summary>
+    private bool NeedsOwner(OrgDeploymentRecord record, string action, string body, out OrgBundle? candidate, out string? bindings)
+    {
+        var obj = ParseObject(body);
+        if (obj["bundleJson"] is not null) throw new ArgumentException("Send 'aorgSource'; sealed bundles are not accepted here.");
+        (candidate, _) = ControlPlaneHostBuilder.ParseBundleFromRequest(obj, ProofPolicy.DevBfs, ProofTrustOptions.None);
+        bindings = obj["bindingsToml"]?.GetValue<string>();
+        if (action.Equals("upgrade", StringComparison.OrdinalIgnoreCase)) bindings ??= record.BindingsToml;
+        if (!string.IsNullOrWhiteSpace(bindings)) _profile.ParseDeployedBindings(bindings);
+        return candidate.LawSha256 != record.LawSha256 || candidate.ContractSha256 != record.ContractSha256
+            || (bindings ?? "") != (record.BindingsToml ?? "");
+    }
+
+    // ---------------------------------------------------------------- proposals
+
+    private async Task ProposeAsync(HttpContext ctx, OrgDeploymentRecord record, string[] segs, string body, OrgBundle? candidate, string? bindings)
+    {
+        var kind = HttpMethods.IsDelete(ctx.Request.Method) && segs.Length == 3 ? "delete" : segs[3].ToLowerInvariant();
+        string title;
+        List<ProposalPoint> points = [];
+        var spec = AorgParser.Parse(record.RawAorgSource);
+        switch (kind)
+        {
+            case "deploy" or "upgrade":
+                kind = "change";
+                title = $"Change how {record.OrgName} works";
+                points = ConsentSummary.ForChange(spec, candidate!.Spec, record.BindingsToml, bindings, ctx.RequestAborted);
+                if (ConsentSummary.Unconnected(candidate.Spec, ParseOrNull(bindings)) is { Count: > 0 } missing)
+                    throw new InvalidOperationException($"Connect {string.Join(", ", missing)} before changing this live organization.");
+                break;
+            case "mode":
+                var target = ParseObject(body)["mode"]?.GetValue<string>();
+                if (target is not (OrgDeploymentRecord.LiveMode or OrgDeploymentRecord.DraftMode)) throw new ArgumentException("'mode' must be 'live' or 'draft'.");
+                if (target == record.ToolMode) throw new ArgumentException($"{record.OrgName} is already {target}.");
+                kind = target == OrgDeploymentRecord.LiveMode ? "go_live" : "go_draft";
+                title = target == OrgDeploymentRecord.LiveMode ? $"Take {record.OrgName} live" : $"Return {record.OrgName} to draft";
+                if (target == OrgDeploymentRecord.LiveMode)
+                {
+                    ValidateLive(record, spec);
+                    points = ConsentSummary.ForGoLive(spec, _profile.ParseDeployedBindings(record.BindingsToml ?? ""), record.BindingsToml);
+                }
+                else points.Add(new("warning", "Its tools become simulated. Live work in progress stays stored and waits until it goes live again."));
+                break;
+            case "delete":
+                title = $"Delete {record.OrgName}";
+                points.Add(new("danger", "Stops this live organization and removes its queued work. This can't be undone."));
+                break;
+            case "resume":
+                title = $"Resume {record.OrgName}";
+                points.Add(new("info", "It starts accepting work again."));
+                break;
+            default:
+                title = $"{kind} {segs[^1]} in {record.OrgName}";
+                points.Add(new("warning", $"{ctx.Request.Method} {ctx.Request.Path}", body.Length > 0 ? body : null));
+                break;
+        }
+
+        var proposal = _proposals.Add(new ChangeProposal(
+            ChangeProposalStore.NewId(), record.OrgId, kind, title, points, ctx.Request.Method,
+            ctx.Request.Path.ToUriComponent() + ctx.Request.QueryString.ToUriComponent(), body,
+            record.Generation, record.Incarnation, DateTimeOffset.UtcNow));
+        await Results.Json(new
+        {
+            ok = false, status = "consent_required", code = "owner_required", proposalId = proposal.Id, proposal.Title, proposal.Points,
+            error = "The owner must approve this. Nothing has changed yet.",
+            consentUrl = Link($"/owner/proposals/{proposal.Id}")
+        }, Json, statusCode: 202).ExecuteAsync(ctx);
+    }
+
+    private OrgBindingsConfig? ParseOrNull(string? toml) => string.IsNullOrWhiteSpace(toml) ? null : _profile.ParseDeployedBindings(toml);
+
+    private void ValidateLive(OrgDeploymentRecord record, OrgSpec spec)
+    {
+        var missing = ConsentSummary.Unconnected(spec, ParseOrNull(record.BindingsToml));
+        if (StaticAnalyzer.Analyze(spec).FirstOrDefault(d => d.Code == SpecCheck.AgentHoldsIrreversibleTool) is { } exposed)
+            throw new InvalidOperationException($"{record.OrgName} can't go live: {exposed.Message}");
+        if (missing.Count > 0)
+            throw new InvalidOperationException(
+                $"{record.OrgName} can't go live yet: {string.Join(", ", missing)} {(missing.Count == 1 ? "isn't" : "aren't")} connected to anything. Add a binding for each, then try again.");
+        // Resolves secrets, so a missing one is reported now instead of at the first call.
+        _profile.EffectiveBindings(record with { ToolMode = OrgDeploymentRecord.LiveMode }, spec);
+    }
+
+    // ---------------------------------------------------------------- endpoints
+
+    public void MapEndpoints(Func<string, CancellationToken, Task<DesktopOrg?>> resolve)
+    {
+        _resolve = resolve;
+        DesktopApi.Map(_app, _profile, resolve, Link);
+
+        _app.MapPost("/v1/orgs/{orgId}/mode", async (string orgId, HttpContext ctx, CancellationToken ct) =>
+        {
+            var record = await _registry.GetAsync(orgId, ct);
+            if (record is null) return Results.NotFound(new { ok = false, error = $"Org '{orgId}' not found." });
+            var mode = (await ReadObjectAsync(ctx, ct))["mode"]?.GetValue<string>();
+            if (mode == OrgDeploymentRecord.LiveMode) ValidateLive(record, AorgParser.Parse(record.RawAorgSource));
+            var saved = await _registry.SaveAsync(record with { ToolMode = mode, Status = "active" }, $"mode:{mode}", ct);
+            await _resolve(orgId, ct);
+            return Results.Json(new { ok = true, saved.OrgId, saved.Generation, saved.Status, saved.ToolMode });
+        });
+
+        _app.MapPost("/desktop/shutdown", () =>
+        {
+            _app.Lifetime.StopApplication();
+            return Results.Json(new { ok = true });
+        });
+
+        foreach (var page in new[] { "/owner/approvals", "/owner/proposals/{id}", "/owner/tasks/{orgId}/{taskId}", "/owner/setup" })
+            _app.MapGet(page, (HttpContext ctx) => Asset(ctx, "owner.html", "text/html"));
+        _app.MapGet("/owner/app.js", (HttpContext ctx) => Asset(ctx, "owner.js", "text/javascript"));
+        _app.MapGet("/owner/app.css", (HttpContext ctx) => Asset(ctx, "owner.css", "text/css"));
+
+        _app.MapGet("/owner/open", (HttpContext ctx) =>
+        {
+            var next = ctx.Request.Query["next"].ToString();
+            // "/x" only: "//host" and "/\host" leave this origin.
+            if (next.Length == 0 || next[0] != '/' || (next.Length > 1 && next[1] is '/' or '\\')) next = "/owner/approvals";
+            if (TicketValid(ctx.Request.Query["ticket"].ToString()))
+                ctx.Response.Cookies.Append(ServerSecurityPolicy.SessionCookieName, _security.CreateSessionCookie(_profile.AgentToken)!, new CookieOptions
+                {
+                    HttpOnly = true, SameSite = SameSiteMode.Lax, Path = "/", MaxAge = TicketLifetime, IsEssential = true
+                });
+            return Results.LocalRedirect(next);
+        });
+
+        _app.MapGet("/owner/api/items", async (CancellationToken ct) =>
+        {
+            var tasks = new List<object>();
+            foreach (var record in await _registry.ListAsync(ct))
+                if (await _resolve(record.OrgId, ct) is { RoleTasks: { } inbox } org)
+                    foreach (var task in await inbox.ListAsync(ct))
+                        if (!task.Resolving) tasks.Add(DescribeTask(org.Record, task));
+            return Results.Json(new
+            {
+                owner = new { enrolled = _passkey.Current is not null, name = _passkey.Current?.OwnerName },
+                proposals = _proposals.List().Where(p => p.Status == ChangeProposal.Pending).Select(DescribeProposal),
+                tasks
+            }, Json);
+        });
+
+        _app.MapGet("/owner/api/proposals/{id}", (string id) => _proposals.Find(id) is { } p
+            ? Results.Json(DescribeProposal(p), Json)
+            : Results.NotFound(new { error = "This proposal doesn't exist." }));
+
+        _app.MapPost("/owner/api/ticket", async (HttpContext ctx, CancellationToken ct) =>
+            Results.Json(new { url = Link((await ReadObjectAsync(ctx, ct))["next"]?.GetValue<string>() ?? "/owner/approvals") }));
+
+        _app.MapPost("/owner/api/decline", async (HttpContext ctx, CancellationToken ct) =>
+        {
+            var id = (await ReadObjectAsync(ctx, ct))["proposalId"]?.GetValue<string>() ?? "";
+            return _proposals.Close(id, ChangeProposal.Declined) is not null
+                ? Results.Json(new { ok = true })
+                : Results.Json(new { ok = false, error = "This proposal is no longer waiting." }, statusCode: 409);
+        });
+
+        _app.MapPost("/owner/api/setup/start", () =>
+        {
+            if (_passkey.Current is not null) return Results.Json(new { ok = false, error = "A passkey is already set up." }, statusCode: 409);
+            // The code goes to the browser this host opens, never back to the caller, so an agent can't enroll itself.
+            _setupCode = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+            var opened = BrowserLauncher.TryOpen($"{_profile.Origin}/owner/setup#{_setupCode}");
+            return Results.Json(new { ok = opened, error = opened ? null : "Could not open a browser. Run `aorg-server open` on this computer." });
+        });
+
+        _app.MapPost("/owner/api/setup/options", async (HttpContext ctx, CancellationToken ct) =>
+        {
+            if (!SetupCodeValid(await ReadObjectAsync(ctx, ct))) return SetupExpired();
+            var options = _passkey.BeginEnrollment(Environment.UserName);
+            return Results.Text($$"""{"publicKey":{{options.ToJson()}}}""", "application/json");
+        });
+
+        _app.MapPost("/owner/api/setup/complete", async (HttpContext ctx, CancellationToken ct) =>
+        {
+            var obj = await ReadObjectAsync(ctx, ct);
+            if (!SetupCodeValid(obj)) return SetupExpired();
+            try
+            {
+                await _passkey.CompleteEnrollmentAsync(obj["credential"].Deserialize<AuthenticatorAttestationRawResponse>()!, ct);
+            }
+            catch (Exception ex) when (ex is Fido2VerificationException or InvalidOperationException or JsonException)
+            {
+                return Results.Json(new { ok = false, error = ex.Message }, statusCode: 400);
+            }
+            _setupCode = null;
+            Audit(new { at = DateTimeOffset.UtcNow, action = "passkey_enrolled", credential = _passkey.Current!.Id });
+            return Results.Json(new { ok = true });
+        });
+
+        _app.MapPost("/owner/api/challenge", BeginApprovalAsync);
+        _app.MapPost("/owner/api/complete", CompleteApprovalAsync);
+    }
+
+    private async Task<IResult> BeginApprovalAsync(HttpContext ctx, CancellationToken ct)
+    {
+        if (_passkey.Current is null) return Results.Json(new { ok = false, code = "setup_required", error = "Set up your passkey first." }, statusCode: 409);
+        var obj = await ReadObjectAsync(ctx, ct);
+        Ceremony ceremony;
+        if (obj["proposalId"]?.GetValue<string>() is { } proposalId)
+        {
+            if (_proposals.Find(proposalId) is not { Status: ChangeProposal.Pending } p)
+                return Results.Json(new { ok = false, error = "This proposal is no longer waiting." }, statusCode: 409);
+            var current = await _registry.GetAsync(p.OrgId, ct);
+            if (current is null || current.Generation != p.Generation || current.Incarnation != p.Incarnation)
+            {
+                _proposals.Close(p.Id, ChangeProposal.Stale);
+                return Results.Json(new { ok = false, code = "stale", error = "The organization changed after this was proposed. Ask for a new proposal." }, statusCode: 409);
+            }
+            ceremony = new(p.Method, p.PathAndQuery, p.Body, p.Generation, p.Incarnation, p.Id, "");
+        }
+        else
+        {
+            var orgId = obj["orgId"]?.GetValue<string>() ?? "";
+            var taskId = obj["taskId"]?.GetValue<string>() ?? "";
+            if (obj["response"] is not JsonObject response) return Results.Json(new { ok = false, error = "Missing 'response'." }, statusCode: 400);
+            var org = OrgIdValidator.IsValid(orgId) ? await _resolve(orgId, ct) : null;
+            var task = org?.RoleTasks is { } inbox ? (await inbox.ListAsync(ct)).FirstOrDefault(t => t.TaskId == taskId) : null;
+            if (task is null) return Results.NotFound(new { ok = false, error = "This request was already answered or expired." });
+            var body = new JsonObject
+            {
+                ["response"] = response.DeepClone(),
+                ["principal"] = _passkey.Current.OwnerName,
+                ["reason"] = obj["reason"]?.DeepClone(),
+                ["boundHash"] = task.BoundHash
+            }.ToJsonString();
+            ceremony = new("POST", $"/v1/orgs/{Uri.EscapeDataString(orgId)}/role-tasks/{Uri.EscapeDataString(taskId)}/respond", body,
+                null, org!.Record.Incarnation, null, "");
+        }
+
+        // What gets signed is a digest of the exact request, so a signature can't be moved to a different one.
+        var id = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+        var statement = JsonSerializer.Serialize(new
+        {
+            v = 1, id, ceremony.Method, path = ceremony.PathAndQuery, bodySha256 = Sha256(ceremony.Body), ceremony.Generation, ceremony.Incarnation
+        }, Json);
+        var digest = SHA256.HashData(Encoding.UTF8.GetBytes(statement));
+        foreach (var stale in _ceremonies.Keys.Take(Math.Max(0, _ceremonies.Count - 64))) _ceremonies.TryRemove(stale, out _);
+        _ceremonies[id] = ceremony with { Digest = Convert.ToHexStringLower(digest) };
+        var options = _passkey.BeginAssertion(id, digest);
+        return Results.Text($$"""{"ceremonyId":"{{id}}","publicKey":{{options.ToJson()}}}""", "application/json");
+    }
+
+    private async Task<IResult> CompleteApprovalAsync(HttpContext ctx, CancellationToken ct)
+    {
+        var obj = await ReadObjectAsync(ctx, ct);
+        var id = obj["ceremonyId"]?.GetValue<string>() ?? "";
+        if (!_ceremonies.TryRemove(id, out var ceremony))
+            return Results.Json(new { ok = false, error = "This approval request expired or was already used." }, statusCode: 409);
+        try
+        {
+            var response = obj["credential"].Deserialize<AuthenticatorAssertionRawResponse>()
+                ?? throw new JsonException("Missing 'credential'.");
+            await _passkey.VerifyAssertionAsync(id, response, ct);
+        }
+        catch (Exception ex) when (ex is Fido2VerificationException or InvalidOperationException or JsonException)
+        {
+            return Results.Json(new { ok = false, code = "not_verified", error = $"Your passkey could not be verified: {ex.Message}" }, statusCode: 403);
+        }
+        Audit(new
+        {
+            at = DateTimeOffset.UtcNow, action = "approved", ceremony.Method, path = ceremony.PathAndQuery, ceremony.ProposalId,
+            digest = ceremony.Digest, credential = _passkey.Current!.Id, assertion = obj["credential"]
+        });
+
+        var grant = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+        _grants[grant] = new(ceremony.Method, ceremony.PathAndQuery, Sha256(ceremony.Body), ceremony.Generation, ceremony.Incarnation);
+        int status;
+        string answer;
+        try
+        {
+            using var request = new HttpRequestMessage(new HttpMethod(ceremony.Method), ceremony.PathAndQuery);
+            request.Headers.Add(GrantHeader, grant);
+            if (ceremony.Body.Length > 0) request.Content = new StringContent(ceremony.Body, Encoding.UTF8, "application/json");
+            // Not tied to the browser: an approved action finishes even if the page closes.
+            using var reply = await _self.SendAsync(request, CancellationToken.None);
+            status = (int)reply.StatusCode;
+            answer = await reply.Content.ReadAsStringAsync(CancellationToken.None);
+        }
+        finally { _grants.TryRemove(grant, out _); }
+
+        var ok = status is >= 200 and < 300;
+        if (ceremony.ProposalId is { } proposalId)
+            _proposals.Close(proposalId, ok ? ChangeProposal.Applied : status == 409 ? ChangeProposal.Stale : ChangeProposal.Failed, ok ? null : answer);
+        JsonNode? result = null;
+        try { result = JsonNode.Parse(answer); } catch (JsonException) { }
+        return Results.Json(new { ok, result, error = ok ? null : result?["error"]?.GetValue<string>() ?? $"The action failed (HTTP {status})." },
+            Json, statusCode: ok ? 200 : status);
+    }
+
+    private static object DescribeProposal(ChangeProposal p) => new
+    {
+        p.Id, p.OrgId, p.Kind, p.Title, p.Points, p.CreatedAt, p.Status, p.Outcome, url = $"/owner/proposals/{p.Id}"
+    };
+
+    private static object DescribeTask(OrgDeploymentRecord org, DeferredRoleTaskRecord t) => new
+    {
+        org.OrgId, org.OrgName, draft = org.ToolMode != OrgDeploymentRecord.LiveMode, t.TaskId, t.RoleName, t.TaskName, t.Schema, t.ContextArgs,
+        t.ActorName, t.ActorKey, t.RequestedAt, t.ExpiresAt, t.CorrelationId,
+        url = $"/owner/tasks/{Uri.EscapeDataString(org.OrgId)}/{Uri.EscapeDataString(t.TaskId)}"
+    };
+
+    // ---------------------------------------------------------------- helpers
+
+    /// <summary>A link the user can click from a chat app: it signs their browser in for reading, then opens the page.</summary>
+    public string Link(string next)
+    {
+        var expires = DateTimeOffset.UtcNow.Add(TicketLifetime).ToUnixTimeSeconds();
+        return $"{_profile.Origin}/owner/open?ticket={expires}.{TicketMac(expires)}&next={Uri.EscapeDataString(next)}";
+    }
+
+    private string TicketMac(long expires) => Convert.ToHexStringLower(
+        HMACSHA256.HashData(Encoding.UTF8.GetBytes(_profile.AgentToken), Encoding.UTF8.GetBytes($"aorg-ticket|{expires}")));
+
+    private bool TicketValid(string ticket)
+        => ticket.Split('.') is [var exp, var mac] && long.TryParse(exp, out var expires)
+            && expires >= DateTimeOffset.UtcNow.ToUnixTimeSeconds() && FixedTimeEquals(mac, TicketMac(expires));
+
+    private bool SetupCodeValid(JsonObject obj)
+        => _setupCode is { } expected && obj["code"]?.GetValue<string>() is { } code && FixedTimeEquals(code, expected);
+
+    private static IResult SetupExpired()
+        => Results.Json(new { ok = false, error = "This setup page expired. Open an approval again to restart setup." }, statusCode: 403);
+
+    private static IResult Asset(HttpContext ctx, string name, string contentType)
+    {
+        ctx.Response.Headers.ContentSecurityPolicy =
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+        ctx.Response.Headers.XContentTypeOptions = "nosniff";
+        ctx.Response.Headers["Referrer-Policy"] = "no-referrer";
+        ctx.Response.Headers.CacheControl = "no-store";
+        return Results.Stream(typeof(OwnerGate).Assembly.GetManifestResourceStream($"Desktop.{name}")!, $"{contentType}; charset=utf-8");
+    }
+
+    private void Audit(object entry)
+    {
+        lock (_auditGate)
+            File.AppendAllText(Path.Combine(_profile.OwnerDirectory, "audit.jsonl"), JsonSerializer.Serialize(entry, Json) + "\n");
+    }
+
+    private static async Task<JsonObject> ReadObjectAsync(HttpContext ctx, CancellationToken ct)
+    {
+        try { return await JsonNode.ParseAsync(ctx.Request.Body, cancellationToken: ct) as JsonObject ?? []; }
+        catch (JsonException) { return []; }
+    }
+
+    private static JsonObject ParseObject(string body)
+        => ServerJsonHelpers.TryParseJsonObject(body, out var obj, out var error) ? obj! : throw new ArgumentException(error);
+
+    private static Task Refuse(HttpContext ctx, int status, string code, string error)
+        => Results.Json(new { ok = false, code, error }, statusCode: status).ExecuteAsync(ctx);
+
+    private static string Sha256(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+
+    private static bool FixedTimeEquals(string a, string b)
+        => CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(a), Encoding.UTF8.GetBytes(b));
+}

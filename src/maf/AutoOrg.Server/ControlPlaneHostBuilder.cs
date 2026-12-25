@@ -164,10 +164,15 @@ public static class ControlPlaneHostBuilder
             throw new ArgumentException($"API mode supports --cluster none|rendezvous (got '{options.ClusterMode}').");
 
         // Optional base server bindings (for [server] admin_api_key, oidc_*, jwt_*, ingress_hmac_secret, [actors])
-        OrgBindingsConfig? baseBindings = !string.IsNullOrWhiteSpace(options.BindingsPath)
-            ? OrgBindingsLoader.LoadFile(options.BindingsPath)
-            : null;
-        string? baseBindingsDir = !string.IsNullOrWhiteSpace(options.BindingsPath)
+        var desktop = options.Desktop;
+        OrgBindingsConfig? baseBindings = desktop is not null
+            ? desktop.HostBindings
+            : !string.IsNullOrWhiteSpace(options.BindingsPath)
+                ? OrgBindingsLoader.LoadFile(options.BindingsPath)
+                : null;
+        string? baseBindingsDir = desktop is not null
+            ? desktop.DataDirectory
+            : !string.IsNullOrWhiteSpace(options.BindingsPath)
             ? Path.GetDirectoryName(Path.GetFullPath(options.BindingsPath))
             : Directory.GetCurrentDirectory();
         if (baseBindings?.McpServer is not null)
@@ -198,6 +203,8 @@ public static class ControlPlaneHostBuilder
         builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(5));
         var app = builder.Build();
         serverSecurity.ConfigureMiddleware(app, options);
+        var gate = desktop is null ? null : new OwnerGate(desktop, registry, app);
+        gate?.UseMiddleware();
         app.Use(async (ctx, next) =>
         {
             try { await next(); }
@@ -313,8 +320,8 @@ public static class ControlPlaneHostBuilder
         {
             var policy = options.EffectiveProofPolicy;
             var bundle = OrgBundle.FromManifestJson(rec.BundleJson, policy, proofTrust);
-            var parsedBindings = baseBindings;
-            if (!string.IsNullOrWhiteSpace(rec.BindingsToml))
+            var parsedBindings = desktop?.EffectiveBindings(rec, bundle.Spec) ?? baseBindings;
+            if (desktop is null && !string.IsNullOrWhiteSpace(rec.BindingsToml))
             {
                 parsedBindings = ParseDeployedBindings(rec.BindingsToml);
             }
@@ -326,7 +333,7 @@ public static class ControlPlaneHostBuilder
                 throw new ConservationUnavailable("The configured inbox does not match this conservation deployment.");
 
             var cfg = parsedBindings is not null
-                ? ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir)
+                ? ToFoundryConfig(parsedBindings, bundle.Spec, desktop?.ScopeDirectory(rec) ?? baseBindingsDir)
                 : new OrgRuntimeConfig(
                     ModelTiers: new Dictionary<string, ModelTierBinding>(StringComparer.Ordinal),
                     DecisionTiers: new Dictionary<string, DecisionTierBinding>(StringComparer.Ordinal),
@@ -338,7 +345,7 @@ public static class ControlPlaneHostBuilder
             var tools = DeclarativeToolFactory.CreateFromBindings(cfg).ToList();
             var externs = CompositeExternDispatcher.CreateFromBindings(cfg, bundle.Spec, restrictWasmToBaseDir: true);
             var mockSpecSource = new EngineActiveSpecSource(bundle.Spec);
-            if (options.MockTools)
+            if (rec.IsDraft || (options.MockTools && rec.ToolMode is null))
             {
                 var boundTools = tools.Select(t => t.ToolName).ToHashSet(StringComparer.Ordinal);
                 foreach (var decl in bundle.Spec.Tools)
@@ -370,11 +377,11 @@ public static class ControlPlaneHostBuilder
                 "interactive" => broker,
                 "webhook" when !string.IsNullOrWhiteSpace(srvCfg?.RoleTaskWebhookUrl) && verifier is not null =>
                     whBroker = new WebhookRoleTaskBroker(verifier, srvCfg.RoleTaskWebhookUrl, timeout: TimeSpan.FromMinutes(10), roles: bundle.Spec.Roles, spec: bundle.Spec),
-                _ => deferredInbox = DeferredRoleTaskInbox.Create(cfg, rec.OrgId, DeferredRoleTaskInbox.IdKeyFrom(srvCfg), roles: bundle.Spec.Roles)
+                _ => deferredInbox = DeferredRoleTaskInbox.Create(cfg, desktop?.StateScope(rec) ?? rec.OrgId, DeferredRoleTaskInbox.IdKeyFrom(srvCfg), roles: bundle.Spec.Roles)
             };
 
             // The registry pins a conservation deployment to this program and actor store.
-            var proofScope = rec.RequiresFreshState ? rec.InboxScope : null;
+            var proofScope = desktop?.StateScope(rec) ?? (rec.RequiresFreshState ? rec.InboxScope : null);
             var baseActorStore = ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
             var nsActorStore = new NamespacedActorStateStore(proofScope ?? rec.OrgId, baseActorStore);
             var baseReminderStore = ReminderStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
@@ -382,6 +389,7 @@ public static class ControlPlaneHostBuilder
 
             var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore, proofTrust: proofTrust);
             engine.FileScope = rec.OrgId;
+            var journal = desktop?.OpenJournal(rec, engine);
             if (deferredInbox is not null)
             {
                 deferredInbox.OnTimeoutAsync = (ev, ct) => engine.RecordRoleTaskSlaTimeoutAsync(
@@ -399,8 +407,9 @@ public static class ControlPlaneHostBuilder
             IngressInbox? inbox = null;
             if (inboxEnabled && InboxStoreFactory.IsEnabled(ingressBinding, cfg.ActorBinding))
             {
-                var shared = SharedInboxStore(cfg.ActorBinding, cfg.BaseDirectory);
-                inbox = new IngressInbox(engine, new NamespacedInboxStore(rec.OrgId, shared, rec.InboxScope, rec.RequiresFreshState), ingressBinding,
+                // Desktop orgs have their own base directory but share one actor directory, which must keep a single inbox writer.
+                var shared = SharedInboxStore(cfg.ActorBinding, desktop is null ? cfg.BaseDirectory : baseBindingsDir);
+                inbox = new IngressInbox(engine, new NamespacedInboxStore(rec.OrgId, shared, desktop?.StateScope(rec) ?? rec.InboxScope, rec.RequiresFreshState), ingressBinding,
                     scope: rec.OrgId, podId: options.PodIp);
             }
             if (router is not null)
@@ -447,6 +456,7 @@ public static class ControlPlaneHostBuilder
             foreach (var t in tools) if (t is IDisposable d) m.Disposables.Add(d);
             if (externs is IDisposable ed) m.Disposables.Add(ed);
             if (whBroker is not null) m.Disposables.Add(whBroker);
+            if (journal is not null) m.Disposables.Add(journal);
             if (baseReminderStore is IDisposable dispBaseRem) m.Disposables.Add(dispBaseRem);
             if (srvCfg is not null && !string.IsNullOrWhiteSpace(srvCfg.EgressWebhookUrl))
                 m.Disposables.Add(new WebhookEgressDispatcher(engine, srvCfg.EgressWebhookUrl, srvCfg.EgressHmacSecret));
@@ -529,7 +539,7 @@ public static class ControlPlaneHostBuilder
                 throw new ConservationUnavailable();
             if (inbox is not null) return await inbox.DeleteScopeAsync().ConfigureAwait(false);
             var store = SharedInboxStore(binding, baseBindingsDir, useOverride);
-            return await new NamespacedInboxStore(record.OrgId, store, record.InboxScope, retireOnDelete: true)
+            return await new NamespacedInboxStore(record.OrgId, store, desktop?.StateScope(record) ?? record.InboxScope, retireOnDelete: true)
                 .DeleteScopeAsync(record.OrgId).ConfigureAwait(false);
         }
 
@@ -567,7 +577,7 @@ public static class ControlPlaneHostBuilder
             var m = await BuildMountedOrgAsync(record, startCt).ConfigureAwait(false);
             try
             {
-                if (previous?.DeferredInbox is { } oldInbox && m.DeferredInbox is { } inbox)
+                if (previous?.DeferredInbox is { } oldInbox && previous.Record.ToolMode == record.ToolMode && m.DeferredInbox is { } inbox)
                     await inbox.ApplyChangesFromAsync(oldInbox, startCt).ConfigureAwait(false);
                 await m.Engine.RecoverPendingOutboxesAsync(startCt, isolateFailures: true).ConfigureAwait(false);
                 m.Inbox?.Start();
@@ -623,6 +633,7 @@ public static class ControlPlaneHostBuilder
                         ? UpgradePolicy.DrainInFlight
                         : UpgradePolicy.MigrateInPlace;
                     if (string.Equals(existing.Record.BindingsToml ?? "", rec.BindingsToml ?? "", StringComparison.Ordinal)
+                        && existing.Record.ToolMode == rec.ToolMode
                         && nextBundle.CanHotSwapFrom(existing.Engine.ActiveBundle, policy, proofTrust, out _))
                     {
                         await existing.Engine.UpgradeBundleAsync(nextBundle, upgPolicy, syncCt).ConfigureAwait(false);
@@ -809,7 +820,7 @@ public static class ControlPlaneHostBuilder
                 orgs = orgs.Select(o => new
                 {
                     o.OrgId, o.Generation, o.Status, o.OrgName, o.OrgVersion,
-                    o.ContractSha256, o.LawSha256, o.UpdatedAt
+                    o.ContractSha256, o.LawSha256, o.UpdatedAt, o.ToolMode
                 })
             });
         });
@@ -830,7 +841,7 @@ public static class ControlPlaneHostBuilder
             return Results.Json(new
             {
                 rec.OrgId, rec.Generation, rec.Status, rec.OrgName, rec.OrgVersion,
-                rec.ContractSha256, rec.LawSha256, rec.UpdatedAt, deleteRevision = DeleteRevision(rec), history
+                rec.ContractSha256, rec.LawSha256, rec.UpdatedAt, rec.ToolMode, deleteRevision = DeleteRevision(rec), history
             });
         });
 
@@ -852,7 +863,7 @@ public static class ControlPlaneHostBuilder
                 var parsedBindings = baseBindings;
                 if (!string.IsNullOrWhiteSpace(bindingsToml))
                 {
-                    parsedBindings = ParseDeployedBindings(bindingsToml);
+                    parsedBindings = desktop?.ParseDeployedBindings(bindingsToml) ?? ParseDeployedBindings(bindingsToml);
                     ValidateApiModeBindings(parsedBindings, baseBindingsDir);
                     FoundryModelDriver.ValidateAuthentication(ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir));
                 }
@@ -872,6 +883,7 @@ public static class ControlPlaneHostBuilder
                     BindingsToml: bindingsToml,
                     UpdatedAt: DateTimeOffset.UtcNow)
                 {
+                    ToolMode = gate?.ToolModeFor(ctx),
                     ConservationStoreId = DeploymentStoreId(bundle, parsedBindings?.Actors, bindingsToml, previous)
                 };
                 if (candidate.RequiresFreshState && previous is not { ConservationInboxLocator: null })
@@ -960,7 +972,7 @@ public static class ControlPlaneHostBuilder
                 var parsedBindings = baseBindings;
                 if (!string.IsNullOrWhiteSpace(bindingsToml))
                 {
-                    parsedBindings = ParseDeployedBindings(bindingsToml);
+                    parsedBindings = desktop?.ParseDeployedBindings(bindingsToml) ?? ParseDeployedBindings(bindingsToml);
                     ValidateApiModeBindings(parsedBindings, baseBindingsDir);
                     FoundryModelDriver.ValidateAuthentication(ToFoundryConfig(parsedBindings, nextBundle.Spec, baseBindingsDir));
                 }
@@ -1020,6 +1032,10 @@ public static class ControlPlaneHostBuilder
             await EnsureOrgUpToDateAsync(orgId, reqCt);
             return Results.Json(new { ok = true, saved.OrgId, saved.Generation, saved.Status });
         });
+
+        gate?.MapEndpoints(async (orgId, token) => await EnsureOrgUpToDateAsync(orgId, token) is { } m
+            ? new DesktopOrg(m.Record, m.Engine, m.DeferredInbox, m.Inbox)
+            : null);
 
         app.MapDelete("/v1/orgs/{orgId}", async (string orgId, HttpContext ctx, CancellationToken reqCt) =>
         {
@@ -1832,7 +1848,7 @@ public static class ControlPlaneHostBuilder
         return built;
     }
 
-    private static (OrgBundle Bundle, string RawAorg) ParseBundleFromRequest(JsonObject obj, ProofPolicy serverMinPolicy, ProofTrustOptions proofTrust)
+    internal static (OrgBundle Bundle, string RawAorg) ParseBundleFromRequest(JsonObject obj, ProofPolicy serverMinPolicy, ProofTrustOptions proofTrust)
     {
         var policyRaw = obj["proofPolicy"]?.GetValue<string>();
         var requested = policyRaw?.ToLowerInvariant() switch

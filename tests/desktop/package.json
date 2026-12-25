@@ -1,0 +1,13 @@
+{
+  "name": "aorg-desktop-acceptance",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test --test-concurrency=1 *.test.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.6.0",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "playwright": "1.66.1"
+  }
+}

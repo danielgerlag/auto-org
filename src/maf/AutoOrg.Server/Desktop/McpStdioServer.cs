@@ -1,0 +1,108 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Logging;
+using ModelContextProtocol.Protocol;
+using ModelContextProtocol.Server;
+
+namespace AutoOrg.Server;
+
+/// <summary>
+/// `aorg-server mcp`: the MCP server an AI app launches. It holds no organizations; it starts or finds the desktop host and
+/// calls it, so closing the app never stops an organization. stdout carries only the protocol.
+/// </summary>
+internal static class McpStdioServer
+{
+    public const string UiExtension = "io.modelcontextprotocol/ui";
+    public const string AppMimeType = "text/html;profile=mcp-app";
+
+    private const string Instructions = """
+        aorg builds and runs small organizations on this computer: people, AI agents and rules that keep working after this chat closes.
+        To build one: call get_authoring_guide, write the source, call verify_org until it passes, then create_org.
+        A new organization is a draft: it runs for real but every outside tool is simulated. Show it with show_org and try it with send_work.
+        Only the user can answer approvals, connect real tools (go live) or change a live organization. When a result has a
+        consentUrl or approvalsUrl, give the user that link and wait. Never try to approve on their behalf.
+        """;
+
+    public static async Task<int> RunAsync(string home)
+    {
+        var stdout = Console.OpenStandardOutput();
+        // Anything else in this process that prints would corrupt the protocol.
+        Console.SetOut(Console.Error);
+        using var stop = new CancellationTokenSource();
+        Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
+
+        var app = MapApp.Load();
+        var options = CreateOptions(new DesktopTools(home), app);
+        using var log = LoggerFactory.Create(b => b.AddSimpleConsole(c => c.SingleLine = true).AddFilter(_ => false));
+        await using var transport = new StreamServerTransport(Console.OpenStandardInput(), stdout, options.ServerInfo!.Name, log);
+        await using var server = McpServer.Create(transport, options, log);
+        try { await server.RunAsync(stop.Token); }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        return 0;
+    }
+
+    internal static McpServerOptions CreateOptions(DesktopTools tools, MapApp? app)
+    {
+        var options = new McpServerOptions
+        {
+            ServerInfo = new Implementation { Name = "aorg", Title = "aorg organizations", Version = AutoOrgServerOptions.ServerVersion },
+            ServerInstructions = Instructions,
+            ToolCollection = [],
+            ResourceCollection = [],
+            Capabilities = new ServerCapabilities { Tools = new(), Resources = new() }
+        };
+#pragma warning disable MCPEXP001 // Extension negotiation is the published way to announce MCP Apps.
+        if (app is not null) options.Capabilities.Extensions = new Dictionary<string, object> { [UiExtension] = new JsonObject() };
+#pragma warning restore MCPEXP001
+        foreach (var tool in tools.Create(app?.Uri)) options.ToolCollection.Add(tool);
+        if (app is not null)
+        {
+            var html = app.Html;
+            options.ResourceCollection.Add(McpServerResource.Create(
+                () => new ReadResourceResult
+                {
+                    Contents = [new TextResourceContents { Uri = app.Uri, MimeType = AppMimeType, Text = html, Meta = MapApp.ResourceMeta() }]
+                },
+                new McpServerResourceCreateOptions
+                {
+                    UriTemplate = app.Uri, Name = "aorg-map", Title = "Organization map", MimeType = AppMimeType, Meta = MapApp.ResourceMeta()
+                }));
+        }
+        return options;
+    }
+}
+
+/// <summary>The live map as an MCP App: one self-contained page whose address changes with its content.</summary>
+internal sealed record MapApp(string Uri, string Html)
+{
+    public static MapApp? Load()
+    {
+        using var stream = typeof(MapApp).Assembly.GetManifestResourceStream("Desktop.map-app.html");
+        if (stream is null) return null;
+        using var reader = new StreamReader(stream);
+        var html = reader.ReadToEnd();
+        var digest = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(html)))[..16];
+        return new MapApp($"ui://aorg/map-{digest}.html", html);
+    }
+
+    /// <summary>No origins are allowed: everything the page shows arrives through tool calls.</summary>
+    public static JsonObject ResourceMeta() => new() { ["ui"] = new JsonObject { ["csp"] = new JsonObject(), ["prefersBorder"] = false } };
+
+    public static JsonObject ToolMeta(string uri) => new()
+    {
+        ["ui"] = new JsonObject { ["resourceUri"] = uri },
+        ["com.google.antigravity/ui"] = new JsonObject
+        {
+            ["entrypoints"] = new JsonArray(
+                new JsonObject { ["type"] = "aux_pane", ["title"] = "Organizations" },
+                new JsonObject { ["type"] = "global", ["title"] = "Organizations" })
+        }
+    };
+
+    public static JsonObject AppOnlyToolMeta(string uri) => new()
+    {
+        ["ui"] = new JsonObject { ["resourceUri"] = uri, ["visibility"] = new JsonArray("app") }
+    };
+}

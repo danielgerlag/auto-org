@@ -176,6 +176,36 @@ internal sealed class McpGateway
         return true;
     }
 
+    /// <summary>Exposes every checked `input` route of <paramref name="spec"/>, for a host that has no hand-written tool list.</summary>
+    public static McpServerBindingEntry ForVerifiedInputs(OrgSpec spec, double waitSeconds = 0)
+    {
+        var tools = new Dictionary<string, McpServerToolEntry>(StringComparer.Ordinal);
+        foreach (var route in spec.Verifications.SelectMany(v => v.ExternalEmits))
+        {
+            var name = RouteName(route.ExternalName, route.MsgType, route.TargetActor);
+            var entry = new McpServerToolEntry(route.TargetActor, route.MsgType, route.ExternalName);
+            if (TryResolve(spec, name, entry, out _, out _)) tools[name] = entry;
+        }
+        return new McpServerBindingEntry(WaitSeconds: waitSeconds, Tools: tools);
+    }
+
+    public static string RouteName(string sender, string message, string target) => $"{sender}: {message} -> {target}";
+
+    /// <summary>The routes of <see cref="ForVerifiedInputs"/> with the JSON Schema of each message.</summary>
+    public static IReadOnlyList<(McpServerToolEntry Route, JsonObject Schema)> VerifiedInputs(OrgSpec spec)
+        => ForVerifiedInputs(spec).ToolMap
+            .Select(t => TryResolve(spec, t.Key, t.Value, out var tool, out _) ? (t.Value, Schema: tool!.InputSchema) : (t.Value, Schema: null!))
+            .Where(t => t.Schema is not null).ToList();
+
+    /// <summary>Runs one exposed route for a host that speaks its own protocol to the caller. Null when the caller is gone.</summary>
+    public async Task<JsonObject?> InvokeAsync(string name, JsonObject arguments, string principal, CancellationToken ct)
+        => CurrentTools().FirstOrDefault(t => t.Name == name) is { } tool
+            ? await CallAsync(tool, arguments, principal, headerKey: null, ct).ConfigureAwait(false)
+            : ToolError("unknown_route", $"'{name}' is not a checked input of this organization.");
+
+    public Task<JsonObject> FollowAsync(string receiptId, double waitSeconds, string principal, CancellationToken ct)
+        => StatusAsync(new JsonObject { ["receipt_id"] = receiptId, ["wait_sec"] = waitSeconds }, principal, ct);
+
     private IReadOnlyList<ResolvedTool> CurrentTools()
     {
         var spec = _spec();

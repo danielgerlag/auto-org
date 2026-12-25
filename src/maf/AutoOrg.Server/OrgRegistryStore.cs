@@ -54,6 +54,13 @@ public sealed record OrgDeploymentRecord(
     public string? ConservationStoreId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ConservationInboxLocator { get; init; }
+    public const string DraftMode = "draft";
+    public const string LiveMode = "live";
+    /// <summary>Whether tools reach the outside world: `draft` (all simulated), `live`, or null when the host decides (`--mock-tools`).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ToolMode { get; init; }
+    [JsonIgnore]
+    public bool IsDraft => ToolMode == DraftMode;
     [JsonIgnore]
     public bool RequiresFreshState => ConservationStoreId is not null;
 
@@ -223,7 +230,8 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         {
             ct.ThrowIfCancellationRequested();
             try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-            catch (IOException ex) when (retry < 100 && (ex.HResult & 0xffff) is 32 or 11)
+            // Sharing violations: Windows, Linux, macOS.
+            catch (IOException ex) when (retry < 100 && (ex.HResult & 0xffff) is 32 or 11 or 35)
             {
                 await Task.Delay(20, ct).ConfigureAwait(false);
             }
@@ -367,6 +375,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
                 incarnation TEXT NULL,
                 conservation_store_id TEXT NULL,
                 conservation_inbox_locator TEXT NULL,
+                tool_mode TEXT NULL,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
             CREATE TABLE IF NOT EXISTS autoorg_org_history (
@@ -379,6 +388,12 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
                 action TEXT NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
+            DO $$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_attribute
+                               WHERE attrelid = 'autoorg_orgs'::regclass AND attname = 'tool_mode' AND NOT attisdropped) THEN
+                    ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS tool_mode TEXT NULL;
+                END IF;
+            END $$;
             """;
         cmd.ExecuteNonQuery();
     }
@@ -388,7 +403,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         var list = new List<OrgDeploymentRecord>();
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator FROM autoorg_orgs ORDER BY org_id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator, tool_mode FROM autoorg_orgs ORDER BY org_id",
             conn);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
@@ -400,7 +415,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator FROM autoorg_orgs WHERE org_id = @id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator, tool_mode FROM autoorg_orgs WHERE org_id = @id",
             conn);
         cmd.Parameters.AddWithValue("id", orgId);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -431,8 +446,8 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         string? incarnation;
         // Decide against the row being replaced, not a preflight read that can race another deployment.
         await using (var cmd = new NpgsqlCommand("""
-            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator, updated_at)
-            SELECT @id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, @inc, @store, @inbox, NOW()
+            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator, tool_mode, updated_at)
+            SELECT @id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, @inc, @store, @inbox, @tmode, NOW()
             WHERE @deploy OR EXISTS (SELECT 1 FROM autoorg_orgs WHERE org_id = @id AND generation = @generation FOR UPDATE)
             ON CONFLICT (org_id) DO UPDATE SET
                 generation = autoorg_orgs.generation + 1,
@@ -445,6 +460,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
                 raw_aorg_source = EXCLUDED.raw_aorg_source,
                 bindings_toml = EXCLUDED.bindings_toml,
                 upgrade_policy = EXCLUDED.upgrade_policy,
+                tool_mode = EXCLUDED.tool_mode,
                 updated_at = NOW()
             WHERE (autoorg_orgs.conservation_store_id IS NULL AND EXCLUDED.conservation_store_id IS NULL)
                OR (autoorg_orgs.conservation_store_id = EXCLUDED.conservation_store_id
@@ -467,6 +483,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
             cmd.Parameters.AddWithValue("inc", OrgDeploymentRecord.NewIncarnation(record.OrgId));
             cmd.Parameters.AddWithValue("store", (object?)record.ConservationStoreId ?? DBNull.Value);
             cmd.Parameters.AddWithValue("inbox", (object?)record.ConservationInboxLocator ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("tmode", (object?)record.ToolMode ?? DBNull.Value);
             cmd.Parameters.AddWithValue("deploy", action == "deploy");
             cmd.Parameters.AddWithValue("generation", record.Generation);
             cmd.Parameters.AddWithValue("expected_inc", (object?)record.Incarnation ?? DBNull.Value);
@@ -611,7 +628,8 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         Incarnation: r.IsDBNull(12) ? null : r.GetString(12))
         {
             ConservationStoreId = r.IsDBNull(13) ? null : r.GetString(13),
-            ConservationInboxLocator = r.IsDBNull(14) ? null : r.GetString(14)
+            ConservationInboxLocator = r.IsDBNull(14) ? null : r.GetString(14),
+            ToolMode = r.IsDBNull(15) ? null : r.GetString(15)
         };
 
     public void Dispose()
