@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -56,7 +57,7 @@ SAFEGUARDS = [
     ("secrets are redacted", DESKTOP + "SecretRedactor.cs",
      "foreach (var form in Current().Forms)", "foreach (var form in Array.Empty<string>())", "P2-09"),
     ("the owner reads the consent page unmasked", DESKTOP + "SecretRedactor.cs",
-     'path.StartsWithSegments("/owner") ||', "", "even when the AI app"),
+     'path.StartsWithSegments("/owner") ||', "", "the consent page shows what is approved"),
 ]
 
 
@@ -65,6 +66,7 @@ def main() -> int:
     parser.add_argument("--only", help="run safeguards whose name contains this text")
     args = parser.parse_args()
     survivors = []
+    tests = sorted(p.name for p in (ROOT / "tests/desktop").glob("*.test.mjs"))
     with tempfile.TemporaryDirectory(prefix="aorg-safeguards-") as scratch:
         tree = Path(scratch).resolve() / "repo"  # macOS temp paths are symlinks, which breaks NuGet restore
         tracked = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "src/core", "src/maf", "src/mission-control",
@@ -96,8 +98,12 @@ def main() -> int:
                     print(f"NO BUILD  {safeguard}\n{build.stdout[:400]}")
                     survivors.append(safeguard)
                     continue
-                run = subprocess.run(["node", "--test", "--test-timeout=60000", f"--test-name-pattern=^{test}\\b", "phase1.test.mjs", "hardening.test.mjs"],
+                run = subprocess.run(["node", "--test", "--test-force-exit", "--test-timeout=60000", f"--test-name-pattern={test}\\b", *tests],
                                      cwd=ROOT / "tests/desktop", env={**os.environ, "AORG_SERVER": str(exe)}, capture_output=True, text=True)
+                if not re.search(r"^\S+ tests [1-9]", run.stdout, re.M):
+                    print(f"NO TEST   {safeguard}: nothing is named {test!r}")
+                    survivors.append(safeguard)
+                    continue
                 caught = run.returncode != 0 and "✖" in run.stdout
                 print(f"{'caught' if caught else 'SURVIVED':<9} {safeguard} ({test})", flush=True)
                 if not caught:
