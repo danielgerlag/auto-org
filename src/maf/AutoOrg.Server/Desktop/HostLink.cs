@@ -13,5 +13,10 @@ internal sealed class DesktopLink(string home) : IHostLink
 {
     public bool IsLocal => true;
 
-    public async Task<HttpClient> ConnectAsync(CancellationToken ct) => DesktopHost.CreateClient(await DesktopHost.EnsureAsync(home, ct).ConfigureAwait(false));
+    public async Task<HttpClient> ConnectAsync(CancellationToken ct)
+    {
+        try { return DesktopHost.CreateClient(await DesktopHost.EnsureAsync(home, ct).ConfigureAwait(false)); }
+        // The SDK passes on the message of this kind only.
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or UnauthorizedAccessException) { throw new ModelContextProtocol.McpException(ex.Message, ex); }
+    }
 }

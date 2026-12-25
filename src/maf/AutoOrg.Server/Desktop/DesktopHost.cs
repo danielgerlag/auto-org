@@ -176,10 +176,29 @@ internal static class DesktopHost
         while (deadline.Elapsed < StartTimeout)
         {
             var (command, arguments) = HostCommand();
+            var said = File.Exists(LogPath(home)) ? new FileInfo(LogPath(home)).Length : 0;
             StartDetached(command, arguments, home);
-            if (await WaitForHostAsync(home, TimeSpan.FromSeconds(10), ct).ConfigureAwait(false) is { } started) return started;
+            for (var waited = Stopwatch.StartNew(); waited.Elapsed < TimeSpan.FromSeconds(10);)
+            {
+                if (await WaitForHostAsync(home, TimeSpan.FromMilliseconds(300), ct).ConfigureAwait(false) is { } started) return started;
+                if (ErrorSince(LogPath(home), said) is { } reason) throw new InvalidOperationException($"The aorg host can't start: {reason}");
+            }
         }
         throw new InvalidOperationException($"The aorg host did not start. See {LogPath(home)}.");
+    }
+
+    /// <summary>What a host that gave up wrote last.</summary>
+    private static string? ErrorSince(string log, long position)
+    {
+        try
+        {
+            using var stream = new FileStream(log, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            // A log that got too long was started over.
+            stream.Position = stream.Length < position ? 0 : position;
+            using var reader = new StreamReader(stream);
+            return reader.ReadToEnd().Split('\n').LastOrDefault(line => line.StartsWith("error: ", StringComparison.Ordinal))?["error: ".Length..].Trim();
+        }
+        catch (IOException) { return null; }
     }
 
     internal static async Task<DesktopEndpoint?> WaitForHostAsync(string home, TimeSpan limit, CancellationToken ct)

@@ -130,6 +130,9 @@ test('a damaged file stops only what it belongs to', async () => {
   await on.kill();
   writeFileSync(join(on.home, 'owner', 'spend.json'), '');
   assert.throws(() => on.run('--profile', 'desktop'), error => /spend\.json is damaged/.test(error.stderr));
+  const told = Date.now();
+  assert.match((await ai.call('list_orgs', {}, { fails: true })).text, /can't start: .*spend\.json is damaged/);
+  assert.ok(Date.now() - told < 8000, 'the AI app hears why, soon');
 });
 
 test('names can’t end in a line break', async () => {

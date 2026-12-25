@@ -129,13 +129,13 @@ describe('phase 3: shared', { skip }, () => {
     models.hold = 600_000;
     for (let i = 0; i < 6; i++) void start(`letters${i}`, 'R1').catch(() => {});
     void clients.ana.call('send_work', { org_id: 'mail', message: 'Start', payload: { ticket: 'A1' }, wait_sec: 0 }, { fails: null }).catch(() => {});
-    await until('their calls', () => models.running >= 4);
-    const hers = [...models.keys].at(-1), before = models.calls.filter(call => call.key === hers).length;
-    assert.ok(before > 0, 'her call was running');
+    const hers = [...models.keys].at(-1), count = () => models.calls.filter(call => call.key === hers).length;
+    await until('their calls', () => models.running >= 4 && count() > 0);
+    const before = count();
     await on.kill(0);
     on.pinned = 1;
     // The claim of the replica that died lasts 30 seconds.
-    await until('her work to go on', () => models.calls.filter(call => call.key === hers).length > before, 75_000);
+    await until('her work to go on', () => count() > before, 75_000);
   });
 
   test('a secret that looks like the format of the history doesn’t break it', async () => {
