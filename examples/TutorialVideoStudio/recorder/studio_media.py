@@ -487,6 +487,16 @@ def compute_assets_hash(work_dir: Path) -> str:
     return h.hexdigest()[:12]
 
 
+def compute_script_hash(work_dir: Path) -> str:
+    script_path = work_dir / "script.json"
+    if not script_path.exists():
+        raise FileNotFoundError(f"Script not found: {script_path}")
+    h = hashlib.sha256()
+    h.update(b"script.json")
+    h.update(script_path.read_bytes())
+    return h.hexdigest()[:12]
+
+
 def assemble_final_mp4(work_dir: Path, out_mp4: Path) -> dict:
     clips_dir = work_dir / "clips"
     clips = sorted(clips_dir.glob("scene_*.mp4"), key=_scene_sort_key)
@@ -559,6 +569,9 @@ def main() -> None:
     p_ha = sub.add_parser("compute-hash")
     p_ha.add_argument("--work-dir", required=True)
 
+    p_sh = sub.add_parser("compute-script-hash")
+    p_sh.add_argument("--work-dir", required=True)
+
     p_as = sub.add_parser("assemble-final")
     p_as.add_argument("--work-dir", required=True)
     p_as.add_argument("--out-mp4", required=True)
@@ -604,6 +617,8 @@ def main() -> None:
         res = inspect_clips(wdir)
     elif args.cmd == "compute-hash":
         res = {"assets_hash": compute_assets_hash(wdir)}
+    elif args.cmd == "compute-script-hash":
+        res = {"script_hash": compute_script_hash(wdir)}
     elif args.cmd == "assemble-final":
         res = assemble_final_mp4(wdir, Path(args.out_mp4))
     else:

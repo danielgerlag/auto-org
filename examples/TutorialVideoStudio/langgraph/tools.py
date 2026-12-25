@@ -56,9 +56,13 @@ def build_video_studio_tools(
             return p.read_text(encoding="utf-8") if p.exists() else ""
         if op == "write_script":
             txt = str(args["json_content"])
+            script = json.loads(txt)
+            if not isinstance(script, list):
+                raise ValueError("script JSON must be an array")
             (wdir / "script.json").write_text(txt, encoding="utf-8")
+            script_hash = studio_media.compute_script_hash(wdir)
             emit(cid, f"Saved script draft ({len(txt)} chars)", "script")
-            return f"Saved script ({len(txt)} chars)"
+            return json.dumps({"saved_chars": len(txt), "script_hash": script_hash})
         if op == "read_script":
             p = wdir / "script.json"
             return p.read_text(encoding="utf-8") if p.exists() else "[]"

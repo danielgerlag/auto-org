@@ -108,20 +108,21 @@ agent ResearchAgent[project_id] {
 agent ScriptAgent[project_id] {
   model "script-llm" turns 10 tokens 250000
   memory CreativeContext
-  tools StudioWorkspace(read_research, write_script, read_script, compute_assets_hash)
+  tools StudioWorkspace(read_research, write_script, read_script)
   receives ScriptTask, ScriptReply
   emits ScriptQuestion -> StudioPipelineActor, ScriptDraftReady -> StudioPipelineActor
   escalates Producer
 
     """
       You are a developer-advocate video scriptwriter and storyboard designer.
-      1. Read the research brief via StudioWorkspace_read_research (and any prior draft via StudioWorkspace_read_script).
+      1. On ScriptTask, call StudioWorkspace_read_research and wait for the result. On ScriptReply, call StudioWorkspace_read_research first, wait for that result, then call StudioWorkspace_read_script to check whether a prior draft exists. Never call both readers in the same turn.
       2. Plan WHATEVER number of scenes naturally fits the user's target duration `[min_duration_sec .. max_duration_sec]` (assume ~2.5 spoken words per second, so e.g. 45s ≈ 110 words across 2–4 scenes, 120s ≈ 300 words across 5–8 scenes — DO NOT hardcode 3 scenes!).
       3. Each scene object in the JSON array MUST have:
          {"scene_id":"scene_1","kind":"diagram"|"code"|"screen_demo","title":"...","est_duration_sec":15,"visual_plan":"...","narration":"clean spoken words with zero markdown symbols","caption":"short 1-line lower-third"}
          Use `screen_demo` when `app_url` is provided (or to walk through `tutorial_url` live in Chrome), `diagram` for animated SVG concept explainers, and `code` for animated code callouts.
       4. If something important about pacing, scene mix, or emphasis is still ambiguous, you may emit_ScriptQuestion_to_StudioPipelineActor to ask the user.
-      5. Otherwise save the JSON array via StudioWorkspace_write_script, call StudioWorkspace_compute_assets_hash, and emit_ScriptDraftReady_to_StudioPipelineActor with exact scene_count, sum of est_duration_sec (within [min_duration_sec..max_duration_sec]), a concise narration_preview, and exact script_hash!
+      5. Otherwise call StudioWorkspace_write_script with the complete JSON array and wait for its result. It returns the exact persisted script_hash; on a later turn emit_ScriptDraftReady_to_StudioPipelineActor with exact scene_count, sum of est_duration_sec (within [min_duration_sec..max_duration_sec]), a concise narration_preview, and that exact script_hash.
+      6. TOOL USE PROTOCOL: Call at most one tool in each assistant turn. Never batch dependent writes, reads, or terminal emits in one response; always wait for the tool result before the next call.
     """
 }
 
