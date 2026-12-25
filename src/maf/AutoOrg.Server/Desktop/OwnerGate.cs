@@ -275,6 +275,8 @@ internal sealed class OwnerGate
             if (!ctx.Request.Headers.ContainsKey(GrantHeader))
             {
                 var answered = false;
+                // It ends when everything the answer sets off has, which can include slow services.
+                using var place = await OwnerOf(ctx).SlowLocks.EnterAsync(ctx.RequestAborted);
                 await WithOrgLock(orgId, ctx, async () =>
                 {
                     if (await _registry.GetAsync(orgId, ctx.RequestAborted) is not { ToolMode: OrgDeploymentRecord.DraftMode }) return;
@@ -580,12 +582,8 @@ internal sealed class OwnerGate
 
     private void ValidateLive(OrgDeploymentRecord record, OrgSpec spec)
     {
-        var missing = ConsentSummary.Unconnected(spec, ParseOrNull(record.BindingsToml));
-        if (StaticAnalyzer.Analyze(spec).FirstOrDefault(d => d.Code == SpecCheck.AgentHoldsIrreversibleTool) is { } exposed)
-            throw new InvalidOperationException($"{record.OrgName} can't go live: {exposed.Message}");
-        if (missing.Count > 0)
-            throw new InvalidOperationException(
-                $"{record.OrgName} can't go live yet: {string.Join(", ", missing)} {(missing.Count == 1 ? "isn't" : "aren't")} connected to anything. Add a binding for each, then try again.");
+        if (ConsentSummary.NotForLive(spec, ParseOrNull(record.BindingsToml)) is { } refused)
+            throw new InvalidOperationException($"{record.OrgName} can't go live yet: {refused}");
         // Resolves secrets, so a missing one is reported now instead of at the first call.
         _profile.EffectiveBindings(record with { ToolMode = OrgDeploymentRecord.LiveMode }, spec);
         if (_profile.OwnerOf(record.OrgId).Connections.LiveProblem(record, spec) is { } problem)

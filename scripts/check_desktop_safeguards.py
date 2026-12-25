@@ -122,6 +122,14 @@ SAFEGUARDS = [
      "if (!ServerSecurityPolicy.FixedTimeEquals(OrgParcel.Hash(release), move.WithdrawalSha256))", "if (false)", "what arrives is checked"),
     ("a cancelled move is finished after a crash", MOVING + "OutgoingMoves.cs",
      "await KeepAsync(await registry.GetAsync(move.OrgId, ct).ConfigureAwait(false), move, ct).ConfigureAwait(false);", "", "P3-06 the computer dies while cancelling"),
+    ("a decision has one name on every replica", "src/maf/AutoOrg.Server/ControlPlaneHostBuilder.cs",
+     "hosted?.DecisionKey ?? DeferredRoleTaskInbox.IdKeyFrom(srvCfg)", "DeferredRoleTaskInbox.IdKeyFrom(srvCfg)", "a decision that was answered"),
+    ("each person has a share", HOSTED + "TurnShare.cs",
+     "private readonly SemaphoreSlim _free = new(places, places);", "private readonly SemaphoreSlim _free = new(1000, 1000);", "one person’s slow"),
+    ("replies are limited", DESKTOP + "OutboundHttp.cs",
+     "Count(int read) => (_read += read) <= Limited.MaxBytes", "Count(int read) => (_read += read) >= 0", "a service that never stops"),
+    ("what arrives live follows the live rules", "src/maf/AutoOrg.Server/Moving/OrgParcel.cs",
+     "if (parcel.ToolMode == OrgDeploymentRecord.LiveMode && ConsentSummary.NotForLive", "if (false && ConsentSummary.NotForLive", "what arrives is checked"),
 ]
 
 

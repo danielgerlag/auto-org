@@ -12,6 +12,13 @@ internal static class ConsentSummary
             .Concat(spec.ExternFunctions.Select(e => e.Name).Where(n => bindings?.ExternBindings.ContainsKey(n) != true))
             .ToList();
 
+    /// <summary>What no organization may be when its tools act for real, however it got here. Null when nothing is wrong.</summary>
+    public static string? NotForLive(OrgSpec spec, OrgBindingsConfig? bindings)
+        => StaticAnalyzer.Analyze(spec).FirstOrDefault(d => d.Code == SpecCheck.AgentHoldsIrreversibleTool) is { } exposed ? exposed.Message
+            : Unconnected(spec, bindings) is { Count: > 0 } missing
+                ? $"{string.Join(", ", missing)} {(missing.Count == 1 ? "isn't" : "aren't")} connected to anything. Add a binding for each, then try again."
+                : null;
+
     public static List<ProposalPoint> ForGoLive(OrgSpec spec, OrgBindingsConfig bindings, string? bindingsToml)
     {
         var points = new List<ProposalPoint>();

@@ -29,7 +29,7 @@ internal sealed class DesktopConnections
         var testing = profile.Hosted?.Options.IsLocal ?? DesktopFiles.IsCustomHome;
         Secrets = new SecretVault(secrets, owner.Store, Redactor);
         Model = new ModelConnections(owner.Store, Secrets, profile.Origin, profile.Outbound, testing);
-        Tools = new ToolConnections(owner.Store, Secrets, Redactor, profile.Origin, profile.Outbound) { ProgramsAllowed = profile.Hosted is null };
+        Tools = new ToolConnections(owner.Store, Secrets, Redactor, profile.Origin, profile.Outbound) { ProgramsAllowed = profile.Hosted is null, SlowLocks = owner.SlowLocks };
         Spend = new SpendMeter(owner.Store, TimeProvider.System);
         Spend.RequireReadable();
     }

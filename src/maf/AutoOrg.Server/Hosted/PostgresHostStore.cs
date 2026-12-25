@@ -13,6 +13,7 @@ internal sealed class HostedDatabase
     public PostgresConnectionSource Db { get; }
     private readonly PostgresConnectionSource _locks;
     private readonly SecretSealer _sealer;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, SemaphoreSlim> _queues = new(StringComparer.Ordinal);
     /// <summary>Tells apart the history written by each running process.</summary>
     public string Writer { get; } = Guid.NewGuid().ToString("N");
 
@@ -20,7 +21,7 @@ internal sealed class HostedDatabase
     {
         Db = PostgresConnectionSource.ForBinding(settings, "the hosted server");
         // Apart from the main pool: work done while holding one of these locks needs connections and locks of its own.
-        _locks = PostgresConnectionSource.ForBinding(new Dictionary<string, string>(settings) { ["max_pool_size"] = "12", ["max_pool_waiters"] = "500", ["pool_timeout_sec"] = "30" },
+        _locks = PostgresConnectionSource.ForBinding(new Dictionary<string, string>(settings) { ["max_pool_size"] = "16", ["max_pool_waiters"] = "500", ["pool_timeout_sec"] = "30" },
             "the hosted server's locks");
         _sealer = sealer;
         PostgresPersistence.ExecuteSchemaDdl(Db, $"""
@@ -126,6 +127,26 @@ internal sealed class HostedDatabase
                 c => Rows(c, r => r.GetBoolean(1) ? r.GetString(0) : null).FirstOrDefault(), ("o", owner), ("i", id)) is { } found
                 ? database._sealer.Open(found, Purpose(id)) : null;
 
-        public Task<IAsyncDisposable> LockAsync(string name, CancellationToken ct) => PostgresPersistence.LockAsync(database._locks, "host", owner, name, ct);
+        public async Task<IAsyncDisposable> LockAsync(string name, CancellationToken ct)
+        {
+            // Those who wait for the same lock in this process do it here, and only the first of them takes a connection.
+            var queue = database._queues.GetOrAdd($"{owner}\n{name}", _ => new SemaphoreSlim(1, 1));
+            await queue.WaitAsync(ct).ConfigureAwait(false);
+            try { return new Turn(await PostgresPersistence.LockAsync(database._locks, "host", owner, name, ct).ConfigureAwait(false), queue); }
+            catch
+            {
+                queue.Release();
+                throw;
+            }
+        }
+
+        private sealed class Turn(IAsyncDisposable held, SemaphoreSlim queue) : IAsyncDisposable
+        {
+            public async ValueTask DisposeAsync()
+            {
+                try { await held.DisposeAsync().ConfigureAwait(false); }
+                finally { queue.Release(); }
+            }
+        }
     }
 }

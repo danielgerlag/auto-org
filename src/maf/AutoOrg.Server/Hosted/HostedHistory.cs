@@ -29,7 +29,7 @@ internal sealed class HostedHistory(HostedDatabase database)
     {
         var owner = orgId[..HostedServer.KeyLength];
         var journal = new Journal(this, owner, LogPrefix + scope, orgId, engine, redact);
-        journal.Restore(Read("owner = @o AND log = @l ORDER BY id DESC LIMIT @m", ("o", owner), ("l", journal.Log), ("m", RestoreLimit)).OrderBy(r => r.Id).ToList());
+        journal.Restore(Read("owner = @o AND log = @l ORDER BY id DESC LIMIT @m", ("o", owner), ("l", journal.Log), ("m", RestoreLimit)).Where(r => r.Event is not null).OrderBy(r => r.Id).ToList());
         _open[journal.Log] = journal;
         engine.OnSignal += journal.Append;
         return journal;
@@ -37,7 +37,14 @@ internal sealed class HostedHistory(HostedDatabase database)
 
     private List<(long Id, string Log, FlightEvent Event)> Read(string where, params (string, object)[] values)
         => database.Run($"SELECT id, log, line FROM autoorg_host_log WHERE {where}", c => HostedDatabase.Rows(c, r => (Id: r.GetInt64(0), Log: r.GetString(1), Line: r.GetString(2))), values)
-            .Select(r => (r.Id, r.Log, JsonSerializer.Deserialize<FlightEvent>(r.Line, Json)!)).ToList();
+            .Select(r => (r.Id, r.Log, Event: Parse(r.Line)!)).ToList();
+
+    /// <summary>Null for a line nobody can read. It stands for one event of one organization, and must not stop the others.</summary>
+    private static FlightEvent? Parse(string line)
+    {
+        try { return JsonSerializer.Deserialize<FlightEvent>(line, Json); }
+        catch (JsonException) { return null; }
+    }
 
     /// <summary>Puts in what happened before an organization came here, unless it already is.</summary>
     public void Import(string scope, string owner, IReadOnlyList<FlightEvent> events)
@@ -97,7 +104,7 @@ internal sealed class HostedHistory(HostedDatabase database)
                     id > @last AND writer <> @me AND STARTS_WITH(log, @prefix) AND created_at > NOW() - INTERVAL '30 seconds' ORDER BY id LIMIT @m
                     """, ("last", last - 200), ("me", database.Writer), ("prefix", LogPrefix), ("m", ReadAtOnce));
                 if (rows.Count > 0) last = Math.Max(last, rows[^1].Id);
-                foreach (var group in rows.GroupBy(r => r.Log))
+                foreach (var group in rows.Where(r => r.Event is not null).GroupBy(r => r.Log))
                     if (_open.TryGetValue(group.Key, out var journal)) journal.Merge(group.ToList());
             }
             catch (OperationCanceledException) when (stopping.IsCancellationRequested) { return; }
@@ -132,7 +139,7 @@ internal sealed class HostedHistory(HostedDatabase database)
 
         public void Append(RealtimeOrgSignal signal)
         {
-            if (signal.Data is FlightEvent ev) history._writes.Writer.TryWrite((owner, log, redact(JsonSerializer.Serialize(ev, Json))));
+            if (signal.Data is FlightEvent ev) history._writes.Writer.TryWrite((owner, log, JsonSerializer.Serialize(FlightJournal.Masked(ev, redact), Json)));
         }
 
         public void Dispose()

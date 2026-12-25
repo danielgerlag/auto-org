@@ -29,7 +29,14 @@ internal sealed class HostedServer
         Reminders = new PostgresReminderStore(Database.Db);
         Threads = new PostgresAgentThreadStore(Database.Db);
         Access = new HostedAccess(this);
+        DecisionKey = Database.For(HostedDatabase.Everyone).Update<string>("decision-key", known => known ?? RandomNumberGenerator.GetHexString(64, lowercase: true))!;
     }
+
+    /// <summary>
+    /// Names waiting decisions. The same on every replica and after a restart: work that is delivered again has to find the
+    /// decision that was already asked for, or it asks a second time.
+    /// </summary>
+    public string DecisionKey { get; }
 
     public HostedOptions Options { get; }
     public HostedDatabase Database { get; }
@@ -92,7 +99,7 @@ internal sealed class HostedServer
 }
 
 /// <summary>Conversations of one organization's agents in a store that all organizations share.</summary>
-internal sealed class NamespacedThreadStore(string scope, IAgentThreadStore inner) : IAgentThreadStore
+internal sealed class NamespacedThreadStore(string scope, IAgentThreadStore inner, TurnShare? share = null) : IAgentThreadStore
 {
     /// <summary>What the engine puts in front of an agent's name for the list of work it already did.</summary>
     private const string Processed = "__agent_processed__:";
@@ -108,13 +115,25 @@ internal sealed class NamespacedThreadStore(string scope, IAgentThreadStore inne
     public Task<IAsyncDisposable> AcquireDistributedLockAsync(string agentName, string threadKey, CancellationToken ct = default) => inner.AcquireDistributedLockAsync(Name(agentName), threadKey, ct);
 
     public async Task<IThreadTurn> OpenTurnAsync(string agentName, string threadKey, CancellationToken ct = default)
-        => new Turn(this, await inner.OpenTurnAsync(Name(agentName), threadKey, ct).ConfigureAwait(false));
+    {
+        var place = share is null ? null : await share.EnterAsync(ct).ConfigureAwait(false);
+        try { return new Turn(this, await inner.OpenTurnAsync(Name(agentName), threadKey, ct).ConfigureAwait(false), place); }
+        catch
+        {
+            place?.Dispose();
+            throw;
+        }
+    }
 
-    private sealed class Turn(NamespacedThreadStore owner, IThreadTurn turn) : IThreadTurn
+    private sealed class Turn(NamespacedThreadStore owner, IThreadTurn turn, IDisposable? place) : IThreadTurn
     {
         public Task<JsonElement?> LoadAsync(string name, CancellationToken ct) => turn.LoadAsync(owner.Name(name), ct);
         public Task SaveAsync(string name, JsonElement session, CancellationToken ct) => turn.SaveAsync(owner.Name(name), session, ct);
         public Task SaveWithProcessedAsync(string agent, JsonElement session, JsonElement processed, CancellationToken ct) => turn.SaveWithProcessedAsync(owner.Name(agent), session, processed, ct);
-        public ValueTask DisposeAsync() => turn.DisposeAsync();
+        public async ValueTask DisposeAsync()
+        {
+            try { await turn.DisposeAsync().ConfigureAwait(false); }
+            finally { place?.Dispose(); }
+        }
     }
 }

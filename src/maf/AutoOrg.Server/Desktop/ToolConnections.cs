@@ -91,6 +91,7 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     }
 
     /// <summary>Whether a tool may be a program that runs next to the host. Never on a server that several people use.</summary>
+    public required TurnShare SlowLocks { get; init; }
     public bool ProgramsAllowed { get; init; } = true;
 
     private List<ToolConnection> All() => _store.Read<List<ToolConnection>>(Document) ?? [];
@@ -291,6 +292,8 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     {
         var form = HttpUtility.ParseQueryString(await request.Content!.ReadAsStringAsync(ct).ConfigureAwait(false));
         if (form["grant_type"] != "refresh_token") return await send().ConfigureAwait(false);
+        // The service it asks can be slow.
+        using var place = await SlowLocks.EnterAsync(ct).ConfigureAwait(false);
         await using var turn = await _store.LockAsync(GrantName(url), ct).ConfigureAwait(false);
         var stored = Grant(url);
         if (stored is not null && stored.RefreshToken != form["refresh_token"])

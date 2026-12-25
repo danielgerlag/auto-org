@@ -61,10 +61,14 @@ internal sealed class FlightJournal : IDisposable
         return events.Count <= RestoreLimit ? events : events.GetRange(events.Count - RestoreLimit, RestoreLimit);
     }
 
+    /// <summary>Masks the texts, not what they are written down as: a secret can look like part of that, and break it.</summary>
+    internal static FlightEvent Masked(FlightEvent ev, Func<string, string> redact)
+        => ev with { CorrelationId = redact(ev.CorrelationId), Principal = redact(ev.Principal), EventKind = redact(ev.EventKind), Detail = redact(ev.Detail) };
+
     private void Append(RealtimeOrgSignal signal)
     {
         if (signal.Data is not FlightEvent ev) return;
-        var line = Encoding.UTF8.GetBytes(_redact(JsonSerializer.Serialize(ev, Json)) + "\n");
+        var line = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(Masked(ev, _redact), Json) + "\n");
         lock (_gate)
         {
             try

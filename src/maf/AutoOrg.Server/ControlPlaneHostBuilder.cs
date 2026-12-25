@@ -391,18 +391,18 @@ public static class ControlPlaneHostBuilder
                 "interactive" => broker,
                 "webhook" when !string.IsNullOrWhiteSpace(srvCfg?.RoleTaskWebhookUrl) && verifier is not null =>
                     whBroker = new WebhookRoleTaskBroker(verifier, srvCfg.RoleTaskWebhookUrl, timeout: TimeSpan.FromMinutes(10), roles: bundle.Spec.Roles, spec: bundle.Spec),
-                _ => deferredInbox = DeferredRoleTaskInbox.Create(cfg, desktop?.StateScope(rec) ?? rec.OrgId, DeferredRoleTaskInbox.IdKeyFrom(srvCfg), roles: bundle.Spec.Roles)
+                _ => deferredInbox = DeferredRoleTaskInbox.Create(cfg, desktop?.StateScope(rec) ?? rec.OrgId, hosted?.DecisionKey ?? DeferredRoleTaskInbox.IdKeyFrom(srvCfg), roles: bundle.Spec.Roles)
             };
 
             // The registry pins a conservation deployment to this program and actor store.
             var proofScope = desktop?.StateScope(rec) ?? (rec.RequiresFreshState ? rec.InboxScope : null);
             var baseActorStore = hosted?.Actors ?? ActorStateStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
-            var nsActorStore = new NamespacedActorStateStore(proofScope ?? rec.OrgId, baseActorStore);
+            var nsActorStore = new NamespacedActorStateStore(proofScope ?? rec.OrgId, baseActorStore) { Share = hosted?.OwnerOf(rec.OrgId).Turns };
             var baseReminderStore = hosted?.Reminders ?? ReminderStoreFactory.Create(cfg.ActorBinding, cfg.BaseDirectory);
             var nsReminderStore = new NamespacedReminderStore(proofScope ?? rec.OrgId, baseReminderStore);
 
             var engine = new OrgFabricEngine(bundle, policy, cfg, tools, handler, externs, actorStateStore: nsActorStore, reminderStore: nsReminderStore, proofTrust: proofTrust,
-                modelDrivers: connected?.Drivers(rec, cfg), threadStore: hosted is null ? null : new NamespacedThreadStore(proofScope!, hosted.Threads));
+                modelDrivers: connected?.Drivers(rec, cfg), threadStore: hosted is null ? null : new NamespacedThreadStore(proofScope!, hosted.Threads, hosted.OwnerOf(rec.OrgId).Turns));
             engine.FileScope = rec.OrgId;
             var journal = desktop?.OpenJournal(rec, engine);
             if (deferredInbox is not null)
@@ -757,6 +757,9 @@ public static class ControlPlaneHostBuilder
             }
         });
 
+        var recovering = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
+        var recoveriesOf = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
+        var recoveries = new SemaphoreSlim(8, 8);
         _ = Task.Run(async () =>
         {
             while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
@@ -766,16 +769,32 @@ public static class ControlPlaneHostBuilder
                     await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
                     currentIngressPod.Value = options.PodIp;
                     foreach (var m in mounted.Values)
-                    {
-                        var stats = await m.Engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                        if (m.Engine.ActorStore.IsDistributed || router is not null || m.Inbox is not null || stats.PendingBatches > 0)
-                            await m.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                    }
+                        if (recovering.TryAdd(m.OrgId, true)) _ = RecoverAsync(m);
                 }
                 catch (OperationCanceledException) { break; }
                 catch { }
             }
         });
+
+        // Each organization on its own: a delivery that hangs or fails in one mustn't hold up the others.
+        async Task RecoverAsync(MountedOrg m)
+        {
+            var places = hosted is null ? recoveries : recoveriesOf.GetOrAdd(hosted.OwnerOf(m.OrgId).Key, _ => new SemaphoreSlim(2, 2));
+            try
+            {
+                await places.WaitAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                try
+                {
+                    var stats = await m.Engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                    if (m.Engine.ActorStore.IsDistributed || router is not null || m.Inbox is not null || stats.PendingBatches > 0)
+                        await m.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
+                }
+                finally { places.Release(); }
+            }
+            catch (OperationCanceledException) when (app.Lifetime.ApplicationStopping.IsCancellationRequested) { }
+            catch (Exception ex) { app.Logger.LogWarning(ex, "Recovery of {OrgId} failed; will retry", m.OrgId); }
+            finally { recovering.TryRemove(m.OrgId, out _); }
+        }
 
         var controlPlaneSlaStopping = app.Lifetime.ApplicationStopping;
         _ = Task.Run(() => DeferredRoleTaskInbox.RunResponseRecoveryAsync(

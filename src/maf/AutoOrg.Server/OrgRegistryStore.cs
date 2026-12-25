@@ -675,6 +675,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
 /// </summary>
 public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inner) : IActorStateStore
 {
+    internal TurnShare? Share { get; init; }
     private readonly string _prefix = $"{orgId}::";
     public bool IsDistributed => inner.IsDistributed;
 
@@ -706,7 +707,8 @@ public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inn
     }
 
     public Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
-        => inner.AcquireDistributedLockAsync(Prefix(actorName), key, ct);
+        => Share is null ? inner.AcquireDistributedLockAsync(Prefix(actorName), key, ct)
+            : SharedTurns.OpenAsync(Share, () => inner.AcquireDistributedLockAsync(Prefix(actorName), key, ct), ct);
 
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
     {

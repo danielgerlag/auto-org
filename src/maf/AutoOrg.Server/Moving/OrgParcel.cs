@@ -122,7 +122,8 @@ internal sealed record OrgParcel(int Version, string Title, string ToolMode, boo
             var (bundle, _) = ControlPlaneHostBuilder.ParseBundleFromRequest(new JsonObject { ["aorgSource"] = parcel.Source }, ProofPolicy.DevBfs, ProofTrustOptions.None);
             var spec = bundle.Spec;
             Require(Problem(new OrgDeploymentRecord("x", 0, "", "", "", "", "", "", parcel.Source, null, default)) is null, "it uses something that can't be moved yet");
-            if (!string.IsNullOrWhiteSpace(parcel.Bindings)) profile.ParseDeployedBindings(parcel.Bindings);
+            var bindings = string.IsNullOrWhiteSpace(parcel.Bindings) ? null : profile.ParseDeployedBindings(parcel.Bindings);
+            if (parcel.ToolMode == OrgDeploymentRecord.LiveMode && ConsentSummary.NotForLive(spec, bindings) is { } refused) throw No($"it is live, and {refused}");
 
             var actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
             var entries = parcel.Actors.Select(a => ActorStateCodec.DeserializeEntry(a.GetRawText(), actors) ?? throw No("it has state for a part that isn't in its source")).ToList();

@@ -27,8 +27,6 @@ internal sealed class OutboundHttp(bool publicOnly, IReadOnlySet<string>? except
             handler = outer;
         }
         var client = new HttpClient(handler) { Timeout = timeout };
-        // One person's service mustn't be able to fill a memory that others share.
-        if (publicOnly) client.MaxResponseContentBufferSize = 10 * 1024 * 1024;
         return client;
     }
 
@@ -107,7 +105,47 @@ internal sealed class OutboundHttp(bool publicOnly, IReadOnlySet<string>? except
                 response.Dispose();
                 throw new HttpRequestException($"{request.RequestUri!.Host} answered HTTP {(int)status}.", null, status);
             }
+            // One person's service mustn't be able to fill a memory that others share. Counted here, because streams and
+            // clients that read by themselves don't look at the limit of an HttpClient.
+            if (owner.IsPublicOnly) response.Content = await Limited.CreateAsync(response.Content, cancellationToken).ConfigureAwait(false);
             return response;
         }
+    }
+
+    internal bool IsPublicOnly => publicOnly;
+
+    internal static class Limited
+    {
+        public const long MaxBytes = 10 * 1024 * 1024;
+
+        public static async Task<HttpContent> CreateAsync(HttpContent content, CancellationToken ct)
+        {
+            var limited = new StreamContent(new Counted(await content.ReadAsStreamAsync(ct).ConfigureAwait(false)));
+            foreach (var (name, values) in content.Headers) limited.Headers.TryAddWithoutValidation(name, values);
+            return limited;
+        }
+    }
+
+    private sealed class Counted(Stream inner) : Stream
+    {
+        private long _read;
+
+        private int Count(int read) => (_read += read) <= Limited.MaxBytes ? read
+            : throw new HttpRequestException($"The service sent more than {Limited.MaxBytes / 1024 / 1024} MB.");
+
+        public override int Read(byte[] buffer, int offset, int count) => Count(inner.Read(buffer, offset, count));
+        public override int Read(Span<byte> buffer) => Count(inner.Read(buffer));
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => Count(await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false));
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
+        public override void Flush() { }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 }

@@ -34,6 +34,7 @@ x-aorg: &aorg
   depends_on:
     postgres: { condition: service_healthy }
   networks: [inside, outside]
+  mem_limit: 2g
   restart: unless-stopped
 
 services:

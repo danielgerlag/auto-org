@@ -45,15 +45,30 @@ public static class PostgresPersistence
         });
     }
 
+    /// <summary>
+    /// Creates what a store needs. Other processes can be using the tables already, and this waits for locks they hold. It
+    /// gives up before the server looks for deadlocks (after a second) and tries again: the server might end their work instead.
+    /// </summary>
     public static void ExecuteSchemaDdl(PostgresConnectionSource db, string ddl)
     {
-        using var conn = db.OpenConnection();
-        using var tx = conn.BeginTransaction();
-        using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext('autoorg:schema_ddl'))", conn, tx))
-            lockCmd.ExecuteNonQuery();
-        using (var cmd = new NpgsqlCommand(ddl, conn, tx))
-            cmd.ExecuteNonQuery();
-        tx.Commit();
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                using var conn = db.OpenConnection();
+                using var tx = conn.BeginTransaction();
+                using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext('autoorg:schema_ddl')); SET LOCAL lock_timeout = '400ms'", conn, tx))
+                    lockCmd.ExecuteNonQuery();
+                using (var cmd = new NpgsqlCommand(ddl, conn, tx))
+                    cmd.ExecuteNonQuery();
+                tx.Commit();
+                return;
+            }
+            catch (PostgresException ex) when (attempt < 30 && ex.SqlState is (PostgresErrorCodes.LockNotAvailable or PostgresErrorCodes.DeadlockDetected))
+            {
+                Thread.Sleep(Random.Shared.Next(50, 400));
+            }
+        }
     }
 
     /// <summary>One holder at a time across every process on this database. Released when its connection ends, whatever ends it.</summary>

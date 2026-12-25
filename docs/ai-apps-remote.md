@@ -42,7 +42,7 @@ Every setting of the server's own also works with `_FILE` appended, for a mounte
 
 **The proxy** ends https and must pass the `Host` header on unchanged. Any replica can answer any request, so no sticky sessions are needed. Don't buffer responses: the map uses a stream. `GET /healthz` is the health check.
 
-**Postgres** holds everything, and each replica uses up to about 36 connections. Back it up, and keep `AORG_SECRET_KEYS` somewhere else.
+**Postgres** holds everything, and each replica uses up to about 40 connections. Back it up, and keep `AORG_SECRET_KEYS` somewhere else.
 
 ### The sign-in provider
 
@@ -119,4 +119,5 @@ With more than one replica, take three steps, restarting all replicas after each
 
 - **You.** Whoever runs the server can read its database and, with the keys, its secrets.
 - **Overuse.** There is no rate limit. Put one in the proxy, above all for `/owner/login`.
+- **Many busy people at once.** On each replica a person can have three pieces of work running that wait for a model or a service, and more wait their turn. One person can't stop the others that way, but four or more at the same time can slow everyone down. Add replicas for that.
 - **Leftovers.** Deleting an organization removes it, but not every row of its old state from the database.

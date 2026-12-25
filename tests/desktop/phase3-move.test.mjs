@@ -236,6 +236,8 @@ describe('phase 3: moving', { skip }, () => {
     const id = n => `m_${String(n).padStart(32, '0')}`, release = 'r'.repeat(64);
     const offer = (client, n, content, extra = {}) => { const text = typeof content === 'string' ? content : JSON.stringify(content); return client.call('receive_org', { step: 'offer', transfer_id: id(n), name: `desk${n}`, parcel: gzipSync(text).toString('base64'), sha256: hash(text), release_sha256: hash(release), withdrawal_sha256: hash('w'.repeat(64)), ...extra }, { fails: null }); };
     const entry = (actor, fields, more = {}) => ({ schema_version: 1, actor_name: actor, key: 'C1', state: { fields, set_fields: [], processed_ids: [], stashed_envelopes: [], ...more }, pending_batches: [] });
+    // The author's own check warns about it, and nothing asks a person first.
+    const exposed = `org Exposed version "1"\nmsg Ask(id: Id)\nmsg Done(id: Id)\nrole Boss sla 1h timeout expire\nirreversible tool PayoutApi { transfer(id: Id) -> Str }\nagent Clerk {\n  model "x" turns 2\n  receives Ask\n  emits Done -> External\n  tools PayoutApi\n  escalates Boss\n  "Pay."\n}\n`;
     let n = 0;
     for (const [what, content, extra] of [
       ['another version', { ...good, version: 2 }], ['no source', { ...good, source: null }], ['broken source', { ...good, source: 'org X {' }], ['a part of the file system', { ...good, source: `import "/etc/passwd" as p\n${source}` }],
@@ -244,6 +246,8 @@ describe('phase 3: moving', { skip }, () => {
       ['work under way', { ...good, actors: [{ ...entry('ExpenseGateActor', {}), pending_batches: [{}] }] }], ['a made-up reminder', { ...good, reminders: [{ actor: 'ExpenseGateActor', key: 'C1', name: 'x', correlationId: 'c', dueAt: '2030-01-01T00:00:00Z' }] }],
       ['a made-up decision', { ...good, tasks: [{ taskId: 't', scope: '', correlationId: 'c', actorName: 'ExpenseGateActor', actorKey: 'C1', roleName: 'FinanceLead', taskName: 'Other', boundHash: 'h', contextArgs: {}, actorStateSnapshot: {}, requestedAt: '2026-01-01T00:00:00Z' }] }],
       ['a conversation of nobody', { ...good, threads: [{ agent: 'X', key: 'k', session: {} }] }], ['too much', { ...good, flights: Array.from({ length: 2001 }, () => ({ timestamp: '2026-01-01T00:00:00Z', correlationId: 'c', principal: 'p', eventKind: 'k', detail: 'd' })) }],
+      ['live without its tools', { ...good, toolMode: 'live' }],
+      ['live with an AI that holds the tool', { ...good, toolMode: 'live', bindings: bindings(bank.url), source: exposed }],
       ['not JSON', 'x'], ['null', 'null'], ['a bomb', ' '.repeat(17 * 1024 * 1024)], ['a wrong hash', good, { sha256: hash('other') }], ['not packed', good, { parcel: 'AAAA' }], ['a bad id', good, { name: '../x' }],
     ]) {
       const reply = await offer(ai, ++n, content, extra);

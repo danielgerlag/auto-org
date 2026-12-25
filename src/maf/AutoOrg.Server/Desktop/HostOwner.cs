@@ -23,6 +23,8 @@ internal sealed class HostOwner
         Store = store;
         Passkey = new OwnerPasskey(store, profile.Origin);
         Proposals = new ChangeProposalStore(store);
+        // A computer with one user has nobody to share with.
+        SlowLocks = new(key.Length == 0 ? 1_000 : 2);
         Connections = new DesktopConnections(profile, this, secrets);
     }
 
@@ -32,6 +34,9 @@ internal sealed class HostOwner
     public OwnerPasskey Passkey { get; }
     public ChangeProposalStore Proposals { get; }
     public DesktopConnections Connections { get; }
+    public TurnShare Turns { get; } = new(3);
+    /// <summary>For what keeps a lock of the gate while it waits for somebody's service. Pausing and approving never count.</summary>
+    public TurnShare SlowLocks { get; }
 
     public bool Owns(string orgId) => orgId.StartsWith(Prefix, StringComparison.Ordinal);
 
