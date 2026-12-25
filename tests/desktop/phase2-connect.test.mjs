@@ -72,7 +72,7 @@ async function addSecret(name, value) {
 }
 
 /** Files that contain a value, other than the secret store itself. */
-function filesWith(value) {
+function filesWith(value, attempts = 20) {
   const found = [];
   const walk = folder => { for (const name of readdirSync(folder)) {
     const path = join(folder, name);
@@ -80,7 +80,12 @@ function filesWith(value) {
     // Windows doesn't let anyone read a file that is locked, and these are empty.
     else if (path !== secretsFile() && !name.endsWith('.lock') && readFileSync(path).includes(value)) found.push(path);
   } };
-  walk(on.home);
+  try { walk(on.home); }
+  catch (error) {
+    // The host replaced a file during the search. What was in it may now be where this has already looked, so start over.
+    if (!['ENOENT', 'EBUSY', 'EPERM'].includes(error.code) || attempts === 1) throw error;
+    return filesWith(value, attempts - 1);
+  }
   return found;
 }
 
