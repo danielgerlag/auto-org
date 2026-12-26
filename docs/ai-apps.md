@@ -79,10 +79,10 @@ aorg-server service install
 
 | App | Map | Tried with a real app |
 | :--- | :--- | :--- |
-| Claude Desktop | In the chat | Tools and approvals on macOS. Not yet the map |
+| Claude Desktop | In the chat | Tools, approvals and map on macOS |
 | VS Code (GitHub Copilot) | In the chat | Tools and map on macOS |
 | Antigravity | In the side panel | Not yet |
-| ChatGPT desktop | Unconfirmed for servers on your computer | Not yet |
+| ChatGPT desktop | Unconfirmed for servers on your computer | Not yet. It works, with the map, with [a server](/ai-apps-remote) |
 | Copilot CLI and other terminal agents | Link to your browser | Copilot CLI on macOS |
 
 The map column follows each app's own documentation. If yours behaves differently, [tell us](https://github.com/danielgerlag/auto-org/issues).

@@ -96,11 +96,12 @@ Check these four things, which providers do differently:
 
 Give people the address `https://<host>/mcp`. The app finds the sign-in page by itself.
 
-- **Claude:** Settings → Connectors → Add custom connector.
-- **ChatGPT:** Settings → Apps & Connectors. Adding your own may need developer mode, or an admin.
+- **Claude:** **Explore → Plugins → Add → Add custom connector**. If that is greyed out, your plan allows no more custom connectors, so remove one first.
+- **ChatGPT:** **Plugins → Add → Add custom MCP server**.
 - **VS Code:** run **MCP: Add Server**, choose HTTP, and enter the address.
+- **Copilot CLI:** run `copilot mcp add --transport http aorg https://<host>/mcp`.
 
-These menus change. Each app's own documentation is right if it disagrees.
+We signed in, built an organization and sent it work with each of these four, in December 2026 on macOS. Claude, ChatGPT and VS Code also show the live map in the chat. Menus change, so if yours looks different, follow the app's own documentation.
 
 ## Approvals
 
