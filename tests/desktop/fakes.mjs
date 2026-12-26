@@ -169,7 +169,7 @@ export async function eventService() {
   const self = { names, items: [], reads: [], style: 'json', text: 'Nothing yet.', version: '2025-06-18', hint: true, only: 'tool', fail: 0 };
   self.item = (id, title = `About ${id}`) => ({ [names.id]: id, [names.title]: title });
   self.add = (...ids) => self.items.push(...ids.map(id => self.item(id)));
-  self.describe = () => ({ name: names.tool, inputSchema: { type: 'object', properties: {} }, ...(self.hint === undefined ? {} : { annotations: { readOnlyHint: self.hint } }) });
+  self.describe = () => ({ name: names.tool, inputSchema: { type: 'object', properties: self.accepts ?? {} }, ...(self.hint === undefined ? {} : { annotations: { readOnlyHint: self.hint } }) });
   const http = await listen(async (request, reply) => {
     if (request.method !== 'POST') return reply.empty(405);
     const { id, method, params } = JSON.parse(request.body);

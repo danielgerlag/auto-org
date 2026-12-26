@@ -79,7 +79,7 @@ internal sealed partial class DesktopTools
 
     private static readonly JsonSerializerOptions PlainJson = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     private const string ListenTo = "To have an organization listen to this service: the operation or resource to read, exactly as the server names it. Returns the shape of its result (names and kinds, no values) and bindings to complete.";
-    private const string ListenWith = "Arguments for listen_to, as an object.";
+    private const string ListenWith = "Arguments for listen_to, as an object. If reading fails, the error says what the operation accepts.";
 
     /// <summary>A value as TOML writes it: an object is an inline table, and nothing is left out because TOML has no word for it.</summary>
     private static string Toml(JsonElement value) => value.ValueKind switch

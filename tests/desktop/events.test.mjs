@@ -402,6 +402,8 @@ describe('events in', () => {
     await act('resume');
     service.add('d', 'e', 'f');
     await until('it to stop', async () => (await events())[0].state === 'limit');
+    await until('the last ones', () => noted().length === 5);
+    await sleep(500);
     assert.equal(noted().length, 5);
     await act('pause');
     assert.equal((await on.http('POST', `/desktop/orgs/${org}/events/new_item/resume`, {})).status, 403, 'pausing doesn’t hide why it stopped');
@@ -457,8 +459,10 @@ describe('events in', () => {
 
   test('E1-22 the AI app isn’t told what a failed look says either', async () => {
     service.error = 'Nothing for private-person@example.com';
+    service.accepts = { view: { type: 'object', required: ['kind'] } };
     const { text } = await connectService({ listen_to: service.names.tool }).catch(ex => ({ text: ex.message }));
     assert.match(text, /reported an error/);
+    assert.ok(text.includes(JSON.stringify(service.accepts)), `but it is told what the operation accepts: ${text}`);
     assert.doesNotMatch(text, /private-person/);
 
     // A program that breaks down writes what it was working on to its error output.

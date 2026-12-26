@@ -61,6 +61,7 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     private static readonly TimeSpan ProgramTimeout = TimeSpan.FromMinutes(3);
 
     private const string Document = "tools";
+    private const int MaxSchemaLength = 12_000;
 
     private sealed record SignIn(string Name, bool Approved);
     private sealed record Answer(string? Code, string? Issuer);
@@ -215,8 +216,11 @@ internal sealed partial class ToolConnections : IAsyncDisposable
         try { result = await ReadAsync(Resolved(connection.Target), tool, resource, arguments, ct).ConfigureAwait(false); }
         catch (Exception ex) when (!ct.IsCancellationRequested && ReconnectException.In(ex) is null)
         {
-            throw new InvalidOperationException($"Could not read {tool ?? resource}: {KnownProblem(ex)
-                ?? "it reported an error. Its text isn't shown, because it can contain the user's data. Check the operation's name and arguments."}");
+            if (KnownProblem(ex) is { } known) throw new InvalidOperationException($"Could not read {tool ?? resource}: {known}");
+            // What it accepts was published before anything was read, so that can be told.
+            var accepts = connection.Catalog?.Tools.FirstOrDefault(t => t.Name == tool)?.InputSchema is { } schema ? JsonSerializer.Serialize(schema) : null;
+            throw new InvalidOperationException($"Could not read {tool ?? resource}: it reported an error. Its text isn't shown, because it can contain the user's data."
+                + (accepts is null ? "" : $" Check listen_with against what {tool} accepts: {(accepts.Length <= MaxSchemaLength ? accepts : accepts[..MaxSchemaLength] + "…")}"));
         }
         var shape = JsonSerializer.SerializeToElement(result.Data is null ? "text" : EventMapper.Shape(result.Data));
         var latest = Find(connection.Name) ?? connection;
