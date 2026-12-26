@@ -50,7 +50,7 @@ SAFEGUARDS = [
     ("source is self-contained", "src/core/AutoOrg.Core/AorgParser.cs",
      "if (_selfContained)", "if (false)", "source can’t pull in"),
     ("running a program needs the owner", DESKTOP + "OwnerGate.cs",
-     "if (!OwnerOf(ctx).Connections.IsInspected(body) &&", "if (false &&", "P2-11 running a program"),
+     ": mine.FirstConsent(body))", ": null)", "P2-11 running a program"),
     ("raising a spending limit needs the owner", DESKTOP + "DesktopConnections.cs",
      'return next > Spend.LimitFor(orgId, org.InboxScope) ? "Raising a spending limit needs your passkey." : null;', "return null;", "P2-10 raising"),
     ("a live organization's secrets need the owner", DESKTOP + "DesktopConnections.cs",
