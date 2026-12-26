@@ -11,6 +11,7 @@ public sealed partial class AorgParser
 {
     private readonly List<Token> _tokens;
     private readonly string? _baseDirectory;
+    private bool _selfContained;
     private readonly string? _rootDirectory;
     private readonly HashSet<string> _importStack;
     private readonly string? _sourceFile;
@@ -34,6 +35,10 @@ public sealed partial class AorgParser
         AorgSourceMap.Record(node, new SourceSpan(start.Line, start.Col, endLine, endCol, _sourceFile));
         return node;
     }
+
+    /// <summary>Parses source received from someone else: anything that would read a file on this machine is refused.</summary>
+    public static OrgSpec ParseSelfContained(string source)
+        => new AorgParser(Tokenize(source), baseDirectory: null) { _selfContained = true }.ParseOrg();
 
     public static OrgSpec Parse(string source, string? baseDirectory = null)
     {
@@ -1817,6 +1822,8 @@ public sealed partial class AorgParser
         if (Match("from"))
         {
             sourcePath = ExpectString();
+            if (_selfContained)
+                throw new FormatException($"Domain '{name}' is loaded from a file ('{sourcePath}'). Source sent to a server must be complete; write the domain here instead.");
             var resolved = Path.IsPathRooted(sourcePath)
                 ? sourcePath
                 : Path.GetFullPath(Path.Combine(_baseDirectory ?? Directory.GetCurrentDirectory(), sourcePath));

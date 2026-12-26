@@ -1,0 +1,109 @@
+{
+  "schemaVersion": 1,
+  "scenarios": [
+    {
+      "name": "A reminder arrives, then the owner cancels",
+      "path": "happy",
+      "clock": {
+        "7d": "1s"
+      },
+      "steps": [
+        {
+          "send": {
+            "sender": "Requester",
+            "message": "ContractAdded",
+            "target": "ContractWatch",
+            "payload": {
+              "contract_id": "C-7",
+              "name": "Office cleaning",
+              "yearly_cost": 3600,
+              "weeks_left": 3
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "Owner",
+            "task": "RenewOrCancel",
+            "context": {
+              "name": "Office cleaning"
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "DecisionDue",
+            "fields": {
+              "contract_id": "C-7",
+              "weeks_left": 2
+            }
+          }
+        },
+        {
+          "respond": {
+            "role": "Owner",
+            "task": "RenewOrCancel",
+            "response": {
+              "choice": "Cancel"
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "ContractCancelled",
+            "fields": {
+              "contract_id": "C-7"
+            }
+          }
+        }
+      ],
+      "irreversibleCalls": [
+        "VendorMail.send_cancellation"
+      ]
+    },
+    {
+      "name": "The owner renews and no cancellation is sent",
+      "path": "refusal",
+      "steps": [
+        {
+          "send": {
+            "sender": "Requester",
+            "message": "ContractAdded",
+            "target": "ContractWatch",
+            "payload": {
+              "contract_id": "C-8",
+              "name": "Accounting software",
+              "yearly_cost": 3600,
+              "weeks_left": 3
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "Owner",
+            "task": "RenewOrCancel"
+          }
+        },
+        {
+          "respond": {
+            "role": "Owner",
+            "task": "RenewOrCancel",
+            "response": {
+              "choice": "Renew"
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "ContractRenewed",
+            "fields": {
+              "contract_id": "C-8",
+              "name": "Accounting software"
+            }
+          }
+        }
+      ],
+      "irreversibleCalls": []
+    }
+  ]
+}

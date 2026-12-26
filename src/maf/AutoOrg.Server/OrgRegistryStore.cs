@@ -11,7 +11,7 @@ namespace AutoOrg.Server;
 
 public static partial class OrgIdValidator
 {
-    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")]
+    [GeneratedRegex(@"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\z")]
     private static partial Regex ValidOrgIdRegex();
 
     public static bool IsValid(string? orgId)
@@ -31,7 +31,7 @@ public sealed class DeploymentConflictException() : Exception(
 public sealed record OrgDeploymentRecord(
     string OrgId,
     long Generation,
-    string Status, // "active" | "paused"
+    string Status, // "active", "paused", or one of the constants below
     string OrgName,
     string OrgVersion,
     string ContractSha256,
@@ -54,6 +54,22 @@ public sealed record OrgDeploymentRecord(
     public string? ConservationStoreId { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ConservationInboxLocator { get; init; }
+    /// <summary>Stopped to be moved to another host, given to it for good, being received from one, or received but missing something it needs.</summary>
+    public const string Moving = "moving", Moved = "moved", Arriving = "arriving", NeedsSetup = "needs_setup";
+    /// <summary>Runs on no replica of this host.</summary>
+    [JsonIgnore]
+    public bool IsStopped => Status is Moving or Moved or Arriving or NeedsSetup;
+    /// <summary>Only the move itself may change it, whatever else is asked for at the same time.</summary>
+    [JsonIgnore]
+    public bool IsMoving => Status is Moving or Moved or Arriving;
+    internal static bool IsMoveAction(string action) => action.StartsWith("move:", StringComparison.Ordinal);
+    public const string DraftMode = "draft";
+    public const string LiveMode = "live";
+    /// <summary>Whether tools reach the outside world: `draft` (all simulated), `live`, or null when the host decides (`--mock-tools`).</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ToolMode { get; init; }
+    [JsonIgnore]
+    public bool IsDraft => ToolMode == DraftMode;
     [JsonIgnore]
     public bool RequiresFreshState => ConservationStoreId is not null;
 
@@ -61,6 +77,7 @@ public sealed record OrgDeploymentRecord(
     {
         if (action != "deploy" && (previous is null || Generation != previous.Generation))
             throw new DeploymentConflictException();
+        if (previous is { IsMoving: true } && !IsMoveAction(action)) throw new DeploymentConflictException();
         if (previous is null || !(RequiresFreshState || previous.RequiresFreshState)) return;
         if (ContractSha256 != previous.ContractSha256 || ConservationStoreId != previous.ConservationStoreId ||
             ConservationInboxLocator != previous.ConservationInboxLocator ||
@@ -91,6 +108,9 @@ public interface IOrgRegistryStore : IDisposable
     /// including ordinary replacements, and preserves the incarnation until deletion.</summary>
     bool SupportsAtomicConservationSave => false;
     Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default);
+    /// <summary>The organizations whose id starts with <paramref name="prefix"/>.</summary>
+    async Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(string prefix, CancellationToken ct = default)
+        => (await ListAsync(ct).ConfigureAwait(false)).Where(o => o.OrgId.StartsWith(prefix, StringComparison.Ordinal)).ToList();
     Task<OrgDeploymentRecord?> GetAsync(string orgId, CancellationToken ct = default);
     Task<IReadOnlyList<OrgDeploymentHistoryEntry>> GetHistoryAsync(string orgId, CancellationToken ct = default);
     Task<OrgDeploymentRecord> SaveAsync(OrgDeploymentRecord record, string action, CancellationToken ct = default);
@@ -98,6 +118,8 @@ public interface IOrgRegistryStore : IDisposable
     Task<bool> DeleteIfCurrentAsync(OrgDeploymentRecord expected, CancellationToken ct = default)
         => throw new NotSupportedException("This registry does not support conditional retirement of a conservation deployment.");
     Task StartChangeListenerAsync(Func<string, long, Task> onOrgChanged, CancellationToken ct = default) => Task.CompletedTask;
+    /// <summary>Has every process look at these organizations again, for a change that isn't in their records.</summary>
+    Task AnnounceAsync(IReadOnlyCollection<string> orgIds, CancellationToken ct = default) => Task.CompletedTask;
 }
 
 public sealed class InMemoryOrgRegistryStore : IOrgRegistryStore
@@ -209,6 +231,12 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
     internal FileStream AcquireConservationOwner()
         => new(Path.Combine(_dir, ".conservation-owner.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
 
+    private static async Task<PersistedEnvelope?> ReadAsync(string path, CancellationToken ct)
+    {
+        try { return JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false)); }
+        catch (JsonException ex) { throw new InvalidDataException($"{path} is damaged and can't be read. Restore it from a backup.", ex); }
+    }
+
     private string FileFor(string orgId)
     {
         OrgIdValidator.ThrowIfInvalid(orgId);
@@ -223,7 +251,8 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         {
             ct.ThrowIfCancellationRequested();
             try { return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
-            catch (IOException ex) when (retry < 100 && (ex.HResult & 0xffff) is 32 or 11)
+            // Sharing violations: Windows, Linux, macOS.
+            catch (IOException ex) when (retry < 100 && (ex.HResult & 0xffff) is 32 or 11 or 35)
             {
                 await Task.Delay(20, ct).ConfigureAwait(false);
             }
@@ -238,8 +267,9 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
             var list = new List<OrgDeploymentRecord>();
             foreach (var path in Directory.EnumerateFiles(_dir, "*.org.json"))
             {
-                var env = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
-                if (env is not null) list.Add(env.Current);
+                // One damaged file must not take the other organizations down with it.
+                try { if (await ReadAsync(path, ct).ConfigureAwait(false) is { } env) list.Add(env.Current); }
+                catch (InvalidDataException ex) { Console.Error.WriteLine($"[aorg-server] skipped an organization: {ex.Message}"); }
             }
             return list.OrderBy(o => o.OrgId, StringComparer.Ordinal).ToList();
         }
@@ -253,8 +283,8 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         {
             var path = FileFor(orgId);
             if (!File.Exists(path)) return null;
-            var env = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
-            return env?.Current;
+            var env = await ReadAsync(path, ct).ConfigureAwait(false);
+            return env?.Current.OrgId == orgId ? env.Current : null;
         }
         finally { _gate.Release(); }
     }
@@ -266,8 +296,8 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         {
             var path = FileFor(orgId);
             if (!File.Exists(path)) return [];
-            var env = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
-            return env?.History ?? [];
+            var env = await ReadAsync(path, ct).ConfigureAwait(false);
+            return env?.Current.OrgId == orgId ? env.History : [];
         }
         finally { _gate.Release(); }
     }
@@ -280,8 +310,11 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
             var path = FileFor(record.OrgId);
             using var writer = await AcquireWriterAsync(ct).ConfigureAwait(false);
             PersistedEnvelope? existing = File.Exists(path)
-                ? JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false))
+                ? await ReadAsync(path, ct).ConfigureAwait(false)
                 : null;
+            // Some disks ignore case, so two ids can name the same file.
+            if (existing is not null && existing.Current.OrgId != record.OrgId)
+                throw new InvalidOperationException($"'{record.OrgId}' differs from the existing organization '{existing.Current.OrgId}' only in letter case. Choose another id.");
             record.ValidateSave(existing?.Current, action);
             var saved = record with
             {
@@ -291,7 +324,12 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
             var hist = existing?.History ?? [];
             hist.Add(new OrgDeploymentHistoryEntry(saved.Generation, saved.OrgVersion, saved.ContractSha256, saved.LawSha256, action, saved.UpdatedAt));
             var tmp = $"{path}.{Guid.NewGuid():N}.tmp";
-            await File.WriteAllTextAsync(tmp, JsonSerializer.Serialize(new PersistedEnvelope(saved, hist)), ct).ConfigureAwait(false);
+            await using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write))
+            {
+                await JsonSerializer.SerializeAsync(stream, new PersistedEnvelope(saved, hist), cancellationToken: ct).ConfigureAwait(false);
+                // Otherwise a power cut can keep the new name and lose what is in it.
+                stream.Flush(flushToDisk: true);
+            }
             File.Move(tmp, path, overwrite: true);
             return saved;
         }
@@ -309,15 +347,15 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
         {
             var path = FileFor(orgId);
             using var writer = await AcquireWriterAsync(ct).ConfigureAwait(false);
-            if (!File.Exists(path))
+            var current = File.Exists(path) ? await ReadAsync(path, ct).ConfigureAwait(false) : null;
+            if (current?.Current.OrgId != orgId)
             {
                 if (expected is not null) throw new DeploymentConflictException();
                 return false;
             }
             if (expected is not null)
             {
-                var current = JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false));
-                if (current?.Current.Generation != expected.Generation || current.Current.Incarnation != expected.Incarnation)
+                if (current.Current.Generation != expected.Generation || current.Current.Incarnation != expected.Incarnation)
                     throw new DeploymentConflictException();
             }
             File.Delete(path);
@@ -349,9 +387,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     public PostgresOrgRegistryStore(PostgresConnectionSource db)
     {
         _db = db;
-        using var conn = _db.OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        PostgresPersistence.ExecuteSchemaDdl(_db, """
             CREATE TABLE IF NOT EXISTS autoorg_orgs (
                 org_id TEXT PRIMARY KEY,
                 generation BIGINT NOT NULL DEFAULT 1,
@@ -367,6 +403,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
                 incarnation TEXT NULL,
                 conservation_store_id TEXT NULL,
                 conservation_inbox_locator TEXT NULL,
+                tool_mode TEXT NULL,
                 updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
             CREATE TABLE IF NOT EXISTS autoorg_org_history (
@@ -379,17 +416,25 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
                 action TEXT NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
-            """;
-        cmd.ExecuteNonQuery();
+            DO $$ BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_attribute
+                               WHERE attrelid = 'autoorg_orgs'::regclass AND attname = 'tool_mode' AND NOT attisdropped) THEN
+                    ALTER TABLE autoorg_orgs ADD COLUMN IF NOT EXISTS tool_mode TEXT NULL;
+                END IF;
+            END $$;
+            """);
     }
 
-    public async Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default)
+    public Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(CancellationToken ct = default) => ListAsync("", ct);
+
+    public async Task<IReadOnlyList<OrgDeploymentRecord>> ListAsync(string prefix, CancellationToken ct = default)
     {
         var list = new List<OrgDeploymentRecord>();
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator FROM autoorg_orgs ORDER BY org_id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator, tool_mode FROM autoorg_orgs WHERE STARTS_WITH(org_id, @prefix) ORDER BY org_id",
             conn);
+        cmd.Parameters.AddWithValue("prefix", prefix);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
             list.Add(ReadRecord(r));
@@ -400,7 +445,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand(
-            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator FROM autoorg_orgs WHERE org_id = @id",
+            "SELECT org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, updated_at, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator, tool_mode FROM autoorg_orgs WHERE org_id = @id",
             conn);
         cmd.Parameters.AddWithValue("id", orgId);
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -431,8 +476,8 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         string? incarnation;
         // Decide against the row being replaced, not a preflight read that can race another deployment.
         await using (var cmd = new NpgsqlCommand("""
-            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator, updated_at)
-            SELECT @id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, @inc, @store, @inbox, NOW()
+            INSERT INTO autoorg_orgs (org_id, generation, status, org_name, org_version, contract_sha256, law_sha256, bundle_json, raw_aorg_source, bindings_toml, upgrade_policy, incarnation, conservation_store_id, conservation_inbox_locator, tool_mode, updated_at)
+            SELECT @id, 1, @st, @name, @ver, @csha, @lsha, @bjson, @raw, @btoml, @upol, @inc, @store, @inbox, @tmode, NOW()
             WHERE @deploy OR EXISTS (SELECT 1 FROM autoorg_orgs WHERE org_id = @id AND generation = @generation FOR UPDATE)
             ON CONFLICT (org_id) DO UPDATE SET
                 generation = autoorg_orgs.generation + 1,
@@ -445,12 +490,14 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
                 raw_aorg_source = EXCLUDED.raw_aorg_source,
                 bindings_toml = EXCLUDED.bindings_toml,
                 upgrade_policy = EXCLUDED.upgrade_policy,
+                tool_mode = EXCLUDED.tool_mode,
                 updated_at = NOW()
-            WHERE (autoorg_orgs.conservation_store_id IS NULL AND EXCLUDED.conservation_store_id IS NULL)
+            WHERE (@move OR autoorg_orgs.status NOT IN ('moving', 'moved', 'arriving'))
+              AND ((autoorg_orgs.conservation_store_id IS NULL AND EXCLUDED.conservation_store_id IS NULL)
                OR (autoorg_orgs.conservation_store_id = EXCLUDED.conservation_store_id
                    AND autoorg_orgs.conservation_inbox_locator IS NOT DISTINCT FROM EXCLUDED.conservation_inbox_locator
                    AND autoorg_orgs.contract_sha256 = EXCLUDED.contract_sha256
-                   AND (@deploy OR autoorg_orgs.incarnation = @expected_inc))
+                   AND (@deploy OR autoorg_orgs.incarnation = @expected_inc)))
             RETURNING generation, incarnation
             """, conn, tx))
         {
@@ -467,7 +514,9 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
             cmd.Parameters.AddWithValue("inc", OrgDeploymentRecord.NewIncarnation(record.OrgId));
             cmd.Parameters.AddWithValue("store", (object?)record.ConservationStoreId ?? DBNull.Value);
             cmd.Parameters.AddWithValue("inbox", (object?)record.ConservationInboxLocator ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("tmode", (object?)record.ToolMode ?? DBNull.Value);
             cmd.Parameters.AddWithValue("deploy", action == "deploy");
+            cmd.Parameters.AddWithValue("move", OrgDeploymentRecord.IsMoveAction(action));
             cmd.Parameters.AddWithValue("generation", record.Generation);
             cmd.Parameters.AddWithValue("expected_inc", (object?)record.Incarnation ?? DBNull.Value);
             await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
@@ -562,6 +611,15 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         return true;
     }
 
+    public async Task AnnounceAsync(IReadOnlyCollection<string> orgIds, CancellationToken ct = default)
+    {
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("SELECT pg_notify(@ch, id || ':0') FROM UNNEST(@ids) AS ids(id)", conn);
+        cmd.Parameters.AddWithValue("ch", NotifyChannel);
+        cmd.Parameters.AddWithValue("ids", orgIds.ToArray());
+        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+    }
+
     public Task StartChangeListenerAsync(Func<string, long, Task> onOrgChanged, CancellationToken ct = default)
     {
         _listenCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -611,7 +669,8 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
         Incarnation: r.IsDBNull(12) ? null : r.GetString(12))
         {
             ConservationStoreId = r.IsDBNull(13) ? null : r.GetString(13),
-            ConservationInboxLocator = r.IsDBNull(14) ? null : r.GetString(14)
+            ConservationInboxLocator = r.IsDBNull(14) ? null : r.GetString(14),
+            ToolMode = r.IsDBNull(15) ? null : r.GetString(15)
         };
 
     public void Dispose()
@@ -627,6 +686,7 @@ public sealed class PostgresOrgRegistryStore : IOrgRegistryStore
 /// </summary>
 public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inner) : IActorStateStore
 {
+    internal TurnShare? Share { get; init; }
     private readonly string _prefix = $"{orgId}::";
     public bool IsDistributed => inner.IsDistributed;
 
@@ -658,7 +718,8 @@ public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inn
     }
 
     public Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
-        => inner.AcquireDistributedLockAsync(Prefix(actorName), key, ct);
+        => Share is null ? inner.AcquireDistributedLockAsync(Prefix(actorName), key, ct)
+            : SharedTurns.OpenAsync(Share, () => inner.AcquireDistributedLockAsync(Prefix(actorName), key, ct), ct);
 
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
     {

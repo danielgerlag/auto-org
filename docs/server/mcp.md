@@ -5,6 +5,10 @@ description: Expose verified external ingress routes of an AutoOrg appliance as 
 
 # Verified workflows as MCP tools (`[mcp_server]`)
 
+::: tip Building organizations from an AI app?
+This page exposes the workflows of an organization you already run. To let an AI app create and run organizations on your computer, see [Use aorg from your AI app](/ai-apps).
+:::
+
 `aorg-server` can expose chosen workflows of the org to existing agents (GitHub Copilot, Claude, VS Code, another AutoOrg org) as typed MCP tools. It is the inbound counterpart of [`aorg mcp import` and `backend = "mcp"` tools](/tool-libraries), which let an org *call* MCP servers; nothing about those changes.
 
 Each tool is one external route that a `verify` block already declares as an `input` (`input Employee: ExpenseClaim -> ExpenseGateActor`). A tool call is a normal ingress request: it runs the spoof guard, the target check, route ACL preflight, durable inbox admission (dedup, lanes, retries), the actor's contracts, `ensures`, budgets and role tasks exactly as `POST /v1/ingress/{target}/{msgType}` does. The client never chooses the sender, the target, the envelope id or the correlation id, and it gets no access to raw `.aorg` tools, other messages or role-task responses. Irreversible tools still run only in the originating actor's post-commit outbox.

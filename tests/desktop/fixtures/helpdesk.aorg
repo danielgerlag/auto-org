@@ -1,0 +1,65 @@
+org Helpdesk version "0.1.0"
+
+msg Ping(ticket: Id)
+msg Pong(ticket: Id)
+msg Ask(ticket: Id, text: Str)
+msg WriteRequested(ticket: Id, text: Str)
+msg Written(ticket: Id, answer: Str)
+msg Answered(ticket: Id, answer: Str)
+msg Check(ticket: Id, text: Str)
+msg Checked(ticket: Id, urgent: Bool)
+
+role Lead sla 8h timeout expire
+
+judge Urgency(text: Str) {
+  model: decision_tier("quick")
+  questions {
+    urgent: noul("Needs an answer today")
+  }
+}
+
+agent Writer {
+  model "careful" turns 3
+  receives WriteRequested
+  emits Written -> Desk
+  escalates Lead
+  """
+    Answer the question.
+  """
+}
+
+actor Desk[ticket: Id] {
+  state {
+    asked = false
+    answered = false
+  }
+
+  on Ping from Customer {
+    emit Pong(ticket) -> External
+  }
+
+  on q: Ask from Customer {
+    require !asked
+    asked = true
+    emit WriteRequested(ticket, q.text) -> Writer
+  }
+
+  on w: Written from Writer {
+    require asked && !answered
+    answered = true
+    emit Answered(ticket, w.answer) -> External
+  }
+
+  on c: Check from Customer {
+    let found = judge Urgency(c.text)
+    emit Checked(ticket, found.urgent > 0.5) -> External
+  }
+}
+
+verify AnswersOnlyQuestions {
+  bounds { Id: {"T1"} max_mailboxes: 4 max_agent_steps: 1 }
+  input Customer: Ping -> Desk
+  input Customer: Ask -> Desk
+  input Customer: Check -> Desk
+  for Desk { invariant AskedFirst: answered implies asked }
+}

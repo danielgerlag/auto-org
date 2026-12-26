@@ -33,6 +33,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Check generated plugin marketplaces
+        run: python3 scripts/build_agent_packages.py --check
       - name: Download TLA+ TLC
         run: |
           mkdir -p ~/.aorg/tools
@@ -208,7 +210,10 @@ jobs:
             os: windows-latest
             smoke: "true"
     runs-on: ${{ matrix.os }}
+    # Azure accepts this environment's identity, so no password for signing is stored.
+    environment: release
     permissions:
+      id-token: write
       contents: read
     steps:
       - uses: actions/checkout@v4
@@ -244,6 +249,130 @@ jobs:
           SMOKE_ARG=""
           if [ "$SMOKE" = "true" ]; then SMOKE_ARG="--smoke-test"; fi
           bash scripts/publish_binaries.sh "$RID" "$VERSION" dist-binaries $SMOKE_ARG
+
+      - name: Build Windows plugin launcher
+        if: ${{ matrix.rid == 'win-x64' }}
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          dotnet build packaging/agents/launcher/windows/aorg-mcp.csproj -c Release -f net472 -p:Version="$VERSION" --nologo
+          mkdir -p dist-launcher
+          cp packaging/agents/launcher/windows/bin/Release/net472/aorg-mcp.exe dist-launcher/
+
+      # Signing is optional: secrets are listed in packaging/agents/README.md, and without them the
+      # unsigned archives built above are released.
+      - name: Check signing secrets
+        id: signing
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TRUSTED_SIGNING_ENDPOINT: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          AZURE_TRUSTED_SIGNING_ACCOUNT: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          AZURE_TRUSTED_SIGNING_CERT_PROFILE: ${{ secrets.AZURE_TRUSTED_SIGNING_CERT_PROFILE }}
+        run: |
+          case "$RUNNER_OS" in
+            macOS)
+              names=(APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_TEAM_ID APPLE_ID_PASSWORD) ;;
+            Windows)
+              names=(AZURE_TENANT_ID AZURE_CLIENT_ID AZURE_TRUSTED_SIGNING_ENDPOINT
+                     AZURE_TRUSTED_SIGNING_ACCOUNT AZURE_TRUSTED_SIGNING_CERT_PROFILE) ;;
+            *) echo "configured=false" >> "$GITHUB_OUTPUT"; exit 0 ;;
+          esac
+          missing=()
+          for name in "${names[@]}"; do
+            if [ -z "${!name}" ]; then missing+=("$name"); fi
+          done
+          if [ "${#missing[@]}" -eq 0 ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            if [ "${#missing[@]}" -eq "${#names[@]}" ]; then
+              echo "Signing is not configured; releasing unsigned $RUNNER_OS binaries."
+            else
+              echo "::warning::Releasing unsigned $RUNNER_OS binaries; missing secrets: ${missing[*]}"
+            fi
+          fi
+
+      - name: Sign and notarize macOS binaries
+        if: ${{ runner.os == 'macOS' && steps.signing.outputs.configured == 'true' }}
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+        run: bash scripts/sign_macos_binaries.sh dist-binaries
+
+      - name: Unpack Windows binaries for signing
+        if: ${{ runner.os == 'Windows' && steps.signing.outputs.configured == 'true' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($archive in Get-ChildItem dist-binaries -Filter *.zip) {
+            Expand-Archive $archive.FullName -DestinationPath "signing/$($archive.BaseName)"
+          }
+          Copy-Item dist-launcher/aorg-mcp.exe signing/
+
+      - name: Sign in to Azure
+        if: ${{ runner.os == 'Windows' && steps.signing.outputs.configured == 'true' }}
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Sign Windows binaries
+        if: ${{ runner.os == 'Windows' && steps.signing.outputs.configured == 'true' }}
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_CERT_PROFILE }}
+          # Only the sign-in of the step before.
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          files-folder: ${{ github.workspace }}\signing
+          files-folder-filter: exe
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Verify and repack signed Windows binaries
+        if: ${{ runner.os == 'Windows' && steps.signing.outputs.configured == 'true' }}
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($binary in Get-ChildItem signing -Filter *.exe -Recurse) {
+            $signature = Get-AuthenticodeSignature $binary.FullName
+            if ($signature.Status -ne 'Valid') { throw "$($binary.Name): signature is $($signature.Status)" }
+          }
+          foreach ($folder in Get-ChildItem signing -Directory) {
+            $binary = Get-ChildItem $folder.FullName -Filter *.exe
+            $reported = & $binary.FullName --version
+            if ("$reported" -notlike "*$env:VERSION*") { throw "$($binary.Name) reported '$reported'" }
+            Compress-Archive -LiteralPath $binary.FullName -DestinationPath "dist-binaries/$($folder.Name).zip" -Force
+          }
+          Copy-Item signing/aorg-mcp.exe dist-launcher/ -Force
+
+      - name: Upload Windows plugin launcher
+        if: ${{ matrix.rid == 'win-x64' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-launcher-win
+          path: dist-launcher/aorg-mcp.exe
+          if-no-files-found: error
 
       - name: Upload platform binary artifact
         uses: actions/upload-artifact@v4
@@ -293,6 +422,26 @@ jobs:
           sha256sum aorg-* | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Download Windows plugin launcher
+        uses: actions/download-artifact@v4
+        with:
+          name: agent-launcher-win
+          path: dist-launcher
+
+      - name: Build desktop-agent packages
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          python3 scripts/build_agent_packages.py \
+            --version "$VERSION" \
+            --sha256sums dist-release/SHA256SUMS.txt \
+            --windows-launcher dist-launcher/aorg-mcp.exe \
+            --out-dir dist-agents
+          cp dist-agents/aorg-* dist-release/
+          cd dist-release
+          sha256sum aorg-* | sort -k2 > SHA256SUMS.txt
+
       - name: Upload combined release binaries artifact
         uses: actions/upload-artifact@v4
         with:
@@ -316,6 +465,18 @@ jobs:
             gh release create "$TAG" --title "$TAG" --generate-notes $PRERELEASE_FLAG
           fi
           gh release upload "$TAG" dist-release/* --clobber
+
+      # The committed marketplace files point at this branch, because the plugins embed digests that
+      # exist only after the release is built.
+      - name: Publish plugins to the marketplace branch
+        if: ${{ github.event_name != 'workflow_dispatch' || !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        shell: bash
+        run: |
+          REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          bash scripts/publish_agent_plugins.sh dist-agents/marketplace "$REMOTE" "$TAG"
 
   publish-homebrew:
     needs: publish-github-release

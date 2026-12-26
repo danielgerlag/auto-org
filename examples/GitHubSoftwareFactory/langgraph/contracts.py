@@ -23,6 +23,13 @@ class OrgCallContext(TypedDict, total=False):
     caller_principal: str
     idempotency_key: str | None
 
+class OrgFile(TypedDict):
+    id: str
+    sha256: str
+    media_type: str
+    filename: str
+    size_bytes: int
+
 class GitHubIssueEvent(TypedDict):
     issue_id: str
     issue_number: int

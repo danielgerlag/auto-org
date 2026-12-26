@@ -1,0 +1,20 @@
+# Bindings for running treasury.aorg from an AI app such as Claude Desktop.
+# The app's own host manages the AI model, approvals and storage, so only the tools are here.
+
+[tools.BankRead]
+backend = "mcp"
+transport = "http"
+url = "http://127.0.0.1:3000/mcp"
+timeout_sec = 15
+
+[tools.BankBoard]
+backend = "mcp"
+transport = "http"
+url = "http://127.0.0.1:3000/mcp"
+timeout_sec = 15
+
+[tools.BankSettlement]
+backend = "mcp"
+transport = "http"
+url = "http://127.0.0.1:3000/mcp"
+timeout_sec = 15

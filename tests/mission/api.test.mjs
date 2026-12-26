@@ -166,3 +166,37 @@ test('rejects incompatible discovery before using endpoints', async t => {
     host(t, 'control', ['orgs'], {}, { protocolVersion: 2 });
     await assert.rejects(connect(), /Unsupported mission discovery/);
 });
+
+test('a supplied transport replaces fetch for every request and keeps error handling', async t => {
+    t.mock.method(globalThis, 'fetch', () => assert.fail('fetch must not be used'));
+    const reply = (status, body) => ({ ok: status === 200, status, statusText: '', text: async () => JSON.stringify(body) });
+    const calls = [];
+    const api = await connect(undefined, '/west', async (url, { method, signal }) => {
+        calls.push([method, url, signal]);
+        if (url.endsWith('/mission/discovery')) return reply(200, { protocolVersion: 1, mode: 'control', capabilities: ['orgs', 'telemetry'] });
+        if (url.endsWith('/v1/orgs')) return reply(200, { orgs: [{ orgId: 'shop', orgName: 'Shop' }] });
+        if (url.includes('/files?')) return reply(200, 'content');
+        return reply(404, { error: 'Not found' });
+    });
+    const { signal } = new AbortController();
+    assert.equal((await api.orgs(signal))[0].name, 'Shop');
+    await assert.rejects(api.telemetry('shop', signal), { status: 404, message: 'HTTP 404: Not found' });
+    assert.equal(await api.readSandboxFileText('shop', 'Coder', 'run', 'a.txt', signal), '"content"');
+    assert.deepEqual(calls.slice(1, 3), [['GET', '/west/v1/orgs', signal], ['GET', '/west/v1/orgs/shop/telemetry', signal]]);
+});
+
+test('an action the owner must confirm opens the approval page instead of looking done', async t => {
+    const consentUrl = 'http://localhost:4711/owner/open?ticket=t&next=%2Fowner%2Fapprovals';
+    host(t, 'control', ['orgs', 'lifecycle', 'roleTasks'], {
+        'POST /v1/orgs/desk/resume': () => Response.json({ ok: false, status: 'consent_required', error: 'The owner must approve this.', consentUrl }, { status: 202 }),
+        'POST /v1/orgs/desk/role-tasks/t1/respond': () => Response.json({ resolved: false, error: 'Only the owner can answer this.', consentUrl }, { status: 403 }),
+    });
+    const opened = [];
+    globalThis.location = { assign: url => opened.push(url) };
+    t.after(() => { delete globalThis.location; });
+    const { signal } = new AbortController();
+    const api = await connect(signal);
+    await assert.rejects(api.post('/v1/orgs/desk/resume', {}, signal), /owner must approve/);
+    await assert.rejects(api.respondRoleTask('desk', 't1', { approved: true }, signal), /Only the owner/);
+    assert.deepEqual(opened, [consentUrl, consentUrl]);
+});

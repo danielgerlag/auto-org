@@ -13,7 +13,7 @@ examples/TutorialVideoStudio/output/
 .aorg/
 .aorg-files/
 .playwright-cli/
-docs/node_modules/
+node_modules/
 docs/api/
 docs/.vitepress/dist/
 docs/.vitepress/cache/
@@ -28,3 +28,6 @@ specs/tla/states/
 
 # tlapm proof caches
 .tlacache/
+
+# Built by scripts/build_agent_packages.py
+/dist-agents/

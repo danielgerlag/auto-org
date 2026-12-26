@@ -137,6 +137,12 @@ agent Analyst[id] {
   - Tool effect invariants (ONLY `irreversible tool` operations `Tool.op`, NEVER `emit` or message names): `effect Bank.pay from Gate { invariant Name: <expr>; at_most_once Name by id }`
   - Temporal liveness (uses `:` colon, NEVER `{ ... }` braces): `temporal AllSettle: eventually forall s in SettleActor: s.settled`
   - Keep `bounds` minimal to prevent `MaxMailboxes` overflow: one `Id` (`Id: {"ID1"}`), `max_world_inputs_per_key: 1`, `max_mailboxes: 4`, and small boundary sets for `Int` thresholds (e.g., `amount: {100, 900}`); `Str` fields default automatically.
+- **Common Mistakes:**
+  - `+=` only adds to a `Set`. For numbers write `total = total + n` (`AORG038`). Sets can't lose members; to track removal, keep one actor per item with a status field.
+  - `if` is a statement, never a value: use `min`/`max`, a `decision`, or assign in each branch. An actor has exactly one key; combine two into one `Id` field.
+  - `from` names one sender. When `assign` asks several roles, write one handler per role.
+  - `approved_by(Role)` holds only in the turn that receives that role's answer, and only for the exact arguments bound with `for Tool.op(...)`. When two people must agree, prove each sign-off with actor `state` invariants and have the last answer trigger the tool.
+  - A role without an `sla` still expires after the host's default time. Handle `on timeout` or the work can wait forever.
 - **Starter Libraries (`libs/`):** When importing `libs/stripe/stripe.aorg` (`as stripe`) or `libs/github/github.aorg` (`as gh`), match exact signatures (e.g., `stripe.StripeIrreversible.create_refund(payment_intent, amount_cents, reason)` takes 3 args; `gh.GitHubIrreversible.delete_file(owner, repo, path, message, branch, sha)` takes 6 args). Remote `github:` / `https:` imports and skills are pinned into `aorg.lock` via `aorg fetch`.
 - **Expressions, Judges & Permissions:** Supports `&&`, `||`, `!`, `implies`, `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-` (checked), `in`, `subset_of`, `len`/`size`/`count`, `min`/`max`, `is_empty(x)`, `non_empty(x)`, and `if ... else if ... else`. `judge` outputs: `noul` is `Float` in `[0.0, 1.0]`, `choice` has `.value`/`.confidence`, `score` has `.score`/`.confidence`; enum comparisons use bare identifiers (`risk == High`). `group` modes: `read`, `append`, `propose`, `write`, `curate`. Enterprise blocks: `assurance`, `budget`, `domain ... from`, `conservation`, `learn`, `migrate`, `world`.
 

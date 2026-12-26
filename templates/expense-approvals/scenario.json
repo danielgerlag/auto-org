@@ -1,0 +1,147 @@
+{
+  "schemaVersion": 1,
+  "scenarios": [
+    {
+      "name": "A large expense is paid after both approvals",
+      "path": "happy",
+      "steps": [
+        {
+          "send": {
+            "sender": "Requester",
+            "message": "ExpenseSubmitted",
+            "target": "ExpenseDesk",
+            "payload": {
+              "expense_id": "E-102",
+              "amount": 1800,
+              "purpose": "New laptop"
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "Manager",
+            "task": "ApproveExpense",
+            "context": {
+              "amount": 1800
+            }
+          }
+        },
+        {
+          "respond": {
+            "role": "Manager",
+            "task": "ApproveExpense",
+            "response": {
+              "approved": true
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "Owner",
+            "task": "ApproveExpense",
+            "context": {
+              "amount": 1800
+            }
+          }
+        },
+        {
+          "respond": {
+            "role": "Owner",
+            "task": "ApproveExpense",
+            "response": {
+              "approved": true
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "ExpensePaid",
+            "fields": {
+              "expense_id": "E-102",
+              "amount": 1800
+            }
+          }
+        }
+      ],
+      "irreversibleCalls": [
+        "Payments.pay"
+      ]
+    },
+    {
+      "name": "The manager says no and nothing is paid",
+      "path": "refusal",
+      "steps": [
+        {
+          "send": {
+            "sender": "Requester",
+            "message": "ExpenseSubmitted",
+            "target": "ExpenseDesk",
+            "payload": {
+              "expense_id": "E-101",
+              "amount": 240,
+              "purpose": "Train tickets for the client visit"
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "Manager",
+            "task": "ApproveExpense",
+            "context": {
+              "purpose": "Train tickets for the client visit"
+            }
+          }
+        },
+        {
+          "respond": {
+            "role": "Manager",
+            "task": "ApproveExpense",
+            "response": {
+              "approved": false,
+              "reason": "Please use the travel card"
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "ExpenseDeclined",
+            "fields": {
+              "expense_id": "E-101",
+              "reason": "Please use the travel card"
+            }
+          }
+        }
+      ],
+      "irreversibleCalls": []
+    },
+    {
+      "name": "A small expense is paid without asking",
+      "path": "happy",
+      "steps": [
+        {
+          "send": {
+            "sender": "Requester",
+            "message": "ExpenseSubmitted",
+            "target": "ExpenseDesk",
+            "payload": {
+              "expense_id": "E-103",
+              "amount": 18,
+              "purpose": "Printer paper"
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "ExpensePaid",
+            "fields": {
+              "amount": 18
+            }
+          }
+        }
+      ],
+      "irreversibleCalls": [
+        "Payments.pay"
+      ]
+    }
+  ]
+}

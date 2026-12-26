@@ -1,0 +1,106 @@
+org ExpenseApprovals version "1.0.0"
+
+msg ExpenseSubmitted(expense_id: Id, amount: Int, purpose: Str)
+msg ExpensePaid(expense_id: Id, amount: Int)
+msg ExpenseDeclined(expense_id: Id, reason: Str)
+
+role Manager sla 7d timeout expire
+role Owner sla 7d timeout expire
+
+approval ApproveExpense(expense_id: Id, amount: Int, purpose: Str) {
+  prompt "Pay this expense?"
+  optional reason: Str = "No reason given"
+}
+
+irreversible tool Payments {
+  pay(expense_id: Id, amount: Int) -> Str
+}
+
+// Change the two limits here to match how you work.
+decision Route(amount: Int) first {
+  amount <= 50 => PayNow
+  amount <= 1000 => ManagerOnly
+  else => ManagerThenOwner
+}
+
+actor ExpenseDesk[expense_id: Id] {
+  state {
+    amount = 0
+    purpose = ""
+    manager_approved = false
+    paid = false
+    closed = false
+  }
+
+  action pay() {
+    paid = true
+    closed = true
+    call Payments.pay(expense_id, amount)
+    emit ExpensePaid(expense_id, amount) -> External
+  }
+
+  action decline(reason: Str) {
+    closed = true
+    emit ExpenseDeclined(expense_id, reason) -> External
+  }
+
+  on e: ExpenseSubmitted from Requester {
+    require amount == 0 && e.amount > 0
+    amount = e.amount
+    purpose = e.purpose
+    if Route(amount) == PayNow {
+      do pay()
+    } else {
+      assign ApproveExpense(expense_id, amount, purpose) -> Manager for Payments.pay(expense_id, amount)
+    }
+  }
+
+  on answer: ApproveExpense from Manager {
+    require !closed && amount > 0 && !manager_approved
+    if !answer.approved {
+      do decline(answer.reason)
+    } else {
+      manager_approved = true
+      if Route(amount) == ManagerThenOwner {
+        assign ApproveExpense(expense_id, amount, purpose) -> Owner for Payments.pay(expense_id, amount)
+      } else {
+        do pay()
+      }
+    }
+  }
+
+  on answer: ApproveExpense from Owner {
+    require !closed && manager_approved
+    if answer.approved {
+      do pay()
+    } else {
+      do decline(answer.reason)
+    }
+  }
+
+  on timeout late: ApproveExpense {
+    require !closed
+    do decline("Nobody answered within 7 days")
+  }
+}
+
+verify MoneyIsSafe {
+  bounds {
+    Id: {"E1"}
+    amount: {50, 51, 1000, 1001}
+    max_world_inputs_per_key: 2
+  }
+  input Requester: ExpenseSubmitted -> ExpenseDesk
+
+  effect Payments.pay from ExpenseDesk {
+    invariant ManagerApproves: (amount > 50 && amount <= 1000) implies approved_by(Manager)
+    invariant OwnerApprovesLarge: amount > 1000 implies approved_by(Owner)
+    invariant PaysTheAmountAskedFor: amount == state.amount && amount > 0
+    at_most_once PaidOnce by expense_id
+  }
+
+  for ExpenseDesk {
+    invariant LargeNeedsBoth: (paid && amount > 1000) implies manager_approved
+    whenever EveryExpenseIsAnswered: amount > 0 eventually closed
+  }
+}

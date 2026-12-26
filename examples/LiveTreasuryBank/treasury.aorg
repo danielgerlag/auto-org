@@ -12,6 +12,7 @@ org LiveTreasuryBank version "1.0.0"
 // --- Typed Message Contracts ---
 // Every interaction between external callers, the actor, the agent, and human approvers
 // is a strongly-typed message checked by the compiler and runtime.
+// The bank's accounts are Operating, Payroll, VendorEscrow and Reserve. Each transfer needs a transfer_id of its own.
 msg TransferRequested(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str)
 msg TransferReviewRequest(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str)
 msg RiskAssessment(transfer_id: Id, risk_score: Int, summary: Str)
@@ -32,8 +33,9 @@ readonly tool BankRead {
   list_transfers(account_id: Str) -> Str
 }
 
-// Non-financial UI/board updates: shared by both agent (post_note) and actor (set_status).
+// Non-financial UI/board updates: shared by both agent (post_note) and actor (show_transfer, set_status).
 sandboxed tool BankBoard {
+  show_transfer(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str) -> Str
   post_note(transfer_id: Id, author: Str, note: Str) -> Str
   set_status(transfer_id: Id, status: Str, detail: Str) -> Str
 }
@@ -95,6 +97,7 @@ actor TreasuryGateActor[transfer_id: Id] {
     to_acct = ""
     amount = 0
     memo = ""
+    submitted = false
     reviewed = false
     risk_score = 0
     approved = false
@@ -105,8 +108,10 @@ actor TreasuryGateActor[transfer_id: Id] {
 
   // Step 1: Intake — record transfer, read live balance, mark UNDER_REVIEW on the web board,
   // and dispatch the transfer to TreasuryAnalystAgent for risk review.
+  // A transfer can't be sent again with other details: the review under way is about the first ones.
   on req: TransferRequested from User {
-    require !reviewed && !settled && !rejected
+    require !submitted && !reviewed && !settled && !rejected
+    submitted = true
     from_acct = req.from_account
     to_acct = req.to_account
     amount = req.amount_usd
@@ -114,6 +119,7 @@ actor TreasuryGateActor[transfer_id: Id] {
 
     // Pre-commit calls (`let ... = call`) to the SAME BankRead & BankBoard MCP tools the agent uses.
     let acct_snapshot = call BankRead.get_account(req.from_account)
+    let shown = call BankBoard.show_transfer(transfer_id, req.from_account, req.to_account, req.amount_usd, req.memo)
     let board_ack = call BankBoard.set_status(transfer_id, "UNDER_REVIEW", acct_snapshot)
     emit TransferReviewRequest(transfer_id, req.from_account, req.to_account, req.amount_usd, req.memo) -> TreasuryAnalystAgent
   }

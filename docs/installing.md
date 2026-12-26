@@ -123,3 +123,4 @@ See the [.NET SDK (MAF) guide](/maf-guide) and [Python SDK (LangGraph) guide](/l
 - **[Verification Walkthrough](/verification-walkthrough):** Run static checks, SMT proofs, and bounded model checking.
 - **[Running with `aorg-server`](/server-tutorial):** Host a verified spec with Mission Control.
 - **[Progressive Examples](/examples):** Try the 6-level learning curve and dual-runtime apps.
+- **[Use aorg from your AI app](/ai-apps) (preview):** Let Claude Desktop or another MCP app build and run organizations on your computer.

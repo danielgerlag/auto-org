@@ -1,0 +1,74 @@
+# A hosted aorg server for several people: two replicas, Postgres, and Caddy for https.
+# Read docs/ai-apps-remote.md first, then:
+#
+#   cd infra/hosted && cp .env.example .env     # and fill it in
+#   docker compose up -d --build
+#
+# Postgres holds everything. Back up its volume, and keep AORG_SECRET_KEYS somewhere else:
+# without it the stored secrets can't be read.
+
+x-aorg: &aorg
+  build:
+    context: ../..
+    dockerfile: src/maf/AutoOrg.Server/Dockerfile
+  image: aorg-server:hosted
+  command: ["--profile", "hosted"]
+  environment:
+    AORG_PUBLIC_URL: https://${AORG_DOMAIN:?set it in .env}
+    AORG_PG_HOST: postgres
+    AORG_PG_DATABASE: aorg
+    AORG_PG_USER: aorg
+    AORG_PG_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+    AORG_SECRET_KEYS: ${AORG_SECRET_KEYS:?set it in .env}
+    AORG_OIDC_ISSUER: ${AORG_OIDC_ISSUER:?set it in .env}
+    AORG_OIDC_CLIENT_ID: ${AORG_OIDC_CLIENT_ID:?set it in .env}
+    AORG_OIDC_CLIENT_SECRET: ${AORG_OIDC_CLIENT_SECRET:?set it in .env}
+    AORG_OIDC_AUDIENCE: ${AORG_OIDC_AUDIENCE:-}
+    AORG_OIDC_SCOPE: ${AORG_OIDC_SCOPE:-}
+    AORG_OIDC_INTROSPECTION_URL: ${AORG_OIDC_INTROSPECTION_URL:-}
+    AORG_OIDC_MAX_TOKEN_MINUTES: ${AORG_OIDC_MAX_TOKEN_MINUTES:-}
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  depends_on:
+    postgres: { condition: service_healthy }
+  networks: [inside, outside]
+  mem_limit: 2g
+  restart: unless-stopped
+
+services:
+  aorg-1: *aorg
+  aorg-2: *aorg
+
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: aorg
+      POSTGRES_DB: aorg
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set it in .env}
+    volumes: [data:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aorg -d aorg"]
+      interval: 5s
+      retries: 20
+    networks: [inside]
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    environment:
+      AORG_DOMAIN: ${AORG_DOMAIN:?set it in .env}
+    ports: ["80:80", "443:443"]
+    volumes: ["./Caddyfile:/etc/caddy/Caddyfile:ro", "certificates:/data"]
+    networks: [outside]
+    depends_on: [aorg-1, aorg-2]
+    restart: unless-stopped
+
+networks:
+  inside: { internal: true }
+  outside: {}
+
+volumes:
+  data: {}
+  certificates: {}

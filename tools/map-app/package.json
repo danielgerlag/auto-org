@@ -1,0 +1,22 @@
+{
+  "name": "aorg-map-app",
+  "private": true,
+  "type": "module",
+  "description": "Bundles Mission Control's live org map into one self-contained MCP App document.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node build.mjs",
+    "check": "node build.mjs --check",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/client": "2.5.0",
+    "@modelcontextprotocol/core": "2.5.0",
+    "@modelcontextprotocol/ext-apps": "2.2.0",
+    "esbuild": "0.28.2",
+    "playwright": "1.66.1",
+    "zod": "4.6.7"
+  }
+}

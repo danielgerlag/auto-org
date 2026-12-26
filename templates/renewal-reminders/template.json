@@ -1,0 +1,39 @@
+{
+  "schemaVersion": 1,
+  "id": "renewal-reminders",
+  "title": "Renewal reminders",
+  "description": "Watches contracts and subscriptions, asks you to renew or cancel four weeks before the deadline, and reminds you every week until you answer.",
+  "whenToUse": [
+    "contract renewals",
+    "subscriptions that renew by themselves",
+    "cancel before the notice period ends",
+    "vendor reminders",
+    "insurance or lease deadlines"
+  ],
+  "needsModel": false,
+  "tools": [
+    {
+      "name": "VendorMail",
+      "purpose": "Sends the cancellation notice to the vendor.",
+      "irreversible": true
+    }
+  ],
+  "start": {
+    "sender": "Requester",
+    "message": "ContractAdded",
+    "target": "ContractWatch",
+    "payload": {
+      "contract_id": "C-7",
+      "name": "Office cleaning",
+      "yearly_cost": 3600,
+      "weeks_left": 3
+    },
+    "note": "weeks_left is the number of whole weeks until the last day you can cancel."
+  },
+  "roles": [
+    {
+      "name": "Owner",
+      "decides": "Whether to renew or cancel each contract."
+    }
+  ]
+}

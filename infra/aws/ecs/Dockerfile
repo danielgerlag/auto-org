@@ -5,6 +5,9 @@
 FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /src
 COPY src/ src/
+COPY skills/ skills/
+COPY templates/ templates/
+COPY docs/language/ docs/language/
 RUN dotnet publish src/maf/AutoOrg.Server/AutoOrg.Server.csproj -c Release -o /app/publish --nologo
 
 # noble-chiseled has no shell and no curl. Do not add a CMD-SHELL health check.

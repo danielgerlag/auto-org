@@ -54,6 +54,14 @@ const startPages = [
   { text: 'Running with aorg-server', link: '/server-tutorial' }
 ]
 
+const aiAppPages = [
+  { text: 'Get Started', link: '/ai-apps' },
+  { text: 'How It Works', link: '/ai-apps/how-it-works' },
+  { text: 'Tools, Models & Secrets', link: '/ai-apps/connect' },
+  { text: 'Approvals & Safety', link: '/ai-apps/approvals' },
+  { text: 'Run on a Server', link: '/ai-apps-remote' }
+]
+
 export default defineConfig({
   title: 'auto-org',
   description: 'Program autonomous organizations with AI agents, stateful actors, and human teams.',
@@ -188,6 +196,10 @@ export default defineConfig({
               { text: 'Google Vertex AI', link: '/vertex' },
               { text: 'GitHub Copilot', link: '/copilot' }
             ]
+          },
+          {
+            text: 'Use from AI Apps (Preview)',
+            items: aiAppPages
           }
         ]
       },
@@ -310,6 +322,11 @@ export default defineConfig({
           { text: 'Structural Redesign', link: '/structural-redesign' },
           { text: 'Enterprise-Scale Composition', link: '/enterprise-scale' }
         ]
+      },
+      {
+        text: 'Use from AI Apps (Preview)',
+        collapsed: true,
+        items: aiAppPages
       },
       {
         text: 'Reference',

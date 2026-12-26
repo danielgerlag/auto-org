@@ -4,6 +4,10 @@ FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 ARG TARGETARCH
 WORKDIR /src
 COPY src/ src/
+# Built into the server: the authoring guides and the starter organizations.
+COPY skills/ skills/
+COPY templates/ templates/
+COPY docs/language/ docs/language/
 RUN dotnet publish src/maf/AutoOrg.Server/AutoOrg.Server.csproj -c Release -a $TARGETARCH --self-contained false -o /app/publish --nologo
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled AS runtime
