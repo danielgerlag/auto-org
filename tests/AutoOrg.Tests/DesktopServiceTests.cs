@@ -25,6 +25,24 @@ public class DesktopServiceTests
         return result.Output;
     }
 
+    /// <summary>On Windows, replacing a file and opening it exclude each other for a moment.</summary>
+    [Fact]
+    public async Task A_file_can_be_read_while_another_process_replaces_it()
+    {
+        var folder = Directory.CreateTempSubdirectory("aorg-files-").FullName;
+        try
+        {
+            void Write() => DesktopFiles.WritePrivateJson(DesktopEndpoint.PathIn(folder), new DesktopEndpoint(1, 2, "token", "1.0.0"));
+            Write();
+            await Task.WhenAll(Enumerable.Range(0, 4).Select(worker => Task.Run(() =>
+            {
+                for (var i = 0; i < 200; i++)
+                    if (worker == 0) Write(); else Assert.Equal("token", DesktopEndpoint.Read(folder)?.Token);
+            })));
+        }
+        finally { Directory.Delete(folder, recursive: true); }
+    }
+
     [Fact]
     public async Task Launchd_definition_restarts_only_after_a_crash_and_keeps_odd_paths_intact()
     {

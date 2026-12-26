@@ -49,7 +49,7 @@ internal static class DesktopFiles
                 // Otherwise a power cut can keep the new name and lose what is in it.
                 stream.Flush(flushToDisk: true);
             }
-            File.Move(tmp, path, overwrite: true);
+            WhileInUse(() => { File.Move(tmp, path, overwrite: true); return true; });
         }
         finally { File.Delete(tmp); }
     }
@@ -58,9 +58,26 @@ internal static class DesktopFiles
 
     public static T? ReadJson<T>(string path) where T : class
     {
-        try { return JsonSerializer.Deserialize<T>(File.ReadAllText(path), Json); }
+        try { return JsonSerializer.Deserialize<T>(WhileInUse(() => ReadText(path)), Json); }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return null; }
         catch (JsonException ex) { throw new InvalidOperationException($"{path} is damaged and can't be read. Restore it from a backup, or move it away to start without it.", ex); }
+    }
+
+    private static string ReadText(string path)
+    {
+        using var reader = new StreamReader(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+        return reader.ReadToEnd();
+    }
+
+    /// <summary>Windows refuses to open a file while another process replaces it, and to replace one that is open. Both last milliseconds.</summary>
+    private static T WhileInUse<T>(Func<T> action)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try { return action(); }
+            catch (Exception ex) when (OperatingSystem.IsWindows() && attempt < 100
+                && ex is UnauthorizedAccessException or IOException { HResult: unchecked((int)0x80070020) }) { Thread.Sleep(10); }
+        }
     }
 }
 
