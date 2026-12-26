@@ -81,6 +81,15 @@ internal sealed partial class DesktopTools
     private const string ListenTo = "To have an organization listen to this service: the operation or resource to read, exactly as the server names it. Returns the shape of its result (names and kinds, no values) and bindings to complete.";
     private const string ListenWith = "Arguments for listen_to, as an object.";
 
+    /// <summary>A value as TOML writes it: an object is an inline table, and nothing is left out because TOML has no word for it.</summary>
+    private static string Toml(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.Object => "{ " + string.Join(", ", value.EnumerateObject().Where(p => p.Value.ValueKind != JsonValueKind.Null).Select(p => $"{JsonSerializer.Serialize(p.Name, PlainJson)} = {Toml(p.Value)}")) + " }",
+        JsonValueKind.Array => "[" + string.Join(", ", value.EnumerateArray().Where(v => v.ValueKind != JsonValueKind.Null).Select(Toml)) + "]",
+        JsonValueKind.String => JsonSerializer.Serialize(value.GetString(), PlainJson),
+        _ => value.GetRawText()
+    };
+
     /// <summary>How to listen, with the shape of the result when one was asked for. The AI app fills in the rest.</summary>
     private static string ListenText(string name, string? url, string? command, string[]? args, Dictionary<string, string>? headers, Dictionary<string, string>? env,
         JsonObject? listen, JsonElement? with, JsonArray resources)
@@ -97,7 +106,7 @@ internal sealed partial class DesktopTools
         if (args is { Length: > 0 } && url is null) toml.AppendLine($"args = [{string.Join(", ", args.Select(Quote))}]");
         foreach (var (key, value) in (url is not null ? headers : env) ?? []) toml.AppendLine($"{(url is not null ? "header" : "env")}.{key} = {Quote(value)}");
         toml.AppendLine($"{(listen["resource"]!.GetValue<bool>() ? "resource" : "tool")} = {Quote(reads)}");
-        if (with is { ValueKind: JsonValueKind.Object } given) foreach (var argument in given.EnumerateObject()) toml.AppendLine($"with.{argument.Name} = {argument.Value.GetRawText()}");
+        if (with is { ValueKind: JsonValueKind.Object } given) foreach (var argument in given.EnumerateObject()) toml.AppendLine($"with.{argument.Name} = {Toml(argument.Value)}");
         toml.AppendLine("every = \"5m\"");
         if (!plain) toml.AppendLine("items = \"<path of the list>\"      # one message for each new item in it\nid = \"<path in an item>\"         # what makes an item new");
         toml.AppendLine("message = \"<Message>\"\nsender = \"<Sender>\"              # must match a checked input");

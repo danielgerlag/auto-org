@@ -434,13 +434,21 @@ describe('events in', () => {
   });
 
   test('E1-27 the same id from somewhere else is new', async () => {
-    await listen({ 'with.project': 'first' });
+    await connectService();
+    // What connect_tool writes for an argument that is an object has to be what the bindings accept.
+    const project = value => ({ filter: { project: value, 'odd key': ['a', { deep: true }] } });
+    const { text } = await connectService({ listen_to: service.names.tool, listen_with: project('first') });
+    const written = text.match(/^with\.filter = .*$/m)[0];
+    const from = value => `${listening()}${written.replace('first', value)}\n`;
+    await goLive(from('first'));
+    await until('the first check', async () => (await events())[0].state === 'listening');
+    assert.deepEqual(service.reads.at(-1).arguments, project('first'));
     service.add('12');
     await until('it', () => noted().length === 1);
     service.items.length = 0;
-    const moved = await ai.call('propose_change', { org_id: org, bindings: listening({ 'with.project': 'second' }) });
+    const moved = await ai.call('propose_change', { org_id: org, bindings: from('second') });
     await approve(moved.data.consentUrl);
-    await until('the other project', () => service.reads.at(-1).arguments?.project === 'second');
+    await until('the other project', () => service.reads.at(-1).arguments?.filter?.project === 'second');
     await settled();
     service.add('12');
     await until('its item', () => noted().length === 2);

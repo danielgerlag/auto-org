@@ -235,7 +235,11 @@ public class EventSubscriptionTests
     }
 
     [Theory]
-    [InlineData("with.a = \"text\"\nwith.b = 5\nwith.c = true\nwith.d = [\"x\", 'y']", "'with.d' must be text in quotes")]
+    [InlineData("with.a = [\"x\", 2026-01-01]", "'with.a' must be text in quotes")]
+    [InlineData("with.a = [\"x\"", "'with.a' must be text in quotes")]
+    [InlineData("with.a = \"x\" \"y\"", "'with.a' must be text in quotes")]
+    [InlineData("with.a = { b = 1, b = 2 }", "'with.a' must be text in quotes")]
+    [InlineData("with.a = { \"b\": 1 }", "or an object such as { key = \"value\" }")]
     [InlineData("with.a = 2026-01-01", "'with.a' must be text in quotes")]
     [InlineData("every = \"8d\"", "'every' must be a time")]
     [InlineData("max_per_hour = 0", "from 1 to 1000")]
@@ -276,7 +280,8 @@ public class EventSubscriptionTests
 
     [Fact]
     public void Arguments_keep_their_kinds()
-        => Assert.Equal("""{"a":"text","b":5,"c":true,"d":["x"]}""", JsonSerializer.Serialize(Entry(Listed + "\nwith.a = 'text'\nwith.b = 5\nwith.c = true\nwith.d = [\"x\"]").Arguments));
+        => Assert.Equal("""{"a":"text","b":5,"c":true,"d":["x","y"],"e":{"type":"All","of":[{"n":-1.5,"odd key":"a = b, }"}],"none":{}}}""", JsonSerializer.Serialize(Entry(Listed
+            + "\nwith.a = 'text'\nwith.b = 5\nwith.c = true\nwith.d = [\"x\", 'y',]\nwith.e = { type = \"All\", of = [ { n = -1.5, 'odd key' = 'a = b, }' } ], none = {} } # the view").Arguments));
 
     [Fact]
     public void A_host_that_can_t_listen_refuses_instead_of_ignoring_it()

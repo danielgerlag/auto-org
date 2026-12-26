@@ -118,7 +118,7 @@ Only organizations [created from an AI app](/ai-apps) can listen, on a computer 
 | :--- | :--- |
 | `url`, `header.<name>` | The MCP server's address, and headers for it. It has to be connected with `connect_tool` first |
 | `command`, `args`, `env.<name>` | A program on this computer instead of a `url`. aorg starts it for each check. Not on a hosted server |
-| `tool`, `with.<name>` | The tool to call, and its arguments |
+| `tool`, `with.<name>` | The tool to call, and its arguments: text, a number, `true`, `false`, a list, or an object such as `{ type = "open" }`, on one line |
 | `resource` | The address of a resource to read instead of a `tool` |
 | `every` | How often: `1m` to `7d`. Default `5m` |
 | `items` | Path of the list in the result. Not needed when the result is a list or contains only one |

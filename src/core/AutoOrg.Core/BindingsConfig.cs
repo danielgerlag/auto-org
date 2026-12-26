@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 
 namespace AutoOrg.Core;
 
@@ -960,7 +961,7 @@ public static class OrgBindingsLoader
             throw No("'env.' and 'args' belong to a 'command'. Arguments of the tool are 'with.<name>'.");
         var arguments = raw.Where(p => p.Key.StartsWith("with.", StringComparison.Ordinal))
             .ToDictionary(p => p.Key["with.".Length..],
-                p => TomlValue(p.Value, expand) ?? throw No($"'{p.Key}' must be text in quotes, a number, true, false or a list."), StringComparer.Ordinal);
+                p => TomlValue(p.Value, expand) ?? throw No($"'{p.Key}' must be text in quotes, a number, true, false, a list, or an object such as {{ key = \"value\" }}, on one line."), StringComparer.Ordinal);
         if (resource is not null && arguments.Count > 0) throw No("a resource takes no 'with.' arguments.");
 
         var maxPerHour = 120;
@@ -995,21 +996,68 @@ public static class OrgBindingsLoader
             }
             : null;
 
-    /// <summary>A TOML value as JSON. Null when it is none of the kinds a tool's argument can have.</summary>
+    /// <summary>A TOML value on one line as JSON, with inline tables as objects. Null when it is none of the kinds a tool's argument can have.</summary>
     private static JsonElement? TomlValue(string raw, Func<string, string> expand)
     {
-        if (raw.Length >= 2 && raw[0] == '\'' && raw[^1] == '\'') return JsonSerializer.SerializeToElement(expand(raw[1..^1]));
+        var at = 0;
+        void Skip() { while (at < raw.Length && char.IsWhiteSpace(raw[at])) at++; }
+        bool Take(char c)
+        {
+            Skip();
+            if (at >= raw.Length || raw[at] != c) return false;
+            at++;
+            return true;
+        }
+        string Text()
+        {
+            var (quote, start) = (raw[at], at++);
+            while (at < raw.Length && raw[at] != quote) at += quote == '"' && raw[at] == '\\' ? 2 : 1;
+            if (at >= raw.Length) throw new FormatException();
+            at++;
+            return quote == '\'' ? raw[(start + 1)..(at - 1)] : JsonSerializer.Deserialize<string>(raw[start..at])!;
+        }
+        string Bare(string stop)
+        {
+            var start = at;
+            while (at < raw.Length && !char.IsWhiteSpace(raw[at]) && !stop.Contains(raw[at])) at++;
+            return raw[start..at];
+        }
+        JsonNode Value(int depth)
+        {
+            Skip();
+            if (at >= raw.Length || depth > 20) throw new FormatException();
+            if (raw[at] is '"' or '\'') return JsonValue.Create(expand(Text()));
+            if (Take('['))
+            {
+                var list = new JsonArray();
+                while (!Take(']'))
+                {
+                    list.Add(Value(depth + 1));
+                    if (!Take(',') && !(at < raw.Length && raw[at] == ']')) throw new FormatException();
+                }
+                return list;
+            }
+            if (Take('{'))
+            {
+                var table = new JsonObject();
+                while (!Take('}'))
+                {
+                    Skip();
+                    var key = at < raw.Length && raw[at] is '"' or '\'' ? Text() : Bare("=,{}[]:.");
+                    if (key.Length == 0 || !Take('=') || !table.TryAdd(key, Value(depth + 1)) || !Take(',') && !(at < raw.Length && raw[at] == '}')) throw new FormatException();
+                }
+                return table;
+            }
+            var other = JsonNode.Parse(Bare(",]}"));
+            return other?.GetValueKind() is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False ? other : throw new FormatException();
+        }
         try
         {
-            var value = JsonSerializer.Deserialize<JsonElement>(raw);
-            return value.ValueKind switch
-            {
-                JsonValueKind.String => JsonSerializer.SerializeToElement(expand(value.GetString()!)),
-                JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False or JsonValueKind.Array => value,
-                _ => null
-            };
+            var value = Value(0);
+            Skip();
+            return at == raw.Length ? JsonSerializer.SerializeToElement(value) : null;
         }
-        catch (JsonException) { return null; }
+        catch (Exception ex) when (ex is FormatException or JsonException) { return null; }
     }
 
     private static readonly string[] McpServerKeys = ["enabled", "token", "jwt_role", "allowed_origins", "wait_sec", "instructions"];
