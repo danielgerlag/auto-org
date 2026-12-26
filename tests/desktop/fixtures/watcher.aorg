@@ -1,0 +1,40 @@
+org Watcher version "0.1.0"
+
+msg Noticed(item_id: Id, title: Str)
+msg ReportChanged(text: Str, previous: Str)
+msg Handled(item_id: Id)
+
+irreversible tool Log {
+  note(item_id: Id, title: Str) -> Str
+  changed(text: Str, previous: Str) -> Str
+}
+
+// Notes every message, also a repeated one, so a test can count them.
+actor Desk[item_id: Id] {
+  state { noted = false }
+
+  on n: Noticed from Source {
+    noted = true
+    call Log.note(item_id, n.title)
+    emit Handled(item_id) -> External
+  }
+}
+
+actor Reader {
+  state { read = false }
+
+  on r: ReportChanged from Source {
+    read = true
+    call Log.changed(r.text, r.previous)
+  }
+}
+
+verify WatcherRules {
+  bounds { Id: {"I1"} title: {"T"} text: {"A"} previous: {"B"} max_mailboxes: 3 max_agent_steps: 0 }
+  input Source: Noticed -> Desk
+  input Source: ReportChanged -> Reader
+
+  for Desk {
+    invariant NotedIsKept: noted || !noted
+  }
+}

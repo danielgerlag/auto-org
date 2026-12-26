@@ -537,7 +537,26 @@ public sealed class McpToolAdapter(
         }
     }
 
+    /// <summary>Calls a tool of a local program and returns the protocol's own result, with structured data and error flag.</summary>
+    public async Task<JsonElement> CallProgramAsync(string remoteName, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+    {
+        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            var response = await RequestToolStdioAsync(remoteName, args, ct).ConfigureAwait(false);
+            if (response.TryGetProperty("result", out var result)) return result;
+            throw new InvalidOperationException($"MCP tool '{toolName}.{remoteName}' error: {(response.TryGetProperty("error", out var error) ? error : response)}");
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
     private async Task<string> InvokeStdioAsync(string remoteName, IReadOnlyDictionary<string, object?> args, CancellationToken ct)
+        => ExtractToolResult(await RequestToolStdioAsync(remoteName, args, ct).ConfigureAwait(false), remoteName);
+
+    private async Task<JsonElement> RequestToolStdioAsync(string remoteName, IReadOnlyDictionary<string, object?> args, CancellationToken ct)
     {
         await EnsureStdioInitializedAsync(ct).ConfigureAwait(false);
         var id = Interlocked.Increment(ref _nextId);
@@ -548,8 +567,7 @@ public sealed class McpToolAdapter(
             method = "tools/call",
             @params = new { name = remoteName, arguments = CleanArgs(args) }
         };
-        var resp = await SendStdioRequestAsync(req, id, ct).ConfigureAwait(false);
-        return ExtractToolResult(resp, remoteName);
+        return await SendStdioRequestAsync(req, id, ct).ConfigureAwait(false);
     }
 
     private async Task EnsureStdioInitializedAsync(CancellationToken ct)

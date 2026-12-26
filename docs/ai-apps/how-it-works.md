@@ -18,7 +18,7 @@ Your browser (map and approvals) ───┘
 
 | | Connector, `aorg-server mcp` | Background host |
 | :--- | :--- | :--- |
-| Does | Passes requests from one AI app to the host | Runs organizations, reminders, the map and the approval pages |
+| Does | Passes requests from one AI app to the host | Runs organizations and reminders, [listens to other apps](/ai-apps/connect#act-on-what-happens-in-another-app), and shows the map and the approval pages |
 | How many | At least one for each AI app | One for your user account |
 | Starts | With the AI app | When something first needs it |
 | Stops | With the AI app | When you log out or shut down, or if it crashes |
@@ -70,7 +70,7 @@ Drafts and live organizations keep separate state, so a simulated payment never 
 
 ## Notifications
 
-You get a desktop notification when something needs your decision. On macOS, clicking it doesn't open the page. Run `aorg-server open`, or use the link in your app. To turn notifications off, run `aorg-server notifications off`.
+You get a desktop notification when something needs your decision, or when an organization stopped listening to another app. On macOS, clicking it doesn't open the page. Run `aorg-server open`, or use the link in your app. To turn notifications off, run `aorg-server notifications off`.
 
 ## What your app can call
 

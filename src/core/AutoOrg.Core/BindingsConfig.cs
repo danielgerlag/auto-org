@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Text.Json;
 
 namespace AutoOrg.Core;
 
@@ -275,6 +276,35 @@ public sealed record AgentSandboxBindingEntry(
     string? SandboxProfile = null,
     string? SandboxWorkspace = null);
 
+/// <summary>
+/// `[events.&lt;name&gt;]`: something an organization listens to on another app's MCP server. A tool or resource is read on a
+/// timer, and what is new becomes one of the organization's own messages.
+/// </summary>
+public sealed record EventBindingEntry(
+    ToolBindingEntry Source,
+    string? Tool,
+    string? Resource,
+    IReadOnlyDictionary<string, JsonElement> Arguments,
+    TimeSpan Every,
+    string? Items,
+    string? Id,
+    string Message,
+    string Sender,
+    string? Target,
+    IReadOnlyDictionary<string, string> Map,
+    IReadOnlyDictionary<string, string> Ignore,
+    int MaxPerHour,
+    bool Backfill)
+{
+    /// <summary>What a `map.` value can name besides a path: the whole result as text, the one before it, and the whole item.</summary>
+    public const string WholeResult = "$result", PreviousResult = "$previous", WholeItem = "$item";
+    public const int MaxPerOrganization = 20, MostPerHour = 1000;
+
+    /// <summary>One message when the result changes, instead of one for each new item in it.</summary>
+    public bool ComparesWholeResult => Map.Values.Any(v => v is WholeResult or PreviousResult);
+    public string Reads => Tool ?? Resource!;
+}
+
 public sealed record OrgBindingsConfig(
     IReadOnlyDictionary<string, IReadOnlyDictionary<string, string>> Providers,
     IReadOnlyDictionary<string, ModelTierEntry> ModelTiers,
@@ -320,6 +350,10 @@ public sealed record OrgBindingsConfig(
         Skills ?? new Dictionary<string, SkillBindingEntry>(StringComparer.Ordinal);
     public IReadOnlyDictionary<string, CompactionBindingEntry> AgentCompactionBindings =>
         AgentCompactions ?? new Dictionary<string, CompactionBindingEntry>(StringComparer.Ordinal);
+    /// <summary>Only the desktop and hosted servers listen. Every other host refuses them (<see cref="OrgBindingsLoader.ValidateAgainstSpec"/>).</summary>
+    public IReadOnlyDictionary<string, EventBindingEntry> Events { get; init; } = new Dictionary<string, EventBindingEntry>(StringComparer.Ordinal);
+    /// <summary>Every outside service named here, to act on or to listen to.</summary>
+    public IEnumerable<ToolBindingEntry> Services => ToolBindings.Values.Concat(Events.Values.Select(e => e.Source));
     public IReadOnlyDictionary<string, AgentSandboxBindingEntry> AgentSandboxBindings =>
         AgentSandboxes ?? new Dictionary<string, AgentSandboxBindingEntry>(StringComparer.Ordinal);
 }
@@ -373,6 +407,7 @@ public static class OrgBindingsLoader
         var deliveryTargets = new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal);
         McpServerBindingEntry? mcpServerBinding = null;
         var mcpServerTools = new Dictionary<string, McpServerToolEntry>(StringComparer.Ordinal);
+        var events = new Dictionary<string, EventBindingEntry>(StringComparer.Ordinal);
         CompactionBindingEntry? threadCompaction = null;
         CopilotBindingEntry? copilotBinding = null;
         SandboxBindingEntry? sandboxBinding = null;
@@ -602,6 +637,14 @@ public static class OrgBindingsLoader
             }
             else if (section.StartsWith("mcp_server.", StringComparison.Ordinal))
                 throw new OrgBindingsValidationException($"Unknown section [{section}]. Expected [mcp_server.tools.<name>].");
+            else if (section == "events" || section.StartsWith("events.", StringComparison.Ordinal))
+            {
+                var eventName = section == "events" ? "" : Unquote(section["events.".Length..]);
+                // Names become file names, and some disks don't tell New from new.
+                if (sectionIsArrayTable || events.Keys.Any(k => k.Equals(eventName, StringComparison.OrdinalIgnoreCase)))
+                    throw new OrgBindingsValidationException($"[events.{eventName}] is declared more than once. Names that differ only in capitals count as the same.");
+                events[eventName] = ParseEventSection(eventName, currentRawProps, currentProps, Expand);
+            }
             else if (section == "delivery")
             {
                 deliveryBinding = ParseDeliverySection(currentRawProps);
@@ -814,7 +857,7 @@ public static class OrgBindingsLoader
                 tunables[key] = double.Parse(val, CultureInfo.InvariantCulture);
             else
             {
-                if ((section == "mcp_server" || section.StartsWith("mcp_server.tools.", StringComparison.Ordinal)) && currentRawProps.ContainsKey(key))
+                if ((section == "mcp_server" || section.StartsWith("mcp_server.tools.", StringComparison.Ordinal) || section.StartsWith("events.", StringComparison.Ordinal)) && currentRawProps.ContainsKey(key))
                     throw new OrgBindingsValidationException($"Duplicate key '{key}' in [{section}].");
                 currentProps[key] = Expand(Unquote(val));
                 currentRawProps[key] = val;
@@ -880,7 +923,93 @@ public static class OrgBindingsLoader
             fileBinding,
             sandboxBinding,
             agentSandboxes.Count > 0 ? agentSandboxes : null,
-            mcpServerBinding);
+            mcpServerBinding) { Events = events };
+    }
+
+    private static readonly string[] EventKeys =
+        ["url", "command", "args", "tool", "resource", "every", "items", "id", "message", "sender", "target", "max_per_hour", "backfill"];
+    private static readonly string[] EventKeyGroups = ["header.", "env.", "with.", "map.", "ignore."];
+
+    private static EventBindingEntry ParseEventSection(
+        string name, Dictionary<string, string> raw, Dictionary<string, string> expanded, Func<string, string> expand)
+    {
+        var where = $"[events.{name}]";
+        if (name.Length is 0 or > 40 || !char.IsAsciiLetter(name[0]) || !name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
+            throw new OrgBindingsValidationException($"{where}: give it a short name, as in [events.new_item]: 1 to 40 letters, digits, - or _, starting with a letter.");
+        foreach (var key in raw.Keys)
+            if (!EventKeys.Contains(key, StringComparer.Ordinal) && !EventKeyGroups.Any(g => key.StartsWith(g, StringComparison.Ordinal) && key.Length > g.Length))
+                throw new OrgBindingsValidationException(
+                    $"Unknown key '{key}' in {where}. Expected one of: {string.Join(", ", EventKeys.Concat(EventKeyGroups.Select(g => g + "<name>")))}.");
+
+        // Other sections keep the backslashes of double-quoted text as they are, and changing that would change existing files.
+        expanded = raw.ToDictionary(p => p.Key, p => p.Value.StartsWith('"') ? ParseStringArray(p.Value, expand)[0] : expanded[p.Key], StringComparer.Ordinal);
+
+        Exception No(string what) => new OrgBindingsValidationException($"{where}: {what}");
+        string? Text(string key) => expanded.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v.Trim() : null;
+        string Required(string key) => Text(key) ?? throw No($"'{key}' is required.");
+        Dictionary<string, string> Group(string prefix) => expanded.Where(p => p.Key.StartsWith(prefix, StringComparison.Ordinal))
+            .ToDictionary(p => p.Key[prefix.Length..], p => p.Value, StringComparer.Ordinal);
+
+        var (url, command) = (Text("url"), Text("command"));
+        if (url is null == command is null) throw No("give either 'url' or 'command'.");
+        var (tool, resource) = (Text("tool"), Text("resource"));
+        if (tool is null == resource is null) throw No("give either 'tool' or 'resource'.");
+        var (headers, env) = (Group("header."), Group("env."));
+        if (url is null && headers.Count > 0) throw No("'header.' belongs to a 'url'.");
+        if (command is null && (env.Count > 0 || raw.ContainsKey("args")))
+            throw No("'env.' and 'args' belong to a 'command'. Arguments of the tool are 'with.<name>'.");
+        var arguments = raw.Where(p => p.Key.StartsWith("with.", StringComparison.Ordinal))
+            .ToDictionary(p => p.Key["with.".Length..],
+                p => TomlValue(p.Value, expand) ?? throw No($"'{p.Key}' must be text in quotes, a number, true, false or a list."), StringComparer.Ordinal);
+        if (resource is not null && arguments.Count > 0) throw No("a resource takes no 'with.' arguments.");
+
+        var maxPerHour = 120;
+        if (raw.TryGetValue("max_per_hour", out var rawMax)
+            && (!int.TryParse(rawMax, NumberStyles.None, CultureInfo.InvariantCulture, out maxPerHour) || maxPerHour is < 1 or > EventBindingEntry.MostPerHour))
+            throw No("'max_per_hour' must be a whole number from 1 to 1000.");
+        if (Interval(Text("every") ?? "5m") is not { } every || every < TimeSpan.FromMinutes(1) || every > TimeSpan.FromDays(7))
+            throw No("'every' must be a time from 1m to 7d, such as \"5m\", \"2h\" or \"1d\".");
+        var map = Group("map.");
+        if (map.Values.Any(string.IsNullOrWhiteSpace)) throw No("every 'map.' needs a value.");
+
+        var source = url is not null
+            ? new ToolBindingEntry("mcp", "http", Url: url, TimeoutSeconds: 60, Headers: headers.Count > 0 ? headers : null)
+            : new ToolBindingEntry("mcp", "stdio", command, raw.TryGetValue("args", out var rawArgs) ? ParseStringArray(rawArgs, expand) : null,
+                TimeoutSeconds: 60, Env: env.Count > 0 ? env : null);
+        var entry = new EventBindingEntry(source, tool, resource, arguments, every, Text("items"), Text("id"),
+            Required("message"), Required("sender"), Text("target"), map, Group("ignore."), maxPerHour,
+            ParseBool(raw, "backfill", $"events.{name}", fallback: false));
+        if (entry.ComparesWholeResult && (entry.Items is not null || entry.Id is not null || entry.Ignore.Count > 0 || map.ContainsValue(EventBindingEntry.WholeItem)))
+            throw No($"'{EventBindingEntry.WholeResult}' sends the whole result when it changes, so it can't be used with 'items', 'id', 'ignore.' or '{EventBindingEntry.WholeItem}'.");
+        return entry;
+    }
+
+    private static TimeSpan? Interval(string text)
+        => text.Length > 1 && int.TryParse(text[..^1], NumberStyles.None, CultureInfo.InvariantCulture, out var n) && n <= 10_080
+            ? text[^1] switch
+            {
+                'm' => TimeSpan.FromMinutes(n),
+                'h' => TimeSpan.FromHours(n),
+                'd' => TimeSpan.FromDays(n),
+                _ => null
+            }
+            : null;
+
+    /// <summary>A TOML value as JSON. Null when it is none of the kinds a tool's argument can have.</summary>
+    private static JsonElement? TomlValue(string raw, Func<string, string> expand)
+    {
+        if (raw.Length >= 2 && raw[0] == '\'' && raw[^1] == '\'') return JsonSerializer.SerializeToElement(expand(raw[1..^1]));
+        try
+        {
+            var value = JsonSerializer.Deserialize<JsonElement>(raw);
+            return value.ValueKind switch
+            {
+                JsonValueKind.String => JsonSerializer.SerializeToElement(expand(value.GetString()!)),
+                JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False or JsonValueKind.Array => value,
+                _ => null
+            };
+        }
+        catch (JsonException) { return null; }
     }
 
     private static readonly string[] McpServerKeys = ["enabled", "token", "jwt_role", "allowed_origins", "wait_sec", "instructions"];
@@ -1153,7 +1282,7 @@ public static class OrgBindingsLoader
     private static bool IsProviderSection(string section) =>
         section.Length > 0
         && !section.Contains('.', StringComparison.Ordinal)
-        && section is not ("tunables" or "threads" or "actors" or "files" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress" or "delivery" or "sandboxes" or "agents" or "mcp_server");
+        && section is not ("tunables" or "threads" or "actors" or "files" or "checkpointer" or "telemetry" or "shadow" or "copilot" or "server" or "ingress" or "delivery" or "sandboxes" or "agents" or "mcp_server" or "events");
 
     private static SandboxBindingEntry ParseSandboxesSection(
         Dictionary<string, string> raw,
@@ -1638,6 +1767,9 @@ public static class OrgBindingsLoader
 
     public static void ValidateAgainstSpec(OrgBindingsConfig config, OrgSpec spec)
     {
+        if (config.Events.Count > 0)
+            throw new OrgBindingsValidationException(
+                $"[events.{config.Events.Keys.First()}] works only in organizations created from an AI app (aorg-server --profile desktop or hosted). Nothing listens to it here.");
         var declaredTunables = ExtractTunableBounds(spec);
         foreach (var (key, val) in config.Tunables)
         {

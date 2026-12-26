@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import { modelService, protectedTool } from './fakes.mjs';
-import { closeBrowser, connect, fixture, machine, owner, root, sink, sleep, until } from './harness.mjs';
+import { closeBrowser, connect, filesWith, fixture, machine, owner, root, sink, sleep, until } from './harness.mjs';
 
 const helpdesk = fixture('helpdesk.aorg');
 let on, ai, user, models, closers;
@@ -69,24 +69,6 @@ async function addSecret(name, value) {
   await user.page.getByLabel('Value', { exact: true }).fill(value);
   await press('Store');
   await says(`${name} is stored.`);
-}
-
-/** Files that contain a value, other than the secret store itself. */
-function filesWith(value, attempts = 20) {
-  const found = [];
-  const walk = folder => { for (const name of readdirSync(folder)) {
-    const path = join(folder, name);
-    if (statSync(path).isDirectory()) walk(path);
-    // Windows doesn't let anyone read a file that is locked, and these are empty.
-    else if (path !== secretsFile() && !name.endsWith('.lock') && readFileSync(path).includes(value)) found.push(path);
-  } };
-  try { walk(on.home); }
-  catch (error) {
-    // The host replaced a file during the search. What was in it may now be where this has already looked, so start over.
-    if (!['ENOENT', 'EBUSY', 'EPERM'].includes(error.code) || attempts === 1) throw error;
-    return filesWith(value, attempts - 1);
-  }
-  return found;
 }
 
 /** An organization that uses the tool, built from what connect_tool returned. */
@@ -248,7 +230,7 @@ describe('phase 2: connections', () => {
     const kept = readFileSync(secretsFile(), 'utf8');
     assert.ok(kept.includes([...models.secrets][0]) && kept.includes(plain));
     for (const value of secrets) for (const form of [value, JSON.stringify(value).slice(1, -1), encodeURIComponent(value), Buffer.from(value).toString('base64')]) {
-      assert.deepEqual(filesWith(form), [], 'files');
+      assert.deepEqual(filesWith(on, form), [], 'files');
       assert.ok(!traffic.some(message => message.includes(form)), 'MCP messages');
       assert.ok(!page.includes(form) && !listed.includes(form), 'owner page');
     }
@@ -471,11 +453,11 @@ describe('phase 2: connections', () => {
     assert.match(asked.text, /Runs this program on your computer/);
     assert.match(asked.text, /Gives it these stored secrets: notes_key/);
     assert.match(asked.data.points[0].detail, /NOTES_KEY = \$\{secret:notes_key\}$/, 'a variable can change what the program does');
-    assert.equal(filesWith('value-for-the-program').length, 0, 'it did not run');
+    assert.equal(filesWith(on, 'value-for-the-program').length, 0, 'it did not run');
     assert.equal((await ai.call('list_approvals')).data.changes.length, 1);
     await user.enroll(asked.data.consentUrl);
     await user.decide(asked.data.consentUrl);
-    assert.deepEqual(filesWith('value-for-the-program'), [marker]);
+    assert.deepEqual(filesWith(on, 'value-for-the-program'), [marker]);
 
     const tool = await ai.call('connect_tool', local);
     assert.deepEqual(tool.data.operations.map(o => [o.tool, o.name, o.effect]), [['LocalRead', 'list_files', 'readonly'], ['LocalIrreversible', 'delete', 'irreversible']]);
@@ -520,7 +502,7 @@ describe('phase 2: connections', () => {
     assert.equal(bank.requests[1].headers.authorization, 'Bearer second-value');
     await claim('C1');
     assert.equal(bank.requests.length, 2, 'it kept its state');
-    assert.deepEqual(filesWith('attackers-value'), []);
+    assert.deepEqual(filesWith(on, 'attackers-value'), []);
   });
 
   test('P2-14 every template can be created and started as it is', async () => {

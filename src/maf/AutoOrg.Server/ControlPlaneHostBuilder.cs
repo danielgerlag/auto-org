@@ -179,6 +179,8 @@ public static class ControlPlaneHostBuilder
             : Directory.GetCurrentDirectory();
         if (baseBindings?.McpServer is not null)
             throw new NotSupportedException("[mcp_server] is not supported in --mode api yet; run the org as an appliance (`--mode appliance`) to expose MCP tools.");
+        if (baseBindings is { Events.Count: > 0 })
+            throw new NotSupportedException("[events.*] belongs in the bindings of one organization, not in the server's.");
         // [ingress] is host-level: the inbox settings come from the server bindings only (deployed bindings are rejected).
         var ingressBinding = options.ApplyIngressOverrides(baseBindings?.Ingress);
         var inboxEnabled = InboxStoreFactory.IsEnabled(ingressBinding, baseBindings?.Actors);
@@ -929,7 +931,7 @@ public static class ControlPlaneHostBuilder
                 var parsedBindings = baseBindings;
                 if (!string.IsNullOrWhiteSpace(bindingsToml))
                 {
-                    parsedBindings = desktop?.ParseDeployedBindings(bindingsToml) ?? ParseDeployedBindings(bindingsToml);
+                    parsedBindings = desktop?.CheckDeployedBindings(bindingsToml, bundle.Spec) ?? ParseDeployedBindings(bindingsToml);
                     ValidateApiModeBindings(parsedBindings, baseBindingsDir);
                     FoundryModelDriver.ValidateAuthentication(ToFoundryConfig(parsedBindings, bundle.Spec, baseBindingsDir));
                 }
@@ -1038,7 +1040,7 @@ public static class ControlPlaneHostBuilder
                 var parsedBindings = baseBindings;
                 if (!string.IsNullOrWhiteSpace(bindingsToml))
                 {
-                    parsedBindings = desktop?.ParseDeployedBindings(bindingsToml) ?? ParseDeployedBindings(bindingsToml);
+                    parsedBindings = desktop?.CheckDeployedBindings(bindingsToml, nextBundle.Spec) ?? ParseDeployedBindings(bindingsToml);
                     ValidateApiModeBindings(parsedBindings, baseBindingsDir);
                     FoundryModelDriver.ValidateAuthentication(ToFoundryConfig(parsedBindings, nextBundle.Spec, baseBindingsDir));
                 }

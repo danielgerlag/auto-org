@@ -77,6 +77,7 @@ internal sealed partial class DesktopTools(IHostLink host)
         - Try the whole path in the draft: send_work, then simulate_decision to answer as the person would, then get_status. Approvals expire, so handle `on timeout`.
         - Drafts simulate every tool, so no bindings are needed to try one. To go live, each tool needs a `[tools.<Name>]` section in `bindings` (topic `connect`).
         - Bindings can't read environment variables. Refer to stored secrets as `${secret:name}`. Storage, approvals and server settings are managed for you.
+        - To act when something happens in another app, let the organization listen to it: connect_tool with listen_to returns `[events.<name>]` bindings to complete. It works with any MCP server that has something to read.
         - connect_tool writes the tool declaration and its bindings for an MCP server. Never ask the user for a key or password: they type those on the connections page.
         - Leave model settings out of bindings. Tier names that aren't bound use the model the user connected (connect_model).
         - Prefer organizations without AI agents unless the work needs judgement or writing: they are cheaper, and run without a model.
@@ -173,7 +174,7 @@ internal sealed partial class DesktopTools(IHostLink host)
         foreach (var task in waiting)
             text.AppendLine($"Waiting: {Text(task, "roleName")} to decide {Text(task, "taskName")} {task!["contextArgs"]?.ToJsonString()}");
         if (waiting.Count > 0) text.AppendLine($"The user decides here: {Text(org, "approvalsUrl")}");
-        foreach (var line in ConnectionLines(org)) text.AppendLine(line);
+        foreach (var line in EventLines(org).Concat(ConnectionLines(org))) text.AppendLine(line);
         var activity = org["activity"]!.AsArray();
         if (activity.Count > 0) text.AppendLine("Recent activity:");
         foreach (var e in activity.TakeLast(6)) text.AppendLine($"- {Text(e, "principal")}: {Text(e, "detail")}");
@@ -181,7 +182,7 @@ internal sealed partial class DesktopTools(IHostLink host)
         return Result(text.ToString(), new
         {
             orgId = org_id, title = Text(org, "orgName"), mode, status = state, summary, waiting = waiting.Count,
-            connections = org["connections"], inputs = org["inputs"], missionUrl = Text(org, "missionUrl"), approvalsUrl = Text(org, "approvalsUrl")
+            connections = org["connections"], events = org["events"], inputs = org["inputs"], missionUrl = Text(org, "missionUrl"), approvalsUrl = Text(org, "approvalsUrl")
         });
     }
 

@@ -19,6 +19,40 @@ You can also give it a command that runs a server on your computer. If the serve
 
 aorg treats every operation as irreversible unless the server marks it as read-only.
 
+## Act on what happens in another app
+
+An organization can listen to another app and start work when something new appears there, with every AI app closed. It works with any MCP server that has something to read. Ask your app, for example:
+
+> "Connect the MCP server at https://mcp.example.com to aorg. When a new item appears there, send it to this organization."
+
+Your app finds out how the service answers, and writes the settings. It sees the names of the fields in a result, not what is in them. A service can use data as names, such as one entry per person. aorg hides those when it recognizes them, but it can't always tell. The approval page then tells you what is read, how often, and which part of the organization gets it.
+
+```toml
+[events.new_item]
+url = "https://mcp.example.com"
+tool = "list_items"
+every = "5m"
+items = "results"
+id = "item_id"
+message = "ItemAppeared"
+sender = "Source"
+map.item_id = "item_id"
+map.title = "title"
+```
+
+aorg reads the list every five minutes, and sends one message for each item it hasn't seen. If the service returns plain text instead of a list, the organization gets the whole text when it changes, and an AI agent in it can work out what is new. [Listening to another app](/server/bindings#listen-to-another-app-events) describes every setting.
+
+- **It starts from now.** What is already there when you approve isn't sent. Add `backfill = true` to send that too.
+- **Drafts don't listen.** Try the message with your app first. Listening starts when the organization goes live.
+- **Nothing is missed while the computer is off,** as long as the item is still listed when it is back.
+- **A loop stops itself.** If the organization writes to the app it listens to, it could answer itself. After 120 messages in an hour it stops listening and notifies you. Starting it again needs your passkey.
+
+::: warning
+What an organization hears is written by other people. Put an approval in front of anything that can't be undone, as you would for work you send yourself.
+:::
+
+The **Connections** page shows what each organization listens to, what it skipped and why, and lets you pause it.
+
 ## Connect a program or your own web service
 
 Tell your app what to connect and let it write the bindings. Bindings are the part of an organization's settings that says what each tool connects to.

@@ -40,6 +40,9 @@ public sealed partial class DesktopProfile
     /// <summary>The one person a desktop host is for.</summary>
     internal HostOwner Owner => _owner ?? throw new InvalidOperationException("A hosted server has no single owner.");
     internal IOrgRegistryStore Registry { get; set; } = new InMemoryOrgRegistryStore();
+    /// <summary>What listens for this host's organizations, once it runs.</summary>
+    internal EventListener? Events { get; set; }
+
     internal HostOwner OwnerOf(string orgId) => _owner ?? Hosted!.OwnerOf(orgId);
 
     public DesktopProfile(string dataDirectory, int port, Func<string, string?>? resolveSecret = null) : this(dataDirectory, port, resolveSecret, null) { }
@@ -146,6 +149,21 @@ public sealed partial class DesktopProfile
     /// </summary>
     public OrgBindingsConfig ParseDeployedBindings(string toml) => Parse(toml, name => $"<secret {name}>");
 
+    /// <summary>
+    /// Bindings for an organization with this source, or why they don't fit it. What it listens to is this host's own work, so
+    /// the engine never sees it.
+    /// </summary>
+    public OrgBindingsConfig CheckDeployedBindings(string toml, OrgSpec spec)
+    {
+        var parsed = ParseDeployedBindings(toml);
+        EventSubscriptions.Check(spec, parsed);
+        return parsed with { Events = new Dictionary<string, EventBindingEntry>() };
+    }
+
+    /// <summary>What a live organization listens to, with its secrets filled in.</summary>
+    internal IReadOnlyDictionary<string, EventBindingEntry> LiveEvents(OrgDeploymentRecord rec)
+        => Parse(rec.BindingsToml!, name => OwnerOf(rec.OrgId).Connections.Secrets.Find(name) ?? throw new OrgBindingsValidationException($"Secret '{name}' is not stored here.")).Events;
+
     private OrgBindingsConfig Parse(string toml, Func<string, string> secret)
     {
         var parsed = ParseAnywhere(toml, secret);
@@ -174,6 +192,8 @@ public sealed partial class DesktopProfile
         }.Where(s => s.Present).Select(s => s.Section).ToList();
         if (hostOwned.Count > 0)
             throw new OrgBindingsValidationException($"{string.Join(", ", hostOwned)} is managed by this app and cannot be set for an organization.");
+        if (parsed.Events.Count > EventBindingEntry.MaxPerOrganization)
+            throw new OrgBindingsValidationException($"An organization can listen to {EventBindingEntry.MaxPerOrganization} things at most.");
         return parsed;
     }
 
