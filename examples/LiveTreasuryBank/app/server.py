@@ -446,8 +446,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     print(f"LiveTreasuryBank Web App + MCP Server listening on http://127.0.0.1:{PORT}", flush=True)
     print(f"  Web UI : http://127.0.0.1:{PORT}/", flush=True)
     print(f"  MCP    : http://127.0.0.1:{PORT}/mcp", flush=True)
     print(f"  Org API: {AORG_SERVER_URL}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    server.serve_forever()

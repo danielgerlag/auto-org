@@ -4,7 +4,7 @@ import { generateKeyPairSync } from 'node:crypto';
 import http from 'node:http';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import { identityProvider, modelService, protectedTool, signToken } from './fakes.mjs';
-import { closeBrowser, fixture, sink, until } from './harness.mjs';
+import { call, closeBrowser, fixture, sink, until } from './harness.mjs';
 import { connectByUrl, connectWith, database, hosted, newKey, signIn, sleep, visitor } from './hosted.mjs';
 import { phase1 } from './phase1.cases.mjs';
 
@@ -675,7 +675,7 @@ describe('phase 3', { skip }, () => {
     for (const replica of [0, 1]) { on.pinned = replica; connected.push(await ai.call('connect_tool', { name: 'Notes', url: service.url })); }
     for (const result of connected) assert.match(result.text, /Notes is connected/);
     service.expire();
-    await Promise.all([0, 1].map(replica => fetch(`http://127.0.0.1:${on.nodes[replica].port}/mcp`, {
+    await Promise.all([0, 1].map(replica => call(`http://127.0.0.1:${on.nodes[replica].port}/mcp`, {
       method: 'POST', headers: { Host: new URL(on.origin).host, Authorization: `Bearer ${on.provider.issue('ana')}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
       body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'connect_tool', arguments: { name: 'Notes', url: service.url } } }) }).then(r => r.text())));
     assert.equal(service.reused, 0, 'a refresh token used twice would be withdrawn');

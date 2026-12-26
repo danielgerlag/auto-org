@@ -61,10 +61,11 @@ if __name__ == "__main__":
     parser.add_argument("--repo", required=True, help="the GitHub repository to work on, as <owner>/<repo>")
     parser.add_argument("--port", type=int, default=3001)
     options = parser.parse_args()
-    print(f"Tools for {options.repo} on http://127.0.0.1:{options.port}", flush=True)
     clones = RepoClonePool(options.repo, "aorg")
+    server = serve(clones, options.port)
+    print(f"Tools for {options.repo} on http://127.0.0.1:{options.port}", flush=True)
     try:
-        serve(clones, options.port).serve_forever()
+        server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
