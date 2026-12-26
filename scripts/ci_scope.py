@@ -68,7 +68,7 @@ RULES = (
     (("examples/*/maf/*",), {"dotnet", "dotnet_examples", "snippets"}),
     (("examples/*/langgraph/*",), {"python", "dotnet_examples"}),
     (("examples/MicroSaaSCompany/*",), {"dotnet", "dotnet_examples", "python", "snippets", "microsaas_macos"}),
-    (("examples/LiveTreasuryBank/*",), {"dotnet", "dotnet_examples", "python", "snippets", "desktop"}),
+    (("examples/LiveTreasuryBank/*", "examples/GitHubSoftwareFactory/*"), {"dotnet", "dotnet_examples", "python", "snippets", "desktop"}),
     (("examples/*",), {"dotnet", "dotnet_examples", "python", "snippets"}),
     (("specs/*",), {"dotnet", "dotnet_examples", "python"}),
     (("infra/kubernetes/*",), {"helm", "dotnet", "binaries"}),

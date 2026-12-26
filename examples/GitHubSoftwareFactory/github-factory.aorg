@@ -243,11 +243,31 @@ verify GitHubFactoryProofs {
     run_tests: {"Passed", "Failed"}
     max_mailboxes: 5
     max_agent_steps: 3
+    max_world_inputs_per_key: 1
   }
 
   input GitHubWebhook: GitHubIssueEvent -> TriageActor
 
   invariant NeverOpenPrWithoutVerifiedTestsAndReview:
+    forall g in PRGateActor:
+      g.pr_opened implies (g.tests_ok && g.review_ok && g.pr_hash == g.test_hash && g.pr_hash == g.review_hash)
+}
+
+// GitHub can deliver the same issue twice.
+verify RepeatedIssueProofs {
+  bounds {
+    Id: {"I1"}
+    Hash: {"H1", "H2"}
+    rev: {1, 2}
+    run_tests: {"Passed", "Failed"}
+    max_mailboxes: 5
+    max_agent_steps: 2
+    max_world_inputs_per_key: 2
+  }
+
+  input GitHubWebhook: GitHubIssueEvent -> TriageActor
+
+  invariant NoUnverifiedPrAfterARepeat:
     forall g in PRGateActor:
       g.pr_opened implies (g.tests_ok && g.review_ok && g.pr_hash == g.test_hash && g.pr_hash == g.review_hash)
 }
