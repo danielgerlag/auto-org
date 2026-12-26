@@ -144,7 +144,7 @@ SAFEGUARDS = [
     ("a service can't put a secret in a message", EVENTS + "EventListener.cs",
      "result = result.Redacted(connections.RedactorFor(record));", "", "E1-26"),
     ("a repeated check has the same key", EVENTS + "EventListener.cs",
-     "item.Payload[McpGateway.IdempotencyArgument] = next.MessageKey(item);", "", "E1-04"),
+     "item.Payload[McpGateway.IdempotencyArgument] = next.MessageKey(item);", "", "E1-04 a crash after"),
     ("one replica checks at a time", EVENTS + "EventListener.cs",
      "held.LeasedTo != _me && held.LeasedUntil > now", "false", "E1-15"),
     ("an unlabelled tool isn't read before the owner agrees", DESKTOP + "DesktopConnections.cs",

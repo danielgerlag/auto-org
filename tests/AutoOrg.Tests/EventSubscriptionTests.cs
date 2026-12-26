@@ -245,6 +245,19 @@ public class EventSubscriptionTests
         => Assert.Contains(problem, Assert.Throws<OrgBindingsValidationException>(() => Entry(Listed + "\n" + line)).Message);
 
     [Fact]
+    public void A_program_with_a_Windows_path_is_the_one_that_was_connected()
+    {
+        const string written = "command = \"C:\\\\my tools\\\\new.exe\"";
+        var target = new ToolTarget("Program", Command: @"C:\my tools\new.exe");
+        var connection = new ToolConnection(target, ToolConnection.Connected, false, null, Start);
+        var listens = OrgBindingsLoader.Parse(Listed.Replace("url = \"https://service.example/mcp\"", written));
+        Assert.Equal(target.Command, listens.Events.Values.Single().Source.Command);
+        Assert.True(ToolConnections.IsUsedBy(connection, listens));
+        Assert.True(ToolConnections.IsUsedBy(connection, OrgBindingsLoader.Parse($"[tools.Program]\nbackend = \"mcp\"\n{written}\n")));
+        Assert.False(ToolConnections.IsUsedBy(connection, OrgBindingsLoader.Parse("[tools.Program]\nbackend = \"mcp\"\ncommand = \"other\"\n")));
+    }
+
+    [Fact]
     public void Names_that_differ_only_in_capitals_are_refused()
         => Assert.Contains("differ only in capitals", Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse(Listed + "\n" + Listed.Replace("new_item", "New_Item"))).Message);
 

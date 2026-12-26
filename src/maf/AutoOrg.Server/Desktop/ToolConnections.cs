@@ -112,7 +112,10 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     public static bool IsUsedBy(ToolConnection connection, OrgBindingsConfig? bindings)
         => bindings?.Services.Any(b => connection.Target.Url is { } url
             ? b.Url is not null && Key(b.Url) == Key(url)
-            : b.Command == connection.Target.Command && (b.Args ?? []).SequenceEqual(connection.Target.Args ?? [])) == true;
+            : IsCommand(b.Command, connection.Target.Command) && (b.Args ?? []).SequenceEqual(connection.Target.Args ?? [])) == true;
+
+    /// <summary>Bindings of a tool keep the doubled backslashes a Windows path is written with.</summary>
+    private static bool IsCommand(string? bound, string? command) => command is not null && (bound == command || bound?.Replace(@"\\", @"\", StringComparison.Ordinal) == command);
 
     /// <summary>The connection a subscription listens through.</summary>
     public ToolConnection? ForSource(ToolBindingEntry source) => source.Url is not null ? ForUrl(source.Url)

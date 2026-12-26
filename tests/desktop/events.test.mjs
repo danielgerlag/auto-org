@@ -128,6 +128,26 @@ describe('events in', () => {
     assert.equal(keys.size, ids.length, 'a call repeated after the crash carries the same key');
   });
 
+  test('E1-04 a crash after messages are stored, and before that is written down, repeats none', async () => {
+    await listen({ max_per_hour: 1000 });
+    await settled();
+    const folder = join(on.home, 'owner', 'events'), file = join(folder, readdirSync(folder)[0]);
+    await on.kill();
+    const before = readFileSync(file);
+    await on.start();
+    service.add('a', 'b', 'c');
+    await until('all of them', () => noted().length === 3);
+    await until('it to be written down', async () => (await events())[0].delivered === 3);
+    await on.kill();
+    writeFileSync(file, before);
+    await on.start();
+    await settled();
+    await sleep(1_000);
+    assert.equal((await events())[0].delivered, 3, 'it sent them again');
+    assert.equal(new Set(log.requests.map(r => JSON.parse(r.body).idempotencyKey)).size, 3, 'and the inbox knew them');
+    assert.deepEqual(noted().sort(), ['a', 'b', 'c']);
+  });
+
   test('E1-06 an item that doesn’t fit is skipped with a reason, and the others arrive', async () => {
     await listen();
     service.items.push(service.item('good-1'), { [service.names.id]: 'bad' }, service.item('good-2'));
@@ -360,7 +380,7 @@ describe('events in', () => {
     const { shape } = shown.data.listen;
     assert.deepEqual(shape[service.names.list][0], { [service.names.id]: 'text', [service.names.title]: 'text', count: 'number', tags: ['text'], people: { '*': 'text' } });
     assert.doesNotMatch(JSON.stringify(shown), /private|ana@example/);
-    assert.match(shown.text, new RegExp(`url = "${service.url}"\\ntool = "${service.names.tool}"`));
+    assert.match(shown.text, new RegExp(`url = "${service.url}"\\r?\\ntool = "${service.names.tool}"`));
   });
 
   test('E1-23 when everything it finds is new, it says that some may be missing', async () => {
