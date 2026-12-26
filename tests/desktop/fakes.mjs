@@ -143,12 +143,49 @@ export async function protectedTool({ expiresIn = 3600 } = {}) {
     if (id === undefined) return reply.empty(202);
     const result = method === 'initialize' ? { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'notes', version: '1' } }
       : method === 'tools/list' ? { tools }
-        : method === 'tools/call' ? (self.calls.push({ tool: params.name, args: params.arguments, headers: request.headers }), { content: [{ type: 'text', text: `${params.name} done as ${request.headers.authorization}` }] })
+        : method === 'tools/call' ? (self.calls.push({ tool: params.name, args: params.arguments, headers: request.headers }), self.answer?.(params) ?? { content: [{ type: 'text', text: `${params.name} done as ${request.headers.authorization}` }] })
           : null;
     return result ? reply.json(200, { jsonrpc: '2.0', id, result }) : reply.json(400, { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
   });
   self.expire = () => { for (const item of access.values()) item.until = 0; };
   self.revoke = () => { grant++; };
+  return Object.assign(self, http, { url: `${http.origin}/mcp` });
+}
+
+/** What a service's list looks like in one of the ways real servers return one. */
+export function resultOf({ style, names, text }, items) {
+  const [structured, json] = [value => ({ content: [{ type: 'text', text: 'See the data.' }], structuredContent: value }), value => ({ content: [{ type: 'text', text: JSON.stringify(value) }] })];
+  if (style === 'text') return { content: [{ type: 'text', text }] };
+  if (style === 'bare') return json(items);
+  if (style === 'nested') return json({ total: items.length, [names.outer]: { [names.list]: items } });
+  return (style === 'structured' ? structured : json)({ [names.list]: items, more: false });
+}
+
+/** An MCP server with something to read. Every name in it is random, so nothing can depend on one. */
+export async function eventService() {
+  // Letters only: a name with a long number in it looks like data.
+  const name = () => `n${randomBytes(4).toString('hex').replace(/\d/g, d => 'ghijklmnop'[d])}`;
+  const names = { tool: name(), list: name(), id: name(), title: name(), outer: name(), uri: `${name()}://${name()}` };
+  const self = { names, items: [], reads: [], style: 'json', text: 'Nothing yet.', version: '2025-06-18', hint: true, only: 'tool', fail: 0 };
+  self.item = (id, title = `About ${id}`) => ({ [names.id]: id, [names.title]: title });
+  self.add = (...ids) => self.items.push(...ids.map(id => self.item(id)));
+  self.describe = () => ({ name: names.tool, inputSchema: { type: 'object', properties: {} }, ...(self.hint === undefined ? {} : { annotations: { readOnlyHint: self.hint } }) });
+  const http = await listen(async (request, reply) => {
+    if (request.method !== 'POST') return reply.empty(405);
+    const { id, method, params } = JSON.parse(request.body);
+    if (id === undefined) return reply.empty(202);
+    const read = () => { self.reads.push(params); return self.error ? { isError: true, content: [{ type: 'text', text: self.error }] } : resultOf(self, self.items); };
+    if (method === 'tools/call') await self.onRead?.();
+    if (self.fail && method !== 'initialize') return reply.empty(self.fail);
+    const result = {
+      initialize: () => ({ protocolVersion: self.version, capabilities: self.only === 'tool' ? { tools: {} } : { resources: {} }, serverInfo: { name: 'service', version: '1' } }),
+      'tools/list': () => self.only === 'tool' ? { tools: [self.describe()] } : undefined,
+      'tools/call': () => params.name === names.tool ? read() : undefined,
+      'resources/list': () => self.only === 'resource' ? { resources: [{ uri: names.uri, name: 'Everything' }] } : undefined,
+      'resources/read': () => ({ contents: [{ uri: names.uri, text: read().content[0].text }] }),
+    }[method]?.();
+    return result ? reply.json(200, { jsonrpc: '2.0', id, result }) : reply.json(200, { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } });
+  });
   return Object.assign(self, http, { url: `${http.origin}/mcp` });
 }
 

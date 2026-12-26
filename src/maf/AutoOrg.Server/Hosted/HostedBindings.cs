@@ -36,6 +36,11 @@ internal static class HostedBindings
             if (!mcp)
                 foreach (var target in (tool.OpMap ?? new Dictionary<string, string>()).Values.Where(t => t.Contains("://", StringComparison.Ordinal))) Address(where, target, outbound);
         }
+        foreach (var (name, listened) in bindings.Events)
+        {
+            if (listened.Source.Url is null) throw No($"[events.{name}] runs a program. This server doesn't run programs for organizations: use a url.");
+            Address($"[events.{name}]", listened.Source.Url, outbound);
+        }
         foreach (var (name, function) in bindings.ExternBindings)
         {
             if (!Is(function.Backend, "http") || function.ModulePath is not null) throw No($"[externs.{name}] must be a web service on this server: use the backend `http` with a url.");

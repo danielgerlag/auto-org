@@ -25,15 +25,16 @@ internal sealed class DesktopNotifier
     private readonly string _home;
     private readonly IOrgRegistryStore _registry;
     private readonly ChangeProposalStore _proposals;
+    private readonly EventListener _events;
     private readonly Func<string, CancellationToken, Task<DesktopOrg?>> _resolve;
     private readonly Func<string, string> _link;
     private readonly List<string> _notified;
     private readonly HashSet<string> _known;
 
-    private DesktopNotifier(string home, IOrgRegistryStore registry, ChangeProposalStore proposals,
+    private DesktopNotifier(string home, IOrgRegistryStore registry, ChangeProposalStore proposals, EventListener events,
         Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link)
     {
-        (_home, _registry, _proposals, _resolve, _link) = (home, registry, proposals, resolve, link);
+        (_home, _registry, _proposals, _events, _resolve, _link) = (home, registry, proposals, events, resolve, link);
         _notified = [.. ReadOr(NotifiedPath(home), new Notified([])).Ids];
         _known = new HashSet<string>(_notified, StringComparer.Ordinal);
     }
@@ -49,11 +50,11 @@ internal sealed class DesktopNotifier
         return 0;
     }
 
-    public static void Start(string home, IOrgRegistryStore registry, ChangeProposalStore proposals,
+    public static void Start(string home, IOrgRegistryStore registry, ChangeProposalStore proposals, EventListener events,
         Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, CancellationToken stopping)
         => _ = Task.Run(async () =>
         {
-            var notifier = new DesktopNotifier(home, registry, proposals, resolve, link);
+            var notifier = new DesktopNotifier(home, registry, proposals, events, resolve, link);
             for (var round = 0; !stopping.IsCancellationRequested; round++)
             {
                 try
@@ -80,6 +81,7 @@ internal sealed class DesktopNotifier
                 foreach (var task in org.RoleTasks is null ? [] : await org.RoleTasks.ListAsync(ct))
                     if (!task.Resolving) AddTask(current, alsoCovered, org.Record, task, DateTimeOffset.UtcNow);
                 if (includeStoppedWork) await AddStoppedWorkAsync(current, org, ct);
+                current.AddRange(_events.Notices(org.Record));
             }
             // One organization that can't be read must not silence the others.
             catch (Exception ex) when (!ct.IsCancellationRequested) { Console.Error.WriteLine($"[aorg-server] could not check {record.OrgId} for notifications: {ex.Message}"); }

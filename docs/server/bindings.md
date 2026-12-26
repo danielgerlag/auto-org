@@ -106,6 +106,48 @@ See also:
 
 ---
 
+## Listen to another app (`[events.*]`)
+
+::: info
+Only organizations [created from an AI app](/ai-apps) can listen, on a computer or on a [hosted server](/ai-apps-remote). Every other host refuses to start with this section, so it is never ignored.
+:::
+
+`[events.<name>]` reads a tool or a resource of an MCP server on a timer, and turns what is new into one of the organization's messages.
+
+| Setting | Meaning |
+| :--- | :--- |
+| `url`, `header.<name>` | The MCP server's address, and headers for it. It has to be connected with `connect_tool` first |
+| `command`, `args`, `env.<name>` | A program on this computer instead of a `url`. aorg starts it for each check. Not on a hosted server |
+| `tool`, `with.<name>` | The tool to call, and its arguments |
+| `resource` | The address of a resource to read instead of a `tool` |
+| `every` | How often: `1m` to `7d`. Default `5m` |
+| `items` | Path of the list in the result. Not needed when the result is a list or contains only one |
+| `id` | Path in an item of what makes it new. Without it, an item is new when anything in it changes |
+| `message`, `sender`, `target` | The message to send. It must match an `input` in a `verify` block. `target` is needed only when several parts take it |
+| `map.<field>` | Path in an item for each field of the message, such as `author.name` or `tags[0]`. `$item` is the whole item as JSON |
+| `ignore.<path>` | Skips items with exactly this value, such as what the organization wrote itself |
+| `max_per_hour` | Stops listening when more would be sent, 1 to 1,000. Default `120` |
+| `backfill` | `true` also sends what is there at the first check |
+
+For a result that isn't a list, use `$result` and optionally `$previous`:
+
+```toml
+[events.status_page]
+url = "https://mcp.example.com"
+tool = "get_status"
+every = "1h"
+message = "StatusChanged"
+sender = "Source"
+map.text = "$result"
+map.previous = "$previous"
+```
+
+A text field takes any value: a number becomes its digits, and an object or a list becomes JSON. An item that lacks a required field is skipped with a reason, and the others are still sent.
+
+aorg remembers an item until it hasn't been listed for 30 days, or until there are more than 20,000 to remember and it is the oldest that is no longer listed. Changing where it reads, its arguments, `items` or `id` starts over from what is there then. If a result repeats a secret you stored, the organization gets `[secret]` instead. aorg saves its place only after the message is stored, so a crash can't lose one, and a repeated check can't send one twice. It reads one result per check and doesn't follow further pages. If a result shares nothing with the one before, `show_org` says that some items may have been missed: check more often, or narrow the list with `with.<name>`.
+
+---
+
 ## Sandboxed WebAssembly `extern` (`backend = "wasm"`)
 
 Bind `.aorg` `extern` declarations to deterministic WebAssembly modules executed in-process inside a zero-capability, fuel-limited `Wasmtime` sandbox — no network hop, no filesystem/socket access, and full `.aorg` `ensures` postcondition rollback:

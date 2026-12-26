@@ -46,6 +46,7 @@ internal static class DesktopApi
                     t.Name, operations = t.Ops, irreversible = t.Effect == EffectKind.ExternalIrreversible, connected = !unconnected.Contains(t.Name)
                 }),
                 connections = await profile.OwnerOf(record.OrgId).Connections.DescribeAsync(record, spec, ct),
+                events = profile.Events?.Describe(record),
                 connectionsUrl = link(DesktopConnections.Page),
                 roles = spec.Roles.Select(r => r.Name),
                 agents = spec.Agents.Select(a => new { a.Name, a.ModelTier }),
@@ -98,7 +99,7 @@ internal static class DesktopApi
 
     private static double Wait(JsonNode? value) => value is JsonValue v && v.TryGetValue<double>(out var w) && double.IsFinite(w) ? Math.Clamp(w, 0, MaxWaitSeconds) : 15;
 
-    private static McpGateway Gateway(WebApplication app, DesktopProfile profile, DesktopOrg org, double waitSeconds)
+    internal static McpGateway Gateway(WebApplication app, DesktopProfile profile, DesktopOrg org, double waitSeconds)
     {
         var spec = org.Engine.ActiveBundle.Spec;
         return McpGateway.Create(McpGateway.ForVerifiedInputs(spec, waitSeconds), () => org.Engine.ActiveBundle.Spec, org.Inbox,

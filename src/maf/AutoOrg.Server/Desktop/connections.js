@@ -114,6 +114,25 @@ export async function connections({ el, show, action, api, approve, when, needsS
         change('Remove', 'DELETE', url, undefined, `${item.name} was removed.`)));
   }
 
+  function listener(org, item) {
+    const url = `/desktop/orgs/${encodeURIComponent(org.orgId)}/events/${encodeURIComponent(item.name)}`;
+    const state = {
+      listening: 'Listening', starting: 'About to start', draft: 'Starts when the organization goes live', org_paused: 'Stopped while the organization is paused',
+      paused: 'Paused', limit: `Stopped itself: more than ${item.limit} messages arrived in an hour. Check that it isn’t answering itself before you start it again.`,
+      problem: item.problem,
+    }[item.state];
+    const stopped = item.state === 'paused' || item.state === 'limit';
+    return el('div', { class: 'card', id: `events-${org.orgId}-${item.name}` }, el('strong', {}, `${org.orgName}: ${item.name}`),
+      el('p', { class: 'muted' }, `Reads ${item.reads} at ${item.from} ${item.often}`),
+      el('p', { class: ['limit', 'problem'].includes(item.state) ? 'error' : '' }, state),
+      el('p', { class: 'muted' }, `${item.delivered} message${item.delivered === 1 ? '' : 's'} so far${item.lastEventAt ? `, the last one ${when(item.lastEventAt)}` : ''}.${item.checkedAt ? ` Checked ${when(item.checkedAt)}.` : ''}`),
+      item.mayHaveMissedAt ? el('p', { class: 'error' }, `It may have missed some ${when(item.mayHaveMissedAt)}: everything it found then was new.`) : null,
+      item.skipped.length ? section('Skipped', false, el('ul', {}, item.skipped.map(s => el('li', {}, `${when(s.at)}: ${s.reason}`)))) : null,
+      el('div', { class: 'actions' },
+        stopped ? change('Start listening', 'POST', `${url}/resume`, undefined, `${org.orgName} listens again.`, 'primary') : null,
+        ['listening', 'problem', 'starting'].includes(item.state) ? [change('Check now', 'POST', `${url}/check`, undefined, 'It checks now.'), change('Pause', 'POST', `${url}/pause`, undefined, 'It stopped listening.')] : null));
+  }
+
   function storedSecret(item) {
     const value = secret('New value', { minLength: 8 });
     const url = `/desktop/secrets/${encodeURIComponent(item.name)}`;
@@ -126,7 +145,7 @@ export async function connections({ el, show, action, api, approve, when, needsS
     const response = await fetch(path, { cache: 'no-store' });
     if (response.status === 401) await api('items');
     if (!response.ok) throw Object.assign(new Error(`Request failed (${response.status}).`), { status: response.status });
-    const { model, store, secrets, tools, spending: orgs } = await response.json();
+    const { model, store, secrets, tools, spending: orgs, events } = await response.json();
     const query = new URLSearchParams(location.search);
     const wanted = query.get('model'), wantedTool = query.get('tool');
     const name = field('Name', { required: true, pattern: '[A-Za-z0-9][A-Za-z0-9_\\-]{0,63}', placeholder: 'letters, digits, - and _', value: query.get('secret') ?? '' });
@@ -143,6 +162,7 @@ export async function connections({ el, show, action, api, approve, when, needsS
       orgs.length ? el('h2', {}, 'Daily AI spending') : null, orgs.map(spending),
       el('h2', {}, 'Tools'),
       tools.length ? tools.map(item => tool(item, wantedTool)) : el('p', { class: 'muted' }, 'None yet. Ask your AI app to connect one.'),
+      events.length ? el('h2', {}, 'Listening to') : null, events.flatMap(org => org.events.map(item => listener(org, item))),
       el('h2', {}, 'Secrets'),
       el('p', { class: 'muted' }, `Keys and passwords your tools need, kept in ${store.description}. Your AI app can see their names, never their values.`),
       store.warning ? el('p', { class: 'error' }, store.warning) : null,

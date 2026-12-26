@@ -96,6 +96,7 @@ internal sealed class HostedAccess(HostedServer server)
     /// <summary>What only a person at a browser does.</summary>
     private static bool IsOwnerAction(string method, string[] segs) => HttpMethods.IsPost(method)
             ? segs is ["owner", "logout"] or ["owner", "api", "challenge" or "complete" or "decline"] or ["owner", "api", "setup", _] or ["desktop", "model"] or ["desktop", "tools", _, "sign-in"]
+                or ["desktop", "orgs", _, "events", _, "pause" or "resume" or "check"]
         : HttpMethods.IsPut(method) ? segs is ["desktop", "secrets", _] or ["desktop", "orgs", _, "spend"]
         : HttpMethods.IsDelete(method) ? segs is ["desktop", "model"] or ["desktop", "secrets" or "tools", _]
         : IsRead(method) && segs is ["owner", "approvals" or "connections" or "setup" or "history"] or ["owner", "proposals", _] or ["owner", "tasks", _, _] or ["owner", "api", "history"]
