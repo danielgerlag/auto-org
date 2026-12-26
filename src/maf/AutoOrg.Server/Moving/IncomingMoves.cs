@@ -171,6 +171,7 @@ internal sealed class IncomingMoves(DesktopProfile profile, IOrgRegistryStore re
         {
             points.Add(new("danger", "It is live: its tools act for real as soon as it starts here."));
             points.AddRange(ConsentSummary.ForGoLive(spec, profile.ParseDeployedBindings(parcel.Bindings ?? ""), parcel.Bindings));
+            points.AddRange(owner.Connections.EventPoints(parcel.Bindings, spec));
             if (NotReady(owner, move.OrgId, parcel) is { } problem) points.Add(new("warning", $"It can't start yet, and will wait here: {problem}"));
         }
         points.Add(new("info", "The whole organization, as written", parcel.Source, Long: true));
@@ -248,5 +249,6 @@ internal sealed class IncomingMoves(DesktopProfile profile, IOrgRegistryStore re
         foreach (var r in contents.Parcel.Reminders)
             await reminders.ScheduleAsync(r.Actor, r.Key, r.Name, r.CorrelationId, r.DueAt - DateTimeOffset.UtcNow is var wait && wait > TimeSpan.Zero ? wait : TimeSpan.Zero, r.PeriodMs is { } period ? TimeSpan.FromMilliseconds(period) : null, ct);
         hosted.History.Import(scope, owner.Key, contents.Parcel.Flights);
+        EventListener.Unpack(owner.Store, record, string.IsNullOrWhiteSpace(record.BindingsToml) ? null : profile.ParseDeployedBindings(record.BindingsToml), contents.Parcel.Events);
     }
 }

@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DESKTOP = "src/maf/AutoOrg.Server/Desktop/"
 HOSTED = "src/maf/AutoOrg.Server/Hosted/"
 MOVING = "src/maf/AutoOrg.Server/Moving/"
+EVENTS = "src/maf/AutoOrg.Server/Events/"
 # (safeguard, file, original, broken, test that must fail)
 SAFEGUARDS = [
     ("approvals need the owner", DESKTOP + "OwnerGate.cs",
@@ -130,6 +131,26 @@ SAFEGUARDS = [
      "Count(int read) => (_read += read) <= Limited.MaxBytes", "Count(int read) => (_read += read) >= 0", "a service that never stops"),
     ("what arrives live follows the live rules", "src/maf/AutoOrg.Server/Moving/OrgParcel.cs",
      "if (parcel.ToolMode == OrgDeploymentRecord.LiveMode && ConsentSummary.NotForLive", "if (false && ConsentSummary.NotForLive", "what arrives is checked"),
+    ("drafts don't listen", EVENTS + "EventListener.cs",
+     'record is { Status: "active", IsDraft: false }', 'record is { Status: "active" }', "E1-09"),
+    ("too many messages stop it", EVENTS + "EventListener.cs",
+     "if (next.Recent.Count >= entry.MaxPerHour)", "if (false)", "E1-08 answering itself"),
+    ("starting again after that needs the owner", EVENTS + "EventListener.cs",
+     "state.StoppedBy == EventState.OverLimit && !approved(ctx)", "false", "E1-08 answering itself"),
+    ("resuming doesn't start the count again", EVENTS + "EventState.cs",
+     "Recent = StoppedBy == OverLimit ? [] : Recent", "Recent = []", "E1-24"),
+    ("the first approval says what is read", DESKTOP + "OwnerGate.cs",
+     "mine.FirstConsent(body)", "mine.InspectionConsent(body)", "E1-25"),
+    ("a service can't put a secret in a message", EVENTS + "EventListener.cs",
+     "result = result.Redacted(connections.RedactorFor(record));", "", "E1-26"),
+    ("a repeated check has the same key", EVENTS + "EventListener.cs",
+     "item.Payload[McpGateway.IdempotencyArgument] = next.MessageKey(item);", "", "E1-04"),
+    ("one replica checks at a time", EVENTS + "EventListener.cs",
+     "held.LeasedTo != _me && held.LeasedUntil > now", "false", "E1-15"),
+    ("an unlabelled tool isn't read before the owner agrees", DESKTOP + "DesktopConnections.cs",
+     "if (labelled && InspectionConsent(body) is null) return null;", "return null;", "E1-21"),
+    ("a shape has no values", EVENTS + "EventMapper.cs",
+     'JsonValueKind.String => "text"', "JsonValueKind.String => value.GetValue<string>()", "E1-22"),
     ("organizations recover independently", "src/maf/AutoOrg.Server/ControlPlaneHostBuilder.cs",
      "if (recovering.TryAdd(m.OrgId, true)) _ = RecoverAsync(m);", "await RecoverAsync(m);", "one person’s stuck deliveries"),
 ]

@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using ModelContextProtocol.Protocol;
 
@@ -37,10 +38,12 @@ internal sealed partial class DesktopTools
         [Description("HTTP headers for url. Refer to a stored secret as ${secret:name}; never write its value.")] Dictionary<string, string>? headers = null,
         [Description("Environment variables for command. Refer to a stored secret as ${secret:name}; never write its value.")] Dictionary<string, string>? env = null,
         [Description("Only these operations: exact names, or patterns with *. Omit for all of them.")] string[]? operations = null,
+        [Description(ListenTo)] string? listen_to = null,
+        [Description(ListenWith)] JsonElement? listen_with = null,
         CancellationToken ct = default)
     {
         using var http = await ConnectAsync(ct);
-        var (status, body) = await PostAsync(http, "/desktop/tools/inspect", new { name, url, command, args, headers, env, operations }, ct);
+        var (status, body) = await PostAsync(http, "/desktop/tools/inspect", new { name, url, command, args, headers, env, operations, listenTo = listen_to, listenWith = listen_with }, ct);
         if (status == 202)
         {
             var asked = Relay(status, body);
@@ -53,6 +56,9 @@ internal sealed partial class DesktopTools
             return Result($"{name} needs the user to sign in. Give them this link, then call connect_tool again with the same arguments: {page}", body);
 
         var offered = body["operations"]!.AsArray();
+        var resources = body["resources"] as JsonArray ?? [];
+        var listening = ListenText(name, url, command, args, headers, env, body["listen"] as JsonObject, listen_with, resources);
+        if (offered.Count == 0 && resources.Count > 0) return Result($"{name} is connected. It has no operations, only things to read.\n{listening}", body);
         if (offered.Count == 0) return Error("no_operations", body["offered"]?.GetValue<int>() > 0 ? "None of its operations match." : $"{name} offers no operations.");
         var irreversible = offered.Where(o => Text(o, "effect") == "irreversible").Select(o => Text(o, "name")).ToList();
         var next = new List<string>
@@ -67,7 +73,38 @@ internal sealed partial class DesktopTools
         text.AppendLine(irreversible.Count == 0 ? "The server marks all of them as read-only." : $"Treated as irreversible, because the server doesn't mark them read-only: {string.Join(", ", irreversible)}.");
         text.AppendLine($"\nDeclaration:\n{Text(body, "aorg")}\nBindings:\n{Text(body, "bindings")}\nNext:");
         foreach (var step in next) text.AppendLine($"- {step}");
+        text.AppendLine().Append(listening);
         return Result(text.ToString().TrimEnd(), body);
+    }
+
+    private static readonly JsonSerializerOptions PlainJson = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    private const string ListenTo = "To have an organization listen to this service: the operation or resource to read, exactly as the server names it. Returns the shape of its result (names and kinds, no values) and bindings to complete.";
+    private const string ListenWith = "Arguments for listen_to, as an object.";
+
+    /// <summary>How to listen, with the shape of the result when one was asked for. The AI app fills in the rest.</summary>
+    private static string ListenText(string name, string? url, string? command, string[]? args, Dictionary<string, string>? headers, Dictionary<string, string>? env,
+        JsonObject? listen, JsonElement? with, JsonArray resources)
+    {
+        var readable = resources.Count == 0 ? "" : $" Resources: {string.Join(", ", resources.Take(20).Select(r => Text(r, "uri")))}{(resources.Count > 20 ? ", ..." : "")}.";
+        if (listen is null) return $"To have an organization act when something changes in {name}, call connect_tool again with listen_to.{readable}";
+        var reads = Text(listen, "reads");
+        if (listen["askAgain"] is not null) return $"Reading {reads} needs the user's approval. Call connect_tool again with the same arguments to ask for it.";
+        static string Quote(string? text) => JsonSerializer.Serialize(text, PlainJson);
+        var shape = listen["shape"]!;
+        var plain = shape is JsonValue;
+        var toml = new StringBuilder("[events.<name>]\n");
+        toml.AppendLine(url is not null ? $"url = {Quote(url)}" : $"command = {Quote(command)}");
+        if (args is { Length: > 0 } && url is null) toml.AppendLine($"args = [{string.Join(", ", args.Select(Quote))}]");
+        foreach (var (key, value) in (url is not null ? headers : env) ?? []) toml.AppendLine($"{(url is not null ? "header" : "env")}.{key} = {Quote(value)}");
+        toml.AppendLine($"{(listen["resource"]!.GetValue<bool>() ? "resource" : "tool")} = {Quote(reads)}");
+        if (with is { ValueKind: JsonValueKind.Object } given) foreach (var argument in given.EnumerateObject()) toml.AppendLine($"with.{argument.Name} = {argument.Value.GetRawText()}");
+        toml.AppendLine("every = \"5m\"");
+        if (!plain) toml.AppendLine("items = \"<path of the list>\"      # one message for each new item in it\nid = \"<path in an item>\"         # what makes an item new");
+        toml.AppendLine("message = \"<Message>\"\nsender = \"<Sender>\"              # must match a checked input");
+        toml.Append(plain ? "map.<field> = \"$result\"         # the whole text, when it changes. $previous is the text before" : "map.<field> = \"<path in an item>\"");
+        return $"Result of {reads}: {(plain ? "plain text" : shape.ToJsonString())}\n\nTo listen to it, complete these bindings and add them to the organization's:\n{toml}\n"
+            + (plain ? "" : "For a result that isn't a list, leave out items and id, and use map.<field> = \"$result\": one message with the whole result when it changes.\n")
+            + "Drafts don't listen: try the message with send_work. Listening starts when the user approves going live, with what appears from then on.";
     }
 
     [Description("Connects an outside tool that speaks MCP and returns its `.aorg` declaration and bindings, ready to paste. Every operation that isn't marked read-only is declared irreversible. This server can't run programs or reach private networks.")]
@@ -76,8 +113,10 @@ internal sealed partial class DesktopTools
         [Description("Web address of the MCP server, starting with https://.")] string url,
         [Description("HTTP headers. Refer to a stored secret as ${secret:name}; never write its value.")] Dictionary<string, string>? headers = null,
         [Description("Only these operations: exact names, or patterns with *. Omit for all of them.")] string[]? operations = null,
+        [Description(ListenTo)] string? listen_to = null,
+        [Description(ListenWith)] JsonElement? listen_with = null,
         CancellationToken ct = default)
-        => ConnectToolAsync(name, url, headers: headers, operations: operations, ct: ct);
+        => ConnectToolAsync(name, url, headers: headers, operations: operations, listen_to: listen_to, listen_with: listen_with, ct: ct);
 
     [Description("Lists starter organizations with what each is for. Offer a fitting one before writing your own.")]
     private static CallToolResult ListTemplates()
@@ -108,6 +147,26 @@ internal sealed partial class DesktopTools
         {
             template.Id, template.Title, template.Description, template.NeedsModel, start, roles = template.About["roles"], tools = template.About["tools"], template.Source
         });
+    }
+
+    private static IEnumerable<string> EventLines(JsonObject org)
+    {
+        foreach (var e in org["events"] as JsonArray ?? [])
+        {
+            var state = Text(e, "state") switch
+            {
+                "draft" => "starts when it goes live",
+                "org_paused" => "stopped while the organization is paused",
+                "paused" => "paused",
+                "limit" => $"stopped itself after {e!["limit"]} messages in an hour; the user starts it again here: {Text(org, "connectionsUrl")}",
+                "problem" => $"has a problem: {Text(e, "problem")}{(e!["needsSignIn"]!.GetValue<bool>() ? $" The user fixes this here: {Text(org, "connectionsUrl")}" : " It keeps trying")}",
+                "starting" => "about to start",
+                _ => "listening"
+            };
+            yield return $"Listens to {Text(e, "reads")} at {Text(e, "from")} {Text(e, "often")} as {Text(e, "message")}: {state}. {Count((int)e!["delivered"]!.GetValue<long>(), "message")} so far."
+                + (Text(e, "mayHaveMissedAt") is not null ? " It may have missed some: everything it saw was new at one check." : "")
+                + (e["skipped"] is JsonArray { Count: > 0 } skipped ? $" Skipped: {string.Join(" ", skipped.Select(s => Text(s, "reason")).Distinct())}" : "");
+        }
     }
 
     private static IEnumerable<string> ConnectionLines(JsonObject org)

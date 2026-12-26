@@ -104,6 +104,9 @@ internal sealed class OwnerGate
         if (Is(0, "desktop") && Is(1, "moves")) return Is(3, "accept") ? Access.Connection : Access.Agent;
         if (HttpMethods.IsPost(method) && Is(0, "desktop") && (segs.Length == 2 && Is(1, "shutdown") || segs.Length == 4 && Is(1, "orgs") && Is(3, "work")))
             return Access.Agent;
+        // Listening less never needs anyone. Starting again can.
+        if (HttpMethods.IsPost(method) && segs.Length == 6 && Is(0, "desktop") && Is(1, "orgs") && Is(3, "events"))
+            return Is(5, "pause") || Is(5, "check") ? Access.Agent : Is(5, "resume") ? Access.Connection : Access.Refused;
         if (Is(0, "desktop"))
         {
             var known = segs.Length switch
@@ -384,7 +387,8 @@ internal sealed class OwnerGate
         {
             try
             {
-                if (!OwnerOf(ctx).Connections.IsInspected(body) && OwnerOf(ctx).Connections.InspectionConsent(body) is var (title, points))
+                var mine = OwnerOf(ctx).Connections;
+                if ((mine.IsInspected(body) ? mine.LookConsent(body) : mine.FirstConsent(body)) is var (title, points))
                 {
                     await ProposeAsync(ctx, new ChangeProposal(ChangeProposalStore.NewId(), "", $"connect:{title}", title, points,
                         ctx.Request.Method, ctx.Request.Path.ToUriComponent(), body, 0, null, DateTimeOffset.UtcNow));
@@ -484,6 +488,7 @@ internal sealed class OwnerGate
                 points = ConsentSummary.ForChange(spec, candidate!.Spec, record.BindingsToml, bindings, ctx.RequestAborted);
                 if (record.Status != "active" && segs[3].Equals("deploy", StringComparison.OrdinalIgnoreCase))
                     points.Add(new("warning", "Resumes this paused organization."));
+                if ((record.BindingsToml ?? "") != (bindings ?? "")) points.AddRange(OwnerOf(ctx).Connections.EventPoints(bindings, candidate.Spec));
                 points.Add(new("info", "Every changed line", ConsentSummary.LineChanges(record.RawAorgSource, candidate.RawSource), Long: true));
                 if (ConsentSummary.Unconnected(candidate.Spec, ParseOrNull(bindings)) is { Count: > 0 } missing)
                     throw new InvalidOperationException($"Connect {string.Join(", ", missing)} before changing this live organization.");
@@ -595,8 +600,11 @@ internal sealed class OwnerGate
     public void MapEndpoints(Func<string, CancellationToken, Task<DesktopOrg?>> resolve)
     {
         _resolve = resolve;
+        _profile.Events = new EventListener(_profile, _registry, resolve, _app);
+        _profile.Events.Map(OwnerOf, ctx => ctx.Items.ContainsKey(ApprovedItem), Audit);
+        _profile.Events.Start(_app.Lifetime.ApplicationStopping);
         DesktopApi.Map(_app, _profile, resolve, Link, org => _outgoing?.Describe(org) ?? $"{org.OrgName} waits here because it can't work yet. Connect what it needs, then resume it.");
-        if (_hosted is null) DesktopNotifier.Start(_profile.DataDirectory, _registry, _profile.Owner.Proposals, resolve, Link, _app.Lifetime.ApplicationStopping);
+        if (_hosted is null) DesktopNotifier.Start(_profile.DataDirectory, _registry, _profile.Owner.Proposals, _profile.Events, resolve, Link, _app.Lifetime.ApplicationStopping);
         else MapHostedEndpoints(_hosted);
         if (_hosted is null)
         {

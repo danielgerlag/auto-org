@@ -10,7 +10,9 @@ using System.Text.RegularExpressions;
 using System.Web;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
+using ModelContextProtocol;
 using ModelContextProtocol.Authentication;
+using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 
 namespace AutoOrg.Server;
@@ -34,8 +36,13 @@ internal sealed record ToolTarget(string Name, string? Url = null, IReadOnlyDict
         : new("mcp", "stdio", Command, Args, TimeoutSeconds: 60, Env: Env);
 }
 
+internal sealed record ConnectedResource(string Uri, string? Name);
+
 internal sealed record ToolConnection(ToolTarget Target, string Status, bool SignIn, McpServerCatalog? Catalog, DateTimeOffset UpdatedAt, string? Problem = null)
 {
+    public IReadOnlyList<ConnectedResource> Resources { get; init; } = [];
+    /// <summary>The names and kinds in what was read once, by what was read. Never a value.</summary>
+    public IReadOnlyDictionary<string, JsonElement> Shapes { get; init; } = new Dictionary<string, JsonElement>();
     public const string Connected = "connected", SignInRequired = "sign_in_required", Reconnect = "reconnect";
     public string Name => Target.Name;
 }
@@ -103,9 +110,13 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     public ToolConnection? ForUrl(string? url) => url is null ? null : All().FirstOrDefault(c => c.Target.Url is { } known && Key(known) == Key(url));
 
     public static bool IsUsedBy(ToolConnection connection, OrgBindingsConfig? bindings)
-        => bindings?.ToolBindings.Values.Any(b => connection.Target.Url is { } url
+        => bindings?.Services.Any(b => connection.Target.Url is { } url
             ? b.Url is not null && Key(b.Url) == Key(url)
             : b.Command == connection.Target.Command && (b.Args ?? []).SequenceEqual(connection.Target.Args ?? [])) == true;
+
+    /// <summary>The connection a subscription listens through.</summary>
+    public ToolConnection? ForSource(ToolBindingEntry source) => source.Url is not null ? ForUrl(source.Url)
+        : All().FirstOrDefault(c => c.Target.Command == source.Command && c.Target.Command is not null && (c.Target.Args ?? []).SequenceEqual(source.Args ?? []));
 
     private static string Key(string url) => Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.AbsoluteUri.TrimEnd('/') : url;
 
@@ -139,19 +150,16 @@ internal sealed partial class ToolConnections : IAsyncDisposable
         RequireFree(target);
         var signedIn = target.Url is not null && _secrets.UpdatedAt(GrantName(target.Url)) is not null;
         McpServerCatalog catalog;
+        IReadOnlyList<ConnectedResource> resources;
         try
         {
             if (target.Url is null)
             {
-                using var program = new McpToolAdapter(target.Name, target.ToBinding() with
-                {
-                    Command = Resolve(target.Command!), Args = target.Args?.Select(Resolve).ToList(), Env = target.Env?.ToDictionary(e => e.Key, e => Resolve(e.Value))
-                });
                 using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 limit.CancelAfter(ProgramTimeout);
-                catalog = await program.ListToolsAsync(limit.Token).ConfigureAwait(false);
+                (catalog, resources) = await OfferAsync(target.Name, Resolved(target), limit.Token).ConfigureAwait(false);
             }
-            else catalog = await ServerFor(target.Url, target.Headers?.ToDictionary(h => h.Key, h => Resolve(h.Value))).ListToolsAsync(ct).ConfigureAwait(false);
+            else (catalog, resources) = await ServerFor(target.Url, Resolved(target).Headers).OfferAsync(ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && ex is not ArgumentException)
         {
@@ -162,22 +170,75 @@ internal sealed partial class ToolConnections : IAsyncDisposable
             Save(waiting);
             return waiting;
         }
-        var connected = new ToolConnection(target, ToolConnection.Connected, signedIn, catalog, DateTimeOffset.UtcNow);
+        var connected = new ToolConnection(target, ToolConnection.Connected, signedIn, catalog, DateTimeOffset.UtcNow) { Resources = resources, Shapes = Find(target.Name)?.Shapes ?? new Dictionary<string, JsonElement>() };
         Save(connected);
         return connected;
+    }
+
+    /// <summary>
+    /// What a program can do, asked by the same client that runs it for an organization, and what it has to read. That client
+    /// accepts programs that follow the protocol less closely, so a problem with the second question doesn't matter.
+    /// </summary>
+    private static async Task<(McpServerCatalog, IReadOnlyList<ConnectedResource>)> OfferAsync(string name, ToolBindingEntry program, CancellationToken ct)
+    {
+        McpServerCatalog? catalog = null;
+        Exception? problem = null;
+        using (var tools = new McpToolAdapter(name, program))
+            try { catalog = await tools.ListToolsAsync(ct).ConfigureAwait(false); }
+            catch (Exception ex) when (!ct.IsCancellationRequested) { problem = ex; }
+        try
+        {
+            await using var client = await StartAsync(program, ct).ConfigureAwait(false);
+            var resources = await RemoteMcpServer.ResourcesAsync(client, ct).ConfigureAwait(false);
+            if (catalog is not null || resources.Count > 0) return (catalog ?? new McpServerCatalog(client.ServerInfo?.Name, client.ServerInfo?.Version, []), resources);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested) { problem ??= ex; }
+        return catalog is not null ? (catalog, []) : throw problem!;
+    }
+
+    private ToolBindingEntry Resolved(ToolTarget target) => target.ToBinding() with
+    {
+        Command = target.Command is { } command ? Resolve(command) : null, Args = target.Args?.Select(Resolve).ToList(),
+        Env = target.Env?.ToDictionary(e => e.Key, e => Resolve(e.Value)), Headers = target.Headers?.ToDictionary(h => h.Key, h => Resolve(h.Value))
+    };
+
+    public static string ShapeKey(string reads, JsonObject? with) => with is null or { Count: 0 } ? reads : $"{reads} {with.ToJsonString()}";
+
+    /// <summary>Reads something once, and keeps only the names and kinds in it.</summary>
+    public async Task<JsonElement> LearnShapeAsync(ToolConnection connection, string? tool, string? resource, JsonObject? with, CancellationToken ct)
+    {
+        var arguments = with?.ToDictionary(a => a.Key, a => JsonSerializer.SerializeToElement(a.Value), StringComparer.Ordinal) ?? [];
+        SourceResult result;
+        try { result = await ReadAsync(Resolved(connection.Target), tool, resource, arguments, ct).ConfigureAwait(false); }
+        catch (Exception ex) when (!ct.IsCancellationRequested && ReconnectException.In(ex) is null)
+        {
+            throw new InvalidOperationException($"Could not read {tool ?? resource}: {KnownProblem(ex)
+                ?? "it reported an error. Its text isn't shown, because it can contain the user's data. Check the operation's name and arguments."}");
+        }
+        var shape = JsonSerializer.SerializeToElement(result.Data is null ? "text" : EventMapper.Shape(result.Data));
+        var latest = Find(connection.Name) ?? connection;
+        Save(latest with { Shapes = latest.Shapes.TakeLast(19).Append(KeyValuePair.Create(ShapeKey(tool ?? resource!, with), shape)).GroupBy(s => s.Key).ToDictionary(g => g.Key, g => g.Last().Value) });
+        return shape;
     }
 
     private string Resolve(string value) => DesktopProfile.ResolveSecrets(value,
         name => _secrets.Find(name) ?? throw new ArgumentException($"Secret '{name}' is not stored yet."));
 
-    private string Explain(Exception ex)
+    internal string Explain(Exception ex)
+    {
+        if (KnownProblem(ex) is { } known) return known;
+        var text = _redactor.Redact(ex.GetBaseException().Message).ReplaceLineEndings(" ");
+        return text.Length <= 300 ? text : text[..300] + "…";
+    }
+
+    /// <summary>A problem that can be told without repeating anything the service or program wrote.</summary>
+    private static string? KnownProblem(Exception ex)
     {
         for (var inner = ex; inner is not null; inner = inner.InnerException)
             if (inner is HttpRequestException { StatusCode: { } status })
                 return status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden ? "it refused the credentials." : $"it answered HTTP {(int)status}.";
             else if (inner is OperationCanceledException or TimeoutException) return "it did not answer in time.";
-        var text = _redactor.Redact(ex.GetBaseException().Message).ReplaceLineEndings(" ");
-        return text.Length <= 300 ? text : text[..300] + "…";
+        return null;
     }
 
     /// <summary>
@@ -207,11 +268,11 @@ internal sealed partial class ToolConnections : IAsyncDisposable
             options.ClientId = string.IsNullOrWhiteSpace(clientId) ? null : clientId.Trim();
             options.ClientSecret = string.IsNullOrWhiteSpace(clientSecret) ? null : clientSecret.Trim();
             await using var server = new RemoteMcpServer(url, null, _redactor, _outbound, () => options, SignInLifetime + CallTimeout);
-            var catalog = await server.ListToolsAsync(CancellationToken.None).ConfigureAwait(false);
+            var (catalog, resources) = await server.OfferAsync(CancellationToken.None).ConfigureAwait(false);
             await change(approved, () =>
             {
                 if (tokens.Current is { } granted) StoreGrant(url, granted);
-                Save(connection with { Status = ToolConnection.Connected, SignIn = tokens.Current is not null, Catalog = catalog, UpdatedAt = DateTimeOffset.UtcNow, Problem = null });
+                Save(connection with { Status = ToolConnection.Connected, SignIn = tokens.Current is not null, Catalog = catalog, Resources = resources, UpdatedAt = DateTimeOffset.UtcNow, Problem = null });
             }).ConfigureAwait(false);
             await ForgetServerAsync(url).ConfigureAwait(false);
             page.TrySetResult($"{_origin}/owner/connections#tool-connected");
@@ -276,6 +337,31 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     /// <summary>Calls something on a connected server that isn't part of an organization's work.</summary>
     public Task<CallToolResult> CallAsync(string url, string tool, IReadOnlyDictionary<string, object?> arguments, CancellationToken ct)
         => ServerFor(url, null).CallAsync(tool, arguments, new OrgCallContext("", ""), CallTimeout, ct);
+
+    /// <summary>Reads what an organization listens to. A program is started for each check, so nothing keeps running in between.</summary>
+    public async Task<SourceResult> ReadAsync(ToolBindingEntry source, string? tool, string? resource, IReadOnlyDictionary<string, JsonElement> with, CancellationToken ct)
+    {
+        var arguments = with.ToDictionary(a => a.Key, a => (object?)a.Value, StringComparer.Ordinal);
+        if (source.Url is { } url)
+        {
+            var server = ServerFor(url, source.Headers);
+            return tool is not null ? SourceResult.From(await server.CallAsync(tool, arguments, new OrgCallContext("", ""), CallTimeout, ct).ConfigureAwait(false))
+                : SourceResult.From(await server.ReadResourceAsync(resource!, CallTimeout, ct).ConfigureAwait(false));
+        }
+        if (tool is not null)
+        {
+            using var tools = new McpToolAdapter(tool, source);
+            return SourceResult.From((await tools.CallProgramAsync(tool, arguments, ct).ConfigureAwait(false)).Deserialize<CallToolResult>(McpJsonUtilities.DefaultOptions)
+                ?? throw new InvalidOperationException("it returned nothing."));
+        }
+        await using var program = await StartAsync(source, ct).ConfigureAwait(false);
+        return SourceResult.From(await program.ReadResourceAsync(resource!, cancellationToken: ct).ConfigureAwait(false));
+    }
+
+    private static Task<McpClient> StartAsync(ToolBindingEntry program, CancellationToken ct) => McpClient.CreateAsync(new StdioClientTransport(new StdioClientTransportOptions
+    {
+        Command = program.Command!, Arguments = program.Args?.ToList(), EnvironmentVariables = program.Env?.ToDictionary(e => e.Key, e => (string?)e.Value)
+    }), new McpClientOptions { ClientInfo = new Implementation { Name = "aorg", Version = AutoOrgServerOptions.ServerVersion } }, cancellationToken: ct);
 
     private RemoteMcpServer ServerFor(string url, IReadOnlyDictionary<string, string>? headers)
         => _servers.GetOrAdd(ServerKey(url, headers), _ => new RemoteMcpServer(url, headers, _redactor, _outbound,
