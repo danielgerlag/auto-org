@@ -941,6 +941,9 @@ public static class OrgBindingsLoader
                 throw new OrgBindingsValidationException(
                     $"Unknown key '{key}' in {where}. Expected one of: {string.Join(", ", EventKeys.Concat(EventKeyGroups.Select(g => g + "<name>")))}.");
 
+        // Other sections keep the backslashes of double-quoted text as they are, and changing that would change existing files.
+        expanded = raw.ToDictionary(p => p.Key, p => p.Value.StartsWith('"') ? ParseStringArray(p.Value, expand)[0] : expanded[p.Key], StringComparer.Ordinal);
+
         Exception No(string what) => new OrgBindingsValidationException($"{where}: {what}");
         string? Text(string key) => expanded.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v.Trim() : null;
         string Required(string key) => Text(key) ?? throw No($"'{key}' is required.");
