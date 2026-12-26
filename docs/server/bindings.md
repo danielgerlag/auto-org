@@ -112,14 +112,14 @@ See also:
 Only organizations [created from an AI app](/ai-apps) can listen, on a computer or on a [hosted server](/ai-apps-remote). Every other host refuses to start with this section, so it is never ignored.
 :::
 
-`[events.<name>]` reads a tool or a resource of an MCP server on a timer, and turns what is new into one of the organization's messages.
+`[events.<name>]` turns what is new in an MCP server into one of the organization's messages. The server tells about it with an `event`, or aorg reads a `tool` or `resource` on a timer. The table is for the timer. [Below](#when-the-server-tells-by-itself) is what differs for an `event`.
 
 | Setting | Meaning |
 | :--- | :--- |
 | `url`, `header.<name>` | The MCP server's address, and headers for it. It has to be connected with `connect_tool` first |
 | `command`, `args`, `env.<name>` | A program on this computer instead of a `url`. aorg starts it for each check. Not on a hosted server |
 | `tool`, `with.<name>` | The tool to call, and its arguments: text, a number, `true`, `false`, a list, or an object such as `{ type = "open" }`, on one line |
-| `resource` | The address of a resource to read instead of a `tool` |
+| `resource` | The address of a resource to read instead of a `tool`. If the server tells when a resource changes, aorg reads it right then too |
 | `every` | How often: `1m` to `7d`. Default `5m` |
 | `items` | Path of the list in the result. Not needed when the result is a list or contains only one |
 | `id` | Path in an item of what makes it new. Without it, an item is new when anything in it changes |
@@ -142,9 +142,34 @@ map.text = "$result"
 map.previous = "$previous"
 ```
 
+### When the server tells by itself
+
+A server that supports the [MCP Events extension](https://modelcontextprotocol.io/extensions/events/overview) tells about its events as they happen. Name one with `event`, in place of `tool`, `every`, `items` and `id`:
+
+```toml
+[events.new_item]
+url = "https://mcp.example.com"
+event = "item.created"
+with.project = "website"
+message = "ItemAppeared"
+sender = "Source"
+map.item_id = "data.item_id"
+map.title = "data.title"
+```
+
+Paths start from the event, which has `eventId`, `timestamp` and `data`. `$item` is the whole event as JSON. `header.`, `env.`, `with.`, `ignore.`, `target` and `max_per_hour` work as they do for a timer.
+
+aorg keeps a connection open, or asks as often as the server wants if it doesn't offer that. A program on this computer keeps running for as long as the organization listens. After a restart or a lost connection aorg continues where it was. If the server lost some events by then, or keeps no past events at all, `show_org` and the **Connections** page say so.
+
+If the server stops offering an event, or changes it so that a mapped field is gone, listening stops with that reason and starts again when it fits. On a [hosted server](/ai-apps-remote) an event of more than 256 KB is asked for instead of told, and if the server doesn't offer that, listening stops there with that reason. aorg can't receive events that a server only sends to a web address (webhooks). Read a tool or resource on a timer instead.
+
+The extension is in beta and can still change. aorg follows its version of December 2026.
+
+### Details
+
 A text field takes any value: a number becomes its digits, and an object or a list becomes JSON. An item that lacks a required field is skipped with a reason, and the others are still sent.
 
-aorg remembers an item until it hasn't been listed for 30 days, or until there are more than 20,000 to remember and it is the oldest that is no longer listed. Changing where it reads, its arguments, `items` or `id` starts over from what is there then. If a result repeats a secret you stored, the organization gets `[secret]` instead. aorg saves its place only after the message is stored, so a crash can't lose one, and a repeated check can't send one twice. It reads one result per check and doesn't follow further pages. If a result shares nothing with the one before, `show_org` says that some items may have been missed: check more often, or narrow the list with `with.<name>`.
+On a timer, aorg remembers an item until it hasn't been listed for 30 days, or until there are more than 20,000 to remember and it is the oldest that is no longer listed. Changing where it reads, its arguments, `items` or `id` starts over from what is there then. If a result repeats a secret you stored, the organization gets `[secret]` instead. aorg saves its place only after the message is stored, so a crash can't lose one, and a repeated check can't send one twice. It reads one result per check and doesn't follow further pages. If a result shares nothing with the one before, `show_org` says that some items may have been missed: check more often, or narrow the list with `with.<name>`.
 
 ---
 

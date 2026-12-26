@@ -57,8 +57,9 @@ internal sealed partial class DesktopTools
 
         var offered = body["operations"]!.AsArray();
         var resources = body["resources"] as JsonArray ?? [];
-        var listening = ListenText(name, url, command, args, headers, env, body["listen"] as JsonObject, listen_with, resources);
+        var listening = ListenText(name, url, command, args, headers, env, body["listen"] as JsonObject, listen_with, resources, body["events"] as JsonArray ?? []);
         if (offered.Count == 0 && resources.Count > 0) return Result($"{name} is connected. It has no operations, only things to read.\n{listening}", body);
+        if (offered.Count == 0 && body["events"] is JsonArray { Count: > 0 }) return Result($"{name} is connected. It has no operations, only things to tell about.\n{listening}", body);
         if (offered.Count == 0) return Error("no_operations", body["offered"]?.GetValue<int>() > 0 ? "None of its operations match." : $"{name} offers no operations.");
         var irreversible = offered.Where(o => Text(o, "effect") == "irreversible").Select(o => Text(o, "name")).ToList();
         var next = new List<string>
@@ -78,7 +79,7 @@ internal sealed partial class DesktopTools
     }
 
     private static readonly JsonSerializerOptions PlainJson = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
-    private const string ListenTo = "To have an organization listen to this service: the operation or resource to read, exactly as the server names it. Returns the shape of its result (names and kinds, no values) and bindings to complete.";
+    private const string ListenTo = "To have an organization listen to this service: the event it tells about, or the operation or resource to read, exactly as the server names it. Prefer an event when there is one. Returns the shape of what arrives (names and kinds, no values) and bindings to complete.";
     private const string ListenWith = "Arguments for listen_to, as an object. If reading fails, the error says what the operation accepts.";
 
     /// <summary>A value as TOML writes it: an object is an inline table, and nothing is left out because TOML has no word for it.</summary>
@@ -92,25 +93,30 @@ internal sealed partial class DesktopTools
 
     /// <summary>How to listen, with the shape of the result when one was asked for. The AI app fills in the rest.</summary>
     private static string ListenText(string name, string? url, string? command, string[]? args, Dictionary<string, string>? headers, Dictionary<string, string>? env,
-        JsonObject? listen, JsonElement? with, JsonArray resources)
+        JsonObject? listen, JsonElement? with, JsonArray resources, JsonArray events)
     {
+        var tells = events.Count == 0 ? "" : $" It tells about these by itself, which is the best way: {string.Join(", ", events.Take(50).Select(e => e!.ToString()))}{(events.Count > 50 ? ", ..." : "")}.";
         var readable = resources.Count == 0 ? "" : $" Resources: {string.Join(", ", resources.Take(20).Select(r => Text(r, "uri")))}{(resources.Count > 20 ? ", ..." : "")}.";
-        if (listen is null) return $"To have an organization act when something changes in {name}, call connect_tool again with listen_to.{readable}";
+        if (listen is null) return $"To have an organization act when something changes in {name}, call connect_tool again with listen_to.{tells}{readable}";
         var reads = Text(listen, "reads");
         if (listen["askAgain"] is not null) return $"Reading {reads} needs the user's approval. Call connect_tool again with the same arguments to ask for it.";
         static string Quote(string? text) => JsonSerializer.Serialize(text, PlainJson);
         var shape = listen["shape"]!;
-        var plain = shape is JsonValue;
+        var told = listen["told"] is not null;
+        if (told && !listen["byItself"]!.GetValue<bool>()) return $"{reads} is only told by calling a web address, which aorg doesn't have. Listen to an operation or resource instead.";
+        var plain = !told && shape is JsonValue;
         var toml = new StringBuilder("[events.<name>]\n");
         toml.AppendLine(url is not null ? $"url = {Quote(url)}" : $"command = {Quote(command)}");
         if (args is { Length: > 0 } && url is null) toml.AppendLine($"args = [{string.Join(", ", args.Select(Quote))}]");
         foreach (var (key, value) in (url is not null ? headers : env) ?? []) toml.AppendLine($"{(url is not null ? "header" : "env")}.{key} = {Quote(value)}");
-        toml.AppendLine($"{(listen["resource"]!.GetValue<bool>() ? "resource" : "tool")} = {Quote(reads)}");
+        toml.AppendLine($"{(told ? "event" : listen["resource"]!.GetValue<bool>() ? "resource" : "tool")} = {Quote(reads)}");
         if (with is { ValueKind: JsonValueKind.Object } given) foreach (var argument in given.EnumerateObject()) toml.AppendLine($"with.{argument.Name} = {Toml(argument.Value)}");
-        toml.AppendLine("every = \"5m\"");
-        if (!plain) toml.AppendLine("items = \"<path of the list>\"      # one message for each new item in it\nid = \"<path in an item>\"         # what makes an item new");
+        if (!told) toml.AppendLine("every = \"5m\"");
+        if (!plain && !told) toml.AppendLine("items = \"<path of the list>\"      # one message for each new item in it\nid = \"<path in an item>\"         # what makes an item new");
         toml.AppendLine("message = \"<Message>\"\nsender = \"<Sender>\"              # must match a checked input");
-        toml.Append(plain ? "map.<field> = \"$result\"         # the whole text, when it changes. $previous is the text before" : "map.<field> = \"<path in an item>\"");
+        toml.Append(plain ? "map.<field> = \"$result\"         # the whole text, when it changes. $previous is the text before" : told ? "map.<field> = \"data.<path>\"" : "map.<field> = \"<path in an item>\"");
+        if (told) return $"{reads}: {Text(listen, "description")}\nEach one looks like this: {shape.ToJsonString()}\nArguments it accepts, as with.<name>: {Text(listen, "accepts")}\n\nTo listen to it, complete these bindings and add them to the organization's:\n{toml}\n"
+            + "Drafts don't listen: try the message with send_work. Listening starts when the user approves going live, with what happens from then on.";
         return $"Result of {reads}: {(plain ? "plain text" : shape.ToJsonString())}\n\nTo listen to it, complete these bindings and add them to the organization's:\n{toml}\n"
             + (plain ? "" : "For a result that isn't a list, leave out items and id, and use map.<field> = \"$result\": one message with the whole result when it changes.\n")
             + "Drafts don't listen: try the message with send_work. Listening starts when the user approves going live, with what appears from then on.";
@@ -172,8 +178,9 @@ internal sealed partial class DesktopTools
                 "starting" => "about to start",
                 _ => "listening"
             };
+            var forgets = e!["told"]?.GetValue<bool>() == true && e["forgets"]?.GetValue<bool>() == true ? " The service keeps no past events, so what happens while this isn't connected is lost." : "";
             yield return $"Listens to {Text(e, "reads")} at {Text(e, "from")} {Text(e, "often")} as {Text(e, "message")}: {state}. {Count((int)e!["delivered"]!.GetValue<long>(), "message")} so far."
-                + (Text(e, "mayHaveMissedAt") is not null ? " It may have missed some: everything it saw was new at one check." : "")
+                + (Text(e, "mayHaveMissedAt") is not null ? (e["told"]?.GetValue<bool>() == true ? " It may have missed some." : " It may have missed some: everything it saw was new at one check.") : "") + forgets
                 + (e["skipped"] is JsonArray { Count: > 0 } skipped ? $" Skipped: {string.Join(" ", skipped.Select(s => Text(s, "reason")).Distinct())}" : "");
         }
     }

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
 
@@ -42,8 +43,22 @@ internal static class EventSubscriptions
                 return $"[events.{name}] listens to {Address(entry)}, which isn't connected. Connect it with connect_tool first";
             if (connection is { Status: ToolConnection.Connected, Catalog: { } catalog } && entry.Tool is { } tool && catalog.Tools.All(t => t.Name != tool))
                 return $"[events.{name}] reads '{tool}', which {connection.Name} doesn't offer. It offers: {string.Join(", ", catalog.Tools.Select(t => t.Name))}";
+            if (connection.Status == ToolConnection.Connected && entry.Event is not null && EventProblem(entry, connection.Events) is { } problem)
+                return $"[events.{name}]: {connection.Name} {problem}";
         }
         return null;
+    }
+
+    /// <summary>Why a service can't tell about what a subscription asks for, or null.</summary>
+    public static string? EventProblem(EventBindingEntry entry, IReadOnlyList<ConnectedEvent> offered)
+    {
+        if (offered.FirstOrDefault(e => e.Name == entry.Event) is not { } type)
+            return $"doesn't tell about '{entry.Event}'. {(offered.Count == 0 ? "It tells about nothing by itself. Read a tool or resource on a timer instead." : $"It tells about: {string.Join(", ", offered.Select(e => e.Name))}.")}";
+        if (!type.Pushes && !type.Polls) return $"tells about '{entry.Event}' only by calling a web address, which aorg doesn't have. Read a tool or resource on a timer instead.";
+        if (entry.Map.Values.Concat(entry.Ignore.Keys).Select(path => McpEvents.Missing(type, path)).FirstOrDefault(m => m is not null) is { } missing) return $"tells about '{entry.Event}', which {missing}.";
+        var required = type.InputSchema is { } schema && schema.TryGetProperty("required", out var names) && names.ValueKind == JsonValueKind.Array
+            ? names.EnumerateArray().Where(n => n.ValueKind == JsonValueKind.String).Select(n => n.GetString()!) : [];
+        return required.FirstOrDefault(r => !entry.Arguments.ContainsKey(r)) is { } argument ? $"needs with.{argument} for '{entry.Event}'." : null;
     }
 
     public static IEnumerable<ProposalPoint> Points(OrgSpec spec, OrgBindingsConfig? bindings, ToolConnections tools)
@@ -54,7 +69,10 @@ internal static class EventSubscriptions
             var target = RouteOf(spec, name, entry).Route.Target;
             var arguments = string.Concat(entry.Arguments.Select(a => $"\n{a.Key} = {a.Value.GetRawText()}"));
             var labelled = entry.Tool is null || tools.ForSource(entry.Source)?.Catalog?.Tools.FirstOrDefault(t => t.Name == entry.Tool)?.Annotations?.ReadOnlyHint == true;
-            yield return new(labelled ? "warning" : "danger",
+            if (entry.Event is not null)
+                yield return new("warning", $"Is told about {entry.Event} as it happens, without asking you, and sends each one to {target}. If the service keeps no past events, those from while it isn't connected are lost.",
+                    $"{(entry.Source.Url is null ? "Keeps running on this computer: " : "Stays connected to ")}{Address(entry)}{arguments}");
+            else yield return new(labelled ? "warning" : "danger",
                 $"Reads {entry.Reads} {Often(entry.Every)} without asking you, and sends {(entry.ComparesWholeResult ? "the result to " : "each new item to ")}{target}{(entry.ComparesWholeResult ? " when it changes" : "")}."
                     + (labelled ? "" : $" The service doesn't say that {entry.Tool} only reads."),
                 $"{(entry.Source.Url is null ? "Runs on this computer: " : "Connects to ")}{Address(entry)}{arguments}");
@@ -70,7 +88,9 @@ internal static class EventSubscriptions
 
     public static string Address(EventBindingEntry entry) => entry.Source.Url ?? string.Join(' ', new[] { entry.Source.Command! }.Concat(entry.Source.Args ?? []));
 
-    public static string Often(TimeSpan every)
+    public static string Often(EventBindingEntry entry) => entry.Event is not null ? "as it happens" : Often(entry.Every);
+
+    private static string Often(TimeSpan every)
     {
         var (count, unit) = every.TotalDays >= 1 && every.TotalDays % 1 == 0 ? ((int)every.TotalDays, "day")
             : every.TotalHours >= 1 && every.TotalHours % 1 == 0 ? ((int)every.TotalHours, "hour") : ((int)every.TotalMinutes, "minute");

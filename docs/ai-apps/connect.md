@@ -42,9 +42,11 @@ map.title = "title"
 
 aorg reads the list every five minutes, and sends one message for each item it hasn't seen. If the service returns plain text instead of a list, the organization gets the whole text when it changes, and an AI agent in it can work out what is new. [Listening to another app](/server/bindings#listen-to-another-app-events) describes every setting.
 
+Some services tell about new things by themselves, through the MCP Events extension. Then nothing is read on a timer, and each event arrives as it happens. Your app finds out whether a service does that, and uses it when it can.
+
 - **It starts from now.** What is already there when you approve isn't sent. Add `backfill = true` to send that too.
 - **Drafts don't listen.** Try the message with your app first. Listening starts when the organization goes live.
-- **Nothing is missed while the computer is off,** as long as the item is still listed when it is back.
+- **Nothing is missed while the computer is off,** as long as the item is still listed when it is back, or the service keeps its past events.
 - **A loop stops itself.** If the organization writes to the app it listens to, it could answer itself. After 120 messages in an hour it stops listening and notifies you. Starting it again needs your passkey.
 
 ::: warning

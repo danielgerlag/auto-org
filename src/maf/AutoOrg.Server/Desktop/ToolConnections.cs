@@ -41,6 +41,9 @@ internal sealed record ConnectedResource(string Uri, string? Name);
 internal sealed record ToolConnection(ToolTarget Target, string Status, bool SignIn, McpServerCatalog? Catalog, DateTimeOffset UpdatedAt, string? Problem = null)
 {
     public IReadOnlyList<ConnectedResource> Resources { get; init; } = [];
+    public IReadOnlyList<ConnectedEvent> Events { get; init; } = [];
+    /// <summary>The server tells when one of its resources changes.</summary>
+    public bool TellsUpdates { get; init; }
     /// <summary>The names and kinds in what was read once, by what was read. Never a value.</summary>
     public IReadOnlyDictionary<string, JsonElement> Shapes { get; init; } = new Dictionary<string, JsonElement>();
     public const string Connected = "connected", SignInRequired = "sign_in_required", Reconnect = "reconnect";
@@ -61,7 +64,7 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     private static readonly TimeSpan ProgramTimeout = TimeSpan.FromMinutes(3);
 
     private const string Document = "tools";
-    private const int MaxSchemaLength = 12_000;
+    internal const int MaxSchemaLength = 12_000;
 
     private sealed record SignIn(string Name, bool Approved);
     private sealed record Answer(string? Code, string? Issuer);
@@ -157,17 +160,16 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     {
         RequireFree(target);
         var signedIn = target.Url is not null && _secrets.UpdatedAt(GrantName(target.Url)) is not null;
-        McpServerCatalog catalog;
-        IReadOnlyList<ConnectedResource> resources;
+        ServerOffer offer;
         try
         {
             if (target.Url is null)
             {
                 using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 limit.CancelAfter(ProgramTimeout);
-                (catalog, resources) = await OfferAsync(target.Name, Resolved(target), limit.Token).ConfigureAwait(false);
+                offer = await OfferAsync(target.Name, Resolved(target), limit.Token).ConfigureAwait(false);
             }
-            else (catalog, resources) = await ServerFor(target.Url, Resolved(target).Headers).OfferAsync(ct).ConfigureAwait(false);
+            else offer = await ServerFor(target.Url, Resolved(target).Headers).OfferAsync(ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested && ex is not ArgumentException)
         {
@@ -178,16 +180,19 @@ internal sealed partial class ToolConnections : IAsyncDisposable
             Save(waiting);
             return waiting;
         }
-        var connected = new ToolConnection(target, ToolConnection.Connected, signedIn, catalog, DateTimeOffset.UtcNow) { Resources = resources, Shapes = Find(target.Name)?.Shapes ?? new Dictionary<string, JsonElement>() };
+        var connected = new ToolConnection(target, ToolConnection.Connected, signedIn, offer.Tools, DateTimeOffset.UtcNow)
+        {
+            Resources = offer.Resources, Events = offer.Events, TellsUpdates = offer.TellsUpdates, Shapes = Find(target.Name)?.Shapes ?? new Dictionary<string, JsonElement>()
+        };
         Save(connected);
         return connected;
     }
 
     /// <summary>
-    /// What a program can do, asked by the same client that runs it for an organization, and what it has to read. That client
-    /// accepts programs that follow the protocol less closely, so a problem with the second question doesn't matter.
+    /// What a program can do, asked by the same client that runs it for an organization, and what it has to read or tell. That
+    /// client accepts programs that follow the protocol less closely, so a problem with the second question doesn't matter.
     /// </summary>
-    private static async Task<(McpServerCatalog, IReadOnlyList<ConnectedResource>)> OfferAsync(string name, ToolBindingEntry program, CancellationToken ct)
+    private static async Task<ServerOffer> OfferAsync(string name, ToolBindingEntry program, CancellationToken ct)
     {
         McpServerCatalog? catalog = null;
         Exception? problem = null;
@@ -196,12 +201,14 @@ internal sealed partial class ToolConnections : IAsyncDisposable
             catch (Exception ex) when (!ct.IsCancellationRequested) { problem = ex; }
         try
         {
-            await using var client = await StartAsync(program, ct).ConfigureAwait(false);
-            var resources = await RemoteMcpServer.ResourcesAsync(client, ct).ConfigureAwait(false);
-            if (catalog is not null || resources.Count > 0) return (catalog ?? new McpServerCatalog(client.ServerInfo?.Name, client.ServerInfo?.Version, []), resources);
+            await using var link = await StartAsync(program, ct).ConfigureAwait(false);
+            var resources = await RemoteMcpServer.ResourcesAsync(link.Client, ct).ConfigureAwait(false);
+            var events = await McpEvents.ListAsync(link, overHttp: false, ct).ConfigureAwait(false);
+            if (catalog is not null || resources.Count + events.Count > 0)
+                return new(catalog ?? new McpServerCatalog(link.Client.ServerInfo?.Name, link.Client.ServerInfo?.Version, []), resources, events, link.Client.ServerCapabilities.Resources?.Subscribe == true);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested) { problem ??= ex; }
-        return catalog is not null ? (catalog, []) : throw problem!;
+        return catalog is not null ? new(catalog, [], [], false) : throw problem!;
     }
 
     private ToolBindingEntry Resolved(ToolTarget target) => target.ToBinding() with
@@ -281,11 +288,11 @@ internal sealed partial class ToolConnections : IAsyncDisposable
             options.ClientId = string.IsNullOrWhiteSpace(clientId) ? null : clientId.Trim();
             options.ClientSecret = string.IsNullOrWhiteSpace(clientSecret) ? null : clientSecret.Trim();
             await using var server = new RemoteMcpServer(url, null, _redactor, _outbound, () => options, SignInLifetime + CallTimeout);
-            var (catalog, resources) = await server.OfferAsync(CancellationToken.None).ConfigureAwait(false);
+            var offer = await server.OfferAsync(CancellationToken.None).ConfigureAwait(false);
             await change(approved, () =>
             {
                 if (tokens.Current is { } granted) StoreGrant(url, granted);
-                Save(connection with { Status = ToolConnection.Connected, SignIn = tokens.Current is not null, Catalog = catalog, Resources = resources, UpdatedAt = DateTimeOffset.UtcNow, Problem = null });
+                Save(connection with { Status = ToolConnection.Connected, SignIn = tokens.Current is not null, Catalog = offer.Tools, Resources = offer.Resources, Events = offer.Events, TellsUpdates = offer.TellsUpdates, UpdatedAt = DateTimeOffset.UtcNow, Problem = null });
             }).ConfigureAwait(false);
             await ForgetServerAsync(url).ConfigureAwait(false);
             page.TrySetResult($"{_origin}/owner/connections#tool-connected");
@@ -368,20 +375,51 @@ internal sealed partial class ToolConnections : IAsyncDisposable
                 ?? throw new InvalidOperationException("it returned nothing."));
         }
         await using var program = await StartAsync(source, ct).ConfigureAwait(false);
-        return SourceResult.From(await program.ReadResourceAsync(resource!, cancellationToken: ct).ConfigureAwait(false));
+        return SourceResult.From(await program.Client.ReadResourceAsync(resource!, cancellationToken: ct).ConfigureAwait(false));
     }
 
-    private static Task<McpClient> StartAsync(ToolBindingEntry program, CancellationToken ct) => McpClient.CreateAsync(new StdioClientTransport(new StdioClientTransportOptions
+    /// <summary>
+    /// A connection that stays open, to be told about events or changed resources. A program runs for as long as it is used.
+    /// For changed resources it is one of its own: older servers tell over a second request that nothing else needs, and that
+    /// has to end with it.
+    /// </summary>
+    public async Task<McpLink> LinkAsync(ToolBindingEntry source, CancellationToken ct, bool forUpdates = false)
     {
-        Command = program.Command!, Arguments = program.Args?.ToList(), EnvironmentVariables = program.Env?.ToDictionary(e => e.Key, e => (string?)e.Value)
-    }), new McpClientOptions { ClientInfo = new Implementation { Name = "aorg", Version = AutoOrgServerOptions.ServerVersion } }, cancellationToken: ct);
+        if (source.Url is not { } url) return await StartAsync(source, ct).ConfigureAwait(false);
+        if (!forUpdates) return await ServerFor(url, source.Headers).LinkAsync(ct).ConfigureAwait(false);
+        var own = NewServer(url, source.Headers, forUpdates: true);
+        try
+        {
+            var link = await own.LinkAsync(ct).ConfigureAwait(false);
+            return new(link.Client, link.Transport, own);
+        }
+        catch
+        {
+            await own.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
 
-    private RemoteMcpServer ServerFor(string url, IReadOnlyDictionary<string, string>? headers)
-        => _servers.GetOrAdd(ServerKey(url, headers), _ => new RemoteMcpServer(url, headers, _redactor, _outbound,
+    private static async Task<McpLink> StartAsync(ToolBindingEntry program, CancellationToken ct)
+    {
+        var transport = new OrderedTransport(new StdioClientTransport(new StdioClientTransportOptions
+        {
+            Command = program.Command!, Arguments = program.Args?.ToList(), EnvironmentVariables = program.Env?.ToDictionary(e => e.Key, e => (string?)e.Value),
+            // Shorter than the host waits when it stops, so one that ignores the end of its input doesn't outlive it.
+            ShutdownTimeout = TimeSpan.FromSeconds(2)
+        }));
+        var client = await McpClient.CreateAsync(transport, new McpClientOptions { ClientInfo = new Implementation { Name = "aorg", Version = AutoOrgServerOptions.ServerVersion } }, cancellationToken: ct).ConfigureAwait(false);
+        return new(client, transport, client);
+    }
+
+    private RemoteMcpServer ServerFor(string url, IReadOnlyDictionary<string, string>? headers) => _servers.GetOrAdd(ServerKey(url, headers), _ => NewServer(url, headers));
+
+    private RemoteMcpServer NewServer(string url, IReadOnlyDictionary<string, string>? headers, bool forUpdates = false)
+        => new(url, headers, _redactor, _outbound,
             () => headers is { Count: > 0 } || _secrets.UpdatedAt(GrantName(url)) is null ? null
                 // The SDK asks only when the grant can't be renewed. Nobody is at a browser, so the call fails and the owner is told.
                 : Options(new StoredTokens(this, url), (_, _) => throw Lapsed(url)),
-            CallTimeout, headers is { Count: > 0 } ? null : () => Lapsed(url), (request, send, ct) => RenewOnceAsync(url, request, send, ct)));
+            CallTimeout, headers is { Count: > 0 } ? null : () => Lapsed(url), (request, send, ct) => RenewOnceAsync(url, request, send, ct), forUpdates);
 
     /// <summary>
     /// A refresh token works once: a second process that used it too would make the service withdraw the sign-in. So one

@@ -12,7 +12,7 @@ internal sealed record SkippedEvent(DateTimeOffset At, string Reason);
 internal sealed record EventState(string Incarnation, string Source)
 {
     public const string Paused = "paused", OverLimit = "limit";
-    public const int MaxSkipped = 50, MaxResultLength = 200_000;
+    public const int MaxSkipped = 50, MaxResultLength = 200_000, MaxHeard = 500, MaxCursorLength = 20_000;
     public const int MaxSeen = 20_000;
     private const int ForgetAfterDays = 30;
 
@@ -40,6 +40,17 @@ internal sealed record EventState(string Incarnation, string Source)
     public DateTimeOffset? MayHaveMissedAt { get; init; }
     public string? StoppedBy { get; init; }
     public DateTimeOffset? StoppedAt { get; init; }
+    /// <summary>Where the service continues from. Without one it keeps no past events.</summary>
+    public string? Cursor { get; init; }
+    /// <summary>What happens while nobody is connected is lost, because the service keeps no past events.</summary>
+    public bool Forgets { get; init; }
+    /// <summary>The last events that were dealt with, because a service can tell about one again.</summary>
+    public List<string> Heard { get; init; } = [];
+    /// <summary>Who is told when a resource changes, so that several replicas don't all ask.</summary>
+    public string? WatchedBy { get; init; }
+    public DateTimeOffset? WatchedUntil { get; init; }
+    /// <summary>The resource changed while it was being read, so what was read may be old already.</summary>
+    public bool Woken { get; init; }
     public string? LeasedTo { get; init; }
     public DateTimeOffset? LeasedUntil { get; init; }
 
@@ -49,7 +60,8 @@ internal sealed record EventState(string Incarnation, string Source)
     public static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..32];
 
     /// <summary>Changes when what is listened to changes, so what was seen before no longer says anything about what is new.</summary>
-    public static string SourceOf(EventBindingEntry e) => Hash(JsonSerializer.Serialize(new { e.Source, e.Tool, e.Resource, e.Arguments, e.Items, e.Id, e.ComparesWholeResult }));
+    public static string SourceOf(EventBindingEntry e) => e.Event is not null ? Hash(JsonSerializer.Serialize(new { e.Source, e.Event, e.Arguments }))
+        : Hash(JsonSerializer.Serialize(new { e.Source, e.Tool, e.Resource, e.Arguments, e.Items, e.Id, e.ComparesWholeResult }));
 
     /// <summary>One thing found in a result. Without a payload it is only remembered: it was ignored, or didn't fit.</summary>
     internal sealed record Found(string Key, JsonObject? Payload, string? Skip = null);
@@ -103,9 +115,24 @@ internal sealed record EventState(string Incarnation, string Source)
         return (next with { Seen = seen, MayHaveMissedAt = !first && state.Seen.Count > 0 && taken.Count > 0 && known == 0 ? now : state.MayHaveMissedAt }, added);
     }
 
+    private static string? KeyOf(JsonObject occurrence) => EventMapper.Text(occurrence["eventId"]) is { Length: > 0 } id ? Hash($"event\n{id}") : null;
+
+    /// <summary>Whether an event was dealt with already, or is one the organization doesn't want.</summary>
+    public bool IsToIgnore(EventBindingEntry entry, JsonObject occurrence)
+        => KeyOf(occurrence) is { } key && Heard.Contains(key) || entry.Ignore.Any(i => EventMapper.Text(EventMapper.At(occurrence, i.Key)) == i.Value);
+
+    /// <summary>What an event becomes.</summary>
+    public Found Hear(EventBindingEntry entry, JsonObject occurrence, JsonObject schema)
+    {
+        if (KeyOf(occurrence) is not { } key) return new(Hash($"event without id\n{occurrence.ToJsonString()}"), null, "The service gave it no eventId.");
+        var (payload, problem) = EventMapper.Map(entry, schema, occurrence);
+        return new(key, payload, problem);
+    }
+
     /// <summary>The state after one found thing is dealt with.</summary>
     public EventState After(Found found, EventBindingEntry entry, SourceResult result, DateTimeOffset now)
     {
+        if (entry.Event is not null) return this with { Heard = Heard.Append(found.Key).TakeLast(MaxHeard).ToList() };
         if (entry.ComparesWholeResult) return this with { LastResult = result.Text, Revision = Revision + 1 };
         return this with { Seen = new(Seen, StringComparer.Ordinal) { [found.Key] = DateOnly.FromDateTime(now.UtcDateTime).DayNumber } };
     }
@@ -116,7 +143,8 @@ internal sealed record EventState(string Incarnation, string Source)
     public EventState Over(EventState kept)
     {
         var stopped = StoppedBy == OverLimit ? this : kept;
-        return this with { LeasedTo = null, LeasedUntil = null, StoppedBy = stopped.StoppedBy, StoppedAt = stopped.StoppedAt, Generation = kept.Generation };
+        return this with { LeasedTo = null, LeasedUntil = null, StoppedBy = stopped.StoppedBy, StoppedAt = stopped.StoppedAt, Generation = kept.Generation,
+            WatchedBy = kept.WatchedBy, WatchedUntil = kept.WatchedUntil, Woken = false, NextAt = kept.Woken ? null : NextAt };
     }
 
     /// <summary>Listens again. Only the owner's approval of more messages starts the count again.</summary>
@@ -125,13 +153,14 @@ internal sealed record EventState(string Incarnation, string Source)
     /// <summary>What another host kept, without anything that could keep it from listening here.</summary>
     public EventState ArrivedIn(OrgDeploymentRecord record, DateTimeOffset now) => this with
     {
-        Incarnation = record.InboxScope, Generation = record.Generation, NextAt = null, LeasedTo = null, LeasedUntil = null, Failures = 0, Problem = null, NeedsSignIn = false,
+        Incarnation = record.InboxScope, Generation = record.Generation, NextAt = null, LeasedTo = null, LeasedUntil = null, WatchedBy = null, WatchedUntil = null, Woken = false,
+        Failures = 0, Problem = null, NeedsSignIn = false,
         Recent = Recent.Where(t => t <= now).ToList(), Seen = Seen.ToDictionary(s => s.Key, s => Math.Min(s.Value, DateOnly.FromDateTime(now.UtcDateTime).DayNumber), StringComparer.Ordinal)
     };
 
     /// <summary>Whether something that came from elsewhere can be what a host kept.</summary>
-    public bool IsWhole => this is { Source: not null, Seen.Count: <= MaxSeen, Recent.Count: <= EventBindingEntry.MostPerHour, Skipped.Count: <= MaxSkipped, StoppedBy: null or Paused or OverLimit }
-        && Skipped.All(s => s is { Reason: not null }) && (LastResult?.Length ?? 0) <= MaxResultLength;
+    public bool IsWhole => this is { Source: not null, Seen.Count: <= MaxSeen, Recent.Count: <= EventBindingEntry.MostPerHour, Skipped.Count: <= MaxSkipped, Heard.Count: <= MaxHeard, StoppedBy: null or Paused or OverLimit }
+        && Skipped.All(s => s is { Reason: not null }) && (LastResult?.Length ?? 0) <= MaxResultLength && (Cursor?.Length ?? 0) <= MaxCursorLength;
 
     public EventState Skipping(string reason, DateTimeOffset now) => this with { Skipped = Skipped.Append(new(now, reason)).TakeLast(MaxSkipped).ToList() };
 

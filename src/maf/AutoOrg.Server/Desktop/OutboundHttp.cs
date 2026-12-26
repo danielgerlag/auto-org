@@ -107,35 +107,74 @@ internal sealed class OutboundHttp(bool publicOnly, IReadOnlySet<string>? except
             }
             // One person's service mustn't be able to fill a memory that others share. Counted here, because streams and
             // clients that read by themselves don't look at the limit of an HttpClient.
-            if (owner.IsPublicOnly) response.Content = await Limited.CreateAsync(response.Content, cancellationToken).ConfigureAwait(false);
+            if (owner.IsPublicOnly) response.Content = await Limited.CreateAsync(response.Content, response.IsSuccessStatusCode && response.Content.Headers.ContentType?.MediaType == "text/event-stream" && IsLasting(request), Broken.Value, cancellationToken).ConfigureAwait(false);
             return response;
         }
     }
+
+    /// <summary>An answer that is meant to stay open for days. Each message in it is limited, and not all of them together.</summary>
+    private static bool IsLasting(HttpRequestMessage request) => request.Headers.TryGetValues("Mcp-Method", out var method) && method.FirstOrDefault() is "events/stream" or "subscriptions/listen"
+        || request.Method == HttpMethod.Get && request.Headers.Accept.Any(a => a.MediaType == "text/event-stream");
+
+    /// <summary>Which limit an answer broke. Whoever reads it for us only says that the connection was lost.</summary>
+    internal sealed class BrokenLimit { public string? Reason { get; set; } }
+    internal static readonly AsyncLocal<BrokenLimit?> Broken = new();
 
     internal bool IsPublicOnly => publicOnly;
 
     internal static class Limited
     {
         public const long MaxBytes = 10 * 1024 * 1024;
+        /// <summary>Several can wait to be handled, so each has to be much smaller than an answer that is asked for.</summary>
+        public const long MaxEventBytes = 256 * 1024;
+        /// <summary>For everything in a lasting answer, also what isn't meant for anybody.</summary>
+        public const long MaxBytesInTenSeconds = 20 * 1024 * 1024, MaxEventsInTenSeconds = 5_000;
 
-        public static async Task<HttpContent> CreateAsync(HttpContent content, CancellationToken ct)
+        public static async Task<HttpContent> CreateAsync(HttpContent content, bool lasting, BrokenLimit? broken, CancellationToken ct)
         {
-            var limited = new StreamContent(new Counted(await content.ReadAsStreamAsync(ct).ConfigureAwait(false)));
+            var limited = new StreamContent(new Counted(lasting, broken, await content.ReadAsStreamAsync(ct).ConfigureAwait(false)));
             foreach (var (name, values) in content.Headers) limited.Headers.TryAddWithoutValidation(name, values);
             return limited;
         }
     }
 
-    private sealed class Counted(Stream inner) : Stream
+    internal sealed class Counted(bool lasting, BrokenLimit? broken, Stream inner) : Stream
     {
-        private long _read;
+        private long _read, _since = Environment.TickCount64, _lately, _events;
+        private bool _lineEnded;
 
-        private int Count(int read) => (_read += read) <= Limited.MaxBytes ? read
-            : throw new HttpRequestException($"The service sent more than {Limited.MaxBytes / 1024 / 1024} MB.");
+        private int Count(ReadOnlySpan<byte> buffer, int read)
+        {
+            if (!lasting) return (_read += read) <= Limited.MaxBytes ? read : throw Refused($"The service sent more than {Limited.MaxBytes / 1024 / 1024} MB.");
+            if (Environment.TickCount64 - _since > 10_000) (_since, _lately, _events) = (Environment.TickCount64, 0, 0);
+            _lately += read;
+            var (from, longest) = (0, 0L);
+            // An empty line ends a message. One can begin and end in what was read at once.
+            for (var i = 0; i < read; i++)
+                if (buffer[i] == '\n')
+                {
+                    if (_lineEnded) (longest, _read, from, _events) = (Math.Max(longest, _read + i - from), 0, i + 1, _events + 1);
+                    _lineEnded = true;
+                }
+                else if (buffer[i] != '\r') _lineEnded = false;
+            _read += read - from;
+            return Math.Max(longest, _read) > Limited.MaxEventBytes ? throw Refused($"The service sent an event of more than {Limited.MaxEventBytes / 1024} KB.")
+                : _lately > Limited.MaxBytesInTenSeconds || _events > Limited.MaxEventsInTenSeconds ? throw Refused("The service sends too much at once.") : read;
+        }
 
-        public override int Read(byte[] buffer, int offset, int count) => Count(inner.Read(buffer, offset, count));
-        public override int Read(Span<byte> buffer) => Count(inner.Read(buffer));
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => Count(await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false));
+        private HttpRequestException Refused(string reason)
+        {
+            if (broken is not null) broken.Reason = reason;
+            return new(reason);
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Count(buffer.AsSpan(offset), inner.Read(buffer, offset, count));
+        public override int Read(Span<byte> buffer) => Count(buffer, inner.Read(buffer));
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            var read = await inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+            return Count(buffer.Span, read);
+        }
         public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
         protected override void Dispose(bool disposing) { if (disposing) inner.Dispose(); base.Dispose(disposing); }
         public override void Flush() { }
