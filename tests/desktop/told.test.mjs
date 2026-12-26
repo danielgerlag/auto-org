@@ -33,15 +33,16 @@ const told = (changes = {}) => {
   return bindings({ url: service.url, event: names.event, 'map.item_id': `data.${names.id}`, 'map.title': `data.${names.title}`, ...changes });
 };
 const connectService = (extra = {}) => ai.call('connect_tool', { name: 'Service', url: service.url, ...extra });
-const calls = op => log.requests.map(r => JSON.parse(r.body)).filter(r => r.op === op).map(r => r.args);
+// A call whose answer was lost in a crash is made again with the same key, so that a service can tell. That is one call.
+const calls = op => [...new Map(log.requests.map(r => JSON.parse(r.body)).filter(r => r.op === op).map(r => [r.idempotencyKey, r.args])).values()];
 const noted = () => calls('note').map(a => a.item_id);
 // Each item has an actor of its own, and tool calls can overtake each other. What shows the order is the inbox, for one actor.
 const toOne = () => ({ message: 'ReportChanged', 'map.item_id': undefined, 'map.title': undefined, 'map.text': `data.${service.names.id}`, 'map.previous': `data.${service.names.title}` });
-const read = () => {
+const stored = () => {
   const folder = join(on.home, 'actors', '_inbox', 'entries');
-  const entries = (existsSync(folder) ? readdirSync(folder) : []).filter(f => f.endsWith('.json')).map(f => JSON.parse(readFileSync(join(folder, f), 'utf8')));
-  return entries.sort((a, b) => a.lane.seq - b.lane.seq).map(e => e.envelope.payload.text);
+  return (existsSync(folder) ? readdirSync(folder) : []).filter(f => f.endsWith('.json')).map(f => JSON.parse(readFileSync(join(folder, f), 'utf8')));
 };
+const read = () => stored().sort((a, b) => a.lane.seq - b.lane.seq).map(e => e.envelope.payload.text);
 const state = async () => (await ai.call('show_org', { org_id: org })).data.events[0];
 const act = async action => assert.equal((await on.http('POST', `/desktop/orgs/${org}/events/told/${action}`, {})).status, 200, action);
 const saved = () => join(on.home, 'owner', 'events', readdirSync(join(on.home, 'owner', 'events'))[0]);
@@ -136,17 +137,21 @@ describe('told by another app', () => {
 
   test('E2-03 an event that is told twice is handled once, also after a crash before its place was written down', async () => {
     await listen();
+    log.hold = true;
     service.tell('one');
     service.tell('one');
     service.tell('two');
     await until('both', () => noted().length === 2);
+    await until('both to be stored', async () => (await state()).delivered === 2);
     await on.kill();
+    log.release();
     const before = JSON.parse(readFileSync(saved(), 'utf8'));
     Object.assign(before.value ?? before, { cursor: 'at:0', heard: [] });
     writeFileSync(saved(), JSON.stringify(before));
     await on.start();
     await until('the repeats', async () => (await state()).delivered >= 4);
     await sleep(1_000);
+    assert.equal(stored().length, 2, 'each event is stored once');
     assert.deepEqual(noted().sort(), ['one', 'two']);
   });
 
