@@ -137,7 +137,8 @@ internal sealed class HostedTokens
         if (!active)
         {
             _active.TryRemove(id, out _);
-            throw new TokenRefusedException("The token was withdrawn.");
+            // Providers give the same answer when this server isn't allowed to ask about the token.
+            throw new TokenRefusedException("The sign-in service says the token was withdrawn, or doesn't let this server ask about it.");
         }
         if (_active.Count >= MaxRemembered) foreach (var (key, end) in _active) if (end < now) _active.TryRemove(key, out _);
         if (_active.Count < MaxRemembered) _active[id] = new DateTimeOffset(expires, TimeSpan.Zero) is var end2 && end2 < now + RecheckAfter ? end2 : now + RecheckAfter;

@@ -80,7 +80,7 @@ aorg-server service install
 | App | Map | Tried with a real app |
 | :--- | :--- | :--- |
 | Claude Desktop | In the chat | Tools and approvals on macOS. Not yet the map |
-| VS Code (GitHub Copilot) | In the chat | Not yet |
+| VS Code (GitHub Copilot) | In the chat | Tools and map on macOS |
 | Antigravity | In the side panel | Not yet |
 | ChatGPT desktop | Unconfirmed for servers on your computer | Not yet |
 | Copilot CLI and other terminal agents | Link to your browser | Copilot CLI on macOS |

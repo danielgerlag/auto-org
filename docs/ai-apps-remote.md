@@ -9,10 +9,6 @@ description: Host aorg for several people, so Claude, ChatGPT, VS Code and other
 
 You run the server. You need a host name with https, Postgres, and an OpenID Connect provider for sign-in.
 
-::: warning Tested with fake clients and a fake provider
-The tests use the official MCP client library, a real browser with a virtual passkey, real Postgres and a fake OpenID provider. Claude, ChatGPT and VS Code haven't been tried against a hosted server yet, and neither have specific providers. If one doesn't work, [tell us](https://github.com/danielgerlag/auto-org/issues).
-:::
-
 ## Start it
 
 [`infra/hosted`](https://github.com/danielgerlag/auto-org/tree/main/infra/hosted) has a Docker Compose file with two replicas, Postgres, and Caddy for https:
@@ -33,7 +29,7 @@ To run it another way, start any number of `aorg-server --profile hosted` proces
 | `AORG_OIDC_ISSUER` | The provider's address, exactly as it calls itself |
 | `AORG_OIDC_CLIENT_ID`, `AORG_OIDC_CLIENT_SECRET` | The client the provider knows the approval pages as |
 | `AORG_OIDC_AUDIENCE` | What access tokens are made out to. Default: `AORG_PUBLIC_URL` + `/mcp` |
-| `AORG_OIDC_SCOPE` | A scope that access tokens must have. Default: none |
+| `AORG_OIDC_SCOPE` | A scope that access tokens must have, and that apps are told to ask for. Default: none. Without one, some apps ask for every scope the provider has, and the provider can refuse |
 | `AORG_OIDC_INTROSPECTION_URL` | Where to ask whether a token was withdrawn ([RFC 7662](https://www.rfc-editor.org/rfc/rfc7662)). Asked at most every 30 seconds per token. If there is no answer, the token is refused |
 | `AORG_OIDC_MAX_TOKEN_MINUTES` | Without introspection, longer-lived tokens are refused. Default: 60 |
 | `AORG_HOST`, `AORG_PORT` | Where it listens. Default: `127.0.0.1`, `8080` |
@@ -55,6 +51,47 @@ Access tokens must be JWTs signed with an RSA or elliptic-curve key, made out to
 
 Anyone the provider lets in can use the server, so restrict who that is there.
 
+### Use Keycloak
+
+[`infra/hosted/keycloak/aorg-realm.json`](https://github.com/danielgerlag/auto-org/blob/main/infra/hosted/keycloak/aorg-realm.json) sets up a Keycloak realm that works with this server. Our tests sign in through it with Keycloak 26.8.
+
+1. Make a client secret, for example with `openssl rand -hex 32`.
+2. Import the realm. Keycloak fills in the two values from its environment:
+
+   ```bash
+   docker run -d -p 127.0.0.1:8081:8080 \
+     -v "$PWD/infra/hosted/keycloak:/opt/keycloak/data/import:ro" \
+     -e AORG_PUBLIC_URL=https://aorg.example.com \
+     -e AORG_OIDC_CLIENT_SECRET=... \
+     -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=... \
+     quay.io/keycloak/keycloak:26.8.3-0 start-dev --import-realm
+   ```
+
+   `start-dev` is for trying it out. For real use, follow [Keycloak's production guide](https://www.keycloak.org/server/configuration-production).
+3. Add people to the realm.
+4. Give the aorg server these settings:
+
+   ```bash
+   AORG_OIDC_ISSUER=https://<keycloak>/realms/aorg
+   AORG_OIDC_CLIENT_ID=aorg-approval-pages
+   AORG_OIDC_CLIENT_SECRET=...
+   AORG_OIDC_SCOPE=aorg
+   AORG_OIDC_INTROSPECTION_URL=https://<keycloak>/realms/aorg/protocol/openid-connect/token/introspect
+   ```
+
+Apps register themselves, but only those on a list: Claude, ChatGPT, VS Code, and apps on a person's own computer. To let in another, add its host name under **Clients → Client registration → Trusted Hosts**. The first time an app signs in, Keycloak asks the person to agree.
+
+Apps stay signed in until their access is withdrawn. To cut someone off, disable their account in Keycloak. Their apps stop working within 30 seconds.
+
+### Use another provider
+
+Check these four things, which providers do differently:
+
+- **Audience.** The access token's `aud` has to contain `https://<host>/mcp`.
+- **Registration.** Many providers refuse apps that register themselves until you allow it.
+- **Staying signed in.** Apps ask for `offline_access`. If the provider refuses it, the sign-in fails.
+- **Introspection.** Some providers answer only if the token also names the client that asks. Otherwise they call every token inactive.
+
 ## Connect an app
 
 Give people the address `https://<host>/mcp`. The app finds the sign-in page by itself.
@@ -71,7 +108,7 @@ An app can do the same as [on a desktop](/ai-apps/approvals), and the same thing
 
 - The first passkey needs a sign-in made just for it. Your app's token can't set one up, sign you in, or open these pages.
 - Another passkey needs one you already have.
-- **History** on the approvals page lists who did what, through which app, and what came of it. The server only ever adds to it.
+- **What happened here** on the approvals page lists who did what, through which app, and what came of it. It names the app by the id your provider gave it. The server only ever adds to it.
 
 If your provider reports when you last typed your password, the server checks it before a first passkey. If it doesn't, the server relies on the provider to have really asked.
 

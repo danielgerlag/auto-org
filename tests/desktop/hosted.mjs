@@ -1,4 +1,5 @@
-// A hosted server as its operator would run it: real replicas behind one address, a real Postgres, and a fake OpenID provider.
+// A hosted server as its operator would run it: real replicas behind one address, a real Postgres, and an OpenID provider.
+// Most tests use a fake provider, which can misbehave on request. keycloak.test.mjs uses a real one.
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -65,6 +66,7 @@ export async function hosted(db, { replicas = 1, env = {}, outbound = [], provid
   provider ??= await identityProvider();
   const port = await freePort(), origin = `http://localhost:${port}`;
   provider.audience = `${origin}/mcp`;
+  await provider.serve?.(origin);
   const nodes = [];
   let turn = 0;
   const self = {
@@ -140,16 +142,19 @@ export async function hosted(db, { replicas = 1, env = {}, outbound = [], provid
   return self;
 }
 
+const allowAtFake = async (url, person) => new URL((await (await fetch(url)).text()).match(new RegExp(`href="([^"]+)">Sign in as ${person}`))[1].replace(/&amp;/g, '&'));
+const signInAtFake = (page, person) => page.getByRole('link', { name: `Sign in as ${person}` }).click();
+
 /** An AI app that was given nothing but the address. It finds the sign-in, registers itself, and `person` signs in. */
-export async function connectByUrl(on, person) {
+export async function connectByUrl(on, person, { register, ask } = {}) {
   const { Client } = await import('@modelcontextprotocol/client');
   const { StreamableHTTPClientTransport, UnauthorizedError } = await import('@modelcontextprotocol/client');
   const callback = 'http://127.0.0.1:9/callback', saved = {};
   const authProvider = {
-    redirectUrl: callback, clientMetadata: { client_name: 'acceptance', redirect_uris: [callback], grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none' },
+    redirectUrl: callback, clientMetadata: { client_name: 'acceptance', redirect_uris: [callback], grant_types: ['authorization_code', 'refresh_token'], response_types: ['code'], token_endpoint_auth_method: 'none', ...(register ? { scope: register } : {}) },
     state: () => randomBytes(16).toString('hex'),
-    clientInformation: () => saved.client, saveClientInformation: client => { saved.client = client; }, tokens: () => saved.tokens, saveTokens: tokens => { saved.tokens = tokens; },
-    saveCodeVerifier: verifier => { saved.verifier = verifier; }, codeVerifier: () => saved.verifier, redirectToAuthorization: url => { saved.url = url; },
+    clientInformation: () => saved.client, saveClientInformation: client => { saved.client = client; }, saveDiscoveryState: found => { saved.discovery = found; }, discoveryState: () => saved.discovery, tokens: () => saved.tokens, saveTokens: tokens => { saved.tokens = tokens; },
+    saveCodeVerifier: verifier => { saved.verifier = verifier; }, codeVerifier: () => saved.verifier, redirectToAuthorization: url => { if (ask) url.searchParams.set('scope', ask); saved.url = url; },
   };
   const open = () => {
     const client = new Client({ name: 'acceptance', version: '1' }, { capabilities: { extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: ['text/html;profile=mcp-app'] } } } });
@@ -157,8 +162,7 @@ export async function connectByUrl(on, person) {
   };
   const first = open();
   await assert.rejects(first.client.connect(first.transport), error => error instanceof UnauthorizedError || /unauthorized/i.test(String(error)));
-  const page = await (await fetch(saved.url)).text();
-  const back = new URL(page.match(new RegExp(`href="([^"]+)">Sign in as ${person}`))[1].replace(/&amp;/g, '&'));
+  const back = await (on.provider.allow ?? allowAtFake)(saved.url.href, person, callback);
   await first.transport.finishAuth(back.searchParams.get('code'), back.searchParams.get('iss') ?? undefined);
   const { client, transport } = open();
   await client.connect(transport);
@@ -211,18 +215,20 @@ export async function visitor(on, person) {
   const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', { options: {
     protocol: 'ctap2', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true,
   } });
+  const signIn = () => (on.provider.signIn ?? signInAtFake)(page, person);
   const self = {
     page, context, cdp, authenticatorId, problems,
     /** Opens an address, signing in with the provider when asked. */
     async open(url) {
       await page.goto(url);
-      if (page.url().startsWith(on.provider.origin)) await page.getByRole('link', { name: `Sign in as ${person}` }).click();
+      if (page.url().startsWith(on.provider.origin)) await signIn();
       await page.waitForURL(address => address.origin === on.origin);
     },
     async enroll(link) {
       await self.open(link);
       await page.getByRole('button', { name: 'Set up passkey' }).click();
-      await page.getByRole('link', { name: `Sign in as ${person}` }).click();
+      await page.waitForURL(address => address.href.startsWith(on.provider.origin));
+      await signIn();
       await page.getByRole('button', { name: 'Create passkey' }).click();
       await page.getByRole('heading', { name: 'Passkey ready' }).waitFor();
     },

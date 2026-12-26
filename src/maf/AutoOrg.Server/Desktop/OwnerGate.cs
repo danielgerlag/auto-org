@@ -744,7 +744,15 @@ internal sealed class OwnerGate
             OwnerOf(ctx).Passkey.AllowChange(kind);
             return Results.Json(new { ok = true });
         });
-        _app.MapGet("/owner/api/history", (HttpContext ctx) => Results.Json(new { entries = OwnerOf(ctx).ReadAudit(200).Reverse() }, Json));
+        _app.MapGet("/owner/api/history", (HttpContext ctx) =>
+        {
+            var entries = OwnerOf(ctx).ReadAudit(200).OfType<JsonObject>().Reverse().ToList();
+            // An app can be the first to come, and its token doesn't say what the person is called.
+            if (_hosted is not null)
+                foreach (var entry in entries)
+                    if (entry.Text("name") is { } name && entry.Text("user")?.EndsWith($" {name}", StringComparison.Ordinal) == true) entry["name"] = CallerOf(ctx).Name;
+            return Results.Json(new { entries }, Json);
+        });
     }
 
     private async Task<IResult> BeginApprovalAsync(HttpContext ctx, CancellationToken ct)
