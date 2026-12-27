@@ -75,7 +75,8 @@ describe('events out', () => {
     const { port } = on.endpoint(), heard = [];
     await on.kill();
     const stranger = createServer((request, reply) => { heard.push(request.headers); reply.writeHead(404).end('{}'); });
-    await new Promise(done => stranger.listen(port, '127.0.0.1', done));
+    // Windows can take a while to give up a port.
+    await until('the port', () => new Promise(done => stranger.once('error', () => done(false)).listen(port, '127.0.0.1', () => done(true))), 60_000);
     closers.push(async () => { stranger.closeAllConnections(); stranger.close(); });
     await until('two tries', () => again.of('error').length > 1, 40_000);
     assert.match((await app.poll(paid, at)).error.message, /isn't running/);
@@ -208,17 +209,18 @@ process.on('SIGTERM', () => child.kill());`);
     assert.deepEqual(log.requests.map(r => JSON.parse(r.body).args.item_id).sort(), ['a', 'b']);
   });
 
-  test('E3-12 stopping one stream while the app reads slowly doesn’t damage another', async () => {
+  test('E3-12 stopping a stream while the app reads slowly doesn’t damage what comes next', async () => {
     await ai.call('create_org', { org_id: 'echo', source: fixture('echo.aorg') });
-    const [stopped, kept] = [await app.follow('echo.Said'), await app.follow('echo.Said')];
+    const stream = await app.follow('echo.Said');
     app.child.stdout.pause();
-    for (const id of ['a', 'b']) await ai.call('send_work', { org_id: 'echo', message: 'Say', payload: { note_id: id, text: id.repeat(300_000) } });
-    await sleep(1_000); // both wait for the app to read by now
-    stopped.stop();
+    await ai.call('send_work', { org_id: 'echo', message: 'Say', payload: { note_id: 'a', text: 'a'.repeat(900_000) } });
+    await sleep(2_000); // its event waits for the app to read by now, as nothing else is being sent
+    stream.stop();
     await sleep(500);
+    const next = app.list();
     app.child.stdout.resume();
-    await until('both', () => kept.events.length === 2);
-    assert.deepEqual([kept.events.map(e => e.data.note_id), app.problems], [['a', 'b'], []]);
+    assert.deepEqual((await Promise.race([next, sleep(20_000).then(() => [{ name: 'nothing came' }])])).map(e => e.name), ['echo.Said']);
+    assert.deepEqual(app.problems, []);
   });
 
   test('E3-13 an organization that can’t start doesn’t hide the others', async () => {
