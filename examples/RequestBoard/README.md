@@ -22,10 +22,14 @@ message = "RequestMade"
 And an answer goes back to the board, and to whoever listens to the organization:
 
 ```aorg
-action answer(approved: Bool) {
-  answered = true
-  call Board.answer_request(request_id, approved)
-  emit RequestAnswered(request_id, what, approved) -> External
+actor Desk[request_id: Id] {
+  state { what = "" answered = false }
+
+  action answer(approved: Bool) {
+    answered = true
+    call Board.answer_request(request_id, approved)
+    emit RequestAnswered(request_id, what, approved) -> External
+  }
 }
 ```
 
