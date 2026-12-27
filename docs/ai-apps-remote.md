@@ -36,7 +36,7 @@ To run it another way, start any number of `aorg-server --profile hosted` proces
 
 Every setting of the server's own also works with `_FILE` appended, for a mounted secret. If something is missing, the server says what and doesn't start.
 
-**The proxy** ends https and must pass the `Host` header on unchanged. Any replica can answer any request, so no sticky sessions are needed. Don't buffer responses: the map uses a stream. `GET /healthz` is the health check.
+**The proxy** ends https and must pass the `Host` header on unchanged. Any replica can answer any request, so no sticky sessions are needed. Don't buffer responses: the map uses a stream, and so do apps that [follow events](/ai-apps/how-it-works#let-your-app-react). Allow at least 60 seconds without data. An app's stream ends after 15 minutes, and the app opens it again with a valid token. `GET /healthz` is the health check.
 
 **Postgres** holds everything, and each replica uses up to about 40 connections. Back it up, and keep `AORG_SECRET_KEYS` somewhere else.
 

@@ -104,6 +104,15 @@ public sealed record InboxOutput(
         ev.EnvelopeId, ev.CorrelationId, ev.Sender, ev.MsgType, ev.Payload, InboxEntryCodec.Truncate(ev.Timestamp), ev.RootEnvelopeId);
 }
 
+/// <summary>An output and its place in its scope's feed (<see cref="IInboxStore.ListOutputsAfterAsync"/>).</summary>
+public sealed record NumberedOutput(long Seq, InboxOutput Output);
+
+/// <summary>
+/// Part of a scope's feed, possibly fewer than asked for. <see cref="Next"/> is where to continue. <see cref="Truncated"/> says that outputs after the
+/// requested place are gone, so the reader missed some.
+/// </summary>
+public sealed record InboxOutputPage(IReadOnlyList<NumberedOutput> Outputs, long Next, bool HasMore, bool Truncated);
+
 public sealed record InboxLimits(int MaxLaneDepth, int MaxDepth, bool ExactDepth = false);
 
 public enum InboxAdmitDecision { Admitted, Duplicate, Conflict, LaneFull, ScopeFull }
@@ -147,6 +156,9 @@ public sealed record InboxPage(IReadOnlyList<InboxEntry> Entries, string? NextCu
 /// </summary>
 public interface IInboxStore
 {
+    /// <summary>A store with this capability keeps a feed: <see cref="ListOutputsAfterAsync"/> works.</summary>
+    const string OrderedOutputs = "ordered-outputs";
+
     /// <summary>For example <c>"durable;multi-writer;push-wakeup;fifo:strict"</c>.</summary>
     string Capabilities { get; }
     /// <summary>How often a dispatcher re-scans for ready lanes when no wakeup arrives (retry deadlines, missed notifies).</summary>
@@ -190,6 +202,14 @@ public interface IInboxStore
     Task AppendOutputAsync(string scope, InboxOutput output, CancellationToken ct = default);
     /// <summary>Outputs of one correlation emitted since <paramref name="since"/>, attributed or not; callers filter by root.</summary>
     Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default);
+
+    /// <summary>
+    /// Every output of a scope after a place in its feed, in the order they were stored, whichever work they came from. An
+    /// output is never added behind a place that a reader has already been given. Null starts at the end: no outputs, only the place.
+    /// Outputs stored before the store kept a feed aren't in it. <paramref name="msgType"/> leaves out the other kinds.
+    /// </summary>
+    Task<InboxOutputPage> ListOutputsAfterAsync(string scope, long? after, int limit, string? msgType = null, CancellationToken ct = default)
+        => throw new NotSupportedException("This inbox store keeps no ordered feed of outputs.");
 
     /// <summary>
     /// Marks entries stuck in <c>handed_off</c> longer than <paramref name="olderThan"/>, whose cascade worker's lease
