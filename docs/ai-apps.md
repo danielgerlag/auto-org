@@ -51,6 +51,8 @@ Say these to your AI app, one at a time:
 
 There are templates for renewal reminders, hiring, publishing, maintenance and an inbox too. If none fits, describe what you want in your own words.
 
+Next, [let another app start the work](/ai-apps/tutorial), with your AI app closed.
+
 ## See the map
 
 Ask **"Show me the expense approvals organization on the map."** In an app that supports it, the map opens in the chat and follows the work as it happens.

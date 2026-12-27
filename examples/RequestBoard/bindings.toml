@@ -1,0 +1,15 @@
+# What the organization does on the board: mark a request as approved or declined.
+[tools.Board]
+backend = "mcp"
+transport = "http"
+url = "http://127.0.0.1:4100/mcp"
+
+# What it hears from the board: each new request becomes a RequestMade message.
+[events.new_request]
+url = "http://127.0.0.1:4100/mcp"
+event = "request.made"
+message = "RequestMade"
+sender = "RequestBoard"
+map.request_id = "data.request_id"
+map.what = "data.what"
+map.cost = "data.cost"
