@@ -245,7 +245,7 @@ public sealed class PersistenceOutputFeedTests
             settings.SearchPath = schema;
             using var a = new PostgresInboxStore(settings.ConnectionString, orderedOutputs: true);
             using var b = new PostgresInboxStore(settings.ConnectionString, orderedOutputs: true);
-            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
             var appending = Task.WhenAll(Enumerable.Range(0, 4).Select(w => Task.Run(async () =>
             {
                 // Repeats too: they wait for a row that is being removed.
