@@ -135,8 +135,9 @@ describe('events out', () => {
     await sleep(6_000);
     await claim('new');
     const stream = await app.follow(paid, start, { maxAgeMs: 4_000 });
+    const active = await until('the start', () => stream.of('active')[0]);
+    assert.equal(active.cursor, between, "an app that leaves out what is old isn't told of the same gap twice");
     await until('the new one', () => stream.events.length === 1);
-    const [active] = stream.of('active');
     assert.deepEqual([ids(stream.events), active.truncated, active.cursor], [['new'], true, between], "an app that leaves out what is old isn't told of the same gap twice");
     // Whoever goes on from there, because it was cut off right then, isn't told of the same gap again.
     const again = await app.poll(paid, active.cursor, { maxAgeMs: 4_000 });

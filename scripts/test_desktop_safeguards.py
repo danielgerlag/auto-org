@@ -100,13 +100,13 @@ class SafeguardTests(unittest.TestCase):
 
         for bad_build, reason in [(True, "build failed"), (False, "malformed")]:
             with patch.object(gate.subprocess, "run", side_effect=run), self.assertRaisesRegex(gate.Inconclusive, reason):
-                gate.check(item, self.folder, self.identity, restore=True)
+                gate.check(item, self.folder, self.identity)
             self.assertEqual(item[2], source.read_text(encoding="utf-8"))
         source.write_text("stale", encoding="utf-8")
         with self.assertRaisesRegex(gate.Inconclusive, "stale"):
-            gate.check(item, self.folder, self.identity, restore=True)
+            gate.check(item, self.folder, self.identity)
 
-    def test_every_mutation_names_one_case_and_an_assertion_in_it(self):
+    def test_every_mutation_names_one_case_and_its_assertion(self):
         entries = gate.test_files(gate.SAFEGUARDS)
         for name, _, _, _, pattern, *_ in gate.SAFEGUARDS:
             entry = entries[pattern].replace("phase1.test.mjs", "phase1.cases.mjs")
@@ -115,7 +115,9 @@ class SafeguardTests(unittest.TestCase):
             matching = [t for t in tests if re.search(re.escape(pattern) + r"\b", t.splitlines()[0])]
             with self.subTest(name=name):
                 self.assertEqual(len(matching), 1)
-                self.assertIn(gate.ASSERTIONS.get(name, name), matching[0])
+                # Some cases call a shared assertion helper, e.g. replayListener in E1-04.
+                expected = gate.ASSERTIONS.get(name, name)
+                self.assertIn(expected, text if name in gate.ASSERTIONS else matching[0])
 
 
 if __name__ == "__main__":

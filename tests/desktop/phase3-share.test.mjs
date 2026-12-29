@@ -63,12 +63,18 @@ describe('phase 3: shared', { skip }, () => {
   });
 
   test('a service that never stops sending doesn’t fill the server’s memory', async () => {
-    let sent = 0;
+    let sent = 0, limitReached;
     const endless = createServer((request, response) => {
       request.resume();
       response.writeHead(200, { 'Content-Type': request.url === '/sse' ? 'text/event-stream' : 'application/json' });
       const block = Buffer.alloc(1024 * 1024, request.url === '/sse' ? ': \n' : ' ');
-      const more = () => { while (!response.destroyed && sent < 400 && response.write(block)) sent++; };
+      const more = () => {
+        while (!response.destroyed && sent < 60) {
+          sent++; // write(false) still queued this block.
+          if (!response.write(block)) break;
+        }
+        if (sent >= 60) limitReached();
+      };
       response.on('drain', more);
       response.on('error', () => {});
       more();
@@ -79,7 +85,8 @@ describe('phase 3: shared', { skip }, () => {
     await serve(1, [origin]);
     for (const path of ['/json', '/sse']) {
       sent = 0;
-      await clients.ben.call('connect_tool', { name: `Big${path.slice(1)}`, url: origin + path }, { fails: true });
+      const tooMuch = new Promise(resolve => { limitReached = resolve; });
+      await Promise.race([tooMuch, clients.ben.call('connect_tool', { name: `Big${path.slice(1)}`, url: origin + path }, { fails: true })]);
       assert.ok(sent < 60, `replies are limited: ${path}: ${sent} MB were read`);
     }
   });
@@ -119,7 +126,7 @@ describe('phase 3: shared', { skip }, () => {
     }
   });
 
-  test('one person’s stuck deliveries don’t delay another’s recovery', async () => {
+  test('one person’s stuck deliveries don’t delay another’s recovery', { timeout: 120_000 }, async () => {
     const bank = await sink();
     closers.push(async () => bank.close());
     // Alone at first, so that everything under way is on the replica that dies.

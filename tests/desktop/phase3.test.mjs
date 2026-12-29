@@ -257,7 +257,7 @@ describe('phase 3', { skip }, () => {
     for (const origin of ['https://evil.example', 'null', `${on.origin}.evil.example`, undefined])
       for (const [method, path, body] of [['POST', '/owner/api/decline', { proposalId }], ['POST', '/owner/api/challenge', { proposalId }], ['PUT', '/desktop/secrets/x', { value: 'long-enough' }], ['POST', '/owner/logout', {}], ['DELETE', '/desktop/model']]) {
         const reply = await ana.http(method, path, body, { origin });
-        assert.deepEqual([reply.status, reply.json.code], [403, 'wrong_origin'], `other sites can't use a person's cookie: ${origin} ${path}`);
+        assert.deepEqual([reply.status, reply.json?.code], [403, 'wrong_origin'], `other sites can't use a person's cookie: ${origin} ${path}`);
       }
     assert.equal((await ana.http('GET', `/owner/api/proposals/${proposalId}`)).json.status, 'pending');
     assert.equal((await ana.http('POST', '/owner/api/decline', { proposalId })).status, 200);
@@ -627,7 +627,7 @@ describe('phase 3', { skip }, () => {
     const later = await agent();
     await later.call('send_work', claim('C2', 20));
     assert.equal(bank.requests.at(-1).headers['x-key'], typed);
-    assert.equal(bank.requests.length, 2, "a stored secret is tied to its owner");
+    assert.equal(bank.requests.length, 2);
 
     await db.query("UPDATE autoorg_host_documents a SET json = b.json, version = nextval('autoorg_host_version') FROM autoorg_host_documents b WHERE a.owner = $1 AND b.owner = $2 AND a.name = 'secret-values/bank_key' AND b.name = a.name", [values[0].owner, values[1].owner]);
     await on.restart();

@@ -232,7 +232,7 @@ describe('events in', () => {
     assert.match((await ai.call('show_org', { org_id: org })).text, /stopped itself after 5 messages in an hour; the user starts it again/);
 
     const refused = await on.http('POST', `/desktop/orgs/${org}/events/new_item/resume`, {});
-    assert.deepEqual([refused.status, refused.json.code], [403, 'owner_required'], "starting again after that needs the owner");
+    assert.deepEqual([refused.status, refused.json?.code], [403, 'owner_required'], "starting again after that needs the owner");
     log.onRequest = undefined;
     await openConnections();
     await user.page.getByText('Check that it isn’t answering itself').waitFor();

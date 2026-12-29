@@ -236,13 +236,17 @@ def parse_results(output: str, exit_code: int) -> list[dict]:
         summary = events.pop()
         counts = summary["counts"]
         if counts["cancelled"]:
-            raise Inconclusive("Node cancelled or timed out a test")
+            failure = next((e for e in events if e["type"] == "test:fail"), {})
+            raise Inconclusive(f"Node cancelled or timed out a test: {failure.get('name')} {failure.get('message')}")
         if not counts["tests"]:
             raise Inconclusive("no matching tests")
         by_id = {}
         for event in events:
             if (event["type"] not in ("test:pass", "test:fail") or event["kind"] not in ("test", "suite")
-                    or not event["name"] or not event["file"] or not event["entry"]):
+                    or any(not isinstance(event[k], str) or not event[k] for k in ("name", "file", "entry"))
+                    or any(type(event[k]) is not int or event[k] < 0 for k in ("testId", "parentId", "nesting"))
+                    or type(event["skip"]) is not bool or type(event["todo"]) is not bool
+                    or not isinstance(event.get("message", ""), str)):
                 raise Inconclusive("unexpected Node result")
             key = (event["entry"], event["testId"])
             if key in by_id:
@@ -272,6 +276,8 @@ def parse_results(output: str, exit_code: int) -> list[dict]:
                     expected_failed_suites.add(parent_key)
                 names.append(parent["name"])
                 ancestor = parent
+            if ancestor["parentId"] != 0:
+                raise Inconclusive("top-level result has a parent")
             leaf["identity"] = (event["entry"], event["file"], *reversed(names))
             leaves.append(leaf)
         if expected_failed_suites != failed_suites:
@@ -282,7 +288,8 @@ def parse_results(output: str, exit_code: int) -> list[dict]:
             "skipped": sum(e["skip"] for e in leaves), "todo": sum(e["todo"] for e in leaves),
         }
         actual["passed"] = len(leaves) - actual["failed"] - actual["skipped"] - actual["todo"]
-        if (any(counts[k] != n for k, n in actual.items()) or summary["success"] is not (exit_code == 0)
+        if (any(type(counts[k]) is not int or counts[k] != n for k, n in actual.items())
+                or summary["success"] is not (exit_code == 0)
                 or bool(actual["failed"]) != bool(exit_code)):
             raise Inconclusive("Node results disagree with summary or exit status")
         return leaves
@@ -336,7 +343,7 @@ def build(project: Path, *, restore: bool) -> None:
         raise Inconclusive(f"build failed ({run.returncode})\n{run.stdout[-2000:]}{run.stderr[-500:]}")
 
 
-def check(safeguard: tuple, tree: Path, identity: tuple, *, restore: bool) -> bool:
+def check(safeguard: tuple, tree: Path, identity: tuple) -> bool:
     name, file, original, broken, _, *more = safeguard
     path = tree / file
     source = path.read_text(encoding="utf-8")
@@ -349,7 +356,7 @@ def check(safeguard: tuple, tree: Path, identity: tuple, *, restore: bool) -> bo
     exe = project / "bin/Debug/net10.0" / ("aorg-server.exe" if os.name == "nt" else "aorg-server")
     try:
         path.write_text(changed, encoding="utf-8")
-        build(project, restore=restore)
+        build(project, restore=not (project / "obj/project.assets.json").is_file())
         run = run_node(identity[0], "^" + re.escape(identity[-1]) + "$", exe)
         try:
             return detected(run, identity, name)
@@ -365,7 +372,8 @@ def test_files(selected: list[tuple]) -> dict[str, str]:
     texts["phase1.test.mjs"] += (desktop / "phase1.cases.mjs").read_text(encoding="utf-8")
     cases = {}
     for _, _, _, _, test, *_ in selected:
-        matches = [entry for entry, text in texts.items() if test in text]
+        matches = [entry for entry, text in texts.items()
+                   if any("test(" in line and test in line for line in text.splitlines())]
         if len(matches) != 1:
             raise Inconclusive(f"expected one test file for {test!r}: {matches}")
         cases[test] = matches[0]
@@ -410,10 +418,10 @@ def main() -> int:
             print(f"INCONCLUSIVE control: {exc}")
             inconclusive = len(selected)
         else:
-            for i, safeguard in enumerate(selected):
+            for safeguard in selected:
                 name, _, _, _, test, *_ = safeguard
                 try:
-                    killed = check(safeguard, tree, identities[test], restore=i == 0 and bool(args.control))
+                    killed = check(safeguard, tree, identities[test])
                     caught += killed
                     survived += not killed
                     print(f"{'detected' if killed else 'SURVIVED'} {name} ({test})", flush=True)

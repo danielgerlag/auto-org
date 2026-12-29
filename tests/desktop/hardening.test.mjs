@@ -66,7 +66,7 @@ test('whoever has the port of a stopped host never gets the token, not even by p
     assert.ok(asked.length > before, 'the question was passed on');
     assert.equal(on.endpoint().processId, own.processId, "a proof is good for one port");
   } finally { stranger.closeAllConnections(); stranger.close(); }
-  assert.ok(asked.length > 0 && asked.every(url => url.startsWith('/desktop/identity?challenge=')), asked.join(' '), "a proof is good for one port");
+  assert.ok(asked.length > 0 && asked.every(url => url.startsWith('/desktop/identity?challenge=')), asked.join(' '));
   assert.deepEqual(heard.filter(Boolean), [], "whoever answers proves to be the host");
 });
 
@@ -84,7 +84,7 @@ test('source can’t pull in a file from this computer', async () => {
     const deployed = await on.http('POST', '/v1/orgs/peek/deploy', { aorgSource: text });
     assert.equal(deployed.status, 422, "source is self-contained");
     for (const answer of [checked.text, viaHost.text, deployed.text]) {
-      assert.match(answer, refusal);
+      assert.match(answer, refusal, "source is self-contained");
       assert.doesNotMatch(answer, /PRIVATE-TOKEN/);
     }
   }
@@ -132,7 +132,6 @@ test('the consent page shows what is approved, even when the AI app stored it as
   await user.page.getByRole('button', { name: 'Approve', exact: true }).waitFor();
   assert.doesNotMatch(await user.page.locator('body').innerText(), /\[secret\]/, "the owner reads the consent page unmasked");
   await user.page.getByText(elsewhere).first().waitFor({ timeout: 5000 });
-
 });
 
 test('a line ending that only some readers see can’t hide a change', async () => {

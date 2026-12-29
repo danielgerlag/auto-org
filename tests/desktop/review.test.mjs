@@ -99,7 +99,7 @@ test('work stored while live is not deleted without the owner', async () => {
   await ai.call('send_work', { org_id: org, message: 'ExpenseClaim', payload: { claim_id: 'C1', amount_usd: 300 } });
   const back = await on.http('POST', `/v1/orgs/${org}/mode`, { mode: 'draft' });
   await user.decide(back.json.consentUrl);
-  assert.equal(await status('DELETE', `/v1/orgs/${org}`), 202);
+  assert.equal(await status('DELETE', `/v1/orgs/${org}`), 202, "live work survives a return to draft");
   await ai.call('propose_change', { org_id: org, source: source.replaceAll('claim_id: Id', 'claim_id: Id\n  extra: string') }, { fails: true }).catch(() => {});
   const again = await ai.call('propose_change', { org_id: org, go_live: true });
   await user.decide(again.data.consentUrl);

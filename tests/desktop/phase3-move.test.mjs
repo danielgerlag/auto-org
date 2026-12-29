@@ -297,7 +297,7 @@ describe('phase 3: moving', { skip }, () => {
       ['not JSON', 'x'], ['null', 'null'], ['a bomb', ' '.repeat(17 * 1024 * 1024)], ['a wrong hash', good, { sha256: hash('other') }], ['not packed', good, { parcel: 'AAAA' }], ['a bad id', good, { name: '../x' }],
     ]) {
       const reply = await offer(ai, ++n, content, extra);
-      assert.ok(reply.isError, what === 'live with an AI that holds the tool' ? "what arrives live follows the live rules" : `${what}: ${reply.text}`);
+      assert.ok(reply.isError, what.startsWith('live ') ? "what arrives live follows the live rules" : `${what}: ${reply.text}`);
       assert.doesNotMatch(reply.text, /HTTP 500|NullReference/, what);
     }
     assert.deepEqual((await ai.call('list_approvals')).data.changes, []);
