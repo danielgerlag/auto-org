@@ -476,3 +476,97 @@ html:not(.dark) .vp-doc :is(img[src*="/diagrams/"], img[src*="/screenshots/"], i
   color: var(--vp-c-brand-1) !important;
   transform: translateY(-1px);
 }
+
+/* Working paper landing page */
+.paper-meta {
+  margin: -8px 0 20px;
+  color: var(--vp-c-text-2);
+  font-size: 15px;
+}
+
+.paper-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 24px;
+  margin: 0 0 24px;
+  padding: 20px;
+  border: 1px solid var(--vp-c-border);
+  border-radius: 12px;
+  background: var(--vp-c-bg-soft);
+}
+
+.dark .paper-hero {
+  background: linear-gradient(180deg, rgba(15, 23, 42, 0.92) 0%, rgba(11, 18, 34, 0.96) 100%);
+}
+
+.paper-thumb {
+  display: block;
+  flex: 0 0 auto;
+  line-height: 0;
+  border: 1px solid var(--vp-c-border);
+  border-radius: 6px;
+  overflow: hidden;
+  box-shadow: 0 10px 24px -16px rgba(0, 0, 0, 0.55);
+}
+
+.paper-thumb img {
+  display: block;
+  width: 180px;
+  height: auto;
+  margin: 0;
+}
+
+.paper-hero-copy {
+  flex: 1 1 240px;
+  min-width: 0;
+}
+
+.paper-hero-copy p {
+  margin: 0 0 16px;
+  color: var(--vp-c-text-2);
+}
+
+.paper-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.vp-doc .paper-actions a.paper-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 0 18px;
+  border-radius: 20px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1;
+  text-decoration: none !important;
+  transition: color 0.18s ease, border-color 0.18s ease, background-color 0.18s ease, transform 0.18s ease;
+}
+
+.vp-doc .paper-actions a.paper-button-brand {
+  border: 1px solid transparent;
+  color: var(--vp-button-brand-text) !important;
+  background: var(--vp-button-brand-bg);
+}
+
+.vp-doc .paper-actions a.paper-button-brand:hover {
+  color: var(--vp-button-brand-hover-text) !important;
+  background: var(--vp-button-brand-hover-bg);
+  transform: translateY(-1px);
+}
+
+.vp-doc .paper-actions a.paper-button-alt {
+  border: 1px solid var(--vp-c-border);
+  color: var(--vp-c-text-1) !important;
+  background: var(--vp-c-bg);
+}
+
+.vp-doc .paper-actions a.paper-button-alt:hover {
+  border-color: var(--vp-c-brand-1);
+  color: var(--vp-c-brand-1) !important;
+  transform: translateY(-1px);
+}

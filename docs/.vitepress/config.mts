@@ -51,6 +51,7 @@ const startPages = [
   { text: 'VS Code Extension (optional)', link: '/vscode-extension' },
   { text: 'Language Basics', link: '/language-tutorial' },
   { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
+  { text: 'Working Paper', link: '/paper' },
   { text: 'Running with aorg-server', link: '/server-tutorial' }
 ]
 
@@ -136,6 +137,7 @@ export default defineConfig({
         items: [
           { text: 'Overview & Verification Layers', link: '/verification' },
           { text: 'Verification Walkthrough', link: '/verification-walkthrough' },
+          { text: 'Working Paper', link: '/paper' },
           { text: 'Bounded Model Checking & Testing', link: '/verification/model-checking' },
           { text: 'Unbounded Proofs (aorg prove)', link: '/verification/unbounded-proofs' },
           { text: 'Assurance Policies & Certificates', link: '/verification/certificates-and-trust' },
@@ -290,6 +292,7 @@ export default defineConfig({
         collapsed: false,
         items: [
           { text: 'Overview & Layers', link: '/verification' },
+          { text: 'Working Paper', link: '/paper' },
           { text: 'Bounded Model Checking & Testing', link: '/verification/model-checking' },
           { text: 'Unbounded Proofs (aorg prove)', link: '/verification/unbounded-proofs' },
           { text: 'Assurance Policies & Certificates', link: '/verification/certificates-and-trust' },
