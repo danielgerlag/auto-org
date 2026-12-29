@@ -453,6 +453,9 @@ exit 7
         self.assert_serves(self.finish(following))
 
     def test_concurrent_starts_share_one_download(self):
+        self.assert_shared_download()
+
+    def assert_shared_download(self):
         self.http.stall = release = threading.Event()
         self.addCleanup(release.set)
         processes = [self.start() for _ in range(5)]
@@ -517,6 +520,13 @@ class PosixLauncherTests(LauncherScenarios, unittest.TestCase):
 
     def command(self) -> list[str]:
         return [str(self.package / "launcher/aorg-mcp")]
+
+    def test_concurrent_starts_share_one_download_even_if_mkdir_reports_multiple_winners(self):
+        # Ubuntu 26.04's mkdir can report success to several creators of the same directory.
+        mkdir = self.installed / "mkdir"
+        mkdir.write_text('#!/bin/sh\nexec /bin/mkdir -p "$@"\n')
+        mkdir.chmod(0o755)
+        self.assert_shared_download()
 
     def test_signals_reach_the_server(self):
         process = self.start()
