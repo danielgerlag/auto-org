@@ -480,19 +480,26 @@ class ActorStateStore:
     def save_state(self, actor_name: str, key: str, state: ActorInstanceState) -> None:
         self.commit(actor_name, key, state, None)
 
-    def acknowledge(self, actor_name: str, key: str, batch_id: str, owner: str | None = None) -> None:
-        """With an owner, remove the batch only while that owner holds the live delivery lease."""
+    def acknowledge(self, actor_name: str, key: str, batch_id: str, owner: str | None = None) -> bool:
+        """Return whether the batch was removed. An owner must hold the live delivery lease."""
         if owner is not None:
-            if self._write_claimed_batch(actor_name, key, batch_id, owner, lambda entry: _update_batch(entry, batch_id, None)):
+            removed = self._write_claimed_batch(
+                actor_name, key, batch_id, owner, lambda entry: _update_batch(entry, batch_id, None),
+            )
+            if removed:
                 self.release_batch_claim(actor_name, key, batch_id, owner)
-            return
+            return removed
+
+        removed = False
 
         def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
-            if current is not None:
-                current.pending_batches = [b for b in current.pending_batches if b["batch_id"] != batch_id]
+            nonlocal removed
+            removed = current is not None and _update_batch(current, batch_id, None)
             return current
+
         self._mutate(actor_name, key, mutate)
         self._drop_batch_claim(actor_name, key, batch_id, owner)
+        return removed
 
     def record_batch_failure(
         self, actor_name: str, key: str, batch_id: str, error: str, max_attempts: int, permanent: bool = False, *, owner: str | None = None,
