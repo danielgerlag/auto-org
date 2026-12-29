@@ -899,6 +899,12 @@ class AutoOrgLangGraphEngine:
             self._report_tool_budget_exceeded(exc)
             raise
 
+    @staticmethod
+    def _belongs_to_batch(item: dict[str, Any], source: dict[str, Any]) -> bool:
+        """Envelopes and transient approvals carry the durable batch that must replay them."""
+        owner = item.get("__batch") or item
+        return all(owner.get(k) == source[k] for k in ("actor", "key", "batch_id"))
+
     def _checkpoint_prefix(
         self, source: dict[str, Any], failed_index: int, pending_role_tasks: list[dict[str, Any]],
     ) -> int | None:
@@ -909,13 +915,13 @@ class AutoOrgLangGraphEngine:
         actor, key, batch_id = source["actor"], source["key"], source["batch_id"]
         pending_ids = set()
         for task in pending_role_tasks:
-            if (task["actor"], task["key"], task.get("batch_id")) == (actor, key, batch_id):
+            if not self._belongs_to_batch(task, source):
+                continue
+            if "__batch" not in task:
                 pending_ids.add(task["task_id"])
-            # A stateless receiver has no persisted gate of its own. Its source emit
-            # must remain replayable until the transient approval has been answered.
-            origin = task.get("__durable_emit")
-            if origin and (origin["actor"], origin["key"], origin["batch_id"]) == (actor, key, batch_id):
-                failed_index = min(failed_index, origin["index"])
+            else:
+                # A stateless receiver has no persisted gate. Replay its originating emit.
+                failed_index = min(failed_index, task["__effect_index"])
         if pending_ids:
             current = self.actor_store.load_one(actor, key)
             batch = next((b for b in current.pending_batches if b["batch_id"] == batch_id), None) if current else None
@@ -1094,11 +1100,8 @@ class AutoOrgLangGraphEngine:
                         "response_envelope": deepcopy(ob["response_envelope"]),
                     })
                     if transient_origin is not None:
-                        parent, index = transient_origin
-                        pending_role_tasks[-1]["__durable_emit"] = {
-                            "actor": parent["actor"], "key": parent["key"], "batch_id": parent["batch_id"],
-                            "index": index,
-                        }
+                        task = pending_role_tasks[-1]
+                        task["__batch"], task["__effect_index"] = transient_origin
                 else:
                     raise ValueError(f"Unknown actor effect {ob['kind']!r}")
             except GraphBubbleUp:
@@ -1354,12 +1357,11 @@ class AutoOrgLangGraphEngine:
             def _defer_source_batch(src: dict[str, Any], effect_idx: int, reason: str) -> None:
                 a_name, a_key, b_id = src["actor"], src["key"], src["batch_id"]
                 b_corr = src.get("correlation_id", corr_id)
-                # Drop remaining work items and ack for this batch from the local queue.
-                def _belongs(item: dict[str, Any]) -> bool:
-                    owner = item if item.get("__ack_batch") else item.get("__batch") or {}
-                    return (owner.get("actor"), owner.get("key"), owner.get("batch_id")) == (a_name, a_key, b_id)
-                queue[:] = [it for it in queue if not _belongs(it)]
                 saved = self._checkpoint_prefix(src, effect_idx, pending_role_tasks)
+                # Compute progress before transferring the unanswered gates. Only the
+                # retry can recreate them with a live lease and an acknowledgement.
+                queue[:] = [it for it in queue if not self._belongs_to_batch(it, src)]
+                pending_role_tasks[:] = [t for t in pending_role_tasks if not self._belongs_to_batch(t, src)]
                 self._leases.release(a_name, a_key, b_id)
                 if hctx is not None:
                     hctx.skipped = True
@@ -1882,17 +1884,15 @@ class AutoOrgLangGraphEngine:
             pending = list(state.get("pending_role_tasks") or [])
             req = pending.pop(0)
             # Keep checkpoint bookkeeping private to the graph, outside the public approval payload.
-            submission = interrupt({k: v for k, v in req.items() if k != "__durable_emit"})
-            batch_id = req.get("batch_id")
+            submission = interrupt({k: v for k, v in req.items() if k not in ("__batch", "__effect_index")})
+            source = req.get("__batch") or req
+            batch_id = source.get("batch_id")
             if batch_id is not None and not self._leases.owns(
-                    req["actor"], req["key"], batch_id, req["correlation_id"], config["configurable"]["thread_id"], verify=True):
+                    source["actor"], source["key"], batch_id, req["correlation_id"], config["configurable"]["thread_id"], verify=True):
                 self._record_flight(req["correlation_id"], f"RoleTask:{req['role']}", "ROLE_TASK_ABANDONED",
                                     f"batch {batch_id} is delivered by another deliverer")
-                def foreign(item: dict[str, Any]) -> bool:
-                    src = item if item.get("__ack_batch") else item.get("__batch") or {}
-                    return (src.get("actor"), src.get("key"), src.get("batch_id")) == (req["actor"], req["key"], batch_id)
-                return {"queue": [i for i in state["queue"] if not foreign(i)],
-                        "pending_role_tasks": [a for a in pending if (a["actor"], a["key"], a.get("batch_id")) != (req["actor"], req["key"], batch_id)]}
+                return {"queue": [i for i in state["queue"] if not self._belongs_to_batch(i, source)],
+                        "pending_role_tasks": [a for a in pending if not self._belongs_to_batch(a, source)]}
             timed_out = bool(submission.get("timed_out"))
             principal = str(submission.get("principal") or "operator")
             with self.telemetry.start_span("org.role_task", {
@@ -1908,6 +1908,9 @@ class AutoOrgLangGraphEngine:
                 pass
             queue = list(state["queue"])
             actor_decl = self.kernel.actors.get(req["actor"])
+            # A transient handler may queue another approval. Both its response
+            # and its timeout are still part of the originating durable emit.
+            origin = {k: req[k] for k in ("__batch", "__effect_index") if k in req}
             if timed_out:
                 self._record_flight(req["correlation_id"], f"Role:{req['role']}", "ROLE_TASK_EXPIRED",
                                     f"task={req['task']} reason={submission.get('reason', 'expired')}")
@@ -1915,6 +1918,7 @@ class AutoOrgLangGraphEngine:
                 if actor_decl and any(h.get("handlerKind") == "role_task_timeout" and h.get("msgType") == to_type for h in actor_decl.get("handlers") or []):
                     tp = materialize_timeout_payload(actor_decl, req["key"], req["role"], req["task"], req["bound_hash"])
                     queue.insert(0, {
+                        **origin,
                         "envelope_id": f"rtto_{req['task_id']}",
                         "correlation_id": req["correlation_id"],
                         "sender": ROLE_TASK_TIMEOUT_SENDER,
@@ -1935,6 +1939,7 @@ class AutoOrgLangGraphEngine:
                                     f"task={req['task']} by={principal}")
                 payload = materialize_response_payload(actor_decl, req["key"], req["role"], principal, req["bound_hash"], validated)
                 env_out = deepcopy(req["response_envelope"])
+                env_out.update(origin)
                 env_out["sender"] = req["role"]
                 env_out["msg_type"] = req["task"]
                 env_out["payload"] = payload

@@ -249,10 +249,14 @@ msg Ask(id: Id)
 msg Send(id: Id)
 msg Forwarded(id: Id)
 msg ViaWorker(id: Id)
+msg ViaReview(id: Id)
+msg Review(id: Id)
+msg Proceed(id: Id)
 msg Check(id: Id)
 msg Once(id: Id)
 role Ops sla 1h timeout expire
 task Approve() { prompt "Proceed?" response { approved: Bool } authorizes when approved }
+task First() { prompt "Review?" response { approved: Bool } authorizes when approved }
 budget Cap { max_usd_per_correlation: 1.00 on_exceeded: halt }
 irreversible tool Job { run(index: Int) -> Str cost_usd: 0.60 }
 readonly tool Lookup { read(index: Int) -> Str cost_usd: 0.60 }
@@ -276,10 +280,21 @@ actor Desk[id: Id] {
     emit Check(id) -> Worker
     call Job.run(2)
   }
+  on w: ViaReview from Client {
+    started = true
+    call Job.run(1)
+    emit Review(id) -> Worker
+    emit Proceed(id) -> Worker
+    call Job.run(2)
+  }
   on o: Once from Client { started = true call Job.run(3) }
 }
 stateless actor Worker {
   on c: Check from Desk { assign Approve() -> {Ops} on_hash c.id }
+  on v: Review from Desk { assign First() -> {Ops} on_hash v.id }
+  on p: Proceed from Desk { require true }
+  on r: First from Ops { assign Approve() -> {Ops} on_hash r.hash }
+  on timeout late: First { assign Approve() -> {Ops} on_hash late.hash }
   on r: Approve from Ops { require r.approved }
 }
 actor Receiver[id: Id] {
@@ -438,5 +453,36 @@ def test_restart_replays_transient_approval_before_failed_tool(tmp_path, mixed_e
         assert gate["actor"] == "Worker"
         assert not any(key.startswith("__") for key in gate)
         restarted.resume_role_task("run", {"response": {"approved": True}, "principal": "lead"})
+        assert restarted.actor_store.load_one("Desk", "A").pending_batches == []
+        assert calls == [1, 2, 2]
+
+
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_restart_keeps_followup_approval_from_a_transient_response(tmp_path, mixed_effects, timed_out):
+    calls = []
+
+    def tool(op, ctx, args):
+        calls.append(args["index"])
+        if len(calls) == 2:
+            raise OSError("lost reply after follow-up")
+        return "ok"
+
+    answer = {"response": {"approved": True}, "principal": "lead"}
+    first = {"timed_out": True} if timed_out else answer
+    with engine_for(tmp_path, mixed_effects, tool, "0.25") as engine:
+        submit(engine, "ViaReview")
+        gate, = engine.pending_role_task_requests("run")
+        assert gate["task"] == "First"
+        with pytest.raises(OSError, match="lost reply after follow-up"):
+            engine.resume_role_task("run", first)
+        batch, = engine.actor_store.load_one("Desk", "A").pending_batches
+        assert batch["delivered_through"] == 1
+
+    with engine_for(tmp_path, mixed_effects, tool, "0.25") as restarted:
+        assert restarted.recover_pending_outboxes() == 0
+        restarted.resume_role_task("run", first)
+        gate, = restarted.pending_role_task_requests("run")
+        assert gate["task"] == "Approve" and not any(key.startswith("__") for key in gate)
+        restarted.resume_role_task("run", answer)
         assert restarted.actor_store.load_one("Desk", "A").pending_batches == []
         assert calls == [1, 2, 2]

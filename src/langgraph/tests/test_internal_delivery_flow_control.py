@@ -173,6 +173,61 @@ def test_lease_fenced_checkpoint_rejects_stale_owner(tmp_path: Path) -> None:
     assert loaded is not None and loaded.pending_batches[0]["delivered_through"] == 2
 
 
+def test_deferred_stateless_emit_keeps_one_resumable_approval(tmp_path: Path, monkeypatch) -> None:
+    bundle = _compile_bundle(tmp_path, "nested", """
+org NestedApproval version "1.0.0"
+msg Start(id: Id)
+msg Check(id: Id)
+msg Deliver(id: Id)
+role Ops sla 1h timeout expire
+task Approve() { prompt "Proceed?" response { approved: Bool } authorizes when approved }
+actor Source[id: Id] {
+  state { started = false }
+  on s: Start from Client { started = true emit Check(id) -> Worker }
+}
+stateless actor Worker {
+  on c: Check from Source {
+    assign Approve() -> {Ops} on_hash c.id
+    emit Deliver(c.id) -> Sink
+  }
+  on r: Approve from Ops { require r.approved }
+}
+actor Sink[id: Id] {
+  state { count: Int = 0 }
+  on d: Deliver from Worker { count = count + 1 }
+}
+""")
+    config = tmp_path / "nested.toml"
+    config.write_text("[delivery]\nreceiver_wait_ms = 0\n[delivery.targets.Sink]\nmax_concurrency = 1\n")
+    with AutoOrgLangGraphEngine(bundle, proof_policy="unsafe_unverified", bindings_path=config) as engine:
+        delivery = engine.internal_delivery
+        retries = []
+        monkeypatch.setattr(delivery, "schedule_deferred_retry", lambda key, retry: retries.append(retry))
+        # Force contention only at the nested emit, after the worker queues its approval.
+        permit = delivery.acquire_target_permit_or_defer("Sink", is_internal=False, is_retry=False)
+        assert permit is not None
+        try:
+            engine.submit_external("run", "Client", "Source", "Start", {"id": "A"}, "input")
+            batch, = engine.actor_store.load_one("Source", "A").pending_batches
+            assert (batch.get("delivered_through") or 0) == 0
+            assert engine.pending_role_task_requests("run") == []
+            assert engine.actor_store.load_one("Sink", "A") is None
+        finally:
+            permit.release()
+
+        assert len(retries) == 1
+        retries[0]()
+        gates = engine.pending_role_task_requests("run")
+        assert len(gates) == 1
+        assert gates[0]["actor"] == "Worker"
+        assert engine._parked_gate_for_batch("run", batch["batch_id"]) is not None
+        assert engine.recover_pending_outboxes() == 0
+        engine.resume_role_task("run", {"response": {"approved": True}, "principal": "lead"})
+        assert engine.pending_role_task_requests("run") == []
+        assert engine.actor_store.load_one("Source", "A").pending_batches == []
+        assert engine.actor_store.load_one("Sink", "A").state.fields["count"] == 1
+
+
 def test_load_50_to_1_fan_in_to_one_key(tmp_path: Path) -> None:
     bundle = _compile_bundle(tmp_path, "fanin", FAN_IN_AORG)
     bpath = tmp_path / "fanin.toml"
