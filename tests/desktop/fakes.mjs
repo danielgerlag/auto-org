@@ -18,6 +18,12 @@ async function listen(handler) {
       json(status, value, headers = {}) { response.writeHead(status, { 'Content-Type': 'application/json', ...headers }).end(JSON.stringify(value)); },
       page(html) { response.writeHead(200, { 'Content-Type': 'text/html' }).end(`<!doctype html><title>Sign in</title>${html}`); },
       empty(status) { response.writeHead(status).end(); },
+      /** An answer that stays open, as server-sent events. */
+      stream() {
+        response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache' }).flushHeaders();
+        const raw = text => response.write(`data: ${text}\n\n`), send = message => raw(JSON.stringify(message));
+        return { raw, send, finish: message => { send(message); response.end(); }, cut: () => response.destroy(), closed: new Promise(done => response.on('close', done)) };
+      },
     }).catch(error => { response.writeHead(500).end(String(error)); }));
   });
   await new Promise(done => http.listen(0, '127.0.0.1', done));
@@ -262,4 +268,111 @@ export async function identityProvider() {
     return reply.empty(404);
   });
   return Object.assign(self, http);
+}
+
+/**
+ * An MCP server that tells about events, as the Events extension describes, and about a resource that changes. Its names are
+ * random. `trouble` is what goes wrong with it.
+ */
+export async function tellingService() {
+  const name = () => `n${randomBytes(4).toString('hex').replace(/\d/g, d => 'ghijklmnop'[d])}`;
+  const names = { event: `${name()}.${name()}`, id: name(), title: name(), filter: name(), uri: `${name()}://${name()}` };
+  const self = {
+    names, history: [], first: 0, delivery: ['push', 'poll'], replays: true, heartbeatMs: 300, nextPollMs: 100, announces: true, offers: true, requests: [], streams: new Set(),
+    trouble: {}, content: [], era: '2026-07-28', readings: 0, inputSchema: { type: 'object', properties: { [names.filter]: { type: 'string', 'x-mcp-header': 'Filter' } } },
+  };
+  self.payloadSchema = { type: 'object', properties: { [names.id]: { type: 'string' }, [names.title]: { type: 'string' } }, additionalProperties: false };
+  const cursorAt = position => self.replays ? `at:${position}${self.trouble.placeSuffix ?? ''}` : null;
+  const end = () => self.first + self.history.length;
+  const occurrence = (event, position) => ({ ...event, name: names.event, timestamp: '2026-12-26T12:00:00.000Z', ...(self.replays ? { cursor: cursorAt(position + 1) } : {}) });
+  /** Where to start, and whether something before that is gone. */
+  const startOf = cursor => {
+    if (cursor === undefined || cursor === null) return [end(), false];
+    const position = parseInt(cursor.slice(3));
+    return position < self.first ? [self.first, true] : [position, false];
+  };
+  self.tell = (id, { eventId = `evt-${id}`, title = `About ${id}`, data } = {}) => {
+    self.history.push({ eventId, data: data ?? { [names.id]: id, [names.title]: title } });
+    for (const stream of self.streams) stream.flush();
+  };
+  self.forget = () => { self.first = end(); self.history = []; };
+  self.drop = () => { for (const stream of self.streams) stream.cut(); };
+  self.change = (...content) => { self.content = content; for (const stream of self.streams) stream.changed?.(); };
+  self.asked = method => self.requests.filter(r => r.body.method === method);
+
+  const http = await listen(async (request, reply) => {
+    if (request.method === 'GET' && self.era < '2026') {
+      const stream = reply.stream();
+      const open = { changed: () => self.subscribed && stream.send({ jsonrpc: '2.0', method: 'notifications/resources/updated', params: { uri: names.uri } }), flush() {}, cut: () => stream.cut() };
+      self.streams.add(open);
+      return stream.closed.then(() => self.streams.delete(open));
+    }
+    if (request.method !== 'POST') return reply.empty(405);
+    const body = JSON.parse(request.body), { id, method, params = {} } = body;
+    self.requests.push({ body, headers: request.headers });
+    if (id === undefined) return reply.empty(202);
+    const refuse = (code, message, data) => reply.json(200, { jsonrpc: '2.0', id, error: { code, message, ...(data ? { data } : {}) } });
+    const answer = result => reply.json(200, { jsonrpc: '2.0', id, result: { resultType: 'complete', ...result } });
+    const capabilities = { tools: {}, resources: { subscribe: true }, ...(self.announces ? { extensions: { 'io.modelcontextprotocol/events': {} } } : {}) };
+    const list = () => JSON.stringify(self.content.map(id => ({ [names.id]: id, [names.title]: `About ${id}` })));
+    if (self.trouble.status) return reply.empty(self.trouble.status);
+    if (method === 'server/discover' && self.era >= '2026') return answer({ supportedVersions: [self.era], capabilities, serverInfo: { name: 'telling', version: '1' } });
+    if (method === 'initialize' && self.era < '2026') return reply.json(200, { jsonrpc: '2.0', id, result: { protocolVersion: self.era, capabilities, serverInfo: { name: 'telling', version: '1' } } });
+    if (method === 'tools/list') return answer({ tools: [] });
+    if (method === 'resources/list') return answer({ resources: [{ uri: names.uri, name: 'Everything' }] });
+    if (method === 'resources/read') { self.readings++; return answer({ contents: [{ uri: names.uri, text: list() }] }); }
+    if (method === 'resources/subscribe' && self.era < '2026') { self.subscribed = true; return answer({}); }
+    if (method === 'resources/unsubscribe' && self.trouble.ignoresGoodbye) return new Promise(() => {});
+
+    const about = { 'io.modelcontextprotocol/subscriptionId': id };
+    const notice = (method, params) => ({ jsonrpc: '2.0', method, params: { ...params, _meta: about } });
+    if (method === 'subscriptions/listen' && self.era >= '2026') {
+      const stream = reply.stream();
+      const open = { changed: () => self.trouble.lost || stream.send(notice('notifications/resources/updated', { uri: names.uri })), flush() {}, cut: () => stream.cut() };
+      stream.send(notice('notifications/subscriptions/acknowledged', { notifications: params.notifications }));
+      self.streams.add(open);
+      return stream.closed.then(() => self.streams.delete(open));
+    }
+    if (!method.startsWith('events/')) return refuse(-32601, 'Method not found');
+    if (method === 'events/list') return answer({ events: self.offers ? [{ name: names.event, description: 'Something happened.', delivery: self.delivery, inputSchema: self.inputSchema, payloadSchema: self.payloadSchema }] : [] });
+    const wanted = params.arguments?.[names.filter];
+    if (request.headers['mcp-name'] !== params.name || request.headers['mcp-param-filter'] !== wanted) return reply.json(400, { jsonrpc: '2.0', id, error: { code: -32020, message: 'Header mismatch' } });
+    if (!self.offers || params.name !== names.event) return refuse(-32023, 'NotFound', { kind: 'event' });
+    if (self.trouble.refuse) return refuse(...self.trouble.refuse);
+    if (self.trouble.refusesPlace && params.cursor) return refuse(-32602, 'Unknown cursor');
+    let [position, truncated] = startOf(params.cursor);
+
+    if (method === 'events/poll') {
+      if (!self.delivery.includes('poll')) return refuse(-32026, 'Unsupported');
+      const events = self.history.slice(position - self.first, position - self.first + Math.min(params.maxEvents ?? 50, self.trouble.batch ?? 50)).map((event, i) => occurrence(event, position + i));
+      position += events.length;
+      return answer({ events, cursor: cursorAt(position), truncated, hasMore: self.trouble.promisesMore || position < end(), nextPollMs: self.nextPollMs });
+    }
+    if (method !== 'events/stream') return refuse(-32601, 'Method not found');
+    if (!self.delivery.includes('push') || self.trouble.noPush) return refuse(-32026, 'Unsupported', { feature: 'deliveryMode', value: 'push' });
+    const stream = reply.stream();
+    const open = {
+      flush() {
+        for (; position < end(); position++) stream.send(notice('notifications/events/event', occurrence(self.history[position - self.first], position)));
+      },
+      gap: () => { [position, truncated] = [end(), true]; stream.send(notice('notifications/events/active', { cursor: cursorAt(position), truncated: true, heartbeatMs: self.heartbeatMs })); },
+      send: (method, params) => stream.send(notice(method, params)),
+      /** An event whose JSON has a name twice, at the top or in its data. */
+      garble(where, eventId) {
+        const text = JSON.stringify(notice('notifications/events/event', { ...occurrence({ eventId, data: { [names.id]: eventId, [names.title]: 'x' } }, position), twice: 1 }));
+        stream.raw(where === 'data' ? text.replace('"data":{', `"data":{"${names.id}":"other",`) : text.replace('"twice":1', '"twice":1,"twice":2'));
+      },
+      cut: () => stream.cut(),
+      finish: () => stream.finish({ jsonrpc: '2.0', id, result: { resultType: 'complete', _meta: about } }),
+    };
+    stream.send(notice('notifications/events/active', { cursor: cursorAt(position), truncated, heartbeatMs: self.heartbeatMs }));
+    open.flush();
+    if (self.trouble.ends) return open.finish();
+    self.streams.add(open);
+    const beating = setInterval(() => self.trouble.silent || stream.send(notice('notifications/events/heartbeat', { cursor: cursorAt(position) })), self.heartbeatMs);
+    await stream.closed;
+    clearInterval(beating);
+    self.streams.delete(open);
+  });
+  return Object.assign(self, http, { url: `${http.origin}/mcp` });
 }

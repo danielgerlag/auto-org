@@ -123,14 +123,15 @@ export async function connections({ el, show, action, api, approve, when, needsS
     }[item.state];
     const stopped = item.state === 'paused' || item.state === 'limit';
     return el('div', { class: 'card', id: `events-${org.orgId}-${item.name}` }, el('strong', {}, `${org.orgName}: ${item.name}`),
-      el('p', { class: 'muted' }, `Reads ${item.reads} at ${item.from} ${item.often}`),
+      el('p', { class: 'muted' }, item.told ? `Is told about ${item.reads} by ${item.from}` : `Reads ${item.reads} at ${item.from} ${item.often}`),
       el('p', { class: ['limit', 'problem'].includes(item.state) ? 'error' : '' }, state),
-      el('p', { class: 'muted' }, `${item.delivered} message${item.delivered === 1 ? '' : 's'} so far${item.lastEventAt ? `, the last one ${when(item.lastEventAt)}` : ''}.${item.checkedAt ? ` Checked ${when(item.checkedAt)}.` : ''}`),
-      item.mayHaveMissedAt ? el('p', { class: 'error' }, `It may have missed some ${when(item.mayHaveMissedAt)}: everything it found then was new.`) : null,
+      el('p', { class: 'muted' }, `${item.delivered} message${item.delivered === 1 ? '' : 's'} so far${item.lastEventAt ? `, the last one ${when(item.lastEventAt)}` : ''}.${item.checkedAt && !item.told ? ` Checked ${when(item.checkedAt)}.` : ''}`),
+      item.told && item.forgets ? el('p', { class: 'muted' }, 'This service keeps no past events. What happens while it isn’t connected is lost.') : null,
+      item.mayHaveMissedAt ? el('p', { class: 'error' }, `It may have missed some ${when(item.mayHaveMissedAt)}${item.told ? '' : ': everything it found then was new'}.`) : null,
       item.skipped.length ? section('Skipped', false, el('ul', {}, item.skipped.map(s => el('li', {}, `${when(s.at)}: ${s.reason}`)))) : null,
       el('div', { class: 'actions' },
         stopped ? change('Start listening', 'POST', `${url}/resume`, undefined, `${org.orgName} listens again.`, 'primary') : null,
-        ['listening', 'problem', 'starting'].includes(item.state) ? [change('Check now', 'POST', `${url}/check`, undefined, 'It checks now.'), change('Pause', 'POST', `${url}/pause`, undefined, 'It stopped listening.')] : null));
+        ['listening', 'problem', 'starting'].includes(item.state) ? [item.told ? null : change('Check now', 'POST', `${url}/check`, undefined, 'It checks now.'), change('Pause', 'POST', `${url}/pause`, undefined, 'It stopped listening.')] : null));
   }
 
   function storedSecret(item) {

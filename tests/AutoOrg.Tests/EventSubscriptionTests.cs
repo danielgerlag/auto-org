@@ -244,9 +244,110 @@ public class EventSubscriptionTests
     [InlineData("every = \"8d\"", "'every' must be a time")]
     [InlineData("max_per_hour = 0", "from 1 to 1000")]
     [InlineData("header.x = \"1\"\nenv.y = \"2\"", "belong to a 'command'")]
-    [InlineData("resource = \"a://b\"", "either 'tool' or 'resource'")]
+    [InlineData("resource = \"a://b\"", "either 'tool', 'resource' or 'event'")]
     public void Mistakes_are_named(string line, string problem)
         => Assert.Contains(problem, Assert.Throws<OrgBindingsValidationException>(() => Entry(Listed + "\n" + line)).Message);
+
+    private static ConnectedEvent Told(string input, string payload = "{}")
+        => new("thing.happened", null, "", ["push"], JsonSerializer.Deserialize<JsonElement>(input), JsonSerializer.Deserialize<JsonElement>(payload));
+
+    private static string? HeadersOf(string input, string arguments = "{}", string name = "thing.happened")
+        => McpEvents.Headers(Told(input) with { Name = name }, JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(arguments)!) is { } headers ? string.Join("; ", headers.Select(h => $"{h.Key}: {h.Value}")) : null;
+
+    [Fact]
+    public void An_event_s_name_and_marked_arguments_go_into_headers_as_the_protocol_says()
+    {
+        const string marked = """{ "properties": { "region": { "type": "string", "x-mcp-header": "Region" }, "in": { "type": "object", "properties": { "n": { "type": "integer", "x-mcp-header": "N" } } }, "free": { "type": "string" } } }""";
+        Assert.Equal("Mcp-Name: thing.happened; Mcp-Param-Region: us-west1; Mcp-Param-N: 42", HeadersOf(marked, """{ "region": "us-west1", "in": { "n": 42 }, "free": "x" }"""));
+        Assert.Equal("Mcp-Name: thing.happened", HeadersOf(marked));
+        // The specification's own examples.
+        foreach (var (value, encoded) in new[] { ("Hello, 世界", "=?base64?SGVsbG8sIOS4lueVjA==?="), (" padded ", "=?base64?IHBhZGRlZCA=?="), ("line1\nline2", "=?base64?bGluZTEKbGluZTI=?="), ("=?base64?literal?=", "=?base64?PT9iYXNlNjQ/bGl0ZXJhbD89?=") })
+            Assert.Equal($"Mcp-Name: thing.happened; Mcp-Param-Region: {encoded}", HeadersOf(marked, JsonSerializer.Serialize(new { region = value })));
+        Assert.Equal("Mcp-Name: =?base64?w6k=?=", HeadersOf("{}", name: "é"));
+    }
+
+    [Theory]
+    [InlineData("""{ "properties": { "a": { "type": "string", "x-mcp-header": "" } } }""")]
+    [InlineData("""{ "properties": { "a": { "type": "string", "x-mcp-header": "a b" } } }""")]
+    [InlineData("""{ "properties": { "a": { "type": "string", "x-mcp-header": "A\r\nX" } } }""")]
+    [InlineData("""{ "properties": { "a": { "type": "number", "x-mcp-header": "A" } } }""")]
+    [InlineData("""{ "properties": { "a": { "type": "string", "x-mcp-header": "A" }, "b": { "type": "string", "x-mcp-header": "a" } } }""")]
+    [InlineData("""{ "anyOf": [ { "properties": { "a": { "type": "string", "x-mcp-header": "A" } } } ] }""")]
+    public void An_event_with_wrong_rules_for_headers_is_left_out(string input) => Assert.Null(HeadersOf(input));
+
+    [Fact]
+    public void A_path_is_only_refused_when_the_event_s_schema_rules_it_out()
+    {
+        var closed = Told("{}", """{ "properties": { "who": { "properties": { "name": { "type": "string" } }, "additionalProperties": false }, "tags": { "items": { "properties": { "t": {} }, "additionalProperties": false } }, "loose": { "properties": { "l": {} } }, "open": { "properties": {}, "additionalProperties": true }, "ref": { "$ref": "#/x" } } }""");
+        foreach (var path in new[] { "eventId", "timestamp", "data", "$item", "data.who.name", "data.tags[0].t", "data.open.anything", "data.ref.anything" }) Assert.Null(McpEvents.Missing(closed, path));
+        Assert.Contains("has no 'data.who.age'. It has: name", McpEvents.Missing(closed, "data.who.age")!.Value.Problem);
+        Assert.Contains("has no 'data.tags[0].x'. It has: t", McpEvents.Missing(closed, "data.tags[0].x")!.Value.Problem);
+        Assert.Contains("Paths start with data.", McpEvents.Missing(closed, "who.name")!.Value.Problem);
+        Assert.Equal((true, true, false), (McpEvents.Missing(closed, "data.who.age")!.Value.Never, McpEvents.Missing(closed, "who.name")!.Value.Never, McpEvents.Missing(closed, "data.loose.x")!.Value.Never));
+        Assert.Null(McpEvents.Missing(Told("{}"), "data.anything"));
+    }
+
+    [Fact]
+    public void An_event_is_heard_once_and_needs_an_id()
+    {
+        var entry = OrgBindingsLoader.Parse("[events.told]\nurl = \"https://service.example/mcp\"\nevent = \"x\"\nmessage = \"Noticed\"\nsender = \"Source\"\nmap.item_id = \"data.key\"\nignore.data.by = \"me\"\n").Events.Values.Single();
+        static JsonObject Of(string json) => (JsonObject)JsonNode.Parse(json)!;
+        var state = Fresh(entry);
+        var found = state.Hear(entry, Of("""{ "eventId": "1", "data": { "key": "a" } }"""), Schema);
+        Assert.False(state.IsToIgnore(entry, Of("""{ "eventId": "1", "data": { "key": "a" } }""")));
+        Assert.Equal("a", found.Payload!["item_id"]!.GetValue<string>());
+        state = state.After(found, entry, new(null, ""), Start);
+        Assert.True(state.IsToIgnore(entry, Of("""{ "eventId": "1", "data": { "key": "other" } }""")));
+        Assert.True(state.IsToIgnore(entry, Of("""{ "eventId": "2", "data": { "key": "b", "by": "me" } }""")));
+        Assert.Contains("no eventId", state.Hear(entry, Of("""{ "data": { "key": "b" } }"""), Schema).Skip);
+        for (var i = 0; i < EventState.MaxHeard + 5; i++) state = state.After(new($"k{i}", null), entry, new(null, ""), Start);
+        Assert.Equal(EventState.MaxHeard, state.Heard.Count);
+        Assert.NotEqual(EventState.SourceOf(entry), EventState.SourceOf(entry with { Event = "y" }));
+    }
+
+    [Fact]
+    public void A_change_that_is_told_during_a_check_brings_the_next_one_forward()
+    {
+        var kept = Fresh(Entry()) with { Woken = true, WatchedBy = "other", WatchedUntil = Start };
+        var next = kept with { NextAt = Start.AddHours(1), Woken = false, WatchedBy = null };
+        Assert.Equal((null, false, "other"), (next.Over(kept).NextAt, next.Over(kept).Woken, next.Over(kept).WatchedBy));
+        Assert.Equal(Start.AddHours(1), next.Over(kept with { Woken = false }).NextAt);
+    }
+
+    [Theory]
+    [InlineData(true, "\n\n", false)]
+    [InlineData(true, "\r\n\r\n", false)]
+    [InlineData(true, "\r\r", false)]
+    [InlineData(true, "\n\r\n", false)]
+    [InlineData(true, "\r\n", true)]
+    [InlineData(true, "\r", true)]
+    [InlineData(true, "\n", true)]
+    [InlineData(false, "\n\n", true)]
+    public async Task A_lasting_answer_is_limited_by_message_and_any_other_as_a_whole(bool lasting, string between, bool refused)
+    {
+        var part = System.Text.Encoding.ASCII.GetBytes(new string('x', 100_000) + between);
+        await using var stream = new OutboundHttp.Counted(lasting, new(), new MemoryStream(Enumerable.Repeat(part, 120).SelectMany(p => p).ToArray()));
+        // Also when a line's end is split between two reads.
+        var read = await Record.ExceptionAsync(() => stream.CopyToAsync(Stream.Null, 1 + between.Length));
+        Assert.Equal(refused, read is HttpRequestException);
+    }
+
+    [Fact]
+    public async Task A_lasting_answer_can_t_send_without_end_and_says_which_limit_it_broke()
+    {
+        async Task<string?> ReasonAsync(byte[] sent, int atOnce = 81_920)
+        {
+            var broken = new OutboundHttp.BrokenLimit();
+            await using var stream = new OutboundHttp.Counted(true, broken, new MemoryStream(sent));
+            await Record.ExceptionAsync(() => stream.CopyToAsync(Stream.Null, atOnce));
+            return broken.Reason;
+        }
+        Assert.Contains("too much at once", await ReasonAsync(System.Text.Encoding.ASCII.GetBytes(string.Concat(Enumerable.Repeat(":\n\n", 5_001)))));
+        Assert.Contains("more than 256 KB", await ReasonAsync(new byte[300_000]));
+        var large = System.Text.Encoding.ASCII.GetBytes($"data: a\n\ndata: {new string('x', 300_000)}\n\ndata: b\n\n");
+        foreach (var atOnce in new[] { 1_000, 262_144, 1_000_000 }) Assert.Contains("more than 256 KB", await ReasonAsync(large, atOnce));
+        Assert.Null(await ReasonAsync(System.Text.Encoding.ASCII.GetBytes("data: x\n\n")));
+    }
 
     [Fact]
     public void A_program_with_a_Windows_path_is_the_one_that_was_connected()

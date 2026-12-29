@@ -242,6 +242,15 @@ internal sealed class DesktopConnections
         return (title, points);
     }
 
+    /// <summary>What an AI app asked about an event. All of it was published by the service, so nothing is read and nobody is asked.</summary>
+    private object? LookAtEvent(string body)
+    {
+        var asked = Read<JsonObject>(body);
+        if (asked.Text("listenTo") is not { } wanted || Tools.Find(asked.Text("name") ?? "")?.Events.FirstOrDefault(e => e.Name == wanted) is not { } told) return null;
+        var accepts = told.InputSchema is { } schema ? JsonSerializer.Serialize(schema) : "{}";
+        return new { reads = told.Name, told = true, description = told.Description, byItself = told.Pushes || told.Polls, shape = McpEvents.Shape(told), accepts = accepts.Length <= ToolConnections.MaxSchemaLength ? accepts : accepts[..ToolConnections.MaxSchemaLength] + "…" };
+    }
+
     /// <summary>What an AI app asked to look at, to listen to it: one of the connected tool's operations, or a resource.</summary>
     private sealed record Look(ToolConnection Connection, string? Tool, string? Resource, JsonObject? With)
     {
@@ -252,9 +261,10 @@ internal sealed class DesktopConnections
     {
         var asked = Read<JsonObject>(body);
         if (asked.Text("listenTo") is not { } wanted || Tools.Find(asked.Text("name") ?? "") is not { Status: ToolConnection.Connected, Catalog: { } catalog } connection) return null;
+        if (connection.Events.Any(e => e.Name == wanted)) return null;
         var tool = catalog.Tools.Any(t => t.Name == wanted) ? wanted : null;
         if (tool is null && !wanted.Contains(':'))
-            throw new ArgumentException($"{connection.Name} has no operation '{wanted}'. It has: {string.Join(", ", catalog.Tools.Select(t => t.Name).Concat(connection.Resources.Select(r => r.Uri)))}.");
+            throw new ArgumentException($"{connection.Name} has no operation '{wanted}'. It has: {string.Join(", ", connection.Events.Select(e => e.Name).Concat(catalog.Tools.Select(t => t.Name)).Concat(connection.Resources.Select(r => r.Uri)))}.");
         return new(connection, tool, tool is null ? wanted : null, tool is null ? null : asked["listenWith"] as JsonObject);
     }
 
@@ -275,6 +285,7 @@ internal sealed class DesktopConnections
 
     private async Task<object?> LookAsync(string body, bool approved, CancellationToken ct)
     {
+        if (LookAtEvent(body) is { } told) return told;
         if (LookAt(body) is not { } look) return null;
         if (look.Connection.Shapes.TryGetValue(look.Key, out var known)) return new { reads = look.Tool ?? look.Resource, resource = look.Tool is null, shape = known };
         if (!approved && LookConsent(body) is not null) return new { reads = look.Tool ?? look.Resource, resource = look.Tool is null, askAgain = true };
@@ -403,7 +414,7 @@ internal sealed class DesktopConnections
                 return Results.Json(new { ok = true, tool.Status, tool.Name, connectionsUrl = link($"{Page}?tool={Uri.EscapeDataString(tool.Name)}") });
             var listen = await mine.LookAsync(body, approved(ctx), ct);
             if (catalog.Tools.Count == 0)
-                return Results.Json(new { ok = true, tool.Status, tool.Name, offered = 0, operations = Array.Empty<object>(), tool.Resources, listen, connectionsUrl = PageLink() }, Json);
+                return Results.Json(new { ok = true, tool.Status, tool.Name, offered = 0, operations = Array.Empty<object>(), tool.Resources, events = tool.Events.Select(e => e.Name), listen, connectionsUrl = PageLink() }, Json);
             var include = Read<JsonObject>(body)["operations"]?.Deserialize<List<string>>(Json);
             var made = McpAorgGenerator.Generate(catalog, target.ToBinding(), new McpImportOptions(target.Name, Snippet: true,
                 DefaultEffect: EffectKind.ExternalIrreversible, Include: include));
@@ -411,7 +422,7 @@ internal sealed class DesktopConnections
             {
                 ok = true, tool.Status, tool.Name, aorg = made.AorgSource, bindings = made.BindingsToml, offered = made.TotalServerTools,
                 operations = made.Tools.SelectMany(t => t.Ops.Select(o => new { tool = t.Name, name = o.AorgName, effect = McpAorgGenerator.FormatEffect(t.Effect) })),
-                tool.Resources, listen, connectionsUrl = PageLink()
+                tool.Resources, events = tool.Events.Select(e => e.Name), listen, connectionsUrl = PageLink()
             }, Json);
         }));
 

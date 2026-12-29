@@ -21,46 +21,55 @@ internal sealed class ReconnectException(string message) : InvalidOperationExcep
     };
 }
 
+/// <summary>What a connected server offers.</summary>
+internal sealed record ServerOffer(McpServerCatalog Tools, IReadOnlyList<ConnectedResource> Resources, IReadOnlyList<ConnectedEvent> Events, bool TellsUpdates);
+
 /// <summary>One MCP server at a web address, connected on first use and shared by its callers.</summary>
 internal sealed class RemoteMcpServer(string url, IReadOnlyDictionary<string, string>? headers, SecretRedactor redactor, OutboundHttp outbound,
     Func<ClientOAuthOptions?> signIn, TimeSpan patience, Func<ReconnectException>? lapsed = null,
-    Func<HttpRequestMessage, Func<Task<HttpResponseMessage>>, CancellationToken, Task<HttpResponseMessage>>? askForTokens = null) : IAsyncDisposable
+    Func<HttpRequestMessage, Func<Task<HttpResponseMessage>>, CancellationToken, Task<HttpResponseMessage>>? askForTokens = null, bool hearsUpdates = false) : IAsyncDisposable
 {
     private readonly SemaphoreSlim _gate = new(1, 1);
-    private McpClient? _client;
+    private McpLink? _link;
     private HttpClient? _http;
 
-    private async Task<McpClient> ConnectAsync(CancellationToken ct)
+    /// <summary>Headers for one request that the SDK doesn't add by itself.</summary>
+    internal static readonly AsyncLocal<IReadOnlyDictionary<string, string>?> ExtraHeaders = new();
+
+    /// <summary>The shared connection. It ends when the sign-in is replaced.</summary>
+    public async Task<McpLink> LinkAsync(CancellationToken ct)
     {
         await _gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (_client is { Completion.IsCompleted: false } ready) return ready;
+            if (_link is { Client.Completion.IsCompleted: false } ready) return ready;
             await CloseAsync().ConfigureAwait(false);
             // Every call has its own time limit; this only ends one that hangs without one.
             _http = outbound.Create(TimeSpan.FromMinutes(5), new CallHeaders(askForTokens));
             var transport = new HttpClientTransport(new HttpClientTransportOptions
             {
-                Endpoint = new Uri(url), TransportMode = HttpTransportMode.StreamableHttp, EnableStandaloneGetStream = false,
+                Endpoint = new Uri(url), TransportMode = HttpTransportMode.StreamableHttp, EnableStandaloneGetStream = hearsUpdates,
                 ConnectionTimeout = patience, AdditionalHeaders = headers?.ToDictionary(), OAuth = signIn()
             }, _http);
-            return _client = await McpClient.CreateAsync(transport, new McpClientOptions
+            var ordered = new OrderedTransport(transport);
+            return _link = new(await McpClient.CreateAsync(ordered, new McpClientOptions
             {
                 ClientInfo = new Implementation { Name = "aorg", Version = AutoOrgServerOptions.ServerVersion }, InitializationTimeout = patience
-            }, cancellationToken: ct).ConfigureAwait(false);
+            }, cancellationToken: ct).ConfigureAwait(false), ordered);
         }
         finally { _gate.Release(); }
     }
 
-    /// <summary>What a server can do and what it has to read. Many have only one of the two.</summary>
-    public async Task<(McpServerCatalog Tools, IReadOnlyList<ConnectedResource> Resources)> OfferAsync(CancellationToken ct)
+    /// <summary>What a server can do, what it has to read and what it tells about. Many have only one of these.</summary>
+    public async Task<ServerOffer> OfferAsync(CancellationToken ct)
     {
-        var client = await ConnectAsync(ct).ConfigureAwait(false);
-        var tools = client.ServerCapabilities.Tools is null && client.ServerCapabilities.Resources is not null ? [] : await client.ListToolsAsync(cancellationToken: ct).ConfigureAwait(false);
-        return (new McpServerCatalog(client.ServerInfo?.Name, client.ServerInfo?.Version, tools.Select(t => new McpToolDescriptor(
+        var link = await LinkAsync(ct).ConfigureAwait(false);
+        var client = link.Client;
+        var tools = client.ServerCapabilities.Tools is null && (client.ServerCapabilities.Resources is not null || McpEvents.AreOffered(link)) ? [] : await client.ListToolsAsync(cancellationToken: ct).ConfigureAwait(false);
+        return new(new McpServerCatalog(client.ServerInfo?.Name, client.ServerInfo?.Version, tools.Select(t => new McpToolDescriptor(
             t.ProtocolTool.Name, t.ProtocolTool.Description, t.ProtocolTool.InputSchema,
             t.ProtocolTool.Annotations is { } a ? new McpToolAnnotations(a.ReadOnlyHint, a.DestructiveHint, a.IdempotentHint, a.OpenWorldHint) : null)).ToList()),
-            await ResourcesAsync(client, ct).ConfigureAwait(false));
+            await ResourcesAsync(client, ct).ConfigureAwait(false), await McpEvents.ListAsync(link, overHttp: true, ct).ConfigureAwait(false), client.ServerCapabilities.Resources?.Subscribe == true);
     }
 
     public static async Task<IReadOnlyList<ConnectedResource>> ResourcesAsync(McpClient client, CancellationToken ct)
@@ -82,7 +91,7 @@ internal sealed class RemoteMcpServer(string url, IReadOnlyDictionary<string, st
         CallHeaders.Current.Value = call;
         try
         {
-            var client = await ConnectAsync(limit.Token).ConfigureAwait(false);
+            var client = (await LinkAsync(limit.Token).ConfigureAwait(false)).Client;
             return await ask(client, limit.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException($"{url} did not answer within {timeout.TotalSeconds:0} seconds."); }
@@ -100,13 +109,13 @@ internal sealed class RemoteMcpServer(string url, IReadOnlyDictionary<string, st
 
     private async Task CloseAsync()
     {
-        if (_client is { } client)
+        if (_link?.Client is { } client)
             try { await client.DisposeAsync().ConfigureAwait(false); }
             catch (Exception ex) when (ex is McpException or HttpRequestException or OperationCanceledException or IOException or InvalidOperationException)
             {
                 Console.Error.WriteLine($"[aorg-server] closing {url}: {redactor.Redact(ex.Message)}");
             }
-        _client = null;
+        _link = null;
         _http?.Dispose();
         _http = null;
     }
@@ -134,6 +143,12 @@ internal sealed class RemoteMcpServer(string url, IReadOnlyDictionary<string, st
                 request.Headers.TryAddWithoutValidation("X-AutoOrg-Correlation-Id", call.CorrelationId);
                 if (!string.IsNullOrWhiteSpace(call.IdempotencyKey)) request.Headers.TryAddWithoutValidation("Idempotency-Key", call.IdempotencyKey);
             }
+            if (ExtraHeaders.Value is { } extra && request.Method == HttpMethod.Post && request.Content is not FormUrlEncodedContent)
+                foreach (var (name, value) in extra)
+                {
+                    request.Headers.Remove(name);
+                    request.Headers.TryAddWithoutValidation(name, value);
+                }
             return request.Content is FormUrlEncodedContent && askForTokens is not null
                 ? askForTokens(request, () => base.SendAsync(request, cancellationToken), cancellationToken)
                 : base.SendAsync(request, cancellationToken);

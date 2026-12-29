@@ -603,6 +603,7 @@ internal sealed class OwnerGate
         _profile.Events = new EventListener(_profile, _registry, resolve, _app);
         _profile.Events.Map(OwnerOf, ctx => ctx.Items.ContainsKey(ApprovedItem), Audit);
         _profile.Events.Start(_app.Lifetime.ApplicationStopping);
+        _app.Lifetime.ApplicationStopped.Register(_profile.Events.Finish);
         DesktopApi.Map(_app, _profile, resolve, Link, org => _outgoing?.Describe(org) ?? $"{org.OrgName} waits here because it can't work yet. Connect what it needs, then resume it.");
         if (_hosted is null) HostIdentity.Map(_app, _profile);
         if (_hosted is null) DesktopNotifier.Start(_profile.DataDirectory, _registry, _profile.Owner.Proposals, _profile.Events, resolve, Link, _app.Lifetime.ApplicationStopping);

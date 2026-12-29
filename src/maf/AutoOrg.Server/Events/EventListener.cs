@@ -12,7 +12,7 @@ namespace AutoOrg.Server;
 /// only after its messages are stored, so a crash repeats a check and the inbox drops what it already has. With several
 /// replicas, whoever holds a subscription's lease does the check.
 /// </summary>
-internal sealed class EventListener
+internal sealed partial class EventListener
 {
     private const int AtOncePerOwner = 4;
     // A check gives up before its lease ends, so two never run at the same time.
@@ -28,7 +28,7 @@ internal sealed class EventListener
     private readonly string _me;
     private readonly TimeSpan _round;
     private readonly TimeSpan? _interval;
-    private readonly ConcurrentDictionary<string, bool> _running = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, Task> _running = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, DateTimeOffset> _quietUntil = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _places = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, (OrgDeploymentRecord Record, OrgBindingsConfig? Bindings)> _parsed = new(StringComparer.Ordinal);
@@ -69,12 +69,20 @@ internal sealed class EventListener
             {
                 await Task.Delay(_round, stopping);
                 var records = await _registry.ListAsync(stopping);
+                EndStale(records);
                 foreach (var record in records.Where(Listens)) Look(record, stopping);
                 if (round % 60 == 0) Forget(records);
             }
             catch (OperationCanceledException) when (stopping.IsCancellationRequested) { return; }
             catch (Exception ex) { Console.Error.WriteLine($"[aorg-server] could not look for events: {ex.Message}"); }
     }, CancellationToken.None);
+
+    /// <summary>Waits a moment for what is ending, so that programs don't outlive the host.</summary>
+    public void Finish()
+    {
+        try { Task.WhenAll(_running.Values).Wait(TimeSpan.FromSeconds(4)); }
+        catch (AggregateException) { }
+    }
 
     private void Look(OrgDeploymentRecord record, CancellationToken stopping)
     {
@@ -83,19 +91,27 @@ internal sealed class EventListener
             foreach (var (name, entry) in BindingsOf(record)?.Events ?? new Dictionary<string, EventBindingEntry>())
             {
                 var document = DocumentOf(record.OrgId, name);
-                var now = DateTimeOffset.UtcNow;
-                if (_quietUntil.TryGetValue(document, out var until) && until > now || !_running.TryAdd(document, true)) continue;
-                _ = Task.Run(async () =>
+                Begin(document, entry.Event is null ? () => CheckAsync(record, name, entry, stopping) : () => ReceiveAsync(record, name, entry, stopping));
+                if (entry.Resource is not null) Begin(document + Watching, () => WatchAsync(record, name, entry, stopping), LongestOutage);
+            }
+
+            void Begin(string key, Func<Task<DateTimeOffset>> work, TimeSpan? longest = null)
+            {
+                if (_quietUntil.TryGetValue(key, out var until) && until > DateTimeOffset.UtcNow || !_running.TryAdd(key, Task.CompletedTask)) return;
+                var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _running[key] = Task.Run(async () =>
                 {
-                    try { _quietUntil[document] = Earlier(await CheckAsync(record, name, entry, stopping), DateTimeOffset.UtcNow + (_interval is null ? TimeSpan.FromSeconds(15) : _round)); }
+                    await started.Task;
+                    try { _quietUntil[key] = Earlier(await work(), DateTimeOffset.UtcNow + (longest ?? (_interval is null ? TimeSpan.FromSeconds(15) : _round))); }
                     catch (OperationCanceledException) when (stopping.IsCancellationRequested) { }
                     catch (Exception ex)
                     {
-                        _quietUntil[document] = DateTimeOffset.UtcNow + Busy;
-                        Console.Error.WriteLine($"[aorg-server] could not check [events.{name}] of {record.OrgId}: {ex.Message}");
+                        _quietUntil[key] = DateTimeOffset.UtcNow + Busy;
+                        Console.Error.WriteLine($"[aorg-server] could not listen to {key}: {_profile.OwnerOf(record.OrgId).Connections.Redactor.Redact(ex.Message)}");
                     }
-                    finally { _running.TryRemove(document, out _); }
+                    finally { _running.TryRemove(key, out _); }
                 }, CancellationToken.None);
+                started.SetResult();
             }
         }
         // One organization that can't be read must not stop the others from listening.
@@ -124,8 +140,10 @@ internal sealed class EventListener
 
     private static EventState Fresh(OrgDeploymentRecord record, EventBindingEntry entry) => new(record.InboxScope, EventState.SourceOf(entry)) { Epoch = Guid.NewGuid().ToString("N"), Generation = record.Generation };
 
+    private static bool IsFor(EventState kept, OrgDeploymentRecord record, EventBindingEntry entry) => kept.Incarnation == record.InboxScope && kept.Source == EventState.SourceOf(entry);
+
     private static EventState Current(EventState? kept, OrgDeploymentRecord record, EventBindingEntry entry)
-        => kept is not null && kept.Incarnation == record.InboxScope && kept.Source == EventState.SourceOf(entry)
+        => kept is not null && IsFor(kept, record, entry)
             ? kept with { Generation = Math.Max(kept.Generation, record.Generation) } : Fresh(record, entry);
 
     /// <summary>Checks a subscription if it is due. Returns when to look again.</summary>
@@ -147,22 +165,9 @@ internal sealed class EventListener
             // Waiting for a place can take minutes.
             if (!await IsCurrentAsync(record, stopping)) return DateTimeOffset.UtcNow;
             now = DateTimeOffset.UtcNow;
-            DateTimeOffset? notYet = null;
-            var leased = store.Update<EventState>(document, kept =>
-            {
-                notYet = null;
-                if (kept?.Incarnation == record.InboxScope && kept.Generation > record.Generation) return null;
-                var held = Current(kept, record, entry);
-                // Another replica may have checked it since this one saw that it was due.
-                if (!held.IsDue(now, signedIn))
-                {
-                    notYet = held.NextAt;
-                    return null;
-                }
-                return held.StoppedBy is not null || held.LeasedTo != _me && held.LeasedUntil > now ? null : held with { LeasedTo = _me, LeasedUntil = now + _lease };
-            });
+            var (leased, notYet) = Lease(store, document, record, entry, signedIn);
             if (leased is null) return notYet ?? now + Busy;
-            state = leased;
+            state = leased with { Woken = false };
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(stopping);
             limit.CancelAfter(_checkLimit);
             EventState next;
@@ -172,7 +177,7 @@ internal sealed class EventListener
                 next = ReconnectException.In(ex) is not null ? NotSignedIn(state, connection) : Failed(state, connections.Tools.Explain(ex), every);
             }
             store.Update<EventState>(document, kept => kept?.LeasedTo != _me ? null : next.Over(kept));
-            return next.NextAt ?? now;
+            return store.TryRead<EventState>(document)?.NextAt ?? now;
         }
         finally { place.Release(); }
     }
@@ -184,9 +189,10 @@ internal sealed class EventListener
     };
 
     /// <summary>Tries again later and later, but at least once an hour. What appears meanwhile is still new then.</summary>
-    private static EventState Failed(EventState state, string problem, TimeSpan every)
+    private static EventState Failed(EventState state, string? problem, TimeSpan every, TimeSpan? longest = null)
     {
-        var wait = TimeSpan.FromTicks(Math.Min(every.Ticks << Math.Min(state.Failures, 10), Math.Max(every.Ticks, LongestWait.Ticks)));
+        var wait = TimeSpan.FromTicks(Math.Min(every.Ticks << Math.Min(state.Failures, 10), Math.Max(every.Ticks, (longest ?? LongestWait).Ticks)));
+        if (longest is not null) wait = Jitter(wait);
         return state with { CheckedAt = DateTimeOffset.UtcNow, Failures = state.Failures + 1, Problem = problem, NextAt = DateTimeOffset.UtcNow + wait };
     }
 
@@ -204,10 +210,14 @@ internal sealed class EventListener
         var (next, found) = EventState.Compare(entry, state, result, schema, now);
         next = next with { CheckedAt = now, NextAt = now + every, Recent = next.Recent.Where(t => t > now.AddHours(-1)).ToList() };
 
+        return await SendAsync(entry, next, found, result, now, Sender(org, route, name, ct));
+    }
+
+    private Func<JsonObject, Task<JsonObject?>> Sender(DesktopOrg org, McpServerToolEntry route, string name, CancellationToken ct)
+    {
         var gateway = DesktopApi.Gateway(_app, _profile, org, 0);
         var routeName = McpGateway.RouteName(route.Sender, route.Message, route.Target);
-        return await SendAsync(entry, next, found, result, now,
-            async message => (await gateway.InvokeAsync(routeName, message, $"event:{name}", ct).ConfigureAwait(false))?["structuredContent"] as JsonObject);
+        return async message => (await gateway.InvokeAsync(routeName, message, $"event:{name}", ct).ConfigureAwait(false))?["structuredContent"] as JsonObject;
     }
 
     /// <summary>Sends what is new, in the order it was listed. Stops where the limit or a full inbox says so; the rest is still new next time.</summary>
@@ -238,7 +248,7 @@ internal sealed class EventListener
 
     public static IReadOnlyDictionary<string, EventState> Pack(IHostStore store, string orgId)
         => store.List($"events/{orgId}.").OrderBy(d => d.Name, StringComparer.Ordinal)
-            .ToDictionary(d => d.Name[$"events/{orgId}.".Length..], d => d.As<EventState>() with { Incarnation = "", LeasedTo = null, LeasedUntil = null, Problem = null, NeedsSignIn = false }, StringComparer.Ordinal);
+            .ToDictionary(d => d.Name[$"events/{orgId}.".Length..], d => d.As<EventState>() with { Incarnation = "", LeasedTo = null, LeasedUntil = null, WatchedBy = null, WatchedUntil = null, Problem = null, NeedsSignIn = false }, StringComparer.Ordinal);
 
     /// <summary>Replaces what an interrupted attempt left. Only what the organization listens to is taken in.</summary>
     public static void Unpack(IHostStore store, OrgDeploymentRecord record, OrgBindingsConfig? bindings, IReadOnlyDictionary<string, EventState> states)
@@ -256,7 +266,7 @@ internal sealed class EventListener
             var state = Current(StoreOf(record.OrgId).TryRead<EventState>(DocumentOf(record.OrgId, e.Key)), record, e.Value);
             return (object)new
             {
-                name = e.Key, from = EventSubscriptions.Address(e.Value), reads = e.Value.Reads, often = EventSubscriptions.Often(e.Value.Every), message = e.Value.Message,
+                name = e.Key, from = EventSubscriptions.Address(e.Value), reads = e.Value.Reads, often = EventSubscriptions.Often(e.Value), told = e.Value.Event is not null, state.Forgets, message = e.Value.Message,
                 state = !Listens(record) ? record.IsDraft ? "draft" : "org_paused" : state.StoppedBy ?? (state.Problem is not null ? "problem" : state.StartedAt is null ? "starting" : "listening"),
                 state.Problem, state.NeedsSignIn, state.Delivered, state.CheckedAt, state.LastEventAt, state.MayHaveMissedAt, state.StoppedAt, limit = e.Value.MaxPerHour,
                 skipped = state.Skipped.AsEnumerable().Reverse().Take(5)
@@ -297,7 +307,11 @@ internal sealed class EventListener
                 };
             });
             if (refused) return Results.Json(new { ok = false, code = "owner_required", error = "It stopped because too much arrived. Starting it again needs your passkey." }, statusCode: 403);
-            _quietUntil.TryRemove(DocumentOf(orgId, name), out _);
+            foreach (var key in new[] { DocumentOf(orgId, name), DocumentOf(orgId, name) + Watching })
+            {
+                End(key);
+                _quietUntil.TryRemove(key, out _);
+            }
             audit(ctx, $"events_{action}", new { org = of(ctx).Outside(orgId), name });
             return Results.Json(new { ok = true, events = Describe(record) }, Json);
         });

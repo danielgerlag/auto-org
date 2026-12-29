@@ -1,7 +1,7 @@
 // Listening on a hosted server: one replica at a time, and only what is a person's own. And an organization that moves there keeps what it heard.
 import assert from 'node:assert/strict';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
-import { eventService } from './fakes.mjs';
+import { eventService, tellingService } from './fakes.mjs';
 import { closeBrowser, connect, fixture, machine, owner, sink, sleep, until } from './harness.mjs';
 import { connectWith, database, hosted, signIn, visitor } from './hosted.mjs';
 
@@ -97,6 +97,67 @@ describe('events in, on a server', { skip }, () => {
     assert.equal(await kept(), many);
     await user.decide((await ai.call('delete_org', { org_id: org })).data.consentUrl);
     await until('nothing to be kept of it', async () => await kept() === 0, 60_000);
+  });
+
+  test('E2-18 of two replicas one is told, and the other goes on where it was when that one dies', async () => {
+    const telling = await tellingService();
+    closers.push(async () => telling.close());
+    await serve({ replicas: 2, outbound: [log.url, telling.origin] });
+    const { names } = telling;
+    const toml = `[tools.Log]\nbackend = "http"\nurl = "${log.url}"\n[events.told]\nurl = "${telling.url}"\nevent = "${names.event}"\nmessage = "Noticed"\nsender = "Source"\nmap.item_id = "data.${names.id}"\nmap.title = "data.${names.title}"\n`;
+    const ai = later(await connectWith(on, on.provider.issue('ana'))), user = later(await visitor(on, 'ana'));
+    await ai.call('connect_tool', { name: 'Service', url: telling.url });
+    await ai.call('create_org', { org_id: org, source, bindings: toml });
+    const proposal = await ai.call('propose_change', { org_id: org, go_live: true });
+    await user.enroll(proposal.data.consentUrl);
+    await user.decide(proposal.data.consentUrl);
+    await until('it to listen', () => listening(ai));
+    let most = 0;
+    const watching = setInterval(() => most = Math.max(most, telling.streams.size), 20);
+    telling.tell('a');
+    await until('it', () => noted().length === 1);
+    await sleep(2_000);
+
+    await on.kill(0);
+    await sleep(300);
+    telling.tell('b');
+    await until('the next one', () => noted().length === 2, 40_000);
+    await on.start(0);
+    await on.kill(1);
+    telling.tell('c');
+    await until('the last one', () => noted().length === 3, 40_000);
+    await sleep(1_000);
+    clearInterval(watching);
+    assert.equal(most, 1, 'never two at once');
+    assert.deepEqual(noted(), ['a', 'b', 'c']);
+  });
+
+  test('E2-26 an event that is too large to be told on a shared server is asked for, or the reason is shown', async () => {
+    const telling = await tellingService();
+    closers.push(async () => telling.close());
+    await serve({ outbound: [log.url, telling.origin] });
+    const { names } = telling;
+    const toml = `[tools.Log]\nbackend = "http"\nurl = "${log.url}"\n[events.told]\nurl = "${telling.url}"\nevent = "${names.event}"\nmessage = "Noticed"\nsender = "Source"\nmap.item_id = "data.${names.id}"\nmap.title = "data.${names.title}"\n`;
+    const ai = later(await connectWith(on, on.provider.issue('ana'))), user = later(await visitor(on, 'ana'));
+    await ai.call('connect_tool', { name: 'Service', url: telling.url });
+    await ai.call('create_org', { org_id: org, source, bindings: toml });
+    const proposal = await ai.call('propose_change', { org_id: org, go_live: true });
+    await user.enroll(proposal.data.consentUrl);
+    await user.decide(proposal.data.consentUrl);
+    await until('it to listen', () => listening(ai));
+    const large = { [names.id]: 'large', [names.title]: 'short', extra: 'x'.repeat(300_000) };
+    telling.tell('large', { data: large });
+    telling.tell('after');
+    await until('both', () => noted().length === 2, 30_000);
+    assert.deepEqual(noted().sort(), ['after', 'large']);
+
+    telling.delivery = ['push'];
+    telling.trouble.status = 503;
+    telling.drop();
+    await sleep(1_500);
+    telling.trouble = {};
+    telling.tell('large-again', { data: { ...large, [names.id]: 'large-again' } });
+    await until('the reason', async () => /an event of more than 256 KB/.test((await ai.call('show_org', { org_id: org })).data.events[0].problem), 30_000);
   });
 
   test('another person sees and stops nothing of it, and a program can’t be listened to', async () => {

@@ -279,7 +279,7 @@ public sealed record AgentSandboxBindingEntry(
 
 /// <summary>
 /// `[events.&lt;name&gt;]`: something an organization listens to on another app's MCP server. A tool or resource is read on a
-/// timer, and what is new becomes one of the organization's own messages.
+/// timer, and what is new becomes one of the organization's own messages. An `event` is told by the server itself.
 /// </summary>
 public sealed record EventBindingEntry(
     ToolBindingEntry Source,
@@ -301,9 +301,12 @@ public sealed record EventBindingEntry(
     public const string WholeResult = "$result", PreviousResult = "$previous", WholeItem = "$item";
     public const int MaxPerOrganization = 20, MostPerHour = 1000;
 
+    /// <summary>The MCP event to listen to, in place of a tool or resource. Then there is no timer, and nothing to compare.</summary>
+    public string? Event { get; init; }
+
     /// <summary>One message when the result changes, instead of one for each new item in it.</summary>
     public bool ComparesWholeResult => Map.Values.Any(v => v is WholeResult or PreviousResult);
-    public string Reads => Tool ?? Resource!;
+    public string Reads => Event ?? Tool ?? Resource!;
 }
 
 public sealed record OrgBindingsConfig(
@@ -928,7 +931,7 @@ public static class OrgBindingsLoader
     }
 
     private static readonly string[] EventKeys =
-        ["url", "command", "args", "tool", "resource", "every", "items", "id", "message", "sender", "target", "max_per_hour", "backfill"];
+        ["url", "command", "args", "tool", "resource", "event", "every", "items", "id", "message", "sender", "target", "max_per_hour", "backfill"];
     private static readonly string[] EventKeyGroups = ["header.", "env.", "with.", "map.", "ignore."];
 
     private static EventBindingEntry ParseEventSection(
@@ -953,8 +956,10 @@ public static class OrgBindingsLoader
 
         var (url, command) = (Text("url"), Text("command"));
         if (url is null == command is null) throw No("give either 'url' or 'command'.");
-        var (tool, resource) = (Text("tool"), Text("resource"));
-        if (tool is null == resource is null) throw No("give either 'tool' or 'resource'.");
+        var (tool, resource, told) = (Text("tool"), Text("resource"), Text("event"));
+        if (new[] { tool, resource, told }.Count(s => s is not null) != 1) throw No("give either 'tool', 'resource' or 'event'.");
+        if (told is not null && new[] { "every", "items", "id", "backfill" }.FirstOrDefault(raw.ContainsKey) is { } timed)
+            throw No($"'{timed}' is for a 'tool' or 'resource' that is read on a timer. The service tells about an 'event' by itself.");
         var (headers, env) = (Group("header."), Group("env."));
         if (url is null && headers.Count > 0) throw No("'header.' belongs to a 'url'.");
         if (command is null && (env.Count > 0 || raw.ContainsKey("args")))
@@ -979,7 +984,9 @@ public static class OrgBindingsLoader
                 TimeoutSeconds: 60, Env: env.Count > 0 ? env : null);
         var entry = new EventBindingEntry(source, tool, resource, arguments, every, Text("items"), Text("id"),
             Required("message"), Required("sender"), Text("target"), map, Group("ignore."), maxPerHour,
-            ParseBool(raw, "backfill", $"events.{name}", fallback: false));
+            ParseBool(raw, "backfill", $"events.{name}", fallback: false)) { Event = told };
+        if (told is not null && entry.ComparesWholeResult)
+            throw No($"'{EventBindingEntry.WholeResult}' and '{EventBindingEntry.PreviousResult}' are for a 'tool' or 'resource'. Use a path such as \"data.title\", or '{EventBindingEntry.WholeItem}' for the whole event.");
         if (entry.ComparesWholeResult && (entry.Items is not null || entry.Id is not null || entry.Ignore.Count > 0 || map.ContainsValue(EventBindingEntry.WholeItem)))
             throw No($"'{EventBindingEntry.WholeResult}' sends the whole result when it changes, so it can't be used with 'items', 'id', 'ignore.' or '{EventBindingEntry.WholeItem}'.");
         return entry;
