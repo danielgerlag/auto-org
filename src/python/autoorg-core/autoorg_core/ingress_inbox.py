@@ -26,12 +26,14 @@ import uuid
 import weakref
 
 from .budget import ToolBudgetExceededError
+from .cluster import ForwardedToolBudgetExceededError
 from .ingress_admission import compute_retry_after_sec
 from .value_types import OrgValueTypeError, coerce_payload, to_json_value
 from .kernel import OrgAclDeniedError, OrgContractViolationError, OrgEnvelope, actor_instance_key
 from .telemetry import OrgTelemetry, ingress_metrics
 
 _log = logging.getLogger(__name__)
+_TOOL_BUDGET_ERRORS = (ToolBudgetExceededError, ForwardedToolBudgetExceededError)
 
 SCHEMA = "autoorg.ingress.v1"
 SINGLETON = "__singleton__"
@@ -992,6 +994,9 @@ class IngressInbox:
         """The receipt document (`GET /inbox/{receiptId}`)."""
         outputs = (self.entry_outputs(entry) if entry.status in (InboxStatus.HANDED_OFF, InboxStatus.COMPLETED)
                    else InboxEntryOutputs([], entry.outputs_complete))
+        complete = outputs.complete if entry.status == InboxStatus.COMPLETED else None
+        if entry.status == InboxStatus.FAILED and entry.outcome == InboxOutcome.BUDGET_EXCEEDED and not entry.outputs_complete:
+            complete = False
         return {
             "receiptId": receipt_id,
             "status": entry.status,
@@ -1007,7 +1012,7 @@ class IngressInbox:
             "lastError": self.public_error(entry),
             "lanePosition": self.store.lane_position(self.scope, entry.envelope_id),
             "externalOutputs": [{"sender": o.sender, "msgType": o.msg_type, "payload": o.payload} for o in outputs.outputs],
-            "outputsComplete": outputs.complete if entry.status == InboxStatus.COMPLETED else None,
+            "outputsComplete": complete,
         }
 
     @staticmethod
@@ -1133,6 +1138,8 @@ def _non_retryable_outcome(exc: BaseException) -> str | None:
     """Route, contract, `ensures`, and budget failures, and a rendezvous owner's 404/422: retrying would re-run
     pre-commit judges, tools, and externs for nothing."""
     message = str(exc)
+    if isinstance(exc, _TOOL_BUDGET_ERRORS):
+        return InboxOutcome.BUDGET_EXCEEDED
     if isinstance(exc, OrgAclDeniedError):
         return InboxOutcome.ACL_DENIED
     if isinstance(exc, (OrgContractViolationError, PermissionError)):
@@ -1447,7 +1454,7 @@ class IngressDispatcher:
                 if outcome is not None:
                     span.set_attribute("org.outcome", outcome)
                     self._finish(run, InboxTransition.Fail(
-                        outcome, str(exc), self._opts.dedup_retention_sec, outputs_complete=not isinstance(exc, ToolBudgetExceededError)))
+                        outcome, str(exc), self._opts.dedup_retention_sec, outputs_complete=not isinstance(exc, _TOOL_BUDGET_ERRORS)))
                 elif entry.attempts >= self._opts.max_attempts:
                     self._dead_letter(run, str(exc))
                 else:
@@ -1502,7 +1509,7 @@ class IngressDispatcher:
                 # Skipped batches, or a redelivered root whose first delivery still owns batches, leave the cascade to others.
                 self._store.complete(self._inbox.scope, entry.envelope_id, not handoff.incomplete, self._opts.dedup_retention_sec)
                 ingress_metrics().end_to_end((now_ms(self._inbox.clock) - entry.admission.admitted_at_ms) / 1000.0, self._inbox._org_attrs)
-            except ToolBudgetExceededError as exc:
+            except _TOOL_BUDGET_ERRORS as exc:
                 # The root already committed and released its lane. Its dead-lettered suffix cannot complete.
                 self._inbox.event(corr, "INGRESS_BUDGET_EXCEEDED", f"{entry.envelope_id}: {exc}")
                 self._store.complete(self._inbox.scope, entry.envelope_id, False, self._opts.dedup_retention_sec)

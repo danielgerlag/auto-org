@@ -23,6 +23,10 @@ from .ingress_admission import KEY_SATURATED, MAX_RETRY_AFTER_SEC, MIN_RETRY_AFT
 from .telemetry import delivery_metrics
 
 
+class ForwardedToolBudgetExceededError(PermissionError):
+    """A peer refused a tool call. The budget ledger and its snapshot belong to the owner."""
+
+
 @dataclass(frozen=True)
 class ClusterPeer:
     peer_id: str
@@ -182,7 +186,10 @@ class OrgClusterRouter:
                 if exc.code == 429:
                     raise _backpressure_from(exc, owner) from exc
                 if 400 <= exc.code < 500:
-                    raise RuntimeError(f"Peer '{owner.peer_id}' rejected envelope ({exc.code}): {exc.read().decode('utf-8', 'replace')}") from exc
+                    error = f"Peer '{owner.peer_id}' rejected envelope ({exc.code}): {exc.read().decode('utf-8', 'replace')}"
+                    if exc.code == 422 and exc.headers.get("X-AutoOrg-Outcome") == "budget_exceeded":
+                        raise ForwardedToolBudgetExceededError(error) from exc
+                    raise RuntimeError(error) from exc
                 last_err = exc
             except (URLError, OSError, TimeoutError) as exc:
                 is_timeout = isinstance(exc, (TimeoutError, socket.timeout)) or (

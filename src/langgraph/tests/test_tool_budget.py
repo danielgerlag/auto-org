@@ -9,6 +9,8 @@ import pytest
 
 from autoorg import AutoOrgLangGraphEngine
 from autoorg_core.budget import ToolBudgetExceededError
+from autoorg_core.cluster import ClusterPeer, ForwardedToolBudgetExceededError, OrgClusterRouter
+from autoorg_core.ingress import OrgHttpIngressServer
 from autoorg_core.ingress_inbox import IngressSubmission
 from autoorg_core.kernel import OrgEnvelope
 
@@ -144,6 +146,40 @@ def test_inbox_does_not_report_complete_outputs_after_denial(tmp_path, bundles, 
             inbox.close()
 
 
+def test_completed_lane_preserves_forwarded_tool_budget_refusal(tmp_path, bundles):
+    calls = []
+
+    def tool(op, ctx, args):
+        calls.append(args["index"])
+        return "ok"
+
+    # Separate stores ensure only the owner can see the committed batch.
+    owner_dir = tmp_path / "owner"
+    owner_dir.mkdir()
+    with (
+        engine_for(owner_dir, bundles, tool) as owner,
+        engine_for(tmp_path, bundles, tool, release="completed") as ingress,
+        OrgHttpIngressServer(owner, cluster_secret="test-secret", inbox_bindings={"inbox": "off"}) as server,
+        ingress.create_ingress_inbox() as inbox,
+    ):
+        router = OrgClusterRouter("ingress", "http://127.0.0.1:1", cluster_secret="test-secret",
+                                  static_peers=[ClusterPeer("owner", server.base_url)])
+        ingress.cluster_actor_forwarder = lambda actor, key, env: router.route_or_forward(actor, key, env, "ingress")[0]
+        inbox.start()
+        env = OrgEnvelope("remote", "run", "Client", "Desk", "Start", {"id": "A"})
+        admitted = inbox.admit(IngressSubmission(env, "body", "ingress"))
+        entry = inbox.wait_for_terminal(env.envelope_id, 10)
+        assert (entry.status, entry.outcome, entry.outputs_complete) == ("failed", "budget_exceeded", False)
+        assert inbox.receipt(entry, admitted.receipt_id)["outputsComplete"] is False
+        assert inbox.terminal_status_code(entry) == 422
+        assert entry.attempts == 1 and calls == [1]
+        assert ingress.actor_store.load_one("Desk", "A") is None
+        stored = owner.actor_store.load_one("Desk", "A")
+        assert stored.state.fields["started"] is True
+        batch, = stored.pending_batches
+        assert batch["dead"] and batch["delivered_through"] == 1
+
+
 def test_precommit_budget_denial_rolls_back_turn(tmp_path, bundles):
     calls = []
     with engine_for(tmp_path, bundles, lambda op, ctx, args: calls.append(args["index"]) or "ok") as engine:
@@ -244,17 +280,26 @@ actor Receiver[id: Id] {
     return {"halt": json.loads(output.read_bytes())}
 
 
-@pytest.mark.parametrize("message,pending_kind", [("Ask", "assign_role_task"), ("Send", "emit")])
+@pytest.mark.parametrize("message,pending_kind,forward", [
+    ("Ask", "assign_role_task", False), ("Send", "emit", False), ("Send", "emit", True),
+])
 def test_restart_remembers_paid_prefix_before_pending_approval_or_failed_emit(
-        tmp_path, mixed_effects, message, pending_kind):
+        tmp_path, mixed_effects, message, pending_kind, forward):
     calls = []
 
     def tool(op, ctx, args):
         calls.append(args["index"])
         return "ok"
 
+    def refuse_receiver(actor, key, envelope):
+        if actor == "Receiver":
+            raise ForwardedToolBudgetExceededError("owner refused lookup")
+        return False
+
     with engine_for(tmp_path, mixed_effects, tool) as engine:
-        with pytest.raises(ToolBudgetExceededError):
+        if forward:
+            engine.cluster_actor_forwarder = refuse_receiver
+        with pytest.raises(ForwardedToolBudgetExceededError if forward else ToolBudgetExceededError):
             submit(engine, message)
         batch, = engine.actor_store.load_one("Desk", "A").pending_batches
         assert batch["dead"] and batch["attempts"] == 1
