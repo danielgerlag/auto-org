@@ -1452,10 +1452,17 @@ def _generate_test_mtls_certs(cert_dir: Path) -> bool:
     return True
 
 
-def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path) -> None:
+def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("docker")
     import ssl
     from autoorg_core.sandbox_docker import _DockerSdkClient
+
+    # Choose the protocol and CA from the fixture, independent of local Docker and Requests settings.
+    monkeypatch.delenv("DOCKER_TLS_VERIFY", raising=False)
+    monkeypatch.delenv("DOCKER_CERT_PATH", raising=False)
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
 
     ro_seed_dir = tmp_path / "templates"
     ro_seed_dir.mkdir()
@@ -1769,7 +1776,7 @@ def test_egress_proxy_stateless_signed_lease_cross_replica_and_rejections(monkey
     import http.server
     import time
     from urllib.error import HTTPError
-    from urllib.request import ProxyHandler, Request, build_opener
+    from urllib.request import ProxyHandler, Request, build_opener, proxy_bypass
     from autoorg_core.sandbox_proxy import SIGNED_TOKEN_PREFIX, SandboxEgressProxy
 
     received_auth: list[str] = []
@@ -1788,6 +1795,15 @@ def test_egress_proxy_stateless_signed_lease_cross_replica_and_rejections(monkey
 
     upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Upstream)
     up_port = upstream.server_address[1]
+    # Only the test client should use the proxy. Its worker connects directly to the mock upstream.
+    client = threading.current_thread()
+
+    def bypass(host: str) -> bool:
+        if host in {f"127.0.0.1:{up_port}", "evil.invalid:80"}:
+            return threading.current_thread() is not client
+        return proxy_bypass(host)
+
+    monkeypatch.setattr("urllib.request.proxy_bypass", bypass)
     up_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
     up_thread.start()
 

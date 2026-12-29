@@ -77,6 +77,8 @@ def test_ingress_metrics_use_the_shared_instrument_names(monkeypatch):
 
     recorded: list[tuple[str, int, dict]] = []
     gauges: dict[str, object] = {}
+    histograms: dict[str, str] = {}
+    samples: list[tuple[str, float, dict]] = []
 
     class Instrument:
         def __init__(self, name):
@@ -85,7 +87,14 @@ def test_ingress_metrics_use_the_shared_instrument_names(monkeypatch):
         def add(self, value, attrs):
             recorded.append((self.name, value, dict(attrs)))
 
+        def record(self, value, attrs):
+            samples.append((self.name, value, dict(attrs)))
+
     class Meter:
+        def create_histogram(self, name, *, unit, **_):
+            histograms[name] = unit
+            return Instrument(name)
+
         def create_counter(self, name, **_):
             return Instrument(name)
 
@@ -104,6 +113,20 @@ def test_ingress_metrics_use_the_shared_instrument_names(monkeypatch):
     instruments.rejected({"org.name": "MetricsOrg", "reason": INGRESS_SATURATED})
     assert [r[0] for r in recorded] == ["aorg.ingress.admitted", "aorg.ingress.inflight", "aorg.ingress.rejected"]
     assert recorded[2][2] == {"org.name": "MetricsOrg", "reason": INGRESS_SATURATED}
+    attrs = {"org.name": "MetricsOrg"}
+    instruments.queue_wait(0.25, attrs)
+    instruments.handoff_latency(0.5, attrs)
+    instruments.end_to_end(1.25, attrs)
+    assert histograms == {
+        "aorg.ingress.queue_wait": "s",
+        "aorg.ingress.handoff_latency": "s",
+        "aorg.ingress.end_to_end": "s",
+    }
+    assert samples == [
+        ("aorg.ingress.queue_wait", 0.25, attrs),
+        ("aorg.ingress.handoff_latency", 0.5, attrs),
+        ("aorg.ingress.end_to_end", 1.25, attrs),
+    ]
     waiter = admission.enter_key_wait("Slow:k", lock_busy=True)
     [obs] = gauges["aorg.ingress.sync_waiters"](None)
     assert (obs.value, obs.attributes) == (1, {"org.name": "MetricsOrg"})
