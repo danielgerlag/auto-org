@@ -109,9 +109,13 @@ public sealed record NumberedOutput(long Seq, InboxOutput Output);
 
 /// <summary>
 /// Part of a scope's feed, possibly fewer than asked for. <see cref="Next"/> is where to continue. <see cref="Truncated"/> says that outputs after the
-/// requested place are gone, so the reader missed some.
+/// requested place are gone, so the reader missed some. A reader of one kind isn't told about the others.
 /// </summary>
-public sealed record InboxOutputPage(IReadOnlyList<NumberedOutput> Outputs, long Next, bool HasMore, bool Truncated);
+public sealed record InboxOutputPage(IReadOnlyList<NumberedOutput> Outputs, long Next, bool HasMore, bool Truncated)
+{
+    /// <summary>A page ends once its outputs have this many characters, so that a few large ones can't fill a host's memory.</summary>
+    public const long MaxLength = 1_000_000;
+}
 
 public sealed record InboxLimits(int MaxLaneDepth, int MaxDepth, bool ExactDepth = false);
 

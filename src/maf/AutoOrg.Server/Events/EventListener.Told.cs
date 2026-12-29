@@ -225,7 +225,7 @@ internal sealed partial class EventListener
     }
 
     /// <summary>Waits for something without leaving a timer behind when it is there first.</summary>
-    private static async Task<bool> IsDoneWithinAsync(Task task, TimeSpan wait, CancellationToken ct)
+    internal static async Task<bool> IsDoneWithinAsync(Task task, TimeSpan wait, CancellationToken ct)
     {
         if (task.IsCompleted) return true;
         using var enough = CancellationTokenSource.CreateLinkedTokenSource(ct);

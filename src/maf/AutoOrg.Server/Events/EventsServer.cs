@@ -77,7 +77,7 @@ internal sealed class EventsServer(IHostLink link, CancellationToken closing = d
 
     // ---------------------------------------------------------------- following one
 
-    private sealed record Subscription(string Name, string Org, string Message, DateTimeOffset? NotBefore);
+    private sealed record Subscription(string Name, string Org, string Message, DateTimeOffset? Oldest);
 
     private static Subscription Read(JsonObject asked)
     {
@@ -85,9 +85,9 @@ internal sealed class EventsServer(IHostLink link, CancellationToken closing = d
         if (asked.Text("name") is not { } name || name.IndexOf('.') is not (> 0 and var dot) || !OrgIdValidator.IsValid(name[..dot])) throw NoSuchEvent(asked.Text("name"));
         if (asked["arguments"] is { } given && given is not JsonObject { Count: 0 }) throw Invalid($"{name} takes no arguments.");
         if (asked["cursor"] is { } cursor && asked.Text("cursor") is null) throw Invalid("'cursor' must be a string or null.");
-        DateTimeOffset? notBefore = null;
-        if (Whole(asked, "maxAgeMs", 0) is { } age && age < DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) notBefore = DateTimeOffset.UtcNow.AddMilliseconds(-age);
-        return new(name, name[..dot], name[(dot + 1)..], notBefore);
+        DateTimeOffset? oldest = null;
+        if (Whole(asked, "maxAgeMs", 0) is { } age && age < DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()) oldest = DateTimeOffset.UtcNow.AddMilliseconds(-age);
+        return new(name, name[..dot], name[(dot + 1)..], oldest);
     }
 
     private static long? Whole(JsonObject asked, string name, long least)
@@ -95,7 +95,8 @@ internal sealed class EventsServer(IHostLink link, CancellationToken closing = d
 
     private static async Task<JsonObject> NextAsync(HttpClient http, Subscription about, string? cursor, long limit, TimeSpan wait, CancellationToken ct)
     {
-        var query = $"?message={Uri.EscapeDataString(about.Message)}&limit={Math.Min(limit, 100)}&wait={wait.TotalSeconds.ToString(CultureInfo.InvariantCulture)}" + (string.IsNullOrEmpty(cursor) ? "" : $"&after={Uri.EscapeDataString(cursor)}");
+        var query = $"?message={Uri.EscapeDataString(about.Message)}&limit={Math.Min(limit, 100)}&wait={wait.TotalSeconds.ToString(CultureInfo.InvariantCulture)}" + (string.IsNullOrEmpty(cursor) ? "" : $"&after={Uri.EscapeDataString(cursor)}")
+            + (about.Oldest is { } oldest ? $"&oldest={oldest.ToUnixTimeMilliseconds()}" : "");
         using var patience = CancellationTokenSource.CreateLinkedTokenSource(ct);
         patience.CancelAfter(wait + TimeSpan.FromSeconds(20));
         try
@@ -104,18 +105,10 @@ internal sealed class EventsServer(IHostLink link, CancellationToken closing = d
             if (status == HttpStatusCode.NotFound) throw NoSuchEvent(about.Name);
             if (status == HttpStatusCode.BadRequest) throw Invalid(page.Text("error") ?? "The request is not valid.");
             if (status != HttpStatusCode.OK) throw Failed(page);
-            if (about.NotBefore is { } oldest && page["outputs"] is JsonArray outputs)
-                foreach (var output in outputs.OfType<JsonObject>().Where(o => InboxTime(o) < oldest).ToList())
-                {
-                    outputs.Remove(output);
-                    page["truncated"] = true;
-                }
             return page;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new McpException("The aorg host did not answer in time."); }
     }
-
-    private static DateTimeOffset InboxTime(JsonObject output) => Runtime.InboxEntryCodec.ParseTimestamp(output.Text("at")!);
 
     private static JsonObject Occurrence(Subscription about, JsonNode output) => new()
     {
@@ -140,6 +133,7 @@ internal sealed class EventsServer(IHostLink link, CancellationToken closing = d
         var about = Read(asked);
         var heartbeat = Whole(asked, "heartbeatMs", 1) is { } wish ? TimeSpan.FromMilliseconds(Math.Clamp(wish, 1_000, OutputFeed.MaxWaitSeconds * 1_000)) : DefaultHeartbeat;
         var cursor = asked.Text("cursor");
+        var toldAt = DateTimeOffset.UtcNow;
         var person = link.Person;
         if (_streams.AddOrUpdate(person, 1, (_, open) => open + 1) > MaxStreams)
         {
@@ -158,6 +152,8 @@ internal sealed class EventsServer(IHostLink link, CancellationToken closing = d
             // left open must not bring back a host that its user has stopped.
             JsonObject page;
             using (var starting = await link.ConnectAsync(ct)) page = await NextAsync(starting, about, cursor, 100, TimeSpan.Zero, ct);
+            // Only what was sent before it was followed can be too old.
+            about = about with { Oldest = null };
             await ActiveAsync(page);
             while (true)
             {
@@ -168,12 +164,11 @@ internal sealed class EventsServer(IHostLink link, CancellationToken closing = d
                     await TellAsync("event", occurrence);
                 }
                 cursor = page.Text("next")!;
-                if (page["outputs"]!.AsArray().Count == 0) await TellAsync("heartbeat", new() { ["cursor"] = cursor });
                 try
                 {
-                    // Found again each time: the port of a host that has stopped can belong to somebody else, who must not be sent the token.
-                    using var http = await link.ConnectAsync(ct, start: false);
-                    page = await NextAsync(http, about, cursor, 100, heartbeat, ct);
+                    var reading = ReadOnAsync(cursor);
+                    await BeatDuringAsync(reading);
+                    page = await reading;
                 }
                 catch (McpProtocolException ex) when ((int)ex.ErrorCode == McpEvents.NotFound)
                 {
@@ -183,7 +178,7 @@ internal sealed class EventsServer(IHostLink link, CancellationToken closing = d
                 catch (McpException ex)
                 {
                     await TellAsync("error", new() { ["error"] = Error(ex) });
-                    await Task.Delay(RetryAfter, ct);
+                    await BeatDuringAsync(Task.Delay(RetryAfter, ct));
                     page = new() { ["outputs"] = new JsonArray(), ["next"] = cursor, ["truncated"] = false };
                     continue;
                 }
@@ -193,6 +188,20 @@ internal sealed class EventsServer(IHostLink link, CancellationToken closing = d
         catch (OperationCanceledException) when (!aborted.IsCancellationRequested) { }
         finally { _streams.AddOrUpdate(person, 0, (_, open) => open - 1); }
         return new JsonObject { ["resultType"] = "complete", ["_meta"] = About() };
+
+        // Found again each time: the host may have started again meanwhile, on another port.
+        async Task<JsonObject> ReadOnAsync(string from)
+        {
+            using var http = await link.ConnectAsync(ct, start: false);
+            return await NextAsync(http, about, from, 100, heartbeat, ct);
+        }
+
+        // The app takes a stream that is silent for longer than it was promised for a dead one, whatever the host is doing.
+        async Task BeatDuringAsync(Task work)
+        {
+            while (!await EventListener.IsDoneWithinAsync(work, TimeSpan.FromTicks(Math.Max(0, (toldAt + heartbeat - DateTimeOffset.UtcNow).Ticks)), ct) && !ct.IsCancellationRequested)
+                if (DateTimeOffset.UtcNow - toldAt >= heartbeat) await TellAsync("heartbeat", new() { ["cursor"] = cursor });
+        }
 
         JsonObject About() => new() { [SubscriptionId] = JsonSerializer.SerializeToNode(id, McpJsonUtilities.DefaultOptions) };
 
@@ -205,6 +214,7 @@ internal sealed class EventsServer(IHostLink link, CancellationToken closing = d
         {
             parameters["_meta"] = About();
             ct.ThrowIfCancellationRequested();
+            toldAt = DateTimeOffset.UtcNow;
             // The SDK can stop in the middle of a message. On a pipe that all requests share, that would garble the next one.
             return server.SendMessageAsync(new JsonRpcNotification { Method = $"notifications/events/{what}", Params = parameters }, link.IsLocal ? default : ct);
         }

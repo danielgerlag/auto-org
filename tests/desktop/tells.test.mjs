@@ -109,7 +109,7 @@ describe('events out', () => {
     assert.deepEqual([(await app.poll(paid, late.cursor)).truncated, (await app.poll(paid, end)).truncated], [false, false]);
     // An app can leave out what is too old for it, and is told that it did.
     const young = await app.poll(paid, start, { maxAgeMs: 0 });
-    assert.deepEqual([young.events, young.truncated], [[], true]);
+    assert.deepEqual([young.events, young.truncated, young.cursor], [[], true, end]);
 
     const pushed = await app.follow(paid, end);
     await ai.call('delete_org', { org_id: 'desk' });
@@ -122,6 +122,57 @@ describe('events out', () => {
     await until('what the new one sent', () => other.events.length === 1);
     assert.deepEqual([other.of('active')[0].truncated, ids(other.events)], [true, ['again']]);
     assert.notEqual(other.cursor.split('.')[0], end.split('.')[0]);
+  });
+
+  test('E3-14 an app that leaves out what is old goes on right before the first event it is told', async () => {
+    await draft();
+    const start = (await app.poll(paid, null)).cursor;
+    for (const id of ['old-1', 'old-2']) await claim(id);
+    const between = (await app.poll(paid, null)).cursor;
+    await sleep(6_000);
+    await claim('new');
+    const stream = await app.follow(paid, start, { maxAgeMs: 4_000 });
+    await until('the new one', () => stream.events.length === 1);
+    const [active] = stream.of('active');
+    assert.deepEqual([ids(stream.events), active.truncated, active.cursor], [['new'], true, between]);
+    // Whoever goes on from there, because it was cut off right then, isn't told of the same gap again.
+    const again = await app.poll(paid, active.cursor, { maxAgeMs: 4_000 });
+    assert.deepEqual([ids(again.events), again.truncated], [['new'], false]);
+    // It is about what was there before, not about what comes, and says nothing when there is no place to go on from.
+    const live = await app.follow(paid, null, { maxAgeMs: 0 });
+    await claim('live');
+    await until('it, on both', () => stream.events.length === 2 && live.events.length === 1);
+    assert.deepEqual([live.of('active')[0].truncated, stream.of('active').length], [false, 1]);
+  });
+
+  test('E3-15 heartbeats come as promised while the host doesn’t answer', { skip: process.platform === 'win32' && 'Windows can’t suspend a program by signal' }, async () => {
+    await draft();
+    const stream = await app.follow(paid, null, { heartbeatMs: 1_000 }), { processId } = on.endpoint();
+    assert.equal(stream.of('active')[0].heartbeatMs, 1_000);
+    const beats = () => stream.of('heartbeat').length;
+    process.kill(processId, 'SIGSTOP');
+    try {
+      const before = beats();
+      await sleep(7_500);
+      assert.ok(beats() - before >= 5, `${beats() - before} heartbeats in 7.5 seconds`);
+    } finally { process.kill(processId, 'SIGCONT'); }
+    await claim('a');
+    await until('it', () => stream.events.length === 1, 30_000);
+    // Also while it waits before it tries again.
+    await on.kill();
+    await until('two tries', () => stream.of('error').length > 1, 40_000);
+    const kinds = stream.notices.map(n => n.kind), from = kinds.indexOf('error');
+    assert.ok(kinds.slice(from, kinds.indexOf('error', from + 1)).filter(k => k === 'heartbeat').length >= 3, kinds.join(' '));
+  });
+
+  test('E3-16 an app that is gone without reading what was sent doesn’t keep the program alive', async () => {
+    const gone = new Promise(done => app.child.on('exit', done));
+    await app.list();
+    app.child.stdout.pause();
+    for (let i = 0; i < 200; i++) app.ask('tools/list');
+    await sleep(2_000);
+    app.child.stdin.end();
+    assert.equal(await Promise.race([gone, sleep(20_000).then(() => 'still running')]), 0);
   });
 
   test('E3-06 what an earlier version stored still opens, and is not in the feed', async () => {

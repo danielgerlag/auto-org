@@ -885,14 +885,27 @@ public static class ServerOpenApi
         }
     };
 
+    /// <summary>A copy of a schema that stands by itself, outside the document that has the shared ones.</summary>
+    internal static JsonNode? Standalone(JsonNode? schema) => schema switch
+    {
+        JsonObject o when o["$ref"] is JsonValue r && r.GetValue<string>() == FileRef => FileSchema(),
+        JsonObject o => new JsonObject(o.Select(p => KeyValuePair.Create(p.Key, Standalone(p.Value)))),
+        JsonArray a => new JsonArray([.. a.Select(Standalone)]),
+        _ => schema?.DeepClone()
+    };
+
+    private const string FileRef = "#/components/schemas/OrgFile";
+
+    private static JsonObject FileSchema() => Obj(
+        ("id", StrProp("Unique file store identifier")),
+        ("sha256", StrProp("Lowercase hex SHA-256 content digest")),
+        ("media_type", StrProp("MIME type (e.g. `application/pdf`, `image/png`, `text/plain`)")),
+        ("filename", StrProp("Sanitized display filename")),
+        ("size_bytes", IntProp("File size in bytes")));
+
     private static JsonObject BuildSharedSchemas() => new()
     {
-        ["OrgFile"] = Obj(
-            ("id", StrProp("Unique file store identifier")),
-            ("sha256", StrProp("Lowercase hex SHA-256 content digest")),
-            ("media_type", StrProp("MIME type (e.g. `application/pdf`, `image/png`, `text/plain`)")),
-            ("filename", StrProp("Sanitized display filename")),
-            ("size_bytes", IntProp("File size in bytes"))),
+        ["OrgFile"] = FileSchema(),
         ["ErrorResponse"] = Obj(("ok", BoolProp()), ("error", StrProp())),
         ["BackpressureResponse"] = Obj(
             ("ok", BoolProp()),

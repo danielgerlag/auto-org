@@ -288,6 +288,25 @@ public class EventSubscriptionTests
     }
 
     [Fact]
+    public void The_schema_of_an_output_with_files_stands_by_itself()
+    {
+        var spec = AorgParser.Parse("""
+            org Files version "1"
+              msg Send(id: Id, doc: File, more: List<File>, maybe: File?)
+              msg Sent(id: Id, doc: File, more: List<File>, maybe: File?)
+              actor Desk[id: Id] {
+                on m: Send from External { emit Sent(m.id, m.doc, m.more, m.maybe) -> External }
+              }
+            """);
+        var (_, schema) = Assert.Single(OutputFeed.Of(spec));
+        Assert.DoesNotContain("$ref", schema.ToJsonString());
+        var file = new OrgFile("f1", "00", "text/plain", 5).ToDictionary();
+        foreach (var part in new[] { schema["properties"]!["doc"], schema["properties"]!["more"]!["items"], schema["properties"]!["maybe"]!["oneOf"]![0] })
+            Assert.Equal(file.Keys.Order(), part!["properties"]!.AsObject().Select(p => p.Key).Order());
+        Assert.Equal("null", schema["properties"]!["maybe"]!["oneOf"]![1]!["type"]!.GetValue<string>());
+    }
+
+    [Fact]
     public void An_event_is_heard_once_and_needs_an_id()
     {
         var entry = OrgBindingsLoader.Parse("[events.told]\nurl = \"https://service.example/mcp\"\nevent = \"x\"\nmessage = \"Noticed\"\nsender = \"Source\"\nmap.item_id = \"data.key\"\nignore.data.by = \"me\"\n").Events.Values.Single();

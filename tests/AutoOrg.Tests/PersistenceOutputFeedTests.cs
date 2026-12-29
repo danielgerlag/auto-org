@@ -70,6 +70,27 @@ public sealed class PersistenceOutputFeedTests
         Assert.Equal(["four"], Ids(after));
         Assert.False(after.Truncated);
 
+        // Whoever follows one kind missed nothing when only others are gone.
+        var since = after.Next;
+        await a.AppendOutputAsync(scope, Output("rare", message: "Rare"));
+        await a.AppendOutputAsync(scope, Output("z1", DateTimeOffset.UtcNow.AddHours(-3), "Often"));
+        await a.AppendOutputAsync(scope, Output("z2", DateTimeOffset.UtcNow.AddHours(-3), "Other"));
+        await b.PurgeExpiredAsync(TimeSpan.FromHours(2), 1000);
+        await b.PurgeExpiredAsync(TimeSpan.FromHours(2), 1000);
+        async Task<bool> Misses(string? message) => (await a.ListOutputsAfterAsync(scope, since, 10, message)).Truncated;
+        Assert.Equal((false, true, true, true), (await Misses("Rare"), await Misses("Often"), await Misses("Other"), await Misses(null)));
+
+        // Large outputs come a few at a time, and one that is larger than a page still comes.
+        foreach (var id in new[] { "l1", "l2", "l3", "l4" })
+            await a.AppendOutputAsync(other, Output(id, message: "Large") with { Payload = new Dictionary<string, object?> { ["text"] = new string('x', id == "l3" ? 1_500_000 : 600_000) } });
+        var pages = new List<string>();
+        for (InboxOutputPage? page = null; page is not { HasMore: false };)
+        {
+            page = await b.ListOutputsAfterAsync(other, page?.Next ?? 0, 100, "Large");
+            pages.Add(string.Join(",", Ids(page)));
+        }
+        Assert.Equal(["l1,l2", "l3", "l4"], pages);
+
         // A deleted scope starts over. A place in its old feed is one that the new one never reached.
         await a.DeleteScopeAsync(scope);
         var gone = await b.ListOutputsAfterAsync(scope, after.Next, 10);
@@ -175,16 +196,12 @@ public sealed class PersistenceOutputFeedTests
             Assert.Equal(["after"], Ids(await b.ListOutputsAfterAsync("S", 0, 10)));
             await AssertFeed(a, b);
 
-            // Large outputs come a few at a time, and one that is larger than a page still comes.
-            foreach (var id in new[] { "l1", "l2", "l3", "l4" })
-                await a.AppendOutputAsync("L", Output(id) with { Payload = new Dictionary<string, object?> { ["text"] = new string('x', id == "l3" ? 1_500_000 : 600_000) } });
-            var pages = new List<string>();
-            for (InboxOutputPage? page = null; page is not { HasMore: false };)
-            {
-                page = await b.ListOutputsAfterAsync("L", page?.Next ?? 0, 100);
-                pages.Add(string.Join(",", Ids(page)));
-            }
-            Assert.Equal(["l1,l2", "l3", "l4"], pages);
+            // What is old is found by its age, however much is kept.
+            await Run($"INSERT INTO {schema}.autoorg_inbox_outputs (scope, envelope_id, correlation_id, output_json, emitted_at) SELECT 'M', 'm' || i, 'c', '{{}}', NOW() FROM generate_series(1, 20000) i; ANALYZE {schema}.autoorg_inbox_outputs");
+            await using var plan = new NpgsqlCommand($"EXPLAIN SELECT scope, msg_type, seq FROM {schema}.autoorg_inbox_outputs WHERE emitted_at <= NOW() - INTERVAL '1 day' ORDER BY emitted_at, scope, envelope_id LIMIT 500", admin);
+            var steps = new List<string>();
+            await using (var r = await plan.ExecuteReaderAsync()) while (await r.ReadAsync()) steps.Add(r.GetString(0));
+            Assert.Contains("autoorg_inbox_outputs_age", string.Join('\n', steps));
         }
         finally { await Run($"DROP SCHEMA {schema} CASCADE"); }
     }
@@ -249,7 +266,9 @@ public sealed class PersistenceOutputFeedTests
             var appending = Task.WhenAll(Enumerable.Range(0, 4).Select(w => Task.Run(async () =>
             {
                 // Repeats too: they wait for a row that is being removed.
-                for (var i = 0; !stop.IsCancellationRequested; i++) await a.AppendOutputAsync("S", Output($"{w % 2}-{i / 2 % 50}"));
+                for (var i = 0; !stop.IsCancellationRequested; i++) 
+                    if (i % 3 == 0) await a.AppendOutputToActiveScopeAsync("S", Output($"{w % 2}-{i / 2 % 50}"));
+                    else await a.AppendOutputAsync("S", Output($"{w % 2}-{i / 2 % 50}"));
             })));
             var removing = Task.WhenAll(Task.Run(async () => { while (!stop.IsCancellationRequested) await b.DeleteScopeAsync("S"); }),
                 Task.Run(async () => { while (!stop.IsCancellationRequested) await b.PurgeExpiredAsync(TimeSpan.Zero, 50); }));

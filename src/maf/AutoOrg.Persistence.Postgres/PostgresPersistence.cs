@@ -1847,7 +1847,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
             CREATE TABLE IF NOT EXISTS autoorg_inbox_feeds (
                 scope TEXT PRIMARY KEY,
                 last_seq BIGINT NOT NULL,
-                purged_seq BIGINT NOT NULL DEFAULT 0
+                purged JSONB NOT NULL DEFAULT '{}'
             );
             DO $$ BEGIN
                 IF NOT EXISTS (SELECT 1 FROM pg_attribute
@@ -1857,6 +1857,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
                 END IF;
             END $$;
             CREATE UNIQUE INDEX IF NOT EXISTS autoorg_inbox_outputs_seq ON autoorg_inbox_outputs (scope, seq) WHERE seq IS NOT NULL;
+            CREATE INDEX IF NOT EXISTS autoorg_inbox_outputs_age ON autoorg_inbox_outputs (emitted_at, scope, envelope_id);
             """);
     }
 
@@ -2381,9 +2382,6 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
         return list;
     }
 
-    /// <summary>A page ends once its outputs have this many characters, so that a few large ones can't fill a host's memory.</summary>
-    private const long MaxPageLength = 1_000_000;
-
     public async Task<InboxOutputPage> ListOutputsAfterAsync(string scope, long? after, int limit, string? msgType = null, CancellationToken ct = default)
     {
         if (!_ordered) throw new NotSupportedException("This inbox store keeps no ordered feed of outputs.");
@@ -2391,7 +2389,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         // One statement, so where the feed ends and what is in it are from the same moment.
         await using var cmd = Cmd("""
-            SELECT f.last_seq, f.purged_seq, o.seq, CASE WHEN o.fits THEN o.output_json::text END FROM autoorg_inbox_feeds f
+            SELECT f.last_seq, (SELECT COALESCE(MAX(p.value::bigint), 0) FROM jsonb_each_text(f.purged) p WHERE @m::text IS NULL OR p.key = @m), o.seq, CASE WHEN o.fits THEN o.output_json::text END FROM autoorg_inbox_feeds f
             LEFT JOIN LATERAL (
                 SELECT seq, output_json, ROW_NUMBER() OVER w <= @n
                     AND COALESCE(SUM(size) OVER (w ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) < @length AS fits
@@ -2401,7 +2399,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
                     ORDER BY seq LIMIT @n + 1) p
                 WINDOW w AS (ORDER BY seq)) o ON TRUE
             WHERE f.scope = @s ORDER BY o.seq
-            """, conn, null, "m", msgType, ("s", scope), ("after", after ?? long.MaxValue), ("n", (long)limit), ("length", MaxPageLength));
+            """, conn, null, "m", msgType, ("s", scope), ("after", after ?? long.MaxValue), ("n", (long)limit), ("length", InboxOutputPage.MaxLength));
         var (last, purged, more, found) = (0L, 0L, false, new List<NumberedOutput>());
         await using var r = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
         while (await r.ReadAsync(ct).ConfigureAwait(false))
@@ -2460,24 +2458,28 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
         }
         // Readers are told of a gap before there is one, never after. One feed per statement, so that this can't wait for an
         // append that waits for this.
-        var gaps = new List<(string Scope, long Seq)>();
+        var gaps = new List<(string Scope, string MsgType, long Seq)>();
         var cutoff = Ts(DateTimeOffset.UtcNow - outputRetention);
         await using (var old = Cmd("""
-            SELECT scope, MAX(seq) FROM (
-                SELECT scope, seq FROM autoorg_inbox_outputs WHERE emitted_at <= @cutoff ORDER BY emitted_at, scope, envelope_id LIMIT @n) o
-            WHERE seq IS NOT NULL GROUP BY scope
+            SELECT scope, msg_type, MAX(seq) FROM (
+                SELECT scope, msg_type, seq FROM autoorg_inbox_outputs WHERE emitted_at <= @cutoff ORDER BY emitted_at, scope, envelope_id LIMIT @n) o
+            WHERE seq IS NOT NULL GROUP BY scope, msg_type
             """, conn, null, ("cutoff", cutoff), ("n", Math.Max(0, max - removed))))
         await using (var r = await old.ExecuteReaderAsync(ct).ConfigureAwait(false))
-            while (await r.ReadAsync(ct).ConfigureAwait(false)) gaps.Add((r.GetString(0), r.GetInt64(1)));
-        foreach (var (scope, seq) in gaps)
+            while (await r.ReadAsync(ct).ConfigureAwait(false)) gaps.Add((r.GetString(0), r.GetString(1), r.GetInt64(2)));
+        foreach (var gone in gaps.GroupBy(g => g.Scope, StringComparer.Ordinal))
         {
-            await using var mark = Cmd("UPDATE autoorg_inbox_feeds SET purged_seq = GREATEST(purged_seq, @q) WHERE scope=@s", conn, null, ("s", scope), ("q", seq));
+            await using var mark = Cmd("""
+                UPDATE autoorg_inbox_feeds f SET purged = f.purged || (
+                    SELECT jsonb_object_agg(g.m, GREATEST(g.q, COALESCE((f.purged->>g.m)::bigint, 0))) FROM unnest(@m::text[], @q::bigint[]) g(m, q))
+                WHERE f.scope=@s
+                """, conn, null, ("s", gone.Key), ("m", gone.Select(g => g.MsgType).ToArray()), ("q", gone.Select(g => g.Seq).ToArray()));
             await mark.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
         }
         await using var outputs = Cmd("""
             DELETE FROM autoorg_inbox_outputs WHERE (scope, envelope_id) IN (
                 SELECT o.scope, o.envelope_id FROM autoorg_inbox_outputs o LEFT JOIN autoorg_inbox_feeds f ON f.scope = o.scope
-                WHERE o.emitted_at <= @cutoff AND (o.seq IS NULL OR f.scope IS NULL OR o.seq <= f.purged_seq)
+                WHERE o.emitted_at <= @cutoff AND (o.seq IS NULL OR f.scope IS NULL OR o.seq <= COALESCE((f.purged->>o.msg_type)::bigint, 0))
                 ORDER BY o.emitted_at, o.scope, o.envelope_id LIMIT @n)
             """, conn, null, ("cutoff", cutoff), ("n", Math.Max(0, max - removed)));
         return removed + await outputs.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
@@ -2504,16 +2506,17 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
             await using (var count = Cmd("SELECT COUNT(*) FROM autoorg_inbox_entries WHERE scope=@s AND status = ANY(@open)",
                 conn, tx, ("s", scope), ("open", OpenStatuses)))
                 open = Convert.ToInt32(await count.ExecuteScalarAsync(ct).ConfigureAwait(false));
-            // The feed first, as an append does: it either comes before all of this, or starts a new feed after it.
-            foreach (var table in (string[])[.. _ordered ? ["autoorg_inbox_feeds"] : Array.Empty<string>(), "autoorg_inbox_entries", "autoorg_inbox_lanes", "autoorg_inbox_outputs"])
-            {
-                await using var del = Cmd($"DELETE FROM {table} WHERE scope=@s", conn, tx, ("s", scope));
-                await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            }
+            // In the order that an append takes them, so that neither waits for the other: the scope, then its feed. An append
+            // comes before all of this, or starts a new feed after it.
             if (!retire)
             {
                 await using var clear = Cmd("DELETE FROM autoorg_inbox_scopes WHERE scope=@s AND NOT retired", conn, tx, ("s", scope));
                 await clear.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+            }
+            foreach (var table in (string[])[.. _ordered ? ["autoorg_inbox_feeds"] : Array.Empty<string>(), "autoorg_inbox_entries", "autoorg_inbox_lanes", "autoorg_inbox_outputs"])
+            {
+                await using var del = Cmd($"DELETE FROM {table} WHERE scope=@s", conn, tx, ("s", scope));
+                await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
             lock (_scopeDepth) _scopeDepth.Remove(scope);
             await NotifyAsync(conn, tx, scope, ct).ConfigureAwait(false);

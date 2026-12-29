@@ -145,6 +145,10 @@ Organizations with memory, file messages or conservation rules can't be moved ye
 
 If the computer is lost after you accept but before it gives the organization up, the name stays reserved on the server.
 
+## Upgrade from a version without events
+
+A server that was started before apps could [follow events](/ai-apps/how-it-works#let-your-app-react) can't be upgraded one replica at a time. Stop every replica, then start the new version. An old replica that runs beside a new one sends results that no app is ever told of, and removes old ones without a sign that something is missing. Work that was accepted continues after the restart.
+
 ## Change the encryption key
 
 With more than one replica, take three steps, restarting all replicas after each:

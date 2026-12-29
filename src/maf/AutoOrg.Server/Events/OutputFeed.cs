@@ -28,7 +28,7 @@ internal static class OutputFeed
         var enums = spec.Enums.ToDictionary(e => e.Name, e => e.Values, StringComparer.Ordinal);
         var sent = spec.Actors.SelectMany(a => a.Handlers).SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).OfType<EmitStmt>().Where(e => e.Targets.Contains(ExternalIngressGuard.ExternalTarget)).Select(e => e.MsgType)
             .Concat(spec.Agents.SelectMany(a => a.Emits).Where(e => e.Targets.Contains(ExternalIngressGuard.ExternalTarget)).Select(e => e.MsgType)).ToHashSet(StringComparer.Ordinal);
-        return spec.Messages.Where(m => sent.Contains(m.Name)).OrderBy(m => m.Name, StringComparer.Ordinal).Select(m => (m.Name, ServerOpenApi.BuildMessageSchema(m, enums))).ToList();
+        return spec.Messages.Where(m => sent.Contains(m.Name)).OrderBy(m => m.Name, StringComparer.Ordinal).Select(m => (m.Name, (JsonObject)ServerOpenApi.Standalone(ServerOpenApi.BuildMessageSchema(m, enums))!)).ToList();
     }
 
     /// <summary>
@@ -66,7 +66,7 @@ internal static class OutputFeed
             return Results.Json(new { types }, Json);
         });
 
-        app.MapGet("/desktop/orgs/{orgId}/outputs", async (string orgId, string? message, string? after, int? limit, string? wait, CancellationToken aborted) =>
+        app.MapGet("/desktop/orgs/{orgId}/outputs", async (string orgId, string? message, string? after, int? limit, string? wait, long? oldest, CancellationToken aborted) =>
         {
             using var stop = CancellationTokenSource.CreateLinkedTokenSource(aborted, app.Lifetime.ApplicationStopping);
             var ct = stop.Token;
@@ -79,28 +79,42 @@ internal static class OutputFeed
 
             var run = RunOf(org.Record, profile);
             long? from = null;
-            var otherRun = false;
+            var truncated = false;
             if (!string.IsNullOrEmpty(after))
             {
                 if (!TryPlace(after, out var theirs, out var seq))
                     return Results.Json(new { ok = false, code = "invalid_place", error = "'after' isn't a place that this server gave out." }, statusCode: 400);
                 // Everything in this run is new to somebody who followed another one.
-                (from, otherRun) = theirs == run ? (seq, false) : (0, true);
+                (from, truncated) = theirs == run ? (seq, false) : (0, true);
             }
             var seconds = double.TryParse(wait, CultureInfo.InvariantCulture, out var asked) && double.IsFinite(asked) ? Math.Clamp(asked, 0, MaxWaitSeconds) : 0;
             var until = DateTimeOffset.UtcNow.AddSeconds(seconds);
             var pause = TimeSpan.FromMilliseconds(profile.Hosted is null ? 300 : 1_000);
             var most = Math.Clamp(limit ?? MaxOutputs, 1, MaxOutputs);
+            if (oldest is { } age && from is not null)
+            {
+                // What is too old for the caller is passed over, up to the first output that isn't. What is stored from now
+                // on is new to everybody, whenever it was sent.
+                var since = DateTimeOffset.FromUnixTimeMilliseconds(Math.Clamp(age, 0, DateTimeOffset.MaxValue.ToUnixTimeMilliseconds()));
+                var end = (await store.ListOutputsAfterAsync(orgId, null, 1, message, ct)).Next;
+                for (var more = true; more;)
+                {
+                    var page = await store.ListOutputsAfterAsync(orgId, from, MaxOutputs, message, ct);
+                    truncated |= page.Truncated;
+                    if (page.Outputs.TakeWhile(o => o.Seq <= end && o.Output.EmittedAtUtc < since).ToList() is not { Count: > 0 } old) break;
+                    (from, truncated, more) = (old[^1].Seq, true, page.HasMore && old.Count == page.Outputs.Count);
+                }
+            }
             while (true)
             {
                 var (found, at, more, gap) = await store.ListOutputsAfterAsync(orgId, from, most, message, ct);
-                var truncated = gap || otherRun;
+                truncated |= gap;
                 if (found.Count > 0 || more || truncated || DateTimeOffset.UtcNow >= until)
                 {
                     string Place(long seq) => string.Create(CultureInfo.InvariantCulture, $"{run}.{seq}");
                     return Results.Json(new
                     {
-                        // Where this answer starts. After a gap that is right before the oldest output that is still kept.
+                        // Where this answer starts. After a gap that is right before the oldest output that it has.
                         start = Place(from is { } known && !truncated ? known : found.Count > 0 ? found[0].Seq - 1 : at),
                         outputs = found.Select(o => new
                         {
