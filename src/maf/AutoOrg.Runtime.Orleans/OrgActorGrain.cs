@@ -681,7 +681,7 @@ public abstract class OrgActorGrainBase(
             }
             catch (Exception ex)
             {
-                if (await RecordOutboxFailureAsync(next, next.ItemId, ex.Message, ex is UnknownEmitTargetException))
+                if (await RecordOutboxFailureAsync(next, next.ItemId, ex.Message, ex is UnknownEmitTargetException or ToolBudgetExceededException))
                     continue;
                 throw;
             }

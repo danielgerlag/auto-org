@@ -348,7 +348,7 @@ public abstract class LocalInboxStore : IInboxStore
                     Advance(lane);
                     break;
                 case InboxTransition.Fail f:
-                    Put(head with { Status = InboxStatus.Failed, Outcome = f.Outcome, LastError = f.Error, CompletedAtUtc = now, ExpiresAtUtc = now + f.Retention });
+                    Put(head with { Status = InboxStatus.Failed, Outcome = f.Outcome, OutputsComplete = f.OutputsComplete, LastError = f.Error, CompletedAtUtc = now, ExpiresAtUtc = now + f.Retention });
                     Advance(lane);
                     break;
                 case InboxTransition.Retry r:

@@ -36,6 +36,17 @@ output_usd_per_1m = 1.60
 cost_usd_per_call = 0.04
 ```
 
+### Fixed-price tools and outbox recovery
+
+The .NET fabric and LangGraph reserve each declared tool's price under the correlation lock **before** calling its adapter. The effective price is the TOML override (including an explicit zero) or the declared `cost_usd`. A call fits if settled cost plus all in-flight reservations plus its price stays within the cap. Other correlations have separate balances. The lock is released during I/O.
+
+For example, three irreversible calls priced at $0.60 each can commit in a single turn. An explicit invariant over `correlation_cost` can flag all $1.80 of committed intent during verification. With a $1.00 runtime limit, only the first call runs. The second projects $1.20 and trips the limit. The ledger reports $0.60 settled and zero reserved after delivery stops.
+
+- **Settlement.** An exception or timeout can follow a successful remote write. The engine conservatively charges the reserved amount even on failure. Retrying an irreversible effect with its original idempotency key reuses that charge. The destination must durably deduplicate the key. A pre-commit or agent tool call without an idempotency key is charged per attempt.
+- **Refusal.** A denied pre-commit tool aborts the turn. For a post-commit denial the actor's state stays committed. The engine logs `BUDGET_EXCEEDED` and `escalate(Role)` also records an escalation. The denied effect and the remaining suffix of a stateful actor's batch are dead-lettered without automatic retry. The cursor only advances over completed effects. Review the batch and the destination's records before any manual requeue or discard.
+- **Receipts.** A local denial while the inbox still owns the lane fails the request with `budget_exceeded` (HTTP 422). After early handoff the receipt preserves the root's commit and reports `outputsComplete=false`. Inspect the flight log and dead letters for the denial. Orleans uses its own grain receipts and parks refused outbox items in the grain's dead queue.
+- **Scope.** The tool ledger belongs to one engine. On startup, MAF and LangGraph recover known spend for the checkpointed prefix of pending batches at current prices. A crash before the cursor advances can lead to a fresh reservation and redelivery with the original key. Acknowledged batches, stateless workers, other replicas and earlier model usage have no such replay history in this ledger. Use a durable, shared spending control at the service boundary when the cap must span restarts or multiple engines.
+
 ## 2. Multi-domain composition (`domain`)
 
 Large organizations can split actors, agents, decisions, and memory across separate `.aorg` files and compose them with explicit interface contracts:

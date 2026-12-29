@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 from collections import OrderedDict
+from contextlib import nullcontext
 import copy
 import json
 import logging
@@ -22,6 +23,7 @@ from openai import OpenAI
 
 from autoorg_core.actor_store import identity_digest
 from autoorg_core.bindings import resolve_agent_sandbox_profile, resolve_agent_sandbox_workspace, resolve_model_provider
+from autoorg_core.budget import ToolBudgetExceededError
 from autoorg_core.compaction import compact_messages, resolve_compaction
 from autoorg_core.sandbox import ActiveCallerSandbox, SandboxError, push_caller_sandbox
 from autoorg_core.file_store import (
@@ -203,6 +205,7 @@ class LangGraphAgentRunner:
         file_store: FileStore | None = None,
         file_scope: str | None = None,
         sandboxes: Any = None,
+        on_tool_budget_exceeded: Callable[[ToolBudgetExceededError], None] | None = None,
     ):
         self._bundle = bundle
         self._ir = bundle["ir"]
@@ -235,6 +238,7 @@ class LangGraphAgentRunner:
         self._bindings = bindings or {}
         self._custom_compactor = custom_compactor
         self._budgets = budgets
+        self._on_tool_budget_exceeded = on_tool_budget_exceeded
         self._messages = {m["name"]: m for m in self._ir["messages"]}
         self._decisions = {d["name"]: d for d in self._ir["decisions"]}
         self._tools_ir = {t["name"]: t for t in self._ir["tools"]}
@@ -871,11 +875,6 @@ class LangGraphAgentRunner:
 
                 def make_ext_tool(_tn=tn, _op=op):
                     def _handle(args: dict[str, Any]) -> str:
-                        if self._budgets is not None:
-                            allowed, bsnap = self._budgets.try_authorize_step(corr_id)
-                            if not allowed:
-                                self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
-                                return f"BUDGET_EXCEEDED: {bsnap.breach_reason}"
                         resolved_args = dict(args)
                         for p in _op["params"]:
                             if contains_file_type(p["typeName"]):
@@ -890,10 +889,17 @@ class LangGraphAgentRunner:
                             "idempotency_key": None,
                             "caller_key": thread_key,
                         }
-                        with push_caller_sandbox(active_caller_sandbox):
-                            res = self._tools_registry[_tn](_op["name"], ctx, coerced)
-                        if self._budgets is not None:
-                            self._budgets.record_tool_call(corr_id, _tn)
+                        tool = self._tools_registry[_tn]
+                        budget = self._budgets.reserve_tool_call(corr_id, _tn) if self._budgets is not None else nullcontext()
+                        try:
+                            with push_caller_sandbox(active_caller_sandbox), budget:
+                                res = tool(_op["name"], ctx, coerced)
+                        except ToolBudgetExceededError as exc:
+                            if self._on_tool_budget_exceeded is not None:
+                                self._on_tool_budget_exceeded(exc)
+                            else:
+                                self._record_flight(corr_id, f"Budget:{exc.snapshot.breached_budget_name}", "BUDGET_EXCEEDED", str(exc))
+                            return f"BUDGET_EXCEEDED: {exc}"
                         if contains_file_type(_op["returnType"]):
                             res = coerce_return_value(f"{_tn}.{_op['name']}", _op["returnType"], res)
                             self.register_returned_files(corr_id, _op["returnType"], res)

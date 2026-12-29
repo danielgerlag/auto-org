@@ -1,0 +1,179 @@
+"""The MAF ToolBudgetTests use the same compiled actor fixture and prices."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+from pathlib import Path
+import subprocess
+from threading import Event
+
+import pytest
+
+from autoorg import AutoOrgLangGraphEngine
+from autoorg_core.budget import ToolBudgetExceededError
+from autoorg_core.ingress_inbox import IngressSubmission
+from autoorg_core.kernel import OrgEnvelope
+
+
+@pytest.fixture(scope="module")
+def bundles(tmp_path_factory):
+    root = Path(__file__).resolve().parents[3]
+    src = (root / "tests/fixtures/budget/tool-admission.aorg").read_text()
+    folder = tmp_path_factory.mktemp("budget")
+    source, output = folder / "tool.aorg", folder / "tool.orgir.json"
+    result = {}
+    for action in ("halt", "escalate(Ops)"):
+        source.write_text(src.replace("on_exceeded: halt", f"on_exceeded: {action}"))
+        subprocess.run(["dotnet", "run", "--no-build", "--project", str(root / "src/core/AutoOrg.Cli"),
+                        "--", "build", str(source), "-o", str(output)], check=True, timeout=90)
+        result[action] = json.loads(output.read_bytes())
+    return result
+
+
+def engine_for(tmp_path, bundles, tool, price=None, action="halt", release="handoff"):
+    config = tmp_path / "bindings.toml"
+    config.write_text('[actors]\nbackend = "sqlite"\npath = "state.db"\n'
+                      f'[ingress]\ninbox = "on"\nlane_release = "{release}"\n'
+                      '[tools.Job]\nbackend = "native"\n'
+                      + ("" if price is None else f"cost_usd_per_call = {price}\n"))
+    return AutoOrgLangGraphEngine(bundles[action], config, tools={"Job": tool, "Lookup": tool})
+
+
+def submit(engine, message="Start", key="A", corr="run"):
+    engine.submit_external(corr, "Client", "Desk", message, {"id": key}, f"e-{key}")
+
+
+@pytest.mark.parametrize("price,expected,spent,action", [
+    (None, [1], 0.60, "halt"),
+    ("0.50", [1, 2], 1.00, "escalate(Ops)"),
+    ("1.01", [], 0.00, "escalate(Ops)"),
+    ("0.00", [1, 2, 3], 0.00, "halt"),
+])
+def test_tool_admission_before_dispatch(tmp_path, bundles, price, expected, spent, action):
+    calls = []
+
+    def tool(op, ctx, args):
+        calls.append(args["index"])
+        return "ok"
+
+    with engine_for(tmp_path, bundles, tool, price, action) as engine:
+        if len(expected) < 3:
+            with pytest.raises(ToolBudgetExceededError, match="Projected USD cost"):
+                submit(engine)
+        else:
+            submit(engine)
+        snap = engine.budgets.get_snapshot("run")
+        assert (snap.total_usd, snap.reserved_usd, snap.breached) == (spent, 0, len(expected) < 3)
+        state = engine.actor_store.load_one("Desk", "A")
+        assert state.state.fields["started"] is True
+        if snap.breached:
+            batch, = state.pending_batches
+            assert batch["dead"] and batch.get("delivered_through", 0) == len(expected)
+            assert "Projected USD cost" in batch["last_error"]
+            assert engine.recover_pending_outboxes() == 0
+        else:
+            assert not state.pending_batches
+        assert engine.escalations == (["Ops:run:BudgetExceeded"] if action == "escalate(Ops)" else [])
+    with engine_for(tmp_path, bundles, tool, price, action) as restarted:
+        assert restarted.recover_pending_outboxes() == 0
+        if snap.breached:
+            assert restarted.budgets.get_snapshot("run").total_usd == spent
+    assert calls == expected
+
+
+def test_concurrent_keys_share_the_balance_but_correlations_are_independent(tmp_path, bundles):
+    started, release = Event(), Event()
+    calls = []
+
+    def tool(op, ctx, args):
+        calls.append(ctx["caller_key"])
+        if ctx["caller_key"] == "A":
+            started.set()
+            assert release.wait(20)
+        return "ok"
+
+    with engine_for(tmp_path, bundles, tool) as engine, ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(submit, engine, "Once")
+        try:
+            assert started.wait(10)
+            assert engine.budgets.get_snapshot("run").reserved_usd == 0.60
+            with pytest.raises(ToolBudgetExceededError):
+                submit(engine, "Once", "B")
+            submit(engine, "Once", "C", "other")
+        finally:
+            release.set()
+        future.result(timeout=10)
+        assert calls == ["A", "C"]
+        assert engine.budgets.get_snapshot("run").total_usd == 0.60
+        assert engine.budgets.get_snapshot("other").total_usd == 0.60
+
+
+def test_lost_response_cannot_free_or_double_charge_an_effect(tmp_path, bundles):
+    keys = []
+
+    def tool(op, ctx, args):
+        keys.append(ctx["idempotency_key"])
+        if len(keys) == 1:
+            raise OSError("lost response")
+        return "ok"
+
+    with engine_for(tmp_path, bundles, tool) as engine:
+        with pytest.raises(OSError, match="lost response"):
+            submit(engine, "Once")
+        assert engine.budgets.get_snapshot("run").total_usd == 0.60
+        assert engine.recover_pending_outboxes() == 1
+        assert len(keys) == 2 and keys[0] == keys[1] and keys[0]
+        snap = engine.budgets.get_snapshot("run")
+        assert snap.total_usd == 0.60 and not snap.breached
+
+
+@pytest.mark.parametrize("release,status,outcome", [
+    ("handoff", "completed", "committed"),
+    ("completed", "failed", "budget_exceeded"),
+])
+def test_inbox_does_not_report_complete_outputs_after_denial(tmp_path, bundles, release, status, outcome):
+    calls = []
+    with engine_for(tmp_path, bundles, lambda op, ctx, args: calls.append(args["index"]) or "ok", release=release) as engine:
+        inbox = engine.create_ingress_inbox()
+        inbox.start()
+        try:
+            env = OrgEnvelope("e", "run", "Client", "Desk", "Start", {"id": "A"})
+            inbox.admit(IngressSubmission(env, "body", "pod"))
+            entry = inbox.wait_for_terminal("e", 10)
+            assert (entry.status, entry.outcome, entry.outputs_complete) == (status, outcome, False)
+            assert calls == [1]
+        finally:
+            inbox.close()
+
+
+def test_precommit_budget_denial_rolls_back_turn(tmp_path, bundles):
+    calls = []
+    with engine_for(tmp_path, bundles, lambda op, ctx, args: calls.append(args["index"]) or "ok") as engine:
+        with pytest.raises(ToolBudgetExceededError):
+            submit(engine, "Read")
+        assert calls == [1]
+        assert engine.budgets.get_snapshot("run").total_usd == 0.60
+        assert engine.actor_store.load_one("Desk", "A") is None
+
+
+def test_agent_tool_budget_is_checked_before_dispatch(tmp_path, bundles):
+    from types import SimpleNamespace
+
+    def create(**kwargs):
+        functions = []
+        if kwargs["messages"][-1]["role"] != "tool":
+            for n in (1, 2):
+                fn = SimpleNamespace(name="Lookup_read", arguments=json.dumps({"index": n}))
+                functions.append(SimpleNamespace(id=str(n), function=fn))
+        message = SimpleNamespace(content="done", tool_calls=functions)
+        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=None)
+
+    agent = {"name": "Reader", "modelTier": "tier", "maxTurns": 3, "directive": "test",
+             "emits": [], "tools": [{"toolName": "Lookup"}], "escalatesToRole": "Ops"}
+    calls = []
+    with engine_for(tmp_path, bundles, lambda op, ctx, args: calls.append(args["index"]) or "ok",
+                    action="escalate(Ops)") as engine:
+        engine.agent_runner._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        engine.agent_runner._model_tiers = {"tier": {"deployment": "fake"}}
+        engine.agent_runner.run_agent("run", "Client", agent, "Read", {"id": "A"})
+        assert calls == [1]
+        assert engine.escalations == ["Ops:run:BudgetExceeded"]
+        assert engine.budgets.get_snapshot("run").total_usd == 0.60

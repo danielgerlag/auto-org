@@ -406,6 +406,7 @@ class LocalInboxStore(InboxStore):
                 self._advance(lane)
             elif isinstance(t, InboxTransition.Fail):
                 self._put(replace(head, status=InboxStatus.FAILED, outcome=t.outcome, last_error=t.error, completed_at_ms=now,
+                                  outputs_complete=t.outputs_complete,
                                   expires_at_ms=now + _ms(t.retention_sec)))
                 self._advance(lane)
             elif isinstance(t, InboxTransition.Retry):

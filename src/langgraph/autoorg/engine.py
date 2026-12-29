@@ -31,7 +31,7 @@ from autoorg_core.actor_store import (
     ActorStateStore, UnknownEmitTargetError, create_actor_state_store, materialize_batch,
 )
 from autoorg_core.bindings import load_bindings, validate_bindings_config, validate_tunables
-from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker
+from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker, ToolBudgetExceededError
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
 from autoorg_core.file_store import FileStore, create_file_store
 from autoorg_core.sandbox_manager import AgentSandboxManager
@@ -353,6 +353,10 @@ class AutoOrgLangGraphEngine:
             if entry.actor_name in self.actor_states:
                 coerce_state_fields(self.kernel.actors[entry.actor_name], entry.state.fields)
                 self.actor_states[entry.actor_name][entry.key] = entry.state
+            for batch in entry.pending_batches:
+                for effect in batch["effects"][:batch.get("delivered_through", 0)]:
+                    if effect["kind"] == "invoke_tool":
+                        self.budgets.restore_tool_charge(batch["correlation_id"], effect["tool_name"], effect["idempotency_key"])
         # Outer-graph threads that parked on an approval gate, per correlation (also discoverable via checkpoint metadata).
         self._gate_threads: dict[str, list[str]] = {}
         self._gate_threads_guard = threading.Lock()
@@ -440,6 +444,7 @@ class AutoOrgLangGraphEngine:
             bindings=self.bindings,
             custom_compactor=compactor,
             budgets=self.budgets,
+            on_tool_budget_exceeded=self._report_tool_budget_exceeded,
             bedrock=self.bedrock_client,
             bedrock_settings=self.bedrock_settings,
             openrouter=self.openrouter_client,
@@ -860,9 +865,9 @@ class AutoOrgLangGraphEngine:
                     if not getattr(exc, "_aorg_batch_failure_recorded", False):
                         self._record_batch_failure(
                             entry.actor_name, entry.key, batch["batch_id"], corr_id, str(exc),
-                            permanent=isinstance(exc, UnknownEmitTargetError),
+                            permanent=isinstance(exc, (UnknownEmitTargetError, ToolBudgetExceededError)),
                         )
-                    if not catch_per_batch:
+                    if not catch_per_batch and not isinstance(exc, ToolBudgetExceededError):
                         raise
         return recovered
 
@@ -883,6 +888,21 @@ class AutoOrgLangGraphEngine:
             raise
         self._invoke_outer(corr_id, thread_id, Command(resume=decision))
         return True
+
+    def _report_tool_budget_exceeded(self, exc: ToolBudgetExceededError) -> None:
+        snap = exc.snapshot
+        self._record_flight(snap.correlation_id, f"Budget:{snap.breached_budget_name}", "BUDGET_EXCEEDED", str(exc))
+        if snap.on_exceeded_action == "escalate" and snap.escalate_role:
+            self.escalations.append(f"{snap.escalate_role}:{snap.correlation_id}:BudgetExceeded")
+
+    def _invoke_budgeted_tool(self, name: str, op: str, ctx: dict[str, Any], args: dict[str, Any]) -> Any:
+        tool = self.tools[name]
+        try:
+            with self.budgets.reserve_tool_call(ctx["correlation_id"], name, ctx["idempotency_key"]):
+                return tool(op, ctx, args)
+        except ToolBudgetExceededError as exc:
+            self._report_tool_budget_exceeded(exc)
+            raise
 
     def _flush_batch(
         self,
@@ -921,12 +941,6 @@ class AutoOrgLangGraphEngine:
             eff_kind = _effect_kind_map.get(ob["kind"], ob["kind"])
             try:
                 if ob["kind"] == "invoke_tool":
-                    allowed, bsnap = self.budgets.try_authorize_step(corr_id)
-                    if not allowed:
-                        self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
-                        if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
-                            self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
-                        continue
                     with self.telemetry.start_span("org.outbox", {
                         "org.name": self.ir.get("name"),
                         "org.correlation_id": corr_id,
@@ -942,8 +956,8 @@ class AutoOrgLangGraphEngine:
                             "idempotency_key": ob["idempotency_key"],
                             "caller_key": ekey if actor_decl.get("keyBy") else None,
                         }
-                        res = self.tools[ob["tool_name"]](ob["op_name"], ctx, coerce_tool_args(self.kernel.tools, ob["tool_name"], ob["op_name"], deepcopy(ob["args"])))
-                        self.budgets.record_tool_call(corr_id, ob["tool_name"])
+                        args = coerce_tool_args(self.kernel.tools, ob["tool_name"], ob["op_name"], deepcopy(ob["args"]))
+                        res = self._invoke_budgeted_tool(ob["tool_name"], ob["op_name"], ctx, args)
                         self._record_flight(corr_id, f"Tool:{ob['tool_name']}.{ob['op_name']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
                 elif ob["kind"] == "append_memory":
                     self.memory.append_direct(target, batch["memory_groups"], ob["memory_name"], ob["entry"])
@@ -1026,6 +1040,15 @@ class AutoOrgLangGraphEngine:
                     })
                 else:
                     raise ValueError(f"Unknown actor effect {ob['kind']!r}")
+            except ToolBudgetExceededError as exc:
+                if source is not None:
+                    # Permanently park the denied effect and suffix, including on deferred/reaper delivery.
+                    # Never checkpoint past a role task that still needs to be handed off.
+                    if idx > initial_cursor and not pending_role_tasks:
+                        self.actor_store.try_checkpoint_batch(target, ekey, batch["batch_id"], self.outbox_lease_owner, idx)
+                    self._record_batch_failure(target, ekey, batch["batch_id"], corr_id, str(exc), permanent=True)
+                    setattr(exc, "_aorg_batch_failure_recorded", True)
+                raise
             finally:
                 if ob["kind"] != "emit":
                     delivery_metrics().record_effect_latency(time.monotonic() - eff_t0, self.org_name, eff_kind)
@@ -1408,7 +1431,7 @@ class AutoOrgLangGraphEngine:
                     src, c_id = active_batch[0]
                     self._record_batch_failure(
                         src["actor"], src["key"], src["batch_id"], c_id,
-                        str(exc), permanent=isinstance(exc, UnknownEmitTargetError),
+                        str(exc), permanent=isinstance(exc, (UnknownEmitTargetError, ToolBudgetExceededError)),
                     )
                     setattr(exc, "_aorg_batch_failure_recorded", True)
                 raise
@@ -1834,20 +1857,13 @@ class AutoOrgLangGraphEngine:
                                             self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", f"{jsumm} [{jms}ms]")
                                             val = jval
                                         elif eff["kind"] == "tool":
-                                            allowed, bsnap = self.budgets.try_authorize_step(corr_id)
-                                            if not allowed:
-                                                self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
-                                                if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
-                                                    self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
-                                                raise PermissionError(f"Budget '{bsnap.breached_budget_name}' exceeded before tool '{eff['tool']}.{eff['op']}': {bsnap.breach_reason}")
                                             ctx = {
                                                 "correlation_id": corr_id,
                                                 "caller_principal": target,
                                                 "idempotency_key": None,
                                                 "caller_key": ekey if active_actor.get("keyBy") else None,
                                             }
-                                            val = self.tools[eff["tool"]](eff["op"], ctx, eff["args"])
-                                            self.budgets.record_tool_call(corr_id, eff["tool"])
+                                            val = self._invoke_budgeted_tool(eff["tool"], eff["op"], ctx, eff["args"])
                                             tdecl = active_kernel.tools.get(eff["tool"]) or {}
                                             op_decl = next((o for o in (tdecl.get("opDecls") or []) if o["name"] == eff["op"]), None)
                                             if op_decl is not None:

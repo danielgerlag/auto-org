@@ -4,7 +4,10 @@ for `autoorg-core` (shared by `autoorg-langgraph` and future Python runtime targ
 """
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+import math
 import threading
 import time
 from typing import Any
@@ -21,12 +24,23 @@ class BudgetSnapshot:
     on_exceeded_action: str | None = None
     escalate_role: str | None = None
     breach_reason: str | None = None
+    reserved_usd: float = 0.0
+
+
+class ToolBudgetExceededError(PermissionError):
+    """A permanent refusal. No adapter was invoked for the denied call."""
+
+    def __init__(self, snapshot: BudgetSnapshot, tool_name: str) -> None:
+        super().__init__(f"Budget '{snapshot.breached_budget_name}' exceeded before tool '{tool_name}': {snapshot.breach_reason}")
+        self.snapshot = snapshot
 
 
 class _CorrelationLedger:
     def __init__(self) -> None:
         self.started = time.monotonic()
         self.total_usd: float = 0.0
+        self.reserved_usd: float = 0.0
+        self.priced_effects: set[str] = set()
         self.total_tokens: int = 0
         self.breached: bool = False
         self.breached_budget_name: str | None = None
@@ -118,6 +132,47 @@ class CorrelationBudgetTracker:
                 usd = (max(0, input_tokens) / 1_000_000.0) * in_p + (max(0, output_tokens) / 1_000_000.0) * out_p
         return self.record_usage(correlation_id, max(0, input_tokens) + max(0, output_tokens), usd)
 
+    @contextmanager
+    def reserve_tool_call(
+        self, correlation_id: str, tool_name: str, idempotency_key: str | None = None,
+    ) -> Iterator[None]:
+        """Reserve a fixed price atomically and settle once, even on an ambiguous adapter failure.
+
+        An outbox retry reuses its original charge. No ledger lock is held during I/O.
+        """
+        with self._lock:
+            ledger = self._ledgers.setdefault(correlation_id, _CorrelationLedger())
+            replay = idempotency_key is not None and idempotency_key in ledger.priced_effects
+            cost = 0.0 if replay else self._tool_pricing.get(tool_name, 0.0)
+            if not math.isfinite(cost) or cost < 0:
+                raise ValueError(f"Invalid USD price for tool '{tool_name}'.")
+            self._evaluate_locked(ledger, projected_usd=cost)
+            if ledger.breached:
+                raise ToolBudgetExceededError(self._to_snapshot(correlation_id, ledger), tool_name)
+            if cost > 0 and idempotency_key is not None:
+                ledger.priced_effects.add(idempotency_key)
+            ledger.reserved_usd += cost
+        try:
+            yield
+        finally:
+            with self._lock:
+                ledger.reserved_usd = max(0.0, ledger.reserved_usd - cost)
+                ledger.total_usd += cost
+                self._evaluate_locked(ledger)
+
+    def restore_tool_charge(self, correlation_id: str, tool_name: str, idempotency_key: str) -> None:
+        """Rebuild known spend from the completed prefix of an unacknowledged batch."""
+        with self._lock:
+            cost = self._tool_pricing.get(tool_name, 0.0)
+            if cost <= 0:
+                return
+            ledger = self._ledgers.setdefault(correlation_id, _CorrelationLedger())
+            if idempotency_key in ledger.priced_effects:
+                return
+            ledger.priced_effects.add(idempotency_key)
+            ledger.total_usd += cost
+            self._evaluate_locked(ledger)
+
     def record_tool_call(
         self,
         correlation_id: str,
@@ -141,14 +196,16 @@ class CorrelationBudgetTracker:
             ledger = self._ledgers.setdefault(correlation_id, _CorrelationLedger())
             return self._to_snapshot(correlation_id, ledger)
 
-    def _evaluate_locked(self, ledger: _CorrelationLedger) -> None:
+    def _evaluate_locked(self, ledger: _CorrelationLedger, projected_usd: float = 0.0) -> None:
         if ledger.breached or not self._budgets:
             return
         elapsed_ms = int((time.monotonic() - ledger.started) * 1000)
+        check_usd = ledger.total_usd + ledger.reserved_usd + projected_usd
         for b in self._budgets:
             max_usd = b.get("maxUsdPerCorrelation")
-            if max_usd is not None and ledger.total_usd > float(max_usd) + 1e-9:
-                self._mark_breached(ledger, b, f"USD cost ${ledger.total_usd:.4f} exceeded max_usd_per_correlation ${float(max_usd):.2f}")
+            if max_usd is not None and check_usd > float(max_usd) + float(max_usd) * 1e-12:
+                kind = "Projected USD cost" if projected_usd > 0 or ledger.reserved_usd > 0 else "USD cost"
+                self._mark_breached(ledger, b, f"{kind} ${check_usd:.12g} exceeded max_usd_per_correlation ${float(max_usd):.12g}")
                 return
             max_tok = b.get("maxTokensPerCorrelation")
             if max_tok is not None and ledger.total_tokens > int(max_tok):
@@ -172,6 +229,7 @@ class CorrelationBudgetTracker:
         return BudgetSnapshot(
             correlation_id=corr_id,
             total_usd=round(l.total_usd, 6),
+            reserved_usd=l.reserved_usd,
             total_tokens=l.total_tokens,
             elapsed_ms=int((time.monotonic() - l.started) * 1000),
             breached=l.breached,

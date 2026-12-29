@@ -483,6 +483,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             if (_actorStates.TryGetValue(entry.ActorName, out var byKey))
                 byKey[entry.Key] = entry.State;
+            foreach (var batch in entry.PendingBatches)
+                foreach (var effect in batch.Effects.Take(batch.DeliveredThrough))
+                    if (effect.Effect is InvokeIrreversibleToolOutbox tool)
+                        Budgets.RestoreToolCharge(batch.CorrelationId, tool.ToolName, tool.IdempotencyKey);
         }
         if (_spec.Actors.Any(a => a.Handlers.Any(h => string.Equals(h.HandlerKind, "reminder", StringComparison.Ordinal))))
             StartReminderScheduler();
@@ -550,7 +554,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     recovered += batch.Effects.Count + batch.ReplayEnvelopes.Count;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                catch (UnknownEmitTargetException)
+                catch (Exception ex) when (ex is UnknownEmitTargetException or ToolBudgetExceededException)
                 {
                     // Permanently dead-lettered by DeliverBatchAsync; continue recovering healthy batches.
                 }
@@ -619,7 +623,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 toolPricing[t.Name] = t.CostUsd;
         if (config.ToolBindings is not null)
             foreach (var (name, tb) in config.ToolBindings)
-                if (tb.CostUsdPerCall > 0.0)
+                if (tb.HasExplicitCost || tb.CostUsdPerCall != 0.0)
                     toolPricing[name] = tb.CostUsdPerCall;
         return (tierPricing, toolPricing);
     }
@@ -942,14 +946,25 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return Math.Round((Math.Max(0, inTok) / 1_000_000.0) * inRate + (Math.Max(0, outTok) / 1_000_000.0) * outRate, 8);
     }
 
-    private double? ComputeToolCostUsd(string toolName)
+    /// <summary>Shared price admission and settlement for the fabric and Orleans appliance.</summary>
+    public async Task<(object? Result, double? CostUsd)> InvokeBudgetedToolAsync(
+        IOrgToolAdapter tool, string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args,
+        CancellationToken ct = default)
     {
-        if (_config.ToolBindings is not null && _config.ToolBindings.TryGetValue(toolName, out var tb) && tb.CostUsdPerCall > 0.0)
-            return tb.CostUsdPerCall;
-        var decl = _spec.Tools.FirstOrDefault(t => string.Equals(t.Name, toolName, StringComparison.Ordinal));
-        if (decl is { CostUsd: > 0.0 })
-            return decl.CostUsd;
-        return null;
+        ct.ThrowIfCancellationRequested();
+        using var reservation = Budgets.TryReserveToolCall(ctx.CorrelationId, tool.ToolName, ctx.IdempotencyKey);
+        if (!reservation.Allowed)
+        {
+            var snap = reservation.Snapshot;
+            var message = $"Budget '{snap.BreachedBudgetName}' exceeded before tool '{tool.ToolName}.{opName}': {snap.BreachReason}";
+            RecordFlight(ctx.CorrelationId, $"Budget:{snap.BreachedBudgetName}", "BUDGET_EXCEEDED", message);
+            EmitNodeStatus(ctx.CorrelationId, tool.ToolName, "blocked", "budget-exceeded");
+            if (string.Equals(snap.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && snap.EscalateRole is string role)
+                lock (_escalations) _escalations.Add($"{role}:{ctx.CorrelationId}:BudgetExceeded");
+            throw new ToolBudgetExceededException(message);
+        }
+        var result = await tool.InvokeAsync(opName, ctx, args, ct).ConfigureAwait(false);
+        return (result, reservation.CostUsd > 0 ? reservation.CostUsd : null);
     }
 
     /// <summary>
@@ -1883,23 +1898,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         if (!_tools.TryGetValue(te.ToolName, out var tool))
             throw new OrgConfigurationException($"Missing Plane 3 tool adapter for '{te.ToolName}'.");
 
-        var budAuth = Budgets.TryAuthorizeStep(corrId);
-        if (!budAuth.Allowed)
-        {
-            RecordFlight(corrId, $"Budget:{budAuth.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED",
-                budAuth.Snapshot.BreachReason ?? "budget exceeded");
-            if (string.Equals(budAuth.Snapshot.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && budAuth.Snapshot.EscalateRole is not null)
-                lock (_escalations) _escalations.Add($"{budAuth.Snapshot.EscalateRole}:{corrId}:BudgetExceeded");
-            throw new OrgSecurityViolationException($"Budget '{budAuth.Snapshot.BreachedBudgetName}' exceeded before tool call '{te.ToolName}.{te.OpName}': {budAuth.Snapshot.BreachReason}");
-        }
-
         EmitPacket(corrId, actorName, te.ToolName, te.OpName, "tool");
         EmitNodeStatus(corrId, te.ToolName, "active", te.OpName);
         var sw = Stopwatch.StartNew();
         var ctx = new OrgCallContext(corrId, actorName, CallerKey: callerKey);
-        var res = await tool.InvokeAsync(te.OpName, ctx, te.NamedArgs, ct);
+        var (res, cost) = await InvokeBudgetedToolAsync(tool, te.OpName, ctx, te.NamedArgs, ct);
         sw.Stop();
-        Budgets.RecordToolCall(corrId, te.ToolName);
         if (_spec.Tools.FirstOrDefault(t => t.Name == te.ToolName)?.OpDecls.FirstOrDefault(o => o.Name == te.OpName) is { } opDecl
             && OrgFile.ContainsFileType(opDecl.ReturnType))
             RegisterReturnedFiles(corrId, opDecl.ReturnType, res);
@@ -1908,7 +1912,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         EmitPacket(corrId, te.ToolName, actorName, isFail ? "Failed" : "OK", "tool");
         EmitNodeStatus(corrId, te.ToolName, isFail ? "error" : "success", isFail ? "Failed" : $"{te.OpName} ({sw.ElapsedMilliseconds}ms)");
         RecordFlight(corrId, $"Tool:{te.ToolName}.{te.OpName}", "ACTOR_TOOL_CALL",
-            $"caller={actorName} => {res}", sw.ElapsedMilliseconds, costUsd: ComputeToolCostUsd(te.ToolName));
+            $"caller={actorName} => {res}", sw.ElapsedMilliseconds, costUsd: cost);
         return res;
     }
 
@@ -2053,7 +2057,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                             }
                             catch { }
                         }
-                        var permanent = ex is UnknownEmitTargetException;
+                        var permanent = ex is UnknownEmitTargetException or ToolBudgetExceededException;
                         var updated = await ActorStore.RecordClaimedBatchFailureAsync(
                             actor.Name, key, freshBatch.BatchId, OutboxLeaseOwner, ex.Message, OutboxMaxAttempts, permanent, CancellationToken.None).ConfigureAwait(false);
                         if (updated?.Dead == true)
@@ -2315,14 +2319,6 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             switch (delivery.Effect)
             {
                 case InvokeIrreversibleToolOutbox irr:
-                    var toolBudget = Budgets.TryAuthorizeStep(corrId);
-                    if (!toolBudget.Allowed)
-                    {
-                        RecordFlight(corrId, $"Budget:{toolBudget.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED", toolBudget.Snapshot.BreachReason ?? "budget exceeded");
-                        if (string.Equals(toolBudget.Snapshot.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && toolBudget.Snapshot.EscalateRole is string br)
-                            lock (_escalations) _escalations.Add($"{br}:{corrId}:BudgetExceeded");
-                        break;
-                    }
                     using (var outboxActivity = OrgTelemetry.Source.StartActivity("org.outbox"))
                     {
                         outboxActivity?.SetTag("org.name", _spec.Name);
@@ -2338,15 +2334,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         EmitNodeStatus(corrId, irr.ToolName, "active", $"{irr.OpName} (idempotent)");
                         var sw = Stopwatch.StartNew();
                         var ctx = new OrgCallContext(corrId, actor.Name, IdempotencyKey: irr.IdempotencyKey, CallerKey: actor.KeyBy is not null ? key : null);
-                        var res = await tool.InvokeAsync(irr.OpName, ctx, OrgValueTypes.CoerceToolArgs(_spec, irr.ToolName, irr.OpName, irr.NamedArgs), ct);
-                        var afterTool = Budgets.RecordToolCall(corrId, irr.ToolName);
-                        outboxActivity?.SetTag("org.budget.usd", afterTool.Snapshot.TotalUsd);
-                        outboxActivity?.SetTag("org.budget.breached", afterTool.Snapshot.Breached);
+                        var (res, cost) = await InvokeBudgetedToolAsync(tool, irr.OpName, ctx,
+                            OrgValueTypes.CoerceToolArgs(_spec, irr.ToolName, irr.OpName, irr.NamedArgs), ct);
+                        var afterTool = Budgets.GetSnapshot(corrId);
+                        outboxActivity?.SetTag("org.budget.usd", afterTool.TotalUsd);
+                        outboxActivity?.SetTag("org.budget.breached", afterTool.Breached);
                         sw.Stop();
                         EmitPacket(corrId, irr.ToolName, actor.Name, "OK", "tool");
                         EmitNodeStatus(corrId, irr.ToolName, "success", $"{irr.OpName} ({sw.ElapsedMilliseconds}ms)");
                         RecordFlight(corrId, $"Tool:{irr.ToolName}.{irr.OpName}", "OUTBOX_IRREVERSIBLE_CALL",
-                            $"idem={irr.IdempotencyKey} => {res}", sw.ElapsedMilliseconds, costUsd: ComputeToolCostUsd(irr.ToolName));
+                            $"idem={irr.IdempotencyKey} => {res}", sw.ElapsedMilliseconds, costUsd: cost);
                     }
                     break;
 
@@ -3775,14 +3772,6 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                             }
                         }
 
-                        var budAuth = Budgets.TryAuthorizeStep(corrId);
-                        if (!budAuth.Allowed)
-                        {
-                            RecordFlight(corrId, $"Budget:{budAuth.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED",
-                                budAuth.Snapshot.BreachReason ?? "budget exceeded");
-                            return $"BUDGET_EXCEEDED: {budAuth.Snapshot.BreachReason}";
-                        }
-
                         EmitPacket(corrId, agent.Name, tb.ToolName, opDecl.Name, "tool");
                         EmitNodeStatus(corrId, tb.ToolName, "active", $"{opDecl.Name} ({agent.Name})");
                         var swOp = Stopwatch.StartNew();
@@ -3791,9 +3780,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         using var callerSbxScope = callerSandbox is not null
                             ? SandboxToolExecutionContext.Push(callerSandbox)
                             : null;
-                        var res = await adapter.InvokeAsync(opDecl.Name, ctx, namedArgs, token);
+                        object? res;
+                        double? cost;
+                        try
+                        {
+                            (res, cost) = await InvokeBudgetedToolAsync(adapter, opDecl.Name, ctx, namedArgs, token);
+                        }
+                        catch (ToolBudgetExceededException ex)
+                        {
+                            onBudgetBreached?.Invoke();
+                            return $"BUDGET_EXCEEDED: {ex.Message}";
+                        }
                         swOp.Stop();
-                        Budgets.RecordToolCall(corrId, tb.ToolName);
                         if (OrgFile.ContainsFileType(opDecl.ReturnType))
                         {
                             res = OrgValueTypes.CoerceReturnValue($"{tb.ToolName}.{opDecl.Name}", opDecl.ReturnType, res);
@@ -3802,7 +3800,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         EmitPacket(corrId, tb.ToolName, agent.Name, $"{opDecl.Name} done", "tool");
                         EmitNodeStatus(corrId, tb.ToolName, "idle", $"{opDecl.Name} ({swOp.ElapsedMilliseconds}ms)");
                         RecordFlight(corrId, $"Tool:{tb.ToolName}.{opDecl.Name}", "AGENT_TOOL_CALL",
-                            $"caller={agent.Name} ({swOp.ElapsedMilliseconds}ms)", swOp.ElapsedMilliseconds, costUsd: ComputeToolCostUsd(tb.ToolName));
+                            $"caller={agent.Name} ({swOp.ElapsedMilliseconds}ms)", swOp.ElapsedMilliseconds, costUsd: cost);
                         if (res is null) return "OK";
                         if (OrgFile.ContainsFileType(opDecl.ReturnType))
                             return JsonSerializer.Serialize(res);
