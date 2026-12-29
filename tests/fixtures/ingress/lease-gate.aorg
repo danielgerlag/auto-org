@@ -1,0 +1,16 @@
+org LeaseGate version "1.0"
+msg Start(id: Id)
+task Approve() { prompt "Approve?" response { approved: Bool } authorizes when approved }
+role Lead sla 1h timeout expire
+actor Gate[id: Id] {
+  state { asked = false granted = false }
+  on m: Start from Caller {
+    require !asked
+    asked = true
+    assign Approve() -> {Lead} on_hash id
+  }
+  on r: Approve from Lead {
+    require r.approved
+    granted = true
+  }
+}

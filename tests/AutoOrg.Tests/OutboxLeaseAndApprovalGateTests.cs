@@ -6,28 +6,18 @@ namespace AutoOrg.Tests;
 
 public sealed class OutboxLeaseAndApprovalGateTests
 {
-    private const string Source = """
-        org LeaseGate version "1.0"
-        msg Start(id: Id)
-        task Approve() { prompt "Approve?" response { approved: Bool } authorizes when approved }
-        role Lead sla 1h timeout expire
-        actor Gate[id: Id] {
-          state { asked = false granted = false }
-          on m: Start from Caller {
-            require !asked
-            asked = true
-            assign Approve() -> {Lead} on_hash id
-          }
-          on r: Approve from Lead {
-            require r.approved
-            granted = true
-          }
-        }
-        """;
+    private static string ReadSource()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir is not null && !File.Exists(Path.Combine(dir.FullName, "AutoOrg.slnx")))
+            dir = dir.Parent;
+        return File.ReadAllText(Path.Combine(dir!.FullName, "tests", "fixtures", "ingress", "lease-gate.aorg"));
+    }
 
     private static OrgFabricEngine Engine(IActorStateStore store, IRoleTaskHandler handler)
     {
-        var bundle = OrgBundle.Build(AorgParser.Parse(Source), Source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        var source = ReadSource();
+        var bundle = OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
         return new OrgFabricEngine(bundle, ProofPolicy.DevBfs,
             new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),
             [], handler, actorStateStore: store);
