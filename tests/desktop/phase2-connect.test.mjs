@@ -1,5 +1,6 @@
 // Phase 2 acceptance: the owner connects a model and outside tools; keys never leave the secret store and spending stays limited.
 import assert from 'node:assert/strict';
+import { expectDenial } from './safeguard-assertions.mjs';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
@@ -344,7 +345,7 @@ describe('phase 2: connections', () => {
       for (let i = 1; i < segments.length; i++) {
         if (['desk', 'some-key'].includes(segments[i])) continue; // names, where case makes it another one
         const changed = segments.with(i, segments[i].toUpperCase()).join('/');
-        assert.equal((await on.http(method, changed, body)).status, 403, `paths are matched exactly: ${method} ${changed}`);
+        expectDenial((await on.http(method, changed, body)).status, 403, `paths are matched exactly: ${method} ${changed}`);
       }
     }
     assert.equal((await on.http('GET', '/desktop/connections')).json.spending[0].status.dailyUsd, 2);
@@ -368,7 +369,8 @@ describe('phase 2: connections', () => {
     const set = dailyUsd => on.http('PUT', '/desktop/orgs/desk/spend', { dailyUsd });
     assert.equal((await set(1)).status, 200);
     const raise = await set(500);
-    assert.deepEqual([raise.status, raise.json?.code], [403, 'owner_required'], "raising a spending limit needs the owner");
+    expectDenial(raise.status, 403, "raising a spending limit needs the owner");
+    assert.equal(raise.json?.code, 'owner_required');
     for (const bad of [-1, 'lots', 1e9]) assert.equal((await set(bad)).status, 422);
     await connections();
     await user.page.getByText('$1.00 used today').waitFor();
@@ -495,7 +497,8 @@ describe('phase 2: connections', () => {
     assert.equal(bank.requests[0].headers.authorization, 'Bearer draft-value');
 
     const change = await on.http('PUT', '/desktop/secrets/bank_key', { value: 'attackers-value' });
-    assert.deepEqual([change.status, change.json?.code], [403, 'owner_required'], "a live organization's secrets need the owner");
+    expectDenial(change.status, 403, "a live organization's secrets need the owner");
+    assert.equal(change.json?.code, 'owner_required');
     assert.equal((await on.http('PUT', '/desktop/secrets/bank_key', { value: 'attackers-value' }, { headers: { 'X-Aorg-Owner-Grant': 'guess' } })).status, 403);
     for (const action of [{ method: 'POST', path: '/v1/orgs/pay/mode', body: { mode: 'draft' } }, { method: 'POST', path: '/desktop/tools/inspect', body: {} }])
       assert.equal((await on.http('POST', '/owner/api/challenge', { action })).status, 400, action.path);

@@ -1,6 +1,7 @@
 // Phase 1 acceptance: an AI app builds an organization, it survives, and only its owner can make it consequential. The same
 // cases run against the host on a user's computer and against a hosted server.
 import assert from 'node:assert/strict';
+import { expectDenial, expectDraftRefusal } from './safeguard-assertions.mjs';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import { closeBrowser, endTree, fixture, machine, sink, sleep, until } from './harness.mjs';
 
@@ -149,7 +150,7 @@ describe(name, { skip }, () => {
     const answer = { response: { approved: true }, principal: 'cfo@corp' };
     assert.equal((await on.http('POST', path, answer, { token: null })).status, 401);
     assert.equal((await on.http('POST', path, answer, { token: 'wrong' })).status, remote ? 403 : 401);
-    assert.equal((await on.http('POST', path, answer)).status, 403, "approvals need the owner");
+    expectDenial((await on.http('POST', path, answer)).status, 403, "approvals need the owner");
     assert.equal((await on.http('POST', path, answer, { headers: { 'X-Aorg-Owner-Grant': 'guess' } })).status, 403);
     for (const variant of [`/v1/orgs/${org}/role-tasks/callback`, path.replace('/v1/', '//v1/'), path.replace('respond', 'RESPOND'), `${path}/`])
       assert.ok((await on.http('POST', variant, answer)).status >= 400, variant);
@@ -271,8 +272,7 @@ describe(name, { skip }, () => {
     on.env.PRIVATE_KEY_FOR_TEST = 'do-not-leak';
     const ai = await agent();
     const result = await ai.call('create_org', { org_id: org, source, bindings: `[tools.PayoutApi]\nbackend = "http"\nurl = "${bank.url}/\${PRIVATE_KEY_FOR_TEST}"\n` }, { fails: null });
-    assert.ok(result.isError, "the environment is not readable");
-    assert.match(result.text, /\$\{secret:name\}/, "the environment is not readable");
+    expectDraftRefusal(result, /\$\{secret:name\}/, "the environment is not readable");
     for (const section of ['[actors]\nbackend = "in_memory"\n', '[server]\nrole_task_mode = "auto"\n'])
       assert.match((await ai.call('create_org', { org_id: org, source, bindings: section }, { fails: true })).text, /managed by this app/);
   });
@@ -379,7 +379,7 @@ agent Clerk {
     const { port } = on.endpoint();
     const { request } = await import('node:http');
     const status = headers => new Promise((done, fail) => request({ host: '127.0.0.1', port, path: '/v1/orgs', headers }, r => { r.resume(); done(r.statusCode); }).on('error', fail).end());
-    assert.equal(await status({ Host: `evil.example:${port}`, Authorization: `Bearer ${on.endpoint().token}` }), 421, "host names are checked");
+    expectDenial(await status({ Host: `evil.example:${port}`, Authorization: `Bearer ${on.endpoint().token}` }), 421, "host names are checked");
     const ticket = (await on.http('POST', '/owner/api/ticket', { next: '//evil.example/' })).json.url;
     const opened = await fetch(ticket.replace('localhost', '127.0.0.1'), { redirect: 'manual', headers: { Host: `localhost:${port}` } });
     assert.equal(opened.headers.get('location'), '/owner/approvals');

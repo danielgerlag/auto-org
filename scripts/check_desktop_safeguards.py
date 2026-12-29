@@ -324,6 +324,16 @@ def detected(run: subprocess.CompletedProcess, identity: tuple, safeguard: str) 
     # Timeouts, hook failures and unrelated assertions within the right test are inconclusive.
     message = leaf.get("message", "")
     expected = ASSERTIONS.get(safeguard, safeguard)
+    # A matching message on a failed status or refusal-text assertion alone
+    # cannot establish that the operation succeeded. The draft tests use
+    # assert.fail only after recognizing the specific outcome of the mutation.
+    if "status" in leaf and (type(leaf["status"]) is not int or not 100 <= leaf["status"] < 600):
+        raise Inconclusive(f"invalid HTTP status in {safeguard}")
+    if leaf.get("status", 0) >= 500:
+        raise Inconclusive(f"unexpected HTTP {leaf['status']} in {safeguard}")
+    if safeguard in ("the environment is not readable", "organizations reach only the public internet",
+                     "only listed bindings are allowed") and leaf.get("operator") != "fail":
+        raise Inconclusive(f"unrecognized draft response for {safeguard}: {message}")
     if (leaf.get("failure") != "testCodeFailure" or leaf.get("code") != "ERR_ASSERTION"
             or message.split("\n", 1)[0].split(": ", 1)[0] != expected):
         raise Inconclusive(f"unexpected failure: {leaf.get('failure')} {leaf.get('code')} {message}\n{leaf.get('stack')}")

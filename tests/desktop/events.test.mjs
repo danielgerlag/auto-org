@@ -1,5 +1,6 @@
 // An organization listens to another app's MCP server: what is new there becomes its own messages, with every AI app closed.
 import assert from 'node:assert/strict';
+import { expectDenial } from './safeguard-assertions.mjs';
 import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -232,7 +233,8 @@ describe('events in', () => {
     assert.match((await ai.call('show_org', { org_id: org })).text, /stopped itself after 5 messages in an hour; the user starts it again/);
 
     const refused = await on.http('POST', `/desktop/orgs/${org}/events/new_item/resume`, {});
-    assert.deepEqual([refused.status, refused.json?.code], [403, 'owner_required'], "starting again after that needs the owner");
+    expectDenial(refused.status, 403, "starting again after that needs the owner");
+    assert.equal(refused.json?.code, 'owner_required');
     log.onRequest = undefined;
     await openConnections();
     await user.page.getByText('Check that it isn’t answering itself').waitFor();
@@ -430,7 +432,7 @@ describe('events in', () => {
     write();
     await until('the item', () => noted().length === 1);
     // What an organization uses can't be changed under it, also when it is named by a secret.
-    assert.equal((await on.http('DELETE', '/desktop/tools/Program')).status, 409, "a program with a secret is the one that was connected");
+    expectDenial((await on.http('DELETE', '/desktop/tools/Program')).status, 409, "a program with a secret is the one that was connected");
   });
 
   test('E1-29 a secret that a service uses as a name isn’t kept with the shape of its answers', async () => {

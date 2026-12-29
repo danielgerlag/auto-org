@@ -79,12 +79,14 @@ test('source can’t pull in a file from this computer', async () => {
     [`import "${outside}" as peek\n${source}`, /without a base directory/]
   ]) {
     const checked = await ai.call('verify_org', { source: text }, { fails: null });
-    assert.ok(checked.isError, "source is self-contained");
+    assert.ok(checked.isError);
     const viaHost = await on.http('POST', '/v1/verify', { aorgSource: text });
     const deployed = await on.http('POST', '/v1/orgs/peek/deploy', { aorgSource: text });
-    assert.equal(deployed.status, 422, "source is self-contained");
+    assert.equal(deployed.status, 422);
     for (const answer of [checked.text, viaHost.text, deployed.text]) {
-      assert.match(answer, refusal, "source is self-contained");
+      // Only the sentinel from the outside fixture proves the parser read it.
+      if (/Unexpected top-level keyword 'PRIVATE'|PRIVATE-TOKEN-7/.test(answer)) assert.fail("source is self-contained");
+      assert.match(answer, refusal);
       assert.doesNotMatch(answer, /PRIVATE-TOKEN/);
     }
   }

@@ -1,5 +1,6 @@
 // What an independent review of the approval gate found, each as the steps that worked before it was fixed.
 import assert from 'node:assert/strict';
+import { expectDenial } from './safeguard-assertions.mjs';
 import { readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, afterEach, beforeEach, test } from 'node:test';
@@ -65,7 +66,7 @@ test('a model connection of another kind is still one a live organization uses',
   await user.page.getByLabel('GitHub token').fill(models.issue());
   await user.page.getByRole('button', { name: 'Connect Copilot', exact: true }).click();
   await user.page.getByText('GitHub Copilot is connected.').waitFor();
-  assert.equal((await connectModel(mine)).status, 403, "a connection of either kind counts as used");
+  expectDenial((await connectModel(mine)).status, 403, "a connection of either kind counts as used");
 });
 
 test('a tool the source calls read-only is not presented as harmless', async () => {

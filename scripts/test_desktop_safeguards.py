@@ -24,6 +24,7 @@ class SafeguardTests(unittest.TestCase):
         self.entry.write_text(f"""
             import {{ test, describe, before }} from 'node:test';
             import assert from 'node:assert/strict';
+            import {{ expectDenial, expectDraftRefusal }} from '{(self.reporter.parent / "safeguard-assertions.mjs").as_uri()}';
             describe('outer', () => describe('inner', () => {{
               {body}
               {siblings}
@@ -42,6 +43,31 @@ class SafeguardTests(unittest.TestCase):
         self.assertTrue(gate.detected(mutant, identity, self.name))
         with self.assertRaisesRegex(gate.Inconclusive, "control failed"):
             gate.find_control(gate.parse_results(mutant.stdout, mutant.returncode), self.entry.name, "P1-06")
+
+    def test_denial_requires_an_identified_outcome_even_with_a_matching_marker(self):
+        draft = 'the environment is not readable'
+        listed = 'only listed bindings are allowed'
+        def classify(statement, marker):
+            run = self.run_case(f"test('P1-06 fixture', () => {{ const tag = '{marker}'; {statement} }});")
+            return gate.detected(run, self.identity, marker)
+
+        for statement, marker in [
+            ("assert.equal(500, 403, tag)", self.name),
+            ("assert.deepEqual([503, 'unavailable'], [403, 'owner_required'], tag)", self.name),
+            ("expectDenial(500, 403, tag)", self.name),
+            ("expectDenial(404, 403, tag)", self.name),
+            ("assert.match('unexpected error', /refused/, tag)", draft),
+            ("expectDraftRefusal({isError:true, text:'offline'}, /refused/, tag)", draft),
+            ("expectDraftRefusal({isError:true, text:'wrong'}, /refused/, tag, 'next check')", listed),
+            ("expectDraftRefusal({isError:false}, /refused/, tag)", draft),
+        ]:
+            with self.subTest(statement=statement), self.assertRaises(gate.Inconclusive):
+                classify(statement, marker)
+
+        self.assertFalse(classify("expectDenial(403, 403, tag)", self.name))
+        self.assertTrue(classify("expectDenial(200, 403, tag)", self.name))
+        self.assertTrue(classify("expectDraftRefusal({data:{mode:'draft'}}, /refused/, tag)", draft))
+        self.assertTrue(classify("expectDraftRefusal({isError:true,text:'next check'}, /refused/, tag, 'next check')", listed))
 
     def test_real_timeout_is_inconclusive_even_if_the_output_contains_the_case_id(self):
         run = self.run_case("test('P1-06 fixture', {timeout: 50}, async () => await new Promise(r => setTimeout(r, 500)));")
