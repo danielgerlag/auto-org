@@ -177,3 +177,92 @@ def test_agent_tool_budget_is_checked_before_dispatch(tmp_path, bundles):
         assert calls == [1]
         assert engine.escalations == ["Ops:run:BudgetExceeded"]
         assert engine.budgets.get_snapshot("run").total_usd == 0.60
+
+
+def test_null_cursor_restores_no_tool_charges(tmp_path, bundles):
+    calls = []
+
+    def tool(op, ctx, args):
+        calls.append(args["index"])
+        return "ok"
+
+    with engine_for(tmp_path, bundles, tool) as engine:
+        engine.submit_external_with_handoff(OrgEnvelope("e", "run", "Client", "Desk", "Start", {"id": "A"}))
+
+        def null_cursor(entry):
+            entry.pending_batches[0]["delivered_through"] = None
+            return entry
+
+        engine.actor_store._mutate("Desk", "A", null_cursor)
+
+    with engine_for(tmp_path, bundles, tool) as restarted:
+        assert restarted.budgets.get_snapshot("run").total_usd == 0
+        restarted.recover_pending_outboxes()
+        assert calls == [1]
+        assert restarted.budgets.get_snapshot("run").total_usd == 0.60
+
+
+@pytest.fixture(scope="module")
+def mixed_effects(tmp_path_factory):
+    root = Path(__file__).resolve().parents[3]
+    folder = tmp_path_factory.mktemp("budget-prefix")
+    source, output = folder / "mixed.aorg", folder / "mixed.orgir.json"
+    source.write_text("""
+org MixedBudget version "1.0.0"
+msg Ask(id: Id)
+msg Send(id: Id)
+msg Forwarded(id: Id)
+msg Once(id: Id)
+role Ops sla 1h timeout expire
+task Approve() { prompt "Proceed?" response { approved: Bool } authorizes when approved }
+budget Cap { max_usd_per_correlation: 1.00 on_exceeded: halt }
+irreversible tool Job { run(index: Int) -> Str cost_usd: 0.60 }
+readonly tool Lookup { read(index: Int) -> Str cost_usd: 0.60 }
+actor Desk[id: Id] {
+  state { started = false }
+  on a: Ask from Client {
+    started = true
+    call Job.run(1)
+    assign Approve() -> {Ops} on_hash id
+    call Job.run(2)
+  }
+  on r: Approve from Ops { require r.approved started = true }
+  on s: Send from Client {
+    started = true
+    call Job.run(1)
+    emit Forwarded(id) -> Receiver
+  }
+  on o: Once from Client { started = true call Job.run(3) }
+}
+actor Receiver[id: Id] {
+  state { received = false }
+  on f: Forwarded from Desk { call Lookup.read(2) received = true }
+}
+""")
+    subprocess.run(["dotnet", "run", "--no-build", "--project", str(root / "src/core/AutoOrg.Cli"),
+                    "--", "build", str(source), "-o", str(output)], check=True, timeout=90)
+    return {"halt": json.loads(output.read_bytes())}
+
+
+@pytest.mark.parametrize("message,pending_kind", [("Ask", "assign_role_task"), ("Send", "emit")])
+def test_restart_remembers_paid_prefix_before_pending_approval_or_failed_emit(
+        tmp_path, mixed_effects, message, pending_kind):
+    calls = []
+
+    def tool(op, ctx, args):
+        calls.append(args["index"])
+        return "ok"
+
+    with engine_for(tmp_path, mixed_effects, tool) as engine:
+        with pytest.raises(ToolBudgetExceededError):
+            submit(engine, message)
+        batch, = engine.actor_store.load_one("Desk", "A").pending_batches
+        assert batch["dead"] and batch["attempts"] == 1
+        assert batch.get("delivered_through", 0) == 1
+        assert batch["effects"][1]["kind"] == pending_kind
+        assert engine.actor_store.load_one("Receiver", "A") is None
+    with engine_for(tmp_path, mixed_effects, tool) as restarted:
+        assert restarted.budgets.get_snapshot("run").total_usd == 0.60
+        with pytest.raises(ToolBudgetExceededError):
+            submit(restarted, "Once", "B")
+    assert calls == [1]

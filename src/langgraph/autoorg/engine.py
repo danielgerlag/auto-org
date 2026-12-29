@@ -354,7 +354,8 @@ class AutoOrgLangGraphEngine:
                 coerce_state_fields(self.kernel.actors[entry.actor_name], entry.state.fields)
                 self.actor_states[entry.actor_name][entry.key] = entry.state
             for batch in entry.pending_batches:
-                for effect in batch["effects"][:batch.get("delivered_through", 0)]:
+                cursor = int(batch.get("delivered_through") or 0)
+                for effect in batch["effects"][:cursor]:
                     if effect["kind"] == "invoke_tool":
                         self.budgets.restore_tool_charge(batch["correlation_id"], effect["tool_name"], effect["idempotency_key"])
         # Outer-graph threads that parked on an approval gate, per correlation (also discoverable via checkpoint metadata).
@@ -890,6 +891,30 @@ class AutoOrgLangGraphEngine:
             self._report_tool_budget_exceeded(exc)
             raise
 
+    def _checkpoint_budget_prefix(
+        self, source: dict[str, Any], failed_index: int, pending_role_tasks: list[dict[str, Any]],
+    ) -> None:
+        """Retain confirmed progress without skipping an unanswered approval on requeue."""
+        initial = int(source.get("delivered_through") or 0)
+        if failed_index <= initial:
+            return
+        actor, key, batch_id = source["actor"], source["key"], source["batch_id"]
+        pending_ids = {
+            task["task_id"] for task in pending_role_tasks
+            if (task["actor"], task["key"], task.get("batch_id")) == (actor, key, batch_id)
+        }
+        if pending_ids:
+            current = self.actor_store.load_one(actor, key)
+            batch = next((b for b in current.pending_batches if b["batch_id"] == batch_id), None) if current else None
+            if batch is None:
+                return
+            for index, effect in enumerate(batch["effects"][:failed_index]):
+                if effect["effect_id"] in pending_ids:
+                    failed_index = index
+                    break
+        if failed_index > initial:
+            self.actor_store.try_checkpoint_batch(actor, key, batch_id, self.outbox_lease_owner, failed_index)
+
     def _flush_batch(
         self,
         target: str,
@@ -1029,9 +1054,7 @@ class AutoOrgLangGraphEngine:
             except ToolBudgetExceededError as exc:
                 if source is not None:
                     # Permanently park the denied effect and suffix, including on deferred/reaper delivery.
-                    # Never checkpoint past a role task that still needs to be handed off.
-                    if idx > initial_cursor and not pending_role_tasks:
-                        self.actor_store.try_checkpoint_batch(target, ekey, batch["batch_id"], self.outbox_lease_owner, idx)
+                    self._checkpoint_budget_prefix(source, idx, pending_role_tasks)
                     self._record_batch_failure(target, ekey, batch["batch_id"], corr_id, str(exc), permanent=True)
                     setattr(exc, "_aorg_batch_failure_recorded", True)
                 raise
@@ -1416,11 +1439,14 @@ class AutoOrgLangGraphEngine:
     def _build_outer_langgraph(self):
         def dispatch_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
             active_batch: list[tuple[dict[str, Any], str] | None] = [None]
+            pending_role_tasks = list(state.get("pending_role_tasks") or [])
             try:
-                return _dispatch_node_inner(state, config, active_batch)
+                return _dispatch_node_inner(state, config, active_batch, pending_role_tasks)
             except Exception as exc:
                 if active_batch[0] is not None and not getattr(exc, "_aorg_batch_failure_recorded", False):
                     src, c_id = active_batch[0]
+                    if isinstance(exc, ToolBudgetExceededError):
+                        self._checkpoint_budget_prefix(src, int(src.get("__effect_index") or 0), pending_role_tasks)
                     self._record_batch_failure(
                         src["actor"], src["key"], src["batch_id"], c_id,
                         str(exc), permanent=isinstance(exc, (UnknownEmitTargetError, ToolBudgetExceededError)),
@@ -1430,11 +1456,11 @@ class AutoOrgLangGraphEngine:
 
         def _dispatch_node_inner(
             state: dict[str, Any], config: RunnableConfig, active_batch: list[tuple[dict[str, Any], str] | None],
+            pending_role_tasks: list[dict[str, Any]],
         ) -> dict[str, Any]:
             thread_id = config["configurable"]["thread_id"]
             corr_id = state["correlation_id"]
             queue = list(state["queue"])
-            pending_role_tasks = list(state.get("pending_role_tasks") or [])
             with self._handoffs_guard:
                 hctx = self._handoffs.get(thread_id)
             cascade_max_depth = 0
@@ -1541,7 +1567,7 @@ class AutoOrgLangGraphEngine:
                     target = raw["target"]
                     is_root = hctx is not None and source is None and raw.get("envelope_id") == hctx.root_envelope_id
                     if source is not None:
-                        active_batch[0] = (source, corr_id)
+                        active_batch[0] = ({**source, "__effect_index": raw.get("__effect_index")}, corr_id)
                     hop_depth = int(raw.get("__depth") or 1)
                     if hop_depth > cascade_max_depth:
                         cascade_max_depth = hop_depth
