@@ -521,6 +521,8 @@ public sealed class KubernetesAgentSandboxProvider : IAgentSandboxProvider
 
         SandboxException BuildTimeoutException()
         {
+            // The linked token also fires if the caller cancels as a poll completes.
+            ct.ThrowIfCancellationRequested();
             var detail = string.IsNullOrWhiteSpace(lastDetail) ? "Ready condition not reached" : lastDetail;
             return new SandboxException(SandboxErrorCode.ProviderError,
                 $"Timed out waiting for SandboxClaim '{claimName}' in namespace '{ns}' to become Ready after {clamped}s ({detail}).");
