@@ -6,6 +6,7 @@ Runs against a scratch copy of the source tree, so a crash can't leave a safegua
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -42,7 +43,7 @@ SAFEGUARDS = [
     ("a reset discards what was waiting", DESKTOP + "OwnerReset.cs",
      "foreach (var task in await tasks.ListAsync(scope, default).ConfigureAwait(false)) await tasks.TryRemoveAsync(scope, task.TaskId, default).ConfigureAwait(false);", "", "P1-12"),
     ("host names are checked", DESKTOP + "OwnerGate.cs",
-     'ctx.Request.Host is not { Host: "localhost" or "127.0.0.1" } host || host.Port != _profile.Port', "false", "other sites"),
+     'ctx.Request.Host is not { Host: "localhost" or "127.0.0.1" } host || host.Port != _profile.Port', "false", "other sites and hosts"),
     ("whoever answers proves to be the host", DESKTOP + "DesktopHost.cs",
      ", ConnectCallback = HostIdentity.ConnectAsync", "", "whoever has the port"),
     ("a proof is good for one port", DESKTOP + "HostIdentity.cs",
@@ -136,9 +137,9 @@ SAFEGUARDS = [
     ("a decision has one name on every replica", "src/maf/AutoOrg.Server/ControlPlaneHostBuilder.cs",
      "hosted?.DecisionKey ?? DeferredRoleTaskInbox.IdKeyFrom(srvCfg)", "DeferredRoleTaskInbox.IdKeyFrom(srvCfg)", "a decision that was answered"),
     ("each person has a share", HOSTED + "TurnShare.cs",
-     "private readonly SemaphoreSlim _free = new(places, places);", "private readonly SemaphoreSlim _free = new(1000, 1000);", "one person’s slow"),
+     "private readonly SemaphoreSlim _free = new(places, places);", "private readonly SemaphoreSlim _free = new(1000, 1000);", "one person’s slow work"),
     ("replies are limited", DESKTOP + "OutboundHttp.cs",
-     "return (_read += read) <= Limited.MaxBytes", "return (_read += read) >= 0", "a service that never stops"),
+     "return (_read += read) <= Limited.MaxBytes", "return (_read += read) >= 0", "a service that never stops sending doesn’t"),
     ("one event can't fill a shared server's memory", DESKTOP + "OutboundHttp.cs",
      "return Math.Max(longest, _read) > Limited.MaxEventBytes", "return Math.Max(longest, _read) < 0", "E2-26"),
     ("what arrives live follows the live rules", "src/maf/AutoOrg.Server/Moving/OrgParcel.cs",
@@ -187,7 +188,7 @@ SAFEGUARDS = [
     ("replicas don't ask again before it is time", EVENTS + "EventListener.Told.cs",
      "if (!held.IsDue(now, signedIn))", "if (false)", "E1-30"),
     ("a shape has no values", EVENTS + "EventMapper.cs",
-     'JsonValueKind.String => "text"', "JsonValueKind.String => value.GetValue<string>()", "E1-22"),
+     'JsonValueKind.String => "text"', "JsonValueKind.String => value.GetValue<string>()", "E1-22 the AI app learns"),
     ("an app is told that it missed something", "src/core/AutoOrg.Runtime/InboxStores.cs",
      "more, from < purged)", "more, false)", "E3-04"),
     ("a place belongs to one run of an organization", EVENTS + "OutputFeed.cs",
@@ -215,14 +216,171 @@ SAFEGUARDS = [
 ]
 
 
+
+# Use the safeguard name as an assertion message unless the case already names the invariant.
+ASSERTIONS = {"a repeated check has the same key": "listener replay must reuse the original inbox identities"}
+
+
+class Inconclusive(ValueError):
+    """The process did not prove whether this mutation was detected."""
+
+
+def parse_results(output: str, exit_code: int) -> list[dict]:
+    """Read the Node 24 reporter stream. IDs are local to one entry file, including imported cases."""
+    if exit_code not in (0, 1):
+        raise Inconclusive(f"Node exited with status {exit_code}")
+    try:
+        events = [json.loads(line) for line in output.splitlines()]
+        if not events or events[-1]["type"] != "test:summary":
+            raise Inconclusive("missing final Node summary")
+        summary = events.pop()
+        counts = summary["counts"]
+        if counts["cancelled"]:
+            raise Inconclusive("Node cancelled or timed out a test")
+        if not counts["tests"]:
+            raise Inconclusive("no matching tests")
+        by_id = {}
+        for event in events:
+            if (event["type"] not in ("test:pass", "test:fail") or event["kind"] not in ("test", "suite")
+                    or not event["name"] or not event["file"] or not event["entry"]):
+                raise Inconclusive("unexpected Node result")
+            key = (event["entry"], event["testId"])
+            if key in by_id:
+                raise Inconclusive(f"duplicate test ID {key}")
+            by_id[key] = event
+
+        leaves = []
+        failed_suites = set()
+        expected_failed_suites = set()
+        for key, event in by_id.items():
+            failed = event["type"] == "test:fail"
+            if event["kind"] == "suite":
+                if failed:
+                    if event.get("failure") != "subtestsFailed":
+                        raise Inconclusive(f"suite setup/teardown failed: {event.get('message')}")
+                    failed_suites.add(key)
+                continue
+            leaf = event.copy()
+            names = [event["name"]]
+            ancestor = event
+            while ancestor["nesting"] > 0:
+                parent_key = (event["entry"], ancestor["parentId"])
+                parent = by_id[parent_key]
+                if parent["kind"] != "suite" or parent["nesting"] != ancestor["nesting"] - 1:
+                    raise Inconclusive("invalid suite nesting")
+                if failed:
+                    expected_failed_suites.add(parent_key)
+                names.append(parent["name"])
+                ancestor = parent
+            leaf["identity"] = (event["entry"], event["file"], *reversed(names))
+            leaves.append(leaf)
+        if expected_failed_suites != failed_suites:
+            raise Inconclusive("unexpected suite failure or missing parent result")
+        actual = {
+            "tests": len(leaves), "suites": len(events) - len(leaves),
+            "failed": sum(e["type"] == "test:fail" for e in leaves),
+            "skipped": sum(e["skip"] for e in leaves), "todo": sum(e["todo"] for e in leaves),
+        }
+        actual["passed"] = len(leaves) - actual["failed"] - actual["skipped"] - actual["todo"]
+        if (any(counts[k] != n for k, n in actual.items()) or summary["success"] is not (exit_code == 0)
+                or bool(actual["failed"]) != bool(exit_code)):
+            raise Inconclusive("Node results disagree with summary or exit status")
+        return leaves
+    except (KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise Inconclusive(f"malformed Node results: {exc}") from exc
+
+
+def find_control(leaves: list[dict], entry: str, pattern: str) -> tuple:
+    if any(e["type"] != "test:pass" for e in leaves):
+        raise Inconclusive("the unmodified control failed")
+    targets = [e for e in leaves if e["entry"] == entry and re.search(re.escape(pattern) + r"\b", e["name"])]
+    if len(targets) != 1:
+        raise Inconclusive(f"expected exactly one control for {pattern!r}, found {len(targets)}")
+    if targets[0]["skip"] or targets[0]["todo"]:
+        raise Inconclusive(f"skipped control for {pattern!r} (check Docker or AORG_TEST_POSTGRES)")
+    return targets[0]["identity"]
+
+
+def detected(run: subprocess.CompletedProcess, identity: tuple, safeguard: str) -> bool:
+    leaves = parse_results(run.stdout, run.returncode)
+    if len(leaves) != 1 or leaves[0]["identity"] != identity:
+        raise Inconclusive(f"expected only {identity!r}, got {[e['identity'] for e in leaves]}")
+    leaf = leaves[0]
+    if leaf["skip"] or leaf["todo"]:
+        raise Inconclusive("skipped target")
+    if leaf["type"] == "test:pass":
+        return False
+    # Only an assertion with the intended invariant as its message can kill a mutant.
+    # Timeouts, hook failures and unrelated assertions within the right test are inconclusive.
+    message = leaf.get("message", "")
+    expected = ASSERTIONS.get(safeguard, safeguard)
+    if (leaf.get("failure") != "testCodeFailure" or leaf.get("code") != "ERR_ASSERTION"
+            or message.split("\n", 1)[0].split(": ", 1)[0] != expected):
+        raise Inconclusive(f"unexpected failure: {leaf.get('failure')} {leaf.get('code')} {message}\n{leaf.get('stack')}")
+    return True
+
+
+def run_node(entry: str, pattern: str, exe: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["node", "--test", "--test-force-exit", "--test-timeout=90000",
+         "--test-reporter=./safeguard-reporter.mjs", f"--test-name-pattern={pattern}", entry],
+        cwd=ROOT / "tests/desktop", env={**os.environ, "AORG_SERVER": str(exe)}, capture_output=True, text=True)
+
+
+def build(project: Path, *, restore: bool) -> None:
+    cmd = ["dotnet", "build", str(project), "-v", "q", "--nologo"]
+    if not restore:
+        cmd.append("--no-restore")
+    run = subprocess.run(cmd, capture_output=True, text=True)
+    if run.returncode:
+        raise Inconclusive(f"build failed ({run.returncode})\n{run.stdout[-2000:]}{run.stderr[-500:]}")
+
+
+def check(safeguard: tuple, tree: Path, identity: tuple, *, restore: bool) -> bool:
+    name, file, original, broken, _, *more = safeguard
+    path = tree / file
+    source = path.read_text(encoding="utf-8")
+    changed = source
+    for old, new in [(original, broken), *more]:
+        if changed.count(old) != 1 or old == new:
+            raise Inconclusive(f"stale mutation in {file}")
+        changed = changed.replace(old, new)
+    project = tree / "src/maf/AutoOrg.Server"
+    exe = project / "bin/Debug/net10.0" / ("aorg-server.exe" if os.name == "nt" else "aorg-server")
+    try:
+        path.write_text(changed, encoding="utf-8")
+        build(project, restore=restore)
+        run = run_node(identity[0], "^" + re.escape(identity[-1]) + "$", exe)
+        try:
+            return detected(run, identity, name)
+        except Inconclusive as exc:
+            raise Inconclusive(f"{exc} (exit {run.returncode})\n{run.stderr[-1000:]}") from exc
+    finally:
+        path.write_text(source, encoding="utf-8")
+
+
+def test_files(selected: list[tuple]) -> dict[str, str]:
+    desktop = ROOT / "tests/desktop"
+    texts = {p.name: p.read_text(encoding="utf-8") for p in desktop.glob("*.test.mjs")}
+    texts["phase1.test.mjs"] += (desktop / "phase1.cases.mjs").read_text(encoding="utf-8")
+    cases = {}
+    for _, _, _, _, test, *_ in selected:
+        matches = [entry for entry, text in texts.items() if test in text]
+        if len(matches) != 1:
+            raise Inconclusive(f"expected one test file for {test!r}: {matches}")
+        cases[test] = matches[0]
+    return cases
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--only", help="run safeguards whose name contains this text")
+    parser.add_argument("--control", type=Path, help="Node reporter output from the unmodified suite in this CI job")
     args = parser.parse_args()
-    survivors = []
-    # The hosted server repeats the phase 1 cases; for these, the desktop host is enough.
-    texts = {p.name: p.read_text(encoding="utf-8") for p in sorted((ROOT / "tests/desktop").glob("*.test.mjs"))}
-    texts["phase1.test.mjs"] += (ROOT / "tests/desktop/phase1.cases.mjs").read_text(encoding="utf-8")
+    selected = [s for s in SAFEGUARDS if not args.only or args.only in s[0]]
+    if not selected:
+        parser.error("no safeguards selected")
+    caught = survived = inconclusive = 0
     with tempfile.TemporaryDirectory(prefix="aorg-safeguards-") as scratch:
         tree = Path(scratch).resolve() / "repo"  # macOS temp paths are symlinks, which breaks NuGet restore
         tracked = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "src/core", "src/maf", "src/mission-control",
@@ -234,43 +392,36 @@ def main() -> int:
                 shutil.copy2(ROOT / name, tree / name)
         project = tree / "src/maf/AutoOrg.Server"
         exe = project / "bin/Debug/net10.0" / ("aorg-server.exe" if os.name == "nt" else "aorg-server")
-        for safeguard, file, original, broken, test, *more in SAFEGUARDS:
-            if args.only and args.only not in safeguard:
-                continue
-            path = tree / file
-            source = path.read_text(encoding="utf-8")
-            edits = [(original, broken), *more]
-            if any(source.count(old) != 1 for old, _ in edits):
-                print(f"STALE     {safeguard}: update this script, the code it breaks has changed")
-                survivors.append(safeguard)
-                continue
-            changed = source
-            for old, new in edits:
-                changed = changed.replace(old, new)
-            path.write_text(changed, encoding="utf-8")
-            try:
-                build = subprocess.run(["dotnet", "build", str(project), "-v", "q", "--nologo"], capture_output=True, text=True)
-                if build.returncode:
-                    print(f"NO BUILD  {safeguard}\n{build.stdout[:400]}")
-                    survivors.append(safeguard)
-                    continue
-                run = subprocess.run(["node", "--test", "--test-force-exit", "--test-timeout=90000", f"--test-name-pattern={test}\\b", *(name for name, text in texts.items() if test in text)],
-                                     cwd=ROOT / "tests/desktop", env={**os.environ, "AORG_SERVER": str(exe)}, capture_output=True, text=True)
-                if not re.search(r"^\S+ tests [1-9]", run.stdout, re.M):
-                    print(f"NO TEST   {safeguard}: nothing is named {test!r}")
-                    survivors.append(safeguard)
-                    continue
-                if re.search(r"^\S+ skipped [1-9]", run.stdout, re.M) and not re.search(r"^\S+ fail [1-9]", run.stdout, re.M):
-                    print(f"SKIPPED   {safeguard}: {test!r} needs Docker or AORG_TEST_POSTGRES")
-                    survivors.append(safeguard)
-                    continue
-                caught = run.returncode != 0 and "✖" in run.stdout
-                print(f"{'caught' if caught else 'SURVIVED':<9} {safeguard} ({test})", flush=True)
-                if not caught:
-                    survivors.append(safeguard)
-            finally:
-                path.write_text(source, encoding="utf-8")
-    return 1 if survivors else 0
+        try:
+            cases = test_files(selected)
+            if args.control:
+                controls = parse_results(args.control.read_text(encoding="utf-8"), 0)
+            else:
+                build(project, restore=True)
+                controls = []
+                for entry in sorted(set(cases.values())):
+                    pattern = "|".join(re.escape(t) + r"\b" for t, file in cases.items() if file == entry)
+                    run = run_node(entry, pattern, exe)
+                    if run.returncode:
+                        raise Inconclusive(f"control failed ({entry}, exit {run.returncode})\n{run.stdout[:1500]}{run.stderr[-500:]}")
+                    controls.extend(parse_results(run.stdout, run.returncode))
+            identities = {t: find_control(controls, entry, t) for t, entry in cases.items()}
+        except (Inconclusive, OSError) as exc:
+            print(f"INCONCLUSIVE control: {exc}")
+            inconclusive = len(selected)
+        else:
+            for i, safeguard in enumerate(selected):
+                name, _, _, _, test, *_ = safeguard
+                try:
+                    killed = check(safeguard, tree, identities[test], restore=i == 0 and bool(args.control))
+                    caught += killed
+                    survived += not killed
+                    print(f"{'detected' if killed else 'SURVIVED'} {name} ({test})", flush=True)
+                except (Inconclusive, OSError) as exc:
+                    inconclusive += 1
+                    print(f"INCONCLUSIVE {name} ({test}): {exc}", flush=True)
+    print(f"evaluated={len(selected)} detected={caught} surviving={survived} inconclusive={inconclusive}")
+    return 0 if caught == len(selected) else 1
 
 
 if __name__ == "__main__":

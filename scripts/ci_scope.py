@@ -87,7 +87,7 @@ RULES = (
     (("tests/desktop/harness.mjs", "tests/desktop/wasm.test.mjs"), {"desktop", "windows_arm"}),
     (("tests/desktop/*", "tools/map-app/*", "templates/*", "packaging/agents/*", "assets/icons/*",
       ".claude-plugin/*", ".agents/plugins/*", "scripts/*verify_templates.py",
-      "scripts/*build_agent_packages.py", "scripts/check_desktop_safeguards.py",
+      "scripts/*build_agent_packages.py", "scripts/*desktop_safeguards.py",
       "scripts/test_server_dockerfiles.py", ".dockerignore"), {"desktop"}),
     (("scripts/*check_spec_and_skill_drift.py", "libs/*", "skills/*", "evals/skills/*"), {"snippets"}),
     (("scripts/*build_verification_playground.py",), {"dotnet_examples"}),

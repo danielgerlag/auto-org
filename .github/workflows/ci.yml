@@ -512,10 +512,18 @@ jobs:
           npm run check
           npm test
       - name: Build, run and approve organizations as an AI app and its user
-        run: cd tests/desktop && npm test
+        run: |
+          cd tests/desktop
+          if [ "$RUNNER_OS" = Linux ]; then
+            # Keep the usual console report and record the same passing run as the mutation controls.
+            export NODE_OPTIONS="--test-reporter=spec --test-reporter-destination=stdout --test-reporter=$PWD/safeguard-reporter.mjs --test-reporter-destination=$RUNNER_TEMP/desktop-controls.jsonl"
+          fi
+          npm test
       - name: Prove the acceptance tests notice a missing safeguard
         if: runner.os == 'Linux'
-        run: python scripts/check_desktop_safeguards.py
+        run: |
+          python -m unittest discover -s scripts -p 'test_desktop_safeguards.py'
+          python scripts/check_desktop_safeguards.py --control "$RUNNER_TEMP/desktop-controls.jsonl"
       - name: Verify and run the starter templates
         run: |
           EXE=""; if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
