@@ -768,7 +768,8 @@ def test_cosmos_batch_claims_are_persisted_and_shared_across_replicas():
 
     two.acknowledge("Worker", "key", bid, owner="b")  # a deliverer that lost the lease keeps the holder's claim
     assert not two.try_claim_batch("Worker", "key", bid, "b", 60)
-    one.acknowledge("Worker", "key", bid)
+    assert [b["batch_id"] for b in one.load_one("Worker", "key").pending_batches] == [bid]
+    one.acknowledge("Worker", "key", bid, owner="a")
     assert [d for d in container.docs.values() if "claimedBy" in d] == []
     assert one.load_one("Worker", "key").pending_batches == []
 

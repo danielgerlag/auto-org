@@ -65,7 +65,7 @@ container = "autoorg-files"
 
 ## 1. Deterministic actor state and two-phase outbox (`[actors]`)
 
-Every deterministic actor runs inside the pure Sans-I/O kernel (`OrgStepKernel` in .NET, `PythonOrgStepKernel` in Python). Every turn executes in two phases so an actor never fires an irreversible side effect without first recording state:
+Every stateful actor runs inside the pure Sans-I/O kernel (`OrgStepKernel` in .NET, `PythonOrgStepKernel` in Python). Every turn executes in two phases so an actor never fires an irreversible side effect without first recording state:
 
 1. **Phase 1 (Pre-commit).** Evaluate `require` guards, `stash_until`, System-1 `judge` calls, `readonly` tools, and `extern` helpers against a cloned draft state. If a guard fails or an exception occurs, the draft is discarded with zero side effects.
 2. **Phase 2A (Durable commit).** Persist the committed actor fields, the envelope's `envelope_id` (for idempotent deduplication), any `stashed` envelopes, and the **pending post-commit outbox** (`InvokeIrreversibleToolOutbox`, `EmitMessageOutbox`, `RequestApprovalOutbox`, `AppendMemoryOutbox`) **before** executing side effects.
@@ -82,6 +82,18 @@ Actor files and database payloads use the same versioned schema in both runtimes
 For [committed effect contracts](/verification/model-checking#committed-effect-contracts), preserve `state.effect_ledger` (an optional array of strings) in the same atomic write as state and outbox. Missing means empty; never clear this history when acknowledging a delivery. Use one serialized writer per actor key. The embedded Python test graph requires that key as its `thread_id` and serial invocations on the same checkpoint history. Use `AutoOrgLangGraphEngine` with a durable actor store for production.
 
 **Canonical actor instance keys.** Both runtimes format key values with one shared canonical key function (`OrgStepKernel.ResolveEntityKey` / `IngressLane.CanonicalKey` in .NET, `actor_instance_key` / `canonical_key` in Python; golden vectors in `tests/fixtures/ingress/lane-vectors.json`) across actor state stores, advisory locks, Orleans grain IDs, rendezvous routing, and ingress lanes: booleans serialize as `true`/`false` and floats use invariant .NET round-trip (`"R"`) form (`1.0` -> `1`, `1e20` -> `1E+20`). If an existing database holds pre-unification rows keyed by `True`/`False` or non-canonical float strings (for example `1.0`), update both `actor_key` and the embedded `payload_json.key` in `autoorg_actors` as well as `actor_key` in `autoorg_outbox_claims` and `autoorg_reminders` before upgrading; for `json_dir`, update the embedded `key` inside actor and reminder JSON files and regenerate their hash-qualified filenames using the store's path naming.
+
+### Tool delivery order
+
+In standalone MAF and LangGraph, each **stateful actor instance** delivers batches containing irreversible tool calls in commit order. The same rule applies during startup recovery, background retries and lease takeover. A worker claims a batch and checks the current persisted queue, since a scan may have omitted a leased or dead predecessor. Another turn can commit while the tool is running. Batches with no irreversible calls, including independent callbacks, do not wait behind a slow tool.
+
+- A keyed actor orders calls separately for each key. A singleton orders all its calls under its own `__singleton__` key. Other actors and keys can proceed.
+- A dead tool batch holds its position. Requeue it to retry with the original operation IDs or explicitly discard it to permit later writes. Discard cannot undo a call already applied. An inbox skip alone leaves the committed batch intact. With automatic recovery disabled, run outbox recovery after operator intervention.
+- Stateless workers can run in parallel even with `lane_release = "completed"`. They use transient batches. After a crash, a durable input may be retried from the beginning. Use a stateful actor and a persistent store for restartable tool delivery.
+
+A Python store implementing `acknowledge(..., owner=...)` must return `True` only when it removes the pending batch under the owner's live lease. If ownership changes, return `False` and keep the successor's claim intact. LangGraph reports incomplete output when this check fails. During recovery, failed approval handlers count toward the retry limit while the worker still owns the batch.
+
+A tool acknowledgement must mean that the destination applied the write or durably sequenced it. A service that queues requests for asynchronous processing can still reorder them. Use idempotency keys for ambiguous responses and versions for replaceable values. During a rolling upgrade, drain old workers before relying on this guarantee. Orleans uses its own grain queue and terminal dead-letter policy.
 
 ### Standalone MAF (`.NET 10`)
 

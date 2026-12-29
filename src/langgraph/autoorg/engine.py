@@ -757,7 +757,7 @@ class AutoOrgLangGraphEngine:
         self, actor_name: str, key: str, batch_id: str, corr_id: str, error: str, permanent: bool = False,
     ) -> dict[str, Any] | None:
         updated = self.actor_store.record_batch_failure(
-            actor_name, key, batch_id, error, self.outbox_max_attempts, permanent=permanent,
+            actor_name, key, batch_id, error, self.outbox_max_attempts, permanent=permanent, owner=self.outbox_lease_owner,
         )
         if updated is not None and updated.get("dead"):
             self._record_flight(corr_id, f"{actor_name}[{key}]", "OUTBOX_BATCH_DEAD",
@@ -821,59 +821,53 @@ class AutoOrgLangGraphEngine:
             for batch in entry.pending_batches:
                 if batch.get("dead"):
                     continue
-                corr_id = batch["correlation_id"]
                 try:
-                    parked = self._parked_gate_for_batch(corr_id, batch["batch_id"])
-                    if parked is not None:
-                        if not self._resume_parked_batch(entry.actor_name, entry.key, batch, *parked):
-                            continue
-                    else:
-                        thread_id = self._select_thread(corr_id, f"batch:{batch['batch_id']}")
-                        if not self._try_lease_batch(entry.actor_name, entry.key, batch, thread_id):
-                            continue
-                        queue: list[dict[str, Any]] = []
-                        approvals: list[dict[str, Any]] = []
-                        try:
-                            self._flush_batch(entry.actor_name, entry.key, batch, queue, approvals)
-                        except BaseException:
-                            self._release_thread_leases(thread_id)
-                            raise
-                        self._invoke_outer(corr_id, thread_id, {
-                            "correlation_id": corr_id,
-                            "queue": queue,
-                            "pending_role_tasks": approvals,
-                            "receiver_commit_only": False,
-                        })
+                    if not self._recover_batch(entry.actor_name, entry.key, batch):
+                        continue
                     current = self.actor_store.load_one(entry.actor_name, entry.key)
                     if current is not None and not any(b["batch_id"] == batch["batch_id"] for b in current.pending_batches):
                         delivery_metrics().add_outbox_recovered(self.org_name, reason)
                         recovered += len(batch["effects"]) + len(batch["replay_envelopes"])
-                except Exception as exc:
-                    if not getattr(exc, "_aorg_batch_failure_recorded", False):
-                        self._record_batch_failure(
-                            entry.actor_name, entry.key, batch["batch_id"], corr_id, str(exc),
-                            permanent=isinstance(exc, UnknownEmitTargetError),
-                        )
+                except Exception:
                     if not catch_per_batch:
                         raise
         return recovered
 
-    def _resume_parked_batch(self, actor_name: str, key: str, batch: dict[str, Any], thread_id: str, snap: Any) -> bool:
-        """Takes over a gate parked with this batch whose deliverer is gone (its lease expired or was never
-        re-established after a restart): re-leases the batch to the parked thread, re-surfaces the gate, and
-        resumes it through `role_task_handler` when one is configured. Gates a live deliverer owns are left alone."""
-        corr_id = batch["correlation_id"]
+    def _recover_batch(self, actor_name: str, key: str, batch: dict[str, Any]) -> bool:
+        """Use the same lease and failure boundary for new deliveries and parked approvals."""
+        corr_id, batch_id = batch["correlation_id"], batch["batch_id"]
+        parked = self._parked_gate_for_batch(corr_id, batch_id)
+        thread_id = parked[0] if parked else self._select_thread(corr_id, f"batch:{batch_id}")
         if not self._try_lease_batch(actor_name, key, batch, thread_id):
             return False
-        self._track_gate(corr_id, thread_id, True)
-        if self.role_task_handler is None:
-            return True
         try:
-            decision = self.role_task_handler(snap.interrupts[0].value)
-        except BaseException:
-            self._release_thread_leases(thread_id)
+            graph_input: Any
+            if parked is not None:
+                self._track_gate(corr_id, thread_id, True)
+                if self.role_task_handler is None:
+                    return True
+                graph_input = Command(resume=self.role_task_handler(parked[1].interrupts[0].value))
+            else:
+                queue: list[dict[str, Any]] = []
+                approvals: list[dict[str, Any]] = []
+                self._flush_batch(actor_name, key, batch, queue, approvals)
+                graph_input = {
+                    "correlation_id": corr_id,
+                    "queue": queue,
+                    "pending_role_tasks": approvals,
+                    "receiver_commit_only": False,
+                }
+            self._invoke_outer(corr_id, thread_id, graph_input, release_on_error=False)
+        except BaseException as exc:
+            try:
+                if isinstance(exc, Exception) and not getattr(exc, "_aorg_batch_failure_recorded", False):
+                    self._record_batch_failure(
+                        actor_name, key, batch_id, corr_id, str(exc),
+                        permanent=isinstance(exc, UnknownEmitTargetError),
+                    )
+            finally:
+                self._release_thread_leases(thread_id)
             raise
-        self._invoke_outer(corr_id, thread_id, Command(resume=decision))
         return True
 
     def _flush_batch(
@@ -1095,7 +1089,25 @@ class AutoOrgLangGraphEngine:
     def _batch_local_id(actor_name: str, key: str, batch_id: str) -> str:
         return f"{actor_name}\n{key}\n{batch_id}"
 
-    def _try_lease_batch(self, actor_name: str, key: str, batch: dict[str, Any], thread_id: str) -> bool:
+    @staticmethod
+    def _earlier_tool_batch(pending: list[dict[str, Any]], candidate: dict[str, Any]) -> dict[str, Any] | None:
+        """The persisted list is append-only at commit. A filtered reaper snapshot can omit the real head."""
+        def has_tool(batch: dict[str, Any]) -> bool:
+            return any(effect["kind"] == "invoke_tool" for effect in batch["effects"])
+
+        if has_tool(candidate):
+            for earlier in pending:
+                if earlier["batch_id"] == candidate["batch_id"]:
+                    break
+                # A dead batch retains its position until an operator discards it or requeues it.
+                if has_tool(earlier):
+                    return earlier
+        return None
+
+    def _try_lease_batch(
+        self, actor_name: str, key: str, batch: dict[str, Any], thread_id: str,
+        *, defer_if_blocked: bool = False, inbox_root_id: str | None = None,
+    ) -> bool:
         """Takes exclusive delivery of a persisted batch: skips it when this engine is already flushing it
         or another deliverer holds a live lease, and re-reads the store after claiming so a batch
         acknowledged since it was loaded is never flushed again."""
@@ -1112,12 +1124,15 @@ class AutoOrgLangGraphEngine:
                 return False
             self._held_batch_leases[local_id] = lease
         claimed = False
+        earlier = None
         try:
             claimed = self.actor_store.try_claim_batch(actor_name, key, batch_id, self.outbox_lease_owner, self.outbox_lease_sec)
             if claimed:
                 current = self.actor_store.load_one(actor_name, key)
                 fresh = next((b for b in current.pending_batches if b["batch_id"] == batch_id and not b.get("dead")), None) if current is not None else None
                 if fresh is not None:
+                    earlier = self._earlier_tool_batch(current.pending_batches, fresh)
+                if fresh is not None and earlier is None:
                     if "delivered_through" in fresh:
                         batch["delivered_through"] = fresh["delivered_through"]
                     if "hop_count" in fresh:
@@ -1133,6 +1148,13 @@ class AutoOrgLangGraphEngine:
             raise
         with self._held_leases_guard:
             self._held_batch_leases.pop(local_id, None)
+        if earlier is not None and defer_if_blocked and not earlier.get("dead"):
+            # Release both claims before scheduling. Never wait under the turn lock or hold up callbacks.
+            corr = batch["correlation_id"]
+            self.internal_delivery.record_deferred()
+            self.internal_delivery.schedule_deferred_retry(
+                local_id, lambda: self._deliver_deferred_batch(actor_name, key, batch_id, corr, inbox_root_id)
+            )
         return False
 
     def _release_lease(self, lease: dict[str, Any]) -> None:
@@ -1151,13 +1173,15 @@ class AutoOrgLangGraphEngine:
         for lease in leases:
             self._release_lease(lease)
 
-    def _acknowledge_batch(self, actor_name: str, key: str, batch_id: str) -> None:
-        self.actor_store.acknowledge(actor_name, key, batch_id, owner=self.outbox_lease_owner)
+    def _acknowledge_batch(self, actor_name: str, key: str, batch_id: str) -> bool:
+        removed = self.actor_store.acknowledge(actor_name, key, batch_id, owner=self.outbox_lease_owner)
         with self._held_leases_guard:
             lease = self._held_batch_leases.pop(self._batch_local_id(actor_name, key, batch_id), None)
         if lease is not None and "acquired_at" in lease:
             delivery_metrics().record_lease_hold(time.monotonic() - lease["acquired_at"], self.org_name)
-        self.internal_delivery.mark_acknowledged(self._batch_local_id(actor_name, key, batch_id))
+        if removed:
+            self.internal_delivery.mark_acknowledged(self._batch_local_id(actor_name, key, batch_id))
+        return removed
 
     def _release_batch_lease(self, actor_name: str, key: str, batch_id: str) -> None:
         with self._held_leases_guard:
@@ -1176,23 +1200,15 @@ class AutoOrgLangGraphEngine:
             return
         # Always use a unique thread_id so concurrent retries for the same correlation never share lease cleanup.
         thread_id = f"{corr_id}#retry:{batch_id}:{uuid.uuid4().hex[:8]}"
-        if not self._try_lease_batch(actor_name, key, batch, thread_id):
-            return
-        queue: list[dict[str, Any]] = []
-        approvals: list[dict[str, Any]] = []
-        try:
-            self._flush_batch(actor_name, key, batch, queue, approvals, is_retry=True)
-        except BaseException:
-            self._release_thread_leases(thread_id)
-            raise
+        # Re-enter the ordinary dispatch node, including its ownership and failure accounting.
         graph_input = {
             "correlation_id": corr_id,
-            "queue": queue,
-            "pending_role_tasks": approvals,
+            "queue": [{"__deliver_batch": True, "__is_retry": True, "actor": actor_name, "key": key, "batch": batch}],
+            "pending_role_tasks": [],
             "receiver_commit_only": False,
         }
         if inbox_root_id is not None:
-            self._invoke_with_handoff(corr_id, thread_id, graph_input, _HandoffContext("", inbox_root_id=inbox_root_id))
+            self._invoke_with_handoff(corr_id, thread_id, graph_input, _HandoffContext("", await_cascade=False, inbox_root_id=inbox_root_id))
         else:
             self._invoke_outer(corr_id, thread_id, graph_input)
 
@@ -1309,7 +1325,9 @@ class AutoOrgLangGraphEngine:
             if not threads:
                 self._gate_threads.pop(correlation_id, None)
 
-    def _invoke_outer(self, correlation_id: str, thread_id: str, graph_input: Any) -> dict[str, Any]:
+    def _invoke_outer(
+        self, correlation_id: str, thread_id: str, graph_input: Any, *, release_on_error: bool = True,
+    ) -> dict[str, Any]:
         cfg = self._thread_config(thread_id, correlation_id)
         try:
             result = self._outer_graph.invoke(graph_input, config=cfg)
@@ -1319,7 +1337,9 @@ class AutoOrgLangGraphEngine:
                 decision = self.role_task_handler(intr.value if hasattr(intr, "value") else intr)
                 result = self._outer_graph.invoke(Command(resume=decision), config=cfg)
         except BaseException:
-            self._release_thread_leases(thread_id)
+            # Recovery must record the attempt under its live claim before releasing it.
+            if release_on_error:
+                self._release_thread_leases(thread_id)
             raise
         parked = "__interrupt__" in result
         self._track_gate(correlation_id, thread_id, parked)
@@ -1442,9 +1462,10 @@ class AutoOrgLangGraphEngine:
                         break
                     raw = queue.pop(0)
                     if raw.get("__ack_batch"):
-                        if self._owns_batch_delivery(raw["actor"], raw["key"], raw["batch_id"], corr_id, thread_id, verify=True):
-                            self._acknowledge_batch(raw["actor"], raw["key"], raw["batch_id"])
-                        else:
+                        owned = self._owns_batch_delivery(
+                            raw["actor"], raw["key"], raw["batch_id"], corr_id, thread_id, verify=True,
+                        )
+                        if not owned or not self._acknowledge_batch(raw["actor"], raw["key"], raw["batch_id"]):
                             if hctx is not None:
                                 hctx.skipped = True
                             self._record_flight(corr_id, f"{raw['actor']}[{raw['key']}]", "OUTBOX_DELIVERY_ABANDONED",
@@ -1470,7 +1491,10 @@ class AutoOrgLangGraphEngine:
                         continue
                     if raw.get("__deliver_batch"):
                         def _run_fresh_batch() -> bool:
-                            if not self._try_lease_batch(raw["actor"], raw["key"], raw["batch"], thread_id):
+                            if not self._try_lease_batch(
+                                raw["actor"], raw["key"], raw["batch"], thread_id,
+                                defer_if_blocked=True, inbox_root_id=hctx.inbox_root_id if hctx else None,
+                            ):
                                 if hctx is not None:
                                     hctx.skipped = True
                                 return False
@@ -2182,7 +2206,7 @@ class AutoOrgLangGraphEngine:
                     try:
                         with self._owner_cascade:
                             self.deliver_pending(handoff, await_forwarded_cascade=inbox_root)
-                        if complete:
+                        if complete and not handoff.incomplete:
                             inbox.complete_forwarded_root(env.envelope_id)
                     except Exception:
                         _log.warning("Deferred owner cascade for envelope %s to the stale-batch reaper", env.envelope_id, exc_info=True)

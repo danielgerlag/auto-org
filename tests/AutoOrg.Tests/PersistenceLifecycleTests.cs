@@ -265,13 +265,17 @@ public sealed class PersistenceLifecycleTests
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var first = engine.SubmitExternalAsync("same-correlation", "Caller", "Counter", "Increment", new() { ["id"] = "k" }, "first", timeout.Token);
         await entered.Task.WaitAsync(timeout.Token);
+        // Turn 2 can commit while turn 1's effect is in flight. Its tool must now wait for that effect's ack.
+        IngressHandoff second;
         try
         {
-            await Assert.ThrowsAsync<IOException>(() => engine.SubmitExternalAsync("same-correlation", "Caller", "Counter", "Increment",
-                new() { ["id"] = "k" }, "second", timeout.Token));
+            second = await engine.SubmitExternalWithHandoffAsync(new OrgEnvelope("second", "same-correlation",
+                "Caller", "Counter", "Increment", new Dictionary<string, object?> { ["id"] = "k" }), timeout.Token);
+            Assert.Equal(2, (await engine.ActorStore.LoadOneAsync("Counter", "k", bundle.Spec.Actors[0]))!.PendingBatches.Count);
         }
         finally { release.SetResult(); }
         await first;
+        await Assert.ThrowsAsync<IOException>(() => engine.DeliverPendingAsync(second, timeout.Token));
         var current = (await engine.ActorStore.LoadOneAsync("Counter", "k", bundle.Spec.Actors[0]))!;
         Assert.Equal(2, current.State.Fields["count"]);
         Assert.Equal("second", Assert.Single(current.PendingBatches).InputEnvelopeId);

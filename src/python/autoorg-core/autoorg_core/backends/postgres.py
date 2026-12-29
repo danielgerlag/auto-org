@@ -224,17 +224,31 @@ class PostgresActorStateStore(ActorStateStore):
                 (actor_name, key, json.dumps(payload, allow_nan=False)),
             )
 
-    def acknowledge(self, actor_name: str, key: str, batch_id: str, owner: str | None = None) -> None:
+    def _write_claimed_batch(
+        self, actor_name: str, key: str, batch_id: str, owner: str, update: Callable[[PersistedActorEntry], bool],
+    ) -> bool:
         with _open_pg_conn(self._psycopg, self._conn_str) as conn:
-            conn.execute("""UPDATE autoorg_actors
-                SET payload_json=jsonb_set(payload_json,'{pending_batches}',
-                    (SELECT COALESCE(jsonb_agg(batch),'[]'::jsonb)
-                     FROM jsonb_array_elements(payload_json->'pending_batches') batch
-                     WHERE batch->>'batch_id' <> %s))
-                WHERE actor_name=%s AND actor_key=%s""", (batch_id, actor_name, key))
-            # With an owner, a deliverer whose lease was taken over leaves the new holder's claim alone.
-            conn.execute("""DELETE FROM autoorg_outbox_claims WHERE actor_name=%s AND actor_key=%s AND batch_id=%s
-                AND (%s::text IS NULL OR claimed_by = %s)""", (actor_name, key, batch_id, owner, owner))
+            # Lock the claim before the actor row. A takeover must wait until this transaction commits.
+            claim = conn.execute("""SELECT 1 FROM autoorg_outbox_claims
+                WHERE actor_name=%s AND actor_key=%s AND batch_id=%s
+                  AND claimed_by=%s AND claimed_until > clock_timestamp() FOR UPDATE""",
+                (actor_name, key, batch_id, owner)).fetchone()
+            if claim is None:
+                return False
+            row = conn.execute(
+                "SELECT payload_json::text FROM autoorg_actors WHERE actor_name=%s AND actor_key=%s FOR UPDATE",
+                (actor_name, key),
+            ).fetchone()
+            if row is None:
+                return False
+            entry = _deserialize_entry(json.loads(row[0]))
+            if not update(entry):
+                return False
+            conn.execute(
+                "UPDATE autoorg_actors SET payload_json=%s::jsonb, updated_at=NOW() WHERE actor_name=%s AND actor_key=%s",
+                (json.dumps(serialize_actor_entry(entry), allow_nan=False), actor_name, key),
+            )
+            return True
 
     def _mutate(self, actor_name: str, key: str, mutation: Any) -> None:
         with self._psycopg.connect(self._conn_str) as conn:
@@ -280,44 +294,6 @@ class PostgresActorStateStore(ActorStateStore):
                 "DELETE FROM autoorg_outbox_claims WHERE actor_name=%s AND actor_key=%s AND batch_id=%s AND claimed_by=%s",
                 (actor_name, key, batch_id, owner),
             )
-
-    def try_checkpoint_batch(
-        self, actor_name: str, key: str, batch_id: str, owner: str, delivered_through: int
-    ) -> bool:
-        if type(delivered_through) is not int or delivered_through < 0:
-            raise ValueError("delivered_through must be a non-negative integer")
-        with self._psycopg.connect(self._conn_str) as conn:
-            # Lock and revalidate the live claim row in the same transaction so no takeover can interleave.
-            locked = conn.execute(
-                """
-                SELECT 1 FROM autoorg_outbox_claims
-                WHERE actor_name = %s AND actor_key = %s AND batch_id = %s
-                  AND claimed_by = %s AND claimed_until > NOW()
-                FOR UPDATE
-                """,
-                (actor_name, key, batch_id, owner),
-            ).fetchone()
-            if locked is None:
-                return False
-            row = conn.execute(
-                """
-                UPDATE autoorg_actors
-                SET payload_json = jsonb_set(payload_json, '{pending_batches}',
-                    COALESCE((SELECT jsonb_agg(
-                        CASE WHEN b->>'batch_id' = %s
-                             THEN jsonb_set(b, '{delivered_through}', to_jsonb(GREATEST(COALESCE((b->>'delivered_through')::int, 0), %s)))
-                             ELSE b END
-                    ) FROM jsonb_array_elements(payload_json->'pending_batches') b), '[]'::jsonb))
-                WHERE actor_name = %s AND actor_key = %s
-                  AND EXISTS (
-                      SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') b
-                      WHERE b->>'batch_id' = %s
-                  )
-                RETURNING 1
-                """,
-                (batch_id, delivered_through, actor_name, key, batch_id),
-            ).fetchone()
-        return row is not None
 
 
 class PostgresThreadStore(ThreadStore):

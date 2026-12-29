@@ -139,7 +139,7 @@ def test_agent_emits_reach_their_receiver_before_the_source_batch_is_acknowledge
     def crash_on_source_ack(actor, *args, **kwargs):
         if actor == "OrderActor":
             raise RuntimeError("crash at acknowledgement")
-        acknowledge(actor, *args, **kwargs)
+        return acknowledge(actor, *args, **kwargs)
 
     monkeypatch.setattr(store, "commit", record_commit)
     monkeypatch.setattr(store, "acknowledge", crash_on_source_ack)
@@ -609,9 +609,14 @@ def test_owner_fenced_acknowledgement_keeps_the_new_holders_lease():
                               "a" * 64, [], None)
     store.commit("Worker", "key", ActorInstanceState({}), batch)
     assert store.try_claim_batch("Worker", "key", batch["batch_id"], "new-holder", 60)
-    store.acknowledge("Worker", "key", batch["batch_id"], owner="old-holder")
+    assert store.record_batch_failure(
+        "Worker", "key", batch["batch_id"], "late", 1, owner="old-holder",
+    ) is None
+    assert not store.acknowledge("Worker", "key", batch["batch_id"], owner="old-holder")
     assert not store.try_claim_batch("Worker", "key", batch["batch_id"], "third", 60)
-    store.acknowledge("Worker", "key", batch["batch_id"], owner="new-holder")
+    assert [b["batch_id"] for b in store.load_one("Worker", "key").pending_batches] == [batch["batch_id"]]
+    assert store.acknowledge("Worker", "key", batch["batch_id"], owner="new-holder")
+    assert store.load_one("Worker", "key").pending_batches == []
     assert store.try_claim_batch("Worker", "key", batch["batch_id"], "third", 60)
 
 
@@ -651,3 +656,55 @@ def test_restart_takes_over_a_gate_parked_by_a_dead_deliverer_once_its_lease_exp
         first.close()
         close_second()
         close_first()
+
+
+def test_fenced_acknowledgement_rejection_marks_handoff_incomplete(tmp_path, monkeypatch):
+    store = InMemoryActorStateStore()
+    acknowledge = store.acknowledge
+
+    def take_over(actor, key, batch_id, owner):
+        # Lose the claim after the final ownership check, before the fenced write.
+        store.release_batch_claim(actor, key, batch_id, owner)
+        assert store.try_claim_batch(actor, key, batch_id, "replacement", 60)
+        return acknowledge(actor, key, batch_id, owner=owner)
+
+    monkeypatch.setattr(store, "acknowledge", take_over)
+    with AutoOrgLangGraphEngine(_receiver_bundle(), _config(tmp_path), actor_store=store,
+                                tools={"PayoutApi": lambda *args: None}) as engine:
+        acknowledged = []
+        monkeypatch.setattr(engine.internal_delivery, "mark_acknowledged", acknowledged.append)
+        handoff = engine.submit_external_with_handoff(OrgEnvelope(
+            "in", "corr", "Client", "OrderActor", "PayOrder", {"order_id": "key", "amount_usd": 3},
+        ))
+        engine.deliver_pending(handoff)
+        assert handoff.incomplete and not acknowledged
+        assert any(e["event_kind"] == "OUTBOX_DELIVERY_ABANDONED" for e in engine.flight_log)
+        pending = store.load_one("OrderActor", "key").pending_batches
+        assert len(pending) == 1
+        assert not store.try_claim_batch("OrderActor", "key", pending[0]["batch_id"], "third", 60)
+
+
+def test_recovered_role_handler_failure_counts_once_before_lease_release(tmp_path):
+    store = InMemoryActorStateStore()
+    calls = []
+
+    def fail(request):
+        calls.append(request)
+        raise RuntimeError("approval offline")
+
+    with AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path), actor_store=store,
+                                role_task_handler=fail) as engine:
+        engine.outbox_max_attempts = 2
+        engine.submit_external_with_handoff(OrgEnvelope(
+            "in", "corr", "Client", "OrderActor", "PayOrder", {"order_id": "key", "amount_usd": 3},
+        ))
+        # First recovery creates the interrupt. The next one resumes that same parked gate.
+        with pytest.raises(RuntimeError, match="approval offline"):
+            engine.recover_pending_outboxes()
+        pending = store.load_one("OrderActor", "key").pending_batches[0]
+        assert pending["attempts"] == 1 and not pending.get("dead")
+        assert engine.recover_stale_distributed_outboxes(0) == 0
+        dead, = engine.list_dead_outbox_batches()
+        assert dead["attempts"] == 2 and dead["lastError"] == "approval offline"
+        assert engine.recover_pending_outboxes() == 0
+        assert len(calls) == 2

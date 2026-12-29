@@ -25,7 +25,10 @@ public sealed record ActorDeliveryBatch(
     string LawSha256, IReadOnlyList<string> MemoryGroups, IReadOnlyDictionary<string, object?> ApprovalFields,
     IReadOnlyList<ActorDeliveryEffect> Effects, IReadOnlyList<OrgEnvelope> ReplayEnvelopes,
     int Attempts = 0, string? LastError = null, bool Dead = false,
-    int DeliveredThrough = 0, int HopCount = 0);
+    int DeliveredThrough = 0, int HopCount = 0)
+{
+    public bool ContainsToolCall() => Effects.Any(e => e.Effect is InvokeIrreversibleToolOutbox);
+}
 public sealed record ActorPersistedEntry(
     string ActorName, string Key, ActorInstanceState State, IReadOnlyList<ActorDeliveryBatch> PendingBatches);
 
@@ -71,6 +74,17 @@ public interface IActorStateStore
         var current = await LoadOneAsync(actorName, key, actor, ct).ConfigureAwait(false);
         return current?.PendingBatches.FirstOrDefault(b => b.BatchId == batchId && !b.Dead);
     }
+    /// <summary>
+    /// For a live tool batch, returns the first tool-bearing batch in persistent append order, including a
+    /// dead-lettered head. Returns null if the requested batch itself is gone or dead. Both checks must use
+    /// the same snapshot, not a reaper's filtered list (it may omit leased or dead predecessors).
+    /// </summary>
+    async Task<ActorDeliveryBatch?> LoadToolBatchHeadAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
+    {
+        var current = await LoadOneAsync(actorName, key, actor, ct).ConfigureAwait(false);
+        if (current is null || !current.PendingBatches.Any(b => b.BatchId == batchId && !b.Dead)) return null;
+        return current.PendingBatches.FirstOrDefault(b => b.ContainsToolCall());
+    }
     Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
         => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
     async Task<IActorTurn> OpenTurnAsync(string actorName, string key, CancellationToken ct = default)
@@ -93,6 +107,16 @@ public interface IActorStateStore
     /// </summary>
     Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default);
     /// <summary>
+    /// Confirm delivery only while the same live owner holds the lease. Shared stores must implement this
+    /// atomically. The default preserves compatibility for single-writer stores without lease takeover.
+    /// </summary>
+    async Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        await AcknowledgeAsync(actorName, key, batchId, ct).ConfigureAwait(false);
+        return true;
+    }
+    /// <summary>
     /// Increments the batch's attempt counter, records <paramref name="error"/>, and parks it as <c>dead</c> when
     /// <paramref name="permanent"/> is true or attempts reach <paramref name="maxAttempts"/>. Returns the updated
     /// batch, or <c>null</c> if the batch was already acknowledged.
@@ -100,6 +124,10 @@ public interface IActorStateStore
     Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
         string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
         => Task.FromResult<ActorDeliveryBatch?>(null);
+    /// <summary>Shared stores must fence this failure mutation against the same live lease as the acknowledgement.</summary>
+    Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(
+        string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
+        => RecordBatchFailureAsync(actorName, key, batchId, error, maxAttempts, permanent, ct);
     /// <summary>Resets a dead batch to pending (attempts = 0, last_error = null) so the reaper delivers it again.</summary>
     Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
         => Task.FromResult(false);
@@ -314,6 +342,18 @@ public sealed class InMemoryActorStateStore : IActorStateStore
         }
     }
 
+    public Task<ActorDeliveryBatch?> LoadToolBatchHeadAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
+    {
+        lock (_gate)
+        {
+            if (!_store.TryGetValue((actorName, key), out var rec)
+                || !rec.PendingBatches.Any(b => b.BatchId == batchId && !b.Dead))
+                return Task.FromResult<ActorDeliveryBatch?>(null);
+            var head = rec.PendingBatches.FirstOrDefault(b => b.ContainsToolCall());
+            return Task.FromResult(head is null ? null : ActorStateCodec.CloneBatch(head));
+        }
+    }
+
     public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
     {
         var clonedState = ActorStateCodec.CloneState(state);
@@ -339,6 +379,19 @@ public sealed class InMemoryActorStateStore : IActorStateStore
 
     public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
     {
+        Acknowledge(actorName, key, batchId);
+        return Task.CompletedTask;
+    }
+
+    public Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+        => Task.FromResult(_leases.RunIfHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow, () =>
+        {
+            Acknowledge(actorName, key, batchId);
+            return true;
+        }));
+
+    private void Acknowledge(string actorName, string key, string batchId)
+    {
         lock (_gate)
         {
             if (_store.TryGetValue((actorName, key), out var rec))
@@ -346,11 +399,25 @@ public sealed class InMemoryActorStateStore : IActorStateStore
             _pendingBatches.Remove((actorName, key, batchId));
         }
         _leases.Release(actorName, key, batchId);
-        return Task.CompletedTask;
     }
 
     public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
         string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
+        => Task.FromResult(RecordFailure(actorName, key, batchId, error, maxAttempts, permanent));
+
+    public Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(
+        string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
+    {
+        ActorDeliveryBatch? result = null;
+        _leases.RunIfHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow, () =>
+        {
+            result = RecordFailure(actorName, key, batchId, error, maxAttempts, permanent);
+            return result is not null;
+        });
+        return Task.FromResult(result);
+    }
+
+    private ActorDeliveryBatch? RecordFailure(string actorName, string key, string batchId, string error, int maxAttempts, bool permanent)
     {
         ActorDeliveryBatch? updated = null;
         var limit = Math.Max(1, maxAttempts);
@@ -374,7 +441,7 @@ public sealed class InMemoryActorStateStore : IActorStateStore
             }
         }
         if (updated?.Dead == true) _leases.Release(actorName, key, batchId);
-        return Task.FromResult(updated is null ? null : ActorStateCodec.CloneBatch(updated));
+        return updated is null ? null : ActorStateCodec.CloneBatch(updated);
     }
 
     public Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
@@ -529,14 +596,41 @@ public sealed class JsonDirActorStateStore : IActorStateStore
     }
     public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
     {
+        Acknowledge(actorName, key, batchId);
+        return Task.CompletedTask;
+    }
+
+    public Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+        => Task.FromResult(LeaseTable.RunIfHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow, () =>
+        {
+            Acknowledge(actorName, key, batchId);
+            return true;
+        }));
+
+    private void Acknowledge(string actorName, string key, string batchId)
+    {
         var path = FilePath(actorName, key);
         lock (Gates.GetOrAdd(path, _ => new()))
             if (File.Exists(path)) AtomicFileIO.WriteAllTextAtomic(path, ActorStateCodec.RemoveBatch(File.ReadAllText(path), batchId));
         LeaseTable.Release(actorName, key, batchId);
-        return Task.CompletedTask;
     }
     public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
         string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
+        => Task.FromResult(RecordFailure(actorName, key, batchId, error, maxAttempts, permanent));
+
+    public Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(
+        string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
+    {
+        ActorDeliveryBatch? result = null;
+        LeaseTable.RunIfHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow, () =>
+        {
+            result = RecordFailure(actorName, key, batchId, error, maxAttempts, permanent);
+            return result is not null;
+        });
+        return Task.FromResult(result);
+    }
+
+    private ActorDeliveryBatch? RecordFailure(string actorName, string key, string batchId, string error, int maxAttempts, bool permanent)
     {
         ActorDeliveryBatch? updated = null;
         var path = FilePath(actorName, key);
@@ -549,7 +643,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
             }
         }
         if (updated?.Dead == true) LeaseTable.Release(actorName, key, batchId);
-        return Task.FromResult(updated);
+        return updated;
     }
     public Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
     {

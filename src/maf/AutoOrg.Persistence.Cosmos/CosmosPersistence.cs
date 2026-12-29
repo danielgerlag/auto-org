@@ -447,9 +447,28 @@ public sealed class CosmosActorStateStore : IActorStateStore
     public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
         => _leases.ReleaseAsync(actorName, key, batchId, owner, ct);
 
-    public async Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+    public Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+        => MutateClaimedAsync(actorName, key, batchId, owner, raw => ActorStateCodec.RemoveBatch(raw, batchId), true, ct);
+
+    public async Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(
+        string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
+    {
+        ActorDeliveryBatch? updated = null;
+        var committed = await MutateClaimedAsync(actorName, key, batchId, owner,
+            raw => ActorStateCodec.RecordBatchFailure(raw, batchId, error, maxAttempts, permanent, out updated), false, ct).ConfigureAwait(false);
+        return committed ? updated : null;
+    }
+
+    public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
     {
         if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
+        return MutateClaimedAsync(actorName, key, batchId, owner,
+            raw => ActorStateCodec.AdvanceBatchCursor(raw, batchId, deliveredThrough), false, ct);
+    }
+
+    private async Task<bool> MutateClaimedAsync(string actorName, string key, string batchId, string owner,
+        Func<string, string?> mutate, bool removeClaim, CancellationToken ct)
+    {
         var actorId = CosmosKvMemoryBackend.SanitizeId(key);
         var claimId = CosmosBatchLeaseRecords.ClaimId(key, batchId);
         var pk = new PartitionKey(actorName);
@@ -462,19 +481,22 @@ public sealed class CosmosActorStateStore : IActorStateStore
             try { actorResp = await _container.ReadItemAsync<ActorDoc>(actorId, pk, cancellationToken: ct).ConfigureAwait(false); }
             catch (CosmosException ex) when (ex.StatusCode == HttpStatusCode.NotFound) { return false; }
 
-            var nextPayload = ActorStateCodec.AdvanceBatchCursor(actorResp.Resource.payloadJson, batchId, deliveredThrough);
+            var nextPayload = mutate(actorResp.Resource.payloadJson);
             if (nextPayload is null) return false;
 
-            // Atomically condition the cursor update on both the live claim ETag and the actor record ETag in the same partition.
+            // Atomically condition the batch mutation on both the live claim ETag and the actor record ETag in the same partition.
             var claimDoc = CosmosBatchLeaseRecords.CreateDoc(actorName, key, batchId, claim.Owner, claim.Until);
             var actorDoc = new ActorDoc { id = actorId, pk = actorName, payloadJson = nextPayload };
-            using var batchResp = await _container.CreateTransactionalBatch(pk)
-                .ReplaceItem(claimId, claimDoc, new TransactionalBatchItemRequestOptions { IfMatchEtag = claim.ETag })
+            var transaction = _container.CreateTransactionalBatch(pk);
+            var options = new TransactionalBatchItemRequestOptions { IfMatchEtag = claim.ETag };
+            if (removeClaim) transaction.DeleteItem(claimId, options);
+            else transaction.ReplaceItem(claimId, claimDoc, options);
+            using var batchResp = await transaction
                 .ReplaceItem(actorId, actorDoc, new TransactionalBatchItemRequestOptions { IfMatchEtag = actorResp.ETag })
                 .ExecuteAsync(ct).ConfigureAwait(false);
             if (batchResp.IsSuccessStatusCode) return true;
             if (batchResp.StatusCode is HttpStatusCode.PreconditionFailed or HttpStatusCode.NotFound) continue;
-            throw new InvalidOperationException($"Cosmos checkpoint transactional batch failed with status {batchResp.StatusCode}.");
+            throw new InvalidOperationException($"Cosmos claimed outbox transaction failed with status {batchResp.StatusCode}.");
         }
         return false;
     }
