@@ -308,11 +308,21 @@ describe('phase 3', { skip }, () => {
     const cookie = await signIn(on, 'ana'), read = async path => (await on.http('GET', `/v1/orgs/${org}/${path}`, undefined, { cookie })).json;
     assert.deepEqual(await read('flights'), []);
     on.pinned = 0;
-    await ai.call('send_work', claim('C1', 20));
-    const here = await read('flights'), state = await read('state');
+    const sent = await ai.call('send_work', claim('C1', 20));
+    assert.equal(sent.data.status, 'completed');
+    // The receipt can finish before either replica has read all the other writer's events.
+    // Two partial histories can have the same length, and even the first read can be behind.
+    const expected = ['INGRESS_QUEUED', 'EXTERNAL_IN', 'DECISION_EVAL', 'ACTOR_TURN',
+      'INGRESS_HANDOFF', 'OUTBOX_IRREVERSIBLE_CALL', 'EXTERNAL_OUT'];
+    const history = () => until(`the payment history on replica ${on.pinned}`, async () => {
+      const all = await read('flights');
+      return expected.every(kind => all.some(f => f.eventKind === kind)) && all;
+    });
+    const here = await history(), state = await read('state');
     on.pinned = 1;
-    const there = await until('the history on the other replica', async () => { const all = await read('flights'); return all.length >= here.length && all; });
+    const there = await history();
     assert.deepEqual(there.map(f => f.detail).sort(), here.map(f => f.detail).sort());
+    for (const kind of expected) assert.equal(there.filter(f => f.eventKind === kind).length, 1, kind);
     assert.deepEqual(await read('state'), state);
     await sleep(2500);
     assert.equal((await read('flights')).length, here.length, 'nothing is counted twice');
