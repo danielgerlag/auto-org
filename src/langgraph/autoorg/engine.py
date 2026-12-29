@@ -762,6 +762,19 @@ class AutoOrgLangGraphEngine:
             return min_bound
         return None
 
+    def try_finalize_tool_history(self, correlation_id: str) -> bool:
+        """Release this engine's replay keys for a permanently retired correlation.
+
+        Before calling, the host must permanently fence ingress, retries and reuse of
+        the ID across replicas and restarts, and join all in-flight work, including
+        stateless calls. This store scan cannot prevent concurrent commits. Pending
+        batches, including dead letters that could be requeued, block finalization.
+        """
+        for entry in self.actor_store.load_all():
+            if any(batch["correlation_id"] == correlation_id for batch in entry.pending_batches):
+                return False
+        return self.budgets.try_finalize_tool_history(correlation_id)
+
     def recover_pending_outboxes(self) -> int:
         """Replay materialized batches at least once, without holding source turn locks."""
         return self._recover_entries(self.actor_store.load_all(), reason="startup")

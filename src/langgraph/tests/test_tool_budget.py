@@ -180,6 +180,45 @@ def test_completed_lane_preserves_forwarded_tool_budget_refusal(tmp_path, bundle
         assert batch["dead"] and batch["delivered_through"] == 1
 
 
+@pytest.mark.parametrize("dead", [False, True])
+def test_finalize_tool_history_requires_drained_outboxes_including_dead_letters(tmp_path, bundles, dead):
+    calls = []
+
+    def tool(op, ctx, args):
+        calls.append((ctx["correlation_id"], ctx["idempotency_key"]))
+        if len(calls) == 1:
+            raise OSError("lost response")
+        return "ok"
+
+    with engine_for(tmp_path, bundles, tool) as engine:
+        engine.outbox_max_attempts = 1 if dead else 2
+        with pytest.raises(OSError, match="lost response"):
+            submit(engine, "Once")
+        batch, = engine.actor_store.load_one("Desk", "A").pending_batches
+        assert bool(batch.get("dead")) is dead
+        assert not engine.try_finalize_tool_history("run")
+
+        # Acknowledgement retains replay knowledge until the host explicitly retires the ID.
+        submit(engine, "Once", key="B", corr="done")
+        assert engine.budgets.tool_history_stats().replay_keys == 2
+        assert engine.try_finalize_tool_history("done")
+        assert engine.budgets.tool_history_stats().replay_keys == 1
+        with pytest.raises(RuntimeError, match="finalized"):
+            submit(engine, "Read", key="C", corr="done")
+        assert len(calls) == 2 and engine.actor_store.load_one("Desk", "C") is None
+        assert engine.budgets.get_snapshot("done").total_usd == 0.60
+
+        if dead:
+            assert engine.actor_store.requeue_dead_batch("Desk", "A", batch["batch_id"])
+            assert not engine.try_finalize_tool_history("run")
+        assert engine.recover_pending_outboxes() == 1
+        assert len(calls) == 3 and calls[0] == calls[2]
+        assert engine.budgets.get_snapshot("run").total_usd == 0.60
+        assert engine.try_finalize_tool_history("run")
+        stats = engine.budgets.tool_history_stats()
+        assert stats.finalized_correlations == 2 and stats.replay_keys == 0
+
+
 def test_precommit_budget_denial_rolls_back_turn(tmp_path, bundles):
     calls = []
     with engine_for(tmp_path, bundles, lambda op, ctx, args: calls.append(args["index"]) or "ok") as engine:
