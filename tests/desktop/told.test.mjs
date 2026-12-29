@@ -187,7 +187,7 @@ describe('told by another app', () => {
     service.offers = false;
     await until('the reason', async () => /doesn't tell about/.test((await state()).problem));
 
-    Object.assign(service, { offers: true, payloadSchema: { type: 'object', properties: { [names.id]: { type: 'string' }, renamed: { type: 'string' } } } });
+    Object.assign(service, { offers: true, payloadSchema: { type: 'object', properties: { [names.id]: { type: 'string' }, renamed: { type: 'string' } }, additionalProperties: false } });
     service.tell('changed', { data: { [names.id]: 'changed', renamed: 'x' } });
     await until('the other reason', async () => (await state()).problem?.includes(`has no 'data.${names.title}'. It has: ${names.id}, renamed`), 30_000);
     assert.deepEqual(noted(), []);
@@ -340,6 +340,52 @@ describe('told by another app', () => {
     await refused({}, /only by calling a web address, which aorg doesn't have/);
   });
 
+  test('E2-27 a field that isn’t listed can still be there, so it is only warned about', async () => {
+    const { names } = service;
+    service.payloadSchema = { type: 'object', properties: { [names.id]: { type: 'string' } } };
+    const proposal = await listen();
+    assert.match(JSON.stringify(proposal.data), new RegExp(`doesn't list data\\.${names.title} in ${names.event}`));
+    service.tell('a', { title: 'There after all' });
+    await until('it', () => noted().length === 1);
+    assert.equal(calls('note')[0].title, 'There after all');
+    // One without it isn't guessed at.
+    service.tell('b', { data: { [names.id]: 'b' } });
+    await until('the reason', async () => (await state()).skipped.length === 1);
+    assert.deepEqual(noted(), ['a']);
+  });
+
+  test('E2-28 many resources leave connections for events, and are still read on their timer', async () => {
+    const { names } = service, orgs = ['one', 'two'], each = 15;
+    service.announces = false;
+    await connectService();
+    const one = toToml({ url: service.url, resource: names.uri, id: names.id, message: 'Noticed', sender: 'Source', 'map.item_id': names.id, 'map.title': names.title });
+    const toml = `[tools.Log]\nbackend = "http"\nurl = "${log.url}"\n${Array.from({ length: each }, (_, i) => `[events.r${i}]\n${one}\n`).join('')}`;
+    for (const org_id of orgs) {
+      await ai.call('create_org', { org_id, source, bindings: toml });
+      await approve((await ai.call('propose_change', { org_id, go_live: true })).data.consentUrl);
+    }
+    for (const org_id of orgs) await until(`${org_id} to listen`, async () => (await ai.call('show_org', { org_id })).data.events.every(e => e.state === 'listening'), 30_000);
+    await until('the connections', () => service.streams.size === 20, 30_000);
+    service.change('new');
+    await until('each to notice it', () => noted().length === orgs.length * each, 60_000);
+    assert.equal(service.streams.size, 20);
+  });
+
+  test('E2-29 a place in the events with a secret in it isn’t written down', async () => {
+    const secret = `key-${randomUUID()}`, headers = { 'X-Key': '${secret:service_key}' };
+    await ai.call('list_orgs');
+    assert.equal((await on.http('PUT', '/desktop/secrets/service_key', { value: secret })).status, 200);
+    await approve((await connectService({ headers })).data.consentUrl);
+    service.trouble.placeSuffix = `:${secret}`;
+    await goLive(told({ 'header.X-Key': headers['X-Key'] }));
+    await until('the reason', async () => /has a stored secret in it/.test((await state()).problem));
+    assert.deepEqual(filesWith(on, secret), []);
+    service.trouble = {};
+    await until('it to listen', async () => (await state()).state === 'listening', 30_000);
+    service.tell('after');
+    await until('it', () => noted().includes('after'));
+  });
+
   test('E2-17 a service that repeats the secret it was given can’t put it in the organization', async () => {
     const secret = `key-${randomUUID()}`, headers = { 'X-Key': '${secret:service_key}' };
     await ai.call('list_orgs');
@@ -410,7 +456,7 @@ describe('told by another app', () => {
     service.delivery = ['poll'];
     await listen();
     const { names } = service;
-    service.payloadSchema = { type: 'object', properties: { [names.id]: { type: 'string' } } };
+    service.payloadSchema = { type: 'object', properties: { [names.id]: { type: 'string' } }, additionalProperties: false };
     await until('the reason', async () => (await state()).problem?.includes(`has no 'data.${names.title}'`), 20_000);
   });
 

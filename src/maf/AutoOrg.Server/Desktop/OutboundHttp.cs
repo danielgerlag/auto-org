@@ -141,7 +141,7 @@ internal sealed class OutboundHttp(bool publicOnly, IReadOnlySet<string>? except
     internal sealed class Counted(bool lasting, BrokenLimit? broken, Stream inner) : Stream
     {
         private long _read, _since = Environment.TickCount64, _lately, _events;
-        private bool _lineEnded;
+        private bool _lineEnded, _afterReturn;
 
         private int Count(ReadOnlySpan<byte> buffer, int read)
         {
@@ -149,14 +149,16 @@ internal sealed class OutboundHttp(bool publicOnly, IReadOnlySet<string>? except
             if (Environment.TickCount64 - _since > 10_000) (_since, _lately, _events) = (Environment.TickCount64, 0, 0);
             _lately += read;
             var (from, longest) = (0, 0L);
-            // An empty line ends a message. One can begin and end in what was read at once.
+            // An empty line ends a message. A line ends with \r, \n or both, and one message can begin and end in what was read at once.
             for (var i = 0; i < read; i++)
-                if (buffer[i] == '\n')
-                {
-                    if (_lineEnded) (longest, _read, from, _events) = (Math.Max(longest, _read + i - from), 0, i + 1, _events + 1);
-                    _lineEnded = true;
-                }
-                else if (buffer[i] != '\r') _lineEnded = false;
+            {
+                var restOfEnd = _afterReturn && buffer[i] == '\n';
+                _afterReturn = buffer[i] == '\r';
+                if (restOfEnd) continue;
+                var ends = buffer[i] is (byte)'\r' or (byte)'\n';
+                if (ends && _lineEnded) (longest, _read, from, _events) = (Math.Max(longest, _read + i - from), 0, i + 1, _events + 1);
+                _lineEnded = ends;
+            }
             _read += read - from;
             return Math.Max(longest, _read) > Limited.MaxEventBytes ? throw Refused($"The service sent an event of more than {Limited.MaxEventBytes / 1024} KB.")
                 : _lately > Limited.MaxBytesInTenSeconds || _events > Limited.MaxEventsInTenSeconds ? throw Refused("The service sends too much at once.") : read;

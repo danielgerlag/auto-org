@@ -281,14 +281,14 @@ export async function tellingService() {
     names, history: [], first: 0, delivery: ['push', 'poll'], replays: true, heartbeatMs: 300, nextPollMs: 100, announces: true, offers: true, requests: [], streams: new Set(),
     trouble: {}, content: [], era: '2026-07-28', readings: 0, inputSchema: { type: 'object', properties: { [names.filter]: { type: 'string', 'x-mcp-header': 'Filter' } } },
   };
-  self.payloadSchema = { type: 'object', properties: { [names.id]: { type: 'string' }, [names.title]: { type: 'string' } } };
-  const cursorAt = position => self.replays ? `at:${position}` : null;
+  self.payloadSchema = { type: 'object', properties: { [names.id]: { type: 'string' }, [names.title]: { type: 'string' } }, additionalProperties: false };
+  const cursorAt = position => self.replays ? `at:${position}${self.trouble.placeSuffix ?? ''}` : null;
   const end = () => self.first + self.history.length;
   const occurrence = (event, position) => ({ ...event, name: names.event, timestamp: '2026-12-26T12:00:00.000Z', ...(self.replays ? { cursor: cursorAt(position + 1) } : {}) });
   /** Where to start, and whether something before that is gone. */
   const startOf = cursor => {
     if (cursor === undefined || cursor === null) return [end(), false];
-    const position = Number(cursor.slice(3));
+    const position = parseInt(cursor.slice(3));
     return position < self.first ? [self.first, true] : [position, false];
   };
   self.tell = (id, { eventId = `evt-${id}`, title = `About ${id}`, data } = {}) => {

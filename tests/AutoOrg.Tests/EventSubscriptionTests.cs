@@ -278,11 +278,12 @@ public class EventSubscriptionTests
     [Fact]
     public void A_path_is_only_refused_when_the_event_s_schema_rules_it_out()
     {
-        var closed = Told("{}", """{ "properties": { "who": { "properties": { "name": { "type": "string" } } }, "tags": { "items": { "properties": { "t": {} } } }, "open": { "properties": {}, "additionalProperties": true }, "ref": { "$ref": "#/x" } } }""");
+        var closed = Told("{}", """{ "properties": { "who": { "properties": { "name": { "type": "string" } }, "additionalProperties": false }, "tags": { "items": { "properties": { "t": {} }, "additionalProperties": false } }, "loose": { "properties": { "l": {} } }, "open": { "properties": {}, "additionalProperties": true }, "ref": { "$ref": "#/x" } } }""");
         foreach (var path in new[] { "eventId", "timestamp", "data", "$item", "data.who.name", "data.tags[0].t", "data.open.anything", "data.ref.anything" }) Assert.Null(McpEvents.Missing(closed, path));
-        Assert.Contains("has no 'data.who.age'. It has: name", McpEvents.Missing(closed, "data.who.age"));
-        Assert.Contains("has no 'data.tags[0].x'. It has: t", McpEvents.Missing(closed, "data.tags[0].x"));
-        Assert.Contains("Paths start with data.", McpEvents.Missing(closed, "who.name"));
+        Assert.Contains("has no 'data.who.age'. It has: name", McpEvents.Missing(closed, "data.who.age")!.Value.Problem);
+        Assert.Contains("has no 'data.tags[0].x'. It has: t", McpEvents.Missing(closed, "data.tags[0].x")!.Value.Problem);
+        Assert.Contains("Paths start with data.", McpEvents.Missing(closed, "who.name")!.Value.Problem);
+        Assert.Equal((true, true, false), (McpEvents.Missing(closed, "data.who.age")!.Value.Never, McpEvents.Missing(closed, "who.name")!.Value.Never, McpEvents.Missing(closed, "data.loose.x")!.Value.Never));
         Assert.Null(McpEvents.Missing(Told("{}"), "data.anything"));
     }
 
@@ -316,13 +317,18 @@ public class EventSubscriptionTests
     [Theory]
     [InlineData(true, "\n\n", false)]
     [InlineData(true, "\r\n\r\n", false)]
+    [InlineData(true, "\r\r", false)]
+    [InlineData(true, "\n\r\n", false)]
+    [InlineData(true, "\r\n", true)]
+    [InlineData(true, "\r", true)]
     [InlineData(true, "\n", true)]
     [InlineData(false, "\n\n", true)]
     public async Task A_lasting_answer_is_limited_by_message_and_any_other_as_a_whole(bool lasting, string between, bool refused)
     {
         var part = System.Text.Encoding.ASCII.GetBytes(new string('x', 100_000) + between);
         await using var stream = new OutboundHttp.Counted(lasting, new(), new MemoryStream(Enumerable.Repeat(part, 120).SelectMany(p => p).ToArray()));
-        var read = await Record.ExceptionAsync(() => stream.CopyToAsync(Stream.Null, 7_001));
+        // Also when a line's end is split between two reads.
+        var read = await Record.ExceptionAsync(() => stream.CopyToAsync(Stream.Null, 1 + between.Length));
         Assert.Equal(refused, read is HttpRequestException);
     }
 

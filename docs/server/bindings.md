@@ -161,7 +161,7 @@ Paths start from the event, which has `eventId`, `timestamp` and `data`. `$item`
 
 aorg keeps a connection open, or asks as often as the server wants if it doesn't offer that. A program on this computer keeps running for as long as the organization listens. After a restart or a lost connection aorg continues where it was. If the server lost some events by then, or keeps no past events at all, `show_org` and the **Connections** page say so.
 
-If the server stops offering an event, or changes it so that a mapped field is gone, listening stops with that reason and starts again when it fits. On a [hosted server](/ai-apps-remote) an event of more than 256 KB is asked for instead of told, and if the server doesn't offer that, listening stops there with that reason. aorg can't receive events that a server only sends to a web address (webhooks). Read a tool or resource on a timer instead.
+A mapped field that the event's schema doesn't list is refused only if the schema says that there is nothing else, with `additionalProperties: false`. Otherwise the approval page warns about it. An event without a field that its message requires is skipped, with the reason. If the server stops offering an event, or changes it so that a mapped field is ruled out, listening stops with that reason and starts again when it fits. On a [hosted server](/ai-apps-remote) an event of more than 256 KB is asked for instead of told, and if the server doesn't offer that, listening stops there with that reason. aorg can't receive events that a server only sends to a web address (webhooks). Read a tool or resource on a timer instead.
 
 The extension is in beta and can still change. aorg follows its version of December 2026.
 

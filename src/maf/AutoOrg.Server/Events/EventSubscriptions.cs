@@ -55,11 +55,13 @@ internal static class EventSubscriptions
         if (offered.FirstOrDefault(e => e.Name == entry.Event) is not { } type)
             return $"doesn't tell about '{entry.Event}'. {(offered.Count == 0 ? "It tells about nothing by itself. Read a tool or resource on a timer instead." : $"It tells about: {string.Join(", ", offered.Select(e => e.Name))}.")}";
         if (!type.Pushes && !type.Polls) return $"tells about '{entry.Event}' only by calling a web address, which aorg doesn't have. Read a tool or resource on a timer instead.";
-        if (entry.Map.Values.Concat(entry.Ignore.Keys).Select(path => McpEvents.Missing(type, path)).FirstOrDefault(m => m is not null) is { } missing) return $"tells about '{entry.Event}', which {missing}.";
+        if (PathsOf(entry).Select(path => McpEvents.Missing(type, path)).FirstOrDefault(m => m?.Never == true) is { } missing) return $"tells about '{entry.Event}', which {missing.Problem}.";
         var required = type.InputSchema is { } schema && schema.TryGetProperty("required", out var names) && names.ValueKind == JsonValueKind.Array
             ? names.EnumerateArray().Where(n => n.ValueKind == JsonValueKind.String).Select(n => n.GetString()!) : [];
         return required.FirstOrDefault(r => !entry.Arguments.ContainsKey(r)) is { } argument ? $"needs with.{argument} for '{entry.Event}'." : null;
     }
+
+    private static IEnumerable<string> PathsOf(EventBindingEntry entry) => entry.Map.Values.Concat(entry.Ignore.Keys);
 
     public static IEnumerable<ProposalPoint> Points(OrgSpec spec, OrgBindingsConfig? bindings, ToolConnections tools)
     {
@@ -70,8 +72,13 @@ internal static class EventSubscriptions
             var arguments = string.Concat(entry.Arguments.Select(a => $"\n{a.Key} = {a.Value.GetRawText()}"));
             var labelled = entry.Tool is null || tools.ForSource(entry.Source)?.Catalog?.Tools.FirstOrDefault(t => t.Name == entry.Tool)?.Annotations?.ReadOnlyHint == true;
             if (entry.Event is not null)
+            {
                 yield return new("warning", $"Is told about {entry.Event} as it happens, without asking you, and sends each one to {target}. If the service keeps no past events, those from while it isn't connected are lost.",
                     $"{(entry.Source.Url is null ? "Keeps running on this computer: " : "Stays connected to ")}{Address(entry)}{arguments}");
+                if (tools.ForSource(entry.Source)?.Events.FirstOrDefault(e => e.Name == entry.Event) is { } type
+                    && PathsOf(entry).Distinct().Where(path => McpEvents.Missing(type, path) is not null).ToList() is { Count: > 0 } unlisted)
+                    yield return new("warning", $"The service doesn't list {string.Join(", ", unlisted)} in {entry.Event}, so it may never be there.");
+            }
             else yield return new(labelled ? "warning" : "danger",
                 $"Reads {entry.Reads} {Often(entry.Every)} without asking you, and sends {(entry.ComparesWholeResult ? "the result to " : "each new item to ")}{target}{(entry.ComparesWholeResult ? " when it changes" : "")}."
                     + (labelled ? "" : $" The service doesn't say that {entry.Tool} only reads."),

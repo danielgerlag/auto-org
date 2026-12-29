@@ -157,12 +157,15 @@ internal static class McpEvents
         };
     }
 
-    /// <summary>Why a path can't be in an event with this schema, or null. A schema that leaves room for more proves nothing.</summary>
-    public static string? Missing(ConnectedEvent type, string path)
+    /// <summary>
+    /// Why a path isn't in what an event's schema lists, or null. That only proves that it is never there when the schema
+    /// allows nothing else, which it has to say with `additionalProperties: false`.
+    /// </summary>
+    public static (string Problem, bool Never)? Missing(ConnectedEvent type, string path)
     {
         var parts = path.Replace("[", ".", StringComparison.Ordinal).Replace("]", "", StringComparison.Ordinal).Split('.', StringSplitOptions.RemoveEmptyEntries);
         if (path == Core.EventBindingEntry.WholeItem || parts is ["eventId"] or ["timestamp"] or ["data"]) return null;
-        if (parts is not ["data", .. var rest]) return $"has no '{path}'. Paths start with data., or are eventId or timestamp";
+        if (parts is not ["data", .. var rest]) return ($"has no '{path}'. Paths start with data., or are eventId or timestamp", true);
         var at = type.PayloadSchema;
         foreach (var part in rest)
         {
@@ -170,8 +173,13 @@ internal static class McpEvents
             if (int.TryParse(part, NumberStyles.None, CultureInfo.InvariantCulture, out _)) at = schema.TryGetProperty("items", out var items) ? items : null;
             else if (!schema.TryGetProperty("properties", out var properties) || properties.ValueKind != JsonValueKind.Object) return null;
             else if (properties.TryGetProperty(part, out var next)) at = next;
-            else return new[] { "$ref", "allOf", "anyOf", "oneOf", "patternProperties" }.Any(k => schema.TryGetProperty(k, out _)) || schema.TryGetProperty("additionalProperties", out var more) && more.ValueKind is JsonValueKind.True or JsonValueKind.Object ? null
-                : $"has no '{path}'. It has: {string.Join(", ", properties.EnumerateObject().Select(p => p.Name))}";
+            else
+            {
+                var others = schema.TryGetProperty("additionalProperties", out var more) ? more.ValueKind : JsonValueKind.Undefined;
+                if (schema.TryGetProperty("patternProperties", out _) || others is JsonValueKind.True or JsonValueKind.Object) return null;
+                if (others != JsonValueKind.False && new[] { "$ref", "allOf", "anyOf", "oneOf" }.Any(k => schema.TryGetProperty(k, out _))) return null;
+                return ($"has no '{path}'. It has: {string.Join(", ", properties.EnumerateObject().Select(p => p.Name))}", others == JsonValueKind.False);
+            }
         }
         return null;
     }

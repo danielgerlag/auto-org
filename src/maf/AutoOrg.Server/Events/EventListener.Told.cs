@@ -43,12 +43,13 @@ internal sealed partial class EventListener
     // ---------------------------------------------------------------- MCP events
 
     /// <summary>One subscription while it is held. What it decides is written down at once, and nothing after somebody else took over or paused it.</summary>
-    private sealed class Held(EventListener owner, IHostStore store, string document, EventState state, CancellationTokenSource stop)
+    private sealed class Held(EventListener owner, IHostStore store, string document, EventState state, SecretRedactor redactor, CancellationTokenSource stop)
     {
         private DateTimeOffset _savedAt = DateTimeOffset.UtcNow;
 
         public EventState State { get; private set; } = state;
         public CancellationToken Stopped => stop.Token;
+        public bool HasSecret(string text) => redactor.Redact(text) != text;
 
         private bool Has(EventState? kept) => kept?.LeasedTo == owner._me && kept.Incarnation == State.Incarnation && kept.Source == State.Source;
 
@@ -88,8 +89,8 @@ internal sealed partial class EventListener
 
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         _runs[document] = new(record, stop);
-        var held = new Held(this, store, document, leased, stop);
-        var place = _streams.GetOrAdd(_profile.OwnerOf(record.OrgId).Key, _ => new SemaphoreSlim(StreamsPerOwner, StreamsPerOwner));
+        var held = new Held(this, store, document, leased, connections.RedactorFor(record), stop);
+        var place = StreamsOf(record);
         var began = DateTimeOffset.UtcNow;
         EventState? end = null;
         try
@@ -140,6 +141,8 @@ internal sealed partial class EventListener
         });
         return (leased, notYet);
     }
+
+    private SemaphoreSlim StreamsOf(OrgDeploymentRecord record) => _streams.GetOrAdd(_profile.OwnerOf(record.OrgId).Key, _ => new SemaphoreSlim(StreamsPerOwner, StreamsPerOwner));
 
     private static TimeSpan Jitter(TimeSpan wait) => wait * (1 + Random.Shared.NextDouble() / 5);
 
@@ -294,6 +297,7 @@ internal sealed partial class EventListener
         var now = DateTimeOffset.UtcNow;
         var cursor = about.Text("cursor");
         if (cursor?.Length > EventState.MaxCursorLength) throw new InvalidOperationException("its place in the events is too long to keep.");
+        if (cursor is not null && held.HasSecret(cursor)) throw new InvalidOperationException("its place in the events has a stored secret in it, so it can't be kept.");
         var state = held.State;
         var skipped = started && state.Cursor is not null && EventMapper.Text(about["truncated"]) == "true";
         var next = state with
@@ -345,6 +349,15 @@ internal sealed partial class EventListener
     /// </summary>
     private async Task<DateTimeOffset> WatchAsync(OrgDeploymentRecord record, string name, EventBindingEntry entry, CancellationToken stopping)
     {
+        // Half of the connections are left for events, which have no timer to fall back on.
+        var place = StreamsOf(record);
+        if (place.CurrentCount <= StreamsPerOwner / 2 || !place.Wait(0)) return DateTimeOffset.UtcNow + Busy;
+        try { return await WatchInPlaceAsync(record, name, entry, stopping).ConfigureAwait(false); }
+        finally { place.Release(); }
+    }
+
+    private async Task<DateTimeOffset> WatchInPlaceAsync(OrgDeploymentRecord record, string name, EventBindingEntry entry, CancellationToken stopping)
+    {
         var (store, document, tools) = (StoreOf(record.OrgId), DocumentOf(record.OrgId, name), _profile.OwnerOf(record.OrgId).Connections.Tools);
         var signedInAt = tools.ForSource(entry.Source)?.UpdatedAt;
         // Another account's changes come over another connection.
@@ -366,6 +379,8 @@ internal sealed partial class EventListener
                 limit.CancelAfter(_checkLimit);
                 link = await tools.LinkAsync(_profile.LiveEvents(record)[name].Source, limit.Token, forUpdates: true).ConfigureAwait(false);
             }
+            // Connecting can take most of the time this was held for.
+            if (!Hold()) return DateTimeOffset.UtcNow + Busy;
             telling = link.HasListen ? ToldAsync(link, entry.Resource!, Changed, stop.Token) : SubscribedAsync(link, entry.Resource!, Changed, stop.Token);
             for (var told = signal.Reader.WaitToReadAsync(stop.Token).AsTask(); !telling.IsCompleted; )
             {
