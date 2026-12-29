@@ -404,6 +404,9 @@ public class PostgresBackpressureAndHttpErrorTests
             await Task.Delay(25, deadline.Token);
             upstream = await actors.LoadOneAsync(triage.Name, run, triage, deadline.Token);
         } while (upstream?.PendingBatches.SingleOrDefault()?.Attempts != 1);
+        // The failed attempt gives up its claim after it is recorded, and recovery skips what is still claimed.
+        while ((await actors.LoadStalePendingOutboxesAsync(new Dictionary<string, ActorDecl> { [triage.Name] = triage }, TimeSpan.Zero, deadline.Token)).All(e => e.Key != run))
+            await Task.Delay(25, deadline.Token);
 
         Assert.Contains(run, upstream.State.ProcessedEnvelopeIds);
         var failed = Assert.Single(upstream.PendingBatches);

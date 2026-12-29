@@ -1,0 +1,22 @@
+org Echo version "0.1.0"
+
+msg Say(note_id: Id, text: Str)
+msg Said(note_id: Id, text: Str)
+
+actor Speaker[note_id: Id] {
+  state { said = false }
+
+  on s: Say from Visitor {
+    said = true
+    emit Said(note_id, s.text) -> External
+  }
+}
+
+verify SpeakerRules {
+  bounds { Id: {"N1"} text: {"T"} max_mailboxes: 2 max_agent_steps: 0 }
+  input Visitor: Say -> Speaker
+
+  for Speaker {
+    invariant SaidIsKept: said || !said
+  }
+}

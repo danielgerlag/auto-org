@@ -80,7 +80,7 @@ internal sealed class HostedAccess(HostedServer server)
         ["v1", "orgs", _, "state" or "flights" or "correlations" or "telemetry"] => true,
         ["v1", "orgs", _, "state", _, _] or ["v1", "orgs", _, "memories", _] or ["v1", "orgs", _, "role-tasks", "pending"] => true,
         ["api", "orgs", _, "topology"] => true,
-        ["desktop", "orgs", _] or ["desktop", "orgs", _, "work", _] or ["desktop", "connections"] => true,
+        ["desktop", "orgs", _] or ["desktop", "orgs", _, "work", _] or ["desktop", "orgs", _, "outputs"] or ["desktop", "outputs"] or ["desktop", "connections"] => true,
         ["owner", "api", "items"] or ["owner", "api", "proposals", _] or ["desktop", "moves", _] => true,
         _ => false
     };

@@ -26,6 +26,14 @@ public abstract class LocalInboxStore : IInboxStore
         public long Depth => Head <= Tail ? Tail - Head + 1 : 0;
     }
 
+    /// <summary>The outputs of a scope by number. <see cref="Purged"/> has the highest number that was removed of each kind of message, so a reader behind it missed something.</summary>
+    private sealed class Feed
+    {
+        public long Last { get; set; }
+        public Dictionary<string, long> Purged { get; set; } = new(StringComparer.Ordinal);
+        public List<NumberedOutput> Outputs { get; } = [];
+    }
+
     private readonly object _gate = new();
     private readonly Dictionary<(string Scope, string EnvelopeId), InboxEntry> _entries = [];
     private readonly Dictionary<(string Scope, string Receipt), string> _receipts = [];
@@ -36,6 +44,7 @@ public abstract class LocalInboxStore : IInboxStore
     private readonly Dictionary<string, long> _openCounts = new(StringComparer.Ordinal);
     private readonly Dictionary<(string Scope, string EnvelopeId), InboxOutput> _outputs = [];
     private readonly Dictionary<(string Scope, string CorrelationId), List<InboxOutput>> _outputsByCorr = [];
+    private readonly Dictionary<string, Feed> _feeds = new(StringComparer.Ordinal);
     private readonly Dictionary<string, byte[]> _secrets = new(StringComparer.Ordinal);
     private readonly List<Action<string>> _listeners = [];
     protected readonly TimeProvider Time;
@@ -50,7 +59,11 @@ public abstract class LocalInboxStore : IInboxStore
     protected virtual void PersistLane(string scope, string laneKey, long head, long tail, long epoch, bool blocked) { }
     protected virtual void DeleteLaneFile(string scope, string laneKey) { }
     protected virtual void PersistOutput(string scope, InboxOutput output) { }
+    /// <summary>For a store that keeps the feed: <paramref name="seq"/> comes back through <see cref="RestoreFeeds"/>.</summary>
+    protected virtual void PersistOutput(string scope, InboxOutput output, long seq) => PersistOutput(scope, output);
     protected virtual void DeleteOutputFile(string scope, string envelopeId) { }
+    /// <summary>Written only when outputs are removed. Until then the highest stored number says where a feed ends.</summary>
+    protected virtual void PersistFeed(string scope, long last, IReadOnlyDictionary<string, long> purged) { }
     protected virtual void PersistSecret(string scope, byte[] secret) { }
     protected virtual void DeleteSecretFile(string scope) { }
 
@@ -95,6 +108,23 @@ public abstract class LocalInboxStore : IInboxStore
             foreach (var (scope, secret) in secrets) _secrets[scope] = secret;
         }
     }
+
+    /// <summary>After <see cref="Restore"/>: the numbers of its outputs, and where each feed that lost outputs ends.</summary>
+    protected void RestoreFeeds(IEnumerable<(string Scope, string EnvelopeId, long Seq)> numbers, IEnumerable<(string Scope, long Last, Dictionary<string, long> Purged)> ends)
+    {
+        lock (_gate)
+        {
+            foreach (var (scope, last, purged) in ends) (FeedFor(scope).Last, FeedFor(scope).Purged) = (last, purged);
+            foreach (var (scope, id, seq) in numbers.OrderBy(n => n.Seq))
+            {
+                var feed = FeedFor(scope);
+                feed.Outputs.Add(new(seq, _outputs[(scope, id)]));
+                feed.Last = Math.Max(feed.Last, seq);
+            }
+        }
+    }
+
+    private Feed FeedFor(string scope) => _feeds.TryGetValue(scope, out var feed) ? feed : _feeds[scope] = new();
 
     private void IndexOutput(string scope, InboxOutput output)
     {
@@ -525,11 +555,46 @@ public abstract class LocalInboxStore : IInboxStore
         lock (_gate)
         {
             if (_outputs.ContainsKey((scope, output.EnvelopeId))) return Task.CompletedTask;
-            PersistOutput(scope, output);
+            var feed = FeedFor(scope);
+            PersistOutput(scope, output, feed.Last + 1);
             _outputs[(scope, output.EnvelopeId)] = output;
             IndexOutput(scope, output);
+            feed.Outputs.Add(new(++feed.Last, output));
         }
         return Task.CompletedTask;
+    }
+
+    public Task<InboxOutputPage> ListOutputsAfterAsync(string scope, long? after, int limit, string? msgType = null, CancellationToken ct = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
+        lock (_gate)
+        {
+            if (!_feeds.TryGetValue(scope, out var feed)) return Task.FromResult(new InboxOutputPage([], 0, false, after > 0));
+            if (after is not { } from) return Task.FromResult(new InboxOutputPage([], feed.Last, false, false));
+            // A place this feed never reached comes from data that was since restored from an older copy.
+            if (from > feed.Last) return Task.FromResult(new InboxOutputPage([], feed.Last, false, true));
+            var (low, high) = (0, feed.Outputs.Count);
+            while (low < high)
+            {
+                var middle = (low + high) / 2;
+                if (feed.Outputs[middle].Seq <= from) low = middle + 1;
+                else high = middle;
+            }
+            var page = new List<NumberedOutput>();
+            var (more, length) = (false, 0L);
+            for (; low < feed.Outputs.Count && !more; low++)
+            {
+                if (msgType is not null && feed.Outputs[low].Output.MsgType != msgType) continue;
+                if (page.Count == limit || length >= InboxOutputPage.MaxLength) more = true;
+                else
+                {
+                    page.Add(feed.Outputs[low]);
+                    length += InboxEntryCodec.SerializeOutput(feed.Outputs[low].Output).Length;
+                }
+            }
+            var purged = msgType is null ? feed.Purged.Values.DefaultIfEmpty().Max() : feed.Purged.GetValueOrDefault(msgType);
+            return Task.FromResult(new InboxOutputPage(page, more ? page[^1].Seq : feed.Last, more, from < purged));
+        }
     }
 
     public Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default)
@@ -576,6 +641,19 @@ public abstract class LocalInboxStore : IInboxStore
                 .Take(max).ToList();
             foreach (var e in expired) RemoveLocked(e);
             var oldOutputs = _outputs.Where(kv => kv.Value.EmittedAtUtc <= now - outputRetention).Take(Math.Max(0, max - expired.Count)).ToList();
+            var ids = oldOutputs.Select(o => o.Key).ToHashSet();
+            foreach (var scope in ids.Select(k => k.Scope).Distinct())
+            {
+                if (!_feeds.TryGetValue(scope, out var feed)) continue;
+                var gone = feed.Outputs.Where(o => ids.Contains((scope, o.Output.EnvelopeId))).ToList();
+                if (gone.Count == 0) continue;
+                var purged = new Dictionary<string, long>(feed.Purged, StringComparer.Ordinal);
+                foreach (var o in gone) purged[o.Output.MsgType] = Math.Max(purged.GetValueOrDefault(o.Output.MsgType), o.Seq);
+                // Before the files go: a restart in between must not hand out their numbers again, or call the gap complete.
+                PersistFeed(scope, feed.Last, purged);
+                feed.Purged = purged;
+                feed.Outputs.RemoveAll(o => ids.Contains((scope, o.Output.EnvelopeId)));
+            }
             foreach (var (key, val) in oldOutputs)
             {
                 _outputs.Remove(key);
@@ -616,6 +694,7 @@ public abstract class LocalInboxStore : IInboxStore
             }
             foreach (var key in outputs) _outputs.Remove(key);
             foreach (var key in _outputsByCorr.Keys.Where(k => k.Scope == scope).ToList()) _outputsByCorr.Remove(key);
+            _feeds.Remove(scope);
             _secrets.Remove(scope);
         }
         Notify(scope);
@@ -657,7 +736,7 @@ public abstract class LocalInboxStore : IInboxStore
 /// <summary>Process-local inbox (`[actors] backend = "in_memory"`): strict FIFO lanes, not durable across restarts.</summary>
 public sealed class InMemoryInboxStore(TimeProvider? timeProvider = null) : LocalInboxStore(timeProvider)
 {
-    public override string Capabilities => "single-process;push-wakeup;fifo:strict";
+    public override string Capabilities => $"single-process;push-wakeup;fifo:strict;{IInboxStore.OrderedOutputs}";
 }
 
 /// <summary>
@@ -669,12 +748,12 @@ public sealed class JsonDirInboxStore : LocalInboxStore
 {
     private readonly string _root;
 
-    public override string Capabilities => "durable;single-writer;push-wakeup;fifo:strict";
+    public override string Capabilities => $"durable;single-writer;push-wakeup;fifo:strict;{IInboxStore.OrderedOutputs}";
 
     public JsonDirInboxStore(string directory, TimeProvider? timeProvider = null) : base(timeProvider)
     {
         _root = Path.GetFullPath(directory);
-        foreach (var sub in new[] { "entries", "lanes", "outputs", "secrets" })
+        foreach (var sub in new[] { "entries", "lanes", "outputs", "feeds", "secrets" })
             Directory.CreateDirectory(Path.Combine(_root, sub));
 
         var entries = Directory.EnumerateFiles(Path.Combine(_root, "entries"), "*.json")
@@ -689,14 +768,22 @@ public sealed class JsonDirInboxStore : LocalInboxStore
         var outputs = Directory.EnumerateFiles(Path.Combine(_root, "outputs"), "*.json").Select(f =>
         {
             using var doc = JsonDocument.Parse(File.ReadAllText(f));
-            return (doc.RootElement.GetProperty("scope").GetString()!, InboxEntryCodec.ParseOutput(doc.RootElement.GetProperty("output").GetRawText()));
+            return (Scope: doc.RootElement.GetProperty("scope").GetString()!, Output: InboxEntryCodec.ParseOutput(doc.RootElement.GetProperty("output").GetRawText()),
+                Seq: doc.RootElement.TryGetProperty("seq", out var seq) ? seq.GetInt64() : (long?)null);
+        }).ToList();
+        var feeds = Directory.EnumerateFiles(Path.Combine(_root, "feeds"), "*.json").Select(f =>
+        {
+            using var doc = JsonDocument.Parse(File.ReadAllText(f));
+            return (doc.RootElement.GetProperty("scope").GetString()!, doc.RootElement.GetProperty("last").GetInt64(),
+                doc.RootElement.GetProperty("purged").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetInt64(), StringComparer.Ordinal));
         }).ToList();
         var secrets = Directory.EnumerateFiles(Path.Combine(_root, "secrets"), "*.json").Select(f =>
         {
             using var doc = JsonDocument.Parse(File.ReadAllText(f));
             return (doc.RootElement.GetProperty("scope").GetString()!, Convert.FromBase64String(doc.RootElement.GetProperty("secret").GetString()!));
         }).ToList();
-        Restore(entries, lanes, outputs, secrets);
+        Restore(entries, lanes, outputs.Select(o => (o.Scope, o.Output)), secrets);
+        RestoreFeeds(outputs.Where(o => o.Seq is not null).Select(o => (o.Scope, o.Output.EnvelopeId, o.Seq!.Value)), feeds);
     }
 
     private string FileFor(string kind, params string[] identity)
@@ -708,6 +795,7 @@ public sealed class JsonDirInboxStore : LocalInboxStore
         foreach (var id in entries) File.Delete(FileFor("entries", scope, id));
         foreach (var key in lanes) File.Delete(FileFor("lanes", scope, key));
         foreach (var id in outputs) File.Delete(FileFor("outputs", scope, id));
+        File.Delete(FileFor("feeds", scope));
         File.Delete(FileFor("secrets", scope));
     }
 
@@ -737,11 +825,14 @@ public sealed class JsonDirInboxStore : LocalInboxStore
         try { File.Delete(FileFor("lanes", scope, laneKey)); } catch (IOException) { }
     }
 
-    protected override void PersistOutput(string scope, InboxOutput output)
+    protected override void PersistOutput(string scope, InboxOutput output, long seq)
         => WriteAtomic(FileFor("outputs", scope, output.EnvelopeId), new JsonObject
         {
-            ["scope"] = scope, ["output"] = JsonNode.Parse(InboxEntryCodec.SerializeOutput(output))
+            ["scope"] = scope, ["seq"] = seq, ["output"] = JsonNode.Parse(InboxEntryCodec.SerializeOutput(output))
         }.ToJsonString());
+
+    protected override void PersistFeed(string scope, long last, IReadOnlyDictionary<string, long> purged)
+        => WriteAtomic(FileFor("feeds", scope), new JsonObject { ["scope"] = scope, ["last"] = last, ["purged"] = JsonSerializer.SerializeToNode(purged) }.ToJsonString());
 
     protected override void DeleteOutputFile(string scope, string envelopeId)
     {

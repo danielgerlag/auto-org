@@ -68,6 +68,26 @@ Keys and passwords are [stored separately](/ai-apps/connect#store-a-secret).
 
 Drafts and live organizations keep separate state, so a simulated payment never counts as a real one. State, approvals and history survive a crash of the program. A power cut can still lose the last moments of work. If the computer stops during a call to an outside service, the host repeats that call with the same idempotency key, so connect services that honor one.
 
+## Let your app react
+
+Your app can start work by itself when an organization finishes something, for example when a refund you approved an hour ago has been paid. The app must support [MCP Events](https://github.com/modelcontextprotocol/ext-events) and be running. Many apps don't yet. Try it by asking:
+
+> "When my refund organization sends RefundPaid, write a short note about it."
+
+There is one event for each kind of message that an organization can send to `External`. Its name is the organization's id and the message, such as `refunds.RefundPaid`.
+
+- **It covers everything the organization sends out,** also what no chat asked for, such as a reminder. Something that waits for your decision isn't an event. That is a [notification](#notifications).
+- **Drafts send events too,** and say that they are drafts. Going live starts a new list.
+- **An app that was closed catches up.** aorg keeps what was sent for a day. If the app comes back later than that, it is told that something is missing.
+- **The app can receive an event twice,** for example after a crash. Each has an id that stays the same.
+- **A host that you stop stays stopped** while your app only waits for events. Using aorg or restarting the app starts it again, and the app then gets what it missed.
+
+::: warning
+An event can contain text that other people wrote, and your app's AI reads it. An app that answers an event by sending work to the same organization can also go round in circles. aorg doesn't stop that, so check whether your app does.
+:::
+
+For the other direction, an organization can [listen to another app](/ai-apps/connect#act-on-what-happens-in-another-app). That works with every AI app closed.
+
 ## Notifications
 
 You get a desktop notification when something needs your decision, or when an organization stopped listening to another app. On macOS, clicking it doesn't open the page. Run `aorg-server open`, or use the link in your app. To turn notifications off, run `aorg-server notifications off`.

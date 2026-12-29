@@ -860,6 +860,8 @@ public sealed class NamespacedInboxStore(string orgId, IInboxStore inner, string
         => _fenced?.AppendOutputToActiveScopeAsync(_scope, output, ct) ?? inner.AppendOutputAsync(_scope, output, ct);
     public Task<IReadOnlyList<InboxOutput>> ListOutputsAsync(string scope, string correlationId, DateTimeOffset since, CancellationToken ct = default)
         => inner.ListOutputsAsync(_scope, correlationId, since, ct);
+    public Task<InboxOutputPage> ListOutputsAfterAsync(string scope, long? after, int limit, string? msgType = null, CancellationToken ct = default)
+        => inner.ListOutputsAfterAsync(_scope, after, limit, msgType, ct);
     public Task<int> SweepHandedOffAsync(string scope, TimeSpan olderThan, TimeSpan retention, CancellationToken ct = default)
         => inner.SweepHandedOffAsync(_scope, olderThan, retention, ct);
     /// <summary>Retention is not scope-specific; every mounted org's dispatcher sweeps the shared store.</summary>

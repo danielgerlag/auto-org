@@ -259,7 +259,11 @@ public static class ControlPlaneHostBuilder
             var settings = b?.Options?.OrderBy(p => p.Key, StringComparer.Ordinal)
                 .SelectMany(p => new[] { p.Key, p.Value }) ?? [];
             var key = ActorStateCodec.Digest([b?.Backend.ToLowerInvariant() ?? "in_memory", baseDirectory ?? "", b?.Path ?? "", .. settings]);
-            var store = inboxStores.GetOrAdd(key, _ => new Lazy<IInboxStore>(() => InboxStoreFactory.Create(b, baseDirectory)));
+            var store = inboxStores.GetOrAdd(key, _ => new Lazy<IInboxStore>(() =>
+                // Only the hosts for AI apps have readers for the feed of outputs. The desktop's store always keeps one.
+                desktop?.Hosted is not null && b is { Backend: "postgres" }
+                    ? new PostgresInboxStore(PostgresConnectionSource.ForBinding(b.Options, "inbox.postgres"), orderedOutputs: true)
+                    : InboxStoreFactory.Create(b, baseDirectory)));
             try { return store.Value; }
             catch
             {

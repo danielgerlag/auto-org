@@ -57,6 +57,8 @@ internal static class DesktopApi
             }, Json);
         });
 
+        OutputFeed.Map(app, profile, FindAsync);
+
         app.MapPost("/desktop/orgs/{orgId}/work", async (string orgId, HttpContext ctx, CancellationToken ct) =>
         {
             var (org, error) = await FindAsync(orgId, ct);

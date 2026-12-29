@@ -25,24 +25,91 @@ internal static class McpStdioServer
         AI agents need a model: connect_model. Real tools: connect_tool. Keys and passwords are typed on the page those link to, never in this chat.
         Only the user can answer approvals, connect real tools (go live) or change a live organization. When a result has a
         consentUrl, approvalsUrl or connectionsUrl, give the user that link and wait. Never try to approve on their behalf.
+        If this app can follow MCP events, it can be told when an organization sends a result: the event is named {"{org_id}.{Message}"}.
         """;
 
     public static async Task<int> RunAsync(string home)
     {
-        var stdout = Console.OpenStandardOutput();
+        var stdout = new WatchedStream(Console.OpenStandardOutput());
         // Anything else in this process that prints would corrupt the protocol.
         Console.SetOut(Console.Error);
         using var stop = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; stop.Cancel(); };
 
         var app = MapApp.Load();
-        var options = CreateOptions(new DesktopTools(new DesktopLink(home)), app);
+        var link = new DesktopLink(home);
+        using var closed = new CancellationTokenSource();
+        closed.Token.Register(() => _ = LeaveWhenStuckAsync(stdout));
+        stop.Token.Register(() => _ = LeaveWhenStuckAsync(stdout));
+        var options = CreateOptions(new DesktopTools(link), new EventsServer(link, closed.Token), app);
         using var log = LoggerFactory.Create(b => b.AddSimpleConsole(c => c.SingleLine = true).AddFilter(_ => false));
-        await using var transport = new StreamServerTransport(Console.OpenStandardInput(), stdout, options.ServerInfo!.Name, log);
+        await using var transport = new StreamServerTransport(new ClosingStream(Console.OpenStandardInput(), closed.Cancel), stdout, options.ServerInfo!.Name, log);
         await using var server = McpServer.Create(transport, options, log);
         try { await server.RunAsync(stop.Token); }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         return 0;
+    }
+
+    /// <summary>
+    /// An app that is gone can leave its end of the pipe open and unread. Writing to it then never ends, nothing can interrupt
+    /// that, and the SDK waits for it. A call that is still being worked on isn't cut off.
+    /// </summary>
+    private static async Task LeaveWhenStuckAsync(WatchedStream stdout)
+    {
+        while (stdout.WritingFor < TimeSpan.FromSeconds(5)) await Task.Delay(TimeSpan.FromSeconds(1)).ConfigureAwait(false);
+        Environment.Exit(0);
+    }
+
+    /// <summary>Knows how long the write that is going on has taken.</summary>
+    private sealed class WatchedStream(Stream inner) : Stream
+    {
+        private long _since;
+
+        public TimeSpan WritingFor => Interlocked.Read(ref _since) is > 0 and var since ? TimeSpan.FromMilliseconds(Environment.TickCount64 - since) : TimeSpan.Zero;
+
+        private async Task DuringAsync(Func<Task> write)
+        {
+            Interlocked.Exchange(ref _since, Math.Max(1, Environment.TickCount64));
+            try { await write().ConfigureAwait(false); }
+            finally { Interlocked.Exchange(ref _since, 0); }
+        }
+
+        public override void Write(byte[] buffer, int offset, int count) => DuringAsync(() => { inner.Write(buffer, offset, count); return Task.CompletedTask; }).GetAwaiter().GetResult();
+        public override void Flush() => DuringAsync(() => { inner.Flush(); return Task.CompletedTask; }).GetAwaiter().GetResult();
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => DuringAsync(() => inner.WriteAsync(buffer, offset, count, cancellationToken));
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) => new(DuringAsync(() => inner.WriteAsync(buffer, cancellationToken).AsTask()));
+        public override Task FlushAsync(CancellationToken cancellationToken) => DuringAsync(() => inner.FlushAsync(cancellationToken));
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+    }
+
+    /// <summary>Says when the app is gone. The SDK then waits for open requests, and one that follows an event would never end.</summary>
+    private sealed class ClosingStream(Stream inner, Action closed) : Stream
+    {
+        private int Seen(int count)
+        {
+            if (count == 0) closed();
+            return count;
+        }
+
+        public override int Read(byte[] buffer, int offset, int count) => Seen(inner.Read(buffer, offset, count));
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) => Seen(await inner.ReadAsync(buffer, cancellationToken));
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) => ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
     }
 
     private static string? ArgumentProblem(Tool tool, IDictionary<string, JsonElement>? given)
@@ -57,14 +124,14 @@ internal static class McpStdioServer
             + $"It takes {string.Join(", ", names.Select(n => required.Contains(n) ? n : $"{n} (optional)"))}.";
     }
 
-    internal static McpServerOptions CreateOptions(DesktopTools tools, MapApp? app, string where = "this computer")
+    internal static McpServerOptions CreateOptions(DesktopTools tools, EventsServer events, MapApp? app, string where = "this computer")
     {
         var options = new McpServerOptions();
-        Configure(options, tools, app, where);
+        Configure(options, tools, events, app, where);
         return options;
     }
 
-    internal static void Configure(McpServerOptions options, DesktopTools tools, MapApp? app, string where)
+    internal static void Configure(McpServerOptions options, DesktopTools tools, EventsServer events, MapApp? app, string where)
     {
         options.ServerInfo = new Implementation { Name = "aorg", Title = "aorg organizations", Version = AutoOrgServerOptions.ServerVersion };
         options.ServerInstructions = Instructions(where);
@@ -74,6 +141,7 @@ internal static class McpStdioServer
 #pragma warning disable MCPEXP001 // Extension negotiation is the published way to announce MCP Apps.
         if (app is not null) options.Capabilities.Extensions = new Dictionary<string, object> { [UiExtension] = new JsonObject() };
 #pragma warning restore MCPEXP001
+        events.AddTo(options);
         foreach (var tool in tools.Create(app?.Uri)) options.ToolCollection.Add(tool);
         // The SDK reports a missing argument as "an error occurred", which a model can't act on.
         options.Filters.Request.CallToolFilters.Add(next => async (request, ct) =>

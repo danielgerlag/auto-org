@@ -36,7 +36,7 @@ To run it another way, start any number of `aorg-server --profile hosted` proces
 
 Every setting of the server's own also works with `_FILE` appended, for a mounted secret. If something is missing, the server says what and doesn't start.
 
-**The proxy** ends https and must pass the `Host` header on unchanged. Any replica can answer any request, so no sticky sessions are needed. Don't buffer responses: the map uses a stream. `GET /healthz` is the health check.
+**The proxy** ends https and must pass the `Host` header on unchanged. Any replica can answer any request, so no sticky sessions are needed. Don't buffer responses: the map uses a stream, and so do apps that [follow events](/ai-apps/how-it-works#let-your-app-react). Allow at least 60 seconds without data. An app's stream ends after 15 minutes, and the app opens it again with a valid token. `GET /healthz` is the health check.
 
 **Postgres** holds everything, and each replica uses up to about 40 connections. Back it up, and keep `AORG_SECRET_KEYS` somewhere else.
 
@@ -144,6 +144,10 @@ It takes along its records, waiting decisions, reminders, agent conversations an
 Organizations with memory, file messages or conservation rules can't be moved yet, and neither can state over 16 MB. There is no way back to a computer.
 
 If the computer is lost after you accept but before it gives the organization up, the name stays reserved on the server.
+
+## Upgrade from a version without events
+
+A server that was started before apps could [follow events](/ai-apps/how-it-works#let-your-app-react) can't be upgraded one replica at a time. Stop every replica, then start the new version. An old replica that runs beside a new one sends results that no app is ever told of, and removes old ones without a sign that something is missing. Work that was accepted continues after the restart.
 
 ## Change the encryption key
 

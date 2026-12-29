@@ -7,7 +7,10 @@ internal interface IHostLink
 {
     /// <summary>The host runs on the user's own computer, so a tool may run programs there.</summary>
     bool IsLocal { get; }
-    Task<HttpClient> ConnectAsync(CancellationToken ct);
+    /// <summary>Tells the people a server works for apart. Everybody is the same on their own computer.</summary>
+    string Person { get; }
+    /// <summary>Without <paramref name="start"/>, a host that isn't running stays that way and calls fail until it runs again.</summary>
+    Task<HttpClient> ConnectAsync(CancellationToken ct, bool start = true);
 }
 
 /// <summary>Finds or starts the user's own host.</summary>
@@ -15,8 +18,16 @@ internal sealed class DesktopLink(string home) : IHostLink
 {
     public bool IsLocal => true;
 
-    public async Task<HttpClient> ConnectAsync(CancellationToken ct)
-        => DesktopHost.CreateClient(await FindAsync(ct).ConfigureAwait(false), inner => new FollowHost(FindAsync, inner));
+    public string Person => "";
+
+    public async Task<HttpClient> ConnectAsync(CancellationToken ct, bool start = true)
+    {
+        Func<CancellationToken, Task<DesktopEndpoint>> find = start ? FindAsync : FindRunningAsync;
+        return DesktopHost.CreateClient(await find(ct).ConfigureAwait(false), inner => new FollowHost(find, inner));
+    }
+
+    private async Task<DesktopEndpoint> FindRunningAsync(CancellationToken ct)
+        => await DesktopHost.FindAsync(home, ct).ConfigureAwait(false) ?? throw new McpException("aorg isn't running on this computer.");
 
     private async Task<DesktopEndpoint> FindAsync(CancellationToken ct)
     {
