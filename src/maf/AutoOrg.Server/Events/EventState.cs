@@ -43,6 +43,9 @@ internal sealed record EventState(string Incarnation, string Source)
     public string? LeasedTo { get; init; }
     public DateTimeOffset? LeasedUntil { get; init; }
 
+    /// <summary>A sign-in that is there again is reason enough to try, whatever was planned while it was missing.</summary>
+    public bool IsDue(DateTimeOffset now, bool signedIn) => !(NextAt > now) || NeedsSignIn && signedIn;
+
     public static string Hash(string text) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)))[..32];
 
     /// <summary>Changes when what is listened to changes, so what was seen before no longer says anything about what is new.</summary>

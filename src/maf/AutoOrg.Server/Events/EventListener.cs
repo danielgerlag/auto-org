@@ -110,7 +110,8 @@ internal sealed class EventListener
     /// <summary>Drops what was kept for subscriptions that no longer exist. A stopped organization's is what gets moved.</summary>
     private void Forget(IReadOnlyList<OrgDeploymentRecord> records)
     {
-        foreach (var owner in records.Select(r => _profile.OwnerOf(r.OrgId)).Append(_profile.Hosted is null ? _profile.Owner : null).OfType<HostOwner>().Distinct())
+        // Also of people who have no organization left.
+        foreach (var owner in _profile.Hosted is { } hosted ? hosted.Database.OwnersWith("events/").Select(hosted.Owner) : [_profile.Owner])
             foreach (var document in owner.Store.List("events/"))
             {
                 var (orgId, name) = document.Name["events/".Length..].Split('.', 2) is [var o, var n] ? (o, n) : ("", "");
@@ -137,7 +138,7 @@ internal sealed class EventListener
         if (state.StoppedBy is not null) return DateTimeOffset.MaxValue;
         var connection = connections.Tools.ForSource(entry.Source);
         var signedIn = connection is { Status: ToolConnection.Connected };
-        if (state.NextAt > now && !(state.NeedsSignIn && signedIn)) return state.NextAt.Value;
+        if (!state.IsDue(now, signedIn)) return state.NextAt!.Value;
 
         var place = _places.GetOrAdd(_profile.OwnerOf(record.OrgId).Key, _ => new SemaphoreSlim(AtOncePerOwner, AtOncePerOwner));
         await place.WaitAsync(stopping);
@@ -146,13 +147,21 @@ internal sealed class EventListener
             // Waiting for a place can take minutes.
             if (!await IsCurrentAsync(record, stopping)) return DateTimeOffset.UtcNow;
             now = DateTimeOffset.UtcNow;
+            DateTimeOffset? notYet = null;
             var leased = store.Update<EventState>(document, kept =>
             {
+                notYet = null;
                 if (kept?.Incarnation == record.InboxScope && kept.Generation > record.Generation) return null;
                 var held = Current(kept, record, entry);
+                // Another replica may have checked it since this one saw that it was due.
+                if (!held.IsDue(now, signedIn))
+                {
+                    notYet = held.NextAt;
+                    return null;
+                }
                 return held.StoppedBy is not null || held.LeasedTo != _me && held.LeasedUntil > now ? null : held with { LeasedTo = _me, LeasedUntil = now + _lease };
             });
-            if (leased is null) return now + Busy;
+            if (leased is null) return notYet ?? now + Busy;
             state = leased;
             using var limit = CancellationTokenSource.CreateLinkedTokenSource(stopping);
             limit.CancelAfter(_checkLimit);

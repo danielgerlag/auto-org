@@ -141,13 +141,16 @@ public sealed partial class DesktopProfile
     internal static IReadOnlyList<string> SecretNames(string? bindingsToml)
         => SecretReference().Matches(bindingsToml ?? "").Select(m => m.Groups[1].Value).Distinct(StringComparer.Ordinal).ToList();
 
+    /// <summary>What stands for a secret wherever its value isn't needed.</summary>
+    internal static string UnresolvedSecret(string name) => $"<secret {name}>";
+
     internal static string ResolveSecrets(string text, Func<string, string> secret) => SecretReference().Replace(text, m => secret(m.Groups[1].Value));
 
     /// <summary>
     /// Parses an org's bindings without expanding the host's environment: an org written by an agent must not be able to
     /// read it. Secrets are referenced as `${secret:name}` and stay unresolved here.
     /// </summary>
-    public OrgBindingsConfig ParseDeployedBindings(string toml) => Parse(toml, name => $"<secret {name}>");
+    public OrgBindingsConfig ParseDeployedBindings(string toml) => Parse(toml, UnresolvedSecret);
 
     /// <summary>
     /// Bindings for an organization with this source, or why they don't fit it. What it listens to is this host's own work, so
@@ -174,7 +177,7 @@ public sealed partial class DesktopProfile
     /// <summary>The rules that hold on every host. A server for several people has more.</summary>
     internal static OrgBindingsConfig ParseAnywhere(string toml, Func<string, string>? secret = null)
     {
-        secret ??= name => $"<secret {name}>";
+        secret ??= UnresolvedSecret;
         if (NonSecretReference().IsMatch(toml))
             throw new OrgBindingsValidationException(
                 "Environment variables are not available to organizations here. Store the value as a secret and reference it as ${secret:name}.");

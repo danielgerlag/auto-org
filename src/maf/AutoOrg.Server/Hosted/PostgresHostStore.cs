@@ -67,6 +67,10 @@ internal sealed class HostedDatabase
             """);
     }
 
+    /// <summary>The people who have a document with a name like this.</summary>
+    public IReadOnlyList<string> OwnersWith(string prefix)
+        => Run("SELECT DISTINCT owner FROM autoorg_host_documents WHERE STARTS_WITH(name, @p) AND owner <> @e", c => Rows(c, r => r.GetString(0)), ("p", prefix), ("e", Everyone));
+
     public IHostStore For(string owner) => new Store(this, owner);
 
     internal T Run<T>(string sql, Func<NpgsqlCommand, T> run, params (string Name, object Value)[] values)

@@ -14,8 +14,8 @@ internal sealed record SourceResult(JsonNode? Data, string Text)
     {
         var text = string.Join('\n', result.Content.OfType<TextContentBlock>().Select(b => b.Text));
         if (result.IsError == true) throw new InvalidOperationException(text.Length > 0 ? text : "it reported an error.");
-        var data = result.StructuredContent is { } structured ? JsonSerializer.SerializeToNode(structured) : Parse(text);
-        return new(data, text.Length > 0 ? text : data?.ToJsonString() ?? "");
+        // Next to data the text can be a summary that never changes, such as "See the data."
+        return result.StructuredContent is { } structured && JsonSerializer.SerializeToNode(structured) is { } data ? new(data, data.ToJsonString()) : new(Parse(text), text);
     }
 
     public static SourceResult From(ReadResourceResult result)

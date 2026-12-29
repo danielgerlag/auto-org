@@ -345,6 +345,45 @@ describe('events in', () => {
     assert.deepEqual(noted(), ['from-a-program']);
   });
 
+  test('E1-18 any server: data that changes under a text that doesn’t, sent whole', async () => {
+    service.style = 'structured'; // its text is always "See the data."
+    await listen({ items: undefined, id: undefined, message: 'ReportChanged', 'map.item_id': undefined, 'map.title': undefined, 'map.text': '$result', 'map.previous': '$previous' });
+    service.add('a');
+    await until('the change', () => changed().length === 1);
+    const { names } = service, shown = JSON.parse(changed()[0].text);
+    assert.deepEqual([shown[names.list], JSON.parse(changed()[0].previous)[names.list]], [[service.item('a')], []]);
+  });
+
+  test('E1-28 a program that gets a stored secret as an argument can be listened to', async () => {
+    const file = join(on.tools, 'service.json'), secret = 'plainargumentsecretvalue', items = [];
+    const write = () => writeFileSync(file, JSON.stringify({ version: '2025-06-18', tool: service.describe(), result: resultOf(service, items) }));
+    write();
+    await ai.call('list_orgs');
+    assert.equal((await on.http('PUT', '/desktop/secrets/service_key', { value: secret })).status, 200);
+    const args = [join(root, 'tests/desktop/fixtures/event-program.mjs'), file, '--key', '${secret:service_key}'];
+    await approve((await ai.call('connect_tool', { name: 'Program', command: process.execPath, args })).data.consentUrl);
+    const proposal = await goLive(listening({ url: undefined, command: process.execPath, args }));
+    assert.doesNotMatch(JSON.stringify(proposal.data), new RegExp(secret));
+    await until('it to listen', async () => (await events())[0].state === 'listening');
+    items.push(service.item('with-a-secret'));
+    write();
+    await until('the item', () => noted().length === 1);
+    // What an organization uses can't be changed under it, also when it is named by a secret.
+    assert.equal((await on.http('DELETE', '/desktop/tools/Program')).status, 409);
+  });
+
+  test('E1-29 a secret that a service uses as a name isn’t kept with the shape of its answers', async () => {
+    const secret = 'plainlettersecretvalue';
+    await ai.call('list_orgs');
+    assert.equal((await on.http('PUT', '/desktop/secrets/service_key', { value: secret })).status, 200);
+    service.items.push({ [service.names.id]: 'a', [secret]: 'x' });
+    const asked = { name: 'Service', url: service.url, headers: { 'X-Key': '${secret:service_key}' }, listen_to: service.names.tool };
+    await approve((await ai.call('connect_tool', asked)).data.consentUrl);
+    const { text } = await ai.call('connect_tool', asked);
+    assert.match(text, new RegExp(service.names.list));
+    assert.deepEqual([filesWith(on, secret), text.includes(secret)], [[], false]);
+  });
+
   test('E1-20 a server with nothing but a resource', async () => {
     service.only = 'resource';
     const connected = await connectService({ listen_to: service.names.uri });

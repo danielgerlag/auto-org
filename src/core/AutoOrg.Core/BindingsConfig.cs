@@ -1929,11 +1929,11 @@ public static class OrgBindingsLoader
 
     private static string StripComment(string line)
     {
-        bool inQuotes = false;
+        var quote = '\0';
         for (int i = 0; i < line.Length; i++)
         {
-            if (line[i] == '"' && (i == 0 || line[i - 1] != '\\')) inQuotes = !inQuotes;
-            else if (line[i] == '#' && !inQuotes) return line[..i];
+            if (quote == '\0' ? line[i] is '"' or '\'' : line[i] == quote && (quote == '\'' || line[i - 1] != '\\')) quote = quote == '\0' ? line[i] : '\0';
+            else if (line[i] == '#' && quote == '\0') return line[..i];
         }
         return line;
     }

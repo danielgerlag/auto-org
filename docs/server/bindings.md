@@ -129,7 +129,7 @@ Only organizations [created from an AI app](/ai-apps) can listen, on a computer 
 | `max_per_hour` | Stops listening when more would be sent, 1 to 1,000. Default `120` |
 | `backfill` | `true` also sends what is there at the first check |
 
-For a result that isn't a list, use `$result` and optionally `$previous`:
+For a result that isn't a list, use `$result` and optionally `$previous`. `$result` is the data as JSON when the tool returns any, and its text otherwise:
 
 ```toml
 [events.status_page]

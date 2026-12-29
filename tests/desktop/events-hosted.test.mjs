@@ -76,6 +76,29 @@ describe('events in, on a server', { skip }, () => {
     assert.deepEqual(noted().sort(), ['a', 'b', 'c']);
   });
 
+  test('E1-30 two replicas together don’t ask more often than was approved, and forget a person’s last organization', async () => {
+    // Each has more to check than it does at once, so it waits, and by then the other one may have done it.
+    const many = 8, wait = 1_000;
+    service.onRead = () => sleep(wait);
+    await serve({ replicas: 2, env: { AORG_EVENTS_INTERVAL_MS: '60000' } });
+    const ai = later(await connectWith(on, on.provider.issue('ana'))), user = later(await visitor(on, 'ana'));
+    await ai.call('connect_tool', { name: 'Service', url: service.url });
+    const [tool, one] = bindings().split('[events.new_item]\n');
+    const all = Array.from({ length: many }, (_, i) => `[events.list_${i}]\n${one}with.number = ${i}\n`).join('');
+    await ai.call('create_org', { org_id: org, source, bindings: tool + all });
+    const proposal = await ai.call('propose_change', { org_id: org, go_live: true });
+    await user.enroll(proposal.data.consentUrl);
+    await user.decide(proposal.data.consentUrl);
+    await until('each', () => new Set(service.reads.map(r => r.arguments.number)).size === many, 60_000);
+    await sleep(5 * wait);
+    assert.equal(service.reads.length, many, JSON.stringify(service.reads.map(r => r.arguments.number)));
+
+    const kept = async () => (await db.query("SELECT name FROM autoorg_host_documents WHERE name LIKE 'events/%'")).length;
+    assert.equal(await kept(), many);
+    await user.decide((await ai.call('delete_org', { org_id: org })).data.consentUrl);
+    await until('nothing to be kept of it', async () => await kept() === 0, 60_000);
+  });
+
   test('another person sees and stops nothing of it, and a program can’t be listened to', async () => {
     await serve();
     const { ai, user } = await live();

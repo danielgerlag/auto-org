@@ -113,14 +113,18 @@ internal sealed partial class ToolConnections : IAsyncDisposable
     public static bool IsUsedBy(ToolConnection connection, OrgBindingsConfig? bindings)
         => bindings?.Services.Any(b => connection.Target.Url is { } url
             ? b.Url is not null && Key(b.Url) == Key(url)
-            : IsCommand(b.Command, connection.Target.Command) && (b.Args ?? []).SequenceEqual(connection.Target.Args ?? [])) == true;
+            : IsCommand(b.Command, Named(connection.Target.Command)) && (b.Args ?? []).SequenceEqual(Named(connection.Target.Args))) == true;
+
+    /// <summary>With its secrets named the way they are in bindings that were read without them.</summary>
+    private static string? Named(string? text) => text is null ? null : DesktopProfile.ResolveSecrets(text, DesktopProfile.UnresolvedSecret);
+    private static IEnumerable<string> Named(IReadOnlyList<string>? texts) => (texts ?? []).Select(t => Named(t)!);
 
     /// <summary>Bindings of a tool keep the doubled backslashes a Windows path is written with.</summary>
     private static bool IsCommand(string? bound, string? command) => command is not null && (bound == command || bound?.Replace(@"\\", @"\", StringComparison.Ordinal) == command);
 
     /// <summary>The connection a subscription listens through.</summary>
     public ToolConnection? ForSource(ToolBindingEntry source) => source.Url is not null ? ForUrl(source.Url)
-        : All().FirstOrDefault(c => c.Target.Command == source.Command && c.Target.Command is not null && (c.Target.Args ?? []).SequenceEqual(source.Args ?? []));
+        : All().FirstOrDefault(c => c.Target.Command is not null && Named(c.Target.Command) == source.Command && Named(c.Target.Args).SequenceEqual(source.Args ?? []));
 
     private static string Key(string url) => Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri.AbsoluteUri.TrimEnd('/') : url;
 
@@ -222,6 +226,8 @@ internal sealed partial class ToolConnections : IAsyncDisposable
             throw new InvalidOperationException($"Could not read {tool ?? resource}: it reported an error. Its text isn't shown, because it can contain the user's data."
                 + (accepts is null ? "" : $" Check listen_with against what {tool} accepts: {(accepts.Length <= MaxSchemaLength ? accepts : accepts[..MaxSchemaLength] + "…")}"));
         }
+        // A service can use what it was sent as a name, and what is kept here isn't a secret store.
+        result = result.Redacted(_redactor);
         var shape = JsonSerializer.SerializeToElement(result.Data is null ? "text" : EventMapper.Shape(result.Data));
         var latest = Find(connection.Name) ?? connection;
         Save(latest with { Shapes = latest.Shapes.TakeLast(19).Append(KeyValuePair.Create(ShapeKey(tool ?? resource!, with), shape)).GroupBy(s => s.Key).ToDictionary(g => g.Key, g => g.Last().Value) });

@@ -262,6 +262,19 @@ public class EventSubscriptionTests
     }
 
     [Fact]
+    public void A_hash_in_quotes_of_either_kind_isn_t_a_comment()
+    {
+        var entry = Entry(Listed + """
+
+            with.query = 'label:#urgent' # not this
+            with.deep = { a = ['#1', "it's #2"], b = "#3" } # it's a comment
+            ignore.by = "C:\\dir # x"
+            """);
+        Assert.Equal("""{"query":"label:#urgent","deep":{"a":["#1","it\u0027s #2"],"b":"#3"}}""", JsonSerializer.Serialize(entry.Arguments));
+        Assert.Equal("C:\\dir # x", entry.Ignore.Values.Single());
+    }
+
+    [Fact]
     public void Names_that_differ_only_in_capitals_are_refused()
         => Assert.Contains("differ only in capitals", Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse(Listed + "\n" + Listed.Replace("new_item", "New_Item"))).Message);
 
