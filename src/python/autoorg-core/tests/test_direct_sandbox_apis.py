@@ -1457,7 +1457,9 @@ def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path
     import ssl
     from autoorg_core.sandbox_docker import _DockerSdkClient
 
-    # Requests environment settings otherwise override the Docker client's test CA.
+    # Choose the protocol and CA from the fixture, independent of local Docker and Requests settings.
+    monkeypatch.delenv("DOCKER_TLS_VERIFY", raising=False)
+    monkeypatch.delenv("DOCKER_CERT_PATH", raising=False)
     monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
     monkeypatch.delenv("CURL_CA_BUNDLE", raising=False)
     monkeypatch.setenv("no_proxy", "127.0.0.1")

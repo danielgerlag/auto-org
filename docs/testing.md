@@ -39,10 +39,9 @@ example checks reuse its CLI build with a matching Debug or Release configuratio
 Selected PR binary checks build and smoke-test only `linux-x64`.
 
 Pushes to `main` run the entire CI suite. Configure branch protection to require
-**CI required**, replacing the
-individual CI job requirements. This gate runs even when jobs are skipped and
-fails if change detection fails or any selected job fails, is cancelled, or is
-unexpectedly skipped.
+**CI required**, replacing the individual CI job requirements. This gate runs
+even when jobs are skipped. It fails if change detection fails or any selected
+job fails, is cancelled, or is unexpectedly skipped.
 
 If a required macOS job is cancelled, check the job annotations and confirm
 the run is still for the candidate commit. When GitHub reports no hosted runner
@@ -51,11 +50,12 @@ on that run (or **Re-run all jobs** if cancelled jobs are omitted). Check the
 macOS results and **CI required** on that same commit before releasing. A PR
 Linux binary check alone cannot establish macOS readiness.
 
-Release verification audits direct and transitive NuGet packages. A high or
-critical advisory (`NU1903` or `NU1904`) blocks publication. Use
-`dotnet nuget why <project> <package>` to locate the dependency and rerun
-`dotnet restore AutoOrg.slnx -p:NuGetAuditMode=all -warnAsError:NU1903,NU1904`
-after updating it.
+Release verification blocks publication when NuGet cannot load advisory data
+(`NU1900`) or detects a high or critical vulnerability (`NU1903` or `NU1904`).
+For a feed error, restore access. For an affected dependency, use
+`dotnet nuget why <project> <package>` to locate the reference and update it.
+Rerun the direct and transitive audit with
+`dotnet restore AutoOrg.slnx -p:NuGetAuditMode=all -warnAsError:NU1900,NU1903,NU1904`.
 
 To check the selection rules and gate locally:
 

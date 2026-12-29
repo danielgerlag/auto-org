@@ -175,6 +175,9 @@ def _route_test_proxy(monkeypatch: pytest.MonkeyPatch, *hosts: str) -> None:
     def bypass(host: str) -> bool:
         if host in hosts:
             return threading.current_thread() is not client
+        # The broker and visualizer use their own loopback ports.
+        if host.partition(":")[0] in {"127.0.0.1", "localhost"}:
+            return True
         return proxy_bypass(host)
 
     monkeypatch.setattr("urllib.request.proxy_bypass", bypass)
