@@ -153,7 +153,7 @@ PulseMetrics is a five-department example org (Support, Engineering, Growth Mark
 
 ## Documentation
 
-Full documentation lives at **[auto-org.io](https://auto-org.io/)**:
+Full documentation lives at **[auto-org.io](https://auto-org.io/)**. Working paper: [Proving Policy Invariants in Autonomous Agent Organizations Before Deployment](https://auto-org.io/paper).
 
 - **Start:** [Overview](https://auto-org.io/overview) · [Core concepts](https://auto-org.io/core-concepts) · [Installing](https://auto-org.io/installing) · [Language Basics](https://auto-org.io/language-tutorial) · [Verification Walkthrough](https://auto-org.io/verification-walkthrough) · [Running with `aorg-server`](https://auto-org.io/server-tutorial)
 - **Examples:** [All Examples](https://auto-org.io/examples) · [6-Level Learning Curve](https://auto-org.io/learning-curve) · [Live Treasury Bank](https://auto-org.io/live-treasury-bank) · [MicroSaaS Company](https://auto-org.io/micro-saas-company) · [Memory Compartments](https://auto-org.io/memory-compartments) · [SLA Reminder Desk](https://auto-org.io/sla-reminder-desk) · [GitHub Software Factory](https://auto-org.io/github-factory-tutorial) · [Self-Learning Loop](https://auto-org.io/self-learning-tutorial)
