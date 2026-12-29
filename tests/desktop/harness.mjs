@@ -107,9 +107,21 @@ appendFileSync(${JSON.stringify(notified)}, JSON.stringify({ title, body, url, e
     run: (...args) => execFileSync(server, args, { env, encoding: 'utf8' }),
     /** Starts the host the way an AI app's MCP process would, without a client. */
     async start() {
-      const child = spawn(server, ['--profile', 'desktop', '--detached'], { env, stdio: 'ignore', detached: true });
-      child.unref();
-      return until('the host', async () => (await self.alive()) && endpoint()).catch(error => { throw new Error(`${error.message}\n${self.log().slice(-2000)}`); });
+      const launch = () => {
+        const child = spawn(server, ['--profile', 'desktop', '--detached'], { env, stdio: 'ignore', detached: true });
+        child.unref();
+        return child;
+      };
+      let child = launch();
+      return until('the host', async () => {
+        if (await self.alive()) return endpoint();
+        // Windows can report the old PID gone before host.lock is released. The competing
+        // launcher exits successfully, so waiting for that process to become ready cannot work.
+        if (child.exitCode === 0 && self.log().trimEnd().endsWith('[aorg-server] a desktop host is already running.')) {
+          child = launch();
+        }
+        return false;
+      }).catch(error => { throw new Error(`${error.message}\n${self.log().slice(-2000)}`); });
     },
     async alive() {
       const at = endpoint();
