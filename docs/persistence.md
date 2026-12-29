@@ -91,6 +91,8 @@ In standalone MAF and LangGraph, each **stateful actor instance** delivers batch
 - A dead tool batch holds its position. Requeue it to retry with the original operation IDs or explicitly discard it to permit later writes. Discard cannot undo a call already applied. An inbox skip alone leaves the committed batch intact. With automatic recovery disabled, run outbox recovery after operator intervention.
 - Stateless workers can run in parallel even with `lane_release = "completed"`. They use transient batches. After a crash, a durable input may be retried from the beginning. Use a stateful actor and a persistent store for restartable tool delivery.
 
+A Python store implementing `acknowledge(..., owner=...)` must return `True` only when it removes the pending batch under the owner's live lease. If ownership changes, return `False` and keep the successor's claim intact. LangGraph reports incomplete output when this check fails. During recovery, failed approval handlers count toward the retry limit while the worker still owns the batch.
+
 A tool acknowledgement must mean that the destination applied the write or durably sequenced it. A service that queues requests for asynchronous processing can still reorder them. Use idempotency keys for ambiguous responses and versions for replaceable values. During a rolling upgrade, drain old workers before relying on this guarantee. Orleans uses its own grain queue and terminal dead-letter policy.
 
 ### Standalone MAF (`.NET 10`)
