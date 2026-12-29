@@ -9,7 +9,7 @@ import pytest
 
 from autoorg import AutoOrgLangGraphEngine
 from autoorg_core.budget import ToolBudgetExceededError
-from autoorg_core.cluster import ClusterPeer, OrgClusterRouter
+from autoorg_core.cluster import ClusterPeer, ForwardedToolBudgetExceededError, OrgClusterRouter
 from autoorg_core.ingress import OrgHttpIngressServer
 from autoorg_core.ingress_inbox import IngressSubmission
 from autoorg_core.kernel import OrgEnvelope
@@ -280,17 +280,26 @@ actor Receiver[id: Id] {
     return {"halt": json.loads(output.read_bytes())}
 
 
-@pytest.mark.parametrize("message,pending_kind", [("Ask", "assign_role_task"), ("Send", "emit")])
+@pytest.mark.parametrize("message,pending_kind,forward", [
+    ("Ask", "assign_role_task", False), ("Send", "emit", False), ("Send", "emit", True),
+])
 def test_restart_remembers_paid_prefix_before_pending_approval_or_failed_emit(
-        tmp_path, mixed_effects, message, pending_kind):
+        tmp_path, mixed_effects, message, pending_kind, forward):
     calls = []
 
     def tool(op, ctx, args):
         calls.append(args["index"])
         return "ok"
 
+    def refuse_receiver(actor, key, envelope):
+        if actor == "Receiver":
+            raise ForwardedToolBudgetExceededError("owner refused lookup")
+        return False
+
     with engine_for(tmp_path, mixed_effects, tool) as engine:
-        with pytest.raises(ToolBudgetExceededError):
+        if forward:
+            engine.cluster_actor_forwarder = refuse_receiver
+        with pytest.raises(ForwardedToolBudgetExceededError if forward else ToolBudgetExceededError):
             submit(engine, message)
         batch, = engine.actor_store.load_one("Desk", "A").pending_batches
         assert batch["dead"] and batch["attempts"] == 1

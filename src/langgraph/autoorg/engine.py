@@ -33,6 +33,7 @@ from autoorg_core.actor_store import (
 from autoorg_core.bindings import load_bindings, validate_bindings_config, validate_tunables
 from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker, ToolBudgetExceededError
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
+from autoorg_core.cluster import ForwardedToolBudgetExceededError
 from autoorg_core.file_store import FileStore, create_file_store
 from autoorg_core.sandbox_manager import AgentSandboxManager
 from autoorg_core.ingress_admission import IngressAdmissionController
@@ -98,6 +99,7 @@ from .vertex_drivers import (
 
 
 _CORRELATION_METADATA_KEY = "autoorg_correlation_id"
+_TOOL_BUDGET_ERRORS = (ToolBudgetExceededError, ForwardedToolBudgetExceededError)
 _log = logging.getLogger(__name__)
 
 
@@ -835,7 +837,7 @@ class AutoOrgLangGraphEngine:
                         delivery_metrics().add_outbox_recovered(self.org_name, reason)
                         recovered += len(batch["effects"]) + len(batch["replay_envelopes"])
                 except Exception as exc:
-                    if not catch_per_batch and not isinstance(exc, ToolBudgetExceededError):
+                    if not catch_per_batch and not isinstance(exc, _TOOL_BUDGET_ERRORS):
                         raise
         return recovered
 
@@ -869,7 +871,7 @@ class AutoOrgLangGraphEngine:
                 if isinstance(exc, Exception) and not getattr(exc, "_aorg_batch_failure_recorded", False):
                     self._record_batch_failure(
                         actor_name, key, batch_id, corr_id, str(exc),
-                        permanent=isinstance(exc, (UnknownEmitTargetError, ToolBudgetExceededError)),
+                        permanent=isinstance(exc, (UnknownEmitTargetError, *_TOOL_BUDGET_ERRORS)),
                     )
             finally:
                 self._release_thread_leases(thread_id)
@@ -1051,7 +1053,7 @@ class AutoOrgLangGraphEngine:
                     })
                 else:
                     raise ValueError(f"Unknown actor effect {ob['kind']!r}")
-            except ToolBudgetExceededError as exc:
+            except _TOOL_BUDGET_ERRORS as exc:
                 if source is not None:
                     # Permanently park the denied effect and suffix, including on deferred/reaper delivery.
                     self._checkpoint_budget_prefix(source, idx, pending_role_tasks)
@@ -1445,11 +1447,11 @@ class AutoOrgLangGraphEngine:
             except Exception as exc:
                 if active_batch[0] is not None and not getattr(exc, "_aorg_batch_failure_recorded", False):
                     src, c_id = active_batch[0]
-                    if isinstance(exc, ToolBudgetExceededError):
+                    if isinstance(exc, _TOOL_BUDGET_ERRORS):
                         self._checkpoint_budget_prefix(src, int(src.get("__effect_index") or 0), pending_role_tasks)
                     self._record_batch_failure(
                         src["actor"], src["key"], src["batch_id"], c_id,
-                        str(exc), permanent=isinstance(exc, (UnknownEmitTargetError, ToolBudgetExceededError)),
+                        str(exc), permanent=isinstance(exc, (UnknownEmitTargetError, *_TOOL_BUDGET_ERRORS)),
                     )
                     setattr(exc, "_aorg_batch_failure_recorded", True)
                 raise
