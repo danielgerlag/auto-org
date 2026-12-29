@@ -144,15 +144,17 @@ public sealed class CorrelationBudgetTracker
         lock (ledger.Gate)
         {
             bool replay = idempotencyKey is not null && ledger.PricedEffects?.Contains(idempotencyKey) == true;
-            double cost = !replay && _toolCallPricing.TryGetValue(toolName, out var price) ? price : 0;
-            if (!double.IsFinite(cost) || cost < 0)
-                throw new OrgConfigurationException($"Invalid USD price for tool '{toolName}'.");
+            double cost = replay ? 0 : ToolPrice(toolName);
             EvaluateLocked(ledger, projectedUsd: cost);
-            if (ledger.Breached || (cost == 0 && !HasBudgets))
+            if (ledger.Breached)
                 return new ToolCallReservation(ToSnapshotLocked(correlationId, ledger), 0, null);
 
-            if (cost > 0 && idempotencyKey is not null)
+            // Even a free effect can be retried after a hot swap introduces a price or a cap.
+            if (!replay && idempotencyKey is not null)
                 (ledger.PricedEffects ??= new(StringComparer.Ordinal)).Add(idempotencyKey);
+            if (cost == 0 && !HasBudgets)
+                return new ToolCallReservation(ToSnapshotLocked(correlationId, ledger), 0, null);
+
             ledger.ReservedUsd += cost;
             return new ToolCallReservation(ToSnapshotLocked(correlationId, ledger), cost, () =>
             {
@@ -169,14 +171,22 @@ public sealed class CorrelationBudgetTracker
     /// <summary>Rebuild known spend from the durable completed prefix of an unacknowledged batch.</summary>
     public void RestoreToolCharge(string correlationId, string toolName, string idempotencyKey)
     {
-        if (!_toolCallPricing.TryGetValue(toolName, out var cost) || cost <= 0) return;
         var ledger = _ledgers.GetOrAdd(correlationId, _ => new CorrelationLedger());
         lock (ledger.Gate)
         {
+            var cost = ToolPrice(toolName);
             if (!(ledger.PricedEffects ??= new(StringComparer.Ordinal)).Add(idempotencyKey)) return;
             ledger.TotalUsd += cost;
             EvaluateLocked(ledger);
         }
+    }
+
+    private double ToolPrice(string toolName)
+    {
+        double cost = _toolCallPricing.TryGetValue(toolName, out var price) ? price : 0;
+        if (!double.IsFinite(cost) || cost < 0)
+            throw new OrgConfigurationException($"Invalid USD price for tool '{toolName}'.");
+        return cost;
     }
 
     public BudgetDecision RecordToolCall(string correlationId, string toolName, double? explicitUsd = null)

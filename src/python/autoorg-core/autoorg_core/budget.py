@@ -132,6 +132,12 @@ class CorrelationBudgetTracker:
                 usd = (max(0, input_tokens) / 1_000_000.0) * in_p + (max(0, output_tokens) / 1_000_000.0) * out_p
         return self.record_usage(correlation_id, max(0, input_tokens) + max(0, output_tokens), usd)
 
+    def _tool_price(self, tool_name: str) -> float:
+        cost = self._tool_pricing.get(tool_name, 0.0)
+        if not math.isfinite(cost) or cost < 0:
+            raise ValueError(f"Invalid USD price for tool '{tool_name}'.")
+        return cost
+
     @contextmanager
     def reserve_tool_call(
         self, correlation_id: str, tool_name: str, idempotency_key: str | None = None,
@@ -143,13 +149,12 @@ class CorrelationBudgetTracker:
         with self._lock:
             ledger = self._ledgers.setdefault(correlation_id, _CorrelationLedger())
             replay = idempotency_key is not None and idempotency_key in ledger.priced_effects
-            cost = 0.0 if replay else self._tool_pricing.get(tool_name, 0.0)
-            if not math.isfinite(cost) or cost < 0:
-                raise ValueError(f"Invalid USD price for tool '{tool_name}'.")
+            cost = 0.0 if replay else self._tool_price(tool_name)
             self._evaluate_locked(ledger, projected_usd=cost)
             if ledger.breached:
                 raise ToolBudgetExceededError(self._to_snapshot(correlation_id, ledger), tool_name)
-            if cost > 0 and idempotency_key is not None:
+            # Even a free effect can be retried after a hot swap introduces a price or a cap.
+            if not replay and idempotency_key is not None:
                 ledger.priced_effects.add(idempotency_key)
             ledger.reserved_usd += cost
         try:
@@ -163,12 +168,10 @@ class CorrelationBudgetTracker:
     def restore_tool_charge(self, correlation_id: str, tool_name: str, idempotency_key: str) -> None:
         """Rebuild known spend from the completed prefix of an unacknowledged batch."""
         with self._lock:
-            cost = self._tool_pricing.get(tool_name, 0.0)
-            if cost <= 0:
-                return
             ledger = self._ledgers.setdefault(correlation_id, _CorrelationLedger())
             if idempotency_key in ledger.priced_effects:
                 return
+            cost = self._tool_price(tool_name)
             ledger.priced_effects.add(idempotency_key)
             ledger.total_usd += cost
             self._evaluate_locked(ledger)
