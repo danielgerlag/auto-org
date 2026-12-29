@@ -64,8 +64,7 @@ test('the tutorial: requests on another app’s board are handled with every AI 
   const { data } = await ai.call('propose_change', { org_id: 'requests', go_live: true });
   await user.enroll(data.consentUrl);
   await user.open(data.consentUrl);
-  const shown = await user.page.locator('main').innerText();
-  for (const part of ['request.made', 'answer_request', board.url.replace('http://', '')]) assert.ok(shown.includes(part), `the approval page shows ${part}`);
+  for (const part of ['request.made', 'answer_request', board.url.replace('http://', '')]) await user.page.locator('main', { hasText: part }).waitFor();
   await user.decide(data.consentUrl);
   await until('it to listen', async () => (await ai.call('show_org', { org_id: 'requests' })).data.events[0].state === 'listening');
 
@@ -84,7 +83,7 @@ test('the tutorial: requests on another app’s board are handled with every AI 
     const { json } = await on.http('POST', '/owner/api/ticket', { next: '/owner/approvals' });
     await user.open(json.url);
     await user.page.locator('a.card').first().click();
-    assert.match(await user.page.locator('main').innerText(), /Buy this\?/);
+    await user.page.locator('main', { hasText: 'Buy this?' }).waitFor();
     await user.page.getByRole('button', { name: answer, exact: true }).click();
     await user.page.getByRole('heading', { name: 'Done' }).waitFor();
   };
