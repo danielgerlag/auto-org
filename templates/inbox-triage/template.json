@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "id": "inbox-triage",
+  "title": "Inbox triage",
+  "description": "Sorts incoming email, drafts replies to the ones that need an answer, and sends nothing until you approve it.",
+  "whenToUse": [
+    "sort my email",
+    "draft replies for me",
+    "customer questions",
+    "spot suspicious email",
+    "answer a shared inbox"
+  ],
+  "needsModel": true,
+  "tools": [
+    {
+      "name": "Mail",
+      "purpose": "Sends the approved reply to the original sender.",
+      "irreversible": true
+    }
+  ],
+  "start": {
+    "sender": "Mailbox",
+    "message": "EmailReceived",
+    "target": "InboxDesk",
+    "payload": {
+      "email_id": "M-55",
+      "from_address": "jo@example.com",
+      "subject": "Opening hours",
+      "body": "Hi, are you open on Saturday mornings? Thanks, Jo"
+    }
+  },
+  "roles": [
+    {
+      "name": "InboxOwner",
+      "decides": "Whether to send each drafted reply."
+    }
+  ]
+}

@@ -24,14 +24,16 @@ class ScopeTests(unittest.TestCase):
             "src/core/AutoOrg.Core/OrgStepKernel.cs": shared_runtime,
             "src/core/AutoOrg.Runtime/OrgActor.cs": shared_runtime,
             "src/maf/AutoOrg.Server/Program.cs":
-                {"dotnet", "orleans", "persistence", "persistence_tla", "binaries"},
+                {"dotnet", "orleans", "persistence", "persistence_tla", "binaries", "desktop"},
             "src/maf/AutoOrg.Runtime.Maf/TypedContractAdapters.cs": shared_runtime,
             "src/core/AutoOrg.Verify/TlaEmitter.cs":
-                {"dotnet", "dotnet_examples", "python", "snippets", "binaries"},
+                {"dotnet", "dotnet_examples", "python", "snippets", "binaries", "desktop"},
             "src/maf/AutoOrg.Runtime.Orleans/OrgGrain.cs":
                 {"dotnet", "orleans", "persistence_tla", "binaries"},
             "src/maf/AutoOrg.Persistence.Postgres/PostgresActorStateStore.cs":
-                {"dotnet", "persistence", "persistence_tla", "binaries"},
+                {"dotnet", "persistence", "persistence_tla", "binaries", "desktop"},
+            "infra/hosted/docker-compose.yml": {"desktop"},
+            "infra/aws/ecs/Dockerfile": {"dotnet", "binaries", "desktop"},
             "src/maf/AutoOrg.Runtime.Bedrock/BedrockModelDriver.cs":
                 {"dotnet", "dotnet_examples", "python", "snippets", "binaries"},
             "src/python/autoorg-core/autoorg_core/kernel.py":
@@ -83,6 +85,12 @@ class ScopeTests(unittest.TestCase):
             "libs/stripe/stripe.aorg": {"snippets"},
             "evals/skills/grade.py": {"snippets"},
             "scripts/publish_binaries.sh": {"binaries"},
+            "tests/desktop/phase1.test.mjs": {"desktop"},
+            "tools/map-app/main.js": {"desktop"},
+            "templates/schema.json": {"desktop"},
+            "examples/LiveTreasuryBank/app/server.py": {"dotnet", "dotnet_examples", "python", "snippets", "desktop"},
+            "examples/GitHubSoftwareFactory/ai-app/server.py": {"dotnet", "dotnet_examples", "python", "snippets", "desktop"},
+            "packaging/agents/manifest.json": {"desktop"},
         }
         for path, expected in cases.items():
             with self.subTest(path=path):

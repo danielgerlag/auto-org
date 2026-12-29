@@ -45,7 +45,7 @@ group AuditGroup {
 }
 
 // System-1 Neural Judge (~250ms, zero text output)
-judge ScreenIssue(issue_text: Str) {
+judge ScreenIssue(issue_title: Str, issue_text: Str) {
   model: decision_tier("fast-judge")
   questions {
     kind: choice {
@@ -76,7 +76,7 @@ actor TriageActor[issue_id: Id] {
   on ev: GitHubIssueEvent from GitHubWebhook {
     require !triaged
     triaged = true
-    let j = judge ScreenIssue(ev.body)
+    let j = judge ScreenIssue(ev.title, ev.body)
     let route = TriageRoute(j)
     if route == "DropInjection" || route == "DropSpam" {
       blocked = true
@@ -105,7 +105,7 @@ agent BugFixerAgent {
       1. Inspect files using GitWorkspace_list_files and GitWorkspace_read_file.
       2. Fix the reported bug cleanly with GitWorkspace_write_file and add focused regression unit tests.
       3. Call GitWorkspace_compute_diff_hash to obtain the exact SHA-256 diff_hash of your changes.
-      4. Emit PatchSubmitted to PRGateActor with exact issue_id, rev, diff_hash, branch='fix/issue-<issue_number>', and a concise summary.
+      4. Emit PatchSubmitted to PRGateActor with exact issue_id, rev, diff_hash, branch='fix/issue-<issue_number>', and a concise summary. Leave test results out of it: the unit tests run after you submit.
     """
 }
 
@@ -122,7 +122,7 @@ agent FeatureBuilderAgent {
       1. Inspect existing code and conventions using GitWorkspace_list_files and GitWorkspace_read_file.
       2. Implement the requested feature and thorough unit tests using GitWorkspace_write_file.
       3. Call GitWorkspace_compute_diff_hash to obtain the exact SHA-256 diff_hash of your changes.
-      4. Emit PatchSubmitted to PRGateActor with exact issue_id, rev, diff_hash, branch='feat/issue-<issue_number>', and a concise summary.
+      4. Emit PatchSubmitted to PRGateActor with exact issue_id, rev, diff_hash, branch='feat/issue-<issue_number>', and a concise summary. Leave test results out of it: the unit tests run after you submit.
     """
 }
 
@@ -243,11 +243,31 @@ verify GitHubFactoryProofs {
     run_tests: {"Passed", "Failed"}
     max_mailboxes: 5
     max_agent_steps: 3
+    max_world_inputs_per_key: 1
   }
 
   input GitHubWebhook: GitHubIssueEvent -> TriageActor
 
   invariant NeverOpenPrWithoutVerifiedTestsAndReview:
+    forall g in PRGateActor:
+      g.pr_opened implies (g.tests_ok && g.review_ok && g.pr_hash == g.test_hash && g.pr_hash == g.review_hash)
+}
+
+// GitHub can deliver the same issue twice.
+verify RepeatedIssueProofs {
+  bounds {
+    Id: {"I1"}
+    Hash: {"H1", "H2"}
+    rev: {1, 2}
+    run_tests: {"Passed", "Failed"}
+    max_mailboxes: 5
+    max_agent_steps: 2
+    max_world_inputs_per_key: 2
+  }
+
+  input GitHubWebhook: GitHubIssueEvent -> TriageActor
+
+  invariant NoUnverifiedPrAfterARepeat:
     forall g in PRGateActor:
       g.pr_opened implies (g.tests_ok && g.review_ok && g.pr_hash == g.test_hash && g.pr_hash == g.review_hash)
 }

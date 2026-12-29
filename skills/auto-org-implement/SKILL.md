@@ -28,7 +28,7 @@ Switch providers in TOML with no `.aorg` changes:
 
 ### 2. Declarative Tools & Externs (Zero Host Code)
 - **MCP (`backend = "mcp"`):** `transport = "http"` (Streamable HTTP `url` + `header.*`) or `transport = "stdio"` (`command`, `args`, `env.*`), with `map.<aorg_op> = "<remote_tool>"`. Generate starter `.aorg` + TOML bindings with `aorg mcp import`, or import pre-generated libraries from `libs/`.
-- **HTTP (`backend = "http"`):** Sends `POST` JSON with `Idempotency-Key` and `X-AutoOrg-Correlation-Id` headers and optional `map.<op> = "/path"`.
+- **HTTP (`backend = "http"`):** Sends `POST` JSON `{ tool, op, correlationId, caller, idempotencyKey, args }`, so the endpoint must be written for it; reach a public API through its MCP server or CLI instead. Adds `Idempotency-Key` and `X-AutoOrg-Correlation-Id` headers and optional `map.<op> = "/path"`.
 - **CLI (`backend = "cli"`):** Direct `ArgumentList` execution (no shell) with allowlisted `subcommand.<op>` templates supporting `{param}`, `{correlation_id}`, and `{idempotency_key}`.
 - **Externs (`[externs.<name>]`):** Supports `backend = "http"` and sandboxed `backend = "wasm"` (`aorg-server`), both preserving `.aorg` `ensures` rollback.
 

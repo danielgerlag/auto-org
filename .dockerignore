@@ -6,7 +6,8 @@
 **/__pycache__
 **/node_modules
 .aorg
-docs
+docs/*
+!docs/language
 examples
 tests
 brainstorm

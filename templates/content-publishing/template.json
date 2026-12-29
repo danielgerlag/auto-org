@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "content-publishing",
+  "title": "Content publishing",
+  "description": "One assistant writes, another reviews, and an editor approves the exact text before it is published.",
+  "whenToUse": [
+    "write blog posts or newsletters",
+    "editorial sign-off",
+    "check a draft before it goes out",
+    "keep a consistent style",
+    "social or website content"
+  ],
+  "needsModel": true,
+  "tools": [
+    {
+      "name": "Website",
+      "purpose": "Publishes the approved title and text.",
+      "irreversible": true
+    }
+  ],
+  "start": {
+    "sender": "Requester",
+    "message": "BriefSubmitted",
+    "target": "PublishingDesk",
+    "payload": {
+      "piece_id": "P-9",
+      "topic": "How to prepare your garden for winter",
+      "audience": "New gardeners"
+    }
+  },
+  "roles": [
+    {
+      "name": "Editor",
+      "decides": "Whether to publish the piece, and whether to keep the reviewer's lesson for future drafts."
+    }
+  ]
+}

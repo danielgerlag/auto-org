@@ -1,0 +1,22 @@
+# Bindings for running github-factory.aorg from an AI app such as Claude or ChatGPT.
+# The builders use the AI model you connected. The reviewer is another company's model on the same OpenRouter account.
+
+[models.tiers."reviewer-llm"]
+provider = "openrouter"
+deployment = "openai/gpt-5.4-mini"
+
+# All three are ai-app/server.py.
+[tools.GitWorkspace]
+backend = "http"
+url = "http://127.0.0.1:3001"
+timeout_sec = 120
+
+[tools.TestRunner]
+backend = "http"
+url = "http://127.0.0.1:3001"
+timeout_sec = 120
+
+[tools.GitHubApi]
+backend = "http"
+url = "http://127.0.0.1:3001"
+timeout_sec = 120

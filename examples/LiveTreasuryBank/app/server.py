@@ -24,6 +24,31 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def mcp_tool(name: str, description: str, *fields: str, read_only: bool = False) -> dict[str, Any]:
+    return {
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": {f: {"type": "integer" if f == "amount_usd" else "string"} for f in fields},
+            "required": list(fields),
+        },
+        "annotations": {"readOnlyHint": read_only},
+    }
+
+
+MCP_TOOLS = [
+    mcp_tool("get_account", "Read an account's current balance and status.", "account_id", read_only=True),
+    mcp_tool("list_transfers", "List recent transfers involving an account.", "account_id", read_only=True),
+    mcp_tool("show_transfer", "Show a transfer on the live board, if it isn't there yet.",
+             "transfer_id", "from_account", "to_account", "amount_usd", "memo"),
+    mcp_tool("post_note", "Post an analyst or system review note on a transfer.", "transfer_id", "author", "note"),
+    mcp_tool("set_status", "Update a transfer's workflow status on the live board.", "transfer_id", "status", "detail"),
+    mcp_tool("execute_transfer", "Irreversibly debit source account and credit destination account.",
+             "transfer_id", "from_account", "to_account", "amount_usd", "memo"),
+]
+
+
 class TreasuryBankStore:
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -103,21 +128,30 @@ class TreasuryBankStore:
             self._broadcast_locked()
             return True
 
+    def _add_transfer_locked(
+        self, tx_id: str, from_account: str, to_account: str, amount_usd: int, memo: str, status: str, detail: str
+    ) -> None:
+        self._transfers.append({
+            "Id": tx_id,
+            "FromAccount": from_account,
+            "ToAccount": to_account,
+            "AmountUsd": amount_usd,
+            "Memo": memo,
+            "Status": status,
+            "Detail": detail,
+            "CreatedAt": utc_now(),
+            "Notes": [],
+        })
+
     def create_user_transfer(self, from_account: str, to_account: str, amount_usd: int, memo: str) -> str:
         with self._lock:
+            # An AI app chooses its own ids, so the next number can be taken.
+            taken = {t["Id"] for t in self._transfers}
             self._tx_seq += 1
+            while f"TX-{self._tx_seq:04d}" in taken:
+                self._tx_seq += 1
             tx_id = f"TX-{self._tx_seq:04d}"
-            self._transfers.append({
-                "Id": tx_id,
-                "FromAccount": from_account,
-                "ToAccount": to_account,
-                "AmountUsd": amount_usd,
-                "Memo": memo,
-                "Status": "SUBMITTED",
-                "Detail": "Sent to aorg-server",
-                "CreatedAt": utc_now(),
-                "Notes": [],
-            })
+            self._add_transfer_locked(tx_id, from_account, to_account, amount_usd, memo, "SUBMITTED", "Sent to aorg-server")
             self._append_activity_locked(
                 "Human", "User", f"Submitted {tx_id}: ${amount_usd:,} {from_account} → {to_account} ({memo})", tx_id
             )
@@ -146,6 +180,16 @@ class TreasuryBankStore:
                 ][-5:]
                 text = "\n".join(recent) if recent else f"No recent transfers for {acct_id}."
                 self._append_activity_locked("MCP", "BankRead.list_transfers", f"Listed {len(recent)} transfer(s) for {acct_id}", corr_id, idem_key)
+
+            elif tool_name == "show_transfer":
+                # Transfers from this page are here already. Others start somewhere else, such as an AI app.
+                tx_id = str(args.get("transfer_id", ""))
+                text = f"{tx_id} is on the board."
+                if all(t["Id"] != tx_id for t in self._transfers):
+                    from_name, to_name = str(args.get("from_account", "")), str(args.get("to_account", ""))
+                    amount, memo = int(args.get("amount_usd", 0)), str(args.get("memo", ""))
+                    self._add_transfer_locked(tx_id, from_name, to_name, amount, memo, "RECEIVED", "Not sent from this page")
+                    self._append_activity_locked("Actor", "TreasuryGateActor", f"Received {tx_id}: ${amount:,} {from_name} → {to_name} ({memo})", corr_id, idem_key)
 
             elif tool_name == "post_note":
                 tx_id = str(args.get("transfer_id", ""))
@@ -201,11 +245,7 @@ class TreasuryBankStore:
                             matched = True
                             break
                     if not matched:
-                        self._transfers.append({
-                            "Id": tx_id, "FromAccount": from_acct["Id"], "ToAccount": to_acct["Id"],
-                            "AmountUsd": amount, "Memo": memo, "Status": "SETTLED",
-                            "Detail": "Settled via MCP", "CreatedAt": utc_now(), "Notes": [],
-                        })
+                        self._add_transfer_locked(tx_id, from_acct["Id"], to_acct["Id"], amount, memo, "SETTLED", "Settled via MCP")
                     text = (
                         f"Settled {tx_id}: ${amount:,} {from_acct['Id']} -> {to_acct['Id']}. "
                         f"New balances: {from_acct['Id']}=${from_acct['BalanceUsd']:,}, {to_acct['Id']}=${to_acct['BalanceUsd']:,}."
@@ -270,9 +310,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _read_json(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(length) if length > 0 else b"{}"
-        return json.loads(raw.decode("utf-8"))
+        if "chunked" in self.headers.get("Transfer-Encoding", "").lower():
+            raw = b""
+            while size := int(self.rfile.readline().split(b";")[0], 16):
+                raw += self.rfile.read(size)
+                self.rfile.readline()
+            self.rfile.readline()
+        else:
+            raw = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        return json.loads((raw or b"{}").decode("utf-8"))
 
     def do_GET(self) -> None:
         if self.path in ("/", "/index.html"):
@@ -363,7 +409,12 @@ class Handler(BaseHTTPRequestHandler):
             corr_id = self.headers.get("X-AutoOrg-Correlation-Id")
             idem_key = self.headers.get("Idempotency-Key")
 
-            if method == "initialize":
+            if rpc_id is None:
+                # A notification, which gets no answer.
+                self.send_response(202)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            elif method == "initialize":
                 self._send_json({
                     "jsonrpc": "2.0", "id": rpc_id,
                     "result": {
@@ -376,13 +427,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json({
                     "jsonrpc": "2.0", "id": rpc_id,
                     "result": {
-                        "tools": [
-                            {"name": "get_account", "description": "Read an account's current balance and status."},
-                            {"name": "list_transfers", "description": "List recent transfers involving an account."},
-                            {"name": "post_note", "description": "Post an analyst or system review note on a transfer."},
-                            {"name": "set_status", "description": "Update a transfer's workflow status on the live board."},
-                            {"name": "execute_transfer", "description": "Irreversibly debit source account and credit destination account."},
-                        ]
+                        "tools": MCP_TOOLS
                     },
                 })
             elif method == "tools/call":
@@ -401,8 +446,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
     print(f"LiveTreasuryBank Web App + MCP Server listening on http://127.0.0.1:{PORT}", flush=True)
     print(f"  Web UI : http://127.0.0.1:{PORT}/", flush=True)
     print(f"  MCP    : http://127.0.0.1:{PORT}/mcp", flush=True)
     print(f"  Org API: {AORG_SERVER_URL}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    server.serve_forever()

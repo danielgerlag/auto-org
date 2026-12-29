@@ -1,0 +1,21 @@
+{
+  "name": "auto-org",
+  "description": "Create, watch and steer organizations of AI agents and people whose rules are verified before anything runs.",
+  "owner": {
+    "name": "Daniel Gerlag"
+  },
+  "plugins": [
+    {
+      "name": "auto-org",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/danielgerlag/auto-org.git",
+        "path": "claude",
+        "ref": "agent-plugins"
+      },
+      "description": "Create, watch and steer organizations of AI agents and people whose rules are verified before anything runs.",
+      "category": "productivity",
+      "homepage": "https://auto-org.io/"
+    }
+  ]
+}

@@ -1,0 +1,163 @@
+{
+  "schemaVersion": 1,
+  "scenarios": [
+    {
+      "name": "Both interviewers answer and the offer is sent",
+      "path": "happy",
+      "steps": [
+        {
+          "send": {
+            "sender": "Recruiter",
+            "message": "CandidateReady",
+            "target": "CandidateDesk",
+            "payload": {
+              "candidate_id": "H-12",
+              "name": "Sam Rivera",
+              "position": "Office manager",
+              "salary": 52000
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "SkillsInterviewer",
+            "task": "InterviewFeedback",
+            "context": {
+              "name": "Sam Rivera"
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "TeamInterviewer",
+            "task": "InterviewFeedback",
+            "context": {
+              "name": "Sam Rivera"
+            }
+          }
+        },
+        {
+          "respond": {
+            "role": "TeamInterviewer",
+            "task": "InterviewFeedback",
+            "response": {
+              "recommend": true,
+              "notes": "Easy to work with"
+            }
+          }
+        },
+        {
+          "respond": {
+            "role": "SkillsInterviewer",
+            "task": "InterviewFeedback",
+            "response": {
+              "recommend": true,
+              "notes": "Very organised"
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "HiringManager",
+            "task": "ApproveOffer",
+            "context": {
+              "recommendations": 2,
+              "skills_notes": "Very organised",
+              "team_notes": "Easy to work with",
+              "salary": 52000
+            }
+          }
+        },
+        {
+          "respond": {
+            "role": "HiringManager",
+            "task": "ApproveOffer",
+            "response": {
+              "approved": true
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "OfferSent",
+            "fields": {
+              "candidate_id": "H-12",
+              "name": "Sam Rivera"
+            }
+          }
+        }
+      ],
+      "irreversibleCalls": [
+        "OfferMail.send_offer"
+      ]
+    },
+    {
+      "name": "The manager says no and no offer is sent",
+      "path": "refusal",
+      "steps": [
+        {
+          "send": {
+            "sender": "Recruiter",
+            "message": "CandidateReady",
+            "target": "CandidateDesk",
+            "payload": {
+              "candidate_id": "H-13",
+              "name": "Alex Kim",
+              "position": "Office manager",
+              "salary": 52000
+            }
+          }
+        },
+        {
+          "respond": {
+            "role": "SkillsInterviewer",
+            "task": "InterviewFeedback",
+            "response": {
+              "recommend": false,
+              "notes": "Not enough experience yet"
+            }
+          }
+        },
+        {
+          "respond": {
+            "role": "TeamInterviewer",
+            "task": "InterviewFeedback",
+            "response": {
+              "recommend": true,
+              "notes": "Friendly"
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "HiringManager",
+            "task": "ApproveOffer",
+            "context": {
+              "recommendations": 1
+            }
+          }
+        },
+        {
+          "respond": {
+            "role": "HiringManager",
+            "task": "ApproveOffer",
+            "response": {
+              "approved": false,
+              "reason": "Looking for more experience"
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "NoOffer",
+            "fields": {
+              "candidate_id": "H-13",
+              "reason": "Looking for more experience"
+            }
+          }
+        }
+      ],
+      "irreversibleCalls": []
+    }
+  ]
+}

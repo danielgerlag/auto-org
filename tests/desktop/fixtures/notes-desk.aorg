@@ -1,0 +1,33 @@
+org NotesDesk version "0.1.0"
+
+msg KeepNote(note_id: Id, text: Str)
+msg NoteKept(note_id: Id, answer: Str)
+msg FindNote(note_id: Id, text: Str)
+msg NoteFound(note_id: Id, answer: Str)
+
+// TOOLS
+
+actor Desk[note_id: Id] {
+  state {
+    kept = false
+  }
+
+  on n: KeepNote from Employee {
+    require !kept
+    kept = true
+    call NotesIrreversible.add_note(n.text)
+    emit NoteKept(note_id, n.text) -> External
+  }
+
+  on f: FindNote from Employee {
+    let answer = call NotesRead.search(f.text)
+    emit NoteFound(note_id, answer) -> External
+  }
+}
+
+verify KeepsOnce {
+  bounds { Id: {"N1"} max_mailboxes: 4 max_agent_steps: 0 }
+  input Employee: KeepNote -> Desk
+  input Employee: FindNote -> Desk
+  for Desk { invariant Known: kept implies kept }
+}

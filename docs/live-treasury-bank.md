@@ -16,7 +16,7 @@ All three `tool` declarations in `treasury.aorg` bind to `http://127.0.0.1:3000/
 | Tool | Effect class | Allowed callers | Purpose |
 | :--- | :--- | :--- | :--- |
 | `BankRead` | `readonly` | Agent and Actor | `get_account`, `list_transfers` (reads live balances and history) |
-| `BankBoard` | `sandboxed` | Agent and Actor | `post_note` (agent) and `set_status` (actor) on the live UI board |
+| `BankBoard` | `sandboxed` | Agent and Actor | `post_note` (agent), `show_transfer` and `set_status` (actor) on the live UI board |
 | `BankSettlement` | `irreversible` | Actor only (`policy SettlementFirewall` denies all agents) | `execute_transfer` in the post-commit durable outbox with deterministic `Idempotency-Key` |
 
 ```aorg
@@ -26,6 +26,7 @@ readonly tool BankRead {
 }
 
 sandboxed tool BankBoard {
+  show_transfer(transfer_id: Id, from_account: Str, to_account: Str, amount_usd: Int, memo: Str) -> Str
   post_note(transfer_id: Id, author: Str, note: Str) -> Str
   set_status(transfer_id: Id, status: Str, detail: Str) -> Str
 }
@@ -109,6 +110,8 @@ Before `aorg-server` starts (and on every `--watch` hot reload), the BFS model c
 
 - `LargeOrRiskyRequiresController`: no transfer with `amount > 10000` or `risk_score >= 70` can settle without `FinanceController` approval.
 - `NeverBothSettledAndRejected`: a transfer can never end up both settled and rejected.
+
+`TreasuryGateActor` also refuses a transfer that is sent again with the same `transfer_id`. Without that, a second message could change the destination while the first one is under review.
 
 ```aorg
 verify TreasurySafety {
@@ -211,6 +214,41 @@ Open `http://127.0.0.1:8080/mission` to inspect the live topology: `TreasuryGate
 Click **Approve** in either the bank UI or Mission Control **Inbox**. `TreasuryGateActor` verifies `g.hash == pending_hash` and flushes `BankSettlement.execute_transfer`. Open **Flights** in Mission Control to inspect the full timeline, including real LLM latency (`Model`), actor/tool execution (`Execution`), and human approval wait time (`Queue / wait`).
 
 ![Mission Control Flight Recorder showing real LLM latency, tool execution, and approval wait time](/screenshots/live-treasury-mission-flights.png)
+
+## Drive it from your AI app (preview)
+
+An AI app such as Claude Desktop can run the same organization. You ask for transfers in the chat, watch the money move on the bank page, and approve large or risky ones with your passkey. This needs `aorg-server` [connected to your AI app](/ai-apps#install).
+
+1. Start the bank, from a clone of the repository:
+
+   ```bash
+   python3 examples/LiveTreasuryBank/app/server.py
+   ```
+
+2. Open `http://127.0.0.1:3000` to watch it.
+3. Run `aorg-server open`, choose **AI model, tools and spending limits**, and [connect a model](/ai-apps/connect#connect-an-ai-model). `TreasuryAnalystAgent` is an AI agent of its own, so your AI app doesn't play that part.
+4. Attach [`treasury.aorg`](https://github.com/danielgerlag/auto-org/blob/main/examples/LiveTreasuryBank/treasury.aorg) and [`bindings/ai-app.toml`](https://github.com/danielgerlag/auto-org/blob/main/examples/LiveTreasuryBank/bindings/ai-app.toml) to a chat, or paste their contents. Then say:
+
+   > "Create an aorg organization called treasury from these two files, exactly as they are. Then take it live."
+
+5. Open the link the app gives you, and approve. The page lists what the organization can do and where it connects.
+
+Then try these, one at a time:
+
+| Say | What happens |
+| :--- | :--- |
+| "Transfer $2,500 from Operating to VendorEscrow for the June invoice." | The analyst reviews it, and it settles without you |
+| "Transfer $15,000 from Operating to VendorEscrow for the quarterly escrow." | It waits at `AWAITING_APPROVAL` until you approve |
+| "Transfer $100 from Operating to Reserve, memo: urgent wire." | The analyst is told to treat urgency as a risk, so this waits for you too |
+| "Show me the treasury on the map." | The map opens in the chat, or you get a link to it |
+
+Until step 5, the organization is a draft. It accepts transfers, but nothing reaches the bank.
+
+Three things differ from the setup above:
+
+- **Approve in your AI app's link, not on the bank page.** The bank page's transfer form and its **Approve** button talk to the `aorg-server` on port `8080`, which isn't running here.
+- **The AI app has its own bindings.** `ai-app.toml` has only the three tools. The [background host](/ai-apps/how-it-works) manages the model, storage and approvals.
+- **The bank forgets, and the organization doesn't.** Restarting `server.py` resets the balances. The organization still knows every `transfer_id` it has seen, so a new transfer needs a new one.
 
 ## Exported Flight Replays
 

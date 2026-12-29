@@ -302,7 +302,7 @@ If an envelope arrives from a sender not listed in `from ...`, `OrgStepKernel` r
 | `let x = call Tool.op(args...)` | Pre-commit effect | Invokes `pure`, `readonly`, or `sandboxed` tool and binds result to `x`. Forbidden for `irreversible` (`AORG012`). |
 | `call Tool.op(args...)` | Post-commit outbox | Schedules an `irreversible` (or fire-and-forget) tool call with a deterministic escaped `IdempotencyKey` flushed only after durable state commit. |
 | `<field> = <expr>` | State draft | Mutates declared state field (or creates a local binding if `<field>` is not in `state`). |
-| `<field> += <expr>` | State draft | Inserts `<expr>` into a `Set<T>` state field. |
+| `<field> += <expr>` | State draft | Inserts `<expr>` into a `Set<T>` state field. Any other field type is refused (`AORG038`); write `n = n + 1`. |
 | `append <Memory>(<expr>)` | Post-commit outbox | Appends `<expr>` to a `log` memory store (requires `append` in a bound group). |
 | `curate <Memory>(<expr>)` | Post-commit outbox | Promotes matching quarantined proposal into canonical `<Memory>` (requires `curate` grant; checked by `AORG021`). |
 | `emit <Msg>(args...) -> T1, T2` | Post-commit outbox | Dispatches typed message `<Msg>` to one or more actors, agents, or `External`. |

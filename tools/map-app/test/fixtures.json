@@ -1,0 +1,2214 @@
+{
+ "discovery": {
+  "protocolVersion": 1,
+  "runtime": "dotnet",
+  "mode": "control",
+  "cluster": "none",
+  "capabilities": [
+   "orgs",
+   "topology",
+   "ring",
+   "health",
+   "lifecycle",
+   "verify",
+   "roleTasks",
+   "state",
+   "stateKeys",
+   "flights",
+   "correlations",
+   "telemetry",
+   "memories",
+   "stream",
+   "sandboxes",
+   "inbox"
+  ],
+  "requiresAdminAuthorization": false,
+  "node": {
+   "id": "local"
+  }
+ },
+ "orgs": {
+  "orgs": [
+   {
+    "orgId": "agent-desk",
+    "generation": 1,
+    "status": "active",
+    "orgName": "Level03AddAgent",
+    "orgVersion": "0.1.0",
+    "contractSha256": "2da18f67214b187f4d79084e5b55e6b3406f5babb3f2207e6c3c29be13beb5d3",
+    "lawSha256": "75f7f783be57981ecdc5a2ea922e036ecf284227137a43ba5a48653422710aac",
+    "updatedAt": "2026-12-25T00:56:34.97225+00:00"
+   },
+   {
+    "orgId": "deal-desk",
+    "generation": 1,
+    "status": "active",
+    "orgName": "Level06DealDesk",
+    "orgVersion": "0.1.0",
+    "contractSha256": "f4066f944edfb24cbc9848bf84118fdb45f8af33beb5246e219894eae08752c1",
+    "lawSha256": "1bfd31519f559868319b647c5dec61c7be21df64397c43f825d8a1d868afde60",
+    "updatedAt": "2026-12-25T00:56:35.055362+00:00"
+   },
+   {
+    "orgId": "expense-desk",
+    "generation": 1,
+    "status": "active",
+    "orgName": "Level02HumanGate",
+    "orgVersion": "0.1.0",
+    "contractSha256": "c692e1116e9f06f459417893db4e0795f80117345617ce005849558e66de4388",
+    "lawSha256": "4aa0b27152a3ac3e205ee113cd8c196427d365e93fcbbc13f1e2864f55c93a03",
+    "updatedAt": "2026-12-25T00:59:20.438704+00:00"
+   }
+  ]
+ },
+ "correlations": {
+  "total": 2,
+  "items": [
+   {
+    "correlationId": "claim-1002",
+    "eventCount": 7,
+    "failureCount": 0,
+    "firstSeenAt": "2026-12-25T00:59:21.560477+00:00",
+    "lastSeenAt": "2026-12-25T00:59:21.563128+00:00",
+    "spanMs": 2,
+    "modelMs": 0,
+    "executionMs": 0,
+    "maxLatencyMs": 0,
+    "tokens": null,
+    "costUsd": null,
+    "participants": [
+     "Employee",
+     "ApprovalTier",
+     "ExpenseGateActor",
+     "FinanceLead"
+    ]
+   },
+   {
+    "correlationId": "claim-1001",
+    "eventCount": 7,
+    "failureCount": 0,
+    "firstSeenAt": "2026-12-25T00:59:20.483338+00:00",
+    "lastSeenAt": "2026-12-25T00:59:20.493818+00:00",
+    "spanMs": 10,
+    "modelMs": 0,
+    "executionMs": 0,
+    "maxLatencyMs": 0,
+    "tokens": null,
+    "costUsd": null,
+    "participants": [
+     "Employee",
+     "ApprovalTier",
+     "ExpenseGateActor",
+     "PayoutApi"
+    ]
+   }
+  ]
+ },
+ "flights": [
+  {
+   "timestamp": "2026-12-25T00:59:21.560477+00:00",
+   "correlationId": "claim-1002",
+   "principal": "Ingress",
+   "eventKind": "INGRESS_QUEUED",
+   "detail": "ExpenseClaim -> ExpenseGateActor lane position 0",
+   "latencyMs": 0,
+   "inputTokens": 0,
+   "outputTokens": 0,
+   "costUsd": null
+  },
+  {
+   "timestamp": "2026-12-25T00:59:21.560671+00:00",
+   "correlationId": "claim-1002",
+   "principal": "World:Employee",
+   "eventKind": "EXTERNAL_IN",
+   "detail": "ExpenseClaim -> ExpenseGateActor",
+   "latencyMs": 0,
+   "inputTokens": 0,
+   "outputTokens": 0,
+   "costUsd": null
+  },
+  {
+   "timestamp": "2026-12-25T00:59:21.560796+00:00",
+   "correlationId": "claim-1002",
+   "principal": "Decision:ApprovalTier",
+   "eventKind": "DECISION_EVAL",
+   "detail": "=> NeedsFinanceLead",
+   "latencyMs": 0,
+   "inputTokens": 0,
+   "outputTokens": 0,
+   "costUsd": null
+  },
+  {
+   "timestamp": "2026-12-25T00:59:21.560913+00:00",
+   "correlationId": "claim-1002",
+   "principal": "ExpenseGateActor[C-1002]",
+   "eventKind": "ACTOR_TURN",
+   "detail": "on ExpenseClaim from Employee",
+   "latencyMs": 0,
+   "inputTokens": 0,
+   "outputTokens": 0,
+   "costUsd": null
+  },
+  {
+   "timestamp": "2026-12-25T00:59:21.560998+00:00",
+   "correlationId": "claim-1002",
+   "principal": "Ingress",
+   "eventKind": "INGRESS_HANDOFF",
+   "detail": "env_8431250b462b committed on local",
+   "latencyMs": 0,
+   "inputTokens": 0,
+   "outputTokens": 0,
+   "costUsd": null
+  },
+  {
+   "timestamp": "2026-12-25T00:59:21.561058+00:00",
+   "correlationId": "claim-1002",
+   "principal": "RoleTask:FinanceLead",
+   "eventKind": "ROLE_TASK_REQUESTED",
+   "detail": "actor=ExpenseGateActor[C-1002] task=ApproveExpense hash=635681ae1f49953818be7a0b156cceac4b38a8f900a2587a7d9500ef7bb9d5ee",
+   "latencyMs": 0,
+   "inputTokens": 0,
+   "outputTokens": 0,
+   "costUsd": null
+  },
+  {
+   "timestamp": "2026-12-25T00:59:21.563128+00:00",
+   "correlationId": "claim-1002",
+   "principal": "RoleTask:FinanceLead",
+   "eventKind": "ROLE_TASK_PARKED",
+   "detail": "actor=ExpenseGateActor[C-1002] task=ApproveExpense hash=635681ae1f49953818be7a0b156cceac4b38a8f900a2587a7d9500ef7bb9d5ee",
+   "latencyMs": 0,
+   "inputTokens": 0,
+   "outputTokens": 0,
+   "costUsd": null
+  }
+ ],
+ "states": {
+  "expense-desk": {
+   "idle": {
+    "topology": {
+     "orgId": "expense-desk",
+     "generation": 1,
+     "status": "active",
+     "topology": {
+      "orgName": "Level02HumanGate",
+      "version": "0.1.0",
+      "domains": [],
+      "verification": null,
+      "nodes": [
+       {
+        "id": "Employee",
+        "label": "Employee",
+        "kind": "external",
+        "subtitle": "World Stimulus",
+        "x": 105,
+        "y": 220,
+        "metadata": {
+         "role": "External Source"
+        }
+       },
+       {
+        "id": "ApprovalTier",
+        "label": "ApprovalTier",
+        "kind": "decision",
+        "subtitle": "table(first) -> ApprovalTierResult",
+        "x": 335,
+        "y": 390,
+        "metadata": {
+         "hitPolicy": "first",
+         "returnType": "ApprovalTierResult",
+         "rowCount": 2
+        }
+       },
+       {
+        "id": "ExpenseGateActor",
+        "label": "ExpenseGateActor",
+        "kind": "actor",
+        "subtitle": "[claim_id: Id]",
+        "x": 610,
+        "y": 400,
+        "metadata": {
+         "keyBy": "claim_id",
+         "stateFields": [
+          "paid: Bool",
+          "paid_usd: Int",
+          "pending_usd: Int",
+          "approvals: Set<Role>"
+         ],
+         "handlers": [
+          "on ExpenseClaim from Employee",
+          "on ApproveExpense from FinanceLead"
+         ]
+        }
+       },
+       {
+        "id": "FinanceLead",
+        "label": "FinanceLead",
+        "kind": "role",
+        "subtitle": "Role · timeout->expire",
+        "x": 1190,
+        "y": 85,
+        "metadata": {
+         "timeoutAction": "expire",
+         "escalateTarget": null
+        }
+       },
+       {
+        "id": "PayoutApi",
+        "label": "PayoutApi",
+        "kind": "tool",
+        "subtitle": "ExternalIrreversible (1 ops)",
+        "x": 1190,
+        "y": 405,
+        "metadata": {
+         "effect": "ExternalIrreversible",
+         "ops": [
+          "transfer"
+         ]
+        }
+       },
+       {
+        "id": "External",
+        "label": "External",
+        "kind": "external",
+        "subtitle": "World Output Sink",
+        "x": 1190,
+        "y": 725,
+        "metadata": {
+         "role": "External Output"
+        }
+       }
+      ],
+      "edges": [
+       {
+        "id": "e_1",
+        "source": "Employee",
+        "target": "ExpenseGateActor",
+        "label": "ExpenseClaim",
+        "category": "external"
+       },
+       {
+        "id": "e_2",
+        "source": "ExpenseGateActor",
+        "target": "ApprovalTier",
+        "label": "decide",
+        "category": "decide"
+       },
+       {
+        "id": "e_3",
+        "source": "ExpenseGateActor",
+        "target": "PayoutApi",
+        "label": "transfer",
+        "category": "tool"
+       },
+       {
+        "id": "e_4",
+        "source": "ExpenseGateActor",
+        "target": "External",
+        "label": "ExpensePaid",
+        "category": "external"
+       },
+       {
+        "id": "e_5",
+        "source": "ExpenseGateActor",
+        "target": "FinanceLead",
+        "label": "assign ApproveExpense",
+        "category": "governance"
+       },
+       {
+        "id": "e_6",
+        "source": "FinanceLead",
+        "target": "ExpenseGateActor",
+        "label": "ApproveExpense",
+        "category": "governance"
+       }
+      ]
+     },
+     "bundle": {
+      "contractSha256": "c692e1116e9f06f459417893db4e0795f80117345617ce005849558e66de4388",
+      "lawSha256": "4aa0b27152a3ac3e205ee113cd8c196427d365e93fcbbc13f1e2864f55c93a03",
+      "attestation": {
+       "tier": "dev_bfs",
+       "passed": true,
+       "exploredStates": 162,
+       "transitionsExplored": 405,
+       "propertiesProved": [
+        "Over50RequiresFinanceLead",
+        "ExactApproval"
+       ],
+       "verifierVersion": "aorg-server/2.1-api",
+       "envelopePresent": false,
+       "assuranceMatrix": null,
+       "certificate": null
+      }
+     },
+     "actorStates": {
+      "ExpenseGateActor": {}
+     },
+     "pendingRoleTasks": [],
+     "flights": []
+    },
+    "telemetry": {
+     "totalEvents": 0,
+     "retainedEvents": 0,
+     "totalCostUsd": null,
+     "nodes": {},
+     "edges": []
+    },
+    "pending": {
+     "orgId": "expense-desk",
+     "mode": "deferred",
+     "pending": []
+    }
+   },
+   "completed": {
+    "topology": {
+     "orgId": "expense-desk",
+     "generation": 1,
+     "status": "active",
+     "topology": {
+      "orgName": "Level02HumanGate",
+      "version": "0.1.0",
+      "domains": [],
+      "verification": null,
+      "nodes": [
+       {
+        "id": "Employee",
+        "label": "Employee",
+        "kind": "external",
+        "subtitle": "World Stimulus",
+        "x": 105,
+        "y": 220,
+        "metadata": {
+         "role": "External Source"
+        }
+       },
+       {
+        "id": "ApprovalTier",
+        "label": "ApprovalTier",
+        "kind": "decision",
+        "subtitle": "table(first) -> ApprovalTierResult",
+        "x": 335,
+        "y": 390,
+        "metadata": {
+         "hitPolicy": "first",
+         "returnType": "ApprovalTierResult",
+         "rowCount": 2
+        }
+       },
+       {
+        "id": "ExpenseGateActor",
+        "label": "ExpenseGateActor",
+        "kind": "actor",
+        "subtitle": "[claim_id: Id]",
+        "x": 610,
+        "y": 400,
+        "metadata": {
+         "keyBy": "claim_id",
+         "stateFields": [
+          "paid: Bool",
+          "paid_usd: Int",
+          "pending_usd: Int",
+          "approvals: Set<Role>"
+         ],
+         "handlers": [
+          "on ExpenseClaim from Employee",
+          "on ApproveExpense from FinanceLead"
+         ]
+        }
+       },
+       {
+        "id": "FinanceLead",
+        "label": "FinanceLead",
+        "kind": "role",
+        "subtitle": "Role · timeout->expire",
+        "x": 1190,
+        "y": 85,
+        "metadata": {
+         "timeoutAction": "expire",
+         "escalateTarget": null
+        }
+       },
+       {
+        "id": "PayoutApi",
+        "label": "PayoutApi",
+        "kind": "tool",
+        "subtitle": "ExternalIrreversible (1 ops)",
+        "x": 1190,
+        "y": 405,
+        "metadata": {
+         "effect": "ExternalIrreversible",
+         "ops": [
+          "transfer"
+         ]
+        }
+       },
+       {
+        "id": "External",
+        "label": "External",
+        "kind": "external",
+        "subtitle": "World Output Sink",
+        "x": 1190,
+        "y": 725,
+        "metadata": {
+         "role": "External Output"
+        }
+       }
+      ],
+      "edges": [
+       {
+        "id": "e_1",
+        "source": "Employee",
+        "target": "ExpenseGateActor",
+        "label": "ExpenseClaim",
+        "category": "external"
+       },
+       {
+        "id": "e_2",
+        "source": "ExpenseGateActor",
+        "target": "ApprovalTier",
+        "label": "decide",
+        "category": "decide"
+       },
+       {
+        "id": "e_3",
+        "source": "ExpenseGateActor",
+        "target": "PayoutApi",
+        "label": "transfer",
+        "category": "tool"
+       },
+       {
+        "id": "e_4",
+        "source": "ExpenseGateActor",
+        "target": "External",
+        "label": "ExpensePaid",
+        "category": "external"
+       },
+       {
+        "id": "e_5",
+        "source": "ExpenseGateActor",
+        "target": "FinanceLead",
+        "label": "assign ApproveExpense",
+        "category": "governance"
+       },
+       {
+        "id": "e_6",
+        "source": "FinanceLead",
+        "target": "ExpenseGateActor",
+        "label": "ApproveExpense",
+        "category": "governance"
+       }
+      ]
+     },
+     "bundle": {
+      "contractSha256": "c692e1116e9f06f459417893db4e0795f80117345617ce005849558e66de4388",
+      "lawSha256": "4aa0b27152a3ac3e205ee113cd8c196427d365e93fcbbc13f1e2864f55c93a03",
+      "attestation": {
+       "tier": "dev_bfs",
+       "passed": true,
+       "exploredStates": 162,
+       "transitionsExplored": 405,
+       "propertiesProved": [
+        "Over50RequiresFinanceLead",
+        "ExactApproval"
+       ],
+       "verifierVersion": "aorg-server/2.1-api",
+       "envelopePresent": false,
+       "assuranceMatrix": null,
+       "certificate": null
+      }
+     },
+     "actorStates": {
+      "ExpenseGateActor": {
+       "C-1001": {
+        "paid": true,
+        "paid_usd": 30,
+        "pending_usd": 0,
+        "approvals": []
+       }
+      }
+     },
+     "pendingRoleTasks": [],
+     "flights": [
+      {
+       "timestamp": "2026-12-25T00:59:20.483338+00:00",
+       "correlationId": "claim-1001",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_QUEUED",
+       "detail": "ExpenseClaim -> ExpenseGateActor lane position 0",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:20.48351+00:00",
+       "correlationId": "claim-1001",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ExpenseClaim -> ExpenseGateActor",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:20.483863+00:00",
+       "correlationId": "claim-1001",
+       "principal": "Decision:ApprovalTier",
+       "eventKind": "DECISION_EVAL",
+       "detail": "=> Auto",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:20.485404+00:00",
+       "correlationId": "claim-1001",
+       "principal": "ExpenseGateActor[C-1001]",
+       "eventKind": "ACTOR_TURN",
+       "detail": "on ExpenseClaim from Employee",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:20.486016+00:00",
+       "correlationId": "claim-1001",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_HANDOFF",
+       "detail": "env_7851048351f0 committed on local",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:20.493299+00:00",
+       "correlationId": "claim-1001",
+       "principal": "Tool:PayoutApi.transfer",
+       "eventKind": "OUTBOX_IRREVERSIBLE_CALL",
+       "detail": "idem=Level02HumanGate:ExpenseGateActor:C-1001:env_7851048351f0:1 => MOCK_OK(PayoutApi.transfer(claim_id=C-1001, amount_usd=30), idem=Level02HumanGate:ExpenseGateActor:C-1001:env_7851048351f0:1)",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:20.493818+00:00",
+       "correlationId": "claim-1001",
+       "principal": "ExpenseGateActor",
+       "eventKind": "EXTERNAL_OUT",
+       "detail": "ExpensePaid(claim_id=C-1001, amount_usd=30)",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      }
+     ]
+    },
+    "telemetry": {
+     "totalEvents": 7,
+     "retainedEvents": 7,
+     "totalCostUsd": null,
+     "nodes": {
+      "PayoutApi": {
+       "events": 1,
+       "failures": 0,
+       "timed": 1,
+       "p50Ms": 0,
+       "p95Ms": 0,
+       "maxMs": 0,
+       "tokens": null,
+       "tokensCount": 0,
+       "costUsd": null,
+       "costCount": 0,
+       "lastEventAt": "2026-12-25T00:59:20.493299+00:00"
+      },
+      "ApprovalTier": {
+       "events": 1,
+       "failures": 0,
+       "timed": 0,
+       "p50Ms": null,
+       "p95Ms": null,
+       "maxMs": null,
+       "tokens": null,
+       "tokensCount": 0,
+       "costUsd": null,
+       "costCount": 0,
+       "lastEventAt": "2026-12-25T00:59:20.483863+00:00"
+      },
+      "ExpenseGateActor": {
+       "events": 2,
+       "failures": 0,
+       "timed": 1,
+       "p50Ms": 0,
+       "p95Ms": 0,
+       "maxMs": 0,
+       "tokens": null,
+       "tokensCount": 0,
+       "costUsd": null,
+       "costCount": 0,
+       "lastEventAt": "2026-12-25T00:59:20.493818+00:00"
+      },
+      "Employee": {
+       "events": 1,
+       "failures": 0,
+       "timed": 0,
+       "p50Ms": null,
+       "p95Ms": null,
+       "maxMs": null,
+       "tokens": null,
+       "tokensCount": 0,
+       "costUsd": null,
+       "costCount": 0,
+       "lastEventAt": "2026-12-25T00:59:20.48351+00:00"
+      }
+     },
+     "edges": [
+      {
+       "source": "ExpenseGateActor",
+       "target": "External",
+       "label": "ExpensePaid",
+       "count": 1,
+       "lastSeenAt": "2026-12-25T00:59:20.493818+00:00"
+      },
+      {
+       "source": "Employee",
+       "target": "ExpenseGateActor",
+       "label": "ExpenseClaim",
+       "count": 1,
+       "lastSeenAt": "2026-12-25T00:59:20.485404+00:00"
+      }
+     ]
+    },
+    "pending": {
+     "orgId": "expense-desk",
+     "mode": "deferred",
+     "pending": []
+    }
+   },
+   "parked": {
+    "topology": {
+     "orgId": "expense-desk",
+     "generation": 1,
+     "status": "active",
+     "topology": {
+      "orgName": "Level02HumanGate",
+      "version": "0.1.0",
+      "domains": [],
+      "verification": null,
+      "nodes": [
+       {
+        "id": "Employee",
+        "label": "Employee",
+        "kind": "external",
+        "subtitle": "World Stimulus",
+        "x": 105,
+        "y": 220,
+        "metadata": {
+         "role": "External Source"
+        }
+       },
+       {
+        "id": "ApprovalTier",
+        "label": "ApprovalTier",
+        "kind": "decision",
+        "subtitle": "table(first) -> ApprovalTierResult",
+        "x": 335,
+        "y": 390,
+        "metadata": {
+         "hitPolicy": "first",
+         "returnType": "ApprovalTierResult",
+         "rowCount": 2
+        }
+       },
+       {
+        "id": "ExpenseGateActor",
+        "label": "ExpenseGateActor",
+        "kind": "actor",
+        "subtitle": "[claim_id: Id]",
+        "x": 610,
+        "y": 400,
+        "metadata": {
+         "keyBy": "claim_id",
+         "stateFields": [
+          "paid: Bool",
+          "paid_usd: Int",
+          "pending_usd: Int",
+          "approvals: Set<Role>"
+         ],
+         "handlers": [
+          "on ExpenseClaim from Employee",
+          "on ApproveExpense from FinanceLead"
+         ]
+        }
+       },
+       {
+        "id": "FinanceLead",
+        "label": "FinanceLead",
+        "kind": "role",
+        "subtitle": "Role · timeout->expire",
+        "x": 1190,
+        "y": 85,
+        "metadata": {
+         "timeoutAction": "expire",
+         "escalateTarget": null
+        }
+       },
+       {
+        "id": "PayoutApi",
+        "label": "PayoutApi",
+        "kind": "tool",
+        "subtitle": "ExternalIrreversible (1 ops)",
+        "x": 1190,
+        "y": 405,
+        "metadata": {
+         "effect": "ExternalIrreversible",
+         "ops": [
+          "transfer"
+         ]
+        }
+       },
+       {
+        "id": "External",
+        "label": "External",
+        "kind": "external",
+        "subtitle": "World Output Sink",
+        "x": 1190,
+        "y": 725,
+        "metadata": {
+         "role": "External Output"
+        }
+       }
+      ],
+      "edges": [
+       {
+        "id": "e_1",
+        "source": "Employee",
+        "target": "ExpenseGateActor",
+        "label": "ExpenseClaim",
+        "category": "external"
+       },
+       {
+        "id": "e_2",
+        "source": "ExpenseGateActor",
+        "target": "ApprovalTier",
+        "label": "decide",
+        "category": "decide"
+       },
+       {
+        "id": "e_3",
+        "source": "ExpenseGateActor",
+        "target": "PayoutApi",
+        "label": "transfer",
+        "category": "tool"
+       },
+       {
+        "id": "e_4",
+        "source": "ExpenseGateActor",
+        "target": "External",
+        "label": "ExpensePaid",
+        "category": "external"
+       },
+       {
+        "id": "e_5",
+        "source": "ExpenseGateActor",
+        "target": "FinanceLead",
+        "label": "assign ApproveExpense",
+        "category": "governance"
+       },
+       {
+        "id": "e_6",
+        "source": "FinanceLead",
+        "target": "ExpenseGateActor",
+        "label": "ApproveExpense",
+        "category": "governance"
+       }
+      ]
+     },
+     "bundle": {
+      "contractSha256": "c692e1116e9f06f459417893db4e0795f80117345617ce005849558e66de4388",
+      "lawSha256": "4aa0b27152a3ac3e205ee113cd8c196427d365e93fcbbc13f1e2864f55c93a03",
+      "attestation": {
+       "tier": "dev_bfs",
+       "passed": true,
+       "exploredStates": 162,
+       "transitionsExplored": 405,
+       "propertiesProved": [
+        "Over50RequiresFinanceLead",
+        "ExactApproval"
+       ],
+       "verifierVersion": "aorg-server/2.1-api",
+       "envelopePresent": false,
+       "assuranceMatrix": null,
+       "certificate": null
+      }
+     },
+     "actorStates": {
+      "ExpenseGateActor": {
+       "C-1002": {
+        "paid": false,
+        "paid_usd": 0,
+        "pending_usd": 300,
+        "approvals": []
+       },
+       "C-1001": {
+        "paid": true,
+        "paid_usd": 30,
+        "pending_usd": 0,
+        "approvals": []
+       }
+      }
+     },
+     "pendingRoleTasks": [],
+     "flights": [
+      {
+       "timestamp": "2026-12-25T00:59:20.483338+00:00",
+       "correlationId": "claim-1001",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_QUEUED",
+       "detail": "ExpenseClaim -> ExpenseGateActor lane position 0",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:20.48351+00:00",
+       "correlationId": "claim-1001",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ExpenseClaim -> ExpenseGateActor",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:20.483863+00:00",
+       "correlationId": "claim-1001",
+       "principal": "Decision:ApprovalTier",
+       "eventKind": "DECISION_EVAL",
+       "detail": "=> Auto",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:20.485404+00:00",
+       "correlationId": "claim-1001",
+       "principal": "ExpenseGateActor[C-1001]",
+       "eventKind": "ACTOR_TURN",
+       "detail": "on ExpenseClaim from Employee",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:20.486016+00:00",
+       "correlationId": "claim-1001",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_HANDOFF",
+       "detail": "env_7851048351f0 committed on local",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:20.493299+00:00",
+       "correlationId": "claim-1001",
+       "principal": "Tool:PayoutApi.transfer",
+       "eventKind": "OUTBOX_IRREVERSIBLE_CALL",
+       "detail": "idem=Level02HumanGate:ExpenseGateActor:C-1001:env_7851048351f0:1 => MOCK_OK(PayoutApi.transfer(claim_id=C-1001, amount_usd=30), idem=Level02HumanGate:ExpenseGateActor:C-1001:env_7851048351f0:1)",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:20.493818+00:00",
+       "correlationId": "claim-1001",
+       "principal": "ExpenseGateActor",
+       "eventKind": "EXTERNAL_OUT",
+       "detail": "ExpensePaid(claim_id=C-1001, amount_usd=30)",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:21.560477+00:00",
+       "correlationId": "claim-1002",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_QUEUED",
+       "detail": "ExpenseClaim -> ExpenseGateActor lane position 0",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:21.560671+00:00",
+       "correlationId": "claim-1002",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ExpenseClaim -> ExpenseGateActor",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:21.560796+00:00",
+       "correlationId": "claim-1002",
+       "principal": "Decision:ApprovalTier",
+       "eventKind": "DECISION_EVAL",
+       "detail": "=> NeedsFinanceLead",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:21.560913+00:00",
+       "correlationId": "claim-1002",
+       "principal": "ExpenseGateActor[C-1002]",
+       "eventKind": "ACTOR_TURN",
+       "detail": "on ExpenseClaim from Employee",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:21.560998+00:00",
+       "correlationId": "claim-1002",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_HANDOFF",
+       "detail": "env_8431250b462b committed on local",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:21.561058+00:00",
+       "correlationId": "claim-1002",
+       "principal": "RoleTask:FinanceLead",
+       "eventKind": "ROLE_TASK_REQUESTED",
+       "detail": "actor=ExpenseGateActor[C-1002] task=ApproveExpense hash=635681ae1f49953818be7a0b156cceac4b38a8f900a2587a7d9500ef7bb9d5ee",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:21.563128+00:00",
+       "correlationId": "claim-1002",
+       "principal": "RoleTask:FinanceLead",
+       "eventKind": "ROLE_TASK_PARKED",
+       "detail": "actor=ExpenseGateActor[C-1002] task=ApproveExpense hash=635681ae1f49953818be7a0b156cceac4b38a8f900a2587a7d9500ef7bb9d5ee",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      }
+     ]
+    },
+    "telemetry": {
+     "totalEvents": 14,
+     "retainedEvents": 14,
+     "totalCostUsd": null,
+     "nodes": {
+      "PayoutApi": {
+       "events": 1,
+       "failures": 0,
+       "timed": 1,
+       "p50Ms": 0,
+       "p95Ms": 0,
+       "maxMs": 0,
+       "tokens": null,
+       "tokensCount": 0,
+       "costUsd": null,
+       "costCount": 0,
+       "lastEventAt": "2026-12-25T00:59:20.493299+00:00"
+      },
+      "ApprovalTier": {
+       "events": 2,
+       "failures": 0,
+       "timed": 0,
+       "p50Ms": null,
+       "p95Ms": null,
+       "maxMs": null,
+       "tokens": null,
+       "tokensCount": 0,
+       "costUsd": null,
+       "costCount": 0,
+       "lastEventAt": "2026-12-25T00:59:21.560796+00:00"
+      },
+      "ExpenseGateActor": {
+       "events": 3,
+       "failures": 0,
+       "timed": 2,
+       "p50Ms": 0,
+       "p95Ms": 0,
+       "maxMs": 0,
+       "tokens": null,
+       "tokensCount": 0,
+       "costUsd": null,
+       "costCount": 0,
+       "lastEventAt": "2026-12-25T00:59:21.560913+00:00"
+      },
+      "FinanceLead": {
+       "events": 2,
+       "failures": 0,
+       "timed": 0,
+       "p50Ms": null,
+       "p95Ms": null,
+       "maxMs": null,
+       "tokens": null,
+       "tokensCount": 0,
+       "costUsd": null,
+       "costCount": 0,
+       "lastEventAt": "2026-12-25T00:59:21.563128+00:00"
+      },
+      "Employee": {
+       "events": 2,
+       "failures": 0,
+       "timed": 0,
+       "p50Ms": null,
+       "p95Ms": null,
+       "maxMs": null,
+       "tokens": null,
+       "tokensCount": 0,
+       "costUsd": null,
+       "costCount": 0,
+       "lastEventAt": "2026-12-25T00:59:21.560671+00:00"
+      }
+     },
+     "edges": [
+      {
+       "source": "ExpenseGateActor",
+       "target": "FinanceLead",
+       "label": "assign",
+       "count": 1,
+       "lastSeenAt": "2026-12-25T00:59:21.561058+00:00"
+      },
+      {
+       "source": "ExpenseGateActor",
+       "target": "External",
+       "label": "ExpensePaid",
+       "count": 1,
+       "lastSeenAt": "2026-12-25T00:59:20.493818+00:00"
+      },
+      {
+       "source": "Employee",
+       "target": "ExpenseGateActor",
+       "label": "ExpenseClaim",
+       "count": 2,
+       "lastSeenAt": "2026-12-25T00:59:21.560913+00:00"
+      }
+     ]
+    },
+    "pending": {
+     "orgId": "expense-desk",
+     "mode": "deferred",
+     "pending": [
+      {
+       "taskId": "rt_0a13be326fc12eb22c0a149b82c3913a",
+       "correlationId": "claim-1002",
+       "actorName": "ExpenseGateActor",
+       "actorKey": "C-1002",
+       "roleName": "FinanceLead",
+       "taskName": "ApproveExpense",
+       "boundHash": "635681ae1f49953818be7a0b156cceac4b38a8f900a2587a7d9500ef7bb9d5ee",
+       "contextArgs": {
+        "claim_id": "C-1002",
+        "amount_usd": 300
+       },
+       "schema": {
+        "taskName": "ApproveExpense",
+        "prompt": "Approve expense claim over $50",
+        "responseFields": [
+         {
+          "name": "approved",
+          "type": "Bool",
+          "optional": false,
+          "defaultValue": null,
+          "options": null
+         }
+        ],
+        "hasAuthorizationRule": true
+       },
+       "actorStateSnapshot": {
+        "paid": false,
+        "paid_usd": 0,
+        "pending_usd": 300,
+        "approvals": []
+       },
+       "requestedAt": "2026-12-25T00:59:21.56221+00:00",
+       "expiresAt": "2026-12-25T08:59:21.56221+00:00",
+       "resolving": false
+      }
+     ]
+    }
+   }
+  },
+  "deal-desk": {
+   "idle": {
+    "topology": {
+     "orgId": "deal-desk",
+     "generation": 1,
+     "status": "active",
+     "topology": {
+      "orgName": "Level06DealDesk",
+      "version": "0.1.0",
+      "domains": [],
+      "verification": null,
+      "nodes": [
+       {
+        "id": "Prospect",
+        "label": "Prospect",
+        "kind": "external",
+        "subtitle": "World Stimulus",
+        "x": 105,
+        "y": 220,
+        "metadata": {
+         "role": "External Source"
+        }
+       },
+       {
+        "id": "ScoreDeal",
+        "label": "ScoreDeal",
+        "kind": "decision",
+        "subtitle": "table(utility) -> Float",
+        "x": 335,
+        "y": 130,
+        "metadata": {
+         "hitPolicy": "utility",
+         "returnType": "Float",
+         "rowCount": 0
+        }
+       },
+       {
+        "id": "RequiredRoles",
+        "label": "RequiredRoles",
+        "kind": "decision",
+        "subtitle": "table(collect) -> Set<Role>",
+        "x": 335,
+        "y": 390,
+        "metadata": {
+         "hitPolicy": "collect",
+         "returnType": "Set<Role>",
+         "rowCount": 2
+        }
+       },
+       {
+        "id": "GovernDeal",
+        "label": "GovernDeal",
+        "kind": "decision",
+        "subtitle": "table(protocol) -> Set<Role>",
+        "x": 335,
+        "y": 650,
+        "metadata": {
+         "hitPolicy": "protocol",
+         "returnType": "Set<Role>",
+         "rowCount": 0
+        }
+       },
+       {
+        "id": "DealDeskActor",
+        "label": "DealDeskActor",
+        "kind": "actor",
+        "subtitle": "[deal_id: Id]",
+        "x": 610,
+        "y": 400,
+        "metadata": {
+         "keyBy": "deal_id",
+         "stateFields": [
+          "closed: Bool",
+          "annual_usd: Int",
+          "discount_pct: Int",
+          "custom_legal: Bool",
+          "required_roles: Set<Role>",
+          "approvals: Set<Role>"
+         ],
+         "handlers": [
+          "on DealProposal from SalesAgent",
+          "on ApproveDeal from CFO|GeneralCounsel"
+         ]
+        }
+       },
+       {
+        "id": "SalesAgent",
+        "label": "SalesAgent",
+        "kind": "agent",
+        "subtitle": "sales-llm",
+        "x": 900,
+        "y": 190,
+        "metadata": {
+         "tier": "sales-llm",
+         "deployment": "sales-llm",
+         "maxTurns": 6,
+         "escalatesTo": "CFO",
+         "directive": "Use ScoreDeal and RequiredRoles to structure an optimal DealProposal and emit it to DealDeskActor."
+        }
+       },
+       {
+        "id": "LegalAnalystAgent",
+        "label": "LegalAnalystAgent",
+        "kind": "agent",
+        "subtitle": "legal-llm",
+        "x": 900,
+        "y": 560,
+        "metadata": {
+         "tier": "legal-llm",
+         "deployment": "legal-llm",
+         "maxTurns": 4,
+         "escalatesTo": "GeneralCounsel",
+         "directive": "Advise GeneralCounsel privately on non-standard indemnity clauses."
+        }
+       },
+       {
+        "id": "CFO",
+        "label": "CFO",
+        "kind": "role",
+        "subtitle": "Role · timeout->expire",
+        "x": 1190,
+        "y": 85,
+        "metadata": {
+         "timeoutAction": "expire",
+         "escalateTarget": null
+        }
+       },
+       {
+        "id": "GeneralCounsel",
+        "label": "GeneralCounsel",
+        "kind": "role",
+        "subtitle": "Role · timeout->expire",
+        "x": 1190,
+        "y": 213,
+        "metadata": {
+         "timeoutAction": "expire",
+         "escalateTarget": null
+        }
+       },
+       {
+        "id": "ESignApi",
+        "label": "ESignApi",
+        "kind": "tool",
+        "subtitle": "ExternalIrreversible (1 ops)",
+        "x": 1190,
+        "y": 341,
+        "metadata": {
+         "effect": "ExternalIrreversible",
+         "ops": [
+          "send_contract"
+         ]
+        }
+       },
+       {
+        "id": "PublicPricing",
+        "label": "PublicPricing",
+        "kind": "memory",
+        "subtitle": "artifact · Public",
+        "x": 1190,
+        "y": 469,
+        "metadata": {
+         "kind": "Artifact",
+         "classification": "Public"
+        }
+       },
+       {
+        "id": "LegalPlaybook",
+        "label": "LegalPlaybook",
+        "kind": "memory",
+        "subtitle": "semantic · Restricted",
+        "x": 1190,
+        "y": 597,
+        "metadata": {
+         "kind": "Semantic",
+         "classification": "Restricted"
+        }
+       },
+       {
+        "id": "External",
+        "label": "External",
+        "kind": "external",
+        "subtitle": "World Output Sink",
+        "x": 1190,
+        "y": 725,
+        "metadata": {
+         "role": "External Output"
+        }
+       }
+      ],
+      "edges": [
+       {
+        "id": "e_1",
+        "source": "Prospect",
+        "target": "SalesAgent",
+        "label": "LeadInquiry",
+        "category": "external"
+       },
+       {
+        "id": "e_2",
+        "source": "DealDeskActor",
+        "target": "GovernDeal",
+        "label": "decide",
+        "category": "decide"
+       },
+       {
+        "id": "e_3",
+        "source": "DealDeskActor",
+        "target": "ESignApi",
+        "label": "send_contract",
+        "category": "tool"
+       },
+       {
+        "id": "e_4",
+        "source": "DealDeskActor",
+        "target": "External",
+        "label": "DealClosed",
+        "category": "external"
+       },
+       {
+        "id": "e_5",
+        "source": "DealDeskActor",
+        "target": "CFO",
+        "label": "assign ApproveDeal",
+        "category": "governance"
+       },
+       {
+        "id": "e_6",
+        "source": "DealDeskActor",
+        "target": "GeneralCounsel",
+        "label": "assign ApproveDeal",
+        "category": "governance"
+       },
+       {
+        "id": "e_7",
+        "source": "CFO",
+        "target": "DealDeskActor",
+        "label": "ApproveDeal",
+        "category": "governance"
+       },
+       {
+        "id": "e_8",
+        "source": "GeneralCounsel",
+        "target": "DealDeskActor",
+        "label": "ApproveDeal",
+        "category": "governance"
+       },
+       {
+        "id": "e_9",
+        "source": "SalesAgent",
+        "target": "DealDeskActor",
+        "label": "DealProposal",
+        "category": "message"
+       },
+       {
+        "id": "e_10",
+        "source": "SalesAgent",
+        "target": "ScoreDeal",
+        "label": "sim_decide",
+        "category": "decide"
+       },
+       {
+        "id": "e_11",
+        "source": "SalesAgent",
+        "target": "RequiredRoles",
+        "label": "sim_decide",
+        "category": "decide"
+       },
+       {
+        "id": "e_12",
+        "source": "PublicPricing",
+        "target": "SalesAgent",
+        "label": "read",
+        "category": "memory"
+       },
+       {
+        "id": "e_13",
+        "source": "SalesAgent",
+        "target": "CFO",
+        "label": "max_turns_escalate",
+        "category": "governance"
+       },
+       {
+        "id": "e_14",
+        "source": "LegalPlaybook",
+        "target": "LegalAnalystAgent",
+        "label": "read",
+        "category": "memory"
+       },
+       {
+        "id": "e_15",
+        "source": "LegalAnalystAgent",
+        "target": "GeneralCounsel",
+        "label": "max_turns_escalate",
+        "category": "governance"
+       }
+      ]
+     },
+     "bundle": {
+      "contractSha256": "f4066f944edfb24cbc9848bf84118fdb45f8af33beb5246e219894eae08752c1",
+      "lawSha256": "1bfd31519f559868319b647c5dec61c7be21df64397c43f825d8a1d868afde60",
+      "attestation": {
+       "tier": "dev_bfs",
+       "passed": true,
+       "exploredStates": 2248,
+       "transitionsExplored": 4900,
+       "propertiesProved": [
+        "CustomLegalAlwaysHasGC",
+        "LargeOrHighDiscountHasCFO",
+        "CustomLegalRequiresGC",
+        "LargeOrHighDiscountRequiresCFO"
+       ],
+       "verifierVersion": "aorg-server/2.1-api",
+       "envelopePresent": false,
+       "assuranceMatrix": null,
+       "certificate": null
+      }
+     },
+     "actorStates": {
+      "DealDeskActor": {}
+     },
+     "pendingRoleTasks": [],
+     "flights": [
+      {
+       "timestamp": "2026-12-25T00:59:32.658988+00:00",
+       "correlationId": "deal-9",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_QUEUED",
+       "detail": "LeadInquiry -> SalesAgent lane position 0",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:32.659168+00:00",
+       "correlationId": "deal-9",
+       "principal": "World:Prospect",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "LeadInquiry -> SalesAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:32.659291+00:00",
+       "correlationId": "deal-9",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_d33a9f611636 attempt 1 failed: Missing ModelTier binding for 'sales-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:33.664203+00:00",
+       "correlationId": "deal-9",
+       "principal": "World:Prospect",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "LeadInquiry -> SalesAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:33.664422+00:00",
+       "correlationId": "deal-9",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_d33a9f611636 attempt 2 failed: Missing ModelTier binding for 'sales-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:35.424318+00:00",
+       "correlationId": "deal-9",
+       "principal": "World:Prospect",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "LeadInquiry -> SalesAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:35.424408+00:00",
+       "correlationId": "deal-9",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_d33a9f611636 attempt 3 failed: Missing ModelTier binding for 'sales-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:35.929174+00:00",
+       "correlationId": "deal-9",
+       "principal": "World:Prospect",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "LeadInquiry -> SalesAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:35.929303+00:00",
+       "correlationId": "deal-9",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_d33a9f611636 attempt 4 failed: Missing ModelTier binding for 'sales-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      }
+     ]
+    },
+    "telemetry": {
+     "totalEvents": 9,
+     "retainedEvents": 9,
+     "totalCostUsd": null,
+     "nodes": {
+      "Prospect": {
+       "events": 4,
+       "failures": 0,
+       "timed": 0,
+       "p50Ms": null,
+       "p95Ms": null,
+       "maxMs": null,
+       "tokens": null,
+       "tokensCount": 0,
+       "costUsd": null,
+       "costCount": 0,
+       "lastEventAt": "2026-12-25T00:59:35.929174+00:00"
+      }
+     },
+     "edges": []
+    },
+    "pending": {
+     "orgId": "deal-desk",
+     "mode": "deferred",
+     "pending": []
+    }
+   }
+  },
+  "agent-desk": {
+   "idle": {
+    "topology": {
+     "orgId": "agent-desk",
+     "generation": 1,
+     "status": "active",
+     "topology": {
+      "orgName": "Level03AddAgent",
+      "version": "0.1.0",
+      "domains": [],
+      "verification": null,
+      "nodes": [
+       {
+        "id": "Employee",
+        "label": "Employee",
+        "kind": "external",
+        "subtitle": "World Stimulus",
+        "x": 105,
+        "y": 220,
+        "metadata": {
+         "role": "External Source"
+        }
+       },
+       {
+        "id": "ExpenseGateActor",
+        "label": "ExpenseGateActor",
+        "kind": "actor",
+        "subtitle": "[claim_id: Id]",
+        "x": 610,
+        "y": 400,
+        "metadata": {
+         "keyBy": "claim_id",
+         "stateFields": [
+          "paid: Bool",
+          "paid_usd: Int",
+          "pending_usd: Int",
+          "approvals: Set<Role>"
+         ],
+         "handlers": [
+          "on ReceiptParsed from ReceiptAnalystAgent",
+          "on ApproveExpense from FinanceLead"
+         ]
+        }
+       },
+       {
+        "id": "ReceiptAnalystAgent",
+        "label": "ReceiptAnalystAgent",
+        "kind": "agent",
+        "subtitle": "fast-llm",
+        "x": 900,
+        "y": 375,
+        "metadata": {
+         "tier": "fast-llm",
+         "deployment": "fast-llm",
+         "maxTurns": 4,
+         "escalatesTo": "FinanceLead",
+         "directive": "Extract the integer amount_usd and category from raw_receipt using ExpensePolicy,\n      optionally propose a new vendor pattern to VendorPatterns, and emit ReceiptParsed."
+        }
+       },
+       {
+        "id": "FinanceLead",
+        "label": "FinanceLead",
+        "kind": "role",
+        "subtitle": "Role · timeout->expire",
+        "x": 1190,
+        "y": 85,
+        "metadata": {
+         "timeoutAction": "expire",
+         "escalateTarget": null
+        }
+       },
+       {
+        "id": "PayoutApi",
+        "label": "PayoutApi",
+        "kind": "tool",
+        "subtitle": "ExternalIrreversible (1 ops)",
+        "x": 1190,
+        "y": 245,
+        "metadata": {
+         "effect": "ExternalIrreversible",
+         "ops": [
+          "transfer"
+         ]
+        }
+       },
+       {
+        "id": "ExpensePolicy",
+        "label": "ExpensePolicy",
+        "kind": "memory",
+        "subtitle": "artifact · Internal",
+        "x": 1190,
+        "y": 405,
+        "metadata": {
+         "kind": "Artifact",
+         "classification": "Internal"
+        }
+       },
+       {
+        "id": "VendorPatterns",
+        "label": "VendorPatterns",
+        "kind": "memory",
+        "subtitle": "semantic · Internal",
+        "x": 1190,
+        "y": 565,
+        "metadata": {
+         "kind": "Semantic",
+         "classification": "Internal"
+        }
+       },
+       {
+        "id": "External",
+        "label": "External",
+        "kind": "external",
+        "subtitle": "World Output Sink",
+        "x": 1190,
+        "y": 725,
+        "metadata": {
+         "role": "External Output"
+        }
+       }
+      ],
+      "edges": [
+       {
+        "id": "e_1",
+        "source": "Employee",
+        "target": "ReceiptAnalystAgent",
+        "label": "ReceiptSubmitted",
+        "category": "external"
+       },
+       {
+        "id": "e_2",
+        "source": "ExpenseGateActor",
+        "target": "PayoutApi",
+        "label": "transfer",
+        "category": "tool"
+       },
+       {
+        "id": "e_3",
+        "source": "ExpenseGateActor",
+        "target": "External",
+        "label": "ExpensePaid",
+        "category": "external"
+       },
+       {
+        "id": "e_4",
+        "source": "ExpenseGateActor",
+        "target": "FinanceLead",
+        "label": "assign ApproveExpense",
+        "category": "governance"
+       },
+       {
+        "id": "e_5",
+        "source": "FinanceLead",
+        "target": "ExpenseGateActor",
+        "label": "ApproveExpense",
+        "category": "governance"
+       },
+       {
+        "id": "e_6",
+        "source": "ReceiptAnalystAgent",
+        "target": "ExpenseGateActor",
+        "label": "ReceiptParsed",
+        "category": "message"
+       },
+       {
+        "id": "e_7",
+        "source": "ExpensePolicy",
+        "target": "ReceiptAnalystAgent",
+        "label": "read",
+        "category": "memory"
+       },
+       {
+        "id": "e_8",
+        "source": "VendorPatterns",
+        "target": "ReceiptAnalystAgent",
+        "label": "read",
+        "category": "memory"
+       },
+       {
+        "id": "e_9",
+        "source": "ReceiptAnalystAgent",
+        "target": "VendorPatterns",
+        "label": "propose",
+        "category": "memory"
+       },
+       {
+        "id": "e_10",
+        "source": "ReceiptAnalystAgent",
+        "target": "FinanceLead",
+        "label": "max_turns_escalate",
+        "category": "governance"
+       }
+      ]
+     },
+     "bundle": {
+      "contractSha256": "2da18f67214b187f4d79084e5b55e6b3406f5babb3f2207e6c3c29be13beb5d3",
+      "lawSha256": "75f7f783be57981ecdc5a2ea922e036ecf284227137a43ba5a48653422710aac",
+      "attestation": {
+       "tier": "dev_bfs",
+       "passed": true,
+       "exploredStates": 854,
+       "transitionsExplored": 2828,
+       "propertiesProved": [
+        "Over50StillRequiresFinanceLead",
+        "ExactApproval"
+       ],
+       "verifierVersion": "aorg-server/2.1-api",
+       "envelopePresent": false,
+       "assuranceMatrix": null,
+       "certificate": null
+      }
+     },
+     "actorStates": {
+      "ExpenseGateActor": {}
+     },
+     "pendingRoleTasks": [],
+     "flights": [
+      {
+       "timestamp": "2026-12-25T00:58:00.882308+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_QUEUED",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent lane position 0",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:58:00.882556+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:58:00.890617+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_33c584700b3b attempt 1 failed: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:58:01.392468+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:58:01.392723+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_33c584700b3b attempt 2 failed: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:58:01.896368+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:58:01.896786+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_33c584700b3b attempt 3 failed: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:58:05.166626+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:58:05.166771+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_33c584700b3b attempt 4 failed: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:58:06.925274+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:58:06.925636+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_33c584700b3b attempt 5 failed: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:58:07.178602+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:58:07.178731+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_33c584700b3b attempt 6 failed: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:58:12.71617+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:58:12.716398+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_33c584700b3b attempt 7 failed: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:05.018835+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:05.019621+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_DEAD",
+       "detail": "env_33c584700b3b after 8 attempts: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:22.646815+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_QUEUED",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent lane position 0",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:22.647063+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:22.647236+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_79d30ba2e837 attempt 1 failed: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:22.899645+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:22.899834+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_79d30ba2e837 attempt 2 failed: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:24.663687+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:24.663878+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_79d30ba2e837 attempt 3 failed: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:27.680866+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:27.680969+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_79d30ba2e837 attempt 4 failed: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:28.938785+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:28.938886+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_79d30ba2e837 attempt 5 failed: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:29.19103+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:29.191122+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_79d30ba2e837 attempt 6 failed: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:34.480838+00:00",
+       "correlationId": "receipt-7",
+       "principal": "World:Employee",
+       "eventKind": "EXTERNAL_IN",
+       "detail": "ReceiptSubmitted -> ReceiptAnalystAgent",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      },
+      {
+       "timestamp": "2026-12-25T00:59:34.480994+00:00",
+       "correlationId": "receipt-7",
+       "principal": "Ingress",
+       "eventKind": "INGRESS_RETRY",
+       "detail": "env_79d30ba2e837 attempt 7 failed: Missing ModelTier binding for 'fast-llm'.",
+       "latencyMs": 0,
+       "inputTokens": 0,
+       "outputTokens": 0,
+       "costUsd": null
+      }
+     ]
+    },
+    "telemetry": {
+     "totalEvents": 32,
+     "retainedEvents": 32,
+     "totalCostUsd": null,
+     "nodes": {
+      "Employee": {
+       "events": 15,
+       "failures": 0,
+       "timed": 0,
+       "p50Ms": null,
+       "p95Ms": null,
+       "maxMs": null,
+       "tokens": null,
+       "tokensCount": 0,
+       "costUsd": null,
+       "costCount": 0,
+       "lastEventAt": "2026-12-25T00:59:34.480838+00:00"
+      }
+     },
+     "edges": []
+    },
+    "pending": {
+     "orgId": "agent-desk",
+     "mode": "deferred",
+     "pending": []
+    }
+   }
+  }
+ }
+}

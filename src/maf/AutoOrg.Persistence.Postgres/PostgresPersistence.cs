@@ -15,16 +15,18 @@ public static class PostgresPersistence
 {
     public static void Register()
     {
+        // Stores are found by name alone, so organizations that share a database need a `scope`.
+        static string Scoped(string storeName, MemoryBindingEntry binding) => binding.Options?.GetValueOrDefault("scope") is { Length: > 0 } scope ? $"{scope}::{storeName}" : storeName;
         MemoryBackendFactory.Register("postgres_kv", (storeName, kind, binding, _, _) =>
-            new PostgresKvMemoryBackend(storeName, kind, PostgresConnectionSource.ForBinding(binding.Options, "postgres_kv")));
+            new PostgresKvMemoryBackend(Scoped(storeName, binding), kind, PostgresConnectionSource.ForBinding(binding.Options, "postgres_kv")));
 
         MemoryBackendFactory.Register("postgres_log", (storeName, _, binding, _, _) =>
-            new PostgresHashLogMemoryBackend(storeName, PostgresConnectionSource.ForBinding(binding.Options, "postgres_log")));
+            new PostgresHashLogMemoryBackend(Scoped(storeName, binding), PostgresConnectionSource.ForBinding(binding.Options, "postgres_log")));
 
         MemoryBackendFactory.Register("postgres_pgvector", (storeName, _, binding, _, embedder) =>
         {
             var dims = binding.Options is not null && binding.Options.TryGetValue("dimensions", out var ds) && int.TryParse(ds, out var d) ? d : 1536;
-            return new PostgresPgVectorMemoryBackend(storeName, PostgresConnectionSource.ForBinding(binding.Options, "postgres_pgvector"), embedder, binding.Deployment, dims);
+            return new PostgresPgVectorMemoryBackend(Scoped(storeName, binding), PostgresConnectionSource.ForBinding(binding.Options, "postgres_pgvector"), embedder, binding.Deployment, dims);
         });
 
         ActorStateStoreFactory.Register("postgres", (binding, _) =>
@@ -43,16 +45,35 @@ public static class PostgresPersistence
         });
     }
 
+    /// <summary>
+    /// Creates what a store needs. Other processes can be using the tables already, and this waits for locks they hold. It
+    /// gives up before the server looks for deadlocks (after a second) and tries again: the server might end their work instead.
+    /// </summary>
     public static void ExecuteSchemaDdl(PostgresConnectionSource db, string ddl)
     {
-        using var conn = db.OpenConnection();
-        using var tx = conn.BeginTransaction();
-        using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext('autoorg:schema_ddl'))", conn, tx))
-            lockCmd.ExecuteNonQuery();
-        using (var cmd = new NpgsqlCommand(ddl, conn, tx))
-            cmd.ExecuteNonQuery();
-        tx.Commit();
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                using var conn = db.OpenConnection();
+                using var tx = conn.BeginTransaction();
+                using (var lockCmd = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtext('autoorg:schema_ddl')); SET LOCAL lock_timeout = '400ms'", conn, tx))
+                    lockCmd.ExecuteNonQuery();
+                using (var cmd = new NpgsqlCommand(ddl, conn, tx))
+                    cmd.ExecuteNonQuery();
+                tx.Commit();
+                return;
+            }
+            catch (PostgresException ex) when (attempt < 30 && ex.SqlState is (PostgresErrorCodes.LockNotAvailable or PostgresErrorCodes.DeadlockDetected))
+            {
+                Thread.Sleep(Random.Shared.Next(50, 400));
+            }
+        }
     }
+
+    /// <summary>One holder at a time across every process on this database. Released when its connection ends, whatever ends it.</summary>
+    public static async Task<IAsyncDisposable> LockAsync(PostgresConnectionSource db, string kind, string name, string key, CancellationToken ct)
+        => await PostgresTurnLock.AcquireAsync(db, kind, name, key, ct).ConfigureAwait(false);
 
     public static string NormalizeConnectionString(string raw)
     {
@@ -99,9 +120,7 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
 
     private void EnsureSchema()
     {
-        using var conn = _db.OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        PostgresPersistence.ExecuteSchemaDdl(_db, """
             CREATE TABLE IF NOT EXISTS autoorg_memory_kv (
                 store_name TEXT NOT NULL,
                 entry_key TEXT NOT NULL,
@@ -117,8 +136,7 @@ public sealed class PostgresKvMemoryBackend : IMemoryStoreBackend
                 content TEXT NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
-            """;
-        cmd.ExecuteNonQuery();
+            """);
     }
 
     public IReadOnlyList<string> ReadAll()
@@ -285,9 +303,7 @@ public sealed class PostgresHashLogMemoryBackend : IMemoryStoreBackend
     {
         StoreName = storeName;
         _db = db;
-        using var conn = _db.OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        PostgresPersistence.ExecuteSchemaDdl(_db, """
             CREATE TABLE IF NOT EXISTS autoorg_audit_log (
                 id BIGSERIAL PRIMARY KEY,
                 store_name TEXT NOT NULL,
@@ -297,8 +313,7 @@ public sealed class PostgresHashLogMemoryBackend : IMemoryStoreBackend
                 entry_hash TEXT NOT NULL,
                 created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             );
-            """;
-        cmd.ExecuteNonQuery();
+            """);
     }
 
     public IReadOnlyList<string> ReadAll()
@@ -1101,9 +1116,7 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
     {
         _db = db;
         _ttl = ttl;
-        using var conn = _db.OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        PostgresPersistence.ExecuteSchemaDdl(_db, """
             CREATE TABLE IF NOT EXISTS autoorg_threads (
                 agent_name TEXT NOT NULL,
                 thread_key TEXT NOT NULL,
@@ -1111,8 +1124,7 @@ public sealed class PostgresAgentThreadStore : IAgentThreadStore
                 saved_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                 PRIMARY KEY (agent_name, thread_key)
             );
-            """;
-        cmd.ExecuteNonQuery();
+            """);
     }
 
     public async Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default)
@@ -1229,9 +1241,7 @@ public sealed class PostgresDistributedBudgetLedger : IDistributedBudgetLedger
     public PostgresDistributedBudgetLedger(PostgresConnectionSource db)
     {
         _db = db;
-        using var conn = _db.OpenConnection();
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = """
+        PostgresPersistence.ExecuteSchemaDdl(_db, """
             CREATE TABLE IF NOT EXISTS autoorg_budget_ledger (
                 correlation_id TEXT PRIMARY KEY,
                 spent_cents BIGINT NOT NULL DEFAULT 0,
@@ -1243,8 +1253,7 @@ public sealed class PostgresDistributedBudgetLedger : IDistributedBudgetLedger
                 reserved_cents BIGINT NOT NULL,
                 expires_at TIMESTAMPTZ NOT NULL
             );
-            """;
-        cmd.ExecuteNonQuery();
+            """);
     }
 
     public async Task<BudgetReservationResult> TryReserveAsync(string correlationId, long reserveCents, long maxCents, TimeSpan leaseDuration, CancellationToken ct = default)

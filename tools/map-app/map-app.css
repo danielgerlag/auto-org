@@ -1,0 +1,112 @@
+@import "../../src/mission-control/style.css";
+@import "../../src/mission-control/explore.css";
+
+/* Neutral colors and fonts follow the host. Colors that carry meaning stay Mission Control's own. */
+:root[data-theme] {
+  --bg: var(--color-background-primary, var(--app-bg));
+  --surface: var(--color-background-primary, var(--app-surface));
+  --panel: var(--color-background-secondary, var(--app-panel));
+  --raised: var(--color-background-secondary, var(--app-raised));
+  --text: var(--color-text-primary, var(--app-text));
+  --muted: var(--color-text-secondary, var(--app-muted));
+  --border: var(--color-border-tertiary, var(--color-border-secondary, var(--app-border)));
+  --danger: var(--red);
+  --mono: var(--font-mono, ui-monospace, "SF Mono", Menlo, Consolas, monospace);
+  font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+}
+:root {
+  --app-bg: #0c1016; --app-surface: #141a23; --app-panel: #10151d; --app-raised: #1c2430;
+  --app-text: #eef4fb; --app-muted: #a1afc1; --app-border: #2b3543;
+}
+:root[data-theme=light] {
+  --app-bg: #fff; --app-surface: #fff; --app-panel: #f7fafd; --app-raised: #edf2f8;
+  --app-text: #152033; --app-muted: #54647b; --app-border: #d6dfeb;
+}
+
+html { max-height: var(--app-max-height, 800px); scroll-padding-top: 116px; }
+body { background: var(--bg); }
+#app { padding: var(--app-insets, 0); }
+
+.app-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 10px 14px; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 3; background: var(--bg); }
+.app-identity, .app-actions { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.app-identity { flex: 1 1 240px; flex-wrap: wrap; row-gap: 1px; }
+.app-facts { display: flex; gap: 6px; flex-basis: 100%; font-size: .86rem; }
+.app-facts:not(:has(> :not([hidden]))) { display: none; }
+.app-facts > :not([hidden]) ~ :not([hidden])::before { content: '·'; margin-right: 6px; color: var(--muted); }
+.app-actions { flex-wrap: wrap; }
+.app-head h1 { margin: 0; font-size: 1.12rem; max-width: calc(100% - 78px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-head .badge { white-space: nowrap; }
+.app-head .badge { letter-spacing: .05em; font-weight: 650; font-size: 11px; }
+.app-head [data-mode=draft] { color: var(--violet); }
+.app-head [data-mode=live] { color: var(--green); }
+.app-paused { color: var(--amber); }
+.app-head button { min-height: 32px; padding: 4px 11px; font-size: .92rem; }
+.app-waiting { color: var(--amber); font-weight: 600; }
+.app-head .app-approve { background: var(--amber); border-color: transparent; color: #221500; }
+:root[data-theme=light] .app-approve { color: #fff; }
+.app-head .app-expand { width: 32px; padding: 0; background: transparent; }
+.app-expand .glyph { width: 17px; height: 17px; }
+
+.app-notice { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 14px; font-size: .92rem; background: var(--panel); border-bottom: 1px solid var(--border); }
+.app-notice[data-sticky=true] { color: var(--amber); background: color-mix(in srgb, var(--amber) 9%, var(--surface)); }
+.app-notice button { min-height: 30px; padding: 3px 11px; color: var(--text); flex: none; }
+
+.app-view:focus { outline: none; }
+.app-message { padding: 72px 20px; text-align: center; color: var(--muted); }
+.app-orgs { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 230px), 1fr)); gap: 10px; padding: 16px 14px; }
+.app-org { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 2px 8px; text-align: left; padding: 13px 15px; background: var(--surface); }
+.app-org strong, .app-org small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.app-org small { grid-row: 2; font-family: var(--mono); font-weight: 400; }
+
+/* The frame around the app is already a card, so the map fills it edge to edge. */
+.app-map .card { border: 0; border-radius: 0; box-shadow: none; }
+.app-map .mc-workbench { gap: 0; align-items: stretch; }
+.app-map .mc-inspector { border-left: 1px solid var(--border); padding: 14px; }
+.app-map .mc-inspector .stack { gap: 12px; align-content: start; }
+.app-map .mc-map.card > .row { padding: 8px 14px; }
+.app-map .mc-navigation { padding: 8px 14px; background: none; }
+.app-map .mc-projection:has(> .mc-stage) { padding: 0; max-width: none; margin: 0; }
+.app-map .mc-crumbs:not(:has(> :nth-child(2))) { display: none; }
+.app-map .mc-canvas { height: clamp(280px, var(--fit-height, 340px), 470px); border-top: 0; }
+.app-map .mc-camera { padding: 6px 14px; }
+.app-map .mc-find { margin-left: auto; }
+.app-map :is(.mc-toolbar, .mc-navigation, .mc-camera, .mc-recordings, .mc-replay > .row) :is(button, input, select) { min-height: 32px; padding-block: 4px; font-size: .92rem; }
+.app-map .mc-projection { max-width: none; padding: 20px 14px; }
+.app-map .mc-groups { row-gap: 34px; }
+/* The step status and the flight network already show what the execution panel repeats. */
+.app-map .mc-map:has(.mc-replay) .mc-atlas { display: none !important; }
+
+:root[data-fill=true] { max-height: none; }
+:root[data-fill=true] #app { height: 100vh; }
+:root[data-fill=true] :is(#app, .mc-map, .mc-atlas, .mc-projection:has(> .mc-stage), .mc-atlas .mc-stage) { display: flex; flex-direction: column; min-height: 0; }
+:root[data-fill=true] :is(.app-view, .mc-atlas:has(.mc-stage), .mc-projection:has(> .mc-stage), .mc-atlas .mc-stage, .mc-atlas .mc-canvas) { flex: 1 1 0; }
+:root[data-fill=true] :is(.app-view, .mc-map.card, .mc-inspector) { min-height: 0; overflow: auto; }
+:root[data-fill=true] .mc-map > * { flex-shrink: 0; }
+:root[data-fill=true] :is(.app-map, .mc-workbench) { height: 100%; }
+:root[data-fill=true] .mc-workbench { grid-template-rows: minmax(0, 1fr); }
+:root[data-fill=true] .mc-atlas .mc-canvas { height: auto; min-height: 260px; }
+:root[data-fill=true] .mc-detail .mc-canvas { height: max(260px, 100vh - 480px); }
+
+@media (max-width: 1180px) {
+  .app-map .mc-inspector { border-left: 0; border-top: 1px solid var(--border); }
+  :root[data-fill=false] .mc-inspector { position: sticky; bottom: 0; z-index: 2; max-height: 250px; overflow: auto; box-shadow: 0 -8px 24px #0002; }
+  .app-map .mc-workbench:has(.mc-replay) .mc-inspector { display: none; }
+  :root[data-fill=true] .mc-workbench:has(> .mc-inspector:not([hidden])) { grid-template-rows: minmax(0, 1fr) minmax(0, 40%); }
+}
+/* Selecting a node must not move the map. */
+@media (max-width: 760px) {
+  .app-map .mc-atlas:has(.mc-stage) .mc-crumbs { display: none; }
+}
+@media (min-width: 600px) and (max-width: 1180px) {
+  .app-map .mc-inspector .stack { grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); column-gap: 24px; grid-auto-rows: max-content; }
+  .app-map .mc-inspector .stack > :is(h3, .mc-routes, .mc-routes-pager) { grid-column: 2; }
+  .app-map .mc-inspector .stack > :first-child { grid-row: 1 / span 2; }
+  .app-map .mc-inspector .stack > h3 { grid-row: 1; }
+  .app-map .mc-inspector .stack > .mc-routes { grid-row: 2 / span 7; max-height: none; }
+  .app-map .mc-inspector .stack > .mc-routes-pager { grid-row: 9; }
+}
+@media (max-width: 600px) {
+  .app-map .mc-find { flex-basis: 100%; }
+  .app-map .mc-camera { justify-content: start; }
+  .app-map .mc-replay > .row > input { flex-basis: 100%; order: 1; }
+}

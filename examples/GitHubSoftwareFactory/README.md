@@ -113,6 +113,10 @@ python examples/GitHubSoftwareFactory/langgraph/app.py \
   --repo danielgerlag/auto-org-factory-demo --issue 2 --issue 3
 ```
 
+## Run from an AI App (Preview)
+
+Claude, ChatGPT and other MCP apps can run the factory with [`bindings/ai-app.toml`](bindings/ai-app.toml) and [`ai-app/server.py`](ai-app/server.py), which offers `langgraph/tools.py` as a web service. See [Run it from your AI app](https://auto-org.io/github-factory-tutorial#run-it-from-your-ai-app-preview). `tests/desktop/github-factory.test.mjs` tests it.
+
 ## Run the Interactive Visualizer & Management UI (`aorg viz`)
 
 ```bash

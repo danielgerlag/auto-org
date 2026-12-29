@@ -55,7 +55,17 @@ async function authorize(method, path, signal) {
     }
 }
 
-export async function connect(signal, base = '') {
+// A desktop host answers consequential actions with the page where the owner confirms them with a passkey.
+function openConsent(text) {
+    let answer;
+    try { answer = JSON.parse(text); } catch { return; }
+    if (typeof answer?.consentUrl !== 'string') return;
+    globalThis.location.assign(answer.consentUrl);
+    throw new Error(answer.error ?? 'Confirm this on the approval page.');
+}
+
+// `transport` takes fetch's arguments and returns { ok, status, statusText, text() }.
+export async function connect(signal, base = '', transport = (url, options) => fetch(url, options)) {
     if (typeof base !== 'string' || base.includes('?')) throw new TypeError('Invalid API prefix');
     const prefix = base.replace(/\/$/, '');
     if (prefix) checkPath(prefix);
@@ -71,12 +81,13 @@ export async function connect(signal, base = '') {
             /^\/v1\/orgs\/[\w-]+(?:\?|\/(?:deploy|upgrade|pause|resume|memories\/[^/]+\/curate)$)/.test(path))) {
             headers.Authorization = await authorize(method, path, signal);
         }
-        const response = await fetch(url, {
+        const response = await transport(url, {
             method, signal, mode: 'same-origin', redirect: 'error', cache: 'no-store',
             headers, body: method === 'POST' ? JSON.stringify(body) : undefined,
         });
         const text = await response.text();
         signal?.throwIfAborted();
+        if (method !== 'GET') openConsent(text);
         if (!response.ok) {
             let detail = text;
             let diagnostics;
@@ -287,7 +298,7 @@ export async function connect(signal, base = '') {
 
     async function readSandboxFileText(orgId, agent, threadKey, relPath, signal) {
         signal?.throwIfAborted();
-        const response = await fetch(sandboxFileUrl(orgId, agent, threadKey, relPath, false), {
+        const response = await transport(sandboxFileUrl(orgId, agent, threadKey, relPath, false), {
             method: 'GET', signal, mode: 'same-origin', redirect: 'error', cache: 'no-store',
         });
         const text = await response.text();

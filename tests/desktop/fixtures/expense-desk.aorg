@@ -1,0 +1,72 @@
+org ExpenseDesk version "0.1.0"
+
+msg ExpenseClaim(claim_id: Id, amount_usd: Int)
+msg ExpensePaid(claim_id: Id, amount_usd: Int)
+
+role FinanceLead sla 8h timeout expire
+
+approval ApproveExpense(claim_id: Id, amount_usd: Int) {
+  prompt "Approve expense claim over $50"
+}
+
+// Irreversible tool: runs ONLY in the post-commit durable Outbox with deterministic IdempotencyKey
+irreversible tool PayoutApi {
+  transfer(claim_id: Id, amount_usd: Int) -> Str
+}
+
+// The two labels define ApprovalTierResult. The match below must handle both.
+decision ApprovalTier(amount_usd: Int) first {
+  amount_usd <= 50 => Auto
+  else             => NeedsFinanceLead
+}
+
+actor ExpenseGateActor[claim_id: Id] {
+  state {
+    paid = false
+    paid_usd = 0
+    pending_usd = 0
+    approvals: Set<Role> = {}
+  }
+
+  action pay(amount: Int) {
+    paid = true
+    paid_usd = amount
+    call PayoutApi.transfer(claim_id, amount)
+    emit ExpensePaid(claim_id, amount) -> External
+  }
+
+  on ExpenseClaim {amount_usd} from Employee {
+    require !paid && pending_usd == 0 && amount_usd > 0
+    match ApprovalTier(amount_usd) {
+      Auto => do pay(amount_usd)
+      NeedsFinanceLead => {
+        pending_usd = amount_usd
+        assign ApproveExpense(claim_id, pending_usd) -> FinanceLead
+          for PayoutApi.transfer(claim_id, pending_usd)
+      }
+    }
+  }
+
+  on sig: ApproveExpense from FinanceLead {
+    require !paid && pending_usd > 0
+    if sig.approved {
+      approvals += sig.role
+      do pay(pending_usd)
+    }
+    pending_usd = 0
+  }
+}
+
+verify HumanGateProof {
+  bounds { Id: {"C1"} amount_usd: {25, 300} max_mailboxes: 4 max_agent_steps: 0 }
+  input Employee: ExpenseClaim -> ExpenseGateActor
+
+  effect PayoutApi.transfer from ExpenseGateActor {
+    invariant ExactApproval: amount_usd > 50 implies approved_by(FinanceLead)
+  }
+
+  for ExpenseGateActor {
+    invariant Over50RequiresFinanceLead:
+      (paid && paid_usd > 50) implies (FinanceLead in approvals)
+  }
+}

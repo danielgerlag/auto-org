@@ -1,0 +1,168 @@
+{
+  "schemaVersion": 1,
+  "scenarios": [
+    {
+      "name": "The backup steps in, a visit is booked and the job is closed",
+      "path": "happy",
+      "clock": {
+        "4h": "1s",
+        "2d": "1s"
+      },
+      "steps": [
+        {
+          "send": {
+            "sender": "Reporter",
+            "message": "ProblemReported",
+            "target": "RepairDesk",
+            "payload": {
+              "job_id": "J-31",
+              "place": "Kitchen",
+              "problem": "The tap is leaking"
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "Backup",
+            "task": "PlanRepair",
+            "context": {
+              "place": "Kitchen"
+            }
+          }
+        },
+        {
+          "respond": {
+            "role": "Backup",
+            "task": "PlanRepair",
+            "response": {
+              "needs_contractor": true,
+              "contractor": "Harbour Plumbing",
+              "cost": 120
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "BudgetHolder",
+            "task": "ApproveVisit",
+            "context": {
+              "contractor": "Harbour Plumbing",
+              "cost": 120
+            }
+          }
+        },
+        {
+          "respond": {
+            "role": "BudgetHolder",
+            "task": "ApproveVisit",
+            "response": {
+              "approved": true
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "VisitBooked",
+            "fields": {
+              "contractor": "Harbour Plumbing",
+              "cost": 120
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "StillBroken",
+            "fields": {
+              "place": "Kitchen"
+            }
+          }
+        },
+        {
+          "send": {
+            "sender": "Reporter",
+            "message": "ProblemFixed",
+            "target": "RepairDesk",
+            "payload": {
+              "job_id": "J-31"
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "JobClosed",
+            "fields": {
+              "job_id": "J-31",
+              "outcome": "Fixed"
+            }
+          }
+        }
+      ],
+      "irreversibleCalls": [
+        "Contractors.book_visit"
+      ]
+    },
+    {
+      "name": "The cost is refused and nobody is booked",
+      "path": "refusal",
+      "steps": [
+        {
+          "send": {
+            "sender": "Reporter",
+            "message": "ProblemReported",
+            "target": "RepairDesk",
+            "payload": {
+              "job_id": "J-32",
+              "place": "Hallway",
+              "problem": "Scratched paint"
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "Coordinator",
+            "task": "PlanRepair"
+          }
+        },
+        {
+          "respond": {
+            "role": "Coordinator",
+            "task": "PlanRepair",
+            "response": {
+              "needs_contractor": true,
+              "contractor": "Bright Painters",
+              "cost": 900
+            }
+          }
+        },
+        {
+          "expectTask": {
+            "role": "BudgetHolder",
+            "task": "ApproveVisit",
+            "context": {
+              "cost": 900
+            }
+          }
+        },
+        {
+          "respond": {
+            "role": "BudgetHolder",
+            "task": "ApproveVisit",
+            "response": {
+              "approved": false
+            }
+          }
+        },
+        {
+          "expectOutput": {
+            "message": "JobClosed",
+            "fields": {
+              "job_id": "J-32",
+              "outcome": "Visit not approved"
+            }
+          }
+        }
+      ],
+      "irreversibleCalls": []
+    }
+  ]
+}

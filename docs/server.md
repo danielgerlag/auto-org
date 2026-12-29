@@ -20,6 +20,8 @@ It bundles the `.aorg` compiler and verifier, `OrgFabricEngine`, Microsoft Orlea
 | [Multi-Org Control Plane (`--mode api`)](/server/multi-org) | Hosting multiple `.aorg` orgs on one server, org registries (`--registry-dir` / Postgres), `/v1/orgs/*` endpoints, zero-downtime upgrades, and tenant isolation. |
 | [Verified Workflows as MCP Tools (`[mcp_server]`)](/server/mcp) | Exposing verified ingress routes at `POST /mcp` over stateless Streamable HTTP, `autoorg_workflow_status`, and VS Code / Claude Code / AutoOrg client setup. |
 
+To let an AI app such as Claude Desktop build and run organizations on your computer, see [Use aorg from your AI app](/ai-apps) (preview).
+
 ---
 
 ## Install `aorg-server` and run locally with live UI

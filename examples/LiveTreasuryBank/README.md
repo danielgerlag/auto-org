@@ -20,7 +20,7 @@ All three `tool` blocks in `treasury.aorg` bind to `http://127.0.0.1:3000/mcp` i
 | Tool | Effect class | Who can call it | What it does in the web app |
 | :--- | :--- | :--- | :--- |
 | `BankRead` | `readonly` | **Agent & Actor** | `get_account`, `list_transfers` — inspects live balances and history |
-| `BankBoard` | `sandboxed` | **Agent & Actor** | `post_note` (agent) and `set_status` (actor) — updates the live UI board |
+| `BankBoard` | `sandboxed` | **Agent & Actor** | `post_note` (agent), `show_transfer` and `set_status` (actor) — updates the live UI board |
 | `BankSettlement` | `irreversible` | **Actor only** (`policy SettlementFirewall` denies all agents) | `execute_transfer` — debits/credits accounts in the post-commit durable outbox with a deterministic `Idempotency-Key` |
 
 ### 2. Step-by-step lifecycle of a transfer
@@ -59,3 +59,9 @@ Open `http://127.0.0.1:3000` to transact and watch the live activity feed (and o
 1. Click **Preset: $2,500 Auto-Settle** → Submit → watch `TreasuryGateActor` mark `UNDER_REVIEW`, `TreasuryAnalystAgent` read accounts and post a review note, and `TreasuryGateActor` auto-settle via `BankSettlement.execute_transfer`.
 2. Click **Preset: $15,000 Approval Gate** (or submit a smaller transfer with `"urgent"` in the memo) → watch it park at `AWAITING_APPROVAL`, then click **Approve** right in the web UI (or in `aorg-server`'s `/ui` Approval Inbox) to settle.
 3. Click **+ Deposit $10,000 to Operating** to transact directly as a human user alongside the org.
+
+## Drive It from an AI App (Preview)
+
+Claude Desktop and other MCP apps can run the same organization with [`bindings/ai-app.toml`](bindings/ai-app.toml). You ask for transfers in the chat and approve them with your passkey. See [Drive it from your AI app](https://auto-org.io/live-treasury-bank#drive-it-from-your-ai-app-preview).
+
+`tests/desktop/treasury-bank.test.mjs` tests both ways to run it.

@@ -1,0 +1,22 @@
+{
+  "name": "auto-org",
+  "interface": {
+    "displayName": "auto-org"
+  },
+  "plugins": [
+    {
+      "name": "auto-org",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/danielgerlag/auto-org.git",
+        "path": "./portable",
+        "ref": "agent-plugins"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

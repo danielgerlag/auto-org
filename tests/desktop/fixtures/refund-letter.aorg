@@ -1,0 +1,52 @@
+org RefundLetter version "0.1.0"
+
+msg Start(ticket: Id)
+msg LetterWanted(ticket: Id)
+msg Letter(ticket: Id, text: Str)
+
+role Boss sla 8h timeout expire
+
+approval Refund(ticket: Id) {
+  prompt "Approve the refund"
+}
+
+agent Writer {
+  model "careful" turns 2
+  receives LetterWanted
+  emits Letter -> Refunds
+  escalates Boss
+  """
+    Write a short letter.
+  """
+}
+
+actor Refunds[ticket: Id] {
+  state {
+    asked = false
+    times = 0
+    written = false
+  }
+
+  on Start from Customer {
+    require !asked
+    asked = true
+    assign Refund(ticket) -> Boss
+    emit LetterWanted(ticket) -> Writer
+  }
+
+  on sig: Refund from Boss {
+    if sig.approved { times = times + 1 }
+    emit LetterWanted(ticket) -> Writer
+  }
+
+  on Letter from Writer {
+    require asked
+    written = true
+  }
+}
+
+verify Refunding {
+  bounds { Id: {"R1"} max_mailboxes: 4 max_agent_steps: 1 }
+  input Customer: Start -> Refunds
+  for Refunds { invariant AskedFirst: written implies asked }
+}

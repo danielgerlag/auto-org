@@ -55,7 +55,7 @@ policy GitHubSafetyPolicy {
 }
 
 verify GitHubFactoryProofs {
-  bounds { Id: {"I1"} Hash: {"H1", "H2"} rev: {1, 2} run_tests: {"Passed", "Failed"} max_mailboxes: 5 max_agent_steps: 3 }
+  bounds { Id: {"I1"} Hash: {"H1", "H2"} rev: {1, 2} run_tests: {"Passed", "Failed"} max_mailboxes: 5 max_agent_steps: 3 max_world_inputs_per_key: 1 }
   input GitHubWebhook: GitHubIssueEvent -> TriageActor
 
   invariant NeverOpenPrWithoutVerifiedTestsAndReview:
@@ -246,6 +246,32 @@ aorg viz examples/GitHubSoftwareFactory/github-factory.aorg \
 > ```
 
 ---
+
+## Run it from your AI app (preview)
+
+Claude, ChatGPT and other AI apps can run the factory on your computer. You hand over an issue in the chat, watch it move across the map, and find a tested and reviewed pull request on GitHub. This needs `aorg-server` [connected to your AI app](/ai-apps#install).
+
+1. In a clone of this repository, start the factory's tools for a GitHub repository you can write to:
+
+   ```bash
+   python3 examples/GitHubSoftwareFactory/ai-app/server.py --repo <owner>/<repo>
+   ```
+
+   They use the `gh` and `git` you are signed in to. The repository needs the labels `triage:bug`, `triage:feature` and `triage:blocked`, and unit tests that `python3 -m unittest` can run.
+
+   ::: warning
+   The factory runs the tests that its agents write on your computer, as you. Use a repository whose issues only you can create.
+   :::
+
+2. Run `aorg-server open`, choose **AI model, tools and spending limits**, and [sign in with OpenRouter](/ai-apps/connect#connect-an-ai-model). The builders use the model you connect there. `ai-app.toml` names a model from another company for the reviewer, on the same account.
+3. Attach [`github-factory.aorg`](https://github.com/danielgerlag/auto-org/blob/main/examples/GitHubSoftwareFactory/github-factory.aorg) and [`bindings/ai-app.toml`](https://github.com/danielgerlag/auto-org/blob/main/examples/GitHubSoftwareFactory/bindings/ai-app.toml) to a chat, or paste their contents. Then say:
+
+   > "Create an aorg organization called factory from these two files, exactly as they are. Then take it live."
+
+4. Open the link the app gives you, and approve. From then on the factory comments on issues and opens pull requests without asking you again. It never merges one.
+5. Hand it an issue. If your AI app is connected to GitHub, name the issue. If it isn't, paste the title and text:
+
+   > "Send issue 25 in my-name/my-repo to the factory, and show me the map."
 
 ## Step 5: Run in Docker or Kubernetes sandboxes
 

@@ -32,12 +32,12 @@ public sealed class OpenRouterChatDriver : IOrgModelDriver
     private readonly ConcurrentDictionary<string, IChatClient> _chats = new(StringComparer.Ordinal);
     private readonly HttpClient? _injectedJudgeHttp;
 
-    public OpenRouterChatDriver(OrgRuntimeConfig config, HttpClient? judgeHttpClient = null)
+    public OpenRouterChatDriver(OrgRuntimeConfig config, HttpClient? judgeHttpClient = null, HttpClient? httpClient = null)
     {
         _config = config;
         _settings = OpenRouterSettings.FromConfig(config);
         _injectedJudgeHttp = judgeHttpClient;
-        _client = new Lazy<OpenAIClient?>(() => CreateClient(_settings), LazyThreadSafetyMode.ExecutionAndPublication);
+        _client = new Lazy<OpenAIClient?>(() => CreateClient(_settings, httpClient), LazyThreadSafetyMode.ExecutionAndPublication);
         _judge = new Lazy<OpenRouterJudgeDriver>(
             () => new OpenRouterJudgeDriver(_config, _settings, _injectedJudgeHttp),
             LazyThreadSafetyMode.ExecutionAndPublication);
@@ -138,10 +138,11 @@ public sealed class OpenRouterChatDriver : IOrgModelDriver
         return ValueTask.CompletedTask;
     }
 
-    private static OpenAIClient? CreateClient(OpenRouterSettings settings)
+    private static OpenAIClient? CreateClient(OpenRouterSettings settings, HttpClient? httpClient)
     {
         if (string.IsNullOrWhiteSpace(settings.ApiKey)) return null;
         var opts = new OpenAIClientOptions { Endpoint = new Uri(settings.Endpoint) };
+        if (httpClient is not null) opts.Transport = new HttpClientPipelineTransport(httpClient);
         if (!string.IsNullOrWhiteSpace(settings.SiteUrl) || !string.IsNullOrWhiteSpace(settings.AppName))
             opts.AddPolicy(new OpenRouterHeadersPolicy(settings.SiteUrl, settings.AppName), PipelinePosition.PerCall);
         return new OpenAIClient(new ApiKeyCredential(settings.ApiKey), opts);

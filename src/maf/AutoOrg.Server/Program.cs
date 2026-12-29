@@ -30,6 +30,9 @@ if (args.Length > 0 && args[0] is "upgrade" or "update" or "--upgrade")
     return updateRes.ExitCode;
 }
 
+if (await DesktopCommands.TryRunAsync(args) is { } desktopExit)
+    return desktopExit;
+
 var options = AutoOrgServerOptions.ParseArgs(args);
 if (options.Healthcheck)
     return await ServerHealthcheck.RunAsync(options);

@@ -33,7 +33,8 @@ username = "${PG_USER}"
 password = "${PG_PASSWORD}"
 
 # Declarative HTTP tool (also supports backend = "mcp" and backend = "cli")
-# Sends POST JSON with Idempotency-Key and X-AutoOrg-Correlation-Id headers
+# Sends POST JSON { tool, op, correlationId, caller, idempotencyKey, args }
+# with Idempotency-Key and X-AutoOrg-Correlation-Id headers
 [tools.PayoutApi]
 backend = "http"
 url = "https://payments.internal/v1"

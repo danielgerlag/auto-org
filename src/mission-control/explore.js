@@ -14,9 +14,13 @@ function lane(node) {
   return ['actor', 'agent'].includes(node.kind) ? 1 : 2;
 }
 
-export function layout(nodes) {
-  const columns = [0, 1, 2].map(i => nodes.filter(node => lane(node) === i)
+function lanes(nodes) {
+  return [0, 1, 2].map(i => nodes.filter(node => lane(node) === i)
     .sort((a, b) => (a.y ?? 0) - (b.y ?? 0) || a.id.localeCompare(b.id))).filter(column => column.length);
+}
+
+export function layout(nodes) {
+  const columns = lanes(nodes);
   const height = Math.max(320, ...columns.map(column => column.length * 112 + 24));
   const positions = new Map();
   columns.forEach((column, i) => {
@@ -27,6 +31,22 @@ export function layout(nodes) {
     }));
   });
   return { positions, height, width: columns.length * 258 + 16 };
+}
+
+// The same lanes stacked top to bottom, two nodes wide, for narrow embedded views.
+export function stackedLayout(nodes) {
+  const positions = new Map(), column = boxWidth + 40, width = 38 + column + boxWidth + 12;
+  let y = 30;
+  for (const members of lanes(nodes)) {
+    for (let i = 0; i < members.length; i += 2) {
+      const row = members.slice(i, i + 2);
+      row.forEach(({ id }, j) => positions.set(id, {
+        x: row.length === 1 ? 38 + column / 2 : 38 + j * column, y,
+      }));
+      y += boxHeight + 56;
+    }
+  }
+  return { positions, width, height: y - 26 };
 }
 
 function route(a, b, offset) {
@@ -340,7 +360,8 @@ function recordings(ctx, openLocal) {
       ? el('select', '', new Option('Most recent', 'recent'), new Option('Slowest first', 'latency'), new Option('Most failures', 'failures'))
       : null;
     sort?.setAttribute('aria-label', 'Sort recorded flights');
-    tray.replaceChildren(el('div', 'row', search, sort, el('label', '', 'Open local JSONL', file)), error, list);
+    tray.replaceChildren(el('div', 'row', search, sort,
+      ctx.embedded ? null : el('label', '', 'Open local JSONL', file)), error, list);
     search.focus();
     try {
       if (serverCorrelations) {
@@ -456,7 +477,7 @@ function replay(ctx, correlation, flights, stats, showStep, exit, scene) {
   });
   rate.onchange = () => player.setRate(Number(rate.value));
   player.node.append(rate);
-  if (scene) {
+  if (scene && !ctx.embedded) {
     player.node.append(videoExport(ctx.signal, scene, flights.length, () => Number(rate.value), () => {
       const counters = traffic(scene.nodes, []).stats;
       return index => {
@@ -474,8 +495,8 @@ function replay(ctx, correlation, flights, stats, showStep, exit, scene) {
   return { node, pause: player.pause };
 }
 
-function flightLayout(nodes) {
-  const columns = Math.min(3, Math.max(1, nodes.length));
+function flightLayout(nodes, limit = 3) {
+  const columns = Math.min(limit, Math.max(1, nodes.length));
   const positions = new Map();
   // Snake through the rows in first-visit order so existing nodes never shift during playback.
   nodes.forEach(({ id }, i) => {
@@ -485,7 +506,7 @@ function flightLayout(nodes) {
   return { positions, width: columns * 258 + 16, height: 160 };
 }
 
-function flightRoute(a, b, offset) {
+function flightRoute(a, b, offset, gutter = a.x - 30) {
   if (a === b) return route(a, b, offset);
   if (a.y === b.y && Math.abs(a.x - b.x) < 2 * 258) return route(a, b, offset);
   const side = Math.sign(b.x - a.x);
@@ -494,11 +515,12 @@ function flightRoute(a, b, offset) {
   const down = b.y > a.y, y = a.y + (down ? boxHeight : 0), target = b.y + (down ? 0 : boxHeight);
   const gap = (down ? 1 : -1) * (side && Math.abs(a.x - b.x) > 258 ? 42 : 24);
   if (Math.abs(target - y) <= 64) return `M${x} ${y} v${gap} H${end} V${target}`;
-  return `M${x} ${y} v${gap} H${a.x - 30 + offset} V${target - gap} H${end} V${target}`;
+  return `M${x} ${y} v${gap} H${gutter + offset} V${target - gap} H${end} V${target}`;
 }
 
 function diagram(ctx, nodes, connected, visits, select, getOverlay = () => 'traffic') {
-  const { positions, width, height } = visits ? flightLayout(nodes) : layout(nodes);
+  const { positions, width, height } = visits ? flightLayout(nodes, ctx.compact ? 2 : 3)
+    : ctx.compact ? stackedLayout(nodes) : layout(nodes);
   const graph = svg('svg', { viewBox: `0 0 ${width} ${height}`, role: 'group',
     'aria-label': visits ? 'Recorded flight network' : 'Organization topology' });
   const defs = svg('defs', {});
@@ -519,11 +541,13 @@ function diagram(ctx, nodes, connected, visits, select, getOverlay = () => 'traf
   });
   const hint = el('div', 'mc-route-hint');
   hint.hidden = true;
-  const path = visits ? flightRoute : route;
+  // Stacked rows keep their left margin free for routes that skip a row.
+  const path = visits ? flightRoute
+    : ctx.compact ? (a, b, offset, i) => flightRoute(a, b, offset, 9 + i % 5 * 5) : route;
   const inferred = [];
-  const lines = connected.map(({ source, target, label, observed, offset, first, confirmed }) => {
+  const lines = connected.map(({ source, target, label, observed, offset, first, confirmed }, i) => {
     const line = svg('path', {
-      d: path(positions.get(source), positions.get(target), offset),
+      d: path(positions.get(source), positions.get(target), offset, visits ? undefined : i),
       class: observed || visits ? 'mc-edge active' : 'mc-edge',
       'marker-end': `url(#mc-${observed || visits ? 'active' : 'normal'})`,
     });
@@ -688,7 +712,8 @@ function diagram(ctx, nodes, connected, visits, select, getOverlay = () => 'traf
       badges.set(id, { badge, text, status });
     }
   }
-  const { canvas, controls, setHeight, follow } = camera(graph, width, height, () => buttons.get(selected), Boolean(visits));
+  const { canvas, controls, setHeight, follow } = camera(graph, width, height,
+    () => buttons.get(selected), Boolean(visits), ctx.embedded);
   return { buttons, mark, highlight, showRoleTasks, paint, follow,
     scene: visits && { nodes, positions, visits, width, boxWidth, boxHeight, edges: connected, lines },
     stage: el('div', 'mc-stage', canvas, hint, controls),
@@ -981,6 +1006,7 @@ function topology(ctx, data, correlation, composer, exit, initialTelemetry) {
     const dirty = new Set(), packets = new Set();
     const previous = total;
     if (snapshot) {
+      const known = snapshotEvents;
       showRoleTasks(snapshot.pendingRoleTasks);
       ({ stats, routes } = traffic(nodes, snapshot.flights));
       executions = nodeExecutions(snapshot.flights, stats);
@@ -990,6 +1016,11 @@ function topology(ctx, data, correlation, composer, exit, initialTelemetry) {
       total = snapshot.flights.length;
       snapshotEvents = new Set(snapshot.flights.slice(-256).map(identity));
       if (rollup) mergeTelemetry(rollup);
+      // Embedded hosts have no event stream, so successive snapshots supply the moving packets.
+      if (ctx.embedded) for (const flight of snapshot.flights) {
+        const hop = !known.has(identity(flight)) && recordedRoute(flight, recordedNode(stats, flight));
+        if (hop) packets.add(JSON.stringify(hop));
+      }
       for (const id of byId.keys()) dirty.add(id);
     } else {
       routes.clear();

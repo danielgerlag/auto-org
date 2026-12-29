@@ -1,0 +1,150 @@
+org ContentPublishing version "1.0.0"
+
+enum Stage {New, Writing, Reviewing, WithEditor, Closed}
+
+msg BriefSubmitted(piece_id: Id, topic: Str, audience: Str)
+msg WriteRequested(piece_id: Id, topic: Str, audience: Str, feedback: Str)
+msg DraftReady(piece_id: Id, title: Str, text: Str)
+msg ReviewRequested(piece_id: Id, title: Str, text: Str)
+msg ReviewDone(piece_id: Id, needs_changes: Bool, notes: Str, lesson: Str)
+msg Published(piece_id: Id, title: Str)
+msg NotPublished(piece_id: Id, title: Str, reason: Str)
+
+role Editor sla 7d timeout expire
+
+approval ApprovePublication(piece_id: Id, title: Str, text: Str, review_notes: Str, lesson: Str) {
+  prompt "Publish this piece? You can also keep the reviewer's lesson for future drafts."
+  optional keep_lesson: Bool = false
+  optional reason: Str = "The editor said no"
+}
+
+irreversible tool Website {
+  publish(piece_id: Id, title: Str, text: Str) -> Str
+}
+
+// The reviewer can only suggest a lesson. It is used in later drafts once the editor keeps it.
+memory StyleNotes: semantic Internal
+
+group Drafting {
+  StyleNotes: read
+}
+group Reviewing {
+  StyleNotes: read | propose
+}
+group Curating {
+  StyleNotes: curate
+}
+
+agent Writer {
+  model "reasoning-medium" turns 6
+  memory Drafting
+  receives WriteRequested
+  emits DraftReady -> PublishingDesk
+  escalates Editor
+  """
+    Write a clear, accurate piece for the given topic and audience and emit it as DraftReady.
+    Follow the lessons in StyleNotes. If feedback is given, address every point.
+    Never invent facts, quotes or numbers. Mark anything that needs checking.
+  """
+}
+
+agent Reviewer {
+  model "reasoning-medium" turns 6
+  memory Reviewing
+  receives ReviewRequested
+  emits ReviewDone -> PublishingDesk
+  escalates Editor
+  """
+    Review the draft for accuracy, clarity and tone, then emit ReviewDone.
+    Set needs_changes only for problems worth another draft, and say how to fix them in notes.
+    If there is a general lesson for future pieces, propose it to StyleNotes and copy
+    the same words into lesson. Otherwise leave lesson empty.
+  """
+}
+
+actor PublishingDesk[piece_id: Id] {
+  memory Curating
+  state {
+    stage: Stage = New
+    rewritten = false
+    topic = ""
+    audience = ""
+    title = ""
+    text = ""
+    lesson = ""
+  }
+
+  on b: BriefSubmitted from Requester {
+    require stage == New
+    stage = Writing
+    topic = b.topic
+    audience = b.audience
+    emit WriteRequested(piece_id, b.topic, b.audience, "") -> Writer
+  }
+
+  on d: DraftReady from Writer {
+    require stage == Writing
+    stage = Reviewing
+    title = d.title
+    text = d.text
+    emit ReviewRequested(piece_id, d.title, d.text) -> Reviewer
+  }
+
+  on r: ReviewDone from Reviewer {
+    require stage == Reviewing
+    if r.needs_changes && !rewritten {
+      // One rewrite at most, then the editor decides.
+      rewritten = true
+      stage = Writing
+      emit WriteRequested(piece_id, topic, audience, r.notes) -> Writer
+    } else {
+      stage = WithEditor
+      lesson = r.lesson
+      assign ApprovePublication(piece_id, title, text, r.notes, lesson) -> Editor
+        for Website.publish(piece_id, title, text)
+    }
+  }
+
+  on answer: ApprovePublication from Editor {
+    require stage == WithEditor
+    stage = Closed
+    if answer.keep_lesson && lesson != "" {
+      curate StyleNotes(lesson)
+    }
+    if answer.approved {
+      call Website.publish(piece_id, title, text)
+      emit Published(piece_id, title) -> External
+    } else {
+      emit NotPublished(piece_id, title, answer.reason) -> External
+    }
+  }
+
+  on timeout late: ApprovePublication {
+    require stage == WithEditor
+    stage = Closed
+    emit NotPublished(piece_id, title, "The editor did not answer within 7 days") -> External
+  }
+}
+
+policy PeoplePublish {
+  deny agent(*) -> tool(Website)
+}
+
+verify EditorDecides {
+  bounds {
+    Id: {"P1"}
+    max_world_inputs_per_key: 1
+    max_agent_steps: 5
+    max_mailboxes: 6
+  }
+  input Requester: BriefSubmitted -> PublishingDesk
+
+  effect Website.publish from PublishingDesk {
+    invariant EditorApprovesExactText: approved_by(Editor)
+    at_most_once PublishedOnce by piece_id
+  }
+
+  for PublishingDesk {
+    whenever EveryBriefIsAnswered: stage == Writing eventually stage == Closed || escalated
+  }
+}

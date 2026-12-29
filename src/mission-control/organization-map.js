@@ -272,7 +272,7 @@ export function organizationMap(ctx, model, select, correlation) {
     const drill = el('div', 'mc-drilldown');
     const instancesHost = el('div', 'mc-drill-section');
     const executionsHost = el('div', 'mc-drill-section');
-    const navigate = hash => { if (globalThis.location) globalThis.location.hash = hash; };
+    const navigate = ctx.navigate ?? (hash => { if (globalThis.location) globalThis.location.hash = hash; });
     updates.push(() => {
       const sections = [];
       if (node.kind === 'actor' && ctx.api.has('state') && model.instances) {

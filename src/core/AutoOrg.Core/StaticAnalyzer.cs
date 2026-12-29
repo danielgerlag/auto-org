@@ -362,6 +362,17 @@ public static class StaticAnalyzer
             }
         }
 
+        // AORG038: `+=` inserts into a set; on any other field it would silently replace the value
+        foreach (var actor in spec.Actors)
+        {
+            var types = actor.StateFields.ToDictionary(f => f.Name, f => f.TypeName, StringComparer.Ordinal);
+            foreach (var add in actor.Handlers.SelectMany(h => FlattenStmts(h.Body)).OfType<AssignStmt>().Where(a => a.SetAdd))
+                if (types.TryGetValue(add.TargetField, out var type) && !type.StartsWith("Set<", StringComparison.Ordinal))
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG038",
+                        $"Actor '{actor.Name}' uses `+=` on '{add.TargetField}', which is {type}. `+=` only adds to a Set; write `{add.TargetField} = {add.TargetField} + ...`.")
+                        { Location = AorgSourceMap.Get(add) });
+        }
+
         // AORG037: actor invariants over the checker's built-in `escalated` view are not enforced by the live guard
         foreach (var v in spec.Verifications)
             foreach (var inv in v.Invariants)

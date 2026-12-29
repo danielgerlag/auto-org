@@ -1,0 +1,207 @@
+#!/bin/sh
+# Starts the pinned aorg-server as a stdio MCP server, downloading it on first use.
+# Windows clients resolve the same path to aorg-mcp.exe (windows/Program.cs); keep both in step.
+#
+# stdout belongs to the MCP client, so it is parked on fd 3 until the server takes over.
+set -u
+exec 3>&1 1>&2
+
+PATH="${PATH:+$PATH:}/usr/bin:/bin:/usr/sbin:/sbin"
+here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd) || exit 1
+lock=
+
+log() { echo "aorg: $*"; }
+
+release_lock() {
+  [ -z "$lock" ] || rm -rf "$lock"
+  lock=
+}
+
+fail() {
+  release_lock
+  log "$*"
+  exit 1
+}
+
+pin() { sed -n "s/^$1=//p" "$here/server.pin"; }
+
+# True when $1 can stand in for the pinned version $2: SemVer order, and no change to the
+# leftmost non-zero part of major.minor.
+is_compatible() {
+  awk -v have="$1" -v want="$2" '
+    function split_version(text, core, pre,   dash, parts) {
+      sub(/^v/, "", text); sub(/\+.*/, "", text)
+      dash = index(text, "-")
+      parts = dash ? split(substr(text, dash + 1), pre, ".") : 0
+      pre[0] = parts
+      return split(dash ? substr(text, 1, dash - 1) : text, core, ".")
+    }
+    function order(a, b,   a_number, b_number) {
+      a_number = a ~ /^[0-9]+$/; b_number = b ~ /^[0-9]+$/
+      if (a_number && b_number) return a + 0 < b + 0 ? -1 : a + 0 > b + 0
+      if (a_number != b_number) return a_number ? -1 : 1
+      return a "" < b "" ? -1 : a "" > b ""
+    }
+    BEGIN {
+      if (split_version(have, h, hp) != 3 || split_version(want, w, wp) != 3) exit 1
+      if (h[1] + 0 != w[1] + 0 || (w[1] + 0 == 0 && h[2] + 0 != w[2] + 0)) exit 1
+      for (i = 1; i <= 3; i++) if (c = order(h[i], w[i])) exit c < 0
+      if (!hp[0] || !wp[0]) exit hp[0] && !wp[0]
+      for (i = 1; i <= hp[0] && i <= wp[0]; i++) if (c = order(hp[i], wp[i])) exit c < 0
+      exit hp[0] < wp[0]
+    }'
+}
+
+find_installed() {
+  saved_ifs=$IFS
+  IFS=:
+  # Desktop apps often start with a minimal PATH, so also look where installers put the server.
+  # shellcheck disable=SC2086
+  set -f -- $PATH "$HOME/.local/bin" /opt/homebrew/bin /usr/local/bin \
+    /home/linuxbrew/.linuxbrew/bin "$HOME/.dotnet/tools"
+  set +f
+  IFS=$saved_ifs
+  for dir in "$@"; do
+    candidate="$dir/aorg-server"
+    [ -f "$candidate" ] && [ -x "$candidate" ] || continue
+    found=$("$candidate" --version </dev/null 2>/dev/null | awk 'NR == 1 { print $NF }')
+    if is_compatible "$found" "$version"; then
+      server=$candidate
+      return 0
+    fi
+  done
+  return 1
+}
+
+sha256() {
+  if command -v sha256sum >/dev/null; then sha256sum <"$1"
+  elif command -v shasum >/dev/null; then shasum -a 256 <"$1"
+  elif command -v openssl >/dev/null; then openssl dgst -sha256 -r <"$1"
+  fi | cut -c1-64
+}
+
+is_running() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
+
+# Only one launcher downloads; the others wait for it. The lock is an optimisation, not a safety
+# device: every launcher writes its own partial file and publishes with an atomic rename.
+take_lock() {
+  idle=0
+  before=
+  until mkdir "$downloads/$digest.lock" 2>/dev/null; do
+    current="$downloads/$digest.lock"
+    [ -x "$server" ] && return
+    [ -w "$downloads" ] || fail "cannot write to $downloads"
+    owner=$(cat "$current/launcher" 2>/dev/null)
+    transfer=$(cat "$current/transfer" 2>/dev/null)
+    now=$(ls -ln "$downloads")
+    if [ "$now" = "$before" ]; then idle=$((idle + 1)); else idle=0; fi
+    before=$now
+    if [ "$idle" -ge 90 ] ||
+      { [ -n "$owner" ] && ! is_running "$owner" && ! is_running "$transfer"; }; then
+      rm -rf "$current"
+    else
+      sleep 1
+    fi
+  done
+  lock="$downloads/$digest.lock"
+  echo $$ >"$lock/launcher"
+}
+
+# Copies rather than renames: a launcher that was killed may have left a transfer still writing.
+adopt_partial() {
+  for old in "$downloads/$digest".*.part; do
+    [ -f "$old" ] && [ "$old" != "$part" ] || continue
+    if [ "$(wc -c <"$old")" -gt "$(cat "$part" 2>/dev/null | wc -c)" ]; then cp "$old" "$part"; fi
+    rm -f "$old"
+  done
+}
+
+# The transfer outlives a launcher whose client gave up waiting, so the next start finds it done.
+# It must not hold the client's pipes open.
+transfer() {
+  if command -v curl >/dev/null; then
+    curl --fail --location --silent --show-error --connect-timeout 20 \
+      --speed-limit 1024 --speed-time 60 --continue-at - --output "$part" "$url" \
+      </dev/null >/dev/null 2>"$lock/error" 3>&- &
+  elif command -v wget >/dev/null; then
+    wget -nv -c -t 1 -T 60 -O "$part" "$url" </dev/null >/dev/null 2>"$lock/error" 3>&- &
+  else
+    fail "curl or wget is needed to download aorg-server"
+  fi
+  echo $! >"$lock/transfer"
+  wait $!
+}
+
+download() {
+  attempt=1
+  adopt_partial
+  [ -f "$part" ] || log "downloading aorg-server $version from $url (first start only)"
+  [ -f "$part" ] && log "resuming the download of aorg-server $version"
+  while [ ! -f "$part" ] || [ "$(sha256 "$part")" != "$digest" ]; do
+    transfer
+    status=$?
+    if [ "$status" -eq 0 ]; then
+      [ -f "$part" ] || continue
+      actual=$(sha256 "$part")
+      [ "$actual" = "$digest" ] && return
+      rm -f "$part"
+      fail "refusing to run aorg-server: $url has SHA-256 ${actual:-unknown}, but this package" \
+        "requires $digest. The download was deleted. It may have been altered; if this happens" \
+        "again, report it at $(pin support_url)"
+    fi
+    error=$(tail -n 1 "$lock/error")
+    [ "$attempt" -lt 3 ] || fail "could not download aorg-server from $url: $error." \
+      "Restart the client to try again; a partial download is resumed."
+    case "$status $error" in
+      "33 "* | *416*) rm -f "$part" ;; # the server cannot resume from here, so start over
+    esac
+    sleep "$attempt"
+    attempt=$((attempt + 1))
+  done
+}
+
+use_cached() {
+  case "$(uname -s)-$(uname -m)" in
+    Darwin-arm64) rid=osx-arm64 ;;
+    Darwin-x86_64) rid=osx-x64 ;;
+    Linux-aarch64 | Linux-arm64) rid=linux-arm64 ;;
+    Linux-x86_64) rid=linux-x64 ;;
+    *) fail "there is no aorg-server build for $(uname -s) $(uname -m)" ;;
+  esac
+  asset="aorg-server-$rid.tar.gz"
+  digest=$(pin "$asset")
+  [ -n "$digest" ] || fail "this package was built without a digest for $asset, so it cannot" \
+    "download the server. Install aorg-server $version or newer: $(pin install_url)"
+
+  case "$rid" in
+    osx-*) root="$HOME/Library/Application Support/aorg/launcher" ;;
+    *) root="${XDG_DATA_HOME:-$HOME/.local/share}/aorg/launcher" ;;
+  esac
+  folder="$root/$version-$(printf %.16s "$digest")"
+  server="$folder/aorg-server"
+  [ -x "$server" ] && return
+
+  downloads="$root/downloads"
+  part="$downloads/$digest.$$.part"
+  url="${AORG_DOWNLOAD_BASE_URL:-$(pin base_url)}/$asset"
+  mkdir -p "$downloads" "$folder" || fail "cannot create $root"
+  take_lock
+  if [ ! -x "$server" ]; then
+    download
+    staging="$folder/staging.$$"
+    # Naming the one expected member means no other path in the archive is ever written.
+    { mkdir -p "$staging" && tar -xzf "$part" -C "$staging" aorg-server &&
+      [ -f "$staging/aorg-server" ] && [ ! -L "$staging/aorg-server" ] &&
+      chmod 755 "$staging/aorg-server" && mv -f "$staging/aorg-server" "$server"; } ||
+      { rm -rf "$staging"; fail "could not unpack $asset into $folder"; }
+    rm -rf "$staging" "$part"
+    log "aorg-server $version is ready"
+  fi
+  release_lock
+}
+
+[ -n "${HOME:-}" ] || fail "HOME is not set"
+version=$(pin version)
+[ -n "$version" ] || fail "$here/server.pin is missing or damaged; reinstall the package"
+find_installed || use_cached
+exec "$server" "$(pin command)" 1>&3 3>&-

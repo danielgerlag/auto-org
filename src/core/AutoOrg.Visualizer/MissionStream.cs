@@ -14,7 +14,8 @@ public sealed class MissionStream
         ChannelWriter<string?> Writer,
         string? OrgFilter,
         string? CorrelationFilter,
-        bool SummaryMode)
+        bool SummaryMode,
+        Func<string, bool>? MaySee)
     {
         public readonly ConcurrentDictionary<string, byte> DirtyOrgs = new(StringComparer.Ordinal);
     }
@@ -22,7 +23,8 @@ public sealed class MissionStream
     private readonly ConcurrentDictionary<Guid, Subscriber> _subscribers = new();
     private static readonly JsonSerializerOptions JsonOptions = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
-    public MissionStream(WebApplication app, Func<HttpContext, bool>? authorizeRead, TimeSpan heartbeat)
+    /// <param name="maySee">Which organizations the caller of a request may hear about; null for all of them.</param>
+    public MissionStream(WebApplication app, Func<HttpContext, bool>? authorizeRead, TimeSpan heartbeat, Func<HttpContext, Func<string, bool>>? maySee = null)
     {
         var canRead = VisualizerAccess.OrDeny(authorizeRead);
         app.MapGet("/api/stream", async (HttpContext ctx) =>
@@ -42,6 +44,7 @@ public sealed class MissionStream
                 string.IsNullOrWhiteSpace(orgFilter) ? null : orgFilter,
                 string.IsNullOrWhiteSpace(corrFilter) ? null : corrFilter,
                 summaryMode,
+                maySee?.Invoke(ctx),
                 linked.Token);
         });
     }
@@ -77,6 +80,7 @@ public sealed class MissionStream
         var isHighFreq = eventType is "flight" or "packet" or "actor_state" or "node_status";
         foreach (var (_, sub) in _subscribers)
         {
+            if (sub.MaySee?.Invoke(orgId) == false) continue;
             if (sub.OrgFilter is not null && !string.Equals(sub.OrgFilter, orgId, StringComparison.Ordinal))
                 continue;
             if (sub.CorrelationFilter is not null && isHighFreq
@@ -101,6 +105,7 @@ public sealed class MissionStream
         string? orgFilter,
         string? correlationFilter,
         bool summaryMode,
+        Func<string, bool>? maySee,
         CancellationToken ct)
     {
         response.Headers.ContentType = "text/event-stream";
@@ -122,7 +127,7 @@ public sealed class MissionStream
             await response.Body.FlushAsync(ct);
         }
 
-        var sub = new Subscriber(channel.Writer, orgFilter, correlationFilter, summaryMode);
+        var sub = new Subscriber(channel.Writer, orgFilter, correlationFilter, summaryMode, maySee);
         _subscribers[id] = sub;
         try
         {
