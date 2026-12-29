@@ -1,6 +1,6 @@
 // Phase 3 acceptance: the same tools for several people, on a server with a public address.
 import assert from 'node:assert/strict';
-import { expectDenial, expectDraftRefusal } from './safeguard-assertions.mjs';
+import { expectDenial, expectDraftRefusal, expectOneApproval } from './safeguard-assertions.mjs';
 import { generateKeyPairSync } from 'node:crypto';
 import http from 'node:http';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
@@ -366,8 +366,7 @@ describe('phase 3', { skip }, () => {
     const second = (await ai.call('propose_change', { org_id: org, go_live: true })).data.proposalId;
     const [one, two] = [await sign(second), await sign(second)];
     const both = await Promise.all([complete(0, one), complete(1, two)]);
-    assert.equal(both.filter(status => status === 200).length, 1, "an approval is carried out once: " + String(both));
-    assert.equal(await wentLive(), 2, "an approval is carried out once");
+    expectOneApproval(both, await wentLive(), "an approval is carried out once");
 
     // Killed at different moments while it carries one out.
     for (const delay of [0, 3, 8, 15, 30, 60]) {

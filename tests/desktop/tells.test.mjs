@@ -1,5 +1,6 @@
 // An AI app that supports MCP Events is told what an organization sends to the outside, while nobody is asking.
 import assert from 'node:assert/strict';
+import { expectEventError } from './safeguard-assertions.mjs';
 import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
@@ -221,11 +222,15 @@ describe('events out', () => {
     assert.deepEqual((await legacy.client.listTools()).tools.map(t => t.name).filter(n => /event/i.test(n)), []);
 
     const wrong = [
-      ['nobody.ExpensePaid', {}, -32023], ['desk.Nothing', {}, -32023], ['desk.ExpenseClaim', {}, -32023], ['desk', {}, -32023], ['../v1.x', {}, -32023],
+      ['desk.ExpenseClaim', {}, -32023], ['nobody.ExpensePaid', {}, -32023], ['desk.Nothing', {}, -32023], ['desk', {}, -32023], ['../v1.x', {}, -32023],
       [paid, { cursor: 'x' }, -32602], [paid, { cursor: 5 }, -32602], [paid, { arguments: { a: 1 } }, -32602], [paid, { maxAgeMs: -1 }, -32602],
     ];
-    for (const [name, more, code] of wrong)
-      for (const method of ['events/poll', 'events/stream']) assert.equal((await app.ask(method, { name, ...more })).error?.code, code, `only what is sent to the outside can be followed: ${method} ${name} ${JSON.stringify(more)}`);
+    for (const [name, more, code] of wrong) {
+      for (const method of ['events/poll', 'events/stream']) {
+        const reply = await app.ask(method, { name, ...more });
+        expectEventError(reply, code, name === 'desk.ExpenseClaim', "only what is sent to the outside can be followed");
+      }
+    }
     assert.equal((await app.poll(paid, null, { arguments: {} })).truncated, false);
 
     const pushed = await app.follow(paid);

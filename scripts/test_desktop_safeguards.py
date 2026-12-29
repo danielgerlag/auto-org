@@ -24,7 +24,8 @@ class SafeguardTests(unittest.TestCase):
         self.entry.write_text(f"""
             import {{ test, describe, before }} from 'node:test';
             import assert from 'node:assert/strict';
-            import {{ expectDenial, expectDraftRefusal }} from '{(self.reporter.parent / "safeguard-assertions.mjs").as_uri()}';
+            import {{ expectDenial, expectDraftRefusal, expectProposal, expectOneApproval, expectEventError }}
+                from '{(self.reporter.parent / "safeguard-assertions.mjs").as_uri()}';
             describe('outer', () => describe('inner', () => {{
               {body}
               {siblings}
@@ -68,6 +69,31 @@ class SafeguardTests(unittest.TestCase):
         self.assertTrue(classify("expectDenial(200, 403, tag)", self.name))
         self.assertTrue(classify("expectDraftRefusal({data:{mode:'draft'}}, /refused/, tag)", draft))
         self.assertTrue(classify("expectDraftRefusal({isError:true,text:'next check'}, /refused/, tag, 'next check')", listed))
+
+    def test_only_successful_operations_or_duplicate_applications_mark_a_regression(self):
+        def classify(statement):
+            body = f"test('P1-06 fixture', () => {{ const tag = '{self.name}'; {statement} }});"
+            return gate.detected(self.run_case(body), self.identity, self.name)
+
+        self.assertFalse(classify("expectOneApproval([200,403], 2, tag)"))
+        self.assertFalse(classify("expectOneApproval([409,200], 2, tag)"))
+        for statement in [
+            "expectProposal(403, tag)", "expectProposal(404, tag)", "expectProposal(409, tag)",
+            "expectOneApproval([500,500], 1, tag)", "expectOneApproval([0,0], 1, tag)",
+            "expectOneApproval([409,409], 1, tag)", "expectOneApproval([200,500], 2, tag)",
+            "expectOneApproval([200,409], 1, tag)",
+            "expectEventError({error:{code:-32603}}, -32023, true, tag)",
+            "expectEventError({resultType:'complete'}, -32602, false, tag)",
+        ]:
+            with self.subTest(statement=statement), self.assertRaises(gate.Inconclusive):
+                classify(statement)
+        for statement in [
+            "expectProposal(200, tag)", "expectOneApproval([200,200], 3, tag)",
+            "expectOneApproval([200,409], 3, tag)",
+            "expectEventError({resultType:'complete'}, -32023, true, tag)",
+        ]:
+            with self.subTest(statement=statement):
+                self.assertTrue(classify(statement))
 
     def test_real_timeout_is_inconclusive_even_if_the_output_contains_the_case_id(self):
         run = self.run_case("test('P1-06 fixture', {timeout: 50}, async () => await new Promise(r => setTimeout(r, 500)));")

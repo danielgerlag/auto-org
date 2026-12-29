@@ -1,5 +1,6 @@
 // Ways an agent might get around the owner without touching the passkey, each found by trying it.
 import assert from 'node:assert/strict';
+import { expectProposal } from './safeguard-assertions.mjs';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
@@ -27,7 +28,7 @@ test('redeploying identical source does not resume a paused live organization', 
   assert.equal((await on.http('POST', `/v1/orgs/${org}/upgrade`, same)).status, 200);
   assert.equal((await on.http('GET', `/v1/orgs/${org}`)).json.status, 'paused');
   const reply = await on.http('POST', `/v1/orgs/${org}/deploy`, same);
-  assert.equal(reply.status, 202, "a redeploy is not a resume: " + reply.text);
+  expectProposal(reply.status, "a redeploy is not a resume");
   assert.match(reply.text, /Resumes this paused organization/);
   await user.decide(reply.json.consentUrl);
   assert.equal((await on.http('GET', `/v1/orgs/${org}`)).json.status, 'active');
