@@ -725,6 +725,8 @@ public static class ApplianceHostBuilder
                 }
                 catch (OrgSecurityViolationException ex)
                 {
+                    if (ex is ToolBudgetExceededException)
+                        ctx.Response.Headers["X-AutoOrg-Outcome"] = InboxOutcome.BudgetExceeded;
                     return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
                 }
                 // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error.
