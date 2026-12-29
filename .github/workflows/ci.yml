@@ -551,10 +551,10 @@ jobs:
         run: |
           VERSION="$(dotnet msbuild src/core/AutoOrg.Cli/AutoOrg.Cli.csproj -getProperty:Version -nologo | tr -d '\r\n')"
           bash scripts/publish_binaries.sh win-x64 "$VERSION" dist-binaries --smoke-test
-          for name in aorg aorg-server; do unzip -q "dist-binaries/$name-win-x64.zip" -d x64; done
-      - name: Check that this is x64 on Arm
+      - name: Unpack them, and check that this is x64 on Arm
         shell: pwsh
         run: |
+          foreach ($name in 'aorg', 'aorg-server') { Expand-Archive "dist-binaries/$name-win-x64.zip" x64 -Force }
           $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
           if ($arch -ne 'Arm64') { throw "this computer is $arch" }
           foreach ($exe in Get-ChildItem x64/*.exe) {
