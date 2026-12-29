@@ -55,8 +55,8 @@ describe('phase 3: shared', { skip }, () => {
     await until('the work to go on', async () => models.calls.length > asked && JSON.stringify(await refunds('letters', 'R1')).includes('"written":true'), 90_000);
     await sleep(3000);
     const waiting = (await as('ben', 'GET', '/v1/orgs/letters/role-tasks/pending')).json.pending.map(p => p.taskId);
-    assert.ok(waiting.every(id => id === decision), 'the same decision has one name on every replica');
-    assert.deepEqual((await as('ben', 'GET', '/owner/api/items')).json.tasks, [], 'nobody is asked again');
+    assert.ok(waiting.every(id => id === decision), "a decision has one name on every replica");
+    assert.deepEqual((await as('ben', 'GET', '/owner/api/items')).json.tasks, [], "a decision has one name on every replica");
     await as('ben', 'POST', `/v1/orgs/letters/role-tasks/${decision}/respond`, { response: { approved: true } });
     await clients.ben.call('simulate_decision', { org_id: 'letters', response: { approved: true } }, { fails: null });
     assert.match(JSON.stringify(await refunds('letters', 'R1')), /"times":1\b/);
@@ -80,7 +80,7 @@ describe('phase 3: shared', { skip }, () => {
     for (const path of ['/json', '/sse']) {
       sent = 0;
       await clients.ben.call('connect_tool', { name: `Big${path.slice(1)}`, url: origin + path }, { fails: true });
-      assert.ok(sent < 60, `${path}: ${sent} MB were read`);
+      assert.ok(sent < 60, `replies are limited: ${path}: ${sent} MB were read`);
     }
   });
 
@@ -92,7 +92,7 @@ describe('phase 3: shared', { skip }, () => {
     for (let i = 0; i < 15; i++) void start(`letters${i % 5}`, `R${i}`).catch(() => {});
     await until('his calls', () => models.running >= 3);
     await sleep(2000);
-    assert.ok(models.running <= 3, `${models.running} of his calls run at once`);
+    assert.ok(models.running <= 3, `each person has a share: ${models.running} of his calls run at once`);
     const work = await timed(() => clients.ana.call('send_work', { ...claim('C1'), wait_sec: 20 }));
     assert.equal(work.result.data.status, 'completed');
     assert.ok(work.ms < 5000, `her work took ${work.ms} ms`);
@@ -139,7 +139,15 @@ describe('phase 3: shared', { skip }, () => {
     await on.kill(0);
     on.pinned = 1;
     // The claim of the replica that died lasts 30 seconds.
-    await until('her work to go on', () => counts().every((n, i) => n > before[i]), 75_000);
+    const resumed = () => counts().every((n, i) => n > before[i]);
+    const started = Date.now(), held = models.calls.length;
+    await until('her work to go on', () => resumed() || Date.now() - started >= 75_000, 75_000);
+    if (!resumed()) {
+      // Distinguish serialized recovery from a replica that made no progress at all.
+      assert.ok(models.calls.length > held, 'recovery started on the surviving replica');
+      assert.equal((await as('ana', 'GET', '/owner/api/items')).status, 200);
+    }
+    assert.ok(resumed(), "organizations recover independently");
   });
 
   test('a model connected on one replica is used by all of them at once', async () => {

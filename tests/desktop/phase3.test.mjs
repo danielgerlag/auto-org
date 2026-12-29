@@ -113,7 +113,7 @@ describe('phase 3', { skip }, () => {
       for (const [who, options] of [['session', { cookie: session, origin: on.origin }], ['token', { token: on.provider.issue('ben') }], ['nobody', {}]]) {
         const ask = ids => on.http(method, fill(ids), body(ids), options);
         const [mine, never] = [await answer(real, ask), await answer(fake, ask)];
-        assert.equal(mine, never, `${who} ${method} ${path}`);
+        assert.equal(mine, never, `ids lead only into the caller's own part: ${who} ${method} ${path}`);
         if (path.includes('{orgId}')) {
           // The id it has inside the server, against one of the same shape.
           const guess = { ...fake, org: `${'a'.repeat(20)}-desk-9q4` };
@@ -169,7 +169,7 @@ describe('phase 3', { skip }, () => {
     await ai.call('send_work', claim('ANA-1', 20));
     await until('Ana’s own news', () => hers.text.includes('ANA-1'));
     await sleep(300);
-    assert.doesNotMatch(his.text + hisForOne.text, /ANA-1|flight/);
+    assert.doesNotMatch(his.text + hisForOne.text, /ANA-1|flight/, "streams are cut to the caller's part");
     await ben.call('send_work', claim('BEN-1', 20));
     await until('Ben’s own news', () => his.text.includes('BEN-1') && hisForOne.text.includes('BEN-1'));
     assert.doesNotMatch(hers.text, /BEN-1/);
@@ -195,7 +195,8 @@ describe('phase 3', { skip }, () => {
     };
     for (const [what, token] of Object.entries(bad)) {
       const reply = await rpc(token);
-      assert.equal(reply.status, 401, what);
+      assert.equal(reply.status, 401, what === 'for another service' ? "a token has to be made out to this server"
+        : ['not signed', 'not signed, other spelling', 'signed by a stranger'].includes(what) ? "a token has to be signed" : what);
       assert.match(reply.headers.get('www-authenticate'), /^Bearer resource_metadata="http:\/\/localhost:\d+\/\.well-known\/oauth-protected-resource\/mcp"/, what);
     }
     assert.equal((await rpc(null)).status, 401);
@@ -209,7 +210,7 @@ describe('phase 3', { skip }, () => {
     await serve({ provider, env: { AORG_OIDC_INTROSPECTION_URL: `${provider.origin}/introspect` } });
     const [kept, withdrawn, early] = [provider.issue('ana'), provider.issue('ana'), provider.issue('ana')];
     provider.revoked.add(early);
-    assert.equal((await rpc(early)).status, 401);
+    assert.equal((await rpc(early)).status, 401, "a withdrawn token stops working");
     for (const token of [kept, withdrawn, kept, withdrawn]) assert.equal((await rpc(token)).status, 200);
     assert.equal(provider.introspections, 3, 'remembered for a moment');
     provider.revoked.add(withdrawn);
@@ -231,7 +232,7 @@ describe('phase 3', { skip }, () => {
       ['POST', '/owner/api/challenge', { proposalId: proposal.data.proposalId }], ['POST', '/owner/api/complete', {}], ['POST', '/owner/api/decline', { proposalId: proposal.data.proposalId }], ['POST', '/owner/api/ticket', {}],
       ['PUT', '/desktop/secrets/x', { value: 'long-enough' }], ['POST', '/v1/orgs/expenses/mode', { mode: 'live' }], ['GET', '/v1/orgs']]) {
       const reply = await on.http(method, path, body, { token, origin: on.origin });
-      assert.equal(reply.status, 403, `${method} ${path}`);
+      assert.equal(reply.status, 403, `a token doesn't open the owner's pages: ${method} ${path}`);
       assert.equal(reply.headers.get('set-cookie'), null);
     }
     for (const path of ['/owner/open?ticket=1.2&next=/owner/approvals', '/owner/open']) assert.notEqual((await on.http('GET', path, undefined, { token })).status, 200);
@@ -256,7 +257,7 @@ describe('phase 3', { skip }, () => {
     for (const origin of ['https://evil.example', 'null', `${on.origin}.evil.example`, undefined])
       for (const [method, path, body] of [['POST', '/owner/api/decline', { proposalId }], ['POST', '/owner/api/challenge', { proposalId }], ['PUT', '/desktop/secrets/x', { value: 'long-enough' }], ['POST', '/owner/logout', {}], ['DELETE', '/desktop/model']]) {
         const reply = await ana.http(method, path, body, { origin });
-        assert.deepEqual([reply.status, reply.json.code], [403, 'wrong_origin'], `${origin} ${path}`);
+        assert.deepEqual([reply.status, reply.json.code], [403, 'wrong_origin'], `other sites can't use a person's cookie: ${origin} ${path}`);
       }
     assert.equal((await ana.http('GET', `/owner/api/proposals/${proposalId}`)).json.status, 'pending');
     assert.equal((await ana.http('POST', '/owner/api/decline', { proposalId })).status, 200);
@@ -362,8 +363,8 @@ describe('phase 3', { skip }, () => {
     const second = (await ai.call('propose_change', { org_id: org, go_live: true })).data.proposalId;
     const [one, two] = [await sign(second), await sign(second)];
     const both = await Promise.all([complete(0, one), complete(1, two)]);
-    assert.equal(both.filter(status => status === 200).length, 1, String(both));
-    assert.equal(await wentLive(), 2);
+    assert.equal(both.filter(status => status === 200).length, 1, "an approval is carried out once: " + String(both));
+    assert.equal(await wentLive(), 2, "an approval is carried out once");
 
     // Killed at different moments while it carries one out.
     for (const delay of [0, 3, 8, 15, 30, 60]) {
@@ -410,7 +411,11 @@ describe('phase 3', { skip }, () => {
     await ana.page.getByText('Take ExpenseDesk live').first().waitFor();
     assert.deepEqual(ana.problems, []);
 
-    await assert.rejects(db.query("DELETE FROM autoorg_host_log WHERE log = 'audit'"), /only be added to/);
+    const deleted = await db.query("DELETE FROM autoorg_host_log WHERE log = 'audit'").then(() => true, error => {
+      assert.match(error.message, /only be added to/);
+      return false;
+    });
+    assert.equal(deleted, false, "the audit log only grows");
     await assert.rejects(db.query("UPDATE autoorg_host_log SET line = '' WHERE log = 'audit'"), /only be added to/);
     await assert.rejects(db.query('TRUNCATE autoorg_host_log'), /only be added to/);
     assert.deepEqual((await on.http('GET', '/owner/api/history', undefined, { cookie: await signIn(on, 'ben') })).json.entries.map(e => e.name), ['Ben Example']);
@@ -429,7 +434,7 @@ describe('phase 3', { skip }, () => {
     }
     // Somebody who is merely still signed in can't set up the first one either.
     for (const [fresh, status] of [[false, 403], [true, 200]])
-      assert.equal((await on.http('POST', '/owner/api/setup/options', {}, { cookie: await signIn(on, 'ben', '/owner/setup', { fresh }), origin: on.origin })).status, status);
+      assert.equal((await on.http('POST', '/owner/api/setup/options', {}, { cookie: await signIn(on, 'ben', '/owner/setup', { fresh }), origin: on.origin })).status, status, "the first passkey takes a fresh sign-in");
     // Enrolling without that permission: the page asks for a passkey as if there were none.
     await phone.page.evaluate(async () => {
       const post = (path, body) => fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -476,8 +481,11 @@ describe('phase 3', { skip }, () => {
     await serve({ env: { OPENROUTER_API_KEY: 'operator-key-1234567890', OPENROUTER_BASE_URL: `${models.origin}/api/v1`, AORG_PRIVATE_FOR_TEST: 'do-not-leak' }, outbound: [bank.url, models.origin] });
     const ai = await agent();
     const refused = async (text, why) => {
-      const made = await ai.call('create_org', { org_id: 'bad', source, bindings: text }, { fails: true });
-      assert.match(made.text, why, text);
+      const made = await ai.call('create_org', { org_id: 'bad', source, bindings: text }, { fails: null });
+      const reason = /127\.0\.0\.1|10\.0\.0\.8|169\.254\.169\.254|::1/.test(text) ? "organizations reach only the public internet"
+        : /backend = "(cli|wasm)"/.test(text) ? "only listed bindings are allowed" : text;
+      assert.ok(made.isError, reason);
+      assert.match(made.text, why, reason);
       await ai.call('create_org', { org_id: 'plain', source }, { fails: null });
       assert.match((await ai.call('propose_change', { org_id: 'plain', bindings: text }, { fails: true })).text, why, text);
     };
@@ -525,7 +533,7 @@ describe('phase 3', { skip }, () => {
       for (const spelling of new Set(spellings)) for (const [who, caller] of [['nobody', {}], ['Ben’s app', { token: on.provider.issue('ben') }]]) {
         if (who !== 'nobody' && /^\/mcp\/?$/i.test(new URL(decodeURIComponent(spelling), 'http://server').pathname)) continue; // where his token works for him
         const { status, text } = await rawRequest(method, spelling, method === 'GET' || method === 'DELETE' ? undefined : {}, caller);
-        assert.ok([400, 401, 403, ...(access === 'refused' ? [405] : [])].includes(status), `${who} ${method} ${spelling} (${access}): ${status}`);
+        assert.ok([400, 401, 403, ...(access === 'refused' ? [405] : [])].includes(status), `no spelling of an address opens it: ${who} ${method} ${spelling} (${access}): ${status}`);
         assert.doesNotMatch(text, /ExpenseDesk|ExpenseGate|C1/, `${who} ${method} ${spelling}`);
         asked++;
       }
@@ -584,7 +592,7 @@ describe('phase 3', { skip }, () => {
       let answer;
       const change = ana.http('PUT', '/desktop/secrets/bank_key', { value: 'slipped-in-between' }).then(reply => answer = reply);
       await sleep(1500);
-      assert.equal(answer, undefined, 'it waits for the approval');
+      assert.equal(answer, undefined, "an approval holds the connections on every replica");
       await slow.query('COMMIT');
       await change;
       assert.match(answer.json.error, /went live and uses this/);
@@ -619,13 +627,13 @@ describe('phase 3', { skip }, () => {
     const later = await agent();
     await later.call('send_work', claim('C2', 20));
     assert.equal(bank.requests.at(-1).headers['x-key'], typed);
-    assert.equal(bank.requests.length, 2);
+    assert.equal(bank.requests.length, 2, "a stored secret is tied to its owner");
 
     await db.query("UPDATE autoorg_host_documents a SET json = b.json, version = nextval('autoorg_host_version') FROM autoorg_host_documents b WHERE a.owner = $1 AND b.owner = $2 AND a.name = 'secret-values/bank_key' AND b.name = a.name", [values[0].owner, values[1].owner]);
     await on.restart();
     const swapped = await agent();
     await swapped.call('send_work', { ...claim('C3', 20), wait_sec: 2 }, { fails: null });
-    assert.equal(bank.requests.length, 2, 'a value moved between people is not used');
+    assert.equal(bank.requests.length, 2, "a stored secret is tied to its owner");
   });
 
   test('one person’s secrets, spending and words never reach another’s pages', async () => {
@@ -639,7 +647,7 @@ describe('phase 3', { skip }, () => {
     await ai.call('create_org', { org_id: org, source });
     await ai.call('send_work', claim('C1'));
     const shown = (await ai.call('show_org', { org_id: org })).text + JSON.stringify((await as(ana, 'GET', `/v1/orgs/${org}/role-tasks/pending`)).json) + (await as(ana, 'GET', '/owner/api/items')).text;
-    assert.doesNotMatch(shown, /\[secret\]|\*{8}/);
+    assert.doesNotMatch(shown, /\[secret\]|\*{8}/, "one person's secrets don't mask another's pages");
     assert.match(shown, /ExpenseDesk[^]*FinanceLead/);
     await his.call('create_org', { org_id: 'his', source });
     assert.match((await his.call('list_orgs')).text, /\*{11}/, 'his own secrets are hidden from his own AI app');

@@ -47,7 +47,7 @@ describe('events out, on a server', { skip }, () => {
     await send('ana-1');
     await until('it', () => mine.events.length === 1);
     const moved = await ben.poll(paid, mine.cursor);
-    assert.deepEqual([ids(moved.events), moved.truncated], [['ben-0'], true]);
+    assert.deepEqual([ids(moved.events), moved.truncated], [['ben-0'], true], "a place belongs to one run of an organization");
     await other('ben-1');
     await sleep(2_500);
     assert.deepEqual([ids(mine.events), theirs.events], [['ana-1'], []]);
@@ -67,7 +67,10 @@ describe('events out, on a server', { skip }, () => {
     on.pinned = 1;
     await send('a');
     await until('it, from the other replica', () => first.events.length === 1);
-    await until('the end', () => first.ended, 20_000);
+    await until('the end', () => {
+      assert.ok(first.of('heartbeat').length < 16, "a stream on a server ends in time");
+      return first.ended;
+    }, 20_000);
     assert.equal(first.ended.resultType, 'complete');
     assert.equal(first.of('terminated').length, 0, 'the app may come back');
     await send('b');
@@ -84,7 +87,9 @@ describe('events out, on a server', { skip }, () => {
     await desk('ben');
     const [ana, open] = [app('ana'), []];
     for (let i = 0; i < 32; i++) open.push(await ana.follow(paid));
-    assert.equal((await ana.ask('events/stream', { name: paid })).error.code, -32025);
+    const extra = await ana.follow(paid);
+    assert.equal(extra.of('active').length, 0, "a person's open streams are limited");
+    assert.equal(extra.ended.error.code, -32025);
     assert.equal((await app('ben').follow(paid)).ended, null, 'which is no concern of anybody else');
     open[0].stop();
     await until('room', async () => (await ana.follow(paid)).ended === null);

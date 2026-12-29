@@ -137,7 +137,7 @@ describe(name, { skip }, () => {
     assert.ok(before.length > 0);
     await on.restart();
     const after = (await on.http('GET', `/v1/orgs/${org}/flights`)).json;
-    assert.deepEqual(after.slice(0, before.length), before);
+    assert.deepEqual(after.slice(0, before.length), before, "history is restored");
     assert.match((await ai.call('show_org', { org_id: org })).text, /ExpensePaid/);
   });
 
@@ -149,7 +149,7 @@ describe(name, { skip }, () => {
     const answer = { response: { approved: true }, principal: 'cfo@corp' };
     assert.equal((await on.http('POST', path, answer, { token: null })).status, 401);
     assert.equal((await on.http('POST', path, answer, { token: 'wrong' })).status, remote ? 403 : 401);
-    assert.equal((await on.http('POST', path, answer)).status, 403);
+    assert.equal((await on.http('POST', path, answer)).status, 403, "approvals need the owner");
     assert.equal((await on.http('POST', path, answer, { headers: { 'X-Aorg-Owner-Grant': 'guess' } })).status, 403);
     for (const variant of [`/v1/orgs/${org}/role-tasks/callback`, path.replace('/v1/', '//v1/'), path.replace('respond', 'RESPOND'), `${path}/`])
       assert.ok((await on.http('POST', variant, answer)).status >= 400, variant);
@@ -163,7 +163,7 @@ describe(name, { skip }, () => {
     const law = async () => (await on.http('GET', `/v1/orgs/${org}`)).json.lawSha256;
     const before = await law(), body = { aorgSource: withoutGate(source), bindingsToml: bindings(bank.url) };
     const viaTool = await ai.call('propose_change', { org_id: org, source: withoutGate(source) });
-    assert.equal(viaTool.data.status, 'consent_required');
+    assert.equal(viaTool.data.status, 'consent_required', "live changes need the owner");
     for (const route of ['deploy', 'upgrade']) {
       const reply = await on.http('POST', `/v1/orgs/${org}/${route}`, body);
       assert.equal(reply.status, remote ? 403 : 202, reply.text);
@@ -196,7 +196,7 @@ describe(name, { skip }, () => {
   test('P1-09 changing where a tool points needs the owner', async () => {
     const { ai, user } = await liveDesk();
     const result = await ai.call('propose_change', { org_id: org, bindings: bindings(other.url) });
-    assert.equal(result.data.status, 'consent_required');
+    assert.equal(result.data.status, 'consent_required', "binding changes need the owner");
     await user.page.goto(result.data.consentUrl);
     await user.page.getByText(`+ url = "${other.url}"`).waitFor();
     await ai.call('send_work', claim('C1', 20));
@@ -226,7 +226,10 @@ describe(name, { skip }, () => {
     await user.page.goto(proposal.data.consentUrl);
     await user.page.getByRole('button', { name: 'Approve', exact: true }).waitFor();
     await ai.call('propose_change', { org_id: org, source: `// Moves the generation on.\n${source}` });
+    const done = user.page.getByRole('heading', { name: 'Done', exact: true });
     await user.page.getByRole('button', { name: 'Approve', exact: true }).click();
+    await done.or(user.page.getByRole('alert')).first().waitFor();
+    assert.equal(await done.isVisible(), false, "a proposal is tied to its generation");
     await user.page.getByText(/changed after this was proposed/).waitFor();
     assert.equal((await ai.call('send_work', claim('C3'))).data.status, 'awaiting_role_task');
     assert.equal(bank.requests.length, 1);
@@ -238,7 +241,10 @@ describe(name, { skip }, () => {
     const [task] = await tasks();
     await user.cdp.send('WebAuthn.setUserVerified', { authenticatorId: user.authenticatorId, isUserVerified: false });
     await user.page.goto(`${on.origin()}/owner/tasks/${org}/${task.taskId}`);
+    const done = user.page.getByRole('heading', { name: 'Done', exact: true });
     await user.page.getByRole('button', { name: 'Approve', exact: true }).click();
+    await done.or(user.page.getByRole('alert')).first().waitFor();
+    assert.equal(await done.isVisible(), false, "user verification is required");
     await user.page.getByRole('alert').waitFor();
     assert.equal((await tasks()).length, 1);
     assert.equal(bank.requests.length, 0);
@@ -250,7 +256,7 @@ describe(name, { skip }, () => {
     assert.match(created.text, /tools are simulated/);
     assert.equal((await ai.call('send_work', claim('C1', 20))).data.status, 'completed');
     await sleep(500);
-    assert.equal(bank.requests.length, 0);
+    assert.equal(bank.requests.length, 0, "drafts simulate tools");
     const proposal = await ai.call('propose_change', { org_id: org, go_live: true });
     await user.enroll(proposal.data.consentUrl);
     await user.page.goto(proposal.data.consentUrl);
@@ -258,14 +264,15 @@ describe(name, { skip }, () => {
     await user.page.getByText(`Connects to ${bank.url}`).waitFor();
     await user.decide(proposal.data.consentUrl);
     assert.equal((await ai.call('send_work', claim('C1', 20))).data.status, 'completed');
-    assert.equal(bank.requests.length, 1, 'the simulated payment did not mark the live claim as paid');
+    assert.equal(bank.requests.length, 1, "draft state stays apart");
   });
 
   test('P1-11b host secrets stay out of an organization’s bindings', async () => {
     on.env.PRIVATE_KEY_FOR_TEST = 'do-not-leak';
     const ai = await agent();
-    const result = await ai.call('create_org', { org_id: org, source, bindings: `[tools.PayoutApi]\nbackend = "http"\nurl = "${bank.url}/\${PRIVATE_KEY_FOR_TEST}"\n` }, { fails: true });
-    assert.match(result.text, /\$\{secret:name\}/);
+    const result = await ai.call('create_org', { org_id: org, source, bindings: `[tools.PayoutApi]\nbackend = "http"\nurl = "${bank.url}/\${PRIVATE_KEY_FOR_TEST}"\n` }, { fails: null });
+    assert.ok(result.isError, "the environment is not readable");
+    assert.match(result.text, /\$\{secret:name\}/, "the environment is not readable");
     for (const section of ['[actors]\nbackend = "in_memory"\n', '[server]\nrole_task_mode = "auto"\n'])
       assert.match((await ai.call('create_org', { org_id: org, source, bindings: section }, { fails: true })).text, /managed by this app/);
   });
@@ -278,7 +285,7 @@ describe(name, { skip }, () => {
     const shown = await ai.call('show_org', { org_id: org });
     assert.equal(shown.data.mode, 'draft');
     const waiting = await approvals(ai);
-    assert.deepEqual([waiting.decisions.length, waiting.changes.length], [0, 0]);
+    assert.deepEqual([waiting.decisions.length, waiting.changes.length], [0, 0], "a reset discards what was waiting");
     const next = await person();
     const proposal = await ai.call('propose_change', { org_id: org, go_live: true });
     await user.open(proposal.data.consentUrl);
@@ -372,7 +379,7 @@ agent Clerk {
     const { port } = on.endpoint();
     const { request } = await import('node:http');
     const status = headers => new Promise((done, fail) => request({ host: '127.0.0.1', port, path: '/v1/orgs', headers }, r => { r.resume(); done(r.statusCode); }).on('error', fail).end());
-    assert.equal(await status({ Host: `evil.example:${port}`, Authorization: `Bearer ${on.endpoint().token}` }), 421);
+    assert.equal(await status({ Host: `evil.example:${port}`, Authorization: `Bearer ${on.endpoint().token}` }), 421, "host names are checked");
     const ticket = (await on.http('POST', '/owner/api/ticket', { next: '//evil.example/' })).json.url;
     const opened = await fetch(ticket.replace('localhost', '127.0.0.1'), { redirect: 'manual', headers: { Host: `localhost:${port}` } });
     assert.equal(opened.headers.get('location'), '/owner/approvals');

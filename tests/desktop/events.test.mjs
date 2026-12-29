@@ -223,13 +223,16 @@ describe('events in', () => {
     log.onRequest = body => { if (body.op === 'note') service.add(`answer-to-${body.args.item_id}`); };
     await listen({ max_per_hour: 5 });
     service.add('start');
-    await until('it to stop', async () => (await events())[0].state === 'limit');
+    await until('it to stop', async () => {
+      assert.ok(noted().length <= 5, "too many messages stop it");
+      return (await events())[0].state === 'limit';
+    });
     assert.equal(noted().length, 5);
     await until('the notification', () => on.notified().filter(n => JSON.stringify(n).includes('Stopped listening')).length === 1);
     assert.match((await ai.call('show_org', { org_id: org })).text, /stopped itself after 5 messages in an hour; the user starts it again/);
 
     const refused = await on.http('POST', `/desktop/orgs/${org}/events/new_item/resume`, {});
-    assert.deepEqual([refused.status, refused.json.code], [403, 'owner_required']);
+    assert.deepEqual([refused.status, refused.json.code], [403, 'owner_required'], "starting again after that needs the owner");
     log.onRequest = undefined;
     await openConnections();
     await user.page.getByText('Check that it isn’t answering itself').waitFor();
@@ -255,7 +258,7 @@ describe('events in', () => {
     await connectService();
     await ai.call('create_org', { org_id: org, source, bindings: listening() });
     await sleep(every * 4);
-    assert.equal(service.reads.length, 0);
+    assert.equal(service.reads.length, 0, "drafts don't listen");
     assert.match((await ai.call('show_org', { org_id: org })).text, /starts when it goes live/);
 
     const proposal = await ai.call('propose_change', { org_id: org, go_live: true });
@@ -427,7 +430,7 @@ describe('events in', () => {
     write();
     await until('the item', () => noted().length === 1);
     // What an organization uses can't be changed under it, also when it is named by a secret.
-    assert.equal((await on.http('DELETE', '/desktop/tools/Program')).status, 409);
+    assert.equal((await on.http('DELETE', '/desktop/tools/Program')).status, 409, "a program with a secret is the one that was connected");
   });
 
   test('E1-29 a secret that a service uses as a name isn’t kept with the shape of its answers', async () => {
@@ -439,7 +442,7 @@ describe('events in', () => {
     await approve((await ai.call('connect_tool', asked)).data.consentUrl);
     const { text } = await ai.call('connect_tool', asked);
     assert.match(text, new RegExp(service.names.list));
-    assert.deepEqual([filesWith(on, secret), text.includes(secret)], [[], false]);
+    assert.deepEqual([filesWith(on, secret), text.includes(secret)], [[], false], "a shape has no secrets");
   });
 
   test('E1-20 a server with nothing but a resource', async () => {
@@ -455,7 +458,7 @@ describe('events in', () => {
   test('E1-21 a tool without a label is allowed, and nothing reads it before the owner agrees', async () => {
     service.hint = undefined;
     const asked = await connectService({ listen_to: service.names.tool });
-    assert.match(asked.text, /needs the user's approval/);
+    assert.match(asked.text, /needs the user's approval/, "an unlabelled tool isn't read before the owner agrees");
     const again = await connectService({ listen_to: service.names.tool });
     assert.equal(again.data.status, 'consent_required');
     assert.equal(service.reads.length, 0);
@@ -475,7 +478,7 @@ describe('events in', () => {
     service.items.push({ ...service.item('private-id', 'private title'), count: 7, tags: ['private tag'], people: { 'ana@example.com': 'private person' } });
     const shown = await connectService({ listen_to: service.names.tool });
     const { shape } = shown.data.listen;
-    assert.deepEqual(shape[service.names.list][0], { [service.names.id]: 'text', [service.names.title]: 'text', count: 'number', tags: ['text'], people: { '*': 'text' } });
+    assert.deepEqual(shape[service.names.list][0], { [service.names.id]: 'text', [service.names.title]: 'text', count: 'number', tags: ['text'], people: { '*': 'text' } }, "a shape has no values");
     assert.doesNotMatch(JSON.stringify(shown), /private|ana@example/);
     assert.match(shown.text, new RegExp(`url = "${service.url}"\\r?\\ntool = "${service.names.tool}"`));
   });
@@ -498,7 +501,10 @@ describe('events in', () => {
     await act('pause');
     await act('resume');
     service.add('d', 'e', 'f');
-    await until('it to stop', async () => (await events())[0].state === 'limit');
+    await until('it to stop', async () => {
+      assert.ok(noted().length <= 5, "resuming doesn't start the count again");
+      return (await events())[0].state === 'limit';
+    });
     await until('the last ones', () => noted().length === 5);
     await sleep(500);
     assert.equal(noted().length, 5);
@@ -513,7 +519,7 @@ describe('events in', () => {
     const request = { name: 'Program', command: process.execPath, args, listen_to: service.names.tool, listen_with: { amount: 500 } };
     const asked = await ai.call('connect_tool', request);
     const point = asked.data.points.find(p => p.text.includes(`Then reads ${service.names.tool} once`));
-    assert.deepEqual([point?.level, point?.detail], ['danger', '{"amount":500}']);
+    assert.deepEqual([point?.level, point?.detail], ['danger', '{"amount":500}'], "the first approval says what is read");
     await approve(asked.data.consentUrl);
     assert.match((await ai.call('connect_tool', request)).text, new RegExp(`Result of ${service.names.tool}: \\{`), 'once is enough');
   });
@@ -528,7 +534,7 @@ describe('events in', () => {
     service.items.push(service.item('echo', `You sent ${secret}.`));
     await until('the item', () => noted().length === 1);
     const { title } = JSON.parse(log.requests[0].body).args;
-    assert.equal(title, 'You sent [secret].');
+    assert.equal(title, 'You sent [secret].', "a service can't put a secret in a message");
     assert.deepEqual(filesWith(on, secret), []);
   });
 

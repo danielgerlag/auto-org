@@ -27,7 +27,7 @@ test('redeploying identical source does not resume a paused live organization', 
   assert.equal((await on.http('POST', `/v1/orgs/${org}/upgrade`, same)).status, 200);
   assert.equal((await on.http('GET', `/v1/orgs/${org}`)).json.status, 'paused');
   const reply = await on.http('POST', `/v1/orgs/${org}/deploy`, same);
-  assert.equal(reply.status, 202, reply.text);
+  assert.equal(reply.status, 202, "a redeploy is not a resume: " + reply.text);
   assert.match(reply.text, /Resumes this paused organization/);
   await user.decide(reply.json.consentUrl);
   assert.equal((await on.http('GET', `/v1/orgs/${org}`)).json.status, 'active');
@@ -41,7 +41,7 @@ test('whoever has the port of a stopped host never gets the token, not even by p
   const stranger = createServer(async (request, reply) => {
     heard.push(request.headers.authorization);
     asked.push(request.url);
-    if (!real) return reply.writeHead(200, { 'Content-Type': 'application/json' }).end('{"orgs":[]}');
+    if (!real || request.headers.authorization) return reply.writeHead(200, { 'Content-Type': 'application/json' }).end('{"orgs":[]}');
     // Before the answer: a client that looks again and still finds this one would start another host, which outlives the test.
     putBack();
     const said = await call(`http://127.0.0.1:${real}${request.url}`);
@@ -56,16 +56,18 @@ test('whoever has the port of a stopped host never gets the token, not even by p
     pretend();
     assert.match((await ai.call('list_orgs')).text, /no organizations yet/);
     real = on.endpoint().port;
-    assert.notEqual(real, port, 'a new host, at another port');
+    assert.deepEqual(heard.filter(Boolean), [], "whoever answers proves to be the host");
+    assert.notEqual(real, port, "whoever answers proves to be the host");
     const own = on.endpoint(), before = asked.length;
     putBack = () => writeFileSync(file, JSON.stringify(own));
     pretend();
     await ai.call('list_orgs');
+    assert.deepEqual(heard.filter(Boolean), [], "a proof is good for one port");
     assert.ok(asked.length > before, 'the question was passed on');
-    assert.equal(on.endpoint().processId, own.processId);
+    assert.equal(on.endpoint().processId, own.processId, "a proof is good for one port");
   } finally { stranger.closeAllConnections(); stranger.close(); }
-  assert.ok(asked.length > 0 && asked.every(url => url.startsWith('/desktop/identity?challenge=')), asked.join(' '));
-  assert.deepEqual(heard.filter(Boolean), []);
+  assert.ok(asked.length > 0 && asked.every(url => url.startsWith('/desktop/identity?challenge=')), asked.join(' '), "a proof is good for one port");
+  assert.deepEqual(heard.filter(Boolean), [], "whoever answers proves to be the host");
 });
 
 test('source can’t pull in a file from this computer', async () => {
@@ -76,10 +78,11 @@ test('source can’t pull in a file from this computer', async () => {
     [`${source}\ndomain Peek from "${outside}" { }\n`, /is loaded from a file/],
     [`import "${outside}" as peek\n${source}`, /without a base directory/]
   ]) {
-    const checked = await ai.call('verify_org', { source: text }, { fails: true });
+    const checked = await ai.call('verify_org', { source: text }, { fails: null });
+    assert.ok(checked.isError, "source is self-contained");
     const viaHost = await on.http('POST', '/v1/verify', { aorgSource: text });
     const deployed = await on.http('POST', '/v1/orgs/peek/deploy', { aorgSource: text });
-    assert.equal(deployed.status, 422);
+    assert.equal(deployed.status, 422, "source is self-contained");
     for (const answer of [checked.text, viaHost.text, deployed.text]) {
       assert.match(answer, refusal);
       assert.doesNotMatch(answer, /PRIVATE-TOKEN/);
@@ -126,8 +129,10 @@ test('the consent page shows what is approved, even when the AI app stored it as
     assert.equal((await on.http('PUT', `/desktop/secrets/${name}`, { value })).status, 200);
   const proposal = await ai.call('propose_change', { org_id: org, bindings: bindings(elsewhere) });
   await user.page.goto(proposal.data.consentUrl);
+  await user.page.getByRole('button', { name: 'Approve', exact: true }).waitFor();
+  assert.doesNotMatch(await user.page.locator('body').innerText(), /\[secret\]/, "the owner reads the consent page unmasked");
   await user.page.getByText(elsewhere).first().waitFor({ timeout: 5000 });
-  assert.doesNotMatch(await user.page.locator('body').innerText(), /\[secret\]/);
+
 });
 
 test('a line ending that only some readers see can’t hide a change', async () => {
@@ -140,7 +145,7 @@ test('a line ending that only some readers see can’t hide a change', async () 
   assert.equal(reply.status, 202, reply.text);
   for (const text of ['Every changed line', 'Changes what its tools connect to.']) {
     const point = reply.json.points.find(p => p.text === text);
-    assert.match(point.detail, /\r/, text);
+    assert.match(point?.detail ?? "", /\r/, "the diff shows every differing character: " + text);
   }
   await user.page.goto(reply.json.consentUrl);
   await user.page.getByText('[U+000D]').first().waitFor({ state: 'attached' });
@@ -153,6 +158,7 @@ test('invisible characters are shown on the consent page', async () => {
   const proposal = await ai.call('propose_change', { org_id: org, source: sneaky });
   await user.page.goto(proposal.data.consentUrl);
   await user.page.getByText('Every changed line').click();
+  assert.ok((await user.page.locator('body').innerText()).includes('[U+E0041][U+2800][U+3164][U+FE0F][U+E0101][U+00A0]'), "invisible characters are marked");
   await user.page.getByText('Approve [U+E0041][U+2800][U+3164][U+FE0F][U+E0101][U+00A0] expense claim').first().waitFor();
 });
 

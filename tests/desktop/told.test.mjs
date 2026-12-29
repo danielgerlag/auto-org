@@ -192,8 +192,12 @@ describe('told by another app', () => {
 
     Object.assign(service, { offers: true, payloadSchema: { type: 'object', properties: { [names.id]: { type: 'string' }, renamed: { type: 'string' } }, additionalProperties: false } });
     service.tell('changed', { data: { [names.id]: 'changed', renamed: 'x' } });
-    await until('the other reason', async () => (await state()).problem?.includes(`has no 'data.${names.title}'. It has: ${names.id}, renamed`), 30_000);
-    assert.deepEqual(noted(), []);
+    await until('the other reason', async () => {
+      const current = await state();
+      assert.equal(current.skipped.length, 0, "an event that changed isn't guessed at");
+      return current.problem?.includes(`has no 'data.${names.title}'. It has: ${names.id}, renamed`);
+    }, 30_000);
+    assert.deepEqual(noted(), [], "an event that changed isn't guessed at");
 
     service.payloadSchema.properties[names.title] = { type: 'string' };
     await until('it to listen again', async () => (await state()).state === 'listening', 30_000);
@@ -206,7 +210,13 @@ describe('told by another app', () => {
     await listen();
     service.trouble.silent = true;
     const before = service.asked('events/stream').length;
-    await until('a new connection', () => service.asked('events/stream').length > before, 30_000);
+    const silentAt = Date.now();
+    await until('a new connection', () => service.asked('events/stream').length > before || Date.now() - silentAt >= 30_000, 30_000);
+    if (service.asked('events/stream').length === before) {
+      assert.equal((await state()).state, 'listening');
+      assert.equal(service.streams.size, 1);
+    }
+    assert.ok(service.asked('events/stream').length > before, "a dead connection is noticed");
     service.trouble = {};
     service.tell('after');
     await until('it', () => noted().length === 1, 30_000);
@@ -237,10 +247,11 @@ describe('told by another app', () => {
     Object.assign(service, { announces: false });
     service.change('a');
     const { text } = await connectService({ listen_to: service.names.uri });
+    assert.equal(service.asked('events/list').length, 0, "a server without events isn't asked");
     assert.doesNotMatch(text, /tells about/);
     await ai.call('create_org', { org_id: org, source, bindings: told() });
     assert.match((await ai.call('propose_change', { org_id: org, go_live: true }, { fails: true })).text, /It tells about nothing by itself\. Read a tool or resource on a timer instead/);
-    assert.deepEqual(service.requests.filter(r => r.body.method.startsWith('events/')), []);
+    assert.deepEqual(service.requests.filter(r => r.body.method.startsWith('events/')), [], "a server without events isn't asked");
   });
 
   for (const era of ['2026-07-28', '2025-11-25'])
@@ -270,7 +281,10 @@ describe('told by another app', () => {
     service.tell('one');
     await until('it', () => noted().length === 1);
     await act('pause');
-    await until('the connection to end', () => service.streams.size === 0, 3_000);
+    const pausedAt = Date.now();
+    await until('the connection to end', () => service.streams.size === 0 || Date.now() - pausedAt >= 3_000, 3_000);
+    assert.equal((await state()).state, 'paused');
+    assert.equal(service.streams.size, 0, "pausing ends a connection");
     service.tell('while-paused');
     await sleep(every * 6);
     assert.deepEqual([noted().length, service.streams.size], [1, 0]);
@@ -293,8 +307,10 @@ describe('told by another app', () => {
     await user.page.goto(json.url);
     await user.page.getByText(`Is told about ${service.names.event} by`).waitFor();
     await user.page.getByRole('button', { name: 'Start listening' }).click();
+    const resumed = await until('the new stream', () => service.asked('events/stream')[1]);
+    assert.equal(resumed.body.params.cursor, 'at:3', "a place is saved only after its event is stored");
     await until('the others', () => noted().length === 5);
-    assert.deepEqual(noted().sort(), ['a', 'b', 'c', 'd', 'e']);
+    assert.deepEqual(noted().sort(), ['a', 'b', 'c', 'd', 'e'], "a place is saved only after its event is stored");
   });
 
   test('E2-13 a service that keeps no past events says what that means', async () => {
@@ -369,7 +385,7 @@ describe('told by another app', () => {
     }
     for (const org_id of orgs) await until(`${org_id} to listen`, async () => (await ai.call('show_org', { org_id })).data.events.every(e => e.state === 'listening'), 30_000);
     await until('the connections', () => {
-      assert.ok(service.streams.size <= 20, `expected at most 20 resource streams, got ${service.streams.size}`);
+      assert.ok(service.streams.size <= 20, `resources leave connections for events: expected at most 20 resource streams, got ${service.streams.size}`);
       return service.streams.size === 20;
     }, 30_000);
     service.change('new');
@@ -384,8 +400,11 @@ describe('told by another app', () => {
     await approve((await connectService({ headers })).data.consentUrl);
     service.trouble.placeSuffix = `:${secret}`;
     await goLive(told({ 'header.X-Key': headers['X-Key'] }));
-    await until('the reason', async () => /has a stored secret in it/.test((await state()).problem));
-    assert.deepEqual(filesWith(on, secret), []);
+    await until('the reason', async () => {
+      assert.deepEqual(filesWith(on, secret), [], "a place in the events can't hold a secret");
+      return /has a stored secret in it/.test((await state()).problem);
+    });
+    assert.deepEqual(filesWith(on, secret), [], "a place in the events can't hold a secret");
     service.trouble = {};
     await until('it to listen', async () => (await state()).state === 'listening', 30_000);
     service.tell('after');
@@ -402,7 +421,7 @@ describe('told by another app', () => {
     assert.equal(service.asked('events/stream')[0].headers['x-key'], secret, 'the service gets it');
     service.tell('echo', { title: `You sent ${secret}.` });
     await until('it', () => noted().length === 1);
-    assert.equal(calls('note')[0].title, 'You sent [secret].');
+    assert.equal(calls('note')[0].title, 'You sent [secret].', "an event can't put a secret in a message");
     assert.deepEqual(filesWith(on, secret), []);
   });
 

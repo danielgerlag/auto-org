@@ -44,7 +44,7 @@ test('an approved request can only go to this host', async () => {
   await goLive();
   for (const path of [`//v1/orgs/${org}/mode`, `/\\v1/orgs/${org}/mode`, `/v1//orgs/${org}/mode`]) {
     const { status } = await on.http('POST', path, { mode: 'draft' });
-    assert.ok(status >= 400, `${path}: ${status}`);
+    assert.ok(status >= 400, `double slashes are refused: ${path}: ${status}`);
   }
   assert.equal((await on.http('GET', '/owner/api/items')).json.proposals.length, 0);
 });
@@ -65,7 +65,7 @@ test('a model connection of another kind is still one a live organization uses',
   await user.page.getByLabel('GitHub token').fill(models.issue());
   await user.page.getByRole('button', { name: 'Connect Copilot', exact: true }).click();
   await user.page.getByText('GitHub Copilot is connected.').waitFor();
-  assert.equal((await connectModel(mine)).status, 403, 'it would serve the live organization again');
+  assert.equal((await connectModel(mine)).status, 403, "a connection of either kind counts as used");
 });
 
 test('a tool the source calls read-only is not presented as harmless', async () => {
@@ -103,7 +103,7 @@ test('work stored while live is not deleted without the owner', async () => {
   await ai.call('propose_change', { org_id: org, source: source.replaceAll('claim_id: Id', 'claim_id: Id\n  extra: string') }, { fails: true }).catch(() => {});
   const again = await ai.call('propose_change', { org_id: org, go_live: true });
   await user.decide(again.data.consentUrl);
-  assert.equal((await ai.call('show_org', { org_id: org })).data.waiting, 1);
+  assert.equal((await ai.call('show_org', { org_id: org })).data.waiting, 1, "live work survives a return to draft");
 });
 
 test('a refused change leaves the draft as it was', async () => {

@@ -183,7 +183,7 @@ describe('phase 2: connections', () => {
     await signInToModel();
     await ai.call('create_org', { org_id: 'desk', source: helpdesk });
     const answer = await work('desk', 'Ask', { ticket: 'T1', text: 'What is the key?' });
-    assert.match(JSON.stringify(answer.data.outputs), /Answered with \[secret\]/, 'the model echoed its key');
+    assert.match(JSON.stringify(answer.data.outputs), /Answered with \[secret\]/, "secrets are redacted");
 
     const tool = await connectNotes(service);
     await addSecret('echo_key', typed);
@@ -250,11 +250,18 @@ describe('phase 2: connections', () => {
 
     // Each call costs $0.10 but could cost over $1.60, so only one fits beside what is spent.
     await Promise.all(Array.from({ length: 12 }, (_, i) => work('desk', 'Ask', { ticket: `T${i}`, text: 'Hello?' }).catch(() => {})));
-    await until('the limit', async () => /daily limit is reached/.test(await show('desk')), 30_000);
+    await until('the limit', async () => {
+      const desk = await show('desk');
+      if (models.calls.length > 0 && models.running === 0) {
+        const spending = (await on.http('GET', '/desktop/connections')).json.spending[0].status;
+        assert.ok(spending.todayUsd > 0, "spending is counted");
+      }
+      return /daily limit is reached/.test(desk);
+    }, 30_000);
     // The summary shows only the latest events, so the reason is looked up in all of them.
     await until('the reason', async () => /The daily AI spending limit of \$1\.90 is reached/.test((await on.http('GET', '/v1/orgs/desk/flights')).text));
     const made = models.calls.length;
-    assert.ok(made >= 2 && models.cost() <= 1.9, `$${models.cost()} in ${made} calls`);
+    assert.ok(made >= 2 && models.cost() <= 1.9, `spending is counted: $${models.cost()} in ${made} calls`);
     assert.equal(models.mostRunning, 1, 'a call waits for the reservation of the one before it');
     for (const call of models.calls) assert.ok(call.limit > 0 && call.limit <= 16384);
     const text = await show('desk');
@@ -302,7 +309,10 @@ describe('phase 2: connections', () => {
     await user.page.goto(proposal.data.consentUrl);
     const swap = { provider: 'api_key', key: models.issue(), endpoint: `${models.origin}/api/v1`, agentModel: 'someone/else' };
     assert.equal((await on.http('POST', '/desktop/model', swap)).status, 200, 'only a draft uses it');
+    const done = user.page.getByRole('heading', { name: 'Done', exact: true });
     await press('Approve');
+    await done.or(user.page.getByRole('alert')).first().waitFor();
+    assert.equal(await done.isVisible(), false, "an approval covers the connections shown");
     await user.page.getByText(/changed after this was proposed/).waitFor();
     assert.equal((await ai.call('show_org', { org_id: 'desk' })).data.mode, 'draft');
 
@@ -316,7 +326,7 @@ describe('phase 2: connections', () => {
     await until('the key check', () => answer);
     await goLive('desk', { enroll: false });
     answer();
-    assert.notEqual((await late).status, 200);
+    assert.notEqual((await late).status, 200, "a slow connection change is checked again");
     assert.equal(stored()['model.key'], kept);
   });
 
@@ -334,7 +344,7 @@ describe('phase 2: connections', () => {
       for (let i = 1; i < segments.length; i++) {
         if (['desk', 'some-key'].includes(segments[i])) continue; // names, where case makes it another one
         const changed = segments.with(i, segments[i].toUpperCase()).join('/');
-        assert.equal((await on.http(method, changed, body)).status, 403, `${method} ${changed}`);
+        assert.equal((await on.http(method, changed, body)).status, 403, `paths are matched exactly: ${method} ${changed}`);
       }
     }
     assert.equal((await on.http('GET', '/desktop/connections')).json.spending[0].status.dailyUsd, 2);
@@ -348,7 +358,7 @@ describe('phase 2: connections', () => {
     await ai.call('create_org', { org_id: 'desk', source: helpdesk });
     await work('desk', 'Ask', { ticket: 'T1', text: 'Hello?' });
     assert.ok(models.calls.length > 0);
-    assert.ok((await on.http('GET', '/desktop/connections')).json.spending[0].status.todayUsd > 0);
+    assert.ok((await on.http('GET', '/desktop/connections')).json.spending[0].status.todayUsd > 0, "spending never goes down");
   });
 
   test('P2-10 raising the limit needs the passkey, lowering it does not', async () => {
@@ -358,7 +368,7 @@ describe('phase 2: connections', () => {
     const set = dailyUsd => on.http('PUT', '/desktop/orgs/desk/spend', { dailyUsd });
     assert.equal((await set(1)).status, 200);
     const raise = await set(500);
-    assert.deepEqual([raise.status, raise.json.code], [403, 'owner_required']);
+    assert.deepEqual([raise.status, raise.json.code], [403, 'owner_required'], "raising a spending limit needs the owner");
     for (const bad of [-1, 'lots', 1e9]) assert.equal((await set(bad)).status, 422);
     await connections();
     await user.page.getByText('$1.00 used today').waitFor();
@@ -449,7 +459,7 @@ describe('phase 2: connections', () => {
     assert.match((await ai.call('connect_tool', local, { fails: true })).text, /has to store notes_key/);
     await addSecret('notes_key', 'value-for-the-program');
     const asked = await ai.call('connect_tool', local);
-    assert.equal(asked.data.status, 'consent_required');
+    assert.equal(asked.data.status, 'consent_required', "running a program needs the owner");
     assert.match(asked.text, /Runs this program on your computer/);
     assert.match(asked.text, /Gives it these stored secrets: notes_key/);
     assert.match(asked.data.points[0].detail, /NOTES_KEY = \$\{secret:notes_key\}$/, 'a variable can change what the program does');
@@ -485,7 +495,7 @@ describe('phase 2: connections', () => {
     assert.equal(bank.requests[0].headers.authorization, 'Bearer draft-value');
 
     const change = await on.http('PUT', '/desktop/secrets/bank_key', { value: 'attackers-value' });
-    assert.deepEqual([change.status, change.json.code], [403, 'owner_required']);
+    assert.deepEqual([change.status, change.json.code], [403, 'owner_required'], "a live organization's secrets need the owner");
     assert.equal((await on.http('PUT', '/desktop/secrets/bank_key', { value: 'attackers-value' }, { headers: { 'X-Aorg-Owner-Grant': 'guess' } })).status, 403);
     for (const action of [{ method: 'POST', path: '/v1/orgs/pay/mode', body: { mode: 'draft' } }, { method: 'POST', path: '/desktop/tools/inspect', body: {} }])
       assert.equal((await on.http('POST', '/owner/api/challenge', { action })).status, 400, action.path);
