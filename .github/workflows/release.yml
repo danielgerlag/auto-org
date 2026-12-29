@@ -39,6 +39,8 @@ jobs:
         run: |
           mkdir -p ~/.aorg/tools
           curl -fsSL https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar -o ~/.aorg/tools/tla2tools.jar
+      - name: Check direct and transitive dependencies for high or critical advisories
+        run: dotnet restore AutoOrg.slnx -p:NuGetAuditMode=all -warnAsError:NU1903,NU1904
       - name: Verify .NET + TLC + Python
         run: |
           dotnet test AutoOrg.slnx -c Release

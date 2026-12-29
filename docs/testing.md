@@ -38,11 +38,24 @@ downloaded dependencies, not compiled outputs. Each runner owns its builds, and
 example checks reuse its CLI build with a matching Debug or Release configuration.
 Selected PR binary checks build and smoke-test only `linux-x64`.
 
-Pushes to `main` run the entire CI suite; release verification and packaging remain
-unchanged. Configure branch protection to require **CI required**, replacing the
+Pushes to `main` run the entire CI suite. Configure branch protection to require
+**CI required**, replacing the
 individual CI job requirements. This gate runs even when jobs are skipped and
 fails if change detection fails or any selected job fails, is cancelled, or is
 unexpectedly skipped.
+
+If a required macOS job is cancelled, check the job annotations and confirm
+the run is still for the candidate commit. When GitHub reports no hosted runner
+acquired the job, wait for capacity to recover, then use **Re-run failed jobs**
+on that run (or **Re-run all jobs** if cancelled jobs are omitted). Check the
+macOS results and **CI required** on that same commit before releasing. A PR
+Linux binary check alone cannot establish macOS readiness.
+
+Release verification audits direct and transitive NuGet packages. A high or
+critical advisory (`NU1903` or `NU1904`) blocks publication. Use
+`dotnet nuget why <project> <package>` to locate the dependency and rerun
+`dotnet restore AutoOrg.slnx -p:NuGetAuditMode=all -warnAsError:NU1903,NU1904`
+after updating it.
 
 To check the selection rules and gate locally:
 
