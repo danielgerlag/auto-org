@@ -113,11 +113,12 @@ describe('phase 3', { skip }, () => {
       for (const [who, options] of [['session', { cookie: session, origin: on.origin }], ['token', { token: on.provider.issue('ben') }], ['nobody', {}]]) {
         const ask = ids => on.http(method, fill(ids), body(ids), options);
         const [mine, never] = [await answer(real, ask), await answer(fake, ask)];
-        assert.equal(mine, never, `ids lead only into the caller's own part: ${who} ${method} ${path}`);
+        assert.equal(mine, never, `${who} ${method} ${path}`);
         if (path.includes('{orgId}')) {
           // The id it has inside the server, against one of the same shape.
           const guess = { ...fake, org: `${'a'.repeat(20)}-desk-9q4` };
-          assert.equal(await answer(theirs, ask), await answer(guess, ask), `${who} ${method} ${path} with the inside id`);
+          assert.equal(await answer(theirs, ask), await answer(guess, ask),
+            `ids lead only into the caller's own part: ${who} ${method} ${path} with the inside id`);
         }
         if (access.includes('session') && who === 'session' && path.includes('{orgId}') && !path.startsWith('/owner/tasks')) assert.match(mine, /^(404|422)/, `${method} ${path}`);
         if (access === 'refused' || who !== 'session') assert.match(mine, /^(401|403)/, `${who} ${method} ${path}`);

@@ -93,7 +93,10 @@ SAFEGUARDS = [
      """if (path.Contains("//", StringComparison.Ordinal) || path.Contains('\\\\'))""", "if (false)", "an approved request can only go"),
 
     ("ids lead only into the caller's own part", HOSTED + "HostedAccess.cs",
-     "parts[2] = owner.Inside(parts[2]);", "parts[2] = parts[2].Contains('-') ? parts[2] : owner.Inside(parts[2]);", "P3-02 nothing says"),
+     # Only bypass qualification for an internal ID. Public IDs such as desk-7k2 must still work.
+     "parts[2] = owner.Inside(parts[2]);",
+     "parts[2] = parts[2].Length > owner.Prefix.Length && parts[2].IndexOf(HostOwner.KeySeparator) == owner.Key.Length"
+     " ? parts[2] : owner.Inside(parts[2]);", "P3-02 nothing says"),
     ("streams are cut to the caller's part", "src/maf/AutoOrg.Server/ControlPlaneHostBuilder.cs",
      "hosted is null ? null : ctx => OwnerGate.CallerOf(ctx).Owner.Owns", "null", "P3-02 pages that stay open"),
     ("a token has to be made out to this server", HOSTED + "HostedTokens.cs",

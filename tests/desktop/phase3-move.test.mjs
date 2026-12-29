@@ -317,8 +317,11 @@ describe('phase 3: moving', { skip }, () => {
     assert.match((await ai.call('receive_org', { step: 'activate', transfer_id: id(100), release }, { fails: true })).text, /hasn't accepted/);
     assert.equal((await on.http('POST', `/desktop/moves/${id(100)}/accept`, {}, { cookie: await signIn(on, 'ana'), origin: on.origin })).status, 403);
     const unapproved = await ai.call('receive_org', { step: 'activate', transfer_id: id(100), release: 'guess' }, { fails: null });
-    assert.ok(unapproved.isError, "a moved organization starts only when released");
-    assert.match(unapproved.text, /doesn't release/);
+    const releaseCheck = 'a moved organization starts only when released';
+    assert.ok(unapproved.isError, releaseCheck);
+    // A guessed release that gets as far as checking acceptance already bypassed the release check.
+    // An unrelated server error must still fail the test without counting as detection.
+    assert.match(unapproved.text, /doesn't release/, /hasn't accepted/.test(unapproved.text) ? releaseCheck : undefined);
     // Once accepted the computer may have let go of it, so an AI app here can't throw it away, not even with the release.
     for (const proof of [undefined, release]) {
       const withdrawn = await ai.call('receive_org', { step: 'withdraw', transfer_id: id(100), release: proof }, { fails: null });
