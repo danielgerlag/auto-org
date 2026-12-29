@@ -425,7 +425,7 @@ def test_postgres_owner_fenced_ack_keeps_the_new_holders_claim(postgres):
     store.commit(actor, "key", ActorInstanceState({"count": 1}), batch)
     assert store.try_claim_batch(actor, "key", batch["batch_id"], "new-holder", 60)
     store.acknowledge(actor, "key", batch["batch_id"], owner="old-holder")
-    assert store.load_one(actor, "key").pending_batches == []
+    assert [b["batch_id"] for b in store.load_one(actor, "key").pending_batches] == [batch["batch_id"]]
     assert not store.try_claim_batch(actor, "key", batch["batch_id"], "third", 60)
     store.acknowledge(actor, "key", batch["batch_id"], owner="new-holder")
     assert store.try_claim_batch(actor, "key", batch["batch_id"], "third", 60)
@@ -455,6 +455,8 @@ def test_azure_table_batch_claims_lock_ids_and_lease_fenced_commit(azure):
         assert one.try_claim_batch("Worker", "key", bid, "a", 60)
         two.acknowledge("Worker", "key", bid, owner="b")
         assert not two.try_claim_batch("Worker", "key", bid, "b", 60)
+        assert [b["batch_id"] for b in one.load_one("Worker", "key").pending_batches] == [bid]
+        one.acknowledge("Worker", "key", bid, owner="a")
         assert one.load_one("Worker", "key").pending_batches == []
 
         tricky = ["\x1flock\x1fk", "k~actor-lock", "k~outbox-claim~b"]

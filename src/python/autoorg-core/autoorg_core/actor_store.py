@@ -433,6 +433,18 @@ _LEASE_TABLES: dict[str, BatchLeaseTable] = {}
 _LEASE_TABLES_LOCK = threading.Lock()
 
 
+def _update_batch(entry: PersistedActorEntry, batch_id: str, delivered_through: int | None) -> bool:
+    """Mutate the current record inside the store's lease-fenced transaction."""
+    for index, batch in enumerate(entry.pending_batches):
+        if batch["batch_id"] == batch_id:
+            if delivered_through is None:
+                del entry.pending_batches[index]
+            elif delivered_through > int(batch.get("delivered_through", 0) or 0):
+                batch["delivered_through"] = delivered_through
+            return True
+    return False
+
+
 class ActorStateStore:
     is_distributed = False
     capabilities = {"durability": "backend-defined", "turn_coordination": "single-writer",
@@ -469,8 +481,12 @@ class ActorStateStore:
         self.commit(actor_name, key, state, None)
 
     def acknowledge(self, actor_name: str, key: str, batch_id: str, owner: str | None = None) -> None:
-        """Removes a delivered batch and its delivery lease. With `owner`, only that owner's lease is dropped,
-        so a deliverer whose lease was taken over never deletes the new holder's."""
+        """With an owner, remove the batch only while that owner holds the live delivery lease."""
+        if owner is not None:
+            if self._write_claimed_batch(actor_name, key, batch_id, owner, lambda entry: _update_batch(entry, batch_id, None)):
+                self.release_batch_claim(actor_name, key, batch_id, owner)
+            return
+
         def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
             if current is not None:
                 current.pending_batches = [b for b in current.pending_batches if b["batch_id"] != batch_id]
@@ -479,7 +495,7 @@ class ActorStateStore:
         self._drop_batch_claim(actor_name, key, batch_id, owner)
 
     def record_batch_failure(
-        self, actor_name: str, key: str, batch_id: str, error: str, max_attempts: int, permanent: bool = False,
+        self, actor_name: str, key: str, batch_id: str, error: str, max_attempts: int, permanent: bool = False, *, owner: str | None = None,
     ) -> dict[str, Any] | None:
         """Increments attempts, records `last_error`, and parks the batch as `dead` when `permanent` or
         `attempts >= max_attempts`. Returns the updated batch dict, or None if already acknowledged."""
@@ -503,9 +519,18 @@ class ActorStateStore:
                     break
             return current
 
-        self._mutate(actor_name, key, mutate)
+        if owner is not None:
+            def apply(current: PersistedActorEntry) -> bool:
+                nonlocal updated
+                updated = None
+                mutate(current)
+                return updated is not None
+            if not self._write_claimed_batch(actor_name, key, batch_id, owner, apply):
+                return None
+        else:
+            self._mutate(actor_name, key, mutate)
         if updated is not None and updated.get("dead"):
-            self._drop_batch_claim(actor_name, key, batch_id, None)
+            self._drop_batch_claim(actor_name, key, batch_id, owner)
         return updated
 
     def requeue_dead_batch(self, actor_name: str, key: str, batch_id: str) -> bool:
@@ -577,26 +602,27 @@ class ActorStateStore:
         if type(delivered_through) is not int or delivered_through < 0:
             raise ValueError("delivered_through must be a non-negative integer")
 
-        def _do_mutate() -> bool:
+        return self._write_claimed_batch(
+            actor_name, key, batch_id, owner, lambda entry: _update_batch(entry, batch_id, delivered_through)
+        )
+
+    def _write_claimed_batch(
+        self, actor_name: str, key: str, batch_id: str, owner: str, update: Callable[[PersistedActorEntry], bool],
+    ) -> bool:
+        """Fence cursor advances, failures and acknowledgements with the same live lease."""
+        def apply() -> bool:
             updated = False
 
             def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
                 nonlocal updated
-                if current is None:
-                    return current
-                for b in current.pending_batches:
-                    if b["batch_id"] == batch_id:
-                        prev = int(b.get("delivered_through", 0) or 0)
-                        if delivered_through > prev:
-                            b["delivered_through"] = delivered_through
-                        updated = True
-                        break
+                if current is not None:
+                    updated = update(current)
                 return current
 
             self._mutate(actor_name, key, mutate)
             return updated
 
-        return self._batch_lease_table().run_if_held_by(actor_name, key, batch_id, owner, time.time(), _do_mutate)
+        return self._batch_lease_table().run_if_held_by(actor_name, key, batch_id, owner, time.time(), apply)
 
     def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[PersistedActorEntry]:
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=max(0, min_age_seconds))

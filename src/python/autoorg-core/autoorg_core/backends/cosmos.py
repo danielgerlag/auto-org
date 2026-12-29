@@ -375,11 +375,9 @@ class CosmosActorStateStore(ConditionalBatchClaims, ActorStateStore):
         except (CosmosAccessConditionFailedError, CosmosResourceNotFoundError):
             pass
 
-    def try_checkpoint_batch(
-        self, actor_name: str, key: str, batch_id: str, owner: str, delivered_through: int
+    def _write_claimed_batch(
+        self, actor_name: str, key: str, batch_id: str, owner: str, update: Callable[[PersistedActorEntry], bool],
     ) -> bool:
-        if type(delivered_through) is not int or delivered_through < 0:
-            raise ValueError("delivered_through must be a non-negative integer")
         from azure.cosmos.exceptions import CosmosBatchOperationError, CosmosResourceNotFoundError
         doc_id = encode_azure_key(key)
         claim_id = self._claim_id(key, batch_id)
@@ -392,15 +390,7 @@ class CosmosActorStateStore(ConditionalBatchClaims, ActorStateStore):
             except CosmosResourceNotFoundError:
                 return False
             entry = _deserialize_entry(json.loads(old["payloadJson"]))
-            found = False
-            for b in entry.pending_batches:
-                if b["batch_id"] == batch_id:
-                    prev = int(b.get("delivered_through", 0) or 0)
-                    if delivered_through > prev:
-                        b["delivered_through"] = delivered_through
-                    found = True
-                    break
-            if not found:
+            if not update(entry):
                 return False
             doc = {"id": doc_id, "pk": actor_name,
                    "payloadJson": json.dumps(serialize_actor_entry(entry), allow_nan=False)}

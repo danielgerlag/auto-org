@@ -609,9 +609,14 @@ def test_owner_fenced_acknowledgement_keeps_the_new_holders_lease():
                               "a" * 64, [], None)
     store.commit("Worker", "key", ActorInstanceState({}), batch)
     assert store.try_claim_batch("Worker", "key", batch["batch_id"], "new-holder", 60)
+    assert store.record_batch_failure(
+        "Worker", "key", batch["batch_id"], "late", 1, owner="old-holder",
+    ) is None
     store.acknowledge("Worker", "key", batch["batch_id"], owner="old-holder")
     assert not store.try_claim_batch("Worker", "key", batch["batch_id"], "third", 60)
+    assert [b["batch_id"] for b in store.load_one("Worker", "key").pending_batches] == [batch["batch_id"]]
     store.acknowledge("Worker", "key", batch["batch_id"], owner="new-holder")
+    assert store.load_one("Worker", "key").pending_batches == []
     assert store.try_claim_batch("Worker", "key", batch["batch_id"], "third", 60)
 
 
