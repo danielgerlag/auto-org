@@ -23,7 +23,7 @@ scoop install autonomous-organization/aorg autonomous-organization/aorg-server
 
 ## `.NET 10` global tools (NuGet.org)
 
-Requires the [`.NET 10 SDK`](https://dotnet.microsoft.com/download):
+Requires the [`.NET 10 SDK`](https://dotnet.microsoft.com/download). This is also how to install on an Intel Mac:
 
 ```bash
 dotnet tool install -g AutoOrg.Cli --prerelease
@@ -41,7 +41,7 @@ cd auto-org
 # Run directly without installing
 dotnet run --project src/core/AutoOrg.Cli -- verify examples/learning-curve/01-hello-actor.aorg
 
-# Or publish self-contained binaries into ~/.local/bin (set RID to osx-arm64, osx-x64, linux-x64, linux-arm64, or win-x64)
+# Or publish self-contained binaries into ~/.local/bin (set RID to osx-arm64, linux-x64, linux-arm64, or win-x64)
 RID="osx-arm64"
 dotnet publish src/core/AutoOrg.Cli -c Release -r "$RID" --self-contained \
   -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None \
@@ -50,7 +50,7 @@ dotnet publish src/core/AutoOrg.Cli -c Release -r "$RID" --self-contained \
 
 ## GitHub Releases (manual download)
 
-Prebuilt self-contained archives (`linux-x64`, `linux-arm64`, `osx-arm64`, `osx-x64`, `win-x64`) and `SHA256SUMS.txt` are attached to each release on the [GitHub Releases page](https://github.com/danielgerlag/auto-org/releases). These binaries need no .NET SDK. Download the archive for your platform and extract `aorg` / `aorg-server` onto your `PATH`.
+Prebuilt self-contained archives (`linux-x64`, `linux-arm64`, `osx-arm64`, `win-x64`) and `SHA256SUMS.txt` are attached to each release on the [GitHub Releases page](https://github.com/danielgerlag/auto-org/releases). These binaries need no .NET SDK. Download the archive for your platform and extract `aorg` / `aorg-server` onto your `PATH`.
 
 Examples on `main` can be newer than these binaries. Check out the repository tag that matches the release before running its examples.
 

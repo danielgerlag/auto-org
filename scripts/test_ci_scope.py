@@ -24,7 +24,7 @@ class ScopeTests(unittest.TestCase):
             "src/core/AutoOrg.Core/OrgStepKernel.cs": shared_runtime,
             "src/core/AutoOrg.Runtime/OrgActor.cs": shared_runtime,
             "src/maf/AutoOrg.Server/Program.cs":
-                {"dotnet", "orleans", "persistence", "persistence_tla", "binaries", "desktop"},
+                {"dotnet", "orleans", "persistence", "persistence_tla", "binaries", "desktop", "windows_arm"},
             "src/maf/AutoOrg.Runtime.Maf/TypedContractAdapters.cs": shared_runtime,
             "src/core/AutoOrg.Verify/TlaEmitter.cs":
                 {"dotnet", "dotnet_examples", "python", "snippets", "binaries", "desktop"},
@@ -84,7 +84,8 @@ class ScopeTests(unittest.TestCase):
             "scripts/check_spec_and_skill_drift.py": {"snippets"},
             "libs/stripe/stripe.aorg": {"snippets"},
             "evals/skills/grade.py": {"snippets"},
-            "scripts/publish_binaries.sh": {"binaries"},
+            "scripts/publish_binaries.sh": {"binaries", "windows_arm"},
+            "tests/desktop/wasm.test.mjs": {"desktop", "windows_arm"},
             "tests/desktop/phase1.test.mjs": {"desktop"},
             "tools/map-app/main.js": {"desktop"},
             "templates/schema.json": {"desktop"},

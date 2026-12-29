@@ -164,7 +164,11 @@ download() {
 use_cached() {
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) rid=osx-arm64 ;;
-    Darwin-x86_64) rid=osx-x64 ;;
+    Darwin-x86_64)
+      # An Intel app on an Apple silicon Mac looks like this too, and can start the Arm server.
+      [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = 1 ] || fail "there is no aorg-server build for Intel Macs." \
+        "With the .NET 10 SDK, 'dotnet tool install -g AutoOrg.Server' works there: $(pin install_url)"
+      rid=osx-arm64 ;;
     Linux-aarch64 | Linux-arm64) rid=linux-arm64 ;;
     Linux-x86_64) rid=linux-x64 ;;
     *) fail "there is no aorg-server build for $(uname -s) $(uname -m)" ;;

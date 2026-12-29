@@ -64,7 +64,7 @@ for folder in "$WORK"/signed/*; do
   # A bare executable cannot be stapled; Gatekeeper looks the ticket up online.
   codesign --verify -R="notarized" --check-notarization "$folder/$binary"
   case "$name-$(uname -m)" in
-    *-osx-arm64-arm64 | *-osx-x64-x86_64) "$folder/$binary" --version ;;
+    *-osx-arm64-arm64) "$folder/$binary" --version ;;
   esac
   tar -C "$folder" -czf "$DIST/$name.tar.gz" "$binary"
 done

@@ -24,16 +24,17 @@ JOBS = {
     "binaries": "build-binaries",
     "tlaps": "tlaps-proofs",
     "desktop": "desktop-apps",
+    "windows_arm": "windows-arm",
 }
 DOTNET = {"dotnet", "dotnet_examples", "snippets", "binaries"}
-SHARED_RUNTIME = DOTNET | {"python", "orleans", "persistence", "persistence_tla", "desktop"}
+SHARED_RUNTIME = DOTNET | {"python", "orleans", "persistence", "persistence_tla", "desktop", "windows_arm"}
 RULES = (
     (("src/core/AutoOrg.Core/*", "src/core/AutoOrg.Runtime/*",
       "src/maf/AutoOrg.Runtime.Maf/*"), SHARED_RUNTIME),
     (("src/core/AutoOrg.Cli/*", "src/core/AutoOrg.Verify/*",
       "src/core/AutoOrg.Visualizer/*", "src/mission-control/*"), DOTNET | {"python", "desktop"}),
     (("src/maf/AutoOrg.Server/*",),
-     {"dotnet", "orleans", "persistence", "persistence_tla", "binaries", "desktop"}),
+     {"dotnet", "orleans", "persistence", "persistence_tla", "binaries", "desktop", "windows_arm"}),
     (("src/maf/AutoOrg.Runtime.Orleans/*",),
      {"dotnet", "orleans", "persistence_tla", "binaries"}),
     # The hosted server keeps everything in Postgres.
@@ -83,13 +84,14 @@ RULES = (
      {"persistence"}),
     (("scripts/*verify_persistence_tla.py",), {"persistence_tla"}),
     (("scripts/*verify_examples.py",), {"dotnet_examples", "python", "snippets"}),
+    (("tests/desktop/harness.mjs", "tests/desktop/wasm.test.mjs"), {"desktop", "windows_arm"}),
     (("tests/desktop/*", "tools/map-app/*", "templates/*", "packaging/agents/*", "assets/icons/*",
       ".claude-plugin/*", ".agents/plugins/*", "scripts/*verify_templates.py",
       "scripts/*build_agent_packages.py", "scripts/check_desktop_safeguards.py",
       "scripts/test_server_dockerfiles.py", ".dockerignore"), {"desktop"}),
     (("scripts/*check_spec_and_skill_drift.py", "libs/*", "skills/*", "evals/skills/*"), {"snippets"}),
     (("scripts/*build_verification_playground.py",), {"dotnet_examples"}),
-    (("scripts/publish_binaries.sh",), {"binaries"}),
+    (("scripts/publish_binaries.sh",), {"binaries", "windows_arm"}),
 )
 
 
