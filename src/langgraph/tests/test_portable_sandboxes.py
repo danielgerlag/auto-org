@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 from urllib.error import HTTPError
-from urllib.request import ProxyHandler, Request, build_opener, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, proxy_bypass, urlopen
 
 import pytest
 
@@ -168,7 +168,19 @@ def test_local_dir_isolation_path_jail_migration_and_deepagents_backend(tmp_path
         mgr_b.close()
 
 
-def test_egress_proxy_and_identity_broker_zero_secret() -> None:
+def _route_test_proxy(monkeypatch: pytest.MonkeyPatch, *hosts: str) -> None:
+    # Only the test client should use the proxy. Its worker connects directly to the mock upstream.
+    client = threading.current_thread()
+
+    def bypass(host: str) -> bool:
+        if host in hosts:
+            return threading.current_thread() is not client
+        return proxy_bypass(host)
+
+    monkeypatch.setattr("urllib.request.proxy_bypass", bypass)
+
+
+def test_egress_proxy_and_identity_broker_zero_secret(monkeypatch: pytest.MonkeyPatch) -> None:
     received: dict[str, str] = {}
 
     class _Up(BaseHTTPRequestHandler):
@@ -191,7 +203,8 @@ def test_egress_proxy_and_identity_broker_zero_secret() -> None:
 
     secret_env = "AORG_PY_TEST_SECRET"
     secret_val = "ghp_py_zero_secret_98765"
-    os.environ[secret_env] = secret_val
+    monkeypatch.setenv(secret_env, secret_val)
+    _route_test_proxy(monkeypatch, f"127.0.0.1:{up_port}", "forbidden.invalid:80")
     audits = []
     proxy = SandboxEgressProxy(on_audit=audits.append)
     fail_closed_broker = SandboxIdentityBroker(on_audit=audits.append)
@@ -244,7 +257,6 @@ def test_egress_proxy_and_identity_broker_zero_secret() -> None:
             urlopen(Request(env["AWS_CONTAINER_CREDENTIALS_FULL_URI"], headers={"Authorization": id_tok}), timeout=10)
         assert id_rev.value.code == 401
     finally:
-        os.environ.pop(secret_env, None)
         proxy.close()
         fail_closed_broker.close()
         broker.close()
@@ -358,7 +370,9 @@ def test_docker_sandbox_real_container_baking_install_and_node_migration(tmp_pat
         mgr_b.close()
 
 
-def test_python_proxy_no_redirect_empty_scheme_and_visualizer_composite_thread_key(tmp_path: Path) -> None:
+def test_python_proxy_no_redirect_empty_scheme_and_visualizer_composite_thread_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Regressions: Python proxy does not follow 302 redirects (SSRF/secret leak), honors scheme='', and visualizer handles org/repo#42 keys."""
     seen: dict[str, str] = {}
 
@@ -385,7 +399,8 @@ def test_python_proxy_no_redirect_empty_scheme_and_visualizer_composite_thread_k
     threading.Thread(target=upstream.serve_forever, daemon=True).start()
 
     secret_env = "AORG_PY_RAW_KEY_TEST"
-    os.environ[secret_env] = "raw-key-xyz"
+    monkeypatch.setenv(secret_env, "raw-key-xyz")
+    _route_test_proxy(monkeypatch, f"127.0.0.1:{up_port}")
     proxy = SandboxEgressProxy()
     try:
         profile = {
@@ -440,7 +455,6 @@ def test_python_proxy_no_redirect_empty_scheme_and_visualizer_composite_thread_k
         finally:
             mgr.close()
     finally:
-        os.environ.pop(secret_env, None)
         proxy.close()
         upstream.shutdown()
         upstream.server_close()
