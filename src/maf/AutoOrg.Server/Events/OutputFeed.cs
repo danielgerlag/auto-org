@@ -32,6 +32,29 @@ internal static class OutputFeed
     }
 
     /// <summary>
+    /// The last few, newest last, cut to a readable length. What another app or a reminder started has no receipt to follow, so
+    /// this is where an AI app reads how it ended. Null when the organization keeps no feed.
+    /// </summary>
+    public static async Task<IReadOnlyList<object>?> LatelyAsync(DesktopOrg org, CancellationToken ct)
+    {
+        const int count = 10, length = 500;
+        if (org.Inbox?.Store is not { } store || !Keeps(store.Capabilities)) return null;
+        var found = new List<NumberedOutput>();
+        long at = Math.Max(0, (await store.ListOutputsAfterAsync(org.Record.OrgId, null, 1, ct: ct)).Next - count);
+        for (var more = true; more && found.Count < count;)
+        {
+            var page = await store.ListOutputsAfterAsync(org.Record.OrgId, at, count - found.Count, ct: ct);
+            found.AddRange(page.Outputs);
+            (at, more) = (page.Next, page.HasMore);
+        }
+        return found.Select(o =>
+        {
+            var data = InboxEntryCodec.SerializePayload(o.Output.Payload);
+            return (object)new { message = o.Output.MsgType, at = InboxEntryCodec.FormatTimestamp(o.Output.EmittedAtUtc), data = data.Length <= length ? data : data[..length] + "…" };
+        }).ToList();
+    }
+
+    /// <summary>
     /// Names a place in one run of an organization. A draft, the live organization, and one made later under the same id each
     /// have their own feed, so a place in one means nothing in another.
     /// </summary>

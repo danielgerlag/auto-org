@@ -145,7 +145,7 @@ internal sealed partial class DesktopTools(IHostLink host)
         return Result(text, new { orgs = rows });
     }
 
-    [Description("Shows an organization: how it is wired, what it is doing now and what waits for the user. AI apps that support it display a live map. Omit org_id to choose from all of them.")]
+    [Description("Shows an organization: how it is wired, what it is doing now, what waits for the user and the results it sent out in the last day, whoever started the work. AI apps that support it display a live map. Omit org_id to choose from all of them.")]
     private async Task<CallToolResult> ShowOrgAsync(
         [Description("The organization's id.")] string? org_id = null,
         CancellationToken ct = default)
@@ -175,6 +175,10 @@ internal sealed partial class DesktopTools(IHostLink host)
             text.AppendLine($"Waiting: {Text(task, "roleName")} to decide {Text(task, "taskName")} {task!["contextArgs"]?.ToJsonString()}");
         if (waiting.Count > 0) text.AppendLine($"The user decides here: {Text(org, "approvalsUrl")}");
         foreach (var line in EventLines(org).Concat(ConnectionLines(org))) text.AppendLine(line);
+        var sent = org["sent"] as JsonArray;
+        // Said even when there is nothing: that older results are gone doesn't mean there never were any.
+        if (sent is not null) text.AppendLine(sent.Count > 0 ? "What it sent out in the last day, newest last:" : "It sent out nothing in the last day. Older results aren't kept.");
+        foreach (var o in sent ?? []) text.AppendLine($"- {Text(o, "at")} {Text(o, "message")} {Text(o, "data")}");
         var activity = org["activity"]!.AsArray();
         if (activity.Count > 0) text.AppendLine("Recent activity:");
         foreach (var e in activity.TakeLast(6)) text.AppendLine($"- {Text(e, "principal")}: {Text(e, "detail")}");
@@ -182,7 +186,7 @@ internal sealed partial class DesktopTools(IHostLink host)
         return Result(text.ToString(), new
         {
             orgId = org_id, title = Text(org, "orgName"), mode, status = state, summary, waiting = waiting.Count,
-            connections = org["connections"], events = org["events"], inputs = org["inputs"], missionUrl = Text(org, "missionUrl"), approvalsUrl = Text(org, "approvalsUrl")
+            connections = org["connections"], events = org["events"], inputs = org["inputs"], sent, missionUrl = Text(org, "missionUrl"), approvalsUrl = Text(org, "approvalsUrl")
         });
     }
 

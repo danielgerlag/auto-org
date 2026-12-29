@@ -57,6 +57,7 @@ const startPages = [
 
 const aiAppPages = [
   { text: 'Get Started', link: '/ai-apps' },
+  { text: 'Tutorial: Your Other Apps', link: '/ai-apps/tutorial' },
   { text: 'How It Works', link: '/ai-apps/how-it-works' },
   { text: 'Tools, Models & Secrets', link: '/ai-apps/connect' },
   { text: 'Approvals & Safety', link: '/ai-apps/approvals' },

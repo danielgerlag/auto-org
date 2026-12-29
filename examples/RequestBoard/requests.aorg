@@ -1,0 +1,66 @@
+org RequestDesk version "1.0.0"
+
+msg RequestMade(request_id: Id, what: Str, cost: Int)
+msg RequestAnswered(request_id: Id, what: Str, approved: Bool)
+
+role Owner sla 7d timeout expire
+
+approval ApproveRequest(request_id: Id, what: Str, cost: Int) {
+  prompt "Buy this?"
+}
+
+irreversible tool Board {
+  answer_request(request_id: Id, approved: Bool) -> Str
+}
+
+// #region desk
+actor Desk[request_id: Id] {
+  state {
+    what = ""
+    cost = 0
+    answered = false
+  }
+
+  action answer(approved: Bool) {
+    answered = true
+    call Board.answer_request(request_id, approved)
+    emit RequestAnswered(request_id, what, approved) -> External
+  }
+
+  // The board tells about a new request.
+  on r: RequestMade from RequestBoard {
+    require cost == 0 && r.cost > 0
+    what = r.what
+    cost = r.cost
+    if cost <= 50 {
+      do answer(true)
+    } else {
+      assign ApproveRequest(request_id, what, cost) -> Owner for Board.answer_request(request_id, true)
+    }
+  }
+
+  on reply: ApproveRequest from Owner {
+    require !answered && cost > 0
+    do answer(reply.approved)
+  }
+
+  on timeout late: ApproveRequest {
+    require !answered
+    do answer(false)
+  }
+}
+// #endregion desk
+
+verify NothingBigWithoutYou {
+  bounds { Id: {"R1"} what: {"Chair"} cost: {50, 51} max_world_inputs_per_key: 2 }
+  input RequestBoard: RequestMade -> Desk
+
+  effect Board.answer_request from Desk {
+    invariant OwnerApprovesLarge: (approved && state.cost > 50) implies approved_by(Owner)
+    at_most_once AnsweredOnce by request_id
+  }
+
+  for Desk {
+    whenever EveryRequestIsAnswered: cost > 0 eventually answered
+  }
+}

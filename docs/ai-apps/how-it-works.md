@@ -74,6 +74,8 @@ Your app can start work by itself when an organization finishes something, for e
 
 > "When my refund organization sends RefundPaid, write a short note about it."
 
+[The tutorial](/ai-apps/tutorial#_6-let-your-ai-app-hear-about-it) shows this with a practice app.
+
 There is one event for each kind of message that an organization can send to `External`. Its name is the organization's id and the message, such as `refunds.RefundPaid`.
 
 - **It covers everything the organization sends out,** also what no chat asked for, such as a reminder. Something that waits for your decision isn't an event. That is a [notification](#notifications).
@@ -100,7 +102,7 @@ You get a desktop notification when something needs your decision, or when an or
 | `get_authoring_guide` | How to write an organization or connect its tools |
 | `verify_org` | Checks source. Each problem has a code, a fix and usually a line. A broken rule shows the steps that break it |
 | `create_org` | Creates a draft |
-| `list_orgs`, `show_org` | Lists organizations, or shows one on the map |
+| `list_orgs`, `show_org` | Lists organizations, or shows one on the map, with up to ten results it sent out in the last day |
 | `send_work`, `get_status` | Sends a message and follows it |
 | `simulate_decision` | Answers a decision, in drafts only |
 | `list_approvals` | What waits for you, with the link |

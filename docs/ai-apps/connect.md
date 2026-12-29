@@ -21,7 +21,7 @@ aorg treats every operation as irreversible unless the server marks it as read-o
 
 ## Act on what happens in another app
 
-An organization can listen to another app and start work when something new appears there, with every AI app closed. It works with any MCP server that has something to read. Ask your app, for example:
+An organization can listen to another app and start work when something new appears there, with every AI app closed. It works with any MCP server that has something to read. To try it first with a practice app, follow [the tutorial](/ai-apps/tutorial). For a real one, ask your app, for example:
 
 > "Connect the MCP server at https://mcp.example.com to aorg. When a new item appears there, send it to this organization."
 

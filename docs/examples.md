@@ -10,6 +10,7 @@ description: Full dual-runtime .NET and Python applications, dedicated walkthrou
 - **[Verification playground](/#try-it):** In-browser refund desk (`examples/RefundPlayground/`): send a fallible agent a $10,000 request, break the approval gate, and read the verifier's counterexample. No install.
 - **[6-Level Learning Curve](/learning-curve):** Progressive specs (`examples/learning-curve/`) from a 45-line zero-LLM actor to DACI protocols and taint walls.
 - **[Live Treasury Bank](/live-treasury-bank):** Standalone Python bank UI + `/mcp` server wired to vanilla `aorg-server` with capability-jailed MCP tools and a `FinanceController` approval gate.
+- **[Request Board](/ai-apps/tutorial):** A practice app (`examples/RequestBoard/`) starts work in an organization, you approve what matters, and your AI app hears about the result. No account or AI model.
 - **[MicroSaaS Company](/micro-saas-company):** Six [guided walkthroughs](/micro-saas-company#guided-walkthroughs) on macOS, Linux and Windows. Follow a customer request, a failed rollout, an incident, a refund, a paid launch or an audit across seven local vendor APIs. No model key required for rehearsal.
 - **[Memory Compartments](/memory-compartments):** Private agent scratchpads, overlapping `group` ACLs, `Restricted` taint walls, and 4 concrete storage backends.
 - **[SLA Reminder Desk](/sla-reminder-desk):** Zero-LLM example comparing ephemeral `timer` and durable repeating `reminder`, cancellation, temporal liveness, and restart recovery in `aorg-server`.
