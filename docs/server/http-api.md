@@ -119,6 +119,8 @@ The inbox is **on by default** (`inbox = "auto"`): every public ingress request 
 4. **Retry.** Retryable failures re-queue the head with full-jitter exponential backoff (`retry_backoff_sec`), keeping the lane blocked. After `max_attempts` the entry is dead-lettered: `on_poison = "skip"` lets the lane continue, `"block_lane"` parks it until an admin requeues or deletes the entry. Route, contract, `ensures`, and budget violations fail at once without retry. Redelivery always reuses the envelope id, so a stateful actor returns `duplicate_ignored`; agents are at-least-once under lease takeover.
 5. **Shutdown.** The dispatcher stops claiming, lets running entries finish for a few seconds, then releases their leases so another pod can take them immediately.
 
+A later stateful turn can commit while its tool batch waits for an earlier write. A receipt with `outputsComplete = false` can indicate work left for recovery even with `lane_release = "completed"`. A duplicate receipt confirms that the input was seen. Check the pending outbox before treating its external effects as delivered.
+
 **Responses** (`POST /v1/ingress/{target}/{msgType}`, request format unchanged):
 
 | Situation | Status | Body / headers |
@@ -193,7 +195,7 @@ The standalone `OrgHttpIngressHost` takes the same binding (`inboxBinding:`; nul
 1. **Overload returns `429`/`503`** instead of waiting without bound: `429 lane_full` past `max_lane_depth` (1000) entries for one key, `503 scope_full` past `max_depth` (100000) per org, both with `Retry-After`. `503 inbox_unavailable` when the store cannot be written; the body says only "The inbox store is unavailable." and the exception goes to the log, trace (`org.ingress.admit`), and flight recorder (`INGRESS_STORE_ERROR`).
 2. **A disconnected client no longer cancels processing.** The entry runs to completion; poll its receipt.
 3. **Unknown and `External` targets return `404`** before anything is stored (unchanged since phase 0).
-4. **Per-key order is FIFO** by admission, instead of whatever order the actor lock granted.
+4. **Per-key FIFO** orders admission and dispatch on a single ingress lane. In standalone MAF and LangGraph, a separate [outbox rule](/persistence#tool-delivery-order) orders irreversible tool calls by commit for each stateful actor instance. Reentrant turns may commit in a different order from admission. Stateless messages have independent lanes.
 5. **About three small store writes per request** (admit, hand off, complete). On an idle lane the admitting pod dispatches inline. Negligible in memory, milliseconds on Postgres, Table, and Cosmos.
 6. **Standalone hosts' `202` means "durably queued"**: `OrgHttpIngressHost` and Python `OrgHttpIngressServer` answer `202` + receipt as soon as the entry is admitted (no more 150 ms race), and wait for the terminal result only on `Prefer: wait=N`.
 7. **Response bodies gain `receiptId`, `status`, and `outcome`**; the `200` body otherwise stays the same. Internal errors keep reading "Internal server error.".

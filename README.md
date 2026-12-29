@@ -25,7 +25,7 @@ AI agents are great at reasoning and drafting, and unreliable at enforcing hard 
 
 - **Deterministic gates around LLMs:** Stateful actors enforce routing ACLs, state guards, budgets, and postconditions (`ensures`) around probabilistic agents.
 - **Formally verified before deployment:** Built-in static analysis, SMT checks, bounded model checking (`aorg verify`), and unbounded proofs (`aorg prove`) catch broken approval gates and produce concrete counterexamples offline.
-- **Safe side effects & human roles:** `irreversible` tools execute only in a post-commit durable outbox with deterministic idempotency keys; human `approval` and structured `task` gates park cleanly with SLAs and escalation.
+- **Safe side effects & human roles:** Stateful actors with persistent storage use a [durable outbox](docs/persistence.md#tool-delivery-order) for `irreversible` calls. Recovery is at least once, so destinations must deduplicate the supplied idempotency keys. Stateless workers deliver from memory. Human `approval` and structured `task` gates support SLAs and escalation.
 - **Compile once, run anywhere:** One proof-carrying bundle (`*.orgir.json`) runs on the no-code [`aorg-server`](https://auto-org.io/server), [`.NET 10` (MAF & Orleans)](https://auto-org.io/maf-guide), or [`Python 3.12` (LangGraph)](https://auto-org.io/langgraph-guide).
 
 ---

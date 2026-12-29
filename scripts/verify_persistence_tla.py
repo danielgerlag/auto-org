@@ -38,6 +38,7 @@ MODELS = {
         "ack_on_enqueue": "AckOnlyAfterReplayCommit",
         "new_correlation": "OriginalCorrelationPreserved",
     },
+    "OrderedToolDelivery": {"recovery_overtakes": "ToolOrderAcrossBatches"},
     "OutboxLeaseDelivery": {
         "no_claim": "SingleDeliverer",
         "no_recheck": "NoRedeliveryAfterAck",
