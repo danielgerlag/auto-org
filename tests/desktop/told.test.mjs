@@ -365,7 +365,10 @@ describe('told by another app', () => {
       await approve((await ai.call('propose_change', { org_id, go_live: true })).data.consentUrl);
     }
     for (const org_id of orgs) await until(`${org_id} to listen`, async () => (await ai.call('show_org', { org_id })).data.events.every(e => e.state === 'listening'), 30_000);
-    await until('the connections', () => service.streams.size === 20, 30_000);
+    await until('the connections', () => {
+      assert.ok(service.streams.size <= 20, `expected at most 20 resource streams, got ${service.streams.size}`);
+      return service.streams.size === 20;
+    }, 30_000);
     service.change('new');
     await until('each to notice it', () => noted().length === orgs.length * each, 60_000);
     assert.equal(service.streams.size, 20);

@@ -13,7 +13,29 @@ public sealed record BudgetSnapshot(
     string? BreachedBudgetName,
     string? OnExceededAction,
     string? EscalateRole,
-    string? BreachReason);
+    string? BreachReason)
+{
+    /// <summary>Admitted tool costs that have not yet settled into TotalUsd.</summary>
+    public double ReservedUsd { get; init; }
+}
+
+/// <summary>A fixed price locked in at dispatch. Dispose once the adapter returns or throws.</summary>
+public sealed class ToolCallReservation : IDisposable
+{
+    private Action? _settle;
+    public bool Allowed => !Snapshot.Breached;
+    public BudgetSnapshot Snapshot { get; }
+    public double CostUsd { get; }
+
+    internal ToolCallReservation(BudgetSnapshot snapshot, double costUsd, Action? settle)
+    {
+        Snapshot = snapshot;
+        CostUsd = costUsd;
+        _settle = settle;
+    }
+
+    public void Dispose() => Interlocked.Exchange(ref _settle, null)?.Invoke();
+}
 
 public sealed record BudgetDecision(
     bool Allowed,
@@ -30,6 +52,8 @@ public sealed class CorrelationBudgetTracker
         public readonly object Gate = new();
         public readonly Stopwatch Timer = Stopwatch.StartNew();
         public double TotalUsd;
+        public double ReservedUsd;
+        public HashSet<string>? PricedEffects;
         public int TotalTokens;
         public bool Breached;
         public string? BreachedBudgetName;
@@ -109,6 +133,62 @@ public sealed class CorrelationBudgetTracker
         return false;
     }
 
+    /// <summary>
+    /// Check spent + all outstanding reservations + this price under one correlation lock.
+    /// A retry with the same outbox key reuses its original charge. Once an invocation starts
+    /// even an exception can mean that the remote service applied it, so settle conservatively.
+    /// </summary>
+    public ToolCallReservation TryReserveToolCall(string correlationId, string toolName, string? idempotencyKey = null)
+    {
+        var ledger = _ledgers.GetOrAdd(correlationId, _ => new CorrelationLedger());
+        lock (ledger.Gate)
+        {
+            bool replay = idempotencyKey is not null && ledger.PricedEffects?.Contains(idempotencyKey) == true;
+            double cost = replay ? 0 : ToolPrice(toolName);
+            EvaluateLocked(ledger, projectedUsd: cost);
+            if (ledger.Breached)
+                return new ToolCallReservation(ToSnapshotLocked(correlationId, ledger), 0, null);
+
+            // Even a free effect can be retried after a hot swap introduces a price or a cap.
+            if (!replay && idempotencyKey is not null)
+                (ledger.PricedEffects ??= new(StringComparer.Ordinal)).Add(idempotencyKey);
+            if (cost == 0 && !HasBudgets)
+                return new ToolCallReservation(ToSnapshotLocked(correlationId, ledger), 0, null);
+
+            ledger.ReservedUsd += cost;
+            return new ToolCallReservation(ToSnapshotLocked(correlationId, ledger), cost, () =>
+            {
+                lock (ledger.Gate)
+                {
+                    ledger.ReservedUsd = Math.Max(0, ledger.ReservedUsd - cost);
+                    ledger.TotalUsd += cost;
+                    EvaluateLocked(ledger);
+                }
+            });
+        }
+    }
+
+    /// <summary>Rebuild known spend from the durable completed prefix of an unacknowledged batch.</summary>
+    public void RestoreToolCharge(string correlationId, string toolName, string idempotencyKey)
+    {
+        var ledger = _ledgers.GetOrAdd(correlationId, _ => new CorrelationLedger());
+        lock (ledger.Gate)
+        {
+            var cost = ToolPrice(toolName);
+            if (!(ledger.PricedEffects ??= new(StringComparer.Ordinal)).Add(idempotencyKey)) return;
+            ledger.TotalUsd += cost;
+            EvaluateLocked(ledger);
+        }
+    }
+
+    private double ToolPrice(string toolName)
+    {
+        double cost = _toolCallPricing.TryGetValue(toolName, out var price) ? price : 0;
+        if (!double.IsFinite(cost) || cost < 0)
+            throw new OrgConfigurationException($"Invalid USD price for tool '{toolName}'.");
+        return cost;
+    }
+
     public BudgetDecision RecordToolCall(string correlationId, string toolName, double? explicitUsd = null)
     {
         double usd = explicitUsd ?? (_toolCallPricing.TryGetValue(toolName, out var c) ? c : 0.0);
@@ -138,13 +218,14 @@ public sealed class CorrelationBudgetTracker
     {
         if (ledger.Breached || _budgets.Count == 0) return;
         long elapsed = ledger.Timer.ElapsedMilliseconds;
-        double checkUsd = Math.Round(ledger.TotalUsd + Math.Max(0.0, projectedUsd), 6);
+        double checkUsd = ledger.TotalUsd + ledger.ReservedUsd + Math.Max(0.0, projectedUsd);
         int checkTokens = ledger.TotalTokens + Math.Max(0, projectedTokens);
         foreach (var b in _budgets)
         {
-            if (b.MaxUsdPerCorrelation is double maxUsd && checkUsd > maxUsd + 1e-9)
+            if (b.MaxUsdPerCorrelation is double maxUsd && checkUsd > maxUsd + maxUsd * 1e-12)
             {
-                MarkBreached(ledger, b, $"USD cost ${checkUsd:0.0000} exceeded max_usd_per_correlation ${maxUsd:0.00}");
+                var kind = projectedUsd > 0 || ledger.ReservedUsd > 0 ? "Projected USD cost" : "USD cost";
+                MarkBreached(ledger, b, $"{kind} ${checkUsd:G12} exceeded max_usd_per_correlation ${maxUsd:G12}");
                 return;
             }
             if (b.MaxTokensPerCorrelation is int maxTok && checkTokens > maxTok)
@@ -178,7 +259,7 @@ public sealed class CorrelationBudgetTracker
         l.BreachedBudgetName,
         l.OnExceededAction,
         l.EscalateRole,
-        l.BreachReason);
+        l.BreachReason) { ReservedUsd = l.ReservedUsd };
 }
 
 public sealed record BudgetReservationResult(bool Allowed, string? ReservationId, long SpentCents, long ReservedCents, string? Reason = null);

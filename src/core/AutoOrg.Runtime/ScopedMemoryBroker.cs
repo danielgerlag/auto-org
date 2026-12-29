@@ -2,7 +2,10 @@ using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
 
-public sealed class OrgSecurityViolationException(string message) : Exception(message);
+public class OrgSecurityViolationException(string message) : Exception(message);
+
+/// <summary>A denied tool call is a permanent budget refusal, including during post-commit delivery.</summary>
+public sealed class ToolBudgetExceededException(string message) : OrgSecurityViolationException(message);
 
 /// <summary>
 /// Raised when an actor turn or host requires a runtime binding or capability (such as a judge decision tier,

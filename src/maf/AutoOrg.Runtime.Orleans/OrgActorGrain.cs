@@ -681,9 +681,10 @@ public abstract class OrgActorGrainBase(
             }
             catch (Exception ex)
             {
-                if (await RecordOutboxFailureAsync(next, next.ItemId, ex.Message, ex is UnknownEmitTargetException))
-                    continue;
-                throw;
+                var dead = await RecordOutboxFailureAsync(next, next.ItemId, ex.Message, ex is UnknownEmitTargetException or ToolBudgetExceededException);
+                // Persist the denied turn's suffix before signalling an incomplete deferred flush to the ingress lane.
+                if (!dead || ex is ToolBudgetExceededException) throw;
+                continue;
             }
 
             await _stateLock.WaitAsync();

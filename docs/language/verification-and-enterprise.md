@@ -208,7 +208,7 @@ learn TuneFraudGate {
 
 ## Budgets (`budget`)
 
-Declares hard per-correlation cost, token, and latency caps verified statically (`AORG022`), checked formally by `OrgModelChecker`, and enforced at runtime by `CorrelationBudgetTracker` in both `.NET` and `Python`.
+Declares per-correlation cost, token, and latency caps verified statically (`AORG022`), checked formally by `OrgModelChecker`, and enforced at runtime by `CorrelationBudgetTracker` in both `.NET` and `Python`. Each engine reserves fixed tool prices before dispatch. See [fixed-price tools and outbox recovery](/enterprise-scale#fixed-price-tools-and-outbox-recovery) for accounting, denial receipts and the limits of recovery across process restarts.
 
 ```aorg
 budget OrderBudget {

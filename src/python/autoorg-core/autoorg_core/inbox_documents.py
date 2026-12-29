@@ -660,6 +660,7 @@ class DocumentInboxStore(InboxStore):
                 nxt = self._advanced(lane, claim.seq)
             elif isinstance(t, InboxTransition.Fail):
                 updated = replace(head, status=InboxStatus.FAILED, outcome=t.outcome, last_error=t.error, completed_at_ms=now,
+                                  outputs_complete=t.outputs_complete,
                                   expires_at_ms=now + _ms(t.retention_sec))
                 nxt = self._advanced(lane, claim.seq)
             elif isinstance(t, InboxTransition.Retry):

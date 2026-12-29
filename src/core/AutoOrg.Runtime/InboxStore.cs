@@ -135,7 +135,10 @@ public abstract record InboxTransition
     /// <summary>`lane_release = "completed"`: the whole cascade finished while the lane was held.</summary>
     public sealed record Complete(string Outcome, string ExecutedPod, TimeSpan Retention) : InboxTransition;
     /// <summary>Non-retryable failure; the lane advances.</summary>
-    public sealed record Fail(string Outcome, string Error, TimeSpan Retention) : InboxTransition;
+    public sealed record Fail(string Outcome, string Error, TimeSpan Retention) : InboxTransition
+    {
+        public bool OutputsComplete { get; init; } = true;
+    }
     /// <summary>Retryable failure; the head stays and keeps blocking its lane until <paramref name="NextAttemptAtUtc"/>.</summary>
     public sealed record Retry(DateTimeOffset NextAttemptAtUtc, string Error) : InboxTransition;
     /// <summary>Attempts exhausted. <paramref name="BlockLane"/> parks the lane until an admin requeues or deletes the entry.</summary>

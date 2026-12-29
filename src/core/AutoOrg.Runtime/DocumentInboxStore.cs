@@ -657,7 +657,7 @@ public sealed class DocumentInboxStore : IInboxStore
                     next = await AdvancedAsync(lane, claim.Seq, ct).ConfigureAwait(false) ?? Emptied(lane);
                     break;
                 case InboxTransition.Fail f:
-                    updated = head with { Status = InboxStatus.Failed, Outcome = f.Outcome, LastError = f.Error, CompletedAtUtc = now, ExpiresAtUtc = now + f.Retention };
+                    updated = head with { Status = InboxStatus.Failed, Outcome = f.Outcome, OutputsComplete = f.OutputsComplete, LastError = f.Error, CompletedAtUtc = now, ExpiresAtUtc = now + f.Retention };
                     next = await AdvancedAsync(lane, claim.Seq, ct).ConfigureAwait(false) ?? Emptied(lane);
                     break;
                 case InboxTransition.Retry r:

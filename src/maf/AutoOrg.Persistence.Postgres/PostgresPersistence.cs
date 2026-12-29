@@ -2187,7 +2187,7 @@ public sealed class PostgresInboxStore : IInboxStore, IDisposable
                     await AdvanceAsync(conn, tx, claim.Scope, claim.LaneKey, claim.Seq, ct).ConfigureAwait(false);
                     break;
                 case InboxTransition.Fail f:
-                    await WriteEntryAsync(conn, tx, head with { Status = InboxStatus.Failed, Outcome = f.Outcome, LastError = f.Error,
+                    await WriteEntryAsync(conn, tx, head with { Status = InboxStatus.Failed, Outcome = f.Outcome, OutputsComplete = f.OutputsComplete, LastError = f.Error,
                         CompletedAtUtc = now, ExpiresAtUtc = now + f.Retention }, ct).ConfigureAwait(false);
                     await AdvanceAsync(conn, tx, claim.Scope, claim.LaneKey, claim.Seq, ct).ConfigureAwait(false);
                     break;

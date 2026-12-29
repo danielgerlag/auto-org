@@ -844,12 +844,35 @@ def test_inbox_receipts_return_only_outputs_attributed_to_the_entry():
 def test_dispatcher_fails_a_root_the_receivers_budget_refused(lane_release):
     engine = FakeEngine(lambda env: IngressHandoff(InboxOutcome.BUDGET_EXCEEDED))
     with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on", "lane_release": lane_release}) as inbox:
-        admit(inbox, "over", "K")
+        admitted = admit(inbox, "over", "K")
         inbox.start()
         failed = inbox.wait_for_terminal("over", 10)
         assert (failed.status, failed.outcome, failed.attempts) == (InboxStatus.FAILED, InboxOutcome.BUDGET_EXCEEDED, 1)
         assert IngressInbox.terminal_status_code(failed) == 422
+        # A budget handoff with no pending tool outputs retains its null response.
+        assert inbox.receipt(failed, admitted.receipt_id)["outputsComplete"] is None
         assert IngressInbox.public_error(failed) == "Budget exceeded for correlation 'c-over' at 'Keyed'."
+
+
+def test_unmarked_peer_422_remains_a_contract_violation():
+    from autoorg_core.cluster import ClusterPeer, OrgClusterRouter
+    from autoorg_core.ingress import OrgHttpIngressServer
+
+    def reject(fwd, inbox):
+        raise RuntimeError("The payload mentions budget_exceeded, but violates a contract")
+
+    owner = FakeEngine()
+    owner.deliver_forwarded = reject
+    with OrgHttpIngressServer(owner, cluster_secret="test-secret", inbox_bindings={"inbox": "off"}) as server:
+        router = OrgClusterRouter("ingress", "http://127.0.0.1:1", cluster_secret="test-secret",
+                                  static_peers=[ClusterPeer("owner", server.base_url)])
+        engine = FakeEngine(lambda env: router.route_or_forward(env.target, "K", vars(env), "ingress"))
+        with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on", "lane_release": "completed"}) as inbox:
+            admitted = admit(inbox, "ordinary", "K")
+            inbox.start()
+            failed = inbox.wait_for_terminal("ordinary", 10)
+            assert (failed.status, failed.outcome, failed.attempts) == (InboxStatus.FAILED, InboxOutcome.CONTRACT_VIOLATION, 1)
+            assert inbox.receipt(failed, admitted.receipt_id)["outputsComplete"] is None
 
 
 def test_dispatcher_releases_unfinished_leases_on_shutdown_so_a_peer_takes_over_at_once():

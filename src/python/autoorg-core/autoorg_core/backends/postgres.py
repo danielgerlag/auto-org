@@ -1273,6 +1273,7 @@ class PostgresInboxStore:
                 self._advance(conn, claim.scope, claim.lane_key, claim.seq)
             elif isinstance(t, InboxTransition.Fail):
                 self._write(conn, replace(head, status=InboxStatus.FAILED, outcome=t.outcome, last_error=t.error, completed_at_ms=now,
+                                          outputs_complete=t.outputs_complete,
                                           expires_at_ms=now + self._ms(t.retention_sec)))
                 self._advance(conn, claim.scope, claim.lane_key, claim.seq)
             elif isinstance(t, InboxTransition.Retry):

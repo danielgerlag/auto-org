@@ -209,6 +209,12 @@ public sealed class OrgClusterRouter
                     new KeyValuePair<string, object?>("outcome", "error"));
                 if (resp.StatusCode == HttpStatusCode.TooManyRequests)
                     throw await BackpressureFromAsync(resp, owner, ct).ConfigureAwait(false);
+                // The owner may already have committed the turn and parked a denied tool batch.
+                // Distinguish this from an ordinary validation rejection without parsing peer error text.
+                if (resp.StatusCode == HttpStatusCode.UnprocessableEntity
+                    && resp.Headers.TryGetValues("X-AutoOrg-Outcome", out var refused)
+                    && refused.FirstOrDefault() == InboxOutcome.BudgetExceeded)
+                    throw new ToolBudgetExceededException(IngressDispatcher.BudgetExceededError(envelope));
                 if ((int)resp.StatusCode >= 400 && (int)resp.StatusCode < 500)
                 {
                     var errText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);

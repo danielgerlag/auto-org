@@ -455,7 +455,12 @@ public sealed class IngressInbox : IAsyncDisposable
             ["lastError"] = PublicError(entry),
             ["lanePosition"] = position,
             ["externalOutputs"] = outputs.Outputs.Select(o => new Dictionary<string, object?> { ["sender"] = o.Sender, ["msgType"] = o.MsgType, ["payload"] = o.Payload }).ToList(),
-            ["outputsComplete"] = entry.Status == InboxStatus.Completed ? outputs.Complete : (bool?)null
+            ["outputsComplete"] = entry.Status switch
+            {
+                InboxStatus.Completed => outputs.Complete,
+                InboxStatus.Failed when entry.Outcome == InboxOutcome.BudgetExceeded && !entry.OutputsComplete => false,
+                _ => (bool?)null
+            }
         };
     }
 
@@ -862,7 +867,10 @@ public sealed class IngressDispatcher
         catch (OrgSecurityViolationException ex)
         {
             activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-            await FinishAsync(claim, new InboxTransition.Fail(ClassifyViolation(ex.Message), ex.Message, Options.DedupRetention), stopRenewal, renewal).ConfigureAwait(false);
+            var toolDenied = ex is ToolBudgetExceededException;
+            var outcome = toolDenied ? InboxOutcome.BudgetExceeded : ClassifyViolation(ex.Message);
+            await FinishAsync(claim, new InboxTransition.Fail(outcome, ex.Message, Options.DedupRetention)
+                { OutputsComplete = !toolDenied }, stopRenewal, renewal).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is OrgConfigurationException or NotSupportedException)
         {
@@ -952,6 +960,12 @@ public sealed class IngressDispatcher
                 });
             }
             OrgTelemetry.IngressEndToEnd.Record(Math.Max(0, (_inbox.Time.GetUtcNow() - entry.Admission.AdmittedAtUtc).TotalSeconds), _orgTag);
+        }
+        catch (ToolBudgetExceededException ex)
+        {
+            // The root already committed and released its lane. Its dead-lettered suffix cannot produce complete outputs.
+            _engine.RecordIngressEvent(entry.Envelope.CorrelationId, "INGRESS_BUDGET_EXCEEDED", $"{entry.EnvelopeId}: {ex.Message}");
+            await Store.CompleteAsync(_inbox.Scope, entry.EnvelopeId, outputsComplete: false, Options.DedupRetention, CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {

@@ -351,7 +351,11 @@ internal sealed partial class EventListener
     {
         // Half of the connections are left for events, which have no timer to fall back on.
         var place = StreamsOf(record);
-        if (place.CurrentCount <= StreamsPerOwner / 2 || !place.Wait(0)) return DateTimeOffset.UtcNow + Busy;
+        // Watchers for the same owner can start together. Only one may take the last watch slot.
+        lock (place)
+        {
+            if (place.CurrentCount <= StreamsPerOwner / 2 || !place.Wait(0)) return DateTimeOffset.UtcNow + Busy;
+        }
         try { return await WatchInPlaceAsync(record, name, entry, stopping).ConfigureAwait(false); }
         finally { place.Release(); }
     }

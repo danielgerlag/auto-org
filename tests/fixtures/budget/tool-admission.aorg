@@ -1,0 +1,36 @@
+org ToolAdmission version "1.0.0"
+msg Start(id: Id)
+msg Once(id: Id)
+msg Read(id: Id)
+role Ops sla 1h timeout expire
+budget RunLimit {
+  max_usd_per_correlation: 1.00
+  on_exceeded: halt
+}
+irreversible tool Job {
+  run(index: Int) -> Str
+  cost_usd: 0.60
+}
+readonly tool Lookup {
+  read(index: Int) -> Str
+  cost_usd: 0.60
+}
+actor Desk[id: Id] {
+  state { started = false }
+  on s: Start from Client {
+    require !started
+    started = true
+    call Job.run(1)
+    call Job.run(2)
+    call Job.run(3)
+  }
+  on o: Once from Client {
+    started = true
+    call Job.run(1)
+  }
+  on r: Read from Client {
+    call Lookup.read(1)
+    call Lookup.read(2)
+    started = true
+  }
+}

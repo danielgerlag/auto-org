@@ -87,6 +87,9 @@ public sealed record ToolBindingEntry(
     string? SandboxScope = null,
     string? SandboxWorkspace = null)
 {
+    // An explicit TOML zero overrides the declared price. An omitted price inherits it.
+    public bool HasExplicitCost { get; init; }
+
     public bool UsesSandbox =>
         !string.IsNullOrWhiteSpace(SandboxProfile)
         || !string.IsNullOrWhiteSpace(SandboxScope)
@@ -495,8 +498,10 @@ public static class OrgBindingsLoader
                     : null;
                 int timeout = currentProps.TryGetValue("timeout_sec", out var ts) && int.TryParse(ts, NumberStyles.Integer, CultureInfo.InvariantCulture, out var tval)
                     ? tval : 120;
-                double toolCost = currentProps.TryGetValue("cost_usd_per_call", out var tcStr) && double.TryParse(tcStr, CultureInfo.InvariantCulture, out var tcv) ? tcv : 0.0;
-                if (!double.IsFinite(toolCost) || toolCost < 0)
+                double toolCost = 0;
+                bool hasToolCost = currentProps.TryGetValue("cost_usd_per_call", out var tcStr);
+                if (hasToolCost && (!double.TryParse(tcStr, CultureInfo.InvariantCulture, out toolCost)
+                    || !double.IsFinite(toolCost) || toolCost < 0))
                     throw new OrgBindingsValidationException($"[tools.\"{toolKey}\"].cost_usd_per_call must be finite and >= 0.");
                 string? toolSandboxProfile = null;
                 if (currentProps.TryGetValue("sandbox_profile", out var tsp))
@@ -538,7 +543,7 @@ public static class OrgBindingsLoader
                     Headers: headers.Count > 0 ? headers : null,
                     SandboxProfile: toolSandboxProfile,
                     SandboxScope: toolSandboxScope,
-                    SandboxWorkspace: toolSandboxWorkspace);
+                    SandboxWorkspace: toolSandboxWorkspace) { HasExplicitCost = hasToolCost };
             }
             else if (section.StartsWith("externs.", StringComparison.Ordinal))
             {

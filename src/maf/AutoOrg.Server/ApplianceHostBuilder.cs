@@ -725,6 +725,8 @@ public static class ApplianceHostBuilder
                 }
                 catch (OrgSecurityViolationException ex)
                 {
+                    if (ex is ToolBudgetExceededException)
+                        ctx.Response.Headers["X-AutoOrg-Outcome"] = InboxOutcome.BudgetExceeded;
                     return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
                 }
                 // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error.
@@ -1657,6 +1659,16 @@ internal sealed class DeclarativeOrleansEffectHost(
     private readonly Dictionary<string, ActorDecl> _actors = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
     private readonly Dictionary<string, AgentDecl> _agents = bundle.Spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
 
+    private async Task<object?> InvokeToolAsync(IOrgToolAdapter tool, string op, OrgCallContext ctx,
+        IReadOnlyDictionary<string, object?> args, CancellationToken ct)
+    {
+        if (agentEngine is not null)
+            return (await agentEngine.InvokeBudgetedToolAsync(tool, op, ctx, args, ct).ConfigureAwait(false)).Result;
+        if (bundle.Spec.Budgets.Count > 0)
+            throw new OrgConfigurationException("The Orleans effect host needs a budget tracker for priced tools.");
+        return await tool.InvokeAsync(op, ctx, args, ct).ConfigureAwait(false);
+    }
+
     public async Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, PreCommitEffect effect, CancellationToken ct = default)
     {
         switch (effect)
@@ -1664,7 +1676,7 @@ internal sealed class DeclarativeOrleansEffectHost(
             case InvokePreCommitToolEffect te:
                 if (!_tools.TryGetValue(te.ToolName, out var tool))
                     throw new OrgConfigurationException($"No declarative tool binding configured for '{te.ToolName}'.");
-                return await tool.InvokeAsync(te.OpName, new OrgCallContext(correlationId, actorName), te.NamedArgs, ct).ConfigureAwait(false);
+                return await InvokeToolAsync(tool, te.OpName, new OrgCallContext(correlationId, actorName), te.NamedArgs, ct).ConfigureAwait(false);
 
             case InvokeExternFnEffect ee:
                 if (externs is null)
@@ -1690,7 +1702,8 @@ internal sealed class DeclarativeOrleansEffectHost(
                     throw new OrgConfigurationException($"No declarative tool binding configured for '{item.TargetOrTool}'.");
                 var args = OrgValueTypes.CoerceToolArgs(bundle.Spec, item.TargetOrTool, item.OpOrMsgType,
                     item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal));
-                await tool.InvokeAsync(item.OpOrMsgType, new OrgCallContext(correlationId, actorName, item.IdempotencyKey), args, ct).ConfigureAwait(false);
+                await InvokeToolAsync(tool, item.OpOrMsgType,
+                    new OrgCallContext(correlationId, actorName, item.IdempotencyKey), args, ct).ConfigureAwait(false);
                 break;
 
             case "escalate":

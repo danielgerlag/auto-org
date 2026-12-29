@@ -22,10 +22,12 @@ from urllib.request import Request, urlopen
 import uuid
 
 from .actor_store import identity_digest
+from .budget import ToolBudgetExceededError
+from .cluster import ForwardedToolBudgetExceededError
 from .ingress_admission import IngressAdmissionController, IngressBackpressureError
 from .ingress_inbox import (
-    IngressInbox, IngressRejectedError, IngressSubmission, InboxStatus, acquire_shared_inbox, format_seconds, format_timestamp,
-    release_shared_inbox, sha256_hex, validate_external_route,
+    IngressInbox, IngressRejectedError, IngressSubmission, InboxOutcome, InboxStatus, acquire_shared_inbox,
+    format_seconds, format_timestamp, release_shared_inbox, sha256_hex, validate_external_route,
 )
 from .kernel import (
     REMINDER_SENDER,
@@ -809,6 +811,10 @@ class OrgHttpIngressServer:
                 except IngressBackpressureError as exc:
                     self._json(429, {"ok": False, "code": exc.code, "error": str(exc)},
                                {"Retry-After": str(exc.retry_after_sec)})
+                    return
+                except (ToolBudgetExceededError, ForwardedToolBudgetExceededError) as exc:
+                    self._json(422, {"ok": False, "error": str(exc)},
+                               {"X-AutoOrg-Outcome": InboxOutcome.BUDGET_EXCEEDED})
                     return
                 except (OrgAclDeniedError, PermissionError, RuntimeError) as exc:
                     self._json(422, {"ok": False, "error": str(exc)})
