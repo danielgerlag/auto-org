@@ -431,6 +431,105 @@ def test_checkpoint_failure_preserves_original_error_and_successor(tmp_path, bun
             assert batch["attempts"] == 1 and "adapter offline" in batch["last_error"]
 
 
+@pytest.mark.parametrize("failed_call", [1, 2])
+def test_late_failure_cannot_write_to_same_engine_successor(tmp_path, bundles, failed_call):
+    entered, finish = Event(), Event()
+    error = OSError("late adapter failure")
+    calls = []
+
+    def tool(op, ctx, args):
+        calls.append(args["index"])
+        if args["index"] == failed_call:
+            entered.set()
+            assert finish.wait(15)
+            raise error
+        return "ok"
+
+    with engine_for(tmp_path, bundles, tool, "0.25") as engine, ThreadPoolExecutor(max_workers=1) as pool:
+        store, leases = engine.actor_store, engine._leases
+        delivery = pool.submit(submit, engine)
+        try:
+            assert entered.wait(10)
+            batch, = store.load_one("Desk", "A").pending_batches
+            ids = ("Desk", "A", batch["batch_id"])
+            original = leases._lookup(*ids)
+            assert original is not None and original.thread_id != "successor"
+            # Force a takeover and let verification retire the old acquisition while its adapter waits.
+            store.release_batch_claim(*ids, leases.owner)
+            assert store.try_claim_batch(*ids, "interim", 60)
+            assert not leases.owns(*ids, "run", original.thread_id, verify=True)
+            assert leases._lookup(*ids) is None
+            store.release_batch_claim(*ids, "interim")
+
+            # A fresh delivery thread in this engine reuses the very same store owner.
+            assert leases.try_acquire("Desk", "A", batch, "successor")
+            successor = leases._lookup(*ids)
+            assert successor is not None and successor is not original
+            assert successor.owner == original.owner
+        finally:
+            finish.set()
+        with pytest.raises(OSError, match="late adapter failure") as raised:
+            delivery.result(timeout=10)
+        assert raised.value is error
+        assert calls == list(range(1, failed_call + 1))
+        assert leases._lookup(*ids) is successor
+        assert leases.owns(*ids, "run", "successor")
+        assert store._is_batch_claimed_by(*ids, leases.owner)
+        current, = store.load_one("Desk", "A").pending_batches
+        assert (current.get("delivered_through") or 0, current.get("attempts") or 0) == (0, 0)
+        assert not current.get("last_error") and not current.get("dead")
+
+
+@pytest.mark.parametrize("mode", ["fresh", "recovery"])
+@pytest.mark.parametrize("fails", [True, False])
+def test_retired_approval_handler_cannot_release_or_resume_same_parked_thread(tmp_path, mixed_effects, mode, fails):
+    with engine_for(tmp_path, mixed_effects, lambda *args: "ok", "0.25") as engine:
+        leases = engine._leases
+        if mode == "recovery":
+            submit(engine, "Ask")
+            parked, = engine.pending_role_task_requests("run")
+            leases.release("Desk", "A", parked["batch_id"])
+        successor = gate = None
+
+        def late_handler(request):
+            nonlocal successor, gate
+            gate = request
+            ids = ("Desk", "A", gate["batch_id"])
+            original = leases._lookup(*ids)
+            assert original is not None
+            # Retire and recover the same parked gate before the handler returns.
+            leases.release(*ids)
+            engine.role_task_handler = None
+            assert engine.recover_pending_outboxes() == 0
+            successor = leases._lookup(*ids)
+            assert successor is not None and successor is not original
+            assert successor.thread_id == original.thread_id
+            if fails:
+                raise OSError("late handler failure")
+            return {"response": {"approved": True}, "principal": "old"}
+
+        def deliver():
+            if mode == "fresh":
+                submit(engine, "Ask")
+            else:
+                assert engine.recover_pending_outboxes() == 0
+
+        engine.role_task_handler = late_handler
+        if fails:
+            with pytest.raises(OSError, match="late handler failure"):
+                deliver()
+        else:
+            deliver()
+        assert gate is not None
+        ids = ("Desk", "A", gate["batch_id"])
+        assert leases._lookup(*ids) is successor
+        assert engine.pending_role_task_requests("run") == [gate]
+        batch, = engine.actor_store.load_one("Desk", "A").pending_batches
+        assert not batch.get("attempts")
+        engine.resume_role_task("run", {"response": {"approved": True}, "principal": "new"})
+        assert engine.actor_store.load_one("Desk", "A").pending_batches == []
+
+
 def test_restart_replays_transient_approval_before_failed_tool(tmp_path, mixed_effects):
     calls = []
 

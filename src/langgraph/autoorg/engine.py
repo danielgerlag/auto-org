@@ -58,7 +58,7 @@ from autoorg_core.migration import find_migration, migrate_actor_state
 from autoorg_core.telemetry import JsonlReplayRecorder, OrgTelemetry, delivery_metrics
 from autoorg_core.thread_store import InMemoryThreadStore, JsonDirThreadStore, ThreadStore
 from autoorg_core.tool_drivers import build_declarative_tools
-from .outbox_leases import OutboxDeliveryLeases
+from .outbox_leases import OutboxDeliveryLeases, _Lease
 from .checkpointer import create_checkpointer
 from .bedrock_drivers import (
     BedrockConverseClient,
@@ -114,6 +114,18 @@ def _has_embedding_memory(bindings: dict[str, Any] | None) -> bool:
         isinstance(m, dict) and str(m.get("backend") or "").strip().lower() == "foundry_embeddings" and m.get("deployment")
         for m in memories.values()
     )
+
+
+@dataclass(frozen=True)
+class _Attempt:
+    """Local callback identity. The lease must never enter serialized graph state."""
+    source: dict[str, Any]
+    index: int
+    lease: _Lease
+
+    @property
+    def origin(self) -> tuple[dict[str, Any], int]:
+        return self.source, self.index
 
 
 class _OuterOrgState(TypedDict):
@@ -768,10 +780,10 @@ class AutoOrgLangGraphEngine:
         return self._recover_entries(self.actor_store.load_all(), reason="startup")
 
     def _record_batch_failure(
-        self, actor_name: str, key: str, batch_id: str, corr_id: str, error: str, permanent: bool = False,
+        self, actor_name: str, key: str, batch_id: str, corr_id: str, error: str, *, lease: _Lease, permanent: bool = False,
     ) -> dict[str, Any] | None:
         updated = self._leases.record_failure(
-            actor_name, key, batch_id, error, self.outbox_max_attempts, permanent=permanent,
+            actor_name, key, batch_id, error, self.outbox_max_attempts, permanent=permanent, expected=lease,
         )
         if updated is not None and updated.get("dead"):
             self._record_flight(corr_id, f"{actor_name}[{key}]", "OUTBOX_BATCH_DEAD",
@@ -851,8 +863,10 @@ class AutoOrgLangGraphEngine:
         """Use the same lease and failure boundary for new deliveries and parked approvals."""
         corr_id, batch_id = batch["correlation_id"], batch["batch_id"]
         parked = self._parked_gate_for_batch(corr_id, batch_id)
-        thread_id = parked[0] if parked else self._select_thread(corr_id, f"batch:{batch_id}")
-        if not self._leases.try_acquire(actor_name, key, batch, thread_id):
+        # Never let a late recovery's thread cleanup release its successor.
+        thread_id = parked[0] if parked else f"{corr_id}#batch:{batch_id}:{uuid.uuid4().hex}"
+        lease = self._leases.acquire_durable(actor_name, key, batch, thread_id)
+        if lease is None:
             return False
         try:
             graph_input: Any
@@ -860,11 +874,14 @@ class AutoOrgLangGraphEngine:
                 self._track_gate(corr_id, thread_id, True)
                 if self.role_task_handler is None:
                     return True
-                graph_input = Command(resume=self.role_task_handler(parked[1].interrupts[0].value))
+                decision = self.role_task_handler(parked[1].interrupts[0].value)
+                if not self._leases.verify_acquisition(lease):
+                    return False
+                graph_input = Command(resume=decision)
             else:
                 queue: list[dict[str, Any]] = []
                 approvals: list[dict[str, Any]] = []
-                self._flush_batch(actor_name, key, batch, queue, approvals)
+                self._flush_batch(actor_name, key, batch, queue, approvals, lease=lease)
                 graph_input = {
                     "correlation_id": corr_id,
                     "queue": queue,
@@ -876,11 +893,11 @@ class AutoOrgLangGraphEngine:
             try:
                 if isinstance(exc, Exception) and not getattr(exc, "_aorg_batch_failure_recorded", False):
                     self._record_batch_failure(
-                        actor_name, key, batch_id, corr_id, str(exc),
+                        actor_name, key, batch_id, corr_id, str(exc), lease=lease,
                         permanent=isinstance(exc, (UnknownEmitTargetError, *_TOOL_BUDGET_ERRORS)),
                     )
             finally:
-                self._leases.release_thread(thread_id)
+                self._leases.release_thread(thread_id, expected=lease)
             raise
         return True
 
@@ -906,9 +923,10 @@ class AutoOrgLangGraphEngine:
         return all(owner.get(k) == source[k] for k in ("actor", "key", "batch_id"))
 
     def _checkpoint_prefix(
-        self, source: dict[str, Any], failed_index: int, pending_role_tasks: list[dict[str, Any]],
+        self, attempt: _Attempt, pending_role_tasks: list[dict[str, Any]],
     ) -> int | None:
         """Return the saved contiguous prefix, or None if we no longer own this batch."""
+        source, failed_index = attempt.origin
         initial = int(source.get("delivered_through") or 0)
         if failed_index <= initial:
             return initial
@@ -934,17 +952,18 @@ class AutoOrgLangGraphEngine:
                     break
         if failed_index <= initial:
             return initial
-        return failed_index if self._leases.checkpoint(actor, key, batch_id, failed_index) else None
+        return failed_index if self._leases.checkpoint(actor, key, batch_id, failed_index, expected=attempt.lease) else None
 
     def _fail_delivery(
-        self, source: dict[str, Any], index: int, pending: list[dict[str, Any]], exc: Exception,
+        self, attempt: _Attempt, pending: list[dict[str, Any]], exc: Exception,
     ) -> None:
         """Save progress before recording the attempt. Never obscure the original adapter error."""
+        source = attempt.source
         actor, key, batch_id = source["actor"], source["key"], source["batch_id"]
         # The outer recovery boundary also handles errors from approval handlers outside dispatch.
         setattr(exc, "_aorg_batch_failure_recorded", True)
         try:
-            if self._checkpoint_prefix(source, index, pending) is None:
+            if self._checkpoint_prefix(attempt, pending) is None:
                 self._record_flight(source["correlation_id"], f"{actor}[{key}]", "OUTBOX_DELIVERY_ABANDONED",
                                     f"batch {batch_id} lost ownership before checkpoint")
                 return
@@ -953,7 +972,7 @@ class AutoOrgLangGraphEngine:
             _log.exception("Checkpoint of %s[%s] batch %s failed", actor, key, batch_id)
         try:
             self._record_batch_failure(
-                actor, key, batch_id, source["correlation_id"], str(exc),
+                actor, key, batch_id, source["correlation_id"], str(exc), lease=attempt.lease,
                 permanent=isinstance(exc, (UnknownEmitTargetError, *_TOOL_BUDGET_ERRORS)),
             )
         except Exception:
@@ -966,6 +985,7 @@ class AutoOrgLangGraphEngine:
         batch: dict[str, Any],
         queue: list[dict[str, Any]],
         pending_role_tasks: list[dict[str, Any]],
+        *, lease: _Lease | None,
         start_index: int | None = None,
         is_retry: bool = False,
         parent_depth: int = 1,
@@ -1108,7 +1128,8 @@ class AutoOrgLangGraphEngine:
                 raise
             except Exception as exc:
                 if source is not None:
-                    self._fail_delivery(source, idx, pending_role_tasks, exc)
+                    assert lease is not None
+                    self._fail_delivery(_Attempt(source, idx, lease), pending_role_tasks, exc)
                 raise
             finally:
                 if ob["kind"] != "emit":
@@ -1265,17 +1286,30 @@ class AutoOrgLangGraphEngine:
         self, correlation_id: str, thread_id: str, graph_input: Any, *, release_on_error: bool = True,
     ) -> dict[str, Any]:
         cfg = self._thread_config(thread_id, correlation_id)
+        handler_lease = None
         try:
             result = self._outer_graph.invoke(graph_input, config=cfg)
-            # If paused on a native LangGraph interrupt() and an role_task_handler is provided, resolve & resume!
+            # The public interrupt strips private metadata. Use graph state to
+            # retain the actual lease, including for a stateless descendant.
             while "__interrupt__" in result and self.role_task_handler is not None:
                 intr = result["__interrupt__"][0]
+                task = result["pending_role_tasks"][0]
+                source = task.get("__batch") or task
+                handler_lease = None
+                if not self.kernel.actors[source["actor"]].get("isStateless"):
+                    handler_lease = self._leases.delivery_lease(
+                        source["actor"], source["key"], source["batch_id"], correlation_id, thread_id,
+                    )
+                    if handler_lease is None:
+                        break
                 decision = self.role_task_handler(intr.value if hasattr(intr, "value") else intr)
+                if handler_lease is not None and not self._leases.verify_acquisition(handler_lease):
+                    break
                 result = self._outer_graph.invoke(Command(resume=decision), config=cfg)
         except BaseException:
             # Recovery must record the attempt under its live claim before releasing it.
             if release_on_error:
-                self._leases.release_thread(thread_id)
+                self._leases.release_thread(thread_id, expected=handler_lease)
             raise
         parked = "__interrupt__" in result
         self._track_gate(correlation_id, thread_id, parked)
@@ -1328,7 +1362,7 @@ class AutoOrgLangGraphEngine:
 
     def _build_outer_langgraph(self):
         def dispatch_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
-            active_batch: list[tuple[dict[str, Any], int] | None] = [None]
+            active_batch: list[_Attempt | None] = [None]
             pending_role_tasks = list(state.get("pending_role_tasks") or [])
             try:
                 return _dispatch_node_inner(state, config, active_batch, pending_role_tasks)
@@ -1336,12 +1370,11 @@ class AutoOrgLangGraphEngine:
                 raise
             except Exception as exc:
                 if active_batch[0] is not None:
-                    source, index = active_batch[0]
-                    self._fail_delivery(source, index, pending_role_tasks, exc)
+                    self._fail_delivery(active_batch[0], pending_role_tasks, exc)
                 raise
 
         def _dispatch_node_inner(
-            state: dict[str, Any], config: RunnableConfig, active_batch: list[tuple[dict[str, Any], int] | None],
+            state: dict[str, Any], config: RunnableConfig, active_batch: list[_Attempt | None],
             pending_role_tasks: list[dict[str, Any]],
         ) -> dict[str, Any]:
             thread_id = config["configurable"]["thread_id"]
@@ -1354,15 +1387,18 @@ class AutoOrgLangGraphEngine:
             hop_span_cm: Any = None
             hop_emit_t0: float | None = None
 
-            def _defer_source_batch(src: dict[str, Any], effect_idx: int, reason: str) -> None:
+            def _defer_source_batch(reason: str) -> None:
+                attempt = active_batch[0]
+                assert attempt is not None
+                src = attempt.source
                 a_name, a_key, b_id = src["actor"], src["key"], src["batch_id"]
                 b_corr = src.get("correlation_id", corr_id)
-                saved = self._checkpoint_prefix(src, effect_idx, pending_role_tasks)
+                saved = self._checkpoint_prefix(attempt, pending_role_tasks)
                 # Compute progress before transferring the unanswered gates. Only the
                 # retry can recreate them with a live lease and an acknowledgement.
                 queue[:] = [it for it in queue if not self._belongs_to_batch(it, src)]
                 pending_role_tasks[:] = [t for t in pending_role_tasks if not self._belongs_to_batch(t, src)]
-                self._leases.release(a_name, a_key, b_id)
+                self._leases.release(a_name, a_key, b_id, expected=attempt.lease)
                 if hctx is not None:
                     hctx.skipped = True
                 if saved is None:
@@ -1393,44 +1429,47 @@ class AutoOrgLangGraphEngine:
                         break
                     raw = queue.pop(0)
                     if raw.get("__ack_batch"):
-                        owned = self._leases.owns(
+                        owned = self._leases.delivery_lease(
                             raw["actor"], raw["key"], raw["batch_id"], corr_id, thread_id, verify=True,
                         )
-                        if not owned or not self._leases.acknowledge(raw["actor"], raw["key"], raw["batch_id"]):
+                        if not owned or not self._leases.acknowledge(raw["actor"], raw["key"], raw["batch_id"], expected=owned):
                             if hctx is not None:
                                 hctx.skipped = True
                             self._record_flight(corr_id, f"{raw['actor']}[{raw['key']}]", "OUTBOX_DELIVERY_ABANDONED",
                                                 f"batch {raw['batch_id']} is delivered by another deliverer")
                         continue
                     source = raw.get("__batch")
-                    if source is not None and not self._leases.owns(
-                            source["actor"], source["key"], source["batch_id"], corr_id, thread_id):
+                    lease = None if source is None else self._leases.delivery_lease(
+                        source["actor"], source["key"], source["batch_id"], corr_id, thread_id,
+                    )
+                    if source is not None and lease is None:
                         if hctx is not None:
                             hctx.skipped = True
                         continue
                     if raw.get("__continue_batch"):
                         if source is not None and self.kernel.actors[raw["actor"]].get("isStateless"):
-                            active_batch[0] = (source, raw["__effect_index"])
+                            active_batch[0] = _Attempt(source, raw["__effect_index"], lease)
                         self._flush_batch(
                             raw["actor"], raw["key"], raw["batch"], queue, pending_role_tasks,
-                            start_index=int(raw["start_index"]), is_retry=bool(raw.get("__is_retry")),
-                            parent_depth=int(raw.get("__depth") or 1), transient_origin=active_batch[0],
+                            lease=lease, start_index=int(raw["start_index"]), is_retry=bool(raw.get("__is_retry")),
+                            parent_depth=int(raw.get("__depth") or 1), transient_origin=active_batch[0].origin if active_batch[0] else None,
                         )
                         if pending_role_tasks:
                             break
                         continue
                     if raw.get("__deliver_batch"):
                         def _run_fresh_batch() -> bool:
-                            if not self._leases.try_acquire(
+                            fresh = self._leases.acquire_durable(
                                 raw["actor"], raw["key"], raw["batch"], thread_id,
                                 defer_if_blocked=True, inbox_root_id=hctx.inbox_root_id if hctx else None,
-                            ):
+                            )
+                            if fresh is None:
                                 if hctx is not None:
                                     hctx.skipped = True
                                 return False
                             self._flush_batch(
                                 raw["actor"], raw["key"], raw["batch"], queue, pending_role_tasks,
-                                is_retry=bool(raw.get("__is_retry")),
+                                lease=fresh, is_retry=bool(raw.get("__is_retry")),
                                 parent_depth=int(raw.get("__depth") or 1),
                             )
                             return bool(pending_role_tasks)
@@ -1445,7 +1484,7 @@ class AutoOrgLangGraphEngine:
                     target = raw["target"]
                     is_root = hctx is not None and source is None and raw.get("envelope_id") == hctx.root_envelope_id
                     if source is not None:
-                        active_batch[0] = (source, int(raw.get("__effect_index") or 0))
+                        active_batch[0] = _Attempt(source, int(raw.get("__effect_index") or 0), lease)
                     hop_depth = int(raw.get("__depth") or 1)
                     if hop_depth > cascade_max_depth:
                         cascade_max_depth = hop_depth
@@ -1503,7 +1542,7 @@ class AutoOrgLangGraphEngine:
                             agent_permit = self.internal_delivery.acquire_target_permit_or_defer(target, is_internal_hop, is_retry_hop)
                         except DeliveryDeferredError as ex:
                             assert source is not None
-                            _defer_source_batch(source, int(raw.get("__effect_index", 0)), ex.reason)
+                            _defer_source_batch(ex.reason)
                             continue
                         if not self._record_agent_envelope_seen(ag["name"], str(raw.get("envelope_id") or "")):
                             delivery_metrics().add_agent_rerun(self.org_name, ag["name"])
@@ -1666,7 +1705,7 @@ class AutoOrgLangGraphEngine:
                             )
                         except DeliveryDeferredError as ex:
                             assert source is not None
-                            _defer_source_batch(source, int(raw.get("__effect_index", 0)), ex.reason)
+                            _defer_source_batch(ex.reason)
                             continue
 
                         key_waiter = (self.ingress_admission.enter_key_wait(f"{target}:{ekey}", local_lock.is_busy)
@@ -1681,7 +1720,7 @@ class AutoOrgLangGraphEngine:
                             if target_permit is not None:
                                 target_permit.release()
                             assert source is not None
-                            _defer_source_batch(source, int(raw.get("__effect_index", 0)), ex.reason)
+                            _defer_source_batch(ex.reason)
                             continue
                         except BaseException:
                             _release_locks()
@@ -1845,7 +1884,7 @@ class AutoOrgLangGraphEngine:
                                 immediate: list[dict[str, Any]] = []
                                 self._flush_batch(
                                     target, ekey, committed_batch, immediate, pending_role_tasks,
-                                    parent_depth=hop_depth, transient_origin=active_batch[0],
+                                    lease=None, parent_depth=hop_depth, transient_origin=active_batch[0].origin if active_batch[0] else None,
                                 )
                                 # Stateless hops have no durable batch to hand off before the source acknowledgement.
                                 queue[0:0] = immediate
