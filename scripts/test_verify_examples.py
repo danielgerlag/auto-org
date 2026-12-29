@@ -81,6 +81,16 @@ class VerificationTests(unittest.TestCase):
             Verifier(Path(directory), sys.executable, 10).verify_specs()
             self.assertEqual([f"verify:{root}" for root in roots], [call.args[0] for call in run.call_args_list])
 
+    def test_dashboard_workflows_skip_enterprise_domain_modules(self):
+        exclude = "examples/EnterpriseOrderFlow/domains/*.aorg"
+        root = Path(__file__).resolve().parents[1]
+        for workflow in (
+            ".github/workflows/verify-dashboard.yml",
+            ".github/workflows/deploy-docs.yml",
+        ):
+            text = (root / workflow).read_text()
+            self.assertIn(exclude, text, workflow)
+
     def test_missing_executable_and_timeout_are_reported_as_failures(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
             verifier = Verifier(Path(directory), sys.executable, 1)
