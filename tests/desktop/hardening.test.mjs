@@ -37,11 +37,13 @@ test('whoever has the port of a stopped host never gets the token, not even by p
   await ai.call('list_orgs');
   const { port } = on.endpoint(), heard = [], asked = [];
   await on.kill();
-  let real;
+  let real, putBack;
   const stranger = createServer(async (request, reply) => {
     heard.push(request.headers.authorization);
     asked.push(request.url);
     if (!real) return reply.writeHead(200, { 'Content-Type': 'application/json' }).end('{"orgs":[]}');
+    // Before the answer: a client that looks again and still finds this one would start another host, which outlives the test.
+    putBack();
     const said = await call(`http://127.0.0.1:${real}${request.url}`);
     assert.equal(said.status, 204);
     reply.writeHead(204, { 'X-Aorg-Proof': said.headers.get('x-aorg-proof') }).end();
@@ -56,12 +58,12 @@ test('whoever has the port of a stopped host never gets the token, not even by p
     real = on.endpoint().port;
     assert.notEqual(real, port, 'a new host, at another port');
     const own = on.endpoint(), before = asked.length;
+    putBack = () => writeFileSync(file, JSON.stringify(own));
     pretend();
-    const listed = ai.call('list_orgs');
-    await until('the question to be passed on', () => asked.length > before);
-    writeFileSync(file, JSON.stringify(own));
-    await listed;
-  }   finally { stranger.closeAllConnections(); stranger.close(); }
+    await ai.call('list_orgs');
+    assert.ok(asked.length > before, 'the question was passed on');
+    assert.equal(on.endpoint().processId, own.processId);
+  } finally { stranger.closeAllConnections(); stranger.close(); }
   assert.ok(asked.length > 0 && asked.every(url => url.startsWith('/desktop/identity?challenge=')), asked.join(' '));
   assert.deepEqual(heard.filter(Boolean), []);
 });
