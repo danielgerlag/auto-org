@@ -1,6 +1,7 @@
 import contextlib
 import io
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -81,15 +82,23 @@ class VerificationTests(unittest.TestCase):
             Verifier(Path(directory), sys.executable, 10).verify_specs()
             self.assertEqual([f"verify:{root}" for root in roots], [call.args[0] for call in run.call_args_list])
 
-    def test_dashboard_workflows_skip_enterprise_domain_modules(self):
-        exclude = "examples/EnterpriseOrderFlow/domains/*.aorg"
-        root = Path(__file__).resolve().parents[1]
-        for workflow in (
-            ".github/workflows/verify-dashboard.yml",
-            ".github/workflows/deploy-docs.yml",
-        ):
-            text = (root / workflow).read_text()
-            self.assertIn(exclude, text, workflow)
+    def test_pages_and_dashboard_select_the_same_specs(self):
+        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+
+        def expected_failures(name):
+            text = (workflows / name).read_text()
+            _, used, step = text.partition("uses: ./actions/verify-dashboard\n")
+            self.assertTrue(used, name)
+            # Limit the checks to this action's inputs, ignoring comments and other steps.
+            inputs = step.split("\n\n", 1)[0]
+            self.assertRegex(inputs, r"(?m)^ +paths: examples$", name)
+            self.assertRegex(inputs, r"(?m)^ +exclude: examples/EnterpriseOrderFlow/domains/\*\.aorg$", name)
+            self.assertNotRegex(inputs, r"(?m)^ +allow-failures:", name)
+            block = re.search(r"(?m)^( +)expected-fail: \|\n((?:\1  .+(?:\n|$))+)", inputs)
+            self.assertIsNotNone(block, name)
+            return {line.strip() for line in block.group(2).splitlines()}
+
+        self.assertEqual(expected_failures("verify-dashboard.yml"), expected_failures("deploy-docs.yml"))
 
     def test_missing_executable_and_timeout_are_reported_as_failures(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
