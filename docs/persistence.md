@@ -95,6 +95,12 @@ A Python store implementing `acknowledge(..., owner=...)` must return `True` onl
 
 A tool acknowledgement must mean that the destination applied the write or durably sequenced it. A service that queues requests for asynchronous processing can still reorder them. Use idempotency keys for ambiguous responses and versions for replaceable values. During a rolling upgrade, drain old workers before relying on this guarantee. Orleans uses its own grain queue and terminal dead-letter policy.
 
+#### Maintaining delivery leases
+
+MAF's `OutboxDeliveryLeases` and LangGraph's `autoorg.outbox_leases.OutboxDeliveryLeases` own the claim, queue recheck, renewal, cursor, failure, acknowledgement and release operations. The engines execute actor turns, invoke adapters and route continuations. A parked approval keeps its operation identity across recovery. MAF waits on an asynchronous handler. LangGraph parks the graph thread at an interrupt and keeps the batch leased until resume, takeover or shutdown.
+
+A shared store must fence each mutation against the live owner in the same transaction or conditional write. In .NET, implement `TryAcknowledgeBatchAsync` and `RecordClaimedBatchFailureAsync` alongside the claim and checkpoint methods. In Python, implement `_write_claimed_batch` for distributed claims. The local fallback assumes one process controls delivery. Run the lease takeover, stale snapshot and duplicate approval tests before changing the lifecycle.
+
 ### Standalone MAF (`.NET 10`)
 
 Enable file-backed atomic actor persistence in `bindings/aorg.<env>.toml`:

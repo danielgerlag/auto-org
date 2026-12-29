@@ -633,7 +633,7 @@ def test_restart_takes_over_a_gate_parked_by_a_dead_deliverer_once_its_lease_exp
     first.outbox_lease_sec = 1.0
     assert "__interrupt__" in first.submit_external("corr", "Client", "OrderActor", "PayOrder",
                                                     {"order_id": "key", "amount_usd": 7}, envelope_id="in")
-    first._lease_stop.set()  # the deliverer dies without releasing its lease
+    first._leases._lease_stop.set()  # the deliverer dies without releasing its lease
 
     seen = []
     saver2, close_second = create_checkpointer(checkpoints, tmp_path)

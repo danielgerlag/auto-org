@@ -137,3 +137,22 @@ def test_reaper_cannot_skip_a_leased_or_dead_head(tmp_path, discard):
             assert store.requeue_dead_batch("OrderActor", "A", head)
         engine.recover_pending_outboxes()
         assert applied == ([2] if discard else [1, 2])
+
+
+@pytest.mark.parametrize("kind", ["keyed", "stateless"])
+def test_only_persisted_batches_survive_an_interrupted_dispatch(tmp_path, kind):
+    def crash(*_):
+        raise RuntimeError("interrupted before write")
+
+    with _engine(tmp_path, kind, crash) as owner:
+        if kind == "keyed":
+            # Stop at commit, before the delivery pool receives the batch.
+            assert owner.submit_external_with_handoff(_env(1)).pending
+        else:
+            # A stateless handoff runs the transient batch inline.
+            with pytest.raises(RuntimeError, match="interrupted before write"):
+                owner.submit_external_with_handoff(_env(1))
+    calls = []
+    with _engine(tmp_path, kind, lambda *args: calls.append(args)) as replica:
+        replica.recover_pending_outboxes()
+        assert len(calls) == (1 if kind == "keyed" else 0)

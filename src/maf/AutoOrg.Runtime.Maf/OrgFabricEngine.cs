@@ -59,7 +59,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private int _activeTurnCount;
     private TaskCompletionSource<bool>? _turnsDrainedTcs;
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _threadLocks = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, byte> _deliveringBatches = new(StringComparer.Ordinal);
+    private readonly OutboxDeliveryLeases _outboxLeases;
     private readonly AsyncLocal<Queue<Func<Task>>?> _activeLocalQueue = new();
     private readonly AsyncLocal<int> _currentHopCount = new();
     private readonly AsyncLocal<bool> _isInternalHop = new();
@@ -419,6 +419,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         Memory = new ScopedMemoryBroker(_spec, config.MemoryBindings, config.BaseDirectory, embedder);
         Threads = threadStore ?? AgentThreadStoreFactory.Create(config.ThreadBinding, config.BaseDirectory);
         ActorStore = actorStateStore ?? ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
+        _outboxLeases = new OutboxDeliveryLeases(ActorStore, OutboxLeaseOwner, _spec.Name, TimeProvider,
+            () => OutboxLeaseDuration, (corr, principal, kind, detail) => RecordFlight(corr, principal, kind, detail));
         Files = fileStore ?? FileStoreFactory.Create(config.FileBinding, config.BaseDirectory);
         FileScope = _spec.Name;
         Sandboxes = AgentSandboxManager.TryCreate(
@@ -1973,21 +1975,20 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 bool deferred = false;
                 ActorDeliveryBatch? deferredBatch = null;
                 {
-                    var leased = await TryLeaseBatchAsync(actor, key, batch, ct).ConfigureAwait(false);
-                    if (leased is null)
+                    await using var lease = await _outboxLeases.TryAcquireAsync(actor, key, batch, ct).ConfigureAwait(false);
+                    if (lease is null)
                     {
                         if (_deliveryTally.Value is { } skipped) skipped.Skipped = true;
                         return false;
                     }
-                    await using var lease = leased.Value.Lease;
-                    var freshBatch = leased.Value.Batch;
+                    var freshBatch = lease.Batch;
                     int cursor = freshBatch.DeliveredThrough;
                     var outerBatchEmits = _batchAgentEmits.Value;
                     try
                     {
                         // Never wait on another batch while holding a lease, turn lock or worker slot.
                         // The deferred path retries with the original root ID and checks the head again.
-                        if (leased.Value.Deferred) throw new DeliveryDeferredException("earlier_tool_batch");
+                        if (lease.Deferred) throw new DeliveryDeferredException("earlier_tool_batch");
                         // Losing the lease cancels this token: the new holder owns the remaining effects and the ack.
                         var leaseCt = lease.Token;
                         var agentEmits = new Queue<(OrgEnvelope Envelope, int ParentDepth)>();
@@ -2026,8 +2027,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         bool fenced = true;
                         if (cursor > freshBatch.DeliveredThrough)
                         {
-                            fenced = await ActorStore.TryCheckpointBatchAsync(
-                                actor.Name, key, freshBatch.BatchId, OutboxLeaseOwner, cursor, lease.Token).ConfigureAwait(false);
+                            fenced = await lease.TryCheckpointAsync(cursor).ConfigureAwait(false);
                         }
                         if (!fenced)
                         {
@@ -2052,14 +2052,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         {
                             try
                             {
-                                await ActorStore.TryCheckpointBatchAsync(
-                                    actor.Name, key, freshBatch.BatchId, OutboxLeaseOwner, cursor, lease.Token).ConfigureAwait(false);
+                                await lease.TryCheckpointAsync(cursor).ConfigureAwait(false);
                             }
                             catch { }
                         }
                         var permanent = ex is UnknownEmitTargetException or ToolBudgetExceededException;
-                        var updated = await ActorStore.RecordClaimedBatchFailureAsync(
-                            actor.Name, key, freshBatch.BatchId, OutboxLeaseOwner, ex.Message, OutboxMaxAttempts, permanent, CancellationToken.None).ConfigureAwait(false);
+                        var updated = await lease.RecordFailureAsync(ex.Message, OutboxMaxAttempts, permanent).ConfigureAwait(false);
                         if (updated?.Dead == true)
                         {
                             RecordFlight(freshBatch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_BATCH_DEAD",
@@ -2149,138 +2147,6 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 _cascade.Value = null;
                 if (cascade.MaxDepth > 0)
                     OrgTelemetry.CascadeDepth.Record(cascade.MaxDepth, new KeyValuePair<string, object?>("org.name", _spec.Name));
-            }
-        }
-    }
-
-    /// <summary>
-    /// Takes exclusive delivery of a persisted batch: skips it when this engine is already flushing it or another
-    /// deliverer holds a live lease, and re-reads the store after claiming so a batch acknowledged since it was
-    /// loaded is never flushed again and any persisted <c>delivered_through</c> cursor is observed.
-    /// </summary>
-    private async Task<(BatchDeliveryLease Lease, ActorDeliveryBatch Batch, bool Deferred)?> TryLeaseBatchAsync(ActorDecl actor, string key, ActorDeliveryBatch batch, CancellationToken ct)
-    {
-        var localId = $"{actor.Name}\n{key}\n{batch.BatchId}";
-        if (!_deliveringBatches.TryAdd(localId, 0)) return null;
-        bool claimed = false;
-        try
-        {
-            claimed = await ActorStore.TryClaimBatchAsync(actor.Name, key, batch.BatchId, OutboxLeaseOwner, OutboxLeaseDuration, ct).ConfigureAwait(false);
-            if (claimed)
-            {
-                // Batches append atomically with the turn. Once a leased batch is the persisted tool head,
-                // later commits can only append behind it. Requeue retains the original position, so a dead
-                // head also fences later writes until an operator requeues or explicitly discards it.
-                var head = batch.ContainsToolCall()
-                    ? await ActorStore.LoadToolBatchHeadAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false)
-                    : await ActorStore.LoadPendingBatchAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false);
-                if (head is { Dead: false })
-                {
-                    var deferred = head.BatchId != batch.BatchId;
-                    var fresh = deferred ? batch : head;
-                    return (new BatchDeliveryLease(this, actor.Name, key, fresh.BatchId, fresh.CorrelationId, localId, ct), fresh, deferred);
-                }
-                await ActorStore.ReleaseBatchClaimAsync(actor.Name, key, batch.BatchId, OutboxLeaseOwner, CancellationToken.None).ConfigureAwait(false);
-            }
-            _deliveringBatches.TryRemove(localId, out _);
-            return null;
-        }
-        catch
-        {
-            if (claimed)
-            {
-                try { await ActorStore.ReleaseBatchClaimAsync(actor.Name, key, batch.BatchId, OutboxLeaseOwner, CancellationToken.None).ConfigureAwait(false); } catch { }
-            }
-            _deliveringBatches.TryRemove(localId, out _);
-            throw;
-        }
-    }
-
-    private sealed class BatchDeliveryLease : IAsyncDisposable
-    {
-        private readonly OrgFabricEngine _engine;
-        private readonly string _actorName, _key, _batchId, _correlationId, _localId;
-        private readonly CancellationTokenSource _stopRenewal = new();
-        private readonly CancellationTokenSource _delivery;
-        private readonly Task _renewal;
-        private readonly long _acquiredAt = Stopwatch.GetTimestamp();
-        private bool _acknowledged;
-        private volatile bool _lost;
-
-        public BatchDeliveryLease(OrgFabricEngine engine, string actorName, string key, string batchId, string correlationId, string localId, CancellationToken ct)
-        {
-            _delivery = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            _engine = engine;
-            _actorName = actorName;
-            _key = key;
-            _batchId = batchId;
-            _correlationId = correlationId;
-            _localId = localId;
-            _renewal = RenewAsync(_stopRenewal.Token);
-        }
-
-        public CancellationToken Token => _delivery.Token;
-        public bool Lost => _lost;
-        public async Task<bool> TryAcknowledgeAsync()
-        {
-            // Stop renewals before removing the claim so a racing renewal cannot recreate it.
-            _stopRenewal.Cancel();
-            await _renewal.ConfigureAwait(false);
-            Token.ThrowIfCancellationRequested();
-            _acknowledged = await _engine.ActorStore.TryAcknowledgeBatchAsync(
-                _actorName, _key, _batchId, _engine.OutboxLeaseOwner, Token).ConfigureAwait(false);
-            return _acknowledged;
-        }
-
-        private async Task RenewAsync(CancellationToken stop)
-        {
-            var period = TimeSpan.FromTicks(Math.Max(TimeSpan.FromMilliseconds(100).Ticks, _engine.OutboxLeaseDuration.Ticks / 3));
-            try
-            {
-                while (true)
-                {
-                    await Task.Delay(period, _engine.TimeProvider, stop).ConfigureAwait(false);
-                    bool held;
-                    try
-                    {
-                        held = await _engine.ActorStore.TryClaimBatchAsync(
-                            _actorName, _key, _batchId, _engine.OutboxLeaseOwner, _engine.OutboxLeaseDuration, stop).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (stop.IsCancellationRequested) { return; }
-                    catch { continue; }
-                    if (!held)
-                    {
-                        _lost = true;
-                        OrgTelemetry.OutboxRecovered.Add(1,
-                            new KeyValuePair<string, object?>("org.name", _engine._spec.Name),
-                            new KeyValuePair<string, object?>("reason", "lease_lost"));
-                        _engine.RecordFlight(_correlationId, $"{_actorName}[{_key}]", "OUTBOX_LEASE_LOST",
-                            $"batch {_batchId} lease was taken by another deliverer; stopping delivery");
-                        _delivery.Cancel();
-                        return;
-                    }
-                }
-            }
-            catch (OperationCanceledException) { }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            _stopRenewal.Cancel();
-            await _renewal.ConfigureAwait(false);
-            _stopRenewal.Dispose();
-            _delivery.Dispose();
-            OrgTelemetry.DeliveryLeaseHold.Record(Stopwatch.GetElapsedTime(_acquiredAt).TotalSeconds,
-                new KeyValuePair<string, object?>("org.name", _engine._spec.Name));
-            try
-            {
-                if (!_acknowledged && !_lost)
-                    await _engine.ActorStore.ReleaseBatchClaimAsync(_actorName, _key, _batchId, _engine.OutboxLeaseOwner, CancellationToken.None).ConfigureAwait(false);
-            }
-            catch { /* the lease expires on its own */ }
-            finally
-            {
-                _engine._deliveringBatches.TryRemove(_localId, out _);
             }
         }
     }

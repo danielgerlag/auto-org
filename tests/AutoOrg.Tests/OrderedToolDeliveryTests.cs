@@ -117,6 +117,37 @@ public sealed class OrderedToolDeliveryTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OnlyPersistedToolBatchesSurviveInterruptedDispatch(bool stateless)
+    {
+        var directory = Directory.CreateTempSubdirectory("autoorg-tool-restart-");
+        try
+        {
+            var bundle = Bundle(stateless: stateless);
+            var failure = new IOException("interrupted before write");
+            var interrupted = new Log((_, _, _) => throw failure);
+            await using (var owner = Engine(bundle, interrupted, new JsonDirActorStateStore(directory.FullName)))
+            {
+                // Stateful handoff stops at commit. A transient batch reaches the adapter inline.
+                if (stateless)
+                    Assert.Same(failure, await Assert.ThrowsAsync<IOException>(() => owner.SubmitExternalWithHandoffAsync(Changed(1))));
+                else
+                    Assert.Single((await owner.SubmitExternalWithHandoffAsync(Changed(1))).Pending);
+            }
+
+            var applied = new List<int>();
+            var log = new Log((n, _, _) => { applied.Add(n); return Task.CompletedTask; });
+            await using var restarted = Engine(bundle, log, new JsonDirActorStateStore(directory.FullName));
+            Assert.Equal(stateless ? 0 : 1, await restarted.RecoverPendingOutboxesAsync());
+            Assert.Equal(0, await restarted.RecoverPendingOutboxesAsync());
+            if (stateless) Assert.Empty(applied);
+            else Assert.Equal(1, Assert.Single(applied));
+        }
+        finally { directory.Delete(recursive: true); }
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
