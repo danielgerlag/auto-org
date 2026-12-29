@@ -128,7 +128,8 @@ internal sealed class IncomingMoves(DesktopProfile profile, IOrgRegistryStore re
             await using var turn = await owner.Store.LockAsync($"org/{move.OrgId}", ct);
             if (Advance(owner, id, m => m.Phase is IncomingMove.Offered or IncomingMove.Accepting or IncomingMove.Accepted or IncomingMove.Declined, m => m with { Phase = IncomingMove.Declined }) is null) throw new InvalidOperationException("It already belongs to this server.");
             owner.Proposals.Close(move.ProposalId, ChangeProposal.Superseded, "The organization stayed where it was.");
-            if (await registry.GetAsync(move.OrgId, ct) is { Status: OrgDeploymentRecord.Arriving } held) await registry.DeleteIfCurrentAsync(held, ct);
+            // This can come long after the move was cancelled. The name may be held for a newer one by then.
+            if (!IsHeld(owner, move.OrgId) && await registry.GetAsync(move.OrgId, ct) is { Status: OrgDeploymentRecord.Arriving } held) await registry.DeleteIfCurrentAsync(held, ct);
             owner.Store.Delete(ParcelName(id));
             return Results.Json(new { ok = true });
         }));
@@ -142,11 +143,14 @@ internal sealed class IncomingMoves(DesktopProfile profile, IOrgRegistryStore re
 
     internal sealed record OrgParcelCheck(string Name, string Source, string? Bindings);
 
+    /// <summary>Whether a move that its owner agreed to has the name. Two can't have it at once.</summary>
+    private static bool IsHeld(HostOwner owner, string orgId)
+        => owner.Store.List<IncomingMove>("moves/").Any(m => m.Phase is IncomingMove.Accepting or IncomingMove.Accepted or IncomingMove.Arriving && m.OrgId == orgId);
+
     private async Task RequireFreeAsync(HostOwner owner, string name, CancellationToken ct)
     {
         if (!OrgIdValidator.IsValid(name) || !OrgIdValidator.IsValid(owner.Inside(name))) throw new ArgumentException($"'{name}' can't be used as an id here. Use up to {64 - owner.Prefix.Length} letters, digits, - or _.");
-        var taken = owner.Store.List<IncomingMove>("moves/").Any(known => known is { Phase: IncomingMove.Accepting or IncomingMove.Accepted or IncomingMove.Arriving } m && m.OrgId == owner.Inside(name));
-        if (taken || await registry.GetAsync(owner.Inside(name), ct) is not null) throw new ArgumentException($"There is already an organization '{name}' on this server. Choose another id for the move.");
+        if (IsHeld(owner, owner.Inside(name)) || await registry.GetAsync(owner.Inside(name), ct) is not null) throw new ArgumentException($"There is already an organization '{name}' on this server. Choose another id for the move.");
     }
 
     /// <summary>Offers nobody took up don't stay for ever.</summary>

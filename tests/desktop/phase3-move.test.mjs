@@ -228,6 +228,25 @@ describe('phase 3: moving', { skip }, () => {
     assert.deepEqual(await db.query("SELECT name FROM autoorg_host_documents WHERE name LIKE 'parcels/%'"), []);
   });
 
+  test('taking back an earlier move doesn’t take the place of a newer one', async () => {
+    const ai = later(await connectWith(on, on.provider.issue('ana'))), ana = later(await visitor(on, 'ana'));
+    const hash = text => createHash('sha256').update(text).digest('hex');
+    const text = JSON.stringify({ version: 1, title: 'ExpenseDesk', toolMode: 'draft', paused: false, source, bindings: null, actors: [], reminders: [], tasks: [], threads: [], flights: [], failedDeliveries: 0 });
+    const [first, second] = ['1', '2'].map(n => ({ transfer_id: `m_${n.repeat(32)}`, release: n.repeat(64), withdrawal: `${n}w`.repeat(32) }));
+    const step = (step, move, more = {}) => ai.call('receive_org', { step, transfer_id: move.transfer_id, ...more });
+    const offer = move => step('offer', move, { name: org, parcel: gzipSync(text).toString('base64'), sha256: hash(text), release_sha256: hash(move.release), withdrawal_sha256: hash(move.withdrawal) });
+    const accept = async move => ana.decide((await offer(move)).data.approvalUrl);
+    // What takes the first one back is on its way for as long as its computer is asleep.
+    await ana.enroll((await offer(first)).data.approvalUrl);
+    await accept(second);
+    await until('the second one', async () => await there() === 'arriving');
+    await step('withdraw', first, { release: first.withdrawal });
+    await step('withdraw', first, { release: first.withdrawal });
+    assert.equal(await there(), 'arriving');
+    assert.equal((await step('activate', second, { release: second.release })).data.phase, 'done');
+    assert.equal(await there(), 'active');
+  });
+
   test('without its secrets it arrives stopped, says what is missing, and starts when that is there', async () => {
     const { ai, user, ana } = await ready({ secret: true });
     const asked = await status(ai);

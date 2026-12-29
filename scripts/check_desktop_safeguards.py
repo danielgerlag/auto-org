@@ -48,6 +48,8 @@ SAFEGUARDS = [
      "aorg host\\n{port}\\n{challenge}", "aorg host\\n{challenge}", "whoever has the port"),
     ("one offer arrives at a time", MOVING + "IncomingMoves.cs",
      'owner.Store.LockAsync("offers", ct)', 'owner.Store.LockAsync(Guid.NewGuid().ToString(), ct)', "what arrives is checked"),
+    ("a move that is taken back late leaves a newer one alone", MOVING + "IncomingMoves.cs",
+     "if (!IsHeld(owner, move.OrgId) && ", "if (", "taking back an earlier move"),
     ("a cancelled move is taken back in the end", MOVING + "OutgoingMoves.cs",
      "if (now - pending.Since < LongestWithdrawal)", "if (false)", "a move that is cancelled while the server is down"),
     ("history is restored", DESKTOP + "FlightJournal.cs",
