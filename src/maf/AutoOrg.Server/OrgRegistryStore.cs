@@ -731,8 +731,18 @@ public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inn
     public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
         => inner.CommitAsync(Prefix(actorName), key, state, batch, ct);
 
+    public Task<ActorDeliveryBatch?> LoadToolBatchHeadAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
+        => inner.LoadToolBatchHeadAsync(Prefix(actorName), key, actor, batchId, ct);
+
     public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
         => inner.AcknowledgeAsync(Prefix(actorName), key, batchId, ct);
+
+    public Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+        => inner.TryAcknowledgeBatchAsync(Prefix(actorName), key, batchId, owner, ct);
+
+    public Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(
+        string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
+        => inner.RecordClaimedBatchFailureAsync(Prefix(actorName), key, batchId, owner, error, maxAttempts, permanent, ct);
 
     public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
         string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)

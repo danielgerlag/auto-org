@@ -753,6 +753,30 @@ public sealed class PostgresActorStateStore : IActorStateStore
         return ActorStateCodec.DeserializeBatch(raw);
     }
 
+    public async Task<ActorDeliveryBatch?> LoadToolBatchHeadAsync(
+        string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
+    {
+        // Keep the hot path independent of the size of the actor's processed-ID history.
+        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
+        await using var cmd = new NpgsqlCommand("""
+            SELECT b::text
+            FROM autoorg_actors,
+                 jsonb_array_elements(payload_json->'pending_batches') WITH ORDINALITY AS pending(b, pos)
+            WHERE actor_name = @a AND actor_key = @k
+              AND b->'effects' @> '[{"kind":"invoke_tool"}]'::jsonb
+              AND EXISTS (
+                  SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') candidate
+                  WHERE candidate->>'batch_id' = @id AND COALESCE((candidate->>'dead')::boolean, false) = false)
+            ORDER BY pos
+            LIMIT 1
+            """, conn);
+        cmd.Parameters.AddWithValue("a", actorName);
+        cmd.Parameters.AddWithValue("k", key);
+        cmd.Parameters.AddWithValue("id", batchId);
+        var raw = await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
+        return string.IsNullOrWhiteSpace(raw) ? null : ActorStateCodec.DeserializeBatch(raw);
+    }
+
     public async Task<IAsyncDisposable> AcquireDistributedLockAsync(
         string actorName,
         string key,
@@ -879,36 +903,58 @@ public sealed class PostgresActorStateStore : IActorStateStore
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
-    public async Task AcknowledgeAsync(
+    public Task AcknowledgeAsync(
         string actorName,
         string key,
         string batchId,
         CancellationToken ct = default)
+        => AcknowledgeCoreAsync(actorName, key, batchId, null, ct);
+
+    public Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+        => AcknowledgeCoreAsync(actorName, key, batchId, owner, ct);
+
+    private async Task<bool> AcknowledgeCoreAsync(string actorName, string key, string batchId, string? owner, CancellationToken ct)
     {
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var cmd = new NpgsqlCommand("""
-            WITH acked AS (
-                UPDATE autoorg_actors
-                SET payload_json = jsonb_set(payload_json, '{pending_batches}',
-                    COALESCE((SELECT jsonb_agg(b) FROM jsonb_array_elements(payload_json->'pending_batches') b
-                        WHERE b->>'batch_id' <> @id), '[]'::jsonb))
-                WHERE actor_name = @a AND actor_key = @k
+            WITH released AS (
+                DELETE FROM autoorg_outbox_claims
+                WHERE actor_name = @a AND actor_key = @k AND batch_id = @id
+                  AND (@unfenced OR (claimed_by = @o AND claimed_until > clock_timestamp()))
                 RETURNING 1)
-            DELETE FROM autoorg_outbox_claims
-            WHERE actor_name = @a AND actor_key = @k AND batch_id = @id
+            UPDATE autoorg_actors
+            SET payload_json = jsonb_set(payload_json, '{pending_batches}',
+                COALESCE((SELECT jsonb_agg(b ORDER BY pos)
+                    FROM jsonb_array_elements(payload_json->'pending_batches') WITH ORDINALITY AS pending(b, pos)
+                    WHERE b->>'batch_id' <> @id), '[]'::jsonb))
+            WHERE actor_name = @a AND actor_key = @k
+              AND (@unfenced OR EXISTS (SELECT 1 FROM released))
+            RETURNING 1
             """, conn);
         cmd.Parameters.AddWithValue("a", actorName);
         cmd.Parameters.AddWithValue("k", key);
         cmd.Parameters.AddWithValue("id", batchId);
-        await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
+        cmd.Parameters.AddWithValue("unfenced", owner is null);
+        cmd.Parameters.AddWithValue("o", owner ?? "");
+        return await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false) is not null;
     }
 
-    public async Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
+    public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
         string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
+        => RecordFailureAsync(actorName, key, batchId, null, error, maxAttempts, permanent, ct);
+
+    public Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(
+        string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
+        => RecordFailureAsync(actorName, key, batchId, owner, error, maxAttempts, permanent, ct);
+
+    private async Task<ActorDeliveryBatch?> RecordFailureAsync(
+        string actorName, string key, string batchId, string? owner, string error, int maxAttempts, bool permanent, CancellationToken ct)
     {
         ActorDeliveryBatch? updated = null;
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        if (owner is not null && !await LockClaimAsync(conn, tx, actorName, key, batchId, owner, ct).ConfigureAwait(false))
+            return null;
         string? raw;
         await using (var select = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors WHERE actor_name = @a AND actor_key = @k FOR UPDATE", conn, tx))
         {
@@ -1051,6 +1097,25 @@ public sealed class PostgresActorStateStore : IActorStateStore
         await cmd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
     }
 
+    private static async Task<bool> LockClaimAsync(
+        NpgsqlConnection conn, NpgsqlTransaction tx, string actorName, string key, string batchId, string owner, CancellationToken ct)
+    {
+        // Lock and revalidate the live claim row so no concurrent lease takeover can commit before the batch update.
+        await using (var lockClaim = new NpgsqlCommand("""
+            SELECT 1 FROM autoorg_outbox_claims
+            WHERE actor_name = @a AND actor_key = @k AND batch_id = @id
+              AND claimed_by = @o AND claimed_until > clock_timestamp()
+            FOR UPDATE
+            """, conn, tx))
+        {
+            lockClaim.Parameters.AddWithValue("a", actorName);
+            lockClaim.Parameters.AddWithValue("k", key);
+            lockClaim.Parameters.AddWithValue("id", batchId);
+            lockClaim.Parameters.AddWithValue("o", owner);
+            return await lockClaim.ExecuteScalarAsync(ct).ConfigureAwait(false) is not null;
+        }
+    }
+
     public async Task<bool> TryCheckpointBatchAsync(
         string actorName,
         string key,
@@ -1062,29 +1127,16 @@ public sealed class PostgresActorStateStore : IActorStateStore
         if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
-        // Lock and revalidate the live claim row so no concurrent lease takeover can commit before the cursor update.
-        await using (var lockClaim = new NpgsqlCommand("""
-            SELECT 1 FROM autoorg_outbox_claims
-            WHERE actor_name = @a AND actor_key = @k AND batch_id = @id
-              AND claimed_by = @o AND claimed_until > NOW()
-            FOR UPDATE
-            """, conn, tx))
-        {
-            lockClaim.Parameters.AddWithValue("a", actorName);
-            lockClaim.Parameters.AddWithValue("k", key);
-            lockClaim.Parameters.AddWithValue("id", batchId);
-            lockClaim.Parameters.AddWithValue("o", owner);
-            if (await lockClaim.ExecuteScalarAsync(ct).ConfigureAwait(false) is null)
-                return false;
-        }
+        if (!await LockClaimAsync(conn, tx, actorName, key, batchId, owner, ct).ConfigureAwait(false))
+            return false;
         await using var cmd = new NpgsqlCommand("""
             UPDATE autoorg_actors
             SET payload_json = jsonb_set(payload_json, '{pending_batches}',
                 COALESCE((SELECT jsonb_agg(
                     CASE WHEN b->>'batch_id' = @id
                          THEN jsonb_set(b, '{delivered_through}', to_jsonb(GREATEST(COALESCE((b->>'delivered_through')::int, 0), @cur)))
-                         ELSE b END
-                ) FROM jsonb_array_elements(payload_json->'pending_batches') b), '[]'::jsonb))
+                         ELSE b END ORDER BY pos
+                ) FROM jsonb_array_elements(payload_json->'pending_batches') WITH ORDINALITY AS pending(b, pos)), '[]'::jsonb))
             WHERE actor_name = @a AND actor_key = @k
               AND EXISTS (
                   SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') b

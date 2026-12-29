@@ -59,6 +59,30 @@ public sealed class PersistenceContractTests : IDisposable
         Assert.Equal(b.BatchId, Assert.Single(current.PendingBatches).BatchId);
         Assert.Equal(5, current.State.Fields["count"]);
         await store.AcknowledgeAsync(actorName, "k", b.BatchId);
+
+        // Tool order follows durable append order even with reversed timestamps and intervening emits.
+        ActorDeliveryBatch Write(string id) => Batch(id) with
+        {
+            Effects = [new ActorDeliveryEffect(id, new InvokeIrreversibleToolOutbox(id, "Log", "write", new Dictionary<string, object?>()))]
+        };
+        var first = Write("first");
+        var second = Write("second") with { CreatedAtUtc = first.CreatedAtUtc.AddHours(-1) };
+        await store.CommitAsync(actorName, "k", State(5), a);
+        await store.CommitAsync(actorName, "k", State(5), first);
+        await store.CommitAsync(actorName, "k", State(5), second);
+        await store.AcknowledgeAsync(actorName, "k", a.BatchId);
+        Assert.Equal(first.BatchId, (await store.LoadToolBatchHeadAsync(actorName, "k", Actor, second.BatchId))!.BatchId);
+        Assert.True(await store.TryClaimBatchAsync(actorName, "k", first.BatchId, "owner", TimeSpan.FromMinutes(1)));
+        Assert.False(await store.TryAcknowledgeBatchAsync(actorName, "k", first.BatchId, "stale"));
+        Assert.Null(await store.RecordClaimedBatchFailureAsync(actorName, "k", first.BatchId, "stale", "stale", 1, true));
+        var failed = await store.RecordClaimedBatchFailureAsync(actorName, "k", first.BatchId, "owner", "retry", 3, false);
+        Assert.Equal(1, failed!.Attempts);
+        Assert.True(await store.TryCheckpointBatchAsync(actorName, "k", first.BatchId, "owner", 1));
+        Assert.Equal(first.BatchId, (await store.LoadToolBatchHeadAsync(actorName, "k", Actor, second.BatchId))!.BatchId);
+        Assert.True(await store.TryAcknowledgeBatchAsync(actorName, "k", first.BatchId, "owner"));
+        Assert.Null(await store.LoadToolBatchHeadAsync(actorName, "k", Actor, first.BatchId));
+        Assert.Equal(second.BatchId, (await store.LoadToolBatchHeadAsync(actorName, "k", Actor, second.BatchId))!.BatchId);
+        await store.AcknowledgeAsync(actorName, "k", second.BatchId);
     }
 
     /// <summary>
@@ -88,7 +112,9 @@ public sealed class PersistenceContractTests : IDisposable
         Assert.True(await first.TryClaimBatchAsync(actorName, "k", id, "pod-a", lease));
         Assert.False(await second.TryClaimBatchAsync(actorName, "k", id, "pod-b", lease));
 
-        await first.AcknowledgeAsync(actorName, "k", id);
+        Assert.False(await second.TryAcknowledgeBatchAsync(actorName, "k", id, "pod-b"));
+        Assert.Null(await second.RecordClaimedBatchFailureAsync(actorName, "k", id, "pod-b", "lost owner", 1, true));
+        Assert.True(await first.TryAcknowledgeBatchAsync(actorName, "k", id, "pod-a"));
         Assert.Empty((await second.LoadOneAsync(actorName, "k", Actor))!.PendingBatches);
         Assert.True(await second.TryClaimBatchAsync(actorName, "k", id, "pod-b", lease));
         await second.ReleaseBatchClaimAsync(actorName, "k", id, "pod-b");

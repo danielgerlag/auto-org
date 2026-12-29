@@ -587,9 +587,28 @@ public sealed class AzureTableActorStateStore : IActorStateStore
     public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
         => _leases.ReleaseAsync(actorName, key, batchId, owner, ct);
 
-    public async Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+    public Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+        => MutateClaimedAsync(actorName, key, batchId, owner, raw => ActorStateCodec.RemoveBatch(raw, batchId), true, ct);
+
+    public async Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(
+        string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
+    {
+        ActorDeliveryBatch? updated = null;
+        var committed = await MutateClaimedAsync(actorName, key, batchId, owner,
+            raw => ActorStateCodec.RecordBatchFailure(raw, batchId, error, maxAttempts, permanent, out updated), false, ct).ConfigureAwait(false);
+        return committed ? updated : null;
+    }
+
+    public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
     {
         if (deliveredThrough < 0) throw new ArgumentOutOfRangeException(nameof(deliveredThrough));
+        return MutateClaimedAsync(actorName, key, batchId, owner,
+            raw => ActorStateCodec.AdvanceBatchCursor(raw, batchId, deliveredThrough), false, ct);
+    }
+
+    private async Task<bool> MutateClaimedAsync(string actorName, string key, string batchId, string owner,
+        Func<string, string?> mutate, bool removeClaim, CancellationToken ct)
+    {
         var pk = AzureTableMemoryBackend.EncodeKey(actorName);
         var rk = AzureTableMemoryBackend.EncodeKey(key);
         for (int attempt = 0; attempt < 32; attempt++)
@@ -600,17 +619,18 @@ public sealed class AzureTableActorStateStore : IActorStateStore
             var current = await _table.GetEntityIfExistsAsync<TableEntity>(pk, rk, cancellationToken: ct).ConfigureAwait(false);
             if (!current.HasValue) return false;
 
-            var nextPayload = ActorStateCodec.AdvanceBatchCursor(current.Value!.GetString("PayloadJson") ?? "", batchId, deliveredThrough);
+            var nextPayload = mutate(current.Value!.GetString("PayloadJson") ?? "");
             if (nextPayload is null) return false;
 
-            // Atomically condition the cursor update on both the live claim ETag and actor entity ETag in the same partition.
+            // Atomically condition the batch mutation on both the live claim ETag and actor entity ETag in the same partition.
             var claimEntity = AzureTableBatchLeaseRecords.CreateEntity(actorName, key, batchId, claim.Owner, claim.Until);
             var actorEntity = new TableEntity(pk, rk) { ["PayloadJson"] = nextPayload };
             try
             {
                 await _table.SubmitTransactionAsync(
                 [
-                    new TableTransactionAction(TableTransactionActionType.UpdateReplace, claimEntity, new ETag(claim.ETag)),
+                    new TableTransactionAction(removeClaim ? TableTransactionActionType.Delete : TableTransactionActionType.UpdateReplace,
+                        claimEntity, new ETag(claim.ETag)),
                     new TableTransactionAction(TableTransactionActionType.UpdateReplace, actorEntity, current.Value.ETag),
                 ], ct).ConfigureAwait(false);
                 return true;
