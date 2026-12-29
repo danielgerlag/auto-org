@@ -25,6 +25,7 @@ jobs:
       binaries: ${{ steps.scope.outputs.binaries }}
       tlaps: ${{ steps.scope.outputs.tlaps }}
       desktop: ${{ steps.scope.outputs.desktop }}
+      windows_arm: ${{ steps.scope.outputs.windows_arm }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -424,7 +425,6 @@ jobs:
             {"rid":"linux-x64","os":"ubuntu-latest","smoke":"true"},
             {"rid":"linux-arm64","os":"ubuntu-latest","smoke":"false"},
             {"rid":"osx-arm64","os":"macos-latest","smoke":"true"},
-            {"rid":"osx-x64","os":"macos-latest","smoke":"false"},
             {"rid":"win-x64","os":"windows-latest","smoke":"true"}
           ]') }}
     runs-on: ${{ matrix.os }}
@@ -530,6 +530,52 @@ jobs:
           python -m unittest discover -s scripts -p 'test_server_dockerfiles.py'
           python scripts/build_agent_packages.py --check --server "src/maf/AutoOrg.Server/bin/Debug/net10.0/aorg-server$EXE"
 
+  # There is no Arm build for Windows: Windows 11 on Arm runs the x64 one. This checks the released form of it there.
+  windows-arm:
+    needs: changes
+    if: needs.changes.outputs.windows_arm == 'true'
+    runs-on: windows-11-arm
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Build and start the x64 binaries
+        run: |
+          VERSION="$(dotnet msbuild src/core/AutoOrg.Cli/AutoOrg.Cli.csproj -getProperty:Version -nologo | tr -d '\r\n')"
+          bash scripts/publish_binaries.sh win-x64 "$VERSION" dist-binaries --smoke-test
+          for name in aorg aorg-server; do unzip -q "dist-binaries/$name-win-x64.zip" -d x64; done
+      - name: Check that this is x64 on Arm
+        shell: pwsh
+        run: |
+          $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          if ($arch -ne 'Arm64') { throw "this computer is $arch" }
+          foreach ($exe in Get-ChildItem x64/*.exe) {
+            $bytes = [IO.File]::ReadAllBytes($exe)
+            $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3C) + 4)
+            if ($machine -ne 0x8664) { throw ('{0} is for machine 0x{1:x}' -f $exe.Name, $machine) }
+          }
+      - name: Verify organizations
+        run: |
+          for spec in templates/*/org.aorg; do ./x64/aorg.exe verify "$spec"; done
+      - name: Install test tools
+        run: |
+          cd tests/desktop
+          npm ci --no-audit --no-fund
+          npx playwright install chromium-headless-shell
+      - name: Build, run and approve organizations as an AI app and its user
+        run: |
+          export AORG_SERVER="$(cygpath -m "$PWD/x64/aorg-server.exe")"
+          cd tests/desktop
+          npm test
+
   ci:
     name: CI required
     if: always()
@@ -547,6 +593,7 @@ jobs:
       - build-binaries
       - tlaps-proofs
       - desktop-apps
+      - windows-arm
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

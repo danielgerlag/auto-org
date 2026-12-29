@@ -126,7 +126,7 @@ runs:
           Linux-x86_64)  RID="linux-x64" ;;
           Linux-aarch64) RID="linux-arm64" ;;
           Darwin-arm64)  RID="osx-arm64" ;;
-          Darwin-x86_64) RID="osx-x64" ;;
+          Darwin-x86_64) echo "::error::There is no aorg build for Intel Macs. Use an Apple silicon runner, such as macos-latest, or set aorg-bin."; exit 1 ;;
           *) echo "::error::Unsupported runner platform: $OS-$ARCH"; exit 1 ;;
         esac
 

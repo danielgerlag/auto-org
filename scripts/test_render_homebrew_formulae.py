@@ -22,11 +22,9 @@ SAMPLE_SUMS = """\
 d6c05232c23cd61d4b5026ca304bec0fc2b60a67cd70f8086e0aa25e85c72017  aorg-linux-arm64.tar.gz
 02b8dd21fb09a909a4681cf80dde46c8fee9139f6d4d875b720a64134665db72  aorg-linux-x64.tar.gz
 d25adc8e134278abd2bf3a4140c309994db84fbed37491c40cdf0dde7e19519e  aorg-osx-arm64.tar.gz
-dab00f6ef22a0100d6aa894b90a6345744d833ced06491af9236d17e65f483bb  aorg-osx-x64.tar.gz
 ff7636cf4b3ce110a97813e55851398e54ddd00720204ff969d541a14b03bdde  aorg-server-linux-arm64.tar.gz
 c15f1a3ffe98dfac59c10a6f11358bfbeeb1a7659ea7fd70830c3269bf17b67c  aorg-server-linux-x64.tar.gz
 6bdce86ea80e349844b81f99ea74d358b26c4fa33f58631fd5d615d1f3426d31  aorg-server-osx-arm64.tar.gz
-13f4c4f265ee01512415a6602c62bc510fe996e1194f8a2ad8131c2a7a50e49f  aorg-server-osx-x64.tar.gz
 ca9406ab8abde2b5a3c73010adc06073796d440794c08ca9d97a53e0d7f37aec  aorg-server-win-x64.zip
 dc8953710a7aa0ed9e3315d59a6f153d1a3a7e6796120d052fad71d7022bc65d  aorg-win-x64.zip
 """
@@ -78,9 +76,12 @@ class RenderHomebrewFormulaeTests(unittest.TestCase):
         self.assertIn('bin.install "aorg-server"', server)
         self.assertNotIn("aorg-osx-arm64.tar.gz", server)
 
-        for rid in ("osx-arm64", "osx-x64", "linux-arm64", "linux-x64"):
+        for rid in ("osx-arm64", "linux-arm64", "linux-x64"):
             self.assertIn(f"aorg-{rid}.tar.gz", aorg)
             self.assertIn(f"aorg-server-{rid}.tar.gz", server)
+        for formula in (aorg, server):
+            self.assertRegex(formula, r'on_macos do\n    url "[^"]+-osx-arm64\.tar\.gz"\n    sha256 "[0-9a-f]{64}"\n    depends_on arch: :arm64\n  end')
+            self.assertNotIn("osx-x64", formula)
 
     def test_missing_archive_checksum_fails(self):
         checksums = parse_sha256sums(SAMPLE_SUMS)
