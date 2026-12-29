@@ -86,7 +86,7 @@ internal sealed class OwnerGate
         if (segs.Take(2).Any(s => s.Any(char.IsAsciiLetterUpper))) return Access.Refused;
         // Pages for developers, which run a script from another site.
         if (Is(0, "internal") || Is(0, "ui") || Is(0, "docs") || (segs.Length == 4 && Is(0, "v1") && segs[3].Equals("docs", StringComparison.OrdinalIgnoreCase))) return Access.Refused;
-        if (Is(0, "healthz") && read) return Access.Open;
+        if ((Is(0, "healthz") || segs is ["desktop", "identity"]) && read) return Access.Open;
         if (Is(0, "owner"))
         {
             // Pages carry no data. Setup is authorized by its own single-use code, a sign-in's return by its state.
@@ -596,6 +596,7 @@ internal sealed class OwnerGate
     {
         _resolve = resolve;
         DesktopApi.Map(_app, _profile, resolve, Link, org => _outgoing?.Describe(org) ?? $"{org.OrgName} waits here because it can't work yet. Connect what it needs, then resume it.");
+        if (_hosted is null) HostIdentity.Map(_app, _profile);
         if (_hosted is null) DesktopNotifier.Start(_profile.DataDirectory, _registry, _profile.Owner.Proposals, resolve, Link, _app.Lifetime.ApplicationStopping);
         else MapHostedEndpoints(_hosted);
         if (_hosted is null)

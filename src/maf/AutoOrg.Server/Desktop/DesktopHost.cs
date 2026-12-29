@@ -128,7 +128,7 @@ internal static class DesktopHost
 
     public static async Task<DesktopEndpoint?> FindAsync(string home, CancellationToken ct)
     {
-        // After a crash the port can belong to someone else, who must not be sent the token.
+        // Quick to rule out. Whose the port is now is checked when connecting to it.
         if (DesktopEndpoint.Read(home) is not { } endpoint || !IsRunning(endpoint.ProcessId)) return null;
         using var http = CreateClient(endpoint);
         http.Timeout = TimeSpan.FromSeconds(5);
@@ -153,7 +153,7 @@ internal static class DesktopHost
 
     public static HttpClient CreateClient(DesktopEndpoint endpoint, Func<HttpMessageHandler, HttpMessageHandler>? through = null)
     {
-        var handler = new SocketsHttpHandler { UseProxy = false, UseCookies = false, AllowAutoRedirect = false };
+        var handler = new SocketsHttpHandler { UseProxy = false, UseCookies = false, AllowAutoRedirect = false, ConnectCallback = HostIdentity.ConnectAsync };
         var http = new HttpClient(through?.Invoke(handler) ?? handler)
         {
             BaseAddress = new Uri(endpoint.ApiBase)

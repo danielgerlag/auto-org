@@ -31,6 +31,9 @@ internal sealed record OutgoingMove(string TransferId, string OrgId, string Serv
     public string Withdrawal => OrgParcel.Hash($"withdraw {Release}");
 }
 
+/// <summary>What another server still has to be told after a move was cancelled. Kept until it confirms, whatever happens to the organization here.</summary>
+internal sealed record PendingWithdrawal(string TransferId, string OrgId, string Server, string Withdrawal, DateTimeOffset Since, DateTimeOffset NextAt);
+
 /// <summary>
 /// Carries moves out, one step at a time. Each step can be repeated, and what it did is written down before the next one, so
 /// after a crash of either side it continues where it was.
@@ -39,12 +42,21 @@ internal sealed class OutgoingMoves(DesktopProfile profile, IOrgRegistryStore re
 {
     public const string RemoteTool = "receive_org";
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(2), Quiet = TimeSpan.FromSeconds(20);
+    /// <summary>The other server drops an offer by itself after a week, so one that doesn't answer for this long is gone.</summary>
+    private static readonly TimeSpan LongestWithdrawal = TimeSpan.FromDays(30), LongestPause = TimeSpan.FromHours(1);
 
     private readonly HostOwner _owner = profile.Owner;
 
     private static string NameOf(string orgId) => $"moves/{orgId}";
     private static string ParcelName(string orgId) => $"parcels/{orgId}";
+    private static string WithdrawalName(string transferId) => $"withdrawals/{transferId}";
     private sealed record Parcel(string Json);
+
+    /// <summary>The other server refused, and said which way.</summary>
+    private sealed class RefusedException(string? code, string message) : InvalidOperationException(message)
+    {
+        public string? Code => code;
+    }
 
     public OutgoingMove? Find(string orgId) => _owner.Store.Read<OutgoingMove>(NameOf(orgId));
 
@@ -60,7 +72,7 @@ internal sealed class OutgoingMoves(DesktopProfile profile, IOrgRegistryStore re
         var reply = await _owner.Connections.Tools.CallAsync(Address(server), RemoteTool, given, ct).ConfigureAwait(false);
         var body = reply.StructuredContent is { } structured ? JsonNode.Parse(structured.GetRawText()) as JsonObject : null;
         return reply.IsError == true || body is null
-            ? throw new InvalidOperationException(body?.Text("error") ?? $"{server} didn't understand that. It has to run a version of aorg that can take organizations in.") : body;
+            ? throw new RefusedException(body?.Text("code"), body?.Text("error") ?? $"{server} didn't understand that. It has to run a version of aorg that can take organizations in.") : body;
     }
 
     public static string Address(string server) => server.TrimEnd('/') + "/mcp";
@@ -78,7 +90,7 @@ internal sealed class OutgoingMoves(DesktopProfile profile, IOrgRegistryStore re
     public async Task<OutgoingMove> StartAsync(OrgDeploymentRecord org, string server, string name, CancellationToken ct)
     {
         await CheckAsync(org, server, name, ct).ConfigureAwait(false);
-        if (Find(org.OrgId) is { Phase: OutgoingMove.Cancelled } earlier) await WithdrawAsync(earlier, ct).ConfigureAwait(false);
+        if (Find(org.OrgId) is { Phase: OutgoingMove.Cancelled } earlier) WithdrawLater(earlier);
         var paused = await registry.SaveAsync(org with { Status = "paused" }, "move:pause", ct).ConfigureAwait(false);
         if (await resolve(org.OrgId, ct).ConfigureAwait(false) is { } running && !await IsQuietAsync(running, ct).ConfigureAwait(false))
         {
@@ -118,11 +130,30 @@ internal sealed class OutgoingMoves(DesktopProfile profile, IOrgRegistryStore re
         await KeepAsync(org, move, ct).ConfigureAwait(false);
     }
 
-    /// <summary>The other server can't start what it holds. This only clears it away, and it may never have had it.</summary>
-    private async Task WithdrawAsync(OutgoingMove move, CancellationToken ct)
+    private void WithdrawLater(OutgoingMove move)
+        => _owner.Store.Update<PendingWithdrawal>(WithdrawalName(move.TransferId), known => known ?? new(move.TransferId, move.OrgId, move.Server, move.Withdrawal, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow));
+
+    /// <summary>
+    /// The other server can't start what it holds, but it keeps the name taken there. Asked again, less and less often, until
+    /// it says that it let go or never had it.
+    /// </summary>
+    private async Task WithdrawAsync(PendingWithdrawal pending, CancellationToken ct)
     {
-        try { await AskAsync(move.Server, new { step = "withdraw", transfer_id = move.TransferId, release = move.Withdrawal }, ct).ConfigureAwait(false); }
-        catch (Exception ex) when (ex is InvalidOperationException or HttpRequestException) { Console.Error.WriteLine($"[aorg-server] {move.Server} was asked to forget {move.OrgId}: {_owner.Connections.Redactor.Redact(ex.Message)}"); }
+        try { await AskAsync(pending.Server, new { step = "withdraw", transfer_id = pending.TransferId, release = pending.Withdrawal }, ct).ConfigureAwait(false); }
+        catch (RefusedException ex) when (ex.Code == "unknown_transfer") { }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (now - pending.Since < LongestWithdrawal)
+            {
+                var pause = TimeSpan.FromTicks(Math.Clamp((now - pending.Since).Ticks, Interval.Ticks, LongestPause.Ticks));
+                if (pending.NextAt == pending.Since) Console.Error.WriteLine($"[aorg-server] {pending.Server} still has to forget {pending.OrgId}, and is asked again: {_owner.Connections.Redactor.Redact(ex.Message)}");
+                _owner.Store.Update<PendingWithdrawal>(WithdrawalName(pending.TransferId), known => known is null ? null : known with { NextAt = now + pause });
+                return;
+            }
+            Console.Error.WriteLine($"[aorg-server] {pending.Server} never confirmed that it forgot {pending.OrgId}. Remove it there if it is still listed.");
+        }
+        _owner.Store.Delete(WithdrawalName(pending.TransferId));
     }
 
     private async Task KeepAsync(OrgDeploymentRecord? org, OutgoingMove move, CancellationToken ct)
@@ -146,6 +177,7 @@ internal sealed class OutgoingMoves(DesktopProfile profile, IOrgRegistryStore re
                 foreach (var move in _owner.Store.List<OutgoingMove>("moves/").Where(m => m.Phase != OutgoingMove.Done))
                     try { await StepAsync(move, stopping).ConfigureAwait(false); }
                     catch (Exception ex) when (!stopping.IsCancellationRequested) { Note(move, _owner.Connections.Redactor.Redact(ex.Message)); }
+                foreach (var pending in _owner.Store.List<PendingWithdrawal>("withdrawals/").Where(w => w.NextAt <= DateTimeOffset.UtcNow)) await WithdrawAsync(pending, stopping).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (stopping.IsCancellationRequested) { return; }
             catch (Exception ex) { Console.Error.WriteLine($"[aorg-server] could not continue moving: {ex.Message}"); }
@@ -212,14 +244,12 @@ internal sealed class OutgoingMoves(DesktopProfile profile, IOrgRegistryStore re
             }
             case OutgoingMove.Cancelled:
             {
-                await using (await _owner.Store.LockAsync($"org/{move.OrgId}", ct).ConfigureAwait(false))
-                {
-                    if (Find(move.OrgId)?.TransferId != move.TransferId) return;
-                    await KeepAsync(await registry.GetAsync(move.OrgId, ct).ConfigureAwait(false), move, ct).ConfigureAwait(false);
-                }
-                await WithdrawAsync(move, ct).ConfigureAwait(false);
                 await using var turn = await _owner.Store.LockAsync($"org/{move.OrgId}", ct).ConfigureAwait(false);
-                if (Find(move.OrgId)?.TransferId == move.TransferId) _owner.Store.Delete(NameOf(move.OrgId));
+                if (Find(move.OrgId)?.TransferId != move.TransferId) return;
+                await KeepAsync(await registry.GetAsync(move.OrgId, ct).ConfigureAwait(false), move, ct).ConfigureAwait(false);
+                WithdrawLater(move);
+                CrashPoint.Reach("withdrawing");
+                _owner.Store.Delete(NameOf(move.OrgId));
                 return;
             }
         }

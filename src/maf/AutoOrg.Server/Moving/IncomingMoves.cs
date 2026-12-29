@@ -62,6 +62,8 @@ internal sealed class IncomingMoves(DesktopProfile profile, IOrgRegistryStore re
         {
             var (owner, offer) = (of(ctx), await ctx.Request.ReadFromJsonAsync<Offer>(ct) ?? throw new ArgumentException("The offer is empty."));
             if (!IsId(id)) throw new ArgumentException("That isn't a transfer.");
+            // The same offer can arrive twice at once, at two replicas. The second one gets the answer of the first.
+            await using var turn = await OffersAsync(owner, ct);
             if (Find(owner, id) is { } known)
                 return known.Sha256 == offer.Sha256 && known.ReleaseSha256 == offer.ReleaseSha256 && known.WithdrawalSha256 == offer.WithdrawalSha256 ? Answer(known, owner) : throw new ArgumentException("A different organization was already sent under this transfer.");
             Prune(owner);
@@ -74,7 +76,7 @@ internal sealed class IncomingMoves(DesktopProfile profile, IOrgRegistryStore re
             owner.Store.Update<Parcel>(ParcelName(id), _ => new(json));
             owner.Proposals.Add(new ChangeProposal(move.ProposalId, "", $"move:{id}", $"Take in {parcel.Title} from another computer", Points(owner, move, parcel),
                 "POST", $"/desktop/moves/{id}/accept", JsonSerializer.Serialize(new { sha256 = offer.Sha256 }), 0, null, DateTimeOffset.UtcNow));
-            if (!owner.Store.TryWrite(NameOf(id), JsonSerializer.Serialize(move, DesktopFiles.Json), null)) move = Find(owner, id)!;
+            owner.Store.Update<IncomingMove>(NameOf(id), _ => move);
             CrashPoint.Reach("offer-stored");
             return Answer(move, owner);
         }));
@@ -119,6 +121,8 @@ internal sealed class IncomingMoves(DesktopProfile profile, IOrgRegistryStore re
         {
             var owner = of(ctx);
             var release = await ReleaseAsync(ctx, ct);
+            // One that is still being stored must not be called unknown: nobody would take it back later.
+            await using var offers = await OffersAsync(owner, ct);
             if (Find(owner, id) is not { } move) return Unknown();
             if (!ServerSecurityPolicy.FixedTimeEquals(OrgParcel.Hash(release), move.WithdrawalSha256)) throw new ArgumentException("Only the computer it comes from can take it back.");
             await using var turn = await owner.Store.LockAsync($"org/{move.OrgId}", ct);
@@ -129,6 +133,9 @@ internal sealed class IncomingMoves(DesktopProfile profile, IOrgRegistryStore re
             return Results.Json(new { ok = true });
         }));
     }
+
+    /// <summary>One change to what is offered at a time, over all replicas. Taken before the lock of an organization.</summary>
+    private static Task<IAsyncDisposable> OffersAsync(HostOwner owner, CancellationToken ct) => owner.Store.LockAsync("offers", ct);
 
     private static async Task<string> ReleaseAsync(HttpContext ctx, CancellationToken ct)
         => (await ctx.Request.ReadFromJsonAsync<Dictionary<string, string>>(ct))?.GetValueOrDefault("release") ?? "";

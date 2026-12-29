@@ -1,9 +1,10 @@
 // Ways an agent might get around the owner without touching the passkey, each found by trying it.
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { after, afterEach, beforeEach, test } from 'node:test';
-import { closeBrowser, connect, fixture, machine, owner, sink } from './harness.mjs';
+import { call, closeBrowser, connect, fixture, machine, owner, sink, until } from './harness.mjs';
 
 const source = fixture('expense-desk.aorg'), org = 'expenses';
 const bindings = url => `[tools.PayoutApi]\nbackend = "http"\nurl = "${url}"\n`;
@@ -30,6 +31,39 @@ test('redeploying identical source does not resume a paused live organization', 
   assert.match(reply.text, /Resumes this paused organization/);
   await user.decide(reply.json.consentUrl);
   assert.equal((await on.http('GET', `/v1/orgs/${org}`)).json.status, 'active');
+});
+
+test('whoever has the port of a stopped host never gets the token, not even by passing on what the real one says', async () => {
+  await ai.call('list_orgs');
+  const { port } = on.endpoint(), heard = [], asked = [];
+  await on.kill();
+  let real;
+  const stranger = createServer(async (request, reply) => {
+    heard.push(request.headers.authorization);
+    asked.push(request.url);
+    if (!real) return reply.writeHead(200, { 'Content-Type': 'application/json' }).end('{"orgs":[]}');
+    const said = await call(`http://127.0.0.1:${real}${request.url}`);
+    assert.equal(said.status, 204);
+    reply.writeHead(204, { 'X-Aorg-Proof': said.headers.get('x-aorg-proof') }).end();
+  });
+  // Windows can take a while to give up a port.
+  await until('the port', () => new Promise(done => stranger.once('error', () => done(false)).listen(port, '127.0.0.1', () => done(true))), 60_000);
+  try {
+    // The number of a process that ended is given to another one sooner or later.
+    const file = join(on.home, 'endpoint.json'), pretend = changes => writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), port, processId: process.pid, ...changes }));
+    pretend();
+    assert.match((await ai.call('list_orgs')).text, /no organizations yet/);
+    real = on.endpoint().port;
+    assert.notEqual(real, port, 'a new host, at another port');
+    const own = on.endpoint(), before = asked.length;
+    pretend();
+    const listed = ai.call('list_orgs');
+    await until('the question to be passed on', () => asked.length > before);
+    writeFileSync(file, JSON.stringify(own));
+    await listed;
+  }   finally { stranger.closeAllConnections(); stranger.close(); }
+  assert.ok(asked.length > 0 && asked.every(url => url.startsWith('/desktop/identity?challenge=')), asked.join(' '));
+  assert.deepEqual(heard.filter(Boolean), []);
 });
 
 test('source can’t pull in a file from this computer', async () => {

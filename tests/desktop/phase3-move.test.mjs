@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import { closeBrowser, connect, fixture, machine, owner, sink, sleep, until } from './harness.mjs';
@@ -209,6 +209,25 @@ describe('phase 3: moving', { skip }, () => {
     watch.check();
   });
 
+  test('a move that is cancelled while the server is down is taken back once it answers again', async () => {
+    const { ai, user, ana } = await ready();
+    await user.decide((await status(ai)).data.consentUrl);
+    const offered = `/owner/api/proposals/${(await acceptUrl(ai)).split('/').at(-1)}`, waiting = () => { try { return readdirSync(join(home.home, 'owner', 'withdrawals')).length; } catch { return 0; } };
+    const cancel = await ai.call('move_org', { org_id: org, cancel: true });
+    await on.kill(0);
+    await user.decide(cancel.data.consentUrl);
+    await until('its return', () => here() === 'active', 30_000);
+    await until('the note of it', () => waiting() === 1, 30_000);
+    // It isn't forgotten with the process, and doesn't keep the organization from working.
+    await home.restart();
+    await sleep(3_000);
+    assert.deepEqual([waiting(), here()], [1, 'active']);
+    await on.start(0);
+    await until('its withdrawal', async () => (await ana.http('GET', offered)).json.status === 'superseded', 60_000);
+    await until('the end of it', () => waiting() === 0, 30_000);
+    assert.deepEqual(await db.query("SELECT name FROM autoorg_host_documents WHERE name LIKE 'parcels/%'"), []);
+  });
+
   test('without its secrets it arrives stopped, says what is missing, and starts when that is there', async () => {
     const { ai, user, ana } = await ready({ secret: true });
     const asked = await status(ai);
@@ -261,6 +280,12 @@ describe('phase 3: moving', { skip }, () => {
     assert.equal(taken.data.phase, 'offered', taken.text);
     assert.equal((await offer(ai, 100, good)).data.approvalUrl, taken.data.approvalUrl, 'the same again changes nothing');
     assert.match((await offer(ai, 100, { ...good, title: 'Another' })).text, /different organization/);
+    // Sent several times at once, one arrives, and what waits for approval is that one.
+    const many = await Promise.all(Array.from({ length: 8 }, (_, i) => offer(ai, 101, { ...good, title: `Copy ${i % 4}` }, { name: 'copies' })));
+    const [won, ...same] = many.filter(m => !m.isError), changes = (await ai.call('list_approvals')).data.changes.filter(c => /Copy/.test(c.title));
+    assert.deepEqual([same.length, new Set([won, ...same].map(m => m.data.approvalUrl)).size, changes.length], [1, 1, 1], many.map(m => m.text).join('\n'));
+    const [{ json }] = await db.query("SELECT json FROM autoorg_host_documents WHERE name = $1", [`parcels/${id(101)}`]);
+    assert.match(changes[0].title, new RegExp(`Take in ${JSON.parse(JSON.parse(json).json).title} from`));
     // The release alone doesn't start it, nor does accepting without it. An AI app can't accept.
     assert.match((await ai.call('receive_org', { step: 'activate', transfer_id: id(100), release }, { fails: true })).text, /hasn't accepted/);
     assert.equal((await on.http('POST', `/desktop/moves/${id(100)}/accept`, {}, { cookie: await signIn(on, 'ana'), origin: on.origin })).status, 403);
