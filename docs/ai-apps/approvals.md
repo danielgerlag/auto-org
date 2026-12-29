@@ -14,7 +14,8 @@ An AI app can build and run organizations for you. It can't make one real, or an
 | Write, check and create drafts | Take an organization live |
 | Send work and read results | Answer a decision a live organization asks for |
 | Change drafts, and answer decisions in them | Change a live organization, unless the edit has no effect |
-| Pause an organization | Change what a live organization's tools connect to |
+| Pause an organization, or what it listens to | Change what a live organization connects or listens to |
+| | Start listening again after it stopped itself |
 | | Resume or delete a live organization, or delete one that was live before |
 
 ## What an approval covers

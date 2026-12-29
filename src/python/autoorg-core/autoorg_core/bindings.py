@@ -225,6 +225,11 @@ def validate_tunables(bindings: dict[str, Any], bundle: dict[str, Any]) -> dict[
 
 def validate_bindings_config(bindings: dict[str, Any], bundle: dict[str, Any] | None = None) -> dict[str, float]:
     """Eagerly validate TOML binding sections matching `.NET` `OrgBindingsLoader` rules."""
+    if bindings.get("events"):
+        raise OrgBindingsValidationError(
+            f"[events.{next(iter(bindings['events']))}] works only in organizations created from an AI app "
+            "(aorg-server --profile desktop or hosted). Nothing listens to it here."
+        )
     th = bindings.get("threads") or {}
     if th.get("ttl_hours") is not None:
         ttl = float(th["ttl_hours"])

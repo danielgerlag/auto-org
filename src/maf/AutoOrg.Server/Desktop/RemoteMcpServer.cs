@@ -52,16 +52,30 @@ internal sealed class RemoteMcpServer(string url, IReadOnlyDictionary<string, st
         finally { _gate.Release(); }
     }
 
-    public async Task<McpServerCatalog> ListToolsAsync(CancellationToken ct)
+    /// <summary>What a server can do and what it has to read. Many have only one of the two.</summary>
+    public async Task<(McpServerCatalog Tools, IReadOnlyList<ConnectedResource> Resources)> OfferAsync(CancellationToken ct)
     {
         var client = await ConnectAsync(ct).ConfigureAwait(false);
-        var tools = await client.ListToolsAsync(cancellationToken: ct).ConfigureAwait(false);
-        return new McpServerCatalog(client.ServerInfo?.Name, client.ServerInfo?.Version, tools.Select(t => new McpToolDescriptor(
+        var tools = client.ServerCapabilities.Tools is null && client.ServerCapabilities.Resources is not null ? [] : await client.ListToolsAsync(cancellationToken: ct).ConfigureAwait(false);
+        return (new McpServerCatalog(client.ServerInfo?.Name, client.ServerInfo?.Version, tools.Select(t => new McpToolDescriptor(
             t.ProtocolTool.Name, t.ProtocolTool.Description, t.ProtocolTool.InputSchema,
-            t.ProtocolTool.Annotations is { } a ? new McpToolAnnotations(a.ReadOnlyHint, a.DestructiveHint, a.IdempotentHint, a.OpenWorldHint) : null)).ToList());
+            t.ProtocolTool.Annotations is { } a ? new McpToolAnnotations(a.ReadOnlyHint, a.DestructiveHint, a.IdempotentHint, a.OpenWorldHint) : null)).ToList()),
+            await ResourcesAsync(client, ct).ConfigureAwait(false));
     }
 
-    public async Task<CallToolResult> CallAsync(string tool, IReadOnlyDictionary<string, object?> args, OrgCallContext call, TimeSpan timeout, CancellationToken ct)
+    public static async Task<IReadOnlyList<ConnectedResource>> ResourcesAsync(McpClient client, CancellationToken ct)
+        => client.ServerCapabilities.Resources is null ? [] : (await client.ListResourcesAsync(cancellationToken: ct).ConfigureAwait(false)).Take(100).Select(r => new ConnectedResource(r.Uri, r.Name)).ToList();
+
+    public Task<CallToolResult> CallAsync(string tool, IReadOnlyDictionary<string, object?> args, OrgCallContext call, TimeSpan timeout, CancellationToken ct)
+        => AskAsync((client, limit) => client.CallToolAsync(new CallToolRequestParams
+        {
+            Name = tool, Arguments = args.Where(a => a.Value is not null).ToDictionary(a => a.Key, a => JsonSerializer.SerializeToElement(a.Value))
+        }, limit), call, timeout, ct);
+
+    public Task<ReadResourceResult> ReadResourceAsync(string uri, TimeSpan timeout, CancellationToken ct)
+        => AskAsync((client, limit) => client.ReadResourceAsync(new ReadResourceRequestParams { Uri = uri }, limit), new OrgCallContext("", ""), timeout, ct);
+
+    private async Task<T> AskAsync<T>(Func<McpClient, CancellationToken, ValueTask<T>> ask, OrgCallContext call, TimeSpan timeout, CancellationToken ct)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
         limit.CancelAfter(timeout);
@@ -69,10 +83,7 @@ internal sealed class RemoteMcpServer(string url, IReadOnlyDictionary<string, st
         try
         {
             var client = await ConnectAsync(limit.Token).ConfigureAwait(false);
-            return await client.CallToolAsync(new CallToolRequestParams
-            {
-                Name = tool, Arguments = args.Where(a => a.Value is not null).ToDictionary(a => a.Key, a => JsonSerializer.SerializeToElement(a.Value))
-            }, limit.Token).ConfigureAwait(false);
+            return await ask(client, limit.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new TimeoutException($"{url} did not answer within {timeout.TotalSeconds:0} seconds."); }
         catch (Exception ex) when (ReconnectException.In(ex) is not null) { throw ReconnectException.In(ex)!; }

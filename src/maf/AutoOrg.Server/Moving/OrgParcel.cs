@@ -17,6 +17,9 @@ internal sealed record OrgParcel(int Version, string Title, string ToolMode, boo
     IReadOnlyList<JsonElement> Actors, IReadOnlyList<OrgParcel.Reminder> Reminders, IReadOnlyList<DeferredRoleTaskRecord> Tasks,
     IReadOnlyList<OrgParcel.Thread> Threads, IReadOnlyList<FlightEvent> Flights, int FailedDeliveries)
 {
+    /// <summary>What it already heard, so nothing is heard again. Absent from older versions of aorg.</summary>
+    public IReadOnlyDictionary<string, EventState> Events { get; init; } = new Dictionary<string, EventState>();
+
     public sealed record Reminder(string Actor, string Key, string Name, string CorrelationId, DateTimeOffset DueAt, long? PeriodMs);
     public sealed record Thread(string Agent, string Key, JsonElement Session);
     public sealed record Contents(OrgParcel Parcel, OrgBundle Bundle, IReadOnlyList<ActorPersistedEntry> Actors);
@@ -73,7 +76,8 @@ internal sealed record OrgParcel(int Version, string Title, string ToolMode, boo
             reminders.Select(r => new Reminder(r.ActorName, r.Key, r.ReminderName, r.CorrelationId, r.NextDueAt, r.Period is { } period ? (long)period.TotalMilliseconds : null))
                 .OrderBy(r => r.Actor, StringComparer.Ordinal).ThenBy(r => r.Key, StringComparer.Ordinal).ThenBy(r => r.Name, StringComparer.Ordinal).ToList(),
             tasks.OrderBy(t => t.TaskId, StringComparer.Ordinal).Select(t => t with { Scope = "" }).ToList(), kept,
-            FlightJournal.Read(Path.Combine(directory, "flights.jsonl")).TakeLast(MaxFlights).ToList(), entries.Sum(e => e.PendingBatches.Count(b => b.Dead))), Json);
+            FlightJournal.Read(Path.Combine(directory, "flights.jsonl")).TakeLast(MaxFlights).ToList(), entries.Sum(e => e.PendingBatches.Count(b => b.Dead)))
+            { Events = EventListener.Pack(profile.OwnerOf(org.OrgId).Store, org.OrgId) }, Json);
     }
 
     public static string Hash(string parcel) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(parcel)));
@@ -116,6 +120,7 @@ internal sealed record OrgParcel(int Version, string Title, string ToolMode, boo
             var parcel = JsonSerializer.Deserialize<OrgParcel>(json, Json) ?? throw No("it is empty");
             Require(parcel.Version == CurrentVersion, "it comes from a version of aorg this server doesn't know");
             Require(parcel is { Source: not null, Title: not null, Actors: not null, Reminders: not null, Tasks: not null, Threads: not null, Flights: not null }, "parts are missing");
+            Require(parcel.Events is { Count: <= EventBindingEntry.MaxPerOrganization } && parcel.Events.Values.All(e => e is { IsWhole: true }), "what it listened to can't be read");
             Require(parcel.ToolMode is OrgDeploymentRecord.DraftMode or OrgDeploymentRecord.LiveMode, "it is neither a draft nor live");
             Require(parcel.Actors.Count + parcel.Reminders.Count + parcel.Threads.Count <= MaxItems && parcel.Tasks.Count <= MaxTasks && parcel.Flights.Count <= MaxFlights, "it has too much stored data");
             // The same checks as for source that somebody just wrote.

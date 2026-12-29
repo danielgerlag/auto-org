@@ -1,7 +1,7 @@
 // Drives the real aorg-server binary the way an AI app and its user do: MCP over stdio on one side, a browser with a passkey on the other.
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -142,6 +142,24 @@ appendFileSync(${JSON.stringify(notified)}, JSON.stringify({ title, body, url, e
   return self;
 }
 
+/** Files that contain a value, other than the secret store itself. */
+export function filesWith(on, value, attempts = 20) {
+  const found = [];
+  const walk = folder => { for (const name of readdirSync(folder)) {
+    const path = join(folder, name);
+    if (statSync(path).isDirectory()) walk(path);
+    // Windows doesn't let anyone read a file that is locked, and these are empty.
+    else if (path !== join(on.home, 'owner', 'secret-values.json') && !name.endsWith('.lock') && readFileSync(path).includes(value)) found.push(path);
+  } };
+  try { walk(on.home); }
+  catch (error) {
+    // The host replaced a file during the search. What was in it may now be where this has already looked, so start over.
+    if (!['ENOENT', 'EBUSY', 'EPERM'].includes(error.code) || attempts === 1) throw error;
+    return filesWith(on, value, attempts - 1);
+  }
+  return found;
+}
+
 /** A real outside service that remembers every request. `hold` keeps requests unanswered. */
 export async function sink() {
   const requests = [];
@@ -151,6 +169,7 @@ export async function sink() {
     request.on('data', chunk => body += chunk);
     request.on('end', () => {
       requests.push({ method: request.method, url: request.url, headers: request.headers, body });
+      self.onRequest?.(JSON.parse(body));
       if (self.hold) return;
       response.setHeader('Content-Type', 'application/json');
       response.end('"ok"');

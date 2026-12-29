@@ -57,7 +57,7 @@ internal sealed class DesktopConnections
     /// <summary>Masks the secrets this organization works with. None of them can change under a live organization without the owner.</summary>
     public SecretRedactor RedactorFor(OrgDeploymentRecord org) => Redactor.For(DesktopProfile.SecretNames(org.BindingsToml)
         .Concat(UsesModel(org) ? [ModelConnections.SecretName] : [])
-        .Concat((OwnBindings(org)?.ToolBindings.Values ?? []).Where(b => b.Url is not null).Select(b => ToolConnections.GrantName(b.Url!))).ToHashSet(StringComparer.Ordinal));
+        .Concat((OwnBindings(org)?.Services ?? []).Where(b => b.Url is not null).Select(b => ToolConnections.GrantName(b.Url!))).ToHashSet(StringComparer.Ordinal));
 
     /// <summary>The stamp, and who the organization is signed in as. A sign-in is looked up at each call, so replacing it needs no new mount.</summary>
     public string ApprovalStamp(OrgDeploymentRecord org, OrgSpec spec)
@@ -128,11 +128,16 @@ internal sealed class DesktopConnections
     public string? LiveProblem(OrgDeploymentRecord org, OrgSpec spec)
         => NeedingSignIn(OwnBindings(org)).Select(t => t.Name).ToList() is { Count: > 0 } waiting
             ? $"sign in to {string.Join(", ", waiting)} first, on the connections page"
-            : ModelProblem(org, spec, live: true);
+            : EventSubscriptions.LiveProblem(OwnBindings(org), Tools) ?? ModelProblem(org, spec, live: true);
+
+    /// <summary>What it listens to, for the owner to read before it starts.</summary>
+    public IEnumerable<ProposalPoint> EventPoints(string? bindingsToml, OrgSpec spec)
+        => EventSubscriptions.Points(spec, string.IsNullOrWhiteSpace(bindingsToml) ? null : _profile.ParseDeployedBindings(bindingsToml), Tools);
 
     public IEnumerable<ProposalPoint> LivePoints(OrgDeploymentRecord org, OrgSpec spec)
     {
         var own = OwnBindings(org);
+        foreach (var point in EventPoints(org.BindingsToml, spec)) yield return point;
         if (Tools.List().Where(t => t.SignIn && ToolConnections.IsUsedBy(t, own)).Select(t => t.Name).ToList() is { Count: > 0 } signedIn)
             yield return new("warning", $"It acts as you in: {string.Join(", ", signedIn)}.");
         if (spec.Agents.Count + spec.Judges.Count == 0) yield break;
@@ -195,6 +200,9 @@ internal sealed class DesktopConnections
             case ["desktop", "orgs", var orgId, "spend"]:
                 if ((await _owner.OrgsAsync(ct)).FirstOrDefault(o => o.OrgId == orgId) is not { } org || ReadLimit(body) is not { } next) return null;
                 return next > Spend.LimitFor(orgId, org.InboxScope) ? "Raising a spending limit needs your passkey." : null;
+            // Decided where the state changes, because it can reach its limit at any moment.
+            case ["desktop", "orgs", _, "events", _, "resume"]:
+                return null;
             case ["desktop", var kind, .. var rest]:
                 // Removing something in use is refused outright, so it never needs a signature.
                 if (HttpMethods.IsDelete(method)) return null;
@@ -221,6 +229,56 @@ internal sealed class DesktopConnections
         }
         if (secrets.Count > 0) points.Add(new("danger", $"Gives it these stored secrets: {string.Join(", ", secrets)}.", target.Url is null ? null : target.DescribeFully()));
         return ($"Connect the tool {target.Name}", points);
+    }
+
+    /// <summary>The approval for connecting something, including what is read right after it.</summary>
+    public (string Title, List<ProposalPoint> Points)? FirstConsent(string body)
+    {
+        if (InspectionConsent(body) is not var (title, points)) return null;
+        var asked = Read<JsonObject>(body);
+        if (asked.Text("listenTo") is { } wanted)
+            points.Add(new("danger", $"Then reads {wanted} once, to learn what its results look like. Whether it only reads isn't known yet. Your AI app is told the names in them, not the values.",
+                (asked["listenWith"] as JsonObject)?.ToJsonString()));
+        return (title, points);
+    }
+
+    /// <summary>What an AI app asked to look at, to listen to it: one of the connected tool's operations, or a resource.</summary>
+    private sealed record Look(ToolConnection Connection, string? Tool, string? Resource, JsonObject? With)
+    {
+        public string Key => ToolConnections.ShapeKey(Tool ?? Resource!, With);
+    }
+
+    private Look? LookAt(string body)
+    {
+        var asked = Read<JsonObject>(body);
+        if (asked.Text("listenTo") is not { } wanted || Tools.Find(asked.Text("name") ?? "") is not { Status: ToolConnection.Connected, Catalog: { } catalog } connection) return null;
+        var tool = catalog.Tools.Any(t => t.Name == wanted) ? wanted : null;
+        if (tool is null && !wanted.Contains(':'))
+            throw new ArgumentException($"{connection.Name} has no operation '{wanted}'. It has: {string.Join(", ", catalog.Tools.Select(t => t.Name).Concat(connection.Resources.Select(r => r.Uri)))}.");
+        return new(connection, tool, tool is null ? wanted : null, tool is null ? null : asked["listenWith"] as JsonObject);
+    }
+
+    /// <summary>
+    /// The approval that reading something once needs, or null: it is known already, or it can't do anything but read as far as
+    /// the service says. Starting a program or sending a stored secret again always asks.
+    /// </summary>
+    public (string Title, List<ProposalPoint> Points)? LookConsent(string body)
+    {
+        if (LookAt(body) is not { } look || look.Connection.Shapes.ContainsKey(look.Key)) return null;
+        var labelled = look.Tool is null || look.Connection.Catalog!.Tools.First(t => t.Name == look.Tool).Annotations?.ReadOnlyHint == true;
+        if (labelled && InspectionConsent(body) is null) return null;
+        var points = InspectionConsent(body)?.Points ?? [];
+        points.Insert(0, new(labelled ? "warning" : "danger", $"Reads {look.Tool ?? look.Resource} once, to learn what its results look like. Your AI app is told the names in them, not the values."
+            + (labelled ? "" : $" The service doesn't say that {look.Tool} only reads."), look.With?.ToJsonString()));
+        return ($"Look at {look.Tool ?? look.Resource} of {look.Connection.Name}", points);
+    }
+
+    private async Task<object?> LookAsync(string body, bool approved, CancellationToken ct)
+    {
+        if (LookAt(body) is not { } look) return null;
+        if (look.Connection.Shapes.TryGetValue(look.Key, out var known)) return new { reads = look.Tool ?? look.Resource, resource = look.Tool is null, shape = known };
+        if (!approved && LookConsent(body) is not null) return new { reads = look.Tool ?? look.Resource, resource = look.Tool is null, askAgain = true };
+        return new { reads = look.Tool ?? look.Resource, resource = look.Tool is null, shape = await Tools.LearnShapeAsync(look.Connection, look.Tool, look.Resource, look.With, ct) };
     }
 
     /// <summary>True when the owner already approved this exact tool and it answered.</summary>
@@ -279,7 +337,8 @@ internal sealed class DesktopConnections
                     operations = t.Catalog?.Tools.Select(o => new { o.Name, readOnly = o.Annotations?.ReadOnlyHint == true }),
                     usedBy = known.Where(k => ToolConnections.IsUsedBy(t, k.Own)).Select(k => k.Org.OrgName)
                 }),
-                spending
+                spending,
+                events = known.Select(k => new { k.Org.OrgId, k.Org.OrgName, events = mine._profile.Events?.Describe(k.Org) ?? [] }).Where(o => o.events.Count > 0)
             }, Json);
         });
 
@@ -342,6 +401,9 @@ internal sealed class DesktopConnections
             if (again) audit(ctx, "tool_connected", target.Name);
             if (tool.Catalog is not { } catalog)
                 return Results.Json(new { ok = true, tool.Status, tool.Name, connectionsUrl = link($"{Page}?tool={Uri.EscapeDataString(tool.Name)}") });
+            var listen = await mine.LookAsync(body, approved(ctx), ct);
+            if (catalog.Tools.Count == 0)
+                return Results.Json(new { ok = true, tool.Status, tool.Name, offered = 0, operations = Array.Empty<object>(), tool.Resources, listen, connectionsUrl = PageLink() }, Json);
             var include = Read<JsonObject>(body)["operations"]?.Deserialize<List<string>>(Json);
             var made = McpAorgGenerator.Generate(catalog, target.ToBinding(), new McpImportOptions(target.Name, Snippet: true,
                 DefaultEffect: EffectKind.ExternalIrreversible, Include: include));
@@ -349,8 +411,8 @@ internal sealed class DesktopConnections
             {
                 ok = true, tool.Status, tool.Name, aorg = made.AorgSource, bindings = made.BindingsToml, offered = made.TotalServerTools,
                 operations = made.Tools.SelectMany(t => t.Ops.Select(o => new { tool = t.Name, name = o.AorgName, effect = McpAorgGenerator.FormatEffect(t.Effect) })),
-                connectionsUrl = PageLink()
-            });
+                tool.Resources, listen, connectionsUrl = PageLink()
+            }, Json);
         }));
 
         app.MapPost("/desktop/tools/{name}/sign-in", (string name, HttpContext ctx, CancellationToken ct) => TryAsync(ctx, async mine =>
