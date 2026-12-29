@@ -22,6 +22,7 @@ import time
 import uuid
 from typing import Any, Callable, TypedDict
 from langchain_core.runnables import RunnableConfig
+from langgraph.errors import GraphBubbleUp
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command, interrupt
 
@@ -898,13 +899,13 @@ class AutoOrgLangGraphEngine:
             self._report_tool_budget_exceeded(exc)
             raise
 
-    def _checkpoint_budget_prefix(
+    def _checkpoint_prefix(
         self, source: dict[str, Any], failed_index: int, pending_role_tasks: list[dict[str, Any]],
-    ) -> None:
-        """Retain confirmed progress without skipping an unanswered approval on requeue."""
+    ) -> int | None:
+        """Return the saved contiguous prefix, or None if we no longer own this batch."""
         initial = int(source.get("delivered_through") or 0)
         if failed_index <= initial:
-            return
+            return initial
         actor, key, batch_id = source["actor"], source["key"], source["batch_id"]
         pending_ids = {
             task["task_id"] for task in pending_role_tasks
@@ -914,13 +915,38 @@ class AutoOrgLangGraphEngine:
             current = self.actor_store.load_one(actor, key)
             batch = next((b for b in current.pending_batches if b["batch_id"] == batch_id), None) if current else None
             if batch is None:
-                return
+                return None
+            # Queuing a gate does not complete it. Never checkpoint past an unanswered one.
             for index, effect in enumerate(batch["effects"][:failed_index]):
                 if effect["effect_id"] in pending_ids:
                     failed_index = index
                     break
-        if failed_index > initial:
-            self._leases.checkpoint(actor, key, batch_id, failed_index)
+        if failed_index <= initial:
+            return initial
+        return failed_index if self._leases.checkpoint(actor, key, batch_id, failed_index) else None
+
+    def _fail_delivery(
+        self, source: dict[str, Any], index: int, pending: list[dict[str, Any]], exc: Exception,
+    ) -> None:
+        """Save progress before recording the attempt. Never obscure the original adapter error."""
+        actor, key, batch_id = source["actor"], source["key"], source["batch_id"]
+        # The outer recovery boundary also handles errors from approval handlers outside dispatch.
+        setattr(exc, "_aorg_batch_failure_recorded", True)
+        try:
+            if self._checkpoint_prefix(source, index, pending) is None:
+                self._record_flight(source["correlation_id"], f"{actor}[{key}]", "OUTBOX_DELIVERY_ABANDONED",
+                                    f"batch {batch_id} lost ownership before checkpoint")
+                return
+        except Exception:
+            # The old prefix remains safe. Failure accounting has its own owner fence.
+            _log.exception("Checkpoint of %s[%s] batch %s failed", actor, key, batch_id)
+        try:
+            self._record_batch_failure(
+                actor, key, batch_id, source["correlation_id"], str(exc),
+                permanent=isinstance(exc, (UnknownEmitTargetError, *_TOOL_BUDGET_ERRORS)),
+            )
+        except Exception:
+            _log.exception("Recording failure of %s[%s] batch %s failed", actor, key, batch_id)
 
     def _flush_batch(
         self,
@@ -1058,12 +1084,11 @@ class AutoOrgLangGraphEngine:
                     })
                 else:
                     raise ValueError(f"Unknown actor effect {ob['kind']!r}")
-            except _TOOL_BUDGET_ERRORS as exc:
+            except GraphBubbleUp:
+                raise
+            except Exception as exc:
                 if source is not None:
-                    # Permanently park the denied effect and suffix, including on deferred/reaper delivery.
-                    self._checkpoint_budget_prefix(source, idx, pending_role_tasks)
-                    self._record_batch_failure(target, ekey, batch["batch_id"], corr_id, str(exc), permanent=True)
-                    setattr(exc, "_aorg_batch_failure_recorded", True)
+                    self._fail_delivery(source, idx, pending_role_tasks, exc)
                 raise
             finally:
                 if ob["kind"] != "emit":
@@ -1283,24 +1308,20 @@ class AutoOrgLangGraphEngine:
 
     def _build_outer_langgraph(self):
         def dispatch_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
-            active_batch: list[tuple[dict[str, Any], str] | None] = [None]
+            active_batch: list[tuple[dict[str, Any], int] | None] = [None]
             pending_role_tasks = list(state.get("pending_role_tasks") or [])
             try:
                 return _dispatch_node_inner(state, config, active_batch, pending_role_tasks)
+            except GraphBubbleUp:
+                raise
             except Exception as exc:
-                if active_batch[0] is not None and not getattr(exc, "_aorg_batch_failure_recorded", False):
-                    src, c_id = active_batch[0]
-                    if isinstance(exc, _TOOL_BUDGET_ERRORS):
-                        self._checkpoint_budget_prefix(src, int(src.get("__effect_index") or 0), pending_role_tasks)
-                    self._record_batch_failure(
-                        src["actor"], src["key"], src["batch_id"], c_id,
-                        str(exc), permanent=isinstance(exc, (UnknownEmitTargetError, *_TOOL_BUDGET_ERRORS)),
-                    )
-                    setattr(exc, "_aorg_batch_failure_recorded", True)
+                if active_batch[0] is not None:
+                    source, index = active_batch[0]
+                    self._fail_delivery(source, index, pending_role_tasks, exc)
                 raise
 
         def _dispatch_node_inner(
-            state: dict[str, Any], config: RunnableConfig, active_batch: list[tuple[dict[str, Any], str] | None],
+            state: dict[str, Any], config: RunnableConfig, active_batch: list[tuple[dict[str, Any], int] | None],
             pending_role_tasks: list[dict[str, Any]],
         ) -> dict[str, Any]:
             thread_id = config["configurable"]["thread_id"]
@@ -1316,23 +1337,20 @@ class AutoOrgLangGraphEngine:
             def _defer_source_batch(src: dict[str, Any], effect_idx: int, reason: str) -> None:
                 a_name, a_key, b_id = src["actor"], src["key"], src["batch_id"]
                 b_corr = src.get("correlation_id", corr_id)
-                prev_cursor = int(src.get("delivered_through", 0) or 0)
                 # Drop remaining work items and ack for this batch from the local queue.
                 def _belongs(item: dict[str, Any]) -> bool:
                     owner = item if item.get("__ack_batch") else item.get("__batch") or {}
                     return (owner.get("actor"), owner.get("key"), owner.get("batch_id")) == (a_name, a_key, b_id)
                 queue[:] = [it for it in queue if not _belongs(it)]
-                fenced = True
-                if effect_idx > prev_cursor:
-                    fenced = self._leases.checkpoint(a_name, a_key, b_id, effect_idx)
+                saved = self._checkpoint_prefix(src, effect_idx, pending_role_tasks)
                 self._leases.release(a_name, a_key, b_id)
                 if hctx is not None:
                     hctx.skipped = True
-                if not fenced:
+                if saved is None:
                     return
                 self.internal_delivery.record_deferred()
                 self._record_flight(b_corr, f"{a_name}[{a_key}]", "OUTBOX_DEFERRED",
-                                    f"batch={b_id} delivered_through={effect_idx} reason={reason}")
+                                    f"batch={b_id} delivered_through={saved} reason={reason}")
                 batch_key = self._leases.local_id(a_name, a_key, b_id)
                 captured_root = hctx.inbox_root_id if hctx is not None else None
                 self.internal_delivery.schedule_deferred_retry(
@@ -1372,14 +1390,11 @@ class AutoOrgLangGraphEngine:
                             hctx.skipped = True
                         continue
                     if raw.get("__continue_batch"):
-                        active_batch[0] = ({"actor": raw["actor"], "key": raw["key"], "batch_id": raw["batch"]["batch_id"]},
-                                           raw["batch"]["correlation_id"])
                         self._flush_batch(
                             raw["actor"], raw["key"], raw["batch"], queue, pending_role_tasks,
                             start_index=int(raw["start_index"]), is_retry=bool(raw.get("__is_retry")),
                             parent_depth=int(raw.get("__depth") or 1),
                         )
-                        active_batch[0] = None
                         if pending_role_tasks:
                             break
                         continue
@@ -1392,14 +1407,11 @@ class AutoOrgLangGraphEngine:
                                 if hctx is not None:
                                     hctx.skipped = True
                                 return False
-                            active_batch[0] = ({"actor": raw["actor"], "key": raw["key"], "batch_id": raw["batch"]["batch_id"]},
-                                               raw["batch"]["correlation_id"])
                             self._flush_batch(
                                 raw["actor"], raw["key"], raw["batch"], queue, pending_role_tasks,
                                 is_retry=bool(raw.get("__is_retry")),
                                 parent_depth=int(raw.get("__depth") or 1),
                             )
-                            active_batch[0] = None
                             return bool(pending_role_tasks)
                         if bool(raw.get("__is_retry")):
                             should_break = _run_fresh_batch()
@@ -1412,7 +1424,7 @@ class AutoOrgLangGraphEngine:
                     target = raw["target"]
                     is_root = hctx is not None and source is None and raw.get("envelope_id") == hctx.root_envelope_id
                     if source is not None:
-                        active_batch[0] = ({**source, "__effect_index": raw.get("__effect_index")}, corr_id)
+                        active_batch[0] = (source, int(raw.get("__effect_index") or 0))
                     hop_depth = int(raw.get("__depth") or 1)
                     if hop_depth > cascade_max_depth:
                         cascade_max_depth = hop_depth
@@ -1527,7 +1539,10 @@ class AutoOrgLangGraphEngine:
                             queue.extend(allowed_emits)
                         else:
                             # These emits exist only in this in-memory queue, so they go immediately ahead of later batch effects.
-                            queue[0:0] = [{**em, "receiver_commit_only": True, "__batch": dict(source), "__from_agent": True} for em in allowed_emits]
+                            queue[0:0] = [
+                                {**em, "receiver_commit_only": True, "__batch": dict(source), "__from_agent": True,
+                                 "__effect_index": raw.get("__effect_index", 0)} for em in allowed_emits
+                            ]
                         continue
 
                     if target in self.kernel.actors:

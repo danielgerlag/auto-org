@@ -311,3 +311,94 @@ def test_restart_remembers_paid_prefix_before_pending_approval_or_failed_emit(
         with pytest.raises(ToolBudgetExceededError):
             submit(restarted, "Once", "B")
     assert calls == [1]
+
+
+@pytest.mark.parametrize("mode", ["fresh", "recovery", "deferred", "restart"])
+def test_retry_keeps_the_successful_prefix_after_an_ambiguous_second_call(tmp_path, bundles, mode):
+    """Same fixture, failure point and trace as ToolBudgetTests.CompletedPrefixSurvivesAdapterFailure."""
+    calls = []
+    applied = {}
+
+    def tool(op, ctx, args):
+        key, index = ctx["idempotency_key"], args["index"]
+        calls.append((index, key))
+        assert applied.setdefault(key, index) == index
+        if len(calls) == 2:
+            raise OSError("second reply lost")
+        return "ok"
+
+    def recover(engine):
+        assert engine.recover_pending_outboxes() == 3
+        assert not engine.actor_store.load_one("Desk", "A").pending_batches
+        assert [i for i, _ in calls] == [1, 2, 2, 3]
+        assert calls[1] == calls[2]
+        assert list(applied.values()) == [1, 2, 3]
+        snap = engine.budgets.get_snapshot("run")
+        assert (snap.total_usd, snap.reserved_usd, snap.breached) == (0.75, 0, False)
+
+    with engine_for(tmp_path, bundles, tool, "0.25") as engine:
+        envelope = OrgEnvelope("e-A", "run", "Client", "Desk", "Start", {"id": "A"})
+        handoff = engine.submit_external_with_handoff(envelope)
+        with pytest.raises(OSError, match="second reply lost"):
+            if mode == "recovery":
+                engine.recover_pending_outboxes()
+            elif mode == "deferred":
+                engine._deliver_deferred_batch("Desk", "A", handoff.pending[0][2]["batch_id"], "run")
+            else:
+                engine.deliver_pending(handoff)
+        batch, = engine.actor_store.load_one("Desk", "A").pending_batches
+        assert (batch.get("delivered_through"), batch["attempts"], batch.get("dead", False)) == (1, 1, False)
+        assert engine.submit_external_with_handoff(envelope).incomplete
+        assert engine.budgets.get_snapshot("run").total_usd == 0.50
+        if mode != "restart":
+            recover(engine)
+            return
+    with engine_for(tmp_path, bundles, tool, "0.25") as restarted:
+        # Restore the confirmed prefix only. The ambiguous call is reserved again with the same key.
+        assert restarted.budgets.get_snapshot("run").total_usd == 0.25
+        recover(restarted)
+
+
+@pytest.mark.parametrize("message,kind", [("Ask", "assign_role_task"), ("Send", "emit")])
+def test_adapter_failure_does_not_checkpoint_past_pending_work(tmp_path, mixed_effects, message, kind):
+    def tool(op, ctx, args):
+        if args["index"] == 2:
+            raise OSError("offline")
+        return "ok"
+
+    with engine_for(tmp_path, mixed_effects, tool, "0.25") as engine:
+        with pytest.raises(OSError, match="offline"):
+            submit(engine, message)
+        batch, = engine.actor_store.load_one("Desk", "A").pending_batches
+        assert batch["attempts"] == 1 and not batch.get("dead")
+        assert batch["delivered_through"] == 1
+        assert batch["effects"][1]["kind"] == kind
+
+
+@pytest.mark.parametrize("takeover", [False, True])
+def test_checkpoint_failure_preserves_original_error_and_successor(tmp_path, bundles, monkeypatch, takeover):
+    def tool(op, ctx, args):
+        if args["index"] == 2:
+            raise OSError("adapter offline")
+        return "ok"
+
+    with engine_for(tmp_path, bundles, tool, "0.25") as engine:
+        store = engine.actor_store
+        def checkpoint(actor, key, batch_id, owner, cursor):
+            assert cursor == 1
+            if not takeover:
+                raise RuntimeError("checkpoint unavailable")
+            store.release_batch_claim(actor, key, batch_id, owner)
+            assert store.try_claim_batch(actor, key, batch_id, "successor", 60)
+            return False
+
+        monkeypatch.setattr(store, "try_checkpoint_batch", checkpoint)
+        with pytest.raises(OSError, match="adapter offline"):
+            submit(engine)
+        batch, = store.load_one("Desk", "A").pending_batches
+        assert not batch.get("delivered_through")
+        if takeover:
+            assert not batch.get("attempts")
+            assert not store.try_claim_batch("Desk", "A", batch["batch_id"], "third", 60)
+        else:
+            assert batch["attempts"] == 1 and "adapter offline" in batch["last_error"]
