@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import argparse
-import json
+from contextlib import closing
 from pathlib import Path
+import sqlite3
 import statistics
 import sys
 import tempfile
@@ -12,8 +13,21 @@ from time import perf_counter
 
 # Use the checkout under test, even if the active environment has an installed release.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/python/autoorg-core"))
-from autoorg_core.actor_store import create_actor_state_store, serialize_actor_entry
+from autoorg_core.actor_store import create_actor_state_store
 from autoorg_core.kernel import ActorInstanceState
+
+
+# Serialized byte counts from the first run (2ec2a44e), independent of host performance.
+BASELINE_BYTES = {1_000: 36_177, 10_000: 360_178, 100_000: 3_600_179}
+
+
+def record_size(backend: str, path: Path) -> int:
+    """Measure the stored record itself, outside the timed region. Exclude SQLite pages and indexes."""
+    if backend == "json_dir":
+        record, = path.glob("*/*.actor.json")
+        return record.stat().st_size
+    with closing(sqlite3.connect(path)) as db:
+        return db.execute("SELECT length(CAST(payload_json AS BLOB)) FROM actor_states").fetchone()[0]
 
 
 def measure(backend: str, count: int, samples: int) -> tuple[int, float, float]:
@@ -39,9 +53,8 @@ def measure(backend: str, count: int, samples: int) -> tuple[int, float, float]:
                 raise RuntimeError(f"{backend} failed to restore all {count} processed IDs")
             commits.append((committed - start) * 1000)
             reloads.append((loaded - committed) * 1000)
-    # Both stores persist this complete JSON payload, including the envelope around state.
-    payload = json.dumps(serialize_actor_entry(entries[0]), allow_nan=False).encode("utf-8")
-    return len(payload), statistics.median(commits), statistics.median(reloads)
+            size = record_size(backend, root / config["path"])
+    return size, statistics.median(commits), statistics.median(reloads)
 
 
 def main() -> None:
@@ -51,12 +64,12 @@ def main() -> None:
     if args.samples < 1:
         parser.error("--samples must be positive")
     print(f"### Actor history capacity (median, n = {args.samples})\n")
-    print("| Store | Processed IDs | Record bytes | Commit (ms) | Reopen + load (ms) |")
-    print("| --- | ---: | ---: | ---: | ---: |")
-    for count in (1_000, 10_000, 100_000):
+    print("| Store | Processed IDs | Record bytes | Δ bytes vs 2ec2a44e | Commit (ms) | Reopen + load (ms) |")
+    print("| --- | ---: | ---: | ---: | ---: | ---: |")
+    for count, baseline in BASELINE_BYTES.items():
         for backend in ("json_dir", "sqlite"):
             size, commit, reload = measure(backend, count, args.samples)
-            print(f"| {backend} | {count:,} | {size:,} | {commit:.2f} | {reload:.2f} |")
+            print(f"| {backend} | {count:,} | {size:,} | {size - baseline:+,} | {commit:.2f} | {reload:.2f} |")
 
 
 if __name__ == "__main__":

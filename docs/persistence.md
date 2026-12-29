@@ -216,7 +216,10 @@ Run `python scripts/benchmark_actor_history.py` from the repository root with
 Python 3.12. For each size the script seeds a single counter with one fewer
 processed ID, times one more commit, then reopens the store and loads the
 record. It checks that every ID survived. The release verification summary
-records median times over five trials for `json_dir` and `sqlite`. Compare
+records median times over five trials for `json_dir` and `sqlite`. It also shows
+how many bytes the stored payload gained or lost relative to the table below
+at commit `2ec2a44e`. The measurement uses the JSON file size or the byte
+length of SQLite's stored JSON, excluding database pages and indexes. Compare
 runs on similar hardware and storage. Reopening a store here uses the OS
 cache and excludes interpreter startup and actor execution.
 
