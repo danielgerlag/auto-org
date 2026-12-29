@@ -112,6 +112,48 @@ def test_terminal_operation_drains_background_claim(delivery, monkeypatch, opera
             assert not leases._lease_renewer.is_alive()
 
 
+def test_busy_checkpoint_does_not_delay_renewal_of_another_parked_key(delivery, monkeypatch):
+    store, leases, batch, ids = delivery
+    leases.duration = 3
+    now = time.time()
+    clock = SimpleNamespace(time=lambda: now, monotonic=time.monotonic)
+    monkeypatch.setattr(actor_store, "time", clock)
+    monkeypatch.setattr(outbox_leases, "time", clock)
+    tick, verifying, renewed = (threading.Event() for _ in range(3))
+    original = leases._renew
+
+    def observe(lease, *, verify=False):
+        if verify:
+            verifying.set()
+        elif lease.key == "key":
+            assert tick.wait(10)  # The first key must already be busy when the renewer visits it.
+        kept = original(lease, verify=verify)
+        if lease.key == "other" and kept:
+            renewed.set()
+        return kept
+
+    monkeypatch.setattr(leases, "_renew", observe)
+    assert leases.try_acquire("Worker", "key", batch, "t")
+    other = _commit(store, "other")
+    assert leases.try_acquire("Worker", "other", other, "parked")
+    with ThreadPoolExecutor() as pool, _pause_store(monkeypatch, store, "try_checkpoint_batch") as barrier:
+        entered, resume, _ = barrier
+        checkpoint = pool.submit(leases.checkpoint, *ids, 1)
+        assert entered.wait(5)
+        verify = pool.submit(leases.owns, *ids, "corr", "t", verify=True)
+        assert verifying.wait(5)
+        now += 2
+        tick.set()
+        assert renewed.wait(5)
+        assert not checkpoint.done() and not verify.done()
+        resume.set()
+        assert checkpoint.result(timeout=5) and verify.result(timeout=5)
+
+    now += 2  # Past the original lease but within the renewal window.
+    assert not store.try_claim_batch("Worker", "other", other["batch_id"], "replacement", 60)
+    leases._record_flight.assert_not_called()
+
+
 @pytest.mark.parametrize("verify", [False, True])
 def test_shutdown_during_initial_claim_or_parked_verification(delivery, monkeypatch, verify):
     store, leases, batch, ids = delivery

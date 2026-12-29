@@ -267,7 +267,11 @@ class OutboxDeliveryLeases:
         return not verify or self._renew(lease, verify=True)
 
     def _renew(self, lease: _Lease, *, verify: bool = False) -> bool:
-        with lease.operation:
+        # Explicit verification must serialize with writes. The shared renewer can
+        # revisit a busy acquisition next tick without delaying other parked keys.
+        if not lease.operation.acquire(blocking=verify):
+            return False
+        try:
             if not self._active(lease):
                 return False
             previous_expiry = lease.expires_at
@@ -285,6 +289,8 @@ class OutboxDeliveryLeases:
                 if fresh is not None:
                     return self._active(lease)
             self._retire(lease, release=kept)
+        finally:
+            lease.operation.release()
         delivery_metrics().add_outbox_recovered(self.org_name, "lease_lost")
         self._record_flight(lease.correlation_id, f"{lease.actor}[{lease.key}]", "OUTBOX_LEASE_LOST",
                             f"batch {lease.batch_id} lease was taken by another deliverer")
