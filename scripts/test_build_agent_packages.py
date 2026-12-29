@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 from urllib.parse import unquote
 import zipfile
 
@@ -545,6 +546,20 @@ class PosixLauncherTests(LauncherScenarios, unittest.TestCase):
         process.kill()
         # communicate() returns only once every process holding stdout and stderr has let go.
         process.communicate(timeout=10)
+
+    def test_an_intel_mac_is_told_what_to_do_and_an_intel_app_gets_the_arm_server(self):
+        for name, body in {"uname": 'case "$1" in -s) echo Darwin ;; -m) echo x86_64 ;; esac',
+                           "sysctl": 'echo "$FAKE_ARM64"'}.items():
+            (self.installed / name).write_text(f"#!/bin/sh\n{body}\n")
+            (self.installed / name).chmod(0o755)
+        with mock.patch.object(type(self), "asset", "aorg-server-osx-arm64.tar.gz"):
+            self.publish()
+            with mock.patch.dict(os.environ, FAKE_ARM64="0"):
+                code, stdout, stderr = self.finish(self.start())
+            self.assertEqual((1, b"", []), (code, stdout, self.http.ranges))
+            self.assertIn("no aorg-server build for Intel Macs", stderr)
+            with mock.patch.dict(os.environ, FAKE_ARM64="1"):
+                self.assert_serves(self.finish(self.start()))
 
 
 @unittest.skipUnless(shutil.which("dotnet"), "the .NET SDK is not installed")

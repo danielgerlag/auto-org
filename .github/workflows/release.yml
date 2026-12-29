@@ -210,9 +210,6 @@ jobs:
           - rid: osx-arm64
             os: macos-latest
             smoke: "true"
-          - rid: osx-x64
-            os: macos-latest
-            smoke: "false"
           - rid: win-x64
             os: windows-latest
             smoke: "true"

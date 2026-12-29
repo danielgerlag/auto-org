@@ -33,7 +33,7 @@ The build needs the .NET SDK for the Windows launcher, or `--windows-launcher <a
 - **Claude needs two.** Chat ignores local servers in plugins, so chat gets the `.mcpb`
   ([support table](https://claude.com/docs/plugins/platform-support.md)). The launcher is in `launcher/` because a
   top-level `bin/` stops chat and Cowork from installing a plugin.
-- **The server is not inside.** It is about 80 MB for each of five platforms, against a 200 MB plugin limit.
+- **The server is not inside.** It is about 80 MB for each of four platforms, against a 200 MB plugin limit.
 
 ## The launcher
 
@@ -43,7 +43,7 @@ Clients start `launcher/aorg-mcp`. That one path is a POSIX shell script on macO
 | Option | Verdict |
 |---|---|
 | Node script | Only Claude Desktop [ships Node](https://claude.com/docs/connectors/building/mcpb). Elsewhere it needs `node` on a `PATH` that desktop apps often do not have |
-| NativeAOT binary per platform | Agent Plugins allows [one `command`](https://github.com/agentplugins/agent-plugins-spec/blob/main/spec/1.0.0.md#721-discovery-and-configuration) with no per-platform choice, so one file cannot serve two macOS and two Linux targets. Each binary also needs its own build machine and signature |
+| NativeAOT binary per platform | Agent Plugins allows [one `command`](https://github.com/agentplugins/agent-plugins-spec/blob/main/spec/1.0.0.md#721-discovery-and-configuration) with no per-platform choice, so one file cannot serve one macOS and two Linux targets. Each binary also needs its own build machine and signature |
 | `.cmd` on Windows | Codex resolves it, but VS Code looks for the exact path and hands it to Node ([source](https://github.com/microsoft/vscode/blob/main/src/vs/base/node/processes.ts)), which tries only `.com` and `.exe` ([source](https://github.com/libuv/libuv/blob/v1.x/src/win/process.c)) |
 | **Shell script plus a .NET Framework exe** | **Chosen.** macOS and Linux always have `sh`, `tar` and `awk`, and a script needs no signing. .NET Framework is part of Windows 10 and 11, so the exe is about 20 KB, needs no runtime, runs on x64 and Arm64, and builds on any OS |
 
@@ -119,5 +119,5 @@ Windows uses [Azure Artifact Signing](https://github.com/Azure/artifact-signing-
 `signing/entitlements.plist` holds the two entitlements the server needs under the hardened runtime. Each was tested
 by removing it from an ad-hoc signed server: without `allow-jit`, CoreCLR does not start; without
 `disable-library-validation`, a Wasm extern cannot load `libwasmtime.dylib`. The other two in
-[.NET's default set](https://learn.microsoft.com/dotnet/core/install/macos-notarization-issues) were not needed on
-arm64, or on x64 under Rosetta.
+[.NET's default set](https://learn.microsoft.com/dotnet/core/install/macos-notarization-issues) were not needed
+on arm64.

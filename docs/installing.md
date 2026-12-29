@@ -7,7 +7,7 @@ description: Install the aorg CLI and aorg-server, then choose optional .NET 10 
 
 ## Install the `aorg` CLI {#aorg-cli}
 
-The CLI verifies and compiles `.aorg` files and runs Mission Control locally. Homebrew, Chocolatey, and the standalone release binaries include the runtime, so you don't need the .NET SDK.
+The CLI verifies and compiles `.aorg` files and runs Mission Control locally. Homebrew, Chocolatey, and the standalone release binaries include the runtime, so you don't need the .NET SDK. They run on Linux, Windows, and Macs with Apple silicon. On an Intel Mac, use the [.NET global tools](/installing-other#net-10-global-tools-nuget-org).
 
 ::: code-group
 ```bash [macOS or Linux (Homebrew)]

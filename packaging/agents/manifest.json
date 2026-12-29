@@ -30,7 +30,6 @@
     "installUrl": "https://auto-org.io/installing",
     "assets": [
       "aorg-server-osx-arm64.tar.gz",
-      "aorg-server-osx-x64.tar.gz",
       "aorg-server-linux-arm64.tar.gz",
       "aorg-server-linux-x64.tar.gz",
       "aorg-server-win-x64.zip"

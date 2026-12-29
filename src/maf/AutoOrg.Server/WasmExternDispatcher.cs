@@ -33,7 +33,9 @@ public sealed class WasmExternDispatcher : IOrgExternDispatcher, IDisposable
         _decls = externDecls.ToDictionary(e => e.Name, StringComparer.Ordinal);
         _baseDir = baseDirectory;
         _restrictToBaseDir = restrictToBaseDir;
-        _engine = new Engine(new Config().WithFuelConsumption(true));
+        // With signals, a module that divides by zero or reads past its memory ends the whole server on Windows, where .NET
+        // turns on hardware shadow stacks (https://github.com/bytecodealliance/wasmtime-dotnet/issues/374).
+        _engine = new Engine(new Config().WithFuelConsumption(true).WithSignalsBasedTraps(false));
     }
 
     public Task<object?> InvokeAsync(

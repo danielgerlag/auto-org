@@ -17,8 +17,7 @@ VERSION_RE = re.compile(r"^[0-9A-Za-z.+-]+$")
 # Archive names produced by scripts/publish_binaries.sh. Each tarball contains
 # the matching binary at the archive root (`aorg` or `aorg-server`).
 PLATFORMS = (
-    ("macos", "arm", "osx-arm64"),
-    ("macos", "intel", "osx-x64"),
+    ("macos", None, "osx-arm64"),
     ("linux", "arm", "linux-arm64"),
     ("linux", "intel", "linux-x64"),
 )
@@ -121,8 +120,11 @@ def render_formula(spec: dict[str, str], version: str, checksums: dict[str, str]
         for _, _, rid in PLATFORMS
     }
 
-    def block(os_name: str, arch: str, rid: str) -> str:
+    def block(os_name: str, arch: str | None, rid: str) -> str:
         archive, digest = archives[rid]
+        if arch is None:
+            # Not in `on_arm`: a formula without a download is invalid on an Intel Mac. This way Homebrew says what it needs.
+            return f"{render_platform_block('    ', version, archive, digest)}\n    depends_on arch: :arm64"
         inner = render_platform_block("      ", version, archive, digest)
         return (
             f"    on_{arch} do\n"
