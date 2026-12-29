@@ -148,13 +148,15 @@ class OutboxDeliveryLeases:
         for lease in leases:
             self._release_lease(lease)
 
-    def acknowledge(self, actor_name: str, key: str, batch_id: str) -> None:
-        self.actor_store.acknowledge(actor_name, key, batch_id, owner=self.owner)
+    def acknowledge(self, actor_name: str, key: str, batch_id: str) -> bool:
+        removed = self.actor_store.acknowledge(actor_name, key, batch_id, owner=self.owner)
         with self._held_leases_guard:
             lease = self._held_batch_leases.pop(self.local_id(actor_name, key, batch_id), None)
         if lease is not None and "acquired_at" in lease:
             delivery_metrics().record_lease_hold(time.monotonic() - lease["acquired_at"], self.org_name)
-        self.internal_delivery.mark_acknowledged(self.local_id(actor_name, key, batch_id))
+        if removed:
+            self.internal_delivery.mark_acknowledged(self.local_id(actor_name, key, batch_id))
+        return removed
 
     def release(self, actor_name: str, key: str, batch_id: str) -> None:
         with self._held_leases_guard:
