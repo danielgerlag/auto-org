@@ -1,5 +1,6 @@
 using ModelContextProtocol;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Net.Sockets;
 using System.Net;
 using System.Diagnostics;
@@ -273,9 +274,9 @@ public class DesktopServiceTests
         next.Start();
         var stopped = new DesktopEndpoint(((IPEndPoint)old.LocalEndpoint).Port, 1, "old-token", "1.0.0");
         var running = new DesktopEndpoint(((IPEndPoint)next.LocalEndpoint).Port, 2, "new-token", "1.1.0");
-        var cut = arrived ? AnswerAsync(old, null) : Task.FromResult("");
+        var cut = arrived ? AnswerAsync(old, stopped, null) : Task.FromResult("");
         if (!arrived) old.Stop();
-        var answered = AnswerAsync(next, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        var answered = AnswerAsync(next, running, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
 
         using var http = DesktopHost.CreateClient(stopped, inner => new FollowHost(_ => Task.FromResult(running), inner));
         using var request = new HttpRequestMessage(new HttpMethod(method), "/v1/orgs?a=b");
@@ -297,20 +298,27 @@ public class DesktopServiceTests
         await cut;
     }
 
-    /// <summary>Reads one request, then answers it or stops as a host does: no new connections, then hang up. Returns what it read.</summary>
-    private static async Task<string> AnswerAsync(TcpListener listener, string? answer)
+    /// <summary>Proves whose host it is, reads one request, then answers it or stops as a host does: no new connections, then hang up. Returns what it read.</summary>
+    private static async Task<string> AnswerAsync(TcpListener listener, DesktopEndpoint at, string? answer)
     {
         try
         {
             using var client = await listener.AcceptTcpClientAsync();
             var stream = client.GetStream();
-            var received = "";
-            var buffer = new byte[4096];
-            while (!received.Contains("\r\n\r\n") || (received.StartsWith("POST") && !received.EndsWith("the work")))
-                received += Encoding.UTF8.GetString(buffer, 0, await stream.ReadAsync(buffer));
+            var challenge = Regex.Match(await ReadAsync(), "challenge=([0-9a-f]{64}) ").Groups[1].Value;
+            await stream.WriteAsync(Encoding.UTF8.GetBytes($"HTTP/1.1 204 No Content\r\n{HostIdentity.ProofHeader}: {HostIdentity.Proof(at.Token, at.Port, challenge)}\r\n\r\n"));
+            var received = await ReadAsync();
             if (answer is not null) await stream.WriteAsync(Encoding.UTF8.GetBytes(answer));
             else listener.Stop();
             return received;
+
+            async Task<string> ReadAsync()
+            {
+                var (text, buffer) = ("", new byte[4096]);
+                while (!text.Contains("\r\n\r\n") || (text.StartsWith("POST") && !text.EndsWith("the work")))
+                    text += Encoding.UTF8.GetString(buffer, 0, await stream.ReadAsync(buffer));
+                return text;
+            }
         }
         catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { return ""; }
     }

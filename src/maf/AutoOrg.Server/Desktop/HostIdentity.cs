@@ -13,12 +13,13 @@ namespace AutoOrg.Server;
 /// </summary>
 internal static class HostIdentity
 {
-    private const string Path = "/desktop/identity", ProofHeader = "X-Aorg-Proof";
+    internal const string ProofHeader = "X-Aorg-Proof";
+    private const string Path = "/desktop/identity";
     private const int MaxAnswer = 8 * 1024;
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(5);
 
     /// <summary>Only whoever knows the token can answer. The port is part of it, so nobody can pass on what the real host says at another one.</summary>
-    private static string Proof(string token, int port, string challenge)
+    internal static string Proof(string token, int port, string challenge)
         => Convert.ToHexStringLower(HMACSHA256.HashData(Encoding.UTF8.GetBytes(token), Encoding.UTF8.GetBytes($"aorg host\n{port}\n{challenge}")));
 
     public static void Map(WebApplication app, DesktopProfile profile) => app.MapGet(Path, (string? challenge, HttpContext ctx) =>
