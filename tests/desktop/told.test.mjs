@@ -89,18 +89,21 @@ describe('told by another app', () => {
       assert.match(text, /"data":\{"tick":"number","label":"text"\}/);
       assert.match(text, /event = "clock-tick"/);
       await goLive(bindings({ ...target, event: 'clock-tick', 'with.label': 'from the clock', 'map.item_id': 'data.tick', 'map.title': 'data.label' }));
-      await until('two ticks', () => noted().length >= 2, 30_000);
-      const ticks = noted().map(Number);
-      assert.equal(ticks[1], ticks[0] + 1, 'in order');
+      // Each tick has an actor of its own, so what they send can swap places. The order they arrive in is E2-16.
+      const heard = () => [...new Set(noted().map(Number))].sort((a, b) => a - b);
+      await until('two ticks', () => heard().length >= 2, 30_000);
+      const ticks = heard();
       assert.equal(calls('note')[0].title, 'from the clock');
       assert.equal((await state()).problem, null);
 
       await on.kill();
       await sleep(6_000);
       await on.start();
-      await until('the ones it missed', () => Number(noted().at(-1)) >= ticks[1] + 2, 30_000);
-      const all = noted().map(Number);
-      assert.deepEqual([...new Set(all)], Array.from({ length: new Set(all).size }, (_, i) => all[0] + i), 'none is missing');
+      await until('the ones it missed', () => heard().at(-1) >= ticks.at(-1) + 2, 30_000);
+      // The last ones can still be on their way.
+      await until('all of them', () => heard().every((tick, i, all) => tick === all[0] + i), 10_000).catch(() => {});
+      const all = heard();
+      assert.deepEqual(all, all.map((_, i) => all[0] + i), 'none is missing');
       assert.equal((await state()).mayHaveMissedAt, null);
     });
 
