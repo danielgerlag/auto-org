@@ -570,6 +570,7 @@ jobs:
           cd tests/desktop
           npm ci --no-audit --no-fund
           npx playwright install chromium-headless-shell
+          cd ../../tools/map-app && npm ci --no-audit --no-fund
       - name: Build, run and approve organizations as an AI app and its user
         run: |
           export AORG_SERVER="$(cygpath -m "$PWD/x64/aorg-server.exe")"
