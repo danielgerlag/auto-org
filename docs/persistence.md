@@ -224,6 +224,38 @@ Table/Cosmos conditional record mutations protect batch append/acknowledgement r
 
 Pending batches remain inside the actor document. Azure Table property/entity limits, Cosmos item limits, and local/database capacity therefore bound backlog. Oversize writes fail rather than truncating pending work or splitting an atomic commit across objects. Mounted-volume and database durability still depend on the chosen filesystem/service configuration.
 
+### Capacity of a long-lived actor key
+
+Each stateful actor keeps its processed envelope IDs for its entire lifetime.
+Expiring inbox receipts leaves that history intact. Even with an empty outbox,
+one busy key can outgrow a backend's record limit.
+
+Run `python scripts/benchmark_actor_history.py` from the repository root with
+Python 3.12. For each size the script seeds a single counter with one fewer
+processed ID, times one more commit, then reopens the store and loads the
+record. It checks that every ID survived. The release verification summary
+records median times over five trials for `json_dir` and `sqlite`. It also shows
+how many bytes the stored payload gained or lost relative to the table below
+at commit `2ec2a44e`. The measurement uses the JSON file size or the byte
+length of SQLite's stored JSON, excluding database pages and indexes. Compare
+runs on similar hardware and storage. Reopening a store here uses the OS
+cache and excludes interpreter startup and actor execution.
+
+| Unique 32-character IDs | Complete JSON record in either Python store (UTF-8 bytes) |
+| ---: | ---: |
+| 1,000 | 36,177 |
+| 10,000 | 360,178 |
+| 100,000 | 3,600,179 |
+
+These sizes include one integer field, the actor name, key and record metadata.
+Budget additional space for real fields, longer IDs, pending batches and provider
+encoding. For example, the Python Azure Table actor store writes one UTF-16
+string property with a 64 KiB limit. Even the 1,000-ID example would require
+72,354 bytes there. The 100,000-ID example already exceeds the Cosmos DB
+2 MiB item limit before wrapping the JSON in a document. Measure the largest
+expected key on the target store before deployment. Dropping old IDs can
+repeat side effects on delayed redelivery.
+
 ### Durable actor reminders (`IReminderStore` & `ReminderScheduler`)
 
 Actor reminders (`reminder` / `cancel reminder` / `on reminder`) automatically follow the `[actors]` backend via `ReminderStoreFactory` (`.NET`) and `resolve_reminder_store` (`Python`), requiring no separate reminder daemon. Ephemeral timers (`timer`) stay in-process inside a single min-heap `ActorTimerScheduler` (`TimeProvider` in `.NET`, `heapq` + `Condition` in `Python`). See [SLA Reminder Desk](/sla-reminder-desk) for a runnable restart-recovery example.

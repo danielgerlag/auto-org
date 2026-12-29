@@ -87,8 +87,10 @@ is_running() { [ -n "$1" ] && kill -0 "$1" 2>/dev/null; }
 take_lock() {
   idle=0
   before=
-  until mkdir "$downloads/$digest.lock" 2>/dev/null; do
-    current="$downloads/$digest.lock"
+  current="$downloads/$digest.lock"
+  # Some mkdir implementations report success to concurrent creators. Use noclobber
+  # to elect one owner even then. The subshell's $$ is still the launcher's PID.
+  until mkdir "$current" 2>/dev/null && (set -C; echo "$$" >"$current/launcher") 2>/dev/null; do
     [ -x "$server" ] && return
     [ -w "$downloads" ] || fail "cannot write to $downloads"
     owner=$(cat "$current/launcher" 2>/dev/null)
@@ -103,8 +105,7 @@ take_lock() {
       sleep 1
     fi
   done
-  lock="$downloads/$digest.lock"
-  echo $$ >"$lock/launcher"
+  lock="$current"
 }
 
 # Copies rather than renames: a launcher that was killed may have left a transfer still writing.

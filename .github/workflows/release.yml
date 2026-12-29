@@ -33,19 +33,26 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Record actor history capacity for comparison across releases
+        run: python scripts/benchmark_actor_history.py >> "$GITHUB_STEP_SUMMARY"
       - name: Check generated plugin marketplaces
         run: python3 scripts/build_agent_packages.py --check
       - name: Download TLA+ TLC
         run: |
           mkdir -p ~/.aorg/tools
           curl -fsSL https://github.com/tlaplus/tlaplus/releases/latest/download/tla2tools.jar -o ~/.aorg/tools/tla2tools.jar
+      - name: Check direct and transitive dependencies for high or critical advisories
+        run: dotnet restore AutoOrg.slnx -p:NuGetAuditMode=all -warnAsError:NU1900,NU1903,NU1904
       - name: Verify .NET + TLC + Python
         run: |
           dotnet test AutoOrg.slnx -c Release
           dotnet build src/core/AutoOrg.Cli/AutoOrg.Cli.csproj
           pip install -e "src/python/autoorg-core[dev]"
           (cd src/python/autoorg-core && pytest -v)
-          pip install -e "src/python/autoorg-core[sandboxes]" -e "src/langgraph[dev,deepagents,sqlite,otel]"
+          pip install -e "src/python/autoorg-core[sandboxes,otel]" -e "src/langgraph[dev,deepagents,sqlite,otel]"
+          # A missing optional import must not silently skip the histogram contract here.
+          python -c "import opentelemetry.metrics"
+          (cd src/python/autoorg-core && pytest -v)
           (cd src/langgraph && pytest -v)
 
   publish-nuget:

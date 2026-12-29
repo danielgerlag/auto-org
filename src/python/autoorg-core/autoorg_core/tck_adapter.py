@@ -827,8 +827,7 @@ def _get_sandbox_manager(bindings_path: str, host_node: str | None = None) -> tu
 
 def _handle_sandbox_op(op: str, p: dict[str, Any]) -> dict[str, Any] | None:
     import os
-    from urllib.error import HTTPError
-    from urllib.request import ProxyHandler, build_opener
+    from http.client import HTTPConnection, HTTPSConnection
     from .bindings import resolve_agent_sandbox_profile
     from .sandbox import SandboxError
 
@@ -889,14 +888,18 @@ def _handle_sandbox_op(op: str, p: dict[str, Any]) -> dict[str, Any] | None:
             assert proxy is not None
             tok = proxy.register_lease(ag, tk, pcfg)
             try:
-                proxy_url = proxy.build_proxy_url(tok, "127.0.0.1")
-                opener = build_opener(ProxyHandler({"http": proxy_url, "https": proxy_url}))
+                # TCK 14.6 must exercise the sandbox proxy even on hosts with
+                # NO_PROXY=localhost,127.0.0.1. Connect to it explicitly, leaving
+                # the proxy worker's upstream settings and TLS checks intact.
+                connection = HTTPSConnection if proxy.proxy_tls_enabled else HTTPConnection
+                client = connection("127.0.0.1", proxy.port, timeout=15)
+                auth = base64.b64encode(f"aorg:{tok}".encode()).decode("ascii")
                 try:
-                    with opener.open(target_url, timeout=15) as resp:
-                        status = int(resp.status)
-                except HTTPError as err:
-                    status = int(err.code)
-                return {"statusCode": status, "secretLeakedInEnv": leaked}
+                    client.request("GET", target_url, headers={"Proxy-Authorization": f"Basic {auth}"})
+                    with client.getresponse() as response:
+                        return {"statusCode": response.status, "secretLeakedInEnv": leaked}
+                finally:
+                    client.close()
             finally:
                 proxy.revoke_lease(tok)
         finally:
