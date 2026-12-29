@@ -248,6 +248,8 @@ org MixedBudget version "1.0.0"
 msg Ask(id: Id)
 msg Send(id: Id)
 msg Forwarded(id: Id)
+msg ViaWorker(id: Id)
+msg Check(id: Id)
 msg Once(id: Id)
 role Ops sla 1h timeout expire
 task Approve() { prompt "Proceed?" response { approved: Bool } authorizes when approved }
@@ -268,7 +270,17 @@ actor Desk[id: Id] {
     call Job.run(1)
     emit Forwarded(id) -> Receiver
   }
+  on w: ViaWorker from Client {
+    started = true
+    call Job.run(1)
+    emit Check(id) -> Worker
+    call Job.run(2)
+  }
   on o: Once from Client { started = true call Job.run(3) }
+}
+stateless actor Worker {
+  on c: Check from Desk { assign Approve() -> {Ops} on_hash c.id }
+  on r: Approve from Ops { require r.approved }
 }
 actor Receiver[id: Id] {
   state { received = false }
@@ -402,3 +414,29 @@ def test_checkpoint_failure_preserves_original_error_and_successor(tmp_path, bun
             assert not store.try_claim_batch("Desk", "A", batch["batch_id"], "third", 60)
         else:
             assert batch["attempts"] == 1 and "adapter offline" in batch["last_error"]
+
+
+def test_restart_replays_transient_approval_before_failed_tool(tmp_path, mixed_effects):
+    calls = []
+
+    def tool(op, ctx, args):
+        calls.append(args["index"])
+        if len(calls) == 2:
+            raise OSError("lost reply after transient gate")
+        return "ok"
+
+    with engine_for(tmp_path, mixed_effects, tool, "0.25") as engine:
+        with pytest.raises(OSError, match="lost reply"):
+            submit(engine, "ViaWorker")
+        batch, = engine.actor_store.load_one("Desk", "A").pending_batches
+        assert batch["delivered_through"] == 1
+        assert batch["effects"][1]["kind"] == "emit"
+
+    with engine_for(tmp_path, mixed_effects, tool, "0.25") as restarted:
+        assert restarted.recover_pending_outboxes() == 0
+        gate, = restarted.pending_role_task_requests("run")
+        assert gate["actor"] == "Worker"
+        assert not any(key.startswith("__") for key in gate)
+        restarted.resume_role_task("run", {"response": {"approved": True}, "principal": "lead"})
+        assert restarted.actor_store.load_one("Desk", "A").pending_batches == []
+        assert calls == [1, 2, 2]

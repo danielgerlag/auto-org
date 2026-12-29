@@ -907,10 +907,15 @@ class AutoOrgLangGraphEngine:
         if failed_index <= initial:
             return initial
         actor, key, batch_id = source["actor"], source["key"], source["batch_id"]
-        pending_ids = {
-            task["task_id"] for task in pending_role_tasks
-            if (task["actor"], task["key"], task.get("batch_id")) == (actor, key, batch_id)
-        }
+        pending_ids = set()
+        for task in pending_role_tasks:
+            if (task["actor"], task["key"], task.get("batch_id")) == (actor, key, batch_id):
+                pending_ids.add(task["task_id"])
+            # A stateless receiver has no persisted gate of its own. Its source emit
+            # must remain replayable until the transient approval has been answered.
+            origin = task.get("__durable_emit")
+            if origin and (origin["actor"], origin["key"], origin["batch_id"]) == (actor, key, batch_id):
+                failed_index = min(failed_index, origin["index"])
         if pending_ids:
             current = self.actor_store.load_one(actor, key)
             batch = next((b for b in current.pending_batches if b["batch_id"] == batch_id), None) if current else None
@@ -958,6 +963,7 @@ class AutoOrgLangGraphEngine:
         start_index: int | None = None,
         is_retry: bool = False,
         parent_depth: int = 1,
+        transient_origin: tuple[dict[str, Any], int] | None = None,
     ) -> None:
         corr_id = batch["correlation_id"]
         actor = self.kernel.actors[target]
@@ -1041,6 +1047,11 @@ class AutoOrgLangGraphEngine:
                         emitted_items.append(cont)
                     elif source is not None and start_index is None:
                         emitted_items.append({"__ack_batch": True, **source})
+                    if transient_origin is not None:
+                        # Nested transient emits and their continuations still belong to
+                        # the original durable effect, regardless of the local index.
+                        for item in emitted_items:
+                            item["__batch"], item["__effect_index"] = transient_origin
                     queue[insert_at:insert_at] = emitted_items
                     if source is not None and start_index is None and not any(it.get("__ack_batch") for it in emitted_items):
                         queue.insert(insert_at + len(emitted_items), {"__ack_batch": True, **source})
@@ -1082,6 +1093,12 @@ class AutoOrgLangGraphEngine:
                         "created_at_utc": batch["created_at_utc"],
                         "response_envelope": deepcopy(ob["response_envelope"]),
                     })
+                    if transient_origin is not None:
+                        parent, index = transient_origin
+                        pending_role_tasks[-1]["__durable_emit"] = {
+                            "actor": parent["actor"], "key": parent["key"], "batch_id": parent["batch_id"],
+                            "index": index,
+                        }
                 else:
                     raise ValueError(f"Unknown actor effect {ob['kind']!r}")
             except GraphBubbleUp:
@@ -1390,10 +1407,12 @@ class AutoOrgLangGraphEngine:
                             hctx.skipped = True
                         continue
                     if raw.get("__continue_batch"):
+                        if source is not None and self.kernel.actors[raw["actor"]].get("isStateless"):
+                            active_batch[0] = (source, raw["__effect_index"])
                         self._flush_batch(
                             raw["actor"], raw["key"], raw["batch"], queue, pending_role_tasks,
                             start_index=int(raw["start_index"]), is_retry=bool(raw.get("__is_retry")),
-                            parent_depth=int(raw.get("__depth") or 1),
+                            parent_depth=int(raw.get("__depth") or 1), transient_origin=active_batch[0],
                         )
                         if pending_role_tasks:
                             break
@@ -1822,7 +1841,10 @@ class AutoOrgLangGraphEngine:
                         if committed_batch is not None:
                             if is_stateless:
                                 immediate: list[dict[str, Any]] = []
-                                self._flush_batch(target, ekey, committed_batch, immediate, pending_role_tasks, parent_depth=hop_depth)
+                                self._flush_batch(
+                                    target, ekey, committed_batch, immediate, pending_role_tasks,
+                                    parent_depth=hop_depth, transient_origin=active_batch[0],
+                                )
                                 # Stateless hops have no durable batch to hand off before the source acknowledgement.
                                 queue[0:0] = immediate
                             else:
@@ -1859,7 +1881,8 @@ class AutoOrgLangGraphEngine:
             )
             pending = list(state.get("pending_role_tasks") or [])
             req = pending.pop(0)
-            submission = interrupt(req)
+            # Keep checkpoint bookkeeping private to the graph, outside the public approval payload.
+            submission = interrupt({k: v for k, v in req.items() if k != "__durable_emit"})
             batch_id = req.get("batch_id")
             if batch_id is not None and not self._leases.owns(
                     req["actor"], req["key"], batch_id, req["correlation_id"], config["configurable"]["thread_id"], verify=True):
