@@ -39,7 +39,7 @@ public sealed class DaytonaSandboxProvider : SandboxProviderBase
     internal Func<string, CancellationToken, Task<IPAddress[]>>? ProxyHostResolver { get; set; }
 
     public DaytonaSandboxProvider(SandboxProviderContext ctx)
-        : this(ctx, new HttpClient { Timeout = Timeout.InfiniteTimeSpan }, ownsHttp: true)
+        : this(ctx, NoRedirectHttp.CreateClient(Timeout.InfiniteTimeSpan), ownsHttp: true)
     {
     }
 

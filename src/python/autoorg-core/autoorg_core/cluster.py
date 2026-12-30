@@ -17,9 +17,10 @@ import threading
 import time
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from .ingress_admission import KEY_SATURATED, MAX_RETRY_AFTER_SEC, MIN_RETRY_AFTER_SEC, IngressBackpressureError
+from .outbound_http import open_no_redirect
 from .telemetry import delivery_metrics
 
 
@@ -175,7 +176,7 @@ class OrgClusterRouter:
             )
             t0 = time.monotonic()
             try:
-                with urlopen(req, timeout=self._forward_timeout) as resp:
+                with open_no_redirect(req, timeout=self._forward_timeout) as resp:
                     delivery_metrics().record_forward_latency(time.monotonic() - t0, "ok")
                     exec_pod = resp.headers.get("X-AutoOrg-Executed-Pod") or owner.peer_id
                     if on_outcome is not None:

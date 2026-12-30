@@ -41,16 +41,19 @@ public static class VertexClientFactory
         "Vertex AI provider is configured but no project or API key was found. Set [vertex].project or GOOGLE_CLOUD_PROJECT " +
         "to use Application Default Credentials, or set [vertex].api_key or VERTEX_API_KEY to use an API key.";
 
+    // Like the SDK's own client this one has no timeout, but the SDK's would take the API key header to a redirect's server.
+    private static readonly ClientOptions NoRedirects = new() { HttpClientFactory = () => NoRedirectHttp.CreateClient(Timeout.InfiniteTimeSpan) };
+
     public static Client Create(VertexSettings settings)
     {
         HttpOptions? http = string.IsNullOrWhiteSpace(settings.Endpoint)
             ? null
             : new HttpOptions { BaseUrl = settings.Endpoint };
         if (settings.AuthMethod == VertexAuthMethod.ApiKey)
-            return new Client(apiKey: settings.ApiKey, vertexAI: true, httpOptions: http);
+            return new Client(apiKey: settings.ApiKey, vertexAI: true, httpOptions: http, clientOptions: NoRedirects);
         if (string.IsNullOrWhiteSpace(settings.Project))
             throw new InvalidOperationException(MissingAuthMessage);
-        return new Client(vertexAI: true, project: settings.Project, location: settings.Location, httpOptions: http);
+        return new Client(vertexAI: true, project: settings.Project, location: settings.Location, httpOptions: http, clientOptions: NoRedirects);
     }
 }
 

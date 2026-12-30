@@ -253,6 +253,8 @@ map.update_campaign_budget = "/campaigns/budget"
 map.set_campaign_status = "/campaigns/status"
 ```
 
+Use the gateway's final address: [redirects are errors](/server/bindings#redirects-are-errors) for HTTP and MCP tools.
+
 ### Running stdio MCP & CLI tools in chiseled `aorg-server` containers
 
 The production chiseled `aorg-server` container intentionally omits `/bin/sh`, `node`/`npx`, `python3`/`uvx`, and third-party CLIs. When deploying a library that uses `transport = "stdio"` or `backend = "cli"`:

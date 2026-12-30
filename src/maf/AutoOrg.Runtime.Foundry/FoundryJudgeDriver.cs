@@ -12,11 +12,7 @@ namespace AutoOrg.Runtime.Foundry;
 
 public sealed class FoundryJudgeDriver
 {
-    private static readonly HttpClient DefaultHttp = new() { Timeout = TimeSpan.FromSeconds(30) };
-    private static readonly HttpClient KeyHttp = new(new HttpClientHandler { AllowAutoRedirect = false })
-    {
-        Timeout = TimeSpan.FromSeconds(30)
-    };
+    private static readonly HttpClient DefaultHttp = NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(30));
     private readonly OrgRuntimeConfig _config;
     private readonly HttpClient _http;
     private readonly string? _apiKey;
@@ -33,7 +29,7 @@ public sealed class FoundryJudgeDriver
         _config = config;
         _credential = credential;
         _apiKey = apiKey;
-        _http = httpClient ?? (apiKey is null ? DefaultHttp : KeyHttp);
+        _http = httpClient ?? DefaultHttp;
     }
 
     private TokenCredential Credential => _credential ??= new DefaultAzureCredential();

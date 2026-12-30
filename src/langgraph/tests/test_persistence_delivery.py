@@ -502,11 +502,11 @@ def test_webhook_egress_serializes_coerced_set_external_outputs(tmp_path, monkey
         def __enter__(self): return self
         def __exit__(self, *args): return False
 
-    def _fake_urlopen(req, timeout=15):
+    def _fake_open(req, timeout=15):
         sent.append(json.loads(req.data.decode("utf-8")))
         return _FakeResp()
 
-    monkeypatch.setattr(ingress_mod, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(ingress_mod, "open_no_redirect", _fake_open)
     engine = AutoOrgLangGraphEngine(_seal(bundle), _config(tmp_path))
     WebhookEgressDispatcher("https://example.invalid/hook", engine=engine)
     engine.submit_external("corr", "Client", "OrderActor", "PayOrder",

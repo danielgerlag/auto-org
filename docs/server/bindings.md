@@ -99,6 +99,17 @@ max_waiters_per_key = 0                # ingress requests queued behind one busy
 # sync_wait_sec = 25                   # behind a load balancer: answer 202 + receipt before its idle timeout
 ```
 
+### Redirects are errors
+
+Set every `url` to its final address. A redirect could take configured headers, tool arguments and idempotency keys to another server, or turn a `POST` into a `GET`, so these requests never follow one:
+
+- **HTTP tools, HTTP MCP tools and HTTP externs.** The call fails with an error that names the tool or extern and the status code, for example `HTTP tool 'PayoutApi.pay' returned HTTP 307: redirects are not followed`. The redirect's address is left out because it can be a signed URL. Some MCP servers redirect `/mcp` to `/mcp/`; bind the address they redirect to.
+- **Egress and role task webhooks, Rendezvous peer forwarding, and the ACA, Daytona, E2B and Kubernetes router sandbox APIs.** A redirect is handled like any other failed request.
+
+An irreversible tool call that is redirected stays in the outbox and is retried with the same idempotency key, like any other failed call. After the last attempt its batch is dead-lettered. Fix the `url` before you requeue it.
+
+In .NET you can pass your own `HttpClient` to `HttpToolAdapter`, `HttpExternDispatcher`, `OrgClusterRouter` and `WebhookEgressDispatcher.PostAsync`. They can't see or change whether that client follows redirects, so create it with `NoRedirectHttp.CreateClient()` or set `AllowAutoRedirect = false` on its handler.
+
 See also:
 - [HTTP API, Ingress & Durable Inbox](/server/http-api) for `[files]` and full `[ingress]` options.
 - [Verified Workflows as MCP Tools](/server/mcp) for `[mcp_server]` inbound gateway bindings.

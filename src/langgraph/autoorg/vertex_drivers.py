@@ -191,15 +191,22 @@ def create_vertex_client(settings: VertexSettings) -> Any:
     require_vertex_project(settings)
     genai = _import_genai()
     kwargs: dict[str, Any] = {"vertexai": True}
+    http: dict[str, Any] = {}
     if settings.api_key:
         kwargs["api_key"] = settings.api_key
+        # By default the SDK follows redirects and takes the API key header to the server they name. Async calls use
+        # aiohttp when it's installed and httpx otherwise; each ignores the other's option.
+        http["client_args"] = {"follow_redirects": False}
+        http["async_client_args"] = {"follow_redirects": False, "allow_redirects": False}
     else:
         kwargs["project"] = settings.project
         kwargs["location"] = settings.location
     if settings.endpoint:
+        http["base_url"] = settings.endpoint
+    if http:
         from google.genai import types
 
-        kwargs["http_options"] = types.HttpOptions(base_url=settings.endpoint)
+        kwargs["http_options"] = types.HttpOptions(**http)
     return genai.Client(**kwargs)
 
 

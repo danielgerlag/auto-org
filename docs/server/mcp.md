@@ -134,4 +134,6 @@ aorg mcp import --bindings aorg.prod.toml --tool Expenses -o expenses.aorg
 
 Because the exposed tools carry `destructiveHint`, they are imported as an irreversible tool, so the calling org only invokes them from its post-commit outbox. Its effect idempotency key travels as `Idempotency-Key`, so a retried call is applied once.
 
+The binding's `url` must be the final address, because [redirects are errors](/server/bindings#redirects-are-errors).
+
 Put TLS in front of `/mcp` as for ingress (see [Securing network endpoints in production](/server/clustering-and-security#securing-network-endpoints-in-production)). Leave `allowed_origins` empty unless a browser-based client needs it.

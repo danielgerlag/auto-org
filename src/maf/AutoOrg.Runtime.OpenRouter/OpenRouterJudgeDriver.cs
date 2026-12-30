@@ -25,7 +25,7 @@ public sealed class OpenRouterJudgeDriver : IDisposable
         _config = config;
         _settings = settings ?? OpenRouterSettings.FromConfig(config);
         _ownsHttp = httpClient is null;
-        _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        _http = httpClient ?? NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(30));
     }
 
     public async Task<JudgeExecutionResult> EvaluateAsync(

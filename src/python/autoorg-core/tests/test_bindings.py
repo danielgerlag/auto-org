@@ -4,7 +4,6 @@ from dataclasses import FrozenInstanceError
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
-from urllib.error import HTTPError
 
 import pytest
 
@@ -240,6 +239,6 @@ def test_http_mcp_tools_send_the_configured_headers():
 def test_http_mcp_tools_do_not_take_their_headers_to_another_server():
     with _mcp_server() as (other, leaked), _mcp_server(redirect_to=other) as (url, seen):
         tool = McpToolDriver("Api", ToolBindingEntry("mcp", url=url, headers={"X-Team": "ops"}))
-        with pytest.raises(HTTPError, match="302"):
+        with pytest.raises(RuntimeError, match="MCP tool 'Api' returned HTTP 302"):
             tool("find", {}, {})
         assert seen and not leaked
