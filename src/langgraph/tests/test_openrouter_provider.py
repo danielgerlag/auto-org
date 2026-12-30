@@ -9,12 +9,14 @@ import pytest
 
 from autoorg import (
     AutoOrgLangGraphEngine,
+    ModelDrivers,
     OpenRouterJudgeDriver,
     OpenRouterSettings,
     RoutingJudgeDriver,
     resolve_openrouter_settings,
 )
 from autoorg.openrouter_drivers import (
+    OpenRouterModelDriver,
     bindings_use_openrouter,
     require_openrouter_api_key,
     validate_openrouter_bindings,
@@ -156,7 +158,9 @@ def test_openrouter_judge_logprobs_digit_fallback_and_uncertain():
     def _boom(_kw):
         raise RuntimeError("openrouter 503")
 
-    router = RoutingJudgeDriver(tiers, foundry=None, bedrock=None, openrouter=OpenRouterJudgeDriver(_FakeOpenAIClient(_boom), tiers))
+    openrouter = OpenRouterModelDriver({"judges": {"decision_tiers": tiers}})
+    openrouter.client = _FakeOpenAIClient(_boom)
+    router = RoutingJudgeDriver(tiers, ModelDrivers([openrouter]))
     out3, _, *_ = router.evaluate(judge_ir, ["hi"])
     assert out3["status"] == "Uncertain"
     assert out3["inj"] == 0.5
@@ -217,7 +221,7 @@ def test_engine_runs_end_to_end_on_openrouter_without_foundry(tmp_path: Path, mo
         )
 
     fake_or = _FakeOpenAIClient(_or_handler)
-    monkeypatch.setattr("autoorg.engine.create_openrouter_openai_client", lambda settings: fake_or)
+    monkeypatch.setattr("autoorg.openrouter_drivers.create_openrouter_openai_client", lambda settings: fake_or)
 
     payouts: list[tuple[str, int]] = []
     eng = AutoOrgLangGraphEngine(
@@ -225,8 +229,7 @@ def test_engine_runs_end_to_end_on_openrouter_without_foundry(tmp_path: Path, mo
         bpath,
         tools={"PaymentApi": lambda op, ctx, args: (payouts.append((args["ticket_id"], args["amount_usd"])), "OK")[1]},
     )
-    assert eng.openai_client is None
-    assert eng.openrouter_client is fake_or
+    assert not eng.model_drivers["foundry"].ready
 
     eng.submit_external(
         "OR-1",
@@ -246,13 +249,12 @@ def test_deepagents_builds_openrouter_chat_model():
 
     model = build_deepagents_model(
         {"provider": "deepagents", "backend_provider": "openrouter", "deployment": "anthropic/claude-sonnet-4.5"},
-        foundry_endpoint="",
-        openrouter_settings=OpenRouterSettings(
-            api_key="sk-or-deep",
-            endpoint="https://openrouter.ai/api/v1",
-            site_url="https://deep.test",
-            app_name="DeepOrg",
-        ),
+        ModelDrivers([OpenRouterModelDriver({"openrouter": {
+            "api_key": "sk-or-deep",
+            "endpoint": "https://openrouter.ai/api/v1",
+            "site_url": "https://deep.test",
+            "app_name": "DeepOrg",
+        }})]),
     )
     assert model.model_name == "anthropic/claude-sonnet-4.5"
     assert str(model.openai_api_base).rstrip("/") == "https://openrouter.ai/api/v1"
@@ -284,8 +286,8 @@ def test_openrouter_embeddings_not_hijacked_by_ambient_foundry_env(tmp_path: Pat
 
     fake_foundry = _FakeOpenAIClient(lambda _kw: None)
     fake_or = _FakeOpenAIClient(lambda _kw: None)
-    monkeypatch.setattr("autoorg.engine.create_foundry_openai_client", lambda _ep, _key: fake_foundry)
-    monkeypatch.setattr("autoorg.engine.create_openrouter_openai_client", lambda _s: fake_or)
+    monkeypatch.setattr("autoorg.foundry_drivers.create_foundry_openai_client", lambda _ep, _key: fake_foundry)
+    monkeypatch.setattr("autoorg.openrouter_drivers.create_openrouter_openai_client", lambda _s: fake_or)
 
     eng = AutoOrgLangGraphEngine(_load_desk_bundle(), bpath)
     eng.memory.propose("SupportAgent", [{"groupName": "SupportContext"}], "FaqLessons", "refund policy")

@@ -92,7 +92,7 @@ def payment_api_tool(op: str, ctx: dict, args: dict) -> str:
 1. `PythonOrgStepKernel`, matching `.NET` state transitions, `stash_until`, `ensures`, and outbox semantics.
 2. An outer LangGraph `StateGraph` (`dispatch` and `human_gate`) using native `interrupt()` and `Command(resume=...)`.
 3. An inner `LangGraphAgentRunner` compiling each `.aorg` agent as a LangGraph `StateGraph` across configured providers (Foundry, Amazon Bedrock, Google Vertex AI, OpenRouter, GitHub Copilot, and Deep Agents).
-4. `RoutingJudgeDriver` dispatching `judge` evaluations to the configured provider driver (`FoundryJudgeDriver`, `BedrockJudgeDriver`, `VertexJudgeDriver`, `OpenRouterJudgeDriver`) using `bindings/aorg.<env>.toml` (see [Runtimes Overview](/runtimes)).
+4. `RoutingJudgeDriver` dispatching `judge` evaluations to the `ModelDriver` of the configured provider (Foundry, Amazon Bedrock, Google Vertex AI, or OpenRouter) using `bindings/aorg.<env>.toml` (see [Runtimes Overview](/runtimes)).
 5. `ScopedMemoryBroker` and `JsonDirThreadStore`, reading the same `bindings/aorg.<env>.toml`.
 
 ```python

@@ -1,11 +1,9 @@
 """Provider-neutral LangGraph agent loop.
 
-Foundry, Bedrock, OpenRouter, and Vertex AI are peers. This module routes a tier to the matching driver and owns
-thread compaction. It does not live in either driver.
+Runs an agent's turns, tools and thread compaction on whichever `ModelDriver` serves its tier.
 """
 from __future__ import annotations
 
-import base64
 from collections import OrderedDict
 from contextlib import nullcontext
 import copy
@@ -20,10 +18,15 @@ import uuid
 
 from langgraph.errors import GraphBubbleUp
 from langgraph.graph import END, START, StateGraph
-from openai import OpenAI
 
 from autoorg_core.actor_store import identity_digest
-from autoorg_core.bindings import resolve_agent_sandbox_profile, resolve_agent_sandbox_workspace, resolve_model_provider
+from autoorg_core.bindings import (
+    require_model_tier,
+    resolve_agent_sandbox_profile,
+    resolve_agent_sandbox_workspace,
+    resolve_model_provider,
+    resolve_model_tier,
+)
 from autoorg_core.budget import ToolBudgetExceededError, model_cost_usd
 from autoorg_core.compaction import compact_messages, resolve_compaction
 from autoorg_core.sandbox import ActiveCallerSandbox, SandboxError, push_caller_sandbox
@@ -37,7 +40,6 @@ from autoorg_core.file_store import (
     has_file_fields,
     is_file_list_type,
     is_file_type,
-    is_image_media_type,
     is_optional_type,
     is_text_media_type,
     unwrap_optional_type,
@@ -47,10 +49,10 @@ from autoorg_core.kernel import OrgAclDeniedError, OrgContractViolationError, ev
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.thread_store import ThreadStore
 from autoorg_core.value_types import OrgValueTypeError, coerce_payload, coerce_return_value
-from ._provider_utils import TokenUsage, usage_split
-from .bedrock_drivers import BedrockConverseClient, BedrockConverseError, BedrockSettings, run_converse_turn
-from .model_failures import is_transient_model_failure, record_error_escalation, summarize_error
-from .vertex_drivers import VertexError, VertexGenerateClient, run_vertex_turn
+from ._provider_utils import TokenUsage, provider_name
+from .model_drivers import AgentHarness, AgentHarnessRequest, ModelDriver, ModelDrivers, ModelTurnRequest
+from .model_failures import call_with_retry, is_transient_model_failure, record_error_escalation, summarize_error
+
 
 class _AgentTurnState(TypedDict):
     messages: list[dict[str, Any]]
@@ -178,14 +180,14 @@ class LangGraphAgentRunner:
     """
     Provider-neutral LangGraph agent loop (`agent` <-> `tools` -> `escalate`).
 
-    Foundry chat/responses calls use the OpenAI client. Bedrock turns call `bedrock_drivers`.
-    Compaction asks `resolve_model_provider` so a summarizer tier does not inherit the agent provider.
+    A driver that is an `AgentHarness` replaces the loop. Compaction asks `resolve_model_provider` so a summarizer
+    tier does not inherit the agent provider.
     """
 
     def __init__(
         self,
         bundle: dict[str, Any],
-        client: OpenAI,
+        drivers: ModelDrivers,
         model_tiers: dict[str, dict[str, Any]],
         memory: ScopedMemoryBroker,
         threads: ThreadStore,
@@ -194,20 +196,10 @@ class LangGraphAgentRunner:
         record_flight: Callable[..., None],
         skill_overrides: dict[str, Any] | None = None,
         base_dir: Path | None = None,
-        foundry_endpoint: str = "",
         bindings: dict[str, Any] | None = None,
         custom_compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
         budgets: Any = None,
-        bedrock: BedrockConverseClient | None = None,
-        bedrock_settings: BedrockSettings | None = None,
-        openrouter: OpenAI | None = None,
-        openrouter_settings: Any = None,
-        vertex: VertexGenerateClient | None = None,
-        vertex_settings: Any = None,
-        github_copilot: OpenAI | None = None,
-        github_copilot_settings: Any = None,
         pin_agent_correlation_keys: bool = True,
-        foundry_api_key: str | None = None,
         file_store: FileStore | None = None,
         file_scope: str | None = None,
         sandboxes: Any = None,
@@ -215,7 +207,7 @@ class LangGraphAgentRunner:
     ):
         self._bundle = bundle
         self._ir = bundle["ir"]
-        self._client = client
+        self._drivers = drivers
         self._model_tiers = model_tiers
         self._memory = memory
         self._threads = threads
@@ -224,16 +216,6 @@ class LangGraphAgentRunner:
         self._record_flight = record_flight
         self._skill_overrides = skill_overrides or {}
         self._base_dir = base_dir
-        self._foundry_endpoint = foundry_endpoint
-        self._foundry_api_key = foundry_api_key
-        self._bedrock = bedrock
-        self._bedrock_settings = bedrock_settings
-        self._openrouter = openrouter
-        self._openrouter_settings = openrouter_settings
-        self._vertex = vertex
-        self._vertex_settings = vertex_settings
-        self._github_copilot = github_copilot
-        self._github_copilot_settings = github_copilot_settings
         self._pin_agent_correlation_keys = pin_agent_correlation_keys
         self._file_store: FileStore = file_store or InMemoryFileStore()
         self._file_scope: str = file_scope or str(self._ir.get("name") or "default")
@@ -611,7 +593,6 @@ class LangGraphAgentRunner:
         msg_type: str,
         user_prompt: str,
         payload: dict[str, Any],
-        protocol: str,
     ) -> str | list[dict[str, Any]]:
         mdecl = self._messages.get(msg_type)
         if mdecl is None or not has_file_fields(mdecl):
@@ -649,32 +630,18 @@ class LangGraphAgentRunner:
                     f"--- Attached File '{label}' (field={field_name}, id={f.id}, media_type={f.media_type}) ---\n"
                     f"{text}\n--- End File '{label}' ---"
                 )
-            elif protocol in ("converse", "generate_content"):
+            else:
                 binary_blocks.append({
                     "type": "file_bytes",
                     "media_type": f.media_type,
                     "filename": label,
                     "bytes": data,
                 })
-            else:
-                b64 = base64.b64encode(data).decode("ascii")
-                data_uri = f"data:{f.media_type};base64,{b64}"
-                if protocol == "responses":
-                    if is_image_media_type(f.media_type):
-                        binary_blocks.append({"type": "input_image", "image_url": data_uri})
-                    else:
-                        binary_blocks.append({"type": "input_file", "filename": label, "file_data": data_uri})
-                else:
-                    if is_image_media_type(f.media_type):
-                        binary_blocks.append({"type": "image_url", "image_url": {"url": data_uri}})
-                    else:
-                        binary_blocks.append({"type": "file", "file": {"filename": label, "file_data": data_uri}})
 
         combined_text = "\n\n".join(text_sections)
         if not binary_blocks:
             return combined_text
-        text_type = "input_text" if protocol == "responses" else "text"
-        return [{"type": text_type, "text": combined_text}] + binary_blocks
+        return [{"type": "text", "text": combined_text}] + binary_blocks
 
     def enter_ingress_thread_wait(self, admission: Any, agent_ir: dict[str, Any], envelope: dict[str, Any], corr_id: str) -> Any:
         """Reserve a public ingress root's place in a threaded agent's thread-lock queue before any budget or model
@@ -706,46 +673,9 @@ class LangGraphAgentRunner:
         that had no side effects is then raised instead of escalated."""
         started = time.monotonic()
         agent_name = agent_ir["name"]
-        from autoorg_core.bindings import require_model_tier
         tier_cfg = require_model_tier(self._model_tiers, agent_ir["modelTier"])
         deployment = tier_cfg["deployment"]
-        provider_kind = str(tier_cfg.get("provider") or "foundry").strip().lower()
-        default_protocol = {"bedrock": "converse", "vertex": "generate_content"}.get(provider_kind, "chat_completions")
-        protocol = str(tier_cfg.get("protocol") or default_protocol).strip().lower()
-        if provider_kind == "bedrock" and protocol != "converse":
-            raise ValueError(
-                f"Agent '{agent_ir['name']}' uses provider 'bedrock', which only supports protocol 'converse' (got '{protocol}')."
-            )
-        if provider_kind == "bedrock" and self._bedrock is None:
-            raise RuntimeError(
-                f"Agent '{agent_ir['name']}' uses provider 'bedrock' but no Bedrock client is configured. "
-                "Set [bedrock].region or AWS_REGION."
-            )
-        if provider_kind == "openrouter" and protocol != "chat_completions":
-            raise ValueError(
-                f"Agent '{agent_ir['name']}' uses provider 'openrouter', which only supports protocol 'chat_completions' (got '{protocol}')."
-            )
-        if provider_kind == "openrouter" and self._openrouter is None:
-            raise RuntimeError(
-                f"Agent '{agent_ir['name']}' uses provider 'openrouter' but no API key is configured. "
-                "Set [openrouter].api_key or OPENROUTER_API_KEY."
-            )
-        if provider_kind == "vertex" and protocol != "generate_content":
-            raise ValueError(
-                f"Agent '{agent_ir['name']}' uses provider 'vertex', which only supports protocol 'generate_content' (got '{protocol}')."
-            )
-        if provider_kind == "vertex" and self._vertex is None:
-            raise RuntimeError(
-                f"Agent '{agent_ir['name']}' uses provider 'vertex' but no Vertex AI client is configured. "
-                "Set [vertex].project or GOOGLE_CLOUD_PROJECT."
-            )
-        active_openai_client = self._openrouter if provider_kind == "openrouter" else self._client
-        if provider_kind == "github_copilot":
-            if self._github_copilot is None:
-                raise RuntimeError("GitHub Copilot model provider has no configured client.")
-            if protocol not in ("chat_completions", "responses"):
-                raise ValueError(f"Unsupported GitHub Copilot protocol '{protocol}'.")
-            active_openai_client = self._github_copilot
+        driver = self._drivers[provider_name(tier_cfg)]
         max_turns = int(agent_ir["maxTurns"])
         max_tokens = int(agent_ir.get("maxTokens") or 250_000)
 
@@ -1202,7 +1132,7 @@ class LangGraphAgentRunner:
             return bound_sandbox
 
         user_prompt = f"Inbound Message `{msg_type}` from `{sender}`:\n{json.dumps(payload, indent=2)}"
-        user_content = self._build_user_content(corr_id, msg_type, user_prompt, payload, protocol)
+        user_content = self._build_user_content(corr_id, msg_type, user_prompt, payload)
         initial_msgs = list(prior_history) + [{"role": "user", "content": user_content}]
 
         # 4. Materialize a REAL LangGraph StateGraph for this agent's reasoning/tool loop!
@@ -1211,48 +1141,19 @@ class LangGraphAgentRunner:
             if self._budgets is not None and (in_t > 0 or out_t > 0):
                 self._budgets.record_model_usage(corr_id, agent_ir["modelTier"], in_t, out_t)
 
-        def _record_llm_usage(resp: Any) -> int:
-            split = usage_split(resp)
-            _record_tokens(*split)
-            return sum(split)
-
         def _is_terminal_tool(name: str) -> bool:
             return name.startswith("emit_") or name.startswith("escalate_")
 
-        def _call_with_rate_limit_retry(fn: Callable[[], Any], max_retries: int = 3) -> Any:
-            import random
-            attempt = 0
-            while True:
-                try:
-                    return fn()
-                except Exception as exc:
-                    status = getattr(exc, "status_code", None)
-                    if status is None and getattr(exc, "response", None) is not None:
-                        status = getattr(exc.response, "status_code", None)
-                    if status not in (429, 503) or attempt >= max_retries:
-                        raise
-                    attempt += 1
-                    delay = float(2 ** attempt)
-                    resp_obj = getattr(exc, "response", None)
-                    headers = getattr(resp_obj, "headers", None) if resp_obj is not None else None
-                    if headers is not None:
-                        ms_hdr = headers.get("retry-after-ms") or headers.get("Retry-After-Ms")
-                        sec_hdr = headers.get("retry-after") or headers.get("Retry-After")
-                        try:
-                            if ms_hdr is not None and float(ms_hdr) > 0:
-                                delay = float(ms_hdr) / 1000.0
-                            elif sec_hdr is not None and float(sec_hdr) > 0:
-                                delay = float(sec_hdr)
-                        except (TypeError, ValueError):
-                            pass
-                    delay = min(60.0, max(0.5, delay) + random.uniform(0.0, 0.5))
-                    self._record_flight(
-                        corr_id,
-                        f"Agent:{agent_name}({deployment})",
-                        "MODEL_RATE_LIMIT_RETRY",
-                        f"HTTP {status} — retrying in {delay:.1f}s (attempt {attempt}/{max_retries})",
-                    )
-                    time.sleep(delay)
+        def _call_model(model_driver: ModelDriver, model: str, call: Callable[[], Any]) -> Any:
+            def on_retry(cause: str, delay: float, attempt: int) -> None:
+                self._record_flight(
+                    corr_id,
+                    f"Agent:{agent_name}({model})",
+                    "MODEL_RATE_LIMIT_RETRY",
+                    f"{cause} — retrying in {delay:.1f}s (attempt {attempt}/{model_driver.retry.max_retries})",
+                )
+
+            return call_with_retry(call, model_driver.retry, on_retry)
 
         def agent_node(st: _AgentTurnState) -> dict[str, Any]:
             if st["turns_used"] >= max_turns:
@@ -1268,7 +1169,6 @@ class LangGraphAgentRunner:
                 or (max_tokens > 0 and st["tokens_used"] >= int(max_tokens * 0.80))
             )
 
-            outbound_msgs = list(base_msgs)
             effective_instructions = instructions
             effective_schemas = tool_schemas
             if is_final_turn:
@@ -1286,148 +1186,21 @@ class LangGraphAgentRunner:
                     f"({st['tokens_used']}/{max_tokens} tokens used). Wrap up exploration and emit your output message soon."
                 )
 
-            if protocol == "generate_content":
-                assert self._vertex is not None
-                try:
-                    vturn = run_vertex_turn(
-                        self._vertex,
-                        model_id=deployment,
-                        instructions=effective_instructions,
-                        messages=outbound_msgs,
-                        tool_schemas=effective_schemas,
-                        max_tokens=min(8192, max(1, max_tokens - st["tokens_used"])),
-                    )
-                except VertexError as exc:
-                    if not exc.content_filtered:
-                        raise
-                    return {
-                        "escalated": True,
-                        "escalation_reason": f"vertex content filter: {exc.code}",
-                        "pending_tool_calls": [],
-                        "turns_used": st["turns_used"] + 1,
-                    }
-                new_tokens = st["tokens_used"] + _record_llm_usage(vturn.usage_response)
-                if vturn.blocked or new_tokens > max_tokens:
-                    reason = (
-                        f"vertex {vturn.finish_reason.lower()}"
-                        if vturn.blocked
-                        else f"exceeded hard token budget={max_tokens} (used={new_tokens})"
-                    )
-                    return {
-                        "tokens_used": new_tokens,
-                        "turns_used": st["turns_used"] + 1,
-                        "escalated": True,
-                        "escalation_reason": reason,
-                        "pending_tool_calls": [],
-                    }
-                return {
-                    "messages": st["messages"] + [vturn.assistant_message],
-                    "turns_used": st["turns_used"] + 1,
-                    "tokens_used": new_tokens,
-                    "pending_tool_calls": vturn.tool_calls,
-                }
-
-            if protocol == "converse":
-                assert self._bedrock is not None
-                try:
-                    turn = run_converse_turn(
-                        self._bedrock,
-                        model_id=deployment,
-                        instructions=effective_instructions,
-                        messages=outbound_msgs,
-                        tool_schemas=effective_schemas,
-                        max_tokens=min(4096, max(1, max_tokens - st["tokens_used"])),
-                    )
-                except BedrockConverseError as exc:
-                    if not exc.content_filtered:
-                        raise
-                    return {
-                        "escalated": True,
-                        "escalation_reason": f"bedrock content filter: {exc.code}",
-                        "pending_tool_calls": [],
-                        "turns_used": st["turns_used"] + 1,
-                    }
-                new_tokens = st["tokens_used"] + _record_llm_usage(turn.usage_response)
-                if turn.blocked or new_tokens > max_tokens:
-                    reason = (
-                        f"bedrock {turn.stop_reason}"
-                        if turn.blocked
-                        else f"exceeded hard token budget={max_tokens} (used={new_tokens})"
-                    )
-                    return {
-                        "tokens_used": new_tokens,
-                        "turns_used": st["turns_used"] + 1,
-                        "escalated": True,
-                        "escalation_reason": reason,
-                        "pending_tool_calls": [],
-                    }
-                return {
-                    "messages": st["messages"] + [turn.assistant_message],
-                    "turns_used": st["turns_used"] + 1,
-                    "tokens_used": new_tokens,
-                    "pending_tool_calls": turn.tool_calls,
-                }
-
-            if protocol == "responses":
-                resp_tools = [{"type": "function", "name": t["name"], "description": t["description"], "parameters": t["parameters"]} for t in effective_schemas]
-                response_options: dict[str, Any] = {}
-                if provider_kind == "github_copilot":
-                    response_options.update(store=False, include=["reasoning.encrypted_content"])
-                    if tier_cfg.get("reasoning_effort"):
-                        response_options["reasoning"] = {"effort": tier_cfg["reasoning_effort"]}
-                resp = _call_with_rate_limit_retry(
-                    lambda: active_openai_client.responses.create(
-                        model=deployment,
-                        instructions=effective_instructions,
-                        input=outbound_msgs,
-                        tools=resp_tools if resp_tools else None,
-                        **response_options,
-                    )
-                )
-                new_tokens = st["tokens_used"] + _record_llm_usage(resp)
-                if new_tokens > max_tokens:
-                    return {"tokens_used": new_tokens, "turns_used": st["turns_used"] + 1, "escalated": True, "escalation_reason": f"exceeded hard token budget={max_tokens} (used={new_tokens})", "pending_tool_calls": []}
-                calls = []
-                new_msgs = list(st["messages"])
-                text_parts = []
-                for item in resp.output:
-                    itype = getattr(item, "type", None)
-                    if itype == "function_call":
-                        calls.append({"id": item.call_id, "name": item.name, "arguments": item.arguments})
-                        new_msgs.append({"type": "function_call", "call_id": item.call_id, "name": item.name, "arguments": item.arguments})
-                    elif itype == "reasoning" and provider_kind == "github_copilot":
-                        new_msgs.append(item.model_dump(exclude_none=True))
-                    elif itype == "message":
-                        for c in getattr(item, "content", []):
-                            if getattr(c, "text", None):
-                                text_parts.append(c.text)
-                if text_parts:
-                    new_msgs.append({"role": "assistant", "content": "\n".join(text_parts)})
-                return {"messages": new_msgs, "turns_used": st["turns_used"] + 1, "tokens_used": new_tokens, "pending_tool_calls": calls}
-
-            # Standard Chat Completions protocol (`gpt-5.4-mini`, `DeepSeek-V4-Flash`, OpenRouter models)
-            chat_tools = [{"type": "function", "function": t} for t in effective_schemas]
-            req_msgs = [{"role": "system", "content": effective_instructions}] + outbound_msgs
-            kwargs: dict[str, Any] = {"model": deployment, "messages": req_msgs}
-            if chat_tools:
-                kwargs["tools"] = chat_tools
-            if provider_kind == "github_copilot" and tier_cfg.get("reasoning_effort"):
-                kwargs["reasoning_effort"] = tier_cfg["reasoning_effort"]
-            resp = _call_with_rate_limit_retry(lambda: active_openai_client.chat.completions.create(**kwargs))
-            new_tokens = st["tokens_used"] + _record_llm_usage(resp)
-            if new_tokens > max_tokens:
-                return {"tokens_used": new_tokens, "turns_used": st["turns_used"] + 1, "escalated": True, "escalation_reason": f"exceeded hard token budget={max_tokens} (used={new_tokens})", "pending_tool_calls": []}
-            msg = resp.choices[0].message
-            calls = []
-            assistant_rec: dict[str, Any] = {"role": "assistant", "content": msg.content or ""}
-            if msg.tool_calls:
-                assistant_rec["tool_calls"] = [
-                    {"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
-                    for tc in msg.tool_calls
-                ]
-                for tc in msg.tool_calls:
-                    calls.append({"id": tc.id, "name": tc.function.name, "arguments": tc.function.arguments})
-            return {"messages": st["messages"] + [assistant_rec], "turns_used": st["turns_used"] + 1, "tokens_used": new_tokens, "pending_tool_calls": calls}
+            turn = _call_model(driver, deployment, lambda: driver.run_turn(ModelTurnRequest(
+                tier=tier_cfg,
+                instructions=effective_instructions,
+                messages=base_msgs,
+                tools=effective_schemas,
+                max_output_tokens=max(1, max_tokens - st["tokens_used"]),
+            )))
+            _record_tokens(turn.input_tokens, turn.output_tokens)
+            new_tokens = st["tokens_used"] + turn.input_tokens + turn.output_tokens
+            stop = turn.refusal
+            if stop is None and new_tokens > max_tokens:
+                stop = f"exceeded hard token budget={max_tokens} (used={new_tokens})"
+            if stop is not None:
+                return {"tokens_used": new_tokens, "turns_used": next_turn, "escalated": True, "escalation_reason": stop, "pending_tool_calls": []}
+            return {"messages": st["messages"] + turn.messages, "turns_used": next_turn, "tokens_used": new_tokens, "pending_tool_calls": turn.tool_calls}
 
         def tools_node(st: _AgentTurnState) -> dict[str, Any]:
             from autoorg_core.compaction import truncate_tool_result
@@ -1448,10 +1221,7 @@ class LangGraphAgentRunner:
                     _log.warning("Agent %s tool call %s failed: %s", agent_name, call.get("name"), exc)
                     self._record_flight(corr_id, f"Agent:{agent_name}", "AGENT_TOOL_ERROR", f"{call.get('name')}: {exc}")
                     out_str = f"ERROR: tool call '{call.get('name')}' failed: {exc}"
-                if protocol == "responses":
-                    new_msgs.append({"type": "function_call_output", "call_id": call["id"], "output": out_str})
-                else:
-                    new_msgs.append({"role": "tool", "tool_call_id": call["id"], "content": out_str})
+                new_msgs.append({"role": "tool", "tool_call_id": call["id"], "content": out_str})
             return {"messages": new_msgs, "pending_tool_calls": []}
 
         def escalate_node(st: _AgentTurnState) -> dict[str, Any]:
@@ -1485,82 +1255,17 @@ class LangGraphAgentRunner:
 
         compaction_policy = resolve_compaction(self._bindings, agent_name)
 
+        def _summarizer_tier() -> dict[str, Any] | None:
+            name = (compaction_policy or {}).get("summarizer_tier")
+            return resolve_model_tier(self._model_tiers, name) if name else None
+
         def _make_summarizer() -> Callable[[str, int], str] | None:
-            from autoorg_core.bindings import resolve_model_provider, resolve_model_tier
-            sum_tier_name = (compaction_policy or {}).get("summarizer_tier")
-            sum_cfg = resolve_model_tier(self._model_tiers, sum_tier_name) if sum_tier_name else tier_cfg
-            effective = sum_cfg if sum_cfg is not None else tier_cfg
-            sum_dep = effective.get("deployment", deployment)
-            sum_provider = resolve_model_provider(effective)
-            if sum_provider == "bedrock":
-                if self._bedrock is None:
-                    return None
-
-                def _summarize_bedrock(transcript: str, msg_count: int) -> str:
-                    turn = run_converse_turn(
-                        self._bedrock,
-                        model_id=str(sum_dep),
-                        instructions=(
-                            "You are a precise conversation compactor. Summarize earlier messages concisely, "
-                            "preserving goals, decisions, verified hashes/IDs, tool outcomes, and open tasks."
-                        ),
-                        messages=[{"role": "user", "content": f"Summarize these {msg_count} earlier messages:\n\n{transcript}"}],
-                        tool_schemas=[],
-                        max_tokens=1024,
-                        temperature=0,
-                    )
-                    return turn.text
-
-                return _summarize_bedrock
-            if sum_provider == "vertex":
-                if self._vertex is None:
-                    return None
-
-                def _summarize_vertex(transcript: str, msg_count: int) -> str:
-                    turn = run_vertex_turn(
-                        self._vertex,
-                        model_id=str(sum_dep),
-                        instructions=(
-                            "You are a precise conversation compactor. Summarize earlier messages concisely, "
-                            "preserving goals, decisions, verified hashes/IDs, tool outcomes, and open tasks."
-                        ),
-                        messages=[{"role": "user", "content": f"Summarize these {msg_count} earlier messages:\n\n{transcript}"}],
-                        tool_schemas=[],
-                        max_tokens=2048,
-                        temperature=0,
-                    )
-                    return turn.text
-
-                return _summarize_vertex
-            sum_client = self._openrouter if sum_provider == "openrouter" else self._client
-            if sum_provider == "github_copilot":
-                sum_client = self._github_copilot
-            if sum_client is None:
+            sum_cfg = {"deployment": deployment, **(_summarizer_tier() or tier_cfg)}
+            sum_driver = self._drivers.get(resolve_model_provider(sum_cfg))
+            if sum_driver is None or not sum_driver.ready:
                 return None
-
-            def _summarize(transcript: str, msg_count: int) -> str:
-                if sum_provider == "github_copilot" and str(effective.get("protocol") or "").strip().lower() == "responses":
-                    r = sum_client.responses.create(
-                        model=sum_dep,
-                        instructions="Summarize earlier messages, preserving goals, decisions, tool outcomes, and open tasks.",
-                        input=f"Summarize these {msg_count} earlier messages:\n\n{transcript}",
-                        store=False,
-                        include=["reasoning.encrypted_content"],
-                    )
-                    return r.output_text
-                r = sum_client.chat.completions.create(
-                    model=sum_dep,
-                    messages=[
-                        {
-                            "role": "system",
-                            "content": "You are a precise conversation compactor. Summarize earlier messages concisely, preserving goals, decisions, verified hashes/IDs, tool outcomes, and open tasks.",
-                        },
-                        {"role": "user", "content": f"Summarize these {msg_count} earlier messages:\n\n{transcript}"},
-                    ],
-                )
-                return r.choices[0].message.content or ""
-
-            return _summarize
+            return lambda transcript, msg_count: _call_model(
+                sum_driver, sum_cfg["deployment"], lambda: sum_driver.summarize(sum_cfg, transcript, msg_count))
 
         def _apply_compaction(msgs_in: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if not compaction_policy or compaction_policy.get("strategy") == "none":
@@ -1640,8 +1345,8 @@ class LangGraphAgentRunner:
                     nonlocal loaded_prior
                     if loaded_prior is not None:
                         loaded_prior = _apply_compaction(list(loaded_prior))
-                    if provider_kind == "deepagents":
-                        return run_deep_model()
+                    if isinstance(driver, AgentHarness):
+                        return run_harness(driver)
                     if loaded_prior is not None:
                         run_msgs = _apply_compaction(list(loaded_prior) + [{"role": "user", "content": user_content}])
                     else:
@@ -1659,50 +1364,35 @@ class LangGraphAgentRunner:
                     new_msgs = final["messages"][init_len:] if thread_key is not None else []
                     return final, next((m["content"] for m in reversed(new_msgs) if m.get("role") == "assistant" and m.get("content")), "")
 
-                def run_deep_model() -> tuple[dict[str, Any], str]:
-                    from .deepagents_driver import run_deep_agent
-
-                    def _on_deep_tool_error(name: str, exc: Exception) -> None:
+                def run_harness(harness: AgentHarness) -> tuple[dict[str, Any], str]:
+                    def on_tool_error(name: str, exc: Exception) -> None:
                         _log.warning("Agent %s tool call %s failed: %s", agent_name, name, exc)
                         self._record_flight(corr_id, f"Agent:{agent_name}", "AGENT_TOOL_ERROR", f"{name}: {exc}")
 
-                    from autoorg_core.bindings import resolve_model_tier
-                    sum_tier_name = (compaction_policy or {}).get("summarizer_tier")
-                    sum_tier_cfg = resolve_model_tier(self._model_tiers, sum_tier_name) if sum_tier_name else None
-                    esc, esc_reason, _turns, last_asst = run_deep_agent(
+                    result = harness.run_agent(AgentHarnessRequest(
                         agent_name=agent_name,
-                        tier_cfg=tier_cfg,
-                        foundry_endpoint=self._foundry_endpoint,
-                        foundry_api_key=self._foundry_api_key,
-                        bedrock_settings=self._bedrock_settings,
-                        openrouter_settings=self._openrouter_settings,
-                        vertex_settings=self._vertex_settings,
-                        github_copilot_settings=self._github_copilot_settings,
+                        tier=tier_cfg,
+                        drivers=self._drivers,
                         instructions=instructions,
-                        prior_history=list(loaded_prior or []),
-                        user_prompt=user_content,
-                        tool_schemas=tool_schemas,
+                        history=list(loaded_prior or []),
+                        user_content=user_content,
+                        tools=tool_schemas,
                         tool_handlers=tool_handlers,
-                        on_tool_error=_on_deep_tool_error,
-                        on_usage=_record_tokens,
-                        on_tool_call=tool_calls.append,
                         max_turns=max_turns,
                         max_tokens=max_tokens,
-                        compaction_policy=compaction_policy,
-                        summarizer_tier_cfg=sum_tier_cfg,
+                        compaction=compaction_policy,
+                        summarizer_tier=_summarizer_tier(),
                         sandbox=bound_sandbox,
-                    )
-                    if not esc and not emitted_out and agent_ir["emits"]:
-                        esc = True
-                        esc_reason = "AgentDidNotEmit"
-                    if esc:
-                        self._record_flight(
-                            corr_id,
-                            f"Harness:{agent_name}",
-                            "MAX_TURNS_ESCALATE",
-                            f"{esc_reason or 'DeepAgent escalated'} -> {agent_ir['escalatesToRole']}",
-                        )
-                    return {"escalated": esc, "escalation_reason": esc_reason}, last_asst
+                        on_tool_call=tool_calls.append,
+                        on_tool_error=on_tool_error,
+                        on_usage=_record_tokens,
+                    ))
+                    reason = result.escalation_reason
+                    if reason is None and not emitted_out and agent_ir["emits"]:
+                        reason = "AgentDidNotEmit"
+                    if reason is not None:
+                        self._record_flight(corr_id, f"Harness:{agent_name}", "MAX_TURNS_ESCALATE", f"{reason} -> {agent_ir['escalatesToRole']}")
+                    return {"escalated": reason is not None, "escalation_reason": reason or ""}, result.text
 
                 try:
                     final, last_text = run_model()

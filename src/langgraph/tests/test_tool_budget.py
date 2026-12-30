@@ -246,7 +246,7 @@ def test_agent_tool_budget_is_checked_before_dispatch(tmp_path, bundles):
     calls = []
     with engine_for(tmp_path, bundles, lambda op, ctx, args: calls.append(args["index"]) or "ok",
                     action="escalate(Ops)") as engine:
-        engine.agent_runner._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        engine.model_drivers["foundry"].turn_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
         engine.agent_runner._model_tiers = {"tier": {"deployment": "fake"}}
         engine.agent_runner.run_agent("run", "Client", agent, "Read", {"id": "A"})
         assert calls == [1]

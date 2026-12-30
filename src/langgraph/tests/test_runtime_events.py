@@ -127,7 +127,7 @@ def engine_for(tmp_path, bundle, *script):
     engine = AutoOrgLangGraphEngine(bundle, config, externs={"clamp": lambda args: args["amount"]},
                                     tools={"Audit": lambda op, ctx, args: "noted", "Lookup": lambda op, ctx, args: "found"})
     engine.judge_driver = SimpleNamespace(evaluate=lambda judge, evidence: ({"status": "Ok", "risky": 0.0}, "safe", 7, 40, 2))
-    engine.agent_runner._client = Model(*script)
+    engine.model_drivers["foundry"].turn_client = Model(*script)
     return engine
 
 
@@ -205,7 +205,7 @@ def test_failure_after_an_emit_delivers_the_message_without_escalating(tmp_path,
 
 def test_redelivery_after_a_failed_turn_replays_its_messages_instead_of_running_again(tmp_path, bundle):
     with engine_for(tmp_path, bundle, reply(("Lookup_find", {"id": "A"}), ANSWER), unreachable()) as engine:
-        delivered, model = [], engine.agent_runner._client
+        delivered, model = [], engine.model_drivers["foundry"].turn_client
 
         def deliver(output):
             if model.calls and not delivered:

@@ -21,6 +21,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Iterable
 from typing import Any, Callable, TypedDict
 from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphBubbleUp
@@ -62,43 +63,9 @@ from autoorg_core.tool_drivers import build_declarative_tools
 from ._provider_utils import JudgeResult
 from .outbox_leases import OutboxDeliveryLeases, _Lease
 from .checkpointer import create_checkpointer
-from .bedrock_drivers import (
-    BedrockConverseClient,
-    BedrockJudgeDriver,
-    RoutingJudgeDriver,
-    bindings_need_converse_client,
-    bindings_use_bedrock,
-    create_bedrock_runtime_client,
-    require_bedrock_region,
-    resolve_bedrock_settings,
-    validate_bedrock_bindings,
-)
 from .agent_runner import LangGraphAgentRunner
+from .model_drivers import ModelDriver, ModelDrivers, RoutingJudgeDriver
 from .model_failures import record_error_escalation
-from .foundry_drivers import (
-    FoundryJudgeDriver,
-    create_foundry_openai_client,
-    resolve_foundry_connection,
-)
-from .openrouter_drivers import (
-    OpenRouterJudgeDriver,
-    bindings_need_openrouter_client,
-    bindings_use_openrouter,
-    create_openrouter_openai_client,
-    require_openrouter_api_key,
-    resolve_openrouter_settings,
-    validate_openrouter_bindings,
-)
-from .vertex_drivers import (
-    VertexGenerateClient,
-    VertexJudgeDriver,
-    bindings_need_vertex_client,
-    bindings_use_vertex,
-    create_vertex_client,
-    require_vertex_project,
-    resolve_vertex_settings,
-    validate_vertex_bindings,
-)
 
 
 _CORRELATION_METADATA_KEY = "autoorg_correlation_id"
@@ -112,15 +79,6 @@ class RoleTaskNotFoundError(LookupError):
 
 def _elapsed_ms(started: float) -> int:
     return int((time.monotonic() - started) * 1000)
-
-
-def _has_embedding_memory(bindings: dict[str, Any] | None) -> bool:
-    """True when a memory store embeds text with a model deployment."""
-    memories = (bindings or {}).get("memories") or {}
-    return any(
-        isinstance(m, dict) and str(m.get("backend") or "").strip().lower() == "foundry_embeddings" and m.get("deployment")
-        for m in memories.values()
-    )
 
 
 @dataclass(frozen=True)
@@ -189,6 +147,7 @@ class AutoOrgLangGraphEngine:
         proof_trusted_keys: list[Any] | None = None,
         proof_min_verifier_version: str | None = None,
         file_store: FileStore | None = None,
+        model_drivers: Iterable[ModelDriver] | None = None,
     ):
         verify_bundle_integrity(bundle, proof_policy, proof_trusted_keys, min_verifier_version=proof_min_verifier_version)
         self._proof_policy = proof_policy
@@ -202,85 +161,16 @@ class AutoOrgLangGraphEngine:
         base_dir = bpath.parent
         self.base_dir = base_dir
 
-        endpoint, foundry_api_key = resolve_foundry_connection(self.bindings)
-        self.openai_client = create_foundry_openai_client(endpoint, foundry_api_key) if endpoint else None
-        self.bedrock_settings = resolve_bedrock_settings(self.bindings)
-        self.bedrock_client: BedrockConverseClient | None = None
-        if bindings_use_bedrock(self.bindings):
-            validate_bedrock_bindings(self.bindings)
-            require_bedrock_region(self.bedrock_settings)
-        if bindings_need_converse_client(self.bindings):
-            self.bedrock_client = BedrockConverseClient(
-                create_bedrock_runtime_client(self.bedrock_settings),
-                region=self.bedrock_settings.region,
-            )
-
-        from .github_copilot_drivers import (
-            create_github_copilot_openai_client,
-            resolve_github_copilot_settings,
-            validate_github_copilot_bindings,
+        self.model_drivers = (
+            ModelDrivers(model_drivers) if model_drivers is not None else ModelDrivers.from_bindings(self.bindings)
         )
-        self.github_copilot_settings = resolve_github_copilot_settings(self.bindings)
-        self.github_copilot_client = (
-            create_github_copilot_openai_client(self.github_copilot_settings)
-            if validate_github_copilot_bindings(self.bindings) else None
-        )
-
-        self.openrouter_settings = resolve_openrouter_settings(self.bindings)
-        self.openrouter_client: Any = None
-        if bindings_use_openrouter(self.bindings):
-            validate_openrouter_bindings(self.bindings)
-            require_openrouter_api_key(self.openrouter_settings)
-        if bindings_need_openrouter_client(self.bindings):
-            self.openrouter_client = create_openrouter_openai_client(self.openrouter_settings)
-
-        self.vertex_settings = resolve_vertex_settings(self.bindings)
-        self.vertex_client: VertexGenerateClient | None = None
-        if bindings_use_vertex(self.bindings):
-            validate_vertex_bindings(self.bindings)
-            require_vertex_project(self.vertex_settings)
-        # Memory embeddings fall back to Vertex AI when no Foundry endpoint or OpenRouter client is
-        # configured, including when Vertex AI is only used as a Deep Agents backend.
-        needs_vertex_client = bindings_need_vertex_client(self.bindings)
-        has_foundry_endpoint = bool((self.bindings.get("foundry") or {}).get("endpoint"))
-        if (
-            not needs_vertex_client
-            and bindings_use_vertex(self.bindings)
-            and not has_foundry_endpoint
-            and self.openrouter_client is None
-            and _has_embedding_memory(self.bindings)
-        ):
-            needs_vertex_client = True
-        if needs_vertex_client:
-            self.vertex_client = VertexGenerateClient(
-                create_vertex_client(self.vertex_settings),
-                project=self.vertex_settings.project,
-                location=self.vertex_settings.location,
-            )
-
-        has_explicit_foundry = bool((self.bindings.get("foundry") or {}).get("endpoint"))
-
-        def embed_factory(deployment: str):
-            def _embed(text: str) -> list[float] | None:
-                if has_explicit_foundry and self.openai_client is not None:
-                    embed_client = self.openai_client
-                elif self.openrouter_client is not None:
-                    embed_client = self.openrouter_client
-                elif self.vertex_client is not None:
-                    return self.vertex_client.embed(model=deployment, text=text)
-                else:
-                    embed_client = self.openai_client
-                if embed_client is None:
-                    raise ValueError("An embedding deployment is configured but no Foundry, OpenRouter, or Vertex AI client is available")
-                r = embed_client.embeddings.create(model=deployment, input=text)
-                return list(r.data[0].embedding)
-            return _embed
+        self.model_drivers.validate(self.bindings, self.ir)
 
         self.memory = ScopedMemoryBroker(
             bundle,
             memory_bindings=self.bindings.get("memories", {}),
             base_dir=base_dir,
-            embed_factory=embed_factory,
+            embed_factory=self.model_drivers.embed_factory,
         )
 
         th_cfg = self.bindings.get("threads") or {}
@@ -395,16 +285,7 @@ class AutoOrgLangGraphEngine:
 
         model_tiers = self.bindings.get("models", {}).get("tiers", {})
         decision_tiers = self.bindings.get("judges", {}).get("decision_tiers", {})
-        foundry_judge = (
-            FoundryJudgeDriver(self.openai_client, decision_tiers, foundry_endpoint=endpoint, api_key=foundry_api_key)
-            if self.openai_client is not None else None
-        )
-        bedrock_judge = BedrockJudgeDriver(self.bedrock_client, decision_tiers) if self.bedrock_client is not None else None
-        openrouter_judge = OpenRouterJudgeDriver(self.openrouter_client, decision_tiers) if self.openrouter_client is not None else None
-        vertex_judge = VertexJudgeDriver(self.vertex_client, decision_tiers) if self.vertex_client is not None else None
-        self.judge_driver = RoutingJudgeDriver(
-            decision_tiers, foundry_judge, bedrock_judge, openrouter_judge, providers={"vertex": vertex_judge}
-        )
+        self.judge_driver = RoutingJudgeDriver(decision_tiers, self.model_drivers)
         self.files: FileStore = file_store or create_file_store(self.bindings.get("files"), base_dir)
         self.file_scope: str = str(self.bundle.get("orgName") or self.ir.get("name") or "default")
 
@@ -449,7 +330,7 @@ class AutoOrgLangGraphEngine:
                     attach(self.sandboxes, self.bindings)
         self.agent_runner = LangGraphAgentRunner(
             bundle=bundle,
-            client=self.openai_client,
+            drivers=self.model_drivers,
             model_tiers=model_tiers,
             memory=self.memory,
             threads=self.threads,
@@ -458,20 +339,10 @@ class AutoOrgLangGraphEngine:
             record_flight=self._record_flight,
             skill_overrides=self.bindings.get("skills") or {},
             base_dir=base_dir,
-            foundry_endpoint=endpoint,
-            foundry_api_key=foundry_api_key,
             bindings=self.bindings,
             custom_compactor=compactor,
             budgets=self.budgets,
             on_tool_budget_exceeded=self._report_tool_budget_exceeded,
-            bedrock=self.bedrock_client,
-            bedrock_settings=self.bedrock_settings,
-            openrouter=self.openrouter_client,
-            openrouter_settings=self.openrouter_settings,
-            vertex=self.vertex_client,
-            vertex_settings=self.vertex_settings,
-            github_copilot=self.github_copilot_client,
-            github_copilot_settings=self.github_copilot_settings,
             pin_agent_correlation_keys=pin_agent_correlation_keys,
             file_store=self.files,
             file_scope=self.file_scope,
@@ -526,8 +397,7 @@ class AutoOrgLangGraphEngine:
                 pass
         self.telemetry.flush_and_close()
         self._close_checkpointer()
-        if self.github_copilot_client is not None:
-            self.github_copilot_client.close()
+        self.model_drivers.close()
 
     def __enter__(self) -> AutoOrgLangGraphEngine:
         return self

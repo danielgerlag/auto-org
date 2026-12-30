@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 import os
 from typing import Any
 from urllib.parse import urlparse
@@ -9,6 +10,9 @@ from urllib.parse import urlparse
 from openai import OpenAI
 
 from autoorg_core.bindings import OrgBindingsValidationError, resolve_model_provider
+from ._provider_utils import tier_maps
+from .model_drivers import register_model_driver
+from .openai_driver import OpenAIModelDriver
 
 
 def _clean(value: Any) -> str:
@@ -38,6 +42,10 @@ def resolve_github_copilot_settings(bindings: dict[str, Any]) -> GitHubCopilotSe
         endpoint=(_clean(section.get("endpoint")) or "https://api.githubcopilot.com").rstrip("/"),
         integration_id=_clean(section.get("integration_id")) or "copilot-developer-cli",
     )
+
+
+def bindings_use_github_copilot(bindings: dict[str, Any]) -> bool:
+    return any(resolve_model_provider(cfg) == "github_copilot" for cfg in tier_maps(bindings)[0].values())
 
 
 def validate_github_copilot_bindings(bindings: dict[str, Any]) -> bool:
@@ -94,3 +102,38 @@ def build_chat_github_copilot(tier_cfg: dict[str, Any], settings: GitHubCopilotS
     if kwargs["use_responses_api"]:
         kwargs.update(store=False, include=["reasoning.encrypted_content"])
     return ChatOpenAI(**kwargs)
+
+
+class GitHubCopilotModelDriver(OpenAIModelDriver):
+    """Agent turns only. A decision tier on this provider fails validation."""
+
+    name = "github_copilot"
+    missing_client = "Provider 'github_copilot' has no client. Set [github_copilot].api_key or GITHUB_COPILOT_TOKEN."
+    replays_reasoning = True
+
+    def __init__(self, bindings: dict[str, Any]):
+        self._bindings = bindings
+        self.settings = resolve_github_copilot_settings(bindings)
+
+    @cached_property
+    def client(self) -> OpenAI | None:
+        return create_github_copilot_openai_client(self.settings) if bindings_use_github_copilot(self._bindings) else None
+
+    def validate(self, bindings: dict[str, Any]) -> None:
+        validate_github_copilot_bindings(bindings)
+        _ = self.turn_client
+
+    def chat_options(self, tier: dict[str, Any]) -> dict[str, Any]:
+        return {"reasoning_effort": tier["reasoning_effort"]} if tier.get("reasoning_effort") else {}
+
+    def responses_options(self, tier: dict[str, Any]) -> dict[str, Any]:
+        options: dict[str, Any] = {"store": False, "include": ["reasoning.encrypted_content"]}
+        if tier.get("reasoning_effort"):
+            options["reasoning"] = {"effort": tier["reasoning_effort"]}
+        return options
+
+    def langchain_model(self, tier: dict[str, Any]) -> Any:
+        return build_chat_github_copilot(tier, self.settings)
+
+
+register_model_driver(GitHubCopilotModelDriver.name, GitHubCopilotModelDriver)

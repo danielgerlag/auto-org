@@ -253,8 +253,7 @@ def test_langgraph_engine_multimodal_pinning_tool_and_create_file_e2e(tmp_path: 
         proof_policy=ProofPolicy.UNSAFE_UNVERIFIED,
         file_store=store,
     )
-    eng.openai_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
-    eng.agent_runner._client = eng.openai_client
+    eng.model_drivers["foundry"].turn_client = SimpleNamespace(chat=SimpleNamespace(completions=_FakeCompletions()))
 
     eng.submit_external(
         "corr-py-99",
