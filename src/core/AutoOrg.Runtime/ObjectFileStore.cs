@@ -49,6 +49,7 @@ public abstract class ObjectFileStore : IFileStore
     /// <summary>
     /// Opens an object for reading. The returned stream is bounded by the caller, so <paramref name="maxBytes"/> matters only
     /// to SDKs that download into a buffer: they must stop with <see cref="ReadLimitExceeded"/> once they pass it.
+    /// Reading a stream that fetches lazily may also fail as not found, if the object is deleted after it was opened.
     /// </summary>
     protected abstract Task<Stream> OpenObjectAsync(string key, long maxBytes, CancellationToken ct);
 
@@ -112,7 +113,14 @@ public abstract class ObjectFileStore : IFileStore
             if (content is MemoryStream buffered)
                 return (descriptor, buffered.ToArray());
             using var ms = new MemoryStream();
-            await content.CopyToAsync(ms, ct).ConfigureAwait(false);
+            try
+            {
+                await content.CopyToAsync(ms, ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (IsNotFound(ex))
+            {
+                return null;
+            }
             return (descriptor, ms.ToArray());
         }
     }
@@ -162,7 +170,7 @@ public abstract class ObjectFileStore : IFileStore
                 if (!TryReadMetadata(doc.RootElement, out descriptor, out storedAt))
                     return null;
             }
-            catch (JsonException)
+            catch (Exception ex) when (ex is JsonException || IsNotFound(ex))
             {
                 return null;
             }

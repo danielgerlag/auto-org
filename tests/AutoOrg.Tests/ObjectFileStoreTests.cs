@@ -96,6 +96,17 @@ public class ObjectFileStoreTests
         Assert.Null(await store.ReadBytesAsync("scope", "file_big", maxReadBytes: 9));
     }
 
+    [Theory]
+    [InlineData(".json")]
+    [InlineData(".bin")]
+    public async Task ObjectDeletedAfterItWasOpened_ReadsAsMissing(string suffix)
+    {
+        var store = new InMemoryObjects(seekable: false);
+        var desc = await store.PutBytesAsync("scope", "hello"u8.ToArray(), "text/plain");
+        store.DeletedWhileReading = suffix;
+        Assert.Null(await store.ReadBytesAsync("scope", desc.Id));
+    }
+
     private sealed class InMemoryObjects(
         long maxBytes = 1024,
         TimeSpan? ttl = null,
@@ -105,6 +116,7 @@ public class ObjectFileStoreTests
     {
         public Dictionary<string, byte[]> Objects { get; } = [];
         public TrackedStream? LastOpened { get; private set; }
+        public string? DeletedWhileReading { get; set; }
 
         public void PutMetadata(string scope, string fileId, long sizeBytes, long storedAt = 1700000000)
             => Objects[ObjectKeys(scope, fileId).MetaKey] = Encoding.UTF8.GetBytes(
@@ -117,7 +129,8 @@ public class ObjectFileStoreTests
         }
 
         protected override Task<Stream> OpenObjectAsync(string key, long maxBytes, CancellationToken ct)
-            => Task.FromResult<Stream>(LastOpened = new TrackedStream(Objects[key], seekable));
+            => Task.FromResult<Stream>(LastOpened = new TrackedStream(
+                Objects[key], seekable, deleted: DeletedWhileReading is { } suffix && key.EndsWith(suffix, StringComparison.Ordinal)));
 
         protected override Task<bool> ObjectExistsAsync(string key, CancellationToken ct) => Task.FromResult(Objects.ContainsKey(key));
 
@@ -127,10 +140,13 @@ public class ObjectFileStoreTests
         protected override bool IsNotFound(Exception exception) => exception is KeyNotFoundException;
     }
 
-    private sealed class TrackedStream(byte[] bytes, bool seekable) : MemoryStream(bytes, writable: false)
+    private sealed class TrackedStream(byte[] bytes, bool seekable, bool deleted) : MemoryStream(bytes, writable: false)
     {
         public bool Disposed { get; private set; }
         public override bool CanSeek => seekable;
+
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+            => deleted ? throw new KeyNotFoundException() : base.ReadAsync(buffer, cancellationToken);
 
         protected override void Dispose(bool disposing)
         {
