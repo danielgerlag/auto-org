@@ -242,8 +242,7 @@ public sealed class ToolBudgetTests
     {
         var tool = new Recorder();
         await using var engine = Engine(tool);
-        var host = new DeclarativeOrleansEffectHost(engine.ActiveBundle, grains: null!, [tool], externs: null,
-            memory: engine.Memory, agentEngine: engine);
+        var host = new DeclarativeOrleansEffectHost(engine, grains: null!);
         var item = new PendingOutboxItemDto
         {
             Kind = "irreversible_tool", TargetOrTool = "Job", OpOrMsgType = "run",

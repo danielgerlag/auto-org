@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
@@ -1095,8 +1096,8 @@ public static class ApplianceHostBuilder
                 sp.GetService<ILogger<OrleansIngressExecutor>>()));
         }
         builder.Services.AddSingleton<IOrleansEffectHost>(sp =>
-            new DeclarativeOrleansEffectHost(bundle, sp.GetRequiredService<IGrainFactory>(), tools, externs, memory, egressUrl, egressSecret, egressHttp,
-                sp.GetRequiredService<OrleansRoleTaskGateway>(), engine,
+            new DeclarativeOrleansEffectHost(engine, sp.GetRequiredService<IGrainFactory>(), egressUrl, egressSecret, egressHttp,
+                sp.GetRequiredService<OrleansRoleTaskGateway>(),
                 outputLog: inboxBinding is null ? null
                     : (ev, outCt) => sp.GetRequiredService<OrleansInboxStore>().AppendOutputAsync(bundle.Spec.Name, InboxOutput.From(ev), outCt)));
 
@@ -1642,85 +1643,67 @@ internal sealed class EngineActiveSpecSource(OrgSpec initial) : IOrgSpecSource
     }
 }
 
+/// <summary>
+/// Routes grain effects. <paramref name="engine"/> runs and records them, so an effect looks the same on every host.
+/// </summary>
 internal sealed class DeclarativeOrleansEffectHost(
-    OrgBundle bundle,
+    OrgFabricEngine engine,
     IGrainFactory grains,
-    IReadOnlyList<IOrgToolAdapter> tools,
-    IOrgExternDispatcher? externs,
-    ScopedMemoryBroker memory,
     string? egressUrl = null,
     string? egressSecret = null,
     HttpClient? egressHttp = null,
     OrleansRoleTaskGateway? roleTasks = null,
-    OrgFabricEngine? agentEngine = null,
     Func<ExternalOutputEvent, CancellationToken, Task>? outputLog = null) : IOrleansEffectHost
 {
-    private readonly Dictionary<string, IOrgToolAdapter> _tools = tools.ToDictionary(t => t.ToolName, StringComparer.Ordinal);
-    private readonly Dictionary<string, ActorDecl> _actors = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
-    private readonly Dictionary<string, AgentDecl> _agents = bundle.Spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
+    private readonly OrgBundle _bundle = engine.ActiveBundle;
+    private readonly Dictionary<string, ActorDecl> _actors = engine.ActiveBundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+    private readonly Dictionary<string, AgentDecl> _agents = engine.ActiveBundle.Spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
 
-    private async Task<object?> InvokeToolAsync(IOrgToolAdapter tool, string op, OrgCallContext ctx,
-        IReadOnlyDictionary<string, object?> args, CancellationToken ct)
-    {
-        if (agentEngine is not null)
-            return (await agentEngine.InvokeBudgetedToolAsync(tool, op, ctx, args, ct).ConfigureAwait(false)).Result;
-        if (bundle.Spec.Budgets.Count > 0)
-            throw new OrgConfigurationException("The Orleans effect host needs a budget tracker for priced tools.");
-        return await tool.InvokeAsync(op, ctx, args, ct).ConfigureAwait(false);
-    }
+    private string? CallerKey(string actorName, string entityKey)
+        => _actors.TryGetValue(actorName, out var actor) && actor.KeyBy is not null ? entityKey : null;
 
-    public async Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, PreCommitEffect effect, CancellationToken ct = default)
+    public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default)
+        => engine.ExecutePreCommitEffectAsync(correlationId, actorName, CallerKey(actorName, entityKey), effect, ct);
+
+    public async Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default)
     {
-        switch (effect)
+        var started = Stopwatch.GetTimestamp();
+        try
         {
-            case InvokePreCommitToolEffect te:
-                if (!_tools.TryGetValue(te.ToolName, out var tool))
-                    throw new OrgConfigurationException($"No declarative tool binding configured for '{te.ToolName}'.");
-                return await InvokeToolAsync(tool, te.OpName, new OrgCallContext(correlationId, actorName), te.NamedArgs, ct).ConfigureAwait(false);
-
-            case InvokeExternFnEffect ee:
-                if (externs is null)
-                    throw new OrgConfigurationException($"No [externs.{ee.ExternDecl.Name}] binding configured.");
-                return await externs.InvokeAsync(ee.ExternDecl.Name, new OrgCallContext(correlationId, actorName), ee.NamedArgs, ct).ConfigureAwait(false);
-
-            case EvalJudgeEffect je:
-                if (agentEngine is null)
-                    throw new OrgConfigurationException($"No judge engine is configured for judge '{je.JudgeName}' in Orleans appliance host.");
-                return await agentEngine.EvaluateJudgeAsync(correlationId, actorName, je, ct).ConfigureAwait(false);
-
-            default:
-                throw new NotSupportedException($"Pre-commit effect '{effect.GetType().Name}' is not configured in no-code Orleans appliance host.");
+            await DispatchAsync(correlationId, actorName, entityKey, item, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            OrgTelemetry.DeliveryEffectLatency.Record(Stopwatch.GetElapsedTime(started).TotalSeconds,
+                new KeyValuePair<string, object?>("org.name", _bundle.Spec.Name),
+                new KeyValuePair<string, object?>("effect.kind", item.Kind == "emit" ? "emit_message" : item.Kind));
         }
     }
 
-    public async Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default)
+    private async Task DispatchAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct)
     {
         switch (item.Kind)
         {
             case "irreversible_tool":
-                if (!_tools.TryGetValue(item.TargetOrTool, out var tool))
-                    throw new OrgConfigurationException($"No declarative tool binding configured for '{item.TargetOrTool}'.");
-                var args = OrgValueTypes.CoerceToolArgs(bundle.Spec, item.TargetOrTool, item.OpOrMsgType,
-                    item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal));
-                await InvokeToolAsync(tool, item.OpOrMsgType,
-                    new OrgCallContext(correlationId, actorName, item.IdempotencyKey), args, ct).ConfigureAwait(false);
+                var args = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
+                await engine.InvokeIrreversibleToolAsync(correlationId, actorName, CallerKey(actorName, entityKey),
+                    new InvokeIrreversibleToolOutbox(item.IdempotencyKey, item.TargetOrTool, item.OpOrMsgType, args), _bundle.LawSha256, ct).ConfigureAwait(false);
                 break;
 
             case "escalate":
-                if (agentEngine is null)
-                    throw new OrgConfigurationException($"No engine configured to record escalation to '{item.TargetOrTool}'.");
-                agentEngine.RecordActorEscalation(correlationId, actorName, entityKey, item.TargetOrTool, item.OpOrMsgType);
+                engine.RecordActorEscalation(correlationId, actorName, entityKey, item.TargetOrTool, item.OpOrMsgType);
                 break;
 
             case "append_memory":
-                memory.AppendDirect(actorName, _actors[actorName].MemoryGroups, item.TargetOrTool, item.OpOrMsgType);
+                engine.AppendActorMemory(correlationId, actorName, _actors[actorName].MemoryGroups, new AppendMemoryOutbox(item.TargetOrTool, item.OpOrMsgType));
                 break;
 
             case "curate_memory":
-                memory.CurateDirect(actorName, _actors[actorName].MemoryGroups, item.TargetOrTool, item.OpOrMsgType);
+                engine.CurateActorMemory(correlationId, actorName, _actors[actorName].MemoryGroups, new CurateMemoryOutbox(item.TargetOrTool, item.OpOrMsgType));
                 break;
 
             case "emit":
+                engine.SignalActorEmit(correlationId, actorName, item.TargetOrTool, item.OpOrMsgType);
                 if (_actors.TryGetValue(item.TargetOrTool, out var targetActor))
                 {
                     var targetKey = targetActor.KeyBy is not null && item.ArgsJson.TryGetValue(targetActor.KeyBy.Name, out var kj)
@@ -1739,17 +1722,17 @@ internal sealed class DeclarativeOrleansEffectHost(
                     await OrleansOrgRouter.DeliverAsync(grains, targetActor, targetKey, nextDto).ConfigureAwait(false);
                     return;
                 }
-                if (_agents.ContainsKey(item.TargetOrTool) && agentEngine is not null)
+                if (_agents.ContainsKey(item.TargetOrTool))
                 {
                     var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
                     var envId = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey;
-                    await agentEngine.DispatchInternalOutboxEmitAsync(
+                    await engine.DispatchInternalOutboxEmitAsync(
                         correlationId, actorName, item.TargetOrTool, item.OpOrMsgType, payloadMap, envId, item.InboxRootEnvelopeId, ct).ConfigureAwait(false);
                     return;
                 }
                 if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal))
                 {
-                    var payloadMap = OrleansWire.DecodePayload(bundle.Spec, item.OpOrMsgType, item.ArgsJson);
+                    var payloadMap = OrleansWire.DecodePayload(_bundle.Spec, item.OpOrMsgType, item.ArgsJson);
                     var ev = new ExternalOutputEvent(
                         DateTimeOffset.UtcNow,
                         string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,
@@ -1763,14 +1746,10 @@ internal sealed class DeclarativeOrleansEffectHost(
                         await outputLog(ev, ct).ConfigureAwait(false);
                     if (!string.IsNullOrWhiteSpace(egressUrl) && egressHttp is not null)
                         await WebhookEgressDispatcher.PostAsync(egressHttp, egressUrl, egressSecret, ev, maxRetries: 3, ct).ConfigureAwait(false);
+                    engine.RecordExternalOutput(ev);
                     return;
                 }
-                OrgTelemetry.DeliveryDroppedUnknownTarget.Add(1,
-                    new KeyValuePair<string, object?>("org.name", bundle.Spec.Name),
-                    new KeyValuePair<string, object?>("org.sender", actorName),
-                    new KeyValuePair<string, object?>("org.target", item.TargetOrTool),
-                    new KeyValuePair<string, object?>("org.msg_type", item.OpOrMsgType));
-                agentEngine?.RecordEmitTargetRemoved(correlationId, actorName, item.TargetOrTool, item.OpOrMsgType, recordMetric: false);
+                engine.RecordEmitTargetRemoved(correlationId, actorName, item.TargetOrTool, item.OpOrMsgType);
                 throw new UnknownEmitTargetException(item.TargetOrTool, actorName, item.OpOrMsgType, correlationId);
 
             case "assign_role_task":
@@ -1779,9 +1758,9 @@ internal sealed class DeclarativeOrleansEffectHost(
                 var pipeIdx = item.OpOrMsgType.IndexOf('|');
                 var taskName = pipeIdx >= 0 ? item.OpOrMsgType[..pipeIdx] : item.OpOrMsgType;
                 var boundHash = pipeIdx >= 0 ? item.OpOrMsgType[(pipeIdx + 1)..] : "";
-                var rtDecl = bundle.Spec.RoleTaskDecls.FirstOrDefault(t => t.Name == taskName);
-                var rtSchema = rtDecl is null ? null : RoleTaskCodec.BuildSchema(bundle.Spec, rtDecl);
-                await roleTasks.ParkAsync(new RoleTaskRequest(
+                var rtDecl = _bundle.Spec.RoleTaskDecls.FirstOrDefault(t => t.Name == taskName);
+                var rtSchema = rtDecl is null ? null : RoleTaskCodec.BuildSchema(_bundle.Spec, rtDecl);
+                var request = new RoleTaskRequest(
                     correlationId,
                     actorName,
                     item.TargetOrTool,
@@ -1792,7 +1771,14 @@ internal sealed class DeclarativeOrleansEffectHost(
                     entityKey,
                     _actors.TryGetValue(actorName, out var gated) ? gated.KeyBy?.Name : null,
                     string.IsNullOrWhiteSpace(item.IdempotencyKey) ? null : item.IdempotencyKey,
-                    RootEnvelopeId: item.InboxRootEnvelopeId), ct).ConfigureAwait(false);
+                    ActorStateSnapshot: item.ActorStateJson?.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal),
+                    RootEnvelopeId: item.InboxRootEnvelopeId);
+                using (var taskActivity = engine.BeginRoleTask(request))
+                {
+                    await roleTasks.ParkAsync(request, ct).ConfigureAwait(false);
+                    taskActivity?.SetTag("org.parked", true);
+                    engine.RecordRoleTaskParked(request);
+                }
                 break;
 
             default:

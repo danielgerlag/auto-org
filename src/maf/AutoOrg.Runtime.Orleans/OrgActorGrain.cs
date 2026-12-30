@@ -36,6 +36,8 @@ public sealed class PendingOutboxItemDto
     [Id(9)] public string? TurnEnvelopeId { get; set; }
     [Id(10)] public Guid ItemId { get; set; }
     [Id(11)] public OrleansEnvelopeDto? ReplayEnvelope { get; set; }
+    /// <summary>For `assign_role_task`, the actor state its turn committed, shown to the person who decides.</summary>
+    [Id(12)] public Dictionary<string, string>? ActorStateJson { get; set; }
 }
 
 [GenerateSerializer]
@@ -157,7 +159,7 @@ public static class OrleansOrgRouter
 
 public interface IOrleansEffectHost
 {
-    Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, PreCommitEffect effect, CancellationToken ct = default);
+    Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default);
     Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default);
     Task RecordSlaEscalationAsync(string correlationId, string actorName, string entityKey, string roleName, string outcome, CancellationToken ct = default);
     Task OnTurnExecutedAsync(string correlationId, string actorName, string entityKey, string msgType, string outcome, CancellationToken ct = default)
@@ -299,7 +301,8 @@ public abstract class OrgActorGrainBase(
         LastError = item.LastError,
         TurnEnvelopeId = item.TurnEnvelopeId,
         ItemId = item.ItemId,
-        ReplayEnvelope = item.ReplayEnvelope
+        ReplayEnvelope = item.ReplayEnvelope,
+        ActorStateJson = item.ActorStateJson
     };
 
     public async Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
@@ -368,7 +371,7 @@ public abstract class OrgActorGrainBase(
                         _stateLock.Release();
                         lockHeld = false;
                     }
-                    var val = await effectHost.ExecutePreCommitAsync(dto.CorrelationId, actorName, need.Effect);
+                    var val = await effectHost.ExecutePreCommitAsync(dto.CorrelationId, actorName, entityKey, need.Effect);
                     if (reentrant)
                     {
                         await _stateLock.WaitAsync();
@@ -404,7 +407,7 @@ public abstract class OrgActorGrainBase(
                             var newOutboxItems = committed.Outbox
                                 .Select((effect, ordinal) => (effect, ordinal))
                                 .Where(x => x.effect is not (ScheduleTimerOutbox or CancelTimerOutbox))
-                                .Select(x => WithRoot(ToOutboxDto(x.effect, _activeBundle.Spec.Name, actorName, entityKey, dto, x.ordinal), dto))
+                                .Select(x => WithRoot(ToOutboxDto(x.effect, _activeBundle.Spec.Name, actorName, entityKey, dto, x.ordinal, committed.NewState), dto))
                                 .ToList();
                             unstashed = committed.UnstashedToReplay.Select(ToEnvelopeDto).ToList();
 
@@ -1019,7 +1022,7 @@ public abstract class OrgActorGrainBase(
     }
 
     internal static PendingOutboxItemDto ToOutboxDto(
-        OutboxEffect eff, string orgName, string actorName, string key, OrleansEnvelopeDto source, int ordinal) => eff switch
+        OutboxEffect eff, string orgName, string actorName, string key, OrleansEnvelopeDto source, int ordinal, ActorInstanceState state) => eff switch
     {
         InvokeIrreversibleToolOutbox irr => new PendingOutboxItemDto
         {
@@ -1046,6 +1049,7 @@ public abstract class OrgActorGrainBase(
             TargetOrTool = rt.RoleName,
             OpOrMsgType = $"{rt.TaskName}|{rt.BoundHash}",
             ArgsJson = SerializeFields(rt.ContextArgs.ToDictionary(k => k.Key, k => k.Value, StringComparer.Ordinal)),
+            ActorStateJson = SerializeFields(state.Fields),
             CorrelationId = source.CorrelationId
         },
         AppendMemoryOutbox am => new PendingOutboxItemDto
@@ -1142,7 +1146,7 @@ public sealed class OrgStatelessWorkerGrain(
         var step = session.Advance();
         while (step is NeedPreCommitEffect need)
         {
-            var val = await effectHost.ExecutePreCommitAsync(dto.CorrelationId, actorName, need.Effect);
+            var val = await effectHost.ExecutePreCommitAsync(dto.CorrelationId, actorName, OrgStepKernel.StatelessKey, need.Effect);
             step = session.Resume(need.ContinuationId, val);
         }
 
@@ -1159,7 +1163,7 @@ public sealed class OrgStatelessWorkerGrain(
                 {
                     if (eff is ScheduleTimerOutbox or CancelTimerOutbox or ScheduleReminderOutbox or CancelReminderOutbox)
                         continue;
-                    var item = OrgActorGrainBase.ToOutboxDto(eff, bundle.Spec.Name, actorName, OrgStepKernel.StatelessKey, dto, ordinal++);
+                    var item = OrgActorGrainBase.ToOutboxDto(eff, bundle.Spec.Name, actorName, OrgStepKernel.StatelessKey, dto, ordinal++, committed.NewState);
                     item.InboxRootEnvelopeId = dto.InboxRootEnvelopeId;
                     await effectHost.DispatchOutboxItemAsync(dto.CorrelationId, actorName, OrgStepKernel.StatelessKey, item);
                 }
