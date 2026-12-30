@@ -27,7 +27,7 @@ public sealed class MemoryGrants
 
     /// <summary>
     /// Whether <paramref name="principal"/> is a member of one of the groups in <paramref name="claimed"/> that grants
-    /// <paramref name="mode"/>. The claim comes from the bundle the work began under, and can only narrow what this one grants.
+    /// <paramref name="mode"/>. The claim names the groups the work began with, which may differ from this bundle's.
     /// </summary>
     public bool Allow(string principal, IEnumerable<MemoryGroupBinding> claimed, string storeName, string mode)
         => claimed.Any(claim => Permits(claim, mode)

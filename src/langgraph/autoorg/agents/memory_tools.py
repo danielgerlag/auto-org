@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from autoorg_core.memory_backends import ScopedMemoryBroker
+from autoorg_core.memory_backends import ScopedMemoryBroker, UnknownMemoryStoreError
 from autoorg_core.memory_graph_backend import GraphLineageCapability, GraphMutationCapability, GraphTraversalCapability
 
 from .activation import AgentActivation
@@ -68,7 +68,7 @@ class SharedMemoryTools:
             for name, modes in binding.memory_groups[group["groupName"]]["grants"].items():
                 try:
                     backend = self._memory.get_shared_backend(name)
-                except KeyError:
+                except UnknownMemoryStoreError:
                     continue  # removed by an upgrade since this message was routed
                 store = _SharedStore(turn.activation, [group], name, binding.memories.get(name, {}).get("kind"), backend)
                 tools += self._store_tools(store, {m for m in modes if attenuated is None or m in attenuated})

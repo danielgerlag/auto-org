@@ -10,9 +10,13 @@ import threading
 import pytest
 
 from autoorg import AutoOrgLangGraphEngine, compute_contract_sha256, register_memory_backend
+from autoorg.agents.activation import AgentActivation, AgentBinding
+from autoorg.agents.prompt_builder import PromptBuilder
+from autoorg.correlation_files import CorrelationFiles
 from autoorg.model_drivers import ModelDriver, ModelTurn
 from autoorg_core.actor_store import InMemoryActorStateStore, materialize_batch
 from autoorg_core.bindings import MemoryBindingEntry
+from autoorg_core.file_store import InMemoryFileStore
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
 from autoorg_core.memory_backends import InMemoryStoreBackend, MemoryAccessDeniedError, ScopedMemoryBroker
 
@@ -287,6 +291,36 @@ def test_a_store_that_cannot_open_leaves_the_old_bundle_active(desk):
     assert desk.memory.peek_canonical("Trail") == ["before", "after"]
     desk.ask(lambda: [_write("write_memory_Board", "a", "1")])
     assert "a: 1" in desk.memory.peek_canonical("Board")
+
+
+def test_a_message_routed_before_the_upgrade_reads_only_what_its_own_bundle_granted():
+    before = _bundle(lambda ir: _grant(ir, "Writers", Board=["write"]))
+    broker = ScopedMemoryBroker(before)
+    broker.seed_kv("Board", "color", "blue")
+    agent = AgentBinding.bind(before["ir"]["agents"][0], before)
+    prompts = PromptBuilder(broker, CorrelationFiles(InMemoryFileStore(), "test"))
+    with broker.prepare_upgrade(_bundle()) as upgrade:
+        upgrade.activate()
+    assert "color: blue" not in prompts.build_instructions(AgentActivation(agent, "ask", None, "Client", "Ask", {"id": "A"}))
+
+
+def test_stores_with_one_backend_instance_close_it_after_the_last_operation_through_either():
+    shared = _ClosableBackend("shared", "Kv")
+    register_memory_backend("grant_upgrade_shared", lambda *_: shared)
+    broker = ScopedMemoryBroker(_bundle(), dict.fromkeys(("Board", "Trail"), MemoryBindingEntry("grant_upgrade_shared")))
+
+    def drop(*names):
+        def change(ir):
+            ir["memories"] = [m for m in ir["memories"] if m["name"] not in names]
+        with broker.prepare_upgrade(_bundle(change)) as upgrade:
+            upgrade.activate()
+
+    with broker.use_shared("Trail"):
+        drop("Board")
+        assert not shared.closed
+        drop("Board", "Trail")
+        assert not shared.closed
+    assert shared.closed
 
 
 def test_a_removed_store_closes_after_the_operation_in_progress_and_others_keep_their_backend():

@@ -100,6 +100,9 @@ public sealed record IngressHandoff(
     string? RootEnvelopeId = null,
     bool Incomplete = false);
 
+/// <summary>The active bundle has no shared store with this name.</summary>
+public sealed class UnknownMemoryStoreException(string storeName) : KeyNotFoundException($"Unknown memory store '{storeName}'.");
+
 /// <summary>What a shared store holds right now.</summary>
 public sealed record MemoryStoreView(
     IReadOnlyList<string> Canonical,
@@ -108,7 +111,7 @@ public sealed record MemoryStoreView(
 
 /// <summary>
 /// Mediates every memory access. The active bundle decides at the moment of each access, whichever bundle the caller's
-/// work began under: an upgrade can take access away from work in progress, but never adds to it.
+/// work began under.
 /// </summary>
 public sealed class ScopedMemoryBroker
 {
@@ -144,7 +147,10 @@ public sealed class ScopedMemoryBroker
             if (current.TryGetValue(name, out var kept) && kept.Kind == kind) return kept;
             MemoryBindingEntry? binding = null;
             _bindings?.TryGetValue(name, out binding);
-            var store = new Store(MemoryBackendFactory.Create(name, kind, binding, _baseDirectory, _embedder), kind);
+            var instance = MemoryBackendFactory.Create(name, kind, binding, _baseDirectory, _embedder);
+            // A plugin may give several stores the same instance, which then closes with the last of them.
+            var store = new Store(active.Stores.Concat(opened).Select(s => s.Backend).FirstOrDefault(b => ReferenceEquals(b.Instance, instance))
+                ?? new OpenBackend(instance), kind);
             opened.Add(store);
             return store;
         }
@@ -165,14 +171,14 @@ public sealed class ScopedMemoryBroker
     }
 
     /// <summary>The store's backend. It bypasses the grants, and an upgrade that removes the store closes it.</summary>
-    public IMemoryStoreBackend GetSharedBackend(string storeName) => FindShared(_active, storeName).Backend;
+    public IMemoryStoreBackend GetSharedBackend(string storeName) => FindShared(_active, storeName).Backend.Instance;
 
     /// <inheritdoc cref="GetSharedBackend"/>
     public bool TryGetSharedBackend(string storeName, [NotNullWhen(true)] out IMemoryStoreBackend? backend)
-        => (backend = _active.Shared.GetValueOrDefault(storeName)?.Backend) is not null;
+        => (backend = _active.Shared.GetValueOrDefault(storeName)?.Backend.Instance) is not null;
 
     /// <inheritdoc cref="GetSharedBackend"/>
-    public IMemoryStoreBackend GetPrivateBackend(string ownerAgent, string storeName) => _active.Private[$"{ownerAgent}.{storeName}"].Backend;
+    public IMemoryStoreBackend GetPrivateBackend(string ownerAgent, string storeName) => _active.Private[$"{ownerAgent}.{storeName}"].Backend.Instance;
 
     public void SeedCanonical(string storeName, params string[] entries)
         => UseShared(storeName, backend =>
@@ -300,7 +306,7 @@ public sealed class ScopedMemoryBroker
         });
 
     private static Store FindShared(Snapshot active, string storeName)
-        => active.Shared.GetValueOrDefault(storeName) ?? throw new KeyNotFoundException($"Unknown memory store '{storeName}'.");
+        => active.Shared.GetValueOrDefault(storeName) ?? throw new UnknownMemoryStoreException(storeName);
 
     private static T Require<T>(IMemoryStoreBackend backend, string storeName) where T : class
         => backend as T ?? throw new NotSupportedException($"Memory store '{storeName}' backend does not opt into {typeof(T).Name}.");
@@ -314,22 +320,20 @@ public sealed class ScopedMemoryBroker
         while (true)
         {
             var active = _active;
-            var store = find(active);
-            if (store is null) return default;
-            if (!store.TryEnter()) continue;
+            if (find(active)?.Backend is not { } backend) return default;
+            if (!backend.TryEnter()) continue;
             try
             {
-                if (ReferenceEquals(active, _active)) return operation(store.Backend);
+                if (ReferenceEquals(active, _active)) return operation(backend.Instance);
             }
-            finally { store.Exit(); }
+            finally { backend.Exit(); }
         }
     }
 
-    /// <summary>Closes the stores that nothing uses any more. A backend plugin may have given two stores the same instance.</summary>
+    /// <summary>Closes the backends that no active store uses any more.</summary>
     private static void Retire(IEnumerable<Store> stores, Snapshot active)
     {
-        var used = new HashSet<IMemoryStoreBackend>(active.Stores.Select(s => s.Backend), ReferenceEqualityComparer.Instance);
-        foreach (var store in stores.Where(s => used.Add(s.Backend))) store.Retire();
+        foreach (var backend in stores.Select(s => s.Backend).Except(active.Stores.Select(s => s.Backend))) backend.Retire();
     }
 
     /// <summary>The memory of a bundle that isn't active yet. Disposing it without activating closes the stores it opened.</summary>
@@ -367,15 +371,16 @@ public sealed class ScopedMemoryBroker
         public IEnumerable<Store> Stores => Shared.Values.Concat(Private.Values);
     }
 
-    /// <summary>An open store. It closes once it is retired and its last operation has finished.</summary>
-    internal sealed class Store(IMemoryStoreBackend backend, MemoryKind kind)
+    internal sealed record Store(OpenBackend Backend, MemoryKind Kind);
+
+    /// <summary>A backend and the operations running on it. It closes once it is retired and the last of them has finished.</summary>
+    internal sealed class OpenBackend(IMemoryStoreBackend instance)
     {
         private readonly object _lock = new();
         private int _operations;
         private bool _retired;
 
-        public IMemoryStoreBackend Backend => backend;
-        public MemoryKind Kind => kind;
+        public IMemoryStoreBackend Instance => instance;
 
         public bool TryEnter()
         {
@@ -408,13 +413,13 @@ public sealed class ScopedMemoryBroker
         {
             try
             {
-                if (backend is IDisposable disposable) disposable.Dispose();
-                else if (backend is IAsyncDisposable asyncDisposable) asyncDisposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
+                if (instance is IDisposable disposable) disposable.Dispose();
+                else if (instance is IAsyncDisposable asyncDisposable) asyncDisposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
             }
             catch (Exception ex)
             {
-                // The store is out of use already, so neither the upgrade nor the last operation may fail over it.
-                Console.Error.WriteLine($"[autoorg.memory] closing store '{backend.StoreName}' failed: {ex.Message}");
+                // The backend is out of use already, so neither the upgrade nor the last operation may fail over it.
+                Console.Error.WriteLine($"[autoorg.memory] closing store '{instance.StoreName}' failed: {ex.Message}");
             }
         }
     }

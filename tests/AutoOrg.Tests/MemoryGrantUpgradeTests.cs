@@ -85,7 +85,7 @@ public sealed class MemoryGrantUpgradeTests
             Assert.DoesNotContain("write_memory_Board", turn.Tools.Keys);
             Assert.DoesNotContain("color: blue", turn.Prompt);
         }
-        Assert.Throws<KeyNotFoundException>(() => desk.Engine.Memory.GetSharedBackend("Board"));
+        Assert.Throws<UnknownMemoryStoreException>(() => desk.Engine.Memory.GetSharedBackend("Board"));
 
         await desk.SwapAsync(swap, IdeasAdded);
         var added = await desk.AskAsync();
@@ -206,7 +206,7 @@ public sealed class MemoryGrantUpgradeTests
         await board.Reading.WaitAsync(TimeSpan.FromSeconds(10));
         SwapTo(BoardRemoved);
         Assert.False(board.Closed);
-        Assert.Throws<KeyNotFoundException>(() => broker.PeekCanonical("Board"));
+        Assert.Throws<UnknownMemoryStoreException>(() => broker.PeekCanonical("Board"));
         board.Release();
         Assert.Empty(await read.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.True(board.Closed);
@@ -234,9 +234,39 @@ public sealed class MemoryGrantUpgradeTests
     }
 
     [Fact]
-    public async Task AMessageWaitingForItsConversation_DoesNotReadWhatAnUpgradeRevokedMeanwhile()
+    public async Task StoresWithOneBackendInstance_CloseItAfterTheLastOperationThroughEither()
     {
-        await using var desk = new Desk(source: Source.Replace("agent Scribe", "agent Scribe[id]"));
+        var shared = new ClosableBackend("shared", MemoryKind.Kv);
+        MemoryBackendFactory.Register("grant_upgrade_shared", (_, _, _, _, _) => shared);
+        var binding = new MemoryBindingEntry("grant_upgrade_shared");
+        var spec = Bundle(Source).Spec;
+        var broker = new ScopedMemoryBroker(spec, new Dictionary<string, MemoryBindingEntry> { ["Board"] = binding, ["Trail"] = binding });
+        void Keep(params string[] names)
+        {
+            using var upgrade = broker.PrepareUpgrade(spec with { Memories = spec.Memories.Where(m => names.Contains(m.Name)).ToList() });
+            upgrade.Activate();
+        }
+
+        shared.Hold();
+        var read = Task.Run(() => broker.PeekCanonical("Trail"));
+        await shared.Reading.WaitAsync(TimeSpan.FromSeconds(10));
+        Keep("Trail");
+        Assert.False(shared.Closed);
+        Keep();
+        Assert.False(shared.Closed);
+        shared.Release();
+        await read.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.True(shared.Closed);
+    }
+
+    [Theory]
+    [InlineData("Board: read | write", "Spare: read")]
+    [InlineData("Board: write", "Board: read | write")]
+    public async Task AMessageWaitingForItsConversation_ReadsOnlyWhatBothBundlesGrant(string before, string after)
+    {
+        string Threaded(string grants) => Source.Replace("agent Scribe", "agent Scribe[id]")
+            .Replace("memory Trail", "memory Spare : kv Internal\n  memory Trail").Replace("Writers { Board: read | write }", $"Writers {{ {grants} }}");
+        await using var desk = new Desk(source: Threaded(before));
         desk.Engine.Memory.SeedKeyValue("Board", "color", "blue");
         var (running, finish) = (new TaskCompletionSource(), new TaskCompletionSource());
         desk.Model.During = () =>
@@ -250,14 +280,14 @@ public sealed class MemoryGrantUpgradeTests
         for (var i = 0; i < 200 && desk.Engine.DeliveryWaiters == 0; i++) await Task.Delay(25);
         Assert.Equal(1, desk.Engine.DeliveryWaiters);
 
-        await desk.SwapAsync("hot_swap", BoardRevoked.Replace("agent Scribe", "agent Scribe[id]"));
+        await desk.SwapAsync("hot_swap", Threaded(after));
         finish.SetResult();
         await first;
         Assert.DoesNotContain("color: blue", (await second).Prompt);
     }
 
     [Fact]
-    public async Task AMigratedOrleansGrain_LosesWhatItsBundleRevoked_BeforeTheSiloHasThatBundle()
+    public async Task AnOrleansGrain_FollowsItsBundleAndTheSilos()
     {
         await using var desk = new Desk();
         using var host = Host.CreateDefaultBuilder()
@@ -286,6 +316,13 @@ public sealed class MemoryGrantUpgradeTests
         var state = await grain.InspectStateAsync();
         Assert.Empty(state.PendingOutbox);
         Assert.Equal(("append_memory", 1), Assert.Single(state.DeadOutbox.Select(item => (item.Kind, item.Attempts))));
+
+        // Once both have a bundle that grants the access through another group, it works again.
+        var regrouped = Bundle(Source.Replace("group Clerks", "group Archivists").Replace("memory Clerks", "memory Archivists"));
+        await desk.Engine.UpgradeBundleAsync(regrouped);
+        Assert.True(await grain.MigrateStateAsync(regrouped.ToManifestJson(), ProofPolicy.UnsafeUnverified));
+        await NoteAsync("regrouped");
+        Assert.Equal(["before", "regrouped"], desk.Engine.Memory.PeekCanonical("Trail"));
         await host.StopAsync();
 
         static int FreePort()

@@ -117,9 +117,9 @@ A runtime must mediate every memory access through a `ScopedMemoryBroker` rather
 
 ### Memory access across a hot swap
 
-The active bundle decides every memory access at the moment it happens. Work that began under an earlier bundle is also limited to what that bundle gave it, so a hot swap can take access away from work in progress but never adds to it. An access needs the caller's current group membership, its attenuation and the group's grant. In detail:
+The active bundle decides every memory access at the moment it happens, also for work that began under an earlier bundle. An access needs the caller's current group membership, its attenuation and the group's grant. In detail:
 
-- **Agent turns in progress.** They keep their tools and prompt, but a memory tool whose access was revoked returns an error to the model, records `AGENT_TOOL_ERROR`, and the turn goes on. A turn builds its tools and reads memory for its prompt after it gets its conversation lock. If the bundle changes while a message waits for that lock, the prompt must not contain revoked memory.
+- **Agent turns in progress.** They keep their tools and prompt, but a memory tool whose access was revoked returns an error to the model, records `AGENT_TOOL_ERROR`, and the turn goes on. A turn builds its tools and reads memory for its prompt after it gets its conversation lock. If the bundle changes while a message waits for that lock, the prompt must contain only memory that both bundles let the agent read. A turn never gains access during an upgrade.
 - **Instances pinned by `drain_in_flight`.** They run the old handlers and state schema, but the active grants apply to their `append` and `curate`.
 - **Committed outbox batches.** `append` and `curate` are checked when they are delivered, not when they were committed. A denied effect dead-letters the rest of the batch at once, without retries, so no later effect runs as if the memory had been written. An operator can requeue the batch once a bundle grants the access again.
 - **Operations in progress.** A read or write that started before the swap may finish. None may start under the old grants after it.

@@ -26,7 +26,7 @@ import uuid
 
 from .bindings import ModelTierEntry, OrgBindingsConfig, SandboxProfileEntry
 from .ingress import validate_external_ingress, validate_external_ingress_target
-from .memory_backends import InMemoryStoreBackend
+from .memory_backends import InMemoryStoreBackend, MemoryBackendBase, UnknownMemoryStoreError
 
 MAX_VIZ_BODY_BYTES = 1024 * 1024  # 1 MiB
 VIZ_BODY_READ_TIMEOUT_SEC = 10.0
@@ -341,6 +341,40 @@ def _derive_default_entry(bundle: dict[str, Any]) -> dict[str, Any]:
         "idField": id_field,
         "fields": fields,
     }
+
+
+def _view_store(backend: MemoryBackendBase) -> dict[str, Any]:
+    return {
+        "canonical": backend.read_all(),
+        "staged": [{"proposedBy": author, "entry": entry} for author, entry in backend.peek_staged()],
+    }
+
+
+def _curate(
+    backend: MemoryBackendBase, store_name: str, body: dict[str, Any],
+) -> tuple[int, dict[str, Any], dict[str, Any] | None]:
+    """Promotes or discards staged proposals. Returns the HTTP status and reply, and the store's content if it was curated."""
+    action, index = body.get("action", "promote"), body.get("index")
+    if "expectedProposal" in body:
+        expected = body["expectedProposal"]
+        if type(index) is not int or index < 0:
+            return 400, {"error": "Expected a non-negative integer index"}, None
+        if not isinstance(expected, dict) or not all(isinstance(expected.get(key), str) for key in ("proposedBy", "entry")):
+            return 400, {"error": "Invalid expectedProposal"}, None
+        if not isinstance(backend, InMemoryStoreBackend):
+            return 409, {"error": "Conditional curation is not supported"}, None
+        count = backend.curate_staged_if_matches(
+            index, (expected["proposedBy"], expected["entry"]), promote=(action != "discard"))
+        if count is None:
+            return 409, {"error": "Staged proposal has changed"}, None
+    elif isinstance(index, int):
+        count = backend.curate_staged_at_index(index, promote=(action != "discard"))
+    elif action == "discard":
+        backend.clear_staged()
+        count = 0
+    else:
+        count = backend.curate_staged()
+    return 200, {"store": store_name, "promoted": count}, {"store": store_name, **_view_store(backend)}
 
 
 class AutoOrgVisualizerServer:
@@ -705,15 +739,11 @@ class AutoOrgVisualizerServer:
                     memories = {}
                     for m in parent.engine.ir.get("memories") or []:
                         try:
-                            b = parent.engine.memory.get_shared_backend(m["name"])
-                        except KeyError:
+                            with parent.engine.memory.use_shared(m["name"]) as b:
+                                view = _view_store(b)
+                        except UnknownMemoryStoreError:
                             continue  # an upgrade is changing the stores right now
-                        memories[m["name"]] = {
-                            "kind": m["kind"],
-                            "classification": m["classification"],
-                            "canonical": b.read_all(),
-                            "staged": [{"proposedBy": a, "entry": e} for a, e in b.peek_staged()],
-                        }
+                        memories[m["name"]] = {"kind": m["kind"], "classification": m["classification"], **view}
                         if isinstance(b, InMemoryStoreBackend):
                             memories[m["name"]]["conditionalCuration"] = True
                     actor_states = {
@@ -882,47 +912,13 @@ class AutoOrgVisualizerServer:
                     if path.startswith("/api/memory/") and path.endswith("/curate"):
                         store_name = unquote(path[len("/api/memory/"):-len("/curate")])
                         try:
-                            b = parent.engine.memory.get_shared_backend(store_name)
-                        except KeyError:
-                            self._json(404, {"error": f"Unknown memory store '{store_name}'"})
-                            return
-                        action = body.get("action", "promote")
-                        idx = body.get("index")
-                        if "expectedProposal" in body:
-                            expected = body["expectedProposal"]
-                            if type(idx) is not int or idx < 0:
-                                self._json(400, {"error": "Expected a non-negative integer index"})
-                                return
-                            if not isinstance(expected, dict) or not all(
-                                isinstance(expected.get(key), str) for key in ("proposedBy", "entry")
-                            ):
-                                self._json(400, {"error": "Invalid expectedProposal"})
-                                return
-                            if not isinstance(b, InMemoryStoreBackend):
-                                self._json(409, {"error": "Conditional curation is not supported"})
-                                return
-                            count = b.curate_staged_if_matches(
-                                idx, (expected["proposedBy"], expected["entry"]), promote=(action != "discard")
-                            )
-                            if count is None:
-                                self._json(409, {"error": "Staged proposal has changed"})
-                                return
-                        elif isinstance(idx, int):
-                            count = b.curate_staged_at_index(idx, promote=(action != "discard"))
-                        elif action == "discard":
-                            b.clear_staged()
-                            count = 0
-                        else:
-                            count = b.curate_staged()
-                        parent.broadcast("memory_state", {
-                            "correlationId": "curator",
-                            "data": {
-                                "store": store_name,
-                                "canonical": b.read_all(),
-                                "staged": [{"proposedBy": a, "entry": e} for a, e in b.peek_staged()],
-                            },
-                        })
-                        self._json(200, {"store": store_name, "promoted": count})
+                            with parent.engine.memory.use_shared(store_name) as backend:
+                                status, reply, view = _curate(backend, store_name, body)
+                        except UnknownMemoryStoreError:
+                            status, reply, view = 404, {"error": f"Unknown memory store '{store_name}'"}, None
+                        if view is not None:
+                            parent.broadcast("memory_state", {"correlationId": "curator", "data": view})
+                        self._json(status, reply)
                         return
 
                     if path.startswith("/v1/sandboxes/"):

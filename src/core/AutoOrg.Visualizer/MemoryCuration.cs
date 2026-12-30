@@ -28,13 +28,16 @@ public static class MemoryCuration
         }
         else
         {
-            if (!memory.TryGetSharedBackend(storeName, out _)) return UnknownStore(storeName);
-            if (index is int position)
-                promoted = memory.CurateStagedAtIndex(curator, storeName, position, promote);
-            else if (promote)
-                promoted = memory.CurateStagedProposals(curator, storeName);
-            else
-                memory.ClearStaged(storeName);
+            try
+            {
+                if (index is int position)
+                    promoted = memory.CurateStagedAtIndex(curator, storeName, position, promote);
+                else if (promote)
+                    promoted = memory.CurateStagedProposals(curator, storeName);
+                else
+                    memory.ClearStaged(storeName);
+            }
+            catch (UnknownMemoryStoreException) { return UnknownStore(storeName); }
         }
         return null;
     }

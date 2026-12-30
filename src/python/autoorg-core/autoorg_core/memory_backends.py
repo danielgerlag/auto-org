@@ -47,6 +47,10 @@ class MemoryAccessDeniedError(OrgSecurityViolationError):
     """The active bundle does not grant this principal the memory access it asked for."""
 
 
+class UnknownMemoryStoreError(KeyError):
+    """The active bundle has no shared store with this name."""
+
+
 def _lexical_score(a: str, b: str) -> float:
     ta = set(re.findall(r"[a-z0-9_]+", a.lower()))
     tb = set(re.findall(r"[a-z0-9_]+", b.lower()))
@@ -687,8 +691,8 @@ class MemoryGrants:
             self._memberships.setdefault(member["name"], []).extend(map(_membership, member.get("memoryGroups") or []))
 
     def allow(self, principal: str, claimed: Iterable[Any], store_name: str, mode: str) -> bool:
-        """Whether `principal` is a member of one of the groups in `claimed` that grants `mode`. The claim comes from the
-        bundle the work began under, and can only narrow what this one grants."""
+        """Whether `principal` is a member of one of the groups in `claimed` that grants `mode`. The claim names the groups
+        the work began with, which may differ from this bundle's."""
         for claim in map(_membership, claimed):
             modes = self._groups.get(claim["groupName"], {}).get(store_name, [])
             if (_permits(claim, mode) and (mode in modes or (mode == "append" and "write" in modes))
@@ -707,11 +711,11 @@ def _permits(membership: dict[str, Any], mode: str) -> bool:
     return attenuated is None or mode in attenuated
 
 
-class _Store:
-    """An open store. It closes once it is retired and its last operation has finished."""
+class _OpenBackend:
+    """A backend and the operations running on it. It closes once it is retired and the last of them has finished."""
 
-    def __init__(self, backend: MemoryBackendBase, kind: str):
-        self.backend, self.kind = backend, kind
+    def __init__(self, instance: MemoryBackendBase):
+        self.instance = instance
         self._lock = threading.Lock()
         self._operations = 0
         self._retired = False
@@ -738,14 +742,20 @@ class _Store:
         self._close()
 
     def _close(self) -> None:
-        close = getattr(self.backend, "close", None)
+        close = getattr(self.instance, "close", None)
         if not callable(close):
             return
         try:
             close()
         except Exception:
-            # The store is out of use already, so neither the upgrade nor the last operation may fail over it.
-            _log.exception("Closing memory store '%s' failed", getattr(self.backend, "store_name", "?"))
+            # The backend is out of use already, so neither the upgrade nor the last operation may fail over it.
+            _log.exception("Closing memory store '%s' failed", getattr(self.instance, "store_name", "?"))
+
+
+@dataclass(frozen=True)
+class _Store:
+    backend: _OpenBackend
+    kind: str
 
 
 @dataclass(frozen=True)
@@ -761,12 +771,10 @@ class _Snapshot:
 
 
 def _retire(stores: Iterable[_Store], active: _Snapshot) -> None:
-    """Closes the stores that nothing uses any more. A backend plugin may have given two stores the same instance."""
-    used = {id(store.backend) for store in active.stores}
-    for store in stores:
-        if id(store.backend) not in used:
-            used.add(id(store.backend))
-            store.retire()
+    """Closes the backends that no active store uses any more."""
+    used = {store.backend for store in active.stores}
+    for backend in {store.backend for store in stores} - used:
+        backend.retire()
 
 
 class MemoryUpgrade:
@@ -779,8 +787,7 @@ class MemoryUpgrade:
         """Puts the bundle's grants and stores in force, then closes the stores it removed. Never fails."""
         previous, self._broker._active = self._broker._active, self._next
         self._opened = []
-        kept = set(map(id, self._next.stores))
-        _retire([store for store in previous.stores if id(store) not in kept], self._next)
+        _retire(previous.stores, self._next)
 
     def __enter__(self) -> MemoryUpgrade:
         return self
@@ -792,7 +799,7 @@ class MemoryUpgrade:
 
 class ScopedMemoryBroker:
     """Mediates every memory access. The active bundle decides at the moment of each access, whichever bundle the caller's
-    work began under: an upgrade can take access away from work in progress, but never adds to it."""
+    work began under."""
 
     def __init__(
         self,
@@ -817,7 +824,10 @@ class ScopedMemoryBroker:
             kept = current.get(name)
             if kept is not None and kept.kind == kind:
                 return kept
-            store = _Store(self._create_backend(name, kind), kind)
+            instance = self._create_backend(name, kind)
+            # A plugin may give several stores the same instance, which then closes with the last of them.
+            shared = (s.backend for s in [*active.stores, *opened] if s.backend.instance is instance)
+            store = _Store(next(shared, None) or _OpenBackend(instance), kind)
             opened.append(store)
             return store
 
@@ -866,11 +876,11 @@ class ScopedMemoryBroker:
 
     def get_shared_backend(self, store_name: str) -> MemoryBackendBase:
         """The store's backend. It bypasses the grants, and an upgrade that removes the store closes it."""
-        return self._active.shared[store_name].backend
+        return _find_shared(self._active, store_name).backend.instance
 
     def get_private_backend(self, owner_agent: str, store_name: str) -> MemoryBackendBase:
         """The store's backend, with the caveats of `get_shared_backend`."""
-        return self._active.private[f"{owner_agent}.{store_name}"].backend
+        return self._active.private[f"{owner_agent}.{store_name}"].backend.instance
 
     @contextmanager
     def _use(self, find: Callable[[_Snapshot], _Store]) -> Iterator[MemoryBackendBase]:
@@ -878,19 +888,20 @@ class ScopedMemoryBroker:
         grants before it. One that started already finishes before its store closes."""
         while True:
             active = self._active
-            store = find(active)
-            if not store.try_enter():
+            backend = find(active).backend
+            if not backend.try_enter():
                 continue
             if active is self._active:
                 break
-            store.exit()
+            backend.exit()
         try:
-            yield store.backend
+            yield backend.instance
         finally:
-            store.exit()
+            backend.exit()
 
-    def _use_shared(self, store_name: str) -> ContextManager[MemoryBackendBase]:
-        return self._use(lambda active: active.shared[store_name])
+    def use_shared(self, store_name: str) -> ContextManager[MemoryBackendBase]:
+        """Holds a store open for host code, without a grant. Raises `UnknownMemoryStoreError` when the active bundle has none."""
+        return self._use(lambda active: _find_shared(active, store_name))
 
     def _use_granted(self, caller: str, group_bindings: list[Any], store_name: str, mode: str) -> ContextManager[MemoryBackendBase]:
         def find(active: _Snapshot) -> _Store:
@@ -910,12 +921,12 @@ class ScopedMemoryBroker:
         return self._use(find)
 
     def seed_canonical(self, store_name: str, *entries: str) -> None:
-        with self._use_shared(store_name) as backend:
+        with self.use_shared(store_name) as backend:
             for e in entries:
                 backend.write_or_append(None, e, "seed")
 
     def seed_kv(self, store_name: str, key: str, value: str) -> None:
-        with self._use_shared(store_name) as backend:
+        with self.use_shared(store_name) as backend:
             backend.write_or_append(key, value, "seed")
 
     def read_canonical(self, caller: str, group_bindings: list[dict[str, Any]], store_name: str) -> list[str]:
@@ -992,7 +1003,7 @@ class ScopedMemoryBroker:
             return backend.curate_matching_staged(entry, caller)
 
     def curate_staged_at_index(self, store_name: str, index: int, promote: bool) -> int:
-        with self._use_shared(store_name) as backend:
+        with self.use_shared(store_name) as backend:
             return backend.curate_staged_at_index(index, promote)
 
     def read_private(self, caller_agent: str, owner_agent: str, store_name: str) -> list[str]:
@@ -1004,16 +1015,23 @@ class ScopedMemoryBroker:
             backend.write_or_append(key, content, caller_agent)
 
     def peek_canonical(self, store_name: str) -> list[str]:
-        with self._use_shared(store_name) as backend:
+        with self.use_shared(store_name) as backend:
             return backend.read_all()
 
     def peek_staged(self, store_name: str) -> list[tuple[str, str]]:
-        with self._use_shared(store_name) as backend:
+        with self.use_shared(store_name) as backend:
             return backend.peek_staged()
 
     def curate_staged(self, store_name: str, pred: Callable[[str], bool] | None = None) -> int:
-        with self._use_shared(store_name) as backend:
+        with self.use_shared(store_name) as backend:
             return backend.curate_staged(pred)
+
+
+def _find_shared(active: _Snapshot, store_name: str) -> _Store:
+    store = active.shared.get(store_name)
+    if store is None:
+        raise UnknownMemoryStoreError(store_name)
+    return store
 
 
 def _require(backend: MemoryBackendBase, capability: type, store_name: str) -> Any:

@@ -118,11 +118,15 @@ class PromptBuilder:
     def _read_shared_memory(self, activation: AgentActivation) -> list[str]:
         sections = []
         for group in activation.agent.get("memoryGroups", []):
-            for store_name in activation.binding.memory_groups[group["groupName"]]["grants"]:
+            attenuated = group.get("attenuatedPerms")
+            for store_name, modes in activation.binding.memory_groups[group["groupName"]]["grants"].items():
+                # The broker checks the active grants. An upgrade since this message was routed must not add to its own.
+                if "read" not in modes or (attenuated is not None and "read" not in attenuated):
+                    continue
                 try:
                     items = self._memory.read_canonical(activation.agent_name, [group], store_name)
                 except MemoryAccessDeniedError:
-                    continue  # read not granted
+                    continue  # revoked since this message was routed
                 if items:
                     sections.append(f"[Memory:{store_name}]\n- " + "\n- ".join(items))
         return sections
