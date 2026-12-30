@@ -46,7 +46,7 @@ aorg-server --mode api \
 | `GET /v1/orgs/{orgId}/flights` | Admin (`:8081`) | Per-org flight log |
 | `GET /v1/role-tasks/pending` / `GET /v1/orgs/{orgId}/role-tasks/pending` | Admin (`:8081`) | Cross-org aggregated or single-org Role Task Inbox |
 | `POST /v1/orgs/{orgId}/role-tasks/{id}/respond` | Public (`:8080`) and Admin | Same credential rule as appliance `respond`, including the localhost-only exception when no role task credential is configured. An unsigned response is checked against the host `[server]` credentials only; a deployment's own `admin_api_key` or JWT settings never authorize it. A deployment's `role_task_hmac_secret` still verifies signed responses for that org |
-| `POST /v1/orgs/{orgId}/role-tasks/callback` | Public (`:8080`) and Admin | Webhook callback for one org. Requires a valid `autoorg.role_task.v1` HMAC signature |
+| `POST /v1/orgs/{orgId}/role-tasks/callback` | Public (`:8080`) and Admin | Webhook callback for one org. Requires a valid `autoorg.role_task.v1` HMAC signature. `respond` takes the same signed decision |
 | `GET /ui` / `GET /api/orgs/{orgId}/topology` | Admin (`:8081`) | Multi-org control-plane dashboard and live per-org topology/state JSON |
 
 Control-plane mutations (`deploy`, `upgrade`, `pause`, `resume`, `DELETE`, and memory `curate`) require `admin_api_key` (`Authorization: Bearer` or `X-AutoOrg-Api-Key`) or a verified JWT whose role claims contain `admin_role` (default `aorg-admin`). A JWT without that role and the ingress HMAC are refused. With no admin key and no JWT issuer configured, mutations are accepted only when every listener is bound to `127.0.0.1`, `::1`, or `localhost`.

@@ -2,11 +2,12 @@
 Microsoft Foundry judge and chat client for `autoorg-langgraph`.
 
 `FoundryJudgeDriver` evaluates System-1 judges with calibrated logprobs or native Microsoft Decision 1.1.
-The LangGraph agent loop lives in `agent_runner` and calls this driver as a peer of `bedrock_drivers`.
+`FoundryModelDriver` serves model tiers with no `provider` or `provider = "foundry"`.
 """
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import cached_property
 from ipaddress import ip_address
 import math
 import os
@@ -15,6 +16,11 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 from openai import OpenAI
+
+from autoorg_core.bindings import OrgBindingsValidationError
+from ._provider_utils import JudgeResult, TokenUsage, provider_name, tier_maps
+from .model_drivers import register_model_driver
+from .openai_driver import OpenAIModelDriver
 
 
 def _configured(value: Any) -> str | None:
@@ -90,7 +96,7 @@ class FoundryJudgeDriver:
         judge_ir: dict[str, Any],
         evidence_text: str,
         t0: float,
-    ) -> tuple[dict[str, Any], str, int]:
+    ) -> JudgeResult:
         import httpx
 
         endpoint = self._endpoint
@@ -160,9 +166,10 @@ class FoundryJudgeDriver:
                     fallback[qname] = {"value": keys[0] if keys else "", "confidence": 0.0}
                 elif qkind == "score":
                     fallback[qname] = {"score": 0.0, "confidence": 0.0}
-            return fallback, f"NATIVE_ERR({resp.status_code}): {snippet}", ms
+            return JudgeResult(fallback, f"NATIVE_ERR({resp.status_code}): {snippet}", ms)
 
         data = resp.json()
+        reported = data.get("usage") or {}
         answers = data.get("answers") or {}
         output: dict[str, Any] = {"status": "Ok"}
         summaries: list[str] = []
@@ -188,9 +195,11 @@ class FoundryJudgeDriver:
                 output[qname] = {"score": sc, "confidence": sconf}
                 summaries.append(f"{qname}(score)={sc:.2f}[conf={sconf:.3f}]")
 
-        return output, "; ".join(summaries), ms
+        return JudgeResult(
+            output, "; ".join(summaries), ms, int(reported.get("input_tokens") or 0), int(reported.get("output_tokens") or 0),
+        )
 
-    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
+    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> JudgeResult:
         from autoorg_core.bindings import require_decision_tier
         t0 = time.monotonic()
         tier_cfg = require_decision_tier(self._tiers, judge_ir["decisionTier"])
@@ -202,6 +211,7 @@ class FoundryJudgeDriver:
 
         output: dict[str, Any] = {"status": "Ok"}
         summaries: list[str] = []
+        usage = TokenUsage()
 
         def eval_one(q: dict[str, Any]) -> tuple[str, Any, str]:
             qkind = q["$type"]
@@ -257,6 +267,7 @@ class FoundryJudgeDriver:
                     return qname, {"score": float(len(q["levels"]) - 1), "confidence": 1.0}, f"{qname}(score)=max[content_filter]"
                 raise
 
+            usage.add_response(resp)
             raw_mass = {lbl: 1e-6 for lbl in labels}
             lp_content = resp.choices[0].logprobs.content if resp.choices[0].logprobs else None
             if lp_content:
@@ -287,4 +298,67 @@ class FoundryJudgeDriver:
                 summaries.append(summ)
 
         ms = int((time.monotonic() - t0) * 1000)
-        return output, "; ".join(summaries), ms
+        return JudgeResult(output, "; ".join(summaries), ms, usage.input_tokens, usage.output_tokens)
+
+
+class FoundryModelDriver(OpenAIModelDriver):
+    name = "foundry"
+    supports_judges = True
+    missing_client = "A tier uses provider 'foundry' but [foundry].endpoint is empty."
+
+    def __init__(self, bindings: dict[str, Any]):
+        self._bindings = bindings
+        self.endpoint, self.api_key = resolve_foundry_connection(bindings)
+
+    @cached_property
+    def client(self) -> OpenAI | None:
+        return create_foundry_openai_client(self.endpoint, self.api_key) if self.endpoint else None
+
+    def validate(self, bindings: dict[str, Any]) -> None:
+        for name, tier in tier_maps(bindings)[0].items():
+            if not isinstance(tier, dict) or provider_name(tier) != self.name:
+                continue
+            protocol = str(tier.get("protocol") or "chat_completions").strip().lower()
+            if protocol not in ("chat_completions", "responses"):
+                raise OrgBindingsValidationError(
+                    f"Model tier '{name}' uses provider 'foundry', which supports protocol 'chat_completions' or "
+                    f"'responses' (got '{protocol}')."
+                )
+        _ = self.turn_client
+
+    @cached_property
+    def _judge(self) -> FoundryJudgeDriver:
+        return FoundryJudgeDriver(self.client, tier_maps(self._bindings)[1], self.endpoint, self.api_key)
+
+    def evaluate_judge(self, judge_ir: dict[str, Any], evidence: list[Any]) -> JudgeResult:
+        if self.client is None:
+            raise RuntimeError(self.missing_client)
+        return self._judge.evaluate(judge_ir, evidence)
+
+    def embedding_rank(self) -> int | None:
+        if self.client is None:
+            return None
+        # An endpoint that only comes from FOUNDRY_ENDPOINT must not take over an org bound to another provider.
+        return 0 if (self._bindings.get("foundry") or {}).get("endpoint") else 3
+
+    @cached_property
+    def _token_provider(self) -> Callable[[], str]:
+        return create_foundry_token_provider()
+
+    def langchain_model(self, tier: dict[str, Any]) -> Any:
+        from langchain_openai import ChatOpenAI
+
+        if not self.endpoint:
+            raise ValueError(self.missing_client)
+        kwargs: dict[str, Any] = {
+            "model": str(tier.get("deployment") or ""),
+            "base_url": f"{self.endpoint.rstrip('/')}/openai/v1",
+            "api_key": self.api_key or self._token_provider,
+            "use_responses_api": str(tier.get("protocol") or "").strip().lower() == "responses",
+        }
+        if tier.get("reasoning_effort"):
+            kwargs["reasoning_effort"] = str(tier["reasoning_effort"])
+        return ChatOpenAI(**kwargs)
+
+
+register_model_driver(FoundryModelDriver.name, FoundryModelDriver)

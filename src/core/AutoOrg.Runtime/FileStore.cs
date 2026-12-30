@@ -404,6 +404,12 @@ public static class FileStoreFactory
         };
     }
 
+    /// <summary>Reads a non-empty `[files]` option, or throws naming the backend and the missing key.</summary>
+    public static string RequireOption(FileStoreBindingEntry binding, string key)
+        => binding.Options is not null && binding.Options.TryGetValue(key, out var value) && !string.IsNullOrWhiteSpace(value)
+            ? value.Trim()
+            : throw new InvalidOperationException($"Missing required '{key}' option for files.{binding.Backend} backend.");
+
     private static string ResolvePath(string path, string? baseDirectory)
         => Path.IsPathRooted(path) || string.IsNullOrWhiteSpace(baseDirectory)
             ? Path.GetFullPath(path)

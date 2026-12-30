@@ -19,6 +19,8 @@ region = "us-east-1"          # or "${AWS_REGION}". Falls back to AWS_REGION, AW
 # api_key = "${BEDROCK_KEY}"  # optional Amazon Bedrock API key. Or set AWS_BEARER_TOKEN_BEDROCK. See Credentials.
 # profile = "dev"             # optional shared-credentials profile. Omit on ECS so the task role is used.
 # endpoint_url = "https://vpce-....amazonaws.com"  # optional interface endpoint. Or set BEDROCK_ENDPOINT_URL.
+# retry_mode = "adaptive"     # or "standard". See Retries.
+# max_retries = 5             # retries after the first attempt. 0 turns them off.
 
 [models.tiers.writer]
 provider = "bedrock"
@@ -54,6 +56,25 @@ Converse does not return a logprob distribution for every model, so this is a ha
 A guardrail or content-filter stop fails closed: noul `1.0`, the last choice, or the highest score index. An unparseable token returns `status = "Uncertain"`.
 
 Choice options and score levels must fit a single digit (at most 10).
+
+### Retries
+
+Both runtimes read the same settings, defaults, and environment variables:
+
+| Setting | Default | Meaning |
+| :--- | :--- | :--- |
+| `retry_mode` | `AWS_RETRY_MODE`, then `adaptive` | `adaptive` also slows down requests after Bedrock throttles them. `standard` does not |
+| `max_retries` | `AWS_MAX_ATTEMPTS` minus one, then `5` | Retries of one call after throttling, a server error, or a lost connection |
+
+Any other value in the bindings file fails validation. An environment variable with another value is ignored.
+
+What differs is who retries:
+
+| Call | .NET | Python |
+| :--- | :--- | :--- |
+| Agent turns and thread summaries | AWS SDK | The agent runner. It waits `Retry-After`, or 2, 4, 8... seconds up to 60, and records each retry as `MODEL_RATE_LIMIT_RETRY` in the flight log. boto3 does not retry these calls, so retries never multiply |
+| Judges | AWS SDK | boto3 |
+| Deep Agents | Not available | boto3 |
 
 ### Deep Agents
 
@@ -129,8 +150,8 @@ On ECS, set the task role and the region. Do not put access keys in the task def
 | `AWS_REGION` or `AWS_DEFAULT_REGION` or `BEDROCK_REGION` | Region, if `[bedrock].region` is omitted |
 | `AWS_PROFILE` | Named profile when `[bedrock].profile` is omitted. Leave unset on ECS |
 | `BEDROCK_ENDPOINT_URL` | Custom or VPC endpoint, if `[bedrock].endpoint_url` is omitted |
-| `AWS_RETRY_MODE` | SDK retry mode (`adaptive` or `standard`) if `[bedrock].retry_mode` is omitted; defaults to `adaptive` |
-| `AWS_MAX_ATTEMPTS` | Total SDK attempts (initial + retries) if `[bedrock].max_retries` is omitted; defaults to 5 retries (6 total attempts) |
+| `AWS_RETRY_MODE` | `adaptive` or `standard`, if `[bedrock].retry_mode` is omitted. See [Retries](#retries) |
+| `AWS_MAX_ATTEMPTS` | Total attempts including the first, if `[bedrock].max_retries` is omitted. See [Retries](#retries) |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN` | Only when you are not using a role or profile |
 
 `[foundry].endpoint` and `az login` are not required when every model tier and judge tier is `bedrock` and no memory uses `foundry_embeddings`.
@@ -198,7 +219,7 @@ Provider, model id, and region live in the bindings file. They are not part of `
 
 The .NET driver is the `AutoOrg.Runtime.Bedrock` package (`AWSSDK.BedrockRuntime`). It does not reference `AutoOrg.Runtime.Foundry`. Provider-neutral types (`OrgRuntimeConfig`, stores, ingress, tools) live in `AutoOrg.Runtime` under `namespace AutoOrg.Runtime`. The MAF host (`AutoOrg.Runtime.Maf`) only sees `IOrgModelDriver`. `aorg-server` calls `FoundryModelDriver.Register()` and `BedrockModelDriver.Register()`; a Bedrock-only host registers Bedrock alone. A host that registers nothing gets every driver whose `AutoOrg.Runtime.*` assembly sits next to the app, so the examples need no registration call. The engine fails at construction when a tier the bundle uses has no driver. `[foundry]` and `[bedrock]` are opaque provider sections on `OrgRuntimeConfig`.
 
-On Python, `autoorg.agent_runner.LangGraphAgentRunner` owns the LangGraph loop and compaction routing. `foundry_drivers` and `bedrock_drivers` do not import each other. `resolve_model_provider` (in `autoorg-core`) decides which vendor serves a tier: omitted `provider` is Foundry, and `deepagents` uses `backend_provider`. boto3 is imported only when a tier or judge uses Bedrock.
+On Python, `BedrockModelDriver` in `autoorg.bedrock_drivers` implements the [`ModelDriver`](/sdk/python-extensibility#_4-custom-model-providers) protocol, the counterpart of `IOrgModelDriver`. `AgentTurnRunner` and the engine only see that protocol. `resolve_model_provider` (in `autoorg-core`) decides which vendor serves a tier: omitted `provider` is Foundry, and `deepagents` uses `backend_provider`. boto3 is imported only when a tier or judge uses Bedrock.
 
 ```bash
 pip install 'autoorg-langgraph[bedrock]'

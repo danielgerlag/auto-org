@@ -133,8 +133,8 @@ SAFEGUARDS = [
      "if (!ServerSecurityPolicy.FixedTimeEquals(OrgParcel.Hash(release), move.WithdrawalSha256))", "if (false)", "what arrives is checked"),
     ("a cancelled move is finished after a crash", MOVING + "OutgoingMoves.cs",
      "await KeepAsync(await registry.GetAsync(move.OrgId, ct).ConfigureAwait(false), move, ct).ConfigureAwait(false);", "", "P3-06 the computer dies while cancelling"),
-    ("a decision has one name on every replica", "src/maf/AutoOrg.Server/ControlPlaneHostBuilder.cs",
-     "hosted?.DecisionKey ?? DeferredRoleTaskInbox.IdKeyFrom(srvCfg)", "DeferredRoleTaskInbox.IdKeyFrom(srvCfg)", "a decision that was answered"),
+    ("a decision has one name on every replica", "src/maf/AutoOrg.Server/OrgMounts.cs",
+     "_hosted?.DecisionKey ?? DeferredRoleTaskInbox.IdKeyFrom(srvCfg)", "DeferredRoleTaskInbox.IdKeyFrom(srvCfg)", "a decision that was answered"),
     ("each person has a share", HOSTED + "TurnShare.cs",
      "private readonly SemaphoreSlim _free = new(places, places);", "private readonly SemaphoreSlim _free = new(1000, 1000);", "one person’s slow"),
     ("replies are limited", DESKTOP + "OutboundHttp.cs",
@@ -210,8 +210,9 @@ SAFEGUARDS = [
      "(_, open) => open + 1) > MaxStreams)", "(_, open) => open + 1) > int.MaxValue)", "E3-11"),
     ("a stream on a server ends in time", EVENTS + "EventsServer.cs",
      "ended.CancelAfter(_maxStream);", "", "E3-10"),
-    ("organizations recover independently", "src/maf/AutoOrg.Server/ControlPlaneHostBuilder.cs",
-     "if (recovering.TryAdd(m.OrgId, true)) _ = RecoverAsync(m);", "await RecoverAsync(m);", "one person’s stuck deliveries"),
+    ("organizations recover independently", "src/maf/AutoOrg.Server/Background/OutboxRecoveryService.cs",
+     "_running[target.OrgId] = RecoverAsync(target, PlacesFor(target.Owner), stopping);",
+     "RecoverAsync(target, PlacesFor(target.Owner), stopping).GetAwaiter().GetResult();", "one person’s stuck deliveries"),
 ]
 
 

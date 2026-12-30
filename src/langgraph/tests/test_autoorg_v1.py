@@ -13,6 +13,7 @@ import pytest
 
 from autoorg import (
     AutoOrgLangGraphEngine,
+    ModelDrivers,
     OrgEnvelope,
     PythonOrgStepKernel,
     RoleTaskNotFoundError,
@@ -100,8 +101,8 @@ def _desk_engine(monkeypatch, draft, payouts):
         SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=tools))], usage=None)
         for tools in (calls, [])
     ]
-    monkeypatch.setattr("autoorg.engine.resolve_foundry_connection", lambda _: ("https://offline.invalid", None))
-    monkeypatch.setattr("autoorg.engine.create_foundry_openai_client", lambda *_: client)
+    monkeypatch.setattr("autoorg.foundry_drivers.resolve_foundry_connection", lambda _: ("https://offline.invalid", None))
+    monkeypatch.setattr("autoorg.foundry_drivers.create_foundry_openai_client", lambda *_: client)
     engine = AutoOrgLangGraphEngine(bundle, BINDINGS_PATH, tools={
         "PaymentApi": lambda op, ctx, args: payouts.append(args) or "OK",
     })
@@ -119,6 +120,8 @@ def test_langgraph_interrupt_and_quarantined_memory_end_to_end(monkeypatch):
                                         {"ticket_id": ticket, "body": "3-day outage, refund $250"})
         request, = engine.pending_role_task_requests(ticket)
         assert paused["__interrupt__"][0].value == request
+        parked, = [e for e in engine.flight_log if e["eventKind"] == "ROLE_TASK_PARKED"]
+        assert parked["detail"] == f"actor=RefundGateActor[{ticket}] task=ApproveRefund hash={request['bound_hash']}"
         assert not engine.get_external_outputs(ticket)
         state = engine.actor_store.load_one("RefundGateActor", ticket).state
         assert state.effect_ledger == {f"gate:Manager:ApproveRefund:{request['bound_hash']}"}
@@ -415,11 +418,12 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     }]
     handlers = {"emit_Done_to_External": lambda a: (emitted.append(a), "Emitted")[1]}
 
+    usage: list[tuple[int, int]] = []
     # 1. Happy path: ambient read_file/write_file/ls/task are stripped; only .aorg tool (+ write_todos) exposed!
     esc, reason, turns, last_txt = run_deep_agent(
         agent_name="Worker",
         tier_cfg={"provider": "deepagents", "deployment": "fake"},
-        foundry_endpoint="",
+        drivers=ModelDrivers([]),
         instructions="Do work.",
         prior_history=[],
         user_prompt="Go",
@@ -428,8 +432,10 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
         max_turns=4,
         max_tokens=10_000,
         model_override=_BoundFakeModel(mode="happy", counter=[]),
+        on_usage=lambda *tokens: usage.append(tokens),
     )
     assert not esc and reason == ""
+    assert usage == [(20, 10), (20, 10)]
     assert turns == 2
     assert emitted == [{"id": "OK-1"}]
     assert "Finished cleanly." in last_txt
@@ -444,7 +450,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     esc2, reason2, turns2, _ = run_deep_agent(
         agent_name="Spinner",
         tier_cfg={"provider": "deepagents", "deployment": "fake"},
-        foundry_endpoint="",
+        drivers=ModelDrivers([]),
         instructions="Spin",
         prior_history=[],
         user_prompt="Go",
@@ -461,7 +467,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     esc3, reason3, _, _ = run_deep_agent(
         agent_name="Expensive",
         tier_cfg={"provider": "deepagents", "deployment": "fake"},
-        foundry_endpoint="",
+        drivers=ModelDrivers([]),
         instructions="Expensive",
         prior_history=[],
         user_prompt="Go",
@@ -510,7 +516,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     esc4, _, _, last4 = run_deep_agent(
         agent_name="ThreadWorker",
         tier_cfg={"provider": "deepagents", "deployment": "fake"},
-        foundry_endpoint="",
+        drivers=ModelDrivers([]),
         instructions="Work",
         prior_history=[{"role": "user", "content": "old q"}, {"role": "assistant", "content": "OLD_REPLY_DO_NOT_DUP"}],
         user_prompt="new q",
@@ -527,7 +533,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     esc5, reason5, _, _ = run_deep_agent(
         agent_name="MetaBudget",
         tier_cfg={"provider": "deepagents", "deployment": "fake"},
-        foundry_endpoint="",
+        drivers=ModelDrivers([]),
         instructions="Work",
         prior_history=[],
         user_prompt="go",
@@ -551,7 +557,7 @@ def test_engine_boots_without_foundry_endpoint_for_non_foundry_deepagents(tmp_pa
         encoding="utf-8",
     )
     eng = AutoOrgLangGraphEngine(load_bundle(), bpath)
-    assert eng.openai_client is None
+    assert not eng.model_drivers["foundry"].ready
 
 
 def test_declarative_thread_compaction_sliding_window_summarize_and_per_agent_override():
@@ -664,7 +670,8 @@ def test_foundry_judge_driver_native_microsoft_decision_1_1(monkeypatch):
         ],
     }
 
-    output, summary, _ = driver.evaluate(judge_ir, ["Double-charged $40"])
+    output, summary, _ms, *tokens = driver.evaluate(judge_ir, ["Double-charged $40"])
+    assert tokens == [90, 3]
     assert captured["url"] == "https://example.cognitiveservices.azure.com/providers/microsoft/v1/systemone"
     payload = captured["json"]
     assert payload["model"] == "Decision-1.1"
@@ -725,7 +732,7 @@ def test_deepagents_recoverable_tool_error_returns_to_model():
     esc, reason, turns, _ = run_deep_agent(
         agent_name="Coder",
         tier_cfg={"provider": "deepagents", "deployment": "fake"},
-        foundry_endpoint="",
+        drivers=ModelDrivers([]),
         instructions="Work.",
         prior_history=[],
         user_prompt="Go",

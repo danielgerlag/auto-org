@@ -460,7 +460,7 @@ internal sealed class OwnerGate
     {
         var obj = ParseObject(body);
         if (obj["bundleJson"] is not null) throw new ArgumentException("Send 'aorgSource'; sealed bundles are not accepted here.");
-        (candidate, _) = ControlPlaneHostBuilder.ParseBundleFromRequest(obj, ProofPolicy.DevBfs, ProofTrustOptions.None);
+        (candidate, _) = DeploymentRequests.ParseBundle(obj, ProofPolicy.DevBfs, ProofTrustOptions.None);
         bindings = obj.Text("bindingsToml");
         if (action.Equals("upgrade", StringComparison.OrdinalIgnoreCase)) bindings ??= record.BindingsToml;
         if (!string.IsNullOrWhiteSpace(bindings)) _profile.ParseDeployedBindings(bindings);

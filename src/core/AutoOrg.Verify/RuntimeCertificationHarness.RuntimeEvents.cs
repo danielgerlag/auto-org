@@ -1,0 +1,335 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json.Nodes;
+using AutoOrg.Core;
+
+namespace AutoOrg.Verify;
+
+public static partial class RuntimeCertificationHarness
+{
+    private const string TckRuntimeEventsSpec = """
+        org TckEventsOrg version "1.0.0"
+        msg Open(id: Id)
+        msg Ask(id: Id, body: Str, score: Int)
+        msg Question(id: Id, body: Str)
+        msg Answer(id: Id, text: Str)
+
+        readonly tool LookupApi { find(id: Id) -> Str cost_usd: 0.5 }
+        irreversible tool AuditApi { note(id: Id) -> Str cost_usd: 0.25 }
+        extern clamp_bonus(amount: Int) -> Int ensures result >= 0
+
+        judge Screen(body: Str) {
+          model: decision_tier("screen")
+          questions { risky: noul("Risky") }
+        }
+
+        decision Tier(score: Int) -> Str first {
+          score > 5 => "High"
+          else      => "Low"
+        }
+
+        role Lead sla 1h timeout expire
+
+        actor Desk[id: Id] {
+          state { ready: Bool = false asked: Int = 0 }
+          on o: Open from Client { ready = true }
+          on a: Ask from Client {
+            stash_until ready
+            let screen = judge Screen(a.body)
+            let bonus = extern clamp_bonus(a.score)
+            let tier = Tier(bonus)
+            let found = call LookupApi.find(id)
+            asked = asked + 1
+            call AuditApi.note(id)
+            emit Question(id, tier) -> Helper
+          }
+        }
+
+        agent Helper {
+          model "worker" turns 4
+          decisions Tier
+          receives Question
+          emits Answer -> External
+          escalates Lead
+          "Answer the question."
+        }
+        """;
+
+    // -------------------------------------------------------------------------
+    // Suite 15: Model failures (record, retry or escalate) and the flight events every host reads
+    // -------------------------------------------------------------------------
+    private static async Task<CertificationSuiteResult> RunSuite15RuntimeEventsAsync(
+        IRuntimeTckAdapter adapter, IReadOnlySet<string> capabilities, string tmpDir, CancellationToken ct)
+    {
+        const int number = 15;
+        const string id = "runtime-events", title = "Model Failures & Flight Events";
+        var checks = new List<CertificationCheckResult>();
+        if (!capabilities.Contains("runtime_events"))
+        {
+            checks.Add(new("15.0", "Runtime advertises the runtime_events capability", false, "hello.capabilities lacks 'runtime_events'"));
+            return new(number, id, title, false, checks);
+        }
+
+        var spec = AorgParser.Parse(TckRuntimeEventsSpec);
+        var bundle = ParseBundleObj(OrgBundle.Build(spec, TckRuntimeEventsSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK")));
+        await using var model = new TckModelServer();
+
+        async Task<EventsRun> RunAsync(string behavior, string[] messages, int? maxAttempts = null, bool hotSwap = false)
+        {
+            var bindings = Path.Combine(tmpDir, $"events-{behavior}-{maxAttempts}.toml");
+            File.WriteAllText(bindings, $"""
+                [openrouter]
+                api_key = "tck"
+                base_url = "{model.BaseUrl}"
+
+                [models.tiers.worker]
+                provider = "openrouter"
+                deployment = "{behavior}"
+                input_usd_per_1m = 10.0
+                output_usd_per_1m = 20.0
+
+                [judges.decision_tiers.screen]
+                provider = "openrouter"
+                deployment = "{TckModelServer.Judge}"
+                input_usd_per_1m = 100.0
+                output_usd_per_1m = 200.0
+                """);
+            var envelopes = new JsonArray(messages.Select(msg => (JsonNode)new JsonObject
+            {
+                ["envelopeId"] = $"ev-{msg}",
+                ["correlationId"] = "EV",
+                ["sender"] = "Client",
+                ["target"] = "Desk",
+                ["msgType"] = msg,
+                ["payload"] = msg == "Ask"
+                    ? new JsonObject { ["id"] = "A", ["body"] = "help", ["score"] = 9 }
+                    : new JsonObject { ["id"] = "A" }
+            }).ToArray());
+            var parameters = new JsonObject
+            {
+                ["bundle"] = bundle.DeepClone(),
+                ["bindingsPath"] = bindings,
+                ["envelopes"] = envelopes,
+                ["hotSwap"] = hotSwap
+            };
+            if (maxAttempts is { } limit) parameters["outboxMaxAttempts"] = limit;
+            return new EventsRun(await adapter.InvokeAsync("runtime_events_test", parameters, ct).ConfigureAwait(false));
+        }
+
+        var rejected = await RunAsync(TckModelServer.Reject, ["Open", "Ask"]).ConfigureAwait(false);
+        checks.Add(new("15.1", "A model failure that cannot be retried is recorded and escalated, and the batch is acknowledged",
+            rejected is { Pending: 0, Dead: 0, Thrown: 0 } && rejected.Count("AGENT_ERROR") == 1
+            && rejected.Count("AGENT_RUN") == 0 && rejected.EscalatedOnce("AGENT_ERROR_ESCALATE"), rejected.Summary));
+
+        var dropped = await RunAsync(TckModelServer.Drop, ["Open", "Ask"]).ConfigureAwait(false);
+        checks.Add(new("15.2", "A transient model failure without side effects fails the outbox batch for a retry and does not escalate",
+            dropped is { Pending: 1, Dead: 0, Thrown: 1, Escalations.Count: 0 } && dropped.Count("AGENT_ERROR") == 1
+            && dropped.Count("OUTBOX_BATCH_RETRY_FAILED") == 1 && dropped.Count("AGENT_ERROR_ESCALATE") == 0, dropped.Summary));
+
+        var dead = await RunAsync(TckModelServer.Drop, ["Open", "Ask"], maxAttempts: 1).ConfigureAwait(false);
+        checks.Add(new("15.3", "A batch dead-lettered on an agent emit escalates to the agent's role",
+            dead is { Dead: 1, Thrown: 1 } && dead.Count("OUTBOX_BATCH_DEAD") == 1 && dead.EscalatedOnce("AGENT_ERROR_ESCALATE"), dead.Summary));
+
+        var usedTool = await RunAsync(TckModelServer.ToolThenDrop, ["Open", "Ask"]).ConfigureAwait(false);
+        checks.Add(new("15.4", "A transient model failure after a tool call escalates instead of running the turn again",
+            usedTool is { Pending: 0, Dead: 0, Thrown: 0 } && usedTool.Count("AGENT_DECIDE_SIM") == 1 && usedTool.Count("AGENT_ERROR") == 1
+            && usedTool.EscalatedOnce("AGENT_ERROR_ESCALATE"), usedTool.Summary));
+
+        // Ask is stashed until Open arrives, and the second Open is a duplicate.
+        var answered = await RunAsync(TckModelServer.Answer, ["Ask", "Open", "Open"], hotSwap: true).ConfigureAwait(false);
+        string[] names =
+        [
+            "EXTERNAL_IN", "ACTOR_STASHED", "ACTOR_DEDUP", "JUDGE_EVAL", "EXTERN_FN_CALL", "ACTOR_TOOL_CALL", "DECISION_EVAL", "ACTOR_TURN",
+            "OUTBOX_IRREVERSIBLE_CALL", "AGENT_EMIT", "AGENT_RUN", "EXTERNAL_OUT", "BUNDLE_HOT_SWAPPED"
+        ];
+        var missing = names.Where(n => answered.Count(n) == 0).ToList();
+        checks.Add(new("15.5", "Flight events use the canonical names", missing.Count == 0,
+            missing.Count == 0 ? $"{names.Length} names seen" : $"missing: {string.Join(", ", missing)}; {answered.Summary}"));
+
+        var runs = new[] { rejected, dropped, dead, usedTool, answered };
+        var malformed = runs.SelectMany(r => r.Events).Where(e => !HasFlightFields(e)).Take(3).Select(e => e.ToJsonString()).ToList();
+        checks.Add(new("15.6", "Every flight event carries the canonical fields with their types",
+            malformed.Count == 0 && runs.All(r => r.Events.Count > 0),
+            malformed.Count == 0 ? $"{runs.Sum(r => r.Events.Count)} events checked" : string.Join(" ", malformed)));
+
+        var usage = new (string Kind, int Input, int Output, double? Cost)[]
+        {
+            ("AGENT_RUN", 200, 20, 0.0024), ("JUDGE_EVAL", 40, 2, 0.0044), ("ACTOR_TOOL_CALL", 0, 0, 0.5),
+            ("OUTBOX_IRREVERSIBLE_CALL", 0, 0, 0.25), ("ACTOR_TURN", 0, 0, null)
+        };
+        var wrong = usage.Where(u => !answered.Reports(u.Kind, u.Input, u.Output, u.Cost)).Select(u => u.Kind).ToList();
+        if (!usedTool.Reports("AGENT_ERROR", 100, 10, 0.0012)) wrong.Add("AGENT_ERROR");
+        checks.Add(new("15.7", "Model, judge and tool events report the tokens and cost that were used, including before a failure", wrong.Count == 0,
+            wrong.Count == 0 ? "tokens and costs match" : $"wrong usage: {string.Join(", ", wrong)}; {answered.Usage} {usedTool.Usage}"));
+
+        return new(number, id, title, checks.All(c => c.Passed), checks);
+    }
+
+    private static bool HasFlightFields(JsonObject e)
+    {
+        static bool Text(JsonNode? n) => n is JsonValue v && v.TryGetValue<string>(out _);
+        static bool Whole(JsonNode? n) => n is JsonValue v && v.TryGetValue<long>(out var i) && i >= 0;
+        return Text(e["timestamp"]) && DateTimeOffset.TryParse(e["timestamp"]!.GetValue<string>(), out _)
+            && Text(e["correlationId"]) && Text(e["principal"]) && Text(e["eventKind"]) && Text(e["detail"])
+            && Whole(e["latencyMs"]) && Whole(e["inputTokens"]) && Whole(e["outputTokens"])
+            && e.ContainsKey("costUsd") && (e["costUsd"] is null || e["costUsd"] is JsonValue c && c.TryGetValue<double>(out var usd) && usd >= 0);
+    }
+
+    private sealed class EventsRun(TckResponse response)
+    {
+        public List<JsonObject> Events { get; } = response.Result?["events"]?.AsArray().OfType<JsonObject>().ToList() ?? [];
+        public List<string> Escalations { get; } = response.Result?["escalations"]?.AsArray().Select(e => e!.GetValue<string>()).ToList() ?? [];
+        public int Pending { get; } = response.Result?["pendingBatches"]?.GetValue<int>() ?? -1;
+        public int Dead { get; } = response.Result?["deadBatches"]?.GetValue<int>() ?? -1;
+        public int Thrown { get; } = response.Result?["thrown"]?.GetValue<int>() ?? -1;
+
+        public string Summary => response.Ok
+            ? $"pending={Pending} dead={Dead} thrown={Thrown} escalations=[{string.Join(", ", Escalations)}] events=[{string.Join(", ", Events.Select(e => e["eventKind"]))}]"
+            : $"{response.ErrorCode}: {response.ErrorMessage}";
+
+        public string Usage => string.Join(" ", Events.Where(e => e["costUsd"] is not null)
+            .Select(e => $"{e["eventKind"]}={e["inputTokens"]}/{e["outputTokens"]}/{e["costUsd"]}"));
+
+        public int Count(string kind) => Events.Count(e => e["eventKind"]?.ToString() == kind);
+
+        public bool EscalatedOnce(string kind) => Count(kind) == 1
+            && Escalations is [var only] && only.StartsWith("Lead:EV:ModelError:", StringComparison.Ordinal);
+
+        public bool Reports(string kind, int input, int output, double? cost)
+        {
+            var found = Events.Where(e => e["eventKind"]?.ToString() == kind).ToList();
+            return found.Count > 0 && found.All(e => HasFlightFields(e)
+                && e["inputTokens"]!.GetValue<int>() == input && e["outputTokens"]!.GetValue<int>() == output
+                && (cost is null ? e["costUsd"] is null : e["costUsd"] is not null && Math.Abs(e["costUsd"]!.GetValue<double>() - cost.Value) < 1e-9));
+        }
+    }
+
+    /// <summary>
+    /// A loopback OpenAI-compatible chat endpoint whose behavior is chosen by the requested model name, so a runtime
+    /// under test fails through its own model client.
+    /// </summary>
+    private sealed class TckModelServer : IAsyncDisposable
+    {
+        public const string Answer = "tck-answer", Reject = "tck-reject", Drop = "tck-drop", ToolThenDrop = "tck-tool-then-drop", Judge = "tck-judge";
+
+        private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        private readonly CancellationTokenSource _stop = new();
+        private readonly Task _accept;
+
+        public TckModelServer()
+        {
+            _listener.Start();
+            _accept = AcceptAsync();
+        }
+
+        public string BaseUrl => $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}/v1";
+
+        private async Task AcceptAsync()
+        {
+            while (!_stop.IsCancellationRequested)
+            {
+                TcpClient client;
+                try { client = await _listener.AcceptTcpClientAsync(_stop.Token).ConfigureAwait(false); }
+                catch (Exception ex) when (ex is OperationCanceledException or SocketException or ObjectDisposedException) { return; }
+                _ = ServeAsync(client);
+            }
+        }
+
+        private async Task ServeAsync(TcpClient client)
+        {
+            using (client)
+            {
+                try
+                {
+                    var stream = client.GetStream();
+                    var request = await ReadBodyAsync(stream, _stop.Token).ConfigureAwait(false);
+                    if (request is null || Respond(request) is not { } response) return;
+                    var body = Encoding.UTF8.GetBytes(response.Body.ToJsonString());
+                    var head = Encoding.ASCII.GetBytes(
+                        $"HTTP/1.1 {response.Status}\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(head, _stop.Token).ConfigureAwait(false);
+                    await stream.WriteAsync(body, _stop.Token).ConfigureAwait(false);
+                    // Closing with unread request bytes would reset the connection and could lose the reply.
+                    client.Client.Shutdown(SocketShutdown.Send);
+                    await stream.CopyToAsync(Stream.Null, _stop.Token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is IOException or OperationCanceledException or SocketException or System.Text.Json.JsonException) { }
+            }
+        }
+
+        /// <summary>The reply, or null to close the connection without one.</summary>
+        private static (string Status, JsonObject Body)? Respond(JsonObject request)
+        {
+            bool afterTool = request["messages"]?.AsArray().LastOrDefault()?["role"]?.ToString() == "tool";
+            return request["model"]?.ToString() switch
+            {
+                Answer => ("200 OK", afterTool ? Completion("done", 100, 10)
+                    : Completion("", 100, 10, "emit_Answer_to_External", new JsonObject { ["id"] = "A", ["text"] = "ok" })),
+                ToolThenDrop when !afterTool => ("200 OK", Completion("", 100, 10, "decide_Tier", new JsonObject { ["score"] = 1 })),
+                Judge => ("200 OK", Completion("0", 40, 2)),
+                Reject => ("400 Bad Request", Error("tck rejection")),
+                null => ("411 Length Required", Error("The TCK model endpoint needs a JSON body with a Content-Length header.")),
+                _ => null
+            };
+        }
+
+        private static JsonObject Error(string message)
+            => new() { ["error"] = new JsonObject { ["message"] = message, ["type"] = "invalid_request_error" } };
+
+        private static JsonObject Completion(string text, int input, int output, string? tool = null, JsonObject? arguments = null)
+        {
+            var message = new JsonObject { ["role"] = "assistant", ["content"] = text };
+            if (tool is not null)
+                message["tool_calls"] = new JsonArray(new JsonObject
+                {
+                    ["id"] = "call-1",
+                    ["type"] = "function",
+                    ["function"] = new JsonObject { ["name"] = tool, ["arguments"] = arguments!.ToJsonString() }
+                });
+            return new JsonObject
+            {
+                ["id"] = "tck",
+                ["object"] = "chat.completion",
+                ["created"] = 0,
+                ["model"] = "tck",
+                ["choices"] = new JsonArray(new JsonObject
+                {
+                    ["index"] = 0, ["message"] = message, ["finish_reason"] = tool is null ? "stop" : "tool_calls"
+                }),
+                ["usage"] = new JsonObject { ["prompt_tokens"] = input, ["completion_tokens"] = output, ["total_tokens"] = input + output }
+            };
+        }
+
+        /// <summary>The JSON body, empty when no Content-Length was sent, or null when the client disconnected.</summary>
+        private static async Task<JsonObject?> ReadBodyAsync(NetworkStream stream, CancellationToken ct)
+        {
+            var received = new MemoryStream();
+            var buffer = new byte[8192];
+            int bodyStart = -1, length = 0;
+            while (bodyStart < 0 || received.Length < bodyStart + length)
+            {
+                int read = await stream.ReadAsync(buffer, ct).ConfigureAwait(false);
+                if (read == 0) return null;
+                received.Write(buffer, 0, read);
+                if (bodyStart >= 0) continue;
+                var text = Encoding.Latin1.GetString(received.GetBuffer(), 0, (int)received.Length);
+                int end = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                if (end < 0) continue;
+                bodyStart = end + 4;
+                foreach (var line in text[..end].Split("\r\n"))
+                    if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
+                        length = int.Parse(line["Content-Length:".Length..], System.Globalization.CultureInfo.InvariantCulture);
+            }
+            return length == 0 ? [] : JsonNode.Parse(received.GetBuffer().AsSpan(bodyStart, length))?.AsObject();
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            _stop.Cancel();
+            _listener.Stop();
+            await _accept.ConfigureAwait(false);
+            _stop.Dispose();
+        }
+    }
+}

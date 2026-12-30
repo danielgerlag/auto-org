@@ -8,33 +8,48 @@ profile, ECS task role, or EC2 instance profile. When an API key is found, the p
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import cached_property
 import json
 import logging
 import os
+import re
 import time
 from typing import Any, Iterator
 
 from . import _constrained_token as judge
-from ._provider_utils import usage_response, clean_setting, tier_maps
+from autoorg_core.bindings import OrgBindingsValidationError, resolve_model_provider
+from ._provider_utils import JudgeResult, TokenUsage, clean_setting, provider_name, tier_maps
+from .model_drivers import ModelDriver, ModelTurn, ModelTurnRequest, RetryPolicy, register_model_driver
 
 
 DEFAULT_MAX_TOKENS = 4096
 _BLOCKED_STOPS = {"guardrail_intervened", "content_filtered"}
+_TRANSIENT_CODES = {
+    "throttlingexception", "throttling", "toomanyrequestsexception", "serviceunavailableexception",
+    "serviceunavailable", "requestlimitexceeded", "modelnotreadyexception", "slowdown",
+}
 
 
 _LOG = logging.getLogger("autoorg.bedrock")
 
 
 class BedrockConverseError(RuntimeError):
-    def __init__(self, code: str, message: str, *, content_filtered: bool = False):
+    def __init__(self, code: str, message: str, *, content_filtered: bool = False, status_code: int = 0):
         super().__init__(f"{code}: {message}" if code else message)
         self.code = code
         self.content_filtered = content_filtered
+        self.status_code = status_code
+
+    @property
+    def is_transient(self) -> bool:
+        return not self.content_filtered and (self.status_code in (429, 503) or self.code.lower() in _TRANSIENT_CODES)
 
 
 BEDROCK_API_KEY_ENV = "AWS_BEARER_TOKEN_BEDROCK"
 BEARER_AUTH_SCHEME = "httpBearerAuth"
+RETRY_MODES = ("adaptive", "standard")
+_WHOLE_NUMBER = re.compile(r"\+?[0-9]{1,9}")
 
 
 @dataclass(frozen=True)
@@ -43,6 +58,8 @@ class BedrockSettings:
     profile: str | None = None
     endpoint_url: str | None = None
     api_key: str | None = field(default=None, repr=False)
+    retry_mode: str = "adaptive"
+    max_retries: int = 5
 
     @property
     def auth_method(self) -> str:
@@ -52,7 +69,8 @@ class BedrockSettings:
     def __repr__(self) -> str:
         return (
             f"BedrockSettings(region={self.region!r}, profile={self.profile!r}, endpoint_url={self.endpoint_url!r}, "
-            f"auth_method={self.auth_method!r}, api_key={'***' if self.api_key else None!r})"
+            f"auth_method={self.auth_method!r}, api_key={'***' if self.api_key else None!r}, "
+            f"retry_mode={self.retry_mode!r}, max_retries={self.max_retries!r})"
         )
 
     __str__ = __repr__
@@ -85,10 +103,6 @@ class ConverseTurn:
     assistant_message: dict[str, Any]
     blocked: bool = False
 
-    @property
-    def usage_response(self) -> Any:
-        return usage_response(self.input_tokens, self.output_tokens)
-
 
 def resolve_bedrock_settings(bindings: dict[str, Any] | None) -> BedrockSettings:
     raw = (bindings or {}).get("bedrock") or {}
@@ -103,21 +117,28 @@ def resolve_bedrock_settings(bindings: dict[str, Any] | None) -> BedrockSettings
     profile = clean_setting(raw.get("profile")) or None
     endpoint = clean_setting(raw.get("endpoint_url")) or clean_setting(os.environ.get("BEDROCK_ENDPOINT_URL")) or None
     api_key = clean_setting(raw.get("api_key")) or clean_setting(os.environ.get(BEDROCK_API_KEY_ENV)) or None
-    return BedrockSettings(region=region, profile=profile, endpoint_url=endpoint, api_key=api_key)
+    retry_mode = clean_setting(raw.get("retry_mode")) or clean_setting(os.environ.get("AWS_RETRY_MODE"))
+    max_retries = _whole_number(raw.get("max_retries"))
+    if max_retries is None:
+        # AWS_MAX_ATTEMPTS counts the first call too.
+        max_retries = (_whole_number(os.environ.get("AWS_MAX_ATTEMPTS")) or BedrockSettings.max_retries + 1) - 1
+    return BedrockSettings(
+        region=region, profile=profile, endpoint_url=endpoint, api_key=api_key, max_retries=max_retries,
+        retry_mode=retry_mode.lower() if retry_mode.lower() in RETRY_MODES else BedrockSettings.retry_mode,
+    )
+
+
+def _whole_number(value: Any) -> int | None:
+    text = str(value).strip()
+    return int(text) if _WHOLE_NUMBER.fullmatch(text) else None
 
 
 def bindings_use_bedrock(bindings: dict[str, Any] | None) -> bool:
     if not bindings:
         return False
     tiers, judges = tier_maps(bindings)
-    for cfg in list(tiers.values()) + list(judges.values()):
-        if not isinstance(cfg, dict):
-            continue
-        provider = str(cfg.get("provider") or "").lower()
-        backend = str(cfg.get("backend_provider") or "").lower()
-        if provider == "bedrock" or (provider == "deepagents" and backend == "bedrock"):
-            return True
-    return False
+    return (any(isinstance(cfg, dict) and resolve_model_provider(cfg) == "bedrock" for cfg in tiers.values())
+            or any(isinstance(cfg, dict) and provider_name(cfg) == "bedrock" for cfg in judges.values()))
 
 
 def bindings_need_converse_client(bindings: dict[str, Any] | None) -> bool:
@@ -125,24 +146,16 @@ def bindings_need_converse_client(bindings: dict[str, Any] | None) -> bool:
     if not bindings:
         return False
     tiers, judges = tier_maps(bindings)
-    for cfg in tiers.values():
-        if isinstance(cfg, dict) and str(cfg.get("provider") or "").lower() == "bedrock":
-            return True
-    for cfg in judges.values():
-        if isinstance(cfg, dict) and str(cfg.get("provider") or "foundry").lower() == "bedrock":
-            return True
-    return False
+    return any(isinstance(cfg, dict) and provider_name(cfg) == "bedrock" for cfg in (*tiers.values(), *judges.values()))
 
 
 def validate_bedrock_bindings(bindings: dict[str, Any]) -> None:
     """Provider rules live with the Bedrock driver, not the neutral bindings loader."""
-    from autoorg_core.bindings import OrgBindingsValidationError
-
     tiers = (bindings.get("models") or {}).get("tiers") or {}
     judges = (bindings.get("judges") or {}).get("decision_tiers") or {}
     if isinstance(tiers, dict):
         for name, cfg in tiers.items():
-            if not isinstance(cfg, dict) or str(cfg.get("provider") or "").lower() != "bedrock":
+            if not isinstance(cfg, dict) or provider_name(cfg) != "bedrock":
                 continue
             if not str(cfg.get("deployment") or "").strip():
                 raise OrgBindingsValidationError(
@@ -155,7 +168,7 @@ def validate_bedrock_bindings(bindings: dict[str, Any]) -> None:
                 )
     if isinstance(judges, dict):
         for name, cfg in judges.items():
-            if not isinstance(cfg, dict) or str(cfg.get("provider") or "foundry").lower() != "bedrock":
+            if not isinstance(cfg, dict) or provider_name(cfg) != "bedrock":
                 continue
             if not str(cfg.get("deployment") or "").strip():
                 raise OrgBindingsValidationError(
@@ -167,6 +180,18 @@ def validate_bedrock_bindings(bindings: dict[str, Any]) -> None:
                     f"[judges.decision_tiers.{name}] uses provider 'bedrock', which only supports mode 'constrained_token' (got '{mode}'). "
                     "Foundry modes 'calibrated_logprobs' and 'native_decisions' are not available on Bedrock."
                 )
+    settings = resolve_bedrock_settings(bindings)
+    if settings.api_key and (settings.endpoint_url or "").lower().startswith("http://"):
+        raise OrgBindingsValidationError(
+            f"[bedrock].endpoint_url '{settings.endpoint_url}' uses http://, but a Bedrock API key is only sent over https://."
+        )
+    section = bindings.get("bedrock") or {}
+    retry_mode = clean_setting(section.get("retry_mode"))
+    if retry_mode and retry_mode.lower() not in RETRY_MODES:
+        raise OrgBindingsValidationError(f"[bedrock].retry_mode '{retry_mode}' is invalid. Expected 'adaptive' or 'standard'.")
+    max_retries = section.get("max_retries")
+    if max_retries is not None and _whole_number(max_retries) is None and clean_setting(str(max_retries)):
+        raise OrgBindingsValidationError(f"[bedrock].max_retries '{max_retries}' must be a non-negative integer.")
 
 
 def require_bedrock_region(settings: BedrockSettings) -> str:
@@ -190,23 +215,30 @@ def _create_bedrock_client(settings: BedrockSettings, service_name: str) -> Any:
         raise ImportError(
             "Amazon Bedrock requires boto3. Install with: pip install 'autoorg-langgraph[bedrock]'"
         ) from exc
-    kwargs: dict[str, Any] = {"service_name": service_name, "region_name": settings.region}
+    kwargs: dict[str, Any] = {
+        "service_name": service_name, "region_name": settings.region, "config": _client_config(settings),
+    }
     if settings.endpoint_url and service_name == "bedrock-runtime":
         kwargs["endpoint_url"] = settings.endpoint_url
     if settings.api_key:
         # The API key replaces the credential chain: the profile is not read and partial or
         # invalid AWS credentials in the environment cannot break client creation.
         import botocore.session
-        from botocore.config import Config
         from botocore.credentials import CredentialResolver
 
         core = botocore.session.get_session()
         core.register_component("credential_provider", CredentialResolver(providers=[]))
         core.register_component("token_provider", _StaticBedrockToken(settings.api_key))
-        kwargs["config"] = Config(auth_scheme_preference=BEARER_AUTH_SCHEME)
         return boto3.Session(botocore_session=core).client(**kwargs)
     session = boto3.Session(profile_name=settings.profile) if settings.profile else boto3.Session()
     return session.client(**kwargs)
+
+
+def _client_config(settings: BedrockSettings) -> Any:
+    from botocore.config import Config
+
+    retries = {"mode": settings.retry_mode, "total_max_attempts": settings.max_retries + 1}
+    return Config(retries=retries, auth_scheme_preference=BEARER_AUTH_SCHEME if settings.api_key else None)
 
 
 def bedrock_model_settings(tier_cfg: dict[str, Any], settings: BedrockSettings) -> dict[str, Any]:
@@ -215,7 +247,7 @@ def bedrock_model_settings(tier_cfg: dict[str, Any], settings: BedrockSettings) 
     if not deployment:
         raise ValueError("Deep Agents backend_provider 'bedrock' requires deployment set to a model id or inference profile id.")
     region = require_bedrock_region(settings)
-    kwargs: dict[str, Any] = {"model": deployment, "region_name": region}
+    kwargs: dict[str, Any] = {"model": deployment, "region_name": region, "config": _client_config(settings)}
     if settings.api_key:
         # Both clients come from the driver so credential resolution is bypassed in bearer mode.
         kwargs["client"] = _create_bedrock_client(settings, "bedrock-runtime")
@@ -242,7 +274,8 @@ def _error_from_exception(exc: Exception) -> BedrockConverseError | None:
         or "content filter" in message.lower()
         or code.lower() in _BLOCKED_STOPS
     )
-    return BedrockConverseError(code, message, content_filtered=filtered)
+    metadata = response.get("ResponseMetadata") or {}
+    return BedrockConverseError(code, message, content_filtered=filtered, status_code=int(metadata.get("HTTPStatusCode") or 0))
 
 
 def _parse_args(raw: Any) -> dict[str, Any]:
@@ -533,6 +566,11 @@ class BedrockConverseClient:
         self._runtime = runtime
         self.region = region
 
+    def close(self) -> None:
+        close = getattr(self._runtime, "close", None)
+        if close is not None:
+            close()
+
     def complete(self, request: dict[str, Any]) -> ConverseTurn:
         try:
             response = self._runtime.converse(**request)
@@ -587,12 +625,11 @@ class BedrockJudgeDriver:
         self._client = client
         self._tiers = decision_tiers
 
-    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
+    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> JudgeResult:
         from autoorg_core.bindings import require_decision_tier
         t0 = time.monotonic()
         tier_cfg = require_decision_tier(self._tiers, judge_ir["decisionTier"])
-        provider = str(tier_cfg.get("provider") or "foundry").lower()
-        if provider != "bedrock":
+        if provider_name(tier_cfg) != "bedrock":
             raise ValueError(f"Decision tier '{judge_ir['decisionTier']}' is not a Bedrock tier.")
         mode = str(tier_cfg.get("mode") or "constrained_token").lower()
         if mode != "constrained_token":
@@ -602,6 +639,8 @@ class BedrockJudgeDriver:
             )
         deployment = str(tier_cfg.get("deployment") or "")
         evidence_text = "\n---\n".join("" if v is None else str(v) for v in evidence_values)
+
+        usage = TokenUsage()
 
         def eval_one(question: dict[str, Any]) -> tuple[str, Any, str, bool]:
             prompt, labels = judge.prompt_for("Bedrock", question)
@@ -631,66 +670,13 @@ class BedrockJudgeDriver:
                     detail = detail[:240]
                 name, value, summary = judge.uncertain(question, f"{question['name']}=ERR({code}): {detail}")
                 return name, value, summary, True
+            usage.add(turn.input_tokens, turn.output_tokens)
             if turn.blocked:
                 name, value, summary = judge.fail_closed(question, turn.stop_reason)
                 return name, value, summary, False
             return judge.parse_answer(question, turn.text, labels)
 
-        return judge.evaluate_questions(judge_ir["questions"], eval_one, t0)
-
-
-class RoutingJudgeDriver:
-    """Dispatches each judge to its decision-tier provider.
-
-    Foundry, Bedrock, and OpenRouter have named slots. Other peer providers register through `providers`,
-    keyed by provider name, so this router does not import them.
-    """
-
-    def __init__(
-        self,
-        decision_tiers: dict[str, dict[str, Any]],
-        foundry: Any,
-        bedrock: BedrockJudgeDriver | None,
-        openrouter: Any = None,
-        *,
-        providers: dict[str, Any] | None = None,
-    ):
-        self._tiers = decision_tiers
-        self._foundry = foundry
-        self._bedrock = bedrock
-        self._openrouter = openrouter
-        self._providers = {str(k).strip().lower(): v for k, v in (providers or {}).items()}
-
-    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
-        from autoorg_core.bindings import require_decision_tier
-        tier = require_decision_tier(self._tiers, judge_ir["decisionTier"])
-        provider = str(tier.get("provider") or "foundry").strip().lower()
-        if provider == "bedrock":
-            if self._bedrock is None:
-                raise RuntimeError(
-                    f"Judge '{judge_ir.get('name')}' uses provider 'bedrock' but no Bedrock client is configured. "
-                    "Set [bedrock].region or AWS_REGION."
-                )
-            return self._bedrock.evaluate(judge_ir, evidence_values)
-        if provider == "openrouter":
-            if self._openrouter is None:
-                raise RuntimeError(
-                    f"Judge '{judge_ir.get('name')}' uses provider 'openrouter' but no API key is configured. "
-                    "Set [openrouter].api_key or OPENROUTER_API_KEY."
-                )
-            return self._openrouter.evaluate(judge_ir, evidence_values)
-        if provider in self._providers:
-            driver = self._providers[provider]
-            if driver is None:
-                raise RuntimeError(
-                    f"Judge '{judge_ir.get('name')}' uses provider '{provider}' but no {provider} client is configured."
-                )
-            return driver.evaluate(judge_ir, evidence_values)
-        if self._foundry is None:
-            raise RuntimeError(
-                f"Judge '{judge_ir.get('name')}' uses provider 'foundry' but [foundry].endpoint is empty."
-            )
-        return self._foundry.evaluate(judge_ir, evidence_values)
+        return judge.evaluate_questions(judge_ir["questions"], eval_one, t0, usage)
 
 
 def build_chat_bedrock(tier_cfg: dict[str, Any], settings: BedrockSettings) -> Any:
@@ -702,3 +688,74 @@ def build_chat_bedrock(tier_cfg: dict[str, Any], settings: BedrockSettings) -> A
             "Install with: pip install 'autoorg-langgraph[bedrock,deepagents]'"
         ) from exc
     return ChatBedrockConverse(**bedrock_model_settings(tier_cfg, settings))
+
+
+class BedrockModelDriver(ModelDriver):
+    name = "bedrock"
+    supports_judges = True
+
+    def __init__(self, bindings: dict[str, Any]):
+        self._bindings = bindings
+        self.settings = resolve_bedrock_settings(bindings)
+        self.retry = RetryPolicy(max_retries=self.settings.max_retries, all_transient=True)
+
+    def _open(self, settings: BedrockSettings) -> BedrockConverseClient | None:
+        if not bindings_need_converse_client(self._bindings):
+            return None
+        return BedrockConverseClient(create_bedrock_runtime_client(settings), region=settings.region)
+
+    @cached_property
+    def client(self) -> BedrockConverseClient | None:
+        """For judges. boto3 retries these calls."""
+        return self._open(self.settings)
+
+    @cached_property
+    def turn_client(self) -> BedrockConverseClient | None:
+        """For calls that the runtime retries, so boto3 does not. `retry_mode` still paces the requests."""
+        return self._open(replace(self.settings, max_retries=0))
+
+    @property
+    def ready(self) -> bool:
+        return self.turn_client is not None
+
+    def validate(self, bindings: dict[str, Any]) -> None:
+        if bindings_use_bedrock(bindings):
+            validate_bedrock_bindings(bindings)
+            require_bedrock_region(self.settings)
+        _ = self.client, self.turn_client
+
+    def run_turn(self, request: ModelTurnRequest) -> ModelTurn:
+        if self.turn_client is None:
+            raise RuntimeError("Provider 'bedrock' has no client. Set [bedrock].region or AWS_REGION.")
+        try:
+            turn = run_converse_turn(
+                self.turn_client,
+                model_id=str(request.tier["deployment"]),
+                instructions=request.instructions,
+                messages=request.messages,
+                tool_schemas=request.tools,
+                max_tokens=min(DEFAULT_MAX_TOKENS, request.max_output_tokens),
+                temperature=request.temperature,
+            )
+        except BedrockConverseError as exc:
+            if not exc.content_filtered:
+                raise
+            return ModelTurn(refusal=f"bedrock content filter: {exc.code}")
+        return ModelTurn([turn.assistant_message], turn.tool_calls, turn.text, turn.input_tokens, turn.output_tokens,
+                         f"bedrock {turn.stop_reason}" if turn.blocked else None)
+
+    def evaluate_judge(self, judge_ir: dict[str, Any], evidence: list[Any]) -> JudgeResult:
+        if self.client is None:
+            raise RuntimeError("Provider 'bedrock' has no client. Set [bedrock].region or AWS_REGION.")
+        return BedrockJudgeDriver(self.client, tier_maps(self._bindings)[1]).evaluate(judge_ir, evidence)
+
+    def langchain_model(self, tier: dict[str, Any]) -> Any:
+        return build_chat_bedrock(tier, self.settings)
+
+    def close(self) -> None:
+        for name in ("turn_client", "client"):
+            if (client := self.__dict__.get(name)) is not None:
+                client.close()
+
+
+register_model_driver(BedrockModelDriver.name, BedrockModelDriver)

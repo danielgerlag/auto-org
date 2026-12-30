@@ -304,7 +304,7 @@ org PyOptInGraphOrg version "1.0.0"
     b_inmem = tmp_path / "inmem.toml"
     b_inmem.write_text('[models.tiers.fast]\ndeployment = "gpt-5.4-mini"\n', encoding="utf-8")
     with AutoOrgLangGraphEngine(bundle, b_inmem, proof_policy=ProofPolicy.DEV_BFS) as eng:
-        wtools = eng.agent_runner.get_shared_memory_tool_names("WriterAgent")
+        wtools = eng.get_agent_capability_tool_names("WriterAgent")
         assert "query_memory_Knowledge" in wtools
         assert "write_memory_Knowledge" in wtools
         assert "graph_neighbors_Knowledge" not in wtools
@@ -318,7 +318,7 @@ org PyOptInGraphOrg version "1.0.0"
     b_partial = tmp_path / "partial.toml"
     b_partial.write_text('[models.tiers.fast]\ndeployment = "gpt-5.4-mini"\n[memories.Knowledge]\nbackend = "test_py_traversal_only"\n', encoding="utf-8")
     with AutoOrgLangGraphEngine(bundle, b_partial, proof_policy=ProofPolicy.DEV_BFS) as eng:
-        wtools = eng.agent_runner.get_shared_memory_tool_names("WriterAgent")
+        wtools = eng.get_agent_capability_tool_names("WriterAgent")
         assert "graph_neighbors_Knowledge" in wtools
         assert "graph_link_Knowledge" not in wtools
         assert "graph_supersede_Knowledge" not in wtools
@@ -333,14 +333,14 @@ org PyOptInGraphOrg version "1.0.0"
         encoding="utf-8",
     )
     with AutoOrgLangGraphEngine(bundle, b_full, proof_policy=ProofPolicy.DEV_BFS) as eng:
-        rtools = eng.agent_runner.get_shared_memory_tool_names("ReaderAgent")
+        rtools = eng.get_agent_capability_tool_names("ReaderAgent")
         assert "graph_neighbors_Knowledge" in rtools
         assert "graph_review_Knowledge" in rtools
         assert "propose_memory_Knowledge" in rtools
         assert "graph_link_Knowledge" not in rtools
         assert "graph_supersede_Knowledge" not in rtools
 
-        wtools = eng.agent_runner.get_shared_memory_tool_names("WriterAgent")
+        wtools = eng.get_agent_capability_tool_names("WriterAgent")
         assert "graph_neighbors_Knowledge" in wtools
         assert "graph_link_Knowledge" in wtools
         assert "graph_unlink_Knowledge" in wtools

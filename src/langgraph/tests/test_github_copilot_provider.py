@@ -3,20 +3,21 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
-from openai import AuthenticationError, OpenAI
+from openai import OpenAI
 import pytest
 
-from autoorg.agent_runner import LangGraphAgentRunner
+from autoorg import AgentTurnResult, ModelDrivers
+from autoorg.foundry_drivers import FoundryModelDriver
 from autoorg.github_copilot_drivers import (
+    GitHubCopilotModelDriver,
     GitHubCopilotSettings,
     create_github_copilot_openai_client,
     resolve_github_copilot_settings,
     validate_github_copilot_bindings,
 )
 from autoorg_core.bindings import OrgBindingsValidationError
-from autoorg_core.budget import CorrelationBudgetTracker
-from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.thread_store import InMemoryThreadStore
+from model_fakes import AgentTurns
 
 
 def _client(monkeypatch, handler):
@@ -56,16 +57,16 @@ def _runner(client, protocol="chat_completions", max_tokens=100, bindings=None):
     bundle = {"ir": {"agents": [agent], "messages": [], "decisions": [], "memories": [], "memoryGroups": [],
                      "tools": [{"name": "Probe", "opDecls": [{"name": "apply", "params": [], "returnType": "Str"}]}]}}
     tools = []
-    budgets = CorrelationBudgetTracker([], {})
     store = InMemoryThreadStore()
-    runner = LangGraphAgentRunner(
-        bundle, None, {"tier": {"provider": " github_copilot ", "deployment": "test-model",
-                               "protocol": protocol, "reasoning_effort": "medium"}},
-        ScopedMemoryBroker(bundle), store,
-        {"Probe": lambda *args: tools.append(args) or "ok"}, None, lambda *args: None,
-        github_copilot=client, budgets=budgets, bindings=bindings,
+    copilot, foundry = GitHubCopilotModelDriver({}), FoundryModelDriver({})
+    copilot.client = copilot.turn_client = client
+    turns = AgentTurns(
+        bundle, ModelDrivers([copilot, foundry]), store=store, bindings=bindings,
+        tiers={"tier": {"provider": " github_copilot ", "deployment": "test-model",
+                        "protocol": protocol, "reasoning_effort": "medium"}},
+        tools={"Probe": lambda *args: tools.append(args) or "ok"},
     )
-    return runner, agent, tools, budgets, store
+    return turns, agent, tools, turns.budget.tracker, store
 
 
 @pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
@@ -84,9 +85,10 @@ def test_native_http_tool_calls_remain_in_langgraph(monkeypatch, protocol, max_t
 
     with _client(monkeypatch, handle) as client:
         runner, agent, tools, budgets, store = _runner(client, protocol, max_tokens)
-        emitted, escalated = runner.run_agent("corr", "Caller", agent, "Start", {"key": "thread"})
+        result = runner.run(agent, {"key": "thread"})
+        emitted, escalated = result.emitted, result.escalation
     assert emitted == []
-    assert escalated == (max_tokens == 10)
+    assert bool(escalated) == (max_tokens == 10)
     assert len(tools) == (0 if escalated else 1)
     assert budgets.get_snapshot("corr").total_tokens == (12 if escalated else 24)
     assert requests[0]["model"] == "test-model"
@@ -119,18 +121,17 @@ def test_responses_preserves_runtime_thread_summary_policy(monkeypatch):
     with _client(monkeypatch, handle) as client:
         runner, agent, _, _, _ = _runner(client, "responses")
         for corr in ("first", "next"):
-            runner.run_agent(corr, "Caller", agent, "Start", {"key": "thread"})
+            runner.run(agent, {"key": "thread"}, corr=corr)
     assert len(requests) == 3
     assert [item["role"] for item in requests[2]["input"]] == ["user", "assistant", "user"]
     assert requests[2]["input"][1]["content"] == "done"
     assert "previous_response_id" not in requests[2]
 
 
-def test_authentication_errors_propagate_without_fallback(monkeypatch):
+def test_authentication_errors_escalate_without_fallback(monkeypatch):
     with _client(monkeypatch, lambda req: httpx.Response(401, json={"error": {"message": "unauthorized"}})) as client:
         runner, agent, tools, _, _ = _runner(client)
-        with pytest.raises(AuthenticationError):
-            runner.run_agent("corr", "Caller", agent, "Start", {})
+        assert runner.run(agent, {}) == AgentTurnResult([], "ModelError:AuthenticationError")
         assert tools == []
 
 
@@ -146,15 +147,16 @@ def test_independent_copilot_summarizer_tier(monkeypatch, protocol):
         bindings = {"threads": {"compaction": {"strategy": "summarize", "trigger_tokens": 1,
                                               "keep_last_turns": 1, "summarizer_tier": "summary"}}}
         runner, agent, _, _, store = _runner(client, bindings=bindings)
-        runner._model_tiers["tier"]["provider"] = "foundry"
-        runner._model_tiers["summary"] = {"provider": "github_copilot", "protocol": protocol, "deployment": "summary-model"}
-        runner._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+        tiers = runner.bindings["models"]["tiers"]
+        tiers["tier"]["provider"] = "foundry"
+        tiers["summary"] = {"provider": "github_copilot", "protocol": protocol, "deployment": "summary-model"}
+        runner.runner._drivers["foundry"].turn_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
             create=lambda **kw: SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="answer", tool_calls=[]))]))))
         store.save("Agent", "thread", [
             {"role": "user", "content": "first " + protocol}, {"role": "assistant", "content": "one"},
             {"role": "user", "content": "second"}, {"role": "assistant", "content": "two"},
         ])
-        runner.run_agent("corr", "Caller", agent, "Start", {"key": "thread"})
+        runner.run(agent, {"key": "thread"})
     assert requests
     assert all(request["model"] == "summary-model" for request in requests)
     assert store.load("Agent", "thread")[-1]["content"] == "answer"
@@ -196,7 +198,7 @@ def test_deepagents_uses_model_client_not_copilot_harness(monkeypatch, protocol)
     monkeypatch.setattr("langchain_openai.ChatOpenAI", lambda **kw: ChatOpenAI(**kw, http_client=transport, max_retries=0))
     model = build_deepagents_model(
         {"provider": "deepagents", "backend_provider": "github_copilot", "deployment": "test-model", "protocol": protocol},
-        "", github_copilot_settings=GitHubCopilotSettings(api_key="test-token"),
+        ModelDrivers([GitHubCopilotModelDriver({"github_copilot": {"api_key": "test-token"}})]),
     )
     with transport:
         reply = model.bind_tools([{"name": "Probe_apply", "description": "test",
@@ -216,5 +218,5 @@ def test_engine_wires_direct_provider_without_foundry(tmp_path, monkeypatch):
     with _client(monkeypatch, lambda req: httpx.Response(200, json=_chat())) as client:
         monkeypatch.setattr("autoorg.github_copilot_drivers.create_github_copilot_openai_client", lambda settings: client)
         with AutoOrgLangGraphEngine(bundle, path) as engine:
-            assert engine.openai_client is None
-            assert engine.agent_runner._github_copilot is client
+            assert not engine.model_drivers["foundry"].ready
+            assert engine.model_drivers["github_copilot"].client is client

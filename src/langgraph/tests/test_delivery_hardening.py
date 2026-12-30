@@ -7,7 +7,7 @@ import threading
 import time
 from typing import Any
 
-from autoorg import AutoOrgLangGraphEngine, OrgClusterRouter, ProofPolicy
+from autoorg import AgentTurnResult, AutoOrgLangGraphEngine, OrgClusterRouter, ProofPolicy
 from autoorg_core.bundle import compute_contract_sha256
 from autoorg_core.cluster import ClusterPeer, pick_owner
 from autoorg_core.telemetry import delivery_metrics
@@ -261,7 +261,7 @@ def test_delivery_metrics_span_cascade_bound_agent_reruns_and_health(tmp_path):
     bindings.write_text("[actors]\nbackend = \"in_memory\"\n", encoding="utf-8")
 
     engine = AutoOrgLangGraphEngine(_make_cascade_bundle(), bindings, proof_policy=ProofPolicy.UNSAFE_UNVERIFIED)
-    engine.agent_runner.run_agent = lambda *args, **kwargs: ([], False)  # type: ignore[method-assign]
+    engine.agent_runner.run = lambda *args, **kwargs: AgentTurnResult()  # type: ignore[method-assign]
 
     spans_seen: list[tuple[str, dict[str, Any]]] = []
     orig_start_span = engine.telemetry.start_span

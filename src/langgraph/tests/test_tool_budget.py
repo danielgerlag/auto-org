@@ -13,6 +13,7 @@ from autoorg_core.cluster import ClusterPeer, ForwardedToolBudgetExceededError, 
 from autoorg_core.ingress import OrgHttpIngressServer
 from autoorg_core.ingress_inbox import IngressSubmission
 from autoorg_core.kernel import OrgEnvelope
+from model_fakes import AgentTurns, activation, foundry_drivers
 
 
 @pytest.fixture(scope="module")
@@ -246,12 +247,36 @@ def test_agent_tool_budget_is_checked_before_dispatch(tmp_path, bundles):
     calls = []
     with engine_for(tmp_path, bundles, lambda op, ctx, args: calls.append(args["index"]) or "ok",
                     action="escalate(Ops)") as engine:
-        engine.agent_runner._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-        engine.agent_runner._model_tiers = {"tier": {"deployment": "fake"}}
-        engine.agent_runner.run_agent("run", "Client", agent, "Read", {"id": "A"})
+        engine.model_drivers["foundry"].turn_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+        engine.bindings["models"] = {"tiers": {"tier": {"deployment": "fake"}}}
+        engine.agent_runner.run(activation(engine.bundle, agent, {"id": "A"}, corr="run", msg="Read"))
         assert calls == [1]
         assert engine.escalations == ["Ops:run:BudgetExceeded"]
         assert engine.budgets.get_snapshot("run").total_usd == 0.60
+
+
+def test_create_file_over_budget_escalates():
+    from types import SimpleNamespace
+
+    def create(**kwargs):
+        if kwargs["messages"][-1]["role"] == "tool":
+            results.append(kwargs["messages"][-1]["content"])
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="done", tool_calls=[]))], usage=None)
+        call = SimpleNamespace(id="1", function=SimpleNamespace(
+            name="create_file", arguments=json.dumps({"filename": "a.txt", "media_type": "text/plain", "content": "a"})))
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[call]))],
+                               usage=SimpleNamespace(prompt_tokens=20, completion_tokens=0))
+
+    results = []
+    agent = {"name": "Writer", "modelTier": "tier", "maxTurns": 3, "directive": "test",
+             "emits": [{"msgType": "Report", "targets": ["Sink"]}], "escalatesToRole": "Lead"}
+    bundle = {"ir": {"messages": [{"name": "Report", "fields": [{"name": "file", "typeName": "File"}]}],
+                     "budgetDecls": [{"name": "Cap", "maxTokensPerCorrelation": 10, "onExceededAction": "escalate", "escalateRole": "Ops"}]}}
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+    turns = AgentTurns(bundle, foundry_drivers(client))
+    turns.run(agent, {}, corr="run")
+    assert results == ["BUDGET_EXCEEDED: Tokens 20 exceeded max_tokens_per_correlation 10"]
+    assert turns.escalations == ["Ops:run:BudgetExceeded", "Lead:run:AgentEscalated"]
 
 
 def test_null_cursor_restores_no_tool_charges(tmp_path, bundles):

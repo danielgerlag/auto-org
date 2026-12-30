@@ -512,8 +512,8 @@ public sealed class ConservationProofTests
     {
         var actorStore = new ActorStoreBindingEntry(backend);
         var bindings = $"[actors]\nbackend = \"{backend}\"";
-        var original = ControlPlaneHostBuilder.ConservationStoreId(actorStore, bindings, null);
-        var edited = ControlPlaneHostBuilder.ConservationStoreId(actorStore, bindings + "\n[server]\napprovals = \"auto\"", null);
+        var original = ConservationStores.ConservationStoreId(actorStore, bindings, null);
+        var edited = ConservationStores.ConservationStoreId(actorStore, bindings + "\n[server]\napprovals = \"auto\"", null);
         Assert.NotEqual(original, edited);
     }
 

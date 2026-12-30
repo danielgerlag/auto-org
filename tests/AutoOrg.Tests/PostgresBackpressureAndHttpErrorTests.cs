@@ -273,7 +273,7 @@ public class PostgresBackpressureAndHttpErrorTests
             var env = new OrgEnvelope("env_post_admit_1", "corr_1", "Client", target, msgType, new Dictionary<string, object?> { ["run_id"] = "R1" });
             return await InboxHttp.SubmitAsync(ctx, inbox, env, raw, explicitEnvelopeId: true, authenticated: "none", ingressPod: "127.0.0.1");
         });
-        InboxHttp.MapEndpoints(app, inbox, security);
+        InboxHttp.MapEndpoints(OrgRoutes.ForOne(app, security, new ServedOrg { Engine = engine, Security = security, Inbox = inbox }));
 
         await app.StartAsync();
         try
@@ -387,7 +387,8 @@ public class PostgresBackpressureAndHttpErrorTests
         app.MapPost("/ingress", Task<IResult> (HttpContext ctx, CancellationToken _) =>
             InboxHttp.SubmitAsync(ctx, inbox, envelope, payload, explicitEnvelopeId: true, authenticated: "none", ingressPod: "local"));
         var adminKey = Guid.NewGuid().ToString("N");
-        OutboxHttp.MapEndpoints(app, engine, new ServerSecurityPolicy(new ServerBindingEntry(AdminApiKey: adminKey)));
+        var security = new ServerSecurityPolicy(new ServerBindingEntry(AdminApiKey: adminKey));
+        OutboxHttp.MapEndpoints(OrgRoutes.ForOne(app, security, new ServedOrg { Engine = engine, Security = security }));
         await app.StartAsync();
         using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
         using var response = await http.PostAsync("/ingress", new StringContent(payload, Encoding.UTF8, "application/json"));
@@ -418,7 +419,7 @@ public class PostgresBackpressureAndHttpErrorTests
         if (recover) saturation.Dispose();
         // Run the appliance's stale-batch recovery without waiting for its production timer.
         await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero, deadline.Token);
-        using var deadRequest = new HttpRequestMessage(HttpMethod.Get, OutboxHttp.OutboxRoute);
+        using var deadRequest = new HttpRequestMessage(HttpMethod.Get, "/v1/outbox/dead");
         deadRequest.Headers.Add("X-AutoOrg-Api-Key", adminKey);
         using var deadResponse = await http.SendAsync(deadRequest, deadline.Token);
         deadResponse.EnsureSuccessStatusCode();

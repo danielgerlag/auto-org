@@ -53,7 +53,7 @@ internal sealed class IncomingMoves(DesktopProfile profile, IOrgRegistryStore re
         {
             var asked = await ctx.Request.ReadFromJsonAsync<OrgParcelCheck>(ct) ?? throw new ArgumentException("Say what to check.");
             await RequireFreeAsync(of(ctx), asked.Name, ct);
-            ControlPlaneHostBuilder.ParseBundleFromRequest(new() { ["aorgSource"] = asked.Source }, ProofPolicy.DevBfs, ProofTrustOptions.None);
+            DeploymentRequests.ParseBundle(new() { ["aorgSource"] = asked.Source }, ProofPolicy.DevBfs, ProofTrustOptions.None);
             if (!string.IsNullOrWhiteSpace(asked.Bindings)) profile.ParseDeployedBindings(asked.Bindings);
             return Results.Json(new { ok = true });
         }));

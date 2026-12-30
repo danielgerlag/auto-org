@@ -271,7 +271,8 @@ describe('events in', () => {
     await until('what appeared meanwhile', () => noted().includes('while-paused'));
 
     const folder = join(on.home, 'owner', 'events');
-    assert.equal(readdirSync(folder).length, 1);
+    // A save replaces the file through a temporary one, which is there for a moment.
+    await until('one file of its own', () => readdirSync(folder).length === 1);
     const gone = await ai.call('delete_org', { org_id: org }, { fails: null });
     await approve(gone.data.consentUrl);
     await sleep(every);

@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
@@ -20,6 +21,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Iterable
 from typing import Any, Callable, TypedDict
 from langchain_core.runnables import RunnableConfig
 from langgraph.errors import GraphBubbleUp
@@ -30,7 +32,7 @@ from autoorg_core.actor_store import (
     ActorStateStore, UnknownEmitTargetError, create_actor_state_store, materialize_batch,
 )
 from autoorg_core.bindings import load_bindings, validate_bindings_config, validate_tunables
-from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker, ToolBudgetExceededError
+from autoorg_core.budget import CorrelationBudgetTracker, ToolBudgetExceededError, model_cost_usd
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
 from autoorg_core.cluster import ForwardedToolBudgetExceededError
 from autoorg_core.file_store import FileStore, create_file_store
@@ -58,44 +60,19 @@ from autoorg_core.migration import find_migration, migrate_actor_state
 from autoorg_core.telemetry import JsonlReplayRecorder, OrgTelemetry, delivery_metrics
 from autoorg_core.thread_store import InMemoryThreadStore, JsonDirThreadStore, ThreadStore
 from autoorg_core.tool_drivers import build_declarative_tools
+from ._provider_utils import JudgeResult
 from .outbox_leases import OutboxDeliveryLeases, _Lease
 from .checkpointer import create_checkpointer
-from .bedrock_drivers import (
-    BedrockConverseClient,
-    BedrockJudgeDriver,
-    RoutingJudgeDriver,
-    bindings_need_converse_client,
-    bindings_use_bedrock,
-    create_bedrock_runtime_client,
-    require_bedrock_region,
-    resolve_bedrock_settings,
-    validate_bedrock_bindings,
-)
-from .agent_runner import LangGraphAgentRunner
-from .foundry_drivers import (
-    FoundryJudgeDriver,
-    create_foundry_openai_client,
-    resolve_foundry_connection,
-)
-from .openrouter_drivers import (
-    OpenRouterJudgeDriver,
-    bindings_need_openrouter_client,
-    bindings_use_openrouter,
-    create_openrouter_openai_client,
-    require_openrouter_api_key,
-    resolve_openrouter_settings,
-    validate_openrouter_bindings,
-)
-from .vertex_drivers import (
-    VertexGenerateClient,
-    VertexJudgeDriver,
-    bindings_need_vertex_client,
-    bindings_use_vertex,
-    create_vertex_client,
-    require_vertex_project,
-    resolve_vertex_settings,
-    validate_vertex_bindings,
-)
+from .agents.activation import AgentActivation, AgentBinding
+from .agents.prompt_builder import PromptBuilder
+from .agents.tool import AgentToolContext, AgentToolUse
+from .agents.toolbox import AgentToolbox
+from .agents.turn_runner import AgentTurnRunner
+from .budget_gate import BudgetGate
+from .correlation_files import CorrelationFiles
+from .model_drivers import ModelDriver, ModelDrivers, RoutingJudgeDriver
+from .model_failures import record_error_escalation
+from .receiver_wait_meter import ReceiverWaitMeter
 
 
 _CORRELATION_METADATA_KEY = "autoorg_correlation_id"
@@ -107,13 +84,8 @@ class RoleTaskNotFoundError(LookupError):
     """No parked `interrupt()` role task matches the requested correlation/response."""
 
 
-def _has_embedding_memory(bindings: dict[str, Any] | None) -> bool:
-    """True when a memory store embeds text with a model deployment."""
-    memories = (bindings or {}).get("memories") or {}
-    return any(
-        isinstance(m, dict) and str(m.get("backend") or "").strip().lower() == "foundry_embeddings" and m.get("deployment")
-        for m in memories.values()
-    )
+def _elapsed_ms(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
 
 
 @dataclass(frozen=True)
@@ -182,6 +154,7 @@ class AutoOrgLangGraphEngine:
         proof_trusted_keys: list[Any] | None = None,
         proof_min_verifier_version: str | None = None,
         file_store: FileStore | None = None,
+        model_drivers: Iterable[ModelDriver] | None = None,
     ):
         verify_bundle_integrity(bundle, proof_policy, proof_trusted_keys, min_verifier_version=proof_min_verifier_version)
         self._proof_policy = proof_policy
@@ -195,85 +168,16 @@ class AutoOrgLangGraphEngine:
         base_dir = bpath.parent
         self.base_dir = base_dir
 
-        endpoint, foundry_api_key = resolve_foundry_connection(self.bindings)
-        self.openai_client = create_foundry_openai_client(endpoint, foundry_api_key) if endpoint else None
-        self.bedrock_settings = resolve_bedrock_settings(self.bindings)
-        self.bedrock_client: BedrockConverseClient | None = None
-        if bindings_use_bedrock(self.bindings):
-            validate_bedrock_bindings(self.bindings)
-            require_bedrock_region(self.bedrock_settings)
-        if bindings_need_converse_client(self.bindings):
-            self.bedrock_client = BedrockConverseClient(
-                create_bedrock_runtime_client(self.bedrock_settings),
-                region=self.bedrock_settings.region,
-            )
-
-        from .github_copilot_drivers import (
-            create_github_copilot_openai_client,
-            resolve_github_copilot_settings,
-            validate_github_copilot_bindings,
+        self.model_drivers = (
+            ModelDrivers(model_drivers) if model_drivers is not None else ModelDrivers.from_bindings(self.bindings)
         )
-        self.github_copilot_settings = resolve_github_copilot_settings(self.bindings)
-        self.github_copilot_client = (
-            create_github_copilot_openai_client(self.github_copilot_settings)
-            if validate_github_copilot_bindings(self.bindings) else None
-        )
-
-        self.openrouter_settings = resolve_openrouter_settings(self.bindings)
-        self.openrouter_client: Any = None
-        if bindings_use_openrouter(self.bindings):
-            validate_openrouter_bindings(self.bindings)
-            require_openrouter_api_key(self.openrouter_settings)
-        if bindings_need_openrouter_client(self.bindings):
-            self.openrouter_client = create_openrouter_openai_client(self.openrouter_settings)
-
-        self.vertex_settings = resolve_vertex_settings(self.bindings)
-        self.vertex_client: VertexGenerateClient | None = None
-        if bindings_use_vertex(self.bindings):
-            validate_vertex_bindings(self.bindings)
-            require_vertex_project(self.vertex_settings)
-        # Memory embeddings fall back to Vertex AI when no Foundry endpoint or OpenRouter client is
-        # configured, including when Vertex AI is only used as a Deep Agents backend.
-        needs_vertex_client = bindings_need_vertex_client(self.bindings)
-        has_foundry_endpoint = bool((self.bindings.get("foundry") or {}).get("endpoint"))
-        if (
-            not needs_vertex_client
-            and bindings_use_vertex(self.bindings)
-            and not has_foundry_endpoint
-            and self.openrouter_client is None
-            and _has_embedding_memory(self.bindings)
-        ):
-            needs_vertex_client = True
-        if needs_vertex_client:
-            self.vertex_client = VertexGenerateClient(
-                create_vertex_client(self.vertex_settings),
-                project=self.vertex_settings.project,
-                location=self.vertex_settings.location,
-            )
-
-        has_explicit_foundry = bool((self.bindings.get("foundry") or {}).get("endpoint"))
-
-        def embed_factory(deployment: str):
-            def _embed(text: str) -> list[float] | None:
-                if has_explicit_foundry and self.openai_client is not None:
-                    embed_client = self.openai_client
-                elif self.openrouter_client is not None:
-                    embed_client = self.openrouter_client
-                elif self.vertex_client is not None:
-                    return self.vertex_client.embed(model=deployment, text=text)
-                else:
-                    embed_client = self.openai_client
-                if embed_client is None:
-                    raise ValueError("An embedding deployment is configured but no Foundry, OpenRouter, or Vertex AI client is available")
-                r = embed_client.embeddings.create(model=deployment, input=text)
-                return list(r.data[0].embedding)
-            return _embed
+        self.model_drivers.validate(self.bindings, self.ir)
 
         self.memory = ScopedMemoryBroker(
             bundle,
             memory_bindings=self.bindings.get("memories", {}),
             base_dir=base_dir,
-            embed_factory=embed_factory,
+            embed_factory=self.model_drivers.embed_factory,
         )
 
         th_cfg = self.bindings.get("threads") or {}
@@ -328,11 +232,8 @@ class AutoOrgLangGraphEngine:
             self.shadow_runner = None
 
         self.kernel = PythonOrgStepKernel(bundle, self.tunable_overrides or None)
-        self.budgets = CorrelationBudgetTracker(
-            self.ir.get("budgetDecls") or [],
-            self.bindings,
-            ir_tools=self.ir.get("tools") or [],
-        )
+        self._agent_bindings = AgentBinding.bind_all(bundle, self.tunable_overrides)
+        self.budget_gate = BudgetGate(self.ir, self.bindings, self._record_flight, self._record_escalation)
         self.tools = build_declarative_tools(self.bindings, base_dir=base_dir)
         if tools:
             self.tools.update(tools)
@@ -346,8 +247,7 @@ class AutoOrgLangGraphEngine:
         self.actor_states: dict[str, dict[str, ActorInstanceState]] = {a["name"]: {} for a in self.ir["actors"]}
         self._draining_bundles: dict[str, tuple[dict[str, Any], PythonOrgStepKernel]] = {}
         self._upgrade_lock = threading.RLock()
-        self._delivery_waiters = 0
-        self._delivery_waiters_lock = threading.Lock()
+        self._receiver_waits = ReceiverWaitMeter(self.org_name)
         self._cached_outbox_stats: tuple[int, float] = (0, 0.0)
         self._outbox_stats_refreshed_at: float = 0.0
         self._outbox_stats_lock = threading.Lock()
@@ -386,20 +286,11 @@ class AutoOrgLangGraphEngine:
         self._handoffs_guard = threading.Lock()
         self._owner_cascade = threading.BoundedSemaphore(int((self.bindings.get("ingress") or {}).get("cascade_concurrency", 64)))
 
-        model_tiers = self.bindings.get("models", {}).get("tiers", {})
         decision_tiers = self.bindings.get("judges", {}).get("decision_tiers", {})
-        foundry_judge = (
-            FoundryJudgeDriver(self.openai_client, decision_tiers, foundry_endpoint=endpoint, api_key=foundry_api_key)
-            if self.openai_client is not None else None
-        )
-        bedrock_judge = BedrockJudgeDriver(self.bedrock_client, decision_tiers) if self.bedrock_client is not None else None
-        openrouter_judge = OpenRouterJudgeDriver(self.openrouter_client, decision_tiers) if self.openrouter_client is not None else None
-        vertex_judge = VertexJudgeDriver(self.vertex_client, decision_tiers) if self.vertex_client is not None else None
-        self.judge_driver = RoutingJudgeDriver(
-            decision_tiers, foundry_judge, bedrock_judge, openrouter_judge, providers={"vertex": vertex_judge}
-        )
+        self.judge_driver = RoutingJudgeDriver(decision_tiers, self.model_drivers)
         self.files: FileStore = file_store or create_file_store(self.bindings.get("files"), base_dir)
         self.file_scope: str = str(self.bundle.get("orgName") or self.ir.get("name") or "default")
+        self._correlation_files = CorrelationFiles(self.files, self.file_scope, require_known_files=pin_agent_correlation_keys)
 
         def _on_sandbox_audit(ev: Any) -> None:
             kind_map = {
@@ -440,35 +331,25 @@ class AutoOrgLangGraphEngine:
                 attach = getattr(_tool_fn, "attach_sandbox_manager", None)
                 if callable(attach):
                     attach(self.sandboxes, self.bindings)
-        self.agent_runner = LangGraphAgentRunner(
-            bundle=bundle,
-            client=self.openai_client,
-            model_tiers=model_tiers,
-            memory=self.memory,
-            threads=self.threads,
-            tools_registry=self.tools,
-            tunable_overrides=self.tunable_overrides or None,
-            record_flight=self._record_flight,
-            skill_overrides=self.bindings.get("skills") or {},
-            base_dir=base_dir,
-            foundry_endpoint=endpoint,
-            foundry_api_key=foundry_api_key,
+        self._agent_toolbox = AgentToolbox(
+            self.tools, self.memory, self._correlation_files, self.budget_gate, self._record_flight,
+            pin_correlation_keys=pin_agent_correlation_keys,
+        )
+        self.agent_runner = AgentTurnRunner(
+            org_name=self.org_name,
             bindings=self.bindings,
-            custom_compactor=compactor,
-            budgets=self.budgets,
-            on_tool_budget_exceeded=self._report_tool_budget_exceeded,
-            bedrock=self.bedrock_client,
-            bedrock_settings=self.bedrock_settings,
-            openrouter=self.openrouter_client,
-            openrouter_settings=self.openrouter_settings,
-            vertex=self.vertex_client,
-            vertex_settings=self.vertex_settings,
-            github_copilot=self.github_copilot_client,
-            github_copilot_settings=self.github_copilot_settings,
-            pin_agent_correlation_keys=pin_agent_correlation_keys,
-            file_store=self.files,
-            file_scope=self.file_scope,
+            drivers=self.model_drivers,
+            thread_store=self.threads,
             sandboxes=self.sandboxes,
+            toolbox=self._agent_toolbox,
+            prompts=PromptBuilder(
+                self.memory, self._correlation_files, skill_bindings=self.bindings.get("skills"), base_dir=base_dir),
+            budget=self.budget_gate,
+            waits=self._receiver_waits,
+            telemetry=self.telemetry,
+            record_flight=self._record_flight,
+            record_escalation=self._record_escalation,
+            thread_compactor=compactor,
         )
 
         if checkpointer is not None:
@@ -519,8 +400,7 @@ class AutoOrgLangGraphEngine:
                 pass
         self.telemetry.flush_and_close()
         self._close_checkpointer()
-        if self.github_copilot_client is not None:
-            self.github_copilot_client.close()
+        self.model_drivers.close()
 
     def __enter__(self) -> AutoOrgLangGraphEngine:
         return self
@@ -648,22 +528,17 @@ class AutoOrgLangGraphEngine:
             self._verified_max_mailboxes = self._extract_verified_max_mailboxes(next_bundle)
             self.tunable_overrides = next_tunables
             self.kernel = next_kernel
-            self.budgets.update_rules(
-                (next_bundle.get("ir") or {}).get("budgetDecls"),
-                self.bindings,
-                ir_tools=(next_bundle.get("ir") or {}).get("tools"),
-            )
+            self.budget_gate.update_rules(self.ir)
             for a in self.ir["actors"]:
                 self.actor_states.setdefault(a["name"], {})
-            self.agent_runner.bundle = next_bundle
-            self.agent_runner.ir = next_bundle["ir"]
-            self.agent_runner.tunable_overrides = next_tunables or None
+            self._agent_bindings = AgentBinding.bind_all(next_bundle, next_tunables)
             self._outer_graph = self._build_outer_langgraph()
             self._record_flight(
                 "system",
                 "OrgFabric",
-                "HOT_SWAP_LAW",
-                f"policy={policy} affected={affected} contract={next_bundle['contractSha256'][:12]} law={next_bundle['lawSha256'][:12]}",
+                "BUNDLE_HOT_SWAPPED",
+                f"policy={policy} affected={affected} law_sha256={next_bundle['lawSha256'][:12]} "
+                f"(contract_sha256 preserved={next_bundle['contractSha256'][:12]})",
             )
             return affected
 
@@ -688,14 +563,17 @@ class AutoOrgLangGraphEngine:
         self._leases.duration = value
 
     @property
-    def delivery_waiters(self) -> int:
-        with self._delivery_waiters_lock:
-            return self._delivery_waiters
+    def budgets(self) -> CorrelationBudgetTracker:
+        return self.budget_gate.tracker
 
-    def _inc_delivery_waiters(self, delta: int, target_kind: str) -> None:
-        with self._delivery_waiters_lock:
-            self._delivery_waiters = max(0, self._delivery_waiters + delta)
-        delivery_metrics().add_waiters(delta, self.org_name, target_kind)
+    @property
+    def delivery_waiters(self) -> int:
+        return self._receiver_waits.waiting
+
+    def get_agent_capability_tool_names(self, agent_name: str) -> list[str]:
+        """The tools an agent is offered, without the `sandbox_*` tools it gets once a turn binds its sandbox."""
+        activation = AgentActivation(self._agent_bindings[agent_name], "inspect", None, "inspect", "inspect", {})
+        return [tool.name for tool in self._agent_toolbox.build(AgentToolContext(activation, AgentToolUse()))]
 
     def _record_agent_envelope_seen(self, agent_name: str, envelope_id: str) -> bool:
         """Returns True if first time seen on this pod, False if rerun."""
@@ -924,21 +802,6 @@ class AutoOrgLangGraphEngine:
         finally:
             self._leases.release_acquisitions(held)
 
-    def _report_tool_budget_exceeded(self, exc: ToolBudgetExceededError) -> None:
-        snap = exc.snapshot
-        self._record_flight(snap.correlation_id, f"Budget:{snap.breached_budget_name}", "BUDGET_EXCEEDED", str(exc))
-        if snap.on_exceeded_action == "escalate" and snap.escalate_role:
-            self.escalations.append(f"{snap.escalate_role}:{snap.correlation_id}:BudgetExceeded")
-
-    def _invoke_budgeted_tool(self, name: str, op: str, ctx: dict[str, Any], args: dict[str, Any]) -> Any:
-        tool = self.tools[name]
-        try:
-            with self.budgets.reserve_tool_call(ctx["correlation_id"], name, ctx["idempotency_key"]):
-                return tool(op, ctx, args)
-        except ToolBudgetExceededError as exc:
-            self._report_tool_budget_exceeded(exc)
-            raise
-
     @staticmethod
     def _belongs_to_batch(item: dict[str, Any], source: dict[str, Any]) -> bool:
         """Envelopes and transient approvals carry the durable batch that must replay them."""
@@ -994,12 +857,26 @@ class AutoOrgLangGraphEngine:
             # The old prefix remains safe. Failure accounting has its own owner fence.
             _log.exception("Checkpoint of %s[%s] batch %s failed", actor, key, batch_id)
         try:
-            self._record_batch_failure(
+            updated = self._record_batch_failure(
                 actor, key, batch_id, source["correlation_id"], str(exc), lease=attempt.lease,
                 permanent=isinstance(exc, (UnknownEmitTargetError, *_TOOL_BUDGET_ERRORS)),
             )
+            if updated is not None and updated.get("dead"):
+                self._escalate_dead_agent_emit(updated, attempt.index, exc)
         except Exception:
             _log.exception("Recording failure of %s[%s] batch %s failed", actor, key, batch_id)
+
+    def _escalate_dead_agent_emit(self, batch: dict[str, Any], failed_index: int, exc: Exception) -> None:
+        """A parked batch never reaches its agent, so the agent's role has to hear about it."""
+        if failed_index >= len(batch["effects"]):
+            return
+        effect = batch["effects"][failed_index]
+        agent = self.kernel.agents.get(effect["envelope"]["target"]) if effect["kind"] == "emit" else None
+        if agent is None:
+            return
+        reason = record_error_escalation(self._record_flight, batch["correlation_id"], agent, exc)
+        if reason:
+            self._record_escalation(f"{agent['escalatesToRole']}:{batch['correlation_id']}:{reason}")
 
     def _flush_batch(
         self,
@@ -1056,8 +933,9 @@ class AutoOrgLangGraphEngine:
                             "caller_key": ekey if actor_decl.get("keyBy") else None,
                         }
                         args = coerce_tool_args(self.kernel.tools, ob["tool_name"], ob["op_name"], deepcopy(ob["args"]))
-                        res = self._invoke_budgeted_tool(ob["tool_name"], ob["op_name"], ctx, args)
-                        self._record_flight(corr_id, f"Tool:{ob['tool_name']}.{ob['op_name']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
+                        res, cost = self.budget_gate.invoke_tool(self.tools[ob["tool_name"]], ob["tool_name"], ob["op_name"], ctx, args)
+                        self._record_flight(corr_id, f"Tool:{ob['tool_name']}.{ob['op_name']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}",
+                                            latency_ms=_elapsed_ms(eff_t0), cost_usd=cost)
                 elif ob["kind"] == "append_memory":
                     self.memory.append_direct(target, batch["memory_groups"], ob["memory_name"], ob["entry"])
                     self._record_flight(corr_id, f"Memory:{ob['memory_name']}", "MEMORY_APPEND", ob["entry"])
@@ -1101,12 +979,13 @@ class AutoOrgLangGraphEngine:
                         # the original durable effect, regardless of the local index.
                         for item in emitted_items:
                             item["__batch"], item["__effect_index"] = transient_origin
+                            item["__via_stateless"] = True
                     queue[insert_at:insert_at] = emitted_items
                     if source is not None and start_index is None and not any(it.get("__ack_batch") for it in emitted_items):
                         queue.insert(insert_at + len(emitted_items), {"__ack_batch": True, **source})
                     return
                 elif ob["kind"] == "escalate":
-                    self.escalations.append(f"{ob['role_name']}:{ekey}:{ob['reason']}")
+                    self._record_escalation(f"{ob['role_name']}:{ekey}:{ob['reason']}")
                     self._record_flight(corr_id, f"Escalate:{ob['role_name']}", "ESCALATED", ob["reason"])
                 elif ob["kind"] == "schedule_timer":
                     self._schedule_timer(target, ekey, key_field, corr_id, ob["timer_name"], ob["after_duration"], ob.get("every_duration"))
@@ -1342,6 +1221,10 @@ class AutoOrgLangGraphEngine:
             raise
         parked = "__interrupt__" in result
         self._track_gate(correlation_id, thread_id, parked)
+        if parked and self.role_task_handler is None:
+            task = result["pending_role_tasks"][0]
+            self._record_flight(correlation_id, f"RoleTask:{task['role']}", "ROLE_TASK_PARKED",
+                                f"actor={task['actor']}[{task['key']}] task={task['task']} hash={task['bound_hash']}")
         if not parked:
             # Batches flushed on this thread but never acknowledged go back to the reaper immediately.
             self._leases.release_thread(thread_id)
@@ -1354,25 +1237,26 @@ class AutoOrgLangGraphEngine:
             except Exception:
                 pass
 
-    def _register_envelope_files(self, corr_id: str, msg_type: str, payload: dict[str, Any]) -> None:
-        fn = getattr(self.agent_runner, "register_envelope_files", None)
-        if callable(fn):
-            fn(corr_id, msg_type, payload)
+    def _record_escalation(self, escalation: str) -> None:
+        self.escalations.append(escalation)
 
-    def _register_returned_files(self, corr_id: str, return_type: str, value: Any) -> None:
-        fn = getattr(self.agent_runner, "register_returned_files", None)
-        if callable(fn):
-            fn(corr_id, return_type, value)
-
-    def _record_flight(self, corr_id: str, principal: str, kind: str, detail: str) -> None:
+    def _record_flight(
+        self, corr_id: str, principal: str, kind: str, detail: str,
+        *, latency_ms: int = 0, input_tokens: int = 0, output_tokens: int = 0, cost_usd: float | None = None,
+    ) -> None:
         ev = {
             "eventId": uuid.uuid4().hex,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "correlation_id": corr_id,
             "correlationId": corr_id,
             "principal": principal,
             "event_kind": kind,
             "eventKind": kind,
             "detail": detail,
+            "latencyMs": latency_ms,
+            "inputTokens": input_tokens,
+            "outputTokens": output_tokens,
+            "costUsd": cost_usd,
         }
         self.flight_log.append(ev)
         self._emit_signal("flight", corr_id, ev)
@@ -1563,8 +1447,7 @@ class AutoOrgLangGraphEngine:
                             self.on_external_output(out_ev)
                         continue
 
-                    if target in self.kernel.agents:
-                        ag = self.kernel.agents[target]
+                    if (binding := self._agent_bindings.get(target)) is not None:
                         is_internal_hop = source is not None and not raw.get("__ingress_root") and not raw.get("__from_agent")
                         is_retry_hop = bool(raw.get("__is_retry"))
                         try:
@@ -1573,49 +1456,40 @@ class AutoOrgLangGraphEngine:
                             assert source is not None
                             _defer_source_batch(ex.reason)
                             continue
-                        if not self._record_agent_envelope_seen(ag["name"], str(raw.get("envelope_id") or "")):
-                            delivery_metrics().add_agent_rerun(self.org_name, ag["name"])
-                        thread_waiter = (self.agent_runner.enter_ingress_thread_wait(self.ingress_admission, ag, raw, corr_id)
-                                         if raw.get("__ingress_root") else None)
-                        coerced_agent_payload = coerce_payload(self.kernel.messages, raw["msg_type"], raw["payload"])
-                        self._register_envelope_files(corr_id, raw["msg_type"], coerced_agent_payload)
+                        if not self._record_agent_envelope_seen(target, str(raw.get("envelope_id") or "")):
+                            delivery_metrics().add_agent_rerun(self.org_name, target)
+                        ingress_wait = None
                         try:
-                            allowed, bsnap = self.budgets.try_authorize_step(corr_id)
-                            if not allowed:
-                                self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
-                                if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
-                                    self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
-                                if is_root:
-                                    hctx.report(InboxOutcome.BUDGET_EXCEEDED)
-                                continue
-                            with self.telemetry.start_span("org.agent", {
-                                "org.name": self.ir.get("name"),
-                                "org.law_sha256": self.bundle.get("lawSha256"),
-                                "org.correlation_id": corr_id,
-                                "org.agent": ag["name"],
-                                "org.msg_type": raw["msg_type"],
-                                "org.budget.usd": bsnap.total_usd,
-                                "org.budget.tokens": bsnap.total_tokens,
-                            }):
-                                emitted, escalated = self.agent_runner.run_agent(
-                                    corr_id, raw["sender"], ag, raw["msg_type"], coerced_agent_payload, inbound_envelope_id=raw["envelope_id"],
-                                    ingress_thread_waiter=thread_waiter,
-                                    on_waiter_delta=self._inc_delivery_waiters,
-                                )
+                            activation = AgentActivation(
+                                binding, corr_id, raw["envelope_id"], raw["sender"], raw["msg_type"],
+                                coerce_payload(binding.messages, raw["msg_type"], raw["payload"]),
+                            )
+                            if raw.get("__ingress_root"):
+                                # Shed a saturated conversation with `429` before any budget or model work.
+                                conversation_lock = self.agent_runner.find_conversation_lock(activation)
+                                if conversation_lock is not None:
+                                    ingress_wait = self.ingress_admission.enter_key_wait(*conversation_lock)
+                            self._correlation_files.register_envelope(corr_id, activation.msg_type, activation.payload, binding.messages)
+                            result = self.agent_runner.run(
+                                activation,
+                                # A stateless hop has no durable record of its own progress, so it escalates like .NET.
+                                retries_failed_turn=is_internal_hop and not raw.get("__via_stateless"),
+                                ingress_wait=ingress_wait,
+                            )
                         finally:
-                            if thread_waiter is not None:
-                                thread_waiter.release()
+                            if ingress_wait is not None:
+                                ingress_wait.release()
                             if agent_permit is not None:
                                 agent_permit.release()
-                        if escalated and not emitted:
-                            self.escalations.append(f"{ag['escalatesToRole']}:{corr_id}:AgentEscalated")
+                        if is_root and result.outcome == InboxOutcome.BUDGET_EXCEEDED:
+                            hctx.report(result.outcome)
                         agent_root_id = raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None)
                         agent_next_hop = int(raw.get("__hop_count", 0) or 0) + 1
                         allowed_emits: list[dict[str, Any]] = []
-                        for em in emitted:
+                        for em in result.emitted:
                             if self.internal_delivery.is_hop_limit_exceeded(agent_next_hop):
                                 self._record_flight(
-                                    corr_id, f"Agent:{ag['name']}", "DELIVERY_MAX_HOPS_EXCEEDED",
+                                    corr_id, f"Agent:{target}", "DELIVERY_MAX_HOPS_EXCEEDED",
                                     f"dropped agent emit {em.get('msg_type')} -> {em.get('target')} at hop {agent_next_hop} "
                                     f"(max_hops={self.internal_delivery.binding.max_hops})",
                                 )
@@ -1680,6 +1554,7 @@ class AutoOrgLangGraphEngine:
                                 continue
 
                         committed_batch = None
+                        principal = f"{target}[{'stateless' if is_stateless else ekey}]"
                         is_internal_hop = source is not None and not raw.get("__ingress_root") and not raw.get("__from_agent")
                         is_retry_hop = bool(raw.get("__is_retry"))
                         target_permit = None
@@ -1693,9 +1568,7 @@ class AutoOrgLangGraphEngine:
                             if is_stateless or locks_held:
                                 return
                             assert local_lock is not None
-                            wait_t0 = time.monotonic()
-                            self._inc_delivery_waiters(1, "actor")
-                            try:
+                            with self._receiver_waits.measure("actor"):
                                 if initial:
                                     local_permit = self.internal_delivery.acquire_key_lock(
                                         f"{target}:{ekey}", is_internal_hop, is_retry_hop
@@ -1710,9 +1583,6 @@ class AutoOrgLangGraphEngine:
                                     local_permit.release()
                                     local_permit = None
                                     raise
-                            finally:
-                                delivery_metrics().record_receiver_wait(time.monotonic() - wait_t0, self.org_name, "actor")
-                                self._inc_delivery_waiters(-1, "actor")
 
                         def _release_locks() -> None:
                             nonlocal local_permit, dist_lock_ctx, locks_held
@@ -1784,7 +1654,7 @@ class AutoOrgLangGraphEngine:
 
                                 # Payloads arrive from JSON (ingress, persisted batches, checkpoints); restore declared field types.
                                 coerced_payload = coerce_payload(active_kernel.messages, raw["msg_type"], raw["payload"])
-                                self._register_envelope_files(corr_id, raw["msg_type"], coerced_payload)
+                                self._correlation_files.register_envelope(corr_id, raw["msg_type"], coerced_payload, active_kernel.messages)
                                 env = OrgEnvelope(
                                     envelope_id=raw["envelope_id"],
                                     correlation_id=corr_id,
@@ -1794,11 +1664,13 @@ class AutoOrgLangGraphEngine:
                                     payload=coerced_payload,
                                     root_envelope_id=raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None),
                                 )
+                                turn_t0 = time.monotonic()
                                 sess = active_kernel.begin_turn(target, ekey, st, env)
                                 step = sess.advance()
                                 effect_results: list[Any] = []
                                 while step["outcome"] == "need_effect":
                                     eff = step["effect"]
+                                    effect_t0 = time.monotonic()
                                     yield_reentrant = sess.is_reentrant and not is_stateless
                                     if yield_reentrant:
                                         _release_locks()
@@ -1811,19 +1683,20 @@ class AutoOrgLangGraphEngine:
                                                 "org.actor": target,
                                                 "org.judge": jdecl["name"],
                                             }) as jspan:
-                                                jval, jsumm, jms = self.judge_driver.evaluate(jdecl, eff["evidence"])
-                                                jspan.set_attribute("org.latency_ms", jms)
-                                                jspan.set_attribute("org.summary", jsumm)
+                                                judged = JudgeResult(*self.judge_driver.evaluate(jdecl, eff["evidence"]))
+                                                jspan.set_attribute("org.latency_ms", judged.latency_ms)
+                                                jspan.set_attribute("org.summary", judged.summary)
                                             from autoorg_core.bindings import resolve_decision_tier
                                             dec_tiers = (self.bindings.get("judges") or {}).get("decision_tiers") or {}
                                             j_tier = resolve_decision_tier(dec_tiers, jdecl["decisionTier"]) or {}
-                                            j_usd = (
-                                                (128 / 1_000_000.0) * float(j_tier.get("input_usd_per_1m") or 0.0)
-                                                + (32 / 1_000_000.0) * float(j_tier.get("output_usd_per_1m") or 0.0)
+                                            j_usd = model_cost_usd(j_tier, judged.input_tokens, judged.output_tokens)
+                                            self.budget_gate.record_model_usage(
+                                                corr_id, jdecl["decisionTier"], judged.input_tokens, judged.output_tokens, explicit_usd=j_usd or 0.0,
                                             )
-                                            self.budgets.record_model_usage(corr_id, jdecl["decisionTier"], 128, 32, explicit_usd=j_usd)
-                                            self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", f"{jsumm} [{jms}ms]")
-                                            val = jval
+                                            self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", judged.summary,
+                                                                latency_ms=judged.latency_ms, input_tokens=judged.input_tokens,
+                                                                output_tokens=judged.output_tokens, cost_usd=j_usd)
+                                            val = judged.value
                                         elif eff["kind"] == "tool":
                                             ctx = {
                                                 "correlation_id": corr_id,
@@ -1831,17 +1704,20 @@ class AutoOrgLangGraphEngine:
                                                 "idempotency_key": None,
                                                 "caller_key": ekey if active_actor.get("keyBy") else None,
                                             }
-                                            val = self._invoke_budgeted_tool(eff["tool"], eff["op"], ctx, eff["args"])
+                                            val, cost = self.budget_gate.invoke_tool(self.tools[eff["tool"]], eff["tool"], eff["op"], ctx, eff["args"])
+                                            tool_ms = _elapsed_ms(effect_t0)
                                             tdecl = active_kernel.tools.get(eff["tool"]) or {}
                                             op_decl = next((o for o in (tdecl.get("opDecls") or []) if o["name"] == eff["op"]), None)
                                             if op_decl is not None:
-                                                self._register_returned_files(corr_id, str(op_decl.get("returnType") or ""), val)
-                                            self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}")
+                                                self._correlation_files.register_returned(corr_id, str(op_decl.get("returnType") or ""), val)
+                                            self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}",
+                                                                latency_ms=tool_ms, cost_usd=cost)
                                         elif eff["kind"] == "extern":
                                             val = self.externs[eff["externName"]](eff["args"])
+                                            extern_ms = _elapsed_ms(effect_t0)
                                             edecl = active_kernel.externs.get(eff["externName"]) or {}
-                                            self._register_returned_files(corr_id, str(edecl.get("returnType") or ""), val)
-                                            self._record_flight(corr_id, f"Extern:{eff['externName']}", "ACTOR_EXTERN_CALL", f"caller={target} => {val}")
+                                            self._correlation_files.register_returned(corr_id, str(edecl.get("returnType") or ""), val)
+                                            self._record_flight(corr_id, f"Extern:{eff['externName']}", "EXTERN_FN_CALL", f"=> {val}", latency_ms=extern_ms)
                                         else:
                                             raise ValueError(f"Unsupported pre-commit effect {eff}")
                                     finally:
@@ -1851,6 +1727,7 @@ class AutoOrgLangGraphEngine:
                                     effect_results.append(val)
                                     step = sess.resume(step["continuation_id"], val)
 
+                                turn_ms = _elapsed_ms(turn_t0)
                                 turn_span.set_attribute("org.outcome", step["outcome"])
                                 if self.replay_recorder is not None:
                                     self.replay_recorder.record_actor_turn(
@@ -1870,6 +1747,9 @@ class AutoOrgLangGraphEngine:
                                         self._record_flight(corr_id, f"Shadow:{target}[{ekey}]", "SHADOW_DIVERGED", f"primary={srec['PrimaryOutcome']} shadow={srec['ShadowOutcome']}")
 
                                 if step["outcome"] == "committed":
+                                    # .NET records no decisions for stateless turns either.
+                                    for made in () if is_stateless else step["decisions_evaluated"]:
+                                        self._record_flight(corr_id, f"Decision:{made['decision']}", "DECISION_EVAL", f"=> {made['result']}")
                                     committed_batch = materialize_batch(
                                         active_bundle["orgName"], target, ekey, env, step["state"],
                                         list(step["outbox"]), list(step.get("unstashed", [])),
@@ -1879,17 +1759,18 @@ class AutoOrgLangGraphEngine:
                                     if not is_stateless:
                                         self.actor_store.commit(target, ekey, step["state"], committed_batch)
                                         self.actor_states[target][ekey] = step["state"]
-                                    self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}")
+                                    self._record_flight(corr_id, principal, "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}", latency_ms=turn_ms)
                                 elif step["outcome"] == "stashed":
                                     self.actor_store.save_state(target, ekey, step["state"])
                                     self.actor_states[target][ekey] = step["state"]
+                                    self._record_flight(corr_id, principal, "ACTOR_STASHED", f"stash_until deferred {raw['msg_type']} on {principal}", latency_ms=turn_ms)
                                 elif step["outcome"] == "guard_blocked":
-                                    self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_GUARD_BLOCK", f"on {raw['msg_type']}")
+                                    self._record_flight(corr_id, principal, "ACTOR_GUARD_BLOCK", f"on {raw['msg_type']}", latency_ms=turn_ms)
                                 elif step["outcome"] == "duplicate":
-                                    self._record_flight(corr_id, f"{target}[{ekey}]", "DUPLICATE_IGNORED", f"env={raw['envelope_id']}")
+                                    self._record_flight(corr_id, principal, "ACTOR_DEDUP", f"ignored duplicate envelope {raw['envelope_id']}")
                                 elif step["outcome"] == "contract_violation":
                                     detail = f"{step.get('code')}: {step.get('detail') or step.get('invariant') or step.get('extern')}"
-                                    self._record_flight(corr_id, f"{target}[{ekey}]", "CONTRACT_VIOLATION", detail)
+                                    self._record_flight(corr_id, principal, "CONTRACT_VIOLATION", detail, latency_ms=turn_ms)
                                     raise OrgContractViolationError(f"Org contract violation on {target}[{ekey}]: {detail}")
                         finally:
                             _release_locks()

@@ -435,9 +435,6 @@ public sealed class ServerSecurityPolicy
         return Convert.ToHexString(hmac.ComputeHash(Encoding.UTF8.GetBytes($"aorg-ui|{exp}")));
     }
 
-    /// <summary>Admin write check kept for callers that pass the raw body; the body is not used.</summary>
-    public bool VerifyRawWrite(HttpContext ctx, string rawBody) => AuthorizeAdminWrite(ctx);
-
     /// <summary>
     /// Verifies <c>X-AutoOrg-Signature</c> on an ingress request when <c>ingress_hmac_secret</c> is set.
     /// The signature must cover the canonical string from <see cref="SignedApprovalVerifier.ComputeIngressSignature"/>
@@ -474,10 +471,6 @@ public sealed class ServerSecurityPolicy
             error = "Invalid or expired timestamped X-AutoOrg-Signature.";
         return ok;
     }
-
-    /// <summary>Overload kept for existing callers; the signed fields are always resolved from the request.</summary>
-    public bool VerifyIngress(HttpContext ctx, string rawBody, string sender, string? envelopeId, out string error)
-        => VerifyIngress(ctx, rawBody, out error);
 
     /// <summary>
     /// Envelope id for a keyless ingress request. With <c>ingress_hmac_secret</c> set (the request is then only

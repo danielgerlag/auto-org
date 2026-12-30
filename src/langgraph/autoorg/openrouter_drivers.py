@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from functools import cached_property
 import logging
 import math
 import os
@@ -21,6 +22,9 @@ from urllib.parse import urlparse
 from openai import OpenAI
 
 from autoorg_core.bindings import OrgBindingsValidationError, resolve_model_provider
+from ._provider_utils import JudgeResult, TokenUsage, tier_maps
+from .model_drivers import register_model_driver
+from .openai_driver import OpenAIModelDriver
 
 logger = logging.getLogger("autoorg.openrouter")
 
@@ -231,7 +235,7 @@ class OpenRouterJudgeDriver:
         self._client = client
         self._tiers = decision_tiers
 
-    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
+    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> JudgeResult:
         from autoorg_core.bindings import require_decision_tier
         t0 = time.monotonic()
         tier_cfg = require_decision_tier(self._tiers, judge_ir["decisionTier"])
@@ -242,6 +246,7 @@ class OpenRouterJudgeDriver:
 
         output: dict[str, Any] = {"status": "Ok"}
         summaries: list[str] = []
+        usage = TokenUsage()
 
         def eval_one(q: dict[str, Any]) -> tuple[str, Any, str, bool]:
             qkind = q["$type"]
@@ -303,6 +308,7 @@ class OpenRouterJudgeDriver:
                 print(f"[autoorg.openrouter] Judge '{qname}' failed: {exc}", file=sys.stderr)
                 return _uncertain(q, f"ERR({type(exc).__name__})")
 
+            usage.add_response(resp)
             try:
                 err_payload = getattr(resp, "error", None)
                 if err_payload:
@@ -374,4 +380,38 @@ class OpenRouterJudgeDriver:
                     output["status"] = "Uncertain"
 
         ms = int((time.monotonic() - t0) * 1000)
-        return output, "; ".join(summaries), ms
+        return JudgeResult(output, "; ".join(summaries), ms, usage.input_tokens, usage.output_tokens)
+
+
+class OpenRouterModelDriver(OpenAIModelDriver):
+    name = OPENROUTER_PROVIDER
+    supports_judges = True
+    missing_client = "Provider 'openrouter' has no API key. Set [openrouter].api_key or OPENROUTER_API_KEY."
+
+    def __init__(self, bindings: dict[str, Any]):
+        self._bindings = bindings
+        self.settings = resolve_openrouter_settings(bindings)
+
+    @cached_property
+    def client(self) -> OpenAI | None:
+        return create_openrouter_openai_client(self.settings) if bindings_need_openrouter_client(self._bindings) else None
+
+    def validate(self, bindings: dict[str, Any]) -> None:
+        if bindings_use_openrouter(bindings):
+            validate_openrouter_bindings(bindings)
+            require_openrouter_api_key(self.settings)
+        _ = self.turn_client
+
+    def evaluate_judge(self, judge_ir: dict[str, Any], evidence: list[Any]) -> JudgeResult:
+        if self.client is None:
+            raise RuntimeError(self.missing_client)
+        return OpenRouterJudgeDriver(self.client, tier_maps(self._bindings)[1]).evaluate(judge_ir, evidence)
+
+    def embedding_rank(self) -> int | None:
+        return 1 if self.client is not None else None
+
+    def langchain_model(self, tier: dict[str, Any]) -> Any:
+        return build_chat_openrouter(tier, self.settings)
+
+
+register_model_driver(OpenRouterModelDriver.name, OpenRouterModelDriver)

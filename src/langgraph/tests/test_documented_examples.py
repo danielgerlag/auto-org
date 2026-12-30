@@ -6,7 +6,7 @@ import re
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from autoorg import AutoOrgLangGraphEngine
+from autoorg import AgentTurnResult, AutoOrgLangGraphEngine
 import pytest
 
 
@@ -42,11 +42,11 @@ def test_langgraph_guide_main_example_executes_offline(monkeypatch, tmp_path):
             evaluate=lambda *args: ({"status": "Ok", "prompt_injection": 0.01}, "safe", 0),
         )
         engine.agent_runner = SimpleNamespace(
-            run_agent=lambda corr, sender, agent, message, payload, **_: ([{
-                "envelope_id": f"draft-{corr}", "sender": agent["name"], "target": "RefundGateActor",
+            run=lambda activation, **_: AgentTurnResult([{
+                "envelope_id": f"draft-{activation.correlation_id}", "sender": activation.agent_name, "target": "RefundGateActor",
                 "msg_type": "DraftResolution",
-                "payload": {"ticket_id": corr, "reply": "Approved refund", "refund_usd": 250},
-            }], False),
+                "payload": {"ticket_id": activation.correlation_id, "reply": "Approved refund", "refund_usd": 250},
+            }]),
         )
         return engine
 
@@ -79,11 +79,11 @@ def test_fastapi_guide_owns_checkpointer_and_resumes_real_human_gate(tmp_path):
         evaluate=lambda *args: ({"status": "Ok", "prompt_injection": 0.01}, "safe", 0),
     )
     engine.agent_runner = SimpleNamespace(
-        run_agent=lambda corr, sender, agent, message, payload, **_: ([{
-            "envelope_id": f"draft-{corr}", "sender": agent["name"], "target": "RefundGateActor",
+        run=lambda activation, **_: AgentTurnResult([{
+            "envelope_id": f"draft-{activation.correlation_id}", "sender": activation.agent_name, "target": "RefundGateActor",
             "msg_type": "DraftResolution",
-            "payload": {"ticket_id": corr, "reply": "Escalating", "refund_usd": 250},
-        }], False),
+            "payload": {"ticket_id": activation.correlation_id, "reply": "Escalating", "refund_usd": 250},
+        }]),
     )
     close_checkpointer = Mock(wraps=engine._close_checkpointer)
     engine._close_checkpointer = close_checkpointer

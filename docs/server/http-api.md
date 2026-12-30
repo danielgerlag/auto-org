@@ -22,12 +22,23 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | `POST /v1/memories/{storeName}/curate` | Promote or discard quarantined staged entries (`{ "action": "promote" \| "discard", "index": 0 }`). Requires the admin credential (see the [Endpoint security matrix](/server/clustering-and-security#endpoint-security-matrix)) |
 | `GET /v1/role-tasks/pending` | List parked `interactive`, `webhook`, or `deferred` role tasks (including typed `schema`, `contextArgs`, and SLA metadata) |
 | `POST /v1/role-tasks/{taskId}/respond` | Submit a typed `response` object for a parked role task. Requires `signatureHex` (`autoorg.role_task.v1`) when `role_task_hmac_secret` is set, a verified JWT for the role when an OIDC issuer or `jwt_hmac_secret` is set, or `admin_api_key` when neither is set. With none of those configured, the call is accepted only when every listener is bound to localhost; otherwise it returns 401. |
-| `POST /v1/role-tasks/callback` | Webhook role task callback. Requires a valid `autoorg.role_task.v1` HMAC signature in the body. |
+| `POST /v1/role-tasks/callback` | Webhook role task callback. Requires a valid `autoorg.role_task.v1` HMAC signature in the body. The signed name is `principal` or `principalId`, here and on `respond` |
 | `GET /v1/flights` | Flight log of recent turns, tool calls, and decisions |
 | `GET /v1/inbox/{receiptId}` | Inbox receipt (unless `[ingress] inbox = "off"`). See [Durable ingress inbox](#durable-ingress-inbox-ingress-inbox) |
 | `GET /v1/inbox`, `GET /v1/inbox/stats`, `POST /v1/inbox/{envelopeId}/requeue`, `POST /v1/inbox/{envelopeId}/cancel`, `DELETE /v1/inbox/{envelopeId}` | Inbox administration (admin credential, admin port) |
 | `POST /mcp` | MCP (Streamable HTTP) service for the verified routes listed in `[mcp_server]` (only when configured). See [Verified workflows as MCP tools](/server/mcp) |
 | `GET /ui` | Embedded live SVG Visualizer UI (when `--ui` is enabled) |
+
+---
+
+## Ingress responses
+
+Every host (appliance, Orleans and API mode) runs the same ingress steps and answers with the same bodies. These differences are intentional:
+
+- **API mode:** once the org is found and accepts ingress, responses carry its `orgId`, including refusals (`400`, `401`, `403`, unknown target `404`, `413`, `415`). Successful responses add `generation`.
+- **Orleans with `[ingress] inbox = "off"`:** the `200` body adds `outcome`. For an actor target it has no `externalOutputs`, because the grain delivers its outbox on its own turn.
+
+On `200`, `202`, `500` and `503` responses to a request that was admitted, `X-AutoOrg-Ingress-Pod` names the pod that took it.
 
 ---
 

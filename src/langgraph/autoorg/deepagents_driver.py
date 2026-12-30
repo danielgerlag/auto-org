@@ -5,28 +5,17 @@ isolated in-memory `StateBackend`, pinned `.aorg` `SKILL.md` injection, and hard
 """
 from __future__ import annotations
 
-import threading
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .foundry_drivers import create_foundry_token_provider, resolve_foundry_connection
+from autoorg_core.bindings import resolve_model_provider
+from .agents.tool_arguments import RECOVERABLE_TOOL_ERRORS
+from .model_drivers import LangChainBackend, ModelDrivers
+from .openai_driver import chat_content
 
 
 class DeepAgentBudgetExceeded(Exception):
     """Raised by `_AutoOrgDeepAgentGuard` when an agent exceeds `.aorg` `max_turns` or `max_tokens`."""
-
-
-_TOKEN_PROVIDER_LOCK = threading.Lock()
-_CACHED_TOKEN_PROVIDER: Callable[[], str] | None = None
-
-
-def _get_foundry_token_provider() -> Callable[[], str]:
-    global _CACHED_TOKEN_PROVIDER
-    if _CACHED_TOKEN_PROVIDER is None:
-        with _TOKEN_PROVIDER_LOCK:
-            if _CACHED_TOKEN_PROVIDER is None:
-                _CACHED_TOKEN_PROVIDER = create_foundry_token_provider()
-    return _CACHED_TOKEN_PROVIDER
 
 
 def _import_deepagents() -> tuple[Any, ...]:
@@ -56,98 +45,45 @@ def _import_deepagents() -> tuple[Any, ...]:
     )
 
 
-def build_deepagents_model(
-    tier_cfg: dict[str, Any],
-    foundry_endpoint: str,
-    bedrock_settings: Any = None,
-    openrouter_settings: Any = None,
-    vertex_settings: Any = None,
-    github_copilot_settings: Any = None,
-    *,
-    foundry_api_key: str | None = None,
-) -> Any:
-    """
-    Creates the underlying LangChain `BaseChatModel` (or model string) for `create_deep_agent`.
-    Defaults to reusing the org's `[foundry]` credentials via `ChatOpenAI` (supporting
-    both `chat_completions` and `responses` protocols).
-    Supports `bedrock`, `openrouter`, and `vertex` natively, plus LangChain model strings via `backend_provider`.
-    """
-    from autoorg_core.bindings import resolve_model_provider
+def build_deepagents_model(tier_cfg: dict[str, Any], drivers: ModelDrivers) -> Any:
+    """The LangChain chat model of a tier's backend, for `create_deep_agent`.
 
+    A backend that is not one of `drivers` becomes a LangChain model string, such as `anthropic:claude-sonnet-5`."""
+    provider = resolve_model_provider(tier_cfg)
+    driver = drivers.get(provider)
+    if isinstance(driver, LangChainBackend):
+        return driver.langchain_model(tier_cfg)
+    if driver is not None:
+        raise ValueError(f"Provider '{provider}' cannot be the backend_provider of a Deep Agents tier.")
     deployment = str(tier_cfg.get("deployment") or "")
-    backend_provider = resolve_model_provider(tier_cfg)
-
-    if backend_provider == "bedrock":
-        from .bedrock_drivers import BedrockSettings, build_chat_bedrock, resolve_bedrock_settings
-
-        settings = bedrock_settings if isinstance(bedrock_settings, BedrockSettings) else resolve_bedrock_settings({})
-        return build_chat_bedrock(tier_cfg, settings)
-
-    if backend_provider == "openrouter":
-        from .openrouter_drivers import OpenRouterSettings, build_chat_openrouter, resolve_openrouter_settings
-
-        settings = openrouter_settings if isinstance(openrouter_settings, OpenRouterSettings) else resolve_openrouter_settings({})
-        return build_chat_openrouter(tier_cfg, settings)
-
-    if backend_provider == "vertex":
-        from .vertex_drivers import VertexSettings, build_chat_vertex, resolve_vertex_settings
-
-        settings = vertex_settings if isinstance(vertex_settings, VertexSettings) else resolve_vertex_settings({})
-        return build_chat_vertex(tier_cfg, settings)
-
-    if backend_provider == "github_copilot":
-        from .github_copilot_drivers import build_chat_github_copilot, resolve_github_copilot_settings
-
-        settings = github_copilot_settings or resolve_github_copilot_settings({})
-        return build_chat_github_copilot(tier_cfg, settings)
-
-    if backend_provider != "foundry":
-        return f"{backend_provider}:{deployment}" if ":" not in deployment else deployment
-
-    from langchain_openai import ChatOpenAI
-
-    endpoint, api_key = resolve_foundry_connection(
-        {"foundry": {"endpoint": foundry_endpoint, "api_key": foundry_api_key}}
-    )
-    if not endpoint:
-        raise ValueError("Deep Agents tier uses backend_provider='foundry' but [foundry].endpoint is empty.")
-
-    protocol = str(tier_cfg.get("protocol") or "chat_completions").lower()
-    kwargs: dict[str, Any] = {
-        "model": deployment,
-        "base_url": f"{endpoint.rstrip('/')}/openai/v1",
-        "api_key": api_key or _get_foundry_token_provider(),
-        "use_responses_api": protocol == "responses",
-    }
-    if tier_cfg.get("reasoning_effort"):
-        kwargs["reasoning_effort"] = str(tier_cfg["reasoning_effort"])
-    return ChatOpenAI(**kwargs)
+    return deployment if ":" in deployment else f"{provider}:{deployment}"
 
 
 def _json_type_to_py(jtype: str) -> type:
     return {"integer": int, "boolean": bool, "number": float}.get(jtype, str)
 
 
-def _extract_tokens_from_response(resp: Any) -> int:
-    total = 0
+def _extract_tokens_from_response(resp: Any) -> tuple[int, int]:
+    """`(input, output)` tokens. The two always add up to the reported total."""
+    total = output = 0
     msgs = getattr(resp, "result", None)
     if not isinstance(msgs, list):
         msgs = [resp]
     for m in msgs:
         um = getattr(m, "usage_metadata", None)
         if isinstance(um, dict) and um:
-            total += int(um.get("total_tokens") or (int(um.get("input_tokens") or 0) + int(um.get("output_tokens") or 0)))
+            out = int(um.get("output_tokens") or 0)
+            total += int(um.get("total_tokens") or (int(um.get("input_tokens") or 0) + out))
+            output += out
             continue
         rm = getattr(m, "response_metadata", None)
         if isinstance(rm, dict):
             tu = rm.get("token_usage") or rm.get("usage")
             if isinstance(tu, dict):
-                total += int(
-                    tu.get("total_tokens")
-                    or (int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0)
-                        + int(tu.get("completion_tokens") or tu.get("output_tokens") or 0))
-                )
-    return total
+                out = int(tu.get("completion_tokens") or tu.get("output_tokens") or 0)
+                total += int(tu.get("total_tokens") or (int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0) + out))
+                output += out
+    return max(0, total - output), output
 
 
 try:
@@ -460,6 +396,8 @@ def build_capability_jailed_deep_agent(
     compaction_policy: dict[str, Any] | None = None,
     summarizer_model: Any = None,
     on_tool_error: Callable[[str, Exception], None] | None = None,
+    on_usage: Callable[[int, int], None] | None = None,
+    on_tool_call: Callable[[str], None] | None = None,
     sandbox: Any = None,
 ) -> tuple[Any, dict[str, Any]]:
     """
@@ -470,8 +408,6 @@ def build_capability_jailed_deep_agent(
       - Uses an ephemeral in-memory `StateBackend` (zero host disk/shell access).
       - Hard-enforces `max_turns` and `max_tokens` inside `wrap_model_call`.
     """
-    from .agent_runner import _RECOVERABLE_TOOL_ERRORS
-
     (
         create_deep_agent,
         FilesystemPermission,
@@ -516,7 +452,7 @@ def build_capability_jailed_deep_agent(
                         from autoorg_core.compaction import truncate_tool_result
                         out = truncate_tool_result(out, max_chars)
                     return out
-                except _RECOVERABLE_TOOL_ERRORS as exc:
+                except RECOVERABLE_TOOL_ERRORS as exc:
                     # Same contract as the standard tool loop: the model sees the error and can retry.
                     if on_tool_error is not None:
                         on_tool_error(_name, exc)
@@ -593,7 +529,10 @@ def build_capability_jailed_deep_agent(
                 )
 
             resp = handler(request.override(**overrides))
-            counters["tokens_used"] += _extract_tokens_from_response(resp)
+            used = _extract_tokens_from_response(resp)
+            counters["tokens_used"] += sum(used)
+            if on_usage is not None:
+                on_usage(*used)
             if counters["tokens_used"] > max_tokens:
                 raise DeepAgentBudgetExceeded(
                     f"exceeded hard token budget={max_tokens} (used={counters['tokens_used']})"
@@ -610,6 +549,8 @@ def build_capability_jailed_deep_agent(
                     tool_call_id=tc_id,
                     name=tname,
                 )
+            if on_tool_call is not None:
+                on_tool_call(tname)
             return handler(request)
 
     fs_tools = {"ls", "read_file", "write_file", "edit_file", "glob", "grep"}
@@ -643,46 +584,11 @@ def build_capability_jailed_deep_agent(
     return graph, counters
 
 
-def _to_deepagents_user_content(content: str | list[dict[str, Any]]) -> str | list[dict[str, Any]]:
-    """Normalizes agent_runner multimodal blocks into LangChain-compatible message content."""
-    if isinstance(content, str):
-        return content
-    import base64
-
-    blocks: list[dict[str, Any]] = []
-    for item in content:
-        if not isinstance(item, dict):
-            continue
-        itype = item.get("type")
-        if itype in ("text", "input_text") and item.get("text"):
-            blocks.append({"type": "text", "text": str(item["text"])})
-        elif itype == "file_bytes" and isinstance(item.get("bytes"), (bytes, bytearray)):
-            mt = str(item.get("media_type") or "application/octet-stream")
-            b64 = base64.b64encode(bytes(item["bytes"])).decode("ascii")
-            data_uri = f"data:{mt};base64,{b64}"
-            if mt.startswith("image/"):
-                blocks.append({"type": "image_url", "image_url": {"url": data_uri}})
-            else:
-                blocks.append({"type": "file", "file": {"filename": str(item.get("filename") or "file"), "file_data": data_uri}})
-        elif itype == "input_image" and item.get("image_url"):
-            blocks.append({"type": "image_url", "image_url": {"url": str(item["image_url"])}})
-        elif itype == "input_file" and item.get("file_data"):
-            blocks.append({"type": "file", "file": {"filename": str(item.get("filename") or "file"), "file_data": str(item["file_data"])}})
-        else:
-            blocks.append(item)
-    return blocks or ""
-
-
 def run_deep_agent(
     *,
     agent_name: str,
     tier_cfg: dict[str, Any],
-    foundry_endpoint: str,
-    bedrock_settings: Any = None,
-    openrouter_settings: Any = None,
-    vertex_settings: Any = None,
-    github_copilot_settings: Any = None,
-    foundry_api_key: str | None = None,
+    drivers: ModelDrivers,
     instructions: str,
     prior_history: list[dict[str, Any]],
     user_prompt: str | list[dict[str, Any]],
@@ -694,27 +600,18 @@ def run_deep_agent(
     compaction_policy: dict[str, Any] | None = None,
     summarizer_tier_cfg: dict[str, Any] | None = None,
     on_tool_error: Callable[[str, Exception], None] | None = None,
+    on_usage: Callable[[int, int], None] | None = None,
+    on_tool_call: Callable[[str], None] | None = None,
     sandbox: Any = None,
 ) -> tuple[bool, str, int, str]:
     """
     Runs a capability-jailed LangGraph Deep Agent for one `.aorg` activation.
     Returns `(escalated, escalation_reason, turns_used, last_assistant_text)`.
     """
-    model = (
-        model_override
-        if model_override is not None
-        else build_deepagents_model(
-            tier_cfg, foundry_endpoint, bedrock_settings, openrouter_settings, vertex_settings,
-            github_copilot_settings, foundry_api_key=foundry_api_key,
-        )
-    )
+    model = model_override if model_override is not None else build_deepagents_model(tier_cfg, drivers)
     sum_model = (
-        build_deepagents_model(
-            summarizer_tier_cfg, foundry_endpoint, bedrock_settings, openrouter_settings, vertex_settings,
-            github_copilot_settings, foundry_api_key=foundry_api_key,
-        )
-        if (summarizer_tier_cfg is not None and model_override is None)
-        else None
+        build_deepagents_model(summarizer_tier_cfg, drivers)
+        if summarizer_tier_cfg is not None and model_override is None else None
     )
     allow_builtin = tier_cfg.get("allow_builtin_tools")
     graph, counters = build_capability_jailed_deep_agent(
@@ -729,6 +626,8 @@ def run_deep_agent(
         compaction_policy=compaction_policy,
         summarizer_model=sum_model,
         on_tool_error=on_tool_error,
+        on_usage=on_usage,
+        on_tool_call=on_tool_call,
         sandbox=sandbox,
     )
 
@@ -737,7 +636,7 @@ def run_deep_agent(
         for m in prior_history
         if m.get("role") in ("user", "assistant")
     ]
-    msgs.append({"role": "user", "content": _to_deepagents_user_content(user_prompt)})
+    msgs.append({"role": "user", "content": chat_content(user_prompt)})
     input_len = len(msgs)
 
     _, _, _, _, _, _, GraphRecursionError, _, _ = _import_deepagents()

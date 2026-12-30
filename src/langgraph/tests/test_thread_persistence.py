@@ -5,9 +5,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from autoorg.agent_runner import LangGraphAgentRunner
-from autoorg_core.memory_backends import ScopedMemoryBroker
+from autoorg import AgentTurnResult
+from autoorg.agents.emit_tools import EmitTools
 from autoorg_core.thread_store import InMemoryThreadStore
+from model_fakes import AgentTurns, foundry_drivers
 
 
 def test_thread_context_covers_fresh_load_compaction_model_tools_and_save():
@@ -63,13 +64,11 @@ def test_thread_context_covers_fresh_load_compaction_model_tools_and_save():
                      "tools": [{"name": "Probe", "opDecls": [{"name": "apply", "params": [], "returnType": "Str"}]}]}}
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     def runner():
-        return LangGraphAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
-            ScopedMemoryBroker(bundle), store, {"Probe": tool}, None, lambda *args: None,
-            bindings={"threads": {"compaction": {"strategy": "sliding_window", "trigger_tokens": 1}}},
-            custom_compactor=compact)
+        return AgentTurns(bundle, foundry_drivers(client), store=store, tools={"Probe": tool}, compactor=compact,
+                          bindings={"threads": {"compaction": {"strategy": "sliding_window", "trigger_tokens": 1}}})
     first, second = runner(), runner()
     with ThreadPoolExecutor(2) as pool:
-        futures = [pool.submit(instance.run_agent, str(i), "Caller", agent, "Start", {"key": "shared"})
+        futures = [pool.submit(instance.run, agent, {"key": "shared"}, corr=str(i))
                    for i, instance in enumerate((first, second))]
         for future in futures:
             future.result(timeout=10)
@@ -77,8 +76,8 @@ def test_thread_context_covers_fresh_load_compaction_model_tools_and_save():
     assert len(InMemoryThreadStore.load(store, "Agent", "shared")) == 5
     assert {"load", "compact", "model", "tool", "save"} <= set(phases)
     fail = True
-    with pytest.raises(RuntimeError, match="model fault"):
-        first.run_agent("fault", "Caller", agent, "Start", {"key": "shared"})
+    assert first.run(agent, {"key": "shared"}, corr="fault") == AgentTurnResult([], "ModelError:RuntimeError")
+    assert len(InMemoryThreadStore.load(store, "Agent", "shared")) == 5
     assert gate.acquire(timeout=1)
     gate.release()
 
@@ -114,16 +113,14 @@ def test_bad_tool_calls_return_errors_and_emit_ids_derive_from_inbound_envelope(
 
     def run(inbound):
         client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=make_create())))
-        runner = LangGraphAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
-                                      ScopedMemoryBroker(bundle), InMemoryThreadStore(), {}, None, lambda *args: None)
-        return runner.run_agent("corr", "Caller", agent, "Start", {}, inbound_envelope_id=inbound)
+        result = AgentTurns(bundle, foundry_drivers(client)).run(agent, {}, envelope_id=inbound)
+        return result.emitted, result.escalation
 
     emitted, escalated = run("env-7")
     assert not escalated
     assert [e["payload"] for e in emitted] == [{"n": 1, "score": 2.5}, {"n": 2, "score": 0.5}]
-    from autoorg.agent_runner import agent_emit_envelope_id
-    assert [e["envelope_id"] for e in emitted] == [agent_emit_envelope_id("Agent", "env-7", i) for i in (1, 2)]
-    assert agent_emit_envelope_id("Agent", "env-7", 1) == "agt_" + __import__("hashlib").sha256(
+    assert [e["envelope_id"] for e in emitted] == [EmitTools.envelope_id("Agent", "env-7", i) for i in (1, 2)]
+    assert EmitTools.envelope_id("Agent", "env-7", 1) == "agt_" + __import__("hashlib").sha256(
         b"".join(len(p).to_bytes(4, "big") + p for p in (b"autoorg.agent_emit.v1", b"Agent", b"env-7", b"1"))
     ).hexdigest()[:32]
     assert all(f.startswith("ERROR:") for f in tool_feedback[:5]) and tool_feedback[5].startswith("Queued")
@@ -139,7 +136,7 @@ def test_bad_tool_calls_return_errors_and_emit_ids_derive_from_inbound_envelope(
 
 
 def _pinning_run(script, pin=True):
-    feedback, flights = [], []
+    feedback = []
 
     def create(**kwargs):
         last = kwargs["messages"][-1]
@@ -158,11 +155,9 @@ def _pinning_run(script, pin=True):
                                                                 {"name": "ref", "typeName": "Id"},
                                                                 {"name": "note", "typeName": "Str"}]}]}}
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-    runner = LangGraphAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
-                                  ScopedMemoryBroker(bundle), InMemoryThreadStore(), {}, None,
-                                  lambda *args: flights.append(args), pin_agent_correlation_keys=pin)
-    emitted, escalated = runner.run_agent("corr", "Caller", agent, "Job", {"id": "k", "note": "in"}, inbound_envelope_id="env-1")
-    return emitted, escalated, feedback, flights
+    turns = AgentTurns(bundle, foundry_drivers(client), pin=pin)
+    result = turns.run(agent, {"id": "k", "note": "in"}, msg="Job", envelope_id="env-1")
+    return result.emitted, result.escalation, feedback, turns.flights
 
 
 def test_agent_emit_rejects_a_mismatched_correlation_key_and_does_not_enqueue():
@@ -187,3 +182,20 @@ def test_agent_emit_pinning_opt_out_restores_free_choice():
         [[("emit_Result_to_Sink", '{"id": "other", "ref": "r", "note": "x"}')]], pin=False)
     assert not escalated and [e["payload"]["id"] for e in emitted] == ["other"]
     assert "AGENT_EMIT_REJECTED" not in [f[2] for f in flights]
+
+
+def test_a_sandbox_that_cannot_be_acquired_does_not_stay_in_use():
+    active = []
+
+    def acquire(owner, key, *_):
+        assert active == [(owner, key)]
+        raise RuntimeError("no capacity")
+
+    sandboxes = SimpleNamespace(
+        acquire=acquire, begin_turn=lambda *claim: active.append(claim), end_turn=lambda *claim, **_: active.remove(claim))
+    agent = {"name": "Agent", "modelTier": "tier", "maxTurns": 1, "directive": "test", "emits": [], "escalatesToRole": "Reviewer"}
+    turns = AgentTurns({"ir": {}}, foundry_drivers(None), sandboxes=sandboxes, bindings={
+        "agents": {"Agent": {"sandbox_profile": "small"}}, "sandboxes": {"profiles": {"small": {}}}})
+    with pytest.raises(RuntimeError, match="no capacity"):
+        turns.run(agent, {}, envelope_id="env-1")
+    assert active == []
