@@ -212,7 +212,7 @@ public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
 /// Language-agnostic Runtime Certification Harness (TCK) verifying any runtime target
 /// against `docs/runtime-target-spec.md`.
 /// </summary>
-public static class RuntimeCertificationHarness
+public static partial class RuntimeCertificationHarness
 {
     private const string TckActorFeaturesSpec = """
         org TckActorFeaturesOrg version "1.0.0"
@@ -468,6 +468,8 @@ public static class RuntimeCertificationHarness
                 suites.Add(await RunSuite13InternalDeliveryAsync(adapter, capabilities, tmpDir, ct).ConfigureAwait(false));
             if (ShouldRun(14, "sandboxes"))
                 suites.Add(await RunSuite14SandboxesAsync(adapter, capabilities, tmpDir, ct).ConfigureAwait(false));
+            if (ShouldRun(15, "runtime-events"))
+                suites.Add(await RunSuite15RuntimeEventsAsync(adapter, capabilities, tmpDir, ct).ConfigureAwait(false));
 
             sw.Stop();
             int total = suites.Sum(s => s.Checks.Count);

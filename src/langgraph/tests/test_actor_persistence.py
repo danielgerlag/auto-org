@@ -133,7 +133,7 @@ def test_actor_store_persists_state_and_recovers_outbox(tmp_path: Path, backend:
     # Re-sending the exact same envelope_id is deduplicated (no double payout)
     eng2.submit_external("O-1", "Client", "OrderActor", "PayOrder", {"order_id": "O-1", "amount_usd": 85}, envelope_id="env-py-1")
     assert len(calls_2) == 1
-    assert any(fl["event_kind"] == "DUPLICATE_IGNORED" for fl in eng2.flight_log)
+    assert any(fl["event_kind"] == "ACTOR_DEDUP" for fl in eng2.flight_log)
 
     with pytest.raises(OrgContractViolationError, match="EFFECT_VIOLATION.*PayOnce"):
         eng2.submit_external("O-1", "Client", "OrderActor", "PayOrder", {"order_id": "O-1", "amount_usd": 90}, envelope_id="new")

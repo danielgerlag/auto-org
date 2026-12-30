@@ -126,6 +126,17 @@ When dispatching a message to an `agent` declared in `ir.agents`, the host frame
 4. **Budgets.** Enforce `maxTurns` and `maxTokens` (when set). On budget exhaustion, terminate the run cleanly and emit an escalation to `agent.escalatesToRole`.
 5. **Conversation threads.** When `agent.threadByField` is set, load/save conversation history keyed by `(agent.name, payload[threadByField])` through a `ThreadStore` supporting `load`, `save`, `delete`, `list_keys`, optional `ttl_hours`, and declarative compaction (`sliding_window`, `summarize`, or `prune_tools`, configurable globally under `[threads.compaction]` or per agent under `[agents.<Name>.compaction]`).
 
+### Model failures
+
+A failed model call must not disappear or escape as a host error. Record `AGENT_ERROR` with the tokens used so far, then:
+1. **Retry.** Rethrow so the outbox batch retries only when all of these hold: the message came straight from a stateful actor's durable batch, the failure is transient, and the turn has emitted nothing and called no tool. A message relayed by a stateless actor or emitted by another agent does not qualify.
+2. **Escalate.** Otherwise, if the turn emitted nothing, record `AGENT_ERROR_ESCALATE`, add `<role>:<correlationId>:ModelError:<exception type>` to the escalations for `agent.escalatesToRole`, and acknowledge the message. If the turn did emit, deliver those messages and do not escalate.
+3. **Escalate dead letters.** When a batch is dead-lettered on an emit to an agent, escalate the same way.
+
+Transient means HTTP `408`, `429`, `500`, `502`, `503` or `504`, a timeout, or a lost or refused connection. For Bedrock, it means only throttling and unavailability. Refusals by the org's own rules (routing, contracts, policy) are not model failures and must propagate.
+
+Known gap: .NET treats HTTP status errors from OpenAI-compatible clients (Foundry, OpenRouter, GitHub Copilot) as permanent, and every Vertex AI API error as transient.
+
 ### System-1 neural judges (`judge`)
 
 Judges run pre-commit, return typed structured verdicts (`noul`, `predicate`, `choice`, `score`), and must **fail closed**: if the LLM provider returns a content-filter rejection (`finish_reason == "content_filter"`, a Bedrock `guardrail_intervened` / `content_filtered` stop, or HTTP 400 content-policy block), return maximum risk (`1.0` for `noul`, `true` for risk `predicate`, or the fail-safe choice) rather than passing untrusted input through. Bedrock's `constrained_token` mode satisfies this with a hard digit readout. Foundry `calibrated_logprobs` and `native_decisions` stay Foundry-only.
@@ -174,6 +185,30 @@ Emit W3C OpenTelemetry spans under instrumentation scope `AutoOrg.Runtime`:
 - `org.ingress.admit` and `org.ingress.dispatch` when the durable ingress inbox is on (`org.lane`, `org.ingress.decision`, `org.ingress.attempt`, `org.ingress.queue_ms`, `org.outcome`; .NET only, the Python inbox records `INGRESS_*` flight events)
 - `org.shadow` (`org.shadow.diverged`, `org.shadow.primary_law`, `org.shadow.candidate_law`, `org.shadow.primary_outcome`, `org.shadow.candidate_outcome`)
 
+### Flight events
+
+Every runtime records the same event names and JSON fields, so Mission Control and other readers need no per-runtime handling:
+
+| Field | Type | Meaning |
+| :--- | :--- | :--- |
+| `timestamp` | string | ISO 8601 with a UTC offset |
+| `correlationId`, `principal`, `eventKind`, `detail` | string | What happened, and to whom |
+| `latencyMs` | integer | Elapsed time, or `0` when not measured |
+| `inputTokens`, `outputTokens` | integer | Tokens the provider reported, or `0` |
+| `costUsd` | number or null | Price of the tokens or tool call. `null` when no price is configured or nothing was used. |
+
+| Area | Event names |
+| :--- | :--- |
+| Actor turns | `ACTOR_TURN`, `ACTOR_STASHED`, `ACTOR_DEDUP`, `ACTOR_GUARD_BLOCK`, `CONTRACT_VIOLATION`, `DECISION_EVAL` (stateful actors), `JUDGE_EVAL`, `ACTOR_TOOL_CALL`, `EXTERN_FN_CALL` |
+| Agents | `AGENT_RUN`, `AGENT_ERROR`, `AGENT_ERROR_ESCALATE`, `MAX_TURNS_ESCALATE`, `AGENT_DUPLICATE_IGNORED`, `AGENT_EMIT`, `AGENT_EMIT_REJECTED`, `AGENT_TOOL_CALL`, `MODEL_RATE_LIMIT_RETRY` |
+| Delivery | `EXTERNAL_IN`, `EXTERNAL_OUT`, `OUTBOX_IRREVERSIBLE_CALL`, `OUTBOX_DEFERRED`, `OUTBOX_BATCH_RETRY_FAILED`, `OUTBOX_BATCH_DEAD`, `OUTBOX_LEASE_LOST` |
+| Role tasks | `ROLE_TASK_REQUESTED`, `ROLE_TASK_PARKED`, `ROLE_TASK_RESPONDED`, `ROLE_TASK_EXPIRED` |
+| Bundles | `BUNDLE_HOT_SWAPPED` |
+
+`AGENT_RUN`, `AGENT_ERROR` and `JUDGE_EVAL` carry latency, tokens and cost. Tool events carry latency and cost. Other actor turn events carry latency. A runtime may add fields and event names, but must not rename these.
+
+### Replay and shadow records
+
 Record pre-commit `effectResults` per actor turn to `[telemetry].replay_log` as JSONL compatible with `aorg replay` and `aorg learn`:
 
 ```json
@@ -209,7 +244,7 @@ If you are building a Python **Google ADK** target (`src/adk/autoorg_adk/`), ins
 
 ## 9. Runtime target certification checklist
 
-A new runtime target is considered conformant when all 14 suites pass:
+A new runtime target is considered conformant when all 15 suites pass:
 
 1. **Golden kernel conformance.** Passes 100% of vectors exported by `aorg conformance` for all example specs.
 2. **Bundle integrity.** Rejects tampered `contractSha256`, malformed `lawSha256`, unsigned or forged-tier bundles under `ProofPolicy.STRICT_FORMAL`, signatures from untrusted keys, signed bundles whose IR was changed (even with recomputed hashes), and signed certificates that are vacuous or skipped decision tables. Accepts a `strict_formal` certificate DSSE-signed by a trusted key.
@@ -225,12 +260,13 @@ A new runtime target is considered conformant when all 14 suites pass:
 12. **Durable ingress inbox** (capability `ingress_inbox`). Derives the same lane strings as the reference `IngressLane` (keyed actors, `__singleton__`, threaded agents, free lanes, pinned canonical key text) and rejects undeclared targets and `External`; writes byte-identical `autoorg.ingress.v1` JSON and rejects unknown schema versions; derives receipt ids as `rcpt_` + the first 128 bits of HMAC-SHA256 under the per-scope secret; admits with dedup by envelope id and body hash, exact lane positions, `409` conflicts, and `429` + `Retry-After` for full lanes; drains each lane FIFO and exactly once with the shared outcome vocabulary; and serves receipts with terminal status, outputs, and deduplicated replays.
 13. **Internal delivery flow control** (capability `internal_delivery`). Validates `[delivery]` / `[delivery.targets.*]`, lease-fences `delivered_through` cursors, resumes deferred deliveries without duplicate memory appends, breaks cycles via `max_hops`, and drains contended 2-cycles without deadlock.
 14. **Portable agent sandboxes & zero-secret egress** (capability `sandboxes`). Enforces per-`(agent, thread_key)` workspace isolation; rejects cross-OS path-jail traversal (`..`, Windows/POSIX separators, absolute paths, symlink escapes); populates `seed_files` and blocks writes to `readonly = true` files; applies non-secret `env` and workspace-local toolchain prefixes (`persist_user_toolchains`); snapshots and rehydrates workspaces across nodes via `[threads]` leases + `[files]` archives; runs a host-side zero-secret egress proxy that scrubs `secret_env` from sandbox processes, injects headers on allowlisted hosts, and blocks unlisted hosts with `403`; and cleans up leases and workspaces on `sandbox_destroy(purge=true)`. Implements TCK ops `sandbox_acquire`, `sandbox_op`, `sandbox_snapshot`, `sandbox_proxy_check`, and `sandbox_destroy`.
+15. **Model failures & flight events** (capability `runtime_events`). Records and escalates model failures, retries a transient failure only from a durable batch and only before any side effect, and escalates a batch dead-lettered on an agent emit. Uses the canonical event names and fields from [Flight events](#flight-events), with the tokens and cost that were used, including before a failure.
 
 ---
 
 ## 10. Automated verification harness (`aorg certify`)
 
-Every runtime target can run the built-in 14-suite Technology Compatibility Kit (TCK) directly from the CLI:
+Every runtime target can run the built-in 15-suite Technology Compatibility Kit (TCK) directly from the CLI:
 
 ```bash
 # Certify the built-in .NET 10 runtime
@@ -283,7 +319,7 @@ For TypeScript, Go, Rust, or Java targets, implement a small CLI process that re
 {"id": 1, "ok": false, "error": {"code": "OrgBundleIntegrityError", "message": "..."}}
 ```
 
-The 25 protocol operations exercised by `aorg certify` are:
+The 26 protocol operations exercised by `aorg certify` are:
 
 | Operation | Suite(s) | Request `params` and required `result` fields |
 | :--- | :---: | :--- |
@@ -309,6 +345,7 @@ The 25 protocol operations exercised by `aorg certify` are:
 | `inbox_drain_step` | 12 | Params: `{session, envelopeIds, timeoutMs}`. Start the session's dispatcher and wait for each entry to reach a terminal status. Result: `{entries: [{envelopeId, status, outcome, attempts}]}`. |
 | `inbox_status` | 12 | Params: `{session, receiptId}`. Result: `{found: false}` or `{found: true}` plus the receipt document (`status`, `outcome`, `lanePosition`, `externalOutputs`, `outputsComplete`, ...). |
 | `internal_delivery_test` | 13 | Params: `{scenario, bundle}` where `scenario` is one of `fenced_cursor` (`{omittedWhenZero, fencedWriteAccepted, staleWriteRejected, persistedCursor}`), `checkpoint_defer_memory_once` (`{deferredCount, memoryAppends, receiverHits, remainingPendingBatches}`), `max_hops_cycle` (`{maxHopsExceeded, pingHits, pongHits, remainingPendingBatches}`), or `contended_cycle_no_deadlock` (`{completed, remainingPendingBatches}`). |
+| `runtime_events_test` | 15 | Params: `{bundle, bindingsPath, envelopes: [...], outboxMaxAttempts?, hotSwap}`. Boot an engine with stub tools that succeed and `clamp_bonus` returning `max(0, amount)`. The bindings use the `openrouter` provider with a `base_url` served by the harness, so failures come from the runtime's own model client. Submit each envelope, counting the calls that raise, and do not run recovery. When `hotSwap` is true, hot-swap to the same bundle. Result: `{events, escalations, pendingBatches, deadBatches, thrown}`, where `events` is the flight log exactly as hosts serialize it and `pendingBatches` excludes dead ones. |
 | `sandbox_acquire` | 14 | Params: `{bindingsPath, agentName, threadKey, hostNode?}`. Acquire or rehydrate the per-`(agentName, threadKey)` sandbox workspace. Result: `{sandboxId, created, hydrated, migrationCount}`. |
 | `sandbox_op` | 14 | Params: `{bindingsPath, agentName, threadKey, action, path?, content?, cmd?}` where `action` is `write`, `read`, `list`, or `exec`. Result: `{ok: true, content?\|count?\|exitCode?, stdout?, stderr?}` or `{ok: false, errorCode, message}` on path-jail or read-only violations. |
 | `sandbox_snapshot` | 14 | Params: `{bindingsPath, agentName, threadKey}`. Archive the sandbox workspace to `[files]` and update its lease in `[threads]`. Result: `{snapshotId, archiveFileId}`. |

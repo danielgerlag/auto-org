@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 import uuid
 
 from . import _constrained_token as judge
-from ._provider_utils import usage_response, clean_setting, tier_maps
+from ._provider_utils import JudgeResult, TokenUsage, usage_response, clean_setting, tier_maps
 
 from autoorg_core.bindings import OrgBindingsValidationError, resolve_model_provider
 
@@ -500,7 +500,7 @@ class VertexJudgeDriver:
         self._client = client
         self._tiers = decision_tiers
 
-    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
+    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> JudgeResult:
         from autoorg_core.bindings import require_decision_tier
         t0 = time.monotonic()
         tier_cfg = require_decision_tier(self._tiers, judge_ir["decisionTier"])
@@ -528,6 +528,8 @@ class VertexJudgeDriver:
                 ),
             )
 
+        usage = TokenUsage()
+
         def eval_one(question: dict[str, Any]) -> tuple[str, Any, str, bool]:
             prompt, labels = judge.prompt_for("Vertex AI", question)
             try:
@@ -551,12 +553,13 @@ class VertexJudgeDriver:
                     detail = detail[:240]
                 name, value, summary = judge.uncertain(question, f"{question['name']}=ERR({code}): {detail}")
                 return name, value, summary, True
+            usage.add(turn.input_tokens, turn.output_tokens)
             if turn.blocked:
                 name, value, summary = judge.fail_closed(question, turn.finish_reason.lower())
                 return name, value, summary, False
             return judge.parse_answer(question, turn.text, labels)
 
-        return judge.evaluate_questions(judge_ir["questions"], eval_one, t0)
+        return judge.evaluate_questions(judge_ir["questions"], eval_one, t0, usage)
 
 
 def build_chat_vertex(tier_cfg: dict[str, Any], settings: VertexSettings) -> Any:

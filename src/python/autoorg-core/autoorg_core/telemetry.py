@@ -65,6 +65,15 @@ class OrgTelemetry:
                         span.set_attribute(k, v if isinstance(v, (bool, int, float, str)) else str(v))
             yield span
 
+    @staticmethod
+    def record_error(span: Any, exc: BaseException) -> None:
+        """Marks a span failed when its error is handled instead of leaving the span's block."""
+        if isinstance(span, _NoOpSpan):
+            return
+        from opentelemetry.trace import Status, StatusCode  # type: ignore[import-not-found]
+        span.record_exception(exc)
+        span.set_status(Status(StatusCode.ERROR, str(exc)))
+
     def flush_and_close(self) -> None:
         if self._provider is not None:
             try:

@@ -57,7 +57,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 {
                     ["runtime"] = "dotnet-maf-runtime/10.0",
                     ["protocolVersion"] = "1.0",
-                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes")
+                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events")
                 }),
                 "verify_bundle" => HandleVerifyBundle(p),
                 "step_turn" => HandleStepTurn(p),
@@ -78,6 +78,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 "inbox_drain_step" => await HandleInboxDrainStepAsync(p, ct).ConfigureAwait(false),
                 "inbox_status" => await HandleInboxStatusAsync(p, ct).ConfigureAwait(false),
                 "internal_delivery_test" => await HandleInternalDeliveryTestAsync(p, ct).ConfigureAwait(false),
+                "runtime_events_test" => await HandleRuntimeEventsTestAsync(p, ct).ConfigureAwait(false),
                 "sandbox_acquire" => await HandleSandboxAcquireAsync(p, ct).ConfigureAwait(false),
                 "sandbox_op" => await HandleSandboxOpAsync(p, ct).ConfigureAwait(false),
                 "sandbox_snapshot" => await HandleSandboxSnapshotAsync(p, ct).ConfigureAwait(false),
@@ -500,6 +501,47 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             ["swapped"] = true,
             ["statePreserved"] = statePreserved,
             ["postSwapToolCalls"] = postSwapCalls
+        });
+    }
+
+    private static async Task<TckResponse> HandleRuntimeEventsTestAsync(JsonObject p, CancellationToken ct)
+    {
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        var cfg = OrgRuntimeConfig.FromBindingsFile(p["bindingsPath"]!.GetValue<string>(), bundle.Spec);
+        await using var engine = new OrgFabricEngine(
+            bundle, ProofPolicy.DevBfs, cfg, bundle.Spec.Tools.Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t)).ToList(),
+            new AutoRespondRoleTaskHandler(), externDispatcher: new SimpleClampExtern())
+        {
+            // The failures are the point of this test, so keep them out of the certification output.
+            OnErrorLog = _ => { }
+        };
+        if (p["outboxMaxAttempts"] is { } maxAttempts) engine.OutboxMaxAttempts = maxAttempts.GetValue<int>();
+
+        int thrown = 0;
+        foreach (var e in p["envelopes"]!.AsArray().Select(n => n!.AsObject()))
+        {
+            try
+            {
+                await engine.SubmitExternalAsync(
+                    e["correlationId"]!.GetValue<string>(), e["sender"]!.GetValue<string>(), e["target"]!.GetValue<string>(),
+                    e["msgType"]!.GetValue<string>(), DeserializeMap(e["payload"]?.AsObject()), e["envelopeId"]!.GetValue<string>(), ct).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+            {
+                thrown++;
+            }
+        }
+        if (p["hotSwap"]?.GetValue<bool>() == true) engine.HotSwapBundle(bundle);
+
+        var actors = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        var batches = (await engine.ActorStore.LoadAllAsync(actors, ct).ConfigureAwait(false)).SelectMany(e => e.PendingBatches).ToList();
+        return new TckResponse(true, new JsonObject
+        {
+            ["events"] = JsonSerializer.SerializeToNode(engine.FlightLog, JsonSerializerOptions.Web),
+            ["escalations"] = JsonSerializer.SerializeToNode(engine.Escalations),
+            ["pendingBatches"] = batches.Count(b => !b.Dead),
+            ["deadBatches"] = batches.Count(b => b.Dead),
+            ["thrown"] = thrown
         });
     }
 

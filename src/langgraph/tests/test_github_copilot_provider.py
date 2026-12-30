@@ -3,7 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
-from openai import AuthenticationError, OpenAI
+from openai import OpenAI
 import pytest
 
 from autoorg.agent_runner import LangGraphAgentRunner
@@ -62,7 +62,7 @@ def _runner(client, protocol="chat_completions", max_tokens=100, bindings=None):
         bundle, None, {"tier": {"provider": " github_copilot ", "deployment": "test-model",
                                "protocol": protocol, "reasoning_effort": "medium"}},
         ScopedMemoryBroker(bundle), store,
-        {"Probe": lambda *args: tools.append(args) or "ok"}, None, lambda *args: None,
+        {"Probe": lambda *args: tools.append(args) or "ok"}, None, lambda *args, **fields: None,
         github_copilot=client, budgets=budgets, bindings=bindings,
     )
     return runner, agent, tools, budgets, store
@@ -86,7 +86,7 @@ def test_native_http_tool_calls_remain_in_langgraph(monkeypatch, protocol, max_t
         runner, agent, tools, budgets, store = _runner(client, protocol, max_tokens)
         emitted, escalated = runner.run_agent("corr", "Caller", agent, "Start", {"key": "thread"})
     assert emitted == []
-    assert escalated == (max_tokens == 10)
+    assert bool(escalated) == (max_tokens == 10)
     assert len(tools) == (0 if escalated else 1)
     assert budgets.get_snapshot("corr").total_tokens == (12 if escalated else 24)
     assert requests[0]["model"] == "test-model"
@@ -126,11 +126,10 @@ def test_responses_preserves_runtime_thread_summary_policy(monkeypatch):
     assert "previous_response_id" not in requests[2]
 
 
-def test_authentication_errors_propagate_without_fallback(monkeypatch):
+def test_authentication_errors_escalate_without_fallback(monkeypatch):
     with _client(monkeypatch, lambda req: httpx.Response(401, json={"error": {"message": "unauthorized"}})) as client:
         runner, agent, tools, _, _ = _runner(client)
-        with pytest.raises(AuthenticationError):
-            runner.run_agent("corr", "Caller", agent, "Start", {})
+        assert runner.run_agent("corr", "Caller", agent, "Start", {}) == ([], "ModelError:AuthenticationError")
         assert tools == []
 
 

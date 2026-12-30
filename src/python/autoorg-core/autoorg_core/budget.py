@@ -37,6 +37,15 @@ class ToolHistoryStats:
     active_reservations: int
 
 
+def model_cost_usd(tier: dict[str, Any], input_tokens: int, output_tokens: int) -> float | None:
+    """USD cost of one model or judge call. None when the tier has no price or no usage was reported."""
+    input_rate = float(tier.get("input_usd_per_1m") or 0.0)
+    output_rate = float(tier.get("output_usd_per_1m") or 0.0)
+    if (input_tokens <= 0 and output_tokens <= 0) or (input_rate <= 0 and output_rate <= 0):
+        return None
+    return round((max(0, input_tokens) * input_rate + max(0, output_tokens) * output_rate) / 1_000_000.0, 8)
+
+
 class ToolBudgetExceededError(PermissionError):
     """A permanent refusal. No adapter was invoked for the denied call."""
 
@@ -192,10 +201,10 @@ class CorrelationBudgetTracker:
     @contextmanager
     def reserve_tool_call(
         self, correlation_id: str, tool_name: str, idempotency_key: str | None = None,
-    ) -> Iterator[None]:
+    ) -> Iterator[float]:
         """Reserve a fixed price atomically and settle once, even on an ambiguous adapter failure.
 
-        An outbox retry reuses its original charge. No ledger lock is held during I/O.
+        Yields the USD charged for this call. An outbox retry reuses its original charge. No ledger lock is held during I/O.
         """
         with self._lock:
             ledger, effects = self._tool_ledger_locked(correlation_id)
@@ -211,7 +220,7 @@ class CorrelationBudgetTracker:
             ledger.active_reservations += 1
             ledger.reserved_usd += cost
         try:
-            yield
+            yield cost
         finally:
             with self._lock:
                 ledger.active_reservations -= 1

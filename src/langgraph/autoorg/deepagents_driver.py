@@ -128,26 +128,27 @@ def _json_type_to_py(jtype: str) -> type:
     return {"integer": int, "boolean": bool, "number": float}.get(jtype, str)
 
 
-def _extract_tokens_from_response(resp: Any) -> int:
-    total = 0
+def _extract_tokens_from_response(resp: Any) -> tuple[int, int]:
+    """`(input, output)` tokens. The two always add up to the reported total."""
+    total = output = 0
     msgs = getattr(resp, "result", None)
     if not isinstance(msgs, list):
         msgs = [resp]
     for m in msgs:
         um = getattr(m, "usage_metadata", None)
         if isinstance(um, dict) and um:
-            total += int(um.get("total_tokens") or (int(um.get("input_tokens") or 0) + int(um.get("output_tokens") or 0)))
+            out = int(um.get("output_tokens") or 0)
+            total += int(um.get("total_tokens") or (int(um.get("input_tokens") or 0) + out))
+            output += out
             continue
         rm = getattr(m, "response_metadata", None)
         if isinstance(rm, dict):
             tu = rm.get("token_usage") or rm.get("usage")
             if isinstance(tu, dict):
-                total += int(
-                    tu.get("total_tokens")
-                    or (int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0)
-                        + int(tu.get("completion_tokens") or tu.get("output_tokens") or 0))
-                )
-    return total
+                out = int(tu.get("completion_tokens") or tu.get("output_tokens") or 0)
+                total += int(tu.get("total_tokens") or (int(tu.get("prompt_tokens") or tu.get("input_tokens") or 0) + out))
+                output += out
+    return max(0, total - output), output
 
 
 try:
@@ -460,6 +461,7 @@ def build_capability_jailed_deep_agent(
     compaction_policy: dict[str, Any] | None = None,
     summarizer_model: Any = None,
     on_tool_error: Callable[[str, Exception], None] | None = None,
+    on_usage: Callable[[int, int], None] | None = None,
     sandbox: Any = None,
 ) -> tuple[Any, dict[str, Any]]:
     """
@@ -593,7 +595,10 @@ def build_capability_jailed_deep_agent(
                 )
 
             resp = handler(request.override(**overrides))
-            counters["tokens_used"] += _extract_tokens_from_response(resp)
+            used = _extract_tokens_from_response(resp)
+            counters["tokens_used"] += sum(used)
+            if on_usage is not None:
+                on_usage(*used)
             if counters["tokens_used"] > max_tokens:
                 raise DeepAgentBudgetExceeded(
                     f"exceeded hard token budget={max_tokens} (used={counters['tokens_used']})"
@@ -694,6 +699,7 @@ def run_deep_agent(
     compaction_policy: dict[str, Any] | None = None,
     summarizer_tier_cfg: dict[str, Any] | None = None,
     on_tool_error: Callable[[str, Exception], None] | None = None,
+    on_usage: Callable[[int, int], None] | None = None,
     sandbox: Any = None,
 ) -> tuple[bool, str, int, str]:
     """
@@ -729,6 +735,7 @@ def run_deep_agent(
         compaction_policy=compaction_policy,
         summarizer_model=sum_model,
         on_tool_error=on_tool_error,
+        on_usage=on_usage,
         sandbox=sandbox,
     )
 
