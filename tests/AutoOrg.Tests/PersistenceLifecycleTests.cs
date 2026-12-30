@@ -152,13 +152,14 @@ public sealed class PersistenceLifecycleTests
         var store = new InMemoryActorStateStore();
         await using var sender = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoRespondRoleTaskHandler());
         await using var receiver = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], new AutoRespondRoleTaskHandler(), actorStateStore: store);
-        sender.ClusterActorForwarder = async (name, _, envelope, commitOnly, ct) =>
+        sender.ClusterActorForwarder = async (hop, ct) =>
         {
-            if (name != "B") return false;
-            Assert.True(commitOnly);
+            if (hop.ActorName != "B") return null;
+            Assert.True(hop.ReceiverCommitOnly);
+            var envelope = hop.Envelope;
             await receiver.SubmitExternalAsync(envelope.CorrelationId, envelope.Sender, envelope.Target, envelope.MsgType,
-                new(envelope.Payload), envelope.EnvelopeId, ct, receiverCommitOnly: commitOnly);
-            return true;
+                new(envelope.Payload), envelope.EnvelopeId, ct, receiverCommitOnly: hop.ReceiverCommitOnly);
+            return new ActorForwardResult();
         };
         await sender.SubmitExternalAsync("corr", "Caller", "A", "Start", new() { ["id"] = "k" });
         Assert.Equal(1, receiver.GetActorState("B", "k")!["turns"]);

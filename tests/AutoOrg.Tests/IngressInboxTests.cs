@@ -1066,10 +1066,10 @@ public sealed partial class IngressInboxTests
     {
         await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [new BlockingTool()], new AutoRespondRoleTaskHandler());
         var calls = new ConcurrentQueue<(string Actor, bool CommitOnly, bool InboxRoot, bool Await)>();
-        engine.ClusterActorForwarder = (actor, key, env, commitOnly, ct) =>
+        engine.ClusterActorForwarder = (hop, _) =>
         {
-            calls.Enqueue((actor, commitOnly, engine.IsForwardingInboxRoot, engine.IsAwaitingForwardedCascade));
-            return Task.FromResult(actor == "Front");
+            calls.Enqueue((hop.ActorName, hop.ReceiverCommitOnly, hop.InboxRoot, hop.AwaitCascade));
+            return Task.FromResult(hop.ActorName == "Front" ? new ActorForwardResult() : null);
         };
 
         var atCommit = await engine.SubmitExternalWithHandoffAsync(new OrgEnvelope("env-f1", "c-f1", "Client", "Front", "Kick", Id("K")));
@@ -1084,10 +1084,10 @@ public sealed partial class IngressInboxTests
 
         // A local root's descendants forwarded during an awaited cascade also wait for the owner's drain.
         calls.Clear();
-        engine.ClusterActorForwarder = (actor, key, env, commitOnly, ct) =>
+        engine.ClusterActorForwarder = (hop, _) =>
         {
-            calls.Enqueue((actor, commitOnly, engine.IsForwardingInboxRoot, engine.IsAwaitingForwardedCascade));
-            return Task.FromResult(actor == "Slow");
+            calls.Enqueue((hop.ActorName, hop.ReceiverCommitOnly, hop.InboxRoot, hop.AwaitCascade));
+            return Task.FromResult(hop.ActorName == "Slow" ? new ActorForwardResult() : null);
         };
         var local = await engine.SubmitExternalWithHandoffAsync(new OrgEnvelope("env-f3", "c-f3", "Client", "Front", "Kick", Id("L")));
         Assert.False(local.CascadeOnOwner);
