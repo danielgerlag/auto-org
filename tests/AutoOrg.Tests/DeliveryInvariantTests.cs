@@ -102,13 +102,18 @@ public sealed class DeliveryInvariantTests
     }
 
     /// <summary>An in-memory store that makes the engine reload state for every turn, as a shared database does.</summary>
-    private sealed class SharedStore : IActorStateStore
+    private sealed class SharedStore() : ForwardingActorStateStore(new InMemoryActorStateStore())
     {
-        private readonly IActorStateStore _inner = new InMemoryActorStateStore();
         private int _openTurns;
         public int OpenTurns => Volatile.Read(ref _openTurns);
-        public bool IsDistributed => true;
-        public string Capabilities => _inner.Capabilities;
+        public override bool IsDistributed => true;
+
+        public override async Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
+        {
+            var handle = await base.AcquireDistributedLockAsync(actorName, key, ct);
+            Interlocked.Increment(ref _openTurns);
+            return new OpenTurn(this, handle);
+        }
 
         private sealed class OpenTurn(SharedStore store, IAsyncDisposable handle) : IAsyncDisposable
         {
@@ -118,27 +123,47 @@ public sealed class DeliveryInvariantTests
                 return handle.DisposeAsync();
             }
         }
-
-        public async Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
-        {
-            var handle = await _inner.AcquireDistributedLockAsync(actorName, key, ct);
-            Interlocked.Increment(ref _openTurns);
-            return new OpenTurn(this, handle);
-        }
-        public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default) => _inner.LoadAllAsync(actors, ct);
-        public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default) => _inner.LoadOneAsync(actorName, key, actor, ct);
-        public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default) => _inner.CommitAsync(actorName, key, state, batch, ct);
-        public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default) => _inner.AcknowledgeAsync(actorName, key, batchId, ct);
-        public Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default) => _inner.TryAcknowledgeBatchAsync(actorName, key, batchId, owner, ct);
-        public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default) => _inner.RecordBatchFailureAsync(actorName, key, batchId, error, maxAttempts, permanent, ct);
-        public Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default) => _inner.RecordClaimedBatchFailureAsync(actorName, key, batchId, owner, error, maxAttempts, permanent, ct);
-        public Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default) => _inner.RequeueDeadBatchAsync(actorName, key, batchId, ct);
-        public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default) => _inner.DiscardDeadBatchAsync(actorName, key, batchId, ct);
-        public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default) => _inner.TryClaimBatchAsync(actorName, key, batchId, owner, lease, ct);
-        public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default) => _inner.ReleaseBatchClaimAsync(actorName, key, batchId, owner, ct);
-        public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default) => _inner.TryCheckpointBatchAsync(actorName, key, batchId, owner, deliveredThrough, ct);
-        public Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default) => _inner.GetPendingOutboxStatsAsync(actorPrefix, ct);
     }
+
+    /// <summary>Writes what happens to the Source actor's batches to a log shared with the turns and tools of the test.</summary>
+    private sealed class BatchLog(ConcurrentQueue<string> log) : ForwardingActorStateStore(new InMemoryActorStateStore())
+    {
+        private void Add(string actorName, string entry)
+        {
+            if (actorName == "Source") log.Enqueue(entry);
+        }
+
+        public override async Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+        {
+            var claimed = await base.TryClaimBatchAsync(actorName, key, batchId, owner, lease, ct);
+            Add(actorName, claimed ? "claim" : "claim refused");
+            return claimed;
+        }
+        public override async Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+        {
+            var stored = await base.TryCheckpointBatchAsync(actorName, key, batchId, owner, deliveredThrough, ct);
+            Add(actorName, stored ? $"checkpoint {deliveredThrough}" : "checkpoint refused");
+            return stored;
+        }
+        public override async Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+        {
+            var acknowledged = await base.TryAcknowledgeBatchAsync(actorName, key, batchId, owner, ct);
+            Add(actorName, acknowledged ? "ack" : "ack refused");
+            return acknowledged;
+        }
+        public override async Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
+        {
+            var failed = await base.RecordClaimedBatchFailureAsync(actorName, key, batchId, owner, error, maxAttempts, permanent, ct);
+            Add(actorName, failed is null ? "failure refused" : failed.Dead ? "dead" : $"failed {failed.Attempts}");
+            return failed;
+        }
+        public override Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+        {
+            Add(actorName, "release");
+            return base.ReleaseBatchClaimAsync(actorName, key, batchId, owner, ct);
+        }
+    }
+
     private static OrgFabricEngine Engine(
         DeliveryBindingEntry? delivery = null, Func<CancellationToken, Task<object?>>? lookup = null,
         Func<CancellationToken, Task<object?>>? charge = null, IActorStateStore? store = null, IRoleTaskHandler? roleTasks = null)
@@ -297,8 +322,131 @@ public sealed class DeliveryInvariantTests
         await engine.RecoverPendingOutboxesAsync();
         while (pending.TryDequeue(out var dispatch)) await dispatch(default);
 
-        // One output from the role task's timeout, one from the agent.
-        Assert.Equal(["Approval", "Reporter"], engine.GetExternalOutputs().Select(o => o.Sender).Order());
+        // The timeout's own cascade is delivered before the effect that follows the role task.
+        Assert.Equal(["Approval", "Reporter"], engine.GetExternalOutputs().Select(o => o.Sender));
         Assert.All(engine.GetExternalOutputs(), output => Assert.Equal("inbox-root", output.RootEnvelopeId));
+    }
+
+    /// <summary>Starts an engine whose turns and tool calls go to <paramref name="log"/>, next to the store's batch operations.</summary>
+    private static OrgFabricEngine LoggedEngine(ConcurrentQueue<string> log, IActorStateStore store, Func<CancellationToken, Task<object?>>? charge = null)
+    {
+        var engine = Engine(store: store, charge: ct =>
+        {
+            log.Enqueue("charge");
+            return charge is null ? Task.FromResult<object?>("ok") : charge(ct);
+        });
+        engine.OnActorTurnExecuted = (_, actor, _, msgType, outcome) =>
+            log.Enqueue(outcome == nameof(DuplicateEnvelopeIgnored) ? $"{actor}:{msgType} ignored" : $"{actor}:{msgType}");
+        return engine;
+    }
+
+    private static async Task<ActorDeliveryBatch> PendingSourceBatchAsync(IActorStateStore store)
+        => Assert.Single((await store.LoadOneAsync("Source", "k", Bundle.Spec.Actors.Single(a => a.Name == "Source")))!.PendingBatches);
+
+    [Fact]
+    public async Task RestartResumesACrashedDeliveryAtItsStoredCursor()
+    {
+        var log = new ConcurrentQueue<string>();
+        var store = new BatchLog(log);
+        await using (var crashed = Engine(store: store))
+            await crashed.SubmitExternalWithHandoffAsync(Envelope("Start", "start"));
+        // The process died after it stored the first two effects as delivered. Its lease has expired since.
+        var batchId = (await PendingSourceBatchAsync(store)).BatchId;
+        Assert.True(await store.TryClaimBatchAsync("Source", "k", batchId, "crashed", TimeSpan.FromMinutes(1)));
+        Assert.True(await store.TryCheckpointBatchAsync("Source", "k", batchId, "crashed", 2));
+        await store.ReleaseBatchClaimAsync("Source", "k", batchId, "crashed");
+        log.Clear();
+
+        await using var restarted = LoggedEngine(log, store);
+        await restarted.RecoverPendingOutboxesAsync();
+
+        Assert.Equal(["claim", "Sink:Reply", "Sink:Second", "ack"], log);
+        await AssertDrainedAsync(restarted);
+    }
+
+    [Fact]
+    public async Task FailedEffectIsRetriedFromItsCursorThenDeadLetteredAndRequeued()
+    {
+        var log = new ConcurrentQueue<string>();
+        var store = new BatchLog(log);
+        var down = true;
+        await using var engine = LoggedEngine(log, store, _ => down ? throw new IOException("ledger down") : Task.FromResult<object?>("ok"));
+        engine.OutboxMaxAttempts = 2;
+
+        await Assert.ThrowsAsync<IOException>(() => engine.SubmitExternalAsync("corr", "Client", "Source", "Start", new() { ["id"] = "k" }, "start"));
+        Assert.Equal(["Source:Start", "claim", "Sink:First", "charge", "checkpoint 1", "failed 1", "release"], log);
+
+        log.Clear();
+        await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero);
+        Assert.Equal(["claim", "charge", "dead", "release"], log.Where(e => !e.StartsWith("Sink")));
+        var dead = await PendingSourceBatchAsync(store);
+        Assert.Equal((true, 1), (dead.Dead, dead.DeliveredThrough));
+
+        log.Clear();
+        down = false;
+        Assert.True((await engine.RequeueDeadOutboxBatchAsync(dead.BatchId)).Changed);
+        Assert.Equal(1, await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero));
+        Assert.Equal(["claim", "charge", "Sink:Reply", "Sink:Second", "ack"], log);
+        Assert.Equal(3, engine.GetActorState("Sink", "k")!["n"]);
+        await AssertDrainedAsync(engine);
+    }
+
+    [Fact]
+    public async Task CancelledDeliveryIsNotAFailureAndRecoveryRedeliversIt()
+    {
+        var log = new ConcurrentQueue<string>();
+        var store = new BatchLog(log);
+        using var stopping = new CancellationTokenSource();
+        await using var engine = LoggedEngine(log, store, ct =>
+        {
+            stopping.Cancel();
+            ct.ThrowIfCancellationRequested();
+            return Task.FromResult<object?>("ok");
+        });
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => engine.SubmitExternalAsync(
+            "corr", "Client", "Source", "Start", new() { ["id"] = "k" }, "start", stopping.Token));
+        Assert.Equal(["Source:Start", "claim", "Sink:First", "charge", "release"], log);
+        var pending = await PendingSourceBatchAsync(store);
+        Assert.Equal((0, false, 0), (pending.Attempts, pending.Dead, pending.DeliveredThrough));
+
+        log.Clear();
+        await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero);
+        // At-least-once: the emit goes out again under its original id, and its receiver ignores it.
+        Assert.Equal(["claim", "Sink:First ignored", "charge", "Sink:Reply", "Sink:Second", "ack"], log);
+        Assert.Equal(3, engine.GetActorState("Sink", "k")!["n"]);
+        await AssertDrainedAsync(engine);
+    }
+
+    [Fact]
+    public async Task DelivererThatLostItsLeaseCannotFinishTheBatch()
+    {
+        var log = new ConcurrentQueue<string>();
+        var store = new BatchLog(log);
+        OrgFabricEngine? engine = null;
+        var taken = false;
+        await using var owner = engine = LoggedEngine(log, store, async _ =>
+        {
+            if (taken) return "ok";
+            taken = true;
+            var batchId = (await PendingSourceBatchAsync(store)).BatchId;
+            // Expire the lease, then let another deliverer take it.
+            Assert.True(await store.TryClaimBatchAsync("Source", "k", batchId, engine!.OutboxLeaseOwner, TimeSpan.Zero));
+            Assert.True(await store.TryClaimBatchAsync("Source", "k", batchId, "other", TimeSpan.FromMinutes(1)));
+            return "ok";
+        });
+
+        var handoff = await owner.SubmitExternalWithHandoffAsync(Envelope("Start", "start"));
+        Assert.False(await owner.DeliverPendingAsync(handoff));
+
+        Assert.Contains("ack refused", log);
+        Assert.DoesNotContain(log, e => e == "ack" || e.StartsWith("failed") || e.StartsWith("checkpoint"));
+        var pending = await PendingSourceBatchAsync(store);
+        Assert.Equal((0, 0), (pending.Attempts, pending.DeliveredThrough));
+
+        await store.ReleaseBatchClaimAsync("Source", "k", pending.BatchId, "other");
+        await owner.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero);
+        Assert.Equal(3, owner.GetActorState("Sink", "k")!["n"]);
+        await AssertDrainedAsync(owner);
     }
 }
