@@ -1353,6 +1353,7 @@ def _validate_workspace_lock_order(bindings: OrgBindingsConfig, versions: list[d
         tools = (bindings.tools.get(use["toolName"]) for use in agent.get("tools") or [])
         called = [(tool.sandbox_workspace, kinds[tool.effective_sandbox_scope]) for tool in tools
                   if tool is not None and tool.sandbox_workspace and tool.effective_sandbox_scope in kinds]
+        called = [lock for lock in called if lock not in held]  # A turn never waits for a lock it holds.
         for index, (lock, kind) in enumerate(held):
             following = taken_while_held.setdefault(lock, set())
             for other, other_kind in [*held[index + 1:], *called]:

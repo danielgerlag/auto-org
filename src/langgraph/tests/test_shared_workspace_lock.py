@@ -284,8 +284,9 @@ def _call_shell(outputs):
     (SHARED, "repo", ["+Builder/k", "+repo/k", "-repo/k", "-Builder/k"]),
     # The tool joins a workspace named after the agent, whose conversation lock the turn already holds.
     ({"Reviewer": "repo"}, "Builder", ["+Builder/k", "-Builder/k"]),
+    (SHARED, "Builder", ["+Builder/k", "+repo/k", "-repo/k", "-Builder/k"]),
     (SHARED, "other", ["+Builder/k", "+repo/k", "+other/k", "-other/k", "-repo/k", "-Builder/k"]),
-], ids=["same workspace", "the agent's own name", "another workspace"])
+], ids=["same workspace", "the agent's own name", "the agent's own name from its workspace", "another workspace"])
 def test_an_agents_tool_does_not_wait_for_a_lock_its_turn_holds(replicas, agents, tool_workspace, locks):
     outputs = []
     _submit(replicas(_call_shell(outputs), agents=agents, tool_workspace=tool_workspace), "Builder", "Build")
