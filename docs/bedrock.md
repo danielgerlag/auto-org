@@ -68,13 +68,13 @@ Both runtimes read the same settings, defaults, and environment variables:
 
 Any other value in the bindings file fails validation. An environment variable with another value is ignored.
 
-What differs is who retries:
+Who retries depends on the call:
 
-| Call | .NET | Python |
-| :--- | :--- | :--- |
-| Agent turns and thread summaries | AWS SDK | The agent runner. It waits `Retry-After`, or 2, 4, 8... seconds up to 60, and records each retry as `MODEL_RATE_LIMIT_RETRY` in the flight log. boto3 does not retry these calls, so retries never multiply |
-| Judges | AWS SDK | boto3 |
-| Deep Agents | Not available | boto3 |
+| Call | Retried by |
+| :--- | :--- |
+| Agent turns and thread summaries | The agent runner. It waits `Retry-After`, or 2, 4, 8... seconds up to 60, and records each retry as `MODEL_RATE_LIMIT_RETRY` in the flight log. The AWS SDK does not retry these calls, so retries never multiply |
+| Judges | The AWS SDK |
+| Deep Agents (Python only) | The AWS SDK |
 
 ### Deep Agents
 

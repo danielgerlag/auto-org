@@ -6,18 +6,10 @@ using Microsoft.Extensions.AI;
 
 namespace AutoOrg.Runtime.Maf;
 
-/// <summary>
-/// Implemented by provider exceptions that distinguish retryable throttling/availability failures
-/// (e.g. HTTP 429, ThrottlingException, HTTP 503 ServiceUnavailable) from non-retryable model errors.
-/// </summary>
-public interface ITransientModelError
-{
-    bool IsTransient { get; }
-    string ErrorCode { get; }
-    int? StatusCode { get; }
-}
-
-public readonly record struct HarnessBudgetSnapshot(long InputTokens, long OutputTokens, string? ExceededReason);
+/// <summary>What a driver that runs its own tool loop observed.</summary>
+/// <param name="BuiltInToolCalls">Calls of tools the driver brings itself. The host counts calls of <see cref="ModelAgentRequest.Tools"/>.</param>
+public readonly record struct HarnessBudgetSnapshot(
+    long InputTokens, long OutputTokens, string? ExceededReason, int BuiltInToolCalls = 0);
 
 public sealed class PreparedModelAgent
 {
@@ -50,7 +42,15 @@ public sealed class ModelAgentRequest
 public interface IOrgModelDriver : IAsyncDisposable
 {
     string Name { get; }
+
+    /// <summary>
+    /// How the host repeats failed calls of the clients this driver returns or passes to <see cref="ModelAgentRequest.Wrap"/>.
+    /// </summary>
+    ModelRetryPolicy Retry => ModelRetryPolicy.Default;
+
     void Validate(OrgRuntimeConfig config);
+
+    /// <summary>A client for one tier. Its caller applies <see cref="Retry"/>.</summary>
     IChatClient? TryCreateChatClient(ModelTierBinding tier);
     bool HandlesJudge(DecisionTierBinding tier);
     Task<JudgeExecutionResult> EvaluateJudgeAsync(JudgeDecl judge, IReadOnlyList<object?> evidence, CancellationToken cancellationToken);

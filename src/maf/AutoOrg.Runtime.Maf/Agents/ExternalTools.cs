@@ -53,7 +53,6 @@ internal sealed class ExternalTools(
                     schema: schema,
                     handler: async (args, token) =>
                     {
-                        use.CountCall();
                         if (!adapters.TryGetValue(tb.ToolName, out var adapter))
                             throw new InvalidOperationException($"Missing Plane 3 tool adapter '{tb.ToolName}'");
 

@@ -54,6 +54,12 @@ Every pluggable subsystem in `AutoOrg.Runtime` and `AutoOrg.Runtime.Maf` exposes
 
 Call `Register(...)` once at process startup before constructing `OrgFabricEngine`.
 
+### Writing a model driver
+
+- **Retries:** the runtime repeats failed calls of an agent turn as `IOrgModelDriver.Retry` says: by default 3 times, for HTTP `429` and `503`. Turn off your SDK's own retries of the errors that policy covers, or the two multiply. For a client built on `System.ClientModel`, such as OpenAI's, set `RetryPolicy = new HostRetriedClientPolicy()` in its options. Set `AllTransient` if your SDK then retries nothing at all.
+- **Failures:** the runtime reads the HTTP status of `HttpRequestException` and `ClientResultException` to decide whether an outbox batch may run the turn again later. If your SDK throws something else, throw an exception that implements `ITransientModelError` instead.
+- **Built-in tools:** a driver that runs its own tool loop reports calls of its own tools in `HarnessBudgetSnapshot.BuiltInToolCalls`. A turn that called a tool never runs again.
+
 ### Writing an actor store
 
 In `IActorStateStore`, a member that affects delivery or reporting has no default. A store or wrapper that leaves one out does not compile.

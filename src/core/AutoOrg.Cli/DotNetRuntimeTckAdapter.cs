@@ -519,20 +519,26 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         if (p["outboxMaxAttempts"] is { } maxAttempts) engine.OutboxMaxAttempts = maxAttempts.GetValue<int>();
 
         int thrown = 0;
-        foreach (var e in p["envelopes"]!.AsArray().Select(n => n!.AsObject()))
+        async Task SubmitAsync(JsonNode? envelopes)
         {
-            try
+            foreach (var e in (envelopes?.AsArray() ?? []).Select(n => n!.AsObject()))
             {
-                await engine.SubmitExternalAsync(
-                    e["correlationId"]!.GetValue<string>(), e["sender"]!.GetValue<string>(), e["target"]!.GetValue<string>(),
-                    e["msgType"]!.GetValue<string>(), DeserializeMap(e["payload"]?.AsObject()), e["envelopeId"]!.GetValue<string>(), ct).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-            {
-                thrown++;
+                try
+                {
+                    await engine.SubmitExternalAsync(
+                        e["correlationId"]!.GetValue<string>(), e["sender"]!.GetValue<string>(), e["target"]!.GetValue<string>(),
+                        e["msgType"]!.GetValue<string>(), DeserializeMap(e["payload"]?.AsObject()), e["envelopeId"]!.GetValue<string>(), ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                {
+                    thrown++;
+                }
             }
         }
-        if (p["hotSwap"]?.GetValue<bool>() == true) engine.HotSwapBundle(bundle);
+        await SubmitAsync(p["envelopes"]).ConfigureAwait(false);
+        if (p["hotSwap"]?.GetValue<bool>() == true)
+            engine.HotSwapBundle(p["hotSwapBundle"] is { } next ? OrgBundle.FromManifestJson(next.ToJsonString(), ProofPolicy.DevBfs) : bundle);
+        await SubmitAsync(p["envelopesAfterHotSwap"]).ConfigureAwait(false);
 
         var actors = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         var batches = (await engine.ActorStore.LoadAllAsync(actors, ct).ConfigureAwait(false)).SelectMany(e => e.PendingBatches).ToList();

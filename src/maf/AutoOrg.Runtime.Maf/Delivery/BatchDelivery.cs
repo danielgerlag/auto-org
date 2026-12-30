@@ -181,7 +181,7 @@ internal sealed class BatchDelivery(
             new KeyValuePair<string, object?>("org.name", instances.Current.Spec.Name),
             new KeyValuePair<string, object?>("org.actor", actor.Name),
             new KeyValuePair<string, object?>("org.permanent", permanent));
-        events.WriteError($"[autoorg.outbox] batch '{batch.BatchId}' for {principal} dead-lettered after {batch.Attempts} attempts: {ModelErrors.Summarize(ex)}");
+        events.WriteError($"[autoorg.outbox] batch '{batch.BatchId}' for {principal} dead-lettered after {batch.Attempts} attempts: {ModelFailure.Summarize(ex)}");
         // The agent's turn threw this failure instead of escalating it, so that the batch could retry. Now nothing will.
         if (failedEffect is EmitMessageOutbox emit && instances.Current.Agents.TryGetValue(emit.Target, out var binding))
             events.RecordHarnessEscalation(batch.CorrelationId, binding.Agent, "AGENT_ERROR_ESCALATE", $"ModelError:{ex.GetType().Name}");

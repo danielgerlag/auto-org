@@ -308,7 +308,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         _toolbox = new AgentToolbox(config, _tools, Memory, _files, _budgetGate, _events);
         _agentTurns = new AgentTurnRunner(
             spec.Name, config, _drivers, Threads, Sandboxes, _toolbox,
-            new PromptBuilder(config, Memory, _files, _events), _budgetGate, _receiverWaits, _events);
+            new PromptBuilder(config, Memory, _files, _events), _budgetGate, _receiverWaits, TimeProvider, _events);
         // The router and batch delivery call each other: a batch's emits are routed, and a routed turn commits a batch.
         var leases = new OutboxDeliveryLeases(ActorStore, OutboxLeaseOwner, spec.Name, TimeProvider,
             () => OutboxLeaseDuration, (corr, principal, kind, detail) => RecordFlight(corr, principal, kind, detail));

@@ -6,6 +6,8 @@ using Amazon.BedrockRuntime.Model;
 using Amazon.Runtime;
 using Amazon.Runtime.CredentialManagement;
 using Amazon.Runtime.Documents;
+using Amazon.Runtime.Internal;
+using AutoOrg.Runtime.Maf;
 namespace AutoOrg.Runtime.Bedrock;
 
 /// <summary>
@@ -15,7 +17,7 @@ namespace AutoOrg.Runtime.Bedrock;
 /// </summary>
 public sealed class AmazonBedrockConverseClient : IBedrockConverseClient, IDisposable
 {
-    /// <summary>Default SDK retry count for transient throttling and service unavailability (6 total attempts).</summary>
+    /// <summary>Default retries of one call after throttling, a server error or a lost connection (6 attempts in total).</summary>
     public const int DefaultMaxRetries = 5;
 
     private static readonly TimeSpan StreamRetryBaseDelay = TimeSpan.FromMilliseconds(200);
@@ -56,6 +58,8 @@ public sealed class AmazonBedrockConverseClient : IBedrockConverseClient, IDispo
             RetryMode = ParseRetryMode(settings.RetryMode) ?? RequestRetryMode.Adaptive,
             MaxErrorRetry = settings.MaxRetries ?? DefaultMaxRetries
         };
+        // The SDK repeats reset connections up to 10 times on top of MaxErrorRetry.
+        if (config.MaxErrorRetry == 0) config.MaxStaleConnectionRetries = 0;
         if (!string.IsNullOrWhiteSpace(settings.EndpointUrl))
         {
             config.ServiceURL = settings.EndpointUrl;
@@ -485,6 +489,8 @@ public sealed class AmazonBedrockConverseClient : IBedrockConverseClient, IDispo
                        || ex.Message.Contains("content filter", StringComparison.OrdinalIgnoreCase);
         var transient = !filtered && (ex is ThrottlingException or ServiceUnavailableException
                                       || BedrockProviders.IsTransientError(code, statusCode));
-        return new BedrockConverseException(code, ex.Message, filtered, ex, statusCode, transient);
+        var response = (ex.InnerException as HttpErrorResponseException)?.Response;
+        var retryAfter = ModelRetryPolicy.ParseRetryAfter(name => response?.IsHeaderPresent(name) == true ? response.GetHeaderValue(name) : null);
+        return new BedrockConverseException(code, ex.Message, filtered, ex, statusCode, transient, retryAfter);
     }
 }

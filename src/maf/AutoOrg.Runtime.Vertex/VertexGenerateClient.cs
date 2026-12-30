@@ -1,3 +1,4 @@
+using AutoOrg.Runtime.Maf;
 using Google.GenAI;
 using Google.GenAI.Types;
 
@@ -20,10 +21,17 @@ public sealed record VertexGenerateResult(
     int OutputTokens);
 
 public sealed class VertexApiException(int statusCode, string status, string message, Exception? inner = null)
-    : Exception(message, inner)
+    : Exception(message, inner), ITransientModelError
 {
     public int StatusCode { get; } = statusCode;
     public string Status { get; } = status;
+    int? ITransientModelError.StatusCode => StatusCode;
+    string ITransientModelError.ErrorCode => Status.Length > 0 ? Status : GetType().Name;
+
+    /// <summary>
+    /// The SDK's exception is an <see cref="HttpRequestException"/> whose own status is empty, which looks like a lost connection.
+    /// </summary>
+    internal static VertexApiException From(ApiException ex) => new(ex.StatusCode, ex.Status ?? "", ex.Message, ex);
 }
 
 public interface IVertexGenerateClient
@@ -81,7 +89,7 @@ public sealed class GoogleGenAIGenerateClient(Client client) : IVertexGenerateCl
         }
         catch (ApiException ex)
         {
-            throw new VertexApiException(ex.StatusCode, ex.Status ?? "", ex.Message, ex);
+            throw VertexApiException.From(ex);
         }
 
         var candidate = response.Candidates?.FirstOrDefault();

@@ -38,7 +38,6 @@ internal sealed class EmitTools(OrgRuntimeConfig config, BudgetGate budget, Corr
                     schema: schema,
                     handler: (args, _) =>
                     {
-                        use.CountCall();
                         var outMap = new Dictionary<string, object?>(StringComparer.Ordinal);
                         foreach (var f in mdecl.Fields)
                         {
@@ -94,7 +93,7 @@ internal sealed class EmitTools(OrgRuntimeConfig config, BudgetGate budget, Corr
                             MsgType: route.MsgType,
                             Payload: outMap);
                         delivery.Emit(emittedEnv);
-                        use.Emitted = true;
+                        use.RecordEmit(emittedEnv);
                         events.EmitPacket(corrId, agent.Name, target, route.MsgType, "message");
                         events.RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_EMIT", $"{route.MsgType}({OrgEventLog.FormatPayload(outMap)}) -> {target}");
                         return ValueTask.FromResult<object?>($"Queued {route.MsgType} -> {target}");
