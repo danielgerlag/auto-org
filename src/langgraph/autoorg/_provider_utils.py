@@ -1,5 +1,4 @@
 import threading
-from types import SimpleNamespace
 from typing import Any, NamedTuple
 
 
@@ -42,18 +41,16 @@ def usage_split(response: Any) -> tuple[int, int]:
     return inp, out
 
 
-def usage_response(input_tokens: int, output_tokens: int) -> SimpleNamespace:
-    return SimpleNamespace(usage=SimpleNamespace(
-        input_tokens=input_tokens, output_tokens=output_tokens,
-        prompt_tokens=input_tokens, completion_tokens=output_tokens,
-    ))
-
-
 def clean_setting(value: Any) -> str:
     text = str(value or "").strip()
     if not text or "${" in text:
         return ""
     return text
+
+
+def provider_name(tier: dict[str, Any]) -> str:
+    """The driver that serves a model or decision tier. An omitted `provider` is Foundry."""
+    return str(tier.get("provider") or "").strip().lower() or "foundry"
 
 
 def tier_maps(bindings: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:

@@ -1,6 +1,6 @@
 ---
 title: Python SDK — Sandboxes & Custom Plugins
-description: Run Python tools inside portable sandboxes, attach custom thread compactors, and register custom memory, actor, thread, file, and reminder backends.
+description: Run Python tools inside portable sandboxes, attach custom thread compactors, and register custom memory, actor, thread, file, and reminder backends or model providers.
 ---
 
 # Python SDK: Sandboxes & Custom Plugins
@@ -57,6 +57,53 @@ register_file_store("custom_blob", lambda cfg, base_dir: MyFileStore(cfg))
 | Agent threads (`[threads]`) | `ThreadStore` | `register_thread_store(name, factory)` |
 | File attachments (`[files]`) | `FileStore` | `register_file_store(name, factory)` |
 | Reminders | `ReminderStore` | `autoorg_core.backends.register_reminder_store(name, factory)` |
+
+## 4. Custom model providers
+
+A `ModelDriver` serves every model tier and decision tier with its `provider` name, like `IOrgModelDriver` in .NET. Subclass it and implement what your provider supports. The defaults cover the rest:
+
+```python
+from autoorg import ModelDriver, ModelTurn, ModelTurnRequest, register_model_driver
+
+class AcmeDriver(ModelDriver):
+    name = "acme"
+
+    def __init__(self, bindings: dict):
+        self.client = AcmeClient(**bindings["acme"])
+
+    def run_turn(self, request: ModelTurnRequest) -> ModelTurn:
+        reply = self.client.chat(request.tier["deployment"], request.instructions, request.messages, request.tools)
+        return ModelTurn(
+            messages=[reply.message],     # appended to the conversation and sent back on the next turn
+            tool_calls=reply.tool_calls,  # [{"id": ..., "name": ..., "arguments": ...}]
+            text=reply.text,
+            input_tokens=reply.input_tokens,
+            output_tokens=reply.output_tokens,
+        )
+
+register_model_driver("acme", AcmeDriver)  # before creating the engine
+```
+
+```toml
+[acme]
+api_key = "${ACME_API_KEY}"
+
+[models.tiers.writer]
+provider = "acme"
+deployment = "acme-large"
+```
+
+| Member | Purpose | Default |
+| :--- | :--- | :--- |
+| `validate(bindings)` | Reject bad bindings at startup | Accepts everything |
+| `run_turn(request)` | One model call of the agent loop | Required for agent tiers |
+| `summarize(tier, transcript, message_count)` | Summaries for thread compaction | One `run_turn` without tools |
+| `supports_judges`, `evaluate_judge(judge, evidence)` | Decision tiers | Not supported |
+| `embedding_rank()`, `embedder(deployment)` | Memory embeddings. The lowest rank wins: Foundry `0`, OpenRouter `1`, Vertex AI `2` | Not supported |
+| `retry` | `RetryPolicy(max_retries=3)`. The runner retries `429` and `503`, so turn off your SDK's own retries of those | 3 retries |
+| `langchain_model(tier)` | The model for `provider = "deepagents"` with this `backend_provider` | Not supported |
+
+The engine creates one driver per registered provider, and refuses to start when an agent or judge uses a provider that has none, or whose driver doesn't support it. To pass drivers directly instead, use `AutoOrgLangGraphEngine(..., model_drivers=[...])`. A driver with a `run_agent(request)` method (`AgentHarness`) replaces the whole agent loop, the way `deepagents` does.
 
 ## Full API Reference
 

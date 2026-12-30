@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
+from functools import cached_property
 import json
 import logging
 import os
@@ -22,7 +23,8 @@ from urllib.parse import urlparse
 import uuid
 
 from . import _constrained_token as judge
-from ._provider_utils import JudgeResult, TokenUsage, usage_response, clean_setting, tier_maps
+from ._provider_utils import JudgeResult, TokenUsage, clean_setting, provider_name, tier_maps
+from .model_drivers import Embedder, ModelDriver, ModelTurn, ModelTurnRequest, register_model_driver
 
 from autoorg_core.bindings import OrgBindingsValidationError, resolve_model_provider
 
@@ -31,6 +33,7 @@ VERTEX_PROTOCOL = "generate_content"
 VERTEX_JUDGE_MODE = "constrained_token"
 VERTEX_DEFAULT_LOCATION = "global"
 DEFAULT_MAX_TOKENS = 4096
+TURN_MAX_TOKENS = 8192
 JUDGE_MAX_TOKENS = 16
 JUDGE_THINKING_FALLBACK_MAX_TOKENS = 1024
 
@@ -100,10 +103,6 @@ class VertexTurn:
     assistant_message: dict[str, Any]
     blocked: bool = False
 
-    @property
-    def usage_response(self) -> Any:
-        return usage_response(self.input_tokens, self.output_tokens)
-
 
 def _first(*values: Any) -> str:
     for value in values:
@@ -122,10 +121,6 @@ def resolve_vertex_settings(bindings: dict[str, Any] | None) -> VertexSettings:
     return VertexSettings(project=project, location=location, endpoint=endpoint or None, api_key=api_key or None)
 
 
-def _judge_provider(cfg: dict[str, Any]) -> str:
-    return str(cfg.get("provider") or "foundry").strip().lower()
-
-
 def bindings_use_vertex(bindings: dict[str, Any] | None) -> bool:
     """True when any tier, judge, or Deep Agents backend is served by Vertex AI."""
     if not bindings:
@@ -133,7 +128,7 @@ def bindings_use_vertex(bindings: dict[str, Any] | None) -> bool:
     tiers, judges = tier_maps(bindings)
     if any(isinstance(cfg, dict) and resolve_model_provider(cfg) == VERTEX_PROVIDER for cfg in tiers.values()):
         return True
-    return any(isinstance(cfg, dict) and _judge_provider(cfg) == VERTEX_PROVIDER for cfg in judges.values())
+    return any(isinstance(cfg, dict) and provider_name(cfg) == VERTEX_PROVIDER for cfg in judges.values())
 
 
 def bindings_need_vertex_client(bindings: dict[str, Any] | None) -> bool:
@@ -141,10 +136,7 @@ def bindings_need_vertex_client(bindings: dict[str, Any] | None) -> bool:
     if not bindings:
         return False
     tiers, judges = tier_maps(bindings)
-    for cfg in tiers.values():
-        if isinstance(cfg, dict) and str(cfg.get("provider") or "").strip().lower() == VERTEX_PROVIDER:
-            return True
-    return any(isinstance(cfg, dict) and _judge_provider(cfg) == VERTEX_PROVIDER for cfg in judges.values())
+    return any(isinstance(cfg, dict) and provider_name(cfg) == VERTEX_PROVIDER for cfg in (*tiers.values(), *judges.values()))
 
 
 def validate_vertex_bindings(bindings: dict[str, Any] | None) -> None:
@@ -159,7 +151,7 @@ def validate_vertex_bindings(bindings: dict[str, Any] | None) -> None:
             )
     tiers, judges = tier_maps(b)
     for name, cfg in tiers.items():
-        if not isinstance(cfg, dict) or str(cfg.get("provider") or "").strip().lower() != VERTEX_PROVIDER:
+        if not isinstance(cfg, dict) or provider_name(cfg) != VERTEX_PROVIDER:
             continue
         if not str(cfg.get("deployment") or "").strip():
             raise OrgBindingsValidationError(
@@ -171,7 +163,7 @@ def validate_vertex_bindings(bindings: dict[str, Any] | None) -> None:
                 f"[models.tiers.{name}] uses provider 'vertex', which only supports protocol '{VERTEX_PROTOCOL}' (got '{protocol}')."
             )
     for name, cfg in judges.items():
-        if not isinstance(cfg, dict) or _judge_provider(cfg) != VERTEX_PROVIDER:
+        if not isinstance(cfg, dict) or provider_name(cfg) != VERTEX_PROVIDER:
             continue
         if not str(cfg.get("deployment") or "").strip():
             raise OrgBindingsValidationError(
@@ -446,6 +438,11 @@ class VertexGenerateClient:
         self.project = project
         self.location = location
 
+    def close(self) -> None:
+        close = getattr(self._client, "close", None)
+        if close is not None:
+            close()
+
     def complete(self, *, model: str, contents: list[dict[str, Any]], config: dict[str, Any]) -> VertexTurn:
         try:
             response = self._client.models.generate_content(model=model, contents=contents, config=config)
@@ -504,7 +501,7 @@ class VertexJudgeDriver:
         from autoorg_core.bindings import require_decision_tier
         t0 = time.monotonic()
         tier_cfg = require_decision_tier(self._tiers, judge_ir["decisionTier"])
-        if _judge_provider(tier_cfg) != VERTEX_PROVIDER:
+        if provider_name(tier_cfg) != VERTEX_PROVIDER:
             raise ValueError(f"Decision tier '{judge_ir['decisionTier']}' is not a Vertex AI tier.")
         mode = str(tier_cfg.get("mode") or VERTEX_JUDGE_MODE).strip().lower()
         if mode != VERTEX_JUDGE_MODE:
@@ -592,3 +589,78 @@ def build_chat_vertex(tier_cfg: dict[str, Any], settings: VertexSettings) -> Any
     if settings.endpoint:
         kwargs["base_url"] = settings.endpoint
     return ChatGoogleGenerativeAI(**kwargs)
+
+
+class VertexModelDriver(ModelDriver):
+    """The Google Gen AI SDK does not retry unless asked to, so one client serves every call."""
+
+    name = VERTEX_PROVIDER
+    supports_judges = True
+
+    def __init__(self, bindings: dict[str, Any]):
+        self._bindings = bindings
+        self.settings = resolve_vertex_settings(bindings)
+
+    def _open(self) -> VertexGenerateClient:
+        return VertexGenerateClient(
+            create_vertex_client(self.settings), project=self.settings.project, location=self.settings.location)
+
+    @cached_property
+    def client(self) -> VertexGenerateClient | None:
+        return self._open() if bindings_need_vertex_client(self._bindings) else None
+
+    @property
+    def ready(self) -> bool:
+        return self.client is not None
+
+    def _require_client(self) -> VertexGenerateClient:
+        if self.client is None:
+            raise RuntimeError("Provider 'vertex' has no client. Set [vertex].project or GOOGLE_CLOUD_PROJECT.")
+        return self.client
+
+    def validate(self, bindings: dict[str, Any]) -> None:
+        if bindings_use_vertex(bindings):
+            validate_vertex_bindings(bindings)
+            require_vertex_project(self.settings)
+        _ = self.client
+
+    def run_turn(self, request: ModelTurnRequest) -> ModelTurn:
+        try:
+            turn = run_vertex_turn(
+                self._require_client(),
+                model_id=str(request.tier["deployment"]),
+                instructions=request.instructions,
+                messages=request.messages,
+                tool_schemas=request.tools,
+                max_tokens=min(TURN_MAX_TOKENS, request.max_output_tokens),
+                temperature=request.temperature,
+            )
+        except VertexError as exc:
+            if not exc.content_filtered:
+                raise
+            return ModelTurn(refusal=f"vertex content filter: {exc.code}")
+        return ModelTurn([turn.assistant_message], turn.tool_calls, turn.text, turn.input_tokens, turn.output_tokens,
+                         f"vertex {turn.finish_reason.lower()}" if turn.blocked else None)
+
+    def evaluate_judge(self, judge_ir: dict[str, Any], evidence: list[Any]) -> JudgeResult:
+        return VertexJudgeDriver(self._require_client(), tier_maps(self._bindings)[1]).evaluate(judge_ir, evidence)
+
+    def embedding_rank(self) -> int | None:
+        return 2 if bindings_use_vertex(self._bindings) else None
+
+    def embedder(self, deployment: str) -> Embedder:
+        if self.client is None:
+            # Vertex AI is only a Deep Agents backend here, so nothing else needed the client.
+            self.client = self._open()
+        client = self.client
+        return lambda text: client.embed(model=deployment, text=text)
+
+    def langchain_model(self, tier: dict[str, Any]) -> Any:
+        return build_chat_vertex(tier, self.settings)
+
+    def close(self) -> None:
+        if (client := self.__dict__.get("client")) is not None:
+            client.close()
+
+
+register_model_driver(VertexModelDriver.name, VertexModelDriver)

@@ -13,6 +13,7 @@ from autoorg.agent_runner import LangGraphAgentRunner
 from autoorg_core.ingress_admission import KEY_SATURATED, IngressBackpressureError
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.thread_store import InMemoryThreadStore
+from model_fakes import foundry_drivers
 from test_actor_persistence import _make_minimal_bundle
 
 
@@ -162,7 +163,7 @@ def test_key_cap_sheds_ingress_roots_on_a_busy_thread_by_agent_thread(tmp_path):
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))], usage=None)
 
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-    engine.agent_runner = LangGraphAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
+    engine.agent_runner = LangGraphAgentRunner(bundle, foundry_drivers(client), {"tier": {"deployment": "fake"}},
                                                ScopedMemoryBroker(bundle), InMemoryThreadStore(), {}, None, lambda *args, **fields: None)
     admission = engine.ingress_admission
 

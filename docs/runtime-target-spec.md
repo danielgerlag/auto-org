@@ -135,6 +135,10 @@ A failed model call must not disappear or escape as a host error. Record `AGENT_
 
 Transient means HTTP `408`, `429`, `500`, `502`, `503` or `504`, a timeout, or a lost or refused connection. For Bedrock, it means only throttling and unavailability. Refusals by the org's own rules (routing, contracts, policy) are not model failures and must propagate.
 
+Retry HTTP `429` and `503` on the model call itself first, up to 3 times, waiting `Retry-After` or 2, 4, then 8 seconds, and record each retry as `MODEL_RATE_LIMIT_RETRY`. The failure rules above apply once those retries run out. Do not let a provider SDK retry the same errors as well. For Bedrock, `[bedrock].max_retries` replaces the 3 and also covers server errors and lost connections.
+
+Known gap: .NET's own retry does not recognize Bedrock or Vertex AI errors, so those record no `MODEL_RATE_LIMIT_RETRY`. The AWS SDK still retries Bedrock. For OpenAI-compatible providers, the OpenAI SDK repeats `429` and `503` inside each .NET retry.
+
 Known gap: .NET treats HTTP status errors from OpenAI-compatible clients (Foundry, OpenRouter, GitHub Copilot) as permanent, and every Vertex AI API error as transient.
 
 ### System-1 neural judges (`judge`)
@@ -158,7 +162,7 @@ Runtimes must expand `${ENV_VAR}` references in TOML string values and validate 
 | `[ingress]` & `[ingress.targets.<Target>]` | Reject unknown keys in `[ingress]`; `[ingress.targets.<Target>].lane_concurrency > 1` is allowed only on `reentrant` actors (or actors with a `reentrant on` handler). |
 | `[delivery]` & `[delivery.targets.<Target>]` | Reject unknown keys; `receiver_wait_ms >= 0`, `max_waiters_per_key >= 0`, `max_hops >= 0`, `internal_concurrency >= 1`, `retry_concurrency >= 1`, `retry_backoff_ms = [min, max]` with `0 <= min <= max`; `[delivery.targets.<Target>]` allows only `max_concurrency >= 0`. |
 | `[mcp_server]` & `[mcp_server.tools.<Name>]` | Reject unknown keys; `wait_sec` in `[0, 300]`; non-empty `token`/`jwt_role` when declared; tool name 1 to 64 chars of `A-Z`, `a-z`, `0-9`, `_`, `-` with required `target`, `message`, `sender`. |
-| `[bedrock]` | `region` (or `AWS_REGION` / `AWS_DEFAULT_REGION` / `BEDROCK_REGION`), optional `profile`, optional `endpoint_url`. Required when any model or judge tier sets `provider = "bedrock"`. |
+| `[bedrock]` | `region` (or `AWS_REGION` / `AWS_DEFAULT_REGION` / `BEDROCK_REGION`), optional `profile`, optional `endpoint_url`, `retry_mode` in `adaptive`, `standard` (or `AWS_RETRY_MODE`, default `adaptive`), `max_retries >= 0` (or `AWS_MAX_ATTEMPTS` minus one, default `5`). Required when any model or judge tier sets `provider = "bedrock"`. |
 | `[models.tiers.*]` | `provider = "bedrock"` allows only `protocol = "converse"`; `provider = "vertex"` allows only `protocol = "generate_content"`; `provider = "copilot"` supports optional `backend_provider` (BYOK); `provider = "openrouter"` uses `[openrouter]`; every tier requires `deployment`. |
 | `[judges.decision_tiers.*]` | `provider` in `bedrock`, `vertex`, `copilot`, or `openrouter` uses `mode = "constrained_token"` and requires `deployment`. `calibrated_logprobs` and `native_decisions` are Foundry-only. |
 | `[vertex]` | `project` (or `GOOGLE_CLOUD_PROJECT` / `GCLOUD_PROJECT`), optional `location` (or `GOOGLE_CLOUD_LOCATION`, default `global`), optional `endpoint` (or `VERTEX_ENDPOINT`). A project is required when any model or judge tier sets `provider = "vertex"`. |

@@ -8,12 +8,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from autoorg import AutoOrgLangGraphEngine, RoutingJudgeDriver
+from autoorg import AutoOrgLangGraphEngine, ModelDrivers, RoutingJudgeDriver
 from autoorg.vertex_drivers import (
     SKIP_THOUGHT_SIGNATURE,
     VertexError,
     VertexGenerateClient,
     VertexJudgeDriver,
+    VertexModelDriver,
     VertexSettings,
     bindings_need_vertex_client,
     bindings_use_vertex,
@@ -310,22 +311,15 @@ def test_judge_call_error_is_logged_and_uncertain(caplog):
     assert any("Vertex AI judge question severity failed" in r.getMessage() for r in caplog.records)
 
 
+def _judging(name):
+    return SimpleNamespace(name=name, supports_judges=True, evaluate_judge=lambda ir, ev: ({"status": "Ok"}, name, 1))
+
+
 @pytest.mark.parametrize("provider", [" Vertex ", "VERTEX", "\tvertex\n"])
 def test_routing_judge_matches_padded_provider_names(provider):
     tiers = {"risk": {"provider": provider, "deployment": "g"}}
-    vertex = SimpleNamespace(evaluate=lambda ir, ev: ({"status": "Ok"}, "vertex", 1))
-    foundry = SimpleNamespace(evaluate=lambda ir, ev: ({"status": "Ok"}, "foundry", 1))
-    router = RoutingJudgeDriver(tiers, foundry=foundry, bedrock=None, providers={"vertex": vertex})
+    router = RoutingJudgeDriver(tiers, ModelDrivers([_judging("vertex"), _judging("foundry")]))
     assert router.evaluate({"name": "Screen", "decisionTier": "risk"}, ["x"])[1] == "vertex"
-
-
-def test_routing_judge_dispatches_vertex_through_the_provider_map():
-    tiers = {"risk": {"provider": "vertex", "deployment": "g"}}
-    vertex = SimpleNamespace(evaluate=lambda ir, ev: ({"status": "Ok", "injection": 0.0}, "vertex", 1))
-    router = RoutingJudgeDriver(tiers, foundry=None, bedrock=None, providers={"vertex": vertex})
-    assert router.evaluate({"name": "Screen", "decisionTier": "risk"}, ["x"])[1] == "vertex"
-    with pytest.raises(RuntimeError, match="provider 'vertex'"):
-        RoutingJudgeDriver(tiers, foundry=None, bedrock=None, providers={"vertex": None}).evaluate({"name": "Screen", "decisionTier": "risk"}, ["x"])
 
 
 def test_engine_runs_desk_on_vertex_with_signed_tool_round_trip(tmp_path: Path, monkeypatch):
@@ -360,7 +354,7 @@ def test_engine_runs_desk_on_vertex_with_signed_tool_round_trip(tmp_path: Path, 
 
     fake = _FakeGenAIClient(handler)
     captured: list[VertexSettings] = []
-    monkeypatch.setattr("autoorg.engine.create_vertex_client", lambda settings: (captured.append(settings), fake)[1])
+    monkeypatch.setattr("autoorg.vertex_drivers.create_vertex_client", lambda settings: (captured.append(settings), fake)[1])
 
     payouts: list[tuple[str, int]] = []
     eng = AutoOrgLangGraphEngine(
@@ -368,7 +362,7 @@ def test_engine_runs_desk_on_vertex_with_signed_tool_round_trip(tmp_path: Path, 
         bpath,
         tools={"PaymentApi": lambda op, ctx, args: (payouts.append((args["ticket_id"], args["amount_usd"])), "OK")[1]},
     )
-    assert eng.openai_client is None
+    assert not eng.model_drivers["foundry"].ready
     assert captured == [VertexSettings(project="acme-prod", location="global", endpoint=None)]
 
     eng.submit_external("V-1", "Customer", "RefundGateActor", "CustomerTicket", {"ticket_id": "V-1", "body": "Double charged $40"})
@@ -400,7 +394,7 @@ def test_engine_routes_memory_embeddings_to_vertex(tmp_path: Path, monkeypatch):
         encoding="utf-8",
     )
     fake = _FakeGenAIClient(lambda _kw: _response([_text("0")]))
-    monkeypatch.setattr("autoorg.engine.create_vertex_client", lambda _s: fake)
+    monkeypatch.setattr("autoorg.vertex_drivers.create_vertex_client", lambda _s: fake)
 
     eng = AutoOrgLangGraphEngine(_load_desk_bundle(), bpath)
     eng.memory.propose("SupportAgent", [{"groupName": "SupportContext"}], "FaqLessons", "refund policy")
@@ -430,10 +424,9 @@ def test_engine_creates_vertex_client_for_embeddings_with_only_deepagents_vertex
         encoding="utf-8",
     )
     fake = _FakeGenAIClient(lambda _kw: _response([_text("0")]))
-    monkeypatch.setattr("autoorg.engine.create_vertex_client", lambda _s: fake)
+    monkeypatch.setattr("autoorg.vertex_drivers.create_vertex_client", lambda _s: fake)
 
     eng = AutoOrgLangGraphEngine(_load_desk_bundle(), bpath)
-    assert eng.vertex_client is not None
     eng.memory.propose("SupportAgent", [{"groupName": "SupportContext"}], "FaqLessons", "refund policy")
     eng.memory.curate_staged("FaqLessons")
     assert fake.models.embed_calls == [{"model": "gemini-embedding-2", "contents": "refund policy"}]
@@ -477,8 +470,7 @@ def test_deepagents_builds_vertex_chat_model():
 
     model = build_deepagents_model(
         {"provider": "deepagents", "backend_provider": "vertex", "deployment": "gemini-3.5-flash"},
-        foundry_endpoint="",
-        vertex_settings=VertexSettings(project="acme-prod", location="global"),
+        ModelDrivers([VertexModelDriver({"vertex": {"project": "acme-prod", "location": "global"}})]),
     )
     assert model.model == "gemini-3.5-flash" or model.model.endswith("/gemini-3.5-flash")
     assert model.project == "acme-prod"

@@ -13,6 +13,7 @@ import pytest
 
 from autoorg import (
     AutoOrgLangGraphEngine,
+    ModelDrivers,
     OrgEnvelope,
     PythonOrgStepKernel,
     RoleTaskNotFoundError,
@@ -100,8 +101,8 @@ def _desk_engine(monkeypatch, draft, payouts):
         SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=tools))], usage=None)
         for tools in (calls, [])
     ]
-    monkeypatch.setattr("autoorg.engine.resolve_foundry_connection", lambda _: ("https://offline.invalid", None))
-    monkeypatch.setattr("autoorg.engine.create_foundry_openai_client", lambda *_: client)
+    monkeypatch.setattr("autoorg.foundry_drivers.resolve_foundry_connection", lambda _: ("https://offline.invalid", None))
+    monkeypatch.setattr("autoorg.foundry_drivers.create_foundry_openai_client", lambda *_: client)
     engine = AutoOrgLangGraphEngine(bundle, BINDINGS_PATH, tools={
         "PaymentApi": lambda op, ctx, args: payouts.append(args) or "OK",
     })
@@ -422,7 +423,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     esc, reason, turns, last_txt = run_deep_agent(
         agent_name="Worker",
         tier_cfg={"provider": "deepagents", "deployment": "fake"},
-        foundry_endpoint="",
+        drivers=ModelDrivers([]),
         instructions="Do work.",
         prior_history=[],
         user_prompt="Go",
@@ -449,7 +450,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     esc2, reason2, turns2, _ = run_deep_agent(
         agent_name="Spinner",
         tier_cfg={"provider": "deepagents", "deployment": "fake"},
-        foundry_endpoint="",
+        drivers=ModelDrivers([]),
         instructions="Spin",
         prior_history=[],
         user_prompt="Go",
@@ -466,7 +467,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     esc3, reason3, _, _ = run_deep_agent(
         agent_name="Expensive",
         tier_cfg={"provider": "deepagents", "deployment": "fake"},
-        foundry_endpoint="",
+        drivers=ModelDrivers([]),
         instructions="Expensive",
         prior_history=[],
         user_prompt="Go",
@@ -515,7 +516,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     esc4, _, _, last4 = run_deep_agent(
         agent_name="ThreadWorker",
         tier_cfg={"provider": "deepagents", "deployment": "fake"},
-        foundry_endpoint="",
+        drivers=ModelDrivers([]),
         instructions="Work",
         prior_history=[{"role": "user", "content": "old q"}, {"role": "assistant", "content": "OLD_REPLY_DO_NOT_DUP"}],
         user_prompt="new q",
@@ -532,7 +533,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     esc5, reason5, _, _ = run_deep_agent(
         agent_name="MetaBudget",
         tier_cfg={"provider": "deepagents", "deployment": "fake"},
-        foundry_endpoint="",
+        drivers=ModelDrivers([]),
         instructions="Work",
         prior_history=[],
         user_prompt="go",
@@ -556,7 +557,7 @@ def test_engine_boots_without_foundry_endpoint_for_non_foundry_deepagents(tmp_pa
         encoding="utf-8",
     )
     eng = AutoOrgLangGraphEngine(load_bundle(), bpath)
-    assert eng.openai_client is None
+    assert not eng.model_drivers["foundry"].ready
 
 
 def test_declarative_thread_compaction_sliding_window_summarize_and_per_agent_override():
@@ -731,7 +732,7 @@ def test_deepagents_recoverable_tool_error_returns_to_model():
     esc, reason, turns, _ = run_deep_agent(
         agent_name="Coder",
         tier_cfg={"provider": "deepagents", "deployment": "fake"},
-        foundry_endpoint="",
+        drivers=ModelDrivers([]),
         instructions="Work.",
         prior_history=[],
         user_prompt="Go",

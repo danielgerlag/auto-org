@@ -203,7 +203,7 @@ Provider, model id, project, and location live in the bindings file. They are no
 
 The .NET driver is the `AutoOrg.Runtime.Vertex` package (`Google.GenAI`). It does not reference `AutoOrg.Runtime.Foundry`, `AutoOrg.Runtime.Bedrock`, or `AutoOrg.Runtime.OpenRouter`. Chat goes through the SDK's `IChatClient` adapter, wrapped by the same `OrgHarnessEnforcingChatClient` as every other provider. `aorg` and `aorg-server` call `VertexModelDriver.Register()`; a host that registers nothing discovers the driver when `AutoOrg.Runtime.Vertex.dll` sits next to the app.
 
-On Python, `autoorg.vertex_drivers` holds settings, the `generate_content` turn, the judge, and the Deep Agents model. It does not import the other provider modules, and `google-genai` is imported only when a tier or judge uses Vertex AI.
+On Python, `VertexModelDriver` in `autoorg.vertex_drivers` implements the [`ModelDriver`](/sdk/python-extensibility#_4-custom-model-providers) protocol: settings, the `generate_content` turn, the judge, embeddings, and the Deep Agents model. It does not import the other provider modules, and `google-genai` is imported only when a tier or judge uses Vertex AI.
 
 ```bash
 pip install 'autoorg-langgraph[vertex]'
