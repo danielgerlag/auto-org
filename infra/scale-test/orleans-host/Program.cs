@@ -72,7 +72,7 @@ for (int attempt = 1; attempt <= 60; attempt++)
 const ProofPolicy proofPolicy = ProofPolicy.DevBfs;
 var proofTrust = ProofTrustOptions.None;
 var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(bundlePath), proofPolicy, proofTrust);
-// This host wires its own tools and stores, so the bindings only supply [tunables].
+// This host wires its own tools and stores, so the bindings only supply [tunables] and [delivery].
 var config = string.IsNullOrWhiteSpace(bindingsPath)
     ? new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>())
     : OrgRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);

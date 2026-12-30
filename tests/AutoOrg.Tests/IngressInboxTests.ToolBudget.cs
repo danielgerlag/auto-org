@@ -70,6 +70,17 @@ public sealed partial class IngressInboxTests
         Assert.Equal(2, state.DeadOutbox.Count);
         Assert.Contains("Budget", state.DeadOutbox[0].LastError);
         Assert.Equal(0.60, server.Engine!.Budgets.GetSnapshot("budget-run").TotalUsd);
+
+        // An operator can queue the turn's remaining effects again. The budget still refuses them.
+        using var http = new HttpClient { BaseAddress = new Uri(server.App.Urls.First()) };
+        Task<HttpResponseMessage> RequeueAsync(object item) => http.PostAsync($"/v1/state/Desk/A/outbox/dead/{item}/requeue", null);
+        using var requeued = await RequeueAsync(state.DeadOutbox[1].ItemId);
+        Assert.Equal((200, 2), ((int)requeued.StatusCode, System.Text.Json.JsonDocument.Parse(await requeued.Content.ReadAsStringAsync()).RootElement.GetProperty("requeued").GetInt32()));
+        foreach (var unknown in new object[] { Guid.NewGuid(), Guid.Empty, "nope" })
+        {
+            using var missing = await RequeueAsync(unknown);
+            Assert.Equal(404, (int)missing.StatusCode);
+        }
         await server.App.StopAsync();
     }
 }

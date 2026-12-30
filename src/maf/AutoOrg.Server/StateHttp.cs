@@ -34,7 +34,24 @@ internal static class StateHttp
     }
 
     /// <summary>Orleans: each instance's state lives in its own grain, so there is nothing to list.</summary>
-    public static void MapGrainEndpoints(OrgRoutes routes, IGrainFactory grains) => MapInstance(routes, async (org, actor, key, _) =>
+    public static void MapGrainEndpoints(OrgRoutes routes, IGrainFactory grains)
+    {
+        MapGrainInstance(routes, grains);
+        routes.MapAdmin("POST", "/state/{actor}/{key}/outbox/dead/{itemId}/requeue", async (ctx, org) =>
+        {
+            var (name, key, itemId) = (ctx.RouteValue("actor"), ctx.RouteValue("key"), ctx.RouteValue("itemId"));
+            if (org.Spec.Actors.FirstOrDefault(a => a.Name == name) is not { IsStateless: false } actor)
+                return GuardedRoutes.Refused(404, $"Unknown stateful actor '{name}'.");
+            var requeued = Guid.TryParse(itemId, out var id) && id != Guid.Empty
+                ? await OrleansOrgRouter.GetStatefulActor(grains, actor, key).RequeueDeadOutboxAsync(id)
+                : 0;
+            return requeued == 0
+                ? GuardedRoutes.Refused(404, $"{name}[{key}] has no dead outbox item '{itemId}'.")
+                : Results.Json(new { ok = true, actorName = name, key, requeued });
+        });
+    }
+
+    private static void MapGrainInstance(OrgRoutes routes, IGrainFactory grains) => MapInstance(routes, async (org, actor, key, _) =>
     {
         if (actor.IsStateless) return Results.NotFound(new { error = $"Actor '{actor.Name}' is stateless and holds no persisted state." });
         var state = await OrleansOrgRouter.GetStatefulActor(grains, actor, key).InspectStateAsync();
@@ -70,6 +87,7 @@ internal static class StateHttp
         item.CorrelationId,
         item.InboxRootEnvelopeId,
         item.Attempts,
+        item.Deferrals,
         item.LastError
     };
 }

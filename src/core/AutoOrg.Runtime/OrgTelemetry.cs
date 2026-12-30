@@ -16,6 +16,21 @@ public static class OrgTelemetry
     public const string ActivitySourceName = "AutoOrg.Runtime";
     public static readonly ActivitySource Source = new(ActivitySourceName, "0.1.0");
 
+    /// <summary>Starts the `org.turn` span of a stateful actor turn. The caller sets `org.outcome` and disposes it after the commit.</summary>
+    public static Activity? StartTurn(string orgName, string lawSha256, string actorName, string key, OrgEnvelope env)
+    {
+        var activity = Source.StartActivity("org.turn");
+        activity?.SetTag("org.name", orgName);
+        activity?.SetTag("org.law_sha256", lawSha256);
+        activity?.SetTag("org.actor", actorName);
+        activity?.SetTag("org.key", key);
+        activity?.SetTag("org.correlation_id", env.CorrelationId);
+        activity?.SetTag("org.envelope_id", env.EnvelopeId);
+        activity?.SetTag("org.msg_type", env.MsgType);
+        activity?.SetTag("org.sender", env.Sender);
+        return activity;
+    }
+
     public const string MeterName = "AutoOrg.Runtime";
     public static readonly Meter Meter = new(MeterName, "0.1.0");
     internal static readonly Counter<long> IngressAdmitted =

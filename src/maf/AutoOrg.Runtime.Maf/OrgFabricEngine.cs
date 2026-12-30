@@ -301,10 +301,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         _preCommitEffects = new PreCommitEffects(config, _drivers, _tools, externDispatcher, _budgetGate, _files, _events);
         Outbox = new OutboxDispatcher(
             _instances, _tools, Memory, _budgetGate, Timers, Reminders, WakeReminderScheduler, InternalDelivery, _events);
-        _turnLog = new ActorTurnLog(_events);
+        _turnLog = new ActorTurnLog(_events, ReplayRecorder, ShadowRunner);
         _actorTurns = new ActorTurnRunner(
             _instances, ActorStore, _preCommitEffects, InternalDelivery, IngressAdmission, _receiverWaits,
-            _turnLog, ReplayRecorder, ShadowRunner);
+            _turnLog);
         _toolbox = new AgentToolbox(config, _tools, Memory, _files, _budgetGate, _events);
         _agentTurns = new AgentTurnRunner(
             spec.Name, config, _drivers, Threads, Sandboxes, _toolbox,
@@ -726,6 +726,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     /// are thrown, so that outbox retries or dead-letters the emit instead of acknowledging a lost turn.
     /// </summary>
     /// <param name="hopCount">The emit's own hop, for <c>[delivery] max_hops</c>.</param>
+    /// <param name="isRetry">The emit was sent before, so it goes ahead of first deliveries at a receiver with a limit.</param>
+    /// <exception cref="DeliveryDeferredException">
+    /// The receiver stayed at its <c>[delivery.targets]</c> limit for <c>receiver_wait_ms</c>. Send the emit again later, without counting a failure.
+    /// </exception>
     public Task DispatchInternalOutboxEmitAsync(
         string correlationId,
         string sender,
@@ -735,13 +739,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         string envelopeId,
         string? inboxRootEnvelopeId = null,
         CancellationToken ct = default,
-        int hopCount = 0)
+        int hopCount = 0,
+        bool isRetry = false)
     {
         var context = _enclosing.Begin();
         var root = inboxRootEnvelopeId ?? context.InboxRoot ?? envelopeId;
         return RouteAsync(
             new OrgEnvelope(envelopeId, correlationId, sender, target, msgType, payload, root),
-            context with { InboxRoot = root, Internal = true, HopCount = hopCount }, ct);
+            context with { InboxRoot = root, Internal = true, Retry = isRetry, HopCount = hopCount }, ct);
     }
 
     /// <summary>
@@ -935,6 +940,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
     /// <summary>Signals that a host outside this engine (such as an Orleans grain) starts a turn of a stateful actor.</summary>
     public void RecordActorTurnStarted(OrgEnvelope envelope, string actorName) => _turnLog.Started(envelope, actorName);
+
+    /// <summary>
+    /// Writes a stateful actor's turn that a host outside this engine ran to the <c>[telemetry] replay_log</c>, and compares it with
+    /// the <c>[shadow]</c> candidate. Call it before the turn commits, while nothing else can change the actor.
+    /// </summary>
+    /// <param name="lawSha256">The bundle the turn ran under.</param>
+    /// <param name="before">The actor's state when the turn began.</param>
+    /// <param name="effectResults">The results of its pre-commit effects, in order.</param>
+    public void RecordActorDecision(
+        OrgEnvelope envelope, string actorName, string key, string lawSha256, ActorInstanceState before,
+        IReadOnlyList<object?> effectResults, StepOutcome outcome)
+        => _turnLog.Decided(envelope, actorName, key, lawSha256, before, effectResults, outcome);
 
     /// <summary>Records a finished actor turn that a host outside this engine ran, as this engine records its own.</summary>
     public void RecordActorTurn(OrgEnvelope envelope, ActorDecl actor, string key, StepOutcome outcome, TimeSpan elapsed)

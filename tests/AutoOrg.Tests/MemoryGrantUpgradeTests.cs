@@ -350,7 +350,7 @@ public sealed class MemoryGrantUpgradeTests
         Assert.Equal(["before"], desk.Engine.Memory.PeekCanonical("Trail"));
         var state = await grain.InspectStateAsync();
         Assert.Empty(state.PendingOutbox);
-        Assert.Equal(("append_memory", 1), Assert.Single(state.DeadOutbox.Select(item => (item.Kind, item.Attempts))));
+        Assert.Equal([("append_memory", 1), ("curate_memory", 0)], state.DeadOutbox.Select(item => (item.Kind, item.Attempts)));
 
         // Once both have a bundle that grants the access through another group, it works again.
         var regrouped = Bundle(Source.Replace("group Clerks", "group Archivists").Replace("memory Clerks", "memory Archivists"));

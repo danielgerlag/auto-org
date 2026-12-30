@@ -22,6 +22,13 @@ public sealed class OrleansEnvelopeDto
     [Id(6)] public string? InboxRootEnvelopeId { get; set; }
     /// <summary>Actor emits between the external message and this envelope, for `[delivery] max_hops`.</summary>
     [Id(7)] public int HopCount { get; set; }
+    /// <summary>
+    /// The sender keeps this message in a stored outbox and sends it again when the call fails. A receiver at its
+    /// `[delivery.targets]` limit may then answer with <see cref="ActorBusyException"/> instead of making the sender wait.
+    /// </summary>
+    [Id(8)] public bool FromOutbox { get; set; }
+    /// <summary>The sender tried before. The message then goes ahead of others at a receiver with a limit.</summary>
+    [Id(9)] public bool IsRetry { get; set; }
 }
 
 [GenerateSerializer]
@@ -43,6 +50,11 @@ public sealed class PendingOutboxItemDto
     [Id(12)] public Dictionary<string, string>? ActorStateJson { get; set; }
     /// <summary>The hop count of the envelope whose turn committed this item. An emit is one hop further.</summary>
     [Id(13)] public int HopCount { get; set; }
+    /// <summary>How often the receiver was at its `[delivery.targets]` limit. These don't count as <see cref="Attempts"/>.</summary>
+    [Id(14)] public int Deferrals { get; set; }
+
+    /// <summary>Whether this item was sent before, and not delivered.</summary>
+    public bool IsRetry => Attempts > 0 || Deferrals > 0;
 }
 
 [GenerateSerializer]
@@ -79,6 +91,12 @@ public interface IOrgActorGrain : IGrainWithStringKey
     Task FlushAndReplayAsync(List<OrleansEnvelopeDto> unstashedToReplay);
     Task AcknowledgeOutboxItemAsync(Guid itemId);
     Task RecordOutboxDispatchFailureAsync(Guid itemId, string error, bool permanent);
+    /// <summary>
+    /// Queues a dead-lettered effect again, with the later effects of its turn that were not dispatched because of it. They keep
+    /// their order and idempotency keys, and follow what the grain already has queued. Pass the item ID of any of them.
+    /// Returns how many were queued: 0 when there is no such dead item.
+    /// </summary>
+    Task<int> RequeueDeadOutboxAsync(Guid itemId);
     [AlwaysInterleave] Task<int> FlushPendingOutboxAsync();
     Task<OrleansActorRecord> InspectStateAsync();
     Task TriggerReminderForTestAsync(string reminderName);
@@ -166,6 +184,14 @@ public static class OrleansOrgRouter
         => !actor.IsReentrant && actor.Handlers.Any(h => h.IsReentrant);
 }
 
+/// <summary>What a stateful grain's turn decided.</summary>
+/// <param name="LawSha256">The bundle it ran under, which can differ from the silo's after a migration.</param>
+/// <param name="StateBefore">The actor's state when the turn began. Don't change it.</param>
+/// <param name="EffectResults">The results of its pre-commit effects, in order.</param>
+public sealed record OrleansTurn(
+    OrgEnvelope Envelope, string ActorName, string EntityKey, string LawSha256,
+    ActorInstanceState StateBefore, IReadOnlyList<object?> EffectResults, StepOutcome Outcome);
+
 public interface IOrleansEffectHost
 {
     Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default);
@@ -174,6 +200,12 @@ public interface IOrleansEffectHost
 
     /// <summary>A stateful grain is about to run a turn.</summary>
     void OnTurnStarted(OrgEnvelope envelope, string actorName) { }
+
+    /// <summary>
+    /// A stateful grain's turn has its outcome and is about to commit. No other turn of the grain can commit in between, so calls
+    /// have the order of the grain's turns. An exception fails the turn.
+    /// </summary>
+    void OnTurnDecided(OrleansTurn turn) { }
 
     /// <summary>
     /// A turn finished with <paramref name="outcome"/>: a stateful one has committed, a stateless one has dispatched its
@@ -375,7 +407,8 @@ public abstract class OrgActorGrainBase(
         ItemId = item.ItemId,
         ReplayEnvelope = item.ReplayEnvelope,
         ActorStateJson = item.ActorStateJson,
-        HopCount = item.HopCount
+        HopCount = item.HopCount,
+        Deferrals = item.Deferrals
     };
 
     public async Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
@@ -409,6 +442,10 @@ public abstract class OrgActorGrainBase(
     {
         if (_rejected is not null) await HoldRoleTaskResponseAsync(dto);
         ThrowIfRejected();
+        // Before anything is read from the bundle, because a migration can replace it during the wait. A replay is stored in this
+        // grain's own outbox, so it can be deferred too.
+        using var limit = await _settings.AcquireTurnAsync(
+            ParseKey().ActorName, fromOutbox: replay is not null || dto.FromOutbox, isRetry: replay?.IsRetry ?? dto.IsRetry);
         var (actorName, entityKey, decl) = ResolveIdentity();
 
         var env = new OrgEnvelope(
@@ -433,6 +470,7 @@ public abstract class OrgActorGrainBase(
         // Mixed actors share one grain. Only the selected reentrant handler may yield the lock.
         await _stateLock.WaitAsync();
         var lockHeld = true;
+        using var activity = OrgTelemetry.StartTurn(_activeBundle.Spec.Name, _activeBundle.LawSha256, actorName, entityKey, env);
         try
         {
             effectHost.OnTurnStarted(env, actorName);
@@ -447,7 +485,16 @@ public abstract class OrgActorGrainBase(
             }
             else
             {
-                var session = ActiveKernel.BeginTurn(decl, entityKey, RehydrateState(decl), env);
+                var stateBefore = RehydrateState(decl);
+                var lawSha256 = _activeBundle.LawSha256;
+                OrgStepKernel.TurnSession session;
+                try { session = ActiveKernel.BeginTurn(decl, entityKey, stateBefore, env); }
+                catch (OrgAclDeniedException ex)
+                {
+                    activity?.SetStatus(ActivityStatusCode.Error, ex.Message);
+                    throw;
+                }
+                var effectResults = new List<object?>();
                 bool reentrant = decl.IsReentrant || session.Handler.IsReentrant;
                 step = session.Advance();
 
@@ -460,6 +507,7 @@ public abstract class OrgActorGrainBase(
                         lockHeld = false;
                     }
                     var val = await effectHost.ExecutePreCommitAsync(dto.CorrelationId, actorName, entityKey, need.Effect);
+                    effectResults.Add(val);
                     if (reentrant)
                     {
                         await _stateLock.WaitAsync();
@@ -469,6 +517,7 @@ public abstract class OrgActorGrainBase(
                     step = session.Resume(need.ContinuationId, val);
                 }
                 elapsed = Stopwatch.GetElapsedTime(started);
+                effectHost.OnTurnDecided(new OrleansTurn(env, actorName, entityKey, lawSha256, stateBefore, effectResults, step));
 
                 switch (step)
                 {
@@ -541,6 +590,7 @@ public abstract class OrgActorGrainBase(
             if (lockHeld) _stateLock.Release();
         }
 
+        activity?.SetTag("org.outcome", step.GetType().Name);
         await effectHost.OnTurnExecutedAsync(env, actorName, entityKey, step, elapsed);
         if (roleTaskGateExpired)
             return new OrleansCommitResult { Outcome = "RoleTaskGateExpired" };
@@ -574,15 +624,7 @@ public abstract class OrgActorGrainBase(
 
                 // Register real Orleans SLA Reminders for any `assign` role_task outbox items!
                 foreach (var req in committed.Outbox.OfType<RoleTaskOutbox>())
-                {
-                    var roleDecl = _activeBundle.Spec.Roles.FirstOrDefault(r => r.Name == req.RoleName);
-                    var slaDue = ParseSlaDuration(roleDecl?.SlaDuration);
-                    await reminderRegistry.RegisterOrUpdateReminder(
-                        this.GetGrainId(),
-                        reminderName: $"sla:{req.RoleName}:{req.TaskName}:{dto.CorrelationId}:{req.BoundHash}",
-                        dueTime: slaDue,
-                        period: slaDue);
-                }
+                    await RegisterSlaReminderAsync(req.RoleName, $"sla:{req.RoleName}:{req.TaskName}:{dto.CorrelationId}:{req.BoundHash}");
 
                 // Ephemeral Grain Timers (`timer` / `cancel timer`); durable reminders flush via PendingOutbox for crash safety!
                 foreach (var eff in committed.Outbox)
@@ -604,6 +646,19 @@ public abstract class OrgActorGrainBase(
             default:
                 return new OrleansCommitResult { Outcome = step.GetType().Name };
         }
+    }
+
+    private Task RegisterSlaReminderAsync(string roleName, string reminderName)
+    {
+        var due = ParseSlaDuration(_activeBundle.Spec.Roles.FirstOrDefault(r => r.Name == roleName)?.SlaDuration);
+        return reminderRegistry.RegisterOrUpdateReminder(this.GetGrainId(), reminderName, dueTime: due, period: due);
+    }
+
+    /// <summary>The reminder of a stored `assign_role_task` item, which stores its task and hash as `task|hash`.</summary>
+    private static string SlaReminderName(PendingOutboxItemDto assignment)
+    {
+        var task = assignment.OpOrMsgType.Split('|', 2);
+        return $"sla:{assignment.TargetOrTool}:{task[0]}:{assignment.CorrelationId}:{task.ElementAtOrDefault(1)}";
     }
 
     private static string RoleTaskGateId(object role, OrleansEnvelopeDto dto, IReadOnlyDictionary<string, object?> payload)
@@ -693,6 +748,10 @@ public abstract class OrgActorGrainBase(
         {
             await FlushPendingOutboxAsync();
         }
+        catch (Exception ex) when (IsDeferral(ex))
+        {
+            _logger?.LogDebug("Outbox flush of grain {GrainId} is deferred: {Reason}", this.GetGrainId(), ex.Message);
+        }
         catch (Exception ex)
         {
             _logger?.LogWarning(ex, "Background outbox flush failed for grain {GrainId}; pending items will be retried", this.GetGrainId());
@@ -701,10 +760,12 @@ public abstract class OrgActorGrainBase(
 
     private void ScheduleOutboxRetry()
     {
-        _outboxConsecutiveFailures = Math.Min(_outboxConsecutiveFailures + 1, 6);
-        var delayMs = Math.Min(5000, 100 * (1 << (_outboxConsecutiveFailures - 1)));
-        ScheduleOutboxFlush(TimeSpan.FromMilliseconds(delayMs));
+        _outboxConsecutiveFailures = Math.Min(_outboxConsecutiveFailures + 1, 16);
+        ScheduleOutboxFlush(_settings.Delivery.RetryDelay(_outboxConsecutiveFailures));
     }
+
+    /// <summary>Whether a receiver was at its `[delivery.targets]` limit: another grain, or an agent that this silo's engine runs.</summary>
+    private static bool IsDeferral(Exception ex) => ex is ActorBusyException or DeliveryDeferredException;
 
     private async Task EnsureOutboxReminderAsync()
     {
@@ -779,6 +840,9 @@ public abstract class OrgActorGrainBase(
             var corr = string.IsNullOrEmpty(next.CorrelationId) ? entityKey : next.CorrelationId;
             try
             {
+                using var slot = await _settings.Delivery.AcquireDeliverySlotAsync(next.IsRetry, CancellationToken.None);
+                // It may have been removed while it waited for the slot.
+                if (!storage.State.PendingOutbox.Any(item => ReferenceEquals(item, next))) continue;
                 if (next.Kind == "stash_replay")
                 {
                     await CommitEnvelopeCoreAsync(next.ReplayEnvelope
@@ -816,6 +880,12 @@ public abstract class OrgActorGrainBase(
                             $"OrgFabric Memory ACL Deny: Principal '{actorName}' lacks access for '{next.Kind}' on memory '{next.TargetOrTool}'.");
                     await effectHost.DispatchOutboxItemAsync(corr, actorName, entityKey, next);
                 }
+            }
+            catch (Exception ex) when (IsDeferral(ex))
+            {
+                next.Deferrals++;
+                _settings.Delivery.RecordDeferred($"target_concurrency:{(next.Kind == "stash_replay" ? actorName : next.TargetOrTool)}");
+                throw;
             }
             catch (Exception ex)
             {
@@ -877,29 +947,21 @@ public abstract class OrgActorGrainBase(
             var failed = CloneOutboxItem(storage.State.PendingOutbox[index]);
             failed.Attempts++;
             failed.LastError = error;
-            // Legacy rows lack a turn ID: retry an irreversible effect rather than release an unidentifiable suffix.
-            var dead = permanent || (failed.Attempts >= OutboxMaxAttempts
-                && (failed.Kind != "irreversible_tool" || failed.TurnEnvelopeId is not null));
+            var dead = permanent || failed.Attempts >= OutboxMaxAttempts;
+            var skipped = 0;
             var before = CloneRecord(storage.State);
             if (dead)
             {
                 storage.State.PendingOutbox.RemoveAt(index);
                 storage.State.DeadOutbox.Add(failed);
-                if (failed.Kind == "irreversible_tool" && failed.TurnEnvelopeId is not null)
+                // The rest of the turn may depend on the failed effect. Other turns go on.
+                foreach (var later in storage.State.PendingOutbox.Skip(index).Where(item => IsSameTurn(item, failed)).ToList())
                 {
-                    for (var i = index; i < storage.State.PendingOutbox.Count;)
-                    {
-                        var pending = storage.State.PendingOutbox[i];
-                        if (pending.TurnEnvelopeId != failed.TurnEnvelopeId)
-                        {
-                            i++;
-                            continue;
-                        }
-                        var skipped = CloneOutboxItem(pending);
-                        skipped.LastError = $"Not dispatched because an irreversible effect from turn '{failed.TurnEnvelopeId}' failed.";
-                        storage.State.PendingOutbox.RemoveAt(i);
-                        storage.State.DeadOutbox.Add(skipped);
-                    }
+                    var stopped = CloneOutboxItem(later);
+                    stopped.LastError = $"Not dispatched because an earlier effect of turn '{failed.TurnEnvelopeId}' failed: {failed.Kind} {failed.TargetOrTool}.";
+                    storage.State.PendingOutbox.Remove(later);
+                    storage.State.DeadOutbox.Add(stopped);
+                    skipped++;
                 }
             }
             else
@@ -918,8 +980,8 @@ public abstract class OrgActorGrainBase(
                     new KeyValuePair<string, object?>("org.actor", actorName),
                     new KeyValuePair<string, object?>("org.permanent", permanent));
                 _logger?.LogError(
-                    "Dead-lettered Orleans outbox item {ItemId} for {Actor}[{EntityKey}] after {Attempts} attempts (correlationId={CorrelationId}): {Error}",
-                    failed.ItemId, actorName, entityKey, failed.Attempts, failed.CorrelationId, error);
+                    "Dead-lettered Orleans outbox item {ItemId} for {Actor}[{EntityKey}] after {Attempts} attempts, with {Skipped} later effects of its turn (correlationId={CorrelationId}): {Error}",
+                    failed.ItemId, actorName, entityKey, failed.Attempts, skipped, failed.CorrelationId, error);
             }
             else
                 _logger?.LogWarning(
@@ -930,6 +992,41 @@ public abstract class OrgActorGrainBase(
             return dead;
         }
         finally { _stateLock.Release(); }
+    }
+
+    private static bool IsSameTurn(PendingOutboxItemDto item, PendingOutboxItemDto other)
+        => ReferenceEquals(item, other) || (item.TurnEnvelopeId is not null && item.TurnEnvelopeId == other.TurnEnvelopeId);
+
+    public async Task<int> RequeueDeadOutboxAsync(Guid itemId)
+    {
+        if (itemId == Guid.Empty) throw new ArgumentException("Outbox item ID is required.", nameof(itemId));
+        List<PendingOutboxItemDto> turn;
+        await _stateLock.WaitAsync();
+        try
+        {
+            if (storage.State.DeadOutbox.Find(item => item.ItemId == itemId) is not { } requested) return 0;
+            // Dead items keep the order of their turn, starting with the one that failed. Delivered effects are no longer stored.
+            turn = storage.State.DeadOutbox.Where(item => IsSameTurn(item, requested)).ToList();
+            // Nobody was asked yet, so the role gets its whole time again.
+            foreach (var assignment in turn.Where(item => item.Kind == "assign_role_task"))
+                await RegisterSlaReminderAsync(assignment.TargetOrTool, SlaReminderName(assignment));
+            await EnsureOutboxReminderAsync();
+            var before = CloneRecord(storage.State);
+            foreach (var item in turn)
+            {
+                var again = CloneOutboxItem(item);
+                (again.Attempts, again.Deferrals, again.LastError) = (0, 0, null);
+                storage.State.DeadOutbox.Remove(item);
+                storage.State.PendingOutbox.Add(again);
+            }
+            await PersistStateOrRestoreAsync(before);
+        }
+        finally { _stateLock.Release(); }
+        var (actorName, entityKey) = ParseKey();
+        _logger?.LogInformation("Requeued {Count} dead outbox items of turn {TurnEnvelopeId} for {Actor}[{EntityKey}]",
+            turn.Count, turn[0].TurnEnvelopeId, actorName, entityKey);
+        ScheduleOutboxFlush(TimeSpan.Zero);
+        return turn.Count;
     }
 
     public Task<OrleansActorRecord> InspectStateAsync() => Task.FromResult(storage.State);
@@ -957,6 +1054,13 @@ public abstract class OrgActorGrainBase(
         ThrowIfRejected();
         if (reminderName.StartsWith("sla:", StringComparison.Ordinal))
         {
+            // The assignment is a dead letter, so nobody was asked and nobody is late. A requeue registers the reminder again.
+            if (storage.State.DeadOutbox.Any(item => item.Kind == "assign_role_task" && SlaReminderName(item) == reminderName))
+            {
+                if (await reminderRegistry.GetReminder(this.GetGrainId(), reminderName) is { } unasked)
+                    await reminderRegistry.UnregisterReminder(this.GetGrainId(), unasked);
+                return;
+            }
             var parts = reminderName.Split(':', 5);
             var roleName = parts.Length > 1 ? parts[1] : "UnknownRole";
             var taskName = parts.Length > 2 ? parts[2] : "";
@@ -1302,16 +1406,22 @@ public sealed class OrgStatelessWorkerGrain(
             dto.EnvelopeId, dto.CorrelationId, dto.Sender, dto.Target, dto.MsgType,
             OrleansWire.DecodePayload(_spec, dto.MsgType, dto.PayloadJson));
 
-        var started = Stopwatch.GetTimestamp();
-        var session = _kernel.BeginTurn(decl, OrgStepKernel.StatelessKey, emptyState, env);
-        var step = session.Advance();
-        while (step is NeedPreCommitEffect need)
+        StepOutcome step;
+        TimeSpan elapsed;
+        // Held for the handler only. Its effects can reach another actor with a limit, or this one again.
+        using (await settings.AcquireTurnAsync(actorName, dto.FromOutbox, dto.IsRetry))
         {
-            var val = await effectHost.ExecutePreCommitAsync(dto.CorrelationId, actorName, OrgStepKernel.StatelessKey, need.Effect);
-            step = session.Resume(need.ContinuationId, val);
+            var started = Stopwatch.GetTimestamp();
+            var session = _kernel.BeginTurn(decl, OrgStepKernel.StatelessKey, emptyState, env);
+            step = session.Advance();
+            while (step is NeedPreCommitEffect need)
+            {
+                var val = await effectHost.ExecutePreCommitAsync(dto.CorrelationId, actorName, OrgStepKernel.StatelessKey, need.Effect);
+                step = session.Resume(need.ContinuationId, val);
+            }
+            elapsed = Stopwatch.GetElapsedTime(started);
         }
 
-        var elapsed = Stopwatch.GetElapsedTime(started);
         if (step is Committed turn)
             await DispatchEffectsAsync(turn, dto, actorName);
         await effectHost.OnTurnExecutedAsync(env, actorName, OrgStepKernel.StatelessKey, step, elapsed);

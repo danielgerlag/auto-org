@@ -15,9 +15,7 @@ internal sealed class ActorTurnRunner(
     InternalDeliveryController flow,
     IngressAdmissionController admission,
     ReceiverWaitMeter waits,
-    ActorTurnLog log,
-    JsonlReplayRecorder? recorder,
-    ShadowEvaluationRunner? shadow)
+    ActorTurnLog log)
 {
     /// <summary>Called with (correlation, actor, key, message type, outcome) after the kernel finished a turn, before it commits.</summary>
     public Action<string, string, string, string, string>? OnExecuted { get; set; }
@@ -41,8 +39,8 @@ internal sealed class ActorTurnRunner(
             await locks.AcquireAsync(context, context.IngressRoot ? admission : null, ct).ConfigureAwait(false);
 
         var committed = await instances.LoadCommittedAsync(actor, key, version.Spec.Version, ct).ConfigureAwait(false);
-        using var activity = StartActivity(version, actor, key, env);
-        var beforeTurn = shadow is not null ? committed.Clone() : null;
+        using var activity = OrgTelemetry.StartTurn(version.Spec.Name, version.Bundle.LawSha256, actor.Name, key, env);
+        var beforeTurn = log.Shadows ? committed.Clone() : null;
         log.Started(env, actor.Name);
         var clock = Stopwatch.StartNew();
 
@@ -73,10 +71,7 @@ internal sealed class ActorTurnRunner(
         }
         clock.Stop();
 
-        recorder?.RecordActorTurn(env, results);
-        if (beforeTurn is not null
-            && shadow!.EvaluateTurn(version.Bundle.LawSha256, actor.Name, key, beforeTurn, env, results, step) is { Diverged: true } divergence)
-            log.ShadowDiverged(env.CorrelationId, actor.Name, key, divergence);
+        log.Decided(env, actor.Name, key, version.Bundle.LawSha256, beforeTurn, results, step);
         activity?.SetTag("org.outcome", step.GetType().Name);
         OnExecuted?.Invoke(env.CorrelationId, actor.Name, key, env.MsgType, step.GetType().Name);
 
@@ -154,20 +149,6 @@ internal sealed class ActorTurnRunner(
     {
         if (step is ContractViolation violation)
             throw new OrgSecurityViolationException($"{violation.Code}: {violation.Detail}");
-    }
-
-    private static Activity? StartActivity(BundleVersion version, ActorDecl actor, string key, OrgEnvelope env)
-    {
-        var activity = OrgTelemetry.Source.StartActivity("org.turn");
-        activity?.SetTag("org.name", version.Spec.Name);
-        activity?.SetTag("org.law_sha256", version.Bundle.LawSha256);
-        activity?.SetTag("org.actor", actor.Name);
-        activity?.SetTag("org.key", key);
-        activity?.SetTag("org.correlation_id", env.CorrelationId);
-        activity?.SetTag("org.envelope_id", env.EnvelopeId);
-        activity?.SetTag("org.msg_type", env.MsgType);
-        activity?.SetTag("org.sender", env.Sender);
-        return activity;
     }
 
     /// <summary>

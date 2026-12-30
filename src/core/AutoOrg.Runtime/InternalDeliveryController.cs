@@ -280,10 +280,7 @@ public sealed class InternalDeliveryController : IAsyncDisposable
         if (!_scheduledRetries.TryAdd(batchKey, 0)) return;
 
         int attempt = _retryAttempts.AddOrUpdate(batchKey, 1, static (_, prev) => Math.Min(prev + 1, 16));
-        double minMs = Math.Max(0, Binding.RetryBackoffMinMs);
-        double maxMs = Math.Max(minMs, Binding.RetryBackoffMaxMs);
-        double expMs = Math.Min(maxMs, minMs * Math.Pow(2, Math.Min(attempt - 1, 10)));
-        double jitteredMs = expMs * (0.5 + Random.Shared.NextDouble() * 0.5);
+        var delay = RetryDelay(attempt);
 
         int id = Interlocked.Increment(ref _taskSeq);
         Interlocked.Increment(ref _inFlightRetries);
@@ -295,21 +292,12 @@ public sealed class InternalDeliveryController : IAsyncDisposable
                 var token = _disposeCts.Token;
                 try
                 {
-                    if (jitteredMs > 0)
-                        await Task.Delay(TimeSpan.FromMilliseconds(jitteredMs), _timeProvider, token).ConfigureAwait(false);
-                    await _retryPool.WaitAsync(token).ConfigureAwait(false);
-                    try
-                    {
-                        // Allow a subsequent deferral during this retry to re-schedule itself cleanly.
-                        _scheduledRetries.TryRemove(batchKey, out _);
-                        Interlocked.Increment(ref _retryCount);
-                        OrgTelemetry.DeliveryRetries.Add(1, _orgTag);
-                        await deliverRetryAsync(token).ConfigureAwait(false);
-                    }
-                    finally
-                    {
-                        _retryPool.Release();
-                    }
+                    if (delay > TimeSpan.Zero)
+                        await Task.Delay(delay, _timeProvider, token).ConfigureAwait(false);
+                    using var slot = await AcquireDeliverySlotAsync(isRetry: true, token).ConfigureAwait(false);
+                    // Allow a subsequent deferral during this retry to re-schedule itself cleanly.
+                    _scheduledRetries.TryRemove(batchKey, out _);
+                    await deliverRetryAsync(token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
@@ -331,20 +319,47 @@ public sealed class InternalDeliveryController : IAsyncDisposable
             _activeRetryTasks.TryRemove(id, out _);
     }
 
+    /// <summary>The jittered exponential delay before retry number <paramref name="attempt"/> (from 1), within `[delivery].retry_backoff_ms`.</summary>
+    public TimeSpan RetryDelay(int attempt)
+    {
+        double minMs = Math.Max(0, Binding.RetryBackoffMinMs ?? 25);
+        double maxMs = Math.Max(minMs, Binding.RetryBackoffMaxMs ?? 2000);
+        double expMs = Math.Min(maxMs, minMs * Math.Pow(2, Math.Clamp(attempt - 1, 0, 10)));
+        return TimeSpan.FromMilliseconds(expMs * (0.5 + Random.Shared.NextDouble() * 0.5));
+    }
+
+    /// <summary>
+    /// Waits for one of the `[delivery].internal_concurrency` slots for first deliveries, or, for a retry, one of the separate
+    /// `[delivery].retry_concurrency` slots. Dispose it to give the slot back.
+    /// </summary>
+    public async Task<IDisposable> AcquireDeliverySlotAsync(bool isRetry, CancellationToken ct)
+    {
+        var pool = isRetry ? _retryPool : _internalPool;
+        await pool.WaitAsync(ct).ConfigureAwait(false);
+        if (isRetry)
+        {
+            Interlocked.Increment(ref _retryCount);
+            OrgTelemetry.DeliveryRetries.Add(1, _orgTag);
+        }
+        return new DeliverySlot(pool);
+    }
+
+    private sealed class DeliverySlot(SemaphoreSlim pool) : IDisposable
+    {
+        private int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0) pool.Release();
+        }
+    }
+
     /// <summary>
     /// Executes fresh internal batch work in the separate internal concurrency pool.
     /// </summary>
     public async Task RunInInternalPoolAsync(Func<Task> work, CancellationToken ct)
     {
-        await _internalPool.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            await work().ConfigureAwait(false);
-        }
-        finally
-        {
-            _internalPool.Release();
-        }
+        using var slot = await AcquireDeliverySlotAsync(isRetry: false, ct).ConfigureAwait(false);
+        await work().ConfigureAwait(false);
     }
 
     /// <summary>Waits until all currently scheduled/running deferred retries settle.</summary>
