@@ -352,14 +352,17 @@ def test_actor_events_use_the_canonical_names(tmp_path, bundle):
         assert swapped["principal"] == "OrgFabric" and f"law_sha256={bundle['lawSha256'][:12]}" in swapped["detail"]
 
 
-def test_agent_turns_use_the_declarations_of_a_hot_swapped_bundle(tmp_path, bundle):
+def test_a_hot_swapped_tool_denial_applies_to_new_turns_but_not_to_replays(tmp_path, bundle):
     upgraded = deepcopy(bundle)
     upgraded["ir"]["policies"] = [{"name": "NoLookup", "rules": [{"$type": "deny_agent_tool", "toolName": "Lookup"}]}]
     upgraded["lawSha256"] = compute_law_sha256(upgraded["ir"])
     with engine_for(tmp_path, bundle, reply(ANSWER), reply()) as engine:
+        submit(engine, "Question", {"body": "hi"}, target="Helper", env="before")
         engine.hot_swap_bundle(upgraded, proof_policy=ProofPolicy.UNSAFE_UNVERIFIED)
+        submit(engine, "Question", {"body": "hi"}, target="Helper", env="before")
+        assert len(events(engine, "AGENT_DUPLICATE_IGNORED")) == 1 and len(engine.get_external_outputs("run")) == 2
         with pytest.raises(PermissionError, match="Policy firewall denies agent 'Helper' binding tool 'Lookup'"):
-            submit(engine, "Question", {"body": "hi"}, target="Helper")
+            submit(engine, "Question", {"body": "hi"}, target="Helper", env="after")
 
 
 def test_redelivered_agent_message_records_no_second_run(tmp_path, bundle):

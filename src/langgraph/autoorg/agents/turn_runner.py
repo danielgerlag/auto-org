@@ -129,14 +129,28 @@ class AgentTurnRunner:
             "org.budget.tokens": spent.total_tokens,
         }) as span:
             started = time.monotonic()
-            turn = self._prepare(activation)
-            if not self._run_locked(turn, ingress_wait):
-                return AgentTurnResult(turn.use.emitted, outcome=InboxOutcome.DUPLICATE_IGNORED)
+            with self._threads.enter(activation, ingress_wait) as thread:
+                # A replay comes first: it must work even if the agent's current tools or bindings no longer do.
+                replayed = self._find_replay(activation, thread)
+                if replayed is not None:
+                    return AgentTurnResult(replayed, outcome=InboxOutcome.DUPLICATE_IGNORED)
+                turn = self._prepare(activation)
+                with self._sandbox(turn):
+                    self._run_and_save(turn, thread)
             self._record_run(turn, int((time.monotonic() - started) * 1000))
             escalation = self._settle(turn, span, retries_failed_turn)
         if escalation and not turn.use.emitted:
             self._record_escalation(f"{activation.agent['escalatesToRole']}:{corr_id}:{escalation}")
         return AgentTurnResult(turn.use.emitted, escalation)
+
+    def _find_replay(self, activation: AgentActivation, thread: AgentThread) -> list[dict[str, Any]] | None:
+        """The messages of an earlier turn for the same envelope, or None when there was none."""
+        replayed = thread.load_processed()
+        if replayed is not None:
+            self._record_flight(
+                activation.correlation_id, f"Agent:{activation.agent_name}", "AGENT_DUPLICATE_IGNORED",
+                f"env={activation.envelope_id} thread={activation.thread_key or 'stateless'} replayed={len(replayed)}")
+        return replayed
 
     def _prepare(self, activation: AgentActivation) -> _Turn:
         model_tiers = self._bindings.get("models", {}).get("tiers", {})
@@ -155,22 +169,6 @@ class AgentTurnRunner:
             compaction=ThreadCompaction(activation, policy, tier, model_tiers, self._drivers, models,
                                         self._thread_compactor, self._record_flight),
         )
-
-    def _run_locked(self, turn: _Turn, ingress_wait: Any) -> bool:
-        """Everything that happens under the turn's thread lock. Returns False when the envelope was already processed."""
-        activation = turn.activation
-        with self._threads.enter(activation, ingress_wait) as thread:
-            # Check for a duplicate before acquiring a sandbox or calling a model.
-            replayed = thread.load_processed()
-            if replayed is not None:
-                turn.use.emitted.extend(replayed)
-                self._record_flight(
-                    activation.correlation_id, f"Agent:{activation.agent_name}", "AGENT_DUPLICATE_IGNORED",
-                    f"env={activation.envelope_id} thread={activation.thread_key or 'stateless'} replayed={len(replayed)}")
-                return False
-            with self._sandbox(turn):
-                self._run_and_save(turn, thread)
-        return True
 
     @contextmanager
     def _sandbox(self, turn: _Turn) -> Iterator[None]:
