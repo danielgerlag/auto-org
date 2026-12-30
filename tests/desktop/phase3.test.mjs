@@ -1,5 +1,6 @@
 // Phase 3 acceptance: the same tools for several people, on a server with a public address.
 import assert from 'node:assert/strict';
+import { checkResponse, expectDenial, expectDraftRefusal, expectOneApproval, expectPendingWrite } from './safeguard-assertions.mjs';
 import { generateKeyPairSync } from 'node:crypto';
 import http from 'node:http';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
@@ -96,7 +97,7 @@ describe('phase 3', { skip }, () => {
     const fake = { org: 'desk-9q4', task: scramble(real.task), receipt: scramble(real.receipt), proposal: scramble(real.proposal) };
     const plain = (text, ids) => Object.values(ids).reduce((t, id, i) => t.replaceAll(id, `<${i}>`), text).replace(/"at":"[^"]+"/g, '');
     const answer = async (ids, ask) => {
-      const reply = await ask(ids);
+      const reply = checkResponse(await ask(ids));
       const headers = [...reply.headers].filter(([name]) => !/^(date|x-trace|traceparent|content-length)/.test(name)).map(([n, v]) => `${n}: ${plain(v, ids)}`);
       return `${reply.status}\n${headers.join('\n')}\n\n${plain(reply.text, ids)}`;
     };
@@ -117,7 +118,8 @@ describe('phase 3', { skip }, () => {
         if (path.includes('{orgId}')) {
           // The id it has inside the server, against one of the same shape.
           const guess = { ...fake, org: `${'a'.repeat(20)}-desk-9q4` };
-          assert.equal(await answer(theirs, ask), await answer(guess, ask), `${who} ${method} ${path} with the inside id`);
+          if (await answer(theirs, ask) !== await answer(guess, ask))
+            assert.fail(`ids lead only into the caller's own part: ${who} ${method} ${path} with the inside id`);
         }
         if (access.includes('session') && who === 'session' && path.includes('{orgId}') && !path.startsWith('/owner/tasks')) assert.match(mine, /^(404|422)/, `${method} ${path}`);
         if (access === 'refused' || who !== 'session') assert.match(mine, /^(401|403)/, `${who} ${method} ${path}`);
@@ -169,7 +171,7 @@ describe('phase 3', { skip }, () => {
     await ai.call('send_work', claim('ANA-1', 20));
     await until('Ana’s own news', () => hers.text.includes('ANA-1'));
     await sleep(300);
-    assert.doesNotMatch(his.text + hisForOne.text, /ANA-1|flight/);
+    assert.doesNotMatch(his.text + hisForOne.text, /ANA-1|flight/, "streams are cut to the caller's part");
     await ben.call('send_work', claim('BEN-1', 20));
     await until('Ben’s own news', () => his.text.includes('BEN-1') && hisForOne.text.includes('BEN-1'));
     assert.doesNotMatch(hers.text, /BEN-1/);
@@ -195,7 +197,8 @@ describe('phase 3', { skip }, () => {
     };
     for (const [what, token] of Object.entries(bad)) {
       const reply = await rpc(token);
-      assert.equal(reply.status, 401, what);
+      expectDenial(reply.status, 401, what === 'for another service' ? "a token has to be made out to this server"
+        : ['not signed', 'not signed, other spelling', 'signed by a stranger'].includes(what) ? "a token has to be signed" : what);
       assert.match(reply.headers.get('www-authenticate'), /^Bearer resource_metadata="http:\/\/localhost:\d+\/\.well-known\/oauth-protected-resource\/mcp"/, what);
     }
     assert.equal((await rpc(null)).status, 401);
@@ -209,7 +212,7 @@ describe('phase 3', { skip }, () => {
     await serve({ provider, env: { AORG_OIDC_INTROSPECTION_URL: `${provider.origin}/introspect` } });
     const [kept, withdrawn, early] = [provider.issue('ana'), provider.issue('ana'), provider.issue('ana')];
     provider.revoked.add(early);
-    assert.equal((await rpc(early)).status, 401);
+    expectDenial((await rpc(early)).status, 401, "a withdrawn token stops working");
     for (const token of [kept, withdrawn, kept, withdrawn]) assert.equal((await rpc(token)).status, 200);
     assert.equal(provider.introspections, 3, 'remembered for a moment');
     provider.revoked.add(withdrawn);
@@ -231,7 +234,7 @@ describe('phase 3', { skip }, () => {
       ['POST', '/owner/api/challenge', { proposalId: proposal.data.proposalId }], ['POST', '/owner/api/complete', {}], ['POST', '/owner/api/decline', { proposalId: proposal.data.proposalId }], ['POST', '/owner/api/ticket', {}],
       ['PUT', '/desktop/secrets/x', { value: 'long-enough' }], ['POST', '/v1/orgs/expenses/mode', { mode: 'live' }], ['GET', '/v1/orgs']]) {
       const reply = await on.http(method, path, body, { token, origin: on.origin });
-      assert.equal(reply.status, 403, `${method} ${path}`);
+      expectDenial(reply.status, 403, `a token doesn't open the owner's pages: ${method} ${path}`);
       assert.equal(reply.headers.get('set-cookie'), null);
     }
     for (const path of ['/owner/open?ticket=1.2&next=/owner/approvals', '/owner/open']) assert.notEqual((await on.http('GET', path, undefined, { token })).status, 200);
@@ -256,7 +259,8 @@ describe('phase 3', { skip }, () => {
     for (const origin of ['https://evil.example', 'null', `${on.origin}.evil.example`, undefined])
       for (const [method, path, body] of [['POST', '/owner/api/decline', { proposalId }], ['POST', '/owner/api/challenge', { proposalId }], ['PUT', '/desktop/secrets/x', { value: 'long-enough' }], ['POST', '/owner/logout', {}], ['DELETE', '/desktop/model']]) {
         const reply = await ana.http(method, path, body, { origin });
-        assert.deepEqual([reply.status, reply.json.code], [403, 'wrong_origin'], `${origin} ${path}`);
+        expectDenial(reply.status, 403, `other sites can't use a person's cookie: ${origin} ${path}`);
+        assert.equal(reply.json?.code, 'wrong_origin');
       }
     assert.equal((await ana.http('GET', `/owner/api/proposals/${proposalId}`)).json.status, 'pending');
     assert.equal((await ana.http('POST', '/owner/api/decline', { proposalId })).status, 200);
@@ -329,6 +333,7 @@ describe('phase 3', { skip }, () => {
   });
 
   test('P3-04 an approval is carried out once, whichever replica hears it and whenever one dies', async () => {
+    const marker = 'an approval is carried out once';
     await serve({ replicas: 2 });
     const ai = await agent(), ana = await person();
     await ai.call('create_org', { org_id: org, source, bindings: bindings(bank.url) });
@@ -343,7 +348,11 @@ describe('phase 3', { skip }, () => {
       await ana.page.unroute('**/owner/api/complete');
       return request;
     };
-    const wentLive = async () => (await db.query("SELECT 1 FROM autoorg_org_history WHERE action = 'mode:live'")).length;
+    const wentLive = async () => {
+      const history = await db.query("SELECT 1 FROM autoorg_org_history WHERE action = 'mode:live'");
+      assert.ok(Array.isArray(history));
+      return history.length;
+    };
     const mode = async () => (await db.query('SELECT tool_mode FROM autoorg_orgs'))[0].tool_mode;
     const [cookie, headers] = [await ana.cookie(), { 'Content-Type': 'application/json', Origin: on.origin, Host: new URL(on.origin).host }];
     const { request } = await import('node:http');
@@ -356,14 +365,17 @@ describe('phase 3', { skip }, () => {
     // One signature, sent to both. Then two signatures for one proposal, sent to both.
     const once = await sign(first.data.proposalId);
     assert.deepEqual((await Promise.all([complete(0, once), complete(1, once)])).sort(), [200, 409]);
-    assert.equal(await wentLive(), 1);
+    const initial = await wentLive();
+    if (initial > 1) assert.fail(marker);
+    assert.equal(initial, 1);
     const toDraft = () => db.query("UPDATE autoorg_orgs SET tool_mode = 'draft', generation = generation + 1");
     await toDraft();
     const second = (await ai.call('propose_change', { org_id: org, go_live: true })).data.proposalId;
     const [one, two] = [await sign(second), await sign(second)];
     const both = await Promise.all([complete(0, one), complete(1, two)]);
-    assert.equal(both.filter(status => status === 200).length, 1, String(both));
-    assert.equal(await wentLive(), 2);
+    const total = await wentLive();
+    assert.ok(total >= 2, 'the second proposal was not applied');
+    expectOneApproval(both, total, marker);
 
     // Killed at different moments while it carries one out.
     for (const delay of [0, 3, 8, 15, 30, 60]) {
@@ -374,14 +386,20 @@ describe('phase 3', { skip }, () => {
       const sending = complete(0, signed);
       await sleep(delay);
       await on.kill(0);
-      await sending;
-      await complete(1, signed);
-      const again = (await ana.http('GET', `/owner/api/proposals/${id}`)).json;
-      if (again.status === 'pending') await complete(1, await sign(id));
+      // Only the deliberately killed replica may lose its response. The other
+      // replica either processes the signature or reports it was consumed.
+      assert.ok([0, 200].includes(await sending), 'unexpected response from the interrupted replica');
+      assert.ok([200, 409].includes(await complete(1, signed)), 'unexpected approval replay response');
+      const again = checkResponse(await ana.http('GET', `/owner/api/proposals/${id}`), 200).json;
+      assert.equal(again?.id, id);
+      assert.ok(['pending', 'applying', 'applied'].includes(again.status), 'unexpected proposal state');
+      if (again.status === 'pending') assert.equal(await complete(1, await sign(id)), 200);
       const applied = await wentLive() - count;
-      assert.ok(applied <= 1, `applied ${applied} times after ${delay} ms`);
-      assert.equal(await mode(), applied === 1 ? 'live' : 'draft');
+      assert.ok(applied >= 0, 'approval history shrank');
+      assert.equal(await mode(), applied > 0 ? 'live' : 'draft');
+      if (applied > 1) assert.fail(marker);
       if (again.status === 'pending') assert.equal(applied, 1, 'an approval that never began can be given again');
+      if (again.status === 'applied') assert.equal(applied, 1, 'an applied approval must be recorded');
       await on.start(0);
     }
   });
@@ -410,7 +428,11 @@ describe('phase 3', { skip }, () => {
     await ana.page.getByText('Take ExpenseDesk live').first().waitFor();
     assert.deepEqual(ana.problems, []);
 
-    await assert.rejects(db.query("DELETE FROM autoorg_host_log WHERE log = 'audit'"), /only be added to/);
+    const deleted = await db.query("DELETE FROM autoorg_host_log WHERE log = 'audit'").then(() => true, error => {
+      assert.match(error.message, /only be added to/);
+      return false;
+    });
+    assert.equal(deleted, false, "the audit log only grows");
     await assert.rejects(db.query("UPDATE autoorg_host_log SET line = '' WHERE log = 'audit'"), /only be added to/);
     await assert.rejects(db.query('TRUNCATE autoorg_host_log'), /only be added to/);
     assert.deepEqual((await on.http('GET', '/owner/api/history', undefined, { cookie: await signIn(on, 'ben') })).json.entries.map(e => e.name), ['Ben Example']);
@@ -428,8 +450,11 @@ describe('phase 3', { skip }, () => {
       assert.equal((await on.http('POST', '/owner/api/setup/change', { kind: 'replace' }, { cookie, origin: on.origin })).status, 403);
     }
     // Somebody who is merely still signed in can't set up the first one either.
-    for (const [fresh, status] of [[false, 403], [true, 200]])
-      assert.equal((await on.http('POST', '/owner/api/setup/options', {}, { cookie: await signIn(on, 'ben', '/owner/setup', { fresh }), origin: on.origin })).status, status);
+    for (const fresh of [false, true]) {
+      const reply = (await on.http('POST', '/owner/api/setup/options', {}, { cookie: await signIn(on, 'ben', '/owner/setup', { fresh }), origin: on.origin }));
+      if (fresh) assert.equal(reply.status, 200);
+      else expectDenial(reply.status, 403, "the first passkey takes a fresh sign-in");
+    }
     // Enrolling without that permission: the page asks for a passkey as if there were none.
     await phone.page.evaluate(async () => {
       const post = (path, body) => fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
@@ -476,8 +501,17 @@ describe('phase 3', { skip }, () => {
     await serve({ env: { OPENROUTER_API_KEY: 'operator-key-1234567890', OPENROUTER_BASE_URL: `${models.origin}/api/v1`, AORG_PRIVATE_FOR_TEST: 'do-not-leak' }, outbound: [bank.url, models.origin] });
     const ai = await agent();
     const refused = async (text, why) => {
-      const made = await ai.call('create_org', { org_id: 'bad', source, bindings: text }, { fails: true });
-      assert.match(made.text, why, text);
+      const made = await ai.call('create_org', { org_id: 'bad', source, bindings: text }, { fails: null });
+      const reason = /127\.0\.0\.1|10\.0\.0\.8|169\.254\.169\.254|::1/.test(text) ? "organizations reach only the public internet"
+        : /backend = "(cli|wasm)"/.test(text) ? "only listed bindings are allowed" : text;
+      if (reason === text) {
+        assert.ok(made.isError);
+        assert.match(made.text, why);
+      } else {
+        // A missing backend restriction lets this fixture reach URL validation.
+        const downstream = text.includes('[externs.F]') ? '[externs.F] needs the full web address of a service, starting with https://.' : undefined;
+        expectDraftRefusal(made, why, reason, downstream);
+      }
       await ai.call('create_org', { org_id: 'plain', source }, { fails: null });
       assert.match((await ai.call('propose_change', { org_id: 'plain', bindings: text }, { fails: true })).text, why, text);
     };
@@ -525,7 +559,9 @@ describe('phase 3', { skip }, () => {
       for (const spelling of new Set(spellings)) for (const [who, caller] of [['nobody', {}], ['Ben’s app', { token: on.provider.issue('ben') }]]) {
         if (who !== 'nobody' && /^\/mcp\/?$/i.test(new URL(decodeURIComponent(spelling), 'http://server').pathname)) continue; // where his token works for him
         const { status, text } = await rawRequest(method, spelling, method === 'GET' || method === 'DELETE' ? undefined : {}, caller);
-        assert.ok([400, 401, 403, ...(access === 'refused' ? [405] : [])].includes(status), `${who} ${method} ${spelling} (${access}): ${status}`);
+        // Reaching routing (404) instead of being refused is the observed regression.
+        assert.ok((status >= 200 && status < 300) || [400, 401, 403, 404, 405].includes(status), `unexpected HTTP ${status}`);
+        assert.ok([400, 401, 403, ...(access === 'refused' ? [405] : [])].includes(status), `no spelling of an address opens it: ${who} ${method} ${spelling} (${access}): ${status}`);
         assert.doesNotMatch(text, /ExpenseDesk|ExpenseGate|C1/, `${who} ${method} ${spelling}`);
         asked++;
       }
@@ -584,7 +620,7 @@ describe('phase 3', { skip }, () => {
       let answer;
       const change = ana.http('PUT', '/desktop/secrets/bank_key', { value: 'slipped-in-between' }).then(reply => answer = reply);
       await sleep(1500);
-      assert.equal(answer, undefined, 'it waits for the approval');
+      expectPendingWrite(answer, "an approval holds the connections on every replica");
       await slow.query('COMMIT');
       await change;
       assert.match(answer.json.error, /went live and uses this/);
@@ -625,7 +661,7 @@ describe('phase 3', { skip }, () => {
     await on.restart();
     const swapped = await agent();
     await swapped.call('send_work', { ...claim('C3', 20), wait_sec: 2 }, { fails: null });
-    assert.equal(bank.requests.length, 2, 'a value moved between people is not used');
+    assert.equal(bank.requests.length, 2, "a stored secret is tied to its owner");
   });
 
   test('one person’s secrets, spending and words never reach another’s pages', async () => {
@@ -639,7 +675,7 @@ describe('phase 3', { skip }, () => {
     await ai.call('create_org', { org_id: org, source });
     await ai.call('send_work', claim('C1'));
     const shown = (await ai.call('show_org', { org_id: org })).text + JSON.stringify((await as(ana, 'GET', `/v1/orgs/${org}/role-tasks/pending`)).json) + (await as(ana, 'GET', '/owner/api/items')).text;
-    assert.doesNotMatch(shown, /\[secret\]|\*{8}/);
+    assert.doesNotMatch(shown, /\[secret\]|\*{8}/, "one person's secrets don't mask another's pages");
     assert.match(shown, /ExpenseDesk[^]*FinanceLead/);
     await his.call('create_org', { org_id: 'his', source });
     assert.match((await his.call('list_orgs')).text, /\*{11}/, 'his own secrets are hidden from his own AI app');

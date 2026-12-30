@@ -1,5 +1,6 @@
 // What an independent review of the approval gate found, each as the steps that worked before it was fixed.
 import assert from 'node:assert/strict';
+import { expectDenial, expectProposal } from './safeguard-assertions.mjs';
 import { readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, afterEach, beforeEach, test } from 'node:test';
@@ -44,7 +45,7 @@ test('an approved request can only go to this host', async () => {
   await goLive();
   for (const path of [`//v1/orgs/${org}/mode`, `/\\v1/orgs/${org}/mode`, `/v1//orgs/${org}/mode`]) {
     const { status } = await on.http('POST', path, { mode: 'draft' });
-    assert.ok(status >= 400, `${path}: ${status}`);
+    assert.ok(status >= 400, `double slashes are refused: ${path}: ${status}`);
   }
   assert.equal((await on.http('GET', '/owner/api/items')).json.proposals.length, 0);
 });
@@ -65,7 +66,7 @@ test('a model connection of another kind is still one a live organization uses',
   await user.page.getByLabel('GitHub token').fill(models.issue());
   await user.page.getByRole('button', { name: 'Connect Copilot', exact: true }).click();
   await user.page.getByText('GitHub Copilot is connected.').waitFor();
-  assert.equal((await connectModel(mine)).status, 403, 'it would serve the live organization again');
+  expectDenial((await connectModel(mine)).status, 403, "a connection of either kind counts as used");
 });
 
 test('a tool the source calls read-only is not presented as harmless', async () => {
@@ -99,7 +100,7 @@ test('work stored while live is not deleted without the owner', async () => {
   await ai.call('send_work', { org_id: org, message: 'ExpenseClaim', payload: { claim_id: 'C1', amount_usd: 300 } });
   const back = await on.http('POST', `/v1/orgs/${org}/mode`, { mode: 'draft' });
   await user.decide(back.json.consentUrl);
-  assert.equal(await status('DELETE', `/v1/orgs/${org}`), 202);
+  expectProposal(await status('DELETE', `/v1/orgs/${org}`), "live work survives a return to draft");
   await ai.call('propose_change', { org_id: org, source: source.replaceAll('claim_id: Id', 'claim_id: Id\n  extra: string') }, { fails: true }).catch(() => {});
   const again = await ai.call('propose_change', { org_id: org, go_live: true });
   await user.decide(again.data.consentUrl);

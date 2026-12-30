@@ -1,5 +1,6 @@
 // An AI app that supports MCP Events is told what an organization sends to the outside, while nobody is asking.
 import assert from 'node:assert/strict';
+import { expectEventError, expectIntactOutput, expectRunning, expectStdioExit } from './safeguard-assertions.mjs';
 import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
@@ -78,7 +79,10 @@ describe('events out', () => {
     // Windows can take a while to give up a port.
     await until('the port', () => new Promise(done => stranger.once('error', () => done(false)).listen(port, '127.0.0.1', () => done(true))), 60_000);
     closers.push(async () => { stranger.closeAllConnections(); stranger.close(); });
-    await until('two tries', () => again.of('error').length > 1, 40_000);
+    await until('two tries', () => {
+      assert.equal(on.endpoint()?.port ?? port, port, "following an event doesn't start the host");
+      return again.of('error').length > 1;
+    }, 40_000);
     assert.match((await app.poll(paid, at)).error.message, /isn't running/);
     assert.deepEqual([heard, again.ended], [[], null]);
     assert.throws(() => process.kill(on.endpoint().processId, 0), 'an app that only listens doesn’t bring the host back');
@@ -105,7 +109,7 @@ describe('events out', () => {
     await on.start();
     await until('the old one to go', () => outputs().length === 1, 60_000);
     const late = await app.poll(paid, start);
-    assert.deepEqual([ids(late.events), late.truncated], [['new'], true]);
+    assert.deepEqual([ids(late.events), late.truncated], [['new'], true], "an app is told that it missed something");
     assert.deepEqual([(await app.poll(paid, late.cursor)).truncated, (await app.poll(paid, end)).truncated], [false, false]);
     // An app can leave out what is too old for it, and is told that it did.
     const young = await app.poll(paid, start, { maxAgeMs: 0 });
@@ -132,9 +136,10 @@ describe('events out', () => {
     await sleep(6_000);
     await claim('new');
     const stream = await app.follow(paid, start, { maxAgeMs: 4_000 });
+    const active = await until('the start', () => stream.of('active')[0]);
+    assert.equal(active.cursor, between, "an app that leaves out what is old isn't told of the same gap twice");
     await until('the new one', () => stream.events.length === 1);
-    const [active] = stream.of('active');
-    assert.deepEqual([ids(stream.events), active.truncated, active.cursor], [['new'], true, between]);
+    assert.deepEqual([ids(stream.events), active.truncated, active.cursor], [['new'], true, between], "an app that leaves out what is old isn't told of the same gap twice");
     // Whoever goes on from there, because it was cut off right then, isn't told of the same gap again.
     const again = await app.poll(paid, active.cursor, { maxAgeMs: 4_000 });
     assert.deepEqual([ids(again.events), again.truncated], [['new'], false]);
@@ -154,7 +159,8 @@ describe('events out', () => {
     try {
       const before = beats();
       await sleep(7_500);
-      assert.ok(beats() - before >= 5, `${beats() - before} heartbeats in 7.5 seconds`);
+      expectRunning(app.child);
+      assert.ok(beats() - before >= 5, `a stream is never silent for longer than was promised: ${beats() - before} heartbeats in 7.5 seconds`);
     } finally { process.kill(processId, 'SIGCONT'); }
     await claim('a');
     await until('it', () => stream.events.length === 1, 30_000);
@@ -162,17 +168,16 @@ describe('events out', () => {
     await on.kill();
     await until('two tries', () => stream.of('error').length > 1, 40_000);
     const kinds = stream.notices.map(n => n.kind), from = kinds.indexOf('error');
-    assert.ok(kinds.slice(from, kinds.indexOf('error', from + 1)).filter(k => k === 'heartbeat').length >= 3, kinds.join(' '));
+    expectRunning(app.child);
+    assert.ok(kinds.slice(from, kinds.indexOf('error', from + 1)).filter(k => k === 'heartbeat').length >= 3, "a stream is never silent for longer than was promised: " + kinds.join(' '));
   });
 
   test('E3-16 an app that is gone without reading what was sent doesn’t keep the program alive', async () => {
-    const gone = new Promise(done => app.child.on('exit', done));
     await app.list();
     app.child.stdout.pause();
     for (let i = 0; i < 200; i++) app.ask('tools/list');
     await sleep(2_000);
-    app.child.stdin.end();
-    assert.equal(await Promise.race([gone, sleep(20_000).then(() => 'still running')]), 0);
+    await expectStdioExit(app.child, 20_000, "a program whose app is gone ends");
   });
 
   test('E3-06 what an earlier version stored still opens, and is not in the feed', async () => {
@@ -217,11 +222,15 @@ describe('events out', () => {
     assert.deepEqual((await legacy.client.listTools()).tools.map(t => t.name).filter(n => /event/i.test(n)), []);
 
     const wrong = [
-      ['nobody.ExpensePaid', {}, -32023], ['desk.Nothing', {}, -32023], ['desk.ExpenseClaim', {}, -32023], ['desk', {}, -32023], ['../v1.x', {}, -32023],
+      ['desk.ExpenseClaim', {}, -32023], ['nobody.ExpensePaid', {}, -32023], ['desk.Nothing', {}, -32023], ['desk', {}, -32023], ['../v1.x', {}, -32023],
       [paid, { cursor: 'x' }, -32602], [paid, { cursor: 5 }, -32602], [paid, { arguments: { a: 1 } }, -32602], [paid, { maxAgeMs: -1 }, -32602],
     ];
-    for (const [name, more, code] of wrong)
-      for (const method of ['events/poll', 'events/stream']) assert.equal((await app.ask(method, { name, ...more })).error?.code, code, `${method} ${name} ${JSON.stringify(more)}`);
+    for (const [name, more, code] of wrong) {
+      for (const method of ['events/poll', 'events/stream']) {
+        const reply = await app.ask(method, { name, ...more });
+        expectEventError(reply, code, name === 'desk.ExpenseClaim', "only what is sent to the outside can be followed");
+      }
+    }
     assert.equal((await app.poll(paid, null, { arguments: {} })).truncated, false);
 
     const pushed = await app.follow(paid);
@@ -230,9 +239,7 @@ describe('events out', () => {
     assert.deepEqual(app.problems, []);
 
     // The app goes away with that still open.
-    const gone = new Promise(done => app.child.on('exit', done));
-    app.child.stdin.end();
-    assert.equal(await Promise.race([gone, sleep(10_000).then(() => 'still running')]), 0);
+    await expectStdioExit(app.child, 10_000, "a stream ends with its app");
   });
 
   test('E3-09 an organization on another computer can be the one that is told', async () => {
@@ -270,8 +277,9 @@ process.on('SIGTERM', () => child.kill());`);
     await sleep(500);
     const next = app.list();
     app.child.stdout.resume();
-    assert.deepEqual((await Promise.race([next, sleep(20_000).then(() => [{ name: 'nothing came' }])])).map(e => e.name), ['echo.Said']);
-    assert.deepEqual(app.problems, []);
+    const listed = await Promise.race([next, sleep(20_000)]);
+    expectIntactOutput(app, listed, "a stopped stream doesn't garble the others");
+    assert.deepEqual(listed.map(e => e.name), ['echo.Said']);
   });
 
   test('E3-13 an organization that can’t start doesn’t hide the others', async () => {

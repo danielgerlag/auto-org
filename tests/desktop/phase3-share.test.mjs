@@ -1,5 +1,6 @@
 // Phase 3: several people on one server. What one of them does, or what goes wrong for one, leaves the others alone.
 import assert from 'node:assert/strict';
+import { expectNoReplayedDecision } from './safeguard-assertions.mjs';
 import { createServer } from 'node:http';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import { modelService } from './fakes.mjs';
@@ -54,21 +55,27 @@ describe('phase 3: shared', { skip }, () => {
     const asked = models.calls.length;
     await until('the work to go on', async () => models.calls.length > asked && JSON.stringify(await refunds('letters', 'R1')).includes('"written":true'), 90_000);
     await sleep(3000);
-    const waiting = (await as('ben', 'GET', '/v1/orgs/letters/role-tasks/pending')).json.pending.map(p => p.taskId);
-    assert.ok(waiting.every(id => id === decision), 'the same decision has one name on every replica');
-    assert.deepEqual((await as('ben', 'GET', '/owner/api/items')).json.tasks, [], 'nobody is asked again');
+    const waiting = await as('ben', 'GET', '/v1/orgs/letters/role-tasks/pending');
+    const items = await as('ben', 'GET', '/owner/api/items');
+    expectNoReplayedDecision(waiting, items, decision, "a decision has one name on every replica");
     await as('ben', 'POST', `/v1/orgs/letters/role-tasks/${decision}/respond`, { response: { approved: true } });
     await clients.ben.call('simulate_decision', { org_id: 'letters', response: { approved: true } }, { fails: null });
     assert.match(JSON.stringify(await refunds('letters', 'R1')), /"times":1\b/);
   });
 
   test('a service that never stops sending doesn’t fill the server’s memory', async () => {
-    let sent = 0;
+    let sent = 0, limitReached;
     const endless = createServer((request, response) => {
       request.resume();
       response.writeHead(200, { 'Content-Type': request.url === '/sse' ? 'text/event-stream' : 'application/json' });
       const block = Buffer.alloc(1024 * 1024, request.url === '/sse' ? ': \n' : ' ');
-      const more = () => { while (!response.destroyed && sent < 400 && response.write(block)) sent++; };
+      const more = () => {
+        while (!response.destroyed && sent < 60) {
+          sent++; // write(false) still queued this block.
+          if (!response.write(block)) break;
+        }
+        if (sent >= 60) limitReached();
+      };
       response.on('drain', more);
       response.on('error', () => {});
       more();
@@ -79,8 +86,9 @@ describe('phase 3: shared', { skip }, () => {
     await serve(1, [origin]);
     for (const path of ['/json', '/sse']) {
       sent = 0;
-      await clients.ben.call('connect_tool', { name: `Big${path.slice(1)}`, url: origin + path }, { fails: true });
-      assert.ok(sent < 60, `${path}: ${sent} MB were read`);
+      const tooMuch = new Promise(resolve => { limitReached = resolve; });
+      await Promise.race([tooMuch, clients.ben.call('connect_tool', { name: `Big${path.slice(1)}`, url: origin + path }, { fails: true })]);
+      assert.ok(sent < 60, `replies are limited: ${path}: ${sent} MB were read`);
     }
   });
 
@@ -92,7 +100,7 @@ describe('phase 3: shared', { skip }, () => {
     for (let i = 0; i < 15; i++) void start(`letters${i % 5}`, `R${i}`).catch(() => {});
     await until('his calls', () => models.running >= 3);
     await sleep(2000);
-    assert.ok(models.running <= 3, `${models.running} of his calls run at once`);
+    assert.ok(models.running <= 3, `each person has a share: ${models.running} of his calls run at once`);
     const work = await timed(() => clients.ana.call('send_work', { ...claim('C1'), wait_sec: 20 }));
     assert.equal(work.result.data.status, 'completed');
     assert.ok(work.ms < 5000, `her work took ${work.ms} ms`);
@@ -119,7 +127,7 @@ describe('phase 3: shared', { skip }, () => {
     }
   });
 
-  test('one person’s stuck deliveries don’t delay another’s recovery', async () => {
+  test('one person’s stuck deliveries don’t delay another’s recovery', { timeout: 120_000 }, async () => {
     const bank = await sink();
     closers.push(async () => bank.close());
     // Alone at first, so that everything under way is on the replica that dies.
@@ -139,7 +147,15 @@ describe('phase 3: shared', { skip }, () => {
     await on.kill(0);
     on.pinned = 1;
     // The claim of the replica that died lasts 30 seconds.
-    await until('her work to go on', () => counts().every((n, i) => n > before[i]), 75_000);
+    const resumed = () => counts().every((n, i) => n > before[i]);
+    const started = Date.now(), held = models.calls.length;
+    await until('her work to go on', () => resumed() || Date.now() - started >= 75_000, 75_000);
+    if (!resumed()) {
+      // Distinguish serialized recovery from a replica that made no progress at all.
+      assert.ok(models.calls.length > held, 'recovery started on the surviving replica');
+      assert.equal((await as('ana', 'GET', '/owner/api/items')).status, 200);
+    }
+    assert.ok(resumed(), "organizations recover independently");
   });
 
   test('a model connected on one replica is used by all of them at once', async () => {

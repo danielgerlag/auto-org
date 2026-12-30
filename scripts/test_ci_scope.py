@@ -108,6 +108,8 @@ class ScopeTests(unittest.TestCase):
             "src/core/AutoOrg.Runtime/InboxStores.cs": shared_runtime,
             "tests/desktop/phase1.cases.mjs": {"desktop", "desktop_safeguards"},
             "scripts/check_desktop_safeguards.py": {"desktop", "desktop_safeguards"},
+            "scripts/test_desktop_safeguards.py": {"desktop", "desktop_safeguards"},
+            "tests/desktop/safeguard-reporter.mjs": {"desktop", "desktop_safeguards"},
             "src/maf/AutoOrg.Server/Program.cs": server,
             "src/core/AutoOrg.Verify/TlaEmitter.cs":
                 {"dotnet", "dotnet_examples", "python", "snippets", "binaries", "desktop"},
