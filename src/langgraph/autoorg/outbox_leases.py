@@ -247,17 +247,18 @@ class OutboxDeliveryLeases:
             finally:
                 self._retire(lease, release=not removed)
 
-    def release_thread(self, thread_id: str, *, expected: _Lease | None = None) -> None:
+    def thread_leases(self, thread_id: str) -> tuple[_Lease, ...]:
+        """Capture acquisitions before handing control to an approval handler."""
         with self._held_leases_guard:
-            # Parked approvals resume on the same graph thread after a takeover.
-            # A late handler must not release that thread's replacement acquisition.
-            if expected is not None:
-                current = self._held_batch_leases.get(self.local_id(expected.actor, expected.key, expected.batch_id))
-                if current is not None and current is not expected:
-                    return
-            leases = [lease for lease in self._held_batch_leases.values() if lease.thread_id == thread_id]
+            return tuple(lease for lease in self._held_batch_leases.values() if lease.thread_id == thread_id)
+
+    def release_acquisitions(self, leases: tuple[_Lease, ...]) -> None:
+        # _finish only drains the captured object, even after a same-thread takeover.
         for lease in leases:
             self._finish(lease)
+
+    def release_thread(self, thread_id: str) -> None:
+        self.release_acquisitions(self.thread_leases(thread_id))
 
     def acknowledge(self, actor_name: str, key: str, batch_id: str, *, expected: _Lease | None = None) -> bool:
         lease = self._lookup(actor_name, key, batch_id, expected)

@@ -246,6 +246,7 @@ def mixed_effects(tmp_path_factory):
     source.write_text("""
 org MixedBudget version "1.0.0"
 msg Ask(id: Id)
+msg DoubleCheck(id: Id)
 msg Send(id: Id)
 msg Forwarded(id: Id)
 msg ViaWorker(id: Id)
@@ -262,6 +263,8 @@ irreversible tool Job { run(index: Int) -> Str cost_usd: 0.60 }
 readonly tool Lookup { read(index: Int) -> Str cost_usd: 0.60 }
 actor Desk[id: Id] {
   state { started = false }
+  on d: DoubleCheck from Client { assign First() -> {Ops} on_hash id }
+  on f: First from Ops { require f.approved assign Approve() -> {Ops} on_hash id }
   on a: Ask from Client {
     started = true
     call Job.run(1)
@@ -528,6 +531,56 @@ def test_retired_approval_handler_cannot_release_or_resume_same_parked_thread(tm
         assert not batch.get("attempts")
         engine.resume_role_task("run", {"response": {"approved": True}, "principal": "new"})
         assert engine.actor_store.load_one("Desk", "A").pending_batches == []
+
+
+@pytest.mark.parametrize("mode", ["fresh", "recovery"])
+def test_late_handler_cannot_release_follow_up_batch_on_same_thread(tmp_path, mixed_effects, mode):
+    entered, finish = Event(), Event()
+
+    def late_handler(request):
+        entered.set()
+        assert finish.wait(15)
+        raise OSError("late handler failure")
+
+    with engine_for(tmp_path, mixed_effects, lambda *args: "ok") as engine, ThreadPoolExecutor(max_workers=1) as pool:
+        leases, store = engine._leases, engine.actor_store
+        if mode == "recovery":
+            submit(engine, "DoubleCheck")
+            parked, = engine.pending_role_task_requests("run")
+            leases.release("Desk", "A", parked["batch_id"])
+        engine.role_task_handler = late_handler
+        delivery = (pool.submit(submit, engine, "DoubleCheck") if mode == "fresh"
+                    else pool.submit(engine.recover_pending_outboxes))
+        try:
+            assert entered.wait(10)
+            first, = engine.pending_role_task_requests("run")
+            assert first["task"] == "First"
+            first_ids = ("Desk", "A", first["batch_id"])
+            original = leases._lookup(*first_ids)
+            leases.release(*first_ids)
+
+            # A successor recovers the first gate and approves it while the old handler is blocked.
+            engine.role_task_handler = None
+            assert engine.recover_pending_outboxes() == 0
+            engine.resume_role_task("run", {"response": {"approved": True}, "principal": "reviewer"})
+            second, = engine.pending_role_task_requests("run")
+            assert second["task"] == "Approve" and second["batch_id"] != first["batch_id"]
+            batch, = store.load_one("Desk", "A").pending_batches
+            assert batch["batch_id"] == second["batch_id"] and leases._lookup(*first_ids) is None
+            second_ids = ("Desk", "A", second["batch_id"])
+            successor = leases._lookup(*second_ids)
+            assert successor.thread_id == original.thread_id
+        finally:
+            finish.set()
+
+        with pytest.raises(OSError, match="late handler failure"):
+            delivery.result(timeout=10)
+        assert leases._lookup(*second_ids) is successor
+        assert not store.try_claim_batch(*second_ids, "competitor", 60)
+        engine.resume_role_task("run", {"response": {"approved": True}, "principal": "lead"})
+        assert engine.pending_role_task_requests("run") == []
+        assert store.load_one("Desk", "A").pending_batches == []
+        assert store.load_one("Desk", "A").state.fields["started"]
 
 
 def test_restart_replays_transient_approval_before_failed_tool(tmp_path, mixed_effects):

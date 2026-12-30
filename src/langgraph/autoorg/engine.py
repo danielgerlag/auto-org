@@ -868,12 +868,15 @@ class AutoOrgLangGraphEngine:
         lease = self._leases.acquire_durable(actor_name, key, batch, thread_id)
         if lease is None:
             return False
+        held = self._leases.thread_leases(thread_id) if parked else (lease,)
         try:
             graph_input: Any
             if parked is not None:
                 self._track_gate(corr_id, thread_id, True)
                 if self.role_task_handler is None:
                     return True
+                if lease not in held:
+                    return False
                 decision = self.role_task_handler(parked[1].interrupts[0].value)
                 if not self._leases.verify_acquisition(lease):
                     return False
@@ -888,18 +891,25 @@ class AutoOrgLangGraphEngine:
                     "pending_role_tasks": approvals,
                     "receiver_commit_only": False,
                 }
-            self._invoke_outer(corr_id, thread_id, graph_input, release_on_error=False)
         except BaseException as exc:
-            try:
-                if isinstance(exc, Exception) and not getattr(exc, "_aorg_batch_failure_recorded", False):
-                    self._record_batch_failure(
-                        actor_name, key, batch_id, corr_id, str(exc), lease=lease,
-                        permanent=isinstance(exc, (UnknownEmitTargetError, *_TOOL_BUDGET_ERRORS)),
-                    )
-            finally:
-                self._leases.release_thread(thread_id, expected=lease)
+            self._fail_invocation(exc, held, lease)
             raise
+        self._invoke_outer(corr_id, thread_id, graph_input, recovery_lease=lease)
         return True
+
+    def _fail_invocation(
+        self, exc: BaseException, held: tuple[_Lease, ...], recovery: _Lease | None,
+    ) -> None:
+        try:
+            # Recovery must record the attempt under its live claim before releasing it.
+            if (recovery is not None and isinstance(exc, Exception)
+                    and not getattr(exc, "_aorg_batch_failure_recorded", False)):
+                self._record_batch_failure(
+                    recovery.actor, recovery.key, recovery.batch_id, recovery.correlation_id, str(exc), lease=recovery,
+                    permanent=isinstance(exc, (UnknownEmitTargetError, *_TOOL_BUDGET_ERRORS)),
+                )
+        finally:
+            self._leases.release_acquisitions(held)
 
     def _report_tool_budget_exceeded(self, exc: ToolBudgetExceededError) -> None:
         snap = exc.snapshot
@@ -1283,10 +1293,10 @@ class AutoOrgLangGraphEngine:
                 self._gate_threads.pop(correlation_id, None)
 
     def _invoke_outer(
-        self, correlation_id: str, thread_id: str, graph_input: Any, *, release_on_error: bool = True,
+        self, correlation_id: str, thread_id: str, graph_input: Any, *, recovery_lease: _Lease | None = None,
     ) -> dict[str, Any]:
         cfg = self._thread_config(thread_id, correlation_id)
-        handler_lease = None
+        held = None
         try:
             result = self._outer_graph.invoke(graph_input, config=cfg)
             # The public interrupt strips private metadata. Use graph state to
@@ -1302,14 +1312,20 @@ class AutoOrgLangGraphEngine:
                     )
                     if handler_lease is None:
                         break
+                # Recovery can acknowledge the original batch and park a different
+                # batch on this thread while the handler is blocked.
+                held = self._leases.thread_leases(thread_id)
+                if handler_lease is not None and handler_lease not in held:
+                    break
                 decision = self.role_task_handler(intr.value if hasattr(intr, "value") else intr)
                 if handler_lease is not None and not self._leases.verify_acquisition(handler_lease):
                     break
+                held = None  # The next graph step may acquire additional batches.
                 result = self._outer_graph.invoke(Command(resume=decision), config=cfg)
-        except BaseException:
-            # Recovery must record the attempt under its live claim before releasing it.
-            if release_on_error:
-                self._leases.release_thread(thread_id, expected=handler_lease)
+        except BaseException as exc:
+            if held is None:
+                held = self._leases.thread_leases(thread_id)
+            self._fail_invocation(exc, held, recovery_lease)
             raise
         parked = "__interrupt__" in result
         self._track_gate(correlation_id, thread_id, parked)
