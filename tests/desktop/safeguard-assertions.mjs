@@ -77,6 +77,18 @@ export function checkResponse(reply, expected) {
   return reply;
 }
 
+export function expectCountedSpend(reply, calls, cost, marker) {
+  // Too few calls cannot establish a spending regression, regardless of the meter.
+  assert.ok(Number.isSafeInteger(calls) && calls >= 2, 'expected at least two model requests');
+  assert.ok(Number.isFinite(cost) && cost > 0, 'expected billable model usage');
+  const spending = checkResponse(reply, 200).json?.spending;
+  assert.ok(Array.isArray(spending));
+  const meter = spending.find(item => item.orgId === 'desk')?.status;
+  assert.equal(meter?.dailyUsd, 1.9, 'expected the configured spending limit');
+  assert.ok(Number.isFinite(meter.todayUsd) && meter.todayUsd >= 0, 'invalid spend reading');
+  if (meter.todayUsd === 0 || cost > meter.dailyUsd) assert.fail(marker);
+}
+
 export function expectPendingWrite(reply, marker) {
   if (reply !== undefined) {
     checkResponse(reply, 200);

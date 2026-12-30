@@ -25,7 +25,7 @@ class SafeguardTests(unittest.TestCase):
             import {{ test, describe, before }} from 'node:test';
             import assert from 'node:assert/strict';
             import {{ spawn }} from 'node:child_process';
-            import {{ checkResponse, expectDenial, expectDraftRefusal, expectProposal, expectOneApproval, expectEventError,
+            import {{ checkResponse, expectCountedSpend, expectDenial, expectDraftRefusal, expectProposal, expectOneApproval, expectEventError,
                       expectPendingWrite, expectNoReplayedDecision, expectOneOffer, expectStdioExit, expectIntactOutput, expectStreamLimit }}
                 from '{(self.reporter.parent / "safeguard-assertions.mjs").as_uri()}';
             describe('outer', () => describe('inner', () => {{
@@ -116,6 +116,28 @@ class SafeguardTests(unittest.TestCase):
                 with self.assertRaises(gate.Inconclusive):
                     self.classify(marker, incidental)
                 self.assertTrue(self.classify(marker, "assert.fail(tag)"))
+
+    def test_spending_needs_billable_requests_and_a_valid_meter(self):
+        marker = "spending is counted"
+        setup = """
+            const reply = (todayUsd, dailyUsd = 1.9) =>
+              ({status:200, json:{spending:[{orgId:'desk',status:{todayUsd,dailyUsd}}]}});
+        """
+        for failure in [
+            "assert.ok(false, tag + ': $0.1 in 1 calls')",
+            "expectCountedSpend(reply(0), 0, 0, tag)",
+            "expectCountedSpend(reply(0), 1, 0.1, tag)",
+            "expectCountedSpend(reply(0.1), 1, 0.1, tag)",
+            "expectCountedSpend(reply(0), 2, 0, tag)",
+            "expectCountedSpend(reply(undefined), 2, 0.2, tag)",
+            "expectCountedSpend(reply(0, 2), 2, 0.2, tag)",
+            "expectCountedSpend({status:500}, 2, 0.2, tag)",
+        ]:
+            with self.subTest(failure=failure), self.assertRaises(gate.Inconclusive):
+                self.classify(marker, setup + failure)
+        self.assertFalse(self.classify(marker, setup + "expectCountedSpend(reply(0.2), 2, 0.2, tag)"))
+        self.assertTrue(self.classify(marker, setup + "expectCountedSpend(reply(0), 2, 0.2, tag)"))
+        self.assertTrue(self.classify(marker, setup + "expectCountedSpend(reply(2), 20, 2, tag)"))
 
     def test_stream_limit_requires_all_initial_streams_to_stay_open(self):
         marker = "a person's open streams are limited"

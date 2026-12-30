@@ -1,6 +1,6 @@
 // Phase 2 acceptance: the owner connects a model and outside tools; keys never leave the secret store and spending stays limited.
 import assert from 'node:assert/strict';
-import { expectDenial } from './safeguard-assertions.mjs';
+import { expectCountedSpend, expectDenial } from './safeguard-assertions.mjs';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
@@ -250,19 +250,22 @@ describe('phase 2: connections', () => {
     await says('The limit was changed.');
 
     // Each call costs $0.10 but could cost over $1.60, so only one fits beside what is spent.
-    await Promise.all(Array.from({ length: 12 }, (_, i) => work('desk', 'Ask', { ticket: `T${i}`, text: 'Hello?' }).catch(() => {})));
+    await Promise.all(Array.from({ length: 12 }, (_, i) => work('desk', 'Ask', { ticket: `T${i}`, text: 'Hello?' })));
     await until('the limit', async () => {
       const desk = await show('desk');
-      if (models.calls.length > 0 && models.running === 0) {
-        const spending = (await on.http('GET', '/desktop/connections')).json.spending[0].status;
-        assert.ok(spending.todayUsd > 0, "spending is counted");
-      }
+      const made = models.calls.length;
+      if (made < 2 || models.running !== 0) return false;
+      const reply = await on.http('GET', '/desktop/connections');
+      if (models.calls.length !== made) return false;
+      expectCountedSpend(reply, made, models.cost(), "spending is counted");
       return /daily limit is reached/.test(desk);
     }, 30_000);
     // The summary shows only the latest events, so the reason is looked up in all of them.
     await until('the reason', async () => /The daily AI spending limit of \$1\.90 is reached/.test((await on.http('GET', '/v1/orgs/desk/flights')).text));
+    const finalReading = await on.http('GET', '/desktop/connections');
     const made = models.calls.length;
-    assert.ok(made >= 2 && models.cost() <= 1.9, `spending is counted: $${models.cost()} in ${made} calls`);
+    assert.equal(models.running, 0, 'expected the model requests to have finished');
+    expectCountedSpend(finalReading, made, models.cost(), "spending is counted");
     assert.equal(models.mostRunning, 1, 'a call waits for the reservation of the one before it');
     for (const call of models.calls) assert.ok(call.limit > 0 && call.limit <= 16384);
     const text = await show('desk');
