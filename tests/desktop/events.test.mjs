@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
+import { assertNotes, recordNotes } from './event-notes.mjs';
 import { eventService, protectedTool, resultOf } from './fakes.mjs';
 import { closeBrowser, connect, filesWith, fixture, machine, owner, root, sink, sleep, until } from './harness.mjs';
 
@@ -68,6 +69,78 @@ async function openConnections() {
   await user.page.getByRole('heading', { name: 'Listening to' }).waitFor();
 }
 
+// A listener receipt proves admission. Only removal of a committed batch proves tool acknowledgement.
+function deskRecords() {
+  const actors = join(on.home, 'actors');
+  const read = path => JSON.parse(readFileSync(join(actors, path), 'utf8'));
+  const files = readdirSync(actors, { recursive: true });
+  const desks = files.filter(f => f.endsWith('.actor.json')).map(read).filter(a => a.actor_name.endsWith('::Desk'));
+  const inbox = files.filter(f => f.startsWith(join('_inbox', 'entries')) && f.endsWith('.json')).map(read);
+  return {
+    inputs: inbox.map(e => [e.envelope.payload.item_id, e.envelope.envelopeId]).sort(),
+    commits: desks.flatMap(a => a.state.processed_ids.map(id => [a.key, id])).sort(),
+    pending: desks.flatMap(a => a.pending_batches),
+  };
+}
+
+async function drained(ids) {
+  return until('each Desk to commit and acknowledge its batch', () => {
+    try {
+      const records = deskRecords();
+      const committed = new Set(records.commits.map(([item]) => item));
+      if (!records.pending.length && ids.every(id => committed.has(id))) return records;
+    } catch (error) {
+      // The host replaces records atomically. A file may briefly be unavailable, especially on Windows.
+      if (!['ENOENT', 'EBUSY', 'EPERM', 'EACCES'].includes(error.code)) throw error;
+    }
+  });
+}
+
+async function replayListener({ hold }) {
+  const ids = ['a', 'b', 'c'], notes = recordNotes(log);
+  await listen({ max_per_hour: 1000 });
+  await on.kill();
+  const file = join(on.home, 'owner', 'events', `${org}.new_item.json`);
+  const before = readFileSync(file);
+  assert.equal(JSON.parse(before.toString('utf8')).delivered, 0);
+  await on.start();
+  log.hold = hold;
+  service.add(...ids);
+  await until('each tool request to reach the destination', () => new Set(noted()).size === ids.length);
+  await until('the listener to save the original receipts', async () => (await events())[0].delivered === ids.length);
+  if (!hold) await drained(ids);
+  await on.kill();
+  log.release();
+  const original = deskRecords(), count = notes.attempts.length;
+  assert.deepEqual(original.inputs.map(([item]) => item), ids);
+  assert.deepEqual(original.commits, original.inputs, 'one committed input per item');
+  assertNotes(ids, notes);
+  if (hold) {
+    const envelopes = new Map(original.inputs);
+    const writes = notes.applied.map(a => [envelopes.get(a.args.item_id), a.idempotencyKey]).sort();
+    const pending = original.pending.map(b => [b.input_envelope_id, b.effects[0].idempotency_key]).sort();
+    assert.deepEqual(pending, writes, 'each unanswered write must still be pending at the crash');
+  } else {
+    assert.deepEqual(original.pending, []);
+    assert.equal(count, ids.length);
+  }
+
+  // Only the listener goes back in time. The inbox, actor records and destination keep their history.
+  writeFileSync(file, before);
+  await on.start();
+  await until('the restored listener to replay every item', async () => (await events())[0].delivered === ids.length);
+  const recovered = await drained(ids);
+  assert.deepEqual(recovered.inputs, original.inputs, 'listener replay must reuse the original inbox identities');
+  assert.deepEqual(recovered.commits, original.commits, 'listener replay must not commit new inputs');
+  assertNotes(ids, notes);
+  if (hold) {
+    const retries = notes.attempts.slice(count).map(a => a.args.item_id);
+    assert.deepEqual([...new Set(retries)].sort(), ids, 'recovery retried every unanswered tool request');
+  } else {
+    assert.equal(notes.attempts.length, count, 'an acknowledged batch must not run again');
+  }
+}
+
 describe('events in', () => {
   test('E1-01 and E1-03 what is new reaches the organization once, with every AI app closed', async () => {
     service.add('old-1', 'old-2');
@@ -117,36 +190,21 @@ describe('events in', () => {
   });
 
   test('E1-04 a crash while messages are sent loses none and repeats none', async () => {
+    const notes = recordNotes(log);
     await listen({ max_per_hour: 1000 });
     const ids = Array.from({ length: 60 }, (_, i) => `item-${i}`);
     service.add(...ids);
     await until('the first messages', () => noted().length > 0);
     await on.restart();
     await until('all of them', () => new Set(noted()).size === ids.length, 60_000);
-    await settled();
-    const keys = new Set(log.requests.map(r => JSON.parse(r.body).idempotencyKey));
-    assert.equal(keys.size, ids.length, 'a call repeated after the crash carries the same key');
+    const records = await drained(ids);
+    assert.deepEqual(records.inputs.map(([item]) => item), [...ids].sort());
+    assert.deepEqual(records.commits, records.inputs);
+    assertNotes(ids, notes);
   });
 
-  test('E1-04 a crash after messages are stored, and before that is written down, repeats none', async () => {
-    await listen({ max_per_hour: 1000 });
-    await settled();
-    const folder = join(on.home, 'owner', 'events'), file = join(folder, readdirSync(folder)[0]);
-    await on.kill();
-    const before = readFileSync(file);
-    await on.start();
-    service.add('a', 'b', 'c');
-    await until('all of them', () => noted().length === 3);
-    await until('it to be written down', async () => (await events())[0].delivered === 3);
-    await on.kill();
-    writeFileSync(file, before);
-    await on.start();
-    await settled();
-    await sleep(1_000);
-    assert.equal((await events())[0].delivered, 3, 'it sent them again');
-    assert.equal(new Set(log.requests.map(r => JSON.parse(r.body).idempotencyKey)).size, 3, 'and the inbox knew them');
-    assert.deepEqual(noted().sort(), ['a', 'b', 'c']);
-  });
+  test('E1-04 a crash after durable tool acknowledgement does not repeat a committed input', () => replayListener({ hold: false }));
+  test('E1-04 a crash with unanswered tool requests retries the same operations', () => replayListener({ hold: true }));
 
   test('E1-06 an item that doesn’t fit is skipped with a reason, and the others arrive', async () => {
     await listen();
