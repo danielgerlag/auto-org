@@ -85,33 +85,41 @@ public sealed class DeliveryInvariantTests
     /// <summary>An in-memory store that makes the engine reload state for every turn, as a shared database does.</summary>
     private sealed class SharedStore : IActorStateStore
     {
-        private readonly InMemoryActorStateStore _inner = new();
+        private readonly IActorStateStore _inner = new InMemoryActorStateStore();
         private int _openTurns;
         public int OpenTurns => Volatile.Read(ref _openTurns);
         public bool IsDistributed => true;
+        public string Capabilities => _inner.Capabilities;
 
-        private sealed class Turn(SharedStore owner, IActorTurn inner) : IActorTurn
+        private sealed class OpenTurn(SharedStore store, IAsyncDisposable handle) : IAsyncDisposable
         {
-            public Task CommitAsync(ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default) => inner.CommitAsync(state, batch, ct);
             public ValueTask DisposeAsync()
             {
-                Interlocked.Decrement(ref owner._openTurns);
-                return inner.DisposeAsync();
+                Interlocked.Decrement(ref store._openTurns);
+                return handle.DisposeAsync();
             }
         }
 
-        public async Task<IActorTurn> OpenTurnAsync(string actorName, string key, CancellationToken ct = default)
+        public async Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
         {
-            var turn = await ((IActorStateStore)_inner).OpenTurnAsync(actorName, key, ct);
+            var handle = await _inner.AcquireDistributedLockAsync(actorName, key, ct);
             Interlocked.Increment(ref _openTurns);
-            return new Turn(this, turn);
+            return new OpenTurn(this, handle);
         }
         public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default) => _inner.LoadAllAsync(actors, ct);
         public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default) => _inner.LoadOneAsync(actorName, key, actor, ct);
         public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default) => _inner.CommitAsync(actorName, key, state, batch, ct);
         public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default) => _inner.AcknowledgeAsync(actorName, key, batchId, ct);
+        public Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default) => _inner.TryAcknowledgeBatchAsync(actorName, key, batchId, owner, ct);
+        public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default) => _inner.RecordBatchFailureAsync(actorName, key, batchId, error, maxAttempts, permanent, ct);
+        public Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default) => _inner.RecordClaimedBatchFailureAsync(actorName, key, batchId, owner, error, maxAttempts, permanent, ct);
+        public Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default) => _inner.RequeueDeadBatchAsync(actorName, key, batchId, ct);
+        public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default) => _inner.DiscardDeadBatchAsync(actorName, key, batchId, ct);
+        public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default) => _inner.TryClaimBatchAsync(actorName, key, batchId, owner, lease, ct);
+        public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default) => _inner.ReleaseBatchClaimAsync(actorName, key, batchId, owner, ct);
+        public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default) => _inner.TryCheckpointBatchAsync(actorName, key, batchId, owner, deliveredThrough, ct);
+        public Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default) => _inner.GetPendingOutboxStatsAsync(actorPrefix, ct);
     }
-
     private static OrgFabricEngine Engine(
         DeliveryBindingEntry? delivery = null, Func<CancellationToken, Task<object?>>? lookup = null,
         Func<CancellationToken, Task<object?>>? charge = null, IActorStateStore? store = null)
@@ -233,5 +241,24 @@ public sealed class DeliveryInvariantTests
         Assert.Equal(
             [("Start", 3, "inbox-root", true, true), ("First", 4, "inbox-root", true, false), ("Reply", 4, "inbox-root", true, false), ("Second", 4, "inbox-root", true, false)],
             hops);
+    }
+
+    [Fact]
+    public async Task ScheduledEnvelopeKeepsItsHopCountOnAnotherFlow()
+    {
+        var scheduled = new Queue<Func<CancellationToken, Task>>();
+        var hops = new List<(string MsgType, int HopCount)>();
+        await using var engine = Engine();
+        engine.OnEnvelopeScheduled = (_, dispatch) => scheduled.Enqueue(dispatch);
+        engine.ClusterActorForwarder = (hop, _) =>
+        {
+            hops.Add((hop.Envelope.MsgType, hop.HopCount));
+            return Task.FromResult<ActorForwardResult?>(null);
+        };
+
+        await engine.SubmitExternalAsync("corr", "Client", "Source", "Start", new() { ["id"] = "k" }, "start");
+        while (scheduled.TryDequeue(out var dispatch)) await dispatch(default);
+
+        Assert.Equal([("Start", 0), ("First", 1), ("Second", 1), ("Reply", 1)], hops);
     }
 }

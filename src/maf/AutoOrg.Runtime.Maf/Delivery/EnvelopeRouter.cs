@@ -45,15 +45,18 @@ internal sealed class EnvelopeRouter(
 
     /// <summary>Routes an envelope produced inside the organization, or hands it to <see cref="OnScheduled"/> to be routed later.</summary>
     public Task SendAsync(OrgEnvelope env, DeliveryContext context, CancellationToken ct)
-        => TrySchedule(env) ? Task.CompletedTask : RouteAsync(env, context, ct);
+        => TrySchedule(env, context.HopCount) ? Task.CompletedTask : RouteAsync(env, context, ct);
 
-    /// <summary>Hands <paramref name="env"/> to the scheduler hook, if one is set. External outputs are never scheduled.</summary>
-    public bool TrySchedule(OrgEnvelope env)
+    /// <summary>
+    /// Hands <paramref name="env"/> to the scheduler hook, if one is set. External outputs are never scheduled. The hook can
+    /// dispatch it from any async flow, so the hop count is passed along rather than read from that flow.
+    /// </summary>
+    public bool TrySchedule(OrgEnvelope env, int hopCount)
     {
         if (env.Target == "External" || OnScheduled is not { } schedule) return false;
         schedule(env, ct =>
         {
-            var context = enclosing.Begin();
+            var context = enclosing.Begin() with { HopCount = hopCount };
             return batches.RunCascadeAsync(context, () => RouteAsync(env, context, ct), ct);
         });
         return true;
@@ -182,7 +185,7 @@ internal sealed class AgentTurnDelivery(
     public void Emit(OrgEnvelope envelope)
     {
         envelope = envelope with { RootEnvelopeId = context.InboxRoot ?? inboundEnvelopeId };
-        if (!router.TrySchedule(envelope)) _held.Add(envelope);
+        if (!router.TrySchedule(envelope, context.HopCount)) _held.Add(envelope);
     }
 
     public async Task ReleaseTargetAndDeliverEmitsAsync(CancellationToken ct)
