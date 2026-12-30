@@ -249,16 +249,16 @@ public sealed class InvariantDiscoveryTests
     {
         var spec = AorgParser.Parse($$"""
             org Reading
-              msg Sample(id: Id, valid: Bool)
+              msg Sample(id: Id, valid: Bool, level: Int)
               actor Meter[id: Id] {
                 state { ready: Bool = false last: Int = 0 }
                 on s: Sample from Station {
-                  if s.valid { ready = true last = 2 }
+                  if s.valid { require s.level > 0 ready = true last = s.level }
                   else { ready = {{ready}} last = "missing" }
                 }
               }
               verify V {
-                bounds { Id: {"K"} valid: {true, false} max_world_inputs_per_key: 1 }
+                bounds { Id: {"K"} valid: {true, false} level: {2} auto_domains: false max_world_inputs_per_key: 1 }
                 input Station: Sample -> Meter
               }
             """);
@@ -348,5 +348,294 @@ public sealed class InvariantDiscoveryTests
             "examples", "SimpleSupportDesk", "desk.aorg");
         var report = InvariantDiscovery.Discover(AorgParser.ParseFile(path), maxStates: 1);
         Assert.Empty(report.EffectGaps);
+    }
+
+    [Fact]
+    public void DropsStrictlySubsumedNumericBounds_RespectingGuardsAndEvidence()
+    {
+        static (NamedAssertion Assertion, DiscoveredInvariant Finding) Item(
+            string name, string actor, string exprText, DiscoveryEvidence evidence)
+        {
+            var expr = AorgParser.ParseExpression(exprText);
+            var assertion = new NamedAssertion(name, "x", actor, expr);
+            var decl = $"invariant {name}: forall x in {actor}: {exprText}";
+            var status = evidence switch
+            {
+                DiscoveryEvidence.Proved => InductionStatus.Proved,
+                DiscoveryEvidence.Conditional => InductionStatus.Undischarged,
+                _ => InductionStatus.Unavailable
+            };
+            return (assertion, new DiscoveredInvariant(actor, decl, evidence, 1, status, "", null));
+        }
+
+        var intFields = new HashSet<(string Actor, string Field)> { ("A", "total"), ("A", "n"), ("B", "n") };
+
+        // 1. Equality on declared Int fields with exact integer constants subsumes weaker upper and lower bounds.
+        var eqKept = InvariantDiscovery.DropSubsumedNumericBounds([
+            Item("Eq", "A", "!x.paid implies x.total == 0", DiscoveryEvidence.Proved),
+            Item("Le0", "A", "!x.paid implies x.total <= 0", DiscoveryEvidence.Proved),
+            Item("Ge0", "A", "!x.paid implies x.total >= 0", DiscoveryEvidence.Proved),
+            Item("Le100", "A", "!x.paid implies x.total <= 100", DiscoveryEvidence.Proved),
+            Item("Lt100", "A", "!x.paid implies x.total < 100", DiscoveryEvidence.Proved),
+            Item("GeNeg", "A", "!x.paid implies x.total >= -5", DiscoveryEvidence.Bounded),
+            Item("GtNeg", "A", "!x.paid implies x.total > -5", DiscoveryEvidence.Suggested),
+        ], intFields);
+        Assert.Equal(["Eq"], eqKept.Select(f => f.Declaration.Split(':')[0].Split(' ')[1]).ToArray());
+
+        // 2. Strict vs non-strict upper and lower bounds (exact IEEE-754 order; applies to Float and Int alike).
+        var rangeKept = InvariantDiscovery.DropSubsumedNumericBounds([
+            Item("Lt10", "A", "x.n < 10", DiscoveryEvidence.Bounded),
+            Item("Le10", "A", "x.n <= 10", DiscoveryEvidence.Bounded),
+            Item("Lt50", "A", "x.n < 50", DiscoveryEvidence.Bounded),
+            Item("Le50", "A", "x.n <= 50", DiscoveryEvidence.Bounded),
+            Item("Gt2", "A", "x.n > 2", DiscoveryEvidence.Bounded),
+            Item("Ge2", "A", "x.n >= 2", DiscoveryEvidence.Bounded),
+            Item("Gt0", "A", "x.n > 0", DiscoveryEvidence.Bounded),
+            Item("Ge0", "A", "x.n >= 0", DiscoveryEvidence.Bounded),
+        ]);
+        Assert.Equal(["Lt10", "Gt2"], rangeKept.Select(f => f.Declaration.Split(':')[0].Split(' ')[1]).ToArray());
+
+        // 3. `<= c` subsumes `< c2` and `<= c2` for c2 > c, but NOT `< c` (and symmetrically for `>=`).
+        var boundaryKept = InvariantDiscovery.DropSubsumedNumericBounds([
+            Item("Le10", "A", "x.n <= 10", DiscoveryEvidence.Proved),
+            Item("Lt20", "A", "x.n < 20", DiscoveryEvidence.Proved),
+            Item("Le20", "A", "x.n <= 20", DiscoveryEvidence.Proved),
+            Item("Ge5", "A", "x.n >= 5", DiscoveryEvidence.Proved),
+            Item("Gt0", "A", "x.n > 0", DiscoveryEvidence.Proved),
+            Item("Ge0", "A", "x.n >= 0", DiscoveryEvidence.Proved),
+        ]);
+        Assert.Equal(["Le10", "Ge5"], boundaryKept.Select(f => f.Declaration.Split(':')[0].Split(' ')[1]).ToArray());
+
+        // 4. Never subsume across different guards, different actors, or weaker evidence.
+        var preserved = InvariantDiscovery.DropSubsumedNumericBounds([
+            Item("StrongBounded", "A", "x.n == 0", DiscoveryEvidence.Bounded),
+            Item("WeakProved", "A", "x.n <= 10", DiscoveryEvidence.Proved),
+            Item("GuardA", "A", "x.a implies x.n == 0", DiscoveryEvidence.Proved),
+            Item("GuardB", "A", "x.b implies x.n <= 0", DiscoveryEvidence.Proved),
+            Item("OtherActor", "B", "x.a implies x.n <= 0", DiscoveryEvidence.Proved),
+            Item("ConditionalWeaker", "A", "x.c implies x.n <= 50", DiscoveryEvidence.Conditional),
+            Item("SuggestedStronger", "A", "x.c implies x.n < 10", DiscoveryEvidence.Suggested),
+        ], intFields);
+        Assert.Equal(7, preserved.Count);
+
+        // 5. Float / non-Int fields: `==` uses a 1e-9 tolerance, so `x.f == 0` must NOT subsume any inequality
+        // (e.g., 5e-10 satisfies `== 0` but not `<= 0`), while exact inequalities still subsume weaker inequalities.
+        var floatKept = InvariantDiscovery.DropSubsumedNumericBounds([
+            Item("Eq0", "A", "x.f == 0", DiscoveryEvidence.Proved),
+            Item("Le0", "A", "x.f <= 0", DiscoveryEvidence.Proved),
+            Item("Ge0", "A", "x.f >= 0", DiscoveryEvidence.Proved),
+            Item("LeHalfNano", "A", "x.f <= 0.0000000005", DiscoveryEvidence.Proved),
+            Item("LtOneNano", "A", "x.f < 0.000000001", DiscoveryEvidence.Proved),
+            Item("GeNegHalfNano", "A", "x.f >= -0.0000000005", DiscoveryEvidence.Proved),
+            Item("GtNegOneNano", "A", "x.f > -0.000000001", DiscoveryEvidence.Proved),
+        ], intFields);
+        // `Le0` subsumes `LeHalfNano` and `LtOneNano`, and `Ge0` subsumes `GeNegHalfNano` and `GtNegOneNano`,
+        // but `Eq0` does not subsume `Le0` or `Ge0`.
+        Assert.Equal(["Eq0", "Le0", "Ge0"], floatKept.Select(f => f.Declaration.Split(':')[0].Split(' ')[1]).ToArray());
+
+        // Without `Le0`/`Ge0`, nearby strict and non-strict fractional thresholds are also retained alongside `Eq0`.
+        var nearThresholdKept = InvariantDiscovery.DropSubsumedNumericBounds([
+            Item("Eq0", "A", "x.f == 0", DiscoveryEvidence.Proved),
+            Item("LeHalfNano", "A", "x.f <= 0.0000000005", DiscoveryEvidence.Proved),
+            Item("LtOneNano", "A", "x.f < 0.000000001", DiscoveryEvidence.Proved),
+            Item("GtNegOneNano", "A", "x.f > -0.000000001", DiscoveryEvidence.Proved),
+        ], intFields);
+        Assert.Equal(["Eq0", "LeHalfNano", "GtNegOneNano"], nearThresholdKept.Select(f => f.Declaration.Split(':')[0].Split(' ')[1]).ToArray());
+
+        // Fractional constant equality does not subsume inequalities even on an Int field.
+        var fracOnInt = InvariantDiscovery.DropSubsumedNumericBounds([
+            Item("EqHalf", "A", "x.n == 0.5", DiscoveryEvidence.Proved),
+            Item("Le1", "A", "x.n <= 1", DiscoveryEvidence.Proved),
+        ], intFields);
+        Assert.Equal(["EqHalf", "Le1"], fracOnInt.Select(f => f.Declaration.Split(':')[0].Split(' ')[1]).ToArray());
+    }
+
+    [Fact]
+    public void FloatFieldDiscovery_RetainsExactInequalitiesAlongsideEquality()
+    {
+        var previous = Environment.GetEnvironmentVariable(SmtSolverLocator.EnvVar);
+        try
+        {
+            Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, "none");
+            const string src = """
+                org FloatGauge version "1.0.0"
+                  msg Settle(id: Id, ok: Bool)
+                  actor Gauge[id: Id] {
+                    state { err: Float = 1.0 settled: Bool = false }
+                    on s: Settle from World {
+                      if s.ok { settled = true err = 0.0 }
+                      else { err = -1.0 }
+                    }
+                  }
+                  verify V {
+                    bounds { Id: {"K"} ok: {true, false} max_world_inputs_per_key: 1 }
+                    input World: Settle -> Gauge
+                  }
+                """;
+            var floatReport = InvariantDiscovery.Discover(AorgParser.Parse(src));
+            Assert.Contains(floatReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err == 0"));
+            Assert.Contains(floatReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err <= 0"));
+            Assert.Contains(floatReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err >= 0"));
+            // Weaker upper bound `<= 1` / `< 1` is still subsumed by exact inequality `<= 0`.
+            Assert.DoesNotContain(floatReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err <= 1"));
+            Assert.DoesNotContain(floatReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err < 1"));
+
+            // Equivalent Int field still subsumes `<= 0` and `>= 0` under `== 0`.
+            var intReport = InvariantDiscovery.Discover(AorgParser.Parse(
+                src.Replace("err: Float = 1.0", "err: Int = 1")
+                    .Replace("err = 0.0", "err = 0")
+                    .Replace("err = -1.0", "err = -1")));
+            Assert.Contains(intReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err == 0"));
+            Assert.DoesNotContain(intReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err <= 0"));
+            Assert.DoesNotContain(intReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err >= 0"));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, previous);
+        }
+    }
+
+    [Fact]
+    public void DeclaredIntFieldWithFractionalWriteOrDefault_RetainsInequalitiesAlongsideEquality()
+    {
+        var previous = Environment.GetEnvironmentVariable(SmtSolverLocator.EnvVar);
+        try
+        {
+            Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, "none");
+
+            // 1. Declared Int field with an unexplored handler writing 5e-10 (0.0000000005):
+            // BFS only explores 0 under `settled`, yet `<= 0` and `>= 0` must NOT be dropped in favor of `== 0`.
+            const string literalFracWrite = """
+                org FractionalIntWrite version "1.0.0"
+                  msg Settle(id: Id, ok: Bool)
+                  msg Drift(id: Id)
+                  actor Gauge[id: Id] {
+                    state { n: Int = 1 settled: Bool = false }
+                    on s: Settle from World {
+                      if s.ok { settled = true n = 0 }
+                      else { n = -1 }
+                    }
+                    on d: Drift from World {
+                      settled = true
+                      n = 0.0000000005
+                    }
+                  }
+                  verify V {
+                    bounds { Id: {"K"} ok: {true, false} max_world_inputs_per_key: 1 }
+                    input World: Settle -> Gauge
+                  }
+                """;
+            var litReport = InvariantDiscovery.Discover(AorgParser.Parse(literalFracWrite));
+            Assert.Contains(litReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.n == 0"));
+            Assert.Contains(litReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.n <= 0"));
+            Assert.Contains(litReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.n >= 0"));
+
+            // 2. Declared Int field written from a Float message field also retains `<= 0` and `>= 0`.
+            const string floatMsgWrite = """
+                org FloatPayloadToInt version "1.0.0"
+                  msg Settle(id: Id, ok: Bool)
+                  msg Drift(id: Id, frac: Float)
+                  actor Gauge[id: Id] {
+                    state { n: Int = 1 settled: Bool = false }
+                    on s: Settle from World {
+                      if s.ok { settled = true n = 0 }
+                      else { n = -1 }
+                    }
+                    on d: Drift from World {
+                      settled = true
+                      n = d.frac
+                    }
+                  }
+                  verify V {
+                    bounds { Id: {"K"} ok: {true, false} max_world_inputs_per_key: 1 }
+                    input World: Settle -> Gauge
+                  }
+                """;
+            var msgReport = InvariantDiscovery.Discover(AorgParser.Parse(floatMsgWrite));
+            Assert.Contains(msgReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.n == 0"));
+            Assert.Contains(msgReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.n <= 0"));
+            Assert.Contains(msgReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.n >= 0"));
+
+            // 3. Direct GuaranteedIntegralFields checks: fractional defaults and transitive fractional writes are excluded.
+            var fracDefaultAndTransitive = AorgParser.Parse("""
+                org EdgeInts version "1.0.0"
+                  msg Tick(id: Id, step: Int)
+                  actor A[id: Id] {
+                    state { badDefault: Int = 0.5 a: Int = 0 b: Int = 0 pure: Int = 0 }
+                    on t: Tick from Env {
+                      a = b
+                      b = 0.0000000005
+                      pure = pure + t.step
+                    }
+                  }
+                """);
+            var guaranteed = InvariantDiscovery.GuaranteedIntegralFields(fracDefaultAndTransitive, fracDefaultAndTransitive.Actors.Single());
+            Assert.Contains("pure", guaranteed);
+            Assert.DoesNotContain("badDefault", guaranteed);
+            Assert.DoesNotContain("a", guaranteed);
+            Assert.DoesNotContain("b", guaranteed);
+
+            // 4. SimpleSupportDesk's `refund_usd` and `pending_usd` qualify as guaranteed-integral.
+            var deskPath = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+                "examples", "SimpleSupportDesk", "desk.aorg");
+            var desk = AorgParser.ParseFile(deskPath);
+            var deskGuaranteed = InvariantDiscovery.GuaranteedIntegralFields(desk, desk.Actors.Single());
+            Assert.Contains("refund_usd", deskGuaranteed);
+            Assert.Contains("pending_usd", deskGuaranteed);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, previous);
+        }
+    }
+
+    [Fact]
+    public async Task DiscoverCli_WhenSolverUnavailable_PrintsNoteOnceWithoutRepeatingPerCandidate()
+    {
+        var previous = Environment.GetEnvironmentVariable(SmtSolverLocator.EnvVar);
+        var deskPath = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+            "examples", "SimpleSupportDesk", "desk.aorg");
+        try
+        {
+            Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, "none");
+            var textOut = new StringWriter();
+            var textErr = new StringWriter();
+            Assert.Equal(0, await AorgCliRunner.RunAsync(["discover", deskPath], textOut, textErr));
+            var text = textOut.ToString();
+
+            Assert.Contains("[DISCOVER] SimpleSupportDesk: unavailable (0 solver queries)", text);
+            var solverNoteCount = text.Split('\n')
+                .Count(line => line.Contains("[NOTE] Unbounded proofs need an SMT solver.", StringComparison.Ordinal));
+            Assert.Equal(1, solverNoteCount);
+            Assert.Contains("[BOUNDED]", text);
+            Assert.DoesNotContain("Unavailable:", text);
+
+            // Redundant numeric bounds under `!self.resolved` and `!self.paid` are subsumed by `== 0`.
+            Assert.Contains("!self.resolved implies self.refund_usd == 0", text);
+            Assert.DoesNotContain("!self.resolved implies self.refund_usd <= 0", text);
+            Assert.DoesNotContain("!self.resolved implies self.refund_usd <= 100", text);
+            Assert.DoesNotContain("!self.resolved implies self.refund_usd < 100", text);
+            Assert.Contains("!self.paid implies self.refund_usd == 0", text);
+            Assert.DoesNotContain("!self.paid implies self.refund_usd <= 0", text);
+            Assert.DoesNotContain("!self.paid implies self.refund_usd <= 100", text);
+            Assert.DoesNotContain("!self.paid implies self.refund_usd < 100", text);
+
+            // JSON output keeps all structured fields intact.
+            var jsonOut = new StringWriter();
+            var jsonErr = new StringWriter();
+            Assert.Equal(0, await AorgCliRunner.RunAsync(["discover", deskPath, "--json"], jsonOut, jsonErr));
+            using var doc = JsonDocument.Parse(jsonOut.ToString());
+            var items = doc.RootElement.GetProperty("Invariants").EnumerateArray().ToList();
+            Assert.NotEmpty(items);
+            Assert.All(items, i =>
+            {
+                Assert.Equal("Unavailable", i.GetProperty("Induction").GetString());
+                Assert.Contains("Unbounded proofs need an SMT solver", i.GetProperty("Detail").GetString());
+            });
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, previous);
+        }
     }
 }

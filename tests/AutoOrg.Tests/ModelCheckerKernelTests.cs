@@ -1090,4 +1090,101 @@ public sealed class ModelCheckerKernelTests
         Assert.Equal("NeverEscalates", rep.ViolatedProperty);
         Assert.EndsWith("[host default timeout]", rep.CounterexampleTrace!.Last().Action, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void UnboundedResponseLassoWithMultipleParkedTurns_PreservesSuspensionOrderAndReplays()
+    {
+        // Only an unbounded `whenever ... eventually` response is declared (no `eventually forall` temporal),
+        // so fair-cycle search must still preserve suspended-turn ordering for lasso closure and replay.
+        const string failingSrc = """
+            org ParkedResponseLoop version "1.0"
+              msg First(id: Id)
+              msg Second(id: Id)
+              msg Seal(id: Id)
+              msg Job(id: Id, repeat: Bool)
+              readonly tool Probe { check(id: Id) -> Bool }
+              reentrant actor A[id: Id] {
+                state { sent: Int = 0 ready: Bool = false done: Bool = false }
+                on f: First from Env { sent = sent + 1 emit Job(id, true) -> A }
+                on s: Second from Env { sent = sent + 1 emit Job(id, false) -> A }
+                on s: Seal from Env {
+                  if sent == 2 { ready = true } else { done = true }
+                }
+                on j: Job from A {
+                  call Probe.check(id)
+                  if ready && j.repeat { emit Job(id, true) -> A } else { done = true }
+                }
+              }
+              verify V {
+                bounds { Id: {"K"} max_mailboxes: 1 max_world_inputs_per_key: 1 }
+                input Env: First -> A
+                input Env: Second -> A
+                input Env: Seal -> A
+                temporal Finishes: forall a in A: whenever a.ready eventually a.done
+              }
+            """;
+
+        var spec = Parse(failingSrc);
+        var verify = spec.Verifications.Single();
+        Assert.Empty(verify.Temporals);
+        Assert.True(verify.ChecksFairCycles);
+
+        var report = OrgModelChecker.Verify(spec, verify);
+        Assert.False(report.Passed);
+        Assert.Equal("Finishes", report.ViolatedProperty);
+        Assert.Equal("TemporalLiveness", report.FailureKind);
+        Assert.NotNull(report.LoopStartIndex);
+        Assert.NotNull(report.CounterexampleTrace);
+
+        // Unroll the lasso for two full iterations and track the ordered suspended-turn queue.
+        // Without preserveSuspensionOrder on ChecksFairCycles, the loop closes after swapping
+        // the two parked turns, causing SuspendedIndex on iteration 2 to hit the wrong turn.
+        var trace = report.CounterexampleTrace!;
+        int loopStart = report.LoopStartIndex!.Value;
+        var unrolled = trace.Take(loopStart)
+            .Concat(trace.Skip(loopStart))
+            .Concat(trace.Skip(loopStart))
+            .ToList();
+        var suspended = new List<TraceMessage>();
+        List<bool>? loopStartOrder = null;
+        int loopResumeCount = 0;
+        for (int i = 0; i < unrolled.Count; i++)
+        {
+            if (i == loopStart)
+                loopStartOrder = suspended.Select(m => (bool)m.Payload["repeat"]!).ToList();
+
+            switch (unrolled[i].Event)
+            {
+                case ActorTurnEvent turn when turn.Outcome == TurnOutcome.Suspended:
+                    suspended.Add(turn.Message);
+                    break;
+                case ActorResumeEvent resume:
+                    Assert.True(resume.SuspendedIndex.HasValue);
+                    int idx = resume.SuspendedIndex!.Value;
+                    Assert.InRange(idx, 0, suspended.Count - 1);
+                    var parked = suspended[idx];
+                    Assert.Equal(resume.Message.MsgType, parked.MsgType);
+                    Assert.Equal(resume.Message.Payload["repeat"], parked.Payload["repeat"]);
+                    suspended.RemoveAt(idx);
+                    if (resume.Outcome == TurnOutcome.Suspended)
+                        suspended.Add(resume.Message);
+                    if (i >= loopStart) loopResumeCount++;
+                    break;
+            }
+
+            if (i == trace.Count - 1)
+                Assert.Equal(loopStartOrder, suspended.Select(m => (bool)m.Payload["repeat"]!).ToList());
+        }
+        Assert.True(loopResumeCount >= 2);
+        Assert.Equal(loopStartOrder, suspended.Select(m => (bool)m.Payload["repeat"]!).ToList());
+
+        // Passing counterpart: once Job no longer re-enqueues itself, both parked turns drain and satisfy the response.
+        var passingSpec = Parse(failingSrc.Replace(
+            "if ready && j.repeat { emit Job(id, true) -> A } else { done = true }",
+            "done = true",
+            StringComparison.Ordinal));
+        var passing = OrgModelChecker.Verify(passingSpec, passingSpec.Verifications.Single(), failOnVacuity: true);
+        Assert.True(passing.Passed);
+        Assert.True(passing.Coverage!.TriggerCounts["Finishes"] > 0);
+    }
 }

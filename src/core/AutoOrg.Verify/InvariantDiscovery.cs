@@ -115,12 +115,18 @@ public static class InvariantDiscovery
             return new DiscoveryRanking(r.Subject, r.Ranking, check.Status, check.Detail, check.FuzzValidated);
         }).ToList();
         var complete = scenarios.Count > 0 && scenarios.All(s => s.Complete);
+        int refuted = 0;
+        var kept = new List<(NamedAssertion Assertion, DiscoveredInvariant Finding)>();
         foreach (var candidate in selected)
         {
             var a = candidate.Assertion;
             var check = unavailable ?? proof.Obligations.Single(o => o.Kind == "invariant" &&
                 o.Covers?.Contains($"{block}.{a.Name}") == true);
-            if (check.Status == InductionStatus.Violated) continue;
+            if (check.Status == InductionStatus.Violated)
+            {
+                refuted++;
+                continue;
+            }
             var evidence = check.Status switch
             {
                 InductionStatus.Proved or InductionStatus.ProvedWithLemmas => DiscoveryEvidence.Proved,
@@ -128,11 +134,277 @@ public static class InvariantDiscovery
                 _ => complete ? DiscoveryEvidence.Bounded : DiscoveryEvidence.Suggested
             };
             var declaration = $"invariant {a.Name}: forall {a.QuantifierVar} in {a.TargetCollection}: {AorgExprPrinter.Print(a.Predicate)}";
-            findings.Add(new(a.TargetCollection, declaration, evidence, candidate.Witnesses, check.Status, check.Detail, check.FuzzValidated));
+            kept.Add((a, new(a.TargetCollection, declaration, evidence, candidate.Witnesses, check.Status, check.Detail, check.FuzzValidated)));
         }
-        if (selected.Count > findings.Count)
-            notes.Add($"Discarded {selected.Count - findings.Count} candidate(s) refuted by symbolic checking.");
+        var intFields = spec.Actors
+            .SelectMany(a => GuaranteedIntegralFields(spec, a).Select(field => (a.Name, field)))
+            .ToHashSet();
+        findings.AddRange(DropSubsumedNumericBounds(kept, intFields));
+        if (refuted > 0)
+            notes.Add($"Discarded {refuted} candidate(s) refuted by symbolic checking.");
         return new(spec.Name, proof.Solver, proof.SolverQueries + guardQueries, scenarios, findings, rankings, gaps, notes);
+    }
+
+    internal static HashSet<string> GuaranteedIntegralFields(OrgSpec spec, ActorDecl actor)
+    {
+        if (spec.Migrations.Any(m => m.ActorRules.Any(r => r.ActorName == actor.Name)))
+            return new HashSet<string>(StringComparer.Ordinal);
+
+        var emptyEnv = new Dictionary<string, object?>(StringComparer.Ordinal);
+        var stateFieldNames = actor.StateFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+        var candidates = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var f in actor.StateFields)
+        {
+            if (f.TypeName != "Int") continue;
+            try
+            {
+                if (ExprEvaluator.Evaluate(f.DefaultValue, emptyEnv) is int)
+                    candidates.Add(f.Name);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            {
+                // Non-constant or failing default is conservatively excluded.
+            }
+        }
+        if (candidates.Count == 0) return candidates;
+
+        var msgByName = new Dictionary<string, MsgDecl>(StringComparer.Ordinal);
+        foreach (var m in spec.Messages) msgByName.TryAdd(m.Name, m);
+        var taskByName = new Dictionary<string, RoleTaskDecl>(StringComparer.Ordinal);
+        foreach (var t in spec.RoleTaskDecls) taskByName.TryAdd(t.Name, t);
+
+        var handlerInfo = new List<(ActorHandler Handler, List<AssignStmt> Writes, HashSet<string> Shadowed, bool ParamShadowed, HashSet<string> PayloadIntFields)>(actor.Handlers.Count);
+        foreach (var h in actor.Handlers)
+        {
+            var stmts = StaticAnalyzer.FlattenStmts(h.Body).ToList();
+            var locals = new HashSet<string>(StringComparer.Ordinal);
+            var writes = new List<AssignStmt>();
+            foreach (var s in stmts)
+            {
+                switch (s)
+                {
+                    case LetJudgeStmt lj: locals.Add(lj.VarName); break;
+                    case LetDecideStmt ld: locals.Add(ld.VarName); break;
+                    case LetExternStmt le: locals.Add(le.VarName); break;
+                    case LetCallStmt lc when lc.VarName is not null: locals.Add(lc.VarName); break;
+                    case AssignStmt a:
+                        if (stateFieldNames.Contains(a.TargetField)) writes.Add(a);
+                        else locals.Add(a.TargetField);
+                        break;
+                }
+            }
+
+            // OrgStepKernel.BuildEvalEnv overlays ParamName, KeyBy (always a string key), and locals over state fields.
+            var shadowed = new HashSet<string>(locals, StringComparer.Ordinal) { h.ParamName };
+            if (actor.KeyBy is not null) shadowed.Add(actor.KeyBy.Name);
+            bool paramShadowed = locals.Contains(h.ParamName) || (actor.KeyBy is not null && actor.KeyBy.Name == h.ParamName);
+
+            var payloadIntFields = new HashSet<string>(StringComparer.Ordinal);
+            if (h.HandlerKind == "message")
+            {
+                if (msgByName.TryGetValue(h.MsgType, out var msg))
+                {
+                    foreach (var f in msg.Fields)
+                        if (f.TypeName == "Int") payloadIntFields.Add(f.Name);
+                }
+                else if (taskByName.TryGetValue(h.MsgType, out var task))
+                {
+                    foreach (var f in task.ResponseFields)
+                        if (f.TypeName == "Int") payloadIntFields.Add(f.Name);
+                }
+            }
+
+            handlerInfo.Add((h, writes, shadowed, paramShadowed, payloadIntFields));
+        }
+
+        // Greatest fixpoint: drop any candidate field with a write not guaranteed to evaluate to an Int.
+        bool changed = true;
+        while (changed && candidates.Count > 0)
+        {
+            changed = false;
+            foreach (var (h, writes, shadowed, paramShadowed, payloadIntFields) in handlerInfo)
+            {
+                foreach (var write in writes)
+                {
+                    if (!candidates.Contains(write.TargetField)) continue;
+                    if (write.SetAdd || !IsGuaranteedIntExpr(write.Value, candidates, shadowed, paramShadowed, h.ParamName, payloadIntFields))
+                    {
+                        candidates.Remove(write.TargetField);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        return candidates;
+    }
+
+    private static bool IsGuaranteedIntExpr(
+        Expr expr,
+        HashSet<string> candidates,
+        HashSet<string> shadowed,
+        bool paramShadowed,
+        string paramName,
+        HashSet<string> payloadIntFields) => expr switch
+    {
+        LiteralExpr { Value: int } => true,
+        IdentExpr id => candidates.Contains(id.Name) && !shadowed.Contains(id.Name),
+        MemberExpr { Target: IdentExpr p, Member: var m } =>
+            !paramShadowed && p.Name == paramName && payloadIntFields.Contains(m),
+        UnaryExpr { Op: "-" } u => IsGuaranteedIntExpr(u.Operand, candidates, shadowed, paramShadowed, paramName, payloadIntFields),
+        BinaryExpr { Op: "+" or "-" } b =>
+            IsGuaranteedIntExpr(b.Left, candidates, shadowed, paramShadowed, paramName, payloadIntFields) &&
+            IsGuaranteedIntExpr(b.Right, candidates, shadowed, paramShadowed, paramName, payloadIntFields),
+        CallExpr { FuncName: "size" or "len" or "count", Args.Count: 1 } => true,
+        CallExpr { FuncName: "abs", Args.Count: 1 } c =>
+            IsGuaranteedIntExpr(c.Args[0], candidates, shadowed, paramShadowed, paramName, payloadIntFields),
+        CallExpr { FuncName: "min" or "max", Args.Count: 2 } c =>
+            IsGuaranteedIntExpr(c.Args[0], candidates, shadowed, paramShadowed, paramName, payloadIntFields) &&
+            IsGuaranteedIntExpr(c.Args[1], candidates, shadowed, paramShadowed, paramName, payloadIntFields),
+        _ => false
+    };
+
+    internal static IReadOnlyList<DiscoveredInvariant> DropSubsumedNumericBounds(
+        IReadOnlyList<(NamedAssertion Assertion, DiscoveredInvariant Finding)> items,
+        IReadOnlySet<(string Actor, string Field)>? intFields = null)
+    {
+        var bounds = new NumericBound?[items.Count];
+        for (int i = 0; i < items.Count; i++)
+            bounds[i] = TryExtractNumericBound(items[i].Assertion);
+
+        var result = new List<DiscoveredInvariant>(items.Count);
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (bounds[i] is { } candidate && IsSubsumed(candidate, items[i].Finding.Evidence, i, items, bounds, intFields))
+                continue;
+            result.Add(items[i].Finding);
+        }
+        return result;
+    }
+
+    private readonly record struct NumericBound(string Actor, string? Guard, string Field, string Op, double Value);
+
+    private static NumericBound? TryExtractNumericBound(NamedAssertion assertion)
+    {
+        var (guard, body) = assertion.Predicate is BinaryExpr { Op: "implies" } imp
+            ? (AorgExprPrinter.Print(imp.Left), imp.Right)
+            : (null, assertion.Predicate);
+        if (body is not BinaryExpr { Op: "==" or "<" or "<=" or ">" or ">=" } cmp)
+            return null;
+        if (IsActorField(cmp.Left, assertion.QuantifierVar, out var leftField) && TryNumericConstant(cmp.Right, out var rightVal))
+            return new NumericBound(assertion.TargetCollection, guard, leftField, cmp.Op, rightVal);
+        if (TryNumericConstant(cmp.Left, out var leftVal) && IsActorField(cmp.Right, assertion.QuantifierVar, out var rightField))
+            return new NumericBound(assertion.TargetCollection, guard, rightField, FlipComparison(cmp.Op), leftVal);
+        return null;
+    }
+
+    private static bool IsActorField(Expr expr, string quantifierVar, out string field)
+    {
+        if (expr is MemberExpr { Target: IdentExpr id } m && id.Name == quantifierVar)
+        {
+            field = m.Member;
+            return true;
+        }
+        field = "";
+        return false;
+    }
+
+    private static bool TryNumericConstant(Expr expr, out double value)
+    {
+        switch (expr)
+        {
+            case LiteralExpr { Value: int i }: value = i; return true;
+            case LiteralExpr { Value: long l }: value = l; return true;
+            case LiteralExpr { Value: double d } when double.IsFinite(d): value = d; return true;
+            case LiteralExpr { Value: float f } when float.IsFinite(f): value = f; return true;
+            case LiteralExpr { Value: decimal m }: value = (double)m; return true;
+            case UnaryExpr { Op: "-" } u when TryNumericConstant(u.Operand, out var inner):
+                value = -inner;
+                return double.IsFinite(value);
+            case UnaryExpr { Op: "+" } u when TryNumericConstant(u.Operand, out var inner):
+                value = inner;
+                return double.IsFinite(value);
+            default:
+                value = 0;
+                return false;
+        }
+    }
+
+    private static string FlipComparison(string op) => op switch
+    {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        _ => op
+    };
+
+    private static int EvidenceRank(DiscoveryEvidence evidence) => evidence switch
+    {
+        DiscoveryEvidence.Proved => 3,
+        DiscoveryEvidence.Conditional => 2,
+        DiscoveryEvidence.Bounded => 1,
+        _ => 0
+    };
+
+    private static bool IsExactIntegerConstant(double value) =>
+        double.IsFinite(value) && value >= int.MinValue && value <= int.MaxValue && Math.Truncate(value) == value;
+
+    private static bool IsSubsumed(
+        NumericBound weaker,
+        DiscoveryEvidence weakerEvidence,
+        int weakerIndex,
+        IReadOnlyList<(NamedAssertion Assertion, DiscoveredInvariant Finding)> items,
+        NumericBound?[] bounds,
+        IReadOnlySet<(string Actor, string Field)>? intFields)
+    {
+        int weakerRank = EvidenceRank(weakerEvidence);
+        bool isIntField = intFields is not null && intFields.Contains((weaker.Actor, weaker.Field));
+        for (int j = 0; j < items.Count; j++)
+        {
+            if (j == weakerIndex || bounds[j] is not { } stronger) continue;
+            int strongerRank = EvidenceRank(items[j].Finding.Evidence);
+            if (strongerRank < weakerRank) continue;
+            if (!string.Equals(stronger.Actor, weaker.Actor, StringComparison.Ordinal)) continue;
+            if (!string.Equals(stronger.Guard, weaker.Guard, StringComparison.Ordinal)) continue;
+            if (!string.Equals(stronger.Field, weaker.Field, StringComparison.Ordinal)) continue;
+            if (StrictlySubsumes(stronger, weaker, isIntField) ||
+                (stronger.Op == weaker.Op && stronger.Value == weaker.Value && strongerRank > weakerRank))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool StrictlySubsumes(NumericBound stronger, NumericBound weaker, bool isIntField)
+    {
+        if (stronger.Op == "==")
+        {
+            // ExprEvaluator.ValuesEqual uses an absolute tolerance (< 1e-9), so equality on non-Int fields
+            // (e.g. Float) does not imply exact inequalities (5e-10 == 0 holds, but 5e-10 <= 0 does not).
+            if (!isIntField || !IsExactIntegerConstant(stronger.Value))
+                return false;
+            return weaker.Op switch
+            {
+                "<=" => stronger.Value <= weaker.Value,
+                "<" => stronger.Value < weaker.Value,
+                ">=" => stronger.Value >= weaker.Value,
+                ">" => stronger.Value > weaker.Value,
+                _ => false
+            };
+        }
+
+        // Ordering operators (<, <=, >, >=) compare exact IEEE-754 doubles without tolerance.
+        return (stronger.Op, weaker.Op) switch
+        {
+            ("<", "<") => stronger.Value < weaker.Value,
+            ("<", "<=") => stronger.Value <= weaker.Value,
+            ("<=", "<") => stronger.Value < weaker.Value,
+            ("<=", "<=") => stronger.Value < weaker.Value,
+            (">", ">") => stronger.Value > weaker.Value,
+            (">", ">=") => stronger.Value >= weaker.Value,
+            (">=", ">") => stronger.Value > weaker.Value,
+            (">=", ">=") => stronger.Value > weaker.Value,
+            _ => false
+        };
     }
 
     private static List<Candidate> Candidates(OrgSpec spec, ActorDecl actor, HashSet<string> names, List<string> notes)

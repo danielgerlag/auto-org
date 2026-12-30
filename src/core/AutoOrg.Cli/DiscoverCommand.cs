@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using AutoOrg.Core;
 using AutoOrg.Verify;
+using AutoOrg.Verify.Induction;
 
 namespace AutoOrg.Cli;
 
@@ -58,7 +59,8 @@ internal static class DiscoverCommand
         {
             stdout.WriteLine($"[{item.Evidence.ToString().ToUpperInvariant()}] {item.Witnesses} witnesses");
             stdout.WriteLine($"  {item.Declaration}");
-            if (item.Evidence != DiscoveryEvidence.Proved) stdout.WriteLine($"  {item.Induction}: {item.Detail}");
+            if (item.Evidence != DiscoveryEvidence.Proved && item.Induction != InductionStatus.Unavailable)
+                stdout.WriteLine($"  {item.Induction}: {item.Detail}");
         }
         stdout.WriteLine("Advisory only. Review declarations together, add desired ones to a verify block and rerun `aorg verify` and `aorg prove`.");
         return 0;

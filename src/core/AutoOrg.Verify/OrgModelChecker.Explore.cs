@@ -247,7 +247,7 @@ public static partial class OrgModelChecker
 
     private static Fp128 Fingerprint(CheckerContext ctx, ReductionPlan plan, WorldState state, StringBuilder sb)
     {
-        bool preserveSuspensionOrder = ctx.Verify.Temporals.Count > 0;
+        bool preserveSuspensionOrder = ctx.Verify.ChecksFairCycles;
         sb.Clear();
         state.Render(sb, null, ctx.BlockId, preserveSuspensionOrder);
         var best = Fp128.Of(sb);
