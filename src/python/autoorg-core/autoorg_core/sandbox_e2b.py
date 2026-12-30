@@ -892,18 +892,7 @@ class E2BSandbox(ShellSandbox):
                     "PROVIDER_ERROR",
                     f"E2B sandbox '{target_sandbox_id}' has been destroyed and cannot be snapshotted.",
                 )
-            current_active = self._provider._get_active(self.agent_name, self.thread_key)
-            if current_active is not None and current_active is not self:
-                raise SandboxError(
-                    "PROVIDER_ERROR",
-                    f"E2B sandbox handle for '{target_sandbox_id}' is obsolete; active sandbox is '{current_active.sandbox_id}'.",
-                )
-            stored = self._provider._lease_store.load(self.agent_name, self.thread_key)
-            if stored is not None and stored.sandbox_id != target_sandbox_id:
-                raise SandboxError(
-                    "PROVIDER_ERROR",
-                    f"E2B sandbox handle for '{target_sandbox_id}' is obsolete; persisted lease references '{stored.sandbox_id}'.",
-                )
+            self._provider._ensure_not_replaced(self)
 
             self._provider._api_request(
                 "POST",
@@ -918,17 +907,8 @@ class E2BSandbox(ShellSandbox):
             self._provider._record_audit("snapshot", self.agent_name, self.thread_key, f"Paused E2B sandbox '{target_sandbox_id}'.")
             return target_lease
 
-    def _destroy_under_gate(self, purge_workspace: bool) -> None:
+    def _destroy_under_gate(self, purge_workspace: bool) -> bool:
         with self._activity_lock:
-            target_sandbox_id = self.sandbox_id
             self._destroyed = True
             self._reaped = True
-        # An obsolete handle must not delete the sandbox or lease that replaced it.
-        current_active = self._provider._get_active(self.agent_name, self.thread_key)
-        stored = self._provider._lease_store.load(self.agent_name, self.thread_key)
-        if (current_active is not None and current_active is not self) or (
-            stored is not None and stored.sandbox_id != target_sandbox_id
-        ):
-            self.revoke_hooks()
-            return
-        super()._destroy_under_gate(purge_workspace)
+        return super()._destroy_under_gate(purge_workspace)

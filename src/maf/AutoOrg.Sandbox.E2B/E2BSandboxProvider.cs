@@ -1090,18 +1090,7 @@ public sealed class E2BSandboxProvider : SandboxProviderBase
                     $"E2B sandbox '{targetSandboxId}' has been destroyed and cannot be snapshotted.");
             }
 
-            if (_provider.GetActive(AgentName, ThreadKey) is { } currentActive && !ReferenceEquals(currentActive, this))
-            {
-                throw new SandboxException(SandboxErrorCode.ProviderError,
-                    $"E2B sandbox handle for '{targetSandboxId}' is obsolete; active sandbox is '{currentActive.SandboxId}'.");
-            }
-
-            var stored = await Context.LeaseStore.LoadAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
-            if (stored is not null && !string.Equals(stored.SandboxId, targetSandboxId, StringComparison.Ordinal))
-            {
-                throw new SandboxException(SandboxErrorCode.ProviderError,
-                    $"E2B sandbox handle for '{targetSandboxId}' is obsolete; persisted lease references '{stored.SandboxId}'.");
-            }
+            await _provider.EnsureNotReplacedAsync(this, ct).ConfigureAwait(false);
 
             using var request = _provider.CreateApiRequest(HttpMethod.Post,
                 $"/sandboxes/{Uri.EscapeDataString(targetSandboxId)}/pause");
@@ -1121,24 +1110,16 @@ public sealed class E2BSandboxProvider : SandboxProviderBase
             return updated;
         }
 
-        internal override async Task DestroyUnderGateAsync(bool purgeWorkspace, CancellationToken ct)
+        internal override async Task<bool> DestroyUnderGateAsync(bool purgeWorkspace, CancellationToken ct)
         {
-            string targetSandboxId;
             lock (_activityLock)
             {
-                targetSandboxId = SandboxId;
                 _destroyed = true;
                 _reaped = true;
             }
-
-            // An obsolete handle must not delete the sandbox or lease that replaced it.
-            var stored = await Context.LeaseStore.LoadAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
-            if ((_provider.GetActive(AgentName, ThreadKey) is { } currentActive && !ReferenceEquals(currentActive, this))
-                || (stored is not null && !string.Equals(stored.SandboxId, targetSandboxId, StringComparison.Ordinal)))
-                RevokeHooks();
-            else
-                await base.DestroyUnderGateAsync(purgeWorkspace, ct).ConfigureAwait(false);
+            var destroyed = await base.DestroyUnderGateAsync(purgeWorkspace, ct).ConfigureAwait(false);
             _accessToken = null;
+            return destroyed;
         }
 
         public override ValueTask DisposeAsync()

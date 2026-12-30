@@ -100,12 +100,21 @@ internal abstract class SandboxBase(
         await DestroyUnderGateAsync(purgeWorkspace, ct).ConfigureAwait(false);
     }
 
-    internal virtual async Task DestroyUnderGateAsync(bool purgeWorkspace, CancellationToken ct)
+    /// <summary>Destroys the sandbox, or only retires this handle and returns false if another sandbox replaced it.</summary>
+    internal virtual async Task<bool> DestroyUnderGateAsync(bool purgeWorkspace, CancellationToken ct)
     {
-        provider.Deactivate(this);
+        if (await provider.FindReplacementIdAsync(this, ct).ConfigureAwait(false) is not null)
+        {
+            provider.Deactivate(this);
+            RevokeHooks();
+            return false;
+        }
+        // A newer handle to the same sandbox loses it too.
+        provider.Deactivate(AgentName, ThreadKey)?.RevokeHooks();
         RevokeHooks();
         await provider.DestroyBackendAsync(_lease, purgeWorkspace, ct).ConfigureAwait(false);
         _lease = await provider.RetireLeaseAsync(_lease, purgeWorkspace, ct).ConfigureAwait(false);
+        return true;
     }
 
     public virtual ValueTask DisposeAsync()

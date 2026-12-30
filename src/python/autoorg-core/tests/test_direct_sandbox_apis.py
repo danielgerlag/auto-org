@@ -3068,6 +3068,9 @@ def test_daytona_stale_lease_recovery_reap_idle_and_timed_out(tmp_path: Path) ->
             assert new_sbx.sandbox_id == "day-5"
             with pytest.raises(SandboxError, match="obsolete"):
                 sbx.exec("echo zombie")
+            with pytest.raises(SandboxError, match="obsolete"):
+                sbx.snapshot()
+            sbx.destroy(purge_workspace=True)
             assert new_sbx.exec("echo hi").stdout == "ok:day-5"
             assert mgr.lease_store.load("Worker", "th-rec").sandbox_id == "day-5"
         finally:
@@ -3269,6 +3272,15 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
             assert sbx4.sandbox_id == "day-stop-3"
             assert states["day-stop-3"] == "started"
             assert sbx4.exec("echo 6").stdout == "ok:day-stop-3"
+
+            # 9. A handle kept after a destroy does not restart the sandbox, even while the backend still reports it as stopped
+            assert mgr.destroy("Worker", "th-stop") is True
+            states["day-stop-3"] = "stopped"
+            starts_before = len(start_calls)
+            with pytest.raises(SandboxError, match="has been destroyed"):
+                sbx4.exec("echo 7")
+            assert len(start_calls) == starts_before
+            assert mgr.lease_store.load("Worker", "th-stop").state == "terminated"
         finally:
             mgr.close()
     finally:

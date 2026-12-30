@@ -193,14 +193,32 @@ public abstract class SandboxProviderBase : IAgentSandboxProvider
             ? await sandbox.SnapshotAsync(ct).ConfigureAwait(false)
             : await Context.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
 
+    /// <summary>
+    /// Returns the ID of the sandbox that took over this handle's agent and thread, or null when the handle is current.
+    /// An old handle must not touch the lease of its replacement.
+    /// </summary>
+    internal async Task<string?> FindReplacementIdAsync(SandboxBase sandbox, CancellationToken ct)
+    {
+        if (GetActive(sandbox.AgentName, sandbox.ThreadKey) is { } active
+            && !string.Equals(active.SandboxId, sandbox.SandboxId, StringComparison.Ordinal))
+            return active.SandboxId;
+        var stored = await Context.LeaseStore.LoadAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false);
+        return stored is not null && !string.Equals(stored.SandboxId, sandbox.SandboxId, StringComparison.Ordinal) ? stored.SandboxId : null;
+    }
+
+    internal async Task EnsureNotReplacedAsync(SandboxBase sandbox, CancellationToken ct)
+    {
+        if (await FindReplacementIdAsync(sandbox, ct).ConfigureAwait(false) is { } replacementId)
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"{BackendName} sandbox handle for '{sandbox.SandboxId}' is obsolete; '{replacementId}' replaced it.");
+    }
+
     public async Task<bool> DestroyAsync(string agentName, string threadKey, bool purgeWorkspace = false, CancellationToken ct = default)
     {
         using var gate = await EnterGateAsync(agentName, threadKey, ct).ConfigureAwait(false);
-        if (Deactivate(agentName, threadKey) is { } sandbox)
-        {
-            await sandbox.DestroyUnderGateAsync(purgeWorkspace, ct).ConfigureAwait(false);
+        if (GetActive(agentName, threadKey) is { } sandbox
+            && await sandbox.DestroyUnderGateAsync(purgeWorkspace, ct).ConfigureAwait(false))
             return true;
-        }
         var existing = await Context.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
         if (existing is null) return false;
         await DestroyBackendAsync(existing, purgeWorkspace, ct).ConfigureAwait(false);

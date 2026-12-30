@@ -3146,6 +3146,8 @@ public sealed class DirectSandboxApiTests
                 Assert.Equal("day-5", acqNew.Sandbox.SandboxId);
                 var obsolete = await Assert.ThrowsAsync<SandboxException>(() => acq.Sandbox.ExecAsync(new SandboxExecRequest("echo zombie")));
                 Assert.Contains("obsolete", obsolete.Message, StringComparison.Ordinal);
+                await Assert.ThrowsAsync<SandboxException>(() => acq.Sandbox.SnapshotAsync());
+                await acq.Sandbox.DestroyAsync(purgeWorkspace: true);
                 Assert.Equal("ok:day-5", (await acqNew.Sandbox.ExecAsync(new SandboxExecRequest("echo hi"))).Stdout);
                 Assert.Equal("day-5", (await mgr.LeaseStore.LoadAsync("Worker", "th-rec"))!.SandboxId);
             }
@@ -3375,6 +3377,14 @@ public sealed class DirectSandboxApiTests
             Assert.Equal("day-stop-3", acq4.Sandbox.SandboxId);
             Assert.Equal("started", states["day-stop-3"]);
             Assert.Equal("ok:day-stop-3", (await acq4.Sandbox.ExecAsync(new SandboxExecRequest("echo 6"))).Stdout);
+
+            // 9. A handle kept after a destroy does not restart the sandbox, even while the backend still reports it as stopped
+            Assert.True(await mgr.DestroyAsync("Worker", "th-stop"));
+            states["day-stop-3"] = "stopped";
+            var startsBefore = startCalls.Count;
+            await Assert.ThrowsAsync<SandboxException>(() => acq4.Sandbox.ExecAsync(new SandboxExecRequest("echo 7")));
+            Assert.Equal(startsBefore, startCalls.Count);
+            Assert.Equal("terminated", (await mgr.LeaseStore.LoadAsync("Worker", "th-stop"))?.State);
         }
         finally
         {

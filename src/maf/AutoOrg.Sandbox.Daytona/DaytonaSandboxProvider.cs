@@ -231,6 +231,7 @@ public sealed class DaytonaSandboxProvider : SandboxProviderBase
         if (!string.Equals(sandbox.SandboxId, failedSandboxId, StringComparison.Ordinal))
             return;
 
+        await LoadRecoverableLeaseAsync(sandbox, failedSandboxId, "Daytona", ct).ConfigureAwait(false);
         var shouldDeleteOldSandbox = false;
         var probe = await ProbeRemoteSandboxAsync(failedSandboxId, ct).ConfigureAwait(false);
         if (probe.Exists)
@@ -870,6 +871,7 @@ public sealed class DaytonaSandboxProvider : SandboxProviderBase
     {
         if (GetActive(agentName, threadKey) is { } sbx)
             return await sbx.SnapshotAsync(ct).ConfigureAwait(false);
+        using var gate = await EnterGateAsync(agentName, threadKey, ct).ConfigureAwait(false);
         var existing = await Context.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
         return existing is null ? null : await SnapshotLeaseAsync(existing, ct).ConfigureAwait(false);
     }
@@ -886,16 +888,14 @@ public sealed class DaytonaSandboxProvider : SandboxProviderBase
         => DeleteRemoteSandboxAsync(lease.SandboxId, ct);
 
     public override Task<int> ReapIdleAsync(TimeSpan idleTtl, bool snapshotOnIdle, CancellationToken ct = default)
-        => ReapIdleLeasesAsync(idleTtl, lease => IsLiveState(lease.State), async (lease, active, _) =>
+        => ReapIdleLeasesAsync(idleTtl, lease => IsLiveState(lease.State), async (lease, _, _) =>
         {
             var latestLease = lease;
             if (snapshotOnIdle)
             {
                 try
                 {
-                    latestLease = active is not null
-                        ? await active.SnapshotAsync(ct).ConfigureAwait(false)
-                        : await SnapshotLeaseAsync(lease, ct).ConfigureAwait(false);
+                    latestLease = await SnapshotLeaseAsync(lease, ct).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -1077,6 +1077,8 @@ public sealed class DaytonaSandboxProvider : SandboxProviderBase
 
         public override async Task<SandboxLeaseRef> SnapshotAsync(CancellationToken ct = default)
         {
+            using var gate = await _provider.EnterGateAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
+            await _provider.EnsureNotReplacedAsync(this, ct).ConfigureAwait(false);
             UpdateLease(await _provider.SnapshotLeaseAsync(CurrentLease, ct).ConfigureAwait(false));
             return CurrentLease;
         }

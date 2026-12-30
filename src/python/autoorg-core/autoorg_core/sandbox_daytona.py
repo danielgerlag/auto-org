@@ -313,7 +313,9 @@ class DaytonaSandbox(ShellSandbox):
         return SandboxExecResult(exit_code, stdout, stderr, elapsed_ms, timed_out=timed_out)
 
     def snapshot(self) -> SandboxLeaseRef:
-        return self._provider._snapshot_lease(self.current_lease)
+        with self._provider._gate(self.agent_name, self.thread_key):
+            self._provider._ensure_not_replaced(self)
+            return self._provider._snapshot_lease(self.current_lease)
 
 
 class DaytonaSandboxProvider(SandboxProviderBase):
@@ -748,6 +750,7 @@ class DaytonaSandboxProvider(SandboxProviderBase):
         with self._gate(sandbox.agent_name, sandbox.thread_key):
             if sandbox.sandbox_id != failed_sandbox_id:
                 return
+            self._load_recoverable_lease(sandbox, failed_sandbox_id, "Daytona")
             should_delete_old = False
             exists, probed_state, probed_toolbox_url = self._probe_remote_sandbox(failed_sandbox_id)
             if exists:
@@ -959,8 +962,9 @@ class DaytonaSandboxProvider(SandboxProviderBase):
         sbx = self._get_active(agent_name, thread_key)
         if sbx is not None:
             return sbx.snapshot()
-        existing = self._lease_store.load(agent_name, thread_key)
-        return self._snapshot_lease(existing) if existing is not None else None
+        with self._gate(agent_name, thread_key):
+            existing = self._lease_store.load(agent_name, thread_key)
+            return self._snapshot_lease(existing) if existing is not None else None
 
     def _snapshot_lease(self, lease: SandboxLeaseRef) -> SandboxLeaseRef:
         self._save_snapshotted(lease, self._snapshot_remote_sandbox(lease.sandbox_id))
@@ -975,10 +979,10 @@ class DaytonaSandboxProvider(SandboxProviderBase):
         snapshot_on_idle: bool,
         is_turn_active: Callable[[str, str], bool] | None = None,
     ) -> int:
-        def reap(lease: SandboxLeaseRef, active: Any, _cutoff: float) -> bool:
+        def reap(lease: SandboxLeaseRef, _active: Any, _cutoff: float) -> bool:
             if snapshot_on_idle:
                 try:
-                    lease = active.snapshot() if active is not None else self._snapshot_lease(lease)
+                    lease = self._snapshot_lease(lease)
                 except Exception as exc:
                     self._record_audit(
                         "lifecycle",

@@ -488,11 +488,20 @@ class SandboxBase:
         with self._provider._gate(self.agent_name, self.thread_key):
             self._destroy_under_gate(purge_workspace)
 
-    def _destroy_under_gate(self, purge_workspace: bool) -> None:
-        self._provider._deactivate(self.agent_name, self.thread_key, only=self)
+    def _destroy_under_gate(self, purge_workspace: bool) -> bool:
+        """Destroy the sandbox, or only retire this handle and return False if another sandbox replaced it."""
+        if self._provider._find_replacement_id(self) is not None:
+            self._provider._deactivate(self.agent_name, self.thread_key, only=self)
+            self.revoke_hooks()
+            return False
+        # A newer handle to the same sandbox loses it too.
+        published = self._provider._deactivate(self.agent_name, self.thread_key)
+        if published is not None:
+            published.revoke_hooks()
         self.revoke_hooks()
         self._provider._destroy_backend(self.current_lease, purge_workspace)
         self._provider._retire_lease(self.current_lease, purge_workspace)
+        return True
 
 
 class ShellSandbox(SandboxBase):
@@ -789,6 +798,25 @@ class SandboxProviderBase:
             )
         return stored
 
+    def _find_replacement_id(self, sandbox: SandboxBase) -> str | None:
+        """Return the ID of the sandbox that took over this handle's agent and thread, or None when it is current.
+
+        An old handle must not touch the lease of its replacement.
+        """
+        active = self._get_active(sandbox.agent_name, sandbox.thread_key)
+        if active is not None and active.sandbox_id != sandbox.sandbox_id:
+            return active.sandbox_id
+        stored = self._lease_store.load(sandbox.agent_name, sandbox.thread_key)
+        return stored.sandbox_id if stored is not None and stored.sandbox_id != sandbox.sandbox_id else None
+
+    def _ensure_not_replaced(self, sandbox: SandboxBase) -> None:
+        replacement_id = self._find_replacement_id(sandbox)
+        if replacement_id is not None:
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"{self.backend_name} sandbox handle for '{sandbox.sandbox_id}' is obsolete; '{replacement_id}' replaced it.",
+            )
+
     @staticmethod
     def _is_live_state(state: str | None) -> bool:
         return str(state or "").lower() in _LIVE_STATES
@@ -845,9 +873,8 @@ class SandboxProviderBase:
 
     def destroy(self, agent_name: str, thread_key: str, purge_workspace: bool = False) -> bool:
         with self._gate(agent_name, thread_key):
-            sandbox = self._deactivate(agent_name, thread_key)
-            if sandbox is not None:
-                sandbox._destroy_under_gate(purge_workspace)
+            sandbox = self._get_active(agent_name, thread_key)
+            if sandbox is not None and sandbox._destroy_under_gate(purge_workspace):
                 return True
             existing = self._lease_store.load(agent_name, thread_key)
             if existing is None:
