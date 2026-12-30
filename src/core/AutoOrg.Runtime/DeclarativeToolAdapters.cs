@@ -651,7 +651,7 @@ public sealed class McpToolAdapter(
         if (string.IsNullOrWhiteSpace(binding.Url))
             throw new InvalidOperationException($"MCP http tool '{toolName}' requires 'url' in bindings.");
 
-        _http ??= new HttpClient { Timeout = TimeSpan.FromSeconds(Math.Max(5, binding.TimeoutSeconds)) };
+        _http ??= NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(Math.Max(5, binding.TimeoutSeconds)));
 
         if (_initialized) return;
 
@@ -739,6 +739,7 @@ public sealed class McpToolAdapter(
     {
         using var req = BuildHttpRequest(payload, ctx);
         using var resp = await _http!.SendAsync(req, ct).ConfigureAwait(false);
+        NoRedirectHttp.ThrowIfRedirect(resp, $"MCP tool '{toolName}'");
         resp.EnsureSuccessStatusCode();
         if (resp.Headers.TryGetValues("Mcp-Session-Id", out var vals))
             _httpSessionId = vals.FirstOrDefault();
@@ -1028,12 +1029,13 @@ public sealed class CliToolAdapter(
 /// Generic declarative HTTP/REST tool adapter (`backend = "http"` in `[tools.&lt;Name&gt;]`).
 /// Sends POST JSON `{ tool, op, correlationId, caller, idempotencyKey, args }` to `url` (or `url/{mappedOp}`)
 /// with `Idempotency-Key` and `X-AutoOrg-Correlation-Id` headers and extracts JSON `result` scalar or text.
+/// A redirect is an error. An injected client must not follow redirects either (see <see cref="NoRedirectHttp"/>).
 /// </summary>
 public sealed class HttpToolAdapter(string toolName, ToolBindingEntry binding, HttpClient? httpClient = null)
     : IOrgToolAdapter, IDisposable
 {
     public string ToolName => toolName;
-    private readonly HttpClient _http = httpClient ?? new HttpClient { Timeout = TimeSpan.FromSeconds(Math.Max(1, binding.TimeoutSeconds)) };
+    private readonly HttpClient _http = httpClient ?? NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(Math.Max(1, binding.TimeoutSeconds)));
     private readonly bool _ownsHttp = httpClient is null;
 
     public async Task<object?> InvokeAsync(
@@ -1075,6 +1077,7 @@ public sealed class HttpToolAdapter(string toolName, ToolBindingEntry binding, H
         req.Content = new StringContent(body, Encoding.UTF8, "application/json");
 
         using var resp = await _http.SendAsync(req, ct).ConfigureAwait(false);
+        NoRedirectHttp.ThrowIfRedirect(resp, $"HTTP tool '{toolName}.{opName}'");
         var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
             throw new HttpRequestException($"HTTP tool '{toolName}.{opName}' returned {(int)resp.StatusCode}: {text}");
@@ -1092,12 +1095,13 @@ public sealed class HttpToolAdapter(string toolName, ToolBindingEntry binding, H
 /// Declarative HTTP dispatcher for `.aorg` `extern` declarations (`[externs.&lt;name&gt;] backend = "http"`).
 /// Preserves typed JSON scalar results (`bool`, `int`, `double`, `string`, `null`) so `.aorg` `ensures`
 /// postconditions still validate and roll back violations cleanly.
+/// A redirect is an error. An injected client must not follow redirects either (see <see cref="NoRedirectHttp"/>).
 /// </summary>
 public sealed class HttpExternDispatcher(
     IReadOnlyDictionary<string, ExternBindingEntry> bindings,
     HttpClient? httpClient = null) : IOrgExternDispatcher, IDisposable
 {
-    private readonly HttpClient _http = httpClient ?? new HttpClient();
+    private readonly HttpClient _http = httpClient ?? NoRedirectHttp.CreateClient();
     private readonly bool _ownsHttp = httpClient is null;
 
     public async Task<object?> InvokeAsync(
@@ -1133,6 +1137,7 @@ public sealed class HttpExternDispatcher(
         req.Content = new StringContent(body, Encoding.UTF8, "application/json");
 
         using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+        NoRedirectHttp.ThrowIfRedirect(resp, $"HTTP extern '{externName}'");
         var text = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
             throw new HttpRequestException($"HTTP extern '{externName}' returned {(int)resp.StatusCode}: {text}");

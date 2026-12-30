@@ -143,8 +143,8 @@ public sealed class Phase2LearnCurateShadowTests
 
             // Seed canonical memory and stage two quarantine proposals
             engine.Memory.SeedCanonical("Playbook", "retry_policy=exponential backoff 3x");
-            engine.Memory.Propose("Worker", [new MemoryGroupBinding("OpsGroup", null)], "Playbook", "retry_policy=exponential backoff 5x");
-            engine.Memory.Propose("Worker", [new MemoryGroupBinding("OpsGroup", null)], "Playbook", "timeout_sec=30");
+            engine.Memory.GetSharedBackend("Playbook").Propose("retry_policy=exponential backoff 5x", "Worker");
+            engine.Memory.GetSharedBackend("Playbook").Propose("timeout_sec=30", "Worker");
             Assert.Equal(2, engine.Memory.PeekStaged("Playbook").Count);
 
             // 1. In-spec `curate Playbook(c.note)` promotes matching staged proposal directly!

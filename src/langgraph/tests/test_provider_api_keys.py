@@ -1,4 +1,8 @@
 """API key authentication for the Bedrock and Vertex AI providers: precedence, transport, and redaction."""
+import asyncio
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import threading
+
 import pytest
 
 from autoorg.bedrock_drivers import (
@@ -169,3 +173,35 @@ def test_vertex_deep_agents_model_uses_the_express_mode_client(clean_env):
     chat = build_chat_vertex(ModelTierEntry(deployment="gemini-2.5-flash"), VertexSettings(project="", api_key="test-vertex-key"))
     assert chat.client._api_client.api_key == "test-vertex-key"
     assert chat.client._api_client.project is None
+
+
+@pytest.mark.parametrize("is_async", [False, True])
+def test_vertex_api_key_is_not_sent_to_a_redirect_target(clean_env, is_async):
+    seen = {"/first": [], "/other": []}
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            path = "/other" if self.path == "/other" else "/first"
+            seen[path].append(self.headers["x-goog-api-key"])
+            self.send_response(200 if path == "/other" else 307)
+            self.send_header("Location", "/other")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            client = create_vertex_client(VertexSettings(
+                project="", api_key="test-vertex-key", endpoint=f"http://127.0.0.1:{server.server_port}"))
+            with pytest.raises(Exception, match="307"):
+                if is_async:
+                    asyncio.run(client.aio.models.generate_content(model="gemini", contents="hi"))
+                else:
+                    client.models.generate_content(model="gemini", contents="hi")
+        finally:
+            server.shutdown()
+    assert seen == {"/first": ["test-vertex-key"], "/other": []}

@@ -48,7 +48,9 @@ Cloud initialization/deletion suppresses only expected already-exists/not-found 
 1. **`private_memory { ... }` (agent-isolated).**
    Declared inside an `agent` block and bound via `[memories."AgentName.store_name"]`. The runtime exposes it to that agent as `private_write_<store>` and injects it into the agent's context. `ScopedMemoryBroker` isolates every store so cross-agent reads or writes raise `OrgSecurityViolationException` (.NET) or `OrgSecurityViolationError` (Python).
 2. **Overlapping `group` compartments.**
-   Groups shared `memory` stores with per-store capabilities (`read`, `write`, `append`, `propose`, `curate`), optionally narrowed per agent (`OpsShared(read)`). Calls with `propose` write to a staging quarantine that stays invisible to `read` and `query` consumers until explicitly curated, stopping hallucinated lessons from poisoning shared memory.
+   Groups shared `memory` stores with per-store capabilities (`read`, `write`, `append`, `propose`, `curate`), optionally narrowed per agent (`OpsShared(read)`). Only agents and actors that the active bundle declares as members get access. Host code that acts for anyone else, such as a person who proposes a lesson, uses the store's backend directly (`GetSharedBackend` / `get_shared_backend`). Calls with `propose` write to a staging quarantine that stays invisible to `read` and `query` consumers until explicitly curated, stopping hallucinated lessons from poisoning shared memory.
+
+   A hot swap or upgrade applies the new bundle's grants at once, also to work that is already running. See [Memory access across a hot swap](/runtime-target-spec#memory-access-across-a-hot-swap).
 3. **Confidentiality taint walls (`classification: Restricted`).**
    `policy { deny classification(Restricted) ~> external }` statically blocks any agent that reads `Restricted` memory from emitting directly to `External`.
 

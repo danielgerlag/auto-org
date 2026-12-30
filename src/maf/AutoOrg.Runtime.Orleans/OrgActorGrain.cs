@@ -703,12 +703,16 @@ public abstract class OrgActorGrainBase(
                 }
                 else
                 {
+                    if (IsRevoked(actorName, next))
+                        throw new MemoryAccessDeniedException(
+                            $"OrgFabric Memory ACL Deny: Principal '{actorName}' lacks access for '{next.Kind}' on memory '{next.TargetOrTool}'.");
                     await effectHost.DispatchOutboxItemAsync(corr, actorName, entityKey, next);
                 }
             }
             catch (Exception ex)
             {
-                var dead = await RecordOutboxFailureAsync(next, next.ItemId, ex.Message, ex is UnknownEmitTargetException or ToolBudgetExceededException);
+                var permanent = ex is UnknownEmitTargetException or ToolBudgetExceededException || IsRevoked(actorName, next);
+                var dead = await RecordOutboxFailureAsync(next, next.ItemId, ex.Message, permanent);
                 // Persist the denied turn's suffix before signalling an incomplete deferred flush to the ingress lane.
                 if (!dead || ex is ToolBudgetExceededException) throw;
                 continue;
@@ -729,6 +733,20 @@ public abstract class OrgActorGrainBase(
             finally { _stateLock.Release(); }
             flushed++;
         }
+    }
+
+    /// <summary>
+    /// Whether this grain's bundle no longer grants a memory effect. The host checks the silo's bundle, but
+    /// <see cref="MigrateStateAsync"/> moves one grain at a time. A denial by the host alone is retried, because during a
+    /// rolling deploy another silo may have the bundle that grants it.
+    /// </summary>
+    private bool IsRevoked(string actorName, PendingOutboxItemDto item)
+    {
+        var mode = item.Kind switch { "append_memory" => "append", "curate_memory" => "curate", _ => null };
+        if (mode is null) return false;
+        var spec = _activeBundle.Spec;
+        var groups = spec.Actors.First(a => a.Name == actorName).MemoryGroups.Select(g => new MemoryGroupBinding(g, null));
+        return !new MemoryGrants(spec).Allow(actorName, groups, item.TargetOrTool, mode);
     }
 
     public async Task RecordOutboxDispatchFailureAsync(Guid itemId, string error, bool permanent)

@@ -294,6 +294,32 @@ public sealed class ServerHostPipelineTests : IDisposable
     }
 
     [Fact]
+    public async Task MemoryEndpoints_ServeTheStoresOfTheActiveBundle()
+    {
+        string With(string store) => EchoSource.Replace("  msg Ping", $"  memory {store}: kv Public\n  msg Ping");
+        var port = GetFreePort();
+        await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            SpecPath = await FileAsync("org.aorg", With("Notes")), BindHost = "127.0.0.1", Port = port
+        });
+        await server.App.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+        async Task AssertServedAsync(string store, HttpStatusCode expected)
+        {
+            Assert.Equal(expected, (await http.GetAsync($"/v1/memories/{store}")).StatusCode);
+            Assert.Equal(expected, (await http.PostAsync($"/v1/memories/{store}/curate", Json("{}"))).StatusCode);
+        }
+
+        await AssertServedAsync("Notes", HttpStatusCode.OK);
+        await AssertServedAsync("Ideas", HttpStatusCode.NotFound);
+        var next = With("Ideas");
+        await server.Engine!.UpgradeBundleAsync(OrgBundle.Build(AorgParser.Parse(next), next, new ProofAttestation("dev_bfs", true, 1, 1, [], "test")));
+        await AssertServedAsync("Notes", HttpStatusCode.NotFound);
+        await AssertServedAsync("Ideas", HttpStatusCode.OK);
+        await server.App.StopAsync();
+    }
+
+    [Fact]
     public async Task Watch_ReloadsAnEditedSpec_UntilTheServerStops()
     {
         var port = GetFreePort();

@@ -86,8 +86,10 @@ internal sealed class PromptBuilder(OrgRuntimeConfig config, ScopedMemoryBroker 
         foreach (var binding in agent.MemoryGroups)
         {
             var group = activation.Spec.MemoryGroups.First(g => g.Name == binding.GroupName);
-            foreach (var storeName in group.Grants.Keys)
+            foreach (var (storeName, modes) in group.Grants)
             {
+                // The broker checks the active grants. An upgrade since this message was routed must not add to its own.
+                if (!modes.Contains("read") || binding.AttenuatedPerms?.Contains("read") == false) continue;
                 try
                 {
                     var items = memory.ReadCanonical(agent.Name, [binding], storeName);
@@ -95,7 +97,7 @@ internal sealed class PromptBuilder(OrgRuntimeConfig config, ScopedMemoryBroker 
                     events.EmitPacket(activation.CorrelationId, storeName, agent.Name, $"read ({items.Count})", "memory");
                     sections.Add($"[Memory:{storeName}]\n- " + string.Join("\n- ", items));
                 }
-                catch (OrgSecurityViolationException) { /* read not granted */ }
+                catch (MemoryAccessDeniedException) { /* revoked since this message was routed */ }
             }
         }
         return sections;
@@ -106,9 +108,13 @@ internal sealed class PromptBuilder(OrgRuntimeConfig config, ScopedMemoryBroker 
         var sections = new List<string>();
         foreach (var declared in agent.PrivateMemoryDecls)
         {
-            var items = memory.ReadPrivate(agent.Name, agent.Name, declared.Name);
-            if (items.Count > 0)
-                sections.Add($"[PrivateMemory:{declared.Name}]\n- " + string.Join("\n- ", items));
+            try
+            {
+                var items = memory.ReadPrivate(agent.Name, agent.Name, declared.Name);
+                if (items.Count > 0)
+                    sections.Add($"[PrivateMemory:{declared.Name}]\n- " + string.Join("\n- ", items));
+            }
+            catch (MemoryAccessDeniedException) { /* removed by an upgrade since this message was routed */ }
         }
         return sections;
     }

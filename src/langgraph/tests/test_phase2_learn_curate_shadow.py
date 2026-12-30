@@ -88,9 +88,9 @@ path = "{(tmp_path / 'playbook.json').as_posix()}"
 """, encoding="utf-8")
 
     with AutoOrgLangGraphEngine(bundle, bindings, tools={"ActionApi": lambda op, ctx, args: "ok"}) as eng:
-        eng.memory.propose("Worker", [{"groupName": "OpsGroup", "attenuatedPerms": None}], "Playbook", "rule-alpha")
-        eng.memory.propose("Worker", [{"groupName": "OpsGroup", "attenuatedPerms": None}], "Playbook", "rule-beta")
-        eng.memory.propose("Worker", [{"groupName": "OpsGroup", "attenuatedPerms": None}], "Playbook", "rule-gamma")
+        eng.memory.get_shared_backend("Playbook").propose("rule-alpha", "Worker")
+        eng.memory.get_shared_backend("Playbook").propose("rule-beta", "Worker")
+        eng.memory.get_shared_backend("Playbook").propose("rule-gamma", "Worker")
         assert len(eng.memory.peek_staged("Playbook")) == 3
 
         # 1. In-spec `curate Playbook(c.note)` promotes matching entry

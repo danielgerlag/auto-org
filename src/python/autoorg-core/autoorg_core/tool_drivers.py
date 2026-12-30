@@ -13,11 +13,12 @@ import subprocess
 import threading
 import time
 from typing import Any, Callable
-from urllib.request import Request, build_opener
+from urllib.error import HTTPError
+from urllib.request import Request
 
 from .bindings import OrgBindingsConfig, ToolBindingEntry, resolve_path
+from .outbound_http import open_no_redirect
 from .sandbox import get_caller_sandbox
-from .sandbox_proxy import NoRedirectHandler
 
 
 def _acquire_tool_sandbox(
@@ -384,8 +385,15 @@ class McpToolDriver:
         if self._http_session_id:
             headers["Mcp-Session-Id"] = self._http_session_id
         req = Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-        # A redirect would send the configured headers to another server, and turn this POST into a GET.
-        with build_opener(NoRedirectHandler).open(req, timeout=timeout) as r:
+        try:
+            response = open_no_redirect(req, timeout=timeout)
+        except HTTPError as exc:
+            if 300 <= exc.code < 400:
+                raise RuntimeError(
+                    f"MCP tool '{self.tool_name}' returned HTTP {exc.code}: redirects are not followed. Set 'url' to the final address."
+                ) from exc
+            raise
+        with response as r:
             sid = r.headers.get("Mcp-Session-Id")
             if sid:
                 self._http_session_id = sid

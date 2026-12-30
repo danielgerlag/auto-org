@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -164,7 +165,7 @@ def test_conditional_curation_rejects_index_drift():
 def test_unsupported_backend_does_not_offer_conditional_curation():
     ir = {"memories": [{"name": "notes", "kind": "Kv", "classification": "Internal"}]}
     backend = SimpleNamespace(read_all=lambda: [], peek_staged=lambda: [("author", "note")])
-    memory = SimpleNamespace(get_shared_backend=lambda name: backend)
+    memory = SimpleNamespace(use_shared=lambda name: nullcontext(backend))
     engine = SimpleNamespace(bundle={"ir": ir}, ir=ir, memory=memory, bindings=OrgBindingsConfig(), on_signal=None,
                              actor_states={}, flight_log=[])
     with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as server:

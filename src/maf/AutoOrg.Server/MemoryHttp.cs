@@ -11,7 +11,12 @@ internal static class MemoryHttp
     public static void MapEndpoints(OrgRoutes routes, bool allowSession)
     {
         routes.MapRead("/memories/{storeName}", (ctx, org) =>
-            Missing(ctx, org, out var store) ?? Results.Json(OrgFabricEngine.MemorySnapshot(org.Engine.Memory, store, org.OrgId)));
+        {
+            var store = ctx.RouteValue("storeName");
+            return OrgFabricEngine.MemorySnapshot(org.Engine.Memory, store, org.OrgId) is { } snapshot
+                ? Results.Json(snapshot)
+                : MemoryCuration.UnknownStore(store);
+        });
 
         routes.App.MapAdmin(routes.Security, "POST", routes.Prefix + "/memories/{storeName}/curate", async ctx =>
         {
@@ -22,7 +27,8 @@ internal static class MemoryHttp
 
     private static IResult Curate(HttpContext ctx, ServedOrg org, string rawBody)
     {
-        if (Missing(ctx, org, out var store) is { } missing) return missing;
+        var store = ctx.RouteValue("storeName");
+        if (!org.Engine.Memory.TryGetSharedBackend(store, out _)) return MemoryCuration.UnknownStore(store);
         if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var body, out var parseError))
             return GuardedRoutes.Refused(StatusCodes.Status400BadRequest, parseError);
 
@@ -31,11 +37,5 @@ internal static class MemoryHttp
             return error;
         org.Engine.BroadcastMemorySnapshot(store, "curator");
         return Results.Json(org.Body(("ok", true), ("storeName", store), ("action", action), ("promoted", promoted)));
-    }
-
-    private static IResult? Missing(HttpContext ctx, ServedOrg org, out string store)
-    {
-        var name = store = ctx.RouteValue("storeName");
-        return org.Spec.Memories.Any(m => m.Name == name) ? null : Results.NotFound(new { error = $"Unknown memory store '{name}'." });
     }
 }

@@ -70,6 +70,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 "build_topology" => HandleBuildTopology(p),
                 "budget_test" => HandleBudgetTest(p),
                 "migrate_test" => await HandleMigrateTestAsync(p, ct).ConfigureAwait(false),
+                "memory_upgrade_test" => await HandleMemoryUpgradeTestAsync(p, ct).ConfigureAwait(false),
                 "actor_features_test" => await HandleActorFeaturesTestAsync(p, ct).ConfigureAwait(false),
                 "ingress_lane" => HandleIngressLane(p),
                 "inbox_codec" => new TckResponse(true, new JsonObject { ["serialized"] = InboxEntryCodec.Serialize(InboxEntryCodec.Parse(p["entry"]!.ToJsonString())) }),
@@ -782,6 +783,59 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 ["newKeyUsedV2Schema"] = newV2
             });
         }
+    }
+
+    private static async Task<TckResponse> HandleMemoryUpgradeTestAsync(JsonObject p, CancellationToken ct)
+    {
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        var next = OrgBundle.FromManifestJson(p["nextBundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        var cfg = OrgRuntimeConfig.FromBindingsFile(p["bindingsPath"]!.GetValue<string>(), bundle.Spec);
+        var policy = p["policy"]!.GetValue<string>() == "drain_in_flight" ? UpgradePolicy.DrainInFlight : UpgradePolicy.MigrateInPlace;
+        var ledger = new RecordingMockToolAdapter(bundle.Spec.Tools.First(t => t.Name == "LedgerApi"));
+        var others = bundle.Spec.Tools.Where(t => t.Name != "LedgerApi").Select(t => (IOrgToolAdapter)new RecordingMockToolAdapter(t));
+        await using var engine = new OrgFabricEngine(
+            bundle, ProofPolicy.DevBfs, cfg, [ledger, .. others], new AutoRespondRoleTaskHandler(), externDispatcher: new SimpleClampExtern());
+        var memory = engine.Memory;
+        MemoryGroupBinding[] workerGroups = [new("OpsReadOnly", null)];
+
+        Task ReadyAsync(string key) => engine.SubmitExternalAsync(key, "Client", "GateActor", "ContextReady",
+            new Dictionary<string, object?> { ["req_id"] = key }, $"{key}-ready", ct);
+        Task WorkAsync(string key) => engine.SubmitExternalAsync(key, "Client", "GateActor", "WorkItem",
+            new Dictionary<string, object?> { ["req_id"] = key, ["amount"] = 100, ["score"] = 0.2, ["flags"] = "" }, $"{key}-work", ct);
+
+        memory.SeedCanonical("SharedPlaybook", "canon-1");
+        await ReadyAsync("R1").ConfigureAwait(false);
+        await WorkAsync("R1").ConfigureAwait(false);
+        await ReadyAsync("R2").ConfigureAwait(false);
+        var appendsBefore = memory.PeekCanonical("AuditTrail").Count;
+        var callsBefore = ledger.Calls.Count;
+
+        await engine.UpgradeBundleAsync(next, policy, ct).ConfigureAwait(false);
+
+        // R2 started before the upgrade, so a drain keeps it on the old law. R3 is new.
+        await ReadyAsync("R3").ConfigureAwait(false);
+        foreach (var key in new[] { "R2", "R3" })
+        {
+            try { await WorkAsync(key).ConfigureAwait(false); }
+            catch (MemoryAccessDeniedException) { }
+        }
+
+        var readDenied = false;
+        try { memory.ReadCanonical("WorkerAgent", workerGroups, "SharedPlaybook"); }
+        catch (MemoryAccessDeniedException) { readDenied = true; }
+        memory.WriteCanonical("WorkerAgent", workerGroups, "FieldNotes", "k", "v");
+        var entries = await engine.ActorStore.LoadAllAsync(next.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal), ct).ConfigureAwait(false);
+
+        return new TckResponse(true, new JsonObject
+        {
+            ["appendsBefore"] = appendsBefore,
+            ["appendsAfter"] = memory.PeekCanonical("AuditTrail").Count,
+            ["deadBatches"] = entries.Sum(e => e.PendingBatches.Count(b => b.Dead)),
+            ["toolCallsAfterDenial"] = ledger.Calls.Count - callsBefore,
+            ["revokedReadDenied"] = readDenied,
+            ["retainedEntry"] = memory.PeekCanonical("SharedPlaybook").SequenceEqual(["canon-1"]),
+            ["addedStoreWritable"] = memory.ReadCanonical("WorkerAgent", workerGroups, "FieldNotes").Count == 1
+        });
     }
 
     private sealed class SimpleClampExtern : IOrgExternDispatcher

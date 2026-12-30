@@ -10,6 +10,7 @@ from autoorg_core.actor_store import ActorStateStore, UnknownEmitTargetError, de
 from autoorg_core.budget import ToolBudgetExceededError
 from autoorg_core.cluster import ForwardedToolBudgetExceededError
 from autoorg_core.internal_delivery import InternalDeliveryController
+from autoorg_core.memory_backends import MemoryAccessDeniedError
 from autoorg_core.telemetry import delivery_metrics
 
 from ..model_failures import record_error_escalation
@@ -202,7 +203,7 @@ class BatchDelivery:
             # The stored cursor is still safe, and the failure below has its own lease check.
             _log.exception("Checkpoint of %s batch %s failed", batch.principal, batch.batch_id)
         try:
-            failed = self._record_failure(attempt.lease, exc)
+            failed = self._record_failure(attempt.lease, exc, attempt.source.index)
             if failed is not None and failed.get("dead"):
                 self._escalate_dead_agent_emit(failed, attempt.source.index, exc)
         except Exception:
@@ -213,8 +214,9 @@ class BatchDelivery:
         if isinstance(exc, Exception) and not _is_recorded(exc):
             self._record_failure(lease, exc)
 
-    def _record_failure(self, lease: _Lease, exc: Exception) -> dict[str, Any] | None:
-        permanent = isinstance(exc, (UnknownEmitTargetError, *TOOL_BUDGET_ERRORS))
+    def _record_failure(self, lease: _Lease, exc: Exception, failed_index: int | None = None) -> dict[str, Any] | None:
+        permanent = (isinstance(exc, (UnknownEmitTargetError, *TOOL_BUDGET_ERRORS))
+                     or (isinstance(exc, MemoryAccessDeniedError) and self._is_memory_effect(lease, failed_index)))
         failed = self._leases.record_failure(
             lease.actor, lease.key, lease.batch_id, str(exc), self._max_attempts(), permanent=permanent, expected=lease)
         if failed is None:
@@ -229,6 +231,13 @@ class BatchDelivery:
         delivery_metrics().batch_dead_lettered({
             "org.name": self._instances.current.org_name, "org.actor": lease.actor, "org.permanent": permanent})
         return failed
+
+    def _is_memory_effect(self, lease: _Lease, index: int | None) -> bool:
+        """Only a batch's own memory effect stays denied. A receiver that was denied runs again under the active bundle."""
+        entry = self._store.load_one(lease.actor, lease.key) if index is not None else None
+        batch = next((b for b in entry.pending_batches if b["batch_id"] == lease.batch_id), None) if entry else None
+        effects = batch["effects"] if batch else []
+        return index is not None and index < len(effects) and effects[index]["kind"] in ("append_memory", "curate_memory")
 
     def _escalate_dead_agent_emit(self, batch: dict[str, Any], failed_index: int, exc: Exception) -> None:
         """The agent's turn raised this failure instead of escalating it, so that the batch could retry. Now nothing will."""

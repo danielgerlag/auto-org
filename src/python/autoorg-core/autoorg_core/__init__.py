@@ -69,6 +69,7 @@ from .memory_backends import (
     InMemoryStoreBackend,
     JsonFileKvMemoryBackend,
     MemoryBackendBase,
+    MemoryAccessDeniedError,
     OrgSecurityViolationError,
     ScopedMemoryBroker,
 )
@@ -121,6 +122,7 @@ __all__ = [
     "OrgContractViolationError",
     "OrgEnvelope",
     "OrgHttpIngressServer",
+    "MemoryAccessDeniedError",
     "OrgSecurityViolationError",
     "OrgTelemetry",
     "PersistedActorEntry",

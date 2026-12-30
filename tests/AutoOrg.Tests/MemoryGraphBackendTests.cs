@@ -56,6 +56,8 @@ public sealed class MemoryGraphBackendTests
 
           role Steward sla 2h timeout expire
 
+          agent AgentA { model "m" turns 1 memory OpsReadPropose escalates Steward "Learn." }
+
           actor CuratorActor {
             memory OpsCurator
             state { curated_count: Int = 0 }
@@ -189,7 +191,7 @@ public sealed class MemoryGraphBackendTests
             Assert.Contains(hits, h => h.Contains("Escalations fire after 2 hours") && h.Contains($"owned_by->{idB}"));
 
             // ACL enforcement: OpsReadPropose cannot write canonical directly
-            Assert.Throws<OrgSecurityViolationException>(() =>
+            Assert.Throws<MemoryAccessDeniedException>(() =>
                 broker.WriteCanonical("AgentA", [new MemoryGroupBinding("OpsReadPropose", null)], "OrgKnowledge", "bad", "unauthorized"));
 
             // Propose quarantine persists in sibling sidecar OUTSIDE the store dir and promotes selectively
@@ -281,7 +283,7 @@ public sealed class MemoryGraphBackendTests
             Assert.Contains(reviewItems, r => r.Contains("superseded") && r.Contains(id1));
 
             // 2. Propose -> quarantine -> promote via real actor `curate OrgKnowledge(...)` turn!
-            engine.Memory.Propose("AgentX", [new MemoryGroupBinding("OpsReadPropose", null)], "OrgKnowledge", "Verified lesson: always check chargeback window");
+            engine.Memory.GetSharedBackend("OrgKnowledge").Propose("Verified lesson: always check chargeback window", "AgentX");
             Assert.DoesNotContain(mg.ReadAll(), e => e.Contains("chargeback window"));
 
             await engine.SubmitExternalAsync("C-1", "Steward", "CuratorActor", "CurateFact",

@@ -17,7 +17,7 @@ from .bundle import ProofPolicy, verify_bundle_integrity
 from .effects import decode_effect_ledger
 from .ingress import SignedRoleTaskVerifier
 from .kernel import ActorInstanceState, OrgAclDeniedError, OrgEnvelope, PythonOrgStepKernel
-from .memory_backends import OrgSecurityViolationError, ScopedMemoryBroker
+from .memory_backends import MemoryAccessDeniedError, OrgSecurityViolationError, ScopedMemoryBroker
 from .visualizer import build_topology
 
 
@@ -400,6 +400,57 @@ def handle_tck_request(
                     "oldKeyRetainedV1Schema": "settled_amount" in st1 and "migrated_amount" not in st1,
                     "newKeyUsedV2Schema": int(st2.get("migrated_amount", -1)) == 450,
                 }
+
+    if op == "memory_upgrade_test":
+        if engine_factory is None:
+            raise RuntimeError("memory_upgrade_test requires an engine_factory")
+        calls = []
+        worker_groups = [{"groupName": "OpsReadOnly", "attenuatedPerms": None}]
+        with engine_factory(
+            p["bundle"],
+            Path(p["bindingsPath"]),
+            tools={"LedgerApi": lambda op_, ctx, args: calls.append(op_) or "ok", "LookupApi": lambda op_, ctx, args: "ok"},
+            externs={"clamp_bonus": lambda args: max(0, int(args["amount"]))},
+        ) as eng:
+            def ready(key: str) -> None:
+                eng.submit_external(key, "Client", "GateActor", "ContextReady", {"req_id": key}, envelope_id=f"{key}-ready")
+
+            def work(key: str) -> None:
+                eng.submit_external(key, "Client", "GateActor", "WorkItem",
+                                    {"req_id": key, "amount": 100, "score": 0.2, "flags": ""}, envelope_id=f"{key}-work")
+
+            memory = eng.memory
+            memory.seed_canonical("SharedPlaybook", "canon-1")
+            ready("R1")
+            work("R1")
+            ready("R2")
+            appends_before, calls_before = len(memory.peek_canonical("AuditTrail")), len(calls)
+
+            eng.upgrade_bundle(p["nextBundle"], policy=p["policy"])
+
+            # R2 started before the upgrade, so a drain keeps it on the old law. R3 is new.
+            ready("R3")
+            for key in ("R2", "R3"):
+                try:
+                    work(key)
+                except MemoryAccessDeniedError:
+                    pass
+
+            read_denied = False
+            try:
+                memory.read_canonical("WorkerAgent", worker_groups, "SharedPlaybook")
+            except MemoryAccessDeniedError:
+                read_denied = True
+            memory.write_canonical("WorkerAgent", worker_groups, "FieldNotes", "k", "v")
+            return {
+                "appendsBefore": appends_before,
+                "appendsAfter": len(memory.peek_canonical("AuditTrail")),
+                "deadBatches": sum(bool(b.get("dead")) for e in eng.actor_store.load_all() for b in e.pending_batches),
+                "toolCallsAfterDenial": len(calls) - calls_before,
+                "revokedReadDenied": read_denied,
+                "retainedEntry": memory.peek_canonical("SharedPlaybook") == ["canon-1"],
+                "addedStoreWritable": len(memory.read_canonical("WorkerAgent", worker_groups, "FieldNotes")) == 1,
+            }
 
     if op == "actor_features_test":
         if engine_factory is None:

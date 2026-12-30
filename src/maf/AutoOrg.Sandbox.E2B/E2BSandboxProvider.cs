@@ -47,7 +47,7 @@ public sealed class E2BSandboxProvider : SandboxProviderBase
     internal Func<string, CancellationToken, Task<IPAddress[]>>? ProxyHostResolver { get; set; }
 
     public E2BSandboxProvider(SandboxProviderContext ctx)
-        : this(ctx, new HttpClient { Timeout = Timeout.InfiniteTimeSpan }, ownsHttp: true)
+        : this(ctx, NoRedirectHttp.CreateClient(Timeout.InfiniteTimeSpan), ownsHttp: true)
     {
     }
 

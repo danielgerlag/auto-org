@@ -268,7 +268,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/ingress/ExpenseActor/ClaimSubmitted \
 ```
 
 - **Status codes:** `200` accepted; `400` malformed JSON; `401` invalid/missing HMAC signature or stale `X-AutoOrg-Timestamp`; `403` spoofed internal actor/agent/role/`__timer__`/`__reminder__` sender or forbidden `task` response message; `413` request body > 1 MiB; `422` schema/ACL/`ensures` violation; `503` org paused (`--mode api`).
-- **Egress webhooks (`[server].egress_webhook_url`):** Dispatched post-commit as canonical snake_case JSON (`{ "org", "correlation_id", "sender", "msg_type", "payload", "timestamp" }`) with `X-AutoOrg-Signature: sha256=<hex>` when `egress_hmac_secret` is set and up to 3 exponential-backoff retries (shared by both Fabric and Orleans modes).
+- **Egress webhooks (`[server].egress_webhook_url`):** Dispatched post-commit as canonical snake_case JSON (`{ "org", "correlation_id", "sender", "msg_type", "payload", "timestamp" }`) with `X-AutoOrg-Signature: sha256=<hex>` when `egress_hmac_secret` is set and up to 3 exponential-backoff retries (shared by both Fabric and Orleans modes). A redirect counts as a failed attempt and is not followed.
 
 **Respond to a parked role task (`POST /v1/role-tasks/{taskId}/respond`):**
 

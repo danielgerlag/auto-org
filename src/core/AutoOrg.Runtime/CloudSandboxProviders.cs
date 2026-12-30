@@ -785,7 +785,7 @@ public sealed class AzureAcaSandboxProvider : SandboxProviderBase
         _useDefaultTokenAcquirer = useDefaultTokenAcquirer;
         _http = httpHandler is not null
             ? new HttpClient(httpHandler, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(120) }
-            : new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
+            : NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(120));
 
         var opts = ctx.Binding.Options;
         _endpoint = (opts?.GetValueOrDefault("pool_management_endpoint")
