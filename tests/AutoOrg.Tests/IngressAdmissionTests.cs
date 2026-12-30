@@ -327,10 +327,10 @@ public sealed class IngressAdmissionTests
     {
         await using var engine = new OrgFabricEngine(Bundle(KeyCapSource), ProofPolicy.DevBfs, Config(), [new BlockingTool()], new AutoRespondRoleTaskHandler());
         var seen = new ConcurrentQueue<(string Actor, bool Root)>();
-        engine.ClusterActorForwarder = (actor, _, _, _, _) =>
+        engine.ClusterActorForwarder = (hop, _) =>
         {
-            seen.Enqueue((actor, engine.IsForwardingIngressRoot));
-            return Task.FromResult(actor == "Slow");
+            seen.Enqueue((hop.ActorName, hop.IngressRoot));
+            return Task.FromResult(hop.ActorName == "Slow" ? new ActorForwardResult() : null);
         };
         await engine.SubmitExternalAsync("f-1", "Client", "Front", "Kick", Id("K"), ingressRoot: true);
         await engine.SubmitExternalAsync("f-2", "Client", "Front", "Kick", Id("K2"));

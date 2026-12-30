@@ -55,7 +55,7 @@ internal interface IAgentTurnDelivery
     /// <summary>True when emits are held in memory until <see cref="ReleaseTargetAndDeliverEmitsAsync"/>.</summary>
     bool HasHeldEmits { get; }
 
-    /// <summary>Accepts an emit in the calling tool's async flow and attributes it to the root being processed.</summary>
+    /// <summary>Accepts an emit and attributes it to the root being processed. It is delivered after the turn.</summary>
     void Emit(OrgEnvelope envelope);
 
     /// <summary>

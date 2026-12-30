@@ -54,7 +54,7 @@ describe('events in, on a server', { skip }, () => {
     service.add('a', 'b');
     await until('both', () => noted().length === 2);
     await sleep(2_000);
-    assert.equal(most, 1, 'never two at once');
+    assert.equal(most, 1, "one replica checks at a time");
     assert.deepEqual(noted().sort(), ['a', 'b']);
 
     // Whoever is checking dies in the middle of it, so the lease has to run out before another one starts.
@@ -69,7 +69,7 @@ describe('events in, on a server', { skip }, () => {
     const reads = service.reads.length;
     await on.start(1);
     await sleep(3_000);
-    assert.equal(service.reads.length, reads, 'the lease still holds');
+    assert.equal(service.reads.length, reads, "one replica checks at a time");
     service.add('c');
     await until('the other one', () => noted().includes('c'), 30_000);
     await sleep(1_500);
@@ -91,7 +91,7 @@ describe('events in, on a server', { skip }, () => {
     await user.decide(proposal.data.consentUrl);
     await until('each', () => new Set(service.reads.map(r => r.arguments.number)).size === many, 60_000);
     await sleep(5 * wait);
-    assert.equal(service.reads.length, many, JSON.stringify(service.reads.map(r => r.arguments.number)));
+    assert.equal(service.reads.length, many, "replicas don't ask again before it is time: " + JSON.stringify(service.reads.map(r => r.arguments.number)));
 
     const kept = async () => (await db.query("SELECT name FROM autoorg_host_documents WHERE name LIKE 'events/%'")).length;
     assert.equal(await kept(), many);
@@ -128,8 +128,8 @@ describe('events in, on a server', { skip }, () => {
     await until('the last one', () => noted().length === 3, 40_000);
     await sleep(1_000);
     clearInterval(watching);
-    assert.equal(most, 1, 'never two at once');
-    assert.deepEqual(noted(), ['a', 'b', 'c']);
+    assert.equal(most, 1, "one replica is told at a time");
+    assert.deepEqual(noted(), ['a', 'b', 'c'], "one replica is told at a time");
   });
 
   test('E2-26 an event that is too large to be told on a shared server is asked for, or the reason is shown', async () => {
@@ -157,7 +157,10 @@ describe('events in, on a server', { skip }, () => {
     await sleep(1_500);
     telling.trouble = {};
     telling.tell('large-again', { data: { ...large, [names.id]: 'large-again' } });
-    await until('the reason', async () => /an event of more than 256 KB/.test((await ai.call('show_org', { org_id: org })).data.events[0].problem), 30_000);
+    await until('the reason', async () => {
+      assert.ok(!noted().includes('large-again'), "one event can't fill a shared server's memory");
+      return /an event of more than 256 KB/.test((await ai.call('show_org', { org_id: org })).data.events[0].problem);
+    }, 30_000);
   });
 
   test('another person sees and stops nothing of it, and a program can’t be listened to', async () => {

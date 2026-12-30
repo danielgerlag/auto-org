@@ -279,23 +279,23 @@ public sealed class ActorPersistenceTests
         await using var podB = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler());
         var executed = new List<string>();
 
-        podA.ClusterActorForwarder = async (actorName, _, env, _, ct) =>
+        podA.ClusterActorForwarder = async (hop, ct) =>
         {
-            if (actorName == "ActorB")
+            if (hop.ActorName == "ActorB")
             {
-                await podB.SubmitExternalAsync(env.CorrelationId, env.Sender, env.Target, env.MsgType, new Dictionary<string, object?>(env.Payload), env.EnvelopeId, ct);
-                return true;
+                await podB.SubmitExternalAsync(hop.Envelope.CorrelationId, hop.Envelope.Sender, hop.Envelope.Target, hop.Envelope.MsgType, new Dictionary<string, object?>(hop.Envelope.Payload), hop.Envelope.EnvelopeId, ct);
+                return new ActorForwardResult();
             }
-            return false;
+            return null;
         };
-        podB.ClusterActorForwarder = async (actorName, _, env, _, ct) =>
+        podB.ClusterActorForwarder = async (hop, ct) =>
         {
-            if (actorName == "ActorA")
+            if (hop.ActorName == "ActorA")
             {
-                await podA.SubmitExternalAsync(env.CorrelationId, env.Sender, env.Target, env.MsgType, new Dictionary<string, object?>(env.Payload), env.EnvelopeId, ct);
-                return true;
+                await podA.SubmitExternalAsync(hop.Envelope.CorrelationId, hop.Envelope.Sender, hop.Envelope.Target, hop.Envelope.MsgType, new Dictionary<string, object?>(hop.Envelope.Payload), hop.Envelope.EnvelopeId, ct);
+                return new ActorForwardResult();
             }
-            return false;
+            return null;
         };
         podA.OnActorTurnExecuted = (_, a, k, m, _) => executed.Add($"A:{a}[{k}]:{m}");
         podB.OnActorTurnExecuted = (_, a, k, m, _) => executed.Add($"B:{a}[{k}]:{m}");

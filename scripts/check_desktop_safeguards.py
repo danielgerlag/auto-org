@@ -6,6 +6,7 @@ Runs against a scratch copy of the source tree, so a crash can't leave a safegua
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -42,7 +43,7 @@ SAFEGUARDS = [
     ("a reset discards what was waiting", DESKTOP + "OwnerReset.cs",
      "foreach (var task in await tasks.ListAsync(scope, default).ConfigureAwait(false)) await tasks.TryRemoveAsync(scope, task.TaskId, default).ConfigureAwait(false);", "", "P1-12"),
     ("host names are checked", DESKTOP + "OwnerGate.cs",
-     'ctx.Request.Host is not { Host: "localhost" or "127.0.0.1" } host || host.Port != _profile.Port', "false", "other sites"),
+     'ctx.Request.Host is not { Host: "localhost" or "127.0.0.1" } host || host.Port != _profile.Port', "false", "other sites and hosts"),
     ("whoever answers proves to be the host", DESKTOP + "DesktopHost.cs",
      ", ConnectCallback = HostIdentity.ConnectAsync", "", "whoever has the port"),
     ("a proof is good for one port", DESKTOP + "HostIdentity.cs",
@@ -59,8 +60,11 @@ SAFEGUARDS = [
      'if (record.Status != "active" && !action.Equals("upgrade", StringComparison.OrdinalIgnoreCase)) return true;', "", "redeploying identical"),
     ("source is self-contained", "src/core/AutoOrg.Core/AorgParser.cs",
      "if (_selfContained)", "if (false)", "source can’t pull in"),
-    ("running a program needs the owner", DESKTOP + "OwnerGate.cs",
-     ": mine.FirstConsent(body))", ": null)", "P2-11 running a program"),
+    # Proposal and inspection both consult this decision. Mutating only the proposal
+    # leaves the inspection blocked and tests an internal error instead of the invariant.
+    ("running a program needs the owner", DESKTOP + "DesktopConnections.cs",
+     'return ($"Connect the tool {target.Name}", points);',
+     'return target.Url is null ? null : ($"Connect the tool {target.Name}", points);', "P2-11 running a program"),
     ("raising a spending limit needs the owner", DESKTOP + "DesktopConnections.cs",
      'return next > Spend.LimitFor(orgId, org.InboxScope) ? "Raising a spending limit needs your passkey." : null;', "return null;", "P2-10 raising"),
     ("a live organization's secrets need the owner", DESKTOP + "DesktopConnections.cs",
@@ -92,7 +96,10 @@ SAFEGUARDS = [
      """if (path.Contains("//", StringComparison.Ordinal) || path.Contains('\\\\'))""", "if (false)", "an approved request can only go"),
 
     ("ids lead only into the caller's own part", HOSTED + "HostedAccess.cs",
-     "parts[2] = owner.Inside(parts[2]);", "parts[2] = parts[2].Contains('-') ? parts[2] : owner.Inside(parts[2]);", "P3-02 nothing says"),
+     # Only bypass qualification for an internal ID. Public IDs such as desk-7k2 must still work.
+     "parts[2] = owner.Inside(parts[2]);",
+     "parts[2] = parts[2].Length > owner.Prefix.Length && parts[2].IndexOf(HostOwner.KeySeparator) == owner.Key.Length"
+     " ? parts[2] : owner.Inside(parts[2]);", "P3-02 nothing says"),
     ("streams are cut to the caller's part", "src/maf/AutoOrg.Server/ControlPlaneHostBuilder.cs",
      "hosted is null ? null : ctx => OwnerGate.CallerOf(ctx).Owner.Owns", "null", "P3-02 pages that stay open"),
     ("a token has to be made out to this server", HOSTED + "HostedTokens.cs",
@@ -136,9 +143,9 @@ SAFEGUARDS = [
     ("a decision has one name on every replica", "src/maf/AutoOrg.Server/OrgMounts.cs",
      "_hosted?.DecisionKey ?? DeferredRoleTaskInbox.IdKeyFrom(srvCfg)", "DeferredRoleTaskInbox.IdKeyFrom(srvCfg)", "a decision that was answered"),
     ("each person has a share", HOSTED + "TurnShare.cs",
-     "private readonly SemaphoreSlim _free = new(places, places);", "private readonly SemaphoreSlim _free = new(1000, 1000);", "one person’s slow"),
+     "private readonly SemaphoreSlim _free = new(places, places);", "private readonly SemaphoreSlim _free = new(1000, 1000);", "one person’s slow work"),
     ("replies are limited", DESKTOP + "OutboundHttp.cs",
-     "return (_read += read) <= Limited.MaxBytes", "return (_read += read) >= 0", "a service that never stops"),
+     "return (_read += read) <= Limited.MaxBytes", "return (_read += read) >= 0", "a service that never stops sending doesn’t"),
     ("one event can't fill a shared server's memory", DESKTOP + "OutboundHttp.cs",
      "return Math.Max(longest, _read) > Limited.MaxEventBytes", "return Math.Max(longest, _read) < 0", "E2-26"),
     ("what arrives live follows the live rules", "src/maf/AutoOrg.Server/Moving/OrgParcel.cs",
@@ -187,7 +194,7 @@ SAFEGUARDS = [
     ("replicas don't ask again before it is time", EVENTS + "EventListener.Told.cs",
      "if (!held.IsDue(now, signedIn))", "if (false)", "E1-30"),
     ("a shape has no values", EVENTS + "EventMapper.cs",
-     'JsonValueKind.String => "text"', "JsonValueKind.String => value.GetValue<string>()", "E1-22"),
+     'JsonValueKind.String => "text"', "JsonValueKind.String => value.GetValue<string>()", "E1-22 the AI app learns"),
     ("an app is told that it missed something", "src/core/AutoOrg.Runtime/InboxStores.cs",
      "more, from < purged)", "more, false)", "E3-04"),
     ("a place belongs to one run of an organization", EVENTS + "OutputFeed.cs",
@@ -216,14 +223,222 @@ SAFEGUARDS = [
 ]
 
 
+
+# Use the safeguard name as an assertion message unless the case already names the invariant.
+ASSERTIONS = {"a repeated check has the same key": "listener replay must reuse the original inbox identities"}
+
+# These checks first rule out an operational failure, then call assert.fail
+# for the observed regression. An ordinary comparison with the same message
+# (e.g. child exit 1 vs 0) is insufficient evidence.
+EXPLICIT_FAILURES = {
+    "spending is counted",
+    "a person's open streams are limited",
+    "the owner reads the consent page unmasked", "an approval is carried out once",
+    "resources leave connections for events", "a program with a secret is the one that was connected",
+    "whoever answers proves to be the host", "a proof is good for one port",
+    "a reset discards what was waiting", "running a program needs the owner",
+    "the environment is not readable", "organizations reach only the public internet",
+    "only listed bindings are allowed", "ids lead only into the caller's own part",
+    "an approval holds the connections on every replica", "a decision has one name on every replica",
+    "one offer arrives at a time", "a program whose app is gone ends", "a stream ends with its app",
+    "a stopped stream doesn't garble the others",
+}
+
+
+class Inconclusive(ValueError):
+    """The process did not prove whether this mutation was detected."""
+
+
+def parse_results(output: str, exit_code: int) -> list[dict]:
+    """Read the Node 24 reporter stream. IDs are local to one entry file, including imported cases."""
+    if exit_code not in (0, 1):
+        raise Inconclusive(f"Node exited with status {exit_code}")
+    try:
+        events = [json.loads(line) for line in output.splitlines()]
+        if not events or events[-1]["type"] != "test:summary":
+            raise Inconclusive("missing final Node summary")
+        summary = events.pop()
+        counts = summary["counts"]
+        if counts["cancelled"]:
+            failure = next((e for e in events if e["type"] == "test:fail"), {})
+            raise Inconclusive(f"Node cancelled or timed out a test: {failure.get('name')} {failure.get('message')}")
+        if not counts["tests"]:
+            raise Inconclusive("no matching tests")
+        by_id = {}
+        for event in events:
+            if (event["type"] not in ("test:pass", "test:fail") or event["kind"] not in ("test", "suite")
+                    or any(not isinstance(event[k], str) or not event[k] for k in ("name", "file", "entry"))
+                    or any(type(event[k]) is not int or event[k] < 0 for k in ("testId", "parentId", "nesting"))
+                    or type(event["skip"]) is not bool or type(event["todo"]) is not bool
+                    or not isinstance(event.get("message", ""), str)):
+                raise Inconclusive("unexpected Node result")
+            key = (event["entry"], event["testId"])
+            if key in by_id:
+                raise Inconclusive(f"duplicate test ID {key}")
+            by_id[key] = event
+
+        leaves = []
+        failed_suites = set()
+        expected_failed_suites = set()
+        for key, event in by_id.items():
+            failed = event["type"] == "test:fail"
+            if event["kind"] == "suite":
+                if failed:
+                    if event.get("failure") != "subtestsFailed":
+                        raise Inconclusive(f"suite setup/teardown failed: {event.get('message')}")
+                    failed_suites.add(key)
+                continue
+            leaf = event.copy()
+            names = [event["name"]]
+            ancestor = event
+            while ancestor["nesting"] > 0:
+                parent_key = (event["entry"], ancestor["parentId"])
+                parent = by_id[parent_key]
+                if parent["kind"] != "suite" or parent["nesting"] != ancestor["nesting"] - 1:
+                    raise Inconclusive("invalid suite nesting")
+                if failed:
+                    expected_failed_suites.add(parent_key)
+                names.append(parent["name"])
+                ancestor = parent
+            if ancestor["parentId"] != 0:
+                raise Inconclusive("top-level result has a parent")
+            leaf["identity"] = (event["entry"], event["file"], *reversed(names))
+            leaves.append(leaf)
+        if expected_failed_suites != failed_suites:
+            raise Inconclusive("unexpected suite failure or missing parent result")
+        actual = {
+            "tests": len(leaves), "suites": len(events) - len(leaves),
+            "failed": sum(e["type"] == "test:fail" for e in leaves),
+            "skipped": sum(e["skip"] for e in leaves), "todo": sum(e["todo"] for e in leaves),
+        }
+        actual["passed"] = len(leaves) - actual["failed"] - actual["skipped"] - actual["todo"]
+        if (any(type(counts[k]) is not int or counts[k] != n for k, n in actual.items())
+                or summary["success"] is not (exit_code == 0)
+                or bool(actual["failed"]) != bool(exit_code)):
+            raise Inconclusive("Node results disagree with summary or exit status")
+        return leaves
+    except (KeyError, TypeError, json.JSONDecodeError) as exc:
+        raise Inconclusive(f"malformed Node results: {exc}") from exc
+
+
+def find_control(leaves: list[dict], entry: str, pattern: str) -> tuple:
+    if any(e["type"] != "test:pass" for e in leaves):
+        raise Inconclusive("the unmodified control failed")
+    targets = [e for e in leaves if e["entry"] == entry and re.search(re.escape(pattern) + r"\b", e["name"])]
+    if len(targets) != 1:
+        raise Inconclusive(f"expected exactly one control for {pattern!r}, found {len(targets)}")
+    if targets[0]["skip"] or targets[0]["todo"]:
+        raise Inconclusive(f"skipped control for {pattern!r} (check Docker or AORG_TEST_POSTGRES)")
+    return targets[0]["identity"]
+
+
+def detected(run: subprocess.CompletedProcess, identity: tuple, safeguard: str) -> bool:
+    leaves = parse_results(run.stdout, run.returncode)
+    if len(leaves) != 1 or leaves[0]["identity"] != identity:
+        raise Inconclusive(f"expected only {identity!r}, got {[e['identity'] for e in leaves]}")
+    leaf = leaves[0]
+    if leaf["skip"] or leaf["todo"]:
+        raise Inconclusive("skipped target")
+    if leaf["type"] == "test:pass":
+        return False
+    # Only an assertion with the intended invariant as its message can kill a mutant.
+    # Timeouts, hook failures and unrelated assertions within the right test are inconclusive.
+    message = leaf.get("message", "")
+    expected = ASSERTIONS.get(safeguard, safeguard)
+    # A matching message alone cannot establish that the operation succeeded.
+    if "status" in leaf and (type(leaf["status"]) is not int or not 100 <= leaf["status"] < 600):
+        raise Inconclusive(f"invalid HTTP status in {safeguard}")
+    if leaf.get("status", 0) >= 500:
+        raise Inconclusive(f"unexpected HTTP {leaf['status']} in {safeguard}")
+    if safeguard in EXPLICIT_FAILURES and leaf.get("operator") != "fail":
+        raise Inconclusive(f"no explicit regression marker for {safeguard}: {message}")
+    if (leaf.get("failure") != "testCodeFailure" or leaf.get("code") != "ERR_ASSERTION"
+            or message.split("\n", 1)[0].split(": ", 1)[0] != expected):
+        raise Inconclusive(f"unexpected failure: {leaf.get('failure')} {leaf.get('code')} {message}\n{leaf.get('stack')}")
+    return True
+
+
+def run_node(entry: str, pattern: str, exe: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["node", "--test", "--test-force-exit", "--test-timeout=90000",
+         "--test-reporter=./safeguard-reporter.mjs", f"--test-name-pattern={pattern}", entry],
+        cwd=ROOT / "tests/desktop", env={**os.environ, "AORG_SERVER": str(exe)}, capture_output=True, text=True)
+
+
+def build(project: Path, *, restore: bool) -> None:
+    cmd = ["dotnet", "build", str(project), "-v", "q", "--nologo"]
+    if not restore:
+        cmd.append("--no-restore")
+    run = subprocess.run(cmd, capture_output=True, text=True)
+    if run.returncode:
+        raise Inconclusive(f"build failed ({run.returncode})\n{run.stdout[-2000:]}{run.stderr[-500:]}")
+
+
+def check(safeguard: tuple, tree: Path, identity: tuple) -> bool:
+    name, file, original, broken, _, *more = safeguard
+    path = tree / file
+    source = path.read_text(encoding="utf-8")
+    changed = source
+    for old, new in [(original, broken), *more]:
+        if changed.count(old) != 1 or old == new:
+            raise Inconclusive(f"stale mutation in {file}")
+        changed = changed.replace(old, new)
+    project = tree / "src/maf/AutoOrg.Server"
+    exe = project / "bin/Debug/net10.0" / ("aorg-server.exe" if os.name == "nt" else "aorg-server")
+    try:
+        path.write_text(changed, encoding="utf-8")
+        build(project, restore=not (project / "obj/project.assets.json").is_file())
+        run = run_node(identity[0], "^" + re.escape(identity[-1]) + "$", exe)
+        try:
+            return detected(run, identity, name)
+        except Inconclusive as exc:
+            raise Inconclusive(f"{exc} (exit {run.returncode})\n{run.stderr[-1000:]}") from exc
+    finally:
+        path.write_text(source, encoding="utf-8")
+
+
+def test_files(selected: list[tuple]) -> dict[str, str]:
+    desktop = ROOT / "tests/desktop"
+    texts = {p.name: p.read_text(encoding="utf-8") for p in desktop.glob("*.test.mjs")}
+    texts["phase1.test.mjs"] += (desktop / "phase1.cases.mjs").read_text(encoding="utf-8")
+    cases = {}
+    for _, _, _, _, test, *_ in selected:
+        matches = [entry for entry, text in texts.items()
+                   if any("test(" in line and test in line for line in text.splitlines())]
+        if len(matches) != 1:
+            raise Inconclusive(f"expected one test file for {test!r}: {matches}")
+        cases[test] = matches[0]
+    return cases
+
+
+def run_controls(cases: dict[str, str], exe: Path) -> dict[str, tuple]:
+    """Validate each selected case on this job's unmodified build before mutating it."""
+    identities = {}
+    for entry in sorted(set(cases.values())):
+        targets = [test for test, file in cases.items() if file == entry]
+        pattern = "|".join(re.escape(test) + r"\b" for test in targets)
+        run = run_node(entry, pattern, exe)
+        try:
+            leaves = parse_results(run.stdout, run.returncode)
+            if run.returncode:
+                failed = next(leaf for leaf in leaves if leaf["type"] == "test:fail")
+                raise Inconclusive(f"{failed['name']} failed: {failed.get('message')}")
+            for test in targets:
+                identities[test] = find_control(leaves, entry, test)
+        except Inconclusive as exc:
+            raise Inconclusive(f"{entry} (exit {run.returncode}): {exc}\n{run.stderr[-500:]}") from exc
+        print(f"{entry} passed {len(targets)} selected controls", flush=True)
+    return identities
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--only", help="run safeguards whose name contains this text")
     args = parser.parse_args()
-    survivors = []
-    # The hosted server repeats the phase 1 cases; for these, the desktop host is enough.
-    texts = {p.name: p.read_text(encoding="utf-8") for p in sorted((ROOT / "tests/desktop").glob("*.test.mjs"))}
-    texts["phase1.test.mjs"] += (ROOT / "tests/desktop/phase1.cases.mjs").read_text(encoding="utf-8")
+    selected = [s for s in SAFEGUARDS if not args.only or args.only in s[0]]
+    if not selected:
+        parser.error("no safeguards selected")
+    caught = survived = inconclusive = 0
     with tempfile.TemporaryDirectory(prefix="aorg-safeguards-") as scratch:
         tree = Path(scratch).resolve() / "repo"  # macOS temp paths are symlinks, which breaks NuGet restore
         tracked = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "src/core", "src/maf", "src/mission-control",
@@ -235,43 +450,27 @@ def main() -> int:
                 shutil.copy2(ROOT / name, tree / name)
         project = tree / "src/maf/AutoOrg.Server"
         exe = project / "bin/Debug/net10.0" / ("aorg-server.exe" if os.name == "nt" else "aorg-server")
-        for safeguard, file, original, broken, test, *more in SAFEGUARDS:
-            if args.only and args.only not in safeguard:
-                continue
-            path = tree / file
-            source = path.read_text(encoding="utf-8")
-            edits = [(original, broken), *more]
-            if any(source.count(old) != 1 for old, _ in edits):
-                print(f"STALE     {safeguard}: update this script, the code it breaks has changed")
-                survivors.append(safeguard)
-                continue
-            changed = source
-            for old, new in edits:
-                changed = changed.replace(old, new)
-            path.write_text(changed, encoding="utf-8")
-            try:
-                build = subprocess.run(["dotnet", "build", str(project), "-v", "q", "--nologo"], capture_output=True, text=True)
-                if build.returncode:
-                    print(f"NO BUILD  {safeguard}\n{build.stdout[:400]}")
-                    survivors.append(safeguard)
-                    continue
-                run = subprocess.run(["node", "--test", "--test-force-exit", "--test-timeout=90000", f"--test-name-pattern={test}\\b", *(name for name, text in texts.items() if test in text)],
-                                     cwd=ROOT / "tests/desktop", env={**os.environ, "AORG_SERVER": str(exe)}, capture_output=True, text=True)
-                if not re.search(r"^\S+ tests [1-9]", run.stdout, re.M):
-                    print(f"NO TEST   {safeguard}: nothing is named {test!r}")
-                    survivors.append(safeguard)
-                    continue
-                if re.search(r"^\S+ skipped [1-9]", run.stdout, re.M) and not re.search(r"^\S+ fail [1-9]", run.stdout, re.M):
-                    print(f"SKIPPED   {safeguard}: {test!r} needs Docker or AORG_TEST_POSTGRES")
-                    survivors.append(safeguard)
-                    continue
-                caught = run.returncode != 0 and "✖" in run.stdout
-                print(f"{'caught' if caught else 'SURVIVED':<9} {safeguard} ({test})", flush=True)
-                if not caught:
-                    survivors.append(safeguard)
-            finally:
-                path.write_text(source, encoding="utf-8")
-    return 1 if survivors else 0
+        try:
+            cases = test_files(selected)
+            build(project, restore=True)
+            identities = run_controls(cases, exe)
+            print(f"controls={len(identities)} selected_mutations={len(selected)}", flush=True)
+        except (Inconclusive, OSError) as exc:
+            print(f"INCONCLUSIVE control: {exc}")
+            inconclusive = len(selected)
+        else:
+            for safeguard in selected:
+                name, _, _, _, test, *_ = safeguard
+                try:
+                    killed = check(safeguard, tree, identities[test])
+                    caught += killed
+                    survived += not killed
+                    print(f"{'detected' if killed else 'SURVIVED'} {name} ({test})", flush=True)
+                except (Inconclusive, OSError) as exc:
+                    inconclusive += 1
+                    print(f"INCONCLUSIVE {name} ({test}): {exc}", flush=True)
+    print(f"evaluated={len(selected)} detected={caught} surviving={survived} inconclusive={inconclusive}")
+    return 0 if caught == len(selected) else 1
 
 
 if __name__ == "__main__":

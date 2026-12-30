@@ -559,6 +559,8 @@ jobs:
           (cd tests/desktop && npm ci --no-audit --no-fund)
           (cd tools/map-app && npm ci --no-audit --no-fund)
           cd tests/desktop && npx playwright install --with-deps chromium-headless-shell
+      - name: Test the safeguard verdicts
+        run: python -m unittest discover -s scripts -p 'test_desktop_safeguards.py'
       - name: Prove the acceptance tests notice a missing safeguard
         run: python scripts/check_desktop_safeguards.py
 

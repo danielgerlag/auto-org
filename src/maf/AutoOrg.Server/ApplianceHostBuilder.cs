@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
@@ -347,21 +346,15 @@ public static class ApplianceHostBuilder
         if (rendezvousEnabled)
         {
             router = ClusterHttp.CreateRouter(options, config.ServerBinding);
-            engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, forwardCt) =>
+            engine.ClusterActorForwarder = async (hop, forwardCt) =>
             {
-                var ingressRoot = engine.IsForwardingIngressRoot;
-                var inboxRoot = engine.IsForwardingInboxRoot;
-                var inboxRootEnvelopeId = engine.InboxRootEnvelopeId;
-                var awaitCascade = engine.IsAwaitingForwardedCascade;
-                var hopCount = engine.CurrentHopCount;
-                var ingress = currentIngressPod.Value ?? options.PodIp;
-                var (forwarded, executedOn) = await router.RouteOrForwardAsync(actorName, key, env, ingress, forwardCt,
-                    receiverCommitOnly: receiverCommitOnly, ingressRoot: ingressRoot,
-                    onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
-                    awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId,
-                    hopCount: hopCount).ConfigureAwait(false);
-                if (forwarded) engine.ReportForwardedOutcome(env.EnvelopeId, null, executedOn);
-                return forwarded;
+                string? outcome = null;
+                var (forwarded, executedOn) = await router.RouteOrForwardAsync(
+                    hop.ActorName, hop.Key, hop.Envelope, currentIngressPod.Value ?? options.PodIp, forwardCt,
+                    receiverCommitOnly: hop.ReceiverCommitOnly, ingressRoot: hop.IngressRoot, onOutcome: reported => outcome = reported,
+                    awaitCascade: hop.AwaitCascade, inboxRoot: hop.InboxRoot, inboxRootEnvelopeId: hop.InboxRootEnvelopeId,
+                    hopCount: hop.HopCount).ConfigureAwait(false);
+                return forwarded ? new ActorForwardResult(outcome, executedOn) : null;
             };
         }
 
@@ -554,32 +547,7 @@ public static class ApplianceHostBuilder
         }
         var actorDecls = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         engine.ForwardStatelessActors = true;
-        engine.ClusterActorForwarder = async (actorName, key, env, _, _) =>
-        {
-            if (!actorDecls.TryGetValue(actorName, out var actorDecl))
-                return false;
-            var dto = new OrleansEnvelopeDto
-            {
-                EnvelopeId = env.EnvelopeId,
-                CorrelationId = env.CorrelationId,
-                Sender = env.Sender,
-                Target = env.Target,
-                MsgType = env.MsgType,
-                PayloadJson = env.Payload.ToDictionary(
-                    k => k.Key,
-                    k => JsonSerializer.Serialize(k.Value is IEnumerable<string> set ? set.ToArray() : k.Value),
-                    StringComparer.Ordinal)
-            };
-            try
-            {
-                await OrleansOrgRouter.DeliverAsync(orleansGrains, actorDecl, key, dto).ConfigureAwait(false);
-            }
-            catch (OrgAclDeniedException ex)
-            {
-                throw new OrgSecurityViolationException(ex.Message);
-            }
-            return true;
-        };
+        engine.ClusterActorForwarder = DeclarativeOrleansEffectHost.ForwardTo(orleansGrains, bundle.Spec);
 
         // Grain mailboxes are not observable, so Orleans applies only max_inflight (not max_waiters_per_key).
         var deliverToAgent = IngressHttp.ToEngine(engine, limitKeyWaiters: false);
@@ -731,7 +699,8 @@ internal sealed class EngineActiveSpecSource(OrgSpec initial) : IOrgSpecSource
 }
 
 /// <summary>
-/// Routes grain effects. <paramref name="engine"/> runs and records them, so an effect looks the same on every host.
+/// Runs grain effects through <paramref name="engine"/>'s dispatcher, so an effect does and records the same on every host. This
+/// class adds only what Orleans does differently: receivers are grains, and every role task is parked in the durable inbox.
 /// </summary>
 internal sealed class DeclarativeOrleansEffectHost(
     OrgFabricEngine engine,
@@ -752,125 +721,156 @@ internal sealed class DeclarativeOrleansEffectHost(
     public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default)
         => engine.ExecutePreCommitEffectAsync(correlationId, actorName, CallerKey(actorName, entityKey), effect, ct);
 
-    public async Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default)
+    public void OnTurnStarted(OrgEnvelope envelope, string actorName) => engine.RecordActorTurnStarted(envelope, actorName);
+
+    public Task OnTurnExecutedAsync(OrgEnvelope envelope, string actorName, string entityKey, StepOutcome outcome, TimeSpan elapsed, CancellationToken ct = default)
     {
-        var started = Stopwatch.GetTimestamp();
-        try
-        {
-            await DispatchAsync(correlationId, actorName, entityKey, item, ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            OrgTelemetry.DeliveryEffectLatency.Record(Stopwatch.GetElapsedTime(started).TotalSeconds,
-                new KeyValuePair<string, object?>("org.name", _bundle.Spec.Name),
-                new KeyValuePair<string, object?>("effect.kind", item.Kind == "emit" ? "emit_message" : item.Kind));
-        }
+        engine.RecordActorTurn(envelope, _actors[actorName], entityKey, outcome, elapsed);
+        return Task.CompletedTask;
     }
 
-    private async Task DispatchAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct)
+    /// <summary>Sends the engine's actor deliveries (an agent's emits, or a message submitted to it) to the actors' grains.</summary>
+    public static Func<ActorForwardRequest, CancellationToken, Task<ActorForwardResult?>> ForwardTo(IGrainFactory grains, OrgSpec spec)
     {
+        var actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        return async (hop, _) =>
+        {
+            if (!actors.TryGetValue(hop.ActorName, out var actor)) return null;
+            var env = hop.Envelope;
+            try
+            {
+                await OrleansOrgRouter.DeliverAsync(grains, actor, hop.Key, new OrleansEnvelopeDto
+                {
+                    EnvelopeId = env.EnvelopeId,
+                    CorrelationId = env.CorrelationId,
+                    Sender = env.Sender,
+                    Target = env.Target,
+                    MsgType = env.MsgType,
+                    PayloadJson = env.Payload.ToDictionary(
+                        k => k.Key,
+                        k => JsonSerializer.Serialize(k.Value is IEnumerable<string> set ? set.ToArray() : k.Value),
+                        StringComparer.Ordinal),
+                    InboxRootEnvelopeId = env.RootEnvelopeId,
+                    HopCount = hop.HopCount
+                }).ConfigureAwait(false);
+            }
+            catch (OrgAclDeniedException ex)
+            {
+                throw new OrgSecurityViolationException(ex.Message);
+            }
+            return new ActorForwardResult();
+        };
+    }
+
+    public Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default)
+    {
+        var actor = _actors[actorName];
+        return engine.Outbox.DispatchAsync(actor, entityKey, ToBatch(correlationId, actor, item), new ItemHost(this, item), ct: ct);
+    }
+
+    /// <summary>A grain stores each effect as its own outbox item, so an item is a batch of one.</summary>
+    private ActorDeliveryBatch ToBatch(string correlationId, ActorDecl actor, PendingOutboxItemDto item)
+    {
+        var id = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey;
+        OrgEnvelope Envelope(string sender, string target, string msgType, Dictionary<string, object?> payload)
+            => new(id, correlationId, sender, target, msgType, payload, item.InboxRootEnvelopeId);
+
+        var args = Decode(item.ArgsJson);
+        OrgEnvelope? envelope = null;
+        OutboxEffect effect;
         switch (item.Kind)
         {
             case "irreversible_tool":
-                var args = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
-                await engine.InvokeIrreversibleToolAsync(correlationId, actorName, CallerKey(actorName, entityKey),
-                    new InvokeIrreversibleToolOutbox(item.IdempotencyKey, item.TargetOrTool, item.OpOrMsgType, args), _bundle.LawSha256, ct).ConfigureAwait(false);
+                effect = new InvokeIrreversibleToolOutbox(item.IdempotencyKey, item.TargetOrTool, item.OpOrMsgType, args);
                 break;
-
-            case "escalate":
-                engine.RecordActorEscalation(correlationId, actorName, entityKey, item.TargetOrTool, item.OpOrMsgType);
-                break;
-
             case "append_memory":
-                engine.AppendActorMemory(correlationId, actorName, _actors[actorName].MemoryGroups, new AppendMemoryOutbox(item.TargetOrTool, item.OpOrMsgType));
+                effect = new AppendMemoryOutbox(item.TargetOrTool, item.OpOrMsgType);
                 break;
-
             case "curate_memory":
-                engine.CurateActorMemory(correlationId, actorName, _actors[actorName].MemoryGroups, new CurateMemoryOutbox(item.TargetOrTool, item.OpOrMsgType));
+                effect = new CurateMemoryOutbox(item.TargetOrTool, item.OpOrMsgType);
                 break;
-
+            case "escalate":
+                effect = new EscalateOutbox(item.TargetOrTool, item.OpOrMsgType);
+                break;
             case "emit":
-                engine.SignalActorEmit(correlationId, actorName, item.TargetOrTool, item.OpOrMsgType);
-                if (_actors.TryGetValue(item.TargetOrTool, out var targetActor))
-                {
-                    var targetKey = targetActor.KeyBy is not null && item.ArgsJson.TryGetValue(targetActor.KeyBy.Name, out var kj)
-                        ? OrgStepKernel.ResolveEntityKeyFromValue(targetActor, ServerJsonHelpers.DeserializeScalar(kj))
-                        : OrgStepKernel.SingletonKey;
-                    var nextDto = new OrleansEnvelopeDto
-                    {
-                        EnvelopeId = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,
-                        CorrelationId = correlationId,
-                        Sender = actorName,
-                        Target = item.TargetOrTool,
-                        MsgType = item.OpOrMsgType,
-                        PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal),
-                        InboxRootEnvelopeId = item.InboxRootEnvelopeId
-                    };
-                    await OrleansOrgRouter.DeliverAsync(grains, targetActor, targetKey, nextDto).ConfigureAwait(false);
-                    return;
-                }
-                if (_agents.ContainsKey(item.TargetOrTool))
-                {
-                    var payloadMap = item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
-                    var envId = string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey;
-                    await engine.DispatchInternalOutboxEmitAsync(
-                        correlationId, actorName, item.TargetOrTool, item.OpOrMsgType, payloadMap, envId, item.InboxRootEnvelopeId, ct).ConfigureAwait(false);
-                    return;
-                }
-                if (string.Equals(item.TargetOrTool, "External", StringComparison.Ordinal))
-                {
-                    var payloadMap = OrleansWire.DecodePayload(_bundle.Spec, item.OpOrMsgType, item.ArgsJson);
-                    var ev = new ExternalOutputEvent(
-                        DateTimeOffset.UtcNow,
-                        string.IsNullOrWhiteSpace(item.IdempotencyKey) ? $"em_{Guid.NewGuid():N}"[..16] : item.IdempotencyKey,
-                        correlationId,
-                        actorName,
-                        item.OpOrMsgType,
-                        payloadMap,
-                        item.InboxRootEnvelopeId);
-                    // The durable inbox output log (idempotent by the emit's envelope id), then the signed egress webhook.
-                    if (outputLog is not null)
-                        await outputLog(ev, ct).ConfigureAwait(false);
-                    if (!string.IsNullOrWhiteSpace(egressUrl) && egressHttp is not null)
-                        await WebhookEgressDispatcher.PostAsync(egressHttp, egressUrl, egressSecret, ev, maxRetries: 3, ct).ConfigureAwait(false);
-                    engine.RecordExternalOutput(ev);
-                    return;
-                }
-                engine.RecordEmitTargetRemoved(correlationId, actorName, item.TargetOrTool, item.OpOrMsgType);
-                throw new UnknownEmitTargetException(item.TargetOrTool, actorName, item.OpOrMsgType, correlationId);
-
-            case "assign_role_task":
-                if (roleTasks is null)
-                    throw new OrgConfigurationException($"No role task inbox is configured for '{item.TargetOrTool}' on {actorName}[{entityKey}].");
-                var pipeIdx = item.OpOrMsgType.IndexOf('|');
-                var taskName = pipeIdx >= 0 ? item.OpOrMsgType[..pipeIdx] : item.OpOrMsgType;
-                var boundHash = pipeIdx >= 0 ? item.OpOrMsgType[(pipeIdx + 1)..] : "";
-                var rtDecl = _bundle.Spec.RoleTaskDecls.FirstOrDefault(t => t.Name == taskName);
-                var rtSchema = rtDecl is null ? null : RoleTaskCodec.BuildSchema(_bundle.Spec, rtDecl);
-                var request = new RoleTaskRequest(
-                    correlationId,
-                    actorName,
-                    item.TargetOrTool,
-                    taskName,
-                    boundHash,
-                    item.ArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal),
-                    rtSchema,
-                    entityKey,
-                    _actors.TryGetValue(actorName, out var gated) ? gated.KeyBy?.Name : null,
-                    string.IsNullOrWhiteSpace(item.IdempotencyKey) ? null : item.IdempotencyKey,
-                    ActorStateSnapshot: item.ActorStateJson?.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal),
-                    RootEnvelopeId: item.InboxRootEnvelopeId);
-                using (var taskActivity = engine.BeginRoleTask(request))
-                {
-                    await roleTasks.ParkAsync(request, ct).ConfigureAwait(false);
-                    taskActivity?.SetTag("org.parked", true);
-                    engine.RecordRoleTaskParked(request);
-                }
+                effect = new EmitMessageOutbox(item.TargetOrTool, item.OpOrMsgType, args);
+                envelope = Envelope(actor.Name, item.TargetOrTool, item.OpOrMsgType, args);
                 break;
-
+            case "assign_role_task":
+                var separator = item.OpOrMsgType.IndexOf('|');
+                var taskName = separator >= 0 ? item.OpOrMsgType[..separator] : item.OpOrMsgType;
+                var boundHash = separator >= 0 ? item.OpOrMsgType[(separator + 1)..] : "";
+                effect = new RoleTaskOutbox(item.TargetOrTool, taskName, args, boundHash);
+                envelope = Envelope(item.TargetOrTool, actor.Name, taskName, []);
+                break;
             default:
                 throw new NotSupportedException($"Unsupported Orleans outbox kind '{item.Kind}'.");
         }
+        return new ActorDeliveryBatch(
+            item.ItemId.ToString("N"), item.TurnEnvelopeId ?? "", correlationId, DateTimeOffset.UtcNow, _bundle.LawSha256, actor.MemoryGroups,
+            Decode(item.ActorStateJson ?? []), [new ActorDeliveryEffect(id, effect, envelope)], [], HopCount: item.HopCount);
+    }
+
+    private static Dictionary<string, object?> Decode(Dictionary<string, string> fieldsJson)
+        => fieldsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
+
+    /// <summary>Sends one item's envelopes to grains, this silo's agents or the outside world, and parks its role task.</summary>
+    private sealed class ItemHost(DeclarativeOrleansEffectHost owner, PendingOutboxItemDto item) : IOutboxHost
+    {
+        public Task SendEmitAsync(OrgEnvelope envelope, int hopCount, CancellationToken ct)
+            => owner.SendEmitAsync(envelope, item, hopCount, ct);
+
+        public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest request, CancellationToken ct) => owner.ParkRoleTaskAsync(request, ct);
+    }
+
+    private async Task SendEmitAsync(OrgEnvelope envelope, PendingOutboxItemDto item, int hopCount, CancellationToken ct)
+    {
+        if (_actors.TryGetValue(envelope.Target, out var actor))
+        {
+            await OrleansOrgRouter.DeliverAsync(grains, actor, OrgStepKernel.ResolveEntityKey(actor, envelope.Payload), new OrleansEnvelopeDto
+            {
+                EnvelopeId = envelope.EnvelopeId,
+                CorrelationId = envelope.CorrelationId,
+                Sender = envelope.Sender,
+                Target = envelope.Target,
+                MsgType = envelope.MsgType,
+                // The stored JSON goes on unchanged; the receiving grain restores the declared types.
+                PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal),
+                InboxRootEnvelopeId = envelope.RootEnvelopeId,
+                HopCount = hopCount
+            }).ConfigureAwait(false);
+            return;
+        }
+        if (_agents.ContainsKey(envelope.Target))
+        {
+            await engine.DispatchInternalOutboxEmitAsync(
+                envelope.CorrelationId, envelope.Sender, envelope.Target, envelope.MsgType, new Dictionary<string, object?>(envelope.Payload, StringComparer.Ordinal),
+                envelope.EnvelopeId, envelope.RootEnvelopeId, ct, hopCount).ConfigureAwait(false);
+            return;
+        }
+        if (envelope.Target != "External")
+        {
+            engine.RecordEmitTargetRemoved(envelope.CorrelationId, envelope.Sender, envelope.Target, envelope.MsgType);
+            throw new UnknownEmitTargetException(envelope.Target, envelope.Sender, envelope.MsgType, envelope.CorrelationId);
+        }
+
+        var output = new ExternalOutputEvent(
+            DateTimeOffset.UtcNow, envelope.EnvelopeId, envelope.CorrelationId, envelope.Sender, envelope.MsgType,
+            OrleansWire.DecodePayload(_bundle.Spec, envelope.MsgType, item.ArgsJson), envelope.RootEnvelopeId);
+        // The durable inbox output log (idempotent by the emit's envelope id), then the signed egress webhook.
+        if (outputLog is not null)
+            await outputLog(output, ct).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(egressUrl) && egressHttp is not null)
+            await WebhookEgressDispatcher.PostAsync(egressHttp, egressUrl, egressSecret, output, maxRetries: 3, ct).ConfigureAwait(false);
+        engine.RecordExternalOutput(output);
+    }
+
+    private async Task<RoleTaskResponse> ParkRoleTaskAsync(RoleTaskRequest request, CancellationToken ct)
+    {
+        if (roleTasks is null)
+            throw new OrgConfigurationException($"No role task inbox is configured for '{request.RoleName}' on {request.ActorName}[{request.ActorKey}].");
+        await roleTasks.ParkAsync(request, ct).ConfigureAwait(false);
+        return new RoleTaskResponse(new Dictionary<string, object?>(StringComparer.Ordinal), "") { Parked = true };
     }
 
     public Task RecordSlaEscalationAsync(string correlationId, string actorName, string entityKey, string roleName, string outcome, CancellationToken ct = default)

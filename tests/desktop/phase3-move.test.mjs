@@ -1,5 +1,6 @@
 // Phase 3: an organization moves from a computer to a hosted server. However often either side is stopped, it runs in one place.
 import assert from 'node:assert/strict';
+import { expectOneOffer } from './safeguard-assertions.mjs';
 import { gzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -202,7 +203,12 @@ describe('phase 3: moving', { skip }, () => {
     await until('the end', async () => !(await home.alive()), 40_000);
     delete home.env.AORG_TEST_CRASH_AT;
     await home.start();
-    await until('its return', () => here() === 'active', 30_000);
+    await until('its return', async () => {
+      if (here() === 'active') return true;
+      if ((await ana.http('GET', offered)).json.status === 'superseded')
+        assert.equal(here(), 'active', "a cancelled move is finished after a crash");
+      return false;
+    }, 30_000);
     await until('its withdrawal', async () => (await ana.http('GET', offered)).json.status === 'superseded');
     assert.equal(await there(), null);
     await watch.stop();
@@ -217,11 +223,14 @@ describe('phase 3: moving', { skip }, () => {
     await on.kill(0);
     await user.decide(cancel.data.consentUrl);
     await until('its return', () => here() === 'active', 30_000);
-    await until('the note of it', () => waiting() === 1, 30_000);
+    await until('the note of it', () => {
+      assert.doesNotMatch(home.log(), /never confirmed that it forgot/, "a cancelled move is taken back in the end");
+      return waiting() === 1;
+    }, 30_000);
     // It isn't forgotten with the process, and doesn't keep the organization from working.
     await home.restart();
     await sleep(3_000);
-    assert.deepEqual([waiting(), here()], [1, 'active']);
+    assert.deepEqual([waiting(), here()], [1, 'active'], "a cancelled move is taken back in the end");
     await on.start(0);
     await until('its withdrawal', async () => (await ana.http('GET', offered)).json.status === 'superseded', 60_000);
     await until('the end of it', () => waiting() === 0, 30_000);
@@ -242,7 +251,7 @@ describe('phase 3: moving', { skip }, () => {
     await until('the second one', async () => await there() === 'arriving');
     await step('withdraw', first, { release: first.withdrawal });
     await step('withdraw', first, { release: first.withdrawal });
-    assert.equal(await there(), 'arriving');
+    assert.equal(await there(), 'arriving', "a move that is taken back late leaves a newer one alone");
     assert.equal((await step('activate', second, { release: second.release })).data.phase, 'done');
     assert.equal(await there(), 'active');
   });
@@ -289,7 +298,7 @@ describe('phase 3: moving', { skip }, () => {
       ['not JSON', 'x'], ['null', 'null'], ['a bomb', ' '.repeat(17 * 1024 * 1024)], ['a wrong hash', good, { sha256: hash('other') }], ['not packed', good, { parcel: 'AAAA' }], ['a bad id', good, { name: '../x' }],
     ]) {
       const reply = await offer(ai, ++n, content, extra);
-      assert.ok(reply.isError, `${what}: ${reply.text}`);
+      assert.ok(reply.isError, what.startsWith('live ') ? "what arrives live follows the live rules" : `${what}: ${reply.text}`);
       assert.doesNotMatch(reply.text, /HTTP 500|NullReference/, what);
     }
     assert.deepEqual((await ai.call('list_approvals')).data.changes, []);
@@ -301,16 +310,26 @@ describe('phase 3: moving', { skip }, () => {
     assert.match((await offer(ai, 100, { ...good, title: 'Another' })).text, /different organization/);
     // Sent several times at once, one arrives, and what waits for approval is that one.
     const many = await Promise.all(Array.from({ length: 8 }, (_, i) => offer(ai, 101, { ...good, title: `Copy ${i % 4}` }, { name: 'copies' })));
-    const [won, ...same] = many.filter(m => !m.isError), changes = (await ai.call('list_approvals')).data.changes.filter(c => /Copy/.test(c.title));
-    assert.deepEqual([same.length, new Set([won, ...same].map(m => m.data.approvalUrl)).size, changes.length], [1, 1, 1], many.map(m => m.text).join('\n'));
+    const changes = (await ai.call('list_approvals')).data.changes.filter(c => /Copy/.test(c.title));
+    expectOneOffer(many, changes, "one offer arrives at a time");
     const [{ json }] = await db.query("SELECT json FROM autoorg_host_documents WHERE name = $1", [`parcels/${id(101)}`]);
-    assert.match(changes[0].title, new RegExp(`Take in ${JSON.parse(JSON.parse(json).json).title} from`));
+    const title = JSON.parse(JSON.parse(json).json).title;
+    assert.ok(changes[0].title.includes(`Take in ${title} from`), 'the pending approval must match the stored offer');
     // The release alone doesn't start it, nor does accepting without it. An AI app can't accept.
     assert.match((await ai.call('receive_org', { step: 'activate', transfer_id: id(100), release }, { fails: true })).text, /hasn't accepted/);
     assert.equal((await on.http('POST', `/desktop/moves/${id(100)}/accept`, {}, { cookie: await signIn(on, 'ana'), origin: on.origin })).status, 403);
-    assert.match((await ai.call('receive_org', { step: 'activate', transfer_id: id(100), release: 'guess' }, { fails: true })).text, /doesn't release/);
+    const unapproved = await ai.call('receive_org', { step: 'activate', transfer_id: id(100), release: 'guess' }, { fails: null });
+    const releaseCheck = 'a moved organization starts only when released';
+    assert.ok(unapproved.isError, releaseCheck);
+    // A guessed release that gets as far as checking acceptance already bypassed the release check.
+    // An unrelated server error must still fail the test without counting as detection.
+    assert.match(unapproved.text, /doesn't release/, /hasn't accepted/.test(unapproved.text) ? releaseCheck : undefined);
     // Once accepted the computer may have let go of it, so an AI app here can't throw it away, not even with the release.
-    for (const proof of [undefined, release]) assert.match((await ai.call('receive_org', { step: 'withdraw', transfer_id: id(100), release: proof }, { fails: true })).text, /Only the computer it comes from/);
+    for (const proof of [undefined, release]) {
+      const withdrawn = await ai.call('receive_org', { step: 'withdraw', transfer_id: id(100), release: proof }, { fails: null });
+      assert.ok(withdrawn.isError, "only its computer takes a move back");
+      assert.match(withdrawn.text, /Only the computer it comes from/);
+    }
     for (const step of ['status', 'activate', 'withdraw']) {
       const [real, never] = await Promise.all([100, 999].map(async k => (await ben.call('receive_org', { step, transfer_id: id(k), release }, { fails: true })).text));
       assert.equal(real, never, step);

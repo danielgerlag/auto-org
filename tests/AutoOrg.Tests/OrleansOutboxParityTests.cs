@@ -6,6 +6,8 @@ using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.Orleans;
 using AutoOrg.Server;
+using Microsoft.Agents.AI;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Orleans;
@@ -14,7 +16,7 @@ using Xunit;
 
 namespace AutoOrg.Tests;
 
-/// <summary>Runs one actor turn on the MAF engine and on Orleans grains, then compares what each effect did and recorded.</summary>
+/// <summary>Runs actor turns on the MAF engine and on Orleans grains, then compares what they and their effects did and recorded.</summary>
 [Trait("Category", "OrleansCertification")]
 public sealed class OrleansOutboxParityTests
 {
@@ -34,17 +36,21 @@ public sealed class OrleansOutboxParityTests
           }
           task Approve(id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
           role Owner sla 1h timeout expire
+          decision Tier(v: Int) -> Int first { v > 5 => 2 else => 1 }
           actor Desk[id: Id] {
             memory Ops
             state {
               found: Str = ""
               price: Int = 0
+              tier: Int = 0
             }
             on w: Work from Client {
               let hit = call Lookup.peek(w.id)
               let amount = extern quote(w.id)
               found = hit
               price = amount
+              let level = Tier(amount)
+              tier = level
               call Ledger.charge(w.id)
               append Audit(w.note)
               curate Playbook(w.note)
@@ -64,9 +70,6 @@ public sealed class OrleansOutboxParityTests
         """;
 
     private static readonly OrgBundle Bundle = OrgBundle.Build(AorgParser.Parse(Source), Source);
-
-    /// <summary>Recorded by the turn itself, which grains own on Orleans, not by one of its effects.</summary>
-    private static readonly HashSet<string> TurnEvents = ["EXTERNAL_IN", "ACTOR_TURN"];
 
     private sealed class RecordingTool(string name, ConcurrentQueue<string> calls) : IOrgToolAdapter
     {
@@ -112,7 +115,7 @@ public sealed class OrleansOutboxParityTests
         engine.Memory.Propose("Worker", [new MemoryGroupBinding("Ops", null)], "Playbook", "limit=5");
         engine.OnSignal += signal =>
         {
-            if (Describe(signal, target) is { } text) signals.Enqueue(text);
+            if (Describe(signal) is { } text) signals.Enqueue(text);
         };
         using var meters = new MeterListener
         {
@@ -183,24 +186,23 @@ public sealed class OrleansOutboxParityTests
 
         return new Observed(
             [.. calls],
-            [.. engine.FlightLog.Where(f => !TurnEvents.Contains(f.EventKind)).Select(f => $"{f.CorrelationId} {f.Principal} {f.EventKind} {f.Detail}")],
+            [.. engine.FlightLog.Where(f => f.EventKind != "EXTERNAL_IN").Select(f => $"{f.CorrelationId} {f.Principal} {f.EventKind} {f.Detail}")],
             [.. signals],
             [.. engine.GetExternalOutputs().Select(o => $"{o.CorrelationId} {o.Sender} {o.MsgType} {JsonSerializer.Serialize(o.Payload)}")],
             [.. timed],
             [.. tasks.Select(t => $"{t.ActorName}[{t.ActorKey}] {t.RoleName} {t.TaskName} {JsonSerializer.Serialize(t.ActorStateSnapshot)}")]);
     }
 
-    /// <summary>The effect-level part of a live signal. Turn signals and measured durations are dropped.</summary>
-    private static string? Describe(RealtimeOrgSignal signal, string actor)
+    /// <summary>A live signal without its timestamp and measured duration. The ingress signals of the message itself are dropped.</summary>
+    private static string? Describe(RealtimeOrgSignal signal)
     {
         var data = JsonSerializer.SerializeToElement(signal.Data);
         string Get(string name) => data.GetProperty(name).ToString();
         return signal.Type switch
         {
-            "memory_state" => $"memory_state {data}",
+            "memory_state" or "actor_state" => $"{signal.Type} {data}",
             "packet" when Get("category") != "external" => $"packet {Get("from")} -> {Get("to")} {Get("label")} {Get("category")}",
-            "node_status" when Get("nodeId") != "Client" && (Get("nodeId") != actor || Get("status") == "waiting_role")
-                => $"node_status {Get("nodeId")} {Get("status")}",
+            "node_status" when Get("nodeId") != "Client" => $"node_status {Get("nodeId")} {Get("status")}",
             _ => null
         };
     }
@@ -215,7 +217,7 @@ public sealed class OrleansOutboxParityTests
     [Theory]
     [InlineData("Desk")]
     [InlineData("Relayer")]
-    public async Task EffectsMatchTheFabricEngine(string target)
+    public async Task TurnsAndEffectsMatchTheFabricEngine(string target)
     {
         var fabric = await ObserveAsync(target, orleans: false);
         var orleans = await ObserveAsync(target, orleans: true);
@@ -228,5 +230,129 @@ public sealed class OrleansOutboxParityTests
             () => Assert.Equal(fabric.Outputs, orleans.Outputs),
             () => Assert.Equal(fabric.TimedEffects, orleans.TimedEffects),
             () => Assert.Equal(fabric.Tasks, orleans.Tasks));
+    }
+
+    private const string CycleSource = """
+        org HopParity version "1.0.0"
+          msg Open(id: Id)
+          msg Ping(id: Id)
+          msg Pong(id: Id)
+          msg Ask(id: Id)
+          msg Seen(id: Id)
+          role Owner sla 1h timeout expire
+          actor Left[id: Id] {
+            state { open: Bool = false n: Int = 0 }
+            on o: Open from Client { open = true }
+            on p: Ping from Client | Helper {
+              stash_until open
+              n = n + 1
+              emit Pong(p.id) -> Right
+            }
+          }
+          actor Right[id: Id] {
+            state { n: Int = 0 }
+            on p: Pong from Left {
+              n = n + 1
+              emit Ask(p.id) -> Helper
+              emit Seen(p.id) -> External
+            }
+          }
+          agent Helper {
+            model "m" turns 2
+            receives Ask
+            emits Ping -> Left
+            escalates Owner
+            "Ping."
+          }
+        """;
+
+    private static readonly OrgBundle CycleBundle = OrgBundle.Build(AorgParser.Parse(CycleSource), CycleSource);
+
+    private sealed class PingBack(AgentCapabilityShell shell) : IChatClient
+    {
+        public async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            await shell.BoundTools.OfType<AIFunction>().Single(t => t.Name == "emit_Ping_to_Left")
+                .InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?> { ["id"] = "K-7" }), cancellationToken);
+            return new ChatResponse(new ChatMessage(ChatRole.Assistant, "done"));
+        }
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+
+    /// <summary>
+    /// Runs a cycle through two actors and an agent, started by a message that was stashed first. Returns what stopped it, how
+    /// often each receiver ran, and the inbox entry its outputs belong to.
+    /// </summary>
+    private static async Task<(string Stopped, int Left, int Right, string?[] Roots)> RunCycleAsync(bool orleans)
+    {
+        var config = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding> { ["m"] = new("stub", "chat_completions") }, new Dictionary<string, DecisionTierBinding>(),
+            DeliveryBinding: new DeliveryBindingEntry(MaxHops: 4));
+        await using var engine = new OrgFabricEngine(CycleBundle, ProofPolicy.UnsafeUnverified, config, [], new AutoRespondRoleTaskHandler())
+            .RegisterExternalAgent("Helper", shell => new ChatClientAgent(new PingBack(shell), name: shell.AgentName));
+        var stopped = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        engine.OnSignal += signal =>
+        {
+            if (signal.Data is FlightEvent { EventKind: "DELIVERY_MAX_HOPS_EXCEEDED" } flight) stopped.TrySetResult($"{flight.Principal} {flight.Detail}");
+        };
+        string[] messages = ["Ping", "Open"];
+        if (orleans)
+        {
+            using var host = Host.CreateDefaultBuilder()
+                .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
+                    .AddMemoryGrainStorage("AutoOrgStore")
+                    .UseInMemoryReminderService())
+                .ConfigureServices(services =>
+                {
+                    services.AddSingleton(CycleBundle);
+                    services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(engine, sp.GetRequiredService<IGrainFactory>()));
+                })
+                .Build();
+            await host.StartAsync();
+            try
+            {
+                var grains = host.Services.GetRequiredService<IGrainFactory>();
+                engine.ForwardStatelessActors = true;
+                engine.ClusterActorForwarder = DeclarativeOrleansEffectHost.ForwardTo(grains, CycleBundle.Spec);
+                var left = CycleBundle.Spec.Actors.Single(a => a.Name == "Left");
+                foreach (var message in messages)
+                    await OrleansOrgRouter.DeliverAsync(grains, left, "K-7", new OrleansEnvelopeDto
+                    {
+                        EnvelopeId = message, CorrelationId = "corr-1", Sender = "Client", Target = "Left", MsgType = message,
+                        PayloadJson = new() { ["id"] = "\"K-7\"" }, InboxRootEnvelopeId = $"root-{message}"
+                    });
+                await stopped.Task.WaitAsync(TimeSpan.FromSeconds(20));
+            }
+            finally { await host.StopAsync(); }
+        }
+        else
+        {
+            foreach (var message in messages)
+            {
+                var handoff = await engine.SubmitExternalWithHandoffAsync(new OrgEnvelope(
+                    message, "corr-1", "Client", "Left", message, new Dictionary<string, object?> { ["id"] = "K-7" }, $"root-{message}"));
+                await engine.DeliverPendingAsync(handoff);
+            }
+        }
+
+        int Turns(string principal) => engine.FlightLog.Count(f => f.EventKind == "ACTOR_TURN" && f.Principal == principal);
+        return (await stopped.Task.WaitAsync(TimeSpan.FromSeconds(1)), Turns("Left[K-7]"), Turns("Right[K-7]"),
+            [.. engine.GetExternalOutputs().Select(o => o.RootEnvelopeId)]);
+    }
+
+    [Fact]
+    public async Task MaxHopsStopsACycleAtTheSameHopAsTheFabricEngine()
+    {
+        var fabric = await RunCycleAsync(orleans: false);
+        var orleans = await RunCycleAsync(orleans: true);
+
+        Assert.Equal("Left[K-7] dropped emit Pong -> Right at hop 5 (max_hops=4)", fabric.Stopped);
+        Assert.Equal((fabric.Stopped, fabric.Left, fabric.Right), (orleans.Stopped, orleans.Left, orleans.Right));
+        // The agent's emits stay with the message that started the cycle, not the one that released it.
+        Assert.Equal(["root-Ping", "root-Ping"], fabric.Roots);
+        Assert.Equal(fabric.Roots, orleans.Roots);
     }
 }

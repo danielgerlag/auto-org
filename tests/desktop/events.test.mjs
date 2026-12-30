@@ -1,10 +1,11 @@
 // An organization listens to another app's MCP server: what is new there becomes its own messages, with every AI app closed.
 import assert from 'node:assert/strict';
+import { expectDenial } from './safeguard-assertions.mjs';
 import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
-import { assertNotes, recordNotes } from './event-notes.mjs';
+import { assertNotes, listenerSaved, recordNotes } from './event-notes.mjs';
 import { eventService, protectedTool, resultOf } from './fakes.mjs';
 import { closeBrowser, connect, filesWith, fixture, machine, owner, root, sink, sleep, until } from './harness.mjs';
 
@@ -223,13 +224,17 @@ describe('events in', () => {
     log.onRequest = body => { if (body.op === 'note') service.add(`answer-to-${body.args.item_id}`); };
     await listen({ max_per_hour: 5 });
     service.add('start');
-    await until('it to stop', async () => (await events())[0].state === 'limit');
+    await until('it to stop', async () => {
+      assert.ok(noted().length <= 5, "too many messages stop it");
+      return (await events())[0].state === 'limit';
+    });
     assert.equal(noted().length, 5);
     await until('the notification', () => on.notified().filter(n => JSON.stringify(n).includes('Stopped listening')).length === 1);
     assert.match((await ai.call('show_org', { org_id: org })).text, /stopped itself after 5 messages in an hour; the user starts it again/);
 
     const refused = await on.http('POST', `/desktop/orgs/${org}/events/new_item/resume`, {});
-    assert.deepEqual([refused.status, refused.json.code], [403, 'owner_required']);
+    expectDenial(refused.status, 403, "starting again after that needs the owner");
+    assert.equal(refused.json?.code, 'owner_required');
     log.onRequest = undefined;
     await openConnections();
     await user.page.getByText('Check that it isn’t answering itself').waitFor();
@@ -255,7 +260,7 @@ describe('events in', () => {
     await connectService();
     await ai.call('create_org', { org_id: org, source, bindings: listening() });
     await sleep(every * 4);
-    assert.equal(service.reads.length, 0);
+    assert.equal(service.reads.length, 0, "drafts don't listen");
     assert.match((await ai.call('show_org', { org_id: org })).text, /starts when it goes live/);
 
     const proposal = await ai.call('propose_change', { org_id: org, go_live: true });
@@ -271,13 +276,14 @@ describe('events in', () => {
     await until('what appeared meanwhile', () => noted().includes('while-paused'));
 
     const folder = join(on.home, 'owner', 'events');
-    // A save replaces the file through a temporary one, which is there for a moment.
-    await until('one file of its own', () => readdirSync(folder).length === 1);
+    // The tool can receive the item before the listener has persisted its receipt.
+    await until('one committed listener file with the resumed delivery and no siblings',
+      () => listenerSaved(folder, `${org}.new_item.json`, 1));
     const gone = await ai.call('delete_org', { org_id: org }, { fails: null });
     await approve(gone.data.consentUrl);
     await sleep(every);
     const last = service.reads.length;
-    await until('it to be forgotten', () => readdirSync(folder).length === 0, 30_000);
+    await until('all listener files to be removed', () => readdirSync(folder).length === 0, 30_000);
     assert.equal(service.reads.length, last);
   });
 
@@ -421,8 +427,17 @@ describe('events in', () => {
     assert.equal((await on.http('PUT', '/desktop/secrets/service_key', { value: secret })).status, 200);
     const args = [join(root, 'tests/desktop/fixtures/event-program.mjs'), file, '--key', '${secret:service_key}'];
     await approve((await ai.call('connect_tool', { name: 'Program', command: process.execPath, args })).data.consentUrl);
-    const proposal = await goLive(listening({ url: undefined, command: process.execPath, args }));
+    const bindings = listening({ url: undefined, command: process.execPath, args });
+    await ai.call('create_org', { org_id: org, source, bindings });
+    const proposal = await ai.call('propose_change', { org_id: org, go_live: true }, { fails: null });
+    const address = [process.execPath, ...args.slice(0, -1), '<secret service_key>'].join(' ');
+    const refusal = `Watcher can't go live yet: [events.new_item] listens to ${address}, which isn't connected. Connect it with connect_tool first`;
+    if (proposal.isError === true && proposal.data?.ok === false && proposal.data.error === refusal && proposal.text === refusal)
+      assert.fail("a program with a secret is the one that was connected");
+    assert.equal(Boolean(proposal.isError), false, 'propose_change failed for the connected program');
     assert.doesNotMatch(JSON.stringify(proposal.data), new RegExp(secret));
+    await approve(proposal.data.consentUrl);
+    assert.equal((await ai.call('show_org', { org_id: org })).data.mode, 'live');
     await until('it to listen', async () => (await events())[0].state === 'listening');
     items.push(service.item('with-a-secret'));
     write();
@@ -440,7 +455,7 @@ describe('events in', () => {
     await approve((await ai.call('connect_tool', asked)).data.consentUrl);
     const { text } = await ai.call('connect_tool', asked);
     assert.match(text, new RegExp(service.names.list));
-    assert.deepEqual([filesWith(on, secret), text.includes(secret)], [[], false]);
+    assert.deepEqual([filesWith(on, secret), text.includes(secret)], [[], false], "a shape has no secrets");
   });
 
   test('E1-20 a server with nothing but a resource', async () => {
@@ -456,7 +471,7 @@ describe('events in', () => {
   test('E1-21 a tool without a label is allowed, and nothing reads it before the owner agrees', async () => {
     service.hint = undefined;
     const asked = await connectService({ listen_to: service.names.tool });
-    assert.match(asked.text, /needs the user's approval/);
+    assert.match(asked.text, /needs the user's approval/, "an unlabelled tool isn't read before the owner agrees");
     const again = await connectService({ listen_to: service.names.tool });
     assert.equal(again.data.status, 'consent_required');
     assert.equal(service.reads.length, 0);
@@ -476,7 +491,7 @@ describe('events in', () => {
     service.items.push({ ...service.item('private-id', 'private title'), count: 7, tags: ['private tag'], people: { 'ana@example.com': 'private person' } });
     const shown = await connectService({ listen_to: service.names.tool });
     const { shape } = shown.data.listen;
-    assert.deepEqual(shape[service.names.list][0], { [service.names.id]: 'text', [service.names.title]: 'text', count: 'number', tags: ['text'], people: { '*': 'text' } });
+    assert.deepEqual(shape[service.names.list][0], { [service.names.id]: 'text', [service.names.title]: 'text', count: 'number', tags: ['text'], people: { '*': 'text' } }, "a shape has no values");
     assert.doesNotMatch(JSON.stringify(shown), /private|ana@example/);
     assert.match(shown.text, new RegExp(`url = "${service.url}"\\r?\\ntool = "${service.names.tool}"`));
   });
@@ -499,7 +514,10 @@ describe('events in', () => {
     await act('pause');
     await act('resume');
     service.add('d', 'e', 'f');
-    await until('it to stop', async () => (await events())[0].state === 'limit');
+    await until('it to stop', async () => {
+      assert.ok(noted().length <= 5, "resuming doesn't start the count again");
+      return (await events())[0].state === 'limit';
+    });
     await until('the last ones', () => noted().length === 5);
     await sleep(500);
     assert.equal(noted().length, 5);
@@ -514,7 +532,7 @@ describe('events in', () => {
     const request = { name: 'Program', command: process.execPath, args, listen_to: service.names.tool, listen_with: { amount: 500 } };
     const asked = await ai.call('connect_tool', request);
     const point = asked.data.points.find(p => p.text.includes(`Then reads ${service.names.tool} once`));
-    assert.deepEqual([point?.level, point?.detail], ['danger', '{"amount":500}']);
+    assert.deepEqual([point?.level, point?.detail], ['danger', '{"amount":500}'], "the first approval says what is read");
     await approve(asked.data.consentUrl);
     assert.match((await ai.call('connect_tool', request)).text, new RegExp(`Result of ${service.names.tool}: \\{`), 'once is enough');
   });
@@ -529,7 +547,7 @@ describe('events in', () => {
     service.items.push(service.item('echo', `You sent ${secret}.`));
     await until('the item', () => noted().length === 1);
     const { title } = JSON.parse(log.requests[0].body).args;
-    assert.equal(title, 'You sent [secret].');
+    assert.equal(title, 'You sent [secret].', "a service can't put a secret in a message");
     assert.deepEqual(filesWith(on, secret), []);
   });
 
