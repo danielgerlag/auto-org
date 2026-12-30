@@ -496,6 +496,100 @@ public sealed class InvariantDiscoveryTests
     }
 
     [Fact]
+    public void DeclaredIntFieldWithFractionalWriteOrDefault_RetainsInequalitiesAlongsideEquality()
+    {
+        var previous = Environment.GetEnvironmentVariable(SmtSolverLocator.EnvVar);
+        try
+        {
+            Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, "none");
+
+            // 1. Declared Int field with an unexplored handler writing 5e-10 (0.0000000005):
+            // BFS only explores 0 under `settled`, yet `<= 0` and `>= 0` must NOT be dropped in favor of `== 0`.
+            const string literalFracWrite = """
+                org FractionalIntWrite version "1.0.0"
+                  msg Settle(id: Id, ok: Bool)
+                  msg Drift(id: Id)
+                  actor Gauge[id: Id] {
+                    state { n: Int = 1 settled: Bool = false }
+                    on s: Settle from World {
+                      if s.ok { settled = true n = 0 }
+                      else { n = -1 }
+                    }
+                    on d: Drift from World {
+                      settled = true
+                      n = 0.0000000005
+                    }
+                  }
+                  verify V {
+                    bounds { Id: {"K"} ok: {true, false} max_world_inputs_per_key: 1 }
+                    input World: Settle -> Gauge
+                  }
+                """;
+            var litReport = InvariantDiscovery.Discover(AorgParser.Parse(literalFracWrite));
+            Assert.Contains(litReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.n == 0"));
+            Assert.Contains(litReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.n <= 0"));
+            Assert.Contains(litReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.n >= 0"));
+
+            // 2. Declared Int field written from a Float message field also retains `<= 0` and `>= 0`.
+            const string floatMsgWrite = """
+                org FloatPayloadToInt version "1.0.0"
+                  msg Settle(id: Id, ok: Bool)
+                  msg Drift(id: Id, frac: Float)
+                  actor Gauge[id: Id] {
+                    state { n: Int = 1 settled: Bool = false }
+                    on s: Settle from World {
+                      if s.ok { settled = true n = 0 }
+                      else { n = -1 }
+                    }
+                    on d: Drift from World {
+                      settled = true
+                      n = d.frac
+                    }
+                  }
+                  verify V {
+                    bounds { Id: {"K"} ok: {true, false} max_world_inputs_per_key: 1 }
+                    input World: Settle -> Gauge
+                  }
+                """;
+            var msgReport = InvariantDiscovery.Discover(AorgParser.Parse(floatMsgWrite));
+            Assert.Contains(msgReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.n == 0"));
+            Assert.Contains(msgReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.n <= 0"));
+            Assert.Contains(msgReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.n >= 0"));
+
+            // 3. Direct GuaranteedIntegralFields checks: fractional defaults and transitive fractional writes are excluded.
+            var fracDefaultAndTransitive = AorgParser.Parse("""
+                org EdgeInts version "1.0.0"
+                  msg Tick(id: Id, step: Int)
+                  actor A[id: Id] {
+                    state { badDefault: Int = 0.5 a: Int = 0 b: Int = 0 pure: Int = 0 }
+                    on t: Tick from Env {
+                      a = b
+                      b = 0.0000000005
+                      pure = pure + t.step
+                    }
+                  }
+                """);
+            var guaranteed = InvariantDiscovery.GuaranteedIntegralFields(fracDefaultAndTransitive, fracDefaultAndTransitive.Actors.Single());
+            Assert.Contains("pure", guaranteed);
+            Assert.DoesNotContain("badDefault", guaranteed);
+            Assert.DoesNotContain("a", guaranteed);
+            Assert.DoesNotContain("b", guaranteed);
+
+            // 4. SimpleSupportDesk's `refund_usd` and `pending_usd` qualify as guaranteed-integral.
+            var deskPath = Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", "..",
+                "examples", "SimpleSupportDesk", "desk.aorg");
+            var desk = AorgParser.ParseFile(deskPath);
+            var deskGuaranteed = InvariantDiscovery.GuaranteedIntegralFields(desk, desk.Actors.Single());
+            Assert.Contains("refund_usd", deskGuaranteed);
+            Assert.Contains("pending_usd", deskGuaranteed);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, previous);
+        }
+    }
+
+    [Fact]
     public async Task DiscoverCli_WhenSolverUnavailable_PrintsNoteOnceWithoutRepeatingPerCandidate()
     {
         var previous = Environment.GetEnvironmentVariable(SmtSolverLocator.EnvVar);

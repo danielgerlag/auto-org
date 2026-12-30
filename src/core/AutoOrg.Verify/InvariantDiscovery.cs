@@ -137,15 +137,131 @@ public static class InvariantDiscovery
             kept.Add((a, new(a.TargetCollection, declaration, evidence, candidate.Witnesses, check.Status, check.Detail, check.FuzzValidated)));
         }
         var intFields = spec.Actors
-            .SelectMany(a => a.StateFields
-                .Where(f => SymbolicEncoder.SortOfType(f.TypeName) == SSort.Int)
-                .Select(f => (a.Name, f.Name)))
+            .SelectMany(a => GuaranteedIntegralFields(spec, a).Select(field => (a.Name, field)))
             .ToHashSet();
         findings.AddRange(DropSubsumedNumericBounds(kept, intFields));
         if (refuted > 0)
             notes.Add($"Discarded {refuted} candidate(s) refuted by symbolic checking.");
         return new(spec.Name, proof.Solver, proof.SolverQueries + guardQueries, scenarios, findings, rankings, gaps, notes);
     }
+
+    internal static HashSet<string> GuaranteedIntegralFields(OrgSpec spec, ActorDecl actor)
+    {
+        if (spec.Migrations.Any(m => m.ActorRules.Any(r => r.ActorName == actor.Name)))
+            return new HashSet<string>(StringComparer.Ordinal);
+
+        var emptyEnv = new Dictionary<string, object?>(StringComparer.Ordinal);
+        var stateFieldNames = actor.StateFields.Select(f => f.Name).ToHashSet(StringComparer.Ordinal);
+        var candidates = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var f in actor.StateFields)
+        {
+            if (f.TypeName != "Int") continue;
+            try
+            {
+                if (ExprEvaluator.Evaluate(f.DefaultValue, emptyEnv) is int)
+                    candidates.Add(f.Name);
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            {
+                // Non-constant or failing default is conservatively excluded.
+            }
+        }
+        if (candidates.Count == 0) return candidates;
+
+        var msgByName = new Dictionary<string, MsgDecl>(StringComparer.Ordinal);
+        foreach (var m in spec.Messages) msgByName.TryAdd(m.Name, m);
+        var taskByName = new Dictionary<string, RoleTaskDecl>(StringComparer.Ordinal);
+        foreach (var t in spec.RoleTaskDecls) taskByName.TryAdd(t.Name, t);
+
+        var handlerInfo = new List<(ActorHandler Handler, List<AssignStmt> Writes, HashSet<string> Shadowed, bool ParamShadowed, HashSet<string> PayloadIntFields)>(actor.Handlers.Count);
+        foreach (var h in actor.Handlers)
+        {
+            var stmts = StaticAnalyzer.FlattenStmts(h.Body).ToList();
+            var locals = new HashSet<string>(StringComparer.Ordinal);
+            var writes = new List<AssignStmt>();
+            foreach (var s in stmts)
+            {
+                switch (s)
+                {
+                    case LetJudgeStmt lj: locals.Add(lj.VarName); break;
+                    case LetDecideStmt ld: locals.Add(ld.VarName); break;
+                    case LetExternStmt le: locals.Add(le.VarName); break;
+                    case LetCallStmt lc when lc.VarName is not null: locals.Add(lc.VarName); break;
+                    case AssignStmt a:
+                        if (stateFieldNames.Contains(a.TargetField)) writes.Add(a);
+                        else locals.Add(a.TargetField);
+                        break;
+                }
+            }
+
+            // OrgStepKernel.BuildEvalEnv overlays ParamName, KeyBy (always a string key), and locals over state fields.
+            var shadowed = new HashSet<string>(locals, StringComparer.Ordinal) { h.ParamName };
+            if (actor.KeyBy is not null) shadowed.Add(actor.KeyBy.Name);
+            bool paramShadowed = locals.Contains(h.ParamName) || (actor.KeyBy is not null && actor.KeyBy.Name == h.ParamName);
+
+            var payloadIntFields = new HashSet<string>(StringComparer.Ordinal);
+            if (h.HandlerKind == "message")
+            {
+                if (msgByName.TryGetValue(h.MsgType, out var msg))
+                {
+                    foreach (var f in msg.Fields)
+                        if (f.TypeName == "Int") payloadIntFields.Add(f.Name);
+                }
+                else if (taskByName.TryGetValue(h.MsgType, out var task))
+                {
+                    foreach (var f in task.ResponseFields)
+                        if (f.TypeName == "Int") payloadIntFields.Add(f.Name);
+                }
+            }
+
+            handlerInfo.Add((h, writes, shadowed, paramShadowed, payloadIntFields));
+        }
+
+        // Greatest fixpoint: drop any candidate field with a write not guaranteed to evaluate to an Int.
+        bool changed = true;
+        while (changed && candidates.Count > 0)
+        {
+            changed = false;
+            foreach (var (h, writes, shadowed, paramShadowed, payloadIntFields) in handlerInfo)
+            {
+                foreach (var write in writes)
+                {
+                    if (!candidates.Contains(write.TargetField)) continue;
+                    if (write.SetAdd || !IsGuaranteedIntExpr(write.Value, candidates, shadowed, paramShadowed, h.ParamName, payloadIntFields))
+                    {
+                        candidates.Remove(write.TargetField);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        return candidates;
+    }
+
+    private static bool IsGuaranteedIntExpr(
+        Expr expr,
+        HashSet<string> candidates,
+        HashSet<string> shadowed,
+        bool paramShadowed,
+        string paramName,
+        HashSet<string> payloadIntFields) => expr switch
+    {
+        LiteralExpr { Value: int } => true,
+        IdentExpr id => candidates.Contains(id.Name) && !shadowed.Contains(id.Name),
+        MemberExpr { Target: IdentExpr p, Member: var m } =>
+            !paramShadowed && p.Name == paramName && payloadIntFields.Contains(m),
+        UnaryExpr { Op: "-" } u => IsGuaranteedIntExpr(u.Operand, candidates, shadowed, paramShadowed, paramName, payloadIntFields),
+        BinaryExpr { Op: "+" or "-" } b =>
+            IsGuaranteedIntExpr(b.Left, candidates, shadowed, paramShadowed, paramName, payloadIntFields) &&
+            IsGuaranteedIntExpr(b.Right, candidates, shadowed, paramShadowed, paramName, payloadIntFields),
+        CallExpr { FuncName: "size" or "len" or "count", Args.Count: 1 } => true,
+        CallExpr { FuncName: "abs", Args.Count: 1 } c =>
+            IsGuaranteedIntExpr(c.Args[0], candidates, shadowed, paramShadowed, paramName, payloadIntFields),
+        CallExpr { FuncName: "min" or "max", Args.Count: 2 } c =>
+            IsGuaranteedIntExpr(c.Args[0], candidates, shadowed, paramShadowed, paramName, payloadIntFields) &&
+            IsGuaranteedIntExpr(c.Args[1], candidates, shadowed, paramShadowed, paramName, payloadIntFields),
+        _ => false
+    };
 
     internal static IReadOnlyList<DiscoveredInvariant> DropSubsumedNumericBounds(
         IReadOnlyList<(NamedAssertion Assertion, DiscoveredInvariant Finding)> items,
