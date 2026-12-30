@@ -2,41 +2,15 @@
 from __future__ import annotations
 
 from contextlib import closing
-from datetime import datetime
-import hashlib
-import json
-import time
-import uuid
-from typing import Any
+from typing import Any, BinaryIO
 
-from ..file_store import (
-    DEFAULT_MAX_BYTES,
-    DEFAULT_MAX_MODEL_BYTES,
-    FileStore,
-    FileStoreError,
-    OrgFile,
-    _normalize_scope,
-    _validate_file_id,
-    _validate_media_type,
-    compute_sha256_hex,
-    sanitize_filename,
-)
+from ..file_store import DEFAULT_MAX_BYTES, DEFAULT_MAX_MODEL_BYTES
+from .object_store import ObjectFileStore
+
+_CHUNK_BYTES = 64 * 1024
 
 
-def _is_not_found(exc: Exception) -> bool:
-    resp = getattr(exc, "response", None)
-    if isinstance(resp, dict):
-        err = resp.get("Error") or {}
-        code = str(err.get("Code") or "")
-        if code in ("NoSuchKey", "NotFound", "404"):
-            return True
-        meta = resp.get("ResponseMetadata") or {}
-        if meta.get("HTTPStatusCode") == 404:
-            return True
-    return False
-
-
-class S3FileStore(FileStore):
+class S3FileStore(ObjectFileStore):
     """Amazon S3 implementation of `FileStore` for `.aorg` `File` fields and workspace archives."""
 
     def __init__(
@@ -56,16 +30,14 @@ class S3FileStore(FileStore):
         allowed_media_types: list[str] | None = None,
         client: Any | None = None,
     ) -> None:
-        if not bucket or not bucket.strip():
-            raise ValueError("Missing required 'bucket' option for files.s3 backend.")
-        self._bucket = bucket.strip()
-        self._prefix = (prefix or "").strip().strip("/")
-        self.max_bytes = int(max_bytes)
-        self.max_model_bytes = int(max_model_bytes)
-        self._ttl_sec = float(ttl_hours) * 3600.0 if ttl_hours is not None else None
-        self.allowed_media_types = list(allowed_media_types) if allowed_media_types else None
-        self.backend_description = (
-            f"s3 ({self._bucket}/{self._prefix})" if self._prefix else f"s3 ({self._bucket})"
+        super().__init__(
+            "s3",
+            bucket,
+            prefix=prefix,
+            max_bytes=max_bytes,
+            max_model_bytes=max_model_bytes,
+            ttl_hours=ttl_hours,
+            allowed_media_types=allowed_media_types,
         )
         if client is not None:
             self._client = client
@@ -113,115 +85,27 @@ class S3FileStore(FileStore):
             kwargs["config"] = Config(s3={"addressing_style": "path"})
         return boto3.client("s3", **kwargs)
 
-    def object_keys(self, scope: str, file_id: str) -> tuple[str, str]:
-        scope_hash = hashlib.sha256(scope.encode("utf-8")).hexdigest()[:24]
-        lead = f"{self._prefix}/{scope_hash}" if self._prefix else scope_hash
-        return f"{lead}/{file_id}.bin", f"{lead}/{file_id}.json"
+    def _put_object(self, key: str, content: bytes, content_type: str) -> None:
+        self._client.put_object(Bucket=self._bucket, Key=key, Body=content, ContentType=content_type)
 
-    def put_bytes(self, scope: str, content: bytes, media_type: str, filename: str | None = None) -> OrgFile:
-        sc = _normalize_scope(scope)
-        mt = _validate_media_type(media_type, self.allowed_media_types)
-        if len(content) > self.max_bytes:
-            raise FileStoreError("too_large", f"File exceeds max_bytes limit of {self.max_bytes} bytes.")
-        file_id = f"file_{uuid.uuid4().hex}"
-        data_key, meta_key = self.object_keys(sc, file_id)
-        desc = OrgFile(
-            id=file_id,
-            sha256=compute_sha256_hex(content),
-            media_type=mt,
-            size_bytes=len(content),
-            filename=sanitize_filename(filename),
-        )
-        self._client.put_object(
-            Bucket=self._bucket,
-            Key=data_key,
-            Body=bytes(content),
-            ContentType=mt,
-        )
-        meta_payload = json.dumps({"descriptor": desc.to_dict(), "stored_at": time.time()}).encode("utf-8")
-        self._client.put_object(
-            Bucket=self._bucket,
-            Key=meta_key,
-            Body=meta_payload,
-            ContentType="application/json",
-        )
-        return desc
+    def _download_object(self, key: str, target: BinaryIO) -> None:
+        resp = self._client.get_object(Bucket=self._bucket, Key=key)
+        with closing(resp["Body"]) as body:
+            while chunk := body.read(_CHUNK_BYTES):
+                target.write(chunk)
 
-    def _read_meta(self, scope: str, file_id: str) -> OrgFile | None:
-        data_key, meta_key = self.object_keys(scope, file_id)
-        try:
-            resp = self._client.get_object(Bucket=self._bucket, Key=meta_key)
-            with closing(resp["Body"]) as stream:
-                body = stream.read()
-            raw = json.loads(body.decode("utf-8"))
-        except Exception as exc:
-            if _is_not_found(exc) or isinstance(exc, json.JSONDecodeError):
-                return None
-            raise
-        stored_at = float(raw.get("stored_at") or 0.0)
-        if stored_at <= 0.0:
-            raw_iso = raw.get("StoredAtUtc")
-            if isinstance(raw_iso, str) and raw_iso:
-                try:
-                    stored_at = datetime.fromisoformat(raw_iso.replace("Z", "+00:00")).timestamp()
-                except ValueError:
-                    stored_at = 0.0
-        if self._ttl_sec is not None and stored_at > 0.0 and (time.time() - stored_at) > self._ttl_sec:
-            self._try_delete(data_key)
-            self._try_delete(meta_key)
-            return None
-        desc_obj = raw.get("descriptor") or raw.get("Descriptor")
-        desc, _ = OrgFile.try_from_obj(desc_obj)
-        return desc
-
-    def stat(self, scope: str, file_id: str) -> OrgFile | None:
-        return self._read_meta(_normalize_scope(scope), _validate_file_id(file_id))
-
-    def read_bytes(self, scope: str, file_id: str, max_bytes: int | None = None) -> tuple[OrgFile, bytes] | None:
-        sc = _normalize_scope(scope)
-        fid = _validate_file_id(file_id)
-        desc = self._read_meta(sc, fid)
-        if desc is None:
-            return None
-        cap = self.max_bytes if max_bytes is None else int(max_bytes)
-        if desc.size_bytes > cap:
-            raise FileStoreError("too_large", f"File '{file_id}' ({desc.size_bytes} bytes) exceeds read limit of {cap} bytes.")
-        data_key, _ = self.object_keys(sc, fid)
-        try:
-            resp = self._client.get_object(Bucket=self._bucket, Key=data_key)
-            with closing(resp["Body"]) as stream:
-                data = bytearray()
-                while chunk := stream.read(min(64 * 1024, cap - len(data) + 1)):
-                    if len(data) + len(chunk) > cap:
-                        raise FileStoreError("too_large", f"File '{file_id}' exceeds read limit of {cap} bytes.")
-                    data.extend(chunk)
-        except Exception as exc:
-            if _is_not_found(exc):
-                return None
-            raise
-        return desc, bytes(data)
-
-    def delete(self, scope: str, file_id: str) -> bool:
-        data_key, meta_key = self.object_keys(_normalize_scope(scope), _validate_file_id(file_id))
-        existed = self._exists(meta_key) or self._exists(data_key)
-        if not existed:
-            return False
-        self._try_delete(data_key)
-        self._try_delete(meta_key)
+    def _object_exists(self, key: str) -> bool:
+        self._client.head_object(Bucket=self._bucket, Key=key)
         return True
 
-    def _exists(self, key: str) -> bool:
-        try:
-            self._client.head_object(Bucket=self._bucket, Key=key)
-            return True
-        except Exception as exc:
-            if _is_not_found(exc):
-                return False
-            raise
+    def _delete_object(self, key: str) -> None:
+        self._client.delete_object(Bucket=self._bucket, Key=key)
 
-    def _try_delete(self, key: str) -> None:
-        try:
-            self._client.delete_object(Bucket=self._bucket, Key=key)
-        except Exception as exc:
-            if not _is_not_found(exc):
-                raise
+    @staticmethod
+    def _is_not_found(exc: Exception) -> bool:
+        resp = getattr(exc, "response", None)
+        if not isinstance(resp, dict):
+            return False
+        code = str((resp.get("Error") or {}).get("Code") or "")
+        status = (resp.get("ResponseMetadata") or {}).get("HTTPStatusCode")
+        return code in ("NoSuchKey", "NotFound", "404") or status == 404
