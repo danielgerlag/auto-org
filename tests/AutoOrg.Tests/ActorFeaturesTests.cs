@@ -760,6 +760,9 @@ public sealed class ActorFeaturesTests
                     var st = eng2.GetActorState("Watch", "R1");
                     return st is not null && Convert.ToInt32(st["fired"]) == 1;
                 }, timeoutMs: 8000);
+                // The scheduler removes a reminder only after its turn has run, so a crash in between redelivers it.
+                for (var end = DateTime.UtcNow.AddSeconds(5); (await eng2.Reminders.ListActiveAsync()).Count > 0 && DateTime.UtcNow < end;)
+                    await Task.Delay(25);
                 Assert.Empty(await eng2.Reminders.ListActiveAsync());
             }
 
