@@ -25,6 +25,7 @@ public sealed class DeliveryInvariantTests
           readonly tool Lookup { peek(id: Id) -> Str }
           irreversible tool Ledger { charge(id: Id) -> Str }
           role Owner sla 1h timeout expire
+          task Approve(id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
           actor Source[id: Id] {
             state { n: Int = 0 }
             on s: Start from Client {
@@ -49,6 +50,18 @@ public sealed class DeliveryInvariantTests
             on m: Second from Source { n = n + 1 }
             on m: Reply from Helper { n = n + 1 }
           }
+          actor Approval[id: Id] {
+            state { expired: Bool = false }
+            on s: Start from Client { assign Approve(s.id) -> {Owner} on_hash s.id emit Ask(s.id) -> Reporter }
+            on timeout Approve { expired = true emit Done(id) -> External }
+          }
+          agent Reporter {
+            model "m" turns 2
+            receives Ask
+            emits Done -> External
+            escalates Owner
+            "Report."
+          }
           reentrant actor Inspector[id: Id] {
             state { n: Int = 0 tags: Set<Str> = {} }
             on s: Slow from Client {
@@ -68,11 +81,11 @@ public sealed class DeliveryInvariantTests
         public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default) => run(ct);
     }
 
-    private sealed class ReplyOnce(AgentCapabilityShell shell) : IChatClient
+    private sealed class EmitOnce(AgentCapabilityShell shell, string tool) : IChatClient
     {
         public async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
-            await shell.BoundTools.OfType<AIFunction>().Single(t => t.Name == "emit_Reply_to_Sink")
+            await shell.BoundTools.OfType<AIFunction>().Single(t => t.Name == tool)
                 .InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?> { ["id"] = "k" }), cancellationToken);
             return new ChatResponse(new ChatMessage(ChatRole.Assistant, "done"));
         }
@@ -80,6 +93,12 @@ public sealed class DeliveryInvariantTests
             => throw new NotSupportedException();
         public object? GetService(Type serviceType, object? serviceKey = null) => null;
         public void Dispose() { }
+    }
+
+    private sealed class NeverAnswers : IRoleTaskHandler
+    {
+        public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest request, CancellationToken ct = default)
+            => Task.FromResult(new RoleTaskResponse(new Dictionary<string, object?>(), "", TimedOut: true));
     }
 
     /// <summary>An in-memory store that makes the engine reload state for every turn, as a shared database does.</summary>
@@ -122,15 +141,16 @@ public sealed class DeliveryInvariantTests
     }
     private static OrgFabricEngine Engine(
         DeliveryBindingEntry? delivery = null, Func<CancellationToken, Task<object?>>? lookup = null,
-        Func<CancellationToken, Task<object?>>? charge = null, IActorStateStore? store = null)
+        Func<CancellationToken, Task<object?>>? charge = null, IActorStateStore? store = null, IRoleTaskHandler? roleTasks = null)
     {
         var config = new OrgRuntimeConfig(
             new Dictionary<string, ModelTierBinding> { ["m"] = new("stub", "chat_completions") },
             new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
         return new OrgFabricEngine(Bundle, ProofPolicy.UnsafeUnverified, config,
                 [new Tool("Lookup", lookup ?? (_ => Task.FromResult<object?>("ok"))), new Tool("Ledger", charge ?? (_ => Task.FromResult<object?>("ok")))],
-                new AutoRespondRoleTaskHandler(), actorStateStore: store)
-            .RegisterExternalAgent("Helper", shell => new ChatClientAgent(new ReplyOnce(shell), name: shell.AgentName));
+                roleTasks ?? new AutoRespondRoleTaskHandler(), actorStateStore: store)
+            .RegisterExternalAgent("Helper", shell => new ChatClientAgent(new EmitOnce(shell, "emit_Reply_to_Sink"), name: shell.AgentName))
+            .RegisterExternalAgent("Reporter", shell => new ChatClientAgent(new EmitOnce(shell, "emit_Done_to_External"), name: shell.AgentName));
     }
 
     private static OrgEnvelope Envelope(string msgType, string id, string? root = null, string target = "Source")
@@ -260,5 +280,25 @@ public sealed class DeliveryInvariantTests
         while (scheduled.TryDequeue(out var dispatch)) await dispatch(default);
 
         Assert.Equal([("Start", 0), ("First", 1), ("Second", 1), ("Reply", 1)], hops);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OutputsKeepTheirRootWithoutTheOriginalCascade(bool scheduled)
+    {
+        var store = new InMemoryActorStateStore();
+        await using (var stopped = Engine(store: store))
+            await stopped.SubmitExternalWithHandoffAsync(Envelope("Start", "start", root: "inbox-root", target: "Approval"));
+
+        await using var engine = Engine(store: store, roleTasks: new NeverAnswers());
+        var pending = new Queue<Func<CancellationToken, Task>>();
+        if (scheduled) engine.OnEnvelopeScheduled = (_, dispatch) => pending.Enqueue(dispatch);
+        await engine.RecoverPendingOutboxesAsync();
+        while (pending.TryDequeue(out var dispatch)) await dispatch(default);
+
+        // One output from the role task's timeout, one from the agent.
+        Assert.Equal(["Approval", "Reporter"], engine.GetExternalOutputs().Select(o => o.Sender).Order());
+        Assert.All(engine.GetExternalOutputs(), output => Assert.Equal("inbox-root", output.RootEnvelopeId));
     }
 }

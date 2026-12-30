@@ -351,7 +351,8 @@ public sealed class OrleansOutboxParityTests
 
         Assert.Equal("Left[K-7] dropped emit Pong -> Right at hop 5 (max_hops=4)", fabric.Stopped);
         Assert.Equal((fabric.Stopped, fabric.Left, fabric.Right), (orleans.Stopped, orleans.Left, orleans.Right));
-        // The engine hands the agent's emits back to grains with the inbox entry they belong to.
-        Assert.Equal(["root-Ping", "root-Ping"], orleans.Roots);
+        // The agent's emits stay with the message that started the cycle, not the one that released it.
+        Assert.Equal(["root-Ping", "root-Ping"], fabric.Roots);
+        Assert.Equal(fabric.Roots, orleans.Roots);
     }
 }

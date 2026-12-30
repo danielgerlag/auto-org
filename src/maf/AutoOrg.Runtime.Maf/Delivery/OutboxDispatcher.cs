@@ -241,7 +241,7 @@ public sealed class OutboxDispatcher
         if (response.TimedOut)
         {
             if (RecordRoleTimeout(corrId, actor.Name, key, role, task.TaskName, task.BoundHash, null, $"rtto_{delivery.EffectId}") is { } timeout)
-                await host.SendRoleTimeoutAsync(timeout, ct).ConfigureAwait(false);
+                await host.SendRoleTimeoutAsync(timeout with { RootEnvelopeId = delivery.Envelope?.RootEnvelopeId }, ct).ConfigureAwait(false);
             return;
         }
 

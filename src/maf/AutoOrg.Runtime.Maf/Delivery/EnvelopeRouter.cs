@@ -49,14 +49,15 @@ internal sealed class EnvelopeRouter(
 
     /// <summary>
     /// Hands <paramref name="env"/> to the scheduler hook, if one is set. External outputs are never scheduled. The hook can
-    /// dispatch it from any async flow, so the hop count is passed along rather than read from that flow.
+    /// dispatch it from any async flow, so its hop count and root are passed along rather than read from that flow.
     /// </summary>
     public bool TrySchedule(OrgEnvelope env, int hopCount)
     {
         if (env.Target == "External" || OnScheduled is not { } schedule) return false;
         schedule(env, ct =>
         {
-            var context = enclosing.Begin() with { HopCount = hopCount };
+            var context = enclosing.Begin();
+            context = context with { HopCount = hopCount, InboxRoot = env.RootEnvelopeId ?? context.InboxRoot };
             return batches.RunCascadeAsync(context, () => RouteAsync(env, context, ct), ct);
         });
         return true;
@@ -143,7 +144,8 @@ internal sealed class EnvelopeRouter(
             ? admission.EnterKeyWait(conversation.Name, conversation.IsBusy)
             : null;
         var outcome = await agentTurns.RunAsync(
-            activation, new AgentTurnDelivery(this, context, env.EnvelopeId, targetPermit), ingressWait, ct).ConfigureAwait(false);
+            activation, new AgentTurnDelivery(
+                this, context, env.RootEnvelopeId ?? context.InboxRoot ?? env.EnvelopeId, targetPermit), ingressWait, ct).ConfigureAwait(false);
         context.Handoff?.Report(env.EnvelopeId, outcome);
     }
 
@@ -174,8 +176,9 @@ internal sealed class EnvelopeRouter(
 }
 
 /// <summary>Connects one agent turn to the delivery that activated it.</summary>
+/// <param name="rootEnvelopeId">The root of the agent's message, which its emits inherit.</param>
 internal sealed class AgentTurnDelivery(
-    EnvelopeRouter router, DeliveryContext context, string inboundEnvelopeId, IDisposable? targetPermit = null) : IAgentTurnDelivery
+    EnvelopeRouter router, DeliveryContext context, string rootEnvelopeId, IDisposable? targetPermit = null) : IAgentTurnDelivery
 {
     private readonly List<OrgEnvelope> _held = [];
 
@@ -184,7 +187,7 @@ internal sealed class AgentTurnDelivery(
 
     public void Emit(OrgEnvelope envelope)
     {
-        envelope = envelope with { RootEnvelopeId = context.InboxRoot ?? inboundEnvelopeId };
+        envelope = envelope with { RootEnvelopeId = rootEnvelopeId };
         if (!router.TrySchedule(envelope, context.HopCount)) _held.Add(envelope);
     }
 
