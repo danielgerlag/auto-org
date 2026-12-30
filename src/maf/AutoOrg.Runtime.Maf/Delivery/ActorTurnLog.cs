@@ -3,11 +3,23 @@ using AutoOrg.Runtime;
 
 namespace AutoOrg.Runtime.Maf;
 
-/// <summary>What an actor turn records, on the MAF engine and for hosts that run turns themselves.</summary>
+/// <summary>What an actor turn records. Turns that another host runs (such as Orleans grains) are recorded here too, so they look the same.</summary>
 internal sealed class ActorTurnLog(OrgEventLog events)
 {
     public void Started(OrgEnvelope env, string actorName)
         => events.EmitNodeStatus(env.CorrelationId, actorName, "active", $"on {env.MsgType}");
+
+    /// <summary>Records a finished turn that another host ran and committed.</summary>
+    public void FinishedElsewhere(OrgEnvelope env, ActorDecl actor, string key, StepOutcome outcome, long elapsedMs)
+    {
+        if (actor.IsStateless)
+        {
+            FinishedStateless(env, actor.Name, outcome, elapsedMs);
+            return;
+        }
+        if (outcome is Committed turn) DecisionsEvaluated(env.CorrelationId, actor.Name, turn);
+        Finished(env, actor.Name, key, outcome, elapsedMs);
+    }
 
     public void DecisionsEvaluated(string corrId, string actorName, Committed turn)
     {

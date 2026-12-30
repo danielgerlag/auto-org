@@ -256,7 +256,7 @@ sealed class ScaleOrleansEffectHost(
     public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default)
         => Task.FromResult<object?>("OK");
 
-    public async Task OnTurnExecutedAsync(string correlationId, string actorName, string entityKey, string msgType, string outcome, CancellationToken ct = default)
+    public async Task OnTurnExecutedAsync(OrgEnvelope envelope, string actorName, string entityKey, StepOutcome outcome, TimeSpan elapsed, CancellationToken ct = default)
     {
         var ingress = RequestContext.Get("ingressPod") as string ?? podIp;
         var ring = await ringCache.GetActiveSiloIpsAsync();
@@ -267,11 +267,11 @@ sealed class ScaleOrleansEffectHost(
                 (runtime, correlation_id, actor_name, actor_key, msg_type, outcome, ingress_pod, executed_pod, executed_pod_name, peer_ring)
             VALUES ('orleans', @c, @a, @k, @m, @o, @ing, @ex, @exn, @ring)
             """, conn);
-        cmd.Parameters.AddWithValue("c", correlationId);
+        cmd.Parameters.AddWithValue("c", envelope.CorrelationId);
         cmd.Parameters.AddWithValue("a", actorName);
         cmd.Parameters.AddWithValue("k", entityKey);
-        cmd.Parameters.AddWithValue("m", msgType);
-        cmd.Parameters.AddWithValue("o", outcome);
+        cmd.Parameters.AddWithValue("m", envelope.MsgType);
+        cmd.Parameters.AddWithValue("o", outcome.GetType().Name);
         cmd.Parameters.AddWithValue("ing", ingress);
         cmd.Parameters.AddWithValue("ex", podIp);
         cmd.Parameters.AddWithValue("exn", podName);

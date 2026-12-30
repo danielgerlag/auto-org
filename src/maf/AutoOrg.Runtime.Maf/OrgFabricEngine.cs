@@ -25,6 +25,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private readonly PreCommitEffects _preCommitEffects;
     private readonly ActorInstances _instances;
     private readonly ActorTurnRunner _actorTurns;
+    private readonly ActorTurnLog _turnLog;
     private readonly EnvelopeRouter _router;
     private readonly BatchDelivery _batches;
     private readonly EnclosingDelivery _enclosing = new();
@@ -300,9 +301,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         _preCommitEffects = new PreCommitEffects(config, _drivers, _tools, externDispatcher, _budgetGate, _files, _events);
         Outbox = new OutboxDispatcher(
             _instances, _tools, Memory, _budgetGate, Timers, Reminders, WakeReminderScheduler, InternalDelivery, _events);
+        _turnLog = new ActorTurnLog(_events);
         _actorTurns = new ActorTurnRunner(
             _instances, ActorStore, _preCommitEffects, InternalDelivery, IngressAdmission, _receiverWaits,
-            new ActorTurnLog(_events), ReplayRecorder, ShadowRunner);
+            _turnLog, ReplayRecorder, ShadowRunner);
         _toolbox = new AgentToolbox(config, _tools, Memory, _files, _budgetGate, _events);
         _agentTurns = new AgentTurnRunner(
             spec.Name, config, _drivers, Threads, Sandboxes, _toolbox,
@@ -920,6 +922,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         }
         return (false, false, null, null);
     }
+
+    /// <summary>Signals that a host outside this engine (such as an Orleans grain) starts a turn of a stateful actor.</summary>
+    public void RecordActorTurnStarted(OrgEnvelope envelope, string actorName) => _turnLog.Started(envelope, actorName);
+
+    /// <summary>Records a finished actor turn that a host outside this engine ran, as this engine records its own.</summary>
+    public void RecordActorTurn(OrgEnvelope envelope, ActorDecl actor, string key, StepOutcome outcome, TimeSpan elapsed)
+        => _turnLog.FinishedElsewhere(envelope, actor, key, outcome, (long)elapsed.TotalMilliseconds);
 
     /// <summary>
     /// Runs one pre-commit effect (judge, read-only tool or extern) with this engine's bindings, budgets, telemetry and

@@ -129,10 +129,15 @@ Wire `PostgresPersistence.Register()`, point `[actors]` at Postgres, attach `Org
 PostgresPersistence.Register();
 var router = new OrgClusterRouter(podIp, $"http://{podIp}:8080", headlessDnsHost, peerPort: 8080);
 
-engine.ClusterActorForwarder = async (actorName, key, env, ct) =>
+engine.ClusterActorForwarder = async (hop, ct) =>
 {
-    var (forwarded, _) = await router.RouteOrForwardAsync(actorName, key, env, ingressPod, ct);
-    return forwarded;
+    string? outcome = null;
+    var (forwarded, executedOn) = await router.RouteOrForwardAsync(
+        hop.ActorName, hop.Key, hop.Envelope, ingressPod, ct,
+        receiverCommitOnly: hop.ReceiverCommitOnly, ingressRoot: hop.IngressRoot,
+        onOutcome: reported => outcome = reported, awaitCascade: hop.AwaitCascade,
+        inboxRoot: hop.InboxRoot, inboxRootEnvelopeId: hop.InboxRootEnvelopeId, hopCount: hop.HopCount);
+    return forwarded ? new ActorForwardResult(outcome, executedOn) : null; // null runs the turn on this pod
 };
 
 // Background reaper: finishes any pending_outbox abandoned by a SIGKILLed peer pod
@@ -180,7 +185,7 @@ public sealed class MyOrleansEffectHost(
     public async Task DispatchOutboxItemAsync(string corrId, string actor, string key, PendingOutboxItemDto item, CancellationToken ct = default)
     {
         // Switch on item.Kind: "irreversible_tool", "append_memory", "emit", "assign_role_task"
-        // For "emit" targeting another actor, call grains.GetGrain<IOrgActorGrain>($"{target}::{targetKey}").ReceiveEnvelopeAsync(...)
+        // For "emit" targeting another actor, call OrleansOrgRouter.DeliverAsync(grains, target, targetKey, ...) with HopCount = item.HopCount + 1
     }
 
     public Task RecordSlaEscalationAsync(string corrId, string actor, string key, string role, string outcome, CancellationToken ct = default)
@@ -188,7 +193,13 @@ public sealed class MyOrleansEffectHost(
 }
 ```
 
-`key` is the grain's entity key. For actors declared with a key, pass it as `OrgCallContext.CallerKey`: tools with `sandbox_scope = "entity"` use it to pick their sandbox. To run and record effects exactly as MAF does, delegate to `OrgFabricEngine`: `ExecutePreCommitEffectAsync` for judges, read-only tools and externs, and `InvokeIrreversibleToolAsync`, `AppendActorMemory`, `CurateActorMemory`, `RecordActorEscalation` and `RecordExternalOutput` for outbox items. `aorg-server --cluster orleans` does this.
+`key` is the grain's entity key. For actors declared with a key, pass it as `OrgCallContext.CallerKey`: tools with `sandbox_scope = "entity"` use it to pick their sandbox. To run and record turns exactly as MAF does, delegate to `OrgFabricEngine`:
+
+- `ExecutePreCommitAsync`: call `ExecutePreCommitEffectAsync` for judges, read-only tools and externs.
+- `DispatchOutboxItemAsync`: convert the item to an `ActorDeliveryBatch` with one effect and pass it to `engine.Outbox.DispatchAsync`, with an `IOutboxHost` that sends emits to grains and parks role tasks. The dispatcher runs tools, memory writes and escalations, and enforces `[delivery] max_hops`.
+- `OnTurnStarted` and `OnTurnExecutedAsync`: call `RecordActorTurnStarted` and `RecordActorTurn` for `ACTOR_TURN`, `DECISION_EVAL` and the other turn events.
+
+`aorg-server --cluster orleans` does this in `DeclarativeOrleansEffectHost`.
 
 Every keyed `.aorg` actor maps to grain key `"{ActorName}::{EntityKey}"` (for example, `RefundGateActor::T-250`, or `MetricsActor::__singleton__` for unkeyed actors):
 1. `OrgActorGrain` runs `OrgStepKernel` in memory, writes `{FieldsJson, ProcessedEnvelopeIds, StashedEnvelopes, PendingOutbox}` atomically via `storage.WriteStateAsync()`, and only then flushes irreversible tool calls and downstream emits.

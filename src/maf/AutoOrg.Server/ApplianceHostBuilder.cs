@@ -1191,35 +1191,8 @@ public static class ApplianceHostBuilder
             app.MapGet("/ui", OpenMission);
             app.MapGet("/", OpenMission);
         }
-        var actorDecls = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         engine.ForwardStatelessActors = true;
-        engine.ClusterActorForwarder = async (hop, _) =>
-        {
-            if (!actorDecls.TryGetValue(hop.ActorName, out var actorDecl))
-                return null;
-            var env = hop.Envelope;
-            var dto = new OrleansEnvelopeDto
-            {
-                EnvelopeId = env.EnvelopeId,
-                CorrelationId = env.CorrelationId,
-                Sender = env.Sender,
-                Target = env.Target,
-                MsgType = env.MsgType,
-                PayloadJson = env.Payload.ToDictionary(
-                    k => k.Key,
-                    k => JsonSerializer.Serialize(k.Value is IEnumerable<string> set ? set.ToArray() : k.Value),
-                    StringComparer.Ordinal)
-            };
-            try
-            {
-                await OrleansOrgRouter.DeliverAsync(orleansGrains, actorDecl, hop.Key, dto).ConfigureAwait(false);
-            }
-            catch (OrgAclDeniedException ex)
-            {
-                throw new OrgSecurityViolationException(ex.Message);
-            }
-            return new ActorForwardResult();
-        };
+        engine.ClusterActorForwarder = DeclarativeOrleansEffectHost.ForwardTo(orleansGrains, bundle.Spec);
 
         app.MapGet("/healthz", () => Results.Json(new
         {
@@ -1661,6 +1634,47 @@ internal sealed class DeclarativeOrleansEffectHost(
     public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default)
         => engine.ExecutePreCommitEffectAsync(correlationId, actorName, CallerKey(actorName, entityKey), effect, ct);
 
+    public void OnTurnStarted(OrgEnvelope envelope, string actorName) => engine.RecordActorTurnStarted(envelope, actorName);
+
+    public Task OnTurnExecutedAsync(OrgEnvelope envelope, string actorName, string entityKey, StepOutcome outcome, TimeSpan elapsed, CancellationToken ct = default)
+    {
+        engine.RecordActorTurn(envelope, _actors[actorName], entityKey, outcome, elapsed);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Sends the engine's actor deliveries (an agent's emits, or a message submitted to it) to the actors' grains.</summary>
+    public static Func<ActorForwardRequest, CancellationToken, Task<ActorForwardResult?>> ForwardTo(IGrainFactory grains, OrgSpec spec)
+    {
+        var actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        return async (hop, _) =>
+        {
+            if (!actors.TryGetValue(hop.ActorName, out var actor)) return null;
+            var env = hop.Envelope;
+            try
+            {
+                await OrleansOrgRouter.DeliverAsync(grains, actor, hop.Key, new OrleansEnvelopeDto
+                {
+                    EnvelopeId = env.EnvelopeId,
+                    CorrelationId = env.CorrelationId,
+                    Sender = env.Sender,
+                    Target = env.Target,
+                    MsgType = env.MsgType,
+                    PayloadJson = env.Payload.ToDictionary(
+                        k => k.Key,
+                        k => JsonSerializer.Serialize(k.Value is IEnumerable<string> set ? set.ToArray() : k.Value),
+                        StringComparer.Ordinal),
+                    InboxRootEnvelopeId = env.RootEnvelopeId,
+                    HopCount = hop.HopCount
+                }).ConfigureAwait(false);
+            }
+            catch (OrgAclDeniedException ex)
+            {
+                throw new OrgSecurityViolationException(ex.Message);
+            }
+            return new ActorForwardResult();
+        };
+    }
+
     public Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default)
     {
         var actor = _actors[actorName];
@@ -1707,7 +1721,7 @@ internal sealed class DeclarativeOrleansEffectHost(
         }
         return new ActorDeliveryBatch(
             item.ItemId.ToString("N"), item.TurnEnvelopeId ?? "", correlationId, DateTimeOffset.UtcNow, _bundle.LawSha256, actor.MemoryGroups,
-            Decode(item.ActorStateJson ?? []), [new ActorDeliveryEffect(id, effect, envelope)], []);
+            Decode(item.ActorStateJson ?? []), [new ActorDeliveryEffect(id, effect, envelope)], [], HopCount: item.HopCount);
     }
 
     private static Dictionary<string, object?> Decode(Dictionary<string, string> fieldsJson)
@@ -1735,7 +1749,8 @@ internal sealed class DeclarativeOrleansEffectHost(
                 MsgType = envelope.MsgType,
                 // The stored JSON goes on unchanged; the receiving grain restores the declared types.
                 PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal),
-                InboxRootEnvelopeId = envelope.RootEnvelopeId
+                InboxRootEnvelopeId = envelope.RootEnvelopeId,
+                HopCount = hopCount
             }).ConfigureAwait(false);
             return;
         }

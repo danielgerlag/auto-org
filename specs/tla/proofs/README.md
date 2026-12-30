@@ -59,7 +59,7 @@ The rule it justifies is in `src/core/AutoOrg.Verify/Induction/InductiveInvarian
 
 `SuspOK` is the set of suspension points the encoder's unrolling reaches. The encoder checks whole handler paths. That check is equivalent to the segment conditions because a resumed segment depends only on its continuation (remaining statements, locals, pending writes) and on the rebased draft.
 
-The runtime model follows `OrgFabricEngine.ExecuteActorTurnAsync` and `OrgActorGrain`:
+The runtime model follows `ActorTurnRunner` and `OrgActorGrain`:
 
 - Each segment runs under the per-key lock.
 - A reentrant turn releases the lock while it awaits its effect.

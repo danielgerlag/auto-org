@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using Microsoft.Extensions.Logging;
@@ -19,6 +20,8 @@ public sealed class OrleansEnvelopeDto
     [Id(5)] public Dictionary<string, string> PayloadJson { get; set; } = new(StringComparer.Ordinal);
     /// <summary>The durable inbox entry whose cascade this envelope belongs to (output attribution), when known.</summary>
     [Id(6)] public string? InboxRootEnvelopeId { get; set; }
+    /// <summary>Actor emits between the external message and this envelope, for `[delivery] max_hops`.</summary>
+    [Id(7)] public int HopCount { get; set; }
 }
 
 [GenerateSerializer]
@@ -38,6 +41,8 @@ public sealed class PendingOutboxItemDto
     [Id(11)] public OrleansEnvelopeDto? ReplayEnvelope { get; set; }
     /// <summary>For `assign_role_task`, the actor state its turn committed, shown to the person who decides.</summary>
     [Id(12)] public Dictionary<string, string>? ActorStateJson { get; set; }
+    /// <summary>The hop count of the envelope whose turn committed this item. An emit is one hop further.</summary>
+    [Id(13)] public int HopCount { get; set; }
 }
 
 [GenerateSerializer]
@@ -162,7 +167,15 @@ public interface IOrleansEffectHost
     Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default);
     Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default);
     Task RecordSlaEscalationAsync(string correlationId, string actorName, string entityKey, string roleName, string outcome, CancellationToken ct = default);
-    Task OnTurnExecutedAsync(string correlationId, string actorName, string entityKey, string msgType, string outcome, CancellationToken ct = default)
+
+    /// <summary>A stateful grain is about to run a turn.</summary>
+    void OnTurnStarted(OrgEnvelope envelope, string actorName) { }
+
+    /// <summary>
+    /// A turn finished with <paramref name="outcome"/>: a stateful one has committed, a stateless one has dispatched its
+    /// effects. <paramref name="elapsed"/> covers the handler, not the commit or the effects after it.
+    /// </summary>
+    Task OnTurnExecutedAsync(OrgEnvelope envelope, string actorName, string entityKey, StepOutcome outcome, TimeSpan elapsed, CancellationToken ct = default)
         => Task.CompletedTask;
 }
 
@@ -302,7 +315,8 @@ public abstract class OrgActorGrainBase(
         TurnEnvelopeId = item.TurnEnvelopeId,
         ItemId = item.ItemId,
         ReplayEnvelope = item.ReplayEnvelope,
-        ActorStateJson = item.ActorStateJson
+        ActorStateJson = item.ActorStateJson,
+        HopCount = item.HopCount
     };
 
     public async Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
@@ -338,6 +352,7 @@ public abstract class OrgActorGrainBase(
         }
 
         StepOutcome step;
+        TimeSpan elapsed;
         bool hasPendingOutbox = false;
         bool roleTaskGateExpired = false;
         List<PendingOutboxItemDto> committedOutbox = [];
@@ -350,12 +365,15 @@ public abstract class OrgActorGrainBase(
         var lockHeld = true;
         try
         {
+            effectHost.OnTurnStarted(env, actorName);
+            var started = Stopwatch.GetTimestamp();
             if (roleTaskGateId is not null
                 && storage.State.ResolvedRoleTaskGates.TryGetValue(roleTaskGateId, out var resolved)
                 && string.Equals(resolved, "TIMED_OUT", StringComparison.Ordinal))
             {
                 roleTaskGateExpired = true;
                 step = new GuardBlocked("RoleTaskGateExpired");
+                elapsed = Stopwatch.GetElapsedTime(started);
             }
             else
             {
@@ -380,6 +398,7 @@ public abstract class OrgActorGrainBase(
                     }
                     step = session.Resume(need.ContinuationId, val);
                 }
+                elapsed = Stopwatch.GetElapsedTime(started);
 
                 switch (step)
                 {
@@ -410,6 +429,7 @@ public abstract class OrgActorGrainBase(
                                 .Select(x => WithRoot(ToOutboxDto(x.effect, _activeBundle.Spec.Name, actorName, entityKey, dto, x.ordinal, committed.NewState), dto))
                                 .ToList();
                             unstashed = committed.UnstashedToReplay.Select(ToEnvelopeDto).ToList();
+                            foreach (var envelope in unstashed) envelope.HopCount = dto.HopCount;
 
                             // Register durable wake-up BEFORE persisting pending outbox items so a crash between
                             // WriteStateAsync and reminder registration can never strand durable work.
@@ -451,13 +471,9 @@ public abstract class OrgActorGrainBase(
             if (lockHeld) _stateLock.Release();
         }
 
+        await effectHost.OnTurnExecutedAsync(env, actorName, entityKey, step, elapsed);
         if (roleTaskGateExpired)
-        {
-            await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, "RoleTaskGateExpired");
             return new OrleansCommitResult { Outcome = "RoleTaskGateExpired" };
-        }
-
-        await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, entityKey, dto.MsgType, step.GetType().Name);
 
         switch (step)
         {
@@ -1016,6 +1032,7 @@ public abstract class OrgActorGrainBase(
     private static PendingOutboxItemDto WithRoot(PendingOutboxItemDto item, OrleansEnvelopeDto source)
     {
         item.InboxRootEnvelopeId = source.InboxRootEnvelopeId;
+        item.HopCount = source.HopCount;
         item.TurnEnvelopeId = source.EnvelopeId;
         item.ItemId = Guid.NewGuid();
         return item;
@@ -1142,6 +1159,7 @@ public sealed class OrgStatelessWorkerGrain(
             dto.EnvelopeId, dto.CorrelationId, dto.Sender, dto.Target, dto.MsgType,
             OrleansWire.DecodePayload(bundle.Spec, dto.MsgType, dto.PayloadJson));
 
+        var started = Stopwatch.GetTimestamp();
         var session = _kernel.BeginTurn(decl, OrgStepKernel.StatelessKey, emptyState, env);
         var step = session.Advance();
         while (step is NeedPreCommitEffect need)
@@ -1150,27 +1168,34 @@ public sealed class OrgStatelessWorkerGrain(
             step = session.Resume(need.ContinuationId, val);
         }
 
-        await effectHost.OnTurnExecutedAsync(dto.CorrelationId, actorName, OrgStepKernel.StatelessKey, dto.MsgType, step.GetType().Name);
+        var elapsed = Stopwatch.GetElapsedTime(started);
+        if (step is Committed turn)
+            await DispatchEffectsAsync(turn, dto, actorName);
+        await effectHost.OnTurnExecutedAsync(env, actorName, OrgStepKernel.StatelessKey, step, elapsed);
         switch (step)
         {
             case GuardBlocked:
                 return "GuardBlocked";
             case ContractViolation cv:
                 throw new OrgSecurityViolationException($"{cv.Code}: {cv.Detail}");
-            case Committed committed:
-                int ordinal = 0;
-                foreach (var eff in committed.Outbox)
-                {
-                    if (eff is ScheduleTimerOutbox or CancelTimerOutbox or ScheduleReminderOutbox or CancelReminderOutbox)
-                        continue;
-                    var item = OrgActorGrainBase.ToOutboxDto(eff, bundle.Spec.Name, actorName, OrgStepKernel.StatelessKey, dto, ordinal++, committed.NewState);
-                    item.InboxRootEnvelopeId = dto.InboxRootEnvelopeId;
-                    await effectHost.DispatchOutboxItemAsync(dto.CorrelationId, actorName, OrgStepKernel.StatelessKey, item);
-                }
+            case Committed:
                 return "Committed";
             default:
                 return step.GetType().Name;
         }
     }
 
+    private async Task DispatchEffectsAsync(Committed turn, OrleansEnvelopeDto dto, string actorName)
+    {
+        int ordinal = 0;
+        foreach (var eff in turn.Outbox)
+        {
+            if (eff is ScheduleTimerOutbox or CancelTimerOutbox or ScheduleReminderOutbox or CancelReminderOutbox)
+                continue;
+            var item = OrgActorGrainBase.ToOutboxDto(eff, bundle.Spec.Name, actorName, OrgStepKernel.StatelessKey, dto, ordinal++, turn.NewState);
+            item.InboxRootEnvelopeId = dto.InboxRootEnvelopeId;
+            item.HopCount = dto.HopCount;
+            await effectHost.DispatchOutboxItemAsync(dto.CorrelationId, actorName, OrgStepKernel.StatelessKey, item);
+        }
+    }
 }
