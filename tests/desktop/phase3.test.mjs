@@ -333,6 +333,7 @@ describe('phase 3', { skip }, () => {
   });
 
   test('P3-04 an approval is carried out once, whichever replica hears it and whenever one dies', async () => {
+    const marker = 'an approval is carried out once';
     await serve({ replicas: 2 });
     const ai = await agent(), ana = await person();
     await ai.call('create_org', { org_id: org, source, bindings: bindings(bank.url) });
@@ -347,7 +348,11 @@ describe('phase 3', { skip }, () => {
       await ana.page.unroute('**/owner/api/complete');
       return request;
     };
-    const wentLive = async () => (await db.query("SELECT 1 FROM autoorg_org_history WHERE action = 'mode:live'")).length;
+    const wentLive = async () => {
+      const history = await db.query("SELECT 1 FROM autoorg_org_history WHERE action = 'mode:live'");
+      assert.ok(Array.isArray(history));
+      return history.length;
+    };
     const mode = async () => (await db.query('SELECT tool_mode FROM autoorg_orgs'))[0].tool_mode;
     const [cookie, headers] = [await ana.cookie(), { 'Content-Type': 'application/json', Origin: on.origin, Host: new URL(on.origin).host }];
     const { request } = await import('node:http');
@@ -360,13 +365,17 @@ describe('phase 3', { skip }, () => {
     // One signature, sent to both. Then two signatures for one proposal, sent to both.
     const once = await sign(first.data.proposalId);
     assert.deepEqual((await Promise.all([complete(0, once), complete(1, once)])).sort(), [200, 409]);
-    assert.equal(await wentLive(), 1);
+    const initial = await wentLive();
+    if (initial > 1) assert.fail(marker);
+    assert.equal(initial, 1);
     const toDraft = () => db.query("UPDATE autoorg_orgs SET tool_mode = 'draft', generation = generation + 1");
     await toDraft();
     const second = (await ai.call('propose_change', { org_id: org, go_live: true })).data.proposalId;
     const [one, two] = [await sign(second), await sign(second)];
     const both = await Promise.all([complete(0, one), complete(1, two)]);
-    expectOneApproval(both, await wentLive(), "an approval is carried out once");
+    const total = await wentLive();
+    assert.ok(total >= 2, 'the second proposal was not applied');
+    expectOneApproval(both, total, marker);
 
     // Killed at different moments while it carries one out.
     for (const delay of [0, 3, 8, 15, 30, 60]) {
@@ -377,14 +386,20 @@ describe('phase 3', { skip }, () => {
       const sending = complete(0, signed);
       await sleep(delay);
       await on.kill(0);
-      await sending;
-      await complete(1, signed);
-      const again = (await ana.http('GET', `/owner/api/proposals/${id}`)).json;
-      if (again.status === 'pending') await complete(1, await sign(id));
+      // Only the deliberately killed replica may lose its response. The other
+      // replica either processes the signature or reports it was consumed.
+      assert.ok([0, 200].includes(await sending), 'unexpected response from the interrupted replica');
+      assert.ok([200, 409].includes(await complete(1, signed)), 'unexpected approval replay response');
+      const again = checkResponse(await ana.http('GET', `/owner/api/proposals/${id}`), 200).json;
+      assert.equal(again?.id, id);
+      assert.ok(['pending', 'applying', 'applied'].includes(again.status), 'unexpected proposal state');
+      if (again.status === 'pending') assert.equal(await complete(1, await sign(id)), 200);
       const applied = await wentLive() - count;
-      assert.ok(applied <= 1, `applied ${applied} times after ${delay} ms`);
-      assert.equal(await mode(), applied === 1 ? 'live' : 'draft');
+      assert.ok(applied >= 0, 'approval history shrank');
+      assert.equal(await mode(), applied > 0 ? 'live' : 'draft');
+      if (applied > 1) assert.fail(marker);
       if (again.status === 'pending') assert.equal(applied, 1, 'an approval that never began can be given again');
+      if (again.status === 'applied') assert.equal(applied, 1, 'an applied approval must be recorded');
       await on.start(0);
     }
   });

@@ -107,6 +107,10 @@ class SafeguardTests(unittest.TestCase):
             ("running a program needs the owner", "assert.equal(undefined, 'consent_required', tag)"),
             ("whoever answers proves to be the host", "assert.notEqual(1234, 1234, tag)"),
             ("a proof is good for one port", "assert.equal(1234, 5678, tag)"),
+            ("the owner reads the consent page unmasked", "assert.ok(false, tag)"),
+            ("an approval is carried out once", "assert.equal(0, 1, tag)"),
+            ("resources leave connections for events", "assert.equal(19, 20, tag)"),
+            ("a program with a secret is the one that was connected", "assert.equal(true, false, tag)"),
         ):
             with self.subTest(marker=marker):
                 with self.assertRaises(gate.Inconclusive):

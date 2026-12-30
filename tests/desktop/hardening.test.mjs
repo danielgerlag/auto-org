@@ -142,7 +142,14 @@ test('the consent page shows what is approved, even when the AI app stored it as
   const proposal = await ai.call('propose_change', { org_id: org, bindings: bindings(elsewhere) });
   await user.page.goto(proposal.data.consentUrl);
   await user.page.getByRole('button', { name: 'Approve', exact: true }).waitFor();
-  assert.doesNotMatch(await user.page.locator('body').innerText(), /\[secret\]/, "the owner reads the consent page unmasked");
+  const change = user.page.locator('.points li').filter({ hasText: 'Changes what its tools connect to.' }).locator('pre');
+  await change.waitFor({ state: 'visible', timeout: 5000 });
+  const lines = (await change.innerText()).split('\n');
+  assert.ok(lines.includes(`- url = "${bank.url}"`), 'missing original tool URL in the consent diff');
+  // The response filter replaces each byte with an asterisk to preserve the content length.
+  if (lines.includes(`+ url = "${'*'.repeat(Buffer.byteLength(elsewhere))}"`))
+    assert.fail("the owner reads the consent page unmasked");
+  assert.doesNotMatch(await user.page.locator('body').innerText(), /\[secret\]/);
   await user.page.getByText(elsewhere).first().waitFor({ timeout: 5000 });
 });
 

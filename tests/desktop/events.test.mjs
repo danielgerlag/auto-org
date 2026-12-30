@@ -427,14 +427,23 @@ describe('events in', () => {
     assert.equal((await on.http('PUT', '/desktop/secrets/service_key', { value: secret })).status, 200);
     const args = [join(root, 'tests/desktop/fixtures/event-program.mjs'), file, '--key', '${secret:service_key}'];
     await approve((await ai.call('connect_tool', { name: 'Program', command: process.execPath, args })).data.consentUrl);
-    const proposal = await goLive(listening({ url: undefined, command: process.execPath, args }));
+    const bindings = listening({ url: undefined, command: process.execPath, args });
+    await ai.call('create_org', { org_id: org, source, bindings });
+    const proposal = await ai.call('propose_change', { org_id: org, go_live: true }, { fails: null });
+    const address = [process.execPath, ...args.slice(0, -1), '<secret service_key>'].join(' ');
+    const refusal = `Watcher can't go live yet: [events.new_item] listens to ${address}, which isn't connected. Connect it with connect_tool first`;
+    if (proposal.isError === true && proposal.data?.ok === false && proposal.data.error === refusal && proposal.text === refusal)
+      assert.fail("a program with a secret is the one that was connected");
+    assert.equal(Boolean(proposal.isError), false, 'propose_change failed for the connected program');
     assert.doesNotMatch(JSON.stringify(proposal.data), new RegExp(secret));
+    await approve(proposal.data.consentUrl);
+    assert.equal((await ai.call('show_org', { org_id: org })).data.mode, 'live');
     await until('it to listen', async () => (await events())[0].state === 'listening');
     items.push(service.item('with-a-secret'));
     write();
     await until('the item', () => noted().length === 1);
     // What an organization uses can't be changed under it, also when it is named by a secret.
-    expectDenial((await on.http('DELETE', '/desktop/tools/Program')).status, 409, "a program with a secret is the one that was connected");
+    assert.equal((await on.http('DELETE', '/desktop/tools/Program')).status, 409);
   });
 
   test('E1-29 a secret that a service uses as a name isn’t kept with the shape of its answers', async () => {

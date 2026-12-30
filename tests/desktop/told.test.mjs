@@ -383,14 +383,21 @@ describe('told by another app', () => {
       await ai.call('create_org', { org_id, source, bindings: toml });
       await approve((await ai.call('propose_change', { org_id, go_live: true })).data.consentUrl);
     }
-    for (const org_id of orgs) await until(`${org_id} to listen`, async () => (await ai.call('show_org', { org_id })).data.events.every(e => e.state === 'listening'), 30_000);
-    await until('the connections', () => {
-      assert.ok(service.streams.size <= 20, `resources leave connections for events: expected at most 20 resource streams, got ${service.streams.size}`);
-      return service.streams.size === 20;
+    for (const org_id of orgs) await until(`${org_id} to listen`, async () => {
+      const { events } = (await ai.call('show_org', { org_id })).data;
+      return events.length === each && events.every(e => e.state === 'listening');
     }, 30_000);
+    // A watcher can open after the first twenty are already connected.
+    const resourceStreams = () => {
+      const count = service.streams.size;
+      assert.ok(Number.isSafeInteger(count) && count >= 0);
+      if (count > 20) assert.fail('resources leave connections for events');
+      return count;
+    };
+    await until('the connections', () => resourceStreams() === 20, 30_000);
     service.change('new');
     await until('each to notice it', () => noted().length === orgs.length * each, 60_000);
-    assert.equal(service.streams.size, 20);
+    assert.equal(resourceStreams(), 20);
   });
 
   test('E2-29 a place in the events with a secret in it isn’t written down', async () => {

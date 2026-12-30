@@ -230,6 +230,8 @@ ASSERTIONS = {"a repeated check has the same key": "listener replay must reuse t
 # for the observed regression. An ordinary comparison with the same message
 # (e.g. child exit 1 vs 0) is insufficient evidence.
 EXPLICIT_FAILURES = {
+    "the owner reads the consent page unmasked", "an approval is carried out once",
+    "resources leave connections for events", "a program with a secret is the one that was connected",
     "whoever answers proves to be the host", "a proof is good for one port",
     "a reset discards what was waiting", "running a program needs the owner",
     "the environment is not readable", "organizations reach only the public internet",
