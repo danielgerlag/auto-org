@@ -319,33 +319,23 @@ public sealed class IngressHygieneTests
     }
 
     /// <summary>Records commits and acknowledgements in order, and can fail an acknowledgement to model a crash.</summary>
-    private sealed class OrderRecordingStore(IActorStateStore inner) : IActorStateStore
+    private sealed class OrderRecordingStore(IActorStateStore inner) : ForwardingActorStateStore(inner)
     {
         public List<string> Events { get; } = [];
         public string? FailAckFor { get; set; }
-        public bool IsDistributed => inner.IsDistributed;
-        public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
-            => inner.LoadAllAsync(actors, ct);
-        public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
-            => inner.LoadOneAsync(actorName, key, actor, ct);
-        public Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
-            => inner.LoadStalePendingOutboxesAsync(actors, minAge, ct);
-        public async Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
+        public override async Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
         {
-            await inner.CommitAsync(actorName, key, state, batch, ct);
+            await base.CommitAsync(actorName, key, state, batch, ct);
             lock (Events) Events.Add($"commit:{actorName}");
         }
-        public async Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+        public override async Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
         {
             if (actorName == FailAckFor)
                 throw new InvalidOperationException("simulated crash at acknowledgement");
-            await inner.AcknowledgeAsync(actorName, key, batchId, ct);
-            lock (Events) Events.Add($"ack:{actorName}");
+            var acknowledged = await base.TryAcknowledgeBatchAsync(actorName, key, batchId, owner, ct);
+            if (acknowledged) lock (Events) Events.Add($"ack:{actorName}");
+            return acknowledged;
         }
-        public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
-            => inner.TryClaimBatchAsync(actorName, key, batchId, owner, lease, ct);
-        public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
-            => inner.ReleaseBatchClaimAsync(actorName, key, batchId, owner, ct);
     }
 
     private static OrgFabricEngine AgentChainEngine(IActorStateStore store)

@@ -471,6 +471,7 @@ public sealed class AzureTableActorStateStore : IActorStateStore
 {
     private readonly TableClient _table;
     private readonly ConditionalBatchLeases _leases;
+    public bool IsDistributed => false;
     public string Capabilities => "durable Azure Table; conditional atomic record mutation; ETag-conditional outbox leases; single-writer turns; at-least-once delivery";
 
     public AzureTableActorStateStore(string connectionString, string tableName = "AutoOrgActors")
@@ -488,6 +489,9 @@ public sealed class AzureTableActorStateStore : IActorStateStore
         _table.CreateIfNotExists();
         _leases = new ConditionalBatchLeases(new AzureTableBatchLeaseRecords(_table));
     }
+
+    public Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
+        => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
 
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
         IReadOnlyDictionary<string, ActorDecl> actors,
