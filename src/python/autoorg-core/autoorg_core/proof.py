@@ -602,6 +602,14 @@ def strict_formal_blockers(cert: dict[str, Any]) -> list[str]:
         b.append("same-key relational invariants have no bounded evidence and are outside the fuzz-validated fragment")
     monitors = [p for p in props if isinstance(p, dict) and p.get("kind") in _MONITOR_KINDS]
     b.extend(_monitor_blockers(cert, monitors))
+    for bound in cert["bounds"] if isinstance(cert["bounds"], list) else []:
+        if not isinstance(bound, dict):
+            b.append("malformed property results or bounds")
+            break
+        approx = bound.get("domainApproximations")
+        if approx is not None and (not isinstance(approx, list) or not all(isinstance(note, str) for note in approx)):
+            b.append("malformed domainApproximations bounds")
+            break
     engines = cert["engines"] if isinstance(cert["engines"], list) else []
     bfs = [e for e in engines if isinstance(e, dict) and e.get("name") == "bfs"]
     if (len(bfs) != 1 or not all(bfs[0].get(k) is True for k in ("completed", "passed", "exhaustive"))

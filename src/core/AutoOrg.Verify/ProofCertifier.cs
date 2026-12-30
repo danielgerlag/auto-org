@@ -333,26 +333,33 @@ public static class ProofCertifier
 
     private const string HandlerNeverExercised = "Coverage: handler never exercised: ";
 
-    public static ProofBoundsRecord DescribeBounds(VerifyDecl v, VerificationReport rep) => new(
-        v.Name,
-        v.Bounds.OrderBy(kv => kv.Key, StringComparer.Ordinal)
-            .ToDictionary(kv => kv.Key, kv => (IReadOnlyList<string>)kv.Value.Select(BoundValue).ToList(), StringComparer.Ordinal),
-        v.ExternalEmits.Select(e => $"{e.ExternalName}:{e.MsgType}->{e.TargetActor}").ToList(),
-        v.Invariants.Select(i => i.Name).ToList(),
-        v.Temporals.Select(t => t.Name).ToList(),
-        AutoDomains: ValueDomains.UsesAutoDomains(v),
-        DerivedDomains: rep.DerivedDomains is { } dd ? new SortedDictionary<string, string>(dd.ToDictionary(), StringComparer.Ordinal) : null,
-        Reductions: rep.Reductions ?? [],
-        LimitsHit: (rep.Warnings ?? []).Where(w => w.StartsWith("Bound: ", StringComparison.Ordinal)).Select(w => w["Bound: ".Length..]).ToList(),
-        ActorKeyCounts: rep.Coverage?.ActorKeyCounts is { Count: > 0 } ak ? new SortedDictionary<string, int>(ak.ToDictionary(), StringComparer.Ordinal) : null)
+    public static ProofBoundsRecord DescribeBounds(VerifyDecl v, VerificationReport rep)
     {
-        Responses = v.Responses?.Select(r => r.Name).ToList(),
-        Precedences = v.Precedences?.Select(p => p.Name).ToList(),
-        EffectTriggers = rep.Coverage?.EffectTriggers,
-        UnprotectedOperations = rep.Coverage?.UnprotectedOperations,
-        EffectiveLimits = rep.EffectiveLimits,
-        Assumptions = rep.Assumptions
-    };
+        var approx = rep.DomainApproximations is { Count: > 0 } da
+            ? da
+            : (rep.Warnings ?? []).Where(ValueDomains.IsApproximationNote).ToList();
+        return new(
+            v.Name,
+            v.Bounds.OrderBy(kv => kv.Key, StringComparer.Ordinal)
+                .ToDictionary(kv => kv.Key, kv => (IReadOnlyList<string>)kv.Value.Select(BoundValue).ToList(), StringComparer.Ordinal),
+            v.ExternalEmits.Select(e => $"{e.ExternalName}:{e.MsgType}->{e.TargetActor}").ToList(),
+            v.Invariants.Select(i => i.Name).ToList(),
+            v.Temporals.Select(t => t.Name).ToList(),
+            AutoDomains: ValueDomains.UsesAutoDomains(v),
+            DerivedDomains: rep.DerivedDomains is { } dd ? new SortedDictionary<string, string>(dd.ToDictionary(), StringComparer.Ordinal) : null,
+            Reductions: rep.Reductions ?? [],
+            LimitsHit: (rep.Warnings ?? []).Where(w => w.StartsWith("Bound: ", StringComparison.Ordinal)).Select(w => w["Bound: ".Length..]).ToList(),
+            ActorKeyCounts: rep.Coverage?.ActorKeyCounts is { Count: > 0 } ak ? new SortedDictionary<string, int>(ak.ToDictionary(), StringComparer.Ordinal) : null)
+        {
+            Responses = v.Responses?.Select(r => r.Name).ToList(),
+            Precedences = v.Precedences?.Select(p => p.Name).ToList(),
+            EffectTriggers = rep.Coverage?.EffectTriggers,
+            UnprotectedOperations = rep.Coverage?.UnprotectedOperations,
+            EffectiveLimits = rep.EffectiveLimits,
+            Assumptions = rep.Assumptions,
+            DomainApproximations = approx.Count > 0 ? approx : null
+        };
+    }
 
     public static IEnumerable<ProofPropertyResult> BoundedResults(VerifyDecl v, VerificationReport rep)
     {

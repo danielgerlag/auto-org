@@ -59,6 +59,7 @@ public sealed record VerificationReport(
     public int? ViolatedPropertyIndex { get; init; }
     public IReadOnlyDictionary<string, string>? EffectiveLimits { get; init; }
     public ProofModelAssumptions? Assumptions { get; init; }
+    public IReadOnlyList<string>? DomainApproximations { get; init; }
     public bool ExploredAllStates => Passed || FailureKind == "Vacuity"
         || (FailureKind == "TemporalLiveness" && (MonitorViolation is null || LoopStartIndex is not null));
 }
@@ -152,7 +153,14 @@ public static partial class OrgModelChecker
             warnings.AddRange(coverage.Findings);
         else
             coverage = coverage with { Findings = [], VacuousInvariants = [], VacuousInvariantIndices = new HashSet<int>(), VacuousTemporals = [], TriggerCounts = new Dictionary<string, int>(), EffectTriggers = null };
-        rep = rep with { Coverage = coverage, Warnings = warnings, DerivedDomains = domains.DerivedDomains };
+        var approximations = domains.ApproximationNotes;
+        rep = rep with
+        {
+            Coverage = coverage,
+            Warnings = warnings,
+            DerivedDomains = domains.DerivedDomains,
+            DomainApproximations = approximations.Count > 0 ? approximations : null
+        };
 
         bool strictVacuity = failOnVacuity
             || (verify.Bounds.TryGetValue(FailOnVacuityBound, out var fv) && fv.Count > 0 && ExprEvaluator.ToBool(fv[0]));

@@ -148,6 +148,15 @@ internal static class AssuranceReport
                 output.WriteLine($"  [DOMAIN] {name} = {values}");
         foreach (var limit in b.LimitsHit ?? [])
             output.WriteLine($"  Limit reached: {limit}; increase the bound to explore beyond it.");
+        foreach (var approx in b.DomainApproximations ?? [])
+        {
+            var text = approx.TrimEnd();
+            var sep = text.EndsWith('.') ? " " : ". ";
+            var reminder = text.Contains("--refine-domains", StringComparison.Ordinal)
+                ? (text.Contains("aorg prove", StringComparison.Ordinal) ? "" : $"{sep}Run `aorg prove` for unbounded verification.")
+                : $"{sep}Use explicit `bounds`, `--refine-domains`, or `aorg prove`.";
+            output.WriteLine($"  Domain approximation: {text}{reminder}");
+        }
         foreach (var reduction in b.Reductions ?? []) output.WriteLine($"  [REDUCE] {reduction}");
     }
 

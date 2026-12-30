@@ -1219,3 +1219,24 @@ def test_min_verifier_version_enforced_under_strict_formal(monkeypatch: pytest.M
     ok, reason = can_hot_swap(bundle, bundle, ProofPolicy.STRICT_FORMAL, _trusted())
     assert not ok and "older than minimum required" in reason
 
+
+def test_domain_approximations_accepted_under_strict_formal_and_malformed_rejected() -> None:
+    bundle = _signed_bundle()
+    cert = copy.deepcopy(_signed_cert(bundle))
+    assert "domainApproximations" not in cert["bounds"][0]
+    assert strict_formal_blockers(cert) == []
+
+    cert["bounds"][0]["domainApproximations"] = [
+        "Domain for 'msg:Pay.amount' flows through arithmetic; its boundary representatives are approximate."
+    ]
+    assert strict_formal_blockers(cert) == []
+    keys = _sign(bundle, cert)
+    bundle["attestation"]["certificate"] = copy.deepcopy(cert)
+    verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=keys)
+
+    for bad in ("not-a-list", 42, {"note": "x"}, [None], ["ok", 123]):
+        cert["bounds"][0]["domainApproximations"] = bad
+        assert any("domainApproximations" in b for b in strict_formal_blockers(cert))
+        bad_keys = _sign(bundle, cert)
+        with pytest.raises(OrgBundleIntegrityError, match="domainApproximations"):
+            verify_bundle_integrity(bundle, ProofPolicy.STRICT_FORMAL, trusted_keys=bad_keys)

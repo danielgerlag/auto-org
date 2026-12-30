@@ -68,6 +68,7 @@ public sealed class ValueDomains
     private readonly Dictionary<string, DecisionDecl> _decisions;
     private readonly Dictionary<string, string> _derived = new(StringComparer.Ordinal);
     private readonly List<string> _notes = [];
+    private readonly List<string> _approximations = [];
     private readonly object _lock = new();
 
     /// <summary>True unless the verify block sets `AutoDomains: {false}`.</summary>
@@ -81,6 +82,17 @@ public sealed class ValueDomains
 
     /// <summary>Human-readable approximation notes produced while deriving domains.</summary>
     public IReadOnlyList<string> Notes { get { lock (_lock) return _notes.ToList(); } }
+
+    /// <summary>Domain approximation notes (excluding the `AutoDomains disabled` notice, which is recorded separately).</summary>
+    public IReadOnlyList<string> ApproximationNotes { get { lock (_lock) return _approximations.ToList(); } }
+
+    /// <summary>Whether a warning message is a domain approximation note produced by <see cref="ValueDomains"/>.</summary>
+    public static bool IsApproximationNote(string warning) =>
+        warning.StartsWith("Domain for '", StringComparison.Ordinal)
+        || warning.StartsWith("Collection size for '", StringComparison.Ordinal)
+        || warning.StartsWith("Set cardinality for '", StringComparison.Ordinal)
+        || warning.StartsWith("Not enough distinct elements for a size-", StringComparison.Ordinal)
+        || warning.StartsWith("Not enough distinct length-", StringComparison.Ordinal);
 
     /// <summary>Every domain handed out so far, keyed by its origin (e.g. `msg:Order.amount`).</summary>
     public IReadOnlyDictionary<string, string> DerivedDomains
@@ -944,7 +956,10 @@ public sealed class ValueDomains
     private void AddNote(string note)
     {
         lock (_lock)
+        {
             if (!_notes.Contains(note)) _notes.Add(note);
+            if (!_approximations.Contains(note)) _approximations.Add(note);
+        }
     }
 
     // ---------------------------------------------------------------- union-find
