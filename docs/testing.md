@@ -32,8 +32,17 @@ Server and Orleans changes do not rerun Python or every example. Shared kernel a
 runtime changes retain provider, example, and cross-runtime coverage. The desktop
 safeguard mutation suite (`scripts/check_desktop_safeguards.py`) runs as its own
 job beside the desktop acceptance tests, and only when a file it mutates, the
-desktop acceptance tests, or the script itself changes. CI
+desktop acceptance tests, or the mutation runner and its tests change. CI
 configuration changes and unclassified paths conservatively run every job.
+
+The Linux safeguard job builds a clean server in a temporary directory and runs
+the selected acceptance cases once per test file before mutating the copy.
+Each mutation must fail the same test at the expected assertion. A timeout,
+a skipped target or a different failure is inconclusive and fails the job.
+The final counts must show every selected mutation detected and zero surviving
+or inconclusive cases. To check one safeguard locally with Node 24, .NET 10 and
+the desktop test dependencies installed, run
+`python scripts/check_desktop_safeguards.py --only "approvals need the owner"`.
 
 .NET tests/TLC proofs, .NET examples, persistence TLA+ models, Python tests/examples,
 and documentation snippets run in independent jobs. NuGet and pip caches reuse

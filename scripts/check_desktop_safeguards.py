@@ -406,10 +406,29 @@ def test_files(selected: list[tuple]) -> dict[str, str]:
     return cases
 
 
+def run_controls(cases: dict[str, str], exe: Path) -> dict[str, tuple]:
+    """Validate each selected case on this job's unmodified build before mutating it."""
+    identities = {}
+    for entry in sorted(set(cases.values())):
+        targets = [test for test, file in cases.items() if file == entry]
+        pattern = "|".join(re.escape(test) + r"\b" for test in targets)
+        run = run_node(entry, pattern, exe)
+        try:
+            leaves = parse_results(run.stdout, run.returncode)
+            if run.returncode:
+                failed = next(leaf for leaf in leaves if leaf["type"] == "test:fail")
+                raise Inconclusive(f"{failed['name']} failed: {failed.get('message')}")
+            for test in targets:
+                identities[test] = find_control(leaves, entry, test)
+        except Inconclusive as exc:
+            raise Inconclusive(f"{entry} (exit {run.returncode}): {exc}\n{run.stderr[-500:]}") from exc
+        print(f"{entry} passed {len(targets)} selected controls", flush=True)
+    return identities
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--only", help="run safeguards whose name contains this text")
-    parser.add_argument("--control", type=Path, help="Node reporter output from the unmodified suite in this CI job")
     args = parser.parse_args()
     selected = [s for s in SAFEGUARDS if not args.only or args.only in s[0]]
     if not selected:
@@ -428,18 +447,9 @@ def main() -> int:
         exe = project / "bin/Debug/net10.0" / ("aorg-server.exe" if os.name == "nt" else "aorg-server")
         try:
             cases = test_files(selected)
-            if args.control:
-                controls = parse_results(args.control.read_text(encoding="utf-8"), 0)
-            else:
-                build(project, restore=True)
-                controls = []
-                for entry in sorted(set(cases.values())):
-                    pattern = "|".join(re.escape(t) + r"\b" for t, file in cases.items() if file == entry)
-                    run = run_node(entry, pattern, exe)
-                    if run.returncode:
-                        raise Inconclusive(f"control failed ({entry}, exit {run.returncode})\n{run.stdout[:1500]}{run.stderr[-500:]}")
-                    controls.extend(parse_results(run.stdout, run.returncode))
-            identities = {t: find_control(controls, entry, t) for t, entry in cases.items()}
+            build(project, restore=True)
+            identities = run_controls(cases, exe)
+            print(f"controls={len(identities)} selected_mutations={len(selected)}", flush=True)
         except (Inconclusive, OSError) as exc:
             print(f"INCONCLUSIVE control: {exc}")
             inconclusive = len(selected)

@@ -227,6 +227,28 @@ class SafeguardTests(unittest.TestCase):
             with self.subTest(output=output[:50], status=status), self.assertRaises(gate.Inconclusive):
                 gate.parse_results(output, status)
 
+    def test_unmodified_controls_share_a_run_and_all_must_pass(self):
+        cases = {"P1-06": self.entry.name, "P1-07": self.entry.name}
+
+        def control(entry, pattern, exe):
+            self.assertEqual(entry, self.entry.name)
+            return self.run_case(
+                "test('P1-06 fixture', () => {}); test('P1-06b unrelated', () => assert.fail());",
+                siblings=second, pattern=pattern,
+            )
+
+        second = "test('P1-07 other', () => {});"
+        with patch.object(gate, "run_node", side_effect=control) as runner:
+            identities = gate.run_controls(cases, self.folder / "server")
+            self.assertEqual(runner.call_count, 1)
+            self.assertEqual(identities["P1-06"], self.identity)
+            self.assertEqual(identities["P1-07"][-1], "P1-07 other")
+
+        for second in ("", "test.skip('P1-07 other', () => {});", "test('P1-07 other', () => assert.fail());"):
+            with self.subTest(second=second), patch.object(gate, "run_node", side_effect=control):
+                with self.assertRaises(gate.Inconclusive):
+                    gate.run_controls(cases, self.folder / "server")
+
     def test_ambiguous_or_skipped_control(self):
         for body in ["test.skip('P1-06 fixture', () => {});",
                      "test('P1-06 fixture', () => {}); test('P1-06 fixture', () => {});"]:
