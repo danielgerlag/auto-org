@@ -661,6 +661,49 @@ public sealed class FileAttachmentTests
         }
     }
 
+    [Fact]
+    public async Task CreateFile_EscalatesAtOnce_WhenItReachesTheBudget()
+    {
+        const string src = """
+            org BudgetedWriter version "1.0.0"
+              msg Ask(id: Id)
+              msg Report(id: Id, report: File)
+              role Ops sla 1h timeout expire
+              budget Cap {
+                max_usd_per_correlation: 1.00
+                on_exceeded: escalate Ops
+              }
+              agent Writer {
+                model "fake" turns 2
+                receives Ask
+                emits Report -> External
+                escalates Ops
+                "write"
+              }
+            """;
+        var config = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding> { ["fake"] = new("fake-model", "chat", "fake") },
+            new Dictionary<string, DecisionTierBinding>());
+        await using var engine = new OrgFabricEngine(
+            OrgBundle.Build(AorgParser.Parse(src), src), ProofPolicy.UnsafeUnverified, config, [], new AutoRespondRoleTaskHandler(),
+            modelDrivers: [new ScriptedMultimodalDriver([], [], "", "", "")]);
+        string? reply = null;
+        IReadOnlyCollection<string> escalatedDuringTurn = [];
+        engine.RegisterExternalAgent("Writer", shell =>
+        {
+            engine.Budgets.RecordUsage("C-1", tokens: 0, usd: 2.0);
+            var createFile = (AIFunction)shell.BoundTools.Single(t => t.Name == "create_file");
+            reply = createFile.InvokeAsync(new AIFunctionArguments { ["content"] = "x" }).AsTask().GetAwaiter().GetResult()?.ToString();
+            escalatedDuringTurn = engine.Escalations;
+            throw new InvalidOperationException("stop before the end-of-turn budget check");
+        });
+
+        await engine.SubmitExternalAsync("C-1", "Client", "Writer", "Ask", new() { ["id"] = "A" });
+
+        Assert.StartsWith("BUDGET_EXCEEDED:", reply, StringComparison.Ordinal);
+        Assert.Contains("Ops:C-1:BudgetExceeded", escalatedDuringTurn);
+    }
+
     private sealed class StampToolAdapter(IFileStore store, string scope) : IOrgToolAdapter
     {
         public string ToolName => "StampTool";

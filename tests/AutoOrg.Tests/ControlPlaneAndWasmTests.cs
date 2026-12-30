@@ -6,6 +6,7 @@ using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime.Maf;
 using AutoOrg.Server;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -443,6 +444,38 @@ public sealed class ControlPlaneAndWasmTests
         var (spent, reserved) = await ledger.GetTotalsAsync("CORR-B1");
         Assert.Equal(260, spent); // 60 actual + 200 conservative expired lease
         Assert.Equal(0, reserved);
+    }
+
+    [Fact]
+    public async Task DistributedBudgetReservation_IsReleased_WhenAgentTurnFailsBeforeItsModelRuns()
+    {
+        const string src = """
+            org UnboundTier version "1.0.0"
+              msg Ping(id: Id)
+              role Admin sla 1h timeout expire
+              budget Cap {
+                max_usd_per_correlation: 1.00
+                on_exceeded: escalate Admin
+              }
+              agent Echo {
+                model "unbound" turns 2
+                receives Ping
+                escalates Admin
+                "echo"
+              }
+            """;
+        var ledger = new InMemoryDistributedBudgetLedger();
+        var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        await using var engine = new OrgFabricEngine(
+            OrgBundle.Build(AorgParser.Parse(src), src), ProofPolicy.UnsafeUnverified, config, [], new AutoRespondRoleTaskHandler(), modelDrivers: [])
+        {
+            DistributedBudgetLedger = ledger
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            engine.SubmitExternalAsync("C-LEAK", "Client", "Echo", "Ping", new() { ["id"] = "A" }));
+
+        Assert.Equal((0L, 0L), await ledger.GetTotalsAsync("C-LEAK"));
     }
 
     [Fact]

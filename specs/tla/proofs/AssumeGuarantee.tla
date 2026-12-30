@@ -38,7 +38,7 @@
 (*                                                                         *)
 (* Trusted (not modelled): sender names are authentic (an external client  *)
 (* cannot send as an actor or agent); agents can only emit their declared  *)
-(* routes (OrgFabricEngine.BuildAgentCapabilityTools); payloads carry      *)
+(* routes (EmitTools builds one tool per declared route); payloads carry   *)
 (* values of their declared types.  Ill-typed actor emits make the         *)
 (* guarantee UNSUPPORTED in the prover, so they never reach TurnOK.        *)
 (* Reentrant turns are atomic here; PerKeyInduction justifies that.        *)
