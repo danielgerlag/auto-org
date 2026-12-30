@@ -26,7 +26,7 @@ class SafeguardTests(unittest.TestCase):
             import assert from 'node:assert/strict';
             import {{ spawn }} from 'node:child_process';
             import {{ checkResponse, expectDenial, expectDraftRefusal, expectProposal, expectOneApproval, expectEventError,
-                      expectPendingWrite, expectNoReplayedDecision, expectOneOffer, expectStdioExit, expectIntactOutput }}
+                      expectPendingWrite, expectNoReplayedDecision, expectOneOffer, expectStdioExit, expectIntactOutput, expectStreamLimit }}
                 from '{(self.reporter.parent / "safeguard-assertions.mjs").as_uri()}';
             describe('outer', () => describe('inner', () => {{
               {body}
@@ -116,6 +116,26 @@ class SafeguardTests(unittest.TestCase):
                 with self.assertRaises(gate.Inconclusive):
                     self.classify(marker, incidental)
                 self.assertTrue(self.classify(marker, "assert.fail(tag)"))
+
+    def test_stream_limit_requires_all_initial_streams_to_stay_open(self):
+        marker = "a person's open streams are limited"
+        setup = """
+            const active = () => ({ended:null, of: kind => kind === 'active' ? [{}] : []});
+            const closed = code => ({ended:{error:{code}}, of: () => []});
+            const open = Array.from({length:32}, active);
+        """
+        for failure in [
+            "open.pop(); await expectStreamLimit(open, active, tag)",
+            "open[4] = closed(-32603); await expectStreamLimit(open, active, tag)",
+            "open[4].of = () => []; await expectStreamLimit(open, active, tag)",
+            "await expectStreamLimit(open, () => {open[4].ended = {}; return active()}, tag)",
+            "await expectStreamLimit(open, () => closed(-32603), tag)",
+            "await expectStreamLimit(open, () => ({...active(), ended:{error:{code:-32603}}}), tag)",
+        ]:
+            with self.subTest(failure=failure), self.assertRaises(gate.Inconclusive):
+                self.classify(marker, setup + failure)
+        self.assertFalse(self.classify(marker, setup + "await expectStreamLimit(open, () => closed(-32025), tag)"))
+        self.assertTrue(self.classify(marker, setup + "await expectStreamLimit(open, active, tag)"))
 
     def test_only_a_still_running_child_marks_a_shutdown_regression(self):
         def shutdown(action, *, timeout=5000):

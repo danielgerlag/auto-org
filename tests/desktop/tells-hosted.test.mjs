@@ -1,6 +1,7 @@
 // What an organization on a shared server sends to the outside: told to its owner's apps, by any replica, and to nobody else.
 import assert from 'node:assert/strict';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
+import { expectStreamLimit } from './safeguard-assertions.mjs';
 import { followOverHttp } from './follower.mjs';
 import { fixture, sleep, until } from './harness.mjs';
 import { connectWith, database, hosted } from './hosted.mjs';
@@ -87,9 +88,7 @@ describe('events out, on a server', { skip }, () => {
     await desk('ben');
     const [ana, open] = [app('ana'), []];
     for (let i = 0; i < 32; i++) open.push(await ana.follow(paid));
-    const extra = await ana.follow(paid);
-    assert.equal(extra.of('active').length, 0, "a person's open streams are limited");
-    assert.equal(extra.ended.error.code, -32025);
+    await expectStreamLimit(open, () => ana.follow(paid), "a person's open streams are limited");
     assert.equal((await app('ben').follow(paid)).ended, null, 'which is no concern of anybody else');
     open[0].stop();
     await until('room', async () => (await ana.follow(paid)).ended === null);

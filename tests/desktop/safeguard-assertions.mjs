@@ -109,3 +109,20 @@ export function expectOneOffer(replies, changes, marker) {
   assert.ok(changes.length >= 1, 'expected a pending approval');
   if (urls.length > 2 || new Set(urls).size > 1 || changes.length > 1) assert.fail(marker);
 }
+
+export async function expectStreamLimit(open, follow, marker) {
+  // An ended stream frees a slot. Validate the setup on both sides of the request.
+  const full = () => {
+    assert.equal(open.length, 32);
+    for (const stream of open) {
+      assert.equal(stream.ended, null, 'an initial stream ended');
+      assert.equal(stream.of('active').length, 1, 'an initial stream did not become active');
+    }
+  };
+  full();
+  const extra = await follow();
+  full();
+  if (extra.ended === null && extra.of('active').length === 1) assert.fail(marker);
+  assert.equal(extra.of('active').length, 0);
+  assert.equal(extra.ended?.error?.code, -32025);
+}
