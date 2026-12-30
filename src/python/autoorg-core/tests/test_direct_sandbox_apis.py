@@ -1544,7 +1544,7 @@ def test_shell_sandbox_file_commands_run_on_real_posix_shell(tmp_path: Path) -> 
     secret = root / "secret.txt"
     secret.write_text("TOP_SECRET", encoding="utf-8")
     lease = SandboxLeaseRef("A", "t", "p", "h", "host_shell", "id", "n", "running")
-    sbx = _HostShellSandbox(None, {"workdir": str(workdir)}, set(), lease, None)
+    sbx = _HostShellSandbox(None, sandbox_profile({"workdir": str(workdir)}), set(), lease, None)
 
     def assert_code(code: str, action, *args) -> None:  # noqa: ANN001
         with pytest.raises(SandboxError) as exc:

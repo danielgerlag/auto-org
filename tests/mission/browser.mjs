@@ -21,7 +21,7 @@ const extra = all
 const python = `
 from types import SimpleNamespace
 import sys
-from autoorg_core import visualizer
+from autoorg_core import OrgBindingsConfig, visualizer
 ir = {"roles": [{"name": "Finance"}, {"name": "Audit"}],
       "verifications": [{"externalEmits": [{"externalName": "Client", "targetActor": "ExpenseActor", "msgType": "ExpenseClaim"}]}],
       "actors": [{"name": "ExpenseActor", "handlers": [
@@ -30,7 +30,7 @@ ir = {"roles": [{"name": "Finance"}, {"name": "Audit"}],
       "messages": [{"name": "ExpenseClaim", "fields": [
           {"name": "claim_id", "typeName": "Id"}, {"name": "amount", "typeName": "Int"}]},
           {"name": "ReviewClaim", "fields": [{"name": "approved", "typeName": "Bool"}]}]}
-engine = SimpleNamespace(bundle={"ir": ir}, ir=ir, bindings={}, on_signal=None,
+engine = SimpleNamespace(bundle={"ir": ir}, ir=ir, bindings=OrgBindingsConfig(), on_signal=None,
                          actor_states={}, flight_log=[
     {"principal": "World:Client", "eventKind": "EXTERNAL_IN", "correlationId": "demo & review", "detail": "ExpenseClaim -> ExpenseActor"},
     {"principal": "ExpenseActor[1]", "eventKind": "ACTOR_TURN", "correlationId": "demo & review", "detail": "on ExpenseClaim from Client"}])
