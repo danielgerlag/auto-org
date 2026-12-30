@@ -108,7 +108,7 @@ The conditions match `InductiveInvariantProver.cs` exactly:
 What stays trusted is listed in the module header:
 
 - Sender names are authentic: an external client can't send as an actor or agent.
-- Agents emit only their declared routes (`OrgFabricEngine.BuildAgentCapabilityTools` only creates `emit_<Msg>_to_<Target>` tools for them).
+- Agents emit only their declared routes (`EmitTools` only creates `emit_<Msg>_to_<Target>` tools for them).
 - Payloads carry values of their declared types.
 
 Timers, reminders and approvals fall under external senders: their handlers never pass the gate, so nothing is assumed about them. Reentrant turns are atomic in this model; `PerKeyInduction` covers them.

@@ -193,7 +193,7 @@ Agents executing shell commands **never receive real API keys or long-lived clou
 
 ## Runtime & Harness Integration
 
-- **.NET MAF & Orleans (`OrgFabricEngine`):** Automatically acquires the bound `(agent, thread_key)` sandbox during `DispatchToAgentAsync`, registers capability-jailed `sandbox_*` `AIFunction` tools (`sandbox_exec`, `sandbox_list_files`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_edit_file`, `sandbox_delete_file`, `sandbox_publish_file`), and snapshots `/workspace` on turn completion when `workspace_archive = "filestore"`.
+- **.NET MAF & Orleans (`OrgFabricEngine`):** Automatically acquires the bound `(agent, thread_key)` sandbox at the start of each agent turn, registers capability-jailed `sandbox_*` `AIFunction` tools (`sandbox_exec`, `sandbox_list_files`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_edit_file`, `sandbox_delete_file`, `sandbox_publish_file`), and snapshots `/workspace` on turn completion when `workspace_archive = "filestore"`.
 - **GitHub Copilot SDK (`CopilotSdkAgentHost`):**
   - With `local_dir`: pins `SessionConfig.WorkingDirectory` to the thread's path-jailed directory.
   - With remote/container backends (`docker`, `k8s_agent_sandbox`, `aca_sandbox`): denies host shell/git/filesystem built-ins (`EnableHostGitOperations = false`) so every shell and file action executes exclusively inside the portable sandbox through the bound `sandbox_*` tools.
