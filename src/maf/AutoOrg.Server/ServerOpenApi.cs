@@ -138,7 +138,7 @@ public static class ServerOpenApi
                     security: IngressAuthSecurity(),
                     parameters: inboxEnabled ? MergeParams(IngressHeaderParameters(), PreferParam()) : IngressHeaderParameters(),
                     requestBody: reqBody,
-                    responses: IngressResponses(inbox: inboxEnabled))
+                    responses: IngressResponses(inbox: inboxEnabled, isOrleans: isOrleans))
             };
         }
 
@@ -157,7 +157,7 @@ public static class ServerOpenApi
                     IngressHeaderParameters(),
                     inboxEnabled ? PreferParam() : new JsonArray()),
                 requestBody: JsonBody(Ref("IngressEnvelope"), required: true),
-                responses: IngressResponses(inbox: inboxEnabled))
+                responses: IngressResponses(inbox: inboxEnabled, isOrleans: isOrleans))
         };
 
         if (inboxEnabled)
@@ -1016,7 +1016,7 @@ public static class ServerOpenApi
         return resp;
     }
 
-    private static JsonObject IngressResponses(bool includePaused = false, bool inbox = false)
+    private static JsonObject IngressResponses(bool includePaused = false, bool inbox = false, bool isOrleans = false)
     {
         var r = new JsonObject
         {
@@ -1030,6 +1030,8 @@ public static class ServerOpenApi
             ["422"] = JsonResp("Contract, ACL, or extern `ensures` violation", Ref("ErrorResponse")),
             ["429"] = BackpressureResp()
         };
+        if (isOrleans)
+            r["409"] = JsonResp("`bundle_rejected`: the actor is stopped, because its stored bundle does not meet the server's proof policy", Ref("ErrorResponse"));
         if (includePaused)
         {
             r["404"] = JsonResp("Unknown orgId", Ref("ErrorResponse"));
@@ -1118,7 +1120,7 @@ public static class ServerOpenApi
         ["401"] = JsonResp("Bearer JWT required", Ref("ErrorResponse")),
         ["403"] = JsonResp("Invalid signature or unauthorized role principal", Ref("ErrorResponse")),
         ["404"] = JsonResp("Pending role task not found", Ref("ErrorResponse")),
-        ["409"] = JsonResp("Role task already resolved", Ref("ErrorResponse"))
+        ["409"] = JsonResp("Role task already resolved, or (Orleans, `bundle_rejected`) recorded for an actor that is stopped by the proof policy", Ref("ErrorResponse"))
     };
 
     private static JsonArray IngressHeaderParameters() => new(

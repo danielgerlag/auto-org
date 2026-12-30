@@ -122,10 +122,10 @@ class Model:
         return step
 
 
-def engine_for(tmp_path, bundle, *script, bindings=BINDINGS):
+def engine_for(tmp_path, bundle, *script, bindings=BINDINGS, proof_policy=ProofPolicy.DEV_BFS):
     config = tmp_path / "bindings.toml"
     config.write_text(bindings, encoding="utf-8")
-    engine = AutoOrgLangGraphEngine(bundle, config, externs={"clamp": lambda args: args["amount"]},
+    engine = AutoOrgLangGraphEngine(bundle, config, proof_policy=proof_policy, externs={"clamp": lambda args: args["amount"]},
                                     tools={"Audit": lambda op, ctx, args: "noted", "Lookup": lambda op, ctx, args: "found"})
     engine.judge_driver = SimpleNamespace(evaluate=lambda judge, evidence: ({"status": "Ok", "risky": 0.0}, "safe", 7, 40, 2))
     engine.model_drivers["foundry"].turn_client = Model(*script)
@@ -356,9 +356,9 @@ def test_a_hot_swapped_tool_denial_applies_to_new_turns_but_not_to_replays(tmp_p
     upgraded = deepcopy(bundle)
     upgraded["ir"]["policies"] = [{"name": "NoLookup", "rules": [{"$type": "deny_agent_tool", "toolName": "Lookup"}]}]
     upgraded["lawSha256"] = compute_law_sha256(upgraded["ir"])
-    with engine_for(tmp_path, bundle, reply(ANSWER), reply()) as engine:
+    with engine_for(tmp_path, bundle, reply(ANSWER), reply(), proof_policy=ProofPolicy.UNSAFE_UNVERIFIED) as engine:
         submit(engine, "Question", {"body": "hi"}, target="Helper", env="before")
-        engine.hot_swap_bundle(upgraded, proof_policy=ProofPolicy.UNSAFE_UNVERIFIED)
+        engine.hot_swap_bundle(upgraded)
         submit(engine, "Question", {"body": "hi"}, target="Helper", env="before")
         assert len(events(engine, "AGENT_DUPLICATE_IGNORED")) == 1 and len(engine.get_external_outputs("run")) == 2
         with pytest.raises(PermissionError, match="Policy firewall denies agent 'Helper' binding tool 'Lookup'"):

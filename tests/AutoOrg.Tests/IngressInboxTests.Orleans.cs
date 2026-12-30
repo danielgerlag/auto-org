@@ -1026,7 +1026,7 @@ public sealed partial class IngressInboxTests
                 var v2Spec = AorgParser.Parse(v2Source);
                 var v2Bundle = OrgBundle.Build(v2Spec, v2Source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
                 var grain = grains.GetGrain<IOrgActorGrain>("TriageDesk::run-mig");
-                Assert.True(await grain.MigrateStateAsync(v2Bundle.ToManifestJson(), ProofPolicy.DevBfs));
+                Assert.True(await grain.MigrateStateAsync(v2Bundle.ToManifestJson()));
 
                 using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}"), Timeout = TimeSpan.FromSeconds(30) };
                 var resp = await http.PostAsync("/v1/ingress/TriageDesk/Ticket",

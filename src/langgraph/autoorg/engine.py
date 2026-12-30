@@ -431,28 +431,23 @@ class AutoOrgLangGraphEngine:
             proof_min_verifier_version=proof_min_verifier_version,
         )
 
-    def hot_swap_bundle(
-        self,
-        next_bundle: dict[str, Any],
-        proof_policy: ProofPolicy | str | None = None,
-    ) -> None:
-        self.upgrade_bundle(next_bundle, policy="migrate_in_place", proof_policy=proof_policy)
+    def hot_swap_bundle(self, next_bundle: dict[str, Any]) -> None:
+        self.upgrade_bundle(next_bundle, policy="migrate_in_place")
 
     def upgrade_bundle(
         self,
         next_bundle: dict[str, Any],
         policy: str = "migrate_in_place",
-        proof_policy: ProofPolicy | str | None = None,
     ) -> int:
         """
         Zero-downtime law_sha256 upgrade matching `.NET` `OrgFabricEngine.UpgradeBundleAsync`:
         supports `policy="migrate_in_place"` (declarative `migrate` actor state transformation + persistence)
         and `policy="drain_in_flight"` (pins existing active instances onto the prior kernel while routing new keys to `next_bundle`).
+        `next_bundle` must meet the proof policy the engine was created with.
         """
         with self._instances.upgrade_lock:
-            effective_policy = proof_policy if proof_policy is not None else self._proof_policy
             ok, reason = can_hot_swap(
-                self.bundle, next_bundle, effective_policy, self._proof_trusted_keys,
+                self.bundle, next_bundle, self._proof_policy, self._proof_trusted_keys,
                 min_verifier_version=self._proof_min_verifier_version,
             )
             if not ok:

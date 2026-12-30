@@ -142,7 +142,7 @@ public sealed class OrleansOutboxParityTests
                     .UseInMemoryReminderService())
                 .ConfigureServices(services =>
                 {
-                    services.AddSingleton(new OrleansActorSettings(Bundle, config));
+                    services.AddSingleton(OrleansTestSettings.For(Bundle, config));
                     services.AddSingleton(sp => new OrleansRoleTaskGateway(Bundle, sp.GetRequiredService<IGrainFactory>(), config, autoRespond: false));
                     services.AddSingleton<IOrleansRoleTaskDeliverer>(sp => sp.GetRequiredService<OrleansRoleTaskGateway>());
                     services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(
@@ -300,13 +300,13 @@ public sealed class OrleansOutboxParityTests
             .ConfigureServices(services =>
             {
                 services.AddKeyedSingleton("AutoOrgStore", storage ?? new SharedStorage());
-                services.AddSingleton(new OrleansActorSettings(engine.ActiveBundle, config));
+                services.AddSingleton(OrleansTestSettings.For(engine.ActiveBundle, config));
                 services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(engine, sp.GetRequiredService<IGrainFactory>()));
             })
             .Build();
 
     /// <summary>Grain state that outlives a silo.</summary>
-    private sealed class SharedStorage : IGrainStorage
+    internal sealed class SharedStorage : IGrainStorage
     {
         private readonly ConcurrentDictionary<string, object> _states = new();
 
@@ -464,7 +464,7 @@ public sealed class OrleansOutboxParityTests
         var bundle = TunableBundle("1.0.0", "tunable(0.80, 0.50..0.90)");
         var config = TunableConfig((key, value));
         Assert.Throws<OrgBindingsValidationException>(() => TunableEngine(bundle, config));
-        Assert.Throws<OrgBindingsValidationException>(() => new OrleansActorSettings(bundle, config));
+        Assert.Throws<OrgBindingsValidationException>(() => OrleansTestSettings.For(bundle, config));
     }
 
     [Fact]
@@ -578,7 +578,7 @@ public sealed class OrleansOutboxParityTests
                     .UseInMemoryReminderService())
                 .ConfigureServices(services =>
                 {
-                    services.AddSingleton(new OrleansActorSettings(CycleBundle, config));
+                    services.AddSingleton(OrleansTestSettings.For(CycleBundle, config));
                     services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(engine, sp.GetRequiredService<IGrainFactory>()));
                 })
                 .Build();

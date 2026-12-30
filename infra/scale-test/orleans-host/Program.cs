@@ -68,7 +68,10 @@ for (int attempt = 1; attempt <= 60; attempt++)
     }
 }
 
-var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(bundlePath), ProofPolicy.DevBfs);
+// The scale test runs unsigned development bundles. A production host requires StrictFormal and its trusted keys.
+const ProofPolicy proofPolicy = ProofPolicy.DevBfs;
+var proofTrust = ProofTrustOptions.None;
+var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(bundlePath), proofPolicy, proofTrust);
 // This host wires its own tools and stores, so the bindings only supply [tunables].
 var config = string.IsNullOrWhiteSpace(bindingsPath)
     ? new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>())
@@ -82,7 +85,7 @@ TableServiceClient CreateTableClient() => !string.IsNullOrWhiteSpace(storageConn
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls("http://0.0.0.0:8080");
 
-builder.Services.AddSingleton(new OrleansActorSettings(bundle, config));
+builder.Services.AddSingleton(new OrleansActorSettings(bundle, config, proofPolicy, proofTrust));
 builder.Services.AddSingleton(auditLog);
 builder.Services.AddSingleton<SiloRingCache>(sp => new SiloRingCache(sp.GetRequiredService<IGrainFactory>(), podIp));
 builder.Services.AddSingleton<IOrleansEffectHost>(sp =>

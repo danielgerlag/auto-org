@@ -344,7 +344,7 @@ public sealed class MemoryGrantUpgradeTests
         }
 
         await NoteAsync("before");
-        Assert.True(await grain.MigrateStateAsync(Bundle(AppendRevoked).ToManifestJson(), ProofPolicy.UnsafeUnverified));
+        Assert.True(await grain.MigrateStateAsync(Bundle(AppendRevoked).ToManifestJson()));
         await NoteAsync("after");
 
         Assert.Equal(["before"], desk.Engine.Memory.PeekCanonical("Trail"));
@@ -355,7 +355,7 @@ public sealed class MemoryGrantUpgradeTests
         // Once both have a bundle that grants the access through another group, it works again.
         var regrouped = Bundle(Source.Replace("group Clerks", "group Archivists").Replace("memory Clerks", "memory Archivists"));
         await desk.Engine.UpgradeBundleAsync(regrouped);
-        Assert.True(await grain.MigrateStateAsync(regrouped.ToManifestJson(), ProofPolicy.UnsafeUnverified));
+        Assert.True(await grain.MigrateStateAsync(regrouped.ToManifestJson()));
         await NoteAsync("regrouped");
         Assert.Equal(["before", "regrouped"], desk.Engine.Memory.PeekCanonical("Trail"));
         await host.StopAsync();

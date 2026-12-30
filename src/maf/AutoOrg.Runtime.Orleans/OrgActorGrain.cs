@@ -83,7 +83,11 @@ public interface IOrgActorGrain : IGrainWithStringKey
     Task<OrleansActorRecord> InspectStateAsync();
     Task TriggerReminderForTestAsync(string reminderName);
     Task ResolveSlaTimeoutAsync(string roleName, string taskName, string correlationId, string boundHash);
-    Task<bool> MigrateStateAsync(string nextBundleJson, ProofPolicy proofPolicy = ProofPolicy.DevBfs);
+    /// <summary>
+    /// Moves this grain to another bundle with the same contract. Returns false when that bundle doesn't declare the actor.
+    /// </summary>
+    /// <exception cref="OrgBundleIntegrityException">The bundle changes the contract or doesn't meet the host's proof policy.</exception>
+    Task<bool> MigrateStateAsync(string nextBundleJson);
 }
 
 /// <summary>
@@ -194,9 +198,13 @@ public abstract class OrgActorGrainBase(
     public const string OutboxPendingReminder = "aorg-outbox";
     private static readonly TimeSpan OutboxReminderPeriod = TimeSpan.FromMinutes(1);
     private const int OutboxMaxAttempts = 8;
+    /// <summary>The gate's response arrived while the grain was stopped and will be delivered again, so the gate can't time out yet.</summary>
+    private const string ResponseHeld = "RESPONSE_HELD";
 
     private readonly OrleansActorSettings _settings = settings;
     private OrgBundle _activeBundle = settings.Bundle;
+    /// <summary>The stored bundle, when the host doesn't accept it. <see cref="_activeBundle"/> doesn't apply to this grain then.</summary>
+    private BundleAdmission? _rejected;
     private OrgStepKernel? _kernel = settings.Kernel;
     private readonly ILogger<OrgActorGrainBase>? _logger = logger;
     private readonly Dictionary<string, IGrainTimer> _grainTimers = new(StringComparer.Ordinal);
@@ -218,45 +226,83 @@ public abstract class OrgActorGrainBase(
         return base.OnDeactivateAsync(reason, cancellationToken);
     }
 
-    public override Task OnActivateAsync(CancellationToken cancellationToken)
+    public override async Task OnActivateAsync(CancellationToken cancellationToken)
     {
         if (!string.IsNullOrWhiteSpace(storage.State.ActiveBundleJson))
         {
-            _activeBundle = OrgBundle.FromManifestJson(storage.State.ActiveBundleJson, ProofPolicy.DevBfs);
             // Built on the first turn: the overrides may have changed since this bundle was stored. A grain they no longer
             // fit rejects its messages, but can still be inspected, deliver its outbox and migrate to a bundle they fit.
             _kernel = null;
+            var admission = await _settings.AdmitAsync(storage.State.ActiveBundleJson).WaitAsync(cancellationToken);
+            if (admission is { Refusal: null, Bundle: { } accepted })
+                _activeBundle = accepted;
+            else
+            {
+                // Failing the activation would also prevent the migration that repairs the grain.
+                _rejected = admission;
+                var (actorName, entityKey) = ParseKey();
+                _logger?.LogError(
+                    "{Actor}[{EntityKey}] is stopped: the host does not accept its stored bundle. {PendingOutbox} pending outbox items are held until it is migrated: {Reason}",
+                    actorName, entityKey, storage.State.PendingOutbox.Count, admission.Refusal);
+            }
         }
         if (storage.State.PendingOutbox.Count > 0)
             ScheduleOutboxFlush(TimeSpan.Zero);
-        return base.OnActivateAsync(cancellationToken);
+        await base.OnActivateAsync(cancellationToken);
     }
 
-    private OrgStepKernel ActiveKernel => _kernel ??= _settings.CreateKernel(_activeBundle.Spec);
+    private OrgStepKernel ActiveKernel
+    {
+        get
+        {
+            ThrowIfRejected();
+            return _kernel ??= _settings.CreateKernel(_activeBundle.Spec);
+        }
+    }
 
-    private (string ActorName, string EntityKey, ActorDecl Decl) ResolveIdentity()
+    private void ThrowIfRejected()
+    {
+        if (_rejected is null) return;
+        var (actorName, entityKey) = ParseKey();
+        throw new ActorBundleRejectedException(
+            $"{actorName}[{entityKey}] is stopped until it is migrated: the host does not accept its stored bundle. {_rejected.Refusal}");
+    }
+
+    private (string ActorName, string EntityKey) ParseKey()
     {
         var rawKey = this.GetPrimaryKeyString();
         var sep = rawKey.IndexOf("::", StringComparison.Ordinal);
         if (sep <= 0) throw new InvalidOperationException($"Invalid OrgActorGrain key '{rawKey}'. Expected 'ActorName::EntityKey'.");
-        var actorName = rawKey[..sep];
-        var entityKey = rawKey[(sep + 2)..];
-        var decl = _activeBundle.Spec.Actors.First(a => a.Name == actorName);
-        return (actorName, entityKey, decl);
+        return (rawKey[..sep], rawKey[(sep + 2)..]);
     }
 
-    public async Task<bool> MigrateStateAsync(string nextBundleJson, ProofPolicy proofPolicy = ProofPolicy.DevBfs)
+    private (string ActorName, string EntityKey, ActorDecl Decl) ResolveIdentity()
     {
-        var nextBundle = OrgBundle.FromManifestJson(nextBundleJson, proofPolicy);
-        if (!nextBundle.CanHotSwapFrom(_activeBundle, proofPolicy, out var reason))
+        var (actorName, entityKey) = ParseKey();
+        return (actorName, entityKey, _activeBundle.Spec.Actors.First(a => a.Name == actorName));
+    }
+
+    public async Task<bool> MigrateStateAsync(string nextBundleJson)
+    {
+        var admission = await _settings.AdmitAsync(nextBundleJson);
+        if (admission is not { Refusal: null, Bundle: { } nextBundle })
+            throw new OrgBundleIntegrityException(admission.Refusal ?? "The bundle can't be read.");
+
+        var (actorName, entityKey) = ParseKey();
+        // A rejected bundle still says how to read the state it left. It decides nothing else here.
+        var current = _rejected is null ? _activeBundle : _rejected.Bundle
+            ?? throw new ActorBundleRejectedException(
+                $"{actorName}[{entityKey}] can't be migrated, because its stored bundle can't be read. Restore its stored record from a backup. {_rejected.Refusal}");
+        if (!nextBundle.KeepsContractOf(current, out var reason))
             throw new OrgBundleIntegrityException(reason);
         var nextKernel = _settings.CreateKernel(nextBundle.Spec);
 
-        var (actorName, _, oldDecl) = ResolveIdentity();
+        var oldDecl = current.Spec.Actors.FirstOrDefault(a => a.Name == actorName)
+            ?? throw new OrgBundleIntegrityException($"The current bundle of {actorName}[{entityKey}] doesn't declare that actor.");
         var nextDecl = nextBundle.Spec.Actors.FirstOrDefault(a => a.Name == actorName);
         if (nextDecl is null) return false;
 
-        var mig = nextBundle.Spec.Migrations.FirstOrDefault(m => string.Equals(m.FromVersion, _activeBundle.Spec.Version, StringComparison.Ordinal));
+        var mig = nextBundle.Spec.Migrations.FirstOrDefault(m => string.Equals(m.FromVersion, current.Spec.Version, StringComparison.Ordinal));
         await _stateLock.WaitAsync();
         try
         {
@@ -275,6 +321,13 @@ public abstract class OrgActorGrainBase(
         finally { _stateLock.Release(); }
         _activeBundle = nextBundle;
         _kernel = nextKernel;
+        if (_rejected is not null)
+        {
+            _rejected = null;
+            _logger?.LogInformation("{Actor}[{EntityKey}] runs again after its migration to version {Version}", actorName, entityKey, nextBundle.Spec.Version);
+            if (storage.State.PendingOutbox.Count > 0)
+                ScheduleOutboxFlush(TimeSpan.Zero);
+        }
         return true;
     }
 
@@ -337,11 +390,25 @@ public abstract class OrgActorGrainBase(
 
     public Task<OrleansCommitResult> CommitMixedAsync(OrleansEnvelopeDto dto) => CommitEnvelopeAsync(dto);
 
-    public Task<OrleansCommitResult> CommitEnvelopeAsync(OrleansEnvelopeDto dto)
-        => CommitEnvelopeCoreAsync(dto, replay: null);
+    public async Task<OrleansCommitResult> CommitEnvelopeAsync(OrleansEnvelopeDto dto)
+    {
+        OrleansCommitResult result;
+        try { result = await CommitEnvelopeCoreAsync(dto, replay: null); }
+        catch (Exception ex) when (ex is OrgSecurityViolationException or OrgAclDeniedException or OrgValueTypeException)
+        {
+            // Delivering the response again can't succeed. After any other failure it can, so the gate stays held.
+            await ReleaseHeldGateAsync(dto);
+            throw;
+        }
+        // A commit has replaced the mark. Any other outcome means that the response changed nothing.
+        await ReleaseHeldGateAsync(dto);
+        return result;
+    }
 
     private async Task<OrleansCommitResult> CommitEnvelopeCoreAsync(OrleansEnvelopeDto dto, PendingOutboxItemDto? replay)
     {
+        if (_rejected is not null) await HoldRoleTaskResponseAsync(dto);
+        ThrowIfRejected();
         var (actorName, entityKey, decl) = ResolveIdentity();
 
         var env = new OrgEnvelope(
@@ -352,10 +419,7 @@ public abstract class OrgActorGrainBase(
         string? roleTaskGateId = null;
         if (_activeBundle.Spec.RoleTaskDecls.Any(rt => rt.Name == dto.MsgType)
             && env.Payload.TryGetValue("role", out var gateRole) && gateRole is not null)
-        {
-            var gateHash = env.Payload.GetValueOrDefault("hash")?.ToString() ?? "";
-            roleTaskGateId = $"sla:{gateRole}:{dto.MsgType}:{dto.CorrelationId}:{gateHash}";
-        }
+            roleTaskGateId = RoleTaskGateId(gateRole, dto, env.Payload);
 
         StepOutcome step;
         TimeSpan elapsed;
@@ -542,6 +606,47 @@ public abstract class OrgActorGrainBase(
         }
     }
 
+    private static string RoleTaskGateId(object role, OrleansEnvelopeDto dto, IReadOnlyDictionary<string, object?> payload)
+        => $"sla:{role}:{dto.MsgType}:{dto.CorrelationId}:{payload.GetValueOrDefault("hash")}";
+
+    /// <summary>
+    /// A stopped grain refuses a role task response, which its sender keeps and delivers again. Without this mark, an overdue
+    /// reminder could time the gate out first after the recovery, and the person's decision would be lost.
+    /// </summary>
+    private async Task HoldRoleTaskResponseAsync(OrleansEnvelopeDto dto)
+    {
+        // The rejected bundle has the contract that its senders used, unless it can't be read.
+        if ((_rejected?.Bundle ?? _activeBundle).Spec.RoleTaskDecls.All(rt => rt.Name != dto.MsgType)) return;
+        var payload = OrleansWire.Decode(dto.PayloadJson);
+        if (payload.GetValueOrDefault("role") is not string role || role != dto.Sender) return;
+        await _stateLock.WaitAsync();
+        try
+        {
+            var before = CloneRecord(storage.State);
+            if (storage.State.ResolvedRoleTaskGates.TryAdd(RoleTaskGateId(role, dto, payload), ResponseHeld))
+                await PersistStateOrRestoreAsync(before);
+        }
+        finally { _stateLock.Release(); }
+    }
+
+    /// <summary>The held response has had its turn: if its gate is still open, it can time out again.</summary>
+    private async Task ReleaseHeldGateAsync(OrleansEnvelopeDto dto)
+    {
+        if (!storage.State.ResolvedRoleTaskGates.ContainsValue(ResponseHeld)) return;
+        var payload = OrleansWire.Decode(dto.PayloadJson);
+        if (payload.GetValueOrDefault("role") is not string role) return;
+        var gateId = RoleTaskGateId(role, dto, payload);
+        await _stateLock.WaitAsync();
+        try
+        {
+            if (storage.State.ResolvedRoleTaskGates.GetValueOrDefault(gateId) != ResponseHeld) return;
+            var before = CloneRecord(storage.State);
+            storage.State.ResolvedRoleTaskGates.Remove(gateId);
+            await PersistStateOrRestoreAsync(before);
+        }
+        finally { _stateLock.Release(); }
+    }
+
     // The handoff can be retried after recovery. Only the durable queue owns replay work.
     public Task FlushAndReplayAsync(List<OrleansEnvelopeDto> unstashedToReplay)
         => FlushPendingOutboxAsync();
@@ -565,6 +670,8 @@ public abstract class OrgActorGrainBase(
 
     private void ScheduleOutboxFlush(TimeSpan delay)
     {
+        // Its outbox waits for the migration. The reminder stays, so that a host that accepts the bundle again delivers it.
+        if (_rejected is not null) return;
         if (_activeFlushTask is not null && delay == TimeSpan.Zero)
             return;
         try { _outboxFlushTimer?.Dispose(); } catch { }
@@ -620,6 +727,7 @@ public abstract class OrgActorGrainBase(
 
     public async Task<int> FlushPendingOutboxAsync()
     {
+        ThrowIfRejected();
         // On [Reentrant] grains or [AlwaysInterleave] flush calls, concurrent callers await the in-flight flush
         // rather than returning 0 early while their own committed outbox items are still queued.
         while (_activeFlushTask is { } running)
@@ -799,7 +907,7 @@ public abstract class OrgActorGrainBase(
                 storage.State.PendingOutbox[index] = failed;
             }
             await PersistStateOrRestoreAsync(before);
-            var (actorName, entityKey, _) = ResolveIdentity();
+            var (actorName, entityKey) = ParseKey();
             OrgTelemetry.OrleansFlushFailures.Add(1,
                 new KeyValuePair<string, object?>("org.name", _activeBundle.Spec.Name),
                 new KeyValuePair<string, object?>("org.actor", actorName),
@@ -845,6 +953,8 @@ public abstract class OrgActorGrainBase(
             return;
         }
 
+        // The reminder stays registered, so its next tick after the migration runs.
+        ThrowIfRejected();
         if (reminderName.StartsWith("sla:", StringComparison.Ordinal))
         {
             var parts = reminderName.Split(':', 5);
@@ -937,6 +1047,9 @@ public abstract class OrgActorGrainBase(
     private async Task ResolveSlaTimeoutCoreAsync(
         string reminderName, string roleName, string taskName, string corrId, string boundHash, bool notifyEffectHost)
     {
+        // The reminder stays, in case the response is refused.
+        if (storage.State.ResolvedRoleTaskGates.GetValueOrDefault(reminderName) == ResponseHeld) return;
+
         // Mutual exclusion with role_task response & idempotency across duplicate reminder ticks / silo failover
         if (storage.State.ResolvedRoleTaskGates.ContainsKey(reminderName))
         {
