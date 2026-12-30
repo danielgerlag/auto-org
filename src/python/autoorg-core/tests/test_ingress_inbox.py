@@ -11,7 +11,8 @@ import pytest
 from inbox_contract import assert_inbox_contract, entry
 from autoorg_core.ingress_inbox import InboxAdmitDecision
 from autoorg_core.bindings import (
-    ActorStoreBindingEntry, IngressBindingEntry, OrgBindingsValidationError, parse_bindings, validate_against_bundle,
+    ActorStoreBindingEntry, IngressBindingEntry, IngressTargetEntry, OrgBindingsValidationError, parse_bindings,
+    validate_against_bundle,
 )
 from autoorg_core.inbox_stores import (
     InMemoryInboxStore, JsonDirInboxStore, LocalInboxStore, SqliteInboxStore, create_inbox_store,
@@ -1011,6 +1012,17 @@ def test_issue58_reentrant_lane_concurrency_and_exact_depth_and_env_overrides(mo
 
     monkeypatch.setenv("AORG_INGRESS_MODE", "async")
     assert IngressInboxOptions.from_binding(ingress({"mode": "sync"})).async_by_default is True
+
+
+@pytest.mark.parametrize("options", [
+    IngressInboxOptions(target_lane_concurrency={"Serial": 2}),
+    IngressBindingEntry(targets={"Serial": IngressTargetEntry(lane_concurrency=2)}),
+])
+def test_an_inbox_rejects_lane_concurrency_for_an_actor_that_is_not_reentrant(options):
+    engine = FakeEngine()
+    engine.ir = {"actors": [{"name": "Serial"}]}
+    with pytest.raises(OrgBindingsValidationError, match=r"\[ingress\.targets\.Serial\]\.lane_concurrency"):
+        IngressInbox(engine, SharedMemoryInboxStore(), options)
 
 
 def test_issue58_python_inbox_telemetry_spans_and_internal_deliver_endpoint():

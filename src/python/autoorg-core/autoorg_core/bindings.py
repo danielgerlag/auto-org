@@ -1292,18 +1292,18 @@ def validate_tunables(bindings: OrgBindingsConfig, bundle: dict[str, Any]) -> di
 def validate_against_bundle(bindings: OrgBindingsConfig, bundle: dict[str, Any]) -> dict[str, float]:
     """Checks what only the organization can tell (.NET `OrgBindingsLoader.ValidateAgainstSpec`). Returns the tunable
     overrides."""
-    validate_ingress_targets(bindings.ingress, bundle["ir"])
+    validate_lane_concurrency({name: target.lane_concurrency for name, target in bindings.ingress.targets.items()}, bundle["ir"])
     _validate_tool_sandboxes(bindings, bundle["ir"])
     return validate_tunables(bindings, bundle)
 
 
-def validate_ingress_targets(ingress: IngressBindingEntry, ir: dict[str, Any]) -> None:
+def validate_lane_concurrency(lanes: Mapping[str, int], ir: dict[str, Any]) -> None:
     reentrant = {
         actor["name"] for actor in ir.get("actors") or []
         if actor.get("isReentrant") or any(handler.get("isReentrant") for handler in actor.get("handlers") or [])
     }
-    for name, target in ingress.targets.items():
-        if target.lane_concurrency > 1 and name not in reentrant:
+    for name, count in lanes.items():
+        if count > 1 and name not in reentrant:
             raise OrgBindingsValidationError(
                 f"[ingress.targets.{name}].lane_concurrency > 1 is only supported for reentrant actors.")
 

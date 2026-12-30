@@ -25,7 +25,7 @@ import unicodedata
 import uuid
 import weakref
 
-from .bindings import IngressBindingEntry, validate_ingress_targets
+from .bindings import IngressBindingEntry, validate_lane_concurrency
 from .budget import ToolBudgetExceededError
 from .cluster import ForwardedToolBudgetExceededError
 from .ingress_admission import compute_retry_after_sec
@@ -773,10 +773,8 @@ class IngressInbox:
         self.recover_outboxes = recover_outboxes
         self.engine = engine
         self.store = store
-        if isinstance(options, IngressBindingEntry):
-            validate_ingress_targets(options, engine.ir)
-            options = IngressInboxOptions.from_binding(options)
-        self.options = options
+        self.options = options if isinstance(options, IngressInboxOptions) else IngressInboxOptions.from_binding(options)
+        validate_lane_concurrency(self.options.target_lane_concurrency, engine.ir)
         self.scope = scope or str(engine.ir.get("name") or "")
         self.pod_id = pod_id or socket.gethostname()
         self.clock = clock or time.time
