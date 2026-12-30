@@ -10,6 +10,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from check_desktop_safeguards import SAFEGUARDS
+
 
 JOBS = {
     "helm": "helm-chart",
@@ -24,8 +26,11 @@ JOBS = {
     "binaries": "build-binaries",
     "tlaps": "tlaps-proofs",
     "desktop": "desktop-apps",
+    "desktop_safeguards": "desktop-safeguards",
     "windows_arm": "windows-arm",
 }
+# The mutation suite only needs rerunning when a code line it breaks, or the tests that must notice, change.
+SAFEGUARD_INPUTS = {file for _, file, *_ in SAFEGUARDS} | {"scripts/check_desktop_safeguards.py"}
 DOTNET = {"dotnet", "dotnet_examples", "snippets", "binaries"}
 SHARED_RUNTIME = DOTNET | {"python", "orleans", "persistence", "persistence_tla", "desktop", "windows_arm"}
 RULES = (
@@ -107,6 +112,8 @@ def select_jobs(paths: list[str]) -> set[str]:
             continue
         if path.startswith("docs/"):
             continue
+        if path in SAFEGUARD_INPUTS or fnmatchcase(path, "tests/desktop/*"):
+            selected.add("desktop_safeguards")
         # First match wins: specific infrastructure rules precede the general one.
         for patterns, jobs in RULES:
             if any(fnmatchcase(path, pattern) for pattern in patterns):

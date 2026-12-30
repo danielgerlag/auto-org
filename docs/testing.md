@@ -29,7 +29,10 @@ trigger runtime checks.
 Selection follows known project and test dependencies: ordinary .NET test changes
 run the .NET suite; provider contract tests also run their live provider harness.
 Server and Orleans changes do not rerun Python or every example. Shared kernel and
-runtime changes retain provider, example, and cross-runtime coverage. CI
+runtime changes retain provider, example, and cross-runtime coverage. The desktop
+safeguard mutation suite (`scripts/check_desktop_safeguards.py`) runs as its own
+job beside the desktop acceptance tests, and only when a file it mutates, the
+desktop acceptance tests, or the script itself changes. CI
 configuration changes and unclassified paths conservatively run every job.
 
 .NET tests/TLC proofs, .NET examples, persistence TLA+ models, Python tests/examples,
