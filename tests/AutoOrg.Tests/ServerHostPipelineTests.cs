@@ -5,6 +5,9 @@ using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Server;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -171,6 +174,126 @@ public sealed class ServerHostPipelineTests : IDisposable
     }
 
     [Fact]
+    public async Task ControlPlane_ReadsTheUploadBeforeItLooksUpTheOrg()
+    {
+        await using var server = await ControlPlaneAsync();
+        using var http = server.Http;
+        var deployment = new { aorgSource = EchoSource };
+        (await http.PostAsync("/v1/orgs/acme/deploy", Json(JsonSerializer.Serialize(deployment)))).EnsureSuccessStatusCode();
+
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var upload = new HeldContent(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(deployment)), finish.Task);
+        var pending = http.PostAsync("/v1/orgs/acme/diff", upload);
+        await upload.Started.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.Delay(300);
+        // Other bindings, so the org is mounted anew instead of upgraded in place.
+        (await http.PostAsync("/v1/orgs/acme/deploy", Json(JsonSerializer.Serialize(new
+        {
+            aorgSource = EchoSource.Replace("1.0.0", "1.1.0"), bindingsToml = "[server]\nrole_task_mode = \"auto\"\n"
+        })))).EnsureSuccessStatusCode();
+        finish.SetResult();
+
+        Assert.Equal("1.1.0", (await Body(await pending)).GetProperty("currentVersion").GetString());
+    }
+
+    [Fact]
+    public async Task ControlPlane_AnswersMistakesLikeTheAppliance()
+    {
+        await using var server = await ControlPlaneAsync("[server]\nadmin_api_key = \"key\"\n");
+        using var http = server.Http;
+
+        foreach (var page in new[] { "/", "/ui" })
+        {
+            using var browser = new HttpRequestMessage(HttpMethod.Get, page) { Headers = { { "Accept", "text/html" } } };
+            var response = await http.SendAsync(browser);
+            Assert.Equal((HttpStatusCode.Redirect, "/ui/login"), (response.StatusCode, response.Headers.Location?.OriginalString));
+        }
+
+        http.DefaultRequestHeaders.Add("X-AutoOrg-Api-Key", "key");
+        foreach (var body in new[] { "{not json", "[]" })
+            Assert.Equal(HttpStatusCode.BadRequest, (await http.PostAsync("/v1/verify", Json(body))).StatusCode);
+        foreach (var (path, status) in new[] { ("/v1/orgs/nope/state", 404), ("/v1/orgs/nope", 404), ("/api/orgs/nope/topology", 404), ("/api/orgs/a!b/topology", 400) })
+        {
+            var response = await http.GetAsync(path);
+            Assert.Equal(status, (int)response.StatusCode);
+            Assert.False((await Body(response)).GetProperty("ok").GetBoolean());
+        }
+    }
+
+    [Theory]
+    [InlineData("respond")]
+    [InlineData("callback")]
+    public async Task ControlPlane_TakesSignedWebhookDecisions_AtBothAddresses(string address)
+    {
+        const string source = """
+            org WebhookOrg version "1.0.0"
+              msg Claim(id: Id)
+              task Approve(id: Id) { prompt "ok?" response { approved: Bool } authorizes when approved }
+              role Lead sla 1h timeout expire
+              actor Gate[id: Id] {
+                state { paid: Bool = false }
+                on c: Claim from Employee { require !paid assign Approve(id) -> {Lead} on_hash id }
+                on a: Approve from Lead { require a.approved paid = true }
+              }
+            """;
+        await using var receiver = await WebhookReceiverAsync();
+        await using var server = await ControlPlaneAsync($"""
+            [server]
+            role_task_mode = "webhook"
+            role_task_webhook_url = "{receiver.Url}"
+            role_task_hmac_secret = "secret"
+            [ingress]
+            inbox = "off"
+            """);
+        using var http = server.Http;
+        (await http.PostAsync("/v1/orgs/acme/deploy", Json(JsonSerializer.Serialize(new { aorgSource = source })))).EnsureSuccessStatusCode();
+        var claim = http.PostAsync("/v1/orgs/acme/ingress/Gate/Claim", Json("""{"sender":"Employee","correlationId":"C1","payload":{"id":"K1"}}"""));
+
+        JsonElement task = default;
+        for (var i = 0; i < 200 && task.ValueKind == JsonValueKind.Undefined; i++)
+        {
+            await Task.Delay(50);
+            var pending = (await Body(await http.GetAsync("/v1/orgs/acme/role-tasks/pending"))).GetProperty("pending");
+            if (pending.GetArrayLength() > 0) task = pending[0];
+        }
+        string Field(string name) => task.GetProperty(name).GetString()!;
+        var path = address == "respond" ? $"/v1/orgs/acme/role-tasks/{Field("taskId")}/respond" : "/v1/orgs/acme/role-tasks/callback";
+
+        var expires = DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds();
+        var response = new Dictionary<string, object?> { ["approved"] = true };
+        var responseSha = RoleTaskCodec.ComputeResponseSha256(AorgParser.Parse(source).RoleTaskDecls[0], response);
+        var signature = new SignedRoleTaskVerifier("WebhookOrg", "secret").Sign(
+            "C1", "Gate", "K1", "Lead", "Approve", Field("boundHash"), Field("taskId"), "lead@corp", responseSha, expires);
+        StringContent Decision(string signatureHex) => Json(JsonSerializer.Serialize(new
+        {
+            taskId = Field("taskId"), correlationId = "C1", principalId = "lead@corp", response, expiresAt = expires, signatureHex
+        }));
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await http.PostAsync(path, Decision(new string('0', 64)))).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await http.PostAsync(path, Decision(signature))).StatusCode);
+        (await claim).EnsureSuccessStatusCode();
+        Assert.True((await Body(await http.GetAsync("/v1/orgs/acme/state/Gate/K1"))).GetProperty("fields").GetProperty("paid").GetBoolean());
+    }
+
+    [Fact]
+    public async Task Curate_Discards_HoweverTheActionIsSpelled()
+    {
+        var port = GetFreePort();
+        await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            SpecPath = await FileAsync("org.aorg", EchoSource.Replace("  msg Ping", "  memory Notes: log Public\n  msg Ping")), BindHost = "127.0.0.1", Port = port
+        });
+        await server.App.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+        server.Engine!.Memory.GetSharedBackend("Notes").Propose("unverified", "Agent");
+
+        (await http.PostAsync("/v1/memories/Notes/curate", Json("""{"action":"Discard"}"""))).EnsureSuccessStatusCode();
+        Assert.Empty(server.Engine.Memory.PeekStaged("Notes"));
+        Assert.Empty(server.Engine.Memory.PeekCanonical("Notes"));
+        await server.App.StopAsync();
+    }
+
+    [Fact]
     public async Task Watch_ReloadsAnEditedSpec_UntilTheServerStops()
     {
         var port = GetFreePort();
@@ -239,6 +362,42 @@ public sealed class ServerHostPipelineTests : IDisposable
         server.TrackDisposable(new ActionDisposable(() => endedBeforeDisposables = probe.ExecuteTask!.IsCompleted));
         await server.DisposeAsync();
         Assert.True(endedBeforeDisposables);
+    }
+
+    private sealed record RunningControlPlane(BuiltApplianceServer Server, HttpClient Http) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            await Server.App.StopAsync();
+            await Server.DisposeAsync();
+        }
+    }
+
+    private async Task<RunningControlPlane> ControlPlaneAsync(string bindings = "")
+    {
+        var port = GetFreePort();
+        var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            Mode = "api", EnableUi = true, BindingsPath = await FileAsync("server.toml", bindings), BindHost = "127.0.0.1", Port = port
+        });
+        await server.App.StartAsync();
+        return new(server, new HttpClient(new HttpClientHandler { AllowAutoRedirect = false }) { BaseAddress = new Uri($"http://127.0.0.1:{port}") });
+    }
+
+    private sealed record WebhookReceiver(WebApplication App, string Url) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync() => App.DisposeAsync();
+    }
+
+    private static async Task<WebhookReceiver> WebhookReceiverAsync()
+    {
+        var url = $"http://127.0.0.1:{GetFreePort()}/";
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseUrls(url);
+        var app = builder.Build();
+        app.MapPost("/", () => Results.Ok());
+        await app.StartAsync();
+        return new(app, url);
     }
 
     /// <summary>Sends half of the body, and the rest once told to.</summary>

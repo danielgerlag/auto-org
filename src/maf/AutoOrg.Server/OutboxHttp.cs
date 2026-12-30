@@ -1,15 +1,8 @@
 using System.Globalization;
-using AutoOrg.Runtime.Maf;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 
 namespace AutoOrg.Server;
-
-internal sealed record OutboxRouteTarget(OrgFabricEngine? Engine, IResult? Error)
-{
-    public static OutboxRouteTarget Of(OrgFabricEngine engine) => new(engine, null);
-    public static OutboxRouteTarget Fail(IResult error) => new(null, error);
-}
 
 /// <summary>
 /// Admin-only endpoints for dead outbox batches: list (`GET /v1/outbox/dead`),
@@ -17,34 +10,11 @@ internal sealed record OutboxRouteTarget(OrgFabricEngine? Engine, IResult? Error
 /// </summary>
 internal static class OutboxHttp
 {
-    public const string OutboxRoute = "/v1/outbox/dead";
-    public const string OrgOutboxRoute = "/v1/orgs/{orgId}/outbox/dead";
-
-    public static void MapEndpoints(WebApplication app, OrgFabricEngine engine, ServerSecurityPolicy security)
+    public static void MapEndpoints(OrgRoutes routes)
     {
-        var target = Task.FromResult(OutboxRouteTarget.Of(engine));
-        MapEndpoints(app, OutboxRoute, _ => target, security);
-    }
-
-    public static void MapEndpoints(
-        WebApplication app,
-        string routePrefix,
-        Func<HttpContext, Task<OutboxRouteTarget>> resolve,
-        ServerSecurityPolicy hostSecurity)
-    {
-        async Task<(OrgFabricEngine? Engine, IResult? Denied)> AdminAsync(HttpContext ctx)
+        routes.MapAdmin("GET", "/outbox/dead", async (ctx, org) =>
         {
-            if (!hostSecurity.AuthorizeAdmin(ctx, allowSessionCookie: false))
-                return (null, Results.Json(new { ok = false, error = ServerSecurityPolicy.AdminUnauthorizedError }, statusCode: 401));
-            var resolved = await resolve(ctx).ConfigureAwait(false);
-            return resolved.Error is { } err ? (null, err) : (resolved.Engine, null);
-        }
-
-        app.MapGet(routePrefix, async (HttpContext ctx) =>
-        {
-            var (engine, denied) = await AdminAsync(ctx).ConfigureAwait(false);
-            if (denied is not null) return denied;
-            var dead = await engine!.ListDeadOutboxBatchesAsync(ctx.RequestAborted).ConfigureAwait(false);
+            var dead = await org.Engine.ListDeadOutboxBatchesAsync(ctx.RequestAborted).ConfigureAwait(false);
             return Results.Json(new
             {
                 batches = dead.Select(d => new
@@ -63,11 +33,10 @@ internal static class OutboxHttp
             });
         });
 
-        app.MapPost($"{routePrefix}/{{batchId}}/requeue", async (string batchId, HttpContext ctx) =>
+        routes.MapAdmin("POST", "/outbox/dead/{batchId}/requeue", async (ctx, org) =>
         {
-            var (engine, denied) = await AdminAsync(ctx).ConfigureAwait(false);
-            if (denied is not null) return denied;
-            var (changed, found, actorName, key) = await engine!.RequeueDeadOutboxBatchAsync(batchId, ctx.RequestAborted).ConfigureAwait(false);
+            var batchId = ctx.RouteValue("batchId");
+            var (changed, found, actorName, key) = await org.Engine.RequeueDeadOutboxBatchAsync(batchId, ctx.RequestAborted).ConfigureAwait(false);
             if (!found)
                 return Results.Json(new { ok = false, error = $"Unknown outbox batch '{batchId}'." }, statusCode: 404);
             if (!changed)
@@ -75,11 +44,10 @@ internal static class OutboxHttp
             return Results.Json(new { ok = true, actorName, key, batchId, status = "pending" });
         });
 
-        app.MapDelete($"{routePrefix}/{{batchId}}", async (string batchId, HttpContext ctx) =>
+        routes.MapAdmin("DELETE", "/outbox/dead/{batchId}", async (ctx, org) =>
         {
-            var (engine, denied) = await AdminAsync(ctx).ConfigureAwait(false);
-            if (denied is not null) return denied;
-            var (changed, found, actorName, key) = await engine!.DiscardDeadOutboxBatchAsync(batchId, ctx.RequestAborted).ConfigureAwait(false);
+            var batchId = ctx.RouteValue("batchId");
+            var (changed, found, actorName, key) = await org.Engine.DiscardDeadOutboxBatchAsync(batchId, ctx.RequestAborted).ConfigureAwait(false);
             if (!found)
                 return Results.Json(new { ok = false, error = $"Unknown outbox batch '{batchId}'." }, statusCode: 404);
             if (!changed)
