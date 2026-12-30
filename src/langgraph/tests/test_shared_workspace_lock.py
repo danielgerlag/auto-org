@@ -198,13 +198,25 @@ def test_one_replica_needs_no_shared_database_to_take_turns(replicas, threads, t
     assert not engine.threads._process_locks._locks
 
 
-@pytest.mark.parametrize("agents, tool_workspace, cycle", [
-    ({"Builder": "Reviewer", "Reviewer": "Builder"}, "repo", "Builder -> Reviewer -> Builder"),
-    ({"Builder": "repo", "Reviewer": "Builder"}, "Reviewer", "Builder -> Reviewer -> Builder"),
-])
-def test_bindings_whose_locks_form_a_circle_are_rejected(replicas, agents, tool_workspace, cycle):
+@pytest.mark.parametrize("agents, tool, cycle", [
+    ({"Builder": "Reviewer", "Reviewer": "Builder"}, {}, "Builder -> Reviewer -> Builder"),
+    ({"Builder": "repo", "Reviewer": "Builder"}, {"tool_workspace": "Reviewer"}, "Builder -> Reviewer -> Builder"),
+    # A thread key can be "default" too, which is the key of every tool with a shared scope.
+    ({"Builder": "repo", "Reviewer": "Builder"}, {"tool_workspace": "Reviewer", "scope": "shared"}, "Builder -> Reviewer -> Builder"),
+    ({"Builder": "Scout", "Scout": "Builder"}, {}, "Builder -> Scout -> Builder"),
+    # Two turns can have each other's thread key as their correlation.
+    ({"Builder": "repo"}, {"scope": "correlation"}, "repo -> repo"),
+], ids=["conversations", "tool", "shared tool", "agent without a conversation", "crossed keys"])
+def test_bindings_whose_locks_form_a_circle_are_rejected(replicas, agents, tool, cycle):
     with pytest.raises(OrgBindingsValidationError, match=cycle):
-        replicas(agents=agents, tool_workspace=tool_workspace)
+        replicas(agents=agents, **tool)
+
+
+def test_a_shared_tool_in_the_agents_own_workspace_is_accepted(replicas):
+    outputs = []
+    _submit(replicas(_call_shell(outputs), agents=SHARED, scope="shared"), "Builder", "Build")
+    assert outputs == ["1"]
+    assert replicas.threads.log == ["+Builder/k", "+repo/k", "+repo/default", "-repo/default", "-repo/k", "-Builder/k"]
 
 
 def test_the_conversation_is_locked_before_the_workspace(replicas):

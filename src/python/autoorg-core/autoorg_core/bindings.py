@@ -1332,18 +1332,26 @@ def _validate_workspace_lock_order(bindings: OrgBindingsConfig, ir: dict[str, An
     """Rejects bindings under which agents could wait for each other's locks forever.
 
     A turn locks its conversation, then its workspace, then the workspace of each tool it calls. A workspace named after an
-    agent shares the lock of that agent's conversation. A tool with scope "shared" locks a key that no turn holds."""
+    agent shares the lock of that agent's conversation. Different turns can have equal keys of different kinds, such as one
+    turn's thread key and another's correlation, so locks with one name count as the same lock here."""
     taken_while_held: dict[str, set[str]] = {}
     for agent in ir.get("agents") or []:
         name, sandbox = agent["name"], bindings.agent_sandboxes.get(agent["name"])
-        held = [name] if agent.get("threadByField") else []
+        turn_key = "thread" if agent.get("threadByField") else "correlation"
+        held = [(name, "thread" if agent.get("threadByField") else "envelope")]
         if sandbox is not None:
-            held.append(sandbox.sandbox_workspace or name)
+            held.append((sandbox.sandbox_workspace or name, turn_key if sandbox.sandbox_workspace else held[0][1]))
+        kinds = {"entity": turn_key, "correlation": "correlation", "shared": "default"}
         tools = (bindings.tools.get(use["toolName"]) for use in agent.get("tools") or [])
-        called = {tool.sandbox_workspace for tool in tools if tool is not None and tool.sandbox_workspace
-                  and tool.effective_sandbox_scope in ("entity", "correlation")}
-        for index, lock in enumerate(held):
-            taken_while_held.setdefault(lock, set()).update({*held[index + 1:], *called} - {lock})
+        called = [(tool.sandbox_workspace, kinds[tool.effective_sandbox_scope]) for tool in tools
+                  if tool is not None and tool.sandbox_workspace and tool.effective_sandbox_scope in kinds]
+        for index, (lock, kind) in enumerate(held):
+            following = taken_while_held.setdefault(lock, set())
+            for other, other_kind in [*held[index + 1:], *called]:
+                # Two turns can hold each other's key of one name only if they lock a thread key and a correlation. The
+                # single key "default" can't form a circle on its own, and envelope ids are unique to a message.
+                if other != lock or {kind, other_kind} == {"thread", "correlation"}:
+                    following.add(other)
 
     def find_cycle(path: list[str]) -> list[str] | None:
         for following in sorted(taken_while_held.get(path[-1], ())):
