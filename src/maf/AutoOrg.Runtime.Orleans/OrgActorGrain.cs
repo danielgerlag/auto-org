@@ -98,6 +98,10 @@ public interface IOrgActorGrain : IGrainWithStringKey
     /// Returns how many were queued: 0 when there is no such dead item.
     /// </summary>
     Task<int> RequeueDeadOutboxAsync(Guid itemId);
+    /// <summary>
+    /// Delivers the grain's outbox and returns how many items were delivered. Throws when some were not: a failure or a busy
+    /// receiver stops the delivery until its retry. A dead-lettered turn doesn't, so its error is thrown after the other turns.
+    /// </summary>
     [AlwaysInterleave] Task<int> FlushPendingOutboxAsync();
     Task<OrleansActorRecord> InspectStateAsync();
     Task TriggerReminderForTestAsync(string reminderName);
@@ -755,7 +759,7 @@ public abstract class OrgActorGrainBase(
         }
         catch (Exception ex)
         {
-            _logger?.LogWarning(ex, "Background outbox flush failed for grain {GrainId}; pending items will be retried", this.GetGrainId());
+            _logger?.LogWarning(ex, "Background outbox flush failed for grain {GrainId}; items that are still pending will be retried", this.GetGrainId());
         }
     }
 
@@ -820,6 +824,7 @@ public abstract class OrgActorGrainBase(
     {
         var (actorName, entityKey, _) = ResolveIdentity();
         int flushed = 0;
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo? deadLettered = null;
         while (true)
         {
             PendingOutboxItemDto next;
@@ -829,6 +834,8 @@ public abstract class OrgActorGrainBase(
                 if (storage.State.PendingOutbox.Count == 0)
                 {
                     await StopOutboxReminderAsync();
+                    // Other turns were delivered, but the caller must not report complete outputs.
+                    deadLettered?.Throw();
                     return flushed;
                 }
                 await EnsureOutboxReminderAsync();
@@ -893,8 +900,8 @@ public abstract class OrgActorGrainBase(
             {
                 var permanent = ex is UnknownEmitTargetException or ToolBudgetExceededException || IsRevoked(actorName, next);
                 var dead = await RecordOutboxFailureAsync(next, next.ItemId, ex.Message, permanent);
-                // Persist the denied turn's suffix before signalling an incomplete deferred flush to the ingress lane.
-                if (!dead || ex is ToolBudgetExceededException) throw;
+                if (!dead) throw;
+                deadLettered ??= System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
                 continue;
             }
 

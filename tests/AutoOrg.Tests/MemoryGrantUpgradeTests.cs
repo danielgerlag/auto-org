@@ -333,19 +333,20 @@ public sealed class MemoryGrantUpgradeTests
             .Build();
         await host.StartAsync();
         var grain = host.Services.GetRequiredService<IGrainFactory>().GetGrain<IOrgActorGrain>("Clerk::K1");
-        async Task NoteAsync(string text)
+        async Task NoteAsync(string text, bool denied = false)
         {
             await grain.ReceiveEnvelopeAsync(new OrleansEnvelopeDto
             {
                 EnvelopeId = text, CorrelationId = "K1", Sender = "Client", Target = "Clerk", MsgType = "Note",
                 PayloadJson = new() { ["id"] = "\"K1\"", ["text"] = $"\"{text}\"" }
             });
-            await grain.FlushPendingOutboxAsync();
+            try { await grain.FlushPendingOutboxAsync(); }
+            catch (MemoryAccessDeniedException) when (denied) { }
         }
 
         await NoteAsync("before");
         Assert.True(await grain.MigrateStateAsync(Bundle(AppendRevoked).ToManifestJson()));
-        await NoteAsync("after");
+        await NoteAsync("after", denied: true);
 
         Assert.Equal(["before"], desk.Engine.Memory.PeekCanonical("Trail"));
         var state = await grain.InspectStateAsync();

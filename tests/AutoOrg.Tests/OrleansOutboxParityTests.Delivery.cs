@@ -219,6 +219,25 @@ public sealed partial class OrleansOutboxParityTests
     }
 
     [Fact]
+    public async Task AnInboxEntryWhoseTurnWasDeadLetteredHasIncompleteOutputs()
+    {
+        await using var silo = await FlowSilo.StartAsync(null);
+        var grain = silo.Grain("Desk", "K");
+        Assert.True(await grain.MigrateStateAsync(FlowBundle("2.0.0", "read").ToManifestJson()));
+        var executor = new OrleansIngressExecutor(silo.Host.Services.GetRequiredService<IGrainFactory>(), silo.Engine, "silo");
+        Task<IngressExecution> HandOffAsync(string type) => executor.ExecuteAsync(new InboxEntry(silo.Engine.OrgName,
+            new OrgEnvelope(type, "K", "Client", "Desk", type, new Dictionary<string, object?> { ["id"] = "K" }), "desk-K", 0,
+            new InboxAdmissionInfo(DateTimeOffset.UtcNow, "silo", "body"), "receipt"), default);
+
+        var denied = await HandOffAsync("Work");
+        await HandOffAsync("Done");
+        // The lane marks the outputs complete only when this succeeds.
+        await Assert.ThrowsAsync<MemoryAccessDeniedException>(() => denied.DeferredFlush!(default));
+        Assert.Equal(3, (await grain.InspectStateAsync()).DeadOutbox.Count);
+        Assert.Equal("Done", Assert.Single(silo.Engine.GetExternalOutputs()).MsgType);
+    }
+
+    [Fact]
     public async Task ARoleTaskHasADeadlineOnlyOnceItIsAssigned()
     {
         await using var silo = await FlowSilo.StartAsync(null);
