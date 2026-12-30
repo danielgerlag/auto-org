@@ -18,25 +18,21 @@ namespace AutoOrg.Server;
 /// </summary>
 internal static class FilesHttp
 {
-    public const string DefaultRoute = "/v1/files";
+    private const string DefaultRoute = "/v1/files";
     private const int MaxMultipartParts = 64;
-    public static string OrgRoute(string orgId) => $"/v1/orgs/{Uri.EscapeDataString(orgId)}/files";
+    private static string OrgRoute(string orgId) => $"/v1/orgs/{Uri.EscapeDataString(orgId)}/files";
 
-    public static void MapEndpoints(
-        WebApplication app,
-        IFileStore files,
-        string scope,
-        ServerSecurityPolicy security,
-        string routePrefix = DefaultRoute)
+    /// <remarks>An org's own policy decides who may use its files, so it is found before the credential is checked.</remarks>
+    public static void MapEndpoints(OrgRoutes routes)
     {
-        app.MapPost(routePrefix, (HttpContext ctx, CancellationToken ct) =>
-            HandleUploadAsync(ctx, files, scope, security, routePrefix, ct));
+        routes.App.MapPost(routes.Prefix + "/files", (Delegate)((HttpContext ctx) => routes.WithOrgAsync(ctx, org =>
+            HandleUploadAsync(ctx, org.Engine.Files, org.Engine.FileScope, org.Security, org.OrgId is null ? DefaultRoute : OrgRoute(org.OrgId), ctx.RequestAborted))));
 
-        app.MapGet($"{routePrefix}/{{fileId}}", (string fileId, HttpContext ctx, CancellationToken ct) =>
-            HandleDownloadAsync(ctx, files, scope, fileId, security, ct));
+        routes.App.MapGet(routes.Prefix + "/files/{fileId}", (string fileId, HttpContext ctx) => routes.WithOrgAsync(ctx, org =>
+            HandleDownloadAsync(ctx, org.Engine.Files, org.Engine.FileScope, fileId, org.Security, ctx.RequestAborted)));
     }
 
-    public static async Task<IResult> HandleUploadAsync(
+    private static async Task<IResult> HandleUploadAsync(
         HttpContext ctx,
         IFileStore files,
         string scope,
@@ -75,7 +71,7 @@ internal static class FilesHttp
         }
     }
 
-    public static async Task<IResult> HandleDownloadAsync(
+    private static async Task<IResult> HandleDownloadAsync(
         HttpContext ctx,
         IFileStore files,
         string scope,

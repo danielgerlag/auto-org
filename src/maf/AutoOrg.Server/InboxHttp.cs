@@ -37,13 +37,6 @@ internal sealed record InboxSubmitResult(
     }
 }
 
-/// <summary>The inbox a receipt or admin request addresses, the policy that verifies its ingress signatures, or the error to return.</summary>
-internal sealed record InboxRouteTarget(IngressInbox? Inbox, ServerSecurityPolicy? IngressSecurity, IResult? Error)
-{
-    public static InboxRouteTarget Of(IngressInbox inbox, ServerSecurityPolicy ingressSecurity) => new(inbox, ingressSecurity, null);
-    public static InboxRouteTarget Fail(IResult error) => new(null, null, error);
-}
-
 /// <summary>
 /// HTTP contract of the durable ingress inbox (`docs/server.md`, "Durable ingress inbox"): submission responses,
 /// receipts at `GET /v1/inbox/{receiptId}` (`/v1/orgs/{orgId}/inbox/{receiptId}` in API mode), and the admin-only
@@ -52,7 +45,6 @@ internal sealed record InboxRouteTarget(IngressInbox? Inbox, ServerSecurityPolic
 internal static class InboxHttp
 {
     public const string ReceiptRoute = "/v1/inbox";
-    public const string OrgReceiptRoute = "/v1/orgs/{orgId}/inbox";
 
     public static string OrgReceiptBase(string orgId) => $"/v1/orgs/{Uri.EscapeDataString(orgId)}/inbox";
 
@@ -216,30 +208,19 @@ internal static class InboxHttp
         return Results.Json(Body(extra, ("ok", false), ("code", ex.Code), ("error", ex.Message), ("correlationId", correlationId)), statusCode: ex.StatusCode);
     }
 
-    /// <summary>Appliance (one org): receipts and admin endpoints under `/v1/inbox`.</summary>
-    public static void MapEndpoints(WebApplication app, IngressInbox inbox, ServerSecurityPolicy security)
-    {
-        var target = Task.FromResult(InboxRouteTarget.Of(inbox, security));
-        MapEndpoints(app, ReceiptRoute, _ => target, security);
-    }
-
     /// <summary>
     /// Receipt reads need the capability in the path. With `ingress_hmac_secret` set they also need an ingress signature
     /// over the GET (empty body) or the read credential. Admin endpoints need the admin credential and are never on the
-    /// public port. <paramref name="resolve"/> picks the inbox per request (API mode: the mounted org of `{orgId}`), so a
-    /// receipt of one org is never found through another org's route.
+    /// public port. The org of each request is found first, so a receipt of one org is never found through another org's route.
     /// </summary>
-    public static void MapEndpoints(WebApplication app, string routePrefix, Func<HttpContext, Task<InboxRouteTarget>> resolve, ServerSecurityPolicy hostSecurity)
+    public static void MapEndpoints(OrgRoutes routes)
     {
-        app.MapGet($"{routePrefix}/{{receiptId}}", async (string receiptId, HttpContext ctx) =>
+        routes.App.MapGet(routes.Prefix + "/inbox/{receiptId}", (string receiptId, HttpContext ctx) => routes.WithOrgAsync(ctx, async org =>
         {
-            var resolved = await resolve(ctx).ConfigureAwait(false);
-            if (resolved.Error is { } err) return err;
-            var inbox = resolved.Inbox!;
-            var ingressSecurity = resolved.IngressSecurity!;
-            if (ingressSecurity.HasIngressSecret
-                && !(hostSecurity.ReadAuthRequired && hostSecurity.AuthorizeRead(ctx))
-                && !ingressSecurity.VerifyIngress(ctx, "", out _))
+            if (org.Inbox is not { } inbox) return NoInbox(org);
+            if (org.Security.HasIngressSecret
+                && !(routes.Security.ReadAuthRequired && routes.Security.AuthorizeRead(ctx))
+                && !org.Security.VerifyIngress(ctx, "", out _))
                 return Results.Json(new { ok = false, error = "A signed request or the read credential is required to read receipts." }, statusCode: 401);
             var entry = await inbox.FindByReceiptAsync(receiptId).ConfigureAwait(false);
             if (entry is null)
@@ -256,25 +237,18 @@ internal static class InboxHttp
             if (!InboxStatus.IsTerminal(entry.Status))
                 ctx.Response.Headers.RetryAfter = inbox.ReceiptRetryAfterSeconds(body["lanePosition"] as long?).ToString(CultureInfo.InvariantCulture);
             return Results.Json(body);
-        });
+        }));
 
-        async Task<(IngressInbox? Inbox, IResult? Denied)> AdminAsync(HttpContext ctx)
-        {
-            if (!hostSecurity.AuthorizeAdmin(ctx, allowSessionCookie: false))
-                return (null, Results.Json(new { ok = false, error = ServerSecurityPolicy.AdminUnauthorizedError }, statusCode: 401));
-            var resolved = await resolve(ctx).ConfigureAwait(false);
-            return resolved.Error is { } err ? (null, err) : (resolved.Inbox, null);
-        }
+        void MapAdmin(string method, string route, Func<HttpContext, IngressInbox, Task<IResult>> handler)
+            => routes.MapAdmin(method, "/inbox" + route, (ctx, org) => org.Inbox is { } inbox ? handler(ctx, inbox) : Task.FromResult(NoInbox(org)));
 
-        app.MapGet(routePrefix, async (HttpContext ctx) =>
+        MapAdmin("GET", "", async (ctx, inbox) =>
         {
-            var (inbox, denied) = await AdminAsync(ctx).ConfigureAwait(false);
-            if (denied is not null) return denied;
             var status = ctx.Request.Query["status"].FirstOrDefault();
             if (status is not null && !InboxStatus.All.Contains(status))
                 return Results.Json(new { ok = false, error = $"Unknown status '{status}'. Expected one of: {string.Join(", ", InboxStatus.All)}." }, statusCode: 400);
             var limit = int.TryParse(ctx.Request.Query["limit"].FirstOrDefault(), NumberStyles.None, CultureInfo.InvariantCulture, out var l) ? Math.Clamp(l, 1, 500) : 100;
-            var page = await inbox!.Store.ListAsync(inbox.Scope, status, ctx.Request.Query["cursor"].FirstOrDefault(), limit).ConfigureAwait(false);
+            var page = await inbox.Store.ListAsync(inbox.Scope, status, ctx.Request.Query["cursor"].FirstOrDefault(), limit).ConfigureAwait(false);
             return Results.Json(new
             {
                 scope = inbox.Scope,
@@ -298,11 +272,9 @@ internal static class InboxHttp
             });
         });
 
-        app.MapGet($"{routePrefix}/stats", async (HttpContext ctx) =>
+        MapAdmin("GET", "/stats", async (ctx, inbox) =>
         {
-            var (inbox, denied) = await AdminAsync(ctx).ConfigureAwait(false);
-            if (denied is not null) return denied;
-            var stats = await inbox!.Dispatcher.RefreshStatsAsync().ConfigureAwait(false);
+            var stats = await inbox.Dispatcher.RefreshStatsAsync().ConfigureAwait(false);
             return Results.Json(new
             {
                 scope = inbox.Scope,
@@ -320,36 +292,36 @@ internal static class InboxHttp
             });
         });
 
-        app.MapPost($"{routePrefix}/{{envelopeId}}/requeue", async (string envelopeId, HttpContext ctx) =>
+        MapAdmin("POST", "/{envelopeId}/requeue", async (ctx, inbox) =>
         {
-            var (inbox, denied) = await AdminAsync(ctx).ConfigureAwait(false);
-            if (denied is not null) return denied;
-            if (!await inbox!.Store.RequeueAsync(inbox.Scope, envelopeId).ConfigureAwait(false))
+            var envelopeId = ctx.RouteValue("envelopeId");
+            if (!await inbox.Store.RequeueAsync(inbox.Scope, envelopeId).ConfigureAwait(false))
                 return await NotChangedAsync(inbox, envelopeId, "Only dead entries can be requeued.").ConfigureAwait(false);
             inbox.Dispatcher.Signal();
             return Results.Json(new { ok = true, envelopeId, status = InboxStatus.Queued });
         });
 
-        app.MapPost($"{routePrefix}/{{envelopeId}}/cancel", async (string envelopeId, HttpContext ctx) =>
+        MapAdmin("POST", "/{envelopeId}/cancel", async (ctx, inbox) =>
         {
-            var (inbox, denied) = await AdminAsync(ctx).ConfigureAwait(false);
-            if (denied is not null) return denied;
-            if (!await inbox!.Store.CancelAsync(inbox.Scope, envelopeId, inbox.Options.DedupRetention).ConfigureAwait(false))
+            var envelopeId = ctx.RouteValue("envelopeId");
+            if (!await inbox.Store.CancelAsync(inbox.Scope, envelopeId, inbox.Options.DedupRetention).ConfigureAwait(false))
                 return await NotChangedAsync(inbox, envelopeId, "Only queued entries can be cancelled.").ConfigureAwait(false);
             inbox.NotifyChanged(envelopeId);
             return Results.Json(new { ok = true, envelopeId, status = InboxStatus.Cancelled });
         });
 
-        app.MapDelete($"{routePrefix}/{{envelopeId}}", async (string envelopeId, HttpContext ctx) =>
+        MapAdmin("DELETE", "/{envelopeId}", async (ctx, inbox) =>
         {
-            var (inbox, denied) = await AdminAsync(ctx).ConfigureAwait(false);
-            if (denied is not null) return denied;
-            if (!await inbox!.Store.DeleteAsync(inbox.Scope, envelopeId).ConfigureAwait(false))
+            var envelopeId = ctx.RouteValue("envelopeId");
+            if (!await inbox.Store.DeleteAsync(inbox.Scope, envelopeId).ConfigureAwait(false))
                 return await NotChangedAsync(inbox, envelopeId, "Only completed, failed, dead, or cancelled entries can be deleted.").ConfigureAwait(false);
             inbox.Dispatcher.Signal();
             return Results.Json(new { ok = true, envelopeId, deleted = true });
         });
     }
+
+    /// <summary>The org's actor store has no inbox, so to a caller there is nothing here.</summary>
+    private static IResult NoInbox(ServedOrg org) => GuardedRoutes.Refused(StatusCodes.Status404NotFound, $"Org '{org.OrgId ?? org.Spec.Name}' not found.");
 
     private static async Task<IResult> NotChangedAsync(IngressInbox inbox, string envelopeId, string error)
     {

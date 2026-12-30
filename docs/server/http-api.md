@@ -22,7 +22,7 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | `POST /v1/memories/{storeName}/curate` | Promote or discard quarantined staged entries (`{ "action": "promote" \| "discard", "index": 0 }`). Requires the admin credential (see the [Endpoint security matrix](/server/clustering-and-security#endpoint-security-matrix)) |
 | `GET /v1/role-tasks/pending` | List parked `interactive`, `webhook`, or `deferred` role tasks (including typed `schema`, `contextArgs`, and SLA metadata) |
 | `POST /v1/role-tasks/{taskId}/respond` | Submit a typed `response` object for a parked role task. Requires `signatureHex` (`autoorg.role_task.v1`) when `role_task_hmac_secret` is set, a verified JWT for the role when an OIDC issuer or `jwt_hmac_secret` is set, or `admin_api_key` when neither is set. With none of those configured, the call is accepted only when every listener is bound to localhost; otherwise it returns 401. |
-| `POST /v1/role-tasks/callback` | Webhook role task callback. Requires a valid `autoorg.role_task.v1` HMAC signature in the body. |
+| `POST /v1/role-tasks/callback` | Webhook role task callback. Requires a valid `autoorg.role_task.v1` HMAC signature in the body. The signed name is `principal` or `principalId`, here and on `respond` |
 | `GET /v1/flights` | Flight log of recent turns, tool calls, and decisions |
 | `GET /v1/inbox/{receiptId}` | Inbox receipt (unless `[ingress] inbox = "off"`). See [Durable ingress inbox](#durable-ingress-inbox-ingress-inbox) |
 | `GET /v1/inbox`, `GET /v1/inbox/stats`, `POST /v1/inbox/{envelopeId}/requeue`, `POST /v1/inbox/{envelopeId}/cancel`, `DELETE /v1/inbox/{envelopeId}` | Inbox administration (admin credential, admin port) |

@@ -124,7 +124,7 @@ internal sealed record OrgParcel(int Version, string Title, string ToolMode, boo
             Require(parcel.ToolMode is OrgDeploymentRecord.DraftMode or OrgDeploymentRecord.LiveMode, "it is neither a draft nor live");
             Require(parcel.Actors.Count + parcel.Reminders.Count + parcel.Threads.Count <= MaxItems && parcel.Tasks.Count <= MaxTasks && parcel.Flights.Count <= MaxFlights, "it has too much stored data");
             // The same checks as for source that somebody just wrote.
-            var (bundle, _) = ControlPlaneHostBuilder.ParseBundleFromRequest(new JsonObject { ["aorgSource"] = parcel.Source }, ProofPolicy.DevBfs, ProofTrustOptions.None);
+            var (bundle, _) = DeploymentRequests.ParseBundle(new JsonObject { ["aorgSource"] = parcel.Source }, ProofPolicy.DevBfs, ProofTrustOptions.None);
             var spec = bundle.Spec;
             Require(Problem(new OrgDeploymentRecord("x", 0, "", "", "", "", "", "", parcel.Source, null, default)) is null, "it uses something that can't be moved yet");
             var bindings = string.IsNullOrWhiteSpace(parcel.Bindings) ? null : profile.ParseDeployedBindings(parcel.Bindings);

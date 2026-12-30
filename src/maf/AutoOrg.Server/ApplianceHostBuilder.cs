@@ -1,7 +1,4 @@
 using System.Diagnostics;
-using System.Net;
-using System.Security.Cryptography;
-using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
@@ -25,18 +22,12 @@ using AutoOrg.Sandbox.Kubernetes;
 using AutoOrg.Telemetry.Otlp;
 using AutoOrg.Verify;
 using AutoOrg.Visualizer;
-using Azure.Data.Tables;
-using Azure.Identity;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
-using Orleans;
-using Orleans.Configuration;
-using Orleans.Runtime;
-using StackExchange.Redis;
 
 namespace AutoOrg.Server;
 
@@ -254,7 +245,7 @@ public static class ApplianceHostBuilder
         return await CompileAndVerifySpecAsync(options.SpecPath!, ct).ConfigureAwait(false);
     }
 
-    private static async Task<(OrgBundle Bundle, string RawSource, VerificationReport? Report)> CompileAndVerifySpecAsync(
+    internal static async Task<(OrgBundle Bundle, string RawSource, VerificationReport? Report)> CompileAndVerifySpecAsync(
         string specPath,
         CancellationToken ct)
     {
@@ -348,23 +339,14 @@ public static class ApplianceHostBuilder
             disposables.Add(egress);
         }
 
-        var clusterSecret = !string.IsNullOrWhiteSpace(options.ClusterSecret) ? options.ClusterSecret : null;
-        ServerSecurityPolicy.RequireClusterSecret(rendezvousEnabled, clusterSecret, options.BindHost, "/internal/deliver");
+        ServerSecurityPolicy.RequireClusterSecret(rendezvousEnabled, options.ClusterSecret, options.BindHost, ClusterHttp.Route);
 
         OrgClusterRouter? router = null;
         // Set only while a peer's forwarded hop runs; everything else enters the cluster on this pod.
         var currentIngressPod = new AsyncLocal<string>();
         if (rendezvousEnabled)
         {
-            router = new OrgClusterRouter(
-                options.PodIp,
-                $"http://{options.PodIp}:{options.EffectivePeerPort}",
-                options.HeadlessDnsHost,
-                options.EffectivePeerPort,
-                options.StaticPeers,
-                clusterSecret: clusterSecret,
-                forwardTimeout: config.ServerBinding?.ClusterForwardTimeoutSeconds is { } fwdSec ? TimeSpan.FromSeconds(fwdSec) : null);
-
+            router = ClusterHttp.CreateRouter(options, config.ServerBinding);
             engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, forwardCt) =>
             {
                 var ingressRoot = engine.IsForwardingIngressRoot;
@@ -404,408 +386,28 @@ public static class ApplianceHostBuilder
         }
 
         // Hot reload for dev `--spec ... --watch`
-        var latestRawSource = rawSource;
-        var appliedRoles = bundle.Spec.Roles;
-        var reloadLock = new SemaphoreSlim(1, 1);
-        disposables.Add(reloadLock);
-        async Task<(bool Reloaded, string Detail)> TryReloadSpecAsync(CancellationToken reloadCt)
-        {
-            if (string.IsNullOrWhiteSpace(options.SpecPath))
-                return (false, "No --spec path configured.");
-            await reloadLock.WaitAsync(reloadCt).ConfigureAwait(false);
-            try
-            {
-                var (nextBundle, nextRaw, _) = await CompileAndVerifySpecAsync(options.SpecPath, reloadCt).ConfigureAwait(false);
-                var current = engine.ActiveBundle;
-                bool rolesChanged = !appliedRoles.SequenceEqual(nextBundle.Spec.Roles)
-                    || !current.Spec.Roles.SequenceEqual(nextBundle.Spec.Roles);
-                if (!rolesChanged && nextBundle.LawSha256 == current.LawSha256 && nextBundle.ContractSha256 == current.ContractSha256)
-                    return (false, "No changes detected.");
-
-                string detail;
-                if (nextBundle.ContractSha256 == current.ContractSha256)
-                {
-                    engine.HotSwapBundle(nextBundle);
-                    detail = $"Hot-swapped law {current.LawSha256[..8]} -> {nextBundle.LawSha256[..8]}";
-                }
-                else if (nextBundle.CanHotSwapFrom(current, ProofPolicy.DevBfs, out var reason))
-                {
-                    await engine.UpgradeBundleAsync(nextBundle, UpgradePolicy.MigrateInPlace, reloadCt).ConfigureAwait(false);
-                    detail = $"Migrated in-place to v{nextBundle.Spec.Version} ({nextBundle.LawSha256[..8]})";
-                }
-                else
-                    return (false, $"Reload rejected (breaking contract change): {reason}");
-
-                if (deferredInbox is not null)
-                    await deferredInbox.UpdateRolesAsync(nextBundle.Spec.Roles, reloadCt).ConfigureAwait(false);
-                webhookBroker?.UpdateRoles(nextBundle.Spec.Roles);
-                appliedRoles = nextBundle.Spec.Roles;
-                Volatile.Write(ref latestRawSource, nextRaw);
-                return (true, detail);
-            }
-            catch (Exception ex)
-            {
-                return (false, $"Reload failed: {ex.Message}");
-            }
-            finally
-            {
-                reloadLock.Release();
-            }
-        }
-
+        var reloader = new SpecReloader(options.SpecPath, engine, rawSource, deferredInbox, webhookBroker);
+        disposables.Add(reloader);
         if (options.Watch && !string.IsNullOrWhiteSpace(options.SpecPath))
-            background.Add(new SpecWatchService(options.SpecPath, TryReloadSpecAsync, app.Lifetime));
+            background.Add(new SpecWatchService(options.SpecPath, reloader.TryReloadAsync, app.Lifetime));
 
-        bool IsAuthorizedWrite(HttpContext ctx, string rawBody)
-            => security.AuthorizeAdminWrite(ctx);
-
-        // ==================== UNIFIED HTTP API ====================
-        app.MapGet("/healthz", () => Results.Json(new
-        {
-            ok = true,
-            mode = options.Mode,
-            cluster = options.ClusterMode,
-            org = engine.ActiveBundle.Spec.Name,
-            version = engine.ActiveBundle.Spec.Version,
-            contractSha256 = engine.ActiveBundle.ContractSha256,
-            lawSha256 = engine.ActiveBundle.LawSha256,
-            podIp = options.PodIp,
-            podName = options.PodName,
-            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox),
-            delivery = ServerJsonHelpers.DeliveryHealth(engine)
-        }));
-
-        app.MapGet("/ring", async (HttpContext ctx, CancellationToken reqCt) =>
-        {
-            if (!security.AuthorizeRead(ctx))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            var peers = router is not null
-                ? (await router.GetLivePeersAsync(forceRefresh: true, reqCt)).Select(p => p.PeerId).ToArray()
-                : new[] { options.PodIp };
-            return Results.Json(new { cluster = options.ClusterMode, self = options.PodIp, podName = options.PodName, peers });
-        });
-
-        ValueTask<(IngressHost?, IResult?)> ResolveIngress(HttpContext _) => new((new IngressHost
+        var org = new ServedOrg
         {
             Engine = engine,
             Security = security,
             Inbox = inbox,
-            DeliverAsync = IngressHttp.ToEngine(engine)
-        }, null));
-        IngressHttp.MapEndpoint(app, IngressHttp.Route, options.PodIp, ResolveIngress);
-        IngressHttp.MapEndpoint(app, IngressHttp.AliasRoute, options.PodIp, ResolveIngress);
-        FilesHttp.MapEndpoints(app, engine.Files, engine.FileScope, security);
-        if (inbox is not null)
-            InboxHttp.MapEndpoints(app, inbox, security);
-        OutboxHttp.MapEndpoints(app, engine, security);
-        McpGateway.Create(config.McpServerBinding, () => engine.ActiveBundle.Spec, inbox, security, options.PodIp,
-            async (correlationId, rootEnvelopeId, roleTasksCt) =>
-            {
-                var pending = new List<McpPendingRoleTask>();
-                if (webhookBroker is not null)
-                    pending.AddRange(webhookBroker.ListPending().Where(r => r.CorrelationId == correlationId && r.RootEnvelopeId == rootEnvelopeId)
-                        .Select(r => new McpPendingRoleTask(r.RoleName, r.TaskName, null, r.ExpiresAt)));
-                if (deferredInbox is not null)
-                    pending.AddRange((await deferredInbox.ListAsync(roleTasksCt).ConfigureAwait(false))
-                        .Where(r => r.CorrelationId == correlationId && r.RootEnvelopeId == rootEnvelopeId)
-                        .Select(r => new McpPendingRoleTask(r.RoleName, r.TaskName, r.RequestedAt, r.ExpiresAt)));
-                pending.AddRange(roleTaskBroker.GetPending().Where(r => r.CorrelationId == correlationId && r.RootEnvelopeId == rootEnvelopeId)
-                    .Select(r => new McpPendingRoleTask(r.RoleName, r.TaskName, r.RequestedAt, null)));
-                return pending;
-            }, app.Logger)?.Map(app);
-
+            RoleTasks = new RoleTaskChannels { Interactive = roleTaskBroker, Deferred = deferredInbox, Webhook = webhookBroker, Verifier = roleTaskVerifier }
+        };
+        var routes = MapOrgEndpoints(app, options, config, org, security, IngressHttp.ToEngine(engine));
+        HealthHttp.MapOrg(app, options, options.ClusterMode, org);
+        HealthHttp.MapRing(app, security, options, options.ClusterMode, HealthHttp.PeersOf(router, options.PodIp));
+        OutboxHttp.MapEndpoints(routes);
+        StateHttp.MapEndpoints(routes);
+        TelemetryHttp.MapEndpoints(routes);
+        RoleTaskHttp.MapEndpoints(routes, options.PodIp);
+        DocsHttp.MapOrg(routes, "", options);
         if (rendezvousEnabled)
-        {
-            app.MapPost("/internal/deliver", async (HttpContext ctx) =>
-            {
-                if (!string.IsNullOrWhiteSpace(clusterSecret))
-                {
-                    var provided = ctx.Request.Headers["X-AutoOrg-Cluster-Secret"].FirstOrDefault();
-                    if (!FixedTimeStringEquals(provided, clusterSecret))
-                        return Results.Json(new { ok = false, error = "Invalid or missing X-AutoOrg-Cluster-Secret." }, statusCode: 401);
-                }
-
-                using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
-                var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
-                if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
-                    return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
-
-                var envId = obj!["envelopeId"]?.GetValue<string>();
-                var corrId = obj["correlationId"]?.GetValue<string>();
-                var sender = obj["sender"]?.GetValue<string>();
-                var target = obj["target"]?.GetValue<string>();
-                var msgType = obj["msgType"]?.GetValue<string>();
-                if (string.IsNullOrWhiteSpace(envId) || string.IsNullOrWhiteSpace(corrId) || string.IsNullOrWhiteSpace(sender)
-                    || string.IsNullOrWhiteSpace(target) || string.IsNullOrWhiteSpace(msgType))
-                    return Results.Json(new { ok = false, error = "Missing required envelope fields." }, statusCode: 400);
-
-                var ingress = obj["ingressPod"]?.GetValue<string>() ?? options.PodIp;
-                var payload = ServerJsonHelpers.ConvertPayload(obj["payload"]?.AsObject());
-
-                currentIngressPod.Value = ingress;
-                try
-                {
-                    await ClusterDeliverHop.RunAsync(engine, inbox, new OrgEnvelope(envId, corrId, sender, target, msgType, payload), payload, obj,
-                        ctx, ownerCascade, app.Lifetime.ApplicationStopping, app.Logger);
-                }
-                catch (IngressBackpressureException ex)
-                {
-                    ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
-                    return ServerJsonHelpers.Backpressure(ctx, ex, corrId);
-                }
-                catch (OrgSecurityViolationException ex)
-                {
-                    if (ex is ToolBudgetExceededException)
-                        ctx.Response.Headers["X-AutoOrg-Outcome"] = InboxOutcome.BudgetExceeded;
-                    return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
-                }
-                // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error.
-                catch (OrgValueTypeException ex)
-                {
-                    return Results.Json(new { ok = false, code = "invalid_payload", error = ex.Message, correlationId = corrId }, statusCode: 400);
-                }
-                catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
-                {
-                    app.Logger.LogWarning(ex, "Transient store error on internal delivery for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
-                        corrId, envId, target, msgType);
-                    ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
-                    return StoreErrorHttp.UnavailableResult(ctx, retryAfter, corrId);
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
-                {
-                    app.Logger.LogError(ex, "Unhandled internal delivery error for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
-                        corrId, envId, target, msgType);
-                    ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
-                    return Results.Json(new
-                    {
-                        ok = false,
-                        code = "internal_error",
-                        error = "Internal server error.",
-                        correlationId = corrId,
-                        envelopeId = envId,
-                        executedPod = options.PodIp
-                    }, statusCode: 500);
-                }
-                ctx.Response.Headers["X-AutoOrg-Executed-Pod"] = options.PodIp;
-                return Results.Json(new { ok = true, executedPod = options.PodIp, executedPodName = options.PodName });
-            });
-        }
-
-        app.MapGet("/v1/state", (HttpContext ctx) =>
-            !security.AuthorizeRead(ctx)
-                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
-                : Results.Json(engine.GetAllActorStates()));
-
-        app.MapGet("/v1/state/{actor}/keys", (string actor, HttpContext ctx) =>
-            !security.AuthorizeRead(ctx)
-                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
-                : MissionHost.QueryActorKeys(ctx, engine, actor));
-
-        app.MapGet("/v1/state/{actor}/{key}", async (string actor, string key, HttpContext ctx, CancellationToken reqCt) =>
-        {
-            if (!security.AuthorizeRead(ctx))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            var decl = engine.ActiveBundle.Spec.Actors.FirstOrDefault(a => a.Name == actor);
-            if (decl is null) return Results.NotFound(new { error = $"Unknown actor '{actor}'." });
-            if (engine.ActorStore.IsDistributed)
-            {
-                var persisted = await engine.ActorStore.LoadOneAsync(actor, key, decl, reqCt);
-                if (persisted is null) return Results.NotFound(new { error = $"No state for {actor}::{key}." });
-                return Results.Json(new { actor, key, fields = persisted.State.SnapshotForSerialization(), processedCount = persisted.State.ProcessedEnvelopeIds.Count });
-            }
-            var st = engine.GetActorState(actor, key);
-            return st is null ? Results.NotFound(new { error = $"No state for {actor}::{key}." }) : Results.Json(new { actor, key, fields = st });
-        });
-
-        app.MapGet("/v1/memories/{storeName}", (string storeName, HttpContext ctx) =>
-        {
-            if (!security.AuthorizeRead(ctx))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            if (!engine.ActiveBundle.Spec.Memories.Any(m => m.Name == storeName))
-                return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
-            return Results.Json(OrgFabricEngine.MemorySnapshot(engine.Memory, storeName));
-        });
-
-        app.MapPost("/v1/memories/{storeName}/curate", async (string storeName, HttpContext ctx) =>
-        {
-            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
-            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
-            if (!IsAuthorizedWrite(ctx, rawBody))
-                return Results.Json(new { ok = false, error = ServerSecurityPolicy.AdminUnauthorizedError }, statusCode: 401);
-            if (!engine.ActiveBundle.Spec.Memories.Any(m => m.Name == storeName))
-                return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
-            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
-                return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
-
-            var action = obj!["action"]?.GetValue<string>() ?? "promote";
-            if (MemoryCuration.Apply(engine.Memory, storeName, "ServerCurator", obj, action, out var count) is { } error)
-                return error;
-            engine.BroadcastMemorySnapshot(storeName, "curator");
-            return Results.Json(new { ok = true, storeName, action, promoted = count });
-        });
-
-        app.MapGet("/v1/role-tasks/pending", async (HttpContext ctx, CancellationToken reqCt) =>
-        {
-            if (!security.AuthorizeRead(ctx))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            if (webhookBroker is not null)
-            {
-                return Results.Json(new
-                {
-                    mode = "webhook",
-                    pending = webhookBroker.ListPending().Select(r => new
-                    {
-                        taskId = r.GateId,
-                        correlationId = r.CorrelationId,
-                        actorName = r.ActorName,
-                        actorKey = r.ActorKey,
-                        roleName = r.RoleName,
-                        taskName = r.TaskName,
-                        boundHash = r.BoundHash,
-                        contextArgs = r.ContextArgs,
-                        schema = r.Schema,
-                        actorStateSnapshot = r.ActorStateSnapshot,
-                        expiresAt = r.ExpiresAt
-                    })
-                });
-            }
-            if (deferredInbox is not null)
-            {
-                var parked = await deferredInbox.ListAsync(reqCt).ConfigureAwait(false);
-                return Results.Json(new
-                {
-                    mode = "deferred",
-                    interactive = false,
-                    pending = parked.Select(r => new
-                    {
-                        r.TaskId,
-                        r.CorrelationId,
-                        r.ActorName,
-                        r.ActorKey,
-                        r.RoleName,
-                        r.TaskName,
-                        r.BoundHash,
-                        r.ContextArgs,
-                        r.Schema,
-                        r.ActorStateSnapshot,
-                        r.RequestedAt,
-                        r.ExpiresAt,
-                        r.Resolving
-                    })
-                });
-            }
-            return Results.Json(new
-            {
-                mode = roleTaskBroker.InteractiveMode ? "interactive" : "deferred",
-                interactive = roleTaskBroker.InteractiveMode,
-                pending = roleTaskBroker.GetPending()
-            });
-        });
-
-        async Task<IResult> HandleRoleTaskResponseAsync(string? taskId, HttpContext ctx)
-        {
-            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
-            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
-            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
-                return Results.Json(new { resolved = false, error = parseErr }, statusCode: 400);
-
-            string principal = obj!["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "operator@local";
-            string? reason = obj["reason"]?.GetValue<string>();
-            string sig = obj["signatureHex"]?.GetValue<string>() ?? "";
-            var rawResponse = RoleTaskResponseBinding.ReadResponseObject(obj);
-            var expiresAtUnix = RoleTaskResponseBinding.ExpiresAt(obj);
-
-            if (webhookBroker is not null)
-                return WebhookRoleTaskResponses.SubmitWebhookResponse(webhookBroker, engine.ActiveBundle.Spec, taskId, obj, principal, reason, sig);
-
-            if (string.IsNullOrWhiteSpace(taskId))
-                return Results.Json(new { resolved = false, error = "Missing taskId." }, statusCode: 400);
-
-            if (roleTaskVerifier is null)
-            {
-                var denied = security.UnsignedRoleTaskFailure(ctx);
-                if (denied is not null)
-                    return denied;
-            }
-
-            if (deferredInbox is not null && roleTaskBroker.GetPending().All(x => x.TaskId != taskId))
-            {
-                return await deferredInbox.RespondAsync(
-                    engine, taskId, rawResponse, principal, reason, sig, expiresAtUnix, roleTaskVerifier, security, ctx, options.PodIp, ctx.RequestAborted);
-            }
-
-            var pendingUi = roleTaskBroker.GetPending().FirstOrDefault(x => x.TaskId == taskId);
-            if (pendingUi is null) return Results.NotFound(new { resolved = false, error = "Pending role task not found." });
-
-            var activeSpec = engine.ActiveBundle.Spec;
-            var taskDecl = activeSpec.RoleTaskDecls.FirstOrDefault(t => t.Name == pendingUi.TaskName);
-            if (taskDecl is null)
-                return Results.Json(new { resolved = false, error = $"Unknown task '{pendingUi.TaskName}'." }, statusCode: 400);
-            if (!RoleTaskCodec.TryValidateResponse(activeSpec, taskDecl, rawResponse, out var validated, out var verr))
-                return Results.Json(new { resolved = false, error = verr }, statusCode: 400);
-            var respSha = RoleTaskCodec.ComputeResponseSha256(taskDecl, validated);
-            var suppliedSha = obj["responseSha256"]?.GetValue<string>();
-            if (!string.IsNullOrWhiteSpace(suppliedSha) && !string.Equals(suppliedSha, respSha, StringComparison.OrdinalIgnoreCase))
-                return Results.Json(new { resolved = false, error = "Response payload does not match responseSha256." }, statusCode: 400);
-
-            if (security.JwtEnabled && ctx.User.Identity?.IsAuthenticated == true && string.IsNullOrWhiteSpace(sig))
-            {
-                if (!security.TryAuthorizeJwtRoleTask(ctx, pendingUi.RoleName, out var jwtPrincipal, out var jwtErr))
-                    return Results.Json(new { resolved = false, error = jwtErr }, statusCode: 403);
-                principal = jwtPrincipal;
-            }
-            else if (roleTaskVerifier is not null)
-            {
-                var submission = new SignedRoleTaskResponse(
-                    pendingUi.CorrelationId, pendingUi.ActorName, pendingUi.ActorKey, pendingUi.RoleName, pendingUi.TaskName,
-                    pendingUi.BoundHash, taskId, principal, validated, respSha, expiresAtUnix, sig, reason);
-                if (!roleTaskVerifier.TryAccept(submission, out var err, out var reused))
-                    return Results.Json(new { resolved = false, error = err }, statusCode: reused ? 409 : 403);
-            }
-            else if (security.JwtEnabled)
-            {
-                return Results.Json(new { resolved = false, error = "Bearer JWT authentication is required to respond to role tasks." }, statusCode: 401);
-            }
-
-            bool ok = roleTaskBroker.TryResolve(taskId, validated, principal, reason);
-            return ok
-                ? Results.Json(new { resolved = true, applied = true, taskId, response = validated, ingressPod = options.PodIp })
-                : Results.NotFound(new { resolved = false, applied = false });
-        }
-
-        app.MapPost("/v1/role-tasks/{taskId}/respond", (string taskId, HttpContext ctx) => HandleRoleTaskResponseAsync(taskId, ctx));
-        app.MapPost("/v1/role-tasks/callback", (Delegate)((HttpContext ctx) => HandleRoleTaskResponseAsync(null, ctx)));
-
-        app.MapGet("/v1/flights", (HttpContext ctx) =>
-            !security.AuthorizeRead(ctx)
-                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
-                : MissionHost.QueryFlights(ctx, engine));
-
-        app.MapGet("/v1/correlations", (HttpContext ctx) =>
-            !security.AuthorizeRead(ctx)
-                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
-                : MissionHost.QueryCorrelations(ctx, engine));
-
-        app.MapGet("/v1/telemetry", (HttpContext ctx) =>
-            !security.AuthorizeRead(ctx)
-                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
-                : Results.Json(engine.GetTelemetrySnapshot()));
-
-        app.MapGet("/openapi.json", (HttpContext ctx) =>
-            !security.AuthorizeRead(ctx)
-                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
-                : Results.Content(
-                    ServerOpenApi.BuildApplianceJson(engine.ActiveBundle.Spec, engine.ActiveBundle, options, isOrleans: false, inboxEnabled: inbox is not null),
-                    "application/json; charset=utf-8"));
-
-        app.MapGet("/docs", (HttpContext ctx) =>
-            !security.AuthorizeRead(ctx)
-                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
-                : Results.Content(
-                    ServerOpenApi.BuildDocsHtml($"aorg-server — {engine.ActiveBundle.Spec.Name}", "/openapi.json"),
-                    "text/html; charset=utf-8"));
-
-        SandboxHttp.Map(app, "/v1", () => engine.Sandboxes, security.AuthorizeRead, security.AuthorizeControlPlaneMutation);
+            ClusterHttp.MapEndpoint(app, ClusterHttp.Route, options, ownerCascade, currentIngressPod, _ => new((org, null)));
 
         if (options.EnableUi)
         {
@@ -821,8 +423,8 @@ public static class ApplianceHostBuilder
                 RoleTaskBroker: roleTaskBroker,
                 PresetScenarios: [],
                 Port: options.Port,
-                GetRawAorgSource: () => Volatile.Read(ref latestRawSource),
-                AuthorizeWrite: IsAuthorizedWrite,
+                GetRawAorgSource: () => reloader.LatestSource,
+                AuthorizeWrite: (ctx, _) => security.AuthorizeAdminWrite(ctx),
                 RoleTaskVerifier: roleTaskVerifier,
                 AuthorizeRead: security.AuthorizeRead,
                 AuthorizeUnsignedRoleTask: security.AuthorizeUnsignedRoleTask,
@@ -837,17 +439,7 @@ public static class ApplianceHostBuilder
                     .. inbox is null ? Array.Empty<string>() : ["inbox"],
                     .. KubernetesScale.MapIfConfigured(app, security)], security.AuthorizeRead, vizOpts.LoginPath,
                 authorizeMutation: security.AuthorizeControlPlaneMutation);
-            app.MapGet("/", (HttpContext ctx) =>
-            {
-                if (security.ReadAuthRequired && !security.AuthorizeRead(ctx))
-                {
-                    if (security.HasAdminApiKey
-                        && ctx.Request.Headers.Accept.ToString().Contains("text/html", StringComparison.OrdinalIgnoreCase))
-                        return Results.Redirect("/ui/login");
-                    return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-                }
-                return Results.Redirect("/ui");
-            });
+            app.MapPage(security, "/", () => Results.Redirect("/ui"));
         }
 
         var built = new BuiltApplianceServer
@@ -856,7 +448,7 @@ public static class ApplianceHostBuilder
             Engine = engine,
             RoleTaskBroker = roleTaskBroker,
             Router = router,
-            TryReloadSpecAsync = TryReloadSpecAsync,
+            TryReloadSpecAsync = reloader.TryReloadAsync,
             Inbox = inbox,
             Background = background
         };
@@ -931,67 +523,7 @@ public static class ApplianceHostBuilder
                 outputLog: inboxBinding is null ? null
                     : (ev, outCt) => sp.GetRequiredService<OrleansInboxStore>().AppendOutputAsync(bundle.Spec.Name, InboxOutput.From(ev), outCt)));
 
-        builder.UseOrleans(silo =>
-        {
-            silo.Configure<ClusterOptions>(o =>
-            {
-                o.ClusterId = $"autoorg-{bundle.Spec.Name.ToLowerInvariant()}";
-                o.ServiceId = $"autoorg-{bundle.Spec.Name.ToLowerInvariant()}";
-            });
-            if (config.ServerBinding?.OrleansResponseTimeoutSeconds is { } responseTimeoutSec)
-            {
-                var responseTimeout = TimeSpan.FromSeconds(responseTimeoutSec);
-                silo.Configure<SiloMessagingOptions>(o => o.ResponseTimeout = responseTimeout);
-                silo.Configure<ClientMessagingOptions>(o => o.ResponseTimeout = responseTimeout);
-            }
-            var provider = options.EffectiveOrleansProvider;
-            if (provider == "memory")
-            {
-                silo.UseLocalhostClustering(siloPort: options.OrleansSiloPort, gatewayPort: options.OrleansGatewayPort)
-                    .AddMemoryGrainStorage("AutoOrgStore")
-                    .UseInMemoryReminderService();
-            }
-            else
-            {
-                TableServiceClient CreateTableClient() => !string.IsNullOrWhiteSpace(options.OrleansStorageConn)
-                    ? new TableServiceClient(options.OrleansStorageConn)
-                    : new TableServiceClient(new Uri(options.OrleansTableUri!), new DefaultAzureCredential());
-
-                silo.Configure<EndpointOptions>(o =>
-                {
-                    o.AdvertisedIPAddress = IPAddress.Parse(options.PodIp);
-                    o.SiloPort = options.OrleansSiloPort;
-                    o.GatewayPort = options.OrleansGatewayPort;
-                    o.SiloListeningEndpoint = new IPEndPoint(IPAddress.Any, options.OrleansSiloPort);
-                    o.GatewayListeningEndpoint = new IPEndPoint(IPAddress.Any, options.OrleansGatewayPort);
-                });
-                silo.Configure<ClusterMembershipOptions>(o =>
-                {
-                    o.IAmAliveTablePublishTimeout = TimeSpan.FromSeconds(5);
-                    o.ProbeTimeout = TimeSpan.FromSeconds(2);
-                    o.NumMissedProbesLimit = 2;
-                    o.TableRefreshTimeout = TimeSpan.FromSeconds(3);
-                });
-                switch (provider)
-                {
-                    case "postgres":
-                        silo.UseAdoNetClustering(o => { o.Invariant = "Npgsql"; o.ConnectionString = options.OrleansStorageConn; });
-                        silo.AddAdoNetGrainStorage("AutoOrgStore", o => { o.Invariant = "Npgsql"; o.ConnectionString = options.OrleansStorageConn; });
-                        silo.UseAdoNetReminderService(o => { o.Invariant = "Npgsql"; o.ConnectionString = options.OrleansStorageConn; });
-                        break;
-                    case "redis":
-                        silo.UseRedisClustering(o => o.ConfigurationOptions = ConfigurationOptions.Parse(options.OrleansStorageConn!));
-                        silo.AddRedisGrainStorage("AutoOrgStore", o => o.ConfigurationOptions = ConfigurationOptions.Parse(options.OrleansStorageConn!));
-                        silo.UseRedisReminderService(o => o.ConfigurationOptions = ConfigurationOptions.Parse(options.OrleansStorageConn!));
-                        break;
-                    case "azure":
-                        silo.UseAzureStorageClustering(o => { o.TableName = "AutoOrgOrleansMembership"; o.TableServiceClient = CreateTableClient(); });
-                        silo.AddAzureTableGrainStorage("AutoOrgStore", o => { o.TableName = "AutoOrgOrleansGrainState"; o.TableServiceClient = CreateTableClient(); });
-                        silo.UseAzureTableReminderService(o => { o.TableName = "AutoOrgOrleansReminders"; o.TableServiceClient = CreateTableClient(); });
-                        break;
-                }
-            }
-        });
+        OrleansSilo.AddTo(builder, options, bundle.Spec.Name, config.ServerBinding);
 
         var background = ServerBackgroundServices.AddTo(builder.Services);
         var app = builder.Build();
@@ -1007,7 +539,6 @@ public static class ApplianceHostBuilder
             app.Lifetime.ApplicationStarted.Register(inbox.Start);
             app.Lifetime.ApplicationStopping.Register(() => inbox.StopAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult());
         }
-        SandboxHttp.Map(app, "/v1", () => engine.Sandboxes, security.AuthorizeRead, security.AuthorizeControlPlaneMutation);
         if (options.EnableUi)
         {
             security.MapUiLogin(app);
@@ -1018,15 +549,8 @@ public static class ApplianceHostBuilder
                     .. KubernetesScale.MapIfConfigured(app, security)],
                 security.AuthorizeRead, security.HasAdminApiKey ? "/ui/login" : null,
                 authorizeMutation: security.AuthorizeControlPlaneMutation);
-            IResult OpenMission(HttpContext ctx)
-            {
-                if (security.AuthorizeRead(ctx)) return Results.Redirect("/mission");
-                if (security.HasAdminApiKey && ctx.Request.Headers.Accept.ToString().Contains("text/html", StringComparison.OrdinalIgnoreCase))
-                    return Results.Redirect("/ui/login");
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            }
-            app.MapGet("/ui", OpenMission);
-            app.MapGet("/", OpenMission);
+            foreach (var page in new[] { "/", "/ui" })
+                app.MapPage(security, page, () => Results.Redirect("/mission"));
         }
         var actorDecls = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         engine.ForwardStatelessActors = true;
@@ -1057,34 +581,6 @@ public static class ApplianceHostBuilder
             return true;
         };
 
-        app.MapGet("/healthz", () => Results.Json(new
-        {
-            ok = true,
-            mode = options.Mode,
-            cluster = "orleans",
-            org = bundle.Spec.Name,
-            version = bundle.Spec.Version,
-            contractSha256 = bundle.ContractSha256,
-            lawSha256 = bundle.LawSha256,
-            podIp = options.PodIp,
-            podName = options.PodName,
-            ingress = ServerJsonHelpers.IngressHealth(engine.IngressAdmission, inbox),
-            // Orleans actor outboxes live inside per-grain storage rather than the facade engine's ActorStore.
-            delivery = new { pendingBatches = (long?)null, oldestPendingAgeSec = (double?)null, waiters = engine.DeliveryWaiters }
-        }));
-
-        app.MapGet("/ring", async (HttpContext ctx, IGrainFactory grains) =>
-        {
-            if (!security.AuthorizeRead(ctx))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            var mgmt = grains.GetGrain<IManagementGrain>(0);
-            var hosts = await mgmt.GetDetailedHosts(onlyActive: true);
-            var peers = hosts.Where(h => h.Status == SiloStatus.Active)
-                .Select(h => h.SiloAddress.Endpoint.Address.ToString())
-                .Distinct(StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal).ToArray();
-            return Results.Json(new { cluster = "orleans", self = options.PodIp, podName = options.PodName, peers });
-        });
-
         // Grain mailboxes are not observable, so Orleans applies only max_inflight (not max_waiters_per_key).
         var deliverToAgent = IngressHttp.ToEngine(engine, limitKeyWaiters: false);
         async Task<IngressDelivery> DeliverIngressAsync(OrgEnvelope env, CancellationToken deliverCt)
@@ -1111,85 +607,7 @@ public static class ApplianceHostBuilder
             }
         }
 
-        ValueTask<(IngressHost?, IResult?)> ResolveIngress(HttpContext _) => new((new IngressHost
-        {
-            Engine = engine,
-            Security = security,
-            Inbox = inbox,
-            DeliverAsync = DeliverIngressAsync
-        }, null));
-        IngressHttp.MapEndpoint(app, IngressHttp.Route, options.PodIp, ResolveIngress);
-        IngressHttp.MapEndpoint(app, IngressHttp.AliasRoute, options.PodIp, ResolveIngress);
-        FilesHttp.MapEndpoints(app, engine.Files, engine.FileScope, security);
-        if (inbox is not null)
-            InboxHttp.MapEndpoints(app, inbox, security);
-
-        app.MapGet("/v1/state/{actor}/{key}", async (string actor, string key, HttpContext ctx, IGrainFactory grains) =>
-        {
-            if (!security.AuthorizeRead(ctx))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            var actorDecl = bundle.Spec.Actors.FirstOrDefault(a => a.Name == actor);
-            if (actorDecl is null) return Results.NotFound(new { error = $"Unknown actor '{actor}'." });
-            if (actorDecl.IsStateless) return Results.NotFound(new { error = $"Actor '{actor}' is stateless and holds no persisted state." });
-            var grain = OrleansOrgRouter.GetStatefulActor(grains, actorDecl, key);
-            var rec = await grain.InspectStateAsync();
-            if (!rec.Initialized) return Results.NotFound(new { error = $"No state for {actor}::{key}." });
-            var fields = rec.FieldsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
-            static object OutboxView(PendingOutboxItemDto item) => new
-            {
-                item.ItemId,
-                item.TurnEnvelopeId,
-                item.Kind,
-                item.IdempotencyKey,
-                item.TargetOrTool,
-                item.OpOrMsgType,
-                item.CorrelationId,
-                item.InboxRootEnvelopeId,
-                item.Attempts,
-                item.LastError
-            };
-            return Results.Json(new
-            {
-                actor,
-                key,
-                fields,
-                processedCount = rec.ProcessedEnvelopeIds.Count,
-                pendingOutbox = rec.PendingOutbox.Select(OutboxView),
-                deadOutbox = rec.DeadOutbox.Select(OutboxView)
-            });
-        });
-
-        app.MapGet("/v1/memories/{storeName}", (string storeName, HttpContext ctx) =>
-        {
-            if (!security.AuthorizeRead(ctx))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            if (!bundle.Spec.Memories.Any(m => m.Name == storeName)) return Results.NotFound(new { error = $"Unknown memory '{storeName}'." });
-            return Results.Json(OrgFabricEngine.MemorySnapshot(memory, storeName));
-        });
-
-        app.MapPost("/v1/memories/{storeName}/curate", async (string storeName, HttpContext ctx) =>
-        {
-            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
-            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
-            if (!security.VerifyRawWrite(ctx, rawBody))
-                return Results.Json(new { ok = false, error = "Invalid or missing X-AutoOrg-Signature." }, statusCode: 401);
-            if (!bundle.Spec.Memories.Any(m => m.Name == storeName))
-                return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
-            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
-                return Results.Json(new { ok = false, error = parseErr }, statusCode: 400);
-
-            var action = obj!["action"]?.GetValue<string>() ?? "promote";
-            if (MemoryCuration.Apply(memory, storeName, "ServerCurator", obj, action, out var count) is { } error)
-                return error;
-            return Results.Json(new { ok = true, storeName, action, promoted = count });
-        });
-
         var roleTaskGateway = app.Services.GetRequiredService<OrleansRoleTaskGateway>();
-        McpGateway.Create(config.McpServerBinding, () => bundle.Spec, inbox, security, options.PodIp,
-            async (correlationId, rootEnvelopeId, roleTasksCt) => (await roleTaskGateway.Inbox.ListAsync(roleTasksCt).ConfigureAwait(false))
-                .Where(r => r.CorrelationId == correlationId && r.RootEnvelopeId == rootEnvelopeId)
-                .Select(r => new McpPendingRoleTask(r.RoleName, r.TaskName, r.RequestedAt, r.ExpiresAt))
-                .ToList(), app.Logger)?.Map(app);
         roleTaskGateway.Inbox.OnTimeout = ev =>
         {
             _ = engine.RecordRoleTaskSlaTimeoutAsync(
@@ -1205,76 +623,39 @@ public static class ApplianceHostBuilder
         };
         background.Add(new RoleTaskSlaService(() => [(bundle.Spec.Name, roleTaskGateway.Inbox)], app.Lifetime, app.Logger));
 
-        app.MapGet("/v1/role-tasks/pending", async (HttpContext ctx, CancellationToken reqCt) =>
+        var org = new ServedOrg
         {
-            if (!security.AuthorizeRead(ctx))
-                return Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401);
-            try
-            {
-                var parked = await roleTaskGateway.Inbox.ListAsync(reqCt).ConfigureAwait(false);
-                return Results.Json(new
-                {
-                    mode = "deferred",
-                    interactive = false,
-                    pending = parked.Select(r => new
-                    {
-                        r.TaskId, r.CorrelationId, r.ActorName, r.ActorKey, r.RoleName, r.TaskName, r.BoundHash, r.ContextArgs, r.Schema, r.ActorStateSnapshot, r.RequestedAt, r.ExpiresAt, r.Resolving
-                    })
-                });
-            }
-            catch (Exception ex) when (OrleansRoleTaskHttpErrors.IsTransientOrleansFailure(ex))
-            {
-                return OrleansRoleTaskHttpErrors.ServiceUnavailable(ctx, forRespond: false, ex);
-            }
-        });
-
-        app.MapPost("/v1/role-tasks/{taskId}/respond", async (string taskId, HttpContext ctx) =>
-        {
-            using var reader = new StreamReader(ctx.Request.Body, Encoding.UTF8);
-            var rawBody = await reader.ReadToEndAsync(ctx.RequestAborted);
-            if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
-                return Results.Json(new { resolved = false, error = parseErr }, statusCode: 400);
-
-            string principal = obj!["principal"]?.GetValue<string>() is { Length: > 0 } p ? p : "operator@local";
-            string? reason = obj["reason"]?.GetValue<string>();
-            string sig = obj["signatureHex"]?.GetValue<string>() ?? "";
-            var rawResponse = RoleTaskResponseBinding.ReadResponseObject(obj);
-            var expiresAtUnix = RoleTaskResponseBinding.ExpiresAt(obj);
-            if (roleTaskVerifier is null)
-            {
-                var denied = security.UnsignedRoleTaskFailure(ctx);
-                if (denied is not null)
-                    return denied;
-            }
-            try
-            {
-                return await roleTaskGateway.Inbox.RespondAsync(
-                    bundle.Spec, roleTaskGateway.SubmitResponseAsync, taskId, rawResponse, principal, reason, sig, expiresAtUnix, roleTaskVerifier, security, ctx,
-                    options.PodIp, ctx.RequestAborted);
-            }
-            catch (Exception ex) when (OrleansRoleTaskHttpErrors.IsTransientOrleansFailure(ex))
-            {
-                return OrleansRoleTaskHttpErrors.ServiceUnavailable(ctx, forRespond: true, ex);
-            }
-        });
-
-        app.MapGet("/openapi.json", (HttpContext ctx) =>
-            !security.AuthorizeRead(ctx)
-                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
-                : Results.Content(
-                    ServerOpenApi.BuildApplianceJson(bundle.Spec, bundle, options, isOrleans: true, inboxEnabled: inbox is not null),
-                    "application/json; charset=utf-8"));
-
-        app.MapGet("/docs", (HttpContext ctx) =>
-            !security.AuthorizeRead(ctx)
-                ? Results.Json(new { ok = false, error = "Unauthorized." }, statusCode: 401)
-                : Results.Content(
-                    ServerOpenApi.BuildDocsHtml($"aorg-server (Orleans) — {bundle.Spec.Name}", "/openapi.json"),
-                    "text/html; charset=utf-8"));
+            Engine = engine,
+            Security = security,
+            Inbox = inbox,
+            RoleTasks = new RoleTaskChannels { Interactive = roleTaskBroker, Deferred = roleTaskGateway.Inbox, Verifier = roleTaskVerifier, Grains = roleTaskGateway }
+        };
+        var routes = MapOrgEndpoints(app, options, config, org, security, DeliverIngressAsync);
+        HealthHttp.MapOrg(app, options, "orleans", org, hasOutboxStats: false);
+        HealthHttp.MapRing(app, security, options, "orleans", _ => OrleansSilo.PeersAsync(orleansGrains));
+        StateHttp.MapGrainEndpoints(routes, orleansGrains);
+        RoleTaskHttp.MapEndpoints(routes, options.PodIp, withCallback: false);
+        DocsHttp.MapOrg(routes, "", options, isOrleans: true);
 
         var built = new BuiltApplianceServer { App = app, Engine = engine, RoleTaskBroker = roleTaskBroker, Inbox = inbox, Background = background };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;
+    }
+
+    /// <summary>What a single org offers alike on both engines.</summary>
+    private static OrgRoutes MapOrgEndpoints(
+        WebApplication app, AutoOrgServerOptions options, OrgRuntimeConfig config, ServedOrg org, ServerSecurityPolicy security, IngressDeliver deliver)
+    {
+        var routes = OrgRoutes.ForOne(app, security, org);
+        var ingress = new IngressHost { Engine = org.Engine, Security = security, Inbox = org.Inbox, DeliverAsync = deliver };
+        foreach (var route in new[] { IngressHttp.Route, IngressHttp.AliasRoute })
+            IngressHttp.MapEndpoint(app, route, options.PodIp, _ => new((ingress, null)));
+        FilesHttp.MapEndpoints(routes);
+        if (org.Inbox is not null) InboxHttp.MapEndpoints(routes);
+        MemoryHttp.MapEndpoints(routes, allowSession: true);
+        SandboxHttp.Map(app, OrgRoutes.SingleOrg, () => org.Engine.Sandboxes, security.AuthorizeRead, security.AuthorizeControlPlaneMutation);
+        McpGateway.Create(config.McpServerBinding, () => org.Spec, org.Inbox, security, options.PodIp, org.RoleTasks.WaitingForAsync, app.Logger)?.Map(app);
+        return routes;
     }
 
     internal static void ValidateJudgeBindings(OrgSpec spec, OrgRuntimeConfig config)
@@ -1302,31 +683,6 @@ public static class ApplianceHostBuilder
         return spec.Actors.Any(a => a.Handlers.Any(h => Any(h.Body)));
     }
 
-    private static bool FixedTimeStringEquals(string? a, string b)
-    {
-        if (string.IsNullOrEmpty(a)) return false;
-        var ba = Encoding.UTF8.GetBytes(a);
-        var bb = Encoding.UTF8.GetBytes(b);
-        return ba.Length == bb.Length && CryptographicOperations.FixedTimeEquals(ba, bb);
-    }
-
-    private static bool VerifyHmacSha256(string rawBody, string secret, string? providedHeader)
-    {
-        if (string.IsNullOrWhiteSpace(providedHeader)) return false;
-        var clean = providedHeader.StartsWith("sha256=", StringComparison.OrdinalIgnoreCase)
-            ? providedHeader["sha256=".Length..].Trim()
-            : providedHeader.Trim();
-        var expected = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), Encoding.UTF8.GetBytes(rawBody));
-        try
-        {
-            var provided = Convert.FromHexString(clean);
-            return provided.Length == expected.Length && CryptographicOperations.FixedTimeEquals(expected, provided);
-        }
-        catch (FormatException)
-        {
-            return false;
-        }
-    }
 }
 
 internal sealed class ActionDisposable(Action onDispose) : IDisposable
