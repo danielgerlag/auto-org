@@ -122,8 +122,8 @@ jobs:
       - name: Verify provider harness failure detection
         run: python -m unittest discover -s scripts -p 'test_verify_persistence.py' -v
 
-      - name: Run required PostgreSQL, pgvector and Azurite contracts
-        run: python scripts/verify_persistence.py --report-dir "$RUNNER_TEMP/persistence-results"
+      - name: Run required PostgreSQL, pgvector, Azurite and Cosmos DB contracts
+        run: python scripts/verify_persistence.py --with-cosmos --report-dir "$RUNNER_TEMP/persistence-results"
 
       - uses: actions/upload-artifact@v4
         if: always()

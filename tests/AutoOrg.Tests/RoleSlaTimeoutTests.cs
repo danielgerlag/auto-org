@@ -44,6 +44,28 @@ public sealed class RoleSlaTimeoutTests
           }
         """;
 
+    // A stalled process can miss the whole 2s in which TimeoutDesk's task is listed, so the listing is checked on PatientDesk's.
+    private const string ExpirySpec = """
+        org SlaExpiryOrg version "1.0.0"
+          msg Ping(run_id: Id)
+          task Approve() { prompt "Approve?" response { approved: Bool } authorizes when approved }
+          role TimeoutDesk sla 2s timeout expire
+          role PatientDesk sla 10m timeout expire
+          actor TimeoutProbe[run_id: Id] {
+            state { asked: Bool = false granted: Bool = false approvals: Set<Role> = {} }
+            on p: Ping from Client {
+              require !asked
+              asked = true
+              assign Approve() -> {TimeoutDesk, PatientDesk} on_hash run_id
+            }
+            on sig: Approve from TimeoutDesk | PatientDesk {
+              require sig.approved
+              approvals += sig.role
+              granted = true
+            }
+          }
+        """;
+
     private const string EscalateSpec = """
         org SlaEscalateOrg version "1.0.0"
           msg Claim(claim_id: Id)
@@ -290,7 +312,7 @@ public sealed class RoleSlaTimeoutTests
         try
         {
             var rejectSpecPath = Path.Combine(tmp, "reject.aorg");
-            await File.WriteAllTextAsync(rejectSpecPath, DefaultRejectSpec);
+            await File.WriteAllTextAsync(rejectSpecPath, ExpirySpec);
             var port1 = FreePort();
             await using (var server = await StartAppliance(rejectSpecPath, port1))
             {
@@ -299,25 +321,23 @@ public sealed class RoleSlaTimeoutTests
                     new StringContent("""{"sender":"Client","payload":{"run_id":"to-1"}}""", Encoding.UTF8, "application/json"));
                 ing.EnsureSuccessStatusCode();
 
-                var sawPendingWithExpiry = await PollUntilAsync(async () =>
+                var expired = await PollUntilAsync(
+                    async () => (await http.GetStringAsync("/v1/flights")).Contains("ROLE_TASK_EXPIRED", StringComparison.Ordinal),
+                    TimeSpan.FromSeconds(8));
+                Assert.True(expired, "TimeoutDesk's task should expire after its 2s SLA.");
+
+                var pending = "";
+                var onlyPatientDeskWaits = await PollUntilAsync(async () =>
                 {
-                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending"));
+                    pending = await http.GetStringAsync("/v1/role-tasks/pending");
+                    using var doc = JsonDocument.Parse(pending);
                     var arr = doc.RootElement.GetProperty("pending");
                     return arr.GetArrayLength() == 1
-                        && arr[0].TryGetProperty("expiresAt", out var expProp)
-                        && expProp.ValueKind == JsonValueKind.String;
+                        && arr[0].GetProperty("roleName").GetString() == "PatientDesk"
+                        && arr[0].TryGetProperty("expiresAt", out var exp)
+                        && exp.ValueKind == JsonValueKind.String;
                 }, TimeSpan.FromSeconds(5));
-                Assert.True(sawPendingWithExpiry, "Expected parked task with expiresAt in /v1/role-tasks/pending.");
-
-                var cleared = await PollUntilAsync(async () =>
-                {
-                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending"));
-                    return doc.RootElement.GetProperty("pending").GetArrayLength() == 0;
-                }, TimeSpan.FromSeconds(6));
-                Assert.True(cleared, "Expired task should be removed from /v1/role-tasks/pending.");
-
-                var flightsJson = await http.GetStringAsync("/v1/flights");
-                Assert.Contains("ROLE_TASK_EXPIRED", flightsJson, StringComparison.Ordinal);
+                Assert.True(onlyPatientDeskWaits, $"/v1/role-tasks/pending should list PatientDesk's task with expiresAt and drop TimeoutDesk's expired one: {pending}");
                 await server.App.StopAsync();
             }
 
@@ -615,7 +635,7 @@ public sealed class RoleSlaTimeoutTests
         try
         {
             var rejectSpecPath = Path.Combine(tmp, "orleans-reject.aorg");
-            await File.WriteAllTextAsync(rejectSpecPath, DefaultRejectSpec);
+            await File.WriteAllTextAsync(rejectSpecPath, ExpirySpec);
             var port1 = FreePort();
             await using (var server = await StartOrleansAppliance(rejectSpecPath, port1))
             {
@@ -624,31 +644,27 @@ public sealed class RoleSlaTimeoutTests
                     new StringContent("""{"sender":"Client","payload":{"run_id":"to-orl1"}}""", Encoding.UTF8, "application/json"));
                 ing.EnsureSuccessStatusCode();
 
-                var sawPending = await PollUntilAsync(async () =>
-                {
-                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending"));
-                    var arr = doc.RootElement.GetProperty("pending");
-                    return arr.GetArrayLength() == 1
-                        && arr[0].TryGetProperty("expiresAt", out var exp)
-                        && exp.ValueKind == JsonValueKind.String;
-                }, TimeSpan.FromSeconds(5));
-                Assert.True(sawPending, "Expected parked task with expiresAt in Orleans /v1/role-tasks/pending.");
-
-                var cleared = await PollUntilAsync(async () =>
-                {
-                    using var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/role-tasks/pending"));
-                    return doc.RootElement.GetProperty("pending").GetArrayLength() == 0;
-                }, TimeSpan.FromSeconds(8));
-                Assert.True(cleared, "Expired task should be removed from Orleans /v1/role-tasks/pending.");
-
                 var grains = server.App.Services.GetRequiredService<IGrainFactory>();
                 var synced = await PollUntilAsync(async () =>
                 {
                     var state = await grains.GetGrain<IOrgActorGrain>("TimeoutProbe::to-orl1").InspectStateAsync();
                     return state.Escalations.Contains("TimeoutDesk:sla_expired")
                         && state.ResolvedRoleTaskGates.Values.Contains("TIMED_OUT");
-                }, TimeSpan.FromSeconds(5));
+                }, TimeSpan.FromSeconds(8));
                 Assert.True(synced, "OrgActorGrain should record TIMED_OUT and TimeoutDesk:sla_expired.");
+
+                var pending = "";
+                var onlyPatientDeskWaits = await PollUntilAsync(async () =>
+                {
+                    pending = await http.GetStringAsync("/v1/role-tasks/pending");
+                    using var doc = JsonDocument.Parse(pending);
+                    var arr = doc.RootElement.GetProperty("pending");
+                    return arr.GetArrayLength() == 1
+                        && arr[0].GetProperty("roleName").GetString() == "PatientDesk"
+                        && arr[0].TryGetProperty("expiresAt", out var exp)
+                        && exp.ValueKind == JsonValueKind.String;
+                }, TimeSpan.FromSeconds(5));
+                Assert.True(onlyPatientDeskWaits, $"Orleans /v1/role-tasks/pending should list PatientDesk's task with expiresAt and drop TimeoutDesk's expired one: {pending}");
                 await server.App.StopAsync();
             }
 

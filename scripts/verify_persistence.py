@@ -22,7 +22,8 @@ AZURITE_KEY = (
     "K1SZFPTOtr/KBHBeksoGMGw=="
 )
 COSMOS_KEY = "C2y6yDjf5/R+ob0N8A7Cgv30VRDJIWEHLM+4QDU5DE2nQ9nDuVTqobD4b8mGGyPMbIZnqyMsEcaGQy67XIw/Jw=="
-COSMOS_IMAGE = "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator:vnext-latest"
+# Pinned: what this preview emulator can serve changes between releases. This is vnext-latest of 2026-12-02.
+COSMOS_IMAGE = "mcr.microsoft.com/cosmosdb/linux/azure-cosmos-emulator@sha256:84c17aaea89478e4bad9a6136ef3980952c4e19d482d82306c8d756127082c37"
 
 
 def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -177,9 +178,7 @@ def verify(report_dir: Path, only: str, with_cosmos: bool = False) -> None:
                 "--filter", "FullyQualifiedName~PersistenceProviderContractTests"
                 "|FullyQualifiedName~PersistenceOutputFeedTests"
                 "|FullyQualifiedName~PostgresBackpressureAndHttpErrorTests.PostgresAcceptedCascade"
-                # The pre-existing Cosmos actor contract uses typed queries the vnext emulator cannot serve to this SDK.
-                + ("|FullyQualifiedName~CosmosProviderContractTests.CosmosInbox"
-                   "|FullyQualifiedName~CosmosProviderContractTests.CosmosReminders" if with_cosmos else ""),
+                + ("|FullyQualifiedName~CosmosProviderContractTests" if with_cosmos else ""),
                 "--logger", "trx;LogFileName=dotnet-persistence.trx",
                 "--results-directory", str(report_dir), "--verbosity", "quiet", "--nologo",
             ], env=env, timeout=1200)
@@ -207,7 +206,7 @@ def main() -> int:
     parser.add_argument("--only", choices=("all", "dotnet", "python"), default="all")
     parser.add_argument("--report-dir", type=Path)
     parser.add_argument("--with-cosmos", action="store_true",
-                        help=f"Also run the Cosmos DB contracts and inbox interop against a disposable {COSMOS_IMAGE}")
+                        help=f"Also run the Cosmos DB contracts and inbox interop against a disposable emulator")
     options = parser.parse_args()
     try:
         if options.report_dir:
