@@ -1,0 +1,237 @@
+using System.Collections.Concurrent;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+using Microsoft.Agents.AI;
+using Microsoft.Extensions.AI;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+/// <summary>What one delivery must keep across retries, nested submissions, reentrant turns and cluster forwards.</summary>
+public sealed class DeliveryInvariantTests
+{
+    private const string Source = """
+        org DeliveryInvariants version "1.0.0"
+          msg Start(id: Id)
+          msg Nested(id: Id)
+          msg First(id: Id)
+          msg Second(id: Id)
+          msg Ask(id: Id)
+          msg Reply(id: Id)
+          msg Slow(id: Id)
+          msg Fast(id: Id)
+          msg Done(id: Id)
+          readonly tool Lookup { peek(id: Id) -> Str }
+          irreversible tool Ledger { charge(id: Id) -> Str }
+          role Owner sla 1h timeout expire
+          actor Source[id: Id] {
+            state { n: Int = 0 }
+            on s: Start from Client {
+              n = n + 1
+              emit First(s.id) -> Sink
+              call Ledger.charge(s.id)
+              emit Ask(s.id) -> Helper
+              emit Second(s.id) -> Sink
+            }
+            on s: Nested from Client { n = n + 1 emit First(s.id) -> Sink }
+          }
+          agent Helper {
+            model "m" turns 2
+            receives Ask
+            emits Reply -> Sink
+            escalates Owner
+            "Reply."
+          }
+          actor Sink[id: Id] {
+            state { n: Int = 0 }
+            on m: First from Source { n = n + 1 emit Done(m.id) -> External }
+            on m: Second from Source { n = n + 1 }
+            on m: Reply from Helper { n = n + 1 }
+          }
+          reentrant actor Inspector[id: Id] {
+            state { n: Int = 0 tags: Set<Str> = {} }
+            on s: Slow from Client {
+              tags += "slow"
+              let seen = call Lookup.peek(s.id)
+              n = n + 1
+            }
+            on f: Fast from Client { n = n + 10 tags += "fast" }
+          }
+        """;
+
+    private static readonly OrgBundle Bundle = OrgBundle.Build(AorgParser.Parse(Source), Source);
+
+    private sealed class Tool(string name, Func<CancellationToken, Task<object?>> run) : IOrgToolAdapter
+    {
+        public string ToolName => name;
+        public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default) => run(ct);
+    }
+
+    private sealed class ReplyOnce(AgentCapabilityShell shell) : IChatClient
+    {
+        public async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+        {
+            await shell.BoundTools.OfType<AIFunction>().Single(t => t.Name == "emit_Reply_to_Sink")
+                .InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?> { ["id"] = "k" }), cancellationToken);
+            return new ChatResponse(new ChatMessage(ChatRole.Assistant, "done"));
+        }
+        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
+            => throw new NotSupportedException();
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose() { }
+    }
+
+    /// <summary>An in-memory store that makes the engine reload state for every turn, as a shared database does.</summary>
+    private sealed class SharedStore : IActorStateStore
+    {
+        private readonly InMemoryActorStateStore _inner = new();
+        private int _openTurns;
+        public int OpenTurns => Volatile.Read(ref _openTurns);
+        public bool IsDistributed => true;
+
+        private sealed class Turn(SharedStore owner, IActorTurn inner) : IActorTurn
+        {
+            public Task CommitAsync(ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default) => inner.CommitAsync(state, batch, ct);
+            public ValueTask DisposeAsync()
+            {
+                Interlocked.Decrement(ref owner._openTurns);
+                return inner.DisposeAsync();
+            }
+        }
+
+        public async Task<IActorTurn> OpenTurnAsync(string actorName, string key, CancellationToken ct = default)
+        {
+            var turn = await ((IActorStateStore)_inner).OpenTurnAsync(actorName, key, ct);
+            Interlocked.Increment(ref _openTurns);
+            return new Turn(this, turn);
+        }
+        public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default) => _inner.LoadAllAsync(actors, ct);
+        public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default) => _inner.LoadOneAsync(actorName, key, actor, ct);
+        public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default) => _inner.CommitAsync(actorName, key, state, batch, ct);
+        public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default) => _inner.AcknowledgeAsync(actorName, key, batchId, ct);
+    }
+
+    private static OrgFabricEngine Engine(
+        DeliveryBindingEntry? delivery = null, Func<CancellationToken, Task<object?>>? lookup = null,
+        Func<CancellationToken, Task<object?>>? charge = null, IActorStateStore? store = null)
+    {
+        var config = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding> { ["m"] = new("stub", "chat_completions") },
+            new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
+        return new OrgFabricEngine(Bundle, ProofPolicy.UnsafeUnverified, config,
+                [new Tool("Lookup", lookup ?? (_ => Task.FromResult<object?>("ok"))), new Tool("Ledger", charge ?? (_ => Task.FromResult<object?>("ok")))],
+                new AutoRespondRoleTaskHandler(), actorStateStore: store)
+            .RegisterExternalAgent("Helper", shell => new ChatClientAgent(new ReplyOnce(shell), name: shell.AgentName));
+    }
+
+    private static OrgEnvelope Envelope(string msgType, string id, string? root = null, string target = "Source")
+        => new(id, "corr", "Client", target, msgType, new Dictionary<string, object?> { ["id"] = "k" }, root);
+
+    private static async Task AssertDrainedAsync(OrgFabricEngine engine)
+        => Assert.All(await engine.ActorStore.LoadAllAsync(Bundle.Spec.Actors.ToDictionary(a => a.Name)), e => Assert.Empty(e.PendingBatches));
+
+    [Fact]
+    public async Task EffectsAndAgentEmitsReachTheirReceiversInOrder()
+    {
+        var turns = new ConcurrentQueue<string>();
+        await using var engine = Engine(charge: _ => { turns.Enqueue("charge"); return Task.FromResult<object?>("ok"); });
+        engine.OnActorTurnExecuted = (_, actor, _, msgType, _) => turns.Enqueue($"{actor}:{msgType}");
+
+        await engine.SubmitExternalAsync("corr", "Client", "Source", "Start", new() { ["id"] = "k" }, "start");
+
+        // The agent's reply commits before the batch moves on, so a later failure can't rerun the agent.
+        Assert.Equal(["Source:Start", "Sink:First", "charge", "Sink:Reply", "Sink:Second"], turns);
+        await AssertDrainedAsync(engine);
+    }
+
+    [Fact]
+    public async Task DeferredBatchResumesAtItsCursorWithTheSameInboxRoot()
+    {
+        var charges = 0;
+        await using var engine = Engine(
+            new DeliveryBindingEntry(ReceiverWaitMs: 1, RetryBackoffMinMs: 1, RetryBackoffMaxMs: 5,
+                Targets: new Dictionary<string, DeliveryTargetEntry> { ["Helper"] = new(MaxConcurrency: 1) }),
+            charge: _ => Task.FromResult<object?>(Interlocked.Increment(ref charges)));
+        var roots = new ConcurrentQueue<string?>();
+        engine.OnExternalOutput += output => roots.Enqueue(output.RootEnvelopeId);
+        var helperPermit = await engine.InternalDelivery.AcquireTargetPermitOrDeferAsync("Helper", isInternal: false, isRetry: false, default);
+
+        var handoff = await engine.SubmitExternalWithHandoffAsync(Envelope("Start", "start", root: "inbox-root"));
+        Assert.False(await engine.DeliverPendingAsync(handoff));
+        Assert.Contains(engine.FlightLog, f => f.EventKind == "OUTBOX_DEFERRED" && f.Detail.Contains("delivered_through=2"));
+        helperPermit!.Dispose();
+        await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(10));
+
+        Assert.Equal(1, charges);
+        Assert.Equal(3, engine.GetActorState("Sink", "k")!["n"]);
+        Assert.Equal("inbox-root", Assert.Single(roots));
+        await AssertDrainedAsync(engine);
+    }
+
+    [Fact]
+    public async Task ToolCanSubmitWhileItsBatchHoldsTheOnlyInternalSlot()
+    {
+        OrgFabricEngine? engine = null;
+        await using var runtime = engine = Engine(new DeliveryBindingEntry(InternalConcurrency: 1), charge: async ct =>
+        {
+            await engine!.SubmitExternalAsync("corr", "Client", "Source", "Nested", new() { ["id"] = "other" }, "nested", ct);
+            // The nested cascade is finished when the call returns, not left for the caller's.
+            Assert.Equal(1, engine.GetActorState("Sink", "other")!["n"]);
+            Assert.Single(engine.GetExternalOutputs(), o => Equals(o.Payload["id"], "other"));
+            return "ok";
+        });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+
+        await runtime.SubmitExternalAsync("corr", "Client", "Source", "Start", new() { ["id"] = "k" }, "start", timeout.Token);
+
+        Assert.Equal(3, runtime.GetActorState("Sink", "k")!["n"]);
+        await AssertDrainedAsync(runtime);
+    }
+
+    [Fact]
+    public async Task ReentrantTurnReleasesTheSharedStoreAndRebasesOntoTheInterleavedCommit()
+    {
+        var store = new SharedStore();
+        var entered = new TaskCompletionSource();
+        var release = new TaskCompletionSource();
+        await using var engine = Engine(store: store, lookup: async _ =>
+        {
+            entered.SetResult();
+            await release.Task;
+            return "ok";
+        });
+
+        var slow = engine.SubmitExternalAsync("corr", "Client", "Inspector", "Slow", new() { ["id"] = "k" }, "slow");
+        await entered.Task;
+        Assert.Equal(0, store.OpenTurns);
+        await engine.SubmitExternalAsync("corr", "Client", "Inspector", "Fast", new() { ["id"] = "k" }, "fast").WaitAsync(TimeSpan.FromSeconds(10));
+        release.SetResult();
+        await slow;
+
+        var saved = (await store.LoadOneAsync("Inspector", "k", Bundle.Spec.Actors.Single(a => a.Name == "Inspector")))!.State;
+        Assert.Equal(11, saved.Fields["n"]);
+        Assert.Equal(["fast", "slow"], ((IEnumerable<string>)saved.Fields["tags"]!).Order());
+        Assert.Equal(["fast", "slow"], saved.ProcessedEnvelopeIds.Order());
+        Assert.Equal(0, store.OpenTurns);
+    }
+
+    [Fact]
+    public async Task ForwarderReceivesTheDeliveryItContinues()
+    {
+        var hops = new ConcurrentQueue<(string MsgType, int HopCount, string? Root, bool CommitOnly, bool InboxRoot)>();
+        await using var engine = Engine();
+        engine.ClusterActorForwarder = (actorName, _, envelope, receiverCommitOnly, _) =>
+        {
+            hops.Enqueue((envelope.MsgType, engine.CurrentHopCount, engine.InboxRootEnvelopeId, receiverCommitOnly, engine.IsForwardingInboxRoot));
+            return Task.FromResult(actorName == "Sink");
+        };
+
+        var handoff = await engine.SubmitExternalWithHandoffAsync(Envelope("Start", "start", root: "inbox-root"), default, awaitForwardedCascade: false, hopCount: 3);
+        Assert.True(await engine.DeliverPendingAsync(handoff));
+
+        Assert.Equal(
+            [("Start", 3, "inbox-root", true, true), ("First", 4, "inbox-root", true, false), ("Reply", 4, "inbox-root", true, false), ("Second", 4, "inbox-root", true, false)],
+            hops);
+    }
+}
