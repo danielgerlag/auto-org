@@ -281,7 +281,7 @@ def test_embedding_without_a_provider_fails_when_text_is_embedded():
 
 
 class EchoDriver(ModelDriver):
-    name = "echo"
+    name = "Echo"
     supports_judges = True
 
     def __init__(self, bindings):
@@ -330,12 +330,29 @@ def test_a_registered_provider_serves_agents_and_judges(tmp_path, monkeypatch):
     ("copilot_sdk", "echo", "provider 'copilot_sdk' .model tier 'support-llm', agent 'SupportAgent'"),
     ("echo", "copilot_sdk", "provider 'copilot_sdk' .decision tier 'fast-judge'"),
     ("echo", "deepagents", "'deepagents' does not evaluate judges"),
-    ("judge_only", "echo", "'judge_only' does not run agents .model tier 'support-llm'"),
+    ("judge_only", "echo", "'judge_only' does not run agent turns .model tier 'support-llm'"),
 ])
 def test_a_tier_that_no_driver_serves_fails_at_startup(tmp_path, monkeypatch, agent, judge, match):
     monkeypatch.setattr(model_drivers, "_FACTORIES", {**model_drivers._FACTORIES, "echo": EchoDriver, "judge_only": JudgeOnlyDriver})
     with pytest.raises(OrgBindingsValidationError, match=match):
         AutoOrgLangGraphEngine(_DESK, desk_bindings(tmp_path, agent, judge))
+
+
+@pytest.mark.parametrize("section", ["threads", "agents.SupportAgent"])
+@pytest.mark.parametrize("agent,summarizer,rejected", [
+    ("echo", "copilot_sdk", True), ("echo", "judge_only", True), ("echo", "echo", False), ("deepagents", "anthropic", False),
+])
+def test_a_summarizer_tier_that_no_driver_serves_fails_at_startup(tmp_path, monkeypatch, section, agent, summarizer, rejected):
+    monkeypatch.setattr(model_drivers, "_FACTORIES",
+                        {**model_drivers._FACTORIES, "echo": EchoDriver, "judge_only": JudgeOnlyDriver})
+    path = desk_bindings(tmp_path, agent)
+    path.write_text(path.read_text(encoding="utf-8") + f'[models.tiers.short]\nprovider = "{summarizer}"\ndeployment = "m"\n'
+                    f'[{section}.compaction]\nstrategy = "summarize"\nsummarizer_tier = "short"\n', encoding="utf-8")
+    if rejected:
+        with pytest.raises(OrgBindingsValidationError, match="summarizer tier 'short', agent 'SupportAgent'"):
+            AutoOrgLangGraphEngine(_DESK, path)
+    else:
+        AutoOrgLangGraphEngine(_DESK, path).close()
 
 
 def test_responses_turn_sends_files_and_tool_results_in_its_own_format():

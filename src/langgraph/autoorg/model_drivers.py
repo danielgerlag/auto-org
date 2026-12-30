@@ -14,8 +14,10 @@ from autoorg_core.bindings import (
     OrgBindingsValidationError,
     require_decision_tier,
     resolve_decision_tier,
+    resolve_model_provider,
     resolve_model_tier,
 )
+from autoorg_core.compaction import resolve_compaction
 from ._provider_utils import JudgeResult, provider_name, tier_maps
 
 _SUMMARY_INSTRUCTIONS = (
@@ -156,14 +158,18 @@ _FACTORIES: dict[str, ModelDriverFactory] = {}
 
 def register_model_driver(name: str, factory: ModelDriverFactory) -> None:
     """Serves `provider = "<name>"`. `factory` gets the bindings. A second registration replaces the first."""
-    _FACTORIES[name.strip().lower()] = factory
+    _FACTORIES[_normalize(name)] = factory
+
+
+def _normalize(name: str) -> str:
+    return name.strip().lower()
 
 
 class ModelDrivers:
     """The drivers of one engine, by provider name."""
 
     def __init__(self, drivers: Iterable[ModelDriver]):
-        self._drivers = {driver.name: driver for driver in drivers}
+        self._drivers = {_normalize(driver.name): driver for driver in drivers}
 
     @classmethod
     def from_bindings(cls, bindings: dict[str, Any]) -> ModelDrivers:
@@ -197,13 +203,27 @@ class ModelDrivers:
             tier = resolve_model_tier(model_tiers, agent.get("modelTier"))
             if tier is not None:
                 used_by = f" (model tier '{agent['modelTier']}', agent '{agent['name']}')"
-                driver = self._require(provider_name(tier), used_by)
-                if type(driver).run_turn is ModelDriver.run_turn and not isinstance(driver, AgentHarness):
-                    raise OrgBindingsValidationError(f"Provider '{driver.name}' does not run agents{used_by}.")
+                # A harness can summarize with models that have no driver.
+                if not isinstance(self._require(provider_name(tier), used_by), AgentHarness):
+                    self._require_turns(provider_name(tier), used_by)
+                    self._validate_summarizer(bindings, model_tiers, agent["name"])
         for judge in ir.get("judges") or []:
             tier = resolve_decision_tier(decision_tiers, judge.get("decisionTier"))
             if tier is not None:
                 self.for_judge(judge, tier)
+
+    def _require_turns(self, provider: str, used_by: str) -> None:
+        if type(self._require(provider, used_by)).run_turn is ModelDriver.run_turn:
+            raise OrgBindingsValidationError(f"Provider '{provider}' does not run agent turns{used_by}.")
+
+    def _validate_summarizer(self, bindings: dict[str, Any], model_tiers: dict[str, Any], agent_name: str) -> None:
+        policy = resolve_compaction(bindings, agent_name)
+        if policy is None or policy["strategy"] != "summarize" or not policy["summarizer_tier"]:
+            return
+        tier = resolve_model_tier(model_tiers, policy["summarizer_tier"])
+        if tier is not None:
+            self._require_turns(resolve_model_provider(tier),
+                                f" (summarizer tier '{policy['summarizer_tier']}', agent '{agent_name}')")
 
     def for_judge(self, judge_ir: dict[str, Any], tier: dict[str, Any]) -> ModelDriver:
         used_by = f" (decision tier '{judge_ir['decisionTier']}', judge '{judge_ir.get('name')}')"
