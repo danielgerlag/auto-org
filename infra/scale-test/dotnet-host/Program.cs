@@ -194,7 +194,7 @@ static Dictionary<string, object?> ConvertPayload(JsonObject? obj)
 sealed class DeferOutOfBandRoleTaskHandler : IRoleTaskHandler
 {
     public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest req, CancellationToken ct = default)
-        => Task.FromResult(new RoleTaskResponse(new Dictionary<string, object?>(), "deferred", "DEFERRED_OUT_OF_BAND", Deferred: true));
+        => Task.FromResult(new RoleTaskResponse(new Dictionary<string, object?>(), "deferred", Reason: "DEFERRED_OUT_OF_BAND") { Parked = true });
 }
 
 sealed class InventoryTool : IOrgToolAdapter

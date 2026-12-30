@@ -975,8 +975,7 @@ public sealed class PersistenceProviderContractTests
     }
 }
 
-// Opt-in: CI does not provision a Cosmos emulator, so this stays outside the required
-// PersistenceProviderContractTests set that scripts/verify_persistence.py demands all execute.
+// Apart from PersistenceProviderContractTests because scripts/verify_persistence.py demands these only with --with-cosmos.
 public sealed class CosmosProviderContractTests
 {
     [CosmosProviderFact]

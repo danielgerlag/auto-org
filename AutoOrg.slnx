@@ -13,6 +13,10 @@
     <Project Path="examples/SocialGraph/maf/SocialGraph.csproj" />
     <Project Path="examples/TutorialVideoStudio/maf/TutorialVideoStudio.csproj" />
   </Folder>
+  <Folder Name="/infra/scale-test/">
+    <Project Path="infra/scale-test/dotnet-host/ScaleDotNetHost.csproj" />
+    <Project Path="infra/scale-test/orleans-host/ScaleOrleansHost.csproj" />
+  </Folder>
   <Folder Name="/src/core/">
     <Project Path="src/core/AutoOrg.Cli/AutoOrg.Cli.csproj" />
     <Project Path="src/core/AutoOrg.Core/AutoOrg.Core.csproj" />

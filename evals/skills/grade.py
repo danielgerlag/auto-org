@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,10 +17,12 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
 AUTOORG_CORE_PATH = ROOT / "src/python/autoorg-core"
-if str(AUTOORG_CORE_PATH) not in sys.path:
-    sys.path.insert(0, str(AUTOORG_CORE_PATH))
+for path in (AUTOORG_CORE_PATH, ROOT / "scripts"):
+    if str(path) not in sys.path:
+        sys.path.insert(0, str(path))
 
 from autoorg_core.bindings import parse_bindings, validate_against_bundle  # noqa: E402
+from check_spec_and_skill_drift import resolve_aorg_cmd  # noqa: E402
 
 
 _BUNDLE_CACHE: dict[str, dict[str, Any]] = {}
@@ -51,21 +52,9 @@ class GradeResult:
         return asdict(self)
 
 
-def resolve_aorg_cmd(root: Path = ROOT) -> list[str]:
+def aorg_cmd(root: Path = ROOT) -> list[str]:
     env_bin = os.environ.get("AORG_BIN")
-    if env_bin:
-        return [env_bin]
-    for rel in (
-        "src/core/AutoOrg.Cli/bin/Debug/net10.0/aorg",
-        "src/core/AutoOrg.Cli/bin/Release/net10.0/aorg",
-    ):
-        candidate = root / rel
-        if candidate.exists():
-            return [str(candidate)]
-    which = shutil.which("aorg")
-    if which:
-        return [which]
-    return ["dotnet", "run", "--no-build", "--project", str(root / "src/core/AutoOrg.Cli"), "--"]
+    return [env_bin] if env_bin else resolve_aorg_cmd(root)
 
 
 def extract_code_block(text: str, lang: str) -> str:
@@ -103,7 +92,7 @@ def _rewrite_lib_imports(aorg_source: str, root: Path) -> str:
 
 def _run_cli(args: list[str], *, root: Path = ROOT, timeout: int = 45) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        resolve_aorg_cmd(root) + args,
+        aorg_cmd(root) + args,
         cwd=root,
         text=True,
         capture_output=True,
