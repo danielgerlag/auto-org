@@ -8,12 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from autoorg import AutoOrgLangGraphEngine, compute_contract_sha256
-from autoorg.agent_runner import LangGraphAgentRunner
+from autoorg import AgentTurnResult, AutoOrgLangGraphEngine, compute_contract_sha256
 from autoorg_core.ingress_admission import KEY_SATURATED, IngressBackpressureError
-from autoorg_core.memory_backends import ScopedMemoryBroker
-from autoorg_core.thread_store import InMemoryThreadStore
-from model_fakes import foundry_drivers
+from model_fakes import AgentTurns, foundry_drivers
 from test_actor_persistence import _make_minimal_bundle
 
 
@@ -163,8 +160,7 @@ def test_key_cap_sheds_ingress_roots_on_a_busy_thread_by_agent_thread(tmp_path):
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok", tool_calls=[]))], usage=None)
 
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-    engine.agent_runner = LangGraphAgentRunner(bundle, foundry_drivers(client), {"tier": {"deployment": "fake"}},
-                                               ScopedMemoryBroker(bundle), InMemoryThreadStore(), {}, None, lambda *args, **fields: None)
+    engine.agent_runner = AgentTurns(bundle, foundry_drivers(client)).runner
     admission = engine.ingress_admission
 
     holder = _start(engine.submit_external, "t-a", "User", "Helper", "Ask", {"topic": "T1"}, ingress_root=True)
@@ -186,3 +182,21 @@ def test_key_cap_sheds_ingress_roots_on_a_busy_thread_by_agent_thread(tmp_path):
         t.join(10)
         assert "error" not in out, out.get("error")
     assert admission.sync_waiters == 0
+
+
+def test_a_shed_ingress_root_gives_back_the_agents_concurrency_permit(tmp_path):
+    bundle = _thread_bundle()
+    with AutoOrgLangGraphEngine(bundle, _bindings(tmp_path, "[delivery.targets.Helper]\nmax_concurrency = 1\n")) as engine:
+        engine.agent_runner = SimpleNamespace(
+            find_conversation_lock=lambda activation: ("busy", True), run=lambda activation, **_: AgentTurnResult())
+
+        def shed(*_):
+            raise IngressBackpressureError(KEY_SATURATED, 1, "saturated")
+
+        admit, engine.ingress_admission.enter_key_wait = engine.ingress_admission.enter_key_wait, shed
+        with pytest.raises(IngressBackpressureError):
+            engine.submit_external("s-1", "User", "Helper", "Ask", {"topic": "T"}, ingress_root=True)
+        engine.ingress_admission.enter_key_wait = admit
+        after = _start(engine.submit_external, "s-2", "User", "Helper", "Ask", {"topic": "T"}, ingress_root=True)
+        after[0].join(5)
+        assert not after[0].is_alive() and "error" not in after[1]

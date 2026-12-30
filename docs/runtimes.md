@@ -60,7 +60,7 @@ See [.NET SDK (MAF)](/maf-guide), [Hosting, Orleans & Mission Control](/sdk/dotn
 
 `autoorg-langgraph` builds on `autoorg-core` and loads `.NET`-compiled `*.orgir.json` bundles directly. Python never parses `.aorg` syntax, and production Python hosts do not need `.NET` installed.
 
-It wires `PythonOrgStepKernel`, an outer LangGraph `StateGraph` (`dispatch` and `human_gate` using native `interrupt()` / `Command(resume=...)` over `[checkpointer]`), `LangGraphAgentRunner`, `RoutingJudgeDriver`, `ScopedMemoryBroker`, and `OrgHttpIngressServer`. For multi-pod scaling, combine `OrgClusterRouter`, `PostgresActorStateStore`, and `recover_stale_distributed_outboxes(...)`.
+It wires `PythonOrgStepKernel`, an outer LangGraph `StateGraph` (`dispatch` and `human_gate` using native `interrupt()` / `Command(resume=...)` over `[checkpointer]`), `AgentTurnRunner`, `RoutingJudgeDriver`, `ScopedMemoryBroker`, and `OrgHttpIngressServer`. For multi-pod scaling, combine `OrgClusterRouter`, `PostgresActorStateStore`, and `recover_stale_distributed_outboxes(...)`.
 
 See [Python SDK (LangGraph)](/langgraph-guide), [Deep Agents, Clustering & Mission Control](/sdk/python-hosting), [Sandboxes & Custom Plugins](/sdk/python-extensibility), and [Python API Reference](/api/).
 
@@ -90,7 +90,7 @@ Model deployments, protocols, System-1 judge drivers, and agent harnesses are co
 | :--- | :--- | :--- | :--- |
 | **Native MAF loop** | `.NET` / `aorg-server` | Default for `foundry`, `bedrock`, `vertex`, `openrouter`, `github_copilot` | `OrgHarnessEnforcingChatClient` enforces `turns`, `tokens`, tool allow-lists, and typed `emit_*` routes |
 | **GitHub Copilot SDK** | `.NET` / `aorg-server` | `provider = "copilot_sdk"` (Copilot auth or BYOK via `backend_provider = "foundry"`) | Jails sessions with `AvailableTools`, fail-closed `OnPermissionRequest`, and `OnPreToolUse` `turns` checks ([setup](/sdk/dotnet-hosting#use-the-github-copilot-sdk-provider-copilot-sdk)) |
-| **Native LangGraph loop** | `Python` | Default for `foundry`, `bedrock`, `vertex`, `openrouter`, `github_copilot` | `LangGraphAgentRunner` enforces tool allow-lists, pinned correlation keys, and `turns`/`tokens` ceilings |
+| **Native LangGraph loop** | `Python` | Default for `foundry`, `bedrock`, `vertex`, `openrouter`, `github_copilot` | `AgentTurnRunner` enforces tool allow-lists, pinned correlation keys, and `turns`/`tokens` ceilings |
 | **LangChain Deep Agents** | `Python` | `provider = "deepagents"` + `backend_provider` (`foundry`, `bedrock`, `vertex`, `openrouter`, `github_copilot`, `anthropic`, `google_genai`) | `AgentMiddleware` filters visible and invoked tools, enforces `turns`/`tokens`, and isolates files in an ephemeral `StateBackend` ([setup](/sdk/python-hosting#_2-use-langchain-deep-agents-provider-deepagents)) |
 | **Custom imperative agent** | `.NET` SDK | `engine.RegisterExternalAgent("AgentName", shell => ...)` | Uses a custom `AIAgent` while keeping `.aorg`-bound `shell.BoundTools`, memory scopes, and ceilings ([example](/maf-guide#customize-a-single-agent-registerexternalagent)) |
 

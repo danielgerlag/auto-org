@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from autoorg import AutoOrgLangGraphEngine, compute_contract_sha256
+from autoorg import AgentTurnResult, AutoOrgLangGraphEngine, compute_contract_sha256
 from autoorg_core.actor_store import InMemoryActorStateStore, JsonDirActorStateStore, materialize_batch
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
 from autoorg_core.ingress import WebhookEgressDispatcher
@@ -143,9 +143,9 @@ def test_agent_emits_reach_their_receiver_before_the_source_batch_is_acknowledge
 
     monkeypatch.setattr(store, "commit", record_commit)
     monkeypatch.setattr(store, "acknowledge", crash_on_source_ack)
-    relay = SimpleNamespace(run_agent=lambda corr, sender, agent, msg, payload, inbound_envelope_id=None, **_: ([{
-        "envelope_id": f"agt-{inbound_envelope_id}", "sender": agent["name"], "target": "Receiver",
-        "msg_type": "Paid", "payload": dict(payload)}], False))
+    relay = SimpleNamespace(run=lambda activation, **_: AgentTurnResult([{
+        "envelope_id": f"agt-{activation.envelope_id}", "sender": activation.agent_name, "target": "Receiver",
+        "msg_type": "Paid", "payload": dict(activation.payload)}]))
     with AutoOrgLangGraphEngine(_agent_bridge_bundle(), _config(tmp_path), actor_store=store,
                                 tools={"PayoutApi": lambda *args: None}) as engine:
         engine.agent_runner = relay

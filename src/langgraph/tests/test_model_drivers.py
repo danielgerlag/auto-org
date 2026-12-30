@@ -13,8 +13,8 @@ from openai import OpenAI
 import pytest
 
 from autoorg import (
-    AutoOrgLangGraphEngine, LangGraphAgentRunner, ModelDriver, ModelDrivers, ModelTurn, ModelTurnRequest, RetryPolicy,
-    ScopedMemoryBroker, model_drivers, register_model_driver,
+    AutoOrgLangGraphEngine, ModelDriver, ModelDrivers, ModelTurn, ModelTurnRequest, RetryPolicy,
+    model_drivers, register_model_driver,
 )
 from autoorg.bedrock_drivers import BedrockModelDriver, _error_from_exception, resolve_bedrock_settings
 from autoorg.foundry_drivers import FoundryModelDriver
@@ -22,7 +22,7 @@ from autoorg.model_failures import call_with_retry
 from autoorg.openrouter_drivers import OpenRouterModelDriver
 from autoorg.vertex_drivers import VertexError, VertexModelDriver
 from autoorg_core.bindings import OrgBindingsValidationError
-from autoorg_core.thread_store import InMemoryThreadStore
+from model_fakes import AgentTurns
 
 _ENV = (
     "FOUNDRY_ENDPOINT", "FOUNDRY_API_KEY", "OPENROUTER_API_KEY", "VERTEX_API_KEY", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT",
@@ -83,13 +83,11 @@ def serve(*replies):
 
 def run(driver, provider):
     """One agent activation. Returns its escalation and its retry events."""
-    bundle, events = {"ir": {"agents": [_AGENT], "messages": [], "decisions": [], "memories": [], "memoryGroups": [], "tools": []}}, []
-    runner = LangGraphAgentRunner(
-        bundle, ModelDrivers([driver]), {"tier": {"provider": provider, "deployment": "m"}}, ScopedMemoryBroker(bundle),
-        InMemoryThreadStore(), {}, None, lambda corr, who, kind, detail, **_: events.append((who, kind, detail)))
-    _, escalated = runner.run_agent("corr", "Caller", _AGENT, "Start", {})
+    bundle = {"ir": {"agents": [_AGENT], "messages": [], "decisions": [], "memories": [], "memoryGroups": [], "tools": []}}
+    turns = AgentTurns(bundle, ModelDrivers([driver]), tiers={"tier": {"provider": provider, "deployment": "m"}})
+    escalated = turns.run(_AGENT, {}).escalation
     driver.close()
-    return escalated, [(who, detail) for who, kind, detail in events if kind == "MODEL_RATE_LIMIT_RETRY"]
+    return escalated, [(who, detail) for _, who, kind, detail in turns.flights if kind == "MODEL_RATE_LIMIT_RETRY"]
 
 
 def foundry(url):

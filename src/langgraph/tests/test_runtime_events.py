@@ -10,7 +10,8 @@ import httpx
 import openai
 import pytest
 
-from autoorg import AutoOrgLangGraphEngine
+from autoorg import AutoOrgLangGraphEngine, ProofPolicy
+from autoorg_core.bundle import compute_law_sha256
 
 SPEC = """
 org RuntimeEventsOrg version "1.0.0"
@@ -231,8 +232,8 @@ def test_failed_compaction_after_an_emit_is_a_model_failure(tmp_path, bundle):
 
     with engine_for(tmp_path, deepcopy(bundle), reply(("Lookup_find", {"id": "A"}), ANSWER), reply()) as engine:
         engine.kernel.agents["Helper"]["threadByField"] = "id"
-        engine.agent_runner._bindings = {"threads": {"compaction": {"strategy": "sliding_window", "trigger_tokens": 1}}}
-        engine.agent_runner._custom_compactor = compact
+        engine.bindings["threads"] = {"compaction": {"strategy": "sliding_window", "trigger_tokens": 1}}
+        engine.agent_runner._thread_compactor = compact
         ask(engine)
         assert "emitted=True, error=APIConnectionError" in events(engine, "AGENT_ERROR")[0]["detail"]
         assert [o["msg_type"] for o in engine.get_external_outputs("run")] == ["Answer"]
@@ -272,7 +273,7 @@ def test_deep_agent_built_in_tools_count_as_side_effects(tmp_path, bundle, monke
 
     monkeypatch.setattr("autoorg.deepagents_driver.build_deepagents_model", lambda *a, **k: DroppedAfterBuiltIn())
     with engine_for(tmp_path, bundle, reply()) as engine:
-        engine.agent_runner._model_tiers["worker"]["provider"] = "deepagents"
+        engine.bindings["models"]["tiers"]["worker"]["provider"] = "deepagents"
         ask(engine)
         assert "toolCalls=1, emitted=False" in events(engine, "AGENT_ERROR")[0]["detail"]
         assert engine.escalations == ["Lead:run:ModelError:APIConnectionError"] and not pending(engine)
@@ -349,6 +350,19 @@ def test_actor_events_use_the_canonical_names(tmp_path, bundle):
         engine.hot_swap_bundle(bundle)
         swapped, = events(engine, "BUNDLE_HOT_SWAPPED")
         assert swapped["principal"] == "OrgFabric" and f"law_sha256={bundle['lawSha256'][:12]}" in swapped["detail"]
+
+
+def test_a_hot_swapped_tool_denial_applies_to_new_turns_but_not_to_replays(tmp_path, bundle):
+    upgraded = deepcopy(bundle)
+    upgraded["ir"]["policies"] = [{"name": "NoLookup", "rules": [{"$type": "deny_agent_tool", "toolName": "Lookup"}]}]
+    upgraded["lawSha256"] = compute_law_sha256(upgraded["ir"])
+    with engine_for(tmp_path, bundle, reply(ANSWER), reply()) as engine:
+        submit(engine, "Question", {"body": "hi"}, target="Helper", env="before")
+        engine.hot_swap_bundle(upgraded, proof_policy=ProofPolicy.UNSAFE_UNVERIFIED)
+        submit(engine, "Question", {"body": "hi"}, target="Helper", env="before")
+        assert len(events(engine, "AGENT_DUPLICATE_IGNORED")) == 1 and len(engine.get_external_outputs("run")) == 2
+        with pytest.raises(PermissionError, match="Policy firewall denies agent 'Helper' binding tool 'Lookup'"):
+            submit(engine, "Question", {"body": "hi"}, target="Helper", env="after")
 
 
 def test_redelivered_agent_message_records_no_second_run(tmp_path, bundle):

@@ -152,17 +152,17 @@ Assert.Equal("ExternContractGate:RefundDesk:TX1:env-1:1", outbox.IdempotencyKey)
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from autoorg import AutoOrgLangGraphEngine
+from autoorg import AgentTurnResult, AutoOrgLangGraphEngine
 
 bundle = json.loads(Path("examples/SimpleSupportDesk/langgraph/desk.orgir.json").read_text())
 payouts = []
 
-def draft(corr, sender, agent, message, payload, **kwargs):
-    return [{
-        "envelope_id": "ag_1", "sender": agent["name"], "target": "RefundGateActor",
+def draft(activation, **kwargs):
+    return AgentTurnResult(emitted=[{
+        "envelope_id": "ag_1", "sender": activation.agent_name, "target": "RefundGateActor",
         "msg_type": "DraftResolution",
-        "payload": {"ticket_id": payload["ticket_id"], "reply": "Escalating $250", "refund_usd": 250},
-    }], False
+        "payload": {"ticket_id": activation.payload["ticket_id"], "reply": "Escalating $250", "refund_usd": 250},
+    }])
 
 with AutoOrgLangGraphEngine(
     bundle, "examples/SimpleSupportDesk/bindings/aorg.dev.toml",
@@ -171,7 +171,7 @@ with AutoOrgLangGraphEngine(
     engine.judge_driver = SimpleNamespace(
         evaluate=lambda *args: ({"status": "Ok", "prompt_injection": 0.01}, "safe", 0),
     )
-    engine.agent_runner = SimpleNamespace(run_agent=draft)
+    engine.agent_runner = SimpleNamespace(run=draft)
     paused = engine.submit_external(
         "T-250", "Customer", "RefundGateActor", "CustomerTicket",
         {"ticket_id": "T-250", "body": "3-day outage, refund $250"},
