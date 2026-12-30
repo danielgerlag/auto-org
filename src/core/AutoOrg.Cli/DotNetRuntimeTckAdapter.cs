@@ -1017,6 +1017,9 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default) => inner.LoadAllAsync(actors, ct);
         public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default) => inner.LoadOneAsync(actorName, key, actor, ct);
         public Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default) => inner.LoadStalePendingOutboxesAsync(actors, minAge, ct);
+        public Task<ActorDeliveryBatch?> LoadPendingBatchAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default) => inner.LoadPendingBatchAsync(actorName, key, actor, batchId, ct);
+        public Task<ActorDeliveryBatch?> LoadToolBatchHeadAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default) => inner.LoadToolBatchHeadAsync(actorName, key, actor, batchId, ct);
+        public Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default) => inner.GetPendingOutboxStatsAsync(actorPrefix, ct);
         public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
         {
             WrittenActors.Add(actorName);
@@ -1027,12 +1030,40 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             WrittenActors.Add(actorName);
             return inner.AcknowledgeAsync(actorName, key, batchId, ct);
         }
+        public Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
+        {
+            WrittenActors.Add(actorName);
+            return inner.TryAcknowledgeBatchAsync(actorName, key, batchId, owner, ct);
+        }
+        public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
+        {
+            WrittenActors.Add(actorName);
+            return inner.RecordBatchFailureAsync(actorName, key, batchId, error, maxAttempts, permanent, ct);
+        }
+        public Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
+        {
+            WrittenActors.Add(actorName);
+            return inner.RecordClaimedBatchFailureAsync(actorName, key, batchId, owner, error, maxAttempts, permanent, ct);
+        }
+        public Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+        {
+            WrittenActors.Add(actorName);
+            return inner.RequeueDeadBatchAsync(actorName, key, batchId, ct);
+        }
+        public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+        {
+            WrittenActors.Add(actorName);
+            return inner.DiscardDeadBatchAsync(actorName, key, batchId, ct);
+        }
         public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
             => inner.TryClaimBatchAsync(actorName, key, batchId, owner, lease, ct);
         public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
             => inner.ReleaseBatchClaimAsync(actorName, key, batchId, owner, ct);
         public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
-            => inner.TryCheckpointBatchAsync(actorName, key, batchId, owner, deliveredThrough, ct);
+        {
+            WrittenActors.Add(actorName);
+            return inner.TryCheckpointBatchAsync(actorName, key, batchId, owner, deliveredThrough, ct);
+        }
     }
 
     private static async Task<TckResponse> HandleInternalDeliveryTestAsync(JsonObject p, CancellationToken ct)

@@ -59,10 +59,20 @@ internal sealed class ActorTurn(IActorStateStore store, string name, string key,
     public ValueTask DisposeAsync() => handle.DisposeAsync();
 }
 
+/// <summary>
+/// Durable actor state and its pending outbox. A member that affects delivery or reporting has no default, so a
+/// store or wrapper that leaves one out does not compile. The members with a default compose required members and
+/// give the right answer for every store. Override them to do less work, and forward them from wrappers.
+/// </summary>
 public interface IActorStateStore
 {
-    bool IsDistributed => false;
-    string Capabilities => "single-writer turns; atomic state/batch mutation; at-least-once delivery";
+    /// <summary>
+    /// True when several processes write to this store. The engine then reloads the actor on every turn, and hosts
+    /// recover batches that other processes left behind.
+    /// </summary>
+    bool IsDistributed { get; }
+    /// <summary>The guarantees this store gives, for operators: durability, turn coordination, leases and delivery.</summary>
+    string Capabilities { get; }
     Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default);
     Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default);
     /// <summary>
@@ -85,13 +95,26 @@ public interface IActorStateStore
         if (current is null || !current.PendingBatches.Any(b => b.BatchId == batchId && !b.Dead)) return null;
         return current.PendingBatches.FirstOrDefault(b => b.ContainsToolCall());
     }
-    Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
-        => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
+    /// <summary>
+    /// Holds the actor's turn against every other writer until the handle is disposed. A store with one writer
+    /// process returns <see cref="NoopAsyncDisposable.Instance"/>, because the engine already serializes turns there.
+    /// Return an <see cref="IActorTurn"/> when commits must go through the session that owns the lock.
+    /// </summary>
+    Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default);
+    /// <summary>
+    /// Locks the actor and returns the turn to commit through: the lock handle itself when it is an
+    /// <see cref="IActorTurn"/>, otherwise one that calls <see cref="CommitAsync"/> while the lock is held.
+    /// </summary>
     async Task<IActorTurn> OpenTurnAsync(string actorName, string key, CancellationToken ct = default)
     {
         var handle = await AcquireDistributedLockAsync(actorName, key, ct).ConfigureAwait(false);
         return handle as IActorTurn ?? new ActorTurn(this, actorName, key, handle);
     }
+    /// <summary>
+    /// Finds live batches older than <paramref name="minAge"/> for recovery. This is discovery only: a result may be
+    /// leased to another deliverer, and <see cref="TryClaimBatchAsync"/> decides who delivers it. Override this to
+    /// avoid a full scan or to skip batches under a live lease.
+    /// </summary>
     async Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(
         IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
     {
@@ -103,60 +126,54 @@ public interface IActorStateStore
     }
     Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default);
     /// <summary>
-    /// Removes a delivered batch and any delivery lease on it.
+    /// Removes a batch and any delivery lease on it, whoever holds the lease. Deliverers use
+    /// <see cref="TryAcknowledgeBatchAsync"/>.
     /// </summary>
     Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default);
     /// <summary>
-    /// Confirm delivery only while the same live owner holds the lease. Shared stores must implement this
-    /// atomically. The default preserves compatibility for single-writer stores without lease takeover.
+    /// Removes a delivered batch and its lease, only while <paramref name="owner"/> holds a live lease on it. The
+    /// check and the removal must be one atomic step. Returns false without mutating when the lease expired or was
+    /// claimed by another deliverer.
     /// </summary>
-    async Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
-    {
-        ct.ThrowIfCancellationRequested();
-        await AcknowledgeAsync(actorName, key, batchId, ct).ConfigureAwait(false);
-        return true;
-    }
+    Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default);
     /// <summary>
     /// Increments the batch's attempt counter, records <paramref name="error"/>, and parks it as <c>dead</c> when
     /// <paramref name="permanent"/> is true or attempts reach <paramref name="maxAttempts"/>. Returns the updated
-    /// batch, or <c>null</c> if the batch was already acknowledged.
+    /// batch, or <c>null</c> if the batch was already acknowledged. This ignores leases. Deliverers use
+    /// <see cref="RecordClaimedBatchFailureAsync"/>.
     /// </summary>
     Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
-        string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
-        => Task.FromResult<ActorDeliveryBatch?>(null);
-    /// <summary>Shared stores must fence this failure mutation against the same live lease as the acknowledgement.</summary>
+        string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default);
+    /// <summary>
+    /// <see cref="RecordBatchFailureAsync"/> fenced by the same live lease as <see cref="TryAcknowledgeBatchAsync"/>.
+    /// Returns <c>null</c> without mutating when <paramref name="owner"/> no longer holds it.
+    /// </summary>
     Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(
-        string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
-        => RecordBatchFailureAsync(actorName, key, batchId, error, maxAttempts, permanent, ct);
+        string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default);
     /// <summary>Resets a dead batch to pending (attempts = 0, last_error = null) so the reaper delivers it again.</summary>
-    Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
-        => Task.FromResult(false);
+    Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default);
     /// <summary>Explicitly discards a dead batch (admin action).</summary>
-    Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
-        => Task.FromResult(false);
+    Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default);
     /// <summary>
     /// Leases a pending batch to one deliverer until <paramref name="lease"/> elapses. Succeeds when the batch is
-    /// unclaimed, its lease expired, or <paramref name="owner"/> already holds it (renewal). Stores shared across
-    /// processes must implement this; the default only suits stores that a single process can see.
+    /// unclaimed, its lease expired, or <paramref name="owner"/> already holds it (renewal). Every process that can
+    /// see the store must see the lease. <see cref="BatchLeaseTable"/> is enough when only one process can.
     /// </summary>
-    Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
-        => Task.FromResult(true);
+    Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default);
     /// <summary>Drops <paramref name="owner"/>'s lease so another deliverer can retry the batch immediately.</summary>
-    Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
-        => Task.CompletedTask;
+    Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default);
     /// <summary>
     /// Lease-fenced conditional cursor write: advances <c>delivered_through</c> to at least
     /// <paramref name="deliveredThrough"/> only while <paramref name="owner"/> holds a live lease on the batch.
     /// Returns false without mutating when the lease expired or was claimed by another deliverer.
     /// </summary>
-    Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
-        => Task.FromResult(false);
+    Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default);
     /// <summary>
-    /// Cheap backlog summary (count + oldest pending batch age) for metrics and `/healthz` without running a full JSON scan.
+    /// Backlog summary (count + oldest batch age, dead batches included) for metrics and `/healthz`. Avoid reading whole
+    /// actors where the backend allows it.
     /// When <paramref name="actorPrefix"/> is non-null, only actors whose stored name starts with that prefix are counted.
     /// </summary>
-    Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default)
-        => Task.FromResult(default(OutboxBacklogStats));
+    Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default);
 }
 
 /// <summary>
@@ -301,7 +318,11 @@ public sealed class InMemoryActorStateStore : IActorStateStore
     private readonly Dictionary<(string, string), StoredRecord> _store = new();
     private readonly Dictionary<(string Actor, string Key, string BatchId), DateTimeOffset> _pendingBatches = new();
     private readonly BatchLeaseTable _leases = new();
+    public bool IsDistributed => false;
     public string Capabilities => "volatile; single-writer turns; atomic state/batch mutation; at-least-once delivery";
+
+    public Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
+        => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
 
     public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
     {
@@ -559,12 +580,15 @@ public sealed class JsonDirActorStateStore : IActorStateStore
     private static readonly ConcurrentDictionary<string, object> Gates = new(StringComparer.Ordinal);
     private static readonly ConcurrentDictionary<string, BatchLeaseTable> Leases = new(StringComparer.Ordinal);
     private BatchLeaseTable LeaseTable => Leases.GetOrAdd(_rootDir, _ => new());
+    public bool IsDistributed => false;
     public string Capabilities => "durable atomic file replacement; same-process mutation gates; single-writer turns; at-least-once delivery";
     public JsonDirActorStateStore(string rootDir)
     {
         _rootDir = Path.GetFullPath(rootDir);
         Directory.CreateDirectory(_rootDir);
     }
+    public Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
+        => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
     public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
     {
         var entries = new List<ActorPersistedEntry>();

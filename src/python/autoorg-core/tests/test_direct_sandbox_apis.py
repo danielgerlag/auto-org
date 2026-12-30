@@ -17,7 +17,7 @@ import uuid
 
 import pytest
 
-from autoorg_core.sandbox import SandboxError
+from autoorg_core.sandbox import SandboxError, compute_sandbox_id
 from autoorg_core.sandbox_cloud import _KubernetesSdkClient
 from autoorg_core.sandbox_local import LocalDirSandboxProvider
 from autoorg_core.sandbox_manager import AgentSandboxManager
@@ -307,6 +307,14 @@ def test_docker_engine_client_unix_socket_full_lifecycle(tmp_path: Path) -> None
         mgr.destroy("ApiCoder", "t-1", purge_workspace=True)
         assert lease.sandbox_id in deleted_containers
         assert lease.metadata["volume"] in deleted_volumes
+
+        # A failed seed leaves no container or volume behind, because the retry would treat them as already seeded
+        missing_seed = {**profile, "seed_files": [{"src": str(tmp_path / "nope.txt"), "dest": "/workspace/a.txt"}]}
+        failed_id = compute_sandbox_id("docker", "ApiCoder", "failed-seed")
+        with pytest.raises(SandboxError, match="not found"):
+            mgr.acquire("ApiCoder", "failed-seed", "api-test", missing_seed)
+        assert failed_id in deleted_containers
+        assert f"aorg-ws-{failed_id[len('aorg-sbx-'):]}" in deleted_volumes
     finally:
         mgr.close()
         stop_ev.set()
@@ -980,9 +988,9 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
                     _send_json(conn, 200, {"claimName": cname, "podName": claim_pods[cname]})
             elif method == "DELETE" and path.startswith("/sandboxes/claims/"):
                 cname = unquote(path[len("/sandboxes/claims/") :])
-                claim_pods.pop(cname, None)
+                existed = claim_pods.pop(cname, None) is not None
                 deleted_claims.append(cname)
-                _send_json(conn, 200, {"status": "Success"})
+                _send_json(conn, 200 if existed else 404, {"status": "Success" if existed else "Failure"})
             elif method == "POST" and path.startswith("/sandboxes/") and path.endswith("/exec"):
                 pod = unquote(path[len("/sandboxes/") : -len("/exec")])
                 execed_pods.append(pod)
@@ -1117,9 +1125,9 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
         assert r1.lease_store.load("K8sCoder", "t-active-owner").state == "running"
 
         # 6. Export command creates temp archive and checks tar exit status before base64|tr (never pipes tar directly into tr)
-        from autoorg_core.sandbox_cloud import _build_export_tar_gz_cmd
+        from autoorg_core.sandbox_base import export_tar_gz_cmd
 
-        export_cmd = _build_export_tar_gz_cmd("/workspace")
+        export_cmd = export_tar_gz_cmd("/workspace")
         assert 'tar -czf "$_tmp"' in export_cmd
         assert '&& base64 "$_tmp" | tr -d "\\n"' in export_cmd
         assert "tar -czf -" not in export_cmd
@@ -1308,6 +1316,12 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
             assert after_se.last_active_utc != old_iso
             assert r2.reap_idle() == 0
             assert se_lease.metadata["claimName"] in claim_pods
+
+            # 16. Destroying without a purge deletes the claim and leaves a terminated lease, even if the claim is already gone
+            assert r1.provider.destroy("K8sCoder", "t-snap-then-exec") is True
+            assert se_lease.metadata["claimName"] in deleted_claims
+            assert r2.lease_store.load("K8sCoder", "t-snap-then-exec").state == "terminated"
+            assert r2.provider.destroy("K8sCoder", "t-snap-then-exec") is True
         finally:
             tl_r1.close()
             tl_r2.close()
@@ -1419,6 +1433,156 @@ def test_local_dir_missing_posix_shell_explicit_error_while_file_tools_work(tmp_
     finally:
         mgr.close()
 
+
+def test_local_dir_edit_preserves_bytes_reaper_skips_active_turn_and_missing_seed_fails(tmp_path: Path) -> None:
+    from autoorg_core.file_store import InMemoryFileStore
+
+    profile = {"egress": "allow_all"}
+    (tmp_path / "first.md").write_text("first", encoding="utf-8")
+    missing_seed = {
+        **profile,
+        "seed_files": [
+            {"src": str(tmp_path / "first.md"), "dest": "/workspace/first.md", "readonly": True},
+            {"src": str(tmp_path / "late.md"), "dest": "/workspace/late.md"},
+        ],
+    }
+    cfg = {"backend": "local_dir", "root_dir": str(tmp_path / "r"), "idle_ttl_minutes": 1.0, "profiles": {"dev": profile}}
+    mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=InMemoryFileStore())
+    try:
+        with pytest.raises(SandboxError) as missing:
+            mgr.acquire("Coder", "t-missing", "dev", missing_seed)
+        assert missing.value.code == "NOT_FOUND"
+        (tmp_path / "late.md").write_text("late", encoding="utf-8")
+        retried, _, _, _ = mgr.acquire("Coder", "t-missing", "dev", missing_seed)
+        assert (retried.read_file_text("first.md"), retried.read_file_text("late.md")) == ("first", "late")
+        # Another replica purged this lease, so the reaper has to drop the handle that still holds tokens.
+        mgr.lease_store.delete("Coder", "t-missing")
+        assert mgr.reap_idle() == 1
+        assert mgr.provider.revoke_active_identity("Coder", "t-missing") is False
+
+        sbx, _, _, _ = mgr.acquire("Coder", "t-1", "dev", profile)
+        sbx.write_file_bytes("mixed.bin", b"\xef\xbb\xbfone\r\ntwo\r\n\xff\xfe")
+        assert sbx.edit_file("mixed.bin", "two", "three")
+        assert sbx.read_file_bytes("mixed.bin") == b"\xef\xbb\xbfone\r\nthree\r\n\xff\xfe"
+
+        def make_idle() -> None:
+            lease = mgr.lease_store.load("Coder", "t-1")
+            lease.last_active_utc = "2020-01-01T00:00:00Z"
+            mgr.lease_store.save(lease)
+
+        make_idle()
+        mgr.begin_turn("Coder", "t-1")
+        assert mgr.reap_idle() == 0
+        mgr.end_turn("Coder", "t-1")
+        make_idle()
+        assert mgr.reap_idle() == 1
+
+        # workspace_archive defaults to none, so a snapshot without a live handle must not upload the workspace.
+        assert mgr.provider.snapshot("Coder", "t-1").workspace_archive_file_id is None
+        assert len(mgr.provider.get_audit_events(limit=0)) == 1
+    finally:
+        mgr.close()
+
+
+def test_destroy_waits_for_ownership_lock_unless_this_process_runs_the_turn(tmp_path: Path) -> None:
+    lock = threading.Lock()
+
+    class _LockedThreadStore(InMemoryThreadStore):
+        def acquire_distributed_lock(self, agent_name: str, thread_key: str):  # noqa: ANN202
+            return lock
+
+    profile = {"egress": "allow_all"}
+    cfg = {"backend": "local_dir", "root_dir": str(tmp_path), "profiles": {"dev": profile}}
+    mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=_LockedThreadStore(), file_store=None)
+    try:
+        sbx, _, _, _ = mgr.acquire("Coder", "t-1", "dev", profile)
+        for destroy in (lambda: mgr.destroy("Coder", "t-1"), sbx.destroy):
+            mgr.acquire("Coder", "t-1", "dev", profile)
+            with lock:
+                pending = threading.Thread(target=destroy, daemon=True)
+                pending.start()
+                pending.join(timeout=0.1)
+                assert pending.is_alive()
+                assert mgr.lease_store.load("Coder", "t-1").state == "running"
+            pending.join(timeout=5)
+            assert mgr.lease_store.load("Coder", "t-1").state == "terminated"
+
+        mgr.acquire("Coder", "t-1", "dev", profile)
+        with lock:
+            mgr.begin_turn("Coder", "t-1")
+            assert mgr.destroy("Coder", "t-1") is True
+            mgr.end_turn("Coder", "t-1")
+    finally:
+        mgr.close()
+
+
+def test_invalid_readonly_metadata_fails_closed() -> None:
+    from autoorg_core.sandbox import SandboxLeaseRef
+    from autoorg_core.sandbox_base import load_readonly_paths
+
+    def lease(raw: str) -> SandboxLeaseRef:
+        return SandboxLeaseRef("A", "t", "p", "h", "daytona", "id", "n", "running", metadata={"readonlyPaths": raw})
+
+    assert load_readonly_paths(lease('["a.txt"]')) == {"a.txt"}
+    for raw in ("{oops", '{"a": 1}', "[1]"):
+        with pytest.raises(SandboxError, match="readonlyPaths"):
+            load_readonly_paths(lease(raw))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="runs the shared file commands on a real POSIX shell")
+def test_shell_sandbox_file_commands_run_on_real_posix_shell(tmp_path: Path) -> None:
+    import subprocess
+
+    from autoorg_core.sandbox import SandboxExecResult, SandboxLeaseRef
+    from autoorg_core.sandbox_base import ShellSandbox
+
+    class _HostShellSandbox(ShellSandbox):
+        def exec(self, command, working_directory=None, timeout_sec=60, extra_env=None):  # noqa: ANN001, ANN202
+            res = subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, check=False)
+            return SandboxExecResult(res.returncode, res.stdout, res.stderr, 0)
+
+    root = tmp_path / "sh ell'"
+    workdir = root / "work"
+    workdir.mkdir(parents=True)
+    secret = root / "secret.txt"
+    secret.write_text("TOP_SECRET", encoding="utf-8")
+    lease = SandboxLeaseRef("A", "t", "p", "h", "host_shell", "id", "n", "running")
+    sbx = _HostShellSandbox(None, {"workdir": str(workdir)}, set(), lease, None)
+
+    def assert_code(code: str, action, *args) -> None:  # noqa: ANN001
+        with pytest.raises(SandboxError) as exc:
+            action(*args)
+        assert exc.value.code == code
+
+    sbx.write_file_bytes("sub dir/it's.bin", b"a\r\n\xffb")
+    assert sbx.edit_file("sub dir/it's.bin", "b", "c")
+    assert sbx.read_file_bytes("sub dir/it's.bin") == b"a\r\n\xffc"
+    assert [e.path for e in sbx.list_files()] == ["sub dir"]
+    assert [(e.path, e.size_bytes) for e in sbx.list_files("sub dir")] == [("sub dir/it's.bin", 5)]
+    with pytest.raises(SandboxError, match="exceeds max 4"):
+        sbx.read_file_bytes("sub dir/it's.bin", 4)
+    assert_code("NOT_FOUND", sbx.read_file_bytes, "missing")
+
+    (workdir / "file-link").symlink_to(secret)
+    (workdir / "dir-link").symlink_to(root)
+    assert_code("PATH_JAIL_VIOLATION", sbx.read_file_bytes, "file-link")
+    assert_code("PATH_JAIL_VIOLATION", sbx.write_file_text, "file-link", "x")
+    assert_code("PATH_JAIL_VIOLATION", sbx.read_file_bytes, "dir-link/secret.txt")
+    assert_code("PATH_JAIL_VIOLATION", sbx.write_file_text, "dir-link/new.txt", "x")
+    assert_code("PATH_JAIL_VIOLATION", sbx.delete_file, "dir-link/secret.txt")
+    assert_code("PATH_JAIL_VIOLATION", sbx.list_files, "dir-link")
+    assert sbx.delete_file("file-link") and sbx.delete_file("dir-link")
+    assert secret.read_text(encoding="utf-8") == "TOP_SECRET"
+
+    archive = sbx.export_workspace_tar_gz()
+    assert sbx.delete_file("sub dir") is True
+    assert sbx.delete_file("sub dir") is False
+    sbx.import_workspace_tar_gz(archive)
+    assert len(sbx.read_file_bytes("sub dir/it's.bin")) == 5
+    assert_code("PROVIDER_ERROR", sbx.import_workspace_tar_gz, b"not a tar")
+
+    sbx.workdir = str(root / "gone")
+    assert_code("PROVIDER_ERROR", sbx.export_workspace_tar_gz)
 
 def _generate_test_mtls_certs(cert_dir: Path) -> bool:
     import shutil
@@ -2794,17 +2958,13 @@ def test_daytona_native_api_create_poll_exec_delete_snapshot_zsh_safe_workdir_an
         srv_thread.join(timeout=2)
 
 
-def test_daytona_and_remote_api_stale_lease_recovery_reap_idle_and_timed_out(tmp_path: Path) -> None:
+def test_daytona_stale_lease_recovery_reap_idle_and_timed_out(tmp_path: Path) -> None:
     from datetime import datetime, timedelta, timezone
-    from autoorg_core.sandbox import ThreadBackedSandboxLeaseStore
-    from autoorg_core.sandbox_cloud import CloudSandboxProvider
 
-    counters = {"day": 0, "rem": 0}
-    dead_day: set[str] = set()
-    dead_rem: set[str] = set()
+    counters = {"day": 0}
+    dead_day: dict[str, int] = {}
     deleted_day: list[str] = []
     snapshotted_day: list[str] = []
-    deleted_rem: list[str] = []
     stop_ev = threading.Event()
 
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -2832,7 +2992,7 @@ def test_daytona_and_remote_api_stale_lease_recovery_reap_idle_and_timed_out(tmp
             elif method == "POST" and target.startswith("/toolbox/") and target.endswith("/process/execute"):
                 sid = target.split("/")[2]
                 if sid in dead_day:
-                    status = 404
+                    status = dead_day[sid]
                     resp_obj = {"message": "The sandbox was not found"}
                 else:
                     doc = json.loads(body_text)
@@ -2854,26 +3014,6 @@ def test_daytona_and_remote_api_stale_lease_recovery_reap_idle_and_timed_out(tmp
             elif method == "DELETE" and target.startswith("/sandbox/"):
                 sid = target.split("/")[2]
                 deleted_day.append(sid)
-                resp_obj = {}
-            elif method == "POST" and target == "/sandboxes":
-                counters["rem"] += 1
-                sid = f"rem-{counters['rem']}"
-                resp_obj = {"id": sid}
-            elif method == "POST" and target.startswith("/sandboxes/") and target.endswith("/exec"):
-                sid = target.split("/")[2]
-                if sid in dead_rem:
-                    status = 502
-                    resp_obj = {"message": "Bad Gateway: sandbox gone"}
-                else:
-                    doc = json.loads(body_text)
-                    cmd = str(doc.get("command") or "")
-                    if "REMOTE_TIMEOUT" in cmd:
-                        resp_obj = {"exitCode": 0, "stdout": "", "stderr": "timed out", "timed_out": True}
-                    else:
-                        resp_obj = {"exitCode": 0, "stdout": f"ok:{sid}", "stderr": ""}
-            elif method == "DELETE" and target.startswith("/sandboxes/"):
-                sid = target.split("/")[2]
-                deleted_rem.append(sid)
                 resp_obj = {}
 
             raw = json.dumps(resp_obj).encode("utf-8")
@@ -2911,7 +3051,7 @@ def test_daytona_and_remote_api_stale_lease_recovery_reap_idle_and_timed_out(tmp
             assert sbx.exec("echo hi").stdout == "ok:day-1"
 
             # Stale-lease 404 recovery
-            dead_day.add("day-1")
+            dead_day["day-1"] = 404
             rec = sbx.exec("echo recovered")
             assert rec.exit_code == 0
             assert rec.stdout == "ok:day-2"
@@ -2943,37 +3083,30 @@ def test_daytona_and_remote_api_stale_lease_recovery_reap_idle_and_timed_out(tmp
             assert "day-3" in deleted_day
             archived = mgr.lease_store.load("Worker", "th-idle")
             assert archived is not None and archived.state == "archived" and archived.snapshot_id == "snap-day-3"
+
+            # A 502 from the toolbox proxy also means the sandbox is gone
+            dead_day["day-2"] = 502
+            assert sbx.exec("echo after-502").stdout == "ok:day-4"
+
+            # A handle kept after an explicit destroy must not bring the sandbox back
+            assert mgr.destroy("Worker", "th-rec") is True
+            dead_day["day-4"] = 404
+            with pytest.raises(SandboxError, match="has been destroyed"):
+                sbx.exec("echo zombie")
+            assert counters["day"] == 4
+
+            # Nor may it replace the sandbox that a later acquire created
+            new_sbx, _, _, _ = mgr.acquire("Worker", "th-rec", "p", profile)
+            assert new_sbx.sandbox_id == "day-5"
+            with pytest.raises(SandboxError, match="obsolete"):
+                sbx.exec("echo zombie")
+            with pytest.raises(SandboxError, match="obsolete"):
+                sbx.snapshot()
+            sbx.destroy(purge_workspace=True)
+            assert new_sbx.exec("echo hi").stdout == "ok:day-5"
+            assert mgr.lease_store.load("Worker", "th-rec").sandbox_id == "day-5"
         finally:
             mgr.close()
-
-        # Generic remote provider (CloudSandboxProvider) stale-lease 502 recovery, timed_out, and reap_idle
-        rem_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
-        rem_prov = CloudSandboxProvider(
-            "e2b",
-            {"api_url": base_url, "idle_ttl_minutes": 5, "snapshot_on_idle": False},
-            base_dir=tmp_path,
-            lease_store=rem_store,
-        )
-        try:
-            r_sbx, _, _, _ = rem_prov.acquire("RemAgent", "t-1", "p", profile)
-            assert r_sbx.sandbox_id == "rem-1"
-
-            dead_rem.add("rem-1")
-            r_rec = r_sbx.exec("echo after-502")
-            assert r_rec.exit_code == 0 and r_rec.stdout == "ok:rem-2"
-            assert r_sbx.sandbox_id == "rem-2"
-
-            r_to = r_sbx.exec("REMOTE_TIMEOUT", timeout_sec=2)
-            assert r_to.timed_out is True and r_to.exit_code != 0
-
-            _, r_idle_lease, _, _ = rem_prov.acquire("RemAgent", "t-idle", "p", profile)
-            r_idle_lease.last_active_utc = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
-            rem_store.save(r_idle_lease)
-            assert rem_prov.reap_idle(300.0, False) == 1
-            assert "rem-3" in deleted_rem
-            assert rem_store.load("RemAgent", "t-idle").state == "terminated"
-        finally:
-            rem_prov.close()
     finally:
         stop_ev.set()
         srv.close()
@@ -3171,6 +3304,15 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
             assert sbx4.sandbox_id == "day-stop-3"
             assert states["day-stop-3"] == "started"
             assert sbx4.exec("echo 6").stdout == "ok:day-stop-3"
+
+            # 9. A handle kept after a destroy does not restart the sandbox, even while the backend still reports it as stopped
+            assert mgr.destroy("Worker", "th-stop") is True
+            states["day-stop-3"] = "stopped"
+            starts_before = len(start_calls)
+            with pytest.raises(SandboxError, match="has been destroyed"):
+                sbx4.exec("echo 7")
+            assert len(start_calls) == starts_before
+            assert mgr.lease_store.load("Worker", "th-stop").state == "terminated"
         finally:
             mgr.close()
     finally:

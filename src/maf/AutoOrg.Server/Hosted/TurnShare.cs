@@ -26,9 +26,9 @@ internal sealed class TurnShare(int places)
 }
 
 /// <summary>An actor store whose turns count against one person's share.</summary>
-internal sealed class SharedTurns(IDisposable place, IAsyncDisposable handle) : IActorTurn
+internal sealed class SharedTurns(IDisposable place, IActorTurn turn) : IActorTurn
 {
-    public static async Task<IAsyncDisposable> OpenAsync(TurnShare share, Func<Task<IAsyncDisposable>> open, CancellationToken ct)
+    public static async Task<IActorTurn> OpenAsync(TurnShare share, Func<Task<IActorTurn>> open, CancellationToken ct)
     {
         var place = await share.EnterAsync(ct).ConfigureAwait(false);
         try { return new SharedTurns(place, await open().ConfigureAwait(false)); }
@@ -39,11 +39,11 @@ internal sealed class SharedTurns(IDisposable place, IAsyncDisposable handle) : 
         }
     }
 
-    public Task CommitAsync(ActorInstanceState state, ActorDeliveryBatch? batch, CancellationToken ct) => ((IActorTurn)handle).CommitAsync(state, batch, ct);
+    public Task CommitAsync(ActorInstanceState state, ActorDeliveryBatch? batch, CancellationToken ct) => turn.CommitAsync(state, batch, ct);
 
     public async ValueTask DisposeAsync()
     {
-        try { await handle.DisposeAsync().ConfigureAwait(false); }
+        try { await turn.DisposeAsync().ConfigureAwait(false); }
         finally { place.Dispose(); }
     }
 }

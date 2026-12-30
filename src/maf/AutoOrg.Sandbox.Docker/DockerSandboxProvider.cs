@@ -6,7 +6,6 @@ using System.Net.Security;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
-using System.Threading.Channels;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using Docker.DotNet;
@@ -33,27 +32,21 @@ public static class DockerSandboxProviders
 /// over <c>/var/run/docker.sock</c> (Linux/macOS), Windows named pipe (<c>npipe://./pipe/docker_engine</c>),
 /// or <c>DOCKER_HOST</c> / <c>[sandboxes].docker_host</c> — no <c>docker</c> CLI required.
 /// </summary>
-public sealed class DockerSandboxProvider : IAgentSandboxProvider
+public sealed class DockerSandboxProvider : SandboxProviderBase
 {
-    private readonly SandboxProviderContext _ctx;
     private readonly IDockerClient _docker;
     private readonly bool _ownsClient;
     private readonly bool _isRemoteHost;
     private readonly List<IDisposable> _ownedResources = [];
     private readonly string _endpointDescription;
-    private readonly ConcurrentDictionary<string, DockerSandbox> _active = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _sandboxLocks = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, SemaphoreSlim> _profileBuildLocks = new(StringComparer.Ordinal);
-    private readonly ConcurrentQueue<SandboxAuditEvent> _audit = new();
-    private const int MaxAuditEvents = 1000;
     private const string InternalNetworkName = "aorg-sbx-internal";
 
-    public string BackendName => "docker";
-    public string BackendDescription => $"docker ({_endpointDescription})";
+    public override string BackendName => "docker";
+    public override string BackendDescription => $"docker ({_endpointDescription})";
 
-    public DockerSandboxProvider(SandboxProviderContext ctx)
+    public DockerSandboxProvider(SandboxProviderContext ctx) : base(ctx)
     {
-        _ctx = ctx;
         try
         {
             var uri = ResolveEndpointUri(ctx.Binding.Options);
@@ -284,8 +277,8 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     }
 
     internal DockerSandboxProvider(SandboxProviderContext ctx, IDockerClient client, string endpointDescription = "injected", bool isRemoteHost = false)
+        : base(ctx)
     {
-        _ctx = ctx;
         _docker = client;
         _ownsClient = false;
         _isRemoteHost = isRemoteHost;
@@ -358,53 +351,16 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         return new Uri(configured);
     }
 
-    private static string ActiveKey(string agentName, string threadKey) => $"{agentName}::{threadKey}";
+    private static string VolumeNameOf(string sandboxId) => $"aorg-ws-{sandboxId["aorg-sbx-".Length..]}";
 
-    private Task<IAsyncDisposable> LockSandboxAsync(string agentName, string threadKey, CancellationToken ct)
-        => _ctx.LeaseStore is ThreadBackedSandboxLeaseStore threads
-            ? threads.LockSandboxAsync(_ctx.ResolveTurnLockAgent?.Invoke(agentName) ?? agentName, threadKey, ct)
-            : Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
-
-    internal void RecordAudit(string kind, string agentName, string threadKey, string summary, IReadOnlyDictionary<string, string>? attrs = null)
-    {
-        var ev = new SandboxAuditEvent(DateTimeOffset.UtcNow, kind, agentName, threadKey, summary, attrs);
-        _audit.Enqueue(ev);
-        while (_audit.Count > MaxAuditEvents && _audit.TryDequeue(out _)) { }
-        _ctx.OnAuditEvent?.Invoke(ev);
-    }
-
-    public async Task<SandboxAcquireResult> AcquireAsync(
-        string agentName,
-        string threadKey,
-        SandboxProfileEntry profile,
-        CancellationToken ct = default)
-    {
-        // Only skip LockSandboxAsync when the current async flow actually holds this workspace's distributed lock.
-        await using var ownership = _ctx.IsOwnershipLockHeld?.Invoke(agentName, threadKey) == true
-            ? NoopAsyncDisposable.Instance
-            : await LockSandboxAsync(agentName, threadKey, ct).ConfigureAwait(false);
-        var gate = _sandboxLocks.GetOrAdd(ActiveKey(agentName, threadKey), _ => new SemaphoreSlim(1, 1));
-        await gate.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            return await AcquireLockedAsync(agentName, threadKey, profile, ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            gate.Release();
-        }
-    }
-
-    private async Task<SandboxAcquireResult> AcquireLockedAsync(
+    private protected override async Task<SandboxAcquireResult> AcquireUnderGateAsync(
         string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct)
     {
-        var key = ActiveKey(agentName, threadKey);
-        var now = DateTimeOffset.UtcNow;
-        var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
-        var existingLease = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
-        var sandboxId = existingLease?.SandboxId ?? SandboxConventions.ComputeSandboxId(BackendName, agentName, threadKey, _ctx.OrgScope);
+        var profileHash = SandboxConventions.ComputeProfileHash(profile, Context.BaseDirectory);
+        var existingLease = await Context.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
+        var sandboxId = existingLease?.SandboxId ?? SandboxConventions.ComputeSandboxId(BackendName, agentName, threadKey, Context.OrgScope);
         var containerName = sandboxId;
-        var volumeName = $"aorg-ws-{sandboxId["aorg-sbx-".Length..]}";
+        var volumeName = VolumeNameOf(sandboxId);
         var workdir = string.IsNullOrWhiteSpace(profile.Workdir) ? "/workspace" : profile.Workdir;
 
         bool created = existingLease is null;
@@ -413,21 +369,9 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
 
         var image = await EnsureProfileImageAsync(profile, profileHash, ct).ConfigureAwait(false);
         var (containerExists, containerRunning) = await InspectContainerRunningAsync(containerName, ct).ConfigureAwait(false);
-        SandboxRuntimeHooks? hooks = null;
-        bool hooksMinted = false;
-        if (!created && containerExists && containerRunning
-            && _active.TryGetValue(key, out var existingActive)
-            && existingActive.ActiveHooks is { } reusableHooks
-            && string.Equals(existingActive.CurrentLease.ProfileHash, profileHash, StringComparison.Ordinal)
-            && string.Equals(existingActive.SandboxId, sandboxId, StringComparison.Ordinal))
-        {
-            hooks = reusableHooks;
-        }
-        else
-        {
-            hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
-            hooksMinted = hooks is not null;
-        }
+        var (hooks, hooksMinted) = ReuseOrMintHooks(profile, agentName, threadKey, profileHash, sandboxId,
+            stillRunning: !created && containerExists && containerRunning);
+        bool createdContainer = false, createdVolume = false;
         try
         {
             if (containerExists && !containerRunning)
@@ -444,7 +388,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 }
             }
 
-            var readOnlySet = LoadReadOnlyPathsFromLease(existingLease);
+            var readOnlySet = CloudSandboxHelpers.LoadReadOnlyPaths(existingLease);
             var roMountRels = CollectReadOnlyMountRels(profile, workdir, readOnlySet);
             var roVolumeNames = LoadReadOnlyVolumesFromLease(existingLease);
             bool volumeExisted = false;
@@ -458,6 +402,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     {
                         using var volCts = LinkedTimeout(ct, 15);
                         await _docker.Volumes.CreateAsync(new VolumesCreateParameters { Name = volumeName }, volCts.Token).ConfigureAwait(false);
+                        createdVolume = true;
                     }
                     catch (Exception ex) when (ex is not SandboxException)
                     {
@@ -472,7 +417,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
 
                 var binds = new List<string> { $"{volumeName}:{workdir}" };
                 // Kernel-enforced :ro mounts for readonly host seed_files on both local (bind mount) and remote (daemon-side named volume) Docker hosts.
-                var roMounts = ResolveReadOnlyBindMounts(profile, workdir);
+                var roMounts = ResolveReadOnlyBindMounts(profile, workdir, requireSources: true);
                 if (!_isRemoteHost)
                 {
                     foreach (var (hostSrc, containerDest, _) in roMounts)
@@ -494,12 +439,12 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     }
                 }
 
-                var customNetwork = _ctx.Binding.Options?.GetValueOrDefault("docker_network")?.Trim();
-                var externalProxyUrl = _ctx.Binding.Options?.GetValueOrDefault("external_proxy_url")?.Trim();
-                var proxyPublicUrl = _ctx.Binding.Options?.GetValueOrDefault("proxy_public_url")?.Trim();
-                var customProxyHost = _ctx.Binding.Options?.GetValueOrDefault("proxy_host")?.Trim();
+                var customNetwork = Context.Binding.Options?.GetValueOrDefault("docker_network")?.Trim();
+                var externalProxyUrl = Context.Binding.Options?.GetValueOrDefault("external_proxy_url")?.Trim();
+                var proxyPublicUrl = Context.Binding.Options?.GetValueOrDefault("proxy_public_url")?.Trim();
+                var customProxyHost = Context.Binding.Options?.GetValueOrDefault("proxy_host")?.Trim();
                 var hasCustomProxyEndpoint = !string.IsNullOrEmpty(customProxyHost) || !string.IsNullOrEmpty(proxyPublicUrl);
-                var egressEnforced = TryParseBoolOption(_ctx.Binding.Options, "egress_enforced") == true;
+                var egressEnforced = TryParseBoolOption(Context.Binding.Options, "egress_enforced") == true;
 
                 string? networkMode = null;
                 string? internalNetworkGateway = null;
@@ -584,7 +529,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     foreach (var (ek, ev) in hooks.ContainerEnv)
                         envMap[ek] = ev;
 
-                if (CloudSandboxHelpers.ResolveEffectiveExternalProxyUrl(_ctx.Binding, profile, hooks) is { Length: > 0 } effectiveProxyUrl)
+                if (CloudSandboxHelpers.ResolveEffectiveExternalProxyUrl(Context.Binding, profile, hooks) is { Length: > 0 } effectiveProxyUrl)
                 {
                     envMap["HTTP_PROXY"] = effectiveProxyUrl;
                     envMap["HTTPS_PROXY"] = effectiveProxyUrl;
@@ -622,6 +567,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 };
 
                 await CreateContainerWithAutoPullAsync(createParams, ct).ConfigureAwait(false);
+                createdContainer = true;
                 try
                 {
                     using var startCts = LinkedTimeout(ct, 60);
@@ -634,44 +580,25 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             }
 
             // A -> B -> A reconciliation: check workspace archive generation EVEN when reusing an existing container/volume!
-            if (existingLease is { WorkspaceArchiveFileId: not null and not "" } && _ctx.FileStore is not null)
+            if (existingLease is { WorkspaceArchiveFileId: { Length: > 0 } archiveId } && Context.FileStore is not null
+                && !string.Equals(await ReadContainerArchiveGenAsync(containerName, workdir, ct).ConfigureAwait(false), archiveId, StringComparison.Ordinal)
+                && await LoadArchiveAsync(existingLease, ct).ConfigureAwait(false) is { } tarGz)
             {
-                var localGen = await ReadContainerArchiveGenAsync(containerName, workdir, ct).ConfigureAwait(false);
-                if (!string.Equals(localGen, existingLease.WorkspaceArchiveFileId, StringComparison.Ordinal))
-                {
-                    var scope = existingLease.WorkspaceArchiveScope ?? SandboxConventions.ArchiveScope(agentName, _ctx.OrgScope);
-                    var archived = await _ctx.FileStore.ReadBytesAsync(scope, existingLease.WorkspaceArchiveFileId, ct: ct).ConfigureAwait(false);
-                    if (archived is { Bytes.Length: > 0 })
-                    {
-                        await ClearContainerWorkspaceForHydrationAsync(containerName, workdir, roMountRels, ct).ConfigureAwait(false);
-                        await ImportTarGzIntoContainerAsync(containerName, workdir, archived.Value.Bytes, ct).ConfigureAwait(false);
-                        await WriteContainerArchiveGenAsync(containerName, workdir, existingLease.WorkspaceArchiveFileId, ct).ConfigureAwait(false);
-                        hydrated = true;
-                        if (!string.Equals(existingLease.HostNode, _ctx.HostNodeId, StringComparison.Ordinal))
-                            migrationCount++;
-                        RecordAudit("hydrate", agentName, threadKey,
-                            $"Hydrated Docker sandbox '{containerName}' from archive '{existingLease.WorkspaceArchiveFileId}' (migrations={migrationCount}).",
-                            new Dictionary<string, string> { ["archiveFileId"] = existingLease.WorkspaceArchiveFileId, ["fromNode"] = existingLease.HostNode });
-                    }
-                }
+                await ClearContainerWorkspaceForHydrationAsync(containerName, workdir, roMountRels, ct).ConfigureAwait(false);
+                await ImportTarGzIntoContainerAsync(containerName, workdir, tarGz, ct).ConfigureAwait(false);
+                await WriteContainerArchiveGenAsync(containerName, workdir, archiveId, ct).ConfigureAwait(false);
+                hydrated = true;
+                migrationCount = CountMigrations(existingLease);
+                RecordAudit("hydrate", agentName, threadKey,
+                    $"Hydrated Docker sandbox '{containerName}' from archive '{archiveId}' (migrations={migrationCount}).",
+                    new Dictionary<string, string> { ["archiveFileId"] = archiveId, ["fromNode"] = existingLease.HostNode });
             }
 
             if (!containerExists && (created || !volumeExisted) && !hydrated && profile.SeedFiles is { Count: > 0 })
                 await SeedFilesIntoContainerAsync(containerName, workdir, profile, readOnlySet, ct).ConfigureAwait(false);
 
-            if (!string.IsNullOrWhiteSpace(hooks?.ProxyCaCertificatePem))
-            {
-                var caRes = await ExecTextAsync(
-                    containerName,
-                    ["sh", "-c", CloudSandboxHelpers.BuildProvisionProxyCaCmd(hooks.ProxyCaCertificatePem)],
-                    workingDir: workdir,
-                    env: null,
-                    timeoutSec: 30,
-                    ct: ct).ConfigureAwait(false);
-                if (caRes.ExitCode != 0)
-                    throw new SandboxException(SandboxErrorCode.ProviderError,
-                        $"Failed to provision proxy CA bundle in Docker sandbox '{containerName}': {caRes.Stderr}");
-            }
+            await ProvisionProxyCaAsync(hooks, $"Docker sandbox '{containerName}'",
+                req => ExecTextAsync(containerName, ["sh", "-c", req.Command], workingDir: workdir, timeoutSec: req.TimeoutSeconds, ct: ct)).ConfigureAwait(false);
 
             var meta = new Dictionary<string, string>
             {
@@ -679,50 +606,29 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 ["volume"] = volumeName,
                 ["image"] = image
             };
-            if (readOnlySet.Count > 0)
-                meta["readonlyPaths"] = JsonSerializer.Serialize(readOnlySet.OrderBy(x => x, StringComparer.Ordinal));
+            CloudSandboxHelpers.StoreReadOnlyPaths(meta, readOnlySet);
             if (roVolumeNames.Count > 0)
                 meta["roVolumes"] = JsonSerializer.Serialize(roVolumeNames.OrderBy(x => x, StringComparer.Ordinal));
 
-            var lease = new SandboxLeaseRef(
-                SchemaVersion: 1,
-                AgentName: agentName,
-                ThreadKey: threadKey,
-                ProfileName: profile.Name,
-                ProfileHash: profileHash,
-                Backend: BackendName,
-                SandboxId: sandboxId,
-                HostNode: _ctx.HostNodeId,
-                State: "running",
-                SnapshotId: existingLease?.SnapshotId,
-                WorkspaceArchiveFileId: existingLease?.WorkspaceArchiveFileId,
-                WorkspaceArchiveScope: existingLease?.WorkspaceArchiveScope,
-                MigrationCount: migrationCount,
-                CreatedAtUtc: existingLease?.CreatedAtUtc ?? now,
-                LastActiveUtc: now,
-                Metadata: meta);
-
-            await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
-            var sbx = new DockerSandbox(this, _ctx, profile, containerName, volumeName, workdir, readOnlySet, roMountRels, lease, hooks);
-            _active.AddOrUpdate(key, sbx, (_, prev) =>
-            {
-                if (!ReferenceEquals(prev.ActiveHooks, hooks))
-                    prev.RevokeHooks();
-                return sbx;
-            });
+            var lease = BuildLease(agentName, threadKey, profile, profileHash, sandboxId, existingLease, migrationCount, meta);
+            await Context.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
+            var sbx = new DockerSandbox(this, profile, containerName, readOnlySet, roMountRels, lease, hooks);
+            Activate(sbx);
             RecordAudit("lifecycle", agentName, threadKey,
                 created ? $"Created Docker sandbox '{containerName}' (image={image})."
-                        : hydrated ? $"Migrated & hydrated Docker sandbox '{containerName}' on node '{_ctx.HostNodeId}'."
+                        : hydrated ? $"Migrated & hydrated Docker sandbox '{containerName}' on node '{Context.HostNodeId}'."
                                    : $"Reattached Docker sandbox '{containerName}'.",
                 new Dictionary<string, string> { ["container"] = containerName, ["image"] = image, ["hydrated"] = hydrated.ToString() });
             return new SandboxAcquireResult(sbx, lease, created, hydrated);
         }
         catch
         {
-            if (hooksMinted)
-            {
-                try { hooks?.Revoke(); } catch { }
-            }
+            if (hooksMinted) RevokeQuietly(hooks);
+            // Seeding only runs for a new container or volume, so a leftover one would make the next acquire skip it.
+            if (createdContainer)
+                try { await RemoveContainerIgnoreNotFoundAsync(containerName, CancellationToken.None).ConfigureAwait(false); } catch { }
+            if (createdVolume)
+                try { await RemoveVolumeIgnoreNotFoundAsync(volumeName, CancellationToken.None).ConfigureAwait(false); } catch { }
             throw;
         }
     }
@@ -1158,15 +1064,20 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         return (trimmed, "");
     }
 
-    private List<(string HostSrc, string ContainerDest, string RelPath)> ResolveReadOnlyBindMounts(SandboxProfileEntry profile, string workdir)
+    private List<(string HostSrc, string ContainerDest, string RelPath)> ResolveReadOnlyBindMounts(
+        SandboxProfileEntry profile, string workdir, bool requireSources = false)
     {
         var mounts = new List<(string, string, string)>();
         if (profile.SeedFiles is null) return mounts;
         foreach (var sf in profile.SeedFiles)
         {
             if (!sf.ReadOnly || string.IsNullOrWhiteSpace(sf.SourcePath)) continue;
-            var srcFull = SandboxConventions.ResolvePath(sf.SourcePath, _ctx.BaseDirectory);
-            if (!Directory.Exists(srcFull) && !File.Exists(srcFull)) continue;
+            var srcFull = SandboxConventions.ResolvePath(sf.SourcePath, Context.BaseDirectory);
+            if (!Directory.Exists(srcFull) && !File.Exists(srcFull))
+            {
+                if (requireSources) throw CloudSandboxHelpers.SeedSourceNotFound(sf);
+                continue;
+            }
             var (destAbs, destRel) = SandboxConventions.ResolveJailedPosixPath(workdir, sf.DestinationPath);
             if (destRel == ".") continue;
             mounts.Add((srcFull, destAbs, destRel));
@@ -1212,20 +1123,6 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         await ExecTextAsync(containerName, cmd, timeoutSec: 30, ct: ct).ConfigureAwait(false);
     }
 
-    private static HashSet<string> LoadReadOnlyPathsFromLease(SandboxLeaseRef? lease)
-    {
-        var set = new HashSet<string>(StringComparer.Ordinal);
-        if (lease?.Metadata is null || !lease.Metadata.TryGetValue("readonlyPaths", out var raw) || string.IsNullOrWhiteSpace(raw))
-            return set;
-        try
-        {
-            var items = JsonSerializer.Deserialize<List<string>>(raw);
-            if (items is not null) foreach (var s in items) set.Add(s);
-        }
-        catch { }
-        return set;
-    }
-
     private static HashSet<string> LoadReadOnlyVolumesFromLease(SandboxLeaseRef? lease)
     {
         var set = new HashSet<string>(StringComparer.Ordinal);
@@ -1265,7 +1162,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     setupCommands.Add(postCreateCmd);
                 if (!string.IsNullOrWhiteSpace(profile.SetupScript))
                 {
-                    var scriptPath = SandboxConventions.ResolvePath(profile.SetupScript, _ctx.BaseDirectory);
+                    var scriptPath = SandboxConventions.ResolvePath(profile.SetupScript, Context.BaseDirectory);
                     var scriptBody = File.Exists(scriptPath)
                         ? await File.ReadAllTextAsync(scriptPath, ct).ConfigureAwait(false)
                         : profile.SetupScript;
@@ -1325,7 +1222,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         string? postCreate = null;
         if (!string.IsNullOrWhiteSpace(profile.DevcontainerPath))
         {
-            var dcPath = SandboxConventions.ResolvePath(profile.DevcontainerPath, _ctx.BaseDirectory);
+            var dcPath = SandboxConventions.ResolvePath(profile.DevcontainerPath, Context.BaseDirectory);
             if (File.Exists(dcPath))
             {
                 using var doc = JsonDocument.Parse(File.ReadAllText(dcPath));
@@ -1355,51 +1252,14 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         try
         {
             bool anyCopied = false;
-            foreach (var sf in profile.SeedFiles!)
+            var stagingFull = Path.GetFullPath(staging);
+            // Host readonly seeds are kernel-enforced via `:ro` mounts (bind mount locally, daemon-side named volume on remote hosts).
+            var stagedSeeds = profile.SeedFiles!.Where(sf => !sf.ReadOnly || string.IsNullOrWhiteSpace(sf.SourcePath));
+            await SandboxWorkspaceFiles.CopySeedFilesAsync(Context, stagedSeeds, workdir, stagingFull, (file, seed) =>
             {
-                // Host readonly seeds are kernel-enforced via `:ro` mounts (bind mount locally, daemon-side named volume on remote hosts).
-                if (sf.ReadOnly && !string.IsNullOrWhiteSpace(sf.SourcePath)) continue;
-                var dest = SandboxConventions.ResolveJailedPath(staging, sf.DestinationPath, workdir);
-                if (!string.IsNullOrWhiteSpace(sf.SourcePath))
-                {
-                    var srcFull = SandboxConventions.ResolvePath(sf.SourcePath, _ctx.BaseDirectory);
-                    if (Directory.Exists(srcFull))
-                    {
-                        Directory.CreateDirectory(dest);
-                        foreach (var file in Directory.EnumerateFiles(srcFull, "*", SearchOption.AllDirectories))
-                        {
-                            var relSub = Path.GetRelativePath(srcFull, file);
-                            var outFile = SandboxConventions.ResolveJailedPath(staging,
-                                Path.Combine(Path.GetRelativePath(staging, dest), relSub), workdir);
-                            var parent = Path.GetDirectoryName(outFile);
-                            if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-                            File.Copy(file, outFile, overwrite: true);
-                            anyCopied = true;
-                        }
-                    }
-                    else if (File.Exists(srcFull))
-                    {
-                        var outFile = Directory.Exists(dest) ? Path.Combine(dest, Path.GetFileName(srcFull)) : dest;
-                        var parent = Path.GetDirectoryName(outFile);
-                        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-                        File.Copy(srcFull, outFile, overwrite: true);
-                        anyCopied = true;
-                    }
-                }
-                else if (!string.IsNullOrWhiteSpace(sf.FileStoreScope) && !string.IsNullOrWhiteSpace(sf.FileId) && _ctx.FileStore is not null)
-                {
-                    var loaded = await _ctx.FileStore.ReadBytesAsync(sf.FileStoreScope, sf.FileId, ct: ct).ConfigureAwait(false);
-                    if (loaded is { } item)
-                    {
-                        var outFile = Directory.Exists(dest) ? Path.Combine(dest, item.Descriptor.Filename ?? item.Descriptor.Id) : dest;
-                        var parent = Path.GetDirectoryName(outFile);
-                        if (!string.IsNullOrEmpty(parent)) Directory.CreateDirectory(parent);
-                        await File.WriteAllBytesAsync(outFile, item.Bytes, ct).ConfigureAwait(false);
-                        anyCopied = true;
-                        if (sf.ReadOnly) readOnlySet.Add(Path.GetRelativePath(staging, outFile).Replace('\\', '/'));
-                    }
-                }
-            }
+                anyCopied = true;
+                if (seed.ReadOnly) readOnlySet.Add(SandboxWorkspaceFiles.RelativePosixPath(stagingFull, file));
+            }, ct).ConfigureAwait(false);
 
             if (anyCopied)
             {
@@ -1409,7 +1269,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         }
         finally
         {
-            if (Directory.Exists(staging)) LocalDirSandboxProvider.DeleteDirectoryForce(staging);
+            SandboxWorkspaceFiles.DeleteDirectoryForce(staging);
         }
     }
 
@@ -1554,41 +1414,17 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
     private SandboxException WrapDockerError(string action, Exception ex)
         => new(SandboxErrorCode.ProviderError, $"Failed to {action} via Docker Engine API ({_endpointDescription}): {ex.Message}", ex);
 
-    public async Task<SandboxLeaseRef?> SnapshotAsync(string agentName, string threadKey, CancellationToken ct = default)
+    internal override async Task DestroyBackendAsync(SandboxLeaseRef lease, bool purgeWorkspace, CancellationToken ct)
     {
-        if (_active.TryGetValue(ActiveKey(agentName, threadKey), out var sbx))
-            return await sbx.SnapshotAsync(ct).ConfigureAwait(false);
-        return await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
+        await RemoveContainerIgnoreNotFoundAsync(lease.SandboxId, ct).ConfigureAwait(false);
+        if (!purgeWorkspace) return;
+        await RemoveVolumeIgnoreNotFoundAsync(
+            lease.Metadata?.GetValueOrDefault("volume") ?? VolumeNameOf(lease.SandboxId), ct).ConfigureAwait(false);
+        foreach (var roVol in LoadReadOnlyVolumesFromLease(lease))
+            await RemoveVolumeIgnoreNotFoundAsync(roVol, ct).ConfigureAwait(false);
     }
 
-    public async Task<bool> DestroyAsync(string agentName, string threadKey, bool purgeWorkspace = false, CancellationToken ct = default)
-    {
-        var key = ActiveKey(agentName, threadKey);
-        if (_active.TryRemove(key, out var sbx))
-        {
-            await sbx.DestroyAsync(purgeWorkspace, ct).ConfigureAwait(false);
-            return true;
-        }
-        var existing = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
-        if (existing is null) return false;
-        await RemoveContainerIgnoreNotFoundAsync(existing.SandboxId, ct).ConfigureAwait(false);
-        if (purgeWorkspace)
-        {
-            var vol = existing.Metadata?.GetValueOrDefault("volume") ?? $"aorg-ws-{existing.SandboxId["aorg-sbx-".Length..]}";
-            await RemoveVolumeIgnoreNotFoundAsync(vol, ct).ConfigureAwait(false);
-            foreach (var roVol in LoadReadOnlyVolumesFromLease(existing))
-                await RemoveVolumeIgnoreNotFoundAsync(roVol, ct).ConfigureAwait(false);
-            await _ctx.LeaseStore.DeleteAsync(agentName, threadKey, ct).ConfigureAwait(false);
-        }
-        else
-        {
-            await _ctx.LeaseStore.SaveAsync(existing with { State = "terminated", LastActiveUtc = DateTimeOffset.UtcNow }, ct).ConfigureAwait(false);
-        }
-        RecordAudit("lifecycle", agentName, threadKey, $"Destroyed Docker sandbox '{existing.SandboxId}' (purge={purgeWorkspace}).");
-        return true;
-    }
-
-    public async Task<int> ReapIdleAsync(TimeSpan idleTtl, bool snapshotOnIdle, CancellationToken ct = default)
+    public override async Task<int> ReapIdleAsync(TimeSpan idleTtl, bool snapshotOnIdle, CancellationToken ct = default)
     {
         int reaped = 0;
         var cutoff = DateTimeOffset.UtcNow - idleTtl;
@@ -1602,67 +1438,57 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 continue;
 
             var containerName = container.Names?.FirstOrDefault()?.TrimStart('/');
-            var sandboxId = SandboxConventions.ComputeSandboxId(BackendName, agentName, threadKey, _ctx.OrgScope);
+            var sandboxId = SandboxConventions.ComputeSandboxId(BackendName, agentName, threadKey, Context.OrgScope);
             if (!string.Equals(containerName, sandboxId, StringComparison.Ordinal))
                 continue;
 
-            var key = ActiveKey(agentName, threadKey);
-            if (_ctx.IsTurnActive?.Invoke(agentName, threadKey) == true) continue;
-            await using var ownership = await LockSandboxAsync(agentName, threadKey, ct).ConfigureAwait(false);
-            var gate = _sandboxLocks.GetOrAdd(key, _ => new SemaphoreSlim(1, 1));
-            if (!await gate.WaitAsync(0, ct).ConfigureAwait(false)) continue;
-            try
+            if (IsTurnActive(agentName, threadKey)) continue;
+            await using var ownership = await LockOwnershipAsync(agentName, threadKey, ct).ConfigureAwait(false);
+            using var gate = TryEnterGate(agentName, threadKey);
+            if (gate is null || IsTurnActive(agentName, threadKey)) continue;
+            if (await ReapContainerAsync(container, sandboxId, agentName, threadKey, cutoff, snapshotOnIdle, ct).ConfigureAwait(false))
             {
-                if (_ctx.IsTurnActive?.Invoke(agentName, threadKey) == true) continue;
-                if (await ReapContainerAsync(container, sandboxId, agentName, threadKey, cutoff, snapshotOnIdle, ct).ConfigureAwait(false))
-                {
-                    if (_active.TryRemove(key, out var sandbox)) sandbox.RevokeHooks();
-                    reaped++;
-                }
-            }
-            finally
-            {
-                gate.Release();
+                Deactivate(agentName, threadKey)?.RevokeHooks();
+                reaped++;
             }
         }
-        return reaped;
+        return reaped + await ReleaseOrphanedHandlesAsync(ct).ConfigureAwait(false);
     }
 
     private async Task<bool> ReapContainerAsync(
         ContainerListResponse container, string sandboxId, string agentName, string threadKey,
         DateTimeOffset cutoff, bool snapshotOnIdle, CancellationToken ct)
     {
-        var lease = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
+        var lease = await Context.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
         if (lease is not null && (lease.SandboxId != sandboxId || lease.Backend != BackendName))
             return false;
 
-        var volumeName = $"aorg-ws-{sandboxId["aorg-sbx-".Length..]}";
-        if (lease is not null && !string.IsNullOrWhiteSpace(lease.HostNode) && lease.HostNode != _ctx.HostNodeId)
+        var volumeName = VolumeNameOf(sandboxId);
+        if (lease is not null && !string.IsNullOrWhiteSpace(lease.HostNode) && lease.HostNode != Context.HostNodeId)
         {
             await RemoveContainerIgnoreNotFoundAsync(container.ID, ct).ConfigureAwait(false);
             if (!string.IsNullOrWhiteSpace(lease.WorkspaceArchiveFileId))
                 await RemoveVolumeIgnoreNotFoundAsync(volumeName, ct).ConfigureAwait(false);
             RecordAudit("lifecycle", agentName, threadKey,
-                $"Removed migrated Docker sandbox '{container.ID}' from node '{_ctx.HostNodeId}'.");
+                $"Removed migrated Docker sandbox '{container.ID}' from node '{Context.HostNodeId}'.");
             return true;
         }
 
         var lastActive = lease is null
             ? new DateTimeOffset(DateTime.SpecifyKind(container.Created, DateTimeKind.Utc))
             : lease.LastActiveUtc;
-        if (lastActive is null || lastActive >= cutoff || (lease is not null && lease.HostNode != _ctx.HostNodeId)
+        if (lastActive is null || lastActive >= cutoff || (lease is not null && lease.HostNode != Context.HostNodeId)
             || !(await InspectContainerRunningAsync(container.ID, ct).ConfigureAwait(false)).Running)
             return false;
 
         if (snapshotOnIdle && lease is not null)
         {
-            if (_ctx.Binding.ProfileMap.TryGetValue(lease.ProfileName, out var profile))
+            if (Context.Binding.ProfileMap.TryGetValue(lease.ProfileName, out var profile))
             {
                 var workdir = string.IsNullOrWhiteSpace(profile.Workdir) ? "/workspace" : profile.Workdir;
-                var readOnlySet = LoadReadOnlyPathsFromLease(lease);
-                var sandbox = new DockerSandbox(
-                    this, _ctx, profile, container.ID, volumeName, workdir,
-                    readOnlySet, CollectReadOnlyMountRels(profile, workdir, readOnlySet), lease, null);
+                HashSet<string> readOnlySet = [];
+                var roMountRels = CollectReadOnlyMountRels(profile, workdir, readOnlySet);
+                var sandbox = new DockerSandbox(this, profile, container.ID, readOnlySet, roMountRels, lease, null);
                 await sandbox.SnapshotAsync(ct).ConfigureAwait(false);
             }
             else
@@ -1706,247 +1532,86 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
         }
     }
 
-    public Task<IReadOnlyList<SandboxLeaseRef>> ListLeasesAsync(string? agentName = null, CancellationToken ct = default)
-        => _ctx.LeaseStore.ListAsync(agentName, ct);
-
-    public async Task<IReadOnlyList<SandboxFileEntry>?> ListWorkspaceFilesAsync(string agentName, string threadKey, string relativePath = ".", CancellationToken ct = default)
+    public override async ValueTask DisposeAsync()
     {
-        if (_active.TryGetValue(ActiveKey(agentName, threadKey), out var sbx))
-            return await sbx.ListFilesAsync(relativePath, ct).ConfigureAwait(false);
-
-        var lease = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
-        if (lease?.WorkspaceArchiveFileId is not null && _ctx.FileStore is not null)
-        {
-            var tempDir = Path.Combine(Path.GetTempPath(), $"aorg-dsbx-list-{Guid.NewGuid():N}");
-            try
-            {
-                var data = await _ctx.FileStore.ReadBytesAsync(lease.WorkspaceArchiveScope ?? $"__sandbox__:{agentName}", lease.WorkspaceArchiveFileId, ct: ct).ConfigureAwait(false);
-                if (data is null) return null;
-                await SandboxConventions.ExtractTarGzToDirectoryAsync(data.Value.Bytes, tempDir, ct).ConfigureAwait(false);
-                return LocalDirSandboxProvider.ListDirectoryEntries(tempDir, relativePath, "/workspace", new HashSet<string>(StringComparer.Ordinal));
-            }
-            finally { if (Directory.Exists(tempDir)) LocalDirSandboxProvider.DeleteDirectoryForce(tempDir); }
-        }
-        return null;
-    }
-
-    public async Task<(byte[] Bytes, string FileName)?> ReadWorkspaceFileAsync(string agentName, string threadKey, string relativePath, long maxBytes = 256 * 1024, CancellationToken ct = default)
-    {
-        if (_active.TryGetValue(ActiveKey(agentName, threadKey), out var sbx))
-        {
-            var bytes = await sbx.ReadFileBytesAsync(relativePath, maxBytes, ct).ConfigureAwait(false);
-            return (bytes, Path.GetFileName(relativePath));
-        }
-
-        var lease = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
-        if (lease?.WorkspaceArchiveFileId is not null && _ctx.FileStore is not null)
-        {
-            var tempDir = Path.Combine(Path.GetTempPath(), $"aorg-dsbx-read-{Guid.NewGuid():N}");
-            try
-            {
-                var data = await _ctx.FileStore.ReadBytesAsync(lease.WorkspaceArchiveScope ?? $"__sandbox__:{agentName}", lease.WorkspaceArchiveFileId, ct: ct).ConfigureAwait(false);
-                if (data is null) return null;
-                await SandboxConventions.ExtractTarGzToDirectoryAsync(data.Value.Bytes, tempDir, ct).ConfigureAwait(false);
-                var target = SandboxConventions.ResolveJailedPath(tempDir, relativePath);
-                if (!File.Exists(target)) return null;
-                var info = new FileInfo(target);
-                if (info.Length > maxBytes)
-                    throw new SandboxException(SandboxErrorCode.ProviderError, $"File '{relativePath}' exceeds preview limit of {maxBytes} bytes.");
-                return (await File.ReadAllBytesAsync(target, ct).ConfigureAwait(false), info.Name);
-            }
-            finally { if (Directory.Exists(tempDir)) LocalDirSandboxProvider.DeleteDirectoryForce(tempDir); }
-        }
-        return null;
-    }
-
-    public IReadOnlyList<SandboxAuditEvent> GetAuditEvents(string? agentName = null, string? threadKey = null, int limit = 200)
-        => _audit
-            .Where(e => (string.IsNullOrWhiteSpace(agentName) || string.Equals(e.AgentName, agentName, StringComparison.Ordinal))
-                     && (string.IsNullOrWhiteSpace(threadKey) || string.Equals(e.ThreadKey, threadKey, StringComparison.Ordinal)))
-            .TakeLast(Math.Clamp(limit, 1, MaxAuditEvents))
-            .ToList();
-
-    public bool RevokeActiveIdentity(string agentName, string threadKey)
-    {
-        if (!_active.TryGetValue(ActiveKey(agentName, threadKey), out var sbx)) return false;
-        sbx.RevokeHooks();
-        RecordAudit("identity_revoke", agentName, threadKey, "Revoked active proxy & cloud identity lease tokens.");
-        return true;
-    }
-
-    public ValueTask DisposeAsync()
-    {
-        foreach (var sbx in _active.Values) sbx.RevokeHooks();
-        _active.Clear();
+        await base.DisposeAsync().ConfigureAwait(false);
         if (_ownsClient) _docker.Dispose();
         foreach (var res in _ownedResources)
         {
             try { res.Dispose(); } catch { }
         }
         _ownedResources.Clear();
-        return ValueTask.CompletedTask;
     }
 
-    private static string ResolveContainerPath(string workdir, string relativePath)
-        => SandboxConventions.ResolveJailedPosixPath(workdir, relativePath).AbsolutePath;
-
-    private sealed class DockerSandbox : IInteractiveExecSandbox
+    private sealed class DockerSandbox(
+        DockerSandboxProvider owner,
+        SandboxProfileEntry profile,
+        string containerName,
+        HashSet<string> readOnlySet,
+        HashSet<string> roMountRels,
+        SandboxLeaseRef lease,
+        SandboxRuntimeHooks? hooks) : ShellSandbox(owner, profile, readOnlySet, lease, hooks), IInteractiveExecSandbox
     {
-        private readonly DockerSandboxProvider _provider;
-        private readonly SandboxProviderContext _ctx;
-        private readonly SandboxProfileEntry _profile;
-        private readonly string _containerName;
-        private readonly string _volumeName;
-        private readonly string _workdir;
-        private readonly HashSet<string> _readOnlySet;
-        private readonly HashSet<string> _roMountRels;
-        private SandboxLeaseRef _lease;
-        private SandboxRuntimeHooks? _hooks;
+        private readonly DockerSandboxProvider _provider = owner;
 
-        public DockerSandbox(
-            DockerSandboxProvider provider,
-            SandboxProviderContext ctx,
-            SandboxProfileEntry profile,
-            string containerName,
-            string volumeName,
-            string workdir,
-            HashSet<string> readOnlySet,
-            HashSet<string> roMountRels,
-            SandboxLeaseRef lease,
-            SandboxRuntimeHooks? hooks)
+        protected override Task<SandboxExecResult> RunFileCommandAsync(string command, CancellationToken ct)
+            => _provider.ExecTextAsync(containerName, ["sh", "-c", command], timeoutSec: 30, ct: ct);
+
+        // Docker streams the content over stdin, so a write is not limited by the maximum argument length.
+        protected override Task<SandboxExecResult> RunWriteCommandAsync(string target, ReadOnlyMemory<byte> bytes, CancellationToken ct)
+            => _provider.ExecTextAsync(containerName, ["sh", "-c", CloudSandboxHelpers.BuildJailedWriteCmd(Workdir, target, "cat")],
+                timeoutSec: 30, stdinBytes: bytes.ToArray(), ct: ct);
+
+        protected override Task OnWorkspaceChangedAsync(CancellationToken ct) => TouchLeaseAsync(ct);
+
+        /// <summary>
+        /// Per-exec variables. The container already carries the profile environment; callers cannot override hook
+        /// variables or pass a credential secret through.
+        /// </summary>
+        private List<string> BuildExecEnv(IReadOnlyDictionary<string, string>? extraEnv)
         {
-            _provider = provider;
-            _ctx = ctx;
-            _profile = profile;
-            _containerName = containerName;
-            _volumeName = volumeName;
-            _workdir = workdir;
-            _readOnlySet = readOnlySet;
-            _roMountRels = roMountRels;
-            _lease = lease;
-            _hooks = hooks;
+            var activeHooks = ActiveHooks;
+            var env = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var (k, v) in activeHooks?.ContainerEnv ?? new Dictionary<string, string>())
+                env[k] = v;
+            if (CloudSandboxHelpers.ResolveEffectiveExternalProxyUrl(Context.Binding, Profile, activeHooks) is { Length: > 0 } effectiveProxy)
+                foreach (var name in new[] { "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy" })
+                    env[name] = effectiveProxy;
+            var hookKeys = new HashSet<string>(env.Keys, StringComparer.OrdinalIgnoreCase);
+            foreach (var (k, v) in extraEnv ?? new Dictionary<string, string>())
+                if (!hookKeys.Contains(k))
+                    env[k] = v;
+            foreach (var cred in Profile.Credentials ?? [])
+                if (!string.IsNullOrWhiteSpace(cred.SecretEnv))
+                    env.Remove(cred.SecretEnv);
+            return env.Select(kv => $"{kv.Key}={kv.Value}").ToList();
         }
 
-        public string AgentName => _lease.AgentName;
-        public string ThreadKey => _lease.ThreadKey;
-        public string ProfileName => _lease.ProfileName;
-        public string Backend => _lease.Backend;
-        public string SandboxId => _lease.SandboxId;
-        public string Workdir => _workdir;
-        public SandboxLeaseRef CurrentLease => _lease;
-
-        internal SandboxRuntimeHooks? ActiveHooks => Volatile.Read(ref _hooks);
-
-        internal void RevokeHooks()
+        public override async Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
         {
-            var h = Interlocked.Exchange(ref _hooks, null);
-            try { h?.Revoke(); } catch { }
-        }
-
-        private void CheckNotReadOnly(string relativePath, bool checkDescendants = false)
-        {
-            var (_, rel) = SandboxConventions.ResolveJailedPosixPath(_workdir, relativePath);
-            if (_readOnlySet.Contains(rel))
-                throw new SandboxException(SandboxErrorCode.ReadOnlyViolation, $"Path '{relativePath}' is read-only.");
-            if (checkDescendants)
-            {
-                var prefix = rel == "." ? "" : rel + "/";
-                if (_readOnlySet.Any(ro => prefix.Length == 0 || ro.StartsWith(prefix, StringComparison.Ordinal)))
-                    throw new SandboxException(SandboxErrorCode.ReadOnlyViolation, $"Directory '{relativePath}' contains read-only files.");
-            }
-        }
-
-        private async Task TouchAsync(CancellationToken ct)
-        {
-            _lease = _lease with { LastActiveUtc = DateTimeOffset.UtcNow, State = "running" };
-            await _ctx.LeaseStore.SaveAsync(_lease, ct).ConfigureAwait(false);
-        }
-
-        public async Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
-        {
-            var execDir = string.IsNullOrWhiteSpace(request.WorkingDirectory)
-                ? _workdir
-                : ResolveContainerPath(_workdir, request.WorkingDirectory);
-
-            var envMap = new Dictionary<string, string>(StringComparer.Ordinal);
-            var hookKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (_hooks is not null)
-            {
-                foreach (var (k, v) in _hooks.ContainerEnv)
-                {
-                    hookKeys.Add(k);
-                    envMap[k] = v;
-                }
-            }
-            var effectiveProxy = CloudSandboxHelpers.ResolveEffectiveExternalProxyUrl(_ctx.Binding, _profile, _hooks);
-            if (!string.IsNullOrEmpty(effectiveProxy))
-            {
-                foreach (var pk in new[] { "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy" })
-                {
-                    hookKeys.Add(pk);
-                    envMap[pk] = effectiveProxy;
-                }
-            }
-            if (request.ExtraEnv is { Count: > 0 })
-                foreach (var (k, v) in request.ExtraEnv)
-                    if (!hookKeys.Contains(k))
-                        envMap[k] = v;
-            var envList = envMap.Select(kv => $"{kv.Key}={kv.Value}").ToList();
-            var shellCmd = _profile.PersistUserToolchains
+            var shellCmd = Profile.PersistUserToolchains
                 ? $"export PATH=\"${{AORG_TOOLS_PATH_PREFIX}}:$PATH\"; {request.Command}"
                 : request.Command;
 
             var res = await _provider.ExecTextAsync(
-                _containerName,
+                containerName,
                 ["sh", "-c", shellCmd],
-                workingDir: execDir,
-                env: envList,
+                workingDir: ResolveExecDirectory(request.WorkingDirectory),
+                env: BuildExecEnv(request.ExtraEnv),
                 timeoutSec: request.TimeoutSeconds,
                 ct: ct).ConfigureAwait(false);
             _provider.RecordAudit("exec", AgentName, ThreadKey,
                 $"docker exec exit={res.ExitCode} ({res.DurationMs}ms): {(request.Command.Length <= 120 ? request.Command : request.Command[..120] + "...")}",
                 new Dictionary<string, string> { ["exitCode"] = res.ExitCode.ToString(), ["durationMs"] = res.DurationMs.ToString() });
-            await TouchAsync(ct).ConfigureAwait(false);
+            await TouchLeaseAsync(ct).ConfigureAwait(false);
             return res;
         }
 
         public async Task<ISandboxProcess> StartProcessAsync(SandboxProcessRequest request, CancellationToken ct = default)
         {
-            var execDir = string.IsNullOrWhiteSpace(request.WorkingDirectory)
-                ? _workdir
-                : ResolveContainerPath(_workdir, request.WorkingDirectory);
-
-            var envMap = new Dictionary<string, string>(StringComparer.Ordinal);
-            var hookKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            if (_hooks is not null)
-            {
-                foreach (var (k, v) in _hooks.ContainerEnv)
-                {
-                    hookKeys.Add(k);
-                    envMap[k] = v;
-                }
-            }
-            var effectiveProxy = CloudSandboxHelpers.ResolveEffectiveExternalProxyUrl(_ctx.Binding, _profile, _hooks);
-            if (!string.IsNullOrEmpty(effectiveProxy))
-            {
-                foreach (var pk in new[] { "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy" })
-                {
-                    hookKeys.Add(pk);
-                    envMap[pk] = effectiveProxy;
-                }
-            }
-            if (request.ExtraEnv is { Count: > 0 })
-                foreach (var (k, v) in request.ExtraEnv)
-                    if (!hookKeys.Contains(k))
-                        envMap[k] = v;
-            if (_profile.Credentials is { Count: > 0 })
-                foreach (var cred in _profile.Credentials)
-                    if (!string.IsNullOrWhiteSpace(cred.SecretEnv))
-                        envMap.Remove(cred.SecretEnv);
-            var envList = envMap.Select(kv => $"{kv.Key}={kv.Value}").ToList();
-
+            var envList = BuildExecEnv(request.ExtraEnv);
             var cmd = new List<string>();
-            if (_profile.PersistUserToolchains)
+            if (Profile.PersistUserToolchains)
             {
                 cmd.Add("sh");
                 cmd.Add("-c");
@@ -1961,13 +1626,13 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
             MultiplexedStream stream;
             try
             {
-                var created = await _provider._docker.Exec.ExecCreateContainerAsync(_containerName, new ContainerExecCreateParameters
+                var created = await _provider._docker.Exec.ExecCreateContainerAsync(containerName, new ContainerExecCreateParameters
                 {
                     AttachStdin = true,
                     AttachStdout = true,
                     AttachStderr = true,
                     Tty = false,
-                    WorkingDir = execDir,
+                    WorkingDir = ResolveExecDirectory(request.WorkingDirectory),
                     Env = envList.Count > 0 ? envList : null,
                     Cmd = cmd
                 }, ct).ConfigureAwait(false);
@@ -1981,284 +1646,83 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
 
             _provider.RecordAudit("exec", AgentName, ThreadKey,
                 $"docker stdio process started: {(request.Command.Length <= 120 ? request.Command : request.Command[..120] + "...")}");
-            await TouchAsync(ct).ConfigureAwait(false);
+            await TouchLeaseAsync(ct).ConfigureAwait(false);
             return new DockerSandboxProcess(stream);
         }
 
-        private sealed class DockerSandboxProcess : ISandboxProcess
+        private sealed class DockerSandboxProcess : StreamSandboxProcess
         {
             private readonly MultiplexedStream _stream;
-            private readonly Channel<string> _lines = Channel.CreateUnbounded<string>(new UnboundedChannelOptions { SingleReader = false, SingleWriter = true });
-            private readonly SemaphoreSlim _writeGate = new(1, 1);
-            private readonly CancellationTokenSource _cts = new();
-            private volatile bool _exited;
-            private int _disposed;
 
-            public DockerSandboxProcess(MultiplexedStream stream)
+            public DockerSandboxProcess(MultiplexedStream stream) : base("Docker")
             {
                 _stream = stream;
-                _ = Task.Run(PumpOutputAsync);
+                StartPump();
             }
 
-            public bool HasExited => _exited || Volatile.Read(ref _disposed) != 0;
-
-            private async Task PumpOutputAsync()
+            protected override async Task PumpOutputAsync(Action<string> onLine, CancellationToken stopping)
             {
                 var buf = new byte[8192];
                 var charBuf = new char[8192];
                 var decoder = Encoding.UTF8.GetDecoder();
                 var pending = new StringBuilder();
-                try
+                void EmitPending()
                 {
-                    while (!_cts.IsCancellationRequested)
-                    {
-                        var result = await _stream.ReadOutputAsync(buf, 0, buf.Length, _cts.Token).ConfigureAwait(false);
-                        if (result.EOF) break;
-                        if (result.Count <= 0) continue;
-                        if (result.Target != MultiplexedStream.TargetStream.StandardOut) continue;
+                    if (pending.Length > 0 && pending[^1] == '\r') pending.Length--;
+                    onLine(pending.ToString());
+                    pending.Clear();
+                }
 
-                        int chars = decoder.GetChars(buf, 0, result.Count, charBuf, 0, flush: false);
-                        for (int i = 0; i < chars; i++)
-                        {
-                            char c = charBuf[i];
-                            if (c == '\n')
-                            {
-                                if (pending.Length > 0 && pending[^1] == '\r')
-                                    pending.Length--;
-                                _lines.Writer.TryWrite(pending.ToString());
-                                pending.Clear();
-                            }
-                            else
-                            {
-                                pending.Append(c);
-                            }
-                        }
-                    }
+                while (!stopping.IsCancellationRequested)
+                {
+                    var result = await _stream.ReadOutputAsync(buf, 0, buf.Length, stopping).ConfigureAwait(false);
+                    if (result.EOF) break;
+                    if (result.Count <= 0) continue;
+                    if (result.Target != MultiplexedStream.TargetStream.StandardOut) continue;
 
-                    int tail = decoder.GetChars([], 0, 0, charBuf, 0, flush: true);
-                    if (tail > 0) pending.Append(charBuf, 0, tail);
-                    if (pending.Length > 0)
+                    int chars = decoder.GetChars(buf, 0, result.Count, charBuf, 0, flush: false);
+                    for (int i = 0; i < chars; i++)
                     {
-                        if (pending[^1] == '\r') pending.Length--;
-                        _lines.Writer.TryWrite(pending.ToString());
+                        if (charBuf[i] == '\n') EmitPending();
+                        else pending.Append(charBuf[i]);
                     }
                 }
-                catch
-                {
-                    // Stream closed or cancelled.
-                }
-                finally
-                {
-                    _exited = true;
-                    _lines.Writer.TryComplete();
-                }
+
+                int tail = decoder.GetChars([], 0, 0, charBuf, 0, flush: true);
+                if (tail > 0) pending.Append(charBuf, 0, tail);
+                if (pending.Length > 0) EmitPending();
             }
 
-            public async Task WriteLineAsync(string line, CancellationToken ct = default)
-            {
-                if (HasExited)
-                    throw new IOException("Docker sandbox process has already exited.");
-                var bytes = Encoding.UTF8.GetBytes(line + "\n");
-                await _writeGate.WaitAsync(ct).ConfigureAwait(false);
-                try
-                {
-                    using var cancelReg = ct.Register(() => { _ = KillAsync(); });
-                    await _stream.WriteAsync(bytes, 0, bytes.Length, ct).ConfigureAwait(false);
-                }
-                finally
-                {
-                    _writeGate.Release();
-                }
-            }
+            protected override Task SendAsync(byte[] bytes, CancellationToken ct)
+                => _stream.WriteAsync(bytes, 0, bytes.Length, ct);
 
-            public async Task<string?> ReadLineAsync(CancellationToken ct = default)
+            protected override void Abort()
             {
-                while (await _lines.Reader.WaitToReadAsync(ct).ConfigureAwait(false))
-                {
-                    if (_lines.Reader.TryRead(out var line))
-                        return line;
-                }
-                return null;
-            }
-
-            public Task KillAsync(CancellationToken ct = default)
-            {
-                _exited = true;
-                try { _cts.Cancel(); } catch { }
                 try { _stream.CloseWrite(); } catch { }
                 try { _stream.Dispose(); } catch { }
-                return Task.CompletedTask;
-            }
-
-            public async ValueTask DisposeAsync()
-            {
-                if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
-                await KillAsync().ConfigureAwait(false);
-                try { _cts.Dispose(); } catch { }
             }
         }
 
-        public async Task<IReadOnlyList<SandboxFileEntry>> ListFilesAsync(string relativePath = ".", CancellationToken ct = default)
+        // The mounted read-only seeds and the archive marker stay out of the archive.
+        public override Task<byte[]> ExportWorkspaceTarGzAsync(CancellationToken ct = default)
+            => _provider.ExportTarGzFromContainerAsync(containerName, Workdir, roMountRels, ct);
+
+        public override Task ImportWorkspaceTarGzAsync(ReadOnlyMemory<byte> tarGzBytes, CancellationToken ct = default)
+            => _provider.ImportTarGzIntoContainerAsync(containerName, Workdir, tarGzBytes, ct);
+
+        public override async Task<SandboxLeaseRef> SnapshotAsync(CancellationToken ct = default)
         {
-            var cpath = ResolveContainerPath(_workdir, relativePath);
-            var script = """
-                d="$1"; w=$(cd "$2" && pwd -P)
-                [ -d "$d" ] || { echo "NOT_FOUND" >&2; exit 44; }
-                rp=$(cd "$d" 2>/dev/null && pwd -P) || exit 45
-                case "$rp" in "$w"|"$w"/*) ;; *) exit 45 ;; esac
-                for p in "$d"/* "$d"/.[!.]* "$d"/..?*; do
-                  [ -e "$p" ] || continue
-                  rel="${p#$w/}"
-                  [ -d "$p" ] && t=d || t=f
-                  sz=$(wc -c < "$p" 2>/dev/null || echo 0)
-                  printf '%s\t%s\t%s\n' "$t" "$sz" "$rel"
-                done
-                """;
-            var res = await _provider.ExecTextAsync(_containerName, ["sh", "-c", script, "_", cpath, _workdir.TrimEnd('/')], timeoutSec: 15, ct: ct).ConfigureAwait(false);
-            if (res.ExitCode == 44)
-                throw new SandboxException(SandboxErrorCode.NotFound, $"Directory '{relativePath}' not found.");
-            if (res.ExitCode == 45)
-                throw new SandboxException(SandboxErrorCode.PathJailViolation, $"Directory '{relativePath}' escapes workspace via symlink.");
-            if (res.ExitCode != 0)
-                throw new SandboxException(SandboxErrorCode.ProviderError, $"list_files failed: {res.Stderr}");
-
-            var outList = new List<SandboxFileEntry>();
-            foreach (var line in res.Stdout.Split('\n', StringSplitOptions.RemoveEmptyEntries))
-            {
-                var parts = line.Split('\t');
-                if (parts.Length < 3) continue;
-                var isDir = parts[0] == "d";
-                long.TryParse(parts[1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var sz);
-                var rel = parts[2].Trim();
-                if (rel == ".aorg-archive-gen") continue;
-                outList.Add(new SandboxFileEntry(rel, isDir, isDir ? 0 : sz, DateTimeOffset.UtcNow, _readOnlySet.Contains(rel)));
-            }
-            return outList.OrderBy(e => e.Path, StringComparer.Ordinal).ToList();
-        }
-
-        public async Task<byte[]> ReadFileBytesAsync(string relativePath, long maxBytes = 10 * 1024 * 1024, CancellationToken ct = default)
-        {
-            var cpath = ResolveContainerPath(_workdir, relativePath);
-            var script = """
-                f="$1"; w=$(cd "$2" && pwd -P); maxb="$3"
-                [ ! -L "$f" ] || exit 45
-                [ -f "$f" ] || exit 44
-                rp=$(readlink -f "$f" 2>/dev/null) || exit 45
-                case "$rp" in "$w"/*) ;; *) exit 45 ;; esac
-                sz=$(wc -c < "$f")
-                [ "$sz" -le "$maxb" ] || exit 47
-                base64 "$f" | tr -d '\n'
-                """;
-            var res = await _provider.ExecTextAsync(
-                _containerName,
-                ["sh", "-c", script, "_", cpath, _workdir.TrimEnd('/'), maxBytes.ToString(CultureInfo.InvariantCulture)],
-                timeoutSec: 30, ct: ct).ConfigureAwait(false);
-            if (res.ExitCode == 44)
-                throw new SandboxException(SandboxErrorCode.NotFound, $"File '{relativePath}' not found.");
-            if (res.ExitCode == 45)
-                throw new SandboxException(SandboxErrorCode.PathJailViolation, $"Symlink or path-jail escape denied for '{relativePath}'.");
-            if (res.ExitCode == 47)
-                throw new SandboxException(SandboxErrorCode.ProviderError, $"File '{relativePath}' exceeds max {maxBytes} bytes.");
-            if (res.ExitCode != 0)
-                throw new SandboxException(SandboxErrorCode.ProviderError, $"read_file failed: {res.Stderr}");
-            return Convert.FromBase64String(res.Stdout.Trim());
-        }
-
-        public async Task<string> ReadFileTextAsync(string relativePath, long maxBytes = 2 * 1024 * 1024, CancellationToken ct = default)
-            => Encoding.UTF8.GetString(await ReadFileBytesAsync(relativePath, maxBytes, ct).ConfigureAwait(false));
-
-        public async Task WriteFileBytesAsync(string relativePath, ReadOnlyMemory<byte> bytes, CancellationToken ct = default)
-        {
-            CheckNotReadOnly(relativePath);
-            var cpath = ResolveContainerPath(_workdir, relativePath);
-            var script = """
-                f="$1"; w=$(cd "$2" && pwd -P)
-                [ ! -L "$f" ] || exit 45
-                anc=$(dirname "$f")
-                while [ ! -e "$anc" ] && [ "$anc" != "/" ]; do anc=$(dirname "$anc"); done
-                [ ! -L "$anc" ] || exit 45
-                rp=$(cd "$anc" 2>/dev/null && pwd -P) || exit 45
-                case "$rp" in "$w"|"$w"/*) ;; *) exit 45 ;; esac
-                if [ -e "$f" ] && [ ! -w "$f" ]; then exit 46; fi
-                mkdir -p "$(dirname "$f")" && cat > "$f"
-                """;
-            var res = await _provider.ExecTextAsync(
-                _containerName,
-                ["sh", "-c", script, "_", cpath, _workdir.TrimEnd('/')],
-                timeoutSec: 30,
-                stdinBytes: bytes.ToArray(),
-                ct: ct).ConfigureAwait(false);
-            if (res.ExitCode == 45)
-                throw new SandboxException(SandboxErrorCode.PathJailViolation, $"Symlink write denied for '{relativePath}'.");
-            if (res.ExitCode == 46)
-                throw new SandboxException(SandboxErrorCode.ReadOnlyViolation, $"Path '{relativePath}' is read-only.");
-            if (res.ExitCode != 0)
-                throw new SandboxException(SandboxErrorCode.ProviderError, $"write_file failed: {res.Stderr}");
-            await TouchAsync(ct).ConfigureAwait(false);
-        }
-
-        public Task WriteFileTextAsync(string relativePath, string content, CancellationToken ct = default)
-            => WriteFileBytesAsync(relativePath, Encoding.UTF8.GetBytes(content), ct);
-
-        public async Task<bool> EditFileAsync(string relativePath, string oldText, string newText, CancellationToken ct = default)
-        {
-            CheckNotReadOnly(relativePath);
-            var text = await ReadFileTextAsync(relativePath, ct: ct).ConfigureAwait(false);
-            int idx = text.IndexOf(oldText, StringComparison.Ordinal);
-            if (idx < 0) return false;
-            await WriteFileTextAsync(relativePath, text[..idx] + newText + text[(idx + oldText.Length)..], ct).ConfigureAwait(false);
-            return true;
-        }
-
-        public async Task<bool> DeleteFileAsync(string relativePath, CancellationToken ct = default)
-        {
-            CheckNotReadOnly(relativePath, checkDescendants: true);
-            var cpath = ResolveContainerPath(_workdir, relativePath);
-            if (string.Equals(cpath.TrimEnd('/'), _workdir.TrimEnd('/'), StringComparison.Ordinal))
-                throw new SandboxException(SandboxErrorCode.PathJailViolation, "Cannot delete workspace root.");
-            var script = """
-                f="$1"; w=$(cd "$2" && pwd -P)
-                [ -e "$f" ] || [ -L "$f" ] || exit 44
-                anc=$(dirname "$f")
-                rp=$(cd "$anc" 2>/dev/null && pwd -P) || exit 45
-                case "$rp" in "$w"|"$w"/*) ;; *) exit 45 ;; esac
-                rm -rf "$f"
-                """;
-            var res = await _provider.ExecTextAsync(
-                _containerName,
-                ["sh", "-c", script, "_", cpath, _workdir.TrimEnd('/')],
-                timeoutSec: 15, ct: ct).ConfigureAwait(false);
-            if (res.ExitCode == 44) return false;
-            if (res.ExitCode == 45)
-                throw new SandboxException(SandboxErrorCode.PathJailViolation, $"Delete path '{relativePath}' escapes workspace via symlink.");
-            if (res.ExitCode != 0)
-                throw new SandboxException(SandboxErrorCode.ProviderError, $"delete_file failed: {res.Stderr}");
-            await TouchAsync(ct).ConfigureAwait(false);
-            return true;
-        }
-
-        public Task<byte[]> ExportWorkspaceTarGzAsync(CancellationToken ct = default)
-            => _provider.ExportTarGzFromContainerAsync(_containerName, _workdir, _roMountRels, ct);
-
-        public Task ImportWorkspaceTarGzAsync(ReadOnlyMemory<byte> tarGzBytes, CancellationToken ct = default)
-            => _provider.ImportTarGzIntoContainerAsync(_containerName, _workdir, tarGzBytes, ct);
-
-        public async Task<SandboxLeaseRef> SnapshotAsync(CancellationToken ct = default)
-        {
-            string? archiveId = _lease.WorkspaceArchiveFileId;
-            string? archiveScope = _lease.WorkspaceArchiveScope;
-            if (_ctx.FileStore is not null && string.Equals(_ctx.Binding.WorkspaceArchive, "filestore", StringComparison.OrdinalIgnoreCase))
+            string? archiveId = CurrentLease.WorkspaceArchiveFileId;
+            string? archiveScope = CurrentLease.WorkspaceArchiveScope;
+            if (_provider.ArchivesToFileStore)
             {
                 var tarGz = await ExportWorkspaceTarGzAsync(ct).ConfigureAwait(false);
-                archiveScope = SandboxConventions.ArchiveScope(AgentName, _ctx.OrgScope);
-                var stored = await _ctx.FileStore.PutBytesAsync(archiveScope, tarGz, "application/gzip",
-                    $"{SandboxConventions.SafeToken(ThreadKey)}.tar.gz", ct).ConfigureAwait(false);
-                archiveId = stored.Id;
-                await _provider.WriteContainerArchiveGenAsync(_containerName, _workdir, archiveId, ct).ConfigureAwait(false);
+                (archiveId, archiveScope) = await _provider.StoreArchiveAsync(AgentName, ThreadKey, tarGz, ct).ConfigureAwait(false);
+                await _provider.WriteContainerArchiveGenAsync(containerName, Workdir, archiveId, ct).ConfigureAwait(false);
             }
 
-            string? snapId = _lease.SnapshotId;
-            if (_ctx.Binding.SnapshotOnIdle)
+            string? snapId = CurrentLease.SnapshotId;
+            if (Context.Binding.SnapshotOnIdle)
             {
                 var tag = $"aorg-sbx-snap:{SandboxId}-{DateTimeOffset.UtcNow:yyyyMMddHHmmss}";
                 try
@@ -2267,7 +1731,7 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                     using var commitCts = LinkedTimeout(ct, 60);
                     await _provider._docker.Images.CommitContainerChangesAsync(new CommitContainerChangesParameters
                     {
-                        ContainerID = _containerName,
+                        ContainerID = containerName,
                         RepositoryName = repo,
                         Tag = tagPart
                     }, commitCts.Token).ConfigureAwait(false);
@@ -2276,44 +1740,19 @@ public sealed class DockerSandboxProvider : IAgentSandboxProvider
                 catch { /* best-effort snapshot commit */ }
             }
 
-            _lease = _lease with
+            UpdateLease(CurrentLease with
             {
                 State = "snapshotted",
                 SnapshotId = snapId,
                 WorkspaceArchiveFileId = archiveId,
                 WorkspaceArchiveScope = archiveScope,
                 LastActiveUtc = DateTimeOffset.UtcNow
-            };
-            await _ctx.LeaseStore.SaveAsync(_lease, ct).ConfigureAwait(false);
+            });
+            await Context.LeaseStore.SaveAsync(CurrentLease, ct).ConfigureAwait(false);
             _provider.RecordAudit("snapshot", AgentName, ThreadKey,
-                $"Snapshotted Docker sandbox '{_containerName}' -> image={snapId ?? "none"}, archive={archiveId ?? "none"}.",
+                $"Snapshotted Docker sandbox '{containerName}' -> image={snapId ?? "none"}, archive={archiveId ?? "none"}.",
                 new Dictionary<string, string> { ["snapshotId"] = snapId ?? "", ["archiveFileId"] = archiveId ?? "" });
-            return _lease;
-        }
-
-        public async Task DestroyAsync(bool purgeWorkspace = false, CancellationToken ct = default)
-        {
-            RevokeHooks();
-            await _provider.RemoveContainerIgnoreNotFoundAsync(_containerName, ct).ConfigureAwait(false);
-            if (purgeWorkspace)
-            {
-                await _provider.RemoveVolumeIgnoreNotFoundAsync(_volumeName, ct).ConfigureAwait(false);
-                foreach (var roVol in LoadReadOnlyVolumesFromLease(_lease))
-                    await _provider.RemoveVolumeIgnoreNotFoundAsync(roVol, ct).ConfigureAwait(false);
-                await _ctx.LeaseStore.DeleteAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
-            }
-            else
-            {
-                _lease = _lease with { State = "terminated", LastActiveUtc = DateTimeOffset.UtcNow };
-                await _ctx.LeaseStore.SaveAsync(_lease, ct).ConfigureAwait(false);
-            }
-            _provider.RecordAudit("lifecycle", AgentName, ThreadKey, $"Destroyed Docker sandbox '{_containerName}' (purge={purgeWorkspace}).");
-        }
-
-        public ValueTask DisposeAsync()
-        {
-            RevokeHooks();
-            return ValueTask.CompletedTask;
+            return CurrentLease;
         }
     }
 }

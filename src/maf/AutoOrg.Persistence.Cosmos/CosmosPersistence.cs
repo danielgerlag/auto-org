@@ -317,6 +317,7 @@ public sealed class CosmosActorStateStore : IActorStateStore
 {
     private readonly Container _container;
     private readonly ConditionalBatchLeases _leases;
+    public bool IsDistributed => false;
     public string Capabilities => "durable Cosmos item; conditional atomic record mutation; ETag-conditional outbox leases; single-writer turns; at-least-once delivery";
 
     private sealed class ActorDoc
@@ -334,6 +335,9 @@ public sealed class CosmosActorStateStore : IActorStateStore
         _container = CosmosPersistence.ResolveContainer(client, database, container, ensureCreated: ensureCreated);
         _leases = new ConditionalBatchLeases(new CosmosBatchLeaseRecords(_container));
     }
+
+    public Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
+        => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
 
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(
         IReadOnlyDictionary<string, ActorDecl> actors,

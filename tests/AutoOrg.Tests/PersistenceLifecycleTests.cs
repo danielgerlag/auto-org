@@ -213,6 +213,35 @@ public sealed class PersistenceLifecycleTests
         Assert.Equal(20, (await other.LoadOneAsync("Counter", "k", PersistenceContractTests.Actor))!.State.Fields["count"]);
     }
 
+    /// <summary>Finds one batch without reading the whole actor, and opens turns that are not its lock handle.</summary>
+    private sealed class ProjectingStore() : ForwardingActorStateStore(new InMemoryActorStateStore())
+    {
+        public List<string> TurnsOpened { get; } = [];
+        public override Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
+            => throw new InvalidOperationException("The whole actor was read.");
+        public override Task<IActorTurn> OpenTurnAsync(string actorName, string key, CancellationToken ct = default)
+        {
+            TurnsOpened.Add(actorName);
+            return base.OpenTurnAsync(actorName, key, ct);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NamespaceWrapperUsesTheInnerStoresTurnsAndBatchLookups(bool shared)
+    {
+        var inner = new ProjectingStore();
+        IActorStateStore store = new NamespacedActorStateStore("org", inner) { Share = shared ? new TurnShare(1) : null };
+        var batch = PersistenceContractTests.Batch("projected");
+        await using (var turn = await store.OpenTurnAsync("Counter", "k"))
+            await turn.CommitAsync(PersistenceContractTests.State(1), batch);
+
+        Assert.Equal(["org::Counter"], inner.TurnsOpened);
+        var found = await store.LoadPendingBatchAsync("Counter", "k", PersistenceContractTests.Actor, batch.BatchId);
+        Assert.Equal(batch.BatchId, found!.BatchId);
+    }
+
     private const string ToolSource = """
         org UnlockedDelivery version "1.0"
           msg Increment(id: Id)
@@ -342,18 +371,12 @@ public sealed class PersistenceLifecycleTests
         }
     }
 
-    private sealed class CrashAfterReplayCommit(IActorStateStore inner) : IActorStateStore
+    private sealed class CrashAfterReplayCommit(IActorStateStore inner) : ForwardingActorStateStore(inner)
     {
-        public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
-            => inner.LoadAllAsync(actors, ct);
-        public Task<ActorPersistedEntry?> LoadOneAsync(string actor, string key, ActorDecl declaration, CancellationToken ct = default)
-            => inner.LoadOneAsync(actor, key, declaration, ct);
-        public async Task CommitAsync(string actor, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
+        public override async Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
         {
-            await inner.CommitAsync(actor, key, state, batch, ct);
+            await base.CommitAsync(actorName, key, state, batch, ct);
             if (batch?.ReplayEnvelopes.Count > 0) throw new IOException("crash after durable unstash commit");
         }
-        public Task AcknowledgeAsync(string actor, string key, string batchId, CancellationToken ct = default)
-            => inner.AcknowledgeAsync(actor, key, batchId, ct);
     }
 }

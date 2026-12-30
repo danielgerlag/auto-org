@@ -99,7 +99,7 @@ A tool acknowledgement must mean that the destination applied the write or durab
 
 MAF's `OutboxDeliveryLeases` and LangGraph's `autoorg.outbox_leases.OutboxDeliveryLeases` own the claim, queue recheck, renewal, cursor, failure, acknowledgement and release operations. The engines execute actor turns, invoke adapters and route continuations. A parked approval keeps its operation identity across recovery. MAF waits on an asynchronous handler. LangGraph parks the graph thread at an interrupt and keeps the batch leased until resume, takeover or shutdown.
 
-A shared store must fence each mutation against the live owner in the same transaction or conditional write. In .NET, implement `TryAcknowledgeBatchAsync` and `RecordClaimedBatchFailureAsync` alongside the claim and checkpoint methods. In Python, implement `_write_claimed_batch` for distributed claims. The local fallback assumes one process controls delivery. Run the lease takeover, stale snapshot and duplicate approval tests before changing the lifecycle.
+A shared store must fence each mutation against the live owner in the same transaction or conditional write. In .NET, `IActorStateStore` requires every claim, checkpoint, acknowledgement and failure method, so a store that leaves one out does not compile. In Python, implement `_write_claimed_batch` for distributed claims. Its local fallback assumes one process controls delivery. Run the lease takeover, stale snapshot and duplicate approval tests before changing the lifecycle.
 
 ### Standalone MAF (`.NET 10`)
 
@@ -118,7 +118,7 @@ await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, foundry
 int recovered = await engine.RecoverPendingOutboxesAsync();
 ```
 
-Companion packages supply PostgreSQL, Azure Table, and Cosmos actor stores; register the selected package as shown above. A custom store for another service must atomically commit state plus a new batch, preserve existing batches on state-only writes, and acknowledge only the specified batch without rewriting state.
+Companion packages supply PostgreSQL, Azure Table, and Cosmos actor stores; register the selected package as shown above. A custom store for another service must atomically commit state plus a new batch, preserve existing batches on state-only writes, and acknowledge only the specified batch without rewriting state. See [Writing an actor store](/sdk/dotnet-extensibility#writing-an-actor-store) for the members you must implement.
 
 ### MAF + Microsoft Orleans (`.NET 10`)
 
