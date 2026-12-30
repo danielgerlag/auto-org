@@ -54,6 +54,24 @@ Every pluggable subsystem in `AutoOrg.Runtime` and `AutoOrg.Runtime.Maf` exposes
 
 Call `Register(...)` once at process startup before constructing `OrgFabricEngine`.
 
+### Writing an actor store
+
+In `IActorStateStore`, a member that affects delivery or reporting has no default. A store or wrapper that leaves one out does not compile.
+
+| Required members | What they must do |
+| :--- | :--- |
+| `IsDistributed` | Return `true` if several processes write to the store. The engine then reloads the actor on every turn, and hosts recover batches left by other processes. |
+| `Capabilities` | Describe the store's guarantees for operators. |
+| `LoadAllAsync`, `LoadOneAsync`, `CommitAsync` | Read actors. Write state and a new batch atomically, and keep older batches. |
+| `AcquireDistributedLockAsync` | Exclude other writers for one turn. With a single writer process, return `NoopAsyncDisposable.Instance`. If commits must use the session that owns the lock, return an `IActorTurn`. |
+| `TryClaimBatchAsync`, `ReleaseBatchClaimAsync` | Lease a batch to one deliverer. Use `BatchLeaseTable` for a single process, or `ConditionalBatchLeases` for a store with ETags. |
+| `TryCheckpointBatchAsync`, `TryAcknowledgeBatchAsync`, `RecordClaimedBatchFailureAsync` | Change the batch only while the caller holds a live lease, in one atomic step. Otherwise change nothing and return `false` or `null`. |
+| `AcknowledgeAsync`, `RecordBatchFailureAsync` | Make the same changes whoever holds the lease. |
+| `RequeueDeadBatchAsync`, `DiscardDeadBatchAsync` | Retry or drop a dead batch for an operator. Return whether the batch was found dead. |
+| `GetPendingOutboxStatsAsync` | Count the batches in the outbox, including dead ones, and report the age of the oldest. |
+
+`LoadPendingBatchAsync`, `LoadToolBatchHeadAsync`, `LoadStalePendingOutboxesAsync` and `OpenTurnAsync` have defaults built from the required members. They are correct for every store, but the three load methods read whole actors, so override them if your store can read less. A wrapper should forward all four. Otherwise it bypasses the inner store's overrides.
+
 ## Full API Reference
 
 See the auto-generated [.NET SDK API Reference](/api/) for every public class, interface, and method across [`AutoOrg.Core`](/api/dotnet/autoorg-core), [`AutoOrg.Runtime`](/api/dotnet/autoorg-runtime), [`AutoOrg.Runtime.Maf`](/api/dotnet/autoorg-runtime-maf), and the provider/Orleans packages.

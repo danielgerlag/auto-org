@@ -253,7 +253,7 @@ sealed class ScaleOrleansEffectHost(
     string podIp,
     string podName) : IOrleansEffectHost
 {
-    public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, PreCommitEffect effect, CancellationToken ct = default)
+    public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default)
         => Task.FromResult<object?>("OK");
 
     public async Task OnTurnExecutedAsync(string correlationId, string actorName, string entityKey, string msgType, string outcome, CancellationToken ct = default)

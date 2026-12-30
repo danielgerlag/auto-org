@@ -227,24 +227,19 @@ public sealed class ActorFeaturesTests
         Assert.Equal("NonNegativeBalance", reentrantRep.ViolatedProperty);
     }
 
-    private sealed class SpyActorStateStore : IActorStateStore
+    private sealed class SpyActorStateStore() : ForwardingActorStateStore(new InMemoryActorStateStore())
     {
-        private readonly InMemoryActorStateStore _inner = new();
         public ConcurrentBag<string> SavedActors { get; } = [];
         public ConcurrentBag<string> AcknowledgedActors { get; } = [];
-        public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
-            => _inner.LoadAllAsync(actors, ct);
-        public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
+        public override Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
         {
             SavedActors.Add(actorName);
-            return _inner.CommitAsync(actorName, key, state, batch, ct);
+            return base.CommitAsync(actorName, key, state, batch, ct);
         }
-        public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
-            => _inner.LoadOneAsync(actorName, key, actor, ct);
-        public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+        public override Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
         {
             AcknowledgedActors.Add(actorName);
-            return _inner.AcknowledgeAsync(actorName, key, batchId, ct);
+            return base.TryAcknowledgeBatchAsync(actorName, key, batchId, owner, ct);
         }
     }
 
@@ -355,7 +350,7 @@ public sealed class ActorFeaturesTests
     {
         public ConcurrentBag<(string Target, string MsgType, Dictionary<string, string> Args)> Emits { get; } = [];
 
-        public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, PreCommitEffect effect, CancellationToken ct = default)
+        public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default)
         {
             if (tool is not null && effect is InvokePreCommitToolEffect te)
                 return tool.InvokeAsync(te.OpName, new OrgCallContext(correlationId, actorName), te.NamedArgs, ct);
