@@ -457,12 +457,14 @@ public static class StaticAnalyzer
                 var current = queue.Dequeue();
                 var currentAgent = agentsByName[current.AgentName];
 
-                // Agent-to-agent message relay
+                // Agent-to-agent message relay (only when the recipient's receive ACL accepts the message type)
                 foreach (var emit in currentAgent.Emits)
                 {
                     foreach (var target in emit.Targets)
                     {
-                        if (agentsByName.ContainsKey(target) && !tainted.ContainsKey(target))
+                        if (agentsByName.TryGetValue(target, out var targetAgent)
+                            && targetAgent.Receives.Contains(emit.MsgType, StringComparer.Ordinal)
+                            && !tainted.ContainsKey(target))
                         {
                             var next = new TaintNode(target, current.SourceMemory, current, $"emits '{emit.MsgType}'");
                             tainted[target] = next;

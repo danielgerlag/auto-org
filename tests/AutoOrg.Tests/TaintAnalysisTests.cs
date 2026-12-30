@@ -460,6 +460,50 @@ public sealed class TaintAnalysisTests
         Assert.DoesNotContain(diags, d => d.Severity == "ERROR");
     }
 
+    [Fact]
+    public void AgentEmitRoute_RespectsRecipientReceiveAcl()
+    {
+        static string BuildSpec(string publicReceives) => $$"""
+            org ReceiveAclBlocksTaint
+              msg RelayMsg(text: Str)
+              msg PublicInput(text: Str)
+              msg OutMsg(text: Str)
+              memory Vault: kv Restricted
+              group VaultRead { Vault: read }
+              role Admin sla 1h timeout expire
+
+              agent Reader {
+                model "fast" turns 2
+                memory VaultRead
+                receives PublicInput
+                emits RelayMsg -> Public
+                escalates Admin
+                "Attempts to emit RelayMsg to Public."
+              }
+
+              agent Public {
+                model "fast" turns 2
+                receives {{publicReceives}}
+                emits OutMsg -> External
+                escalates Admin
+                "Only accepts messages listed in its receive ACL."
+              }
+
+              policy Controls {
+                deny classification(Restricted) ~> external
+              }
+            """;
+
+        var rejectedDiags = StaticAnalyzer.Analyze(AorgParser.Parse(BuildSpec("PublicInput")));
+        Assert.DoesNotContain(rejectedDiags, d => d.Code == "AORG003");
+
+        var acceptedDiags = StaticAnalyzer.Analyze(AorgParser.Parse(BuildSpec("PublicInput, RelayMsg")));
+        var err = Assert.Single(acceptedDiags, d => d.Code == "AORG003");
+        Assert.Contains("Reader", err.Message);
+        Assert.Contains("emits 'RelayMsg'", err.Message);
+        Assert.Contains("Public", err.Message);
+    }
+
     [Theory]
     [InlineData("examples/MemoryCompartments/memory-demo.aorg")]
     [InlineData("examples/learning-curve/06-multi-agent-decisions.aorg")]
