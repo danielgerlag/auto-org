@@ -1321,15 +1321,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     public void RecordIngressEvent(string correlationId, string kind, string detail)
         => RecordFlight(correlationId, "Ingress", kind, detail);
 
-    public void RecordEmitTargetRemoved(string correlationId, string sender, string target, string msgType, bool recordMetric = true)
+    public void RecordEmitTargetRemoved(string correlationId, string sender, string target, string msgType)
     {
         RecordFlight(correlationId, sender, "EMIT_TARGET_REMOVED", $"{msgType} -> {target} (target not found)");
-        if (recordMetric)
-            OrgTelemetry.DeliveryDroppedUnknownTarget.Add(1,
-                new KeyValuePair<string, object?>("org.name", _spec.Name),
-                new KeyValuePair<string, object?>("org.sender", sender),
-                new KeyValuePair<string, object?>("org.target", target),
-                new KeyValuePair<string, object?>("org.msg_type", msgType));
+        OrgTelemetry.DeliveryDroppedUnknownTarget.Add(1,
+            new KeyValuePair<string, object?>("org.name", _spec.Name),
+            new KeyValuePair<string, object?>("org.sender", sender),
+            new KeyValuePair<string, object?>("org.target", target),
+            new KeyValuePair<string, object?>("org.msg_type", msgType));
     }
 
     private async Task DispatchEnvelopeAsync(OrgEnvelope env, CancellationToken ct,
@@ -1403,16 +1402,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 if (DeliverExternalOutput is { } deliveries)
                     foreach (Func<ExternalOutputEvent, CancellationToken, Task> deliver in deliveries.GetInvocationList())
                         await deliver(extOut, ct).ConfigureAwait(false);
-                lock (_externalOutputs)
-                {
-                    if (_externalOutputs.Count >= MaxInMemoryLogEntries)
-                        _externalOutputs.RemoveRange(0, _externalOutputs.Count - MaxInMemoryLogEntries + 1);
-                    _externalOutputs.Add(extOut);
-                }
-                try { OnExternalOutput?.Invoke(extOut); } catch { /* observer exceptions never disrupt runtime */ }
-
-                EmitNodeStatus(coerced.CorrelationId, "External", "success", coerced.MsgType);
-                RecordFlight(coerced.CorrelationId, coerced.Sender, "EXTERNAL_OUT", $"{coerced.MsgType}({FormatMap(coerced.Payload)})");
+                RecordExternalOutput(extOut);
             }
             else
             {
@@ -1562,13 +1552,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         keyPermit = null;
                     }
 
-                    object? effectResult = need.Effect switch
-                    {
-                        EvalJudgeEffect je => await ExecuteJudgeEffectAsync(corrId, activeActor.Name, je, activeJudges, ct),
-                        InvokePreCommitToolEffect te => await ExecutePreCommitToolAsync(corrId, activeActor.Name, activeActor.KeyBy is not null ? key : null, te, ct),
-                        InvokeExternFnEffect ee => await ExecuteExternFnAsync(corrId, activeActor.Name, ee, ct),
-                        _ => throw new NotSupportedException($"Unknown pre-commit effect: {need.Effect}")
-                    };
+                    object? effectResult = await ExecutePreCommitEffectAsync(
+                        corrId, activeActor.Name, activeActor.KeyBy is not null ? key : null, need.Effect, activeJudges, ct);
                     effectResults.Add(effectResult);
 
                     if (isReentrantTurn && keyPermit is null)
@@ -1699,13 +1684,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         var step = session.Advance();
         while (step is NeedPreCommitEffect need)
         {
-            object? effectResult = need.Effect switch
-            {
-                EvalJudgeEffect je => await ExecuteJudgeEffectAsync(corrId, actor.Name, je, activeJudges, ct),
-                InvokePreCommitToolEffect te => await ExecutePreCommitToolAsync(corrId, actor.Name, null, te, ct),
-                InvokeExternFnEffect ee => await ExecuteExternFnAsync(corrId, actor.Name, ee, ct),
-                _ => throw new NotSupportedException($"Unknown pre-commit effect: {need.Effect}")
-            };
+            object? effectResult = await ExecutePreCommitEffectAsync(corrId, actor.Name, null, need.Effect, activeJudges, ct);
             step = session.Resume(need.ContinuationId, effectResult);
         }
 
@@ -1862,16 +1841,32 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     }
 
     /// <summary>
-    /// Evaluates a System-1 <c>judge</c> pre-commit effect using this engine's configured decision tiers and model drivers.
-    /// Used by external actor hosts (such as the Microsoft Orleans appliance host) so judge execution, telemetry,
-    /// budget accounting, and flight logging match the in-process fabric engine.
+    /// Runs one pre-commit effect (judge, read-only tool or extern) with this engine's bindings, budgets, telemetry and
+    /// flight log. External actor hosts (such as the Microsoft Orleans appliance host) call it so their turns match
+    /// in-process ones. <paramref name="callerKey"/> is the actor key, or null when the actor declares none.
     /// </summary>
-    public Task<object?> EvaluateJudgeAsync(
+    public Task<object?> ExecutePreCommitEffectAsync(
         string correlationId,
         string actorName,
-        EvalJudgeEffect effect,
+        string? callerKey,
+        PreCommitEffect effect,
         CancellationToken ct = default)
-        => ExecuteJudgeEffectAsync(correlationId, actorName, effect, _judges, ct);
+        => ExecutePreCommitEffectAsync(correlationId, actorName, callerKey, effect, _judges, ct);
+
+    private Task<object?> ExecutePreCommitEffectAsync(
+        string corrId,
+        string actorName,
+        string? callerKey,
+        PreCommitEffect effect,
+        IReadOnlyDictionary<string, JudgeDecl> judges,
+        CancellationToken ct)
+        => effect switch
+        {
+            EvalJudgeEffect je => ExecuteJudgeEffectAsync(corrId, actorName, je, judges, ct),
+            InvokePreCommitToolEffect te => ExecutePreCommitToolAsync(corrId, actorName, callerKey, te, ct),
+            InvokeExternFnEffect ee => ExecuteExternFnAsync(corrId, actorName, ee, ct),
+            _ => throw new NotSupportedException($"Unknown pre-commit effect: {effect}")
+        };
 
     private async Task<object?> ExecuteJudgeEffectAsync(
         string corrId,
@@ -2199,48 +2194,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             switch (delivery.Effect)
             {
                 case InvokeIrreversibleToolOutbox irr:
-                    using (var outboxActivity = OrgTelemetry.Source.StartActivity("org.outbox"))
-                    {
-                        outboxActivity?.SetTag("org.name", _spec.Name);
-                        outboxActivity?.SetTag("org.law_sha256", batch.LawSha256);
-                        outboxActivity?.SetTag("org.correlation_id", corrId);
-                        outboxActivity?.SetTag("org.actor", actor.Name);
-                        outboxActivity?.SetTag("org.outbox.kind", "irreversible_tool");
-                        outboxActivity?.SetTag("org.tool", $"{irr.ToolName}.{irr.OpName}");
-                        outboxActivity?.SetTag("org.idempotency_key", irr.IdempotencyKey);
-                        if (!_tools.TryGetValue(irr.ToolName, out var tool))
-                            throw new InvalidOperationException($"Missing Plane 3 tool adapter for '{irr.ToolName}'.");
-                        EmitPacket(corrId, actor.Name, irr.ToolName, $"{irr.OpName} [outbox]", "tool");
-                        EmitNodeStatus(corrId, irr.ToolName, "active", $"{irr.OpName} (idempotent)");
-                        var sw = Stopwatch.StartNew();
-                        var ctx = new OrgCallContext(corrId, actor.Name, IdempotencyKey: irr.IdempotencyKey, CallerKey: actor.KeyBy is not null ? key : null);
-                        var (res, cost) = await InvokeBudgetedToolAsync(tool, irr.OpName, ctx,
-                            OrgValueTypes.CoerceToolArgs(_spec, irr.ToolName, irr.OpName, irr.NamedArgs), ct);
-                        var afterTool = Budgets.GetSnapshot(corrId);
-                        outboxActivity?.SetTag("org.budget.usd", afterTool.TotalUsd);
-                        outboxActivity?.SetTag("org.budget.breached", afterTool.Breached);
-                        sw.Stop();
-                        EmitPacket(corrId, irr.ToolName, actor.Name, "OK", "tool");
-                        EmitNodeStatus(corrId, irr.ToolName, "success", $"{irr.OpName} ({sw.ElapsedMilliseconds}ms)");
-                        RecordFlight(corrId, $"Tool:{irr.ToolName}.{irr.OpName}", "OUTBOX_IRREVERSIBLE_CALL",
-                            $"idem={irr.IdempotencyKey} => {res}", sw.ElapsedMilliseconds, costUsd: cost);
-                    }
+                    await InvokeIrreversibleToolAsync(corrId, actor.Name, actor.KeyBy is not null ? key : null, irr, batch.LawSha256, ct);
                     break;
 
                 case AppendMemoryOutbox am:
-                    EmitPacket(corrId, actor.Name, am.MemoryName, "append", "memory");
-                    Memory.AppendDirect(actor.Name, batch.MemoryGroups, am.MemoryName, am.Entry);
-                    BroadcastMemorySnapshot(am.MemoryName, corrId);
-                    EmitNodeStatus(corrId, am.MemoryName, "success", $"appended ({Memory.PeekCanonical(am.MemoryName).Count})");
-                    RecordFlight(corrId, $"Memory:{am.MemoryName}", "MEMORY_APPEND", am.Entry);
+                    AppendActorMemory(corrId, actor.Name, batch.MemoryGroups, am);
                     break;
 
                 case CurateMemoryOutbox cm:
-                    EmitPacket(corrId, actor.Name, cm.MemoryName, "curate", "memory");
-                    var promoted = Memory.CurateDirect(actor.Name, batch.MemoryGroups, cm.MemoryName, cm.Entry);
-                    BroadcastMemorySnapshot(cm.MemoryName, corrId);
-                    EmitNodeStatus(corrId, cm.MemoryName, "success", $"curated ({promoted})");
-                    RecordFlight(corrId, $"Memory:{cm.MemoryName}", "MEMORY_CURATED", $"promoted={promoted} entry={cm.Entry}");
+                    CurateActorMemory(corrId, actor.Name, batch.MemoryGroups, cm);
                     break;
 
                 case ScheduleTimerOutbox st:
@@ -2282,7 +2244,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                             $"dropped emit {em.MsgType} -> {em.Target} at hop {nextHop} (max_hops={InternalDelivery.Binding.MaxHops})");
                         break;
                     }
-                    EmitPacket(corrId, actor.Name, em.Target, em.MsgType, "message");
+                    SignalActorEmit(corrId, actor.Name, em.Target, em.MsgType);
                     var prevHop = _currentHopCount.Value;
                     _currentHopCount.Value = nextHop;
                     try
@@ -2310,32 +2272,21 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     break;
 
                 case RoleTaskOutbox rt:
-                    using (var taskActivity = OrgTelemetry.Source.StartActivity("org.role_task"))
+                    var taskDecl = _spec.RoleTaskDecls.FirstOrDefault(t => t.Name == rt.TaskName);
+                    var request = new RoleTaskRequest(corrId, actor.Name, rt.RoleName, rt.TaskName, rt.BoundHash, rt.ContextArgs,
+                        taskDecl is null ? null : RoleTaskCodec.BuildSchema(_spec, taskDecl),
+                        key, actor.KeyBy?.Name, delivery.EffectId, ActorStateSnapshot: batch.ApprovalFields,
+                        RootEnvelopeId: delivery.Envelope?.RootEnvelopeId ?? _inboxRoot.Value);
+                    using (var taskActivity = BeginRoleTask(request))
                     {
-                        taskActivity?.SetTag("org.name", _spec.Name);
-                        taskActivity?.SetTag("org.correlation_id", corrId);
-                        taskActivity?.SetTag("org.actor", actor.Name);
-                        taskActivity?.SetTag("org.role", rt.RoleName);
-                        taskActivity?.SetTag("org.task", rt.TaskName);
-                        taskActivity?.SetTag("org.bound_hash", rt.BoundHash);
-                        EmitPacket(corrId, actor.Name, rt.RoleName, $"{rt.TaskName} ({rt.BoundHash})", "governance");
-                        EmitNodeStatus(corrId, rt.RoleName, "waiting_role", $"Assigned {rt.TaskName}");
-                        EmitNodeStatus(corrId, actor.Name, "waiting_role", $"Paused on {rt.RoleName}");
-                        RecordFlight(corrId, $"RoleTask:{rt.RoleName}", "ROLE_TASK_REQUESTED", $"actor={actor.Name}[{key}] task={rt.TaskName} hash={rt.BoundHash}");
-
-                        var taskDecl = _spec.RoleTaskDecls.FirstOrDefault(t => t.Name == rt.TaskName);
-                        var schema = taskDecl is null ? null : RoleTaskCodec.BuildSchema(_spec, taskDecl);
-                        var response = await _roleTaskHandler.AssignRoleTaskAsync(
-                            new RoleTaskRequest(corrId, actor.Name, rt.RoleName, rt.TaskName, rt.BoundHash, rt.ContextArgs, schema, key, actor.KeyBy?.Name, delivery.EffectId, ActorStateSnapshot: batch.ApprovalFields,
-                                RootEnvelopeId: delivery.Envelope?.RootEnvelopeId ?? _inboxRoot.Value), ct);
+                        var response = await _roleTaskHandler.AssignRoleTaskAsync(request, ct);
                         taskActivity?.SetTag("org.parked", response.Parked);
                         taskActivity?.SetTag("org.timed_out", response.TimedOut);
                         taskActivity?.SetTag("org.principal", response.PrincipalId);
 
                         if (response.Parked)
                         {
-                            RecordFlight(corrId, $"RoleTask:{rt.RoleName}", "ROLE_TASK_PARKED",
-                                $"actor={actor.Name}[{key}] task={rt.TaskName} hash={rt.BoundHash}");
+                            RecordRoleTaskParked(request);
                             break;
                         }
 
@@ -2385,6 +2336,107 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             }
         }
     }
+
+    /// <summary>
+    /// Runs a committed irreversible tool call with this engine's bindings, budgets, telemetry and flight log.
+    /// Like the other per-effect operations below, external actor hosts share it with the in-process outbox.
+    /// <paramref name="callerKey"/> is the actor key, or null when the actor declares none.
+    /// </summary>
+    public async Task InvokeIrreversibleToolAsync(
+        string correlationId,
+        string actorName,
+        string? callerKey,
+        InvokeIrreversibleToolOutbox call,
+        string lawSha256,
+        CancellationToken ct = default)
+    {
+        using var outboxActivity = OrgTelemetry.Source.StartActivity("org.outbox");
+        outboxActivity?.SetTag("org.name", _spec.Name);
+        outboxActivity?.SetTag("org.law_sha256", lawSha256);
+        outboxActivity?.SetTag("org.correlation_id", correlationId);
+        outboxActivity?.SetTag("org.actor", actorName);
+        outboxActivity?.SetTag("org.outbox.kind", "irreversible_tool");
+        outboxActivity?.SetTag("org.tool", $"{call.ToolName}.{call.OpName}");
+        outboxActivity?.SetTag("org.idempotency_key", call.IdempotencyKey);
+        if (!_tools.TryGetValue(call.ToolName, out var tool))
+            throw new OrgConfigurationException($"Missing Plane 3 tool adapter for '{call.ToolName}'.");
+        EmitPacket(correlationId, actorName, call.ToolName, $"{call.OpName} [outbox]", "tool");
+        EmitNodeStatus(correlationId, call.ToolName, "active", $"{call.OpName} (idempotent)");
+        var sw = Stopwatch.StartNew();
+        var ctx = new OrgCallContext(correlationId, actorName, IdempotencyKey: call.IdempotencyKey, CallerKey: callerKey);
+        var (res, cost) = await InvokeBudgetedToolAsync(tool, call.OpName, ctx,
+            OrgValueTypes.CoerceToolArgs(_spec, call.ToolName, call.OpName, call.NamedArgs), ct).ConfigureAwait(false);
+        var afterTool = Budgets.GetSnapshot(correlationId);
+        outboxActivity?.SetTag("org.budget.usd", afterTool.TotalUsd);
+        outboxActivity?.SetTag("org.budget.breached", afterTool.Breached);
+        sw.Stop();
+        EmitPacket(correlationId, call.ToolName, actorName, "OK", "tool");
+        EmitNodeStatus(correlationId, call.ToolName, "success", $"{call.OpName} ({sw.ElapsedMilliseconds}ms)");
+        RecordFlight(correlationId, $"Tool:{call.ToolName}.{call.OpName}", "OUTBOX_IRREVERSIBLE_CALL",
+            $"idem={call.IdempotencyKey} => {res}", sw.ElapsedMilliseconds, costUsd: cost);
+    }
+
+    /// <summary>Applies a committed memory append, then broadcasts and records it.</summary>
+    public void AppendActorMemory(string correlationId, string actorName, IReadOnlyList<string> memoryGroups, AppendMemoryOutbox append)
+    {
+        EmitPacket(correlationId, actorName, append.MemoryName, "append", "memory");
+        Memory.AppendDirect(actorName, memoryGroups, append.MemoryName, append.Entry);
+        BroadcastMemorySnapshot(append.MemoryName, correlationId);
+        EmitNodeStatus(correlationId, append.MemoryName, "success", $"appended ({Memory.PeekCanonical(append.MemoryName).Count})");
+        RecordFlight(correlationId, $"Memory:{append.MemoryName}", "MEMORY_APPEND", append.Entry);
+    }
+
+    /// <summary>Applies a committed memory curation, then broadcasts and records it.</summary>
+    public void CurateActorMemory(string correlationId, string actorName, IReadOnlyList<string> memoryGroups, CurateMemoryOutbox curate)
+    {
+        EmitPacket(correlationId, actorName, curate.MemoryName, "curate", "memory");
+        var promoted = Memory.CurateDirect(actorName, memoryGroups, curate.MemoryName, curate.Entry);
+        BroadcastMemorySnapshot(curate.MemoryName, correlationId);
+        EmitNodeStatus(correlationId, curate.MemoryName, "success", $"curated ({promoted})");
+        RecordFlight(correlationId, $"Memory:{curate.MemoryName}", "MEMORY_CURATED", $"promoted={promoted} entry={curate.Entry}");
+    }
+
+    /// <summary>Signals that an actor's committed emit is being sent.</summary>
+    public void SignalActorEmit(string correlationId, string actorName, string target, string msgType)
+        => EmitPacket(correlationId, actorName, target, msgType, "message");
+
+    /// <summary>Records a delivered <c>emit … -> External</c> and notifies <see cref="OnExternalOutput"/> observers.</summary>
+    public void RecordExternalOutput(ExternalOutputEvent output)
+    {
+        lock (_externalOutputs)
+        {
+            if (_externalOutputs.Count >= MaxInMemoryLogEntries)
+                _externalOutputs.RemoveRange(0, _externalOutputs.Count - MaxInMemoryLogEntries + 1);
+            _externalOutputs.Add(output);
+        }
+        try { OnExternalOutput?.Invoke(output); } catch { /* observer exceptions never disrupt runtime */ }
+
+        EmitNodeStatus(output.CorrelationId, "External", "success", output.MsgType);
+        RecordFlight(output.CorrelationId, output.Sender, "EXTERNAL_OUT", $"{output.MsgType}({FormatMap(output.Payload)})");
+    }
+
+    /// <summary>Records a role task request and starts its <c>org.role_task</c> span; the caller disposes the span.</summary>
+    public Activity? BeginRoleTask(RoleTaskRequest request)
+    {
+        var activity = OrgTelemetry.Source.StartActivity("org.role_task");
+        activity?.SetTag("org.name", _spec.Name);
+        activity?.SetTag("org.correlation_id", request.CorrelationId);
+        activity?.SetTag("org.actor", request.ActorName);
+        activity?.SetTag("org.role", request.RoleName);
+        activity?.SetTag("org.task", request.TaskName);
+        activity?.SetTag("org.bound_hash", request.BoundHash);
+        EmitPacket(request.CorrelationId, request.ActorName, request.RoleName, $"{request.TaskName} ({request.BoundHash})", "governance");
+        EmitNodeStatus(request.CorrelationId, request.RoleName, "waiting_role", $"Assigned {request.TaskName}");
+        EmitNodeStatus(request.CorrelationId, request.ActorName, "waiting_role", $"Paused on {request.RoleName}");
+        RecordFlight(request.CorrelationId, $"RoleTask:{request.RoleName}", "ROLE_TASK_REQUESTED",
+            $"actor={request.ActorName}[{request.ActorKey}] task={request.TaskName} hash={request.BoundHash}");
+        return activity;
+    }
+
+    /// <summary>Records that a role task is stored and waits for a later response.</summary>
+    public void RecordRoleTaskParked(RoleTaskRequest request)
+        => RecordFlight(request.CorrelationId, $"RoleTask:{request.RoleName}", "ROLE_TASK_PARKED",
+            $"actor={request.ActorName}[{request.ActorKey}] task={request.TaskName} hash={request.BoundHash}");
 
     private static string? ThreadKeyFor(AgentDecl agent, IReadOnlyDictionary<string, object?> payload, string corrId)
         => !string.IsNullOrWhiteSpace(agent.ThreadByField)
