@@ -212,7 +212,7 @@ function summarize(data, flights) {
   data.failures = 0;
   data.actors = new Map();
   for (const event of flights) {
-    const kind = event.eventKind ?? event.event_kind;
+    const kind = event.eventKind;
     if (/(^|_)(FAIL(?:ED|URE)?|ERROR|DEAD|VIOLATION|TIMEOUT|EXCEEDED|LOST|REMOVED)(_|$)/i.test(kind)) data.failures++;
     if (kind === 'ACTOR_TURN' && event.principal) {
       const name = event.principal.split('[', 1)[0];

@@ -8,7 +8,7 @@ test('model sample excludes adjacent tools and escalations and counts only measu
   const summary = summarize([
     { eventKind: 'AGENT_RUN', inputTokens: 10, outputTokens: 2, latencyMs: 21, costUsd: .001 },
     { eventKind: 'AGENT_ERROR', inputTokens: 0, outputTokens: 0, latencyMs: 10 },
-    { event_kind: 'JUDGE_EVAL', latencyMs: 33 },
+    { eventKind: 'JUDGE_EVAL', latencyMs: 33 },
     { eventKind: 'AGENT_RUN', latencyMs: 15, inputTokens: 5 },
     { eventKind: 'AGENT_TOOL_CALL', inputTokens: 1, outputTokens: 5, latencyMs: 999 },
     { eventKind: 'AGENT_ERROR_ESCALATE' },
@@ -23,7 +23,7 @@ test('model sample excludes adjacent tools and escalations and counts only measu
 
 test('missing, default and malformed usage is unknown, not free', () => {
   const summary = summarize([
-    { event_kind: 'AGENT_RUN', detail: 'on Pay' },
+    { eventKind: 'AGENT_RUN', detail: 'on Pay' },
     { eventKind: 'JUDGE_EVAL', inputTokens: 0, outputTokens: 0, costUsd: null },
     { eventKind: 'AGENT_ERROR', inputTokens: '5', outputTokens: 3, costUsd: -1 },
   ]);
@@ -63,10 +63,10 @@ test('live intelligence reconciles the scoped log without replacing configuratio
   const update = await renderAnalysis({ root, signal, org: { id: 'west' }, api, page: 'intelligence' });
   const configuration = root.all('section')[2], activity = root.all('table')[0];
   const send = data => ({ eventType: 'flight', payload: { data, correlationId: 'c' } });
-  assert.equal(await update([{ eventType: 'actor_state' }, send(flights[0]), send({ event_kind: 'AGENT_TOOL_CALL' })]), true);
+  assert.equal(await update([{ eventType: 'actor_state' }, send(flights[0]), send({ eventKind: 'AGENT_TOOL_CALL' })]), true);
   assert.equal(root.all('table')[0], activity);
   assert.match(root.text, /1 agent tool calls/);
-  await update([send({ event_kind: 'JUDGE_EVAL', latencyMs: 23 })]);
+  await update([send({ eventKind: 'JUDGE_EVAL', latencyMs: 23 })]);
   assert.match(root.text, /Model events 2/);
   assert.match(root.text, /P95 latency 23 ms/);
   flights = [];
@@ -97,7 +97,7 @@ async function render(page, snapshot, org = { id: 'west' }) {
 test('host observations link to exact correlations; configured agents do not count as usage', async () => {
   const root = await render('intelligence', {
     topology: { nodes: [{ id: 'Idle', kind: 'agent', metadata: { tier: 'small' } }] },
-    flights: [{ event_kind: 'JUDGE_EVAL', principal: 'Judge:Routing', correlation_id: 'a&b' }],
+    flights: [{ eventKind: 'JUDGE_EVAL', principal: 'Judge:Routing', correlationId: 'a&b' }],
   });
   assert.match(root.text, /up to the last 50/);
   assert.match(root.text, /Model events 1/);

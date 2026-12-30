@@ -109,8 +109,8 @@ def main() -> None:
             print(f"\n--- {tid} ---")
             msg: InboundIssue = {"task_id": tid, "body": body}
             engine.submit_external(tid, "IssueReporter", MiniSoftwareFactoryNames.Actors.IntakeActor, "InboundIssue", dict(msg))
-            for ev in [f for f in engine.flight_log if f["correlation_id"] == tid]:
-                print(f"  • {ev['event_kind']:<24} | {ev['principal']:<36} | {ev['detail']}")
+            for ev in [f for f in engine.flight_log if f["correlationId"] == tid]:
+                print(f"  • {ev['eventKind']:<24} | {ev['principal']:<36} | {ev['detail']}")
             print(f"  => MergeGateActor State: {engine.get_actor_state('MergeGateActor', tid)}")
 
         print(f"\nProd Deployed Hashes (LangGraph): {list(deployed.values())}")

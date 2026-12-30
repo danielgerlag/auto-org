@@ -14,6 +14,8 @@ public static partial class RuntimeCertificationHarness
         msg Ask(id: Id, body: Str, score: Int)
         msg Question(id: Id, body: Str)
         msg Answer(id: Id, text: Str)
+        msg Ping(id: Id)
+        msg Pong(id: Id)
 
         readonly tool LookupApi { find(id: Id) -> Str cost_usd: 0.5 }
         irreversible tool AuditApi { note(id: Id) -> Str cost_usd: 0.25 }
@@ -54,6 +56,20 @@ public static partial class RuntimeCertificationHarness
           escalates Lead
           "Answer the question."
         }
+
+        actor Loop[id: Id] {
+          state { turns: Int = 0 }
+          on o: Open from Client { turns = turns + 1 emit Ping(id) -> Echo }
+          on p: Pong from Echo { turns = turns + 1 emit Ping(id) -> Echo }
+        }
+
+        agent Echo {
+          model "worker" turns 2
+          receives Ping
+          emits Pong -> Loop
+          escalates Lead
+          "Answer the ping."
+        }
         """;
 
     // -------------------------------------------------------------------------
@@ -75,10 +91,13 @@ public static partial class RuntimeCertificationHarness
         var bundle = ParseBundleObj(OrgBundle.Build(spec, TckRuntimeEventsSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK")));
         await using var model = new TckModelServer();
 
-        async Task<EventsRun> RunAsync(string behavior, string[] messages, int? maxAttempts = null, bool hotSwap = false)
+        async Task<EventsRun> RunAsync(string behavior, string[] messages, int? maxAttempts = null, bool hotSwap = false, string target = "Desk", int maxHops = 0)
         {
             var bindings = Path.Combine(tmpDir, $"events-{behavior}-{maxAttempts}.toml");
             File.WriteAllText(bindings, $"""
+                [delivery]
+                max_hops = {maxHops}
+
                 [openrouter]
                 api_key = "tck"
                 base_url = "{model.BaseUrl}"
@@ -100,7 +119,7 @@ public static partial class RuntimeCertificationHarness
                 ["envelopeId"] = $"ev-{msg}",
                 ["correlationId"] = "EV",
                 ["sender"] = "Client",
-                ["target"] = "Desk",
+                ["target"] = target,
                 ["msgType"] = msg,
                 ["payload"] = msg == "Ask"
                     ? new JsonObject { ["id"] = "A", ["body"] = "help", ["score"] = 9 }
@@ -163,6 +182,11 @@ public static partial class RuntimeCertificationHarness
         checks.Add(new("15.7", "Model, judge and tool events report the tokens and cost that were used, including before a failure", wrong.Count == 0,
             wrong.Count == 0 ? "tokens and costs match" : $"wrong usage: {string.Join(", ", wrong)}; {answered.Usage} {usedTool.Usage}"));
 
+        var cycle = await RunAsync(TckModelServer.Echo, ["Open"], target: "Loop", maxHops: 2).ConfigureAwait(false);
+        checks.Add(new("15.8", "[delivery].max_hops counts an actor's emits, not an agent's, and stops an actor-agent cycle",
+            cycle is { Pending: 0, Dead: 0, Thrown: 0 } && cycle.Count("ACTOR_TURN") == 3 && cycle.Count("AGENT_RUN") == 2
+            && cycle.Count("DELIVERY_MAX_HOPS_EXCEEDED") == 1, cycle.Summary));
+
         return new(number, id, title, checks.All(c => c.Passed), checks);
     }
 
@@ -211,7 +235,7 @@ public static partial class RuntimeCertificationHarness
     /// </summary>
     private sealed class TckModelServer : IAsyncDisposable
     {
-        public const string Answer = "tck-answer", Reject = "tck-reject", Drop = "tck-drop", ToolThenDrop = "tck-tool-then-drop", Judge = "tck-judge";
+        public const string Answer = "tck-answer", Reject = "tck-reject", Drop = "tck-drop", ToolThenDrop = "tck-tool-then-drop", Judge = "tck-judge", Echo = "tck-echo";
 
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource _stop = new();
@@ -266,6 +290,8 @@ public static partial class RuntimeCertificationHarness
             {
                 Answer => ("200 OK", afterTool ? Completion("done", 100, 10)
                     : Completion("", 100, 10, "emit_Answer_to_External", new JsonObject { ["id"] = "A", ["text"] = "ok" })),
+                Echo => ("200 OK", afterTool ? Completion("done", 100, 10)
+                    : Completion("", 100, 10, "emit_Pong_to_Loop", new JsonObject { ["id"] = "A" })),
                 ToolThenDrop when !afterTool => ("200 OK", Completion("", 100, 10, "decide_Tier", new JsonObject { ["score"] = 1 })),
                 Judge => ("200 OK", Completion("0", 40, 2)),
                 Reject => ("400 Bad Request", Error("tck rejection")),

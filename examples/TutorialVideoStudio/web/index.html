@@ -524,8 +524,8 @@
         renderVideoCard(ev.project_id);
         await refreshProject();
       } else if (ev.type === "flight") {
-        addFeed(ev.event_kind, `${ev.principal} — ${ev.detail}`);
-        if (ev.event_kind === "MAX_TURNS_ESCALATE" || ev.event_kind === "ESCALATE") {
+        addFeed(ev.eventKind, `${ev.principal} — ${ev.detail}`);
+        if (ev.eventKind === "MAX_TURNS_ESCALATE" || ev.eventKind === "ESCALATE") {
           setBusy("error", `${ev.principal}: ${ev.detail}`);
           document.getElementById("promptSlot").innerHTML = `
             <div class="card" style="border-color:var(--amber)">

@@ -302,7 +302,7 @@ def test_delivery_metrics_span_cascade_bound_agent_reruns_and_health(tmp_path):
     try:
         # 1. Cascade StepA -> StepB -> StepC -> External (depth 4 > MaxMailboxes 2)
         engine.submit_external("c-1", "Client", "StepA", "Hop", {"id": "k1"}, envelope_id="env-c1")
-        assert any(ev["event_kind"] == "CASCADE_BOUND_EXCEEDED" for ev in engine.flight_log)
+        assert any(ev["eventKind"] == "CASCADE_BOUND_EXCEEDED" for ev in engine.flight_log)
         assert any(d >= 3 for d in recorded["cascade_depth"])
         assert ("CascadePyOrg", "actor") in recorded["receiver_wait"]
         assert "CascadePyOrg" in recorded["lease_hold"]

@@ -65,7 +65,7 @@ def main() -> None:
         before = len(engine.flight_log)
         engine.submit_external(c["deal_id"], "MarketingDirector", SalesOrgNames.Actors.CampaignActor, "LaunchCampaign", dict(c))
         for fl in engine.flight_log[before:]:
-            print(f"  • {fl['event_kind']:24s} | {fl['principal']:34s} | {fl['detail']}")
+            print(f"  • {fl['eventKind']:24s} | {fl['principal']:34s} | {fl['detail']}")
 
     print("\n--- Final Company Books (LangGraph Python 3.12) ---")
     print(f"  Emails Sent    : {len(books.sent_emails)}")

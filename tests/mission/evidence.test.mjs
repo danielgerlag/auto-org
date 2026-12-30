@@ -50,7 +50,7 @@ const frame = data => ({ eventType: 'flight', payload: { data, correlationId: 'c
 test('live recorder keeps filters, selection and playback while reconciling the host log', async t => {
   t.mock.timers.enable({ apis: ['setInterval'] });
   const first = { principal: 'Cart', correlationId: 'c1', eventKind: 'RUN', timestamp: 't1' };
-  const second = { principal: 'Cart[k]', correlation_id: 'c1', event_kind: 'TURN' };
+  const second = { principal: 'Cart[k]', correlationId: 'c1', eventKind: 'TURN' };
   let flights = [first];
   const { root, update, controller } = await page({
     info: { mode: 'visualizer' }, snapshot: async () => ({ flights }),
@@ -96,7 +96,7 @@ test('full scoped flight log supports exact actor and correlation drill-down acr
       assert.equal(path, '/v1/orgs/shop/flights');
       return [
         { principal: 'CartExtra', correlationId: 'c1', eventKind: 'OTHER' },
-        { principal: 'Cart[k]', correlation_id: 'c1', event_kind: 'ACTOR_TURN' },
+        { principal: 'Cart[k]', correlationId: 'c1', eventKind: 'ACTOR_TURN' },
         { principal: 'Cart[k]', correlationId: 'c10', eventKind: 'OTHER' },
         { principal: 'Tool:Cart', correlationId: 'c1', eventKind: 'TOOL_CALL' },
       ];
@@ -108,7 +108,7 @@ test('full scoped flight log supports exact actor and correlation drill-down acr
   const urls = t.mock.method(URL, 'createObjectURL');
   root.button('Export JSON').click();
   const blob = urls.mock.calls[0].arguments[0];
-  assert.deepEqual(JSON.parse(await blob.text()), [{ principal: 'Cart[k]', correlation_id: 'c1', event_kind: 'ACTOR_TURN' }]);
+  assert.deepEqual(JSON.parse(await blob.text()), [{ principal: 'Cart[k]', correlationId: 'c1', eventKind: 'ACTOR_TURN' }]);
   root.button('Follow c1').onclick();
   assert.match(root.textContent, /3 of 4/);
   root.button('Next').onclick();
@@ -166,7 +166,7 @@ test('flightTiming distinguishes queue wait, model inference and execution laten
     { principal: 'World:Shop', eventKind: 'EXTERNAL_IN', timestamp: '2026-12-16T10:00:00.000Z', latencyMs: 0, inputTokens: 0, outputTokens: 0 },
     { principal: 'Order[1]', eventKind: 'ACTOR_TURN', timestamp: '2026-12-16T10:00:00.500Z', latencyMs: 80, detail: 'on Buy from Shop' },
     { principal: 'Agent:Planner', eventKind: 'AGENT_RUN', timestamp: '2026-12-16T10:00:02.000Z', latencyMs: 1200, inputTokens: 400, outputTokens: 100, costUsd: 0.012 },
-    { principal: 'Judge:Risk', event_kind: 'JUDGE_EVAL', timestamp: '2026-12-16T10:00:02.300Z', latencyMs: 250 },
+    { principal: 'Judge:Risk', eventKind: 'JUDGE_EVAL', timestamp: '2026-12-16T10:00:02.300Z', latencyMs: 250 },
   ];
   assert.equal(eventReadings(events[0]).latency, null);
   assert.equal(eventReadings(events[0]).tokens, null);

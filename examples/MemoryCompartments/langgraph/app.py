@@ -43,7 +43,7 @@ def main() -> None:
     engine.submit_external("INC-901", "Monitoring", MemoryCompartmentsNames.Actors.IncidentGateActor, "AlertEvent", dict(alert))
 
     for ev in engine.flight_log:
-        print(f"  • {ev['event_kind']:<24} | {ev['principal']:<36} | {ev['detail']}")
+        print(f"  • {ev['eventKind']:<24} | {ev['principal']:<36} | {ev['detail']}")
 
     print("\n--- Verifying Concrete Memory Artifacts & Isolation ---")
     print("  1. TriageAgent PRIVATE notes  :", engine.memory.read_private("TriageAgent", "TriageAgent", "triage_notes"))

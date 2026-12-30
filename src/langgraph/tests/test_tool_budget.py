@@ -437,7 +437,7 @@ def test_retry_keeps_the_successful_prefix_after_an_ambiguous_second_call(tmp_pa
             if mode == "recovery":
                 engine.recover_pending_outboxes()
             elif mode == "deferred":
-                engine._deliver_deferred_batch("Desk", "A", handoff.pending[0][2]["batch_id"], "run")
+                engine._deliveries.retry("Desk", "A", handoff.pending[0][2]["batch_id"], "run")
             else:
                 engine.deliver_pending(handoff)
         batch, = engine.actor_store.load_one("Desk", "A").pending_batches

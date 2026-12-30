@@ -35,8 +35,8 @@ def main() -> None:
     )
 
     print("\nFlight log:")
-    for ev in [f for f in engine.flight_log if f["correlation_id"] == "CASE-042-PY"]:
-        print(f"  • {ev['event_kind']:<24} | {ev['principal']:<26} | {ev['detail']}")
+    for ev in [f for f in engine.flight_log if f["correlationId"] == "CASE-042-PY"]:
+        print(f"  • {ev['eventKind']:<24} | {ev['principal']:<26} | {ev['detail']}")
 
     outs = [o for o in engine.external_outputs if o["correlation_id"] == "CASE-042-PY"]
     if not outs:

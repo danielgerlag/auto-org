@@ -106,7 +106,7 @@ def outbox_reaper() -> None:
 threading.Thread(target=outbox_reaper, daemon=True).start()
 ```
 
-When `cluster_actor_forwarder` is set, `AutoOrgLangGraphEngine` releases `_upgrade_lock` before network forwarding, scopes LangGraph's in-memory checkpointer `thread_id` per envelope so re-entrant `Pod A -> Pod B -> Pod A` hops never collide, and holds clearing `pending_outbox` (atomically via `jsonb_set`) until remote `emit` calls succeed. See `infra/scale-test/python-host/server.py` for a complete clustered host.
+When `cluster_actor_forwarder` is set, `AutoOrgLangGraphEngine` releases its bundle-upgrade lock before network forwarding, scopes LangGraph's in-memory checkpointer `thread_id` per envelope so re-entrant `Pod A -> Pod B -> Pod A` hops never collide, and holds clearing `pending_outbox` (atomically via `jsonb_set`) until remote `emit` calls succeed. See `infra/scale-test/python-host/server.py` for a complete clustered host.
 
 **Ingress admission control.** `[ingress] max_inflight` and `max_waiters_per_key` (both default `0`, unbounded) are read into `engine.ingress_admission`. `OrgHttpIngressServer` applies them and returns `429` with `Retry-After`. A custom host should wrap each public request in `with engine.ingress_admission.admit():`, call `engine.submit_external(..., ingress_root=True)`, and map `IngressBackpressureError` to `429` with `Retry-After: exc.retry_after_sec`. Pass `ingressRoot` from `/internal/deliver` bodies to `submit_external(ingress_root=...)` so the owner pod enforces the key cap; `route_or_forward` raises `IngressBackpressureError` when the owner sheds the request. See [No-Code Server](/server) ("Ingress admission control").
 

@@ -1,7 +1,7 @@
 import { button, el, json } from './ui.js';
 
 function flightKind({ eventType, payload }) {
-  return eventType === 'flight' ? payload?.data?.eventKind ?? payload?.data?.event_kind : null;
+  return eventType === 'flight' ? payload?.data?.eventKind : null;
 }
 
 export function roleTaskChanged(event) {

@@ -220,7 +220,7 @@ actor Sink[id: Id] {
         gates = engine.pending_role_task_requests("run")
         assert len(gates) == 1
         assert gates[0]["actor"] == "Worker"
-        assert engine._parked_gate_for_batch("run", batch["batch_id"]) is not None
+        assert engine._deliveries.gates.find_for_batch("run", batch["batch_id"]) is not None
         assert engine.recover_pending_outboxes() == 0
         engine.resume_role_task("run", {"response": {"approved": True}, "principal": "lead"})
         assert engine.pending_role_task_requests("run") == []

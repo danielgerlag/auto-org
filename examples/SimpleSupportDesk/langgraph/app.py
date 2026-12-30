@@ -49,8 +49,8 @@ def main() -> None:
         print(f"\n--- {tid}: {body} ---")
         msg: CustomerTicket = {"ticket_id": tid, "body": body}
         engine.submit_external(tid, "Customer", SimpleSupportDeskNames.Actors.RefundGateActor, "CustomerTicket", dict(msg))
-        for ev in [f for f in engine.flight_log if f["correlation_id"] == tid]:
-            print(f"  • {ev['event_kind']:<24} | {ev['principal']:<32} | {ev['detail']}")
+        for ev in [f for f in engine.flight_log if f["correlationId"] == tid]:
+            print(f"  • {ev['eventKind']:<24} | {ev['principal']:<32} | {ev['detail']}")
 
     print(f"\nIdempotent Payouts Recorded: {list(payouts.values())}")
 
