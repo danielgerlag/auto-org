@@ -1851,6 +1851,8 @@ public sealed class E2BSandboxProviderTests
             }
             if (captured.Uri.AbsolutePath == "/v2/sandboxes/sbx-1/connect")
                 return new HttpResponseMessage(HttpStatusCode.NotFound) { Content = new StringContent("gone") };
+            if (captured.Uri.AbsolutePath == "/v2/sandboxes/sbx-2/connect")
+                return JsonResponse("""{"sandboxID":"sbx-2","envdAccessToken":"tok-2"}""");
             if (captured.Uri.AbsolutePath == "/process.Process/Start")
             {
                 var sbxId = Header(captured, "E2b-Sandbox-Id");
@@ -1894,6 +1896,16 @@ public sealed class E2BSandboxProviderTests
         var ex = await Assert.ThrowsAsync<SandboxException>(() => oldHandle.SnapshotAsync());
         Assert.Contains("obsolete", ex.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(["sbx-1"], pausedIds);
+
+        // Reaping and reconnecting the same sandbox publishes a new handle; the old one would save outdated lease data.
+        await leaseStore.SaveAsync(persisted! with { LastActiveUtc = DateTimeOffset.UtcNow.AddHours(-2) });
+        await Task.Delay(20);
+        Assert.Equal(1, await provider.ReapIdleAsync(TimeSpan.Zero, snapshotOnIdle: true));
+        var reconnected = await provider.AcquireAsync("agent", "thread", profile);
+        Assert.Equal("sbx-2", reconnected.Sandbox.SandboxId);
+        Assert.NotSame(oldHandle, reconnected.Sandbox);
+        await Assert.ThrowsAsync<SandboxException>(() => oldHandle.SnapshotAsync());
+        Assert.Equal("running", (await leaseStore.LoadAsync("agent", "thread"))?.State);
     }
 
     private sealed class ConditionalThrowingLeaseStore(ISandboxLeaseStore inner, Func<SandboxLeaseRef, bool> shouldThrow) : ISandboxLeaseStore

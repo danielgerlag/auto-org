@@ -1142,6 +1142,110 @@ public sealed class PortableSandboxTests
     }
 
     [Fact]
+    public async Task LocalDir_EditPreservesBytes_ReaperSkipsActiveTurn_AndMissingSeedFails()
+    {
+        var tmp = Path.Combine(Path.GetTempPath(), $"aorg-sbx-shared-{Guid.NewGuid():N}");
+        try
+        {
+            var profile = new SandboxProfileEntry("dev", Egress: "allow_all");
+            var missingSeed = profile with
+            {
+                SeedFiles =
+                [
+                    new SandboxSeedFileEntry(SourcePath: Path.Combine(tmp, "first.md"), DestinationPath: "/workspace/first.md", ReadOnly: true),
+                    new SandboxSeedFileEntry(SourcePath: Path.Combine(tmp, "late.md"), DestinationPath: "/workspace/late.md")
+                ]
+            };
+            Directory.CreateDirectory(tmp);
+            await File.WriteAllTextAsync(Path.Combine(tmp, "first.md"), "first");
+            var files = new InMemoryFileStore();
+            var binding = new SandboxBindingEntry("local_dir", tmp, IdleTtlMinutes: 1.0,
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["dev"] = profile });
+            await using var mgr = AgentSandboxManager.TryCreate(binding, tmp, new InMemoryAgentThreadStore(), files)!;
+
+            var ex = await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("Coder", "t-missing-seed", missingSeed));
+            Assert.Equal(SandboxErrorCode.NotFound, ex.Code);
+            await File.WriteAllTextAsync(Path.Combine(tmp, "late.md"), "late");
+            var retried = await mgr.AcquireAsync("Coder", "t-missing-seed", missingSeed);
+            Assert.Equal("first", await retried.Sandbox.ReadFileTextAsync("first.md"));
+            Assert.Equal("late", await retried.Sandbox.ReadFileTextAsync("late.md"));
+            // Another replica purged this lease, so the reaper has to drop the handle that still holds tokens.
+            await mgr.LeaseStore.DeleteAsync("Coder", "t-missing-seed");
+            Assert.Equal(1, await mgr.ReapIdleAsync());
+            Assert.False(mgr.Provider.RevokeActiveIdentity("Coder", "t-missing-seed"));
+
+            var acq = await mgr.AcquireAsync("Coder", "t-1", profile);
+            byte[] original = [0xEF, 0xBB, 0xBF, .. "one\r\ntwo\r\n"u8, 0xFF, 0xFE];
+            await acq.Sandbox.WriteFileBytesAsync("mixed.bin", original);
+            Assert.True(await acq.Sandbox.EditFileAsync("mixed.bin", "two", "three"));
+            Assert.Equal([0xEF, 0xBB, 0xBF, .. "one\r\nthree\r\n"u8, 0xFF, 0xFE], await acq.Sandbox.ReadFileBytesAsync("mixed.bin"));
+
+            var idle = (await mgr.LeaseStore.LoadAsync("Coder", "t-1"))! with { LastActiveUtc = DateTimeOffset.UtcNow.AddMinutes(-10) };
+            await mgr.LeaseStore.SaveAsync(idle);
+            mgr.BeginTurn("Coder", "t-1");
+            Assert.Equal(0, await mgr.ReapIdleAsync());
+            await mgr.EndTurnAsync("Coder", "t-1");
+            await mgr.LeaseStore.SaveAsync(idle);
+            Assert.Equal(1, await mgr.ReapIdleAsync());
+
+            // workspace_archive defaults to none, so a snapshot without a live handle must not upload the workspace.
+            Assert.Null((await mgr.Provider.SnapshotAsync("Coder", "t-1"))!.WorkspaceArchiveFileId);
+            Assert.Single(mgr.Provider.GetAuditEvents(limit: 0));
+        }
+        finally
+        {
+            if (Directory.Exists(tmp)) ForceDeleteDir(tmp);
+        }
+    }
+
+    [Fact]
+    public async Task AzureAcaSandbox_ReadOnlyPathsSurviveReacquire_InvalidMetadataFailsClosed_AndFailedDeleteThrows()
+    {
+        var handler = new StubHttpMessageHandler((req, _) => Task.FromResult(new HttpResponseMessage(
+            req.Method == HttpMethod.Delete ? HttpStatusCode.InternalServerError : HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                req.RequestUri!.AbsolutePath.EndsWith("/executions", StringComparison.Ordinal)
+                    ? """{"status":"0","result":{"stdout":"","stderr":""}}"""
+                    : """{"value":[]}""",
+                Encoding.UTF8, "application/json")
+        }));
+        var seed = Path.Combine(Path.GetTempPath(), $"aorg-aca-ro-{Guid.NewGuid():N}.txt");
+        await File.WriteAllTextAsync(seed, "seeded");
+        try
+        {
+            var profile = new SandboxProfileEntry("aca", Egress: "allow_all",
+                SeedFiles: [new SandboxSeedFileEntry(SourcePath: seed, DestinationPath: "/workspace/rules.txt", ReadOnly: true)]);
+            var binding = new SandboxBindingEntry("aca_sandbox",
+                Options: new Dictionary<string, string> { ["pool_management_endpoint"] = "https://pool.example", ["api_key"] = "k" },
+                Profiles: new Dictionary<string, SandboxProfileEntry> { ["aca"] = profile });
+            var leases = new ThreadBackedSandboxLeaseStore(new InMemoryAgentThreadStore());
+
+            // Each acquire comes from a new replica, so only the lease can carry the read-only paths.
+            for (int replica = 0; replica < 3; replica++)
+            {
+                await using var provider = new AzureAcaSandboxProvider(new SandboxProviderContext(binding, null, leases, null, $"n{replica}"), handler);
+                var acq = await provider.AcquireAsync("Coder", "t-1", profile);
+                var denied = await Assert.ThrowsAsync<SandboxException>(() => acq.Sandbox.WriteFileTextAsync("rules.txt", "tampered"));
+                Assert.Equal(SandboxErrorCode.ReadOnlyViolation, denied.Code);
+                Assert.Contains("rules.txt", acq.Lease.Metadata!["readonlyPaths"]);
+
+                await acq.Sandbox.WriteFileTextAsync("notes.txt", "ok");
+                await Assert.ThrowsAsync<SandboxException>(() => acq.Sandbox.DeleteFileAsync("notes.txt"));
+            }
+
+            var lease = (await leases.LoadAsync("Coder", "t-1"))!;
+            await leases.SaveAsync(lease with { Metadata = new Dictionary<string, string>(lease.Metadata!) { ["readonlyPaths"] = "{oops" } });
+            await using var last = new AzureAcaSandboxProvider(new SandboxProviderContext(binding, null, leases, null, "n9"), handler);
+            var invalid = await Assert.ThrowsAsync<SandboxException>(() => last.AcquireAsync("Coder", "t-1", profile));
+            Assert.Contains("readonlyPaths", invalid.Message, StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.Delete(seed);
+        }
+    }
+    [Fact]
     public async Task AzureAcaSandbox_EntraAuth_TokenCaching_RefreshOn401_AndIdentityEndpoint()
     {
         // 1. Custom token acquirer: caches token across calls, omits x-ms-apikey, refreshes once on 401
