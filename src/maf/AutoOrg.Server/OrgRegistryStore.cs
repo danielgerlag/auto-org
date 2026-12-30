@@ -717,9 +717,15 @@ public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inn
         return entry is null ? null : Unprefix(entry);
     }
 
-    public Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
-        => Share is null ? inner.AcquireDistributedLockAsync(Prefix(actorName), key, ct)
-            : SharedTurns.OpenAsync(Share, () => inner.AcquireDistributedLockAsync(Prefix(actorName), key, ct), ct);
+    public Task<ActorDeliveryBatch?> LoadPendingBatchAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
+        => inner.LoadPendingBatchAsync(Prefix(actorName), key, actor, batchId, ct);
+
+    public async Task<IAsyncDisposable> AcquireDistributedLockAsync(string actorName, string key, CancellationToken ct = default)
+        => await OpenTurnAsync(actorName, key, ct).ConfigureAwait(false);
+
+    public Task<IActorTurn> OpenTurnAsync(string actorName, string key, CancellationToken ct = default)
+        => Share is null ? inner.OpenTurnAsync(Prefix(actorName), key, ct)
+            : SharedTurns.OpenAsync(Share, () => inner.OpenTurnAsync(Prefix(actorName), key, ct), ct);
 
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
     {

@@ -414,45 +414,18 @@ public sealed class OutboxPoisonAndUnknownTargetTests
           }
         """;
 
-    private sealed class FaultyTargetActorStore(IActorStateStore inner, string failingActor) : IActorStateStore
+    private sealed class FaultyTargetActorStore(IActorStateStore inner, string failingActor) : ForwardingActorStateStore(inner)
     {
         public int RemainingFailures { get; set; }
-        public bool IsDistributed => inner.IsDistributed;
-        public Task<IActorTurn> OpenTurnAsync(string actorName, string key, CancellationToken ct = default)
+        public override Task<IActorTurn> OpenTurnAsync(string actorName, string key, CancellationToken ct = default)
         {
             if (actorName == failingActor && RemainingFailures > 0)
             {
                 RemainingFailures--;
                 throw new InvalidOperationException("PostgreSQL connection pool is saturated (simulated).");
             }
-            return inner.OpenTurnAsync(actorName, key, ct);
+            return base.OpenTurnAsync(actorName, key, ct);
         }
-        public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
-            => inner.LoadOneAsync(actorName, key, actor, ct);
-        public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
-            => inner.LoadAllAsync(actors, ct);
-        public Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(IReadOnlyDictionary<string, ActorDecl> actors, TimeSpan minAge, CancellationToken ct = default)
-            => inner.LoadStalePendingOutboxesAsync(actors, minAge, ct);
-        public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
-            => inner.CommitAsync(actorName, key, state, batch, ct);
-        public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
-            => inner.AcknowledgeAsync(actorName, key, batchId, ct);
-        public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
-            => inner.RecordBatchFailureAsync(actorName, key, batchId, error, maxAttempts, permanent, ct);
-        public Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
-            => inner.RequeueDeadBatchAsync(actorName, key, batchId, ct);
-        public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
-            => inner.DiscardDeadBatchAsync(actorName, key, batchId, ct);
-        public Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
-            => inner.TryClaimBatchAsync(actorName, key, batchId, owner, lease, ct);
-        public Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
-            => inner.ReleaseBatchClaimAsync(actorName, key, batchId, owner, ct);
-        public Task<ActorDeliveryBatch?> LoadPendingBatchAsync(string actorName, string key, ActorDecl actor, string batchId, CancellationToken ct = default)
-            => inner.LoadPendingBatchAsync(actorName, key, actor, batchId, ct);
-        public Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
-            => inner.TryCheckpointBatchAsync(actorName, key, batchId, owner, deliveredThrough, ct);
-        public Task<OutboxBacklogStats> GetPendingOutboxStatsAsync(string? actorPrefix = null, CancellationToken ct = default)
-            => inner.GetPendingOutboxStatsAsync(actorPrefix, ct);
     }
 
     private static OrgRuntimeConfig CreateFakeBedrockConfig() => new(

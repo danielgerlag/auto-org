@@ -13,12 +13,14 @@ This guide walks through turning a verified `.aorg` specification into a `.NET 1
 
 ## 1. Project setup and Plane 2 contract generation
 
-Install the provider-neutral MAF host (`AutoOrg.Runtime.Maf`), the model provider package(s) you use, and the optional Plane 2 Roslyn Source Generator (`AutoOrg.Contracts.Generator`):
+Install the provider-neutral MAF host (`AutoOrg.Runtime.Maf`), the model provider package(s) you use, and the optional Plane 2 Roslyn Source Generator (`AutoOrg.Contracts.Generator`). Add `AutoOrg.Verify` if your app checks the spec at startup, as step 5 does. The runtime packages do not bring it in:
 
 ```bash
 dotnet add package AutoOrg.Runtime.Maf --prerelease
 dotnet add package AutoOrg.Runtime.Foundry --prerelease   # or Bedrock / Vertex / OpenRouter / GitHubCopilot
 dotnet add package AutoOrg.Contracts.Generator --prerelease
+# Optional: model checker and proof tools, to verify a spec inside your app
+dotnet add package AutoOrg.Verify --prerelease
 # Optional: Microsoft Orleans virtual-grain hosting
 dotnet add package AutoOrg.Runtime.Orleans --prerelease
 ```
@@ -36,6 +38,7 @@ Keep your `.aorg` spec and `bindings/aorg.<env>.toml` at the app root and pass t
   <ItemGroup>
     <PackageReference Include="AutoOrg.Runtime.Maf" Version="0.1.0-preview.12" />
     <PackageReference Include="AutoOrg.Runtime.Foundry" Version="0.1.0-preview.12" />
+    <PackageReference Include="AutoOrg.Verify" Version="0.1.0-preview.12" />
     <PackageReference Include="AutoOrg.Contracts.Generator" Version="0.1.0-preview.12" PrivateAssets="all" />
   </ItemGroup>
 

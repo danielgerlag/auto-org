@@ -227,24 +227,19 @@ public sealed class ActorFeaturesTests
         Assert.Equal("NonNegativeBalance", reentrantRep.ViolatedProperty);
     }
 
-    private sealed class SpyActorStateStore : IActorStateStore
+    private sealed class SpyActorStateStore() : ForwardingActorStateStore(new InMemoryActorStateStore())
     {
-        private readonly InMemoryActorStateStore _inner = new();
         public ConcurrentBag<string> SavedActors { get; } = [];
         public ConcurrentBag<string> AcknowledgedActors { get; } = [];
-        public Task<IReadOnlyList<ActorPersistedEntry>> LoadAllAsync(IReadOnlyDictionary<string, ActorDecl> actors, CancellationToken ct = default)
-            => _inner.LoadAllAsync(actors, ct);
-        public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
+        public override Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
         {
             SavedActors.Add(actorName);
-            return _inner.CommitAsync(actorName, key, state, batch, ct);
+            return base.CommitAsync(actorName, key, state, batch, ct);
         }
-        public Task<ActorPersistedEntry?> LoadOneAsync(string actorName, string key, ActorDecl actor, CancellationToken ct = default)
-            => _inner.LoadOneAsync(actorName, key, actor, ct);
-        public Task AcknowledgeAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+        public override Task<bool> TryAcknowledgeBatchAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)
         {
             AcknowledgedActors.Add(actorName);
-            return _inner.AcknowledgeAsync(actorName, key, batchId, ct);
+            return base.TryAcknowledgeBatchAsync(actorName, key, batchId, owner, ct);
         }
     }
 
