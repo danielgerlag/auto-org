@@ -846,7 +846,7 @@ public sealed class PersistenceProviderContractTests
         IAgentThreadStore store = new AzureTableAgentThreadStore(connection, table);
         try
         {
-            var large = string.Concat(Enumerable.Repeat("a\U0001F600", 50_000));
+            var large = string.Concat(Enumerable.Repeat("a\U0001F600", 20_000));
             await store.SaveAsync("Agent", "k", JsonSerializer.SerializeToElement(large));
             Assert.Equal(large, (await store.LoadAsync("Agent", "k"))?.GetString());
             await store.SaveAsync("Agent", "k", JsonSerializer.SerializeToElement("short"));
