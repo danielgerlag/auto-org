@@ -239,7 +239,7 @@ public sealed class ModelFailureTests : IDisposable
     public async Task CrashBetweenTheConversationAndTheProcessedList_KeepsTheTurn()
     {
         var model = new ScriptedModel(Answer("first"), Say("done"), Say("next"));
-        var threads = new CrashingThreadStore();
+        var threads = new CrashingThreadStore(1);
         await using var engine = ScriptedEngine(model, threads: threads);
 
         await Assert.ThrowsAsync<IOException>(() => AskAsync(engine));
@@ -257,6 +257,36 @@ public sealed class ModelFailureTests : IDisposable
         var calls = model.Calls;
         await engine.DispatchInternalOutboxEmitAsync("c1", "Desk", "Helper", "Question", Question(), model.FirstEnvelopeId(engine));
         Assert.Equal(calls, model.Calls);
+    }
+
+    [Fact]
+    public async Task TwoCrashesInARow_KeepBothTurns()
+    {
+        var model = new ScriptedModel(Answer("first"), Say("done"), Answer("second"), Say("done"));
+        // The second write lists the first turn again, before the second turn replaces the conversation.
+        await using var engine = ScriptedEngine(model, threads: new CrashingThreadStore(1, 3));
+
+        await Assert.ThrowsAsync<IOException>(() => AskAsync(engine));
+        await Assert.ThrowsAsync<IOException>(() => AskAsync(engine, "ask-2"));
+        await engine.RecoverPendingOutboxesAsync();
+
+        Assert.Equal(4, model.Calls);
+        Assert.Equal(2, engine.GetActorState("Inbox", "A")!["answers"]);
+        Assert.Empty(await PendingAsync(engine));
+    }
+
+    [Fact]
+    public async Task EnvelopeIdsSavedWithoutMessages_AreStillDuplicates()
+    {
+        var threads = new InMemoryAgentThreadStore();
+        await threads.SaveAsync("__agent_processed__:Helper", "A", JsonSerializer.SerializeToElement(new[] { "old" }));
+        var model = new ScriptedModel();
+        await using var engine = ScriptedEngine(model, threads: threads);
+
+        await engine.SubmitExternalAsync("c1", "Desk", "Helper", "Question", Question(), "old");
+
+        Assert.Equal(0, model.Calls);
+        Assert.Equal(1, Count(engine, "AGENT_DUPLICATE_IGNORED"));
     }
 
     [Fact]
@@ -402,11 +432,11 @@ public sealed class ModelFailureTests : IDisposable
         }
     }
 
-    /// <summary>Loses the first write of the processed list, after the conversation was written.</summary>
-    private sealed class CrashingThreadStore : IAgentThreadStore
+    /// <summary>Loses the given writes of the processed list, counted from 1. Conversations are written.</summary>
+    private sealed class CrashingThreadStore(params int[] lost) : IAgentThreadStore
     {
         private readonly InMemoryAgentThreadStore _inner = new();
-        private bool _crashed;
+        private int _writes;
 
         public string BackendDescription => "crashing";
         public Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default) => _inner.LoadAsync(agentName, threadKey, ct);
@@ -415,10 +445,9 @@ public sealed class ModelFailureTests : IDisposable
 
         public Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default)
         {
-            if (_crashed || !agentName.StartsWith("__agent_processed__:", StringComparison.Ordinal))
-                return _inner.SaveAsync(agentName, threadKey, serializedSession, ct);
-            _crashed = true;
-            throw new IOException("The process stopped.");
+            if (agentName.StartsWith("__agent_processed__:", StringComparison.Ordinal) && lost.Contains(++_writes))
+                throw new IOException("The process stopped.");
+            return _inner.SaveAsync(agentName, threadKey, serializedSession, ct);
         }
     }
 

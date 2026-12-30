@@ -84,8 +84,8 @@ internal sealed class AgentThread(AgentActivation activation, IThreadTurn turn, 
             && await turn.LoadAsync(_agentName, ct).ConfigureAwait(false) is { ValueKind: JsonValueKind.Object } saved)
         {
             // Not every store writes the session and the processed list together. After a crash in between, only the session
-            // has its turn.
-            AddProcessed(saved);
+            // has its turn. List it before another turn replaces the session.
+            if (AddProcessed(saved)) await turn.SaveAsync(_processedName, SerializeProcessed(), ct).ConfigureAwait(false);
             Session = saved.TryGetProperty("session", out var session) ? session : saved;
         }
         return _processed.TryGetValue(activation.EnvelopeId, out var emitted) ? ReadEmits(emitted) : null;
@@ -103,7 +103,7 @@ internal sealed class AgentThread(AgentActivation activation, IThreadTurn turn, 
             payload = JsonNode.Parse(InboxEntryCodec.SerializePayload(e.Payload))
         }));
         _processed[activation.EnvelopeId] = emitted;
-        var processed = JsonSerializer.SerializeToElement(_processed.Select(p => new { envelope_id = p.Key, emitted = p.Value }));
+        var processed = SerializeProcessed();
         if (session is { } updated)
             await turn.SaveWithProcessedAsync(_agentName,
                 JsonSerializer.SerializeToElement(new { envelope_id = activation.EnvelopeId, emitted, session = updated }), processed, ct).ConfigureAwait(false);
@@ -111,10 +111,20 @@ internal sealed class AgentThread(AgentActivation activation, IThreadTurn turn, 
             await turn.SaveAsync(_processedName, processed, ct).ConfigureAwait(false);
     }
 
-    private void AddProcessed(JsonElement entry)
+    private JsonElement SerializeProcessed()
+        => JsonSerializer.SerializeToElement(_processed.Select(p => new { envelope_id = p.Key, emitted = p.Value }));
+
+    /// <summary>Adds an entry unless it is known. One without emits, or that is only an envelope id, replays nothing.</summary>
+    private bool AddProcessed(JsonElement entry)
     {
-        if (entry.ValueKind == JsonValueKind.Object && entry.TryGetProperty("envelope_id", out var id) && id.GetString() is { } envelopeId)
-            _processed[envelopeId] = entry.TryGetProperty("emitted", out var emitted) ? emitted : JsonSerializer.SerializeToElement(Array.Empty<object>());
+        JsonElement id = entry, emitted = default;
+        if (entry.ValueKind == JsonValueKind.Object)
+        {
+            entry.TryGetProperty("envelope_id", out id);
+            entry.TryGetProperty("emitted", out emitted);
+        }
+        return id.ValueKind == JsonValueKind.String && _processed.TryAdd(id.GetString()!,
+            emitted.ValueKind == JsonValueKind.Array ? emitted : JsonSerializer.SerializeToElement(Array.Empty<object>()));
     }
 
     private List<OrgEnvelope> ReadEmits(JsonElement emitted)

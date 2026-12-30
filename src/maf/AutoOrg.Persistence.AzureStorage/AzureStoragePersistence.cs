@@ -723,6 +723,31 @@ internal sealed class AzureTableBatchLeaseRecords(TableClient table) : IBatchLea
     }
 }
 
+/// <summary>
+/// Stores a string of any length up to the 1 MiB entity limit, although one property holds only 64 KiB: every 30,000 UTF-16
+/// code units it continues in <c>{field}__1</c>, <c>{field}__2</c>, ... and never splits a surrogate pair.
+/// </summary>
+internal static class LongTableString
+{
+    private const int ChunkChars = 30_000;
+
+    public static void Write(TableEntity entity, string field, string text)
+    {
+        var parts = text.Length > ChunkChars ? DocumentInboxStore.SplitUtf16(text, ChunkChars) : [text];
+        for (var n = 0; n < parts.Count; n++)
+            entity[n == 0 ? field : $"{field}__{n}"] = parts[n];
+    }
+
+    public static string? Read(TableEntity entity, string field)
+    {
+        var first = entity.GetString(field);
+        if (!entity.ContainsKey($"{field}__1")) return first;
+        var text = new StringBuilder(first);
+        for (var n = 1; entity.TryGetValue($"{field}__{n}", out var part) && part is string s; n++) text.Append(s);
+        return text.ToString();
+    }
+}
+
 public sealed class AzureTableAgentThreadStore : IAgentThreadStore
 {
     private readonly TableClient _table;
@@ -761,7 +786,7 @@ public sealed class AzureTableAgentThreadStore : IAgentThreadStore
                 await DeleteAsync(agentName, threadKey, ct).ConfigureAwait(false);
                 return null;
             }
-            var json = e.GetString("SessionJson");
+            var json = LongTableString.Read(e, "SessionJson");
             if (string.IsNullOrWhiteSpace(json)) return null;
             using var doc = JsonDocument.Parse(json);
             return doc.RootElement.Clone();
@@ -779,9 +804,9 @@ public sealed class AzureTableAgentThreadStore : IAgentThreadStore
             AzureTableMemoryBackend.EncodeKey(threadKey))
         {
             ["ThreadKey"] = threadKey,
-            ["SessionJson"] = serializedSession.GetRawText(),
             ["SavedAtUtc"] = DateTimeOffset.UtcNow.ToString("O")
         };
+        LongTableString.Write(entity, "SessionJson", serializedSession.GetRawText());
         await _table.UpsertEntityAsync(entity, TableUpdateMode.Replace, ct).ConfigureAwait(false);
     }
 
@@ -990,7 +1015,6 @@ public sealed class AzureTableReminderStore : IReminderStore
 /// </summary>
 public sealed class AzureTableInboxDocumentStore : IInboxDocumentStore
 {
-    private const int ChunkChars = 30_000;
     private readonly TableClient _table;
 
     public AzureTableInboxDocumentStore(string connectionString, string tableName = "AutoOrgInbox")
@@ -1017,10 +1041,8 @@ public sealed class AzureTableInboxDocumentStore : IInboxDocumentStore
             {
                 case null:
                     break;
-                case string s when s.Length > ChunkChars:
-                    var parts = DocumentInboxStore.SplitUtf16(s, ChunkChars);
-                    for (var n = 0; n < parts.Count; n++)
-                        e[n == 0 ? k : $"{k}__{n}"] = parts[n];
+                case string s:
+                    LongTableString.Write(e, k, s);
                     break;
                 case int i:
                     e[k] = (long)i;
@@ -1042,19 +1064,11 @@ public sealed class AzureTableInboxDocumentStore : IInboxDocumentStore
             fields[k] = v switch
             {
                 int i => (long)i,
-                string s => Joined(e, k, s),
+                string => LongTableString.Read(e, k),
                 _ => v
             };
         }
         return new InboxDocument(e.PartitionKey, e.RowKey, fields, e.ETag.ToString());
-    }
-
-    private static string Joined(TableEntity e, string field, string first)
-    {
-        if (!e.ContainsKey($"{field}__1")) return first;
-        var sb = new StringBuilder(first);
-        for (var n = 1; e.TryGetValue($"{field}__{n}", out var part) && part is string s; n++) sb.Append(s);
-        return sb.ToString();
     }
 
     private static string Quote(string s) => "'" + s.Replace("'", "''", StringComparison.Ordinal) + "'";
