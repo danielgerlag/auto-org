@@ -199,6 +199,34 @@ public sealed class ToolBudgetTests
     }
 
     [Fact]
+    public async Task OnlyTheHostCanRetireReplayKeysAfterAcknowledgement()
+    {
+        var tool = new Recorder();
+        await using var engine = Engine(tool, "0.25");
+        var env = new OrgEnvelope("e", "run", "Client", "Desk", "Start", new Dictionary<string, object?> { ["id"] = "A" });
+        var handoff = await engine.SubmitExternalWithHandoffAsync(env);
+        Assert.False(await engine.TryFinalizeToolHistoryAsync("run"));
+        Assert.True(await engine.DeliverPendingAsync(handoff));
+        Assert.Equal(3, engine.Budgets.GetToolHistoryStats().ReplayKeys);
+        Assert.True(await engine.TryFinalizeToolHistoryAsync("run"));
+        Assert.Equal(0, engine.Budgets.GetToolHistoryStats().ReplayKeys);
+        Assert.Equal(0.75, engine.Budgets.GetSnapshot("run").TotalUsd);
+    }
+
+    [Fact]
+    public async Task DeadLetterStillOwnsItsPaidPrefix()
+    {
+        await using var engine = Engine(new Recorder());
+        await Assert.ThrowsAsync<ToolBudgetExceededException>(() => Submit(engine));
+        var dead = Assert.Single(await engine.ListDeadOutboxBatchesAsync());
+        Assert.False(await engine.TryFinalizeToolHistoryAsync("run"));
+        Assert.Equal(1, engine.Budgets.GetToolHistoryStats().ReplayKeys);
+        await engine.DiscardDeadOutboxBatchAsync(dead.Batch.BatchId);
+        Assert.True(await engine.TryFinalizeToolHistoryAsync("run"));
+        Assert.True(engine.Budgets.GetSnapshot("run").Breached);
+    }
+
+    [Fact]
     public async Task ReadonlyCallsAreCheckedBeforeCommit()
     {
         var tool = new Recorder("Lookup");

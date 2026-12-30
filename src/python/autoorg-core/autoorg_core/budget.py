@@ -27,6 +27,16 @@ class BudgetSnapshot:
     reserved_usd: float = 0.0
 
 
+@dataclass(frozen=True)
+class ToolHistoryStats:
+    """Aggregate tool replay state in this tracker, including retained ledger rows."""
+
+    correlations: int
+    finalized_correlations: int
+    replay_keys: int
+    active_reservations: int
+
+
 class ToolBudgetExceededError(PermissionError):
     """A permanent refusal. No adapter was invoked for the denied call."""
 
@@ -40,7 +50,10 @@ class _CorrelationLedger:
         self.started = time.monotonic()
         self.total_usd: float = 0.0
         self.reserved_usd: float = 0.0
-        self.priced_effects: set[str] = set()
+        # An empty set is still open for new tools. None permanently closes this row
+        # and frees even the empty set's storage when many correlations retire.
+        self.priced_effects: set[str] | None = set()
+        self.active_reservations = 0
         self.total_tokens: int = 0
         self.breached: bool = False
         self.breached_budget_name: str | None = None
@@ -138,6 +151,44 @@ class CorrelationBudgetTracker:
             raise ValueError(f"Invalid USD price for tool '{tool_name}'.")
         return cost
 
+    def tool_history_stats(self) -> ToolHistoryStats:
+        """Return a consistent snapshot without exposing correlation or operation IDs."""
+        with self._lock:
+            finalized = keys = active = 0
+            for ledger in self._ledgers.values():
+                if ledger.priced_effects is None:
+                    finalized += 1
+                else:
+                    keys += len(ledger.priced_effects)
+                active += ledger.active_reservations
+            return ToolHistoryStats(
+                correlations=len(self._ledgers), finalized_correlations=finalized,
+                replay_keys=keys, active_reservations=active,
+            )
+
+    def try_finalize_tool_history(self, correlation_id: str) -> bool:
+        """Discard replay keys only after the host has permanently fenced all reuse.
+
+        The host must drain outstanding work and rule out retries across all replicas
+        and restarts. This tracker can only check local reservations. The ledger,
+        including its breach status, remains terminal for tools in this tracker.
+        """
+        with self._lock:
+            ledger = self._ledgers.get(correlation_id)
+            if ledger is None or ledger.active_reservations:
+                return False
+            ledger.priced_effects = None
+            return True
+
+    def _tool_ledger_locked(self, correlation_id: str) -> tuple[_CorrelationLedger, set[str]]:
+        ledger = self._ledgers.get(correlation_id)
+        if ledger is None:
+            ledger = _CorrelationLedger()
+            self._ledgers[correlation_id] = ledger
+        if ledger.priced_effects is None:
+            raise RuntimeError("Tool history has been finalized for this correlation.")
+        return ledger, ledger.priced_effects
+
     @contextmanager
     def reserve_tool_call(
         self, correlation_id: str, tool_name: str, idempotency_key: str | None = None,
@@ -147,20 +198,23 @@ class CorrelationBudgetTracker:
         An outbox retry reuses its original charge. No ledger lock is held during I/O.
         """
         with self._lock:
-            ledger = self._ledgers.setdefault(correlation_id, _CorrelationLedger())
-            replay = idempotency_key is not None and idempotency_key in ledger.priced_effects
+            ledger, effects = self._tool_ledger_locked(correlation_id)
+            replay = idempotency_key is not None and idempotency_key in effects
             cost = 0.0 if replay else self._tool_price(tool_name)
             self._evaluate_locked(ledger, projected_usd=cost)
             if ledger.breached:
                 raise ToolBudgetExceededError(self._to_snapshot(correlation_id, ledger), tool_name)
             # Even a free effect can be retried after a hot swap introduces a price or a cap.
             if not replay and idempotency_key is not None:
-                ledger.priced_effects.add(idempotency_key)
+                effects.add(idempotency_key)
+            # A free call or replay holds no dollars but can still be in flight.
+            ledger.active_reservations += 1
             ledger.reserved_usd += cost
         try:
             yield
         finally:
             with self._lock:
+                ledger.active_reservations -= 1
                 ledger.reserved_usd = max(0.0, ledger.reserved_usd - cost)
                 ledger.total_usd += cost
                 self._evaluate_locked(ledger)
@@ -168,11 +222,11 @@ class CorrelationBudgetTracker:
     def restore_tool_charge(self, correlation_id: str, tool_name: str, idempotency_key: str) -> None:
         """Rebuild known spend from the completed prefix of an unacknowledged batch."""
         with self._lock:
-            ledger = self._ledgers.setdefault(correlation_id, _CorrelationLedger())
-            if idempotency_key in ledger.priced_effects:
+            ledger, effects = self._tool_ledger_locked(correlation_id)
+            if idempotency_key in effects:
                 return
             cost = self._tool_price(tool_name)
-            ledger.priced_effects.add(idempotency_key)
+            effects.add(idempotency_key)
             ledger.total_usd += cost
             self._evaluate_locked(ledger)
 
@@ -182,17 +236,24 @@ class CorrelationBudgetTracker:
         tool_name: str,
         explicit_usd: float | None = None,
     ) -> tuple[bool, BudgetSnapshot]:
-        usd = explicit_usd if explicit_usd is not None else self._tool_pricing.get(tool_name, 0.0)
-        return self.record_usage(correlation_id, 0, usd)
+        with self._lock:
+            ledger, _ = self._tool_ledger_locked(correlation_id)
+            usd = explicit_usd if explicit_usd is not None else self._tool_pricing.get(tool_name, 0.0)
+            return self._record_usage_locked(correlation_id, ledger, 0, usd)
 
     def record_usage(self, correlation_id: str, tokens: int, usd: float) -> tuple[bool, BudgetSnapshot]:
         with self._lock:
             ledger = self._ledgers.setdefault(correlation_id, _CorrelationLedger())
-            ledger.total_tokens += max(0, int(tokens))
-            ledger.total_usd += max(0.0, float(usd))
-            self._evaluate_locked(ledger)
-            snap = self._to_snapshot(correlation_id, ledger)
-            return (not ledger.breached), snap
+            return self._record_usage_locked(correlation_id, ledger, tokens, usd)
+
+    def _record_usage_locked(
+        self, correlation_id: str, ledger: _CorrelationLedger, tokens: int, usd: float,
+    ) -> tuple[bool, BudgetSnapshot]:
+        ledger.total_tokens += max(0, int(tokens))
+        ledger.total_usd += max(0.0, float(usd))
+        self._evaluate_locked(ledger)
+        snap = self._to_snapshot(correlation_id, ledger)
+        return (not ledger.breached), snap
 
     def get_snapshot(self, correlation_id: str) -> BudgetSnapshot:
         with self._lock:

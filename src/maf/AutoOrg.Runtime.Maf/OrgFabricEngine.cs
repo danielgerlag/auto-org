@@ -534,6 +534,20 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     }
 
     /// <summary>
+    /// After the host has permanently fenced and drained this correlation across all producers,
+    /// release its in-memory tool replay keys. The store scan is a backstop, not a distributed
+    /// fence. Pending batches, including dead letters, prevent finalization.
+    /// </summary>
+    public async Task<bool> TryFinalizeToolHistoryAsync(string correlationId, CancellationToken ct = default)
+    {
+        var entries = await ActorStore.LoadAllAsync(_actors, ct).ConfigureAwait(false);
+        if (entries.Any(entry => entry.PendingBatches.Any(batch => batch.CorrelationId == correlationId)))
+            return false;
+        ct.ThrowIfCancellationRequested();
+        return Budgets.TryFinalizeToolHistory(correlationId);
+    }
+
+    /// <summary>
     /// Replays any uncommitted post-commit outbox items persisted before a process crash,
     /// then drains any resulting messages and clears each actor's pending outbox.
     /// </summary>
