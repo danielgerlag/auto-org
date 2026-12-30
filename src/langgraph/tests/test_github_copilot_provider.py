@@ -6,8 +6,11 @@ import httpx
 from openai import OpenAI
 import pytest
 
+from autoorg import ModelDrivers
 from autoorg.agent_runner import LangGraphAgentRunner
+from autoorg.foundry_drivers import FoundryModelDriver
 from autoorg.github_copilot_drivers import (
+    GitHubCopilotModelDriver,
     GitHubCopilotSettings,
     create_github_copilot_openai_client,
     resolve_github_copilot_settings,
@@ -58,12 +61,14 @@ def _runner(client, protocol="chat_completions", max_tokens=100, bindings=None):
     tools = []
     budgets = CorrelationBudgetTracker([], {})
     store = InMemoryThreadStore()
+    copilot, foundry = GitHubCopilotModelDriver({}), FoundryModelDriver({})
+    copilot.client = copilot.turn_client = client
     runner = LangGraphAgentRunner(
-        bundle, None, {"tier": {"provider": " github_copilot ", "deployment": "test-model",
+        bundle, ModelDrivers([copilot, foundry]), {"tier": {"provider": " github_copilot ", "deployment": "test-model",
                                "protocol": protocol, "reasoning_effort": "medium"}},
         ScopedMemoryBroker(bundle), store,
         {"Probe": lambda *args: tools.append(args) or "ok"}, None, lambda *args, **fields: None,
-        github_copilot=client, budgets=budgets, bindings=bindings,
+        budgets=budgets, bindings=bindings,
     )
     return runner, agent, tools, budgets, store
 
@@ -147,7 +152,7 @@ def test_independent_copilot_summarizer_tier(monkeypatch, protocol):
         runner, agent, _, _, store = _runner(client, bindings=bindings)
         runner._model_tiers["tier"]["provider"] = "foundry"
         runner._model_tiers["summary"] = {"provider": "github_copilot", "protocol": protocol, "deployment": "summary-model"}
-        runner._client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
+        runner._drivers["foundry"].turn_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
             create=lambda **kw: SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="answer", tool_calls=[]))]))))
         store.save("Agent", "thread", [
             {"role": "user", "content": "first " + protocol}, {"role": "assistant", "content": "one"},
@@ -195,7 +200,7 @@ def test_deepagents_uses_model_client_not_copilot_harness(monkeypatch, protocol)
     monkeypatch.setattr("langchain_openai.ChatOpenAI", lambda **kw: ChatOpenAI(**kw, http_client=transport, max_retries=0))
     model = build_deepagents_model(
         {"provider": "deepagents", "backend_provider": "github_copilot", "deployment": "test-model", "protocol": protocol},
-        "", github_copilot_settings=GitHubCopilotSettings(api_key="test-token"),
+        ModelDrivers([GitHubCopilotModelDriver({"github_copilot": {"api_key": "test-token"}})]),
     )
     with transport:
         reply = model.bind_tools([{"name": "Probe_apply", "description": "test",
@@ -215,5 +220,5 @@ def test_engine_wires_direct_provider_without_foundry(tmp_path, monkeypatch):
     with _client(monkeypatch, lambda req: httpx.Response(200, json=_chat())) as client:
         monkeypatch.setattr("autoorg.github_copilot_drivers.create_github_copilot_openai_client", lambda settings: client)
         with AutoOrgLangGraphEngine(bundle, path) as engine:
-            assert engine.openai_client is None
-            assert engine.agent_runner._github_copilot is client
+            assert not engine.model_drivers["foundry"].ready
+            assert engine.model_drivers["github_copilot"].client is client

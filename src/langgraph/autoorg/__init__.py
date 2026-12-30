@@ -67,8 +67,22 @@ from autoorg_core import (
 )
 from autoorg_core.z3_verifier import SmtCheckResult, verify_decision_table_z3
 from .engine import AutoOrgLangGraphEngine, RoleTaskNotFoundError
-from .bedrock_drivers import BedrockConverseClient, BedrockJudgeDriver, RoutingJudgeDriver
 from .agent_runner import LangGraphAgentRunner
+from .model_drivers import (
+    AgentHarness,
+    AgentHarnessRequest,
+    AgentHarnessResult,
+    ModelDriver,
+    ModelDrivers,
+    ModelTurn,
+    ModelTurnRequest,
+    RetryPolicy,
+    RoutingJudgeDriver,
+    register_model_driver,
+)
+# Importing a provider module registers its driver.
+from . import deepagents_model_driver as _deepagents_model_driver  # noqa: F401
+from .bedrock_drivers import BedrockConverseClient, BedrockJudgeDriver
 from .foundry_drivers import FoundryJudgeDriver
 from .github_copilot_drivers import (
     GitHubCopilotSettings,
@@ -92,6 +106,9 @@ from .vertex_drivers import (
 __all__ = [
     "ActorInstanceState",
     "ActorStateStore",
+    "AgentHarness",
+    "AgentHarnessRequest",
+    "AgentHarnessResult",
     "RoleTaskNotFoundError",
     "AutoOrgLangGraphEngine",
     "AutoOrgVisualizerServer",
@@ -131,6 +148,12 @@ __all__ = [
     "JsonFileKvMemoryBackend",
     "LangGraphAgentRunner",
     "LearnLoopResult",
+    "ModelDriver",
+    "ModelDrivers",
+    "ModelTurn",
+    "ModelTurnRequest",
+    "RetryPolicy",
+    "register_model_driver",
     "OrgAclDeniedError",
     "OrgBundleIntegrityError",
     "OrgClusterRouter",

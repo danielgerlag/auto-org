@@ -1,14 +1,8 @@
 using System.Collections.Concurrent;
-using System.Data.Common;
 using System.Diagnostics;
-using System.Net;
-using System.Net.Sockets;
-using System.Runtime.ExceptionServices;
-using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using Microsoft.Agents.AI;
-using Microsoft.Extensions.AI;
 
 namespace AutoOrg.Runtime.Maf;
 
@@ -25,25 +19,21 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private readonly ProofPolicy _proofPolicy;
     private readonly ProofTrustOptions? _proofTrust;
     private readonly OrgRuntimeConfig _config;
-    private readonly List<IOrgModelDriver> _drivers;
+    private readonly ModelDriverSet _drivers;
     private readonly Dictionary<string, IOrgToolAdapter> _tools;
     private readonly IRoleTaskHandler _roleTaskHandler;
     private readonly IOrgExternDispatcher? _externDispatcher;
-    private readonly Dictionary<string, Func<AgentCapabilityShell, AIAgent>> _externalAgents = new(StringComparer.Ordinal);
+    private readonly OrgEventLog _events = new();
+    private readonly ReceiverWaitMeter _receiverWaits;
+    private readonly CorrelationFiles _files;
+    private readonly BudgetGate _budgetGate;
+    private readonly AgentToolbox _toolbox;
+    private readonly AgentTurnRunner _agentTurns;
 
     private Dictionary<string, ActorDecl> _actors;
     private Dictionary<string, AgentBinding> _agents;
     private Dictionary<string, MsgDecl> _messages;
     private Dictionary<string, JudgeDecl> _judges;
-
-    // Agent turns can span a hot-swap. Publish each declaration with its bundle's decision registry.
-    private sealed record AgentBinding(AgentDecl Agent, IReadOnlyDictionary<string, DecisionDecl> Decisions);
-
-    private static Dictionary<string, AgentBinding> BindAgents(OrgSpec spec)
-    {
-        var decisions = spec.Decisions.ToDictionary(d => d.Name, StringComparer.Ordinal);
-        return spec.Agents.ToDictionary(a => a.Name, a => new AgentBinding(a, decisions), StringComparer.Ordinal);
-    }
 
     // ActorName -> Key -> Committed ActorInstanceState (with envelope_id deduplication!)
     private sealed record PinnedInstance(
@@ -58,7 +48,6 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private readonly object _activeTurnsLock = new();
     private int _activeTurnCount;
     private TaskCompletionSource<bool>? _turnsDrainedTcs;
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _threadLocks = new(StringComparer.Ordinal);
     private readonly OutboxDeliveryLeases _outboxLeases;
     private readonly AsyncLocal<Queue<Func<Task>>?> _activeLocalQueue = new();
     private readonly AsyncLocal<int> _currentHopCount = new();
@@ -79,9 +68,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private readonly AsyncLocal<DeliveryTally?> _deliveryTally = new();
     private readonly AsyncLocal<CascadeState?> _cascade = new();
     private readonly AsyncLocal<int> _currentHopDepth = new();
-    private readonly BoundedEnvelopeLru _agentEnvelopeLru = new(4096);
     private volatile bool _disposed;
-    private long _deliveryWaiters;
     private OutboxBacklogStats _cachedOutboxStats;
     private int? _verifiedMaxMailboxes;
 
@@ -105,35 +92,6 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         }
         public bool TryMarkBoundExceeded() => Interlocked.Exchange(ref _boundExceeded, 1) == 0;
     }
-    private sealed class BoundedEnvelopeLru(int capacity)
-    {
-        private readonly object _lock = new();
-        private readonly Dictionary<string, LinkedListNode<string>> _map = new(StringComparer.Ordinal);
-        private readonly LinkedList<string> _order = new();
-        private readonly int _capacity = Math.Max(1, capacity);
-
-        /// <summary>Returns true if this key is new; false if it was already seen (rerun).</summary>
-        public bool TryRecordFirstSeen(string key)
-        {
-            lock (_lock)
-            {
-                if (_map.TryGetValue(key, out var existing))
-                {
-                    _order.Remove(existing);
-                    _order.AddFirst(existing);
-                    return false;
-                }
-                var node = _order.AddFirst(key);
-                _map[key] = node;
-                if (_map.Count > _capacity && _order.Last is { } oldest)
-                {
-                    _order.RemoveLast();
-                    _map.Remove(oldest.Value);
-                }
-                return true;
-            }
-        }
-    }
     private sealed class HandoffContext(string rootEnvelopeId)
     {
         public string RootEnvelopeId { get; } = rootEnvelopeId;
@@ -141,14 +99,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         public string? ExecutedPod { get; set; }
         public bool CascadeOnOwner { get; set; }
     }
-    private readonly List<FlightEvent> _flightLog = [];
-    private readonly OrgTelemetryTracker _telemetry = new();
     private readonly List<ExternalOutputEvent> _externalOutputs = [];
-    private readonly HashSet<string> _escalations = new(StringComparer.Ordinal);
 
     public string OrgName => _spec.Name;
     public bool IsDisposed => _disposed;
-    public long DeliveryWaiters => Volatile.Read(ref _deliveryWaiters);
+    public long DeliveryWaiters => _receiverWaits.Waiting;
     public OutboxBacklogStats CachedOutboxStats =>
         ActorStore is InMemoryActorStateStore mem ? mem.GetPendingOutboxStatsSnapshot() : _cachedOutboxStats;
     public async Task<OutboxBacklogStats> RefreshOutboxStatsAsync(CancellationToken ct = default)
@@ -162,16 +117,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     public ScopedMemoryBroker Memory { get; }
     public IAgentThreadStore Threads { get; }
     public IActorStateStore ActorStore { get; }
-    public IFileStore Files { get; }
-    public string FileScope { get; set; }
+    public IFileStore Files => _files.Store;
+    public string FileScope
+    {
+        get => _files.Scope;
+        set => _files.Scope = value;
+    }
     public AgentSandboxManager? Sandboxes { get; }
-    private const int MaxTrackedFileCorrelations = 4096;
-    private readonly object _correlationFilesGate = new();
-    private readonly Dictionary<string, (LinkedListNode<string> Node, Dictionary<string, OrgFile> Files)> _correlationFiles = new(StringComparer.Ordinal);
-    private readonly LinkedList<string> _correlationFilesOrder = new();
     public JsonlReplayRecorder? ReplayRecorder { get; }
     public ShadowEvaluationRunner? ShadowRunner { get; }
-    public CorrelationBudgetTracker Budgets { get; private set; }
+    public CorrelationBudgetTracker Budgets => _budgetGate.Tracker;
     public TimeProvider TimeProvider { get; }
     public ActorTimerScheduler Timers { get; }
     public IReminderStore Reminders { get; }
@@ -182,8 +137,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     /// Optional multi-pod distributed budget ledger (`specs/tla/DistributedBudget.tla`) for cross-replica
     /// atomic cost reservation and post-turn reconciliation.
     /// </summary>
-    public IDistributedBudgetLedger? DistributedBudgetLedger { get; set; }
-    public long DistributedBudgetReserveCents { get; set; } = 100;
+    public IDistributedBudgetLedger? DistributedBudgetLedger
+    {
+        get => _budgetGate.DistributedLedger;
+        set => _budgetGate.DistributedLedger = value;
+    }
+    public long DistributedBudgetReserveCents
+    {
+        get => _budgetGate.DistributedReserveCents;
+        set => _budgetGate.DistributedReserveCents = value;
+    }
     /// <summary>
     /// How long a delivery lease on a pending outbox batch lasts before another replica may redeliver it.
     /// The holder renews it at a third of this interval while flushing, so long agent runs and approval waits keep it.
@@ -193,8 +156,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     public int OutboxMaxAttempts { get; set; } = 8;
     /// <summary>Lease owner identity for this engine instance.</summary>
     public string OutboxLeaseOwner { get; } = $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}";
-    public TimeSpan DistributedBudgetLeaseDuration { get; set; } = TimeSpan.FromMinutes(2);
-    public IThreadCompactor? ThreadCompactor { get; set; }
+    public TimeSpan DistributedBudgetLeaseDuration
+    {
+        get => _budgetGate.DistributedLeaseDuration;
+        set => _budgetGate.DistributedLeaseDuration = value;
+    }
+    public IThreadCompactor? ThreadCompactor
+    {
+        get => _agentTurns.ThreadCompactor;
+        set => _agentTurns.ThreadCompactor = value;
+    }
     /// <summary>
     /// Optional cluster routing hook for multi-node deployments: invoked before executing an actor turn locally.
     /// Return true if the envelope was forwarded to the remote owner pod (skipping local execution).
@@ -246,78 +217,45 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     /// </summary>
     public Action<OrgEnvelope, Func<CancellationToken, Task>>? OnEnvelopeScheduled { get; set; }
     /// <summary>Optional correlation-wide cap on agent emit steps (matching the checker's <c>MaxAgentSteps</c> bound).</summary>
-    public int? MaxAgentStepsPerCorrelation { get; set; }
+    public int? MaxAgentStepsPerCorrelation
+    {
+        get => _budgetGate.MaxAgentStepsPerCorrelation;
+        set => _budgetGate.MaxAgentStepsPerCorrelation = value;
+    }
     /// <summary>Optional pre-step token estimate checked before authorizing an agent step (matching <c>AgentStepTokens</c>).</summary>
-    public int ProjectedAgentStepTokens { get; set; }
+    public int ProjectedAgentStepTokens
+    {
+        get => _budgetGate.ProjectedAgentStepTokens;
+        set => _budgetGate.ProjectedAgentStepTokens = value;
+    }
     /// <summary>Optional pre-step USD cost estimate checked before authorizing an agent step (matching <c>AgentStepCostUsd</c>).</summary>
-    public double ProjectedAgentStepCostUsd { get; set; }
-    private readonly object _agentStepsGate = new();
-    private readonly Dictionary<string, int> _correlationAgentSteps = new(StringComparer.Ordinal);
-    public event Action<RealtimeOrgSignal>? OnSignal;
-
-    private int GetCorrelationAgentSteps(string correlationId)
+    public double ProjectedAgentStepCostUsd
     {
-        lock (_agentStepsGate)
-            return _correlationAgentSteps.GetValueOrDefault(correlationId);
+        get => _budgetGate.ProjectedAgentStepCostUsd;
+        set => _budgetGate.ProjectedAgentStepCostUsd = value;
     }
-
-    private bool TryReserveAgentStep(string correlationId)
+    public event Action<RealtimeOrgSignal>? OnSignal
     {
-        if (MaxAgentStepsPerCorrelation is not int maxSteps) return true;
-        lock (_agentStepsGate)
-        {
-            var current = _correlationAgentSteps.GetValueOrDefault(correlationId);
-            if (current >= maxSteps) return false;
-            _correlationAgentSteps[correlationId] = current + 1;
-            return true;
-        }
-    }
-
-    private void RecordAgentStepCapEscalation(string correlationId, AgentDecl agent, int maxSteps)
-    {
-        EmitNodeStatus(correlationId, agent.Name, "blocked", "max-agent-steps");
-        if (!string.IsNullOrWhiteSpace(agent.EscalatesToRole))
-        {
-            lock (_escalations) _escalations.Add($"{agent.EscalatesToRole}:{correlationId}:MaxAgentSteps");
-            EmitPacket(correlationId, agent.Name, agent.EscalatesToRole, "MAX_TURNS_ESCALATE", "governance");
-            EmitNodeStatus(correlationId, agent.EscalatesToRole, "waiting_role", $"Escalated from {agent.Name}");
-            RecordFlight(correlationId, $"Harness:{agent.Name}", "MAX_TURNS_ESCALATE",
-                $"Deterministic harness escalation (MaxAgentSteps={maxSteps}) -> {agent.EscalatesToRole}");
-        }
+        add => _events.OnSignal += value;
+        remove => _events.OnSignal -= value;
     }
 
     /// <summary>
     /// Authorizes an agent continuation step against the correlation budget using incremental usage plus projected step cost/tokens.
     /// Records the breach and escalation when denied without charging synthetic tokens.
     /// </summary>
-    public bool TryAuthorizeAgentBudgetContinuation(string correlationId)
-    {
-        var decision = Budgets.TryAuthorizeStep(correlationId, ProjectedAgentStepTokens, ProjectedAgentStepCostUsd);
-        if (decision.Allowed) return true;
-        RecordFlight(correlationId, $"Budget:{decision.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED",
-            decision.Snapshot.BreachReason ?? "budget exceeded");
-        if (string.Equals(decision.Snapshot.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && decision.Snapshot.EscalateRole is string escRole)
-            lock (_escalations) _escalations.Add($"{escRole}:{correlationId}:BudgetExceeded");
-        return false;
-    }
+    public bool TryAuthorizeAgentBudgetContinuation(string correlationId) => _budgetGate.AuthorizeAgentStep(correlationId).Allowed;
 
     /// <summary>
     /// Authorizes an agent continuation step against <see cref="MaxAgentStepsPerCorrelation"/>.
     /// Records the harness escalation when the cap has been reached.
     /// </summary>
     public bool TryAuthorizeAgentStepCapContinuation(string correlationId, AgentDecl agent)
-    {
-        if (MaxAgentStepsPerCorrelation is int maxSteps && GetCorrelationAgentSteps(correlationId) >= maxSteps)
-        {
-            RecordAgentStepCapEscalation(correlationId, agent, maxSteps);
-            return false;
-        }
-        return true;
-    }
+        => _budgetGate.AuthorizeStepCap(correlationId, agent);
 
     public void RecordActorEscalation(string correlationId, string actorName, string key, string roleName, string reason)
     {
-        lock (_escalations) _escalations.Add($"{roleName}:{key}:{reason}");
+        _events.RecordEscalation($"{roleName}:{key}:{reason}");
         EmitPacket(correlationId, actorName, roleName, "ESCALATE", "governance");
         EmitNodeStatus(correlationId, roleName, "waiting_role", reason);
         RecordFlight(correlationId, $"Escalate:{roleName}", "ESCALATED", reason);
@@ -337,7 +275,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     {
         if (!string.IsNullOrWhiteSpace(escalatedToRole))
         {
-            lock (_escalations) _escalations.Add($"{roleName}:{actorKey}:sla_escalated->{escalatedToRole}");
+            _events.RecordEscalation($"{roleName}:{actorKey}:sla_escalated->{escalatedToRole}");
             EmitPacket(correlationId, roleName, escalatedToRole, $"sla_escalate ({taskName})", "governance");
             EmitNodeStatus(correlationId, roleName, "error", $"SLA timed out -> {escalatedToRole}");
             EmitNodeStatus(correlationId, escalatedToRole, "waiting_role", $"Escalated from {roleName} ({taskName})");
@@ -361,7 +299,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         }
         else
         {
-            lock (_escalations) _escalations.Add($"{roleName}:{actorKey}:sla_expired({taskName})");
+            _events.RecordEscalation($"{roleName}:{actorKey}:sla_expired({taskName})");
         }
     }
     public event Action<ExternalOutputEvent>? OnExternalOutput;
@@ -399,6 +337,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         TimeProvider = timeProvider ?? TimeProvider.System;
         IngressAdmission = new IngressAdmissionController(_spec.Name, config.IngressBinding);
         InternalDelivery = new InternalDeliveryController(_spec.Name, config.DeliveryBinding, TimeProvider);
+        _receiverWaits = new ReceiverWaitMeter(_spec.Name);
         _tools = toolAdapters.ToDictionary(t => t.ToolName, StringComparer.Ordinal);
         foreach (var declTool in DeclarativeToolFactory.CreateFromBindings(config))
             _tools.TryAdd(declTool.ToolName, declTool);
@@ -406,12 +345,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         _externDispatcher = externDispatcher;
         _kernel = new OrgStepKernel(_spec, config.TunableOverrides);
 
-        _drivers = (modelDrivers ?? OrgModelDriverRegistry.CreateAll(config)).ToList();
-        foreach (var driver in _drivers)
+        _drivers = new ModelDriverSet((modelDrivers ?? OrgModelDriverRegistry.CreateAll(config)).ToList());
+        foreach (var driver in _drivers.All)
             driver.Validate(config);
-        RequireDriversForSpec(_spec, config);
+        _drivers.RequireForSpec(_spec, config);
         Func<string, string, float[]?>? embedder = null;
-        foreach (var driver in _drivers)
+        foreach (var driver in _drivers.All)
         {
             embedder = driver.TryCreateEmbedder();
             if (embedder is not null) break;
@@ -421,8 +360,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         ActorStore = actorStateStore ?? ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
         _outboxLeases = new OutboxDeliveryLeases(ActorStore, OutboxLeaseOwner, _spec.Name, TimeProvider,
             () => OutboxLeaseDuration, (corr, principal, kind, detail) => RecordFlight(corr, principal, kind, detail));
-        Files = fileStore ?? FileStoreFactory.Create(config.FileBinding, config.BaseDirectory);
-        FileScope = _spec.Name;
+        _files = new CorrelationFiles(fileStore ?? FileStoreFactory.Create(config.FileBinding, config.BaseDirectory), _spec.Name, config.PinAgentCorrelationKeys);
         Sandboxes = AgentSandboxManager.TryCreate(
             config.SandboxBinding,
             config.BaseDirectory,
@@ -470,12 +408,15 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             ShadowRunner = new ShadowEvaluationRunner(_bundle, config.ShadowBinding, config.BaseDirectory, _proofPolicy, _proofTrust);
         }
-        var (tierPricing, toolPricing) = BuildPricingMaps(_spec, config);
-        Budgets = new CorrelationBudgetTracker(_spec.Budgets, tierPricing: tierPricing, toolCallPricing: toolPricing);
+        _budgetGate = new BudgetGate(_spec, config, _events);
+        _toolbox = new AgentToolbox(config, _tools, Memory, _files, _budgetGate, _events);
+        _agentTurns = new AgentTurnRunner(
+            _spec.Name, config, _drivers, Threads, Sandboxes, _toolbox,
+            new PromptBuilder(config, Memory, _files, _events), _budgetGate, _receiverWaits, _events);
 
         _actors = _spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
-        _agents = BindAgents(_spec);
         _messages = _spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
+        _agents = AgentBinding.BindAll(_spec, _messages);
         _judges = _spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
 
         foreach (var actor in _spec.Actors)
@@ -600,7 +541,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             try { dispRem.Dispose(); } catch { }
         }
-        foreach (var driver in _drivers)
+        foreach (var driver in _drivers.All)
         {
             try { await driver.DisposeAsync().ConfigureAwait(false); } catch { }
         }
@@ -616,7 +557,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     {
         if (!_agents.ContainsKey(agentName))
             throw new KeyNotFoundException($"Agent '{agentName}' is not declared in active OrgBundle '{_spec.Name}'.");
-        _externalAgents[agentName] = factory;
+        _agentTurns.RegisterExternalAgent(agentName, factory);
         return this;
     }
 
@@ -625,24 +566,6 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     /// </summary>
     public void HotSwapBundle(OrgBundle nextBundle)
         => UpgradeBundleAsync(nextBundle, UpgradePolicy.MigrateInPlace).GetAwaiter().GetResult();
-
-    private static (Dictionary<string, (double InputPer1M, double OutputPer1M)> TierPricing, Dictionary<string, double> ToolPricing)
-        BuildPricingMaps(OrgSpec spec, OrgRuntimeConfig config)
-    {
-        var tierPricing = new Dictionary<string, (double, double)>(StringComparer.Ordinal);
-        foreach (var (name, tier) in config.ModelTiers)
-            tierPricing[name] = (tier.InputUsdPer1M, tier.OutputUsdPer1M);
-
-        var toolPricing = new Dictionary<string, double>(StringComparer.Ordinal);
-        foreach (var t in spec.Tools)
-            if (t.CostUsd > 0.0)
-                toolPricing[t.Name] = t.CostUsd;
-        if (config.ToolBindings is not null)
-            foreach (var (name, tb) in config.ToolBindings)
-                if (tb.HasExplicitCost || tb.CostUsdPerCall != 0.0)
-                    toolPricing[name] = tb.CostUsdPerCall;
-        return (tierPricing, toolPricing);
-    }
 
     private async Task EnterTurnReadGateAsync(CancellationToken ct)
     {
@@ -783,11 +706,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             _spec = nextBundle.Spec;
             _verifiedMaxMailboxes = ExtractVerifiedMaxMailboxes(nextBundle);
             _kernel = new OrgStepKernel(_spec, _config.TunableOverrides);
-            var (nextTierPricing, nextToolPricing) = BuildPricingMaps(_spec, _config);
-            Budgets.UpdateRules(_spec.Budgets, nextTierPricing, nextToolPricing);
+            _budgetGate.UpdateRules(_spec);
             _actors = _spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
-            _agents = BindAgents(_spec);
             _messages = _spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
+            _agents = AgentBinding.BindAll(_spec, _messages);
             _judges = _spec.Judges.ToDictionary(j => j.Name, StringComparer.Ordinal);
             foreach (var actor in _spec.Actors)
                 _actorStates.TryAdd(actor.Name, new ConcurrentDictionary<string, ActorInstanceState>(StringComparer.Ordinal));
@@ -802,24 +724,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         }
     }
 
-    private void EmitSignal(string type, string corrId, object data)
-    {
-        if (OnSignal is not { } handler) return;
-        try { handler(new RealtimeOrgSignal(type, corrId, data)); }
-        catch { /* observer exceptions never disrupt runtime */ }
-    }
+    private void EmitSignal(string type, string corrId, object data) => _events.EmitSignal(type, corrId, data);
 
     private void EmitPacket(string corrId, string from, string to, string label, string category = "message")
-    {
-        if (OnSignal is null) return;
-        EmitSignal("packet", corrId, new { from, to, label, category, ts = DateTimeOffset.UtcNow });
-    }
+        => _events.EmitPacket(corrId, from, to, label, category);
 
     private void EmitNodeStatus(string corrId, string nodeId, string status, string? badge = null)
-    {
-        if (OnSignal is null) return;
-        EmitSignal("node_status", corrId, new { nodeId, status, badge, ts = DateTimeOffset.UtcNow });
-    }
+        => _events.EmitNodeStatus(corrId, nodeId, status, badge);
 
     public static Dictionary<string, object> MemorySnapshot(ScopedMemoryBroker memory, string storeName,
         string? orgId = null, MemoryDecl? declaration = null)
@@ -843,15 +754,17 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     }
 
     public void BroadcastMemorySnapshot(string storeName, string corrId = "system")
-        => EmitSignal("memory_state", corrId, MemorySnapshot(Memory, storeName));
+        => _events.BroadcastMemorySnapshot(Memory, storeName, corrId);
 
-    public IReadOnlyList<FlightEvent> FlightLog { get { lock (_flightLog) return _flightLog.ToList(); } }
-    public IReadOnlyCollection<string> Escalations { get { lock (_escalations) return _escalations.ToList(); } }
+    public IReadOnlyList<FlightEvent> FlightLog => _events.Flights;
+    public IReadOnlyCollection<string> Escalations => _events.Escalations;
 
     public IReadOnlyList<string> GetAgentCapabilityToolNames(string agentName)
     {
-        var ag = _agents[agentName];
-        return BuildAgentCapabilityTools("inspect", "inspect", ag, null, () => { }, () => { }).Select(t => t.Name).ToList();
+        var activation = new AgentActivation(
+            _agents[agentName], _bundle.LawSha256, "inspect", "inspect", "inspect", "inspect", new Dictionary<string, object?>());
+        var turn = new AgentToolContext(activation, new AgentToolUse(), new AgentTurnDelivery(this, activation.EnvelopeId));
+        return _toolbox.Build(turn).Select(t => t.Name).ToList();
     }
 
     public IReadOnlyDictionary<string, object?>? GetActorState(string actorName, string key)
@@ -890,12 +803,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return new ActorKeyPage(actorName, total, page);
     }
 
-    public OrgTelemetrySnapshot GetTelemetrySnapshot()
-    {
-        int retained;
-        lock (_flightLog) retained = _flightLog.Count;
-        return _telemetry.GetSnapshot(retained);
-    }
+    public OrgTelemetrySnapshot GetTelemetrySnapshot() => _events.Telemetry.GetSnapshot(_events.FlightCount);
 
     public CorrelationQueryPage QueryCorrelations(
         string? actor = null,
@@ -905,7 +813,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         string? sort = null,
         int limit = 50,
         int offset = 0)
-        => _telemetry.QueryCorrelations(actor, status, minLatencyMs, query, sort, limit, offset);
+        => _events.Telemetry.QueryCorrelations(actor, status, minLatencyMs, query, sort, limit, offset);
 
     public FlightQueryPage QueryFlights(
         string? correlationId = null,
@@ -914,104 +822,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         DateTimeOffset? since = null,
         int limit = 200,
         int offset = 0)
-    {
-        limit = Math.Clamp(limit, 1, 2000);
-        offset = Math.Max(0, offset);
-        List<FlightEvent> matched;
-        lock (_flightLog)
-        {
-            matched = new List<FlightEvent>();
-            foreach (var ev in _flightLog)
-            {
-                if (!string.IsNullOrEmpty(correlationId) && !string.Equals(ev.CorrelationId, correlationId, StringComparison.Ordinal))
-                    continue;
-                if (!string.IsNullOrEmpty(actor) && !string.Equals(OrgTelemetryTracker.ParseActorName(ev.Principal), actor, StringComparison.Ordinal))
-                    continue;
-                if (!string.IsNullOrEmpty(kind) && !string.Equals(ev.EventKind, kind, StringComparison.OrdinalIgnoreCase))
-                    continue;
-                if (since is DateTimeOffset s && ev.Timestamp < s)
-                    continue;
-                matched.Add(ev);
-            }
-        }
-        var total = matched.Count;
-        var page = offset >= total ? [] : matched.Skip(offset).Take(limit).ToArray();
-        return new FlightQueryPage(total, page);
-    }
-
-    private const int MaxInMemoryLogEntries = 10_000;
-
-    private double? ComputeModelCostUsd(string tierName, int inTok, int outTok, bool isJudge = false)
-    {
-        if (inTok <= 0 && outTok <= 0) return null;
-        double inRate = 0.0, outRate = 0.0;
-        if (isJudge)
-        {
-            if (_config.TryResolveDecisionTier(tierName, out var dt))
-            {
-                inRate = dt.InputUsdPer1M;
-                outRate = dt.OutputUsdPer1M;
-            }
-        }
-        else if (_config.TryResolveModelTier(tierName, out var mt))
-        {
-            inRate = mt.InputUsdPer1M;
-            outRate = mt.OutputUsdPer1M;
-        }
-        if (inRate <= 0.0 && outRate <= 0.0) return null;
-        return Math.Round((Math.Max(0, inTok) / 1_000_000.0) * inRate + (Math.Max(0, outTok) / 1_000_000.0) * outRate, 8);
-    }
-
-    /// <summary>Shared price admission and settlement for the fabric and Orleans appliance.</summary>
-    public async Task<(object? Result, double? CostUsd)> InvokeBudgetedToolAsync(
-        IOrgToolAdapter tool, string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args,
-        CancellationToken ct = default)
-    {
-        ct.ThrowIfCancellationRequested();
-        using var reservation = Budgets.TryReserveToolCall(ctx.CorrelationId, tool.ToolName, ctx.IdempotencyKey);
-        if (!reservation.Allowed)
-        {
-            var snap = reservation.Snapshot;
-            var message = $"Budget '{snap.BreachedBudgetName}' exceeded before tool '{tool.ToolName}.{opName}': {snap.BreachReason}";
-            RecordFlight(ctx.CorrelationId, $"Budget:{snap.BreachedBudgetName}", "BUDGET_EXCEEDED", message);
-            EmitNodeStatus(ctx.CorrelationId, tool.ToolName, "blocked", "budget-exceeded");
-            if (string.Equals(snap.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && snap.EscalateRole is string role)
-                lock (_escalations) _escalations.Add($"{role}:{ctx.CorrelationId}:BudgetExceeded");
-            throw new ToolBudgetExceededException(message);
-        }
-        var result = await tool.InvokeAsync(opName, ctx, args, ct).ConfigureAwait(false);
-        return (result, reservation.CostUsd > 0 ? reservation.CostUsd : null);
-    }
+        => _events.Query(correlationId, actor, kind, since, limit, offset);
 
     /// <summary>
     /// Seeds the in-memory flight log and telemetry with events a host persisted from <see cref="OnSignal"/> before a
     /// restart. Call it before any traffic; no signals are raised.
     /// </summary>
-    public void RestoreFlightLog(IReadOnlyList<FlightEvent> events)
-    {
-        ArgumentNullException.ThrowIfNull(events);
-        lock (_flightLog)
-            _flightLog.InsertRange(0, events.TakeLast(Math.Max(0, MaxInMemoryLogEntries - _flightLog.Count)));
-        foreach (var ev in events) _telemetry.Record(ev);
-    }
+    public void RestoreFlightLog(IReadOnlyList<FlightEvent> events) => _events.Restore(events);
 
     /// <summary>Adds events that another process of the same organization recorded. No signals are raised.</summary>
-    public void AddFlights(IReadOnlyList<FlightEvent> events)
-    {
-        ArgumentNullException.ThrowIfNull(events);
-        lock (_flightLog)
-        {
-            foreach (var ev in events)
-            {
-                // Clocks differ a little and news travels late: keep the log in time order.
-                var at = _flightLog.Count;
-                while (at > 0 && _flightLog[at - 1].Timestamp > ev.Timestamp) at--;
-                _flightLog.Insert(at, ev);
-            }
-            if (_flightLog.Count > MaxInMemoryLogEntries) _flightLog.RemoveRange(0, _flightLog.Count - MaxInMemoryLogEntries);
-        }
-        foreach (var ev in events) _telemetry.Record(ev);
-    }
+    public void AddFlights(IReadOnlyList<FlightEvent> events) => _events.Add(events);
 
     /// <summary>
     /// Reads every actor's state from a store that other processes also write to, for a caller about to show it. Turns read
@@ -1025,34 +845,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     }
 
     private void RecordFlight(string corrId, string principal, string kind, string detail, long ms = 0, int inTok = 0, int outTok = 0, double? costUsd = null)
-    {
-        var ev = new FlightEvent(DateTimeOffset.UtcNow, corrId, principal, kind, detail, ms, inTok, outTok, costUsd);
-        lock (_flightLog)
-        {
-            if (_flightLog.Count >= MaxInMemoryLogEntries)
-                _flightLog.RemoveRange(0, _flightLog.Count - MaxInMemoryLogEntries + 1);
-            _flightLog.Add(ev);
-        }
-        _telemetry.Record(ev);
-        EmitSignal("flight", corrId, ev);
-    }
-
-    private void EnqueueForCorrelation(OrgEnvelope env, CancellationToken ct)
-    {
-        int parentDepth = _currentHopDepth.Value;
-        if (env.Target != "External" && OnEnvelopeScheduled is { } schedule)
-            schedule(env, c => DispatchScheduledEnvelopeAsync(env, c));
-        else if (_batchAgentEmits.Value is { } batchEmits)
-            batchEmits.Enqueue((env, parentDepth));
-        else
-            _activeLocalQueue.Value!.Enqueue(async () =>
-            {
-                int saved = _currentHopDepth.Value;
-                _currentHopDepth.Value = parentDepth;
-                try { await DispatchEnvelopeAsync(env, ct).ConfigureAwait(false); }
-                finally { _currentHopDepth.Value = saved; }
-            });
-    }
+        => _events.RecordFlight(corrId, principal, kind, detail, ms, inTok, outTok, costUsd);
 
     private Task ScheduleOrDispatchEnvelopeAsync(
         OrgEnvelope env,
@@ -1375,18 +1168,21 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             {
                 // Payloads arrive from JSON (ingress, persisted batches, cluster forwarding); restore declared field types.
                 var coerced = OrgValueTypes.CoerceEnvelope(env, _messages);
-                RegisterEnvelopeFiles(coerced);
+                _files.RegisterEnvelope(coerced, _messages);
                 await DispatchToActorViaKernelAsync(actor, coerced, ct, descendants, ingressRoot);
             }
             else if (_agents.TryGetValue(env.Target, out var binding))
             {
                 var coerced = OrgValueTypes.CoerceEnvelope(env, _messages);
-                RegisterEnvelopeFiles(coerced);
+                _files.RegisterEnvelope(coerced, _messages);
                 using var targetPermit = await InternalDelivery.AcquireTargetPermitOrDeferAsync(
                     coerced.Target, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
-                using var threadWaiter = ingressRoot ? EnterAgentThreadWait(binding.Agent, coerced) : null;
-                await DispatchToAgentAsync(coerced.CorrelationId, coerced.EnvelopeId, coerced.Sender, binding, coerced.MsgType, coerced.Payload, ct, threadWaiter, descendants, targetPermit);
-                ReportOutcome(coerced.EnvelopeId, InboxOutcome.AgentCompleted);
+                var activation = new AgentActivation(
+                    binding, _bundle.LawSha256, coerced.CorrelationId, coerced.EnvelopeId, coerced.Sender, coerced.MsgType, coerced.Payload);
+                using var threadWaiter = ingressRoot ? EnterAgentThreadWait(activation) : null;
+                var outcome = await _agentTurns.RunAsync(
+                    activation, new AgentTurnDelivery(this, coerced.EnvelopeId, descendants, targetPermit), threadWaiter, ct).ConfigureAwait(false);
+                ReportOutcome(coerced.EnvelopeId, outcome);
             }
             else if (env.Target == "External")
             {
@@ -1466,28 +1262,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 actor.Name, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
             IDisposable? keyPermit = null;
             IActorTurn? distLock = null;
-            Interlocked.Increment(ref _deliveryWaiters);
-            OrgTelemetry.DeliveryWaiters.Add(1,
-                new KeyValuePair<string, object?>("org.name", _spec.Name),
-                new KeyValuePair<string, object?>("target.kind", "actor"));
-            long waitStart = Stopwatch.GetTimestamp();
             try
             {
-                try
+                using (_receiverWaits.Begin("actor"))
                 {
                     using (ingressRoot ? IngressAdmission.EnterKeyWait(lockKey, keyGate.IsBusy) : null)
                         keyPermit = await InternalDelivery.AcquireKeyLockAsync(lockKey, isInternal, _isRetryDelivery.Value, ct).ConfigureAwait(false);
                     distLock = await ActorStore.OpenTurnAsync(actor.Name, key, ct).ConfigureAwait(false);
-                }
-                finally
-                {
-                    OrgTelemetry.DeliveryReceiverWait.Record(Stopwatch.GetElapsedTime(waitStart).TotalSeconds,
-                        new KeyValuePair<string, object?>("org.name", _spec.Name),
-                        new KeyValuePair<string, object?>("target.kind", "actor"));
-                    OrgTelemetry.DeliveryWaiters.Add(-1,
-                        new KeyValuePair<string, object?>("org.name", _spec.Name),
-                        new KeyValuePair<string, object?>("target.kind", "actor"));
-                    Interlocked.Decrement(ref _deliveryWaiters);
                 }
 
                 var activeBundle = _bundle;
@@ -1634,7 +1415,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                         _actorStates[activeActor.Name][key] = committed.NewState;
                         ReportOutcome(env.EnvelopeId, InboxOutcome.Committed);
                         deferredOutboxActor = activeActor;
-                        if (OnSignal is not null)
+                        if (_events.HasSignalObservers)
                             EmitSignal("actor_state", corrId, new { actorName = activeActor.Name, key, state = committed.NewState.SnapshotForSerialization() });
 
                         EmitNodeStatus(corrId, activeActor.Name, "idle", $"{sw.ElapsedMilliseconds}ms");
@@ -1886,13 +1667,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         EmitPacket(corrId, actorName, jdecl.Name, "judge", "judge");
         if (!_config.TryResolveDecisionTier(jdecl.DecisionTier, out var judgeTier))
             throw new OrgConfigurationException($"Missing DecisionTier binding for '{jdecl.DecisionTier}' (required by judge '{jdecl.Name}').");
-        var judgeDriver = FindJudgeDriver(judgeTier);
+        var judgeDriver = _drivers.FindJudge(judgeTier);
         var judgeProvider = judgeDriver.Name;
         activity?.SetTag("org.provider", judgeProvider);
         activity?.SetTag("org.model", judgeTier.Deployment);
         EmitNodeStatus(corrId, jdecl.Name, "active", $"evaluating {judgeProvider}...");
         var jRes = await judgeDriver.EvaluateJudgeAsync(jdecl, je.Evidence, ct);
-        var judgeCostUsd = ComputeModelCostUsd(jdecl.DecisionTier, jRes.InputTokens, jRes.OutputTokens, isJudge: true);
+        var judgeCostUsd = _budgetGate.ComputeModelCostUsd(jdecl.DecisionTier, jRes.InputTokens, jRes.OutputTokens, isJudge: true);
         Budgets.RecordModelUsage(corrId, jdecl.DecisionTier, jRes.InputTokens, jRes.OutputTokens, explicitUsd: judgeCostUsd ?? 0.0);
         activity?.SetTag("org.latency_ms", jRes.LatencyMs);
         activity?.SetTag("org.summary", jRes.RawTelemetrySummary);
@@ -1913,11 +1694,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         EmitNodeStatus(corrId, te.ToolName, "active", te.OpName);
         var sw = Stopwatch.StartNew();
         var ctx = new OrgCallContext(corrId, actorName, CallerKey: callerKey);
-        var (res, cost) = await InvokeBudgetedToolAsync(tool, te.OpName, ctx, te.NamedArgs, ct);
+        var (res, cost) = await _budgetGate.InvokeToolAsync(tool, te.OpName, ctx, te.NamedArgs, ct);
         sw.Stop();
         if (_spec.Tools.FirstOrDefault(t => t.Name == te.ToolName)?.OpDecls.FirstOrDefault(o => o.Name == te.OpName) is { } opDecl
             && OrgFile.ContainsFileType(opDecl.ReturnType))
-            RegisterReturnedFiles(corrId, opDecl.ReturnType, res);
+            _files.RegisterReturned(corrId, opDecl.ReturnType, res);
 
         var isFail = res?.ToString()?.StartsWith("Failed", StringComparison.OrdinalIgnoreCase) == true;
         EmitPacket(corrId, te.ToolName, actorName, isFail ? "Failed" : "OK", "tool");
@@ -1937,7 +1718,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         var res = await _externDispatcher.InvokeAsync(ee.ExternDecl.Name, ctx, ee.NamedArgs, ct);
         sw.Stop();
         if (OrgFile.ContainsFileType(ee.ExternDecl.ReturnType))
-            RegisterReturnedFiles(corrId, ee.ExternDecl.ReturnType, res);
+            _files.RegisterReturned(corrId, ee.ExternDecl.ReturnType, res);
         RecordFlight(corrId, $"Extern:{ee.ExternDecl.Name}", "EXTERN_FN_CALL", $"=> {res}", sw.ElapsedMilliseconds);
         return res;
     }
@@ -2075,7 +1856,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                                 new KeyValuePair<string, object?>("org.name", _spec.Name),
                                 new KeyValuePair<string, object?>("org.actor", actor.Name),
                                 new KeyValuePair<string, object?>("org.permanent", permanent));
-                            WriteError($"[autoorg.outbox] batch '{freshBatch.BatchId}' for {actor.Name}[{key}] dead-lettered after {updated.Attempts} attempts: {FormatExceptionSummary(ex)}");
+                            _events.WriteError($"[autoorg.outbox] batch '{freshBatch.BatchId}' for {actor.Name}[{key}] dead-lettered after {updated.Attempts} attempts: {ModelErrors.Summarize(ex)}");
                             if (cursor < freshBatch.Effects.Count
                                 && freshBatch.Effects[cursor].Effect is EmitMessageOutbox failedEmit
                                 && _agents.TryGetValue(failedEmit.Target, out var failedBinding)
@@ -2083,7 +1864,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                             {
                                 var failedAgent = failedBinding.Agent;
                                 var reasonTag = $"ModelError:{ex.GetType().Name}";
-                                lock (_escalations) _escalations.Add($"{failedAgent.EscalatesToRole}:{freshBatch.CorrelationId}:{reasonTag}");
+                                _events.RecordEscalation($"{failedAgent.EscalatesToRole}:{freshBatch.CorrelationId}:{reasonTag}");
                                 EmitPacket(freshBatch.CorrelationId, failedAgent.Name, failedAgent.EscalatesToRole, "AGENT_ERROR_ESCALATE", "governance");
                                 EmitNodeStatus(freshBatch.CorrelationId, failedAgent.EscalatesToRole, "waiting_role", $"Escalated from {failedAgent.Name}");
                                 RecordFlight(freshBatch.CorrelationId, $"Harness:{failedAgent.Name}", "AGENT_ERROR_ESCALATE",
@@ -2364,7 +2145,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         EmitNodeStatus(correlationId, call.ToolName, "active", $"{call.OpName} (idempotent)");
         var sw = Stopwatch.StartNew();
         var ctx = new OrgCallContext(correlationId, actorName, IdempotencyKey: call.IdempotencyKey, CallerKey: callerKey);
-        var (res, cost) = await InvokeBudgetedToolAsync(tool, call.OpName, ctx,
+        var (res, cost) = await _budgetGate.InvokeToolAsync(tool, call.OpName, ctx,
             OrgValueTypes.CoerceToolArgs(_spec, call.ToolName, call.OpName, call.NamedArgs), ct).ConfigureAwait(false);
         var afterTool = Budgets.GetSnapshot(correlationId);
         outboxActivity?.SetTag("org.budget.usd", afterTool.TotalUsd);
@@ -2405,14 +2186,14 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     {
         lock (_externalOutputs)
         {
-            if (_externalOutputs.Count >= MaxInMemoryLogEntries)
-                _externalOutputs.RemoveRange(0, _externalOutputs.Count - MaxInMemoryLogEntries + 1);
+            if (_externalOutputs.Count >= OrgEventLog.MaxInMemoryEntries)
+                _externalOutputs.RemoveRange(0, _externalOutputs.Count - OrgEventLog.MaxInMemoryEntries + 1);
             _externalOutputs.Add(output);
         }
         try { OnExternalOutput?.Invoke(output); } catch { /* observer exceptions never disrupt runtime */ }
 
         EmitNodeStatus(output.CorrelationId, "External", "success", output.MsgType);
-        RecordFlight(output.CorrelationId, output.Sender, "EXTERNAL_OUT", $"{output.MsgType}({FormatMap(output.Payload)})");
+        RecordFlight(output.CorrelationId, output.Sender, "EXTERNAL_OUT", $"{output.MsgType}({OrgEventLog.FormatPayload(output.Payload)})");
     }
 
     /// <summary>Records a role task request and starts its <c>org.role_task</c> span; the caller disposes the span.</summary>
@@ -2438,13 +2219,6 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         => RecordFlight(request.CorrelationId, $"RoleTask:{request.RoleName}", "ROLE_TASK_PARKED",
             $"actor={request.ActorName}[{request.ActorKey}] task={request.TaskName} hash={request.BoundHash}");
 
-    private static string? ThreadKeyFor(AgentDecl agent, IReadOnlyDictionary<string, object?> payload, string corrId)
-        => !string.IsNullOrWhiteSpace(agent.ThreadByField)
-            ? (payload.TryGetValue(agent.ThreadByField, out var tv) && tv is not null && !string.IsNullOrWhiteSpace(tv.ToString())
-                ? tv.ToString()!
-                : corrId)
-            : null;
-
     private static ActorInstanceState StateForVersion(ActorPersistedEntry? entry, ActorDecl actor, string version)
     {
         var state = entry?.State ?? ActorInstanceState.CreateInitial(actor);
@@ -2454,1604 +2228,62 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return state;
     }
 
-    private static async Task<HashSet<string>> LoadAgentProcessedIdsAsync(IThreadTurn turn, string ns, CancellationToken ct)
-    {
-        var set = new HashSet<string>(StringComparer.Ordinal);
-        var saved = await turn.LoadAsync(ns, ct).ConfigureAwait(false);
-        if (saved is { ValueKind: JsonValueKind.Array } arr)
-        {
-            foreach (var item in arr.EnumerateArray())
-            {
-                if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("envelope_id", out var id) && id.ValueKind == JsonValueKind.String)
-                    set.Add(id.GetString()!);
-                else if (item.ValueKind == JsonValueKind.String)
-                    set.Add(item.GetString()!);
-            }
-        }
-        return set;
-    }
-
-    private static JsonElement SerializeAgentProcessedIds(HashSet<string> ids)
-    {
-        var arr = ids.Order(StringComparer.Ordinal).Select(id => new Dictionary<string, string>(StringComparer.Ordinal) { ["envelope_id"] = id }).ToArray();
-        return JsonSerializer.SerializeToElement(arr);
-    }
-
     /// <summary>
     /// Reserves a public ingress root's place in a threaded agent's thread-lock queue before any budget or model work,
     /// so a saturated thread is shed with `429` without side effects. Released once the thread lock is held.
     /// </summary>
-    private IDisposable? EnterAgentThreadWait(AgentDecl agent, OrgEnvelope env)
-    {
-        if (!agent.Receives.Contains(env.MsgType) || ThreadKeyFor(agent, env.Payload, env.CorrelationId) is not { } threadKey)
-            return null;
-        var lockKey = $"{agent.Name}::{threadKey}";
-        var sem = _threadLocks.GetOrAdd(lockKey, _ => new SemaphoreSlim(1, 1));
-        return IngressAdmission.EnterKeyWait(lockKey, sem.CurrentCount == 0);
-    }
+    private IDisposable? EnterAgentThreadWait(AgentActivation activation)
+        => _agentTurns.FindConversationLock(activation) is { } conversation
+            ? IngressAdmission.EnterKeyWait(conversation.Name, conversation.IsBusy)
+            : null;
 
-    private async Task DispatchToAgentAsync(
-        string corrId,
+    /// <summary>Connects one agent turn to the async-local delivery context this engine dispatched it in.</summary>
+    private sealed class AgentTurnDelivery(
+        OrgFabricEngine engine,
         string inboundEnvelopeId,
-        string sender,
-        AgentBinding binding,
-        string msgType,
-        IReadOnlyDictionary<string, object?> payload,
-        CancellationToken ct,
-        IDisposable? ingressThreadWaiter = null,
         List<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)>? descendants = null,
-        IDisposable? targetPermit = null)
+        IDisposable? targetPermit = null) : IAgentTurnDelivery
     {
-        var agent = binding.Agent;
-        if (!agent.Receives.Contains(msgType))
-            throw new OrgSecurityViolationException(
-                $"OrgFabric Routing ACL Deny: Agent '{agent.Name}' does not accept message '{msgType}'.");
+        private readonly List<(OrgEnvelope Envelope, int ParentDepth)> _held = [];
 
-        if (MaxAgentStepsPerCorrelation is int maxSteps
-            && GetCorrelationAgentSteps(corrId) >= maxSteps)
+        public bool RetriesFailedTurn => engine._isInternalHop.Value;
+        public bool HasHeldEmits => _held.Count > 0;
+
+        public void Emit(OrgEnvelope envelope)
         {
-            RecordAgentStepCapEscalation(corrId, agent, maxSteps);
-            return;
-        }
-
-        var agentBudget = Budgets.TryAuthorizeStep(corrId, ProjectedAgentStepTokens, ProjectedAgentStepCostUsd);
-        if (!agentBudget.Allowed)
-        {
-            EmitNodeStatus(corrId, agent.Name, "blocked", "budget-exceeded");
-            RecordFlight(corrId, $"Budget:{agentBudget.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED", agentBudget.Snapshot.BreachReason ?? "budget exceeded");
-            if (string.Equals(agentBudget.Snapshot.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && agentBudget.Snapshot.EscalateRole is string escRole)
-                lock (_escalations) _escalations.Add($"{escRole}:{corrId}:BudgetExceeded");
-            ReportOutcome(inboundEnvelopeId, InboxOutcome.BudgetExceeded);
-            return;
-        }
-
-        // Cross-pod atomic reservation when a distributed budget ledger is attached (`specs/tla/DistributedBudget.tla`)
-        string? distReservationId = null;
-        bool usageRecorded = false;
-        double costBeforeUsd = Budgets.GetSnapshot(corrId).TotalUsd;
-        if (DistributedBudgetLedger is not null)
-        {
-            var costCapBudget = _spec.Budgets.FirstOrDefault(b => b.MaxUsdPerCorrelation is > 0);
-            if (costCapBudget is { MaxUsdPerCorrelation: { } maxUsd })
-            {
-                long maxCents = Math.Max(1, (long)Math.Round(maxUsd * 100.0));
-                long reserveCents = Math.Clamp(DistributedBudgetReserveCents, 1, maxCents);
-                var res = await DistributedBudgetLedger.TryReserveAsync(corrId, reserveCents, maxCents, DistributedBudgetLeaseDuration, ct).ConfigureAwait(false);
-                if (!res.Allowed)
-                {
-                    EmitNodeStatus(corrId, agent.Name, "blocked", "budget-exceeded");
-                    RecordFlight(corrId, $"Budget:{costCapBudget.Name}", "BUDGET_EXCEEDED", res.Reason ?? "distributed budget ceiling exceeded");
-                    if (string.Equals(costCapBudget.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && costCapBudget.EscalateRole is string escRole)
-                        lock (_escalations) _escalations.Add($"{escRole}:{corrId}:BudgetExceeded");
-                    ReportOutcome(inboundEnvelopeId, InboxOutcome.BudgetExceeded);
-                    return;
-                }
-                distReservationId = res.ReservationId;
-            }
-        }
-
-        if (!_config.TryResolveModelTier(agent.ModelTier, out var tierBinding))
-            throw new InvalidOperationException($"Missing ModelTier binding for '{agent.ModelTier}'.");
-        var deployment = tierBinding.Deployment;
-
-        bool emittedValidMessage = false;
-        int toolCallsUsed = 0;
-        bool budgetBreachRecorded = false;
-        string? capEscalationReason = null;
-        var turnEmits = new List<(OrgEnvelope Envelope, int ParentDepth)>();
-        string? threadKey = ThreadKeyFor(agent, payload, corrId);
-        IAgentSandbox? boundSandbox = null;
-        string? activeSandboxOwner = null;
-        string? activeSandboxKey = null;
-        IAsyncDisposable? explicitWorkspaceLock = null;
-        IDisposable? ownedSandboxLockScope = null;
-        ActiveCallerSandbox? activeCallerSandbox = null;
-
-        var aiTools = BuildAgentCapabilityTools(
-            corrId, inboundEnvelopeId, binding, payload,
-            () => emittedValidMessage = true,
-            () => toolCallsUsed++,
-            reason => capEscalationReason ??= reason,
-            () => budgetBreachRecorded = true,
-            onEmit: env => turnEmits.Add((env, _currentHopDepth.Value)),
-            threadKey: threadKey,
-            getActiveCallerSandbox: () => activeCallerSandbox);
-
-        var memoryContextLines = new List<string>();
-        foreach (var mgb in agent.MemoryGroups)
-        {
-            var grp = _spec.MemoryGroups.First(g => g.Name == mgb.GroupName);
-            foreach (var storeName in grp.Grants.Keys)
-            {
-                try
-                {
-                    var items = Memory.ReadCanonical(agent.Name, [mgb], storeName);
-                    if (items.Count > 0)
-                    {
-                        EmitPacket(corrId, storeName, agent.Name, $"read ({items.Count})", "memory");
-                        memoryContextLines.Add($"[Memory:{storeName}]\n- " + string.Join("\n- ", items));
-                    }
-                }
-                catch (OrgSecurityViolationException) { /* read not granted */ }
-            }
-        }
-
-        var privateContextLines = new List<string>();
-        foreach (var pm in agent.PrivateMemoryDecls)
-        {
-            var pitems = Memory.ReadPrivate(agent.Name, agent.Name, pm.Name);
-            if (pitems.Count > 0)
-                privateContextLines.Add($"[PrivateMemory:{pm.Name}]\n- " + string.Join("\n- ", pitems));
-        }
-
-        var skillSections = new List<string>();
-        foreach (var skName in agent.SkillNames)
-        {
-            string? skBody = null;
-            if (_config.SkillBindings is not null && _config.SkillBindings.TryGetValue(skName, out var skOverride))
-            {
-                var p = Path.IsPathRooted(skOverride.SourcePath)
-                    ? skOverride.SourcePath
-                    : Path.GetFullPath(Path.Combine(_config.BaseDirectory ?? Directory.GetCurrentDirectory(), skOverride.SourcePath));
-                if (File.Exists(p)) skBody = File.ReadAllText(p);
-            }
-            if (skBody is null)
-            {
-                var skDecl = _spec.SkillDecls.FirstOrDefault(s => s.Name == skName);
-                skBody = skDecl?.ResolvedContent;
-            }
-            if (!string.IsNullOrWhiteSpace(skBody))
-                skillSections.Add($"### SKILL: {skName}\n{skBody.Trim()}");
-        }
-
-        string instructions =
-            $"{agent.Directive}\n\n" +
-            (skillSections.Count > 0 ? "ATTACHED AGENT SKILLS (follow these procedures carefully):\n" + string.Join("\n\n", skillSections) + "\n\n" : "") +
-            "HARNESS RULES:\n" +
-            $"- You are organizational agent '{agent.Name}'. Correlation ID: '{corrId}'.\n" +
-            $"- You have a hard turn/tool call budget of {agent.MaxTurns}.\n" +
-            "- When your work is ready, you MUST call one of your `emit_*` tools to pass a typed message to the next actor/agent.\n" +
-            (privateContextLines.Count > 0 ? "\nYOUR PRIVATE MEMORY (invisible to all other agents):\n" + string.Join("\n\n", privateContextLines) : "") +
-            (memoryContextLines.Count > 0 ? "\nSHARED ORGANIZATIONAL MEMORY:\n" + string.Join("\n\n", memoryContextLines) : "");
-
-        var maxTotalTokens = agent.MaxTokens ?? 250_000;
-        var compactionPolicy = _config.ResolveCompaction(agent.Name);
-        PreparedModelAgent? prepared = null;
-
-        IChatClient WrapWithCompaction(IChatClient client)
-        {
-            if (compactionPolicy is null || string.Equals(compactionPolicy.Strategy, "none", StringComparison.OrdinalIgnoreCase))
-                return client;
-
-            IChatClient? summarizerClient = null;
-            if (!string.IsNullOrWhiteSpace(compactionPolicy.SummarizerTier)
-                && _config.TryResolveModelTier(compactionPolicy.SummarizerTier, out var sumTier))
-            {
-                summarizerClient = TryCreateChatClient(sumTier);
-            }
-
-            return new CompactingChatClient(
-                client,
-                agent.Name,
-                compactionPolicy,
-                summarizerClient,
-                ThreadCompactor,
-                detail => RecordFlight(corrId, $"Compactor:{agent.Name}", "THREAD_COMPACTED", detail));
-        }
-
-        var driver = _externalAgents.ContainsKey(agent.Name) ? null : FindDriver(EffectiveProvider(tierBinding.Provider));
-        string userPrompt = $"Inbound Message `{msgType}` from `{sender}`:\n{JsonSerializer.Serialize(payload, new JsonSerializerOptions { WriteIndented = true })}";
-
-        // Conversation Thread Management:
-        //   - No `agent Name[field]` -> fresh isolated conversation every activation
-        //   - `agent Name[field]`  -> loads & resumes persisted MAF `AgentSession` keyed by `(agent.Name, payload[field])`!
-        string threadNote = "fresh";
-        if (!string.IsNullOrEmpty(inboundEnvelopeId) && !_agentEnvelopeLru.TryRecordFirstSeen($"{agent.Name}\0{inboundEnvelopeId}"))
-            OrgTelemetry.AgentReruns.Add(1,
-                new KeyValuePair<string, object?>("org.name", _spec.Name),
-                new KeyValuePair<string, object?>("org.agent", agent.Name));
-        using var agentActivity = OrgTelemetry.Source.StartActivity("org.agent");
-        agentActivity?.SetTag("org.name", _spec.Name);
-        agentActivity?.SetTag("org.law_sha256", _bundle.LawSha256);
-        agentActivity?.SetTag("org.correlation_id", corrId);
-        agentActivity?.SetTag("org.agent", agent.Name);
-        agentActivity?.SetTag("org.model", deployment);
-        agentActivity?.SetTag("org.provider", tierBinding.Provider);
-        agentActivity?.SetTag("org.msg_type", msgType);
-        EmitNodeStatus(corrId, agent.Name, "active",
-            threadKey is not null ? $"Thinking ({deployment} · thread={threadKey})..." : $"Thinking ({deployment})...");
-
-        var sw = Stopwatch.StartNew();
-        int inTokens = 0, outTokens = 0;
-        int recordedInTokens = 0, recordedOutTokens = 0;
-        string? harnessCeilReason = null;
-        Exception? modelError = null;
-        AIAgent? mafAgent = null;
-        OrgHarnessEnforcingChatClient? harnessClient = null;
-        SemaphoreSlim? threadLock = null;
-        IThreadTurn? distThreadLock = null;
-
-        void RecordIncrementalUsage(int inDelta, int outDelta)
-        {
-            if (DistributedBudgetLedger is not null) return;
-            if (inDelta <= 0 && outDelta <= 0) return;
-            Interlocked.Add(ref recordedInTokens, inDelta);
-            Interlocked.Add(ref recordedOutTokens, outDelta);
-            Budgets.RecordModelUsage(corrId, agent.ModelTier, inDelta, outDelta);
-        }
-
-        IChatClient WrapWithHarness(IChatClient inner)
-        {
-            harnessClient = new OrgHarnessEnforcingChatClient(
-                inner,
-                agent.Name,
-                agent.MaxTurns,
-                maxTotalTokens,
-                RecordIncrementalUsage,
-                onRateLimitRetry: (status, delay, attempt) =>
-                    RecordFlight(corrId, $"Agent:{agent.Name}({deployment})", "MODEL_RATE_LIMIT_RETRY",
-                        $"HTTP {status} — retrying in {delay.TotalSeconds:F1}s (attempt {attempt}/3)"));
-            return WrapWithCompaction(harnessClient);
-        }
-
-        (int InTokens, int OutTokens) ReadObservedUsage()
-        {
-            var snap = prepared?.ReadBudget() ?? default;
-            long inTok = snap.InputTokens > 0 ? snap.InputTokens : (harnessClient?.InputTokens ?? 0);
-            long outTok = snap.OutputTokens > 0 ? snap.OutputTokens : (harnessClient?.OutputTokens ?? 0);
-            return ((int)inTok, (int)outTok);
-        }
-
-        var processedNs = $"__agent_processed__:{agent.Name}";
-        var processedKey = threadKey ?? inboundEnvelopeId;
-        bool completedRun = false;
-        bool persistedProcessed = false;
-
-        try
-        {
-            if (threadKey is not null)
-            {
-                var sem = _threadLocks.GetOrAdd($"{agent.Name}::{threadKey}", _ => new SemaphoreSlim(1, 1));
-                Interlocked.Increment(ref _deliveryWaiters);
-                OrgTelemetry.DeliveryWaiters.Add(1,
-                    new KeyValuePair<string, object?>("org.name", _spec.Name),
-                    new KeyValuePair<string, object?>("target.kind", "agent"));
-                long waitStart = Stopwatch.GetTimestamp();
-                try
-                {
-                    await sem.WaitAsync(ct);
-                    ingressThreadWaiter?.Dispose();
-                    threadLock = sem;
-                    distThreadLock = await Threads.OpenTurnAsync(agent.Name, threadKey, ct).ConfigureAwait(false);
-                }
-                finally
-                {
-                    OrgTelemetry.DeliveryReceiverWait.Record(Stopwatch.GetElapsedTime(waitStart).TotalSeconds,
-                        new KeyValuePair<string, object?>("org.name", _spec.Name),
-                        new KeyValuePair<string, object?>("target.kind", "agent"));
-                    OrgTelemetry.DeliveryWaiters.Add(-1,
-                        new KeyValuePair<string, object?>("org.name", _spec.Name),
-                        new KeyValuePair<string, object?>("target.kind", "agent"));
-                    Interlocked.Decrement(ref _deliveryWaiters);
-                }
-            }
+            envelope = envelope with { RootEnvelopeId = engine._inboxRoot.Value ?? inboundEnvelopeId };
+            if (envelope.Target != "External" && engine.OnEnvelopeScheduled is { } schedule)
+                schedule(envelope, ct => engine.DispatchScheduledEnvelopeAsync(envelope, ct));
             else
-            {
-                var sem = _threadLocks.GetOrAdd($"{processedNs}::{processedKey}", _ => new SemaphoreSlim(1, 1));
-                await sem.WaitAsync(ct);
-                threadLock = sem;
-                distThreadLock = await Threads.OpenTurnAsync(processedNs, processedKey, ct).ConfigureAwait(false);
-            }
+                _held.Add((envelope, engine._currentHopDepth.Value));
+        }
 
-            // Durable per-agent/thread processed-id check BEFORE acquiring sandbox or preparing model.
-            var priorProcessed = await LoadAgentProcessedIdsAsync(distThreadLock, processedNs, ct).ConfigureAwait(false);
-            if (priorProcessed.Contains(inboundEnvelopeId))
-            {
-                RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_DUPLICATE_IGNORED", $"env={inboundEnvelopeId} thread={threadKey ?? "stateless"}");
-                ReportOutcome(inboundEnvelopeId, InboxOutcome.DuplicateIgnored);
-                return;
-            }
+        public async Task ReleaseTargetAndDeliverEmitsAsync(CancellationToken ct)
+        {
+            targetPermit?.Dispose();
+            if (_held.Count == 0) return;
 
-            // Portable Agent Sandbox acquisition (serialized under per-thread/envelope lock and skipped on duplicates)
-            string? sandboxWorkingDir = null;
-            bool isRemoteSandbox = false;
-            if (Sandboxes is not null && _config.ResolveSandboxProfile(agent.Name) is { } sandboxProfile)
-            {
-                var agentSbxBinding = _config.ResolveAgentSandboxBinding(agent.Name);
-                var hasExplicitWorkspace = !string.IsNullOrWhiteSpace(agentSbxBinding?.SandboxWorkspace);
-                var sbxOwner = hasExplicitWorkspace ? agentSbxBinding!.SandboxWorkspace!.Trim() : agent.Name;
-                // When sharing a named sandbox_workspace, key by threadKey ?? corrId so actors and sibling agents resolve the same lease;
-                // otherwise keep per-envelope isolation for stateless agents so concurrent envelopes in one correlation never race.
-                var sbxKey = threadKey ?? (hasExplicitWorkspace ? corrId : (!string.IsNullOrEmpty(inboundEnvelopeId) ? inboundEnvelopeId : corrId));
-                bool holdsMatchingDistLock = !hasExplicitWorkspace
-                    || (threadKey is not null && string.Equals(sbxOwner, agent.Name, StringComparison.Ordinal));
-                if (!holdsMatchingDistLock)
-                    explicitWorkspaceLock = await Sandboxes.AcquireDistributedLockAsync(sbxOwner, sbxKey, ct).ConfigureAwait(false);
-                ownedSandboxLockScope = Sandboxes.MarkOwnershipLockHeld(sbxOwner, sbxKey);
-                activeSandboxOwner = sbxOwner;
-                activeSandboxKey = sbxKey;
-                Sandboxes.BeginTurn(sbxOwner, sbxKey);
-                var acq = await Sandboxes.AcquireAsync(sbxOwner, sbxKey, sandboxProfile, ct).ConfigureAwait(false);
-                boundSandbox = acq.Sandbox;
-                activeCallerSandbox = new ActiveCallerSandbox(boundSandbox, sbxOwner, sbxKey, sandboxProfile);
-                isRemoteSandbox = !string.Equals(boundSandbox.Backend, "local_dir", StringComparison.OrdinalIgnoreCase);
-                sandboxWorkingDir = isRemoteSandbox ? null : boundSandbox.Workdir;
-                var sbxTools = SandboxAiTools.Build(
-                    boundSandbox,
-                    Files,
-                    FileScope,
-                    onAudit: (kind, detail) => RecordFlight(corrId, $"Sandbox:{agent.Name}", kind, detail),
-                    onFileCreated: f => RegisterCorrelationFiles(corrId, [f]),
-                    profile: sandboxProfile);
-                foreach (var st in sbxTools) aiTools.Add(st);
-                instructions += $"\n\nPORTABLE SANDBOX WORKSPACE:\n- Profile: {sandboxProfile.Name} (backend={boundSandbox.Backend}, id={boundSandbox.SandboxId}, workdir={boundSandbox.Workdir})\n- Use your `sandbox_*` tools to read, write, edit, list files, and run commands inside your persistent workspace.";
-            }
-
+            var savedInternal = engine._isInternalHop.Value;
+            var emitDescendants = engine._batchAgentEmits.Value is not null ? descendants : null;
+            engine._isInternalHop.Value = false;
             try
             {
-                if (_externalAgents.TryGetValue(agent.Name, out var customFactory))
+                foreach (var (envelope, parentDepth) in _held)
                 {
-                    var customChat = TryCreateChatClient(tierBinding);
-                    IChatClient? guardedClient = customChat is not null ? WrapWithHarness(customChat) : null;
-                    var shell = new AgentCapabilityShell(
-                        agent.Name, corrId, agent.MaxTurns, agent.EscalatesToRole, instructions,
-                        aiTools, guardedClient);
-                    mafAgent = customFactory(shell);
-                }
-                else
-                {
-                    prepared = await driver!.PrepareAgentAsync(new ModelAgentRequest
-                    {
-                        Agent = agent,
-                        Tier = tierBinding,
-                        Instructions = instructions,
-                        Tools = aiTools,
-                        MaxTurns = agent.MaxTurns,
-                        MaxTotalTokens = maxTotalTokens,
-                        Compaction = compactionPolicy,
-                        Config = _config,
-                        SandboxWorkingDirectory = sandboxWorkingDir,
-                        IsRemoteSandbox = isRemoteSandbox,
-                        CancellationToken = ct,
-                        Wrap = WrapWithHarness
-                    }).ConfigureAwait(false);
-                    mafAgent = prepared.Agent;
+                    int savedDepth = engine._currentHopDepth.Value;
+                    engine._currentHopDepth.Value = parentDepth;
+                    try { await engine.ScheduleOrDispatchEnvelopeAsync(envelope, ct, emitDescendants).ConfigureAwait(false); }
+                    finally { engine._currentHopDepth.Value = savedDepth; }
                 }
             }
-            catch (Exception ex) when (ex is not OrgSecurityViolationException && !(ex is OperationCanceledException && ct.IsCancellationRequested))
-            {
-                modelError = ex;
-                agentActivity?.AddException(ex);
-                agentActivity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-                agentActivity?.SetTag("error.type", ex.GetType().FullName ?? ex.GetType().Name);
-            }
-
-            if (modelError is null && mafAgent is not null)
-            {
-                JsonElement? savedThread = threadKey is not null
-                    ? await distThreadLock.LoadAsync(agent.Name, ct)
-                    : null;
-
-                AgentSession? session = null;
-                try
-                {
-                    if (threadKey is not null)
-                    {
-                        if (savedThread is not null)
-                        {
-                            try
-                            {
-                                session = await mafAgent.DeserializeSessionAsync(
-                                    AgentThreadJson.NormalizeMetadataPropertyOrder(savedThread.Value),
-                                    cancellationToken: ct);
-                                threadNote = $"resumed:{threadKey}";
-                            }
-                            catch
-                            {
-                                session = await mafAgent.CreateSessionAsync(ct);
-                                threadNote = $"reset:{threadKey}";
-                            }
-                        }
-                        else
-                        {
-                            session = await mafAgent.CreateSessionAsync(ct);
-                            threadNote = $"new:{threadKey}";
-                        }
-                    }
-
-                    var runCt = prepared?.RunToken ?? ct;
-                    var userMessage = await BuildAgentUserMessageAsync(corrId, msgType, userPrompt, payload, runCt).ConfigureAwait(false);
-                    var response = userMessage.Contents.Count == 1
-                        ? (session is not null
-                            ? await mafAgent.RunAsync(userPrompt, session, cancellationToken: runCt)
-                            : await mafAgent.RunAsync(userPrompt, cancellationToken: runCt))
-                        : (session is not null
-                            ? await mafAgent.RunAsync(userMessage, session, cancellationToken: runCt)
-                            : await mafAgent.RunAsync(userMessage, cancellationToken: runCt));
-
-                    var harnessBudget = prepared?.ReadBudget() ?? default;
-                    var observed = ReadObservedUsage();
-                    inTokens = (int)(response.Usage?.InputTokenCount ?? observed.InTokens);
-                    outTokens = (int)(response.Usage?.OutputTokenCount ?? observed.OutTokens);
-                    if (harnessBudget.ExceededReason is string exceededAfterRun)
-                        harnessCeilReason = exceededAfterRun;
-
-                    completedRun = true;
-                }
-                catch (OrgHarnessBudgetExceededException hex)
-                {
-                    harnessCeilReason = hex.Reason;
-                    (inTokens, outTokens) = ReadObservedUsage();
-                }
-                catch (OperationCanceledException) when (!ct.IsCancellationRequested && prepared?.ReadBudget().ExceededReason is string exceededCancel)
-                {
-                    harnessCeilReason = exceededCancel;
-                    (inTokens, outTokens) = ReadObservedUsage();
-                }
-                catch (Exception ex) when (ex is not OrgSecurityViolationException && !(ex is OperationCanceledException && ct.IsCancellationRequested))
-                {
-                    modelError = ex;
-                    (inTokens, outTokens) = ReadObservedUsage();
-                    agentActivity?.AddException(ex);
-                    agentActivity?.SetStatus(ActivityStatusCode.Error, ex.Message);
-                    agentActivity?.SetTag("error.type", ex.GetType().FullName ?? ex.GetType().Name);
-                }
-
-                if (completedRun)
-                {
-                    // When filestore workspace archiving is enabled, checkpoint MUST succeed before marking the turn processed.
-                    if (boundSandbox is not null && Sandboxes is not null
-                        && string.Equals(Sandboxes.Binding.WorkspaceArchive, "filestore", StringComparison.OrdinalIgnoreCase))
-                    {
-                        await boundSandbox.SnapshotAsync(ct).ConfigureAwait(false);
-                    }
-                    if (turnEmits.Count == 0)
-                    {
-                        priorProcessed.Add(inboundEnvelopeId);
-                        var processed = SerializeAgentProcessedIds(priorProcessed);
-                        if (threadKey is not null && session is not null)
-                        {
-                            var serialized = await mafAgent.SerializeSessionAsync(session, cancellationToken: ct);
-                            await distThreadLock.SaveWithProcessedAsync(agent.Name, serialized, processed, ct).ConfigureAwait(false);
-                        }
-                        else
-                            await distThreadLock.SaveAsync(processedNs, processed, ct).ConfigureAwait(false);
-                        persistedProcessed = true;
-                    }
-                    else if (threadKey is not null && session is not null)
-                    {
-                        // Save the updated thread session under the original lock so concurrent turns on the same
-                        // thread_by key build on it in order; only the processed marker waits for downstream delivery.
-                        var serialized = await mafAgent.SerializeSessionAsync(session, cancellationToken: ct);
-                        await distThreadLock.SaveAsync(agent.Name, serialized, ct).ConfigureAwait(false);
-                    }
-                }
-            }
-        }
-        finally
-        {
-            if (activeSandboxOwner is not null && activeSandboxKey is not null && Sandboxes is not null)
-                await Sandboxes.EndTurnAsync(activeSandboxOwner, activeSandboxKey, CancellationToken.None).ConfigureAwait(false);
-            ownedSandboxLockScope?.Dispose();
-            if (explicitWorkspaceLock is not null)
-            {
-                try { await explicitWorkspaceLock.DisposeAsync().ConfigureAwait(false); } catch { }
-            }
-            if (mafAgent is IAsyncDisposable asyncDisposableAgent)
-            {
-                try { await asyncDisposableAgent.DisposeAsync().ConfigureAwait(false); } catch { }
-            }
-            if (prepared?.Release is { } release)
-            {
-                try { await release().ConfigureAwait(false); } catch { }
-            }
-            if (distThreadLock is not null)
-            {
-                try { await distThreadLock.DisposeAsync().ConfigureAwait(false); } catch { }
-            }
-            threadLock?.Release();
-            if (DistributedBudgetLedger is not null && distReservationId is not null)
-            {
-                var snapAfter = Budgets.RecordModelUsage(corrId, agent.ModelTier, inTokens, outTokens);
-                usageRecorded = true;
-                double deltaUsd = Math.Max(0.0, snapAfter.Snapshot.TotalUsd - costBeforeUsd);
-                long actualCents = (long)Math.Ceiling(deltaUsd * 100.0);
-                try { await DistributedBudgetLedger.ReconcileAsync(corrId, distReservationId, actualCents, CancellationToken.None).ConfigureAwait(false); } catch { }
-                distReservationId = null;
-            }
-        }
-        sw.Stop();
-        harnessCeilReason ??= capEscalationReason;
-        int remIn = Math.Max(0, inTokens - Volatile.Read(ref recordedInTokens));
-        int remOut = Math.Max(0, outTokens - Volatile.Read(ref recordedOutTokens));
-        var afterBudget = usageRecorded || (remIn == 0 && remOut == 0)
-            ? Budgets.TryAuthorizeStep(corrId)
-            : Budgets.RecordModelUsage(corrId, agent.ModelTier, remIn, remOut);
-        if (!afterBudget.Allowed && !budgetBreachRecorded)
-        {
-            RecordFlight(corrId, $"Budget:{afterBudget.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED",
-                afterBudget.Snapshot.BreachReason ?? "budget exceeded");
-            if (string.Equals(afterBudget.Snapshot.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && afterBudget.Snapshot.EscalateRole is not null)
-                lock (_escalations) _escalations.Add($"{afterBudget.Snapshot.EscalateRole}:{corrId}:BudgetExceeded");
-        }
-
-        var errorSummary = modelError is not null ? FormatExceptionSummary(modelError) : null;
-        EmitNodeStatus(corrId, agent.Name, emittedValidMessage && modelError is null ? "success" : "error",
-            errorSummary is not null
-                ? $"MODEL ERROR: {errorSummary}"
-                : harnessCeilReason is not null
-                    ? $"HARD CAP: {harnessCeilReason}"
-                    : $"{sw.ElapsedMilliseconds / 1000.0:F1}s · {inTokens + outTokens:N0} tok");
-        if (errorSummary is not null)
-        {
-            LogAgentModelFailure(agent.Name, deployment, corrId, msgType, modelError!);
-            var errCost = ComputeModelCostUsd(agent.ModelTier, inTokens, outTokens);
-            RecordFlight(corrId, $"Agent:{agent.Name}({deployment})", "AGENT_ERROR",
-                $"on {msgType} [thread={threadNote}, toolCalls={toolCallsUsed}, emitted={emittedValidMessage}, error={errorSummary}]",
-                sw.ElapsedMilliseconds, inTokens, outTokens, errCost);
-        }
-        else
-        {
-            var runCost = ComputeModelCostUsd(agent.ModelTier, inTokens, outTokens);
-            RecordFlight(corrId, $"Agent:{agent.Name}({deployment})", "AGENT_RUN",
-                $"on {msgType} [thread={threadNote}, toolCalls={toolCallsUsed}, emitted={emittedValidMessage}{(harnessCeilReason is not null ? $", cap={harnessCeilReason}" : "")}]",
-                sw.ElapsedMilliseconds, inTokens, outTokens, runCost);
-        }
-
-        // Transient throttling/availability errors inside a durable actor outbox with zero side effects must propagate
-        // so DeliverBatchAsync retries or dead-letters the batch instead of acknowledging and silently dropping the turn.
-        if (modelError is not null && _isInternalHop.Value && IsTransientModelFailure(modelError) && !emittedValidMessage && toolCallsUsed == 0)
-            ExceptionDispatchInfo.Capture(modelError).Throw();
-
-        if (!emittedValidMessage || harnessCeilReason is not null)
-        {
-            var reasonTag = modelError is not null
-                ? $"ModelError:{modelError.GetType().Name}"
-                : harnessCeilReason ?? "AgentDidNotEmit";
-            var escalateKind = modelError is not null ? "AGENT_ERROR_ESCALATE" : "MAX_TURNS_ESCALATE";
-            if (modelError is null)
-            {
-                var detail = emittedValidMessage ? $"with cap ({reasonTag})" : $"without emitting ({reasonTag})";
-                WriteError($"[autoorg.agent] agent '{agent.Name}' ({deployment}) finished {msgType} [corr={corrId}] {detail}");
-            }
-            if (!string.IsNullOrWhiteSpace(agent.EscalatesToRole))
-            {
-                lock (_escalations) _escalations.Add($"{agent.EscalatesToRole}:{corrId}:{reasonTag}");
-                EmitPacket(corrId, agent.Name, agent.EscalatesToRole, escalateKind, "governance");
-                EmitNodeStatus(corrId, agent.EscalatesToRole, "waiting_role", $"Escalated from {agent.Name}");
-                RecordFlight(corrId, $"Harness:{agent.Name}", escalateKind,
-                    $"Deterministic harness escalation ({reasonTag}) -> {agent.EscalatesToRole}");
-            }
-        }
-
-        // Release the originating agent's target-concurrency permit before draining captured emits so a self-emit
-        // or cyclic A -> B -> A route with max_concurrency = 1 cannot deadlock waiting on its own permit.
-        targetPermit?.Dispose();
-
-        if (turnEmits.Count > 0)
-        {
-            var savedInternal = _isInternalHop.Value;
-            var emitDescendants = _batchAgentEmits.Value is not null ? descendants : null;
-            _isInternalHop.Value = false;
-            try
-            {
-                foreach (var (emittedEnv, parentDepth) in turnEmits)
-                {
-                    int savedDepth = _currentHopDepth.Value;
-                    _currentHopDepth.Value = parentDepth;
-                    try { await ScheduleOrDispatchEnvelopeAsync(emittedEnv, ct, emitDescendants).ConfigureAwait(false); }
-                    finally { _currentHopDepth.Value = savedDepth; }
-                }
-            }
-            finally { _isInternalHop.Value = savedInternal; }
-        }
-
-        if (completedRun && !persistedProcessed)
-        {
-            var lockName = threadKey is not null ? $"{agent.Name}::{threadKey}" : $"{processedNs}::{processedKey}";
-            var sem = _threadLocks.GetOrAdd(lockName, _ => new SemaphoreSlim(1, 1));
-            await sem.WaitAsync(ct).ConfigureAwait(false);
-            try
-            {
-                await using var postLock = threadKey is not null
-                    ? await Threads.OpenTurnAsync(agent.Name, threadKey, ct).ConfigureAwait(false)
-                    : await Threads.OpenTurnAsync(processedNs, processedKey, ct).ConfigureAwait(false);
-                var latestProcessed = await LoadAgentProcessedIdsAsync(postLock, processedNs, ct).ConfigureAwait(false);
-                latestProcessed.Add(inboundEnvelopeId);
-                var processed = SerializeAgentProcessedIds(latestProcessed);
-                await postLock.SaveAsync(processedNs, processed, ct).ConfigureAwait(false);
-            }
-            finally { sem.Release(); }
+            finally { engine._isInternalHop.Value = savedInternal; }
         }
     }
 
     /// <summary>Sink for runtime error logs (agent model failures, dead-lettered outbox batches). Defaults to <see cref="Console.Error"/>.</summary>
-    public Action<string>? OnErrorLog { get; set; }
-
-    private void WriteError(string line) => (OnErrorLog ?? Console.Error.WriteLine)(line);
-
-    private void LogAgentModelFailure(string agentName, string deployment, string corrId, string msgType, Exception ex)
+    public Action<string>? OnErrorLog
     {
-        var (code, statusCode) = DescribeModelError(ex);
-        var statusSuffix = statusCode is int sc ? $" (HTTP {sc})" : "";
-        var inner = ex.InnerException;
-        var detail = inner is null
-            ? OneLine(ex.Message)
-            : $"{OneLine(ex.Message)} | {inner.GetType().Name}: {OneLine(inner.Message)}";
-        WriteError($"[autoorg.agent] agent '{agentName}' ({deployment}) failed on {msgType} [corr={corrId}]: {code}{statusSuffix}: {detail}");
+        get => _events.OnErrorLog;
+        set => _events.OnErrorLog = value;
     }
-
-    private static (string Code, int? StatusCode) DescribeModelError(Exception ex)
-    {
-        for (var cur = ex; cur is not null; cur = cur.InnerException)
-        {
-            if (cur is ITransientModelError tme)
-                return (tme.ErrorCode, tme.StatusCode);
-            if (cur is HttpRequestException hre && hre.StatusCode is { } sc)
-                return (hre.GetType().Name, (int)sc);
-        }
-        return (ex.GetType().Name, null);
-    }
-
-    internal static bool IsTransientModelFailure(Exception ex)
-    {
-        for (var cur = ex; cur is not null; cur = cur.InnerException)
-        {
-            if (cur is ITransientModelError tme)
-                return tme.IsTransient;
-            if (cur is HttpRequestException hre)
-            {
-                if (hre.StatusCode is null
-                    or HttpStatusCode.RequestTimeout
-                    or HttpStatusCode.TooManyRequests
-                    or HttpStatusCode.InternalServerError
-                    or HttpStatusCode.BadGateway
-                    or HttpStatusCode.ServiceUnavailable
-                    or HttpStatusCode.GatewayTimeout)
-                    return true;
-            }
-            if (cur is TimeoutException or OperationCanceledException or SocketException or IOException)
-                return true;
-            if (cur is DbException { IsTransient: true })
-                return true;
-        }
-        return false;
-    }
-
-    private static string OneLine(string? text)
-        => (text ?? "").Replace('\r', ' ').Replace('\n', ' ').Trim();
-
-    private static string FormatExceptionSummary(Exception ex)
-    {
-        var msg = OneLine(ex.Message);
-        return string.IsNullOrEmpty(msg) ? ex.GetType().Name : $"{ex.GetType().Name}: {msg}";
-    }
-
-    private IOrgModelDriver FindDriver(string provider)
-        => TryFindDriver(provider) ?? throw MissingDriver($"provider '{provider}'");
-
-    private IOrgModelDriver? TryFindDriver(string provider)
-        => _drivers.FirstOrDefault(d => string.Equals(d.Name, provider, StringComparison.OrdinalIgnoreCase));
-
-    private IOrgModelDriver FindJudgeDriver(DecisionTierBinding tier)
-        => _drivers.FirstOrDefault(d => d.HandlesJudge(tier))
-           ?? throw MissingDriver($"judge provider '{EffectiveProvider(tier.Provider)}'");
-
-    private static string EffectiveProvider(string? provider)
-        => string.IsNullOrWhiteSpace(provider) ? "foundry" : provider;
-
-    private static string MissingDriverMessage(string what) =>
-        $"No model driver is registered for {what}. " +
-        "Reference the provider package and call its Register() before starting the host " +
-        "(FoundryModelDriver.Register(), BedrockModelDriver.Register(), OpenRouterModelDriver.Register(), VertexModelDriver.Register(), or GitHubCopilotModelDriver.Register()).";
-
-    private static OrgConfigurationException MissingDriver(string what) => new(MissingDriverMessage(what));
-
-    /// <summary>
-    /// Fails at construction, not at the first turn, when a tier the bundle uses has no registered driver.
-    /// </summary>
-    private void RequireDriversForSpec(OrgSpec spec, OrgRuntimeConfig config)
-    {
-        foreach (var agent in spec.Agents)
-        {
-            if (string.IsNullOrWhiteSpace(agent.ModelTier) || !config.TryResolveModelTier(agent.ModelTier, out var tier)) continue;
-            if (TryFindDriver(EffectiveProvider(tier.Provider)) is null)
-                throw new InvalidOperationException(MissingDriverMessage($"provider '{EffectiveProvider(tier.Provider)}' (model tier '{agent.ModelTier}', agent '{agent.Name}')"));
-        }
-        foreach (var judge in spec.Judges)
-        {
-            if (!config.TryResolveDecisionTier(judge.DecisionTier, out var tier)) continue;
-            if (!_drivers.Any(d => d.HandlesJudge(tier)))
-                throw new InvalidOperationException(MissingDriverMessage($"judge provider '{EffectiveProvider(tier.Provider)}' (decision tier '{judge.DecisionTier}', judge '{judge.Name}')"));
-        }
-    }
-
-    private IChatClient? TryCreateChatClient(ModelTierBinding tier)
-        => TryFindDriver(EffectiveProvider(tier.Provider))?.TryCreateChatClient(tier);
-
-    internal static string AgentEmitEnvelopeId(string agentName, string inboundEnvelopeId, int ordinal)
-        => "agt_" + ActorStateCodec.Digest("autoorg.agent_emit.v1", agentName, inboundEnvelopeId,
-            ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture))[..32];
-
-    /// <summary>
-    /// Pins each outbound <c>Id</c> field to the same-named, non-empty inbound field: fills omitted
-    /// values in place and returns a rejection message when the model chose a different key.
-    /// </summary>
-    internal static string? PinAgentCorrelationKeys(
-        MsgDecl outbound,
-        IReadOnlyDictionary<string, object?>? inboundPayload,
-        IDictionary<string, object?> outMap)
-    {
-        if (inboundPayload is null) return null;
-        foreach (var f in outbound.Fields)
-        {
-            if (!string.Equals(f.TypeName, "Id", StringComparison.Ordinal)) continue;
-            if (!inboundPayload.TryGetValue(f.Name, out var pinnedRaw)) continue;
-            var pinned = pinnedRaw?.ToString();
-            if (string.IsNullOrEmpty(pinned)) continue;
-            outMap.TryGetValue(f.Name, out var givenRaw);
-            var given = givenRaw?.ToString();
-            if (string.IsNullOrEmpty(given))
-                outMap[f.Name] = pinned;
-            else if (!string.Equals(given, pinned, StringComparison.Ordinal))
-                return $"Rejected: field '{f.Name}' is pinned to the inbound correlation key '{pinned}' (got '{given}'). Re-emit with {f.Name}='{pinned}'.";
-        }
-        return null;
-    }
-
-    private IList<AITool> BuildAgentCapabilityTools(
-        string corrId,
-        string inboundEnvelopeId,
-        AgentBinding binding,
-        IReadOnlyDictionary<string, object?>? inboundPayload,
-        Action markEmitted,
-        Action countCall,
-        Action<string>? onCapExceeded = null,
-        Action? onBudgetBreached = null,
-        Action<OrgEnvelope>? onEmit = null,
-        string? threadKey = null,
-        Func<ActiveCallerSandbox?>? getActiveCallerSandbox = null)
-    {
-        var (agent, decisions) = binding;
-        var list = new List<AITool>();
-        int emitOrdinal = 0;
-
-        // 1. Typed `emit_<Msg>_to_<Target>` tools
-        foreach (var route in agent.Emits)
-        {
-            var mdecl = _messages[route.MsgType];
-            foreach (var target in route.Targets)
-            {
-                var props = mdecl.Fields.ToDictionary(
-                    f => f.Name,
-                    f => BuildFieldJsonSchema(f.TypeName, f.Name));
-
-                var schema = JsonSerializer.SerializeToElement(new
-                {
-                    type = "object",
-                    properties = props,
-                    required = mdecl.Fields.Where(f => !OrgFile.IsOptionalType(f.TypeName)).Select(f => f.Name).ToArray(),
-                    additionalProperties = false
-                });
-
-                list.Add(new OrgDynamicAIFunction(
-                    name: $"emit_{route.MsgType}_to_{target}",
-                    description: $"Emit typed message '{route.MsgType}' to '{target}'.",
-                    schema: schema,
-                    handler: (args, ct) =>
-                    {
-                        countCall();
-                        var outMap = new Dictionary<string, object?>(StringComparer.Ordinal);
-                        foreach (var f in mdecl.Fields)
-                        {
-                            var rawVal = ExtractArg(args, f.Name, f.TypeName);
-                            if (OrgFile.ContainsFileType(f.TypeName))
-                            {
-                                var (resolved, fileErr) = ResolveCorrelationFileArg(corrId, f.Name, f.TypeName, rawVal);
-                                if (fileErr is not null)
-                                {
-                                    RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_EMIT_REJECTED", $"{route.MsgType} -> {target}: {fileErr}");
-                                    return ValueTask.FromResult<object?>(fileErr);
-                                }
-                                outMap[f.Name] = resolved;
-                            }
-                            else
-                            {
-                                outMap[f.Name] = rawVal;
-                            }
-                        }
-                        if (_config.PinAgentCorrelationKeys
-                            && PinAgentCorrelationKeys(mdecl, inboundPayload, outMap) is { } rejection)
-                        {
-                            RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_EMIT_REJECTED", $"{route.MsgType} -> {target}: {rejection}");
-                            return ValueTask.FromResult<object?>(rejection);
-                        }
-                        try
-                        {
-                            outMap = OrgValueTypes.CoercePayload(outMap, mdecl);
-                        }
-                        catch (OrgValueTypeException ex)
-                        {
-                            var msg = $"Rejected: {ex.Message}";
-                            RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_EMIT_REJECTED", $"{route.MsgType} -> {target}: {msg}");
-                            return ValueTask.FromResult<object?>(msg);
-                        }
-                        if (Volatile.Read(ref emitOrdinal) > 0)
-                        {
-                            var contBudget = Budgets.TryAuthorizeStep(corrId);
-                            if (!contBudget.Allowed)
-                            {
-                                RecordFlight(corrId, $"Budget:{contBudget.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED",
-                                    contBudget.Snapshot.BreachReason ?? "budget exceeded");
-                                if (string.Equals(contBudget.Snapshot.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && contBudget.Snapshot.EscalateRole is string escRole)
-                                    lock (_escalations) _escalations.Add($"{escRole}:{corrId}:BudgetExceeded");
-                                onBudgetBreached?.Invoke();
-                                return ValueTask.FromResult<object?>("BUDGET_EXCEEDED: correlation budget reached before continuation emit");
-                            }
-                        }
-                        if (!TryReserveAgentStep(corrId))
-                        {
-                            onCapExceeded?.Invoke($"MaxAgentSteps={MaxAgentStepsPerCorrelation}");
-                            return ValueTask.FromResult<object?>($"MAX_AGENT_STEPS: correlation '{corrId}' reached MaxAgentSteps={MaxAgentStepsPerCorrelation}");
-                        }
-                        // A redelivered activation re-emits the same ids, so receiving actors dedup the replay.
-                        var ordinal = Interlocked.Increment(ref emitOrdinal);
-                        var emittedEnv = new OrgEnvelope(
-                            EnvelopeId: AgentEmitEnvelopeId(agent.Name, inboundEnvelopeId, ordinal),
-                            CorrelationId: corrId,
-                            Sender: agent.Name,
-                            Target: target,
-                            MsgType: route.MsgType,
-                            Payload: outMap,
-                            RootEnvelopeId: _inboxRoot.Value ?? inboundEnvelopeId);
-                        if (onEmit is not null && (target == "External" || OnEnvelopeScheduled is null))
-                            onEmit(emittedEnv);
-                        else
-                            EnqueueForCorrelation(emittedEnv, ct);
-                        markEmitted();
-                        EmitPacket(corrId, agent.Name, target, route.MsgType, "message");
-                        RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_EMIT", $"{route.MsgType}({FormatMap(outMap)}) -> {target}");
-                        return ValueTask.FromResult<object?>($"Queued {route.MsgType} -> {target}");
-                    }));
-            }
-        }
-
-        // 2. Pure local `decide_<DecisionName>` simulation tools
-        foreach (var decName in agent.Decisions)
-        {
-            var dec = decisions[decName];
-            var props = dec.Params.ToDictionary(
-                p => p.Name,
-                p => (object)new { type = MapJsonType(p.TypeName), description = $"{p.Name} ({p.TypeName})" });
-            var schema = JsonSerializer.SerializeToElement(new
-            {
-                type = "object",
-                properties = props,
-                required = dec.Params.Select(p => p.Name).ToArray(),
-                additionalProperties = false
-            });
-
-            list.Add(new OrgDynamicAIFunction(
-                name: $"decide_{dec.Name}",
-                description: $"Evaluate pure organizational decision table '{dec.Name}' without side effects.",
-                schema: schema,
-                handler: (args, _) =>
-                {
-                    countCall();
-                    var dEnv = new Dictionary<string, object?>(StringComparer.Ordinal);
-                    foreach (var p in dec.Params)
-                        dEnv[p.Name] = ExtractArg(args, p.Name, p.TypeName);
-                    var res = ExprEvaluator.EvaluateDecision(dec, dEnv, _config.TunableOverrides, decisions);
-                    var formatted = res is IEnumerable<string> s ? "[" + string.Join(",", s) + "]" : res?.ToString() ?? "null";
-                    EmitPacket(corrId, agent.Name, dec.Name, "sim_decide", "decide");
-                    RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_DECIDE_SIM", $"{dec.Name} => {formatted}");
-                    return ValueTask.FromResult<object?>(formatted);
-                }));
-        }
-
-        // 3. Private Memory tools (strictly scoped to THIS agent instance!)
-        foreach (var pm in agent.PrivateMemoryDecls)
-        {
-            var writeSchema = JsonSerializer.SerializeToElement(new
-            {
-                type = "object",
-                properties = new
-                {
-                    key = new { type = "string", description = "Short key for this private memory entry" },
-                    value = new { type = "string", description = "Private note/value invisible to all other agents" }
-                },
-                required = new[] { "key", "value" },
-                additionalProperties = false
-            });
-
-            list.Add(new OrgDynamicAIFunction(
-                name: $"private_write_{pm.Name}",
-                description: $"Write to your isolated private_memory '{pm.Name}' ({pm.Kind}). Invisible to all sibling agents.",
-                schema: writeSchema,
-                handler: (args, _) =>
-                {
-                    countCall();
-                    var k = ExtractArg(args, "key", "Str")?.ToString() ?? corrId;
-                    var v = ExtractArg(args, "value", "Str")?.ToString() ?? "";
-                    Memory.WritePrivate(agent.Name, agent.Name, pm.Name, k, v);
-                    RecordFlight(corrId, $"PrivateMem:{agent.Name}.{pm.Name}", "PRIVATE_MEMORY_WRITE", $"{k}={v}");
-                    return ValueTask.FromResult<object?>($"Saved to private_memory {pm.Name}[{k}].");
-                }));
-        }
-
-        // 4. Shared Memory tools (`query`, `write`, `propose` — strictly attenuated by `memory_groups`!)
-        foreach (var mgb in agent.MemoryGroups)
-        {
-            var grp = _spec.MemoryGroups.First(g => g.Name == mgb.GroupName);
-            foreach (var (storeName, modes) in grp.Grants)
-            {
-                bool canRead = modes.Contains("read") && (mgb.AttenuatedPerms is null || mgb.AttenuatedPerms.Contains("read"));
-                bool canWrite = modes.Contains("write") && (mgb.AttenuatedPerms is null || mgb.AttenuatedPerms.Contains("write"));
-                bool canPropose = modes.Contains("propose") && (mgb.AttenuatedPerms is null || mgb.AttenuatedPerms.Contains("propose"));
-
-                var memKind = _spec.Memories.FirstOrDefault(m => m.Name == storeName)?.Kind;
-                var sharedBackend = Memory.GetSharedBackend(storeName);
-
-                if (canRead && memKind is MemoryKind.Semantic or MemoryKind.Graph)
-                {
-                    bool hasGraphTraversal = sharedBackend is IGraphTraversalCapability;
-                    var qSchema = hasGraphTraversal
-                        ? JsonSerializer.SerializeToElement(new
-                        {
-                            type = "object",
-                            properties = new
-                            {
-                                query = new { type = "string", description = "Search query text (optional when kind or tag is supplied)" },
-                                kind = new { type = "string", description = "Optional node kind filter (e.g. claim)" },
-                                tag = new { type = "string", description = "Optional tag filter" }
-                            },
-                            additionalProperties = false
-                        })
-                        : JsonSerializer.SerializeToElement(new
-                        {
-                            type = "object",
-                            properties = new { query = new { type = "string", description = memKind == MemoryKind.Graph ? "Knowledge graph search query" : "Semantic search query" } },
-                            required = new[] { "query" },
-                            additionalProperties = false
-                        });
-                    list.Add(new OrgDynamicAIFunction(
-                        name: $"query_memory_{storeName}",
-                        description: memKind == MemoryKind.Graph
-                            ? $"Search knowledge graph shared memory '{storeName}'."
-                            : $"Run semantic vector similarity search over shared memory '{storeName}'.",
-                        schema: qSchema,
-                        handler: (args, _) =>
-                        {
-                            countCall();
-                            var q = ExtractArg(args, "query", "Str")?.ToString() ?? "";
-                            IReadOnlyList<string> hits;
-                            if (hasGraphTraversal)
-                            {
-                                var kFilter = ExtractArg(args, "kind", "Str")?.ToString();
-                                var tFilter = ExtractArg(args, "tag", "Str")?.ToString();
-                                hits = Memory.QueryGraphFiltered(agent.Name, [mgb], storeName, q, kFilter, tFilter, topK: 5);
-                            }
-                            else
-                            {
-                                hits = Memory.QueryCanonical(agent.Name, [mgb], storeName, q, topK: 3);
-                            }
-                            EmitPacket(corrId, storeName, agent.Name, $"search ({hits.Count})", "memory");
-                            RecordFlight(corrId, $"Memory:{storeName}", "MEMORY_SEARCH", $"q='{q}' -> {hits.Count} hits");
-                            return ValueTask.FromResult<object?>(string.Join("\n", hits));
-                        }));
-                }
-
-                // Opt-in Graph Capabilities (ONLY exposed when concrete backend implements the interface AND ACL permits)
-                if (canRead && sharedBackend is IGraphTraversalCapability)
-                {
-                    var nbSchema = JsonSerializer.SerializeToElement(new
-                    {
-                        type = "object",
-                        properties = new
-                        {
-                            node_id = new { type = "string", description = "UUID of the starting node" },
-                            direction = new { type = "string", description = "Traversal direction: out, in, or both (default both)" },
-                            edge_label = new { type = "string", description = "Optional exact case-sensitive edge label filter" },
-                            depth = new { type = "integer", description = "Hop depth (default 1)" }
-                        },
-                        required = new[] { "node_id" },
-                        additionalProperties = false
-                    });
-                    list.Add(new OrgDynamicAIFunction(
-                        name: $"graph_neighbors_{storeName}",
-                        description: $"Traverse connected neighbor nodes in graph memory '{storeName}'.",
-                        schema: nbSchema,
-                        handler: (args, _) =>
-                        {
-                            countCall();
-                            var nid = ExtractArg(args, "node_id", "Str")?.ToString() ?? "";
-                            var dir = ExtractArg(args, "direction", "Str")?.ToString();
-                            var elbl = ExtractArg(args, "edge_label", "Str")?.ToString();
-                            var depthObj = ExtractArg(args, "depth", "Int");
-                            int depth = depthObj is int d && d > 0 ? d : 1;
-                            var nbs = Memory.GetGraphNeighbors(agent.Name, [mgb], storeName, nid, string.IsNullOrWhiteSpace(dir) ? "both" : dir, elbl, depth);
-                            EmitPacket(corrId, storeName, agent.Name, $"neighbors ({nbs.Count})", "memory");
-                            RecordFlight(corrId, $"Memory:{storeName}", "MEMORY_GRAPH_NEIGHBORS", $"node={nid} -> {nbs.Count} neighbor(s)");
-                            return ValueTask.FromResult<object?>(nbs.Count == 0
-                                ? "No connected neighbors found."
-                                : string.Join("\n", nbs.Select(n => $"- [{n.Label} | id={n.Id}] {n.Body}")));
-                        }));
-                }
-
-                if (canWrite && sharedBackend is IGraphMutationCapability)
-                {
-                    var edgeSchema = JsonSerializer.SerializeToElement(new
-                    {
-                        type = "object",
-                        properties = new
-                        {
-                            from_node_id = new { type = "string", description = "Source node UUID" },
-                            edge_label = new { type = "string", description = "Directed relationship label" },
-                            to_node_id = new { type = "string", description = "Target node UUID" }
-                        },
-                        required = new[] { "from_node_id", "edge_label", "to_node_id" },
-                        additionalProperties = false
-                    });
-                    list.Add(new OrgDynamicAIFunction(
-                        name: $"graph_link_{storeName}",
-                        description: $"Add a directed labeled edge between two nodes in graph memory '{storeName}'.",
-                        schema: edgeSchema,
-                        handler: (args, _) =>
-                        {
-                            countCall();
-                            var f = ExtractArg(args, "from_node_id", "Str")?.ToString() ?? "";
-                            var l = ExtractArg(args, "edge_label", "Str")?.ToString() ?? "";
-                            var t = ExtractArg(args, "to_node_id", "Str")?.ToString() ?? "";
-                            var commit = Memory.LinkGraphNodes(agent.Name, [mgb], storeName, f, l, t);
-                            EmitPacket(corrId, agent.Name, storeName, $"link ({l})", "memory");
-                            RecordFlight(corrId, $"Memory:{storeName}", "MEMORY_GRAPH_LINK", $"{f} -[{l}]-> {t} ({commit})");
-                            return ValueTask.FromResult<object?>($"Linked {f} -[{l}]-> {t} (commit={commit}).");
-                        }));
-                    list.Add(new OrgDynamicAIFunction(
-                        name: $"graph_unlink_{storeName}",
-                        description: $"Remove a directed labeled edge between two nodes in graph memory '{storeName}'.",
-                        schema: edgeSchema,
-                        handler: (args, _) =>
-                        {
-                            countCall();
-                            var f = ExtractArg(args, "from_node_id", "Str")?.ToString() ?? "";
-                            var l = ExtractArg(args, "edge_label", "Str")?.ToString() ?? "";
-                            var t = ExtractArg(args, "to_node_id", "Str")?.ToString() ?? "";
-                            var commit = Memory.UnlinkGraphNodes(agent.Name, [mgb], storeName, f, l, t);
-                            EmitPacket(corrId, agent.Name, storeName, $"unlink ({l})", "memory");
-                            RecordFlight(corrId, $"Memory:{storeName}", "MEMORY_GRAPH_UNLINK", $"{f} -[{l}]-> {t} ({commit})");
-                            return ValueTask.FromResult<object?>($"Unlinked {f} -[{l}]-> {t} (commit={commit}).");
-                        }));
-                }
-
-                if (canWrite && sharedBackend is IGraphLineageCapability)
-                {
-                    var supSchema = JsonSerializer.SerializeToElement(new
-                    {
-                        type = "object",
-                        properties = new
-                        {
-                            old_node_id = new { type = "string", description = "UUID of the existing node to supersede" },
-                            label = new { type = "string", description = "Label for the replacement node" },
-                            body = new { type = "string", description = "Updated body content for the replacement node" },
-                            source_uri = new { type = "string", description = "Optional citation URL" }
-                        },
-                        required = new[] { "old_node_id", "label", "body" },
-                        additionalProperties = false
-                    });
-                    list.Add(new OrgDynamicAIFunction(
-                        name: $"graph_supersede_{storeName}",
-                        description: $"Supersede an outdated claim in graph memory '{storeName}' with a new replacement node preserving lineage.",
-                        schema: supSchema,
-                        handler: (args, _) =>
-                        {
-                            countCall();
-                            var oldId = ExtractArg(args, "old_node_id", "Str")?.ToString() ?? "";
-                            var lbl = ExtractArg(args, "label", "Str")?.ToString() ?? "";
-                            var body = ExtractArg(args, "body", "Str")?.ToString() ?? "";
-                            var uri = ExtractArg(args, "source_uri", "Str")?.ToString();
-                            var (newId, commit) = Memory.SupersedeGraphNode(agent.Name, [mgb], storeName, oldId, lbl, body, uri);
-                            EmitPacket(corrId, agent.Name, storeName, $"supersede ({oldId})", "memory");
-                            RecordFlight(corrId, $"Memory:{storeName}", "MEMORY_GRAPH_SUPERSEDE", $"{oldId} -> {newId} ({commit})");
-                            return ValueTask.FromResult<object?>($"Superseded {oldId} with {newId} (commit={commit}).");
-                        }));
-                }
-
-                if (canRead && sharedBackend is IGraphLineageCapability)
-                {
-                    var revSchema = JsonSerializer.SerializeToElement(new { type = "object", properties = new { }, additionalProperties = false });
-                    list.Add(new OrgDynamicAIFunction(
-                        name: $"graph_review_{storeName}",
-                        description: $"List expired, disputed, overdue, or superseded nodes in graph memory '{storeName}'.",
-                        schema: revSchema,
-                        handler: (_, _) =>
-                        {
-                            countCall();
-                            var items = Memory.ListGraphReviewItems(agent.Name, [mgb], storeName);
-                            EmitPacket(corrId, storeName, agent.Name, $"review ({items.Count})", "memory");
-                            RecordFlight(corrId, $"Memory:{storeName}", "MEMORY_GRAPH_REVIEW", $"{items.Count} item(s)");
-                            return ValueTask.FromResult<object?>(items.Count == 0 ? "No review items." : string.Join("\n- ", items));
-                        }));
-                }
-
-                if (canWrite)
-                {
-                    var wSchema = JsonSerializer.SerializeToElement(new
-                    {
-                        type = "object",
-                        properties = new
-                        {
-                            key = new { type = "string", description = "Record key" },
-                            value = new { type = "string", description = "Record value" }
-                        },
-                        required = new[] { "key", "value" },
-                        additionalProperties = false
-                    });
-                    list.Add(new OrgDynamicAIFunction(
-                        name: $"write_memory_{storeName}",
-                        description: $"Upsert an entry into shared memory '{storeName}'.",
-                        schema: wSchema,
-                        handler: (args, _) =>
-                        {
-                            countCall();
-                            var k = ExtractArg(args, "key", "Str")?.ToString() ?? corrId;
-                            var v = ExtractArg(args, "value", "Str")?.ToString() ?? "";
-                            EmitPacket(corrId, agent.Name, storeName, $"write ({k})", "memory");
-                            Memory.WriteCanonical(agent.Name, [mgb], storeName, k, v);
-                            BroadcastMemorySnapshot(storeName, corrId);
-                            RecordFlight(corrId, $"Agent:{agent.Name}", "MEMORY_WRITE", $"{storeName}[{k}]={v}");
-                            return ValueTask.FromResult<object?>($"Wrote {storeName}[{k}].");
-                        }));
-                }
-
-                if (!canPropose) continue;
-
-                var schema = JsonSerializer.SerializeToElement(new
-                {
-                    type = "object",
-                    properties = new { lesson = new { type = "string", description = "Concise reusable lesson to propose for curation" } },
-                    required = new[] { "lesson" },
-                    additionalProperties = false
-                });
-
-                list.Add(new OrgDynamicAIFunction(
-                    name: $"propose_memory_{storeName}",
-                    description: $"Propose an entry to shared memory '{storeName}' staging queue (curated before becoming canonical).",
-                    schema: schema,
-                    handler: (args, _) =>
-                    {
-                        countCall();
-                        var text = ExtractArg(args, "lesson", "Str")?.ToString() ?? "";
-                        EmitPacket(corrId, agent.Name, storeName, "propose (quarantine)", "memory");
-                        Memory.Propose(agent.Name, [mgb], storeName, text);
-                        BroadcastMemorySnapshot(storeName, corrId);
-                        EmitNodeStatus(corrId, storeName, "waiting_role", $"Staged ({Memory.PeekStaged(storeName).Count})");
-                        RecordFlight(corrId, $"Agent:{agent.Name}", "MEMORY_PROPOSE", $"{storeName}: {text}");
-                        return ValueTask.FromResult<object?>("Staged in quarantine for curation.");
-                    }));
-            }
-        }
-
-        // 4. Attenuated external `tools` — JSON Schemas synthesized STRICTLY from typed `ToolOpDecl.Params`!
-        foreach (var tb in agent.Tools)
-        {
-            var tdecl = _spec.Tools.First(t => t.Name == tb.ToolName);
-            bool denied = _spec.Policies.SelectMany(p => p.Rules.OfType<DenyAgentToolRule>()).Any(r => r.ToolName == tb.ToolName);
-            if (denied)
-                throw new OrgSecurityViolationException($"OrgFabric Policy Firewall blocked binding '{tb.ToolName}' to agent '{agent.Name}'.");
-
-            var allowedOpNames = tb.AllowedOps is not null
-                ? new HashSet<string>(tb.AllowedOps, StringComparer.Ordinal)
-                : new HashSet<string>(tdecl.Ops, StringComparer.Ordinal);
-
-            foreach (var opDecl in tdecl.OpDecls.Where(o => allowedOpNames.Contains(o.Name)))
-            {
-                var props = opDecl.Params.ToDictionary(
-                    p => p.Name,
-                    p => BuildFieldJsonSchema(p.TypeName, p.Name));
-
-                var schema = JsonSerializer.SerializeToElement(new
-                {
-                    type = "object",
-                    properties = props,
-                    required = opDecl.Params.Where(p => !OrgFile.IsOptionalType(p.TypeName)).Select(p => p.Name).ToArray(),
-                    additionalProperties = false
-                });
-
-                list.Add(new OrgDynamicAIFunction(
-                    name: $"{tb.ToolName.Replace('.', '_')}_{opDecl.Name}",
-                    description: $"Invoke '{tb.ToolName}.{opDecl.Name}' -> {opDecl.ReturnType}.",
-                    schema: schema,
-                    handler: async (args, token) =>
-                    {
-                        countCall();
-                        if (!_tools.TryGetValue(tb.ToolName, out var adapter))
-                            throw new InvalidOperationException($"Missing Plane 3 tool adapter '{tb.ToolName}'");
-
-                        var namedArgs = new Dictionary<string, object?>(StringComparer.Ordinal);
-                        foreach (var p in opDecl.Params)
-                        {
-                            var rawVal = ExtractArg(args, p.Name, p.TypeName);
-                            if (OrgFile.ContainsFileType(p.TypeName))
-                            {
-                                var (resolved, fileErr) = ResolveCorrelationFileArg(corrId, p.Name, p.TypeName, rawVal);
-                                if (fileErr is not null) return fileErr;
-                                namedArgs[p.Name] = resolved;
-                            }
-                            else
-                            {
-                                namedArgs[p.Name] = rawVal;
-                            }
-                        }
-
-                        EmitPacket(corrId, agent.Name, tb.ToolName, opDecl.Name, "tool");
-                        EmitNodeStatus(corrId, tb.ToolName, "active", $"{opDecl.Name} ({agent.Name})");
-                        var swOp = Stopwatch.StartNew();
-                        var ctx = new OrgCallContext(corrId, agent.Name, CallerKey: threadKey);
-                        var callerSandbox = getActiveCallerSandbox?.Invoke();
-                        using var callerSbxScope = callerSandbox is not null
-                            ? SandboxToolExecutionContext.Push(callerSandbox)
-                            : null;
-                        object? res;
-                        double? cost;
-                        try
-                        {
-                            (res, cost) = await InvokeBudgetedToolAsync(adapter, opDecl.Name, ctx, namedArgs, token);
-                        }
-                        catch (ToolBudgetExceededException ex)
-                        {
-                            onBudgetBreached?.Invoke();
-                            return $"BUDGET_EXCEEDED: {ex.Message}";
-                        }
-                        swOp.Stop();
-                        if (OrgFile.ContainsFileType(opDecl.ReturnType))
-                        {
-                            res = OrgValueTypes.CoerceReturnValue($"{tb.ToolName}.{opDecl.Name}", opDecl.ReturnType, res);
-                            RegisterReturnedFiles(corrId, opDecl.ReturnType, res);
-                        }
-                        EmitPacket(corrId, tb.ToolName, agent.Name, $"{opDecl.Name} done", "tool");
-                        EmitNodeStatus(corrId, tb.ToolName, "idle", $"{opDecl.Name} ({swOp.ElapsedMilliseconds}ms)");
-                        RecordFlight(corrId, $"Tool:{tb.ToolName}.{opDecl.Name}", "AGENT_TOOL_CALL",
-                            $"caller={agent.Name} ({swOp.ElapsedMilliseconds}ms)", swOp.ElapsedMilliseconds, costUsd: cost);
-                        if (res is null) return "OK";
-                        if (OrgFile.ContainsFileType(opDecl.ReturnType))
-                            return JsonSerializer.Serialize(res);
-                        var rawText = res.ToString() ?? "OK";
-                        var maxToolChars = _config.ResolveCompaction(agent.Name)?.MaxToolResultChars;
-                        return maxToolChars is > 0
-                            ? CompactingChatClient.TruncateToolResult(rawText, maxToolChars.Value)
-                            : rawText;
-                    }));
-            }
-        }
-
-        // 5. Built-in `create_file` tool for agents whose outbound `emits` declare a `File` or `List<File>` field.
-        bool emitsFile = agent.Emits.Any(r => _messages.TryGetValue(r.MsgType, out var md) && OrgFile.HasFileFields(md));
-        if (emitsFile)
-        {
-            var createFileSchema = JsonSerializer.SerializeToElement(new
-            {
-                type = "object",
-                properties = new
-                {
-                    filename = new { type = "string", description = "Filename including extension (e.g. 'report.md', 'summary.json', 'data.csv')" },
-                    media_type = new { type = "string", description = "UTF-8 text MIME type (e.g. 'text/markdown', 'text/plain', 'text/csv', 'application/json')" },
-                    content = new { type = "string", description = "UTF-8 text content of the file" }
-                },
-                required = new[] { "filename", "media_type", "content" },
-                additionalProperties = false
-            });
-
-            list.Add(new OrgDynamicAIFunction(
-                name: "create_file",
-                description: "Create a UTF-8 text file in the organization's file store and return its File descriptor (use its 'id' in emit_* calls).",
-                schema: createFileSchema,
-                handler: async (args, token) =>
-                {
-                    countCall();
-                    var budAuth = Budgets.TryAuthorizeStep(corrId);
-                    if (!budAuth.Allowed)
-                    {
-                        RecordFlight(corrId, $"Budget:{budAuth.Snapshot.BreachedBudgetName}", "BUDGET_EXCEEDED",
-                            budAuth.Snapshot.BreachReason ?? "budget exceeded");
-                        return $"BUDGET_EXCEEDED: {budAuth.Snapshot.BreachReason}";
-                    }
-                    var filename = ExtractArg(args, "filename", "Str")?.ToString() ?? "output.txt";
-                    var mediaType = ExtractArg(args, "media_type", "Str")?.ToString() ?? "text/plain";
-                    var content = ExtractArg(args, "content", "Str")?.ToString() ?? "";
-                    if (!OrgFile.IsTextMediaType(mediaType))
-                        return $"Rejected: create_file only supports text media types (got '{mediaType}'). Use a declared tool for binary files.";
-                    try
-                    {
-                        var bytes = System.Text.Encoding.UTF8.GetBytes(content);
-                        var stored = await Files.PutBytesAsync(FileScope, bytes, mediaType, filename, token).ConfigureAwait(false);
-                        RegisterCorrelationFiles(corrId, [stored]);
-                        RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_FILE_CREATED",
-                            $"id={stored.Id} filename={stored.Filename} media_type={stored.MediaType} size_bytes={stored.SizeBytes}");
-                        return JsonSerializer.Serialize(stored.ToDictionary());
-                    }
-                    catch (FileStoreException ex)
-                    {
-                        return $"Rejected: {ex.Message}";
-                    }
-                }));
-        }
-
-        return list;
-    }
-
-    public void RegisterCorrelationFiles(string correlationId, IEnumerable<OrgFile> files)
-    {
-        lock (_correlationFilesGate)
-        {
-            if (!_correlationFiles.TryGetValue(correlationId, out var entry))
-            {
-                if (_correlationFiles.Count >= MaxTrackedFileCorrelations && _correlationFilesOrder.Last is { } oldest)
-                {
-                    _correlationFiles.Remove(oldest.Value);
-                    _correlationFilesOrder.RemoveLast();
-                }
-                var node = _correlationFilesOrder.AddFirst(correlationId);
-                entry = (node, new Dictionary<string, OrgFile>(StringComparer.Ordinal));
-                _correlationFiles[correlationId] = entry;
-            }
-            else
-            {
-                _correlationFilesOrder.Remove(entry.Node);
-                _correlationFilesOrder.AddFirst(entry.Node);
-            }
-            foreach (var file in files)
-                entry.Files[file.Id] = file;
-        }
-    }
-
-    private Dictionary<string, OrgFile>? SnapshotCorrelationFiles(string correlationId)
-    {
-        lock (_correlationFilesGate)
-        {
-            return _correlationFiles.TryGetValue(correlationId, out var entry)
-                ? new Dictionary<string, OrgFile>(entry.Files, StringComparer.Ordinal)
-                : null;
-        }
-    }
-
-    private void RegisterEnvelopeFiles(OrgEnvelope env)
-    {
-        if (!_messages.TryGetValue(env.MsgType, out var decl) || !OrgFile.HasFileFields(decl)) return;
-        var extracted = OrgFile.ExtractFiles(env.Payload, decl.Fields);
-        if (extracted.Count > 0)
-            RegisterCorrelationFiles(env.CorrelationId, extracted.Select(x => x.File));
-    }
-
-    private void RegisterReturnedFiles(string correlationId, string returnType, object? value)
-    {
-        if (value is null) return;
-        if (OrgFile.IsFileType(returnType) && OrgFile.TryFromObject(value, out var single, out _) && single is not null)
-        {
-            RegisterCorrelationFiles(correlationId, [single]);
-        }
-        else if (OrgFile.IsFileListType(returnType) && value is System.Collections.IEnumerable seq and not string)
-        {
-            var found = new List<OrgFile>();
-            foreach (var item in seq)
-                if (OrgFile.TryFromObject(item, out var f, out _) && f is not null) found.Add(f);
-            if (found.Count > 0) RegisterCorrelationFiles(correlationId, found);
-        }
-    }
-
-    private (object? Value, string? Error) ResolveCorrelationFileArg(string corrId, string fieldName, string typeName, object? rawVal)
-    {
-        if (rawVal is null)
-        {
-            if (OrgFile.IsOptionalType(typeName)) return (null, null);
-            return (null, $"Rejected: field '{fieldName}' ({typeName}) is required.");
-        }
-
-        var allowed = SnapshotCorrelationFiles(corrId);
-
-        (Dictionary<string, object?>? Dict, string? Err) ResolveOne(object? item)
-        {
-            if (item is string fileId)
-            {
-                var trimmed = fileId.Trim();
-                if (allowed is not null && allowed.TryGetValue(trimmed, out var known))
-                    return (known.ToDictionary(), null);
-                return (null, $"Rejected: file '{trimmed}' is not available in correlation '{corrId}'. Pass a file id from the inbound message, a tool result, or create_file.");
-            }
-            if (OrgFile.TryFromObject(item, out var parsed, out var parseErr) && parsed is not null)
-            {
-                if (_config.PinAgentCorrelationKeys)
-                {
-                    if (allowed is null || !allowed.TryGetValue(parsed.Id, out var known))
-                        return (null, $"Rejected: file '{parsed.Id}' is not available in correlation '{corrId}'. Pass a file id from the inbound message, a tool result, or create_file.");
-                    return (known.ToDictionary(), null);
-                }
-                return (parsed.ToDictionary(), null);
-            }
-            return (null, $"Rejected: field '{fieldName}' must be a valid File id or File descriptor ({parseErr}).");
-        }
-
-        if (OrgFile.IsFileType(typeName))
-        {
-            var (dict, err) = ResolveOne(rawVal);
-            return (dict, err);
-        }
-
-        if (OrgFile.IsFileListType(typeName))
-        {
-            if (rawVal is string singleId)
-            {
-                var (dict, err) = ResolveOne(singleId);
-                return err is not null ? (null, err) : (new List<object?> { dict }, null);
-            }
-            if (rawVal is not System.Collections.IEnumerable seq)
-                return (null, $"Rejected: field '{fieldName}' ({typeName}) must be an array of file ids.");
-            var list = new List<object?>();
-            foreach (var item in seq)
-            {
-                var (dict, err) = ResolveOne(item);
-                if (err is not null) return (null, err);
-                list.Add(dict);
-            }
-            return (list, null);
-        }
-
-        return (rawVal, null);
-    }
-
-    private async Task<ChatMessage> BuildAgentUserMessageAsync(
-        string corrId,
-        string msgType,
-        string userPrompt,
-        IReadOnlyDictionary<string, object?> payload,
-        CancellationToken ct)
-    {
-        var contents = new List<AIContent> { new TextContent(userPrompt) };
-        if (!_messages.TryGetValue(msgType, out var decl) || !OrgFile.HasFileFields(decl))
-            return new ChatMessage(ChatRole.User, contents);
-
-        var files = OrgFile.ExtractFiles(payload, decl.Fields);
-        if (files.Count == 0)
-            return new ChatMessage(ChatRole.User, contents);
-
-        RegisterCorrelationFiles(corrId, files.Select(f => f.File));
-        foreach (var (fieldName, file) in files)
-        {
-            var label = string.IsNullOrEmpty(file.Filename) ? file.Id : file.Filename;
-            if (file.SizeBytes > Files.MaxModelBytes)
-            {
-                contents.Add(new TextContent(
-                    $"[File '{label}' (field={fieldName}, id={file.Id}, media_type={file.MediaType}, size_bytes={file.SizeBytes}) " +
-                    $"exceeds max_model_bytes ({Files.MaxModelBytes}); bytes were not inlined.]"));
-                continue;
-            }
-            try
-            {
-                var loaded = await Files.ReadBytesAsync(FileScope, file.Id, Files.MaxModelBytes, ct).ConfigureAwait(false);
-                if (loaded is null)
-                {
-                    contents.Add(new TextContent(
-                        $"[File '{label}' (field={fieldName}, id={file.Id}, media_type={file.MediaType}) was not found in the file store.]"));
-                    continue;
-                }
-                if (OrgFile.IsTextMediaType(file.MediaType))
-                {
-                    var text = System.Text.Encoding.UTF8.GetString(loaded.Value.Bytes);
-                    contents.Add(new TextContent(
-                        $"--- Attached File '{label}' (field={fieldName}, id={file.Id}, media_type={file.MediaType}) ---\n{text}\n--- End File '{label}' ---"));
-                }
-                else
-                {
-                    contents.Add(new DataContent(loaded.Value.Bytes, file.MediaType) { Name = label });
-                }
-            }
-            catch (FileStoreException ex)
-            {
-                contents.Add(new TextContent(
-                    $"[File '{label}' (field={fieldName}, id={file.Id}) could not be attached: {ex.Message}]"));
-            }
-        }
-        return new ChatMessage(ChatRole.User, contents);
-    }
-
-    private static object BuildFieldJsonSchema(string aorgType, string name)
-    {
-        if (OrgFile.IsFileType(aorgType))
-            return new { type = "string", description = $"{name} (File — pass the file's 'id' from the inbound message, a tool result, or create_file)" };
-        if (OrgFile.IsFileListType(aorgType))
-            return new { type = "array", items = new { type = "string" }, description = $"{name} (List<File> — array of file 'id' values)" };
-        var unwrapped = OrgFile.UnwrapOptionalType(aorgType);
-        if (unwrapped.Length > 6 && unwrapped.StartsWith("List<", StringComparison.Ordinal) && unwrapped[^1] == '>')
-            return new { type = "array", items = new { type = MapJsonType(unwrapped[5..^1]) }, description = $"{name} ({aorgType})" };
-        return new { type = MapJsonType(unwrapped), description = $"{name} ({aorgType})" };
-    }
-
-    private static string MapJsonType(string aorgType) => OrgFile.UnwrapOptionalType(aorgType) switch
-    {
-        "Int" => "integer",
-        "Bool" => "boolean",
-        "Float" => "number",
-        _ => "string"
-    };
-
-    private static object? ExtractArg(AIFunctionArguments args, string name, string aorgType)
-    {
-        if (!args.TryGetValue(name, out var raw) || raw is null) return null;
-        if (OrgFile.ContainsFileType(aorgType))
-        {
-            if (raw is JsonElement fje)
-                return OrgValueTypes.FromJson(fje);
-            return raw;
-        }
-        var unwrapped = OrgFile.UnwrapOptionalType(aorgType);
-        if (raw is JsonElement je)
-        {
-            if (unwrapped.StartsWith("List<", StringComparison.Ordinal))
-                return OrgValueTypes.FromJson(je);
-            return unwrapped switch
-            {
-                "Int" => je.ValueKind == JsonValueKind.Number ? je.GetInt32() : int.Parse(je.GetString() ?? "0"),
-                "Bool" => je.ValueKind == JsonValueKind.True || (je.ValueKind == JsonValueKind.String && bool.Parse(je.GetString()!)),
-                "Float" => je.ValueKind == JsonValueKind.Number ? je.GetDouble() : double.Parse(je.GetString() ?? "0"),
-                _ => je.ValueKind == JsonValueKind.String ? je.GetString() : je.GetRawText()
-            };
-        }
-        return unwrapped switch
-        {
-            "Int" => Convert.ToInt32(raw),
-            "Bool" => Convert.ToBoolean(raw),
-            "Float" => Convert.ToDouble(raw),
-            _ => raw.ToString()
-        };
-    }
-
-    private static string FormatMap(IReadOnlyDictionary<string, object?> m) =>
-        string.Join(", ", m.Select(kv =>
-        {
-            var s = FormatValueCompact(kv.Value);
-            return $"{kv.Key}={(s.Length > 36 ? s[..36] + "..." : s)}";
-        }));
-
-    private static string FormatValueCompact(object? v) => v switch
-    {
-        null => "null",
-        OrgFile f => $"File({f.Id})",
-        IReadOnlyDictionary<string, object?> d when d.TryGetValue("id", out var fid) && d.ContainsKey("sha256") => $"File({fid})",
-        System.Collections.IList list => "[" + string.Join(",", list.Cast<object?>().Select(FormatValueCompact)) + "]",
-        _ => v.ToString() ?? "null"
-    };
-}
-
-internal sealed class OrgDynamicAIFunction(
-    string name,
-    string description,
-    JsonElement schema,
-    Func<AIFunctionArguments, CancellationToken, ValueTask<object?>> handler) : AIFunction
-{
-    public override string Name => name;
-    public override string Description => description;
-    public override JsonElement JsonSchema => schema;
-
-    protected override ValueTask<object?> InvokeCoreAsync(AIFunctionArguments arguments, CancellationToken cancellationToken)
-        => handler(arguments, cancellationToken);
 }

@@ -8,6 +8,7 @@ import pytest
 from autoorg.agent_runner import LangGraphAgentRunner
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.thread_store import InMemoryThreadStore
+from model_fakes import foundry_drivers
 
 
 def test_thread_context_covers_fresh_load_compaction_model_tools_and_save():
@@ -63,7 +64,7 @@ def test_thread_context_covers_fresh_load_compaction_model_tools_and_save():
                      "tools": [{"name": "Probe", "opDecls": [{"name": "apply", "params": [], "returnType": "Str"}]}]}}
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     def runner():
-        return LangGraphAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
+        return LangGraphAgentRunner(bundle, foundry_drivers(client), {"tier": {"deployment": "fake"}},
             ScopedMemoryBroker(bundle), store, {"Probe": tool}, None, lambda *args, **fields: None,
             bindings={"threads": {"compaction": {"strategy": "sliding_window", "trigger_tokens": 1}}},
             custom_compactor=compact)
@@ -114,7 +115,7 @@ def test_bad_tool_calls_return_errors_and_emit_ids_derive_from_inbound_envelope(
 
     def run(inbound):
         client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=make_create())))
-        runner = LangGraphAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
+        runner = LangGraphAgentRunner(bundle, foundry_drivers(client), {"tier": {"deployment": "fake"}},
                                       ScopedMemoryBroker(bundle), InMemoryThreadStore(), {}, None, lambda *args, **fields: None)
         return runner.run_agent("corr", "Caller", agent, "Start", {}, inbound_envelope_id=inbound)
 
@@ -158,7 +159,7 @@ def _pinning_run(script, pin=True):
                                                                 {"name": "ref", "typeName": "Id"},
                                                                 {"name": "note", "typeName": "Str"}]}]}}
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-    runner = LangGraphAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
+    runner = LangGraphAgentRunner(bundle, foundry_drivers(client), {"tier": {"deployment": "fake"}},
                                   ScopedMemoryBroker(bundle), InMemoryThreadStore(), {}, None,
                                   lambda *args, **fields: flights.append(args), pin_agent_correlation_keys=pin)
     emitted, escalated = runner.run_agent("corr", "Caller", agent, "Job", {"id": "k", "note": "in"}, inbound_envelope_id="env-1")

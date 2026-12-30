@@ -5,7 +5,8 @@ from threading import Thread
 
 import pytest
 
-from autoorg import AutoOrgLangGraphEngine
+from autoorg import AutoOrgLangGraphEngine, ModelDrivers
+from autoorg.foundry_drivers import FoundryModelDriver
 
 
 @pytest.mark.parametrize("source", ["dotenv", "environment", "entra"])
@@ -99,8 +100,8 @@ def test_foundry_auth_over_http(tmp_path, monkeypatch, source):
                                        {"ticket_id": "F-1", "body": "Double charged $40"})
                 assert payouts == [40]
                 assert any(o["msg_type"] == "TicketResolved" for o in engine.external_outputs)
-                embedding = engine.openai_client.embeddings.create(model="test-embed", input="hello")
-                assert embedding.data[0].embedding == [0.25, 0.75]
+                embedding = engine.model_drivers.embed_factory("test-embed")("hello")
+                assert embedding == [0.25, 0.75]
             assert authenticated_paths == [
                 "/providers/microsoft/v1/systemone",
                 "/openai/v1/chat/completions",
@@ -134,8 +135,7 @@ def test_deepagents_foundry_uses_bound_key(monkeypatch):
         monkeypatch.setattr(langchain_openai, "ChatOpenAI", lambda **kw: chat_openai(**kw, http_client=transport))
         model = build_deepagents_model(
             {"provider": "deepagents", "deployment": "test-model"},
-            "https://foundry.example",
-            foundry_api_key="bound-test-key",
+            ModelDrivers([FoundryModelDriver({"foundry": {"endpoint": "https://foundry.example", "api_key": "bound-test-key"}})]),
         )
         assert model.invoke("hello").content == "OK"
 

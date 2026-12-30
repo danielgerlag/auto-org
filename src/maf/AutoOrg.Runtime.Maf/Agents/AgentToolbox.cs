@@ -1,0 +1,62 @@
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using Microsoft.Extensions.AI;
+
+namespace AutoOrg.Runtime.Maf;
+
+/// <summary>What an agent's tools did during one turn, and the sandbox they run in once it is bound.</summary>
+internal sealed class AgentToolUse
+{
+    private int _calls;
+
+    public int Calls => Volatile.Read(ref _calls);
+    public bool Emitted { get; set; }
+    public string? CapReason { get; set; }
+    /// <summary>Set when a tool was denied by a budget, so the turn does not record the same breach again.</summary>
+    public bool BudgetBreachRecorded { get; set; }
+    public ActiveCallerSandbox? CallerSandbox { get; set; }
+
+    public void CountCall() => Interlocked.Increment(ref _calls);
+}
+
+/// <summary>What a tool family needs to build one turn's tools.</summary>
+internal sealed record AgentToolContext(AgentActivation Activation, AgentToolUse Use, IAgentTurnDelivery Delivery);
+
+/// <summary>Builds an agent's capability-jailed tools. An agent can only do what a tool built here lets it do.</summary>
+internal sealed class AgentToolbox(
+    OrgRuntimeConfig config,
+    IReadOnlyDictionary<string, IOrgToolAdapter> adapters,
+    ScopedMemoryBroker memory,
+    CorrelationFiles files,
+    BudgetGate budget,
+    OrgEventLog events)
+{
+    private readonly EmitTools _emit = new(config, budget, files, events);
+    private readonly DecisionTools _decisions = new(config, events);
+    private readonly PrivateMemoryTools _privateMemory = new(memory, events);
+    private readonly SharedMemoryTools _sharedMemory = new(memory, events);
+    private readonly ExternalTools _external = new(adapters, config, budget, files, events);
+    private readonly FileTools _files = new(budget, files, events);
+
+    public List<AITool> Build(AgentToolContext turn)
+    {
+        var tools = new List<AITool>();
+        _emit.AddTo(tools, turn);
+        _decisions.AddTo(tools, turn);
+        _privateMemory.AddTo(tools, turn);
+        _sharedMemory.AddTo(tools, turn);
+        _external.AddTo(tools, turn);
+        _files.AddTo(tools, turn);
+        return tools;
+    }
+
+    /// <summary>Builds the <c>sandbox_*</c> tools for a sandbox bound to this turn.</summary>
+    public IList<AITool> BuildSandboxTools(AgentActivation activation, ActiveCallerSandbox sandbox)
+        => SandboxAiTools.Build(
+            sandbox.Sandbox,
+            files.Store,
+            files.Scope,
+            onAudit: (kind, detail) => events.RecordFlight(activation.CorrelationId, $"Sandbox:{activation.Agent.Name}", kind, detail),
+            onFileCreated: file => files.Register(activation.CorrelationId, [file]),
+            profile: sandbox.Profile);
+}
