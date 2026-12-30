@@ -22,7 +22,7 @@ public interface ITransientModelError
 }
 
 /// <summary>What a failed model call means. The retry in the turn, the batch retry and the error log all use this.</summary>
-internal sealed record ModelFailure(string Code, int? StatusCode, bool IsTransient, TimeSpan? RetryAfter = null)
+public sealed record ModelFailure(string Code, int? StatusCode, bool IsTransient, TimeSpan? RetryAfter = null)
 {
     public static ModelFailure Of(Exception error)
     {

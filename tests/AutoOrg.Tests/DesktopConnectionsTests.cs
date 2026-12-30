@@ -139,26 +139,45 @@ public sealed class DesktopConnectionsTests : IDisposable
     {
         var redactor = new SecretRedactor();
         redactor.Add("model-key-1", "model");
-        var failure = new System.ClientModel.ClientResultException("model-key-1 is over its limit", new StubResponse(429));
-        var safe = Assert.IsType<HttpRequestException>(redactor.Redact(failure));
-        Assert.Equal(("[secret] is over its limit", System.Net.HttpStatusCode.TooManyRequests), (safe.Message, safe.StatusCode));
+        var limited = redactor.Redact(new System.ClientModel.ClientResultException("model-key-1 is over its limit",
+            new StubResponse(429, new() { ["Retry-After"] = "7", ["x-echo"] = "model-key-1" })));
+        Assert.Equal("[secret] is over its limit", limited.Message);
+        Assert.DoesNotContain("model-key-1", limited.ToString(), StringComparison.Ordinal);
+        Assert.Null(limited.InnerException);
+        var kept = Assert.IsAssignableFrom<AutoOrg.Runtime.Maf.ITransientModelError>(limited);
+        Assert.Equal((429, true, TimeSpan.FromSeconds(7)), (kept.StatusCode, kept.IsTransient, kept.RetryAfter));
+
+        var rejected = Assert.IsAssignableFrom<AutoOrg.Runtime.Maf.ITransientModelError>(redactor.Redact(
+            new System.ClientModel.ClientResultException("model-key-1 is not valid", new StubResponse(401, []))));
+        Assert.Equal((401, false, (TimeSpan?)null), (rejected.StatusCode, rejected.IsTransient, rejected.RetryAfter));
 
         var throttled = Assert.IsAssignableFrom<AutoOrg.Runtime.Maf.ITransientModelError>(redactor.Redact(
-            new AutoOrg.Runtime.Bedrock.BedrockConverseException("ThrottlingException", "model-key-1 is over its limit", contentFiltered: false)));
-        Assert.Equal(("ThrottlingException", true), (throttled.ErrorCode, throttled.IsTransient));
+            new AutoOrg.Runtime.Bedrock.BedrockConverseException("Throttling-model-key-1", "model-key-1 is over its limit", contentFiltered: false, isTransient: true)));
+        Assert.Equal(("Throttling-[secret]", true), (throttled.ErrorCode, throttled.IsTransient));
         Assert.DoesNotContain("model-key-1", throttled.ToString(), StringComparison.Ordinal);
     }
 
-    private sealed class StubResponse(int status) : System.ClientModel.Primitives.PipelineResponse
+    private sealed class StubResponse(int status, Dictionary<string, string> headers) : System.ClientModel.Primitives.PipelineResponse
     {
         public override int Status => status;
         public override string ReasonPhrase => "";
         public override Stream? ContentStream { get; set; }
         public override BinaryData Content => BinaryData.FromString("");
-        protected override System.ClientModel.Primitives.PipelineResponseHeaders HeadersCore => throw new NotSupportedException();
+        protected override System.ClientModel.Primitives.PipelineResponseHeaders HeadersCore { get; } = new StubHeaders(headers);
         public override BinaryData BufferContent(CancellationToken cancellationToken = default) => Content;
         public override ValueTask<BinaryData> BufferContentAsync(CancellationToken cancellationToken = default) => ValueTask.FromResult(Content);
         public override void Dispose() { }
+    }
+
+    private sealed class StubHeaders(Dictionary<string, string> headers) : System.ClientModel.Primitives.PipelineResponseHeaders
+    {
+        public override IEnumerator<KeyValuePair<string, string>> GetEnumerator() => headers.GetEnumerator();
+        public override bool TryGetValue(string name, out string? value) => headers.TryGetValue(name, out value);
+        public override bool TryGetValues(string name, out IEnumerable<string>? values)
+        {
+            values = headers.TryGetValue(name, out var value) ? [value] : null;
+            return values is not null;
+        }
     }
 
     [Fact]

@@ -90,19 +90,21 @@ internal sealed class SecretRedactor
         var message = Redact(ex.InnerException is { } inner ? $"{ex.Message} {inner.Message}" : ex.Message);
         return ex switch
         {
+            ITransientModelError or System.ClientModel.ClientResultException => new RedactedModelException(message, Redact(ModelFailure.Of(ex))),
             HttpRequestException http => new HttpRequestException(http.HttpRequestError, message, null, http.StatusCode),
-            System.ClientModel.ClientResultException { Status: > 0 } result => new HttpRequestException(message, null, (System.Net.HttpStatusCode)result.Status),
-            ITransientModelError model => new RedactedModelException(message, model),
             _ => new InvalidOperationException(message)
         };
     }
 
-    private sealed class RedactedModelException(string message, ITransientModelError failure) : Exception(message), ITransientModelError
+    /// <summary>The provider chooses the code, so it can carry the secret too.</summary>
+    private ModelFailure Redact(ModelFailure failure) => failure with { Code = Redact(failure.Code) };
+
+    private sealed class RedactedModelException(string message, ModelFailure failure) : Exception(message), ITransientModelError
     {
-        public string ErrorCode { get; } = failure.ErrorCode;
-        public int? StatusCode { get; } = failure.StatusCode;
-        public bool IsTransient { get; } = failure.IsTransient;
-        public TimeSpan? RetryAfter { get; } = failure.RetryAfter;
+        public string ErrorCode => failure.Code;
+        public int? StatusCode => failure.StatusCode;
+        public bool IsTransient => failure.IsTransient;
+        public TimeSpan? RetryAfter => failure.RetryAfter;
     }
 
     public static TextWriter Wrap(TextWriter writer, Func<string, string> redact) => new Writer(redact, writer);
