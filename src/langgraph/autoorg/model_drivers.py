@@ -196,7 +196,10 @@ class ModelDrivers:
         for agent in ir.get("agents") or []:
             tier = resolve_model_tier(model_tiers, agent.get("modelTier"))
             if tier is not None:
-                self._require(provider_name(tier), f" (model tier '{agent['modelTier']}', agent '{agent['name']}')")
+                used_by = f" (model tier '{agent['modelTier']}', agent '{agent['name']}')"
+                driver = self._require(provider_name(tier), used_by)
+                if type(driver).run_turn is ModelDriver.run_turn and not isinstance(driver, AgentHarness):
+                    raise OrgBindingsValidationError(f"Provider '{driver.name}' does not run agents{used_by}.")
         for judge in ir.get("judges") or []:
             tier = resolve_decision_tier(decision_tiers, judge.get("decisionTier"))
             if tier is not None:

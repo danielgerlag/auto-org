@@ -8,6 +8,8 @@ import sys
 from threading import Thread
 from types import SimpleNamespace
 
+import httpx
+from openai import OpenAI
 import pytest
 
 from autoorg import (
@@ -117,6 +119,21 @@ def test_openai_judge_and_embedding_calls_keep_the_sdk_retry(waits):
         assert driver.embedder("m")("text") == [0.5]
         driver.close()
     assert len(paths) == 2 and waits == []
+
+
+def test_agent_turns_keep_the_http_client_of_a_custom_openai_client(waits):
+    seen = []
+
+    def handle(request):
+        seen.append(request.url.host)
+        return httpx.Response(429, json={})
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handle))
+    driver = FoundryModelDriver({})
+    driver.client = OpenAI(api_key="k", base_url="https://private.invalid", http_client=http_client)
+    _, retries = run(driver, "foundry")
+    assert seen == ["private.invalid"] * 4 and len(retries) == 3
+    assert http_client.event_hooks["response"] == []
 
 
 def bedrock_driver(url, **settings):
@@ -282,6 +299,14 @@ class EchoDriver(ModelDriver):
         return {"status": "Ok", "prompt_injection": 0.0}, "safe", 1
 
 
+class JudgeOnlyDriver(ModelDriver):
+    name = "judge_only"
+    supports_judges = True
+
+    def __init__(self, bindings):
+        pass
+
+
 def desk_bindings(tmp_path, agent="echo", judge="echo"):
     path = tmp_path / "bindings.toml"
     path.write_text(f'[models.tiers.support-llm]\nprovider = "{agent}"\ndeployment = "m"\n'
@@ -305,9 +330,10 @@ def test_a_registered_provider_serves_agents_and_judges(tmp_path, monkeypatch):
     ("copilot_sdk", "echo", "provider 'copilot_sdk' .model tier 'support-llm', agent 'SupportAgent'"),
     ("echo", "copilot_sdk", "provider 'copilot_sdk' .decision tier 'fast-judge'"),
     ("echo", "deepagents", "'deepagents' does not evaluate judges"),
+    ("judge_only", "echo", "'judge_only' does not run agents .model tier 'support-llm'"),
 ])
 def test_a_tier_that_no_driver_serves_fails_at_startup(tmp_path, monkeypatch, agent, judge, match):
-    monkeypatch.setattr(model_drivers, "_FACTORIES", {**model_drivers._FACTORIES, "echo": EchoDriver})
+    monkeypatch.setattr(model_drivers, "_FACTORIES", {**model_drivers._FACTORIES, "echo": EchoDriver, "judge_only": JudgeOnlyDriver})
     with pytest.raises(OrgBindingsValidationError, match=match):
         AutoOrgLangGraphEngine(_DESK, desk_bindings(tmp_path, agent, judge))
 

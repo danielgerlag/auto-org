@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import base64
+import copy
 from functools import cached_property
 from typing import Any
 
-from openai import DefaultHttpxClient, OpenAI
+from openai import OpenAI
 
 from autoorg_core.file_store import is_image_media_type
 from ._provider_utils import usage_split
@@ -22,8 +23,11 @@ def without_rate_limit_retries(client: Any) -> Any:
     """A copy for calls that `call_with_retry` repeats, so the two retries of 429 and 503 don't multiply."""
     if not isinstance(client, OpenAI):
         return client
-    return client.with_options(
-        http_client=DefaultHttpxClient(event_hooks={"response": [_leave_rate_limits_to_runtime]}))
+    # A shallow copy keeps the connection pool, proxy, TLS settings and hooks of the original.
+    http_client = copy.copy(client._client)
+    hooks = http_client.event_hooks
+    http_client.event_hooks = {**hooks, "response": [*hooks["response"], _leave_rate_limits_to_runtime]}
+    return client.with_options(http_client=http_client)
 
 
 class OpenAIModelDriver(ModelDriver):

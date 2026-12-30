@@ -103,7 +103,7 @@ deployment = "acme-large"
 | `retry` | `RetryPolicy(max_retries=3)`. The runner retries `429` and `503`, so turn off your SDK's own retries of those | 3 retries |
 | `langchain_model(tier)` | The model for `provider = "deepagents"` with this `backend_provider` | Not supported |
 
-The engine creates one driver per registered provider, and refuses to start when an agent or judge uses a provider that has none. To pass drivers directly instead, use `AutoOrgLangGraphEngine(..., model_drivers=[...])`. A driver with a `run_agent(request)` method (`AgentHarness`) replaces the whole agent loop, the way `deepagents` does.
+The engine creates one driver per registered provider, and refuses to start when an agent or judge uses a provider that has none, or whose driver doesn't support it. To pass drivers directly instead, use `AutoOrgLangGraphEngine(..., model_drivers=[...])`. A driver with a `run_agent(request)` method (`AgentHarness`) replaces the whole agent loop, the way `deepagents` does.
 
 ## Full API Reference
 
