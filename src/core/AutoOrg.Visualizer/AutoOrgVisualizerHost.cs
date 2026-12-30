@@ -173,10 +173,11 @@ public static class AutoOrgVisualizerHost
             var originalSpec = ReferenceEquals(activeSpec, options.Spec);
             var report = originalSpec ? options.VerifyReport : null;
             var topology = OrgTopologyBuilder.BuildTopology(activeSpec, options.FoundryConfig, report);
-            var memories = activeSpec.Memories.ToDictionary(
-                m => m.Name,
-                m => OrgFabricEngine.MemorySnapshot(options.Engine.Memory, m.Name, declaration: m),
-                StringComparer.Ordinal);
+            // An upgrade may be changing the stores right now, so leave out what is gone.
+            var memories = activeSpec.Memories
+                .Select(m => (m.Name, Snapshot: OrgFabricEngine.MemorySnapshot(options.Engine.Memory, m.Name, declaration: m)))
+                .Where(m => m.Snapshot is not null)
+                .ToDictionary(m => m.Name, m => m.Snapshot!, StringComparer.Ordinal);
 
             return Results.Json(new
             {
@@ -425,8 +426,8 @@ public static class AutoOrgVisualizerHost
             var (denied, rawBody) = await ReadAuthorizedWriteAsync(ctx);
             if (denied is not null)
                 return denied;
-            if (!options.Engine.ActiveBundle.Spec.Memories.Any(m => m.Name == storeName))
-                return Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
+            if (!options.Engine.Memory.TryGetSharedBackend(storeName, out _))
+                return MemoryCuration.UnknownStore(storeName);
             if (JsonNode.Parse(rawBody) is not JsonObject body)
                 return Results.BadRequest(new { error = "Expected a JSON object." });
             if (body["index"] is JsonValue index && index.GetValueKind() == JsonValueKind.Number && !index.TryGetValue<int>(out _))

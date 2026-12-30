@@ -106,8 +106,6 @@ internal sealed class AgentTurnRunner(
             Budget = turnBudget,
             Tier = tier,
             Use = use,
-            Tools = toolbox.Build(new AgentToolContext(activation, use, delivery)),
-            Instructions = prompts.BuildInstructions(activation),
             Compaction = config.ResolveCompaction(agent.Name),
             Driver = _externalAgents.ContainsKey(agent.Name) ? null : drivers.Find(ModelDriverSet.EffectiveProvider(tier.Provider)),
             UserPrompt = PromptBuilder.BuildUserPrompt(activation)
@@ -145,6 +143,10 @@ internal sealed class AgentTurnRunner(
                     $"env={turn.Activation.EnvelopeId} thread={turn.Activation.ThreadKey ?? "stateless"}");
                 return false;
             }
+
+            // Not before the thread lock: an upgrade during that wait may have revoked memory this turn would read.
+            turn.Tools = toolbox.Build(new AgentToolContext(turn.Activation, turn.Use, turn.Delivery));
+            turn.Instructions = prompts.BuildInstructions(turn.Activation);
 
             if (sandboxes is not null && FindSandbox(turn.Activation) is { } claim)
             {
@@ -404,13 +406,13 @@ internal sealed class AgentTurnRunner(
         public required AgentTurnBudget Budget { get; init; }
         public required ModelTierBinding Tier { get; init; }
         public required AgentToolUse Use { get; init; }
-        public required List<AITool> Tools { get; init; }
-        public required string Instructions { get; set; }
         public required string UserPrompt { get; init; }
         public required CompactionBindingEntry? Compaction { get; init; }
         /// <summary>Null when an external agent factory supplies the model.</summary>
         public required IOrgModelDriver? Driver { get; init; }
 
+        public List<AITool> Tools { get; set; } = [];
+        public string Instructions { get; set; } = "";
         public Activity? Activity { get; set; }
         public PreparedModelAgent? Prepared { get; set; }
         public OrgHarnessEnforcingChatClient? Harness { get; set; }

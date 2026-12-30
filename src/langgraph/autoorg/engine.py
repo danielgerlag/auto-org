@@ -34,7 +34,7 @@ from autoorg_core.kernel import (
     reminder_msg_type, timer_msg_type,
 )
 from autoorg_core.value_types import coerce_state_fields
-from autoorg_core.memory_backends import ScopedMemoryBroker
+from autoorg_core.memory_backends import MemoryAccessDeniedError, MemoryUpgrade, ScopedMemoryBroker
 from autoorg_core.schedulers import (
     ActorTimerScheduler,
     DueReminderTick,
@@ -457,57 +457,63 @@ class AutoOrgLangGraphEngine:
             )
             if not ok:
                 raise OrgBundleIntegrityError(f"Hot-swap refused: {reason}")
-            previous = self._instances.current
-            upgraded = BundleVersion.load(next_bundle, validate_tunables(self.bindings, next_bundle))
-
-            affected = 0
-            if policy == "drain_in_flight":
-                affected = sum(self._instances.pin(aname, akey, previous)
-                               for aname, by_key in self.actor_states.items() for akey in list(by_key))
-            elif policy == "migrate_in_place":
-                if getattr(self.actor_store, "is_distributed", False):
-                    for entry in self.actor_store.load_all():
-                        if entry.actor_name in self.actor_states:
-                            self.actor_states[entry.actor_name].setdefault(entry.key, entry.state)
-                for aname, by_key in self.actor_states.items():
-                    next_decl = upgraded.actors.get(aname)
-                    if next_decl is None:
-                        continue
-                    for akey in list(by_key.keys()):
-                        source = self._instances.version_of(aname, akey)
-                        mig = find_migration(next_bundle, source.version)
-                        with self.internal_delivery.get_key_lock(f"{aname}:{akey}").acquire_unbounded(is_retry=True), self.actor_store.acquire_distributed_lock(aname, akey):
-                            fresh = self.actor_store.load_one(aname, akey)
-                            if fresh is not None:
-                                stored = fresh.state.actor_version
-                                if stored == upgraded.version:
-                                    coerce_state_fields(next_decl, fresh.state.fields)
-                                    by_key[akey] = fresh.state
-                                    continue
-                                if stored is not None and stored != source.version:
-                                    raise RuntimeError(f"Cannot migrate {aname} from {source.version}: persisted version is {stored}")
-                                if aname in source.actors:
-                                    coerce_state_fields(source.actors[aname], fresh.state.fields)
-                            migrated = migrate_actor_state(next_decl, fresh.state if fresh else by_key[akey], mig)
-                            if getattr(self.actor_store, "is_distributed", False):
-                                migrated.actor_version = upgraded.version
-                            self.actor_store.save_state(aname, akey, migrated)
-                            by_key[akey] = migrated
-                            affected += 1
-                self._instances.clear_pins()
-            else:
+            # Everything that can refuse the bundle comes first, so a failure leaves the current one fully active.
+            if policy not in ("migrate_in_place", "drain_in_flight"):
                 raise ValueError(f"Unknown upgrade policy '{policy}'. Expected 'migrate_in_place' or 'drain_in_flight'.")
+            upgraded = BundleVersion.load(next_bundle, validate_tunables(self.bindings, next_bundle))
+            with self.memory.prepare_upgrade(next_bundle) as memory:
+                return self._upgrade_to(upgraded, policy, memory)
 
-            self._instances.activate(upgraded)
-            self.budget_gate.update_rules(self.ir)
-            self._record_flight(
-                "system",
-                "OrgFabric",
-                "BUNDLE_HOT_SWAPPED",
-                f"policy={policy} affected={affected} law_sha256={next_bundle['lawSha256'][:12]} "
-                f"(contract_sha256 preserved={next_bundle['contractSha256'][:12]})",
-            )
-            return affected
+    def _upgrade_to(self, upgraded: BundleVersion, policy: str, memory: MemoryUpgrade) -> int:
+        previous, next_bundle = self._instances.current, upgraded.bundle
+        affected = 0
+        if policy == "drain_in_flight":
+            affected = sum(self._instances.pin(aname, akey, previous)
+                           for aname, by_key in self.actor_states.items() for akey in list(by_key))
+        else:
+            if getattr(self.actor_store, "is_distributed", False):
+                for entry in self.actor_store.load_all():
+                    if entry.actor_name in self.actor_states:
+                        self.actor_states[entry.actor_name].setdefault(entry.key, entry.state)
+            for aname, by_key in self.actor_states.items():
+                next_decl = upgraded.actors.get(aname)
+                if next_decl is None:
+                    continue
+                for akey in list(by_key.keys()):
+                    source = self._instances.version_of(aname, akey)
+                    mig = find_migration(next_bundle, source.version)
+                    with self.internal_delivery.get_key_lock(f"{aname}:{akey}").acquire_unbounded(is_retry=True), self.actor_store.acquire_distributed_lock(aname, akey):
+                        fresh = self.actor_store.load_one(aname, akey)
+                        if fresh is not None:
+                            stored = fresh.state.actor_version
+                            if stored == upgraded.version:
+                                coerce_state_fields(next_decl, fresh.state.fields)
+                                by_key[akey] = fresh.state
+                                continue
+                            if stored is not None and stored != source.version:
+                                raise RuntimeError(f"Cannot migrate {aname} from {source.version}: persisted version is {stored}")
+                            if aname in source.actors:
+                                coerce_state_fields(source.actors[aname], fresh.state.fields)
+                        migrated = migrate_actor_state(next_decl, fresh.state if fresh else by_key[akey], mig)
+                        if getattr(self.actor_store, "is_distributed", False):
+                            migrated.actor_version = upgraded.version
+                        self.actor_store.save_state(aname, akey, migrated)
+                        by_key[akey] = migrated
+                        affected += 1
+            self._instances.clear_pins()
+
+        # Memory goes first: a turn that starts under the new bundle must never meet the old grants.
+        memory.activate()
+        self._instances.activate(upgraded)
+        self.budget_gate.update_rules(self.ir)
+        self._record_flight(
+            "system",
+            "OrgFabric",
+            "BUNDLE_HOT_SWAPPED",
+            f"policy={policy} affected={affected} law_sha256={next_bundle['lawSha256'][:12]} "
+            f"(contract_sha256 preserved={next_bundle['contractSha256'][:12]})",
+        )
+        return affected
 
     @property
     def bundle(self) -> dict[str, Any]:
@@ -711,7 +717,7 @@ class AutoOrgLangGraphEngine:
                         delivery_metrics().add_outbox_recovered(self.org_name, reason)
                         recovered += len(batch["effects"]) + len(batch["replay_envelopes"])
                 except Exception as exc:
-                    if not catch_per_batch and not isinstance(exc, TOOL_BUDGET_ERRORS):
+                    if not catch_per_batch and not isinstance(exc, (*TOOL_BUDGET_ERRORS, MemoryAccessDeniedError)):
                         raise
         return recovered
 

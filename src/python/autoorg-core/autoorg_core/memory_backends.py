@@ -5,19 +5,24 @@ Mirrors .NET `MemoryBackends.cs` & `ScopedMemoryBroker` so the exact same `aorg.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
 import re
 import threading
 import uuid
-from collections.abc import Mapping
-from typing import Any, Callable
+from collections.abc import Iterable, Iterator, Mapping
+from typing import Any, Callable, ContextManager
 from .bindings import MemoryBindingEntry, SectionReader, resolve_path
 from .actor_store import file_gate, fsync_dir
+
+_log = logging.getLogger(__name__)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -36,6 +41,14 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 class OrgSecurityViolationError(PermissionError):
     pass
+
+
+class MemoryAccessDeniedError(OrgSecurityViolationError):
+    """The active bundle does not grant this principal the memory access it asked for."""
+
+
+class UnknownMemoryStoreError(KeyError):
+    """The active bundle has no shared store with this name."""
 
 
 def _lexical_score(a: str, b: str) -> float:
@@ -668,8 +681,132 @@ class FoundrySemanticMemoryBackend(MemoryBackendBase):
             raise
 
 
+class MemoryGrants:
+    """Who may use which shared memory under one bundle."""
+
+    def __init__(self, ir: Mapping[str, Any]):
+        self._groups = {g["name"]: g["grants"] for g in ir.get("memoryGroups") or []}
+        self._memberships: dict[str, list[dict[str, Any]]] = {}
+        for member in [*(ir.get("agents") or []), *(ir.get("actors") or [])]:
+            self._memberships.setdefault(member["name"], []).extend(map(_membership, member.get("memoryGroups") or []))
+
+    def allow(self, principal: str, claimed: Iterable[Any], store_name: str, mode: str) -> bool:
+        """Whether `principal` is a member of one of the groups in `claimed` that grants `mode`. The claim names the groups
+        the work began with, which may differ from this bundle's."""
+        for claim in map(_membership, claimed):
+            modes = self._groups.get(claim["groupName"], {}).get(store_name, [])
+            if (_permits(claim, mode) and (mode in modes or (mode == "append" and "write" in modes))
+                    and any(member["groupName"] == claim["groupName"] and _permits(member, mode)
+                            for member in self._memberships.get(principal, []))):
+                return True
+        return False
+
+
+def _membership(group: Any) -> dict[str, Any]:
+    return group if isinstance(group, dict) else {"groupName": group}
+
+
+def _permits(membership: dict[str, Any], mode: str) -> bool:
+    attenuated = membership.get("attenuatedPerms")
+    return attenuated is None or mode in attenuated
+
+
+class _OpenBackend:
+    """A backend and the operations running on it. It closes once it is retired and the last of them has finished."""
+
+    def __init__(self, instance: MemoryBackendBase):
+        self.instance = instance
+        self._lock = threading.Lock()
+        self._operations = 0
+        self._retired = False
+
+    @property
+    def is_draining(self) -> bool:
+        """Whether it is retired and waits for its last operation."""
+        with self._lock:
+            return self._retired and self._operations > 0
+
+    def try_keep(self) -> bool:
+        """Takes a retirement back. False when it has closed already."""
+        with self._lock:
+            if self._retired and not self._operations:
+                return False
+            self._retired = False
+            return True
+
+    def try_enter(self) -> bool:
+        with self._lock:
+            if self._retired:
+                return False
+            self._operations += 1
+            return True
+
+    def exit(self) -> None:
+        with self._lock:
+            self._operations -= 1
+            if self._operations or not self._retired:
+                return
+        self._close()
+
+    def retire(self) -> None:
+        with self._lock:
+            self._retired = True
+            if self._operations:
+                return
+        self._close()
+
+    def _close(self) -> None:
+        close = getattr(self.instance, "close", None)
+        if not callable(close):
+            return
+        try:
+            close()
+        except Exception:
+            # The backend is out of use already, so neither the upgrade nor the last operation may fail over it.
+            _log.exception("Closing memory store '%s' failed", getattr(self.instance, "store_name", "?"))
+
+
+@dataclass(frozen=True)
+class _Store:
+    backend: _OpenBackend
+    kind: str
+
+
+@dataclass(frozen=True)
+class _Snapshot:
+    """The memory of one bundle."""
+    grants: MemoryGrants
+    shared: dict[str, _Store]
+    private: dict[str, _Store]
+
+    @property
+    def stores(self) -> list[_Store]:
+        return [*self.shared.values(), *self.private.values()]
+
+
+class MemoryUpgrade:
+    """The memory of a bundle that isn't active yet. Leaving the `with` block without `activate` closes the stores it opened."""
+
+    def __init__(self, broker: ScopedMemoryBroker, upcoming: _Snapshot, opened: list[_Store]):
+        self._broker, self._next, self._opened = broker, upcoming, opened
+
+    def activate(self) -> None:
+        """Puts the bundle's grants and stores in force, then closes the stores it removed. Never fails."""
+        previous, self._broker._active = self._broker._active, self._next
+        self._opened = []
+        self._broker._retire(previous.stores, self._next)
+
+    def __enter__(self) -> MemoryUpgrade:
+        return self
+
+    def __exit__(self, *_: Any) -> None:
+        self._broker._retire(self._opened, self._broker._active)
+        self._opened = []
+
+
 class ScopedMemoryBroker:
-    """Enforces shared memory_group ACLs, propose quarantine, and per-agent private_memory isolation."""
+    """Mediates every memory access. The active bundle decides at the moment of each access, whichever bundle the caller's
+    work began under."""
 
     def __init__(
         self,
@@ -678,183 +815,244 @@ class ScopedMemoryBroker:
         base_dir: Path | None = None,
         embed_factory: Callable[[str], Callable[[str], list[float] | None]] | None = None,
     ):
-        ir = bundle["ir"]
-        self._groups = {g["name"]: g["grants"] for g in ir.get("memoryGroups", [])}
-        self._shared: dict[str, MemoryBackendBase] = {}
-        self._private: dict[str, MemoryBackendBase] = {}
-        root = base_dir or Path.cwd()
-        bindings = memory_bindings or {}
+        self._bindings = memory_bindings or {}
+        self._root = base_dir or Path.cwd()
+        self._embed_factory = embed_factory
+        self._active = _Snapshot(MemoryGrants({}), {}, {})
+        # Backends out of use whose last operation may still be running. Only upgrades touch this.
+        self._retired: list[_OpenBackend] = []
+        with self.prepare_upgrade(bundle) as initial:
+            initial.activate()
 
-        def make_backend(store_key: str, kind: str) -> MemoryBackendBase:
-            binding = bindings.get(store_key)
-            if binding is None or binding.backend == "in_memory":
-                return InMemoryStoreBackend(store_key, kind)
+    def prepare_upgrade(self, bundle: dict[str, Any]) -> MemoryUpgrade:
+        """Opens the stores that `bundle` adds, and changes nothing else until `activate`. Raises without a trace when one
+        can't be opened. Prepare one upgrade at a time."""
+        ir, active, opened = bundle["ir"], self._active, []
 
-            def path(default: str) -> Path:
-                return resolve_path(binding.path or default, root)
+        def open_store(current: dict[str, _Store], name: str, kind: str) -> _Store:
+            kept = current.get(name)
+            if kept is not None and kept.kind == kind:
+                return kept
+            instance = self._create_backend(name, kind)
+            # A plugin may give several stores the same instance, which then closes with the last of them.
+            # It may also give back one that an earlier upgrade retired and that is still busy.
+            known = [*(s.backend for s in [*active.stores, *opened]), *self._retired]
+            shared = (b for b in known if b.instance is instance and b.try_keep())
+            store = _Store(next(shared, None) or _OpenBackend(instance), kind)
+            opened.append(store)
+            return store
 
-            backend = binding.backend
-            if backend == "json_kv":
-                return JsonFileKvMemoryBackend(store_key, path(f"data/{store_key}.json"))
-            if backend == "jsonl_hash_log":
-                return HashChainedJsonlLogBackend(store_key, path(f"data/{store_key}.jsonl"))
-            if backend == "artifact_dir":
-                return ContentAddressedArtifactBackend(store_key, path(f"data/{store_key}"))
-            if backend == "foundry_embeddings":
-                deployment = binding.deployment
-                if deployment and embed_factory is None:
-                    raise ValueError("An embedding deployment is configured but no embedding provider is available")
-                return FoundrySemanticMemoryBackend(
-                    store_key, path(f"data/{store_key}.vectors.json"),
-                    embed_fn=embed_factory(deployment) if embed_factory and deployment else None, deployment=deployment,
-                    dimensions=SectionReader(f"memories.{store_key}", binding.extra).optional_integer("dimensions", minimum=1))
-            if backend == "git_memory_graph":
-                from .memory_graph_backend import GitMemoryGraphBackend
-                return GitMemoryGraphBackend.from_binding(store_key, binding, root)
-            from .backends import resolve_memory_backend
-            resolved = resolve_memory_backend(backend, store_key, kind, binding, root, embed_factory)
-            if resolved is not None:
-                return resolved
-            raise ValueError(f"Unsupported memory backend '{backend}' for '{store_key}'")
+        try:
+            return MemoryUpgrade(self, _Snapshot(
+                MemoryGrants(ir),
+                {m["name"]: open_store(active.shared, m["name"], m["kind"]) for m in ir.get("memories") or []},
+                {name: open_store(active.private, name, pm["kind"])
+                 for agent in ir.get("agents") or [] for pm in agent.get("privateMemories") or []
+                 for name in [f"{agent['name']}.{pm['name']}"]}), opened)
+        except BaseException:
+            self._retire(opened, active)
+            raise
 
-        for m in ir.get("memories", []):
-            self._shared[m["name"]] = make_backend(m["name"], m["kind"])
-        for ag in ir.get("agents", []):
-            for pm in (ag.get("privateMemories") or []):
-                ckey = f"{ag['name']}.{pm['name']}"
-                self._private[ckey] = make_backend(ckey, pm["kind"])
+    def _retire(self, stores: Iterable[_Store], active: _Snapshot) -> None:
+        """Closes the backends that no active store uses any more."""
+        unused = {store.backend for store in stores} - {store.backend for store in active.stores}
+        for backend in unused:
+            backend.retire()
+        self._retired = [backend for backend in {*self._retired, *unused} if backend.is_draining]
+
+    def _create_backend(self, store_key: str, kind: str) -> MemoryBackendBase:
+        binding, embed_factory = self._bindings.get(store_key), self._embed_factory
+        if binding is None or binding.backend == "in_memory":
+            return InMemoryStoreBackend(store_key, kind)
+
+        def path(default: str) -> Path:
+            return resolve_path(binding.path or default, self._root)
+
+        backend = binding.backend
+        if backend == "json_kv":
+            return JsonFileKvMemoryBackend(store_key, path(f"data/{store_key}.json"))
+        if backend == "jsonl_hash_log":
+            return HashChainedJsonlLogBackend(store_key, path(f"data/{store_key}.jsonl"))
+        if backend == "artifact_dir":
+            return ContentAddressedArtifactBackend(store_key, path(f"data/{store_key}"))
+        if backend == "foundry_embeddings":
+            deployment = binding.deployment
+            if deployment and embed_factory is None:
+                raise ValueError("An embedding deployment is configured but no embedding provider is available")
+            return FoundrySemanticMemoryBackend(
+                store_key, path(f"data/{store_key}.vectors.json"),
+                embed_fn=embed_factory(deployment) if embed_factory and deployment else None, deployment=deployment,
+                dimensions=SectionReader(f"memories.{store_key}", binding.extra).optional_integer("dimensions", minimum=1))
+        if backend == "git_memory_graph":
+            from .memory_graph_backend import GitMemoryGraphBackend
+            return GitMemoryGraphBackend.from_binding(store_key, binding, self._root)
+        from .backends import resolve_memory_backend
+        resolved = resolve_memory_backend(backend, store_key, kind, binding, self._root, embed_factory)
+        if resolved is not None:
+            return resolved
+        raise ValueError(f"Unsupported memory backend '{backend}' for '{store_key}'")
 
     def get_shared_backend(self, store_name: str) -> MemoryBackendBase:
-        return self._shared[store_name]
+        """The store's backend. It bypasses the grants, and an upgrade that removes the store closes it."""
+        return _find_shared(self._active, store_name).backend.instance
 
     def get_private_backend(self, owner_agent: str, store_name: str) -> MemoryBackendBase:
-        return self._private[f"{owner_agent}.{store_name}"]
+        """The store's backend, with the caveats of `get_shared_backend`."""
+        return self._active.private[f"{owner_agent}.{store_name}"].backend.instance
+
+    @contextmanager
+    def _use(self, find: Callable[[_Snapshot], _Store]) -> Iterator[MemoryBackendBase]:
+        """Holds the store that `find` authorizes for one operation. Once an upgrade is active, no operation starts under the
+        grants before it. One that started already finishes before its store closes."""
+        while True:
+            active = self._active
+            backend = find(active).backend
+            if not backend.try_enter():
+                continue
+            if active is self._active:
+                break
+            backend.exit()
+        try:
+            yield backend.instance
+        finally:
+            backend.exit()
+
+    def use_shared(self, store_name: str) -> ContextManager[MemoryBackendBase]:
+        """Holds a store open for host code, without a grant. Raises `UnknownMemoryStoreError` when the active bundle has none."""
+        return self._use(lambda active: _find_shared(active, store_name))
+
+    def _use_granted(self, caller: str, group_bindings: list[Any], store_name: str, mode: str) -> ContextManager[MemoryBackendBase]:
+        def find(active: _Snapshot) -> _Store:
+            store = active.shared.get(store_name)
+            if store is None or not active.grants.allow(caller, group_bindings, store_name, mode):
+                raise MemoryAccessDeniedError(f"OrgFabric Memory ACL Deny: '{caller}' lacks '{mode}' on '{store_name}'.")
+            return store
+        return self._use(find)
+
+    def _use_private(self, caller_agent: str, owner_agent: str, store_name: str, verb: str) -> ContextManager[MemoryBackendBase]:
+        def find(active: _Snapshot) -> _Store:
+            store = active.private.get(f"{owner_agent}.{store_name}")
+            if store is None or caller_agent != owner_agent:
+                raise MemoryAccessDeniedError(
+                    f"OrgFabric Private Memory Isolation Deny: '{caller_agent}' cannot {verb} '{owner_agent}.{store_name}'.")
+            return store
+        return self._use(find)
 
     def seed_canonical(self, store_name: str, *entries: str) -> None:
-        for e in entries:
-            self._shared[store_name].write_or_append(None, e, "seed")
+        with self.use_shared(store_name) as backend:
+            for e in entries:
+                backend.write_or_append(None, e, "seed")
 
     def seed_kv(self, store_name: str, key: str, value: str) -> None:
-        self._shared[store_name].write_or_append(key, value, "seed")
-
-    def _assert_perm(self, caller: str, group_bindings: list[dict[str, Any]], store_name: str, mode: str) -> None:
-        for gb in group_bindings:
-            gn = gb["groupName"] if isinstance(gb, dict) else gb
-            att = gb.get("attenuatedPerms") if isinstance(gb, dict) else None
-            modes = self._groups.get(gn, {}).get(store_name, [])
-            if att is not None and mode not in att:
-                continue
-            if mode in modes or (mode == "append" and "write" in modes):
-                return
-        raise OrgSecurityViolationError(f"OrgFabric Memory ACL Deny: '{caller}' lacks '{mode}' on '{store_name}'.")
+        with self.use_shared(store_name) as backend:
+            backend.write_or_append(key, value, "seed")
 
     def read_canonical(self, caller: str, group_bindings: list[dict[str, Any]], store_name: str) -> list[str]:
-        self._assert_perm(caller, group_bindings, store_name, "read")
-        return self._shared[store_name].read_all()
+        with self._use_granted(caller, group_bindings, store_name, "read") as backend:
+            return backend.read_all()
 
     def query_canonical(self, caller: str, group_bindings: list[dict[str, Any]], store_name: str, query: str, top_k: int = 3) -> list[str]:
-        self._assert_perm(caller, group_bindings, store_name, "read")
-        return self._shared[store_name].query(query, top_k=top_k)
+        with self._use_granted(caller, group_bindings, store_name, "read") as backend:
+            return backend.query(query, top_k=top_k)
 
     def query_graph_filtered(
         self, caller: str, group_bindings: list[dict[str, Any]], store_name: str,
         query: str | None = None, kind: str | None = None, tag: str | None = None, top_k: int = 5,
     ) -> list[str]:
         from .memory_graph_backend import GraphTraversalCapability
-        self._assert_perm(caller, group_bindings, store_name, "read")
-        b = self._shared[store_name]
-        if not isinstance(b, GraphTraversalCapability):
-            raise NotImplementedError(f"Memory store '{store_name}' backend does not opt into GraphTraversalCapability.")
-        return b.query_filtered(query, kind=kind, tag=tag, top_k=top_k)
+        with self._use_granted(caller, group_bindings, store_name, "read") as backend:
+            return _require(backend, GraphTraversalCapability, store_name).query_filtered(query, kind=kind, tag=tag, top_k=top_k)
 
     def get_graph_neighbors(
         self, caller: str, group_bindings: list[dict[str, Any]], store_name: str,
         node_id: str, direction: str = "both", edge_label: str | None = None, depth: int = 1,
     ) -> list[Any]:
         from .memory_graph_backend import GraphTraversalCapability
-        self._assert_perm(caller, group_bindings, store_name, "read")
-        b = self._shared[store_name]
-        if not isinstance(b, GraphTraversalCapability):
-            raise NotImplementedError(f"Memory store '{store_name}' backend does not opt into GraphTraversalCapability.")
-        return b.get_neighbors(node_id, direction=direction, edge_label=edge_label, depth=depth)
+        with self._use_granted(caller, group_bindings, store_name, "read") as backend:
+            return _require(backend, GraphTraversalCapability, store_name).get_neighbors(
+                node_id, direction=direction, edge_label=edge_label, depth=depth)
 
     def link_graph_nodes(
         self, caller: str, group_bindings: list[dict[str, Any]], store_name: str,
         from_node_id: str, edge_label: str, to_node_id: str,
     ) -> str:
         from .memory_graph_backend import GraphMutationCapability
-        self._assert_perm(caller, group_bindings, store_name, "write")
-        b = self._shared[store_name]
-        if not isinstance(b, GraphMutationCapability):
-            raise NotImplementedError(f"Memory store '{store_name}' backend does not opt into GraphMutationCapability.")
-        return b.link_nodes(from_node_id, edge_label, to_node_id)
+        with self._use_granted(caller, group_bindings, store_name, "write") as backend:
+            return _require(backend, GraphMutationCapability, store_name).link_nodes(from_node_id, edge_label, to_node_id)
 
     def unlink_graph_nodes(
         self, caller: str, group_bindings: list[dict[str, Any]], store_name: str,
         from_node_id: str, edge_label: str, to_node_id: str,
     ) -> str:
         from .memory_graph_backend import GraphMutationCapability
-        self._assert_perm(caller, group_bindings, store_name, "write")
-        b = self._shared[store_name]
-        if not isinstance(b, GraphMutationCapability):
-            raise NotImplementedError(f"Memory store '{store_name}' backend does not opt into GraphMutationCapability.")
-        return b.unlink_nodes(from_node_id, edge_label, to_node_id)
+        with self._use_granted(caller, group_bindings, store_name, "write") as backend:
+            return _require(backend, GraphMutationCapability, store_name).unlink_nodes(from_node_id, edge_label, to_node_id)
 
     def supersede_graph_node(
         self, caller: str, group_bindings: list[dict[str, Any]], store_name: str,
         old_node_id: str, new_label: str, new_body: str, source_uri: str | None = None,
     ) -> tuple[str, str]:
         from .memory_graph_backend import GraphLineageCapability
-        self._assert_perm(caller, group_bindings, store_name, "write")
-        b = self._shared[store_name]
-        if not isinstance(b, GraphLineageCapability):
-            raise NotImplementedError(f"Memory store '{store_name}' backend does not opt into GraphLineageCapability.")
-        return b.supersede_node(old_node_id, new_label, new_body, caller, source_uri=source_uri)
+        with self._use_granted(caller, group_bindings, store_name, "write") as backend:
+            return _require(backend, GraphLineageCapability, store_name).supersede_node(
+                old_node_id, new_label, new_body, caller, source_uri=source_uri)
 
     def list_graph_review_items(
         self, caller: str, group_bindings: list[dict[str, Any]], store_name: str,
     ) -> list[str]:
         from .memory_graph_backend import GraphLineageCapability
-        self._assert_perm(caller, group_bindings, store_name, "read")
-        b = self._shared[store_name]
-        if not isinstance(b, GraphLineageCapability):
-            raise NotImplementedError(f"Memory store '{store_name}' backend does not opt into GraphLineageCapability.")
-        return b.list_review_items()
+        with self._use_granted(caller, group_bindings, store_name, "read") as backend:
+            return _require(backend, GraphLineageCapability, store_name).list_review_items()
 
     def write_canonical(self, caller: str, group_bindings: list[dict[str, Any]], store_name: str, key: str | None, content: str) -> None:
-        self._assert_perm(caller, group_bindings, store_name, "write")
-        self._shared[store_name].write_or_append(key, content, caller)
+        with self._use_granted(caller, group_bindings, store_name, "write") as backend:
+            backend.write_or_append(key, content, caller)
 
     def propose(self, caller: str, group_bindings: list[dict[str, Any]], store_name: str, content: str) -> None:
-        self._assert_perm(caller, group_bindings, store_name, "propose")
-        self._shared[store_name].propose(content, caller)
+        with self._use_granted(caller, group_bindings, store_name, "propose") as backend:
+            backend.propose(content, caller)
 
     def append_direct(self, caller: str, group_names: list[str], store_name: str, content: str) -> None:
-        self._assert_perm(caller, [{"groupName": g, "attenuatedPerms": None} for g in group_names], store_name, "append")
-        self._shared[store_name].write_or_append(None, content, caller)
+        with self._use_granted(caller, group_names, store_name, "append") as backend:
+            backend.write_or_append(None, content, caller)
 
     def curate_direct(self, caller: str, group_names: list[str], store_name: str, entry: str) -> int:
-        self._assert_perm(caller, [{"groupName": g, "attenuatedPerms": None} for g in group_names], store_name, "curate")
-        return self._shared[store_name].curate_matching_staged(entry, caller)
+        with self._use_granted(caller, group_names, store_name, "curate") as backend:
+            return backend.curate_matching_staged(entry, caller)
 
     def curate_staged_at_index(self, store_name: str, index: int, promote: bool) -> int:
-        return self._shared[store_name].curate_staged_at_index(index, promote)
+        with self.use_shared(store_name) as backend:
+            return backend.curate_staged_at_index(index, promote)
 
     def read_private(self, caller_agent: str, owner_agent: str, store_name: str) -> list[str]:
-        if caller_agent != owner_agent:
-            raise OrgSecurityViolationError(f"OrgFabric Private Memory Isolation Deny: '{caller_agent}' cannot access '{owner_agent}.{store_name}'.")
-        return self._private[f"{owner_agent}.{store_name}"].read_all()
+        with self._use_private(caller_agent, owner_agent, store_name, "access") as backend:
+            return backend.read_all()
 
     def write_private(self, caller_agent: str, owner_agent: str, store_name: str, key: str | None, content: str) -> None:
-        if caller_agent != owner_agent:
-            raise OrgSecurityViolationError(f"OrgFabric Private Memory Isolation Deny: '{caller_agent}' cannot mutate '{owner_agent}.{store_name}'.")
-        self._private[f"{owner_agent}.{store_name}"].write_or_append(key, content, caller_agent)
+        with self._use_private(caller_agent, owner_agent, store_name, "mutate") as backend:
+            backend.write_or_append(key, content, caller_agent)
 
     def peek_canonical(self, store_name: str) -> list[str]:
-        return self._shared[store_name].read_all()
+        with self.use_shared(store_name) as backend:
+            return backend.read_all()
 
     def peek_staged(self, store_name: str) -> list[tuple[str, str]]:
-        return self._shared[store_name].peek_staged()
+        with self.use_shared(store_name) as backend:
+            return backend.peek_staged()
 
     def curate_staged(self, store_name: str, pred: Callable[[str], bool] | None = None) -> int:
-        return self._shared[store_name].curate_staged(pred)
+        with self.use_shared(store_name) as backend:
+            return backend.curate_staged(pred)
+
+
+def _find_shared(active: _Snapshot, store_name: str) -> _Store:
+    store = active.shared.get(store_name)
+    if store is None:
+        raise UnknownMemoryStoreError(store_name)
+    return store
+
+
+def _require(backend: MemoryBackendBase, capability: type, store_name: str) -> Any:
+    if not isinstance(backend, capability):
+        raise NotImplementedError(f"Memory store '{store_name}' backend does not opt into {capability.__name__}.")
+    return backend

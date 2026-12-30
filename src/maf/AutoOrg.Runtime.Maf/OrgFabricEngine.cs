@@ -383,7 +383,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     recovered += batch.Effects.Count + batch.ReplayEnvelopes.Count;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                catch (Exception ex) when (ex is UnknownEmitTargetException or ToolBudgetExceededException)
+                catch (Exception ex) when (ex is UnknownEmitTargetException or ToolBudgetExceededException or MemoryAccessDeniedException)
                 {
                     // Permanently dead-lettered by its delivery; continue recovering healthy batches.
                 }
@@ -460,7 +460,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             return 0;
         }
 
+        // Everything that can refuse the bundle comes first, so a failure leaves the current one fully active.
         var previous = Current;
+        var upgraded = BundleVersion.Load(nextBundle, _config);
+        using var memory = Memory.PrepareUpgrade(nextBundle.Spec);
 
         int affected = 0;
         if (policy == UpgradePolicy.DrainInFlight)
@@ -525,7 +528,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             _instances.ClearPins();
         }
 
-        _instances.Activate(BundleVersion.Load(nextBundle, _config));
+        // Memory goes first: a turn that starts under the new bundle must never meet the old grants.
+        memory.Activate();
+        _instances.Activate(upgraded);
         _budgetGate.UpdateRules(nextBundle.Spec);
 
         RecordFlight("system", "OrgFabric", "BUNDLE_HOT_SWAPPED",
@@ -533,13 +538,18 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return affected;
     }
 
-    public static Dictionary<string, object> MemorySnapshot(ScopedMemoryBroker memory, string storeName,
+    /// <summary>A store's content as hosts show it, or null when the active bundle has no such store.</summary>
+    public static Dictionary<string, object>? MemorySnapshot(ScopedMemoryBroker memory, string storeName,
+        string? orgId = null, MemoryDecl? declaration = null)
+        => memory.FindView(storeName) is { } view ? MemorySnapshot(view, storeName, orgId, declaration) : null;
+
+    internal static Dictionary<string, object> MemorySnapshot(MemoryStoreView view, string storeName,
         string? orgId = null, MemoryDecl? declaration = null)
     {
         var fields = new Dictionary<string, object>
         {
-            ["canonical"] = memory.PeekCanonical(storeName),
-            ["staged"] = memory.PeekStaged(storeName).Select(s => new { proposedBy = s.ProposedBy, entry = s.Entry }).ToList()
+            ["canonical"] = view.Canonical,
+            ["staged"] = view.Staged.Select(s => new { proposedBy = s.ProposedBy, entry = s.Entry }).ToList()
         };
         if (declaration is null)
             fields["storeName"] = storeName;
@@ -549,7 +559,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             fields["classification"] = declaration.Classification;
         }
         if (orgId is not null) fields["orgId"] = orgId;
-        if (memory.GetSharedBackend(storeName) is InMemoryStoreBackend)
+        if (view.SupportsConditionalCuration)
             fields["conditionalCuration"] = true;
         return fields;
     }

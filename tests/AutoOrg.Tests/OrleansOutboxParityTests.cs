@@ -112,7 +112,7 @@ public sealed class OrleansOutboxParityTests
         var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
         var fabricTasks = new DeferredRoleTaskInbox(new InMemoryDeferredRoleTaskStore(), Bundle.Spec.Name);
         await using var engine = new OrgFabricEngine(Bundle, ProofPolicy.UnsafeUnverified, config, tools, fabricTasks, externs);
-        engine.Memory.Propose("Worker", [new MemoryGroupBinding("Ops", null)], "Playbook", "limit=5");
+        engine.Memory.GetSharedBackend("Playbook").Propose("limit=5", "Worker");
         engine.OnSignal += signal =>
         {
             if (Describe(signal) is { } text) signals.Enqueue(text);

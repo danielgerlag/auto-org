@@ -66,6 +66,8 @@ org PyGraphOrg version "1.0.0"
 
   role Steward sla 2h timeout expire
 
+  agent AgentA { model "m" turns 1 memory OpsReadPropose escalates Steward "Learn." }
+
   actor CuratorActor {
     memory OpsCurator
     state { curated_count: Int = 0 }
@@ -246,7 +248,7 @@ node_kind = "claim"
         assert any("superseded" in item and id1 in item for item in mg.list_review_items())
 
         # Propose -> actor `curate` promotes into real Git commit
-        eng.memory.propose("AgentA", [{"groupName": "OpsReadPropose", "attenuatedPerms": None}], "OrgKnowledge", "Never ship unverified tunables")
+        eng.memory.get_shared_backend("OrgKnowledge").propose("Never ship unverified tunables", "AgentA")
         assert not any("unverified tunables" in e for e in mg.read_all())
 
         eng.submit_external("C-1", "Steward", "CuratorActor", "CurateFact", {"fact": "Never ship unverified tunables"}, envelope_id="e-cur-1")

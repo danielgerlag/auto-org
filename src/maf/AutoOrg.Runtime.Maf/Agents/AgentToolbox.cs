@@ -22,6 +22,26 @@ internal sealed class AgentToolUse
 /// <summary>What a tool family needs to build one turn's tools.</summary>
 internal sealed record AgentToolContext(AgentActivation Activation, AgentToolUse Use, IAgentTurnDelivery Delivery);
 
+/// <summary>
+/// A memory tool that tells the model when the access is gone. A turn keeps the tools it started with, and an upgrade during
+/// the turn may have revoked what they do.
+/// </summary>
+internal sealed class MemoryTool(AIFunction inner, AgentActivation activation, OrgEventLog events) : DelegatingAIFunction(inner)
+{
+    protected override async ValueTask<object?> InvokeCoreAsync(AIFunctionArguments arguments, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await base.InvokeCoreAsync(arguments, cancellationToken).ConfigureAwait(false);
+        }
+        catch (MemoryAccessDeniedException ex)
+        {
+            events.RecordFlight(activation.CorrelationId, $"Agent:{activation.Agent.Name}", "AGENT_TOOL_ERROR", $"{Name}: {ex.Message}");
+            return $"ERROR: tool call '{Name}' failed: {ex.Message}";
+        }
+    }
+}
+
 /// <summary>Builds an agent's capability-jailed tools. An agent can only do what a tool built here lets it do.</summary>
 internal sealed class AgentToolbox(
     OrgRuntimeConfig config,
@@ -43,8 +63,10 @@ internal sealed class AgentToolbox(
         var tools = new List<AITool>();
         _emit.AddTo(tools, turn);
         _decisions.AddTo(tools, turn);
-        _privateMemory.AddTo(tools, turn);
-        _sharedMemory.AddTo(tools, turn);
+        var memoryTools = new List<AITool>();
+        _privateMemory.AddTo(memoryTools, turn);
+        _sharedMemory.AddTo(memoryTools, turn);
+        tools.AddRange(memoryTools.Cast<AIFunction>().Select(tool => new MemoryTool(tool, turn.Activation, events)));
         _external.AddTo(tools, turn);
         _files.AddTo(tools, turn);
         return tools;

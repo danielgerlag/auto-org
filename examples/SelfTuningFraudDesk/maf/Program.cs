@@ -42,12 +42,10 @@ engine.Memory.SeedCanonical(SelfTuningFraudDeskNames.Memories.FraudPlaybook,
     "velocity_rule: flag cards with >3 declined attempts in 10 minutes");
 if (engine.Memory.PeekStaged(SelfTuningFraudDeskNames.Memories.FraudPlaybook).Count == 0)
 {
-    engine.Memory.Propose("FraudAnalyst", [new MemoryGroupBinding("DeskOps", null)],
-        SelfTuningFraudDeskNames.Memories.FraudPlaybook,
-        "velocity_rule: flag cards with >3 declined attempts in 5 minutes");
-    engine.Memory.Propose("FraudAnalyst", [new MemoryGroupBinding("DeskOps", null)],
-        SelfTuningFraudDeskNames.Memories.FraudPlaybook,
-        "geo_rule: require RiskLead when billing country differs from IP country");
+    // The analyst is a person, not an agent the bundle grants memory to, so the app stages these itself.
+    var playbook = engine.Memory.GetSharedBackend(SelfTuningFraudDeskNames.Memories.FraudPlaybook);
+    playbook.Propose("velocity_rule: flag cards with >3 declined attempts in 5 minutes", "FraudAnalyst");
+    playbook.Propose("geo_rule: require RiskLead when billing country differs from IP country", "FraudAnalyst");
 }
 
 // 3. Submit 6 sample transactions (recorded to data/flight.jsonl or evaluated in [shadow] mode)

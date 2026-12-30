@@ -768,6 +768,10 @@ internal sealed class DeclarativeOrleansEffectHost(
         return engine.Outbox.DispatchAsync(actor, entityKey, ToBatch(correlationId, actor, item), new ItemHost(this, item), ct: ct);
     }
 
+    /// <summary>An outbox item doesn't store its actor's groups, and an engine upgrade may have changed them.</summary>
+    private IReadOnlyList<string> ActiveMemoryGroups(string actorName)
+        => engine.ActiveBundle.Spec.Actors.FirstOrDefault(a => a.Name == actorName)?.MemoryGroups ?? [];
+
     /// <summary>A grain stores each effect as its own outbox item, so an item is a batch of one.</summary>
     private ActorDeliveryBatch ToBatch(string correlationId, ActorDecl actor, PendingOutboxItemDto item)
     {
@@ -807,7 +811,7 @@ internal sealed class DeclarativeOrleansEffectHost(
                 throw new NotSupportedException($"Unsupported Orleans outbox kind '{item.Kind}'.");
         }
         return new ActorDeliveryBatch(
-            item.ItemId.ToString("N"), item.TurnEnvelopeId ?? "", correlationId, DateTimeOffset.UtcNow, _bundle.LawSha256, actor.MemoryGroups,
+            item.ItemId.ToString("N"), item.TurnEnvelopeId ?? "", correlationId, DateTimeOffset.UtcNow, _bundle.LawSha256, ActiveMemoryGroups(actor.Name),
             Decode(item.ActorStateJson ?? []), [new ActorDeliveryEffect(id, effect, envelope)], [], HopCount: item.HopCount);
     }
 

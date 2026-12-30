@@ -152,7 +152,10 @@ migrate from "1.0.0" {
 - **Upgrade classification (`aorg diff`).** Running `aorg diff order-flow.aorg order-flow-v2.aorg` reports `MIGRATION_SAFE` when `contract_sha256` is unchanged and a matching `migrate from "<old_version>"` plan covers the schema evolution.
 - **Two runtime upgrade policies across `.NET` (MAF, including Orleans actor grains) and `Python` (LangGraph):**
   - **`MigrateInPlace` (`"migrate_in_place"`):** Atomically transforms every live actor instance via `StateMigrator` (applying `map`, `init`, `drop`, and preserving envelope deduplication and stashed envelopes), persists the migrated state to the configured actor store, and swaps kernels.
-  - **`DrainInFlight` (`"drain_in_flight"`):** Pins already-active actor keys onto the previous kernel so in-flight workflows finish cleanly on v1 while all new keys start immediately on v2.
+  - **`DrainInFlight` (`"drain_in_flight"`):** Pins already-active actor keys onto the previous kernel so in-flight workflows finish cleanly on v1 while all new keys start immediately on v2. Memory access is the exception: v2's grants apply to pinned keys too.
+- **Memory grants change at once under both policies.** Access that v2 revokes is gone for agent turns in progress, pinned actors, and outbox batches that were committed under v1 but not delivered yet. A denied `append` or `curate` dead-letters the rest of its batch without retries. Before you revoke access that running workflows still need, let them finish. Stores in both versions keep their data, new stores open, and removed ones close. See [Memory access across a hot swap](/runtime-target-spec#memory-access-across-a-hot-swap).
+- **All or nothing for memory and the law.** If a new store's backend can't be opened, the upgrade fails before it changes anything and v1 stays active.
+- **Orleans.** `MigrateStateAsync` moves one grain. Its `append` and `curate` then need a grant from both the grain's bundle and the silo's, so deploy the silos with v2 as well before grains use access that v2 adds. A grain stores every effect as its own outbox item, so a denial dead-letters only that item and the turn's later effects still run.
 
 ```csharp
 // .NET MAF

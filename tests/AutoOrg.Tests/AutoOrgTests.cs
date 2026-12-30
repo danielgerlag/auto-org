@@ -116,6 +116,7 @@ public class AutoOrgTests
             org MemOrg
               memory Playbook: semantic Internal
               group WorkerGrp { Playbook: read | propose }
+              agent AgentA { model "m" turns 1 memory WorkerGrp "Learn." }
             """;
 
         var spec = AorgParser.Parse(src);
@@ -127,8 +128,8 @@ public class AutoOrgTests
         // Canonical read MUST NOT see uncurated proposal!
         Assert.Empty(broker.ReadCanonical("AgentA", bindings, "Playbook"));
 
-        // Direct append without grant MUST throw OrgSecurityViolationException!
-        Assert.Throws<OrgSecurityViolationException>(() =>
+        // Direct append without grant MUST throw MemoryAccessDeniedException!
+        Assert.Throws<MemoryAccessDeniedException>(() =>
             broker.AppendDirect("AgentA", ["WorkerGrp"], "Playbook", "Poison"));
 
         // After curation, canonical read sees promoted entry

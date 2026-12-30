@@ -47,7 +47,8 @@ A runtime target supporting hot-swap must expose a method equivalent to `HotSwap
 1. Verify `nextBundle` integrity under the active `ProofPolicy`.
 2. Require `currentBundle.contractSha256 == nextBundle.contractSha256` (if it differs, fail closed and require a full redeploy).
 3. Re-validate active `[tunables]` overrides against `nextBundle`.
-4. Swap the step kernel and agent definitions while preserving live actor states, memory stores, and agent threads.
+4. Open the memory stores that `nextBundle` adds. If this or any earlier step fails, the current bundle stays fully active.
+5. Swap the memory grants, step kernel and agent definitions while preserving live actor states, memory stores, and agent threads. Put the memory grants in force first ([Memory access across a hot swap](#memory-access-across-a-hot-swap)).
 
 ---
 
@@ -113,6 +114,17 @@ A runtime must mediate every memory access through a `ScopedMemoryBroker` rather
 - **Atomic selective curation.** `curate <Memory>(<entry>)` and index-based curation (`CurateStagedAtIndex` / `CurateMatchingStaged`) must write the canonical entry FIRST (when promoting) and delete only the targeted staged item under a lock or database transaction, never clearing and re-proposing the full queue.
 - **Private memory isolation.** `agent.privateMemory` stores must reject any caller where `callerAgent != ownerAgent`.
 - **Semantic embedding fallback.** If a configured embedding endpoint fails or is unreachable, semantic stores must catch the error and degrade cleanly to lexical similarity rather than crashing turns.
+
+### Memory access across a hot swap
+
+The active bundle decides every memory access at the moment it happens, also for work that began under an earlier bundle. An access needs the caller's current group membership, its attenuation and the group's grant. In detail:
+
+- **Agent turns in progress.** They keep their tools and prompt, but a memory tool whose access was revoked returns an error to the model, records `AGENT_TOOL_ERROR`, and the turn goes on. A turn builds its tools and reads memory for its prompt after it gets its conversation lock. If the bundle changes while a message waits for that lock, the prompt must contain only memory that both bundles let the agent read. A turn never gains access during an upgrade.
+- **Instances pinned by `drain_in_flight`.** They run the old handlers and state schema, but the active grants apply to their `append` and `curate`.
+- **Committed outbox batches.** `append` and `curate` are checked when they are delivered, not when they were committed. A denied effect dead-letters the rest of the batch at once, without retries, so no later effect runs as if the memory had been written. An operator can requeue the batch once a bundle grants the access again.
+- **Operations in progress.** A read or write that started before the swap may finish. None may start under the old grants after it.
+
+A store that both bundles declare with the same kind keeps its backend and data. A new store gets a backend from the current `[memories.*]` bindings. A removed store's backend is closed after its last operation, and its durable data is left alone. A store whose kind changed counts as removed and added.
 
 ---
 
@@ -205,7 +217,7 @@ Every runtime records the same event names and JSON fields, so Mission Control a
 | Area | Event names |
 | :--- | :--- |
 | Actor turns | `ACTOR_TURN`, `ACTOR_STASHED`, `ACTOR_DEDUP`, `ACTOR_GUARD_BLOCK`, `CONTRACT_VIOLATION`, `DECISION_EVAL` (stateful actors), `JUDGE_EVAL`, `ACTOR_TOOL_CALL`, `EXTERN_FN_CALL` |
-| Agents | `AGENT_RUN`, `AGENT_ERROR`, `AGENT_ERROR_ESCALATE`, `MAX_TURNS_ESCALATE`, `AGENT_DUPLICATE_IGNORED`, `AGENT_EMIT`, `AGENT_EMIT_REJECTED`, `AGENT_TOOL_CALL`, `MODEL_RATE_LIMIT_RETRY` |
+| Agents | `AGENT_RUN`, `AGENT_ERROR`, `AGENT_ERROR_ESCALATE`, `MAX_TURNS_ESCALATE`, `AGENT_DUPLICATE_IGNORED`, `AGENT_EMIT`, `AGENT_EMIT_REJECTED`, `AGENT_TOOL_CALL`, `AGENT_TOOL_ERROR`, `MODEL_RATE_LIMIT_RETRY` |
 | Delivery | `EXTERNAL_IN`, `EXTERNAL_OUT`, `OUTBOX_IRREVERSIBLE_CALL`, `OUTBOX_DEFERRED`, `OUTBOX_BATCH_RETRY_FAILED`, `OUTBOX_BATCH_DEAD`, `OUTBOX_LEASE_LOST` |
 | Role tasks | `ROLE_TASK_REQUESTED`, `ROLE_TASK_PARKED`, `ROLE_TASK_RESPONDED`, `ROLE_TASK_EXPIRED` |
 | Bundles | `BUNDLE_HOT_SWAPPED` |
@@ -253,7 +265,7 @@ A new runtime target is considered conformant when all 15 suites pass:
 
 1. **Golden kernel conformance.** Passes 100% of vectors exported by `aorg conformance` for all example specs.
 2. **Bundle integrity.** Rejects tampered `contractSha256`, malformed `lawSha256`, unsigned or forged-tier bundles under `ProofPolicy.STRICT_FORMAL`, signatures from untrusted keys, signed bundles whose IR was changed (even with recomputed hashes), and signed certificates that are vacuous or skipped decision tables. Accepts a `strict_formal` certificate DSSE-signed by a trusted key.
-3. **Hot-swap safety.** Allows `lawSha256`-only hot-swap while preserving live actor states and refuses `contractSha256` mismatches.
+3. **Hot-swap safety.** Allows `lawSha256`-only hot-swap while preserving live actor states and refuses `contractSha256` mismatches. Applies the new memory grants and stores at once under both upgrade policies, also to instances that started before the swap, and keeps the data of stores that remain.
 4. **Two-phase crash recovery.** Recovers and idempotently flushes persisted `pendingBatches` after a simulated mid-flush crash, including cross-runtime `.actor.json` files written by `.NET`.
 5. **Capability jail & memory walls.** Blocks undeclared agent tools, undeclared emit routes, `Restricted` leaks, cross-agent `private_memory` reads, and ungranted `curate`/`write` calls.
 6. **Durable quarantine curation.** Persists combined local documents (or cloud staging records) readable by `aorg curate`, and promotes/discards single items without dropping concurrent proposals. Backends advertise atomic curation or stable-identity, canonical-first retry semantics explicitly.
@@ -324,7 +336,7 @@ For TypeScript, Go, Rust, or Java targets, implement a small CLI process that re
 {"id": 1, "ok": false, "error": {"code": "OrgBundleIntegrityError", "message": "..."}}
 ```
 
-The 26 protocol operations exercised by `aorg certify` are:
+The 27 protocol operations exercised by `aorg certify` are:
 
 | Operation | Suite(s) | Request `params` and required `result` fields |
 | :--- | :---: | :--- |
@@ -332,6 +344,7 @@ The 26 protocol operations exercised by `aorg certify` are:
 | `verify_bundle` | 1 | Params: `{bundle, proofPolicy, trustedKeys?, reverify?}` (`dev_bfs` or `strict_formal`; `trustedKeys` is a list of SubjectPublicKeyInfo PEM strings and is the only trust source for the call; `reverify` is always `false` in the TCK). Succeed with `{contractSha256, lawSha256}` or return `ok: false` on tampering, an untrusted or missing signature, or a certificate that fails binding or strict-formal rules. |
 | `step_turn` | 2 | Params: `{bundle, tunables?, actorName, key, state?, envelope, effectResults?}`. Result: `{outcome, state?, decisionsEvaluated?, outbox?, unstashed?, errorCode?, detail?}`. |
 | `hot_swap` | 3 | Params: `{baseBundle, nextBundle, bindingsPath, proofPolicy, preSwapEnvelope, postSwapEnvelope?}`. Run `preSwapEnvelope`, hot-swap to `nextBundle`, run `postSwapEnvelope`, and return `{swapped, statePreserved, postSwapToolCalls}` (or `ok: false` on contract mismatch). |
+| `memory_upgrade_test` | 3 | Params: `{bundle, nextBundle, bindingsPath, policy}` (`migrate_in_place` or `drain_in_flight`). `nextBundle` revokes `GateActor`'s `append` on `AuditTrail`, and replaces `WorkerAgent`'s read access to `SharedPlaybook` with a new store `FieldNotes`. Seed `SharedPlaybook` with `"canon-1"`. For key `"R1"`, submit `ContextReady` and a `WorkItem` that decides `"Auto"`. For key `"R2"`, submit only `ContextReady`. Upgrade, submit `ContextReady` for `"R3"`, then that `WorkItem` for `"R2"` and `"R3"`, ignoring the denials. Return `{appendsBefore, appendsAfter, deadBatches, toolCallsAfterDenial, revokedReadDenied, retainedEntry, addedStoreWritable}`: the entries in `AuditTrail` before and after the upgrade (`1, 1`), the dead batches (`2`), the `LedgerApi` calls after the upgrade (`0`), whether `WorkerAgent` is denied reading `SharedPlaybook`, whether `"canon-1"` is still there, and whether `WorkerAgent` can write to and read from `FieldNotes`. |
 | `recover_outbox` | 4 | Params: `{bundle, bindingsPath}`. Boot against `[actors]` `json_dir` containing a `.NET` PascalCase `<actor>/<key>.actor.json` file, flush pending outbox, and return `{recoveredCount, toolCalls: [{tool, op, idempotencyKey}], remainingPendingOutboxCount}`. |
 | `memory_test` | 5 | Params: `{bundle, bindingsPath}`. Against `TckCertOrg` (`SharedPlaybook`, `OpsFull`, `OpsReadOnly`, `WorkerAgent`, `OtherAgent`, private `scratch`), seed `"canon-1"`, propose `"prop-a"` and `"prop-b"`, verify reloaded quarantine, selectively curate index `0` (`"prop-a"`), verify unauthorized write denial and cross-agent private read denial, and return `{proposeQuarantined, quarantineVerified, selectiveCurateOk, unauthorizedWriteDenied, privateMemoryIsolated}`. |
 | `validate_bindings` | 6, 13 | Params: `{bundle, bindingsPath}`. Return `{valid: true}` or `ok: false` on out-of-range tunables, invalid `[shadow].sample_rate`, non-positive `[threads].ttl_hours`, invalid `[sandboxes]` / egress settings, or invalid/unknown `[delivery]` keys. |

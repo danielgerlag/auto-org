@@ -188,8 +188,8 @@ public sealed class OutboxDispatcher
         var store = append.MemoryName;
         _events.EmitPacket(corrId, actorName, store, "append", "memory");
         _memory.AppendDirect(actorName, memoryGroups, store, append.Entry);
-        _events.BroadcastMemorySnapshot(_memory, store, corrId);
-        _events.EmitNodeStatus(corrId, store, "success", $"appended ({_memory.PeekCanonical(store).Count})");
+        var view = _events.BroadcastMemorySnapshot(_memory, store, corrId);
+        _events.EmitNodeStatus(corrId, store, "success", $"appended ({view?.Canonical.Count})");
         _events.RecordFlight(corrId, $"Memory:{store}", "MEMORY_APPEND", append.Entry);
     }
 

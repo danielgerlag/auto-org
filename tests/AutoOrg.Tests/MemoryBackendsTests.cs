@@ -61,7 +61,7 @@ public class MemoryBackendsTests
             broker.WritePrivate("TriageAgent", "TriageAgent", "triage_notes", "INC-1", "Suspect bad deploy");
             Assert.True(File.Exists(Path.Combine(tmp, "private-triage.json")));
             Assert.Single(broker.ReadPrivate("TriageAgent", "TriageAgent", "triage_notes"));
-            Assert.Throws<OrgSecurityViolationException>(() =>
+            Assert.Throws<MemoryAccessDeniedException>(() =>
                 broker.ReadPrivate("SecurityAgent", "TriageAgent", "triage_notes"));
 
             // 2. Content-addressed SHA-256 artifact store
@@ -80,7 +80,7 @@ public class MemoryBackendsTests
                 x => x.Contains("Unverified"));
 
             // 4. Restricted compartment ACL: TriageAgent CANNOT read ThreatIntelVault; SecurityAgent CAN
-            Assert.Throws<OrgSecurityViolationException>(() =>
+            Assert.Throws<MemoryAccessDeniedException>(() =>
                 broker.ReadCanonical("TriageAgent", [new MemoryGroupBinding("OpsShared", null)], "ThreatIntelVault"));
             broker.WriteCanonical("SecurityAgent", [new MemoryGroupBinding("SecurityCompartment", null)], "ThreatIntelVault", "ioc1", "Botnet signature");
             Assert.Single(broker.ReadCanonical("SecurityAgent", [new MemoryGroupBinding("SecurityCompartment", null)], "ThreatIntelVault"));
