@@ -119,7 +119,7 @@ public static partial class RuntimeCertificationHarness
 
         var rejected = await RunAsync(TckModelServer.Reject, ["Open", "Ask"]).ConfigureAwait(false);
         checks.Add(new("15.1", "A model failure that cannot be retried is recorded and escalated, and the batch is acknowledged",
-            rejected is { Pending: 0, Thrown: 0 } && rejected.Count("AGENT_ERROR") == 1
+            rejected is { Pending: 0, Dead: 0, Thrown: 0 } && rejected.Count("AGENT_ERROR") == 1
             && rejected.Count("AGENT_RUN") == 0 && rejected.EscalatedOnce("AGENT_ERROR_ESCALATE"), rejected.Summary));
 
         var dropped = await RunAsync(TckModelServer.Drop, ["Open", "Ask"]).ConfigureAwait(false);
@@ -133,7 +133,7 @@ public static partial class RuntimeCertificationHarness
 
         var usedTool = await RunAsync(TckModelServer.ToolThenDrop, ["Open", "Ask"]).ConfigureAwait(false);
         checks.Add(new("15.4", "A transient model failure after a tool call escalates instead of running the turn again",
-            usedTool is { Pending: 0, Thrown: 0 } && usedTool.Count("AGENT_DECIDE_SIM") == 1 && usedTool.Count("AGENT_ERROR") == 1
+            usedTool is { Pending: 0, Dead: 0, Thrown: 0 } && usedTool.Count("AGENT_DECIDE_SIM") == 1 && usedTool.Count("AGENT_ERROR") == 1
             && usedTool.EscalatedOnce("AGENT_ERROR_ESCALATE"), usedTool.Summary));
 
         // Ask is stashed until Open arrives, and the second Open is a duplicate.
