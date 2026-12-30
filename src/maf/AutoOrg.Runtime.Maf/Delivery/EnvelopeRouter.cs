@@ -183,7 +183,6 @@ internal sealed class AgentTurnDelivery(
     private readonly List<OrgEnvelope> _held = [];
 
     public bool RetriesFailedTurn => context.Internal;
-    public bool HasHeldEmits => _held.Count > 0;
 
     public void Emit(OrgEnvelope envelope)
     {

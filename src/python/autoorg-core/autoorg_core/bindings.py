@@ -1337,9 +1337,11 @@ def _validate_workspace_lock_order(bindings: OrgBindingsConfig, versions: list[d
     agent shares the lock of that agent's conversation. Different turns can have equal keys of different kinds, such as one
     turn's thread key and another's correlation, so locks with one name count as the same lock here."""
     for workspace in [entry.sandbox_workspace for entry in (*bindings.agent_sandboxes.values(), *bindings.tools.values())]:
-        if workspace and workspace.startswith("__"):
+        # The database lock is "<name>:<key>", so a colon in the name could make it equal to another name's lock.
+        if workspace and (workspace.startswith("__") or ":" in workspace):
             raise OrgBindingsValidationError(
-                f"sandbox_workspace = \"{workspace}\" is not allowed: names that start with \"__\" are reserved for the runtime's own locks.")
+                f"sandbox_workspace = \"{workspace}\" is not allowed: a name can't contain \":\", and names that start with "
+                "\"__\" are reserved for the runtime's own locks.")
     taken_while_held: dict[str, set[str]] = {}
     for agent in [agent for ir in versions for agent in ir.get("agents") or []]:
         name, sandbox = agent["name"], bindings.agent_sandboxes.get(agent["name"])

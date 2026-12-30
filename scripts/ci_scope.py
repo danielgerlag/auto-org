@@ -91,8 +91,9 @@ RULES = (
      {"persistence"}),
     (("scripts/*verify_persistence_tla.py",), {"persistence_tla"}),
     (("scripts/*verify_examples.py",), {"dotnet_examples", "python", "snippets"}),
-    (("tests/desktop/harness.mjs", "tests/desktop/wasm.test.mjs"), {"desktop", "windows_arm"}),
-    (("tests/desktop/*", "tools/map-app/*", "templates/*", "packaging/agents/*", "assets/icons/*",
+    # Both jobs run the whole suite.
+    (("tests/desktop/*",), {"desktop", "windows_arm"}),
+    (("tools/map-app/*", "templates/*", "packaging/agents/*", "assets/icons/*",
       ".claude-plugin/*", ".agents/plugins/*", "scripts/*verify_templates.py",
       "scripts/*build_agent_packages.py", "scripts/check_desktop_safeguards.py", "scripts/test_desktop_safeguards.py",
       "scripts/test_server_dockerfiles.py", ".dockerignore"), {"desktop"}),

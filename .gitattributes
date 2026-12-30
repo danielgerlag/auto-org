@@ -1,5 +1,6 @@
-# scripts/build_agent_packages.py packs or compares these byte for byte, so they need the same line endings on every system.
+# scripts/build_agent_packages.py and check_spec_and_skill_drift.py pack or compare these byte for byte, so they need the same line endings on every system.
 /skills/** text=auto eol=lf
+/editors/vscode-aorg/aorg-author-skill.md text eol=lf
 /packaging/agents/** text=auto eol=lf
 /.claude-plugin/** text=auto eol=lf
 /.agents/** text=auto eol=lf

@@ -13,7 +13,10 @@ Deterministic regression evaluation and reflective Pareto hill-climbing for `ski
 
 ## Run offline tests (no API keys)
 
+The grader runs the CLI built from this checkout, never an `aorg` on `PATH`. Set `AORG_BIN` to grade with another executable.
+
 ```bash
+dotnet build src/core/AutoOrg.Cli
 python3 -m unittest discover -s evals/skills -p 'test_*.py' -v
 python3 evals/skills/run_eval.py --skill author --split all --provider reference
 python3 evals/skills/run_eval.py --skill implement --split all --provider reference

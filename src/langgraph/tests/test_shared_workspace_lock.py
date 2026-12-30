@@ -220,9 +220,9 @@ def test_bindings_whose_locks_form_a_circle_are_rejected(replicas, agents, tool,
         replicas(agents=agents, **tool)
 
 
-@pytest.mark.parametrize("workspace", ["__tool__:Shell", "__agent_processed__:Scout"])
-def test_the_runtimes_own_lock_names_are_not_allowed_as_a_workspace(replicas, workspace):
-    with pytest.raises(OrgBindingsValidationError, match="reserved"):
+@pytest.mark.parametrize("workspace", ["__tool__", "__agent_processed__:Scout", "Builder:part"])
+def test_a_workspace_name_that_can_equal_another_lock_is_rejected(replicas, workspace):
+    with pytest.raises(OrgBindingsValidationError, match="is not allowed"):
         replicas(agents={"Builder": workspace})
 
 

@@ -1114,7 +1114,7 @@ public class BedrockProviderTests
                 ["support-llm"] = new("us.amazon.nova-micro-v1:0", "converse", "bedrock")
             },
             DecisionTiers: new Dictionary<string, DecisionTierBinding>(),
-            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2")));
+            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2"), ("max_retries", "0")));
 
         var throttled = true;
         var emitted = false;
@@ -1207,7 +1207,7 @@ public class BedrockProviderTests
                 ["writer"] = new("us.amazon.nova-micro-v1:0", "converse", "bedrock")
             },
             DecisionTiers: new Dictionary<string, DecisionTierBinding>(),
-            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2")));
+            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2"), ("max_retries", "0")));
 
         var fake = new FakeBedrock
         {
@@ -1235,6 +1235,21 @@ public class BedrockProviderTests
         Assert.Contains(engine.FlightLog, f => f.CorrelationId == "C-DIRECT-THROTTLE" && f.EventKind == "AGENT_ERROR");
         Assert.Contains(engine.FlightLog, f => f.CorrelationId == "C-DIRECT-THROTTLE" && f.EventKind == "AGENT_ERROR_ESCALATE");
         Assert.Contains("Admin:C-DIRECT-THROTTLE:ModelError:BedrockConverseException", engine.Escalations);
+    }
+
+    [Fact]
+    public async Task InjectedTurnClient_ServesAgentTurnsInsteadOfTheRetryingClient()
+    {
+        var cfg = new OrgRuntimeConfig(
+            new Dictionary<string, ModelTierBinding> { ["writer"] = new("m", "converse", "bedrock") },
+            new Dictionary<string, DecisionTierBinding>(), Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2")));
+        var retrying = new FakeBedrock { Responder = _ => throw new InvalidOperationException("The judge client was used.") };
+        var turns = new FakeBedrock { Responder = _ => new BedrockConverseResult("hi", [], "end_turn", 1, 1) };
+        await using var driver = new BedrockChatDriver(cfg, retrying, turns);
+
+        var reply = await driver.TryCreateChatClient(cfg.ModelTiers["writer"])!.GetResponseAsync([new ChatMessage(ChatRole.User, "hello")]);
+
+        Assert.Equal("hi", reply.Text);
     }
 
     private sealed class SequenceHandler(params (HttpStatusCode Status, string Body, string? ErrorType)[] responses) : HttpMessageHandler

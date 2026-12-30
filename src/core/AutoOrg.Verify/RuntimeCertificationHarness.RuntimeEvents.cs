@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -91,7 +92,8 @@ public static partial class RuntimeCertificationHarness
         var bundle = ParseBundleObj(OrgBundle.Build(spec, TckRuntimeEventsSpec, new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK")));
         await using var model = new TckModelServer();
 
-        async Task<EventsRun> RunAsync(string behavior, string[] messages, int? maxAttempts = null, bool hotSwap = false, string target = "Desk", int maxHops = 0)
+        async Task<EventsRun> RunAsync(string behavior, string[] messages, int? maxAttempts = null, bool hotSwap = false, string target = "Desk", int maxHops = 0,
+            string extraBindings = "", JsonObject? swapTo = null, string[]? afterSwap = null)
         {
             var bindings = Path.Combine(tmpDir, $"events-{behavior}-{maxAttempts}.toml");
             File.WriteAllText(bindings, $"""
@@ -113,25 +115,33 @@ public static partial class RuntimeCertificationHarness
                 deployment = "{TckModelServer.Judge}"
                 input_usd_per_1m = 100.0
                 output_usd_per_1m = 200.0
+
+                {extraBindings}
                 """);
-            var envelopes = new JsonArray(messages.Select(msg => (JsonNode)new JsonObject
+            // A message is named by its type, or by its type and an envelope suffix, as in "Question:2".
+            JsonArray Envelopes(string[] names) => new(names.Select(name => (JsonNode)new JsonObject
             {
-                ["envelopeId"] = $"ev-{msg}",
+                ["envelopeId"] = $"ev-{name}",
                 ["correlationId"] = "EV",
-                ["sender"] = "Client",
+                ["sender"] = name.StartsWith("Question", StringComparison.Ordinal) ? "Desk" : "Client",
                 ["target"] = target,
-                ["msgType"] = msg,
-                ["payload"] = msg == "Ask"
-                    ? new JsonObject { ["id"] = "A", ["body"] = "help", ["score"] = 9 }
-                    : new JsonObject { ["id"] = "A" }
+                ["msgType"] = name.Split(':')[0],
+                ["payload"] = name.Split(':')[0] switch
+                {
+                    "Ask" => new JsonObject { ["id"] = "A", ["body"] = "help", ["score"] = 9 },
+                    "Question" => new JsonObject { ["id"] = "A", ["body"] = "help" },
+                    _ => new JsonObject { ["id"] = "A" }
+                }
             }).ToArray());
             var parameters = new JsonObject
             {
                 ["bundle"] = bundle.DeepClone(),
                 ["bindingsPath"] = bindings,
-                ["envelopes"] = envelopes,
-                ["hotSwap"] = hotSwap
+                ["envelopes"] = Envelopes(messages),
+                ["hotSwap"] = hotSwap || swapTo is not null
             };
+            if (swapTo is not null) parameters["hotSwapBundle"] = swapTo.DeepClone();
+            if (afterSwap is not null) parameters["envelopesAfterHotSwap"] = Envelopes(afterSwap);
             if (maxAttempts is { } limit) parameters["outboxMaxAttempts"] = limit;
             return new EventsRun(await adapter.InvokeAsync("runtime_events_test", parameters, ct).ConfigureAwait(false));
         }
@@ -187,6 +197,39 @@ public static partial class RuntimeCertificationHarness
             cycle is { Pending: 0, Dead: 0, Thrown: 0 } && cycle.Count("ACTOR_TURN") == 3 && cycle.Count("AGENT_RUN") == 2
             && cycle.Count("DELIVERY_MAX_HOPS_EXCEEDED") == 1, cycle.Summary));
 
+        var limited = await RunAsync(TckModelServer.RateLimit, ["Open", "Ask"]).ConfigureAwait(false);
+        int calls = model.CallsTo(TckModelServer.RateLimit);
+        checks.Add(new("15.9", "A rate limit is retried 3 times in the turn, by one layer only, and then left to the outbox batch",
+            limited is { Pending: 1, Dead: 0, Thrown: 1, Escalations.Count: 0 } && limited.Count("MODEL_RATE_LIMIT_RETRY") == 3 && calls == 4,
+            $"calls={calls} {limited.Summary}"));
+
+        var usedSandbox = await RunAsync(TckModelServer.SandboxThenDrop, ["Open", "Ask"], extraBindings: $"""
+            [sandboxes]
+            backend = "local_dir"
+            root_dir = '{Path.Combine(tmpDir, "events-sandboxes")}'
+
+            [sandboxes.profiles.desk]
+            egress = "deny_all"
+
+            [agents.Helper]
+            sandbox_profile = "desk"
+            """).ConfigureAwait(false);
+        checks.Add(new("15.10", "A transient model failure after a sandbox tool call escalates instead of running the turn again",
+            usedSandbox is { Pending: 0, Dead: 0, Thrown: 0 } && usedSandbox.Count("AGENT_ERROR") == 1
+            && usedSandbox.EscalatedOnce("AGENT_ERROR_ESCALATE"), usedSandbox.Summary));
+
+        var redelivered = await RunAsync(TckModelServer.AnswerThenDrop, ["Question", "Question"], target: "Helper").ConfigureAwait(false);
+        checks.Add(new("15.11", "After a model failure, a redelivered message sends what the agent already emitted instead of running the turn again",
+            redelivered is { Thrown: 0, Escalations.Count: 0 } && redelivered.Count("AGENT_ERROR") == 1 && redelivered.Count("AGENT_EMIT") == 1
+            && redelivered.Count("AGENT_DUPLICATE_IGNORED") == 1 && redelivered.Count("EXTERNAL_OUT") == 2, redelivered.Summary));
+
+        var unboundSource = TckRuntimeEventsSpec.Replace("model \"worker\"", "model \"unbound\"", StringComparison.Ordinal);
+        var unbound = ParseBundleObj(OrgBundle.Build(AorgParser.Parse(unboundSource), unboundSource, new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK")));
+        var swapped = await RunAsync(TckModelServer.Answer, ["Question"], target: "Helper", swapTo: unbound, afterSwap: ["Question", "Question:2"]).ConfigureAwait(false);
+        checks.Add(new("15.12", "A message the agent already handled is a duplicate even when a hot swap left the agent unable to run",
+            swapped.Thrown == 1 && swapped.Count("AGENT_RUN") == 1 && swapped.Count("BUNDLE_HOT_SWAPPED") == 1
+            && swapped.Count("AGENT_DUPLICATE_IGNORED") == 1, swapped.Summary));
+
         return new(number, id, title, checks.All(c => c.Passed), checks);
     }
 
@@ -235,10 +278,12 @@ public static partial class RuntimeCertificationHarness
     /// </summary>
     private sealed class TckModelServer : IAsyncDisposable
     {
-        public const string Answer = "tck-answer", Reject = "tck-reject", Drop = "tck-drop", ToolThenDrop = "tck-tool-then-drop", Judge = "tck-judge", Echo = "tck-echo";
+        public const string Answer = "tck-answer", Reject = "tck-reject", Drop = "tck-drop", ToolThenDrop = "tck-tool-then-drop", Judge = "tck-judge", Echo = "tck-echo",
+            RateLimit = "tck-rate-limit", SandboxThenDrop = "tck-sandbox-then-drop", AnswerThenDrop = "tck-answer-then-drop";
 
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource _stop = new();
+        private readonly ConcurrentDictionary<string, int> _calls = new(StringComparer.Ordinal);
         private readonly Task _accept;
 
         public TckModelServer()
@@ -248,6 +293,8 @@ public static partial class RuntimeCertificationHarness
         }
 
         public string BaseUrl => $"http://127.0.0.1:{((IPEndPoint)_listener.LocalEndpoint).Port}/v1";
+
+        public int CallsTo(string behavior) => _calls.GetValueOrDefault(behavior);
 
         private async Task AcceptAsync()
         {
@@ -268,10 +315,13 @@ public static partial class RuntimeCertificationHarness
                 {
                     var stream = client.GetStream();
                     var request = await ReadBodyAsync(stream, _stop.Token).ConfigureAwait(false);
+                    if (request?["model"]?.ToString() is { } behavior) _calls.AddOrUpdate(behavior, 1, (_, count) => count + 1);
                     if (request is null || Respond(request) is not { } response) return;
+                    // Keeps the retries short. A runtime waits at least half a second whatever the header says.
+                    var retryAfter = response.Status.StartsWith("429", StringComparison.Ordinal) ? "retry-after-ms: 1\r\n" : "";
                     var body = Encoding.UTF8.GetBytes(response.Body.ToJsonString());
                     var head = Encoding.ASCII.GetBytes(
-                        $"HTTP/1.1 {response.Status}\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
+                        $"HTTP/1.1 {response.Status}\r\nContent-Type: application/json\r\n{retryAfter}Content-Length: {body.Length}\r\nConnection: close\r\n\r\n");
                     await stream.WriteAsync(head, _stop.Token).ConfigureAwait(false);
                     await stream.WriteAsync(body, _stop.Token).ConfigureAwait(false);
                     // Closing with unread request bytes would reset the connection and could lose the reply.
@@ -288,11 +338,14 @@ public static partial class RuntimeCertificationHarness
             bool afterTool = request["messages"]?.AsArray().LastOrDefault()?["role"]?.ToString() == "tool";
             return request["model"]?.ToString() switch
             {
-                Answer => ("200 OK", afterTool ? Completion("done", 100, 10)
+                AnswerThenDrop when afterTool => null,
+                Answer or AnswerThenDrop => ("200 OK", afterTool ? Completion("done", 100, 10)
                     : Completion("", 100, 10, "emit_Answer_to_External", new JsonObject { ["id"] = "A", ["text"] = "ok" })),
                 Echo => ("200 OK", afterTool ? Completion("done", 100, 10)
                     : Completion("", 100, 10, "emit_Pong_to_Loop", new JsonObject { ["id"] = "A" })),
                 ToolThenDrop when !afterTool => ("200 OK", Completion("", 100, 10, "decide_Tier", new JsonObject { ["score"] = 1 })),
+                SandboxThenDrop when !afterTool => ("200 OK", Completion("", 100, 10, "sandbox_list_files", [])),
+                RateLimit => ("429 Too Many Requests", Error("tck rate limit")),
                 Judge => ("200 OK", Completion("0", 40, 2)),
                 Reject => ("400 Bad Request", Error("tck rejection")),
                 null => ("411 Length Required", Error("The TCK model endpoint needs a JSON body with a Content-Length header.")),

@@ -10,7 +10,7 @@ internal sealed class DecisionTools(OrgRuntimeConfig config, OrgEventLog events)
 {
     public void AddTo(List<AITool> tools, AgentToolContext turn)
     {
-        var (activation, use, _) = turn;
+        var activation = turn.Activation;
         var agent = activation.Agent;
         var corrId = activation.CorrelationId;
 
@@ -34,7 +34,6 @@ internal sealed class DecisionTools(OrgRuntimeConfig config, OrgEventLog events)
                 schema: schema,
                 handler: (args, _) =>
                 {
-                    use.CountCall();
                     var dEnv = new Dictionary<string, object?>(StringComparer.Ordinal);
                     foreach (var p in dec.Params)
                         dEnv[p.Name] = ToolArguments.Extract(args, p.Name, p.TypeName);

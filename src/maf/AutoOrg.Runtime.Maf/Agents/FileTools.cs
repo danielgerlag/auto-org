@@ -12,7 +12,7 @@ internal sealed class FileTools(BudgetGate budget, CorrelationFiles files, OrgEv
 {
     public void AddTo(List<AITool> tools, AgentToolContext turn)
     {
-        var (activation, use, _) = turn;
+        var activation = turn.Activation;
         var agent = activation.Agent;
         var corrId = activation.CorrelationId;
 
@@ -38,7 +38,6 @@ internal sealed class FileTools(BudgetGate budget, CorrelationFiles files, OrgEv
             schema: createFileSchema,
             handler: async (args, token) =>
             {
-                use.CountCall();
                 var budAuth = budget.Authorize(corrId);
                 if (!budAuth.Allowed)
                     return $"BUDGET_EXCEEDED: {budAuth.Snapshot.BreachReason}";

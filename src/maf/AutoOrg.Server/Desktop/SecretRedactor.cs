@@ -3,6 +3,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 using Microsoft.AspNetCore.Builder;
 
 namespace AutoOrg.Server;
@@ -81,13 +82,29 @@ internal sealed class SecretRedactor
 
     public object? Redact(object? value) => value is string text ? Redact(text) : value;
 
-    /// <summary>The same failure without the secret, keeping the HTTP status that decides whether it is retried.</summary>
+    /// <summary>The same failure without the secret, keeping what decides whether it is retried.</summary>
     public Exception Redact(Exception ex)
     {
         var text = ex.ToString();
         if (Redact(text) == text) return ex;
         var message = Redact(ex.InnerException is { } inner ? $"{ex.Message} {inner.Message}" : ex.Message);
-        return ex is HttpRequestException http ? new HttpRequestException(http.HttpRequestError, message, null, http.StatusCode) : new InvalidOperationException(message);
+        return ex switch
+        {
+            ITransientModelError or System.ClientModel.ClientResultException => new RedactedModelException(message, Redact(ModelFailure.Of(ex))),
+            HttpRequestException http => new HttpRequestException(http.HttpRequestError, message, null, http.StatusCode),
+            _ => new InvalidOperationException(message)
+        };
+    }
+
+    /// <summary>The provider chooses the code, so it can carry the secret too.</summary>
+    private ModelFailure Redact(ModelFailure failure) => failure with { Code = Redact(failure.Code) };
+
+    private sealed class RedactedModelException(string message, ModelFailure failure) : Exception(message), ITransientModelError
+    {
+        public string ErrorCode => failure.Code;
+        public int? StatusCode => failure.StatusCode;
+        public bool IsTransient => failure.IsTransient;
+        public TimeSpan? RetryAfter => failure.RetryAfter;
     }
 
     public static TextWriter Wrap(TextWriter writer, Func<string, string> redact) => new Writer(redact, writer);

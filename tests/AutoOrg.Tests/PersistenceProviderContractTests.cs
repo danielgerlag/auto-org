@@ -838,6 +838,23 @@ public sealed class PersistenceProviderContractTests
         finally { await new TableServiceClient(connection).DeleteTableAsync(table); }
     }
 
+    [PersistenceProviderFact]
+    public async Task AzureTableThreadStoreKeepsDocumentsLargerThanOneProperty()
+    {
+        var connection = Required("AUTOORG_PERSISTENCE_AZURE");
+        var table = "Threads" + Guid.NewGuid().ToString("N");
+        IAgentThreadStore store = new AzureTableAgentThreadStore(connection, table);
+        try
+        {
+            var large = string.Concat(Enumerable.Repeat("a\U0001F600", 20_000));
+            await store.SaveAsync("Agent", "k", JsonSerializer.SerializeToElement(large));
+            Assert.Equal(large, (await store.LoadAsync("Agent", "k"))?.GetString());
+            await store.SaveAsync("Agent", "k", JsonSerializer.SerializeToElement("short"));
+            Assert.Equal("short", (await store.LoadAsync("Agent", "k"))?.GetString());
+        }
+        finally { await new TableServiceClient(connection).DeleteTableAsync(table); }
+    }
+
     /// <summary>The shared inbox contract across two replicas plus payloads at the 1 MiB ingress cap.</summary>
     internal static async Task DocumentInboxContract(Func<IInboxDocumentStore> makeDocs, string scope)
     {
@@ -975,8 +992,7 @@ public sealed class PersistenceProviderContractTests
     }
 }
 
-// Opt-in: CI does not provision a Cosmos emulator, so this stays outside the required
-// PersistenceProviderContractTests set that scripts/verify_persistence.py demands all execute.
+// Apart from PersistenceProviderContractTests because scripts/verify_persistence.py demands these only with --with-cosmos.
 public sealed class CosmosProviderContractTests
 {
     [CosmosProviderFact]

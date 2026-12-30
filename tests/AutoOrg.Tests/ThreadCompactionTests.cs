@@ -372,43 +372,4 @@ public sealed class ThreadCompactionTests
         // Turn 4: hard ceiling still throws
         await Assert.ThrowsAsync<OrgHarnessBudgetExceededException>(() => harness.GetResponseAsync(baseMsgs, opts));
     }
-
-    private sealed class FlakyRateLimitChatClient(int failCount) : IChatClient
-    {
-        public int Attempts { get; private set; }
-        public void Dispose() { }
-        public object? GetService(Type serviceType, object? serviceKey = null) => null;
-
-        public Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
-        {
-            Attempts++;
-            if (Attempts <= failCount)
-                throw new HttpRequestException("Rate limit exceeded", null, System.Net.HttpStatusCode.TooManyRequests);
-            return Task.FromResult(new ChatResponse(new ChatMessage(ChatRole.Assistant, "recovered")));
-        }
-
-        public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
-            => throw new NotImplementedException();
-    }
-
-    [Fact]
-    public async Task OrgHarnessEnforcingChatClient_RetriesHttp429WithoutDoubleCountingTurns()
-    {
-        var flaky = new FlakyRateLimitChatClient(failCount: 2);
-        var retries = new List<(int Status, int Attempt)>();
-        var harness = new OrgHarnessEnforcingChatClient(
-            flaky,
-            "ScannerAgent",
-            maxTurns: 2,
-            maxTotalTokens: 100_000,
-            onRateLimitRetry: (status, _, attempt) => retries.Add((status, attempt)),
-            maxRateLimitRetries: 3,
-            delayAsync: (_, _) => Task.CompletedTask);
-
-        var resp = await harness.GetResponseAsync([new ChatMessage(ChatRole.User, "scan")]);
-        Assert.Equal("recovered", resp.Text);
-        Assert.Equal(3, flaky.Attempts);
-        Assert.Equal(1, harness.TurnsUsed); // Retries must not consume additional turns!
-        Assert.Equal([(429, 1), (429, 2)], retries);
-    }
 }

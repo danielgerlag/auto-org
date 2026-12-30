@@ -15,14 +15,14 @@ DEFAULT_MAX_SKILL_LINES = 220
 
 
 def resolve_aorg_cmd(root: Path) -> list[str]:
-    for rel in (
-        "src/core/AutoOrg.Cli/bin/Debug/net10.0/aorg",
-        "src/core/AutoOrg.Cli/bin/Release/net10.0/aorg",
-    ):
-        candidate = root / rel
-        if candidate.exists():
-            return [str(candidate)]
-    return ["dotnet", "run", "--no-build", "--project", str(root / "src/core/AutoOrg.Cli"), "--"]
+    """The CLI built from this checkout. An `aorg` on PATH may be another version, so it is never used."""
+    builds = [
+        dll for configuration in ("Debug", "Release")
+        if (dll := root / f"src/core/AutoOrg.Cli/bin/{configuration}/net10.0/aorg.dll").exists()
+    ]
+    if not builds:
+        raise RuntimeError(f"No aorg CLI is built in {root}. Run: dotnet build src/core/AutoOrg.Cli")
+    return ["dotnet", str(max(builds, key=lambda dll: dll.stat().st_mtime))]
 
 
 def check_runtime_target_spec(root: Path) -> list[str]:

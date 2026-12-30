@@ -191,7 +191,7 @@ public sealed class GitHubCopilotChatDriver : IOrgModelDriver
     private static OpenAIClient CreateClient(GitHubCopilotSettings settings, HttpClient? httpClient)
     {
         ValidateSettings(settings);
-        var options = new OpenAIClientOptions { Endpoint = new Uri(settings.Endpoint) };
+        var options = new OpenAIClientOptions { Endpoint = new Uri(settings.Endpoint), RetryPolicy = new HostRetriedClientPolicy() };
         if (httpClient is not null)
             options.Transport = new HttpClientPipelineTransport(httpClient);
         options.AddPolicy(new CopilotHeadersPolicy(settings.IntegrationId), PipelinePosition.PerTry);

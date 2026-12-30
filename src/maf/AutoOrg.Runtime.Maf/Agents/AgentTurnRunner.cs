@@ -22,6 +22,7 @@ internal sealed class AgentTurnRunner(
     PromptBuilder prompts,
     BudgetGate budget,
     ReceiverWaitMeter waits,
+    TimeProvider time,
     OrgEventLog events)
 {
     private const int DefaultMaxTokens = 250_000;
@@ -52,98 +53,108 @@ internal sealed class AgentTurnRunner(
             throw new OrgSecurityViolationException(
                 $"OrgFabric Routing ACL Deny: Agent '{agent.Name}' does not accept message '{activation.MsgType}'.");
 
-        if (!budget.AuthorizeStepCap(corrId, agent)) return InboxOutcome.AgentCompleted;
-        await using var turnBudget = await budget.TryBeginAgentTurnAsync(corrId, agent, ct).ConfigureAwait(false);
-        if (turnBudget is null) return InboxOutcome.BudgetExceeded;
-
-        var turn = Prepare(activation, delivery, turnBudget);
         if (!string.IsNullOrEmpty(activation.EnvelopeId) && !_seenEnvelopes.TryAdd($"{agent.Name}\0{activation.EnvelopeId}"))
             OrgTelemetry.AgentReruns.Add(1,
                 new KeyValuePair<string, object?>("org.name", orgName),
                 new KeyValuePair<string, object?>("org.agent", agent.Name));
 
         // The span covers delivery of the emits too, so their spans nest under this turn.
-        using var activity = StartActivity(turn);
-        turn.Activity = activity;
-        events.EmitNodeStatus(corrId, agent.Name, "active", activation.ThreadKey is { } threadKey
-            ? $"Thinking ({turn.Tier.Deployment} · thread={threadKey})..."
-            : $"Thinking ({turn.Tier.Deployment})...");
-
+        using var activity = StartActivity(activation);
         var clock = Stopwatch.StartNew();
-        bool ran;
-        try { ran = await RunLockedAsync(turn, ingressWait, ct).ConfigureAwait(false); }
-        finally { await turnBudget.SettleReservationAsync(turn.InputTokens, turn.OutputTokens).ConfigureAwait(false); }
-        if (!ran) return InboxOutcome.DuplicateIgnored;
+        Turn? turn = null;
+        AgentTurnBudget? turnBudget = null;
+        var thread = await _threads.EnterAsync(activation, ingressWait, ct).ConfigureAwait(false);
+        try
+        {
+            // A replay comes first: it costs nothing, and must work even if the agent's budget is used up or its current
+            // tools and bindings no longer work.
+            var replay = await thread.FindReplayAsync(ct).ConfigureAwait(false);
+            if (replay is not null)
+            {
+                events.RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_DUPLICATE_IGNORED",
+                    $"env={activation.EnvelopeId} thread={activation.ThreadKey ?? "stateless"} replayed={replay.Count}");
+                foreach (var envelope in replay) delivery.Emit(envelope);
+            }
+            else
+            {
+                if (!budget.AuthorizeStepCap(corrId, agent)) return InboxOutcome.AgentCompleted;
+                turnBudget = await budget.TryBeginAgentTurnAsync(corrId, agent, ct).ConfigureAwait(false);
+                if (turnBudget is null) return InboxOutcome.BudgetExceeded;
+                turn = Prepare(activation, delivery, turnBudget, activity);
+                await RunLockedAsync(turn, thread, ct).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            await ReleaseQuietlyAsync(thread).ConfigureAwait(false);
+            if (turnBudget is not null)
+                await turnBudget.SettleReservationAsync(turn?.InputTokens ?? 0, turn?.OutputTokens ?? 0).ConfigureAwait(false);
+        }
         clock.Stop();
+        if (turn is not null) Settle(turn, clock.ElapsedMilliseconds);
 
+        await delivery.ReleaseTargetAndDeliverEmitsAsync(ct).ConfigureAwait(false);
+        return turn is null ? InboxOutcome.DuplicateIgnored : InboxOutcome.AgentCompleted;
+    }
+
+    /// <summary>Records a finished turn and escalates it if needed. Throws its failure when the caller can safely retry it.</summary>
+    private void Settle(Turn turn, long elapsedMs)
+    {
         turn.CapReason ??= turn.Use.CapReason;
-        turnBudget.Complete(turn.InputTokens, turn.OutputTokens, turn.Use.BudgetBreachRecorded);
-        RecordRun(turn, clock.ElapsedMilliseconds);
+        turn.Budget.Complete(turn.InputTokens, turn.OutputTokens, turn.Use.BudgetBreachRecorded);
+        RecordRun(turn, elapsedMs);
 
         // Transient throttling/availability errors inside a durable actor outbox with zero side effects must propagate
         // so the batch is retried or dead-lettered instead of acknowledged with the turn silently dropped.
-        if (turn.Error is { } error && delivery.RetriesFailedTurn && ModelErrors.IsTransient(error)
-            && !turn.Use.Emitted && turn.Use.Calls == 0)
+        if (turn.Error is { } error && turn.Delivery.RetriesFailedTurn && !turn.Use.Emitted && turn.ToolCalls == 0
+            && ModelFailure.Of(error).IsTransient)
             ExceptionDispatchInfo.Capture(error).Throw();
         EscalateIfUnfinished(turn);
-
-        bool markAfterDelivery = turn.Completed && delivery.HasHeldEmits;
-        await delivery.ReleaseTargetAndDeliverEmitsAsync(ct).ConfigureAwait(false);
-        if (markAfterDelivery) await _threads.MarkProcessedAsync(activation, ct).ConfigureAwait(false);
-        return InboxOutcome.AgentCompleted;
     }
 
-    private Turn Prepare(AgentActivation activation, IAgentTurnDelivery delivery, AgentTurnBudget turnBudget)
+    private Turn Prepare(AgentActivation activation, IAgentTurnDelivery delivery, AgentTurnBudget turnBudget, Activity? activity)
     {
         var agent = activation.Agent;
         if (!config.TryResolveModelTier(agent.ModelTier, out var tier))
             throw new InvalidOperationException($"Missing ModelTier binding for '{agent.ModelTier}'.");
-        var use = new AgentToolUse();
+        activity?.SetTag("org.model", tier.Deployment);
+        activity?.SetTag("org.provider", tier.Provider);
+        events.EmitNodeStatus(activation.CorrelationId, agent.Name, "active", activation.ThreadKey is { } threadKey
+            ? $"Thinking ({tier.Deployment} · thread={threadKey})..."
+            : $"Thinking ({tier.Deployment})...");
         return new Turn
         {
             Activation = activation,
             Delivery = delivery,
             Budget = turnBudget,
+            Activity = activity,
             Tier = tier,
-            Use = use,
+            Use = new AgentToolUse(),
             Compaction = config.ResolveCompaction(agent.Name),
             Driver = _externalAgents.ContainsKey(agent.Name) ? null : drivers.Find(ModelDriverSet.EffectiveProvider(tier.Provider)),
             UserPrompt = PromptBuilder.BuildUserPrompt(activation)
         };
     }
 
-    private Activity? StartActivity(Turn turn)
+    private Activity? StartActivity(AgentActivation activation)
     {
         var activity = OrgTelemetry.Source.StartActivity("org.agent");
         activity?.SetTag("org.name", orgName);
-        activity?.SetTag("org.law_sha256", turn.Activation.LawSha256);
-        activity?.SetTag("org.correlation_id", turn.Activation.CorrelationId);
-        activity?.SetTag("org.agent", turn.Agent.Name);
-        activity?.SetTag("org.model", turn.Tier.Deployment);
-        activity?.SetTag("org.provider", turn.Tier.Provider);
-        activity?.SetTag("org.msg_type", turn.Activation.MsgType);
+        activity?.SetTag("org.law_sha256", activation.LawSha256);
+        activity?.SetTag("org.correlation_id", activation.CorrelationId);
+        activity?.SetTag("org.agent", activation.Agent.Name);
+        activity?.SetTag("org.msg_type", activation.MsgType);
         return activity;
     }
 
-    /// <summary>Everything that happens under the turn's thread lock. Returns false when the envelope was already processed.</summary>
-    private async Task<bool> RunLockedAsync(Turn turn, IDisposable? ingressWait, CancellationToken ct)
+    /// <summary>Builds the turn's tools and model, runs it and saves it, all under its thread lock.</summary>
+    private async Task RunLockedAsync(Turn turn, AgentThread thread, CancellationToken ct)
     {
-        AgentThread? thread = null;
         IAsyncDisposable? workspaceLock = null;
         IDisposable? workspaceOwnership = null;
         SandboxClaim? activeSandbox = null;
         try
         {
-            thread = await _threads.EnterAsync(turn.Activation, ingressWait, ct).ConfigureAwait(false);
-
-            // Check for a duplicate before acquiring a sandbox or preparing a model.
-            if (await thread.LoadProcessedAsync(ct).ConfigureAwait(false))
-            {
-                events.RecordFlight(turn.CorrelationId, $"Agent:{turn.Agent.Name}", "AGENT_DUPLICATE_IGNORED",
-                    $"env={turn.Activation.EnvelopeId} thread={turn.Activation.ThreadKey ?? "stateless"}");
-                return false;
-            }
-
             // Not before the thread lock: an upgrade during that wait may have revoked memory this turn would read.
             turn.Tools = toolbox.Build(new AgentToolContext(turn.Activation, turn.Use, turn.Delivery));
             turn.Instructions = prompts.BuildInstructions(turn.Activation);
@@ -164,9 +175,10 @@ internal sealed class AgentTurnRunner(
             if (turn.Model is { } model)
             {
                 var session = await RunModelAsync(turn, model, thread, ct).ConfigureAwait(false);
-                if (turn.Completed) await SaveAsync(turn, model, session, thread, ct).ConfigureAwait(false);
+                // After a failure the conversation is dropped. Messages already emitted are kept, so a redelivery sends them
+                // instead of repeating the turn. Without any, the same message can be submitted again.
+                if (turn.Error is null || turn.Use.Emitted) await SaveAsync(turn, model, session, thread, ct).ConfigureAwait(false);
             }
-            return true;
         }
         finally
         {
@@ -179,7 +191,6 @@ internal sealed class AgentTurnRunner(
             {
                 try { await release().ConfigureAwait(false); } catch { }
             }
-            await ReleaseQuietlyAsync(thread).ConfigureAwait(false);
         }
     }
 
@@ -211,7 +222,7 @@ internal sealed class AgentTurnRunner(
     private void BindSandbox(Turn turn, ActiveCallerSandbox bound)
     {
         turn.Use.CallerSandbox = bound;
-        turn.Tools.AddRange(toolbox.BuildSandboxTools(turn.Activation, bound));
+        turn.Tools.AddRange(toolbox.BuildSandboxTools(turn.Activation, turn.Use, bound));
         turn.Instructions += PromptBuilder.SandboxInstructions(bound);
     }
 
@@ -257,20 +268,18 @@ internal sealed class AgentTurnRunner(
     private IChatClient WrapWithHarness(Turn turn, IChatClient client)
     {
         turn.Harness = new OrgHarnessEnforcingChatClient(
-            client,
+            WithRetry(turn, turn.Tier, client),
             turn.Agent.Name,
             turn.Agent.MaxTurns,
             turn.Agent.MaxTokens ?? DefaultMaxTokens,
-            turn.Budget.RecordIncrementalUsage,
-            onRateLimitRetry: (status, delay, attempt) =>
-                events.RecordFlight(turn.CorrelationId, turn.Principal, "MODEL_RATE_LIMIT_RETRY",
-                    $"HTTP {status} — retrying in {delay.TotalSeconds:F1}s (attempt {attempt}/3)"));
+            turn.Budget.RecordIncrementalUsage);
 
         var policy = turn.Compaction;
         if (policy is null || string.Equals(policy.Strategy, "none", StringComparison.OrdinalIgnoreCase))
             return turn.Harness;
         var summarizer = !string.IsNullOrWhiteSpace(policy.SummarizerTier) && config.TryResolveModelTier(policy.SummarizerTier, out var tier)
-            ? drivers.TryCreateChatClient(tier)
+            && drivers.TryCreateChatClient(tier) is { } summaries
+            ? WithRetry(turn, tier, summaries)
             : null;
         return new CompactingChatClient(
             turn.Harness,
@@ -281,15 +290,22 @@ internal sealed class AgentTurnRunner(
             detail => events.RecordFlight(turn.CorrelationId, $"Compactor:{turn.Agent.Name}", "THREAD_COMPACTED", detail));
     }
 
+    private RetryingChatClient WithRetry(Turn turn, ModelTierBinding tier, IChatClient client)
+    {
+        var policy = drivers.TryFind(ModelDriverSet.EffectiveProvider(tier.Provider))?.Retry ?? ModelRetryPolicy.Default;
+        return new RetryingChatClient(client, policy, time, (cause, delay, attempt) =>
+            events.RecordFlight(turn.CorrelationId, $"Agent:{turn.Agent.Name}({tier.Deployment})", "MODEL_RATE_LIMIT_RETRY",
+                $"{cause} — retrying in {delay.TotalSeconds:F1}s (attempt {attempt}/{policy.MaxRetries})"));
+    }
+
     /// <summary>Runs the model once and stores its usage, ceiling or failure in the turn. Returns the session to save, if any.</summary>
     private async Task<AgentSession?> RunModelAsync(Turn turn, AIAgent model, AgentThread thread, CancellationToken ct)
     {
-        JsonElement? saved = turn.Activation.ThreadKey is not null ? await thread.LoadSessionAsync(ct).ConfigureAwait(false) : null;
         AgentSession? session = null;
         try
         {
             if (turn.Activation.ThreadKey is { } threadKey)
-                (session, turn.ThreadNote) = await OpenSessionAsync(model, saved, threadKey, ct).ConfigureAwait(false);
+                (session, turn.ThreadNote) = await OpenSessionAsync(model, thread.Session, threadKey, ct).ConfigureAwait(false);
 
             var runCt = turn.Prepared?.RunToken ?? ct;
             var message = await prompts.BuildUserMessageAsync(turn.Activation, turn.UserPrompt, runCt).ConfigureAwait(false);
@@ -349,18 +365,17 @@ internal sealed class AgentTurnRunner(
             && string.Equals(sandboxes.Binding.WorkspaceArchive, "filestore", StringComparison.OrdinalIgnoreCase))
             await bound.Sandbox.SnapshotAsync(ct).ConfigureAwait(false);
 
-        // The session is saved under the original lock so concurrent turns on one conversation build on it in order.
-        // Only the processed marker waits for held emits to be delivered.
-        JsonElement? serialized = session is not null
+        // Saved before the emits are delivered, so whatever fails from here on, a redelivery only sends them again.
+        JsonElement? serialized = turn.Completed && session is not null
             ? await model.SerializeSessionAsync(session, cancellationToken: ct).ConfigureAwait(false)
             : null;
-        await thread.SaveAsync(serialized, markProcessed: !turn.Delivery.HasHeldEmits, ct).ConfigureAwait(false);
+        await thread.SaveAsync(serialized, turn.Use.Emits, ct).ConfigureAwait(false);
     }
 
     private void RecordRun(Turn turn, long elapsedMs)
     {
         var (corrId, agent, use) = (turn.CorrelationId, turn.Agent, turn.Use);
-        var error = turn.Error is not null ? ModelErrors.Summarize(turn.Error) : null;
+        var error = turn.Error is not null ? ModelFailure.Summarize(turn.Error) : null;
         events.EmitNodeStatus(corrId, agent.Name, use.Emitted && error is null ? "success" : "error",
             error is not null
                 ? $"MODEL ERROR: {error}"
@@ -368,11 +383,11 @@ internal sealed class AgentTurnRunner(
                     ? $"HARD CAP: {turn.CapReason}"
                     : $"{elapsedMs / 1000.0:F1}s · {turn.InputTokens + turn.OutputTokens:N0} tok");
         if (turn.Error is not null)
-            events.WriteError(ModelErrors.DescribeAgentFailure(agent.Name, turn.Tier.Deployment, corrId, turn.Activation.MsgType, turn.Error));
+            events.WriteError(ModelFailure.Describe(agent.Name, turn.Tier.Deployment, corrId, turn.Activation.MsgType, turn.Error));
 
         var suffix = error is not null ? $", error={error}" : turn.CapReason is not null ? $", cap={turn.CapReason}" : "";
         events.RecordFlight(corrId, turn.Principal, error is not null ? "AGENT_ERROR" : "AGENT_RUN",
-            $"on {turn.Activation.MsgType} [thread={turn.ThreadNote}, toolCalls={use.Calls}, emitted={use.Emitted}{suffix}]",
+            $"on {turn.Activation.MsgType} [thread={turn.ThreadNote}, toolCalls={turn.ToolCalls}, emitted={use.Emitted}{suffix}]",
             elapsedMs, turn.InputTokens, turn.OutputTokens,
             budget.ComputeModelCostUsd(agent.ModelTier, turn.InputTokens, turn.OutputTokens));
     }
@@ -401,6 +416,8 @@ internal sealed class AgentTurnRunner(
     /// <summary>One turn's inputs, and what running it produced.</summary>
     private sealed class Turn
     {
+        private int _builtInToolCalls;
+
         public required AgentActivation Activation { get; init; }
         public required IAgentTurnDelivery Delivery { get; init; }
         public required AgentTurnBudget Budget { get; init; }
@@ -413,12 +430,13 @@ internal sealed class AgentTurnRunner(
 
         public List<AITool> Tools { get; set; } = [];
         public string Instructions { get; set; } = "";
-        public Activity? Activity { get; set; }
+        public required Activity? Activity { get; init; }
         public PreparedModelAgent? Prepared { get; set; }
         public OrgHarnessEnforcingChatClient? Harness { get; set; }
         public AIAgent? Model { get; set; }
 
         public string ThreadNote { get; set; } = "fresh";
+        public int ToolCalls => Use.Calls + _builtInToolCalls;
         public int InputTokens { get; set; }
         public int OutputTokens { get; set; }
         public string? CapReason { get; set; }
@@ -437,10 +455,11 @@ internal sealed class AgentTurnRunner(
             Activity?.SetTag("error.type", ex.GetType().FullName ?? ex.GetType().Name);
         }
 
-        /// <summary>Takes usage from the driver's budget, or from the harness when the driver reports none.</summary>
+        /// <summary>Takes what the driver observed. When it reports no usage, the harness has it.</summary>
         public void ReadObservedUsage()
         {
             var seen = Prepared?.ReadBudget() ?? default;
+            _builtInToolCalls = seen.BuiltInToolCalls;
             InputTokens = (int)(seen.InputTokens > 0 ? seen.InputTokens : Harness?.InputTokens ?? 0);
             OutputTokens = (int)(seen.OutputTokens > 0 ? seen.OutputTokens : Harness?.OutputTokens ?? 0);
         }

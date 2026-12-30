@@ -48,13 +48,15 @@ public sealed class BedrockConverseException(
     bool contentFiltered,
     Exception? inner = null,
     int? statusCode = null,
-    bool? isTransient = null)
+    bool? isTransient = null,
+    TimeSpan? retryAfter = null)
     : Exception(message, inner), ITransientModelError
 {
     public string Code { get; } = code;
     public bool ContentFiltered { get; } = contentFiltered;
     public int? StatusCode { get; } = statusCode;
     public bool IsTransient { get; } = isTransient ?? (!contentFiltered && BedrockProviders.IsTransientError(code, statusCode));
+    public TimeSpan? RetryAfter { get; } = retryAfter;
     string ITransientModelError.ErrorCode => Code;
 }
 

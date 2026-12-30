@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,6 +9,7 @@ from check_spec_and_skill_drift import (
     check_libs,
     check_runtime_target_spec,
     check_skill_hygiene,
+    resolve_aorg_cmd,
     run_all_checks,
 )
 
@@ -83,6 +85,18 @@ class DriftCheckTests(unittest.TestCase):
             (root / "libs/broken/bindings.example.toml").write_text("[tools.Bad\n", encoding="utf-8")
             errors = check_libs(root, check_fmt=False)
             self.assertTrue(any("invalid TOML" in e for e in errors))
+
+    def test_cli_is_the_newest_build_of_this_checkout_or_an_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with self.assertRaisesRegex(RuntimeError, "dotnet build src/core/AutoOrg.Cli"):
+                resolve_aorg_cmd(root)
+            for age, configuration in enumerate(("Release", "Debug")):
+                dll = root / f"src/core/AutoOrg.Cli/bin/{configuration}/net10.0/aorg.dll"
+                dll.parent.mkdir(parents=True)
+                dll.touch()
+                os.utime(dll, (1000 - age, 1000 - age))
+            self.assertEqual("Release", Path(resolve_aorg_cmd(root)[1]).parts[-3])
 
 
 if __name__ == "__main__":
