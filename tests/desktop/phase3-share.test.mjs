@@ -1,5 +1,6 @@
 // Phase 3: several people on one server. What one of them does, or what goes wrong for one, leaves the others alone.
 import assert from 'node:assert/strict';
+import { expectNoReplayedDecision } from './safeguard-assertions.mjs';
 import { createServer } from 'node:http';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
 import { modelService } from './fakes.mjs';
@@ -54,9 +55,9 @@ describe('phase 3: shared', { skip }, () => {
     const asked = models.calls.length;
     await until('the work to go on', async () => models.calls.length > asked && JSON.stringify(await refunds('letters', 'R1')).includes('"written":true'), 90_000);
     await sleep(3000);
-    const waiting = (await as('ben', 'GET', '/v1/orgs/letters/role-tasks/pending')).json.pending.map(p => p.taskId);
-    assert.ok(waiting.every(id => id === decision), "a decision has one name on every replica");
-    assert.deepEqual((await as('ben', 'GET', '/owner/api/items')).json.tasks, [], "a decision has one name on every replica");
+    const waiting = await as('ben', 'GET', '/v1/orgs/letters/role-tasks/pending');
+    const items = await as('ben', 'GET', '/owner/api/items');
+    expectNoReplayedDecision(waiting, items, decision, "a decision has one name on every replica");
     await as('ben', 'POST', `/v1/orgs/letters/role-tasks/${decision}/respond`, { response: { approved: true } });
     await clients.ben.call('simulate_decision', { org_id: 'letters', response: { approved: true } }, { fails: null });
     assert.match(JSON.stringify(await refunds('letters', 'R1')), /"times":1\b/);

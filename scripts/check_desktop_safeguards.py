@@ -223,6 +223,17 @@ SAFEGUARDS = [
 # Use the safeguard name as an assertion message unless the case already names the invariant.
 ASSERTIONS = {"a repeated check has the same key": "listener replay must reuse the original inbox identities"}
 
+# These checks first rule out an operational failure, then call assert.fail
+# for the observed regression. An ordinary comparison with the same message
+# (e.g. child exit 1 vs 0) is insufficient evidence.
+EXPLICIT_FAILURES = {
+    "the environment is not readable", "organizations reach only the public internet",
+    "only listed bindings are allowed", "ids lead only into the caller's own part",
+    "an approval holds the connections on every replica", "a decision has one name on every replica",
+    "one offer arrives at a time", "a program whose app is gone ends", "a stream ends with its app",
+    "a stopped stream doesn't garble the others",
+}
+
 
 class Inconclusive(ValueError):
     """The process did not prove whether this mutation was detected."""
@@ -324,16 +335,13 @@ def detected(run: subprocess.CompletedProcess, identity: tuple, safeguard: str) 
     # Timeouts, hook failures and unrelated assertions within the right test are inconclusive.
     message = leaf.get("message", "")
     expected = ASSERTIONS.get(safeguard, safeguard)
-    # A matching message on a failed status or refusal-text assertion alone
-    # cannot establish that the operation succeeded. The draft tests use
-    # assert.fail only after recognizing the specific outcome of the mutation.
+    # A matching message alone cannot establish that the operation succeeded.
     if "status" in leaf and (type(leaf["status"]) is not int or not 100 <= leaf["status"] < 600):
         raise Inconclusive(f"invalid HTTP status in {safeguard}")
     if leaf.get("status", 0) >= 500:
         raise Inconclusive(f"unexpected HTTP {leaf['status']} in {safeguard}")
-    if safeguard in ("the environment is not readable", "organizations reach only the public internet",
-                     "only listed bindings are allowed") and leaf.get("operator") != "fail":
-        raise Inconclusive(f"unrecognized draft response for {safeguard}: {message}")
+    if safeguard in EXPLICIT_FAILURES and leaf.get("operator") != "fail":
+        raise Inconclusive(f"no explicit regression marker for {safeguard}: {message}")
     if (leaf.get("failure") != "testCodeFailure" or leaf.get("code") != "ERR_ASSERTION"
             or message.split("\n", 1)[0].split(": ", 1)[0] != expected):
         raise Inconclusive(f"unexpected failure: {leaf.get('failure')} {leaf.get('code')} {message}\n{leaf.get('stack')}")

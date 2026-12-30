@@ -24,7 +24,9 @@ class SafeguardTests(unittest.TestCase):
         self.entry.write_text(f"""
             import {{ test, describe, before }} from 'node:test';
             import assert from 'node:assert/strict';
-            import {{ expectDenial, expectDraftRefusal, expectProposal, expectOneApproval, expectEventError }}
+            import {{ spawn }} from 'node:child_process';
+            import {{ checkResponse, expectDenial, expectDraftRefusal, expectProposal, expectOneApproval, expectEventError,
+                      expectPendingWrite, expectNoReplayedDecision, expectOneOffer, expectStdioExit, expectIntactOutput }}
                 from '{(self.reporter.parent / "safeguard-assertions.mjs").as_uri()}';
             describe('outer', () => describe('inner', () => {{
               {body}
@@ -94,6 +96,81 @@ class SafeguardTests(unittest.TestCase):
         ]:
             with self.subTest(statement=statement):
                 self.assertTrue(classify(statement))
+
+    def classify(self, marker, statement):
+        body = f"test('P1-06 fixture', async t => {{ const tag = {marker!r}; {statement} }});"
+        return gate.detected(self.run_case(body), self.identity, marker)
+
+    def test_only_a_still_running_child_marks_a_shutdown_regression(self):
+        def shutdown(action, *, timeout=5000):
+            return f"""
+                const child = spawn(process.execPath, ['-e',
+                  "process.stdin.resume(); process.stdin.on('end', () => {{ {action} }});"]);
+                t.after(() => child.kill());
+                await expectStdioExit(child, {timeout}, tag);
+            """
+        for marker in ["a program whose app is gone ends", "a stream ends with its app"]:
+            with self.subTest(marker=marker):
+                self.assertFalse(self.classify(marker, shutdown("process.exit(0)")))
+                self.assertTrue(self.classify(marker, shutdown("setInterval(() => {}, 500)", timeout=200)))
+                for statement in [
+                    shutdown("process.exit(7)"), shutdown("process.kill(process.pid, 'SIGTERM')"),
+                    "assert.equal(1, 0, tag)", "assert.equal(null, 0, tag)",
+                ]:
+                    with self.subTest(statement=statement), self.assertRaises(gate.Inconclusive):
+                        self.classify(marker, statement)
+
+    def test_only_observed_corruption_marks_a_damaged_stream(self):
+        marker = "a stopped stream doesn't garble the others"
+        child = "const child = {pid: process.pid, killed: false, exitCode: null, signalCode: null};"
+        self.assertFalse(self.classify(marker, child + "expectIntactOutput({child, problems:[]}, [], tag)"))
+        self.assertTrue(self.classify(marker, child + "expectIntactOutput({child, problems:['partial']}, undefined, tag)"))
+        for statement in [
+            "expectIntactOutput({child, problems:[]}, undefined, tag)",
+            "child.exitCode = 1; expectIntactOutput({child, problems:['partial']}, undefined, tag)",
+            "child.signalCode = 'SIGTERM'; expectIntactOutput({child, problems:['partial']}, [], tag)",
+            "assert.deepEqual(['nothing came'], ['echo.Said'], tag)",
+        ]:
+            with self.subTest(statement=statement), self.assertRaises(gate.Inconclusive):
+                self.classify(marker, child + statement)
+
+    def test_hosted_failures_are_not_mutation_evidence(self):
+        identity = "ids lead only into the caller's own part"
+        lock = "an approval holds the connections on every replica"
+        replay = "a decision has one name on every replica"
+        offer = "one offer arrives at a time"
+        setup = """
+            const failed = {status:500,json:{error:'offline'}};
+            const tasks = {status:200,json:{pending:[{taskId:'old'}],tasks:[]}};
+            const won = {data:{phase:'offered',approvalUrl:'one'}};
+            const conflict = {isError:true,text:'A different organization was already sent under this transfer.'};
+        """
+        for marker, statement in [
+            (identity, "checkResponse(failed); assert.fail(tag)"),
+            (identity, "assert.equal('500 offline', '404 missing', tag)"),
+            (lock, "expectPendingWrite(failed, tag)"), (lock, "assert.equal(failed, undefined, tag)"),
+            (replay, "expectNoReplayedDecision(tasks, failed, 'old', tag)"),
+            (replay, "expectNoReplayedDecision(failed, tasks, 'old', tag)"),
+            (replay, "expectNoReplayedDecision(tasks, {status:200,json:{}}, 'old', tag)"),
+            (replay, "assert.deepEqual(failed.json.tasks, [], tag)"),
+            (offer, "expectOneOffer([won, {isError:true,text:'HTTP 500'}], [], tag)"),
+            (offer, "expectOneOffer([won, {data:{}}], [], tag)"),
+            (offer, "assert.deepEqual([0,1,1], [1,1,1], tag)"),
+        ]:
+            with self.subTest(statement=statement), self.assertRaises(gate.Inconclusive):
+                self.classify(marker, setup + statement)
+
+        for marker, control, mutation in [
+            (identity, "checkResponse({status:404})", "checkResponse({status:200}); assert.fail(tag)"),
+            (lock, "expectPendingWrite(undefined, tag)", "expectPendingWrite({status:200}, tag)"),
+            (replay, "expectNoReplayedDecision(tasks, tasks, 'old', tag)",
+             "expectNoReplayedDecision(tasks, tasks, 'other', tag)"),
+            (offer, "expectOneOffer([won, won, conflict], [{}], tag)",
+             "expectOneOffer([won, won, won], [{},{}], tag)"),
+        ]:
+            with self.subTest(marker=marker):
+                self.assertFalse(self.classify(marker, setup + control))
+                self.assertTrue(self.classify(marker, setup + mutation))
 
     def test_real_timeout_is_inconclusive_even_if_the_output_contains_the_case_id(self):
         run = self.run_case("test('P1-06 fixture', {timeout: 50}, async () => await new Promise(r => setTimeout(r, 500)));")

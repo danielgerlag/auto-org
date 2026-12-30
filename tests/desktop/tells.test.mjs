@@ -1,6 +1,6 @@
 // An AI app that supports MCP Events is told what an organization sends to the outside, while nobody is asking.
 import assert from 'node:assert/strict';
-import { expectEventError } from './safeguard-assertions.mjs';
+import { expectEventError, expectIntactOutput, expectRunning, expectStdioExit } from './safeguard-assertions.mjs';
 import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
@@ -159,6 +159,7 @@ describe('events out', () => {
     try {
       const before = beats();
       await sleep(7_500);
+      expectRunning(app.child);
       assert.ok(beats() - before >= 5, `a stream is never silent for longer than was promised: ${beats() - before} heartbeats in 7.5 seconds`);
     } finally { process.kill(processId, 'SIGCONT'); }
     await claim('a');
@@ -167,17 +168,16 @@ describe('events out', () => {
     await on.kill();
     await until('two tries', () => stream.of('error').length > 1, 40_000);
     const kinds = stream.notices.map(n => n.kind), from = kinds.indexOf('error');
+    expectRunning(app.child);
     assert.ok(kinds.slice(from, kinds.indexOf('error', from + 1)).filter(k => k === 'heartbeat').length >= 3, "a stream is never silent for longer than was promised: " + kinds.join(' '));
   });
 
   test('E3-16 an app that is gone without reading what was sent doesn’t keep the program alive', async () => {
-    const gone = new Promise(done => app.child.on('exit', done));
     await app.list();
     app.child.stdout.pause();
     for (let i = 0; i < 200; i++) app.ask('tools/list');
     await sleep(2_000);
-    app.child.stdin.end();
-    assert.equal(await Promise.race([gone, sleep(20_000).then(() => 'still running')]), 0, "a program whose app is gone ends");
+    await expectStdioExit(app.child, 20_000, "a program whose app is gone ends");
   });
 
   test('E3-06 what an earlier version stored still opens, and is not in the feed', async () => {
@@ -239,9 +239,7 @@ describe('events out', () => {
     assert.deepEqual(app.problems, []);
 
     // The app goes away with that still open.
-    const gone = new Promise(done => app.child.on('exit', done));
-    app.child.stdin.end();
-    assert.equal(await Promise.race([gone, sleep(10_000).then(() => 'still running')]), 0, "a stream ends with its app");
+    await expectStdioExit(app.child, 10_000, "a stream ends with its app");
   });
 
   test('E3-09 an organization on another computer can be the one that is told', async () => {
@@ -279,8 +277,9 @@ process.on('SIGTERM', () => child.kill());`);
     await sleep(500);
     const next = app.list();
     app.child.stdout.resume();
-    assert.deepEqual((await Promise.race([next, sleep(20_000).then(() => [{ name: 'nothing came' }])])).map(e => e.name), ['echo.Said'], "a stopped stream doesn't garble the others");
-    assert.deepEqual(app.problems, [], "a stopped stream doesn't garble the others");
+    const listed = await Promise.race([next, sleep(20_000)]);
+    expectIntactOutput(app, listed, "a stopped stream doesn't garble the others");
+    assert.deepEqual(listed.map(e => e.name), ['echo.Said']);
   });
 
   test('E3-13 an organization that can’t start doesn’t hide the others', async () => {

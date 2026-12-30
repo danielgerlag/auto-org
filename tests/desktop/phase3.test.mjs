@@ -1,6 +1,6 @@
 // Phase 3 acceptance: the same tools for several people, on a server with a public address.
 import assert from 'node:assert/strict';
-import { expectDenial, expectDraftRefusal, expectOneApproval } from './safeguard-assertions.mjs';
+import { checkResponse, expectDenial, expectDraftRefusal, expectOneApproval, expectPendingWrite } from './safeguard-assertions.mjs';
 import { generateKeyPairSync } from 'node:crypto';
 import http from 'node:http';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
@@ -97,7 +97,7 @@ describe('phase 3', { skip }, () => {
     const fake = { org: 'desk-9q4', task: scramble(real.task), receipt: scramble(real.receipt), proposal: scramble(real.proposal) };
     const plain = (text, ids) => Object.values(ids).reduce((t, id, i) => t.replaceAll(id, `<${i}>`), text).replace(/"at":"[^"]+"/g, '');
     const answer = async (ids, ask) => {
-      const reply = await ask(ids);
+      const reply = checkResponse(await ask(ids));
       const headers = [...reply.headers].filter(([name]) => !/^(date|x-trace|traceparent|content-length)/.test(name)).map(([n, v]) => `${n}: ${plain(v, ids)}`);
       return `${reply.status}\n${headers.join('\n')}\n\n${plain(reply.text, ids)}`;
     };
@@ -118,8 +118,8 @@ describe('phase 3', { skip }, () => {
         if (path.includes('{orgId}')) {
           // The id it has inside the server, against one of the same shape.
           const guess = { ...fake, org: `${'a'.repeat(20)}-desk-9q4` };
-          assert.equal(await answer(theirs, ask), await answer(guess, ask),
-            `ids lead only into the caller's own part: ${who} ${method} ${path} with the inside id`);
+          if (await answer(theirs, ask) !== await answer(guess, ask))
+            assert.fail(`ids lead only into the caller's own part: ${who} ${method} ${path} with the inside id`);
         }
         if (access.includes('session') && who === 'session' && path.includes('{orgId}') && !path.startsWith('/owner/tasks')) assert.match(mine, /^(404|422)/, `${method} ${path}`);
         if (access === 'refused' || who !== 'session') assert.match(mine, /^(401|403)/, `${who} ${method} ${path}`);
@@ -605,7 +605,7 @@ describe('phase 3', { skip }, () => {
       let answer;
       const change = ana.http('PUT', '/desktop/secrets/bank_key', { value: 'slipped-in-between' }).then(reply => answer = reply);
       await sleep(1500);
-      assert.equal(answer, undefined, "an approval holds the connections on every replica");
+      expectPendingWrite(answer, "an approval holds the connections on every replica");
       await slow.query('COMMIT');
       await change;
       assert.match(answer.json.error, /went live and uses this/);

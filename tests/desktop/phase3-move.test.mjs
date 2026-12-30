@@ -1,5 +1,6 @@
 // Phase 3: an organization moves from a computer to a hosted server. However often either side is stopped, it runs in one place.
 import assert from 'node:assert/strict';
+import { expectOneOffer } from './safeguard-assertions.mjs';
 import { gzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -309,10 +310,11 @@ describe('phase 3: moving', { skip }, () => {
     assert.match((await offer(ai, 100, { ...good, title: 'Another' })).text, /different organization/);
     // Sent several times at once, one arrives, and what waits for approval is that one.
     const many = await Promise.all(Array.from({ length: 8 }, (_, i) => offer(ai, 101, { ...good, title: `Copy ${i % 4}` }, { name: 'copies' })));
-    const [won, ...same] = many.filter(m => !m.isError), changes = (await ai.call('list_approvals')).data.changes.filter(c => /Copy/.test(c.title));
-    assert.deepEqual([same.length, new Set([won, ...same].map(m => m.data.approvalUrl)).size, changes.length], [1, 1, 1], "one offer arrives at a time: " + many.map(m => m.text).join('\n'));
+    const changes = (await ai.call('list_approvals')).data.changes.filter(c => /Copy/.test(c.title));
+    expectOneOffer(many, changes, "one offer arrives at a time");
     const [{ json }] = await db.query("SELECT json FROM autoorg_host_documents WHERE name = $1", [`parcels/${id(101)}`]);
-    assert.match(changes[0].title, new RegExp(`Take in ${JSON.parse(JSON.parse(json).json).title} from`), "one offer arrives at a time");
+    const title = JSON.parse(JSON.parse(json).json).title;
+    if (!changes[0].title.includes(`Take in ${title} from`)) assert.fail("one offer arrives at a time");
     // The release alone doesn't start it, nor does accepting without it. An AI app can't accept.
     assert.match((await ai.call('receive_org', { step: 'activate', transfer_id: id(100), release }, { fails: true })).text, /hasn't accepted/);
     assert.equal((await on.http('POST', `/desktop/moves/${id(100)}/accept`, {}, { cookie: await signIn(on, 'ana'), origin: on.origin })).status, 403);
