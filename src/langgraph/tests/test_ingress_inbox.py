@@ -10,12 +10,13 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from autoorg import AutoOrgLangGraphEngine
+from autoorg import AgentTurnResult, AutoOrgLangGraphEngine
 from autoorg_core.actor_store import SqliteActorStateStore
 from autoorg_core.inbox_stores import InMemoryInboxStore
 from autoorg_core.ingress import OrgHttpIngressServer, SignedRoleTaskVerifier
 from autoorg_core.ingress_inbox import IngressSubmission, InboxOutcome, InboxStatus
 from autoorg_core.kernel import OrgEnvelope
+from model_fakes import activation
 from test_actor_persistence import _make_minimal_bundle
 from test_persistence_delivery import _agent_bridge_bundle, _approval_bundle, _receiver_bundle, _seal
 
@@ -88,9 +89,9 @@ def test_handoff_for_agents_and_stateless_actors_waits_for_the_local_drain(tmp_p
 
     calls.clear()
     with AutoOrgLangGraphEngine(_agent_bridge_bundle(), _config(tmp_path), tools={"PayoutApi": lambda *a: calls.append(a)}) as agents:
-        agents.agent_runner = SimpleNamespace(run_agent=lambda corr, sender, agent, msg, payload, inbound_envelope_id=None, **_: ([{
-            "envelope_id": f"agt-{inbound_envelope_id}", "sender": agent["name"], "target": "Receiver",
-            "msg_type": "Paid", "payload": dict(payload)}], False))
+        agents.agent_runner = SimpleNamespace(run=lambda activation, **_: AgentTurnResult([{
+            "envelope_id": f"agt-{activation.envelope_id}", "sender": activation.agent_name, "target": "Receiver",
+            "msg_type": "Paid", "payload": dict(activation.payload)}]))
         env = OrgEnvelope("env-a1", "c-a", "Client", "Worker", "Paid", {"order_id": "A", "amount_usd": 1})
         handoff = agents.submit_external_with_handoff(env)
         assert (handoff.outcome, handoff.pending, len(calls)) == (InboxOutcome.AGENT_COMPLETED, [], 1)
@@ -182,11 +183,10 @@ def test_rendezvous_forwarded_inbox_root_completes_only_after_the_owners_cascade
 # ==================== HTTP contract ====================
 
 def test_agent_thread_keys_treat_zero_and_false_as_keys_like_the_lane():
-    from autoorg.agent_runner import LangGraphAgentRunner
-    agent = {"name": "Helper", "threadByField": "t"}
-    keys = [LangGraphAgentRunner._thread_key(None, agent, {"t": v}, "corr") for v in (0, False, 0.0, None, "", "  ", "x")]
+    bundle, agent = {"ir": {}}, {"name": "Helper", "threadByField": "t"}
+    keys = [activation(bundle, agent, {"t": v}).thread_key for v in (0, False, 0.0, None, "", "  ", "x")]
     assert keys == ["0", "False", "0.0", "corr", "corr", "corr", "x"]
-    assert LangGraphAgentRunner._thread_key(None, {"name": "Free"}, {"t": 1}, "corr") is None
+    assert activation(bundle, {"name": "Free"}, {"t": 1}).thread_key is None
 
 
 def _http(method, url, body=None, headers=None):

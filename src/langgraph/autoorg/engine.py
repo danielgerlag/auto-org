@@ -32,7 +32,7 @@ from autoorg_core.actor_store import (
     ActorStateStore, UnknownEmitTargetError, create_actor_state_store, materialize_batch,
 )
 from autoorg_core.bindings import load_bindings, validate_bindings_config, validate_tunables
-from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker, ToolBudgetExceededError, model_cost_usd
+from autoorg_core.budget import CorrelationBudgetTracker, ToolBudgetExceededError, model_cost_usd
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
 from autoorg_core.cluster import ForwardedToolBudgetExceededError
 from autoorg_core.file_store import FileStore, create_file_store
@@ -63,9 +63,16 @@ from autoorg_core.tool_drivers import build_declarative_tools
 from ._provider_utils import JudgeResult
 from .outbox_leases import OutboxDeliveryLeases, _Lease
 from .checkpointer import create_checkpointer
-from .agent_runner import LangGraphAgentRunner
+from .agents.activation import AgentActivation, AgentBinding
+from .agents.prompt_builder import PromptBuilder
+from .agents.tool import AgentToolContext, AgentToolUse
+from .agents.toolbox import AgentToolbox
+from .agents.turn_runner import AgentTurnRunner
+from .budget_gate import BudgetGate
+from .correlation_files import CorrelationFiles
 from .model_drivers import ModelDriver, ModelDrivers, RoutingJudgeDriver
 from .model_failures import record_error_escalation
+from .receiver_wait_meter import ReceiverWaitMeter
 
 
 _CORRELATION_METADATA_KEY = "autoorg_correlation_id"
@@ -225,11 +232,8 @@ class AutoOrgLangGraphEngine:
             self.shadow_runner = None
 
         self.kernel = PythonOrgStepKernel(bundle, self.tunable_overrides or None)
-        self.budgets = CorrelationBudgetTracker(
-            self.ir.get("budgetDecls") or [],
-            self.bindings,
-            ir_tools=self.ir.get("tools") or [],
-        )
+        self._agent_bindings = AgentBinding.bind_all(bundle, self.tunable_overrides)
+        self.budget_gate = BudgetGate(self.ir, self.bindings, self._record_flight, self._record_escalation)
         self.tools = build_declarative_tools(self.bindings, base_dir=base_dir)
         if tools:
             self.tools.update(tools)
@@ -243,8 +247,7 @@ class AutoOrgLangGraphEngine:
         self.actor_states: dict[str, dict[str, ActorInstanceState]] = {a["name"]: {} for a in self.ir["actors"]}
         self._draining_bundles: dict[str, tuple[dict[str, Any], PythonOrgStepKernel]] = {}
         self._upgrade_lock = threading.RLock()
-        self._delivery_waiters = 0
-        self._delivery_waiters_lock = threading.Lock()
+        self._receiver_waits = ReceiverWaitMeter(self.org_name)
         self._cached_outbox_stats: tuple[int, float] = (0, 0.0)
         self._outbox_stats_refreshed_at: float = 0.0
         self._outbox_stats_lock = threading.Lock()
@@ -283,11 +286,11 @@ class AutoOrgLangGraphEngine:
         self._handoffs_guard = threading.Lock()
         self._owner_cascade = threading.BoundedSemaphore(int((self.bindings.get("ingress") or {}).get("cascade_concurrency", 64)))
 
-        model_tiers = self.bindings.get("models", {}).get("tiers", {})
         decision_tiers = self.bindings.get("judges", {}).get("decision_tiers", {})
         self.judge_driver = RoutingJudgeDriver(decision_tiers, self.model_drivers)
         self.files: FileStore = file_store or create_file_store(self.bindings.get("files"), base_dir)
         self.file_scope: str = str(self.bundle.get("orgName") or self.ir.get("name") or "default")
+        self._correlation_files = CorrelationFiles(self.files, self.file_scope, require_known_files=pin_agent_correlation_keys)
 
         def _on_sandbox_audit(ev: Any) -> None:
             kind_map = {
@@ -328,25 +331,25 @@ class AutoOrgLangGraphEngine:
                 attach = getattr(_tool_fn, "attach_sandbox_manager", None)
                 if callable(attach):
                     attach(self.sandboxes, self.bindings)
-        self.agent_runner = LangGraphAgentRunner(
-            bundle=bundle,
-            drivers=self.model_drivers,
-            model_tiers=model_tiers,
-            memory=self.memory,
-            threads=self.threads,
-            tools_registry=self.tools,
-            tunable_overrides=self.tunable_overrides or None,
-            record_flight=self._record_flight,
-            skill_overrides=self.bindings.get("skills") or {},
-            base_dir=base_dir,
+        self._agent_toolbox = AgentToolbox(
+            self.tools, self.memory, self._correlation_files, self.budget_gate, self._record_flight,
+            pin_correlation_keys=pin_agent_correlation_keys,
+        )
+        self.agent_runner = AgentTurnRunner(
+            org_name=self.org_name,
             bindings=self.bindings,
-            custom_compactor=compactor,
-            budgets=self.budgets,
-            on_tool_budget_exceeded=self._report_tool_budget_exceeded,
-            pin_agent_correlation_keys=pin_agent_correlation_keys,
-            file_store=self.files,
-            file_scope=self.file_scope,
+            drivers=self.model_drivers,
+            thread_store=self.threads,
             sandboxes=self.sandboxes,
+            toolbox=self._agent_toolbox,
+            prompts=PromptBuilder(
+                self.memory, self._correlation_files, skill_bindings=self.bindings.get("skills"), base_dir=base_dir),
+            budget=self.budget_gate,
+            waits=self._receiver_waits,
+            telemetry=self.telemetry,
+            record_flight=self._record_flight,
+            record_escalation=self._record_escalation,
+            thread_compactor=compactor,
         )
 
         if checkpointer is not None:
@@ -525,16 +528,10 @@ class AutoOrgLangGraphEngine:
             self._verified_max_mailboxes = self._extract_verified_max_mailboxes(next_bundle)
             self.tunable_overrides = next_tunables
             self.kernel = next_kernel
-            self.budgets.update_rules(
-                (next_bundle.get("ir") or {}).get("budgetDecls"),
-                self.bindings,
-                ir_tools=(next_bundle.get("ir") or {}).get("tools"),
-            )
+            self.budget_gate.update_rules(self.ir)
             for a in self.ir["actors"]:
                 self.actor_states.setdefault(a["name"], {})
-            self.agent_runner.bundle = next_bundle
-            self.agent_runner.ir = next_bundle["ir"]
-            self.agent_runner.tunable_overrides = next_tunables or None
+            self._agent_bindings = AgentBinding.bind_all(next_bundle, next_tunables)
             self._outer_graph = self._build_outer_langgraph()
             self._record_flight(
                 "system",
@@ -566,14 +563,17 @@ class AutoOrgLangGraphEngine:
         self._leases.duration = value
 
     @property
-    def delivery_waiters(self) -> int:
-        with self._delivery_waiters_lock:
-            return self._delivery_waiters
+    def budgets(self) -> CorrelationBudgetTracker:
+        return self.budget_gate.tracker
 
-    def _inc_delivery_waiters(self, delta: int, target_kind: str) -> None:
-        with self._delivery_waiters_lock:
-            self._delivery_waiters = max(0, self._delivery_waiters + delta)
-        delivery_metrics().add_waiters(delta, self.org_name, target_kind)
+    @property
+    def delivery_waiters(self) -> int:
+        return self._receiver_waits.waiting
+
+    def get_agent_capability_tool_names(self, agent_name: str) -> list[str]:
+        """The tools an agent is offered, without the `sandbox_*` tools it gets once a turn binds its sandbox."""
+        activation = AgentActivation(self._agent_bindings[agent_name], "inspect", None, "inspect", "inspect", {})
+        return [tool.name for tool in self._agent_toolbox.build(AgentToolContext(activation, AgentToolUse()))]
 
     def _record_agent_envelope_seen(self, agent_name: str, envelope_id: str) -> bool:
         """Returns True if first time seen on this pod, False if rerun."""
@@ -802,22 +802,6 @@ class AutoOrgLangGraphEngine:
         finally:
             self._leases.release_acquisitions(held)
 
-    def _report_tool_budget_exceeded(self, exc: ToolBudgetExceededError) -> None:
-        snap = exc.snapshot
-        self._record_flight(snap.correlation_id, f"Budget:{snap.breached_budget_name}", "BUDGET_EXCEEDED", str(exc))
-        if snap.on_exceeded_action == "escalate" and snap.escalate_role:
-            self.escalations.append(f"{snap.escalate_role}:{snap.correlation_id}:BudgetExceeded")
-
-    def _invoke_budgeted_tool(self, name: str, op: str, ctx: dict[str, Any], args: dict[str, Any]) -> tuple[Any, float | None]:
-        """The tool's result and what this call cost, or None when it was free."""
-        tool = self.tools[name]
-        try:
-            with self.budgets.reserve_tool_call(ctx["correlation_id"], name, ctx["idempotency_key"]) as cost:
-                return tool(op, ctx, args), cost or None
-        except ToolBudgetExceededError as exc:
-            self._report_tool_budget_exceeded(exc)
-            raise
-
     @staticmethod
     def _belongs_to_batch(item: dict[str, Any], source: dict[str, Any]) -> bool:
         """Envelopes and transient approvals carry the durable batch that must replay them."""
@@ -892,7 +876,7 @@ class AutoOrgLangGraphEngine:
             return
         reason = record_error_escalation(self._record_flight, batch["correlation_id"], agent, exc)
         if reason:
-            self.escalations.append(f"{agent['escalatesToRole']}:{batch['correlation_id']}:{reason}")
+            self._record_escalation(f"{agent['escalatesToRole']}:{batch['correlation_id']}:{reason}")
 
     def _flush_batch(
         self,
@@ -949,7 +933,7 @@ class AutoOrgLangGraphEngine:
                             "caller_key": ekey if actor_decl.get("keyBy") else None,
                         }
                         args = coerce_tool_args(self.kernel.tools, ob["tool_name"], ob["op_name"], deepcopy(ob["args"]))
-                        res, cost = self._invoke_budgeted_tool(ob["tool_name"], ob["op_name"], ctx, args)
+                        res, cost = self.budget_gate.invoke_tool(self.tools[ob["tool_name"]], ob["tool_name"], ob["op_name"], ctx, args)
                         self._record_flight(corr_id, f"Tool:{ob['tool_name']}.{ob['op_name']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}",
                                             latency_ms=_elapsed_ms(eff_t0), cost_usd=cost)
                 elif ob["kind"] == "append_memory":
@@ -1001,7 +985,7 @@ class AutoOrgLangGraphEngine:
                         queue.insert(insert_at + len(emitted_items), {"__ack_batch": True, **source})
                     return
                 elif ob["kind"] == "escalate":
-                    self.escalations.append(f"{ob['role_name']}:{ekey}:{ob['reason']}")
+                    self._record_escalation(f"{ob['role_name']}:{ekey}:{ob['reason']}")
                     self._record_flight(corr_id, f"Escalate:{ob['role_name']}", "ESCALATED", ob["reason"])
                 elif ob["kind"] == "schedule_timer":
                     self._schedule_timer(target, ekey, key_field, corr_id, ob["timer_name"], ob["after_duration"], ob.get("every_duration"))
@@ -1253,15 +1237,8 @@ class AutoOrgLangGraphEngine:
             except Exception:
                 pass
 
-    def _register_envelope_files(self, corr_id: str, msg_type: str, payload: dict[str, Any]) -> None:
-        fn = getattr(self.agent_runner, "register_envelope_files", None)
-        if callable(fn):
-            fn(corr_id, msg_type, payload)
-
-    def _register_returned_files(self, corr_id: str, return_type: str, value: Any) -> None:
-        fn = getattr(self.agent_runner, "register_returned_files", None)
-        if callable(fn):
-            fn(corr_id, return_type, value)
+    def _record_escalation(self, escalation: str) -> None:
+        self.escalations.append(escalation)
 
     def _record_flight(
         self, corr_id: str, principal: str, kind: str, detail: str,
@@ -1482,47 +1459,36 @@ class AutoOrgLangGraphEngine:
                             continue
                         if not self._record_agent_envelope_seen(ag["name"], str(raw.get("envelope_id") or "")):
                             delivery_metrics().add_agent_rerun(self.org_name, ag["name"])
-                        thread_waiter = (self.agent_runner.enter_ingress_thread_wait(self.ingress_admission, ag, raw, corr_id)
-                                         if raw.get("__ingress_root") else None)
-                        coerced_agent_payload = coerce_payload(self.kernel.messages, raw["msg_type"], raw["payload"])
-                        self._register_envelope_files(corr_id, raw["msg_type"], coerced_agent_payload)
+                        ingress_wait = None
                         try:
-                            allowed, bsnap = self.budgets.try_authorize_step(corr_id)
-                            if not allowed:
-                                self._record_flight(corr_id, f"Budget:{bsnap.breached_budget_name}", "BUDGET_EXCEEDED", bsnap.breach_reason or "budget exceeded")
-                                if bsnap.on_exceeded_action == "escalate" and bsnap.escalate_role:
-                                    self.escalations.append(f"{bsnap.escalate_role}:{corr_id}:BudgetExceeded")
-                                if is_root:
-                                    hctx.report(InboxOutcome.BUDGET_EXCEEDED)
-                                continue
-                            with self.telemetry.start_span("org.agent", {
-                                "org.name": self.ir.get("name"),
-                                "org.law_sha256": self.bundle.get("lawSha256"),
-                                "org.correlation_id": corr_id,
-                                "org.agent": ag["name"],
-                                "org.msg_type": raw["msg_type"],
-                                "org.budget.usd": bsnap.total_usd,
-                                "org.budget.tokens": bsnap.total_tokens,
-                            }) as agent_span:
-                                emitted, escalation = self.agent_runner.run_agent(
-                                    corr_id, raw["sender"], ag, raw["msg_type"], coerced_agent_payload, inbound_envelope_id=raw["envelope_id"],
-                                    ingress_thread_waiter=thread_waiter,
-                                    on_waiter_delta=self._inc_delivery_waiters,
-                                    # A stateless hop has no durable record of its own progress, so it escalates like .NET.
-                                    retry_transient=is_internal_hop and not raw.get("__via_stateless"),
-                                    on_model_error=lambda exc: self.telemetry.record_error(agent_span, exc),
-                                )
+                            binding = self._agent_bindings[target]
+                            activation = AgentActivation(
+                                binding, corr_id, raw["envelope_id"], raw["sender"], raw["msg_type"],
+                                coerce_payload(binding.messages, raw["msg_type"], raw["payload"]),
+                            )
+                            if raw.get("__ingress_root"):
+                                # Shed a saturated conversation with `429` before any budget or model work.
+                                conversation_lock = self.agent_runner.find_conversation_lock(activation)
+                                if conversation_lock is not None:
+                                    ingress_wait = self.ingress_admission.enter_key_wait(*conversation_lock)
+                            self._correlation_files.register_envelope(corr_id, activation.msg_type, activation.payload, binding.messages)
+                            result = self.agent_runner.run(
+                                activation,
+                                # A stateless hop has no durable record of its own progress, so it escalates like .NET.
+                                retries_failed_turn=is_internal_hop and not raw.get("__via_stateless"),
+                                ingress_wait=ingress_wait,
+                            )
                         finally:
-                            if thread_waiter is not None:
-                                thread_waiter.release()
+                            if ingress_wait is not None:
+                                ingress_wait.release()
                             if agent_permit is not None:
                                 agent_permit.release()
-                        if escalation and not emitted:
-                            self.escalations.append(f"{ag['escalatesToRole']}:{corr_id}:{escalation}")
+                        if is_root and result.outcome == InboxOutcome.BUDGET_EXCEEDED:
+                            hctx.report(result.outcome)
                         agent_root_id = raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None)
                         agent_next_hop = int(raw.get("__hop_count", 0) or 0) + 1
                         allowed_emits: list[dict[str, Any]] = []
-                        for em in emitted:
+                        for em in result.emitted:
                             if self.internal_delivery.is_hop_limit_exceeded(agent_next_hop):
                                 self._record_flight(
                                     corr_id, f"Agent:{ag['name']}", "DELIVERY_MAX_HOPS_EXCEEDED",
@@ -1604,9 +1570,7 @@ class AutoOrgLangGraphEngine:
                             if is_stateless or locks_held:
                                 return
                             assert local_lock is not None
-                            wait_t0 = time.monotonic()
-                            self._inc_delivery_waiters(1, "actor")
-                            try:
+                            with self._receiver_waits.measure("actor"):
                                 if initial:
                                     local_permit = self.internal_delivery.acquire_key_lock(
                                         f"{target}:{ekey}", is_internal_hop, is_retry_hop
@@ -1621,9 +1585,6 @@ class AutoOrgLangGraphEngine:
                                     local_permit.release()
                                     local_permit = None
                                     raise
-                            finally:
-                                delivery_metrics().record_receiver_wait(time.monotonic() - wait_t0, self.org_name, "actor")
-                                self._inc_delivery_waiters(-1, "actor")
 
                         def _release_locks() -> None:
                             nonlocal local_permit, dist_lock_ctx, locks_held
@@ -1695,7 +1656,7 @@ class AutoOrgLangGraphEngine:
 
                                 # Payloads arrive from JSON (ingress, persisted batches, checkpoints); restore declared field types.
                                 coerced_payload = coerce_payload(active_kernel.messages, raw["msg_type"], raw["payload"])
-                                self._register_envelope_files(corr_id, raw["msg_type"], coerced_payload)
+                                self._correlation_files.register_envelope(corr_id, raw["msg_type"], coerced_payload, active_kernel.messages)
                                 env = OrgEnvelope(
                                     envelope_id=raw["envelope_id"],
                                     correlation_id=corr_id,
@@ -1731,7 +1692,7 @@ class AutoOrgLangGraphEngine:
                                             dec_tiers = (self.bindings.get("judges") or {}).get("decision_tiers") or {}
                                             j_tier = resolve_decision_tier(dec_tiers, jdecl["decisionTier"]) or {}
                                             j_usd = model_cost_usd(j_tier, judged.input_tokens, judged.output_tokens)
-                                            self.budgets.record_model_usage(
+                                            self.budget_gate.record_model_usage(
                                                 corr_id, jdecl["decisionTier"], judged.input_tokens, judged.output_tokens, explicit_usd=j_usd or 0.0,
                                             )
                                             self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", judged.summary,
@@ -1745,19 +1706,19 @@ class AutoOrgLangGraphEngine:
                                                 "idempotency_key": None,
                                                 "caller_key": ekey if active_actor.get("keyBy") else None,
                                             }
-                                            val, cost = self._invoke_budgeted_tool(eff["tool"], eff["op"], ctx, eff["args"])
+                                            val, cost = self.budget_gate.invoke_tool(self.tools[eff["tool"]], eff["tool"], eff["op"], ctx, eff["args"])
                                             tool_ms = _elapsed_ms(effect_t0)
                                             tdecl = active_kernel.tools.get(eff["tool"]) or {}
                                             op_decl = next((o for o in (tdecl.get("opDecls") or []) if o["name"] == eff["op"]), None)
                                             if op_decl is not None:
-                                                self._register_returned_files(corr_id, str(op_decl.get("returnType") or ""), val)
+                                                self._correlation_files.register_returned(corr_id, str(op_decl.get("returnType") or ""), val)
                                             self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}",
                                                                 latency_ms=tool_ms, cost_usd=cost)
                                         elif eff["kind"] == "extern":
                                             val = self.externs[eff["externName"]](eff["args"])
                                             extern_ms = _elapsed_ms(effect_t0)
                                             edecl = active_kernel.externs.get(eff["externName"]) or {}
-                                            self._register_returned_files(corr_id, str(edecl.get("returnType") or ""), val)
+                                            self._correlation_files.register_returned(corr_id, str(edecl.get("returnType") or ""), val)
                                             self._record_flight(corr_id, f"Extern:{eff['externName']}", "EXTERN_FN_CALL", f"=> {val}", latency_ms=extern_ms)
                                         else:
                                             raise ValueError(f"Unsupported pre-commit effect {eff}")

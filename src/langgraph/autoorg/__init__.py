@@ -67,7 +67,8 @@ from autoorg_core import (
 )
 from autoorg_core.z3_verifier import SmtCheckResult, verify_decision_table_z3
 from .engine import AutoOrgLangGraphEngine, RoleTaskNotFoundError
-from .agent_runner import LangGraphAgentRunner
+from .agents.activation import AgentActivation, AgentTurnResult
+from .agents.turn_runner import AgentTurnRunner
 from .model_drivers import (
     AgentHarness,
     AgentHarnessRequest,
@@ -106,9 +107,12 @@ from .vertex_drivers import (
 __all__ = [
     "ActorInstanceState",
     "ActorStateStore",
+    "AgentActivation",
     "AgentHarness",
     "AgentHarnessRequest",
     "AgentHarnessResult",
+    "AgentTurnResult",
+    "AgentTurnRunner",
     "RoleTaskNotFoundError",
     "AutoOrgLangGraphEngine",
     "AutoOrgVisualizerServer",
@@ -146,7 +150,6 @@ __all__ = [
     "JsonDirActorStateStore",
     "JsonDirThreadStore",
     "JsonFileKvMemoryBackend",
-    "LangGraphAgentRunner",
     "LearnLoopResult",
     "ModelDriver",
     "ModelDrivers",

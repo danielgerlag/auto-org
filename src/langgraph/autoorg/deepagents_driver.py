@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from autoorg_core.bindings import resolve_model_provider
+from .agents.tool_arguments import RECOVERABLE_TOOL_ERRORS
 from .model_drivers import LangChainBackend, ModelDrivers
 from .openai_driver import chat_content
 
@@ -407,8 +408,6 @@ def build_capability_jailed_deep_agent(
       - Uses an ephemeral in-memory `StateBackend` (zero host disk/shell access).
       - Hard-enforces `max_turns` and `max_tokens` inside `wrap_model_call`.
     """
-    from .agent_runner import _RECOVERABLE_TOOL_ERRORS
-
     (
         create_deep_agent,
         FilesystemPermission,
@@ -453,7 +452,7 @@ def build_capability_jailed_deep_agent(
                         from autoorg_core.compaction import truncate_tool_result
                         out = truncate_tool_result(out, max_chars)
                     return out
-                except _RECOVERABLE_TOOL_ERRORS as exc:
+                except RECOVERABLE_TOOL_ERRORS as exc:
                     # Same contract as the standard tool loop: the model sees the error and can retry.
                     if on_tool_error is not None:
                         on_tool_error(_name, exc)

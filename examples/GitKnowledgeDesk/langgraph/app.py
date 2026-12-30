@@ -29,7 +29,7 @@ def main() -> None:
         assert isinstance(mg, GitMemoryGraphBackend)
 
         print(f"Backend      : {mg.backend_description}")
-        print(f"Agent tools  : {', '.join(engine.agent_runner.get_shared_memory_tool_names('ResearcherAgent'))}")
+        print(f"Agent tools  : {', '.join(engine.get_agent_capability_tool_names('ResearcherAgent'))}")
 
         # 1. Sync accepted `main` from GitHub remote
         synced_commit = mg.sync_from_remote()
