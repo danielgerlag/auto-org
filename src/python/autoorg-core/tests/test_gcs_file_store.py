@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from autoorg_core.backends.gcs import GcsFileStore
+from autoorg_core.bindings import FileStoreBindingEntry
 from autoorg_core.file_store import FileStoreError, create_file_store
 
 
@@ -89,7 +90,7 @@ def test_gcs_file_store_round_trip_and_scope_isolation() -> None:
 
 def test_gcs_file_store_requires_bucket() -> None:
     with pytest.raises(ValueError, match="bucket"):
-        create_file_store({"backend": "gcs"})
+        create_file_store(FileStoreBindingEntry("gcs"))
 
 
 def test_gcs_file_store_aborts_oversized_download_when_metadata_underreports_size() -> None:

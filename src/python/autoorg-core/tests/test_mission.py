@@ -8,13 +8,14 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from autoorg_core.bindings import OrgBindingsConfig
 from autoorg_core import visualizer
 from autoorg_core.memory_backends import ScopedMemoryBroker
 
 
 @pytest.fixture
 def host():
-    engine = SimpleNamespace(bundle={"ir": {}}, bindings={}, on_signal=None)
+    engine = SimpleNamespace(bundle={"ir": {}}, bindings=OrgBindingsConfig(), on_signal=None)
     with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as server:
         yield server.base_url
 
@@ -40,7 +41,7 @@ def test_mission_discovery(host):
 
 
 def test_pending_approvals_match_bootstrap():
-    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings=OrgBindingsConfig(), on_signal=None, actor_states={}, flight_log=[])
     with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as server:
         def get(path):
             with urlopen(server.base_url + path, timeout=5) as response:
@@ -97,7 +98,7 @@ def test_bootstrap_dispatch_schema_tracks_external_routes_after_reload():
         ],
         "enums": [{"name": "Priority", "values": ["Low", "High"]}],
     }
-    engine = SimpleNamespace(bundle={"ir": ir}, ir=ir, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    engine = SimpleNamespace(bundle={"ir": ir}, ir=ir, bindings=OrgBindingsConfig(), on_signal=None, actor_states={}, flight_log=[])
     with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as server:
         def schema():
             with urlopen(server.base_url + "/api/bootstrap", timeout=5) as response:
@@ -131,7 +132,7 @@ def test_conditional_curation_rejects_index_drift():
     backend.propose("first", "author")
     backend.propose("second", "author")
     backend.propose("second", "other")
-    engine = SimpleNamespace(bundle=bundle, ir=ir, memory=memory, bindings={}, on_signal=None,
+    engine = SimpleNamespace(bundle=bundle, ir=ir, memory=memory, bindings=OrgBindingsConfig(), on_signal=None,
                              actor_states={}, flight_log=[])
     with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as server:
         def curate(**body):
@@ -164,7 +165,7 @@ def test_unsupported_backend_does_not_offer_conditional_curation():
     ir = {"memories": [{"name": "notes", "kind": "Kv", "classification": "Internal"}]}
     backend = SimpleNamespace(read_all=lambda: [], peek_staged=lambda: [("author", "note")])
     memory = SimpleNamespace(get_shared_backend=lambda name: backend)
-    engine = SimpleNamespace(bundle={"ir": ir}, ir=ir, memory=memory, bindings={}, on_signal=None,
+    engine = SimpleNamespace(bundle={"ir": ir}, ir=ir, memory=memory, bindings=OrgBindingsConfig(), on_signal=None,
                              actor_states={}, flight_log=[])
     with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as server:
         with urlopen(server.base_url + "/api/bootstrap", timeout=5) as response:
@@ -196,7 +197,7 @@ _WRITE_ROUTES = [("POST", "/api/role-tasks/mode"), ("POST", "/api/dispatch"), ("
 
 
 def test_anonymous_loopback_opt_in_allows_only_direct_same_origin_loopback():
-    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings=OrgBindingsConfig(), on_signal=None, actor_states={}, flight_log=[])
     with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True) as server:
         assert _status(server.base_url + "/mission/discovery") == 200
         assert _status(server.base_url + "/api/role-tasks/mode", "POST", b'{"interactive": true}') == 200
@@ -221,7 +222,7 @@ def test_anonymous_loopback_opt_in_allows_only_direct_same_origin_loopback():
 def test_stalled_body_times_out_before_authorization(monkeypatch):
     import socket
     monkeypatch.setattr(visualizer, "VIZ_BODY_READ_TIMEOUT_SEC", 0.5)
-    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings=OrgBindingsConfig(), on_signal=None, actor_states={}, flight_log=[])
     with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
         for method in ("DELETE", "POST"):
             with socket.create_connection(("127.0.0.1", server.port), timeout=5) as sock:
@@ -247,7 +248,7 @@ def test_stalled_body_times_out_before_authorization(monkeypatch):
 
 
 def test_missing_callbacks_deny_everything_by_default():
-    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings=OrgBindingsConfig(), on_signal=None, actor_states={}, flight_log=[])
     with visualizer.AutoOrgVisualizerServer(engine, port=0) as server:
         for route in _READ_ROUTES:
             assert _status(server.base_url + route) == 401, route
@@ -256,7 +257,7 @@ def test_missing_callbacks_deny_everything_by_default():
 
 
 def test_explicit_callbacks_override_loopback_default():
-    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings=OrgBindingsConfig(), on_signal=None, actor_states={}, flight_log=[])
     with visualizer.AutoOrgVisualizerServer(
         engine, port=0,
         authorize_read=lambda h: h.headers.get("X-Reader") == "yes",
@@ -300,7 +301,7 @@ def test_falsey_callable_callbacks_are_not_replaced_by_anonymous_access():
         def __call__(self, *args):
             return False
 
-    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings={}, on_signal=None, actor_states={}, flight_log=[])
+    engine = SimpleNamespace(bundle={"ir": {}}, ir={}, bindings=OrgBindingsConfig(), on_signal=None, actor_states={}, flight_log=[])
     with visualizer.AutoOrgVisualizerServer(engine, port=0, allow_anonymous_loopback=True,
                                             authorize_read=DenyAll(), authorize_write=DenyAll()) as server:
         assert _status(server.base_url + "/mission/discovery") == 401

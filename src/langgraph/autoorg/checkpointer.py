@@ -9,18 +9,15 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
+from autoorg_core.bindings import CheckpointerBindingEntry, resolve_path
 from langgraph.checkpoint.memory import MemorySaver
 
 
-def create_checkpointer(cfg: dict[str, Any] | None, base_dir: Path) -> tuple[Any, Callable[[], None]]:
-    if not cfg:
+def create_checkpointer(binding: CheckpointerBindingEntry, base_dir: Path) -> tuple[Any, Callable[[], None]]:
+    if binding.backend == "memory":
         return MemorySaver(), (lambda: None)
 
-    backend = str(cfg.get("backend", "memory")).strip().lower()
-    if backend in ("memory", "in_memory"):
-        return MemorySaver(), (lambda: None)
-
-    if backend == "sqlite":
+    if binding.backend == "sqlite":
         try:
             import sqlite3
             from langgraph.checkpoint.sqlite import SqliteSaver  # type: ignore[import-not-found]
@@ -28,8 +25,7 @@ def create_checkpointer(cfg: dict[str, Any] | None, base_dir: Path) -> tuple[Any
             raise ImportError(
                 "SQLite checkpointer requires the [sqlite] extra: pip install 'autoorg-langgraph[sqlite]'"
             ) from exc
-        rel = cfg.get("path", "data/checkpoints.db")
-        db_path = Path(rel) if Path(rel).is_absolute() else (base_dir / rel).resolve()
+        db_path = resolve_path(binding.path or "data/checkpoints.db", base_dir)
         db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(db_path), check_same_thread=False)
         try:
@@ -40,7 +36,7 @@ def create_checkpointer(cfg: dict[str, Any] | None, base_dir: Path) -> tuple[Any
             raise
         return saver, conn.close
 
-    if backend == "postgres":
+    if binding.backend == "postgres":
         try:
             import psycopg  # type: ignore[import-not-found]
             from langgraph.checkpoint.postgres import PostgresSaver  # type: ignore[import-not-found]
@@ -48,10 +44,9 @@ def create_checkpointer(cfg: dict[str, Any] | None, base_dir: Path) -> tuple[Any
             raise ImportError(
                 "Postgres checkpointer requires the [postgres] extra: pip install 'autoorg-langgraph[postgres]'"
             ) from exc
-        conn_str = cfg.get("connection_string")
-        if not conn_str:
+        if not binding.connection_string:
             raise ValueError("[checkpointer] backend='postgres' requires 'connection_string'")
-        conn = psycopg.connect(conn_str, autocommit=True, prepare_threshold=0)
+        conn = psycopg.connect(binding.connection_string, autocommit=True, prepare_threshold=0)
         try:
             saver = PostgresSaver(conn)
             saver.setup()
@@ -60,4 +55,4 @@ def create_checkpointer(cfg: dict[str, Any] | None, base_dir: Path) -> tuple[Any
             raise
         return saver, conn.close
 
-    raise ValueError(f"Unsupported [checkpointer] backend '{backend}'. Expected 'memory', 'sqlite', or 'postgres'.")
+    raise ValueError(f"Unsupported [checkpointer] backend '{binding.backend}'. Expected 'memory', 'sqlite', or 'postgres'.")

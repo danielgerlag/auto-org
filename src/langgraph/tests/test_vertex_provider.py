@@ -27,6 +27,8 @@ from autoorg.vertex_drivers import (
     validate_vertex_bindings,
 )
 from autoorg_core.bindings import OrgBindingsValidationError
+from autoorg_core.bindings import ModelTierEntry, OrgBindingsConfig, parse_bindings
+from model_fakes import judge_bindings
 
 _ENV = ("GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "VERTEX_ENDPOINT")
 
@@ -84,19 +86,19 @@ class _FakeGenAIClient:
 def test_settings_follow_toml_then_google_env(monkeypatch):
     for key in _ENV:
         monkeypatch.delenv(key, raising=False)
-    s = resolve_vertex_settings({})
+    s = resolve_vertex_settings(OrgBindingsConfig())
     assert s == VertexSettings(project="", location="global", endpoint=None)
     with pytest.raises(OrgBindingsValidationError, match="GOOGLE_CLOUD_PROJECT"):
         require_vertex_project(s)
 
     monkeypatch.setenv("GCLOUD_PROJECT", "from-gcloud")
-    assert resolve_vertex_settings({}).project == "from-gcloud"
+    assert resolve_vertex_settings(OrgBindingsConfig()).project == "from-gcloud"
     monkeypatch.setenv("GOOGLE_CLOUD_PROJECT", "from-google")
     monkeypatch.setenv("GOOGLE_CLOUD_LOCATION", "europe-west4")
-    s = resolve_vertex_settings({"vertex": {"project": "${GOOGLE_CLOUD_PROJECT}"}})
+    s = resolve_vertex_settings(parse_bindings({"vertex": {"project": "${GOOGLE_CLOUD_PROJECT}"}}))
     assert s.project == "from-google"
     assert s.location == "europe-west4"
-    s = resolve_vertex_settings({"vertex": {"project": "toml", "location": "us-east5", "endpoint": "https://psc.internal"}})
+    s = resolve_vertex_settings(parse_bindings({"vertex": {"project": "toml", "location": "us-east5", "endpoint": "https://psc.internal"}}))
     assert s == VertexSettings(project="toml", location="us-east5", endpoint="https://psc.internal")
 
 
@@ -106,23 +108,23 @@ def test_validation_rejects_unsupported_protocol_mode_and_missing_model():
         "models": {"tiers": {"writer": {"provider": "vertex", "deployment": "gemini-3.5-flash"}}},
         "judges": {"decision_tiers": {"risk": {"provider": "vertex", "deployment": "gemini-3.5-flash-lite"}}},
     }
-    validate_vertex_bindings(ok)
-    assert bindings_use_vertex(ok)
-    assert bindings_need_vertex_client(ok)
+    validate_vertex_bindings(parse_bindings(ok))
+    assert bindings_use_vertex(parse_bindings(ok))
+    assert bindings_need_vertex_client(parse_bindings(ok))
 
     with pytest.raises(OrgBindingsValidationError, match="generate_content"):
-        validate_vertex_bindings({"models": {"tiers": {"w": {"provider": "vertex", "deployment": "g", "protocol": "responses"}}}})
+        validate_vertex_bindings(parse_bindings({"models": {"tiers": {"w": {"provider": "vertex", "deployment": "g", "protocol": "responses"}}}}))
     with pytest.raises(OrgBindingsValidationError, match="constrained_token"):
-        validate_vertex_bindings({"judges": {"decision_tiers": {"r": {"provider": "vertex", "deployment": "g", "mode": "calibrated_logprobs"}}}})
+        validate_vertex_bindings(parse_bindings({"judges": {"decision_tiers": {"r": {"provider": "vertex", "deployment": "g", "mode": "calibrated_logprobs"}}}}))
     with pytest.raises(OrgBindingsValidationError, match="Vertex AI model id"):
-        validate_vertex_bindings({"models": {"tiers": {"w": {"provider": "vertex"}}}})
+        validate_vertex_bindings(parse_bindings({"models": {"tiers": {"w": {"provider": "vertex"}}}}))
     with pytest.raises(OrgBindingsValidationError, match="endpoint"):
-        validate_vertex_bindings({"vertex": {"endpoint": "not a url"}})
+        validate_vertex_bindings(parse_bindings({"vertex": {"endpoint": "not a url"}}))
 
     deep = {"models": {"tiers": {"w": {"provider": "deepagents", "backend_provider": "vertex", "deployment": "g"}}}}
-    assert bindings_use_vertex(deep)
-    assert not bindings_need_vertex_client(deep)
-    assert not bindings_use_vertex({"models": {"tiers": {"w": {"deployment": "gpt-5.4-mini"}}}})
+    assert bindings_use_vertex(parse_bindings(deep))
+    assert not bindings_need_vertex_client(parse_bindings(deep))
+    assert not bindings_use_vertex(parse_bindings({"models": {"tiers": {"w": {"deployment": "gpt-5.4-mini"}}}}))
 
 
 def test_translate_messages_carries_tool_calls_results_and_signatures():
@@ -249,7 +251,7 @@ _QUESTIONS = [
 
 def _judge(handler):
     fake = _FakeGenAIClient(handler)
-    driver = VertexJudgeDriver(VertexGenerateClient(fake), {"risk": {"provider": "vertex", "deployment": "gemini-3.5-flash-lite"}})
+    driver = VertexJudgeDriver(VertexGenerateClient(fake), judge_bindings({"risk": {"provider": "vertex", "deployment": "gemini-3.5-flash-lite"}}))
     return driver, fake
 
 
@@ -318,7 +320,7 @@ def _judging(name):
 @pytest.mark.parametrize("provider", [" Vertex ", "VERTEX", "\tvertex\n"])
 def test_routing_judge_matches_padded_provider_names(provider):
     tiers = {"risk": {"provider": provider, "deployment": "g"}}
-    router = RoutingJudgeDriver(tiers, ModelDrivers([_judging("vertex"), _judging("foundry")]))
+    router = RoutingJudgeDriver(judge_bindings(tiers), ModelDrivers([_judging("vertex"), _judging("foundry")]))
     assert router.evaluate({"name": "Screen", "decisionTier": "risk"}, ["x"])[1] == "vertex"
 
 
@@ -469,8 +471,8 @@ def test_deepagents_builds_vertex_chat_model():
     from autoorg.deepagents_driver import build_deepagents_model
 
     model = build_deepagents_model(
-        {"provider": "deepagents", "backend_provider": "vertex", "deployment": "gemini-3.5-flash"},
-        ModelDrivers([VertexModelDriver({"vertex": {"project": "acme-prod", "location": "global"}})]),
+        ModelTierEntry(provider="deepagents", backend_provider="vertex", deployment="gemini-3.5-flash"),
+        ModelDrivers([VertexModelDriver(parse_bindings({"vertex": {"project": "acme-prod", "location": "global"}}))]),
     )
     assert model.model == "gemini-3.5-flash" or model.model.endswith("/gemini-3.5-flash")
     assert model.project == "acme-prod"

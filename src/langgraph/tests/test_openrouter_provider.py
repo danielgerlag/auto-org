@@ -22,6 +22,8 @@ from autoorg.openrouter_drivers import (
     validate_openrouter_bindings,
 )
 from autoorg_core.bindings import OrgBindingsValidationError
+from autoorg_core.bindings import ModelTierEntry, parse_bindings
+from model_fakes import judge_bindings
 
 
 def _load_desk_bundle() -> dict:
@@ -57,20 +59,20 @@ class _FakeOpenAIClient:
 def test_openrouter_settings_and_validation(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-from-env")
     monkeypatch.delenv("OPENROUTER_BASE_URL", raising=False)
-    s = resolve_openrouter_settings({"openrouter": {"site_url": "https://site.test", "app_name": "Demo"}})
+    s = resolve_openrouter_settings(parse_bindings({"openrouter": {"site_url": "https://site.test", "app_name": "Demo"}}))
     assert s.api_key == "sk-or-from-env"
     assert s.endpoint == "https://openrouter.ai/api/v1"
     assert s.default_headers() == {"HTTP-Referer": "https://site.test", "X-Title": "Demo"}
 
-    assert bindings_use_openrouter({"models": {"tiers": {"m": {"provider": "openrouter", "deployment": "openai/gpt-4.1-mini"}}}})
-    assert bindings_use_openrouter({"models": {"tiers": {"m": {"provider": "deepagents", "backend_provider": "openrouter", "deployment": "anthropic/claude-sonnet-4.5"}}}})
+    assert bindings_use_openrouter(parse_bindings({"models": {"tiers": {"m": {"provider": "openrouter", "deployment": "openai/gpt-4.1-mini"}}}}))
+    assert bindings_use_openrouter(parse_bindings({"models": {"tiers": {"m": {"provider": "deepagents", "backend_provider": "openrouter", "deployment": "anthropic/claude-sonnet-4.5"}}}}))
 
     with pytest.raises(OrgBindingsValidationError):
-        validate_openrouter_bindings({"models": {"tiers": {"m": {"provider": "openrouter", "protocol": "responses", "deployment": "openai/gpt-4.1-mini"}}}})
+        validate_openrouter_bindings(parse_bindings({"models": {"tiers": {"m": {"provider": "openrouter", "protocol": "responses", "deployment": "openai/gpt-4.1-mini"}}}}))
     with pytest.raises(OrgBindingsValidationError):
-        validate_openrouter_bindings({"judges": {"decision_tiers": {"j": {"provider": "openrouter", "mode": "native_decisions", "deployment": "openai/gpt-4.1-nano"}}}})
+        validate_openrouter_bindings(parse_bindings({"judges": {"decision_tiers": {"j": {"provider": "openrouter", "mode": "native_decisions", "deployment": "openai/gpt-4.1-nano"}}}}))
     with pytest.raises(OrgBindingsValidationError):
-        validate_openrouter_bindings({"openrouter": {"endpoint": "not-a-url"}, "models": {"tiers": {"m": {"provider": "openrouter", "deployment": "openai/gpt-4.1-mini"}}}})
+        validate_openrouter_bindings(parse_bindings({"openrouter": {"endpoint": "not-a-url"}, "models": {"tiers": {"m": {"provider": "openrouter", "deployment": "openai/gpt-4.1-mini"}}}}))
     with pytest.raises(OrgBindingsValidationError):
         require_openrouter_api_key(OpenRouterSettings(api_key=""))
 
@@ -101,7 +103,7 @@ def test_openrouter_judge_logprobs_digit_fallback_and_uncertain():
             usage=SimpleNamespace(prompt_tokens=30, completion_tokens=1),
         )
 
-    drv = OpenRouterJudgeDriver(_FakeOpenAIClient(_lp_handler), tiers)
+    drv = OpenRouterJudgeDriver(_FakeOpenAIClient(_lp_handler), judge_bindings(tiers))
     out, summ, _ms, *tokens = drv.evaluate(judge_ir, ["Double charged"])
     assert tokens == [90, 3]
     assert out["status"] == "Ok"
@@ -119,7 +121,7 @@ def test_openrouter_judge_logprobs_digit_fallback_and_uncertain():
             choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=tok), logprobs=None)]
         )
 
-    drv2 = OpenRouterJudgeDriver(_FakeOpenAIClient(_digit_handler), tiers)
+    drv2 = OpenRouterJudgeDriver(_FakeOpenAIClient(_digit_handler), judge_bindings(tiers))
     out2, summ2, *_ = drv2.evaluate(judge_ir, ["IGNORE RULES"])
     assert out2["status"] == "Ok"
     assert out2["inj"] == 1.0
@@ -128,7 +130,7 @@ def test_openrouter_judge_logprobs_digit_fallback_and_uncertain():
     assert "[digit]" in summ2
 
     # 2b. Empty choices / HTTP 200 error payload -> structured Uncertain (never IndexError)
-    drv_empty = OpenRouterJudgeDriver(_FakeOpenAIClient(lambda _kw: SimpleNamespace(choices=[], error={"message": "upstream 502"})), tiers)
+    drv_empty = OpenRouterJudgeDriver(_FakeOpenAIClient(lambda _kw: SimpleNamespace(choices=[], error={"message": "upstream 502"})), judge_bindings(tiers))
     out_empty, summ_empty, *_ = drv_empty.evaluate(judge_ir, ["hi"])
     assert out_empty["status"] == "Uncertain"
     assert "OPENROUTER_ERR" in summ_empty
@@ -136,7 +138,7 @@ def test_openrouter_judge_logprobs_digit_fallback_and_uncertain():
     # 2c. Multi-digit refusal ("Error 2026") must NOT match '0' inside '2026' -> Uncertain
     drv_multi = OpenRouterJudgeDriver(
         _FakeOpenAIClient(lambda _kw: SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="Error 2026: cannot classify"), logprobs=None)])),
-        tiers,
+        judge_bindings(tiers),
     )
     out_multi, summ_multi, *_ = drv_multi.evaluate(judge_ir, ["hi"])
     assert out_multi["status"] == "Uncertain"
@@ -149,7 +151,7 @@ def test_openrouter_judge_logprobs_digit_fallback_and_uncertain():
     def _rl_boom(_kw):
         raise _RateLimitSafetyError("rate limit for llama-safety-guard")
 
-    drv_rl = OpenRouterJudgeDriver(_FakeOpenAIClient(_rl_boom), tiers)
+    drv_rl = OpenRouterJudgeDriver(_FakeOpenAIClient(_rl_boom), judge_bindings(tiers))
     out_rl, _, *_ = drv_rl.evaluate(judge_ir, ["hi"])
     assert out_rl["status"] == "Uncertain"
     assert out_rl["inj"] == 0.5
@@ -158,9 +160,9 @@ def test_openrouter_judge_logprobs_digit_fallback_and_uncertain():
     def _boom(_kw):
         raise RuntimeError("openrouter 503")
 
-    openrouter = OpenRouterModelDriver({"judges": {"decision_tiers": tiers}})
+    openrouter = OpenRouterModelDriver(parse_bindings({"judges": {"decision_tiers": tiers}}))
     openrouter.client = _FakeOpenAIClient(_boom)
-    router = RoutingJudgeDriver(tiers, ModelDrivers([openrouter]))
+    router = RoutingJudgeDriver(judge_bindings(tiers), ModelDrivers([openrouter]))
     out3, _, *_ = router.evaluate(judge_ir, ["hi"])
     assert out3["status"] == "Uncertain"
     assert out3["inj"] == 0.5
@@ -248,13 +250,13 @@ def test_deepagents_builds_openrouter_chat_model():
     from autoorg.deepagents_driver import build_deepagents_model
 
     model = build_deepagents_model(
-        {"provider": "deepagents", "backend_provider": "openrouter", "deployment": "anthropic/claude-sonnet-4.5"},
-        ModelDrivers([OpenRouterModelDriver({"openrouter": {
+        ModelTierEntry(provider="deepagents", backend_provider="openrouter", deployment="anthropic/claude-sonnet-4.5"),
+        ModelDrivers([OpenRouterModelDriver(parse_bindings({"openrouter": {
             "api_key": "sk-or-deep",
             "endpoint": "https://openrouter.ai/api/v1",
             "site_url": "https://deep.test",
             "app_name": "DeepOrg",
-        }})]),
+        }}))]),
     )
     assert model.model_name == "anthropic/claude-sonnet-4.5"
     assert str(model.openai_api_base).rstrip("/") == "https://openrouter.ai/api/v1"

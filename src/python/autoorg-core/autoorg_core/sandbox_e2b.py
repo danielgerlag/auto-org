@@ -12,6 +12,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from .bindings import SandboxBindingEntry, SandboxProfileEntry
 from .sandbox import (
     SandboxError,
     SandboxExecResult,
@@ -31,11 +32,11 @@ from .sandbox_base import (
     load_readonly_paths,
     provision_proxy_ca,
     revoke_quietly,
-    seed_entries,
     store_readonly_paths,
 )
 from .sandbox_cloud import _build_merged_remote_env
 from .sandbox_proxy import (
+    SandboxProxyOptions,
     compute_network_policy_hash,
     get_configured_cloud_firewall_hosts,
     resolve_proxy_ipv4_cidrs_for_hosts,
@@ -89,11 +90,11 @@ def _as_text(value: Any) -> str:
 
 
 def _network_policy(
-    profile_cfg: dict[str, Any],
-    cfg: dict[str, Any],
+    profile: SandboxProfileEntry,
+    options: SandboxProxyOptions,
     resolver: Callable[[str], list[str]] | None = None,
 ) -> dict[str, Any]:
-    egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+    egress = profile.egress
     if egress not in ("deny_all", "proxy_only", "allow_all"):
         raise SandboxError("PROVIDER_ERROR", f"Unsupported E2B egress policy '{egress}'.")
     network: dict[str, Any] = {
@@ -101,22 +102,11 @@ def _network_policy(
         "denyOut": ["0.0.0.0/0"] if egress != "allow_all" else [],
     }
     if egress == "proxy_only":
-        firewall_hosts = get_configured_cloud_firewall_hosts(cfg, profile_cfg)
+        firewall_hosts = get_configured_cloud_firewall_hosts(options, profile)
         if firewall_hosts:
             network["allowOut"] = resolve_proxy_ipv4_cidrs_for_hosts(firewall_hosts, "e2b", resolver=resolver)
         else:
-            allowed: list[str] = []
-            hosts = profile_cfg.get("allowed_hosts") or []
-            if not isinstance(hosts, list) or not all(isinstance(host, str) and host.strip() for host in hosts):
-                raise SandboxError("PROVIDER_ERROR", "E2B allowed_hosts must be an array of non-empty host strings.")
-            allowed.extend(host.strip() for host in hosts)
-            for credential in profile_cfg.get("credentials") or []:
-                if not isinstance(credential, dict):
-                    continue
-                credential_hosts = credential.get("hosts") or []
-                if not isinstance(credential_hosts, list) or not all(isinstance(host, str) and host.strip() for host in credential_hosts):
-                    raise SandboxError("PROVIDER_ERROR", "E2B credential hosts must be an array of non-empty host strings.")
-                allowed.extend(host.strip() for host in credential_hosts)
+            allowed = [*profile.allowed_hosts, *(host for rule in profile.credentials for host in rule.hosts)]
             network["allowOut"] = list(dict.fromkeys(allowed))
     return {
         "allow_internet_access": egress == "allow_all",
@@ -127,16 +117,12 @@ def _network_policy(
 class E2BSandboxProvider(SandboxProviderBase):
     backend_name = "e2b"
 
-    def __init__(self, sandboxes_cfg: dict[str, Any], *, http_open: Callable[..., Any] | None = None, **kwargs: Any) -> None:
-        super().__init__(sandboxes_cfg, **kwargs)
-        self._endpoint = str(
-            sandboxes_cfg.get("pool_management_endpoint")
-            or sandboxes_cfg.get("endpoint")
-            or sandboxes_cfg.get("api_url")
-            or os.environ.get("E2B_API_URL")
-            or "https://api.e2b.app"
-        ).strip().rstrip("/")
-        self._api_key = str(sandboxes_cfg.get("api_key") or os.environ.get("E2B_API_KEY") or "").strip()
+    def __init__(self, binding: SandboxBindingEntry, *, http_open: Callable[..., Any] | None = None, **kwargs: Any) -> None:
+        super().__init__(binding, **kwargs)
+        self._endpoint = (
+            self._options.text("api_url") or os.environ.get("E2B_API_URL", "").strip() or "https://api.e2b.app").rstrip("/")
+        self._api_key = self._options.text("api_key") or os.environ.get("E2B_API_KEY", "").strip()
+        self._timeout_seconds = self._options.integer("timeout_seconds", 300, minimum=1)
         if not self._api_key:
             raise SandboxError("PROVIDER_ERROR", "E2B sandbox backend requires api_key or E2B_API_KEY.")
         self._open = http_open or urlopen
@@ -219,12 +205,12 @@ class E2BSandboxProvider(SandboxProviderBase):
             raise SandboxError("PROVIDER_ERROR", f"E2B process signal {signal} failed (HTTP {exc.code}): {detail}") from exc
 
     def _acquire_under_gate(
-        self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]
+        self, agent_name: str, thread_key: str, profile_name: str, profile: SandboxProfileEntry
     ) -> tuple[Any, SandboxLeaseRef, bool, bool]:
-        network = _network_policy(profile_cfg, self._cfg, resolver=getattr(self, "_proxy_host_resolver", None))
+        network = _network_policy(profile, self._proxy, resolver=getattr(self, "_proxy_host_resolver", None))
         existing = self._lease_store.load(agent_name, thread_key)
-        profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
-        requested_egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+        profile_hash = compute_profile_hash(profile, self._base_dir)
+        requested_egress = profile.egress
         net_cfg = network.get("network") or {}
         network_policy_hash = (
             compute_network_policy_hash("e2b", requested_egress, list(net_cfg.get("allowOut") or []), list(net_cfg.get("denyOut") or []))
@@ -239,7 +225,7 @@ class E2BSandboxProvider(SandboxProviderBase):
             agent_name,
             thread_key,
             profile_name,
-            profile_cfg,
+            profile,
             network,
             profile_hash,
             network_policy_hash,
@@ -259,7 +245,7 @@ class E2BSandboxProvider(SandboxProviderBase):
     def _recover_stale_sandbox(
         self,
         sandbox: E2BSandbox,
-        profile_cfg: dict[str, Any],
+        profile: SandboxProfileEntry,
         failed_sandbox_id: str,
         expected_recovery_generation: int,
     ) -> None:
@@ -279,9 +265,9 @@ class E2BSandboxProvider(SandboxProviderBase):
                 self._deactivate(sandbox.agent_name, sandbox.thread_key, only=sandbox)
                 sandbox.revoke_hooks()
 
-                network = _network_policy(profile_cfg, self._cfg, resolver=getattr(self, "_proxy_host_resolver", None))
-                profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
-                requested_egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+                network = _network_policy(profile, self._proxy, resolver=getattr(self, "_proxy_host_resolver", None))
+                profile_hash = compute_profile_hash(profile, self._base_dir)
+                requested_egress = profile.egress
                 net_cfg = network.get("network") or {}
                 network_policy_hash = (
                     compute_network_policy_hash("e2b", requested_egress, list(net_cfg.get("allowOut") or []), list(net_cfg.get("denyOut") or []))
@@ -293,7 +279,7 @@ class E2BSandboxProvider(SandboxProviderBase):
                     sandbox.agent_name,
                     sandbox.thread_key,
                     sandbox.profile_name,
-                    profile_cfg,
+                    profile,
                     network,
                     profile_hash,
                     network_policy_hash,
@@ -319,7 +305,7 @@ class E2BSandboxProvider(SandboxProviderBase):
         agent_name: str,
         thread_key: str,
         profile_name: str,
-        profile_cfg: dict[str, Any],
+        profile: SandboxProfileEntry,
         network: dict[str, Any],
         profile_hash: str,
         network_policy_hash: str | None,
@@ -333,11 +319,11 @@ class E2BSandboxProvider(SandboxProviderBase):
             if created
             else existing.sandbox_id
         )
-        hooks = self._mint_hooks(profile_cfg, agent_name, thread_key)
+        hooks = self._mint_hooks(profile, agent_name, thread_key)
         remote_created_id: str | None = None
         gated_stale: E2BSandbox | None = None
         try:
-            merged_env = _build_merged_remote_env(profile_cfg, self._cfg, hooks, None)
+            merged_env = _build_merged_remote_env(profile, self._proxy, hooks, None)
             response: dict[str, Any] = {}
             if not created:
                 try:
@@ -362,22 +348,14 @@ class E2BSandboxProvider(SandboxProviderBase):
                     sandbox_id = compute_sandbox_id("e2b", agent_name, thread_key, self._org_scope)
 
             if created:
-                template_id = str(profile_cfg.get("image") or "").strip()
-                if not template_id:
+                if not profile.image:
                     raise SandboxError("PROVIDER_ERROR", "E2B sandbox profiles require image to specify the E2B template ID.")
-                raw_timeout = profile_cfg.get("timeout", self._cfg.get("timeout", 300))
-                try:
-                    timeout = int(raw_timeout)
-                except (TypeError, ValueError) as exc:
-                    raise SandboxError("PROVIDER_ERROR", "E2B sandbox timeout must be a positive number of seconds.") from exc
-                if timeout <= 0:
-                    raise SandboxError("PROVIDER_ERROR", "E2B sandbox timeout must be a positive number of seconds.")
                 response = self._api_request(
                     "POST",
                     "/v2/sandboxes",
                     {
-                        "templateID": template_id,
-                        "timeout": timeout,
+                        "templateID": profile.image,
+                        "timeout": self._timeout_seconds,
                         "envVars": merged_env,
                         **network,
                     },
@@ -404,7 +382,7 @@ class E2BSandboxProvider(SandboxProviderBase):
             lease = self._build_lease(
                 agent_name, thread_key, profile_name, profile_hash, sandbox_id, carried, self._count_migrations(carried), lease_meta
             )
-            sandbox = E2BSandbox(self, profile_cfg, readonly_set, lease, hooks, token)
+            sandbox = E2BSandbox(self, profile, readonly_set, lease, hooks, token)
 
             with sandbox._suppress_recovery():
                 try:
@@ -429,7 +407,7 @@ class E2BSandboxProvider(SandboxProviderBase):
                         agent_name,
                         thread_key,
                         profile_name,
-                        profile_cfg,
+                        profile,
                         network,
                         profile_hash,
                         network_policy_hash,
@@ -443,7 +421,7 @@ class E2BSandboxProvider(SandboxProviderBase):
                     lambda cmd, timeout: sandbox._exec_internal(cmd, timeout_sec=timeout, allow_recovery=False),
                 )
                 if created:
-                    apply_seed_files(sandbox, self._base_dir, self._file_store, seed_entries(profile_cfg), readonly_set)
+                    apply_seed_files(sandbox, self._base_dir, self._file_store, profile.seed_files, readonly_set)
                 store_readonly_paths(lease.metadata, readonly_set)
 
             self._lease_store.save(lease)
@@ -534,13 +512,13 @@ class E2BSandbox(ShellSandbox):
     def __init__(
         self,
         provider: E2BSandboxProvider,
-        profile_cfg: dict[str, Any],
+        profile: SandboxProfileEntry,
         readonly_set: set[str],
         lease: SandboxLeaseRef,
         hooks: SandboxRuntimeHooks | None,
         access_token: str,
     ) -> None:
-        super().__init__(provider, profile_cfg, readonly_set, lease, hooks)
+        super().__init__(provider, profile, readonly_set, lease, hooks)
         self._access_token = access_token
         self._suppress_recovery = RecoverySuppression()
         self._activity_lock = threading.Lock()
@@ -695,7 +673,7 @@ class E2BSandbox(ShellSandbox):
             exec_dir = captured_workdir
             if working_directory:
                 exec_dir = resolve_jailed_posix_path(captured_workdir, working_directory)[0]
-            env = _build_merged_remote_env(captured_profile, self._provider._cfg, captured_hooks, extra_env)
+            env = _build_merged_remote_env(captured_profile, self._provider._proxy, captured_hooks, extra_env)
             result = self._run_process(
                 "/bin/sh",
                 ["-c", command],

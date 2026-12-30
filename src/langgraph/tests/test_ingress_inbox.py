@@ -19,6 +19,7 @@ from autoorg_core.kernel import OrgEnvelope
 from model_fakes import activation
 from test_actor_persistence import _make_minimal_bundle
 from test_persistence_delivery import _agent_bridge_bundle, _approval_bundle, _receiver_bundle, _seal
+from autoorg_core.bindings import IngressBindingEntry
 
 
 def _config(tmp_path, text=""):
@@ -297,11 +298,11 @@ def test_http_receipt_authorization_and_admin_endpoints(tmp_path):
             assert _http("GET", srv.base_url + path, headers=admin)[0] == 404
 
 
-def test_http_inbox_bindings_keep_the_store_that_follows_actors(tmp_path):
+def test_an_http_inbox_binding_keeps_the_store_that_follows_actors(tmp_path):
     from autoorg_core.inbox_stores import JsonDirInboxStore
     actors = '[actors]\nbackend = "json_dir"\npath = "data/actors"\n'
     with AutoOrgLangGraphEngine(_make_minimal_bundle(), _config(tmp_path, actors), tools={"PayoutApi": lambda *a: "ok"}) as engine:
-        with OrgHttpIngressServer(engine, inbox_bindings={"inbox": "on", "max_lane_depth": 7}) as srv:
+        with OrgHttpIngressServer(engine, inbox_binding=IngressBindingEntry(inbox="on", max_lane_depth=7)) as srv:
             assert isinstance(srv.inbox.store, JsonDirInboxStore)
             assert srv.inbox.options.max_lane_depth == 7
 
@@ -426,7 +427,7 @@ def test_http_store_failure_answers_a_fixed_message_without_the_exception_text(t
             return super().read(pk, doc_id)
 
     with AutoOrgLangGraphEngine(_make_minimal_bundle(), _config(tmp_path), tools={"PayoutApi": lambda *a: "ok"}) as engine:
-        with OrgHttpIngressServer(engine, inbox_store=DocumentInboxStore(FailingDocs()), inbox_bindings={"inbox": "on"}) as srv:
+        with OrgHttpIngressServer(engine, inbox_store=DocumentInboxStore(FailingDocs()), inbox_binding=IngressBindingEntry(inbox="on")) as srv:
             status, headers, body = _http("POST", f"{srv.base_url}/ingress/OrderActor/PayOrder", {"order_id": "f", "amount_usd": 1})
             assert (status, body["code"], body["error"]) == (503, "inbox_unavailable", "The inbox store is unavailable.")
             assert "hunter2" not in json.dumps(body)

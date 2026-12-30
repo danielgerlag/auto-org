@@ -150,7 +150,7 @@ Judges run pre-commit, return typed structured verdicts (`noul`, `predicate`, `c
 
 ## 6. Declarative bindings (`bindings/aorg.<env>.toml`)
 
-Runtimes must expand `${ENV_VAR}` references in TOML string values and validate sections eagerly at startup:
+Runtimes must expand `${ENV_VAR}` references in TOML string values and validate sections eagerly at startup. In .NET (`OrgBindingsConfig`) and Python (`autoorg_core.bindings.OrgBindingsConfig`), the loader returns typed, read-only entries with the same defaults. An invalid value in Python fails at load with its section and key, for example `[tools.Payments].timeout_sec must be an integer >= 0 (got 'soon').`
 
 | Section | Required validation rules |
 | :--- | :--- |

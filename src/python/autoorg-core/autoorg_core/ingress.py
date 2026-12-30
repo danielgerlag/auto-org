@@ -22,6 +22,7 @@ from urllib.request import Request, urlopen
 import uuid
 
 from .actor_store import identity_digest
+from .bindings import IngressBindingEntry, OrgBindingsConfig
 from .budget import ToolBudgetExceededError
 from .cluster import ForwardedToolBudgetExceededError
 from .ingress_admission import IngressAdmissionController, IngressBackpressureError
@@ -616,7 +617,7 @@ class OrgHttpIngressServer:
       - `GET  /approvals/pending`
       - `POST /approvals/{correlation_id}/decide` (fails closed without `approval_verifier`, handles multi-stage interrupts)
 
-    The durable inbox is on by default (`[ingress] inbox = "auto"`; `inbox_bindings` overrides the engine's bindings):
+    The durable inbox is on by default (`[ingress] inbox = "auto"`; `inbox_binding` replaces the engine's `[ingress]`):
     submissions are admitted (`docs/server.md`, "Durable ingress inbox") and answered per `Prefer` / `mode` /
     `sync_wait_sec`: the terminal result, or `202` + `Location: /inbox/{receiptId}`. Receipts are read at
     `GET /inbox/{receiptId}`; `admin_token` (`Authorization: Bearer`) guards `GET /inbox`, `GET /inbox/stats`,
@@ -638,7 +639,7 @@ class OrgHttpIngressServer:
         card_format: str = "generic",
         ingress_max_skew_sec: int = 300,
         inbox_store: Any = None,
-        inbox_bindings: dict[str, Any] | None = None,
+        inbox_binding: IngressBindingEntry | None = None,
         admin_token: str | None = None,
         cluster_secret: str | None = None,
         pod_id: str | None = None,
@@ -660,7 +661,7 @@ class OrgHttpIngressServer:
         self._pending: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
         self._shared_inbox = False
-        self.inbox: IngressInbox | None = self._create_inbox(inbox_store, inbox_bindings)
+        self.inbox: IngressInbox | None = self._create_inbox(inbox_store, inbox_binding)
         self._remove_interrupt_handler = (self.inbox.add_interrupt_handler(self._register_interrupt_if_any)
                                           if self.inbox is not None else None)
         self._server = ThreadingHTTPServer((host, port), self._make_handler())
@@ -668,28 +669,26 @@ class OrgHttpIngressServer:
         self.base_url = f"http://{host}:{self.port}"
         self._thread: threading.Thread | None = None
 
-    def _create_inbox(self, store: Any, cfg: dict[str, Any] | None) -> IngressInbox | None:
-        """`inbox_bindings` replaces only the engine's `[ingress]` options: the store still follows its `[actors]`
+    def _create_inbox(self, store: Any, ingress: IngressBindingEntry | None) -> IngressInbox | None:
+        """`ingress` replaces only the engine's `[ingress]` options: the store still follows its `[actors]`
         unless `inbox_store` is given. An inbox following `[actors]` is shared with the other hosts on this engine."""
-        from .bindings import effective_ingress_inbox
-        bindings = getattr(self.engine, "bindings", None) or {}
-        if cfg is None:
-            cfg = bindings.get("ingress")
-        mode = effective_ingress_inbox(cfg)
+        bindings: OrgBindingsConfig = getattr(self.engine, "bindings", None) or OrgBindingsConfig()
+        ingress = ingress or bindings.ingress
+        mode = ingress.effective_inbox
         if mode not in ("on", "auto"):
             return None
         # This host runs no stale-batch reaper, so the inbox recovers the outbox itself.
         if store is not None:
-            return (self.engine.create_ingress_inbox(store, ingress=cfg, recover_outboxes=True)
-                    if hasattr(self.engine, "create_ingress_inbox") else IngressInbox(self.engine, store, cfg, recover_outboxes=True))
+            return (self.engine.create_ingress_inbox(store, ingress=ingress, recover_outboxes=True)
+                    if hasattr(self.engine, "create_ingress_inbox") else IngressInbox(self.engine, store, ingress, recover_outboxes=True))
         if not hasattr(self.engine, "create_ingress_inbox"):
             from .inbox_stores import InMemoryInboxStore
-            return IngressInbox(self.engine, InMemoryInboxStore(), cfg, owns_store=True, recover_outboxes=True)
+            return IngressInbox(self.engine, InMemoryInboxStore(), ingress, owns_store=True, recover_outboxes=True)
         from .inbox_stores import inbox_enabled_for
-        if not inbox_enabled_for(mode, bindings.get("actors")):
+        if not inbox_enabled_for(mode, bindings.actors):
             return None
         self._shared_inbox = True
-        return acquire_shared_inbox(self.engine, lambda: self.engine.create_ingress_inbox(ingress=cfg, recover_outboxes=True))
+        return acquire_shared_inbox(self.engine, lambda: self.engine.create_ingress_inbox(ingress=ingress, recover_outboxes=True))
 
     def start(self) -> None:
         if self.inbox is not None:

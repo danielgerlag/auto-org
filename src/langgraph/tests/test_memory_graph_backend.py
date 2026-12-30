@@ -174,7 +174,7 @@ node_kind = "claim"
     )
 
     cfg = load_bindings(bindings_path)
-    broker = ScopedMemoryBroker(bundle, cfg.get("memories"), base_dir=tmp_path)
+    broker = ScopedMemoryBroker(bundle, cfg.memories, base_dir=tmp_path)
     mg = broker.get_shared_backend("OrgKnowledge")
     assert isinstance(mg, GitMemoryGraphBackend)
     assert mg.read_all() == []
@@ -193,7 +193,7 @@ node_kind = "claim"
     broker.propose("AgentA", [{"groupName": "OpsReadPropose", "attenuatedPerms": None}], "OrgKnowledge", "Candidate fact 1")
     broker.propose("AgentA", [{"groupName": "OpsReadPropose", "attenuatedPerms": None}], "OrgKnowledge", "Candidate fact 2")
     assert not (store_dir / "staged.json").exists()
-    assert len(ScopedMemoryBroker(bundle, cfg.get("memories"), base_dir=tmp_path).peek_staged("OrgKnowledge")) == 2
+    assert len(ScopedMemoryBroker(bundle, cfg.memories, base_dir=tmp_path).peek_staged("OrgKnowledge")) == 2
 
     promoted = broker.curate_staged_at_index("OrgKnowledge", 0, promote=True)
     assert promoted == 1
@@ -314,7 +314,7 @@ org PyOptInGraphOrg version "1.0.0"
             eng.memory.link_graph_nodes("WriterAgent", [{"groupName": "WriterGrp", "attenuatedPerms": None}], "Knowledge", "a", "rel", "b")
 
     # 2. Partial traversal-only backend -> graph_neighbors_ only
-    register_memory_backend("test_py_traversal_only", lambda name, kind, cfg, root, ef: TraversalOnlyBackend(name, kind))
+    register_memory_backend("test_py_traversal_only", lambda name, kind, binding, root, embed: TraversalOnlyBackend(name, kind))
     b_partial = tmp_path / "partial.toml"
     b_partial.write_text('[models.tiers.fast]\ndeployment = "gpt-5.4-mini"\n[memories.Knowledge]\nbackend = "test_py_traversal_only"\n', encoding="utf-8")
     with AutoOrgLangGraphEngine(bundle, b_partial, proof_policy=ProofPolicy.DEV_BFS) as eng:

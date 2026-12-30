@@ -12,10 +12,15 @@ from autoorg.receiver_wait_meter import ReceiverWaitMeter
 from autoorg_core.file_store import InMemoryFileStore
 from autoorg_core.telemetry import OrgTelemetry
 from autoorg_core.thread_store import InMemoryThreadStore
+from autoorg_core.bindings import OrgBindingsConfig, parse_bindings
+
+
+def judge_bindings(decision_tiers) -> OrgBindingsConfig:
+    return parse_bindings({"judges": {"decision_tiers": decision_tiers}})
 
 
 def foundry_drivers(client) -> ModelDrivers:
-    driver = FoundryModelDriver({})
+    driver = FoundryModelDriver(OrgBindingsConfig())
     driver.client = driver.turn_client = client
     return ModelDrivers([driver])
 
@@ -26,7 +31,7 @@ class AgentTurns:
     def __init__(self, bundle, drivers, *, tiers=None, bindings=None, store=None, tools=None, compactor=None, pin=True,
                  sandboxes=None):
         self.bundle = bundle
-        self.bindings = {**(bindings or {}), "models": {"tiers": tiers or {"tier": {"deployment": "fake"}}}}
+        self.bindings = parse_bindings({**(bindings or {}), "models": {"tiers": tiers or {"tier": {"deployment": "fake"}}}})
         self.flights, self.escalations = [], []
         self.budget = BudgetGate(bundle["ir"], self.bindings, self._record_flight, self.escalations.append)
         memory = ScopedMemoryBroker(bundle)

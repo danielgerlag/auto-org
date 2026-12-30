@@ -7,6 +7,7 @@ from functools import partial
 import logging
 from typing import Any, TypedDict
 
+from autoorg_core.bindings import ModelTierEntry
 from langgraph.graph import END, START, StateGraph
 
 from ..model_drivers import ModelDriver, ModelTurnRequest
@@ -43,7 +44,7 @@ class ModelLoop:
     def __init__(
         self,
         activation: AgentActivation,
-        tier: dict[str, Any],
+        tier: ModelTierEntry,
         driver: ModelDriver,
         instructions: str,
         tools: list[AgentTool],
@@ -102,7 +103,7 @@ class ModelLoop:
             messages = self._compaction.compact(messages)
         turn_number = state["turns_used"] + 1
         instructions, schemas = self._steer(turn_number, used)
-        turn = self._models.call(self._driver, self._tier["deployment"], partial(self._driver.run_turn, ModelTurnRequest(
+        turn = self._models.call(self._driver, self._tier.deployment, partial(self._driver.run_turn, ModelTurnRequest(
             tier=self._tier,
             instructions=instructions,
             messages=messages,

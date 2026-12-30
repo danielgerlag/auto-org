@@ -7,7 +7,7 @@ Deterministic regression evaluation and reflective Pareto hill-climbing for `ski
 - `tasks/author_dev.jsonl`, `tasks/implement_dev.jsonl`: development split visible to the hill-climber.
 - `tasks/author_holdout.jsonl`, `tasks/implement_holdout.jsonl`: frozen regression gate, never shown to the optimizer.
 - `tasks/reference_solutions.json`: verified reference answers used by offline tests.
-- `grade.py`: deterministic grader calling `aorg contracts`, `aorg verify --fail-on-vacuity`, `aorg diff --impact`, `aorg mutate`, and `autoorg_core.bindings.validate_bindings_config`.
+- `grade.py`: deterministic grader calling `aorg contracts`, `aorg verify --fail-on-vacuity`, `aorg diff --impact`, `aorg mutate`, and `autoorg_core.bindings`.
 - `run_eval.py`: regression runner reporting `pass@1`, `pass@k`, `mean_score`, mutation kill rate, and skill size.
 - `hillclimb.py`: Pareto reflective optimizer (zero extra dependencies) plus optional `--optimizer gepa` backend, gated on Layer 1 drift checks, a hard line cap, and non-regression on the frozen holdout split.
 

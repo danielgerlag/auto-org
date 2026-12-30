@@ -18,6 +18,7 @@ from autoorg.github_copilot_drivers import (
 from autoorg_core.bindings import OrgBindingsValidationError
 from autoorg_core.thread_store import InMemoryThreadStore
 from model_fakes import AgentTurns
+from autoorg_core.bindings import ModelTierEntry, OrgBindingsConfig, parse_bindings
 
 
 def _client(monkeypatch, handler):
@@ -50,7 +51,7 @@ def _response(tool=False):
             "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}}
 
 
-def _runner(client, protocol="chat_completions", max_tokens=100, bindings=None):
+def _runner(client, protocol="chat_completions", max_tokens=100, bindings=None, tiers=None):
     agent = {"name": "Agent", "modelTier": "tier", "maxTurns": 3, "maxTokens": max_tokens,
              "directive": "test", "threadByField": "key", "emits": [],
              "tools": [{"toolName": "Probe"}], "escalatesToRole": "Reviewer"}
@@ -58,12 +59,12 @@ def _runner(client, protocol="chat_completions", max_tokens=100, bindings=None):
                      "tools": [{"name": "Probe", "opDecls": [{"name": "apply", "params": [], "returnType": "Str"}]}]}}
     tools = []
     store = InMemoryThreadStore()
-    copilot, foundry = GitHubCopilotModelDriver({}), FoundryModelDriver({})
+    copilot, foundry = GitHubCopilotModelDriver(OrgBindingsConfig()), FoundryModelDriver(OrgBindingsConfig())
     copilot.client = copilot.turn_client = client
     turns = AgentTurns(
         bundle, ModelDrivers([copilot, foundry]), store=store, bindings=bindings,
-        tiers={"tier": {"provider": " github_copilot ", "deployment": "test-model",
-                        "protocol": protocol, "reasoning_effort": "medium"}},
+        tiers=tiers or {"tier": {"provider": " github_copilot ", "deployment": "test-model",
+                                 "protocol": protocol, "reasoning_effort": "medium"}},
         tools={"Probe": lambda *args: tools.append(args) or "ok"},
     )
     return turns, agent, tools, turns.budget.tracker, store
@@ -146,10 +147,10 @@ def test_independent_copilot_summarizer_tier(monkeypatch, protocol):
     with _client(monkeypatch, handle) as client:
         bindings = {"threads": {"compaction": {"strategy": "summarize", "trigger_tokens": 1,
                                               "keep_last_turns": 1, "summarizer_tier": "summary"}}}
-        runner, agent, _, _, store = _runner(client, bindings=bindings)
-        tiers = runner.bindings["models"]["tiers"]
-        tiers["tier"]["provider"] = "foundry"
-        tiers["summary"] = {"provider": "github_copilot", "protocol": protocol, "deployment": "summary-model"}
+        runner, agent, _, _, store = _runner(client, bindings=bindings, tiers={
+            "tier": {"deployment": "test-model"},
+            "summary": {"provider": "github_copilot", "protocol": protocol, "deployment": "summary-model"},
+        })
         runner.runner._drivers["foundry"].turn_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(
             create=lambda **kw: SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="answer", tool_calls=[]))]))))
         store.save("Agent", "thread", [
@@ -165,22 +166,22 @@ def test_independent_copilot_summarizer_tier(monkeypatch, protocol):
 def test_settings_validation_and_harness_separation(monkeypatch):
     monkeypatch.setenv("GITHUB_COPILOT_TOKEN", "test-token")
     b = {"models": {"tiers": {"t": {"provider": "deepagents", "backend_provider": "github_copilot", "deployment": "model"}}}}
-    assert validate_github_copilot_bindings(b)
+    assert validate_github_copilot_bindings(parse_bindings(b))
     b["models"]["tiers"]["t"]["allow_builtin_tools"] = []
-    assert validate_github_copilot_bindings(b)
-    assert resolve_github_copilot_settings(b).api_key == "test-token"
-    assert not validate_github_copilot_bindings({"models": {"tiers": {"t": {"provider": "copilot_sdk"}}}})
+    assert validate_github_copilot_bindings(parse_bindings(b))
+    assert resolve_github_copilot_settings(parse_bindings(b)).api_key == "test-token"
+    assert not validate_github_copilot_bindings(parse_bindings({"models": {"tiers": {"t": {"provider": "copilot_sdk"}}}}))
     for update in ({"protocol": "converse"}, {"deployment": ""}, {"allow_builtin_tools": []}, {"system_message_mode": "replace"}):
         invalid = {"models": {"tiers": {"t": {"provider": "github_copilot", "deployment": "model", **update}}}}
         with pytest.raises(OrgBindingsValidationError):
-            validate_github_copilot_bindings(invalid)
+            validate_github_copilot_bindings(parse_bindings(invalid))
     with pytest.raises(OrgBindingsValidationError, match="decision tier"):
-        validate_github_copilot_bindings({"judges": {"decision_tiers": {"t": {"provider": "github_copilot"}}}})
+        validate_github_copilot_bindings(parse_bindings({"judges": {"decision_tiers": {"t": {"provider": "github_copilot"}}}}))
     with pytest.raises(OrgBindingsValidationError, match="endpoint"):
-        validate_github_copilot_bindings({**b, "github_copilot": {"endpoint": "not-a-url"}})
+        validate_github_copilot_bindings(parse_bindings({**b, "github_copilot": {"endpoint": "not-a-url"}}))
     monkeypatch.delenv("GITHUB_COPILOT_TOKEN")
     with pytest.raises(OrgBindingsValidationError, match="bearer token"):
-        validate_github_copilot_bindings({**b, "github_copilot": {"api_key": "${MISSING}"}})
+        validate_github_copilot_bindings(parse_bindings({**b, "github_copilot": {"api_key": "${MISSING}"}}))
 
 
 @pytest.mark.parametrize("protocol", ["chat_completions", "responses"])
@@ -197,8 +198,8 @@ def test_deepagents_uses_model_client_not_copilot_harness(monkeypatch, protocol)
     transport = httpx.Client(transport=httpx.MockTransport(handle))
     monkeypatch.setattr("langchain_openai.ChatOpenAI", lambda **kw: ChatOpenAI(**kw, http_client=transport, max_retries=0))
     model = build_deepagents_model(
-        {"provider": "deepagents", "backend_provider": "github_copilot", "deployment": "test-model", "protocol": protocol},
-        ModelDrivers([GitHubCopilotModelDriver({"github_copilot": {"api_key": "test-token"}})]),
+        ModelTierEntry(provider="deepagents", backend_provider="github_copilot", deployment="test-model", protocol=protocol),
+        ModelDrivers([GitHubCopilotModelDriver(parse_bindings({"github_copilot": {"api_key": "test-token"}}))]),
     )
     with transport:
         reply = model.bind_tools([{"name": "Probe_apply", "description": "test",

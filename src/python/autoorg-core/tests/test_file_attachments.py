@@ -10,7 +10,7 @@ import uuid
 
 import pytest
 
-from autoorg_core.bindings import OrgBindingsValidationError, validate_bindings_config
+from autoorg_core.bindings import FileStoreBindingEntry, IngressBindingEntry, OrgBindingsValidationError, parse_bindings
 from autoorg_core.file_store import (
     FileStoreError,
     InMemoryFileStore,
@@ -63,7 +63,7 @@ def test_org_file_and_value_types_validation():
 
 
 def test_bindings_files_section_validation():
-    validate_bindings_config({
+    parse_bindings({
         "files": {
             "backend": "local",
             "path": "./files",
@@ -74,9 +74,9 @@ def test_bindings_files_section_validation():
         }
     })
     with pytest.raises(OrgBindingsValidationError):
-        validate_bindings_config({"files": {"max_bytes": 0}})
+        parse_bindings({"files": {"max_bytes": 0}})
     with pytest.raises(OrgBindingsValidationError):
-        validate_bindings_config({"files": {"allowed_media_types": [""]}})
+        parse_bindings({"files": {"allowed_media_types": [""]}})
 
 
 def test_file_stores_in_memory_and_local(tmp_path: Path):
@@ -137,9 +137,9 @@ class _MiniEngine:
 
 
 def test_python_http_ingress_files_and_multipart(tmp_path: Path):
-    store = create_file_store({"backend": "local", "path": str(tmp_path / "f"), "max_bytes": 4096})
+    store = create_file_store(FileStoreBindingEntry("local", str(tmp_path / "f"), max_bytes=4096))
     eng = _MiniEngine(store)
-    srv = OrgHttpIngressServer(eng, host="127.0.0.1", port=0, inbox_bindings={"inbox": "off"})
+    srv = OrgHttpIngressServer(eng, host="127.0.0.1", port=0, inbox_binding=IngressBindingEntry(inbox="off"))
     srv.start()
     try:
         base = f"http://127.0.0.1:{srv.port}"

@@ -41,19 +41,7 @@ def usage_split(response: Any) -> tuple[int, int]:
     return inp, out
 
 
-def clean_setting(value: Any) -> str:
-    text = str(value or "").strip()
-    if not text or "${" in text:
-        return ""
-    return text
-
-
-def provider_name(tier: dict[str, Any]) -> str:
-    """The driver that serves a model or decision tier. An omitted `provider` is Foundry."""
-    return str(tier.get("provider") or "").strip().lower() or "foundry"
-
-
-def tier_maps(bindings: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-    tiers = (bindings.get("models") or {}).get("tiers") or {}
-    judges = (bindings.get("judges") or {}).get("decision_tiers") or {}
-    return (tiers if isinstance(tiers, dict) else {}), (judges if isinstance(judges, dict) else {})
+def clean_setting(value: str | None) -> str:
+    """An environment variable's value, or an empty string when it is blank or an unfilled `${NAME}`."""
+    text = (value or "").strip()
+    return "" if "${" in text else text

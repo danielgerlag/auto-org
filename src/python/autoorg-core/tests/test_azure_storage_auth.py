@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from autoorg_core.bindings import ActorStoreBindingEntry, MemoryBindingEntry, SectionReader, ThreadStoreBindingEntry
 from autoorg_core.backends import (
     resolve_actor_store,
     resolve_inbox_store,
@@ -18,6 +19,7 @@ from autoorg_core.backends import (
 from autoorg_core.backends.azure_storage import (
     create_blob_service_client,
     create_table_service_client,
+    AzureStorageOptions,
     resolve_azure_blob_endpoint,
     resolve_azure_table_endpoint,
 )
@@ -123,47 +125,31 @@ def _install_fake_azure(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Any]]
 
 
 def test_endpoint_resolution_precedence_and_derivation() -> None:
-    assert (
-        resolve_azure_table_endpoint(
-            {
-                "table_endpoint": "https://specific.table.core.windows.net",
-                "account_url": "https://generic.table.core.windows.net",
-                "account_name": "myacct",
-            }
-        )
-        == "https://specific.table.core.windows.net"
-    )
-    assert (
-        resolve_azure_table_endpoint(
-            {"account_url": "https://generic.table.core.windows.net", "account_name": "myacct"}
-        )
-        == "https://generic.table.core.windows.net"
-    )
-    assert (
-        resolve_azure_table_endpoint({"account_name": "  MyStorageAcct01 "})
-        == "https://mystorageacct01.table.core.windows.net"
-    )
-    assert (
-        resolve_azure_blob_endpoint({"account_name": "mystorageacct02"})
-        == "https://mystorageacct02.blob.core.windows.net"
-    )
+    specific, generic = "https://specific.table.core.windows.net", "https://generic.table.core.windows.net"
+    assert resolve_azure_table_endpoint(
+        AzureStorageOptions(table_endpoint=specific, account_url=generic, account_name="myacct")) == specific
+    assert resolve_azure_table_endpoint(AzureStorageOptions(account_url=generic, account_name="myacct")) == generic
+    assert (resolve_azure_table_endpoint(AzureStorageOptions(account_name="  MyStorageAcct01 "))
+            == "https://mystorageacct01.table.core.windows.net")
+    assert (resolve_azure_blob_endpoint(AzureStorageOptions(account_name="mystorageacct02"))
+            == "https://mystorageacct02.blob.core.windows.net")
 
 
 @pytest.mark.parametrize(
-    "cfg",
+    "options",
     [
-        {},
-        {"table_endpoint": "not-a-uri"},
-        {"table_endpoint": "ftp://example.com"},
-        {"account_url": "/relative/path"},
-        {"account_name": "ab"},
-        {"account_name": "bad-name"},
-        {"account_name": "evil.com#"},
+        AzureStorageOptions(),
+        AzureStorageOptions(table_endpoint="not-a-uri"),
+        AzureStorageOptions(table_endpoint="ftp://example.com"),
+        AzureStorageOptions(account_url="/relative/path"),
+        AzureStorageOptions(account_name="ab"),
+        AzureStorageOptions(account_name="bad-name"),
+        AzureStorageOptions(account_name="evil.com#"),
     ],
 )
-def test_endpoint_resolution_rejects_invalid_or_missing_config(cfg: dict[str, Any]) -> None:
+def test_endpoint_resolution_rejects_invalid_or_missing_config(options: AzureStorageOptions) -> None:
     with pytest.raises(ValueError):
-        resolve_azure_table_endpoint(cfg, context="actors.azure_table")
+        resolve_azure_table_endpoint(options, context="actors.azure_table")
 
 
 def test_create_service_clients_connection_string_vs_entra_id(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -174,16 +160,10 @@ def test_create_service_clients_connection_string_vs_entra_id(monkeypatch: pytes
     assert calls["table_conn"] == ["UseDevelopmentStorage=true"]
     assert calls["blob_conn"] == ["UseDevelopmentStorage=true"]
 
-    create_table_service_client(
-        table_endpoint="https://entratable.table.core.windows.net",
-        managed_identity_client_id="client-id-1",
-    )
-    create_blob_service_client(
-        cfg={
-            "blob_endpoint": "https://entrablob.blob.core.windows.net",
-            "azure_managed_identity_client_id": "client-id-2",
-        }
-    )
+    create_table_service_client(AzureStorageOptions(
+        table_endpoint="https://entratable.table.core.windows.net", managed_identity_client_id="client-id-1"))
+    create_blob_service_client(AzureStorageOptions.read(SectionReader("files", {
+        "blob_endpoint": "https://entrablob.blob.core.windows.net", "azure_managed_identity_client_id": "client-id-2"})))
     assert calls["table_entra"][0][0] == "https://entratable.table.core.windows.net"
     assert calls["blob_entra"][0][0] == "https://entrablob.blob.core.windows.net"
     assert calls["credential"] == [
@@ -202,12 +182,12 @@ def test_all_resolvers_support_entra_id_without_connection_string(monkeypatch: p
         "blob_endpoint": "https://entrablob.blob.core.windows.net",
     }
 
-    assert resolve_memory_backend("azure_blob", "Docs", "Kv", blob_cfg, tmp_path) is not None
-    assert resolve_memory_backend("azure_table", "Facts", "Kv", table_cfg, tmp_path) is not None
-    assert resolve_actor_store("azure_table", table_cfg, tmp_path) is not None
-    assert resolve_thread_store("azure_table", table_cfg, tmp_path, ttl_hours=12.0) is not None
-    assert resolve_reminder_store("azure_table", table_cfg, tmp_path) is not None
-    assert resolve_inbox_store("azure_table", table_cfg, tmp_path) is not None
+    assert resolve_memory_backend("azure_blob", "Docs", "Kv", MemoryBindingEntry("azure_blob", extra=blob_cfg), tmp_path) is not None
+    assert resolve_memory_backend("azure_table", "Facts", "Kv", MemoryBindingEntry("azure_table", extra=table_cfg), tmp_path) is not None
+    assert resolve_actor_store("azure_table", ActorStoreBindingEntry("azure_table", extra=table_cfg), tmp_path) is not None
+    assert resolve_thread_store("azure_table", ThreadStoreBindingEntry("azure_table", extra=table_cfg), tmp_path, ttl_hours=12.0) is not None
+    assert resolve_reminder_store("azure_table", ActorStoreBindingEntry("azure_table", extra=table_cfg), tmp_path) is not None
+    assert resolve_inbox_store("azure_table", ActorStoreBindingEntry("azure_table", extra=table_cfg), tmp_path) is not None
 
     assert len(calls["table_entra"]) == 5
     assert len(calls["blob_entra"]) == 1
@@ -219,5 +199,5 @@ def test_reminder_and_inbox_tolerate_table_create_auth_error(monkeypatch: pytest
     _install_fake_azure(monkeypatch)
     sys.modules["azure.data.tables"].TableServiceClient.fail_table_create = True
     cfg = {"connection_string": "TableEndpoint=https://acct.table.core.windows.net;SharedAccessSignature=sv=2024"}
-    assert resolve_reminder_store("azure_table", cfg, tmp_path) is not None
-    assert resolve_inbox_store("azure_table", cfg, tmp_path) is not None
+    assert resolve_reminder_store("azure_table", ActorStoreBindingEntry("azure_table", extra=cfg), tmp_path) is not None
+    assert resolve_inbox_store("azure_table", ActorStoreBindingEntry("azure_table", extra=cfg), tmp_path) is not None

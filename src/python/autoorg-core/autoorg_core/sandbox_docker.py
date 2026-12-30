@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import codecs
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
@@ -19,6 +20,7 @@ import time
 from typing import Any, Callable
 import uuid
 
+from .bindings import SandboxBindingEntry, SandboxProfileEntry, SandboxSeedFileEntry, SectionReader, resolve_path
 from .sandbox import (
     SandboxError,
     SandboxExecResult,
@@ -29,7 +31,6 @@ from .sandbox import (
     compute_sandbox_id,
     create_tar_gz_from_dir,
     resolve_jailed_posix_path,
-    resolve_path,
 )
 from .sandbox_base import (
     SandboxProviderBase,
@@ -40,7 +41,6 @@ from .sandbox_base import (
     load_readonly_paths,
     provision_proxy_ca,
     revoke_quietly,
-    seed_entries,
     seed_source_not_found,
     store_readonly_paths,
 )
@@ -76,45 +76,52 @@ class _DockerExecRawResult:
         )
 
 
+@dataclass(frozen=True)
+class DockerOptions:
+    """The `[sandboxes]` keys of the Docker backend. Paths are absolute."""
+    docker_host: str | None = None
+    docker_tls: bool | None = None
+    docker_tls_verify: bool | None = None
+    docker_use_ssh_client: bool | None = None
+    docker_cert_path: str | None = None
+    docker_ca_cert: str | None = None
+    docker_client_cert: str | None = None
+    docker_client_key: str | None = None
+    docker_network: str | None = None
+
+    @classmethod
+    def read(cls, options: SectionReader, base_dir: Path | None) -> DockerOptions:
+        def path(key: str) -> str | None:
+            value = options.text(key)
+            return str(resolve_path(value, base_dir)) if value else None
+
+        host, socket_path = options.text("docker_host"), options.text("socket_path")
+        return cls(
+            docker_host=host or socket_path,
+            docker_tls=options.optional_boolean("docker_tls", zero_one=True),
+            docker_tls_verify=options.optional_boolean("docker_tls_verify", zero_one=True),
+            docker_use_ssh_client=options.optional_boolean("docker_use_ssh_client", zero_one=True),
+            docker_cert_path=path("docker_cert_path"),
+            docker_ca_cert=path("docker_ca_cert"),
+            docker_client_cert=path("docker_client_cert"),
+            docker_client_key=path("docker_client_key"),
+            docker_network=options.text("docker_network"),
+        )
+
+
 class _DockerSdkClient:
     """Thin adapter around the official `docker` Python SDK (`pip install 'autoorg-core[docker]'`)."""
 
-    def __init__(self, cfg: dict[str, Any], base_dir: Path | None = None) -> None:
-        self._cfg = cfg
-        self._base_dir = base_dir
+    def __init__(self, options: DockerOptions) -> None:
+        self._options = options
         self._lock = threading.Lock()
         self._timeout_tls = threading.local()
         self._client: Any = None
-        endpoint, is_remote, tls_spec = self._resolve_endpoint_and_tls(cfg, base_dir)
+        endpoint, is_remote, tls_spec = self._resolve_endpoint_and_tls(options)
         self._resolved_endpoint = endpoint
         self.is_remote = is_remote
         self._tls_spec = tls_spec
         self.endpoint_description = endpoint or self._default_endpoint_description()
-
-    @staticmethod
-    def _parse_bool_option(cfg: dict[str, Any], key: str, env_var: str | None = None) -> bool | None:
-        raw = cfg.get(key)
-        if raw is not None and raw != "":
-            if isinstance(raw, bool):
-                return raw
-            s = str(raw).strip().lower()
-            if s in ("1", "true"):
-                return True
-            if s in ("0", "false"):
-                return False
-            raise SandboxError("PROVIDER_ERROR", f"[sandboxes].{key} must be true/false or 1/0 (got '{raw}').")
-        if env_var:
-            env_val = os.environ.get(env_var, "").strip().lower()
-            if env_val in ("1", "true"):
-                return True
-            if env_val in ("0", "false"):
-                return False
-        return None
-
-    @staticmethod
-    def _resolve_opt_path(cfg: dict[str, Any], key: str, base_dir: Path | None) -> str | None:
-        val = str(cfg.get(key) or "").strip()
-        return str(resolve_path(val, base_dir)) if val else None
 
     @staticmethod
     def _default_endpoint_description() -> str:
@@ -130,17 +137,9 @@ class _DockerSdkClient:
     @classmethod
     def _resolve_endpoint_and_tls(
         cls,
-        cfg: dict[str, Any],
-        base_dir: Path | None = None,
+        options: DockerOptions,
     ) -> tuple[str | None, bool, dict[str, Any] | None]:
-        configured = ""
-        for key in ("docker_host", "socket_path"):
-            val = str(cfg.get(key) or "").strip()
-            if val:
-                configured = val
-                break
-        if not configured:
-            configured = os.environ.get("DOCKER_HOST", "").strip()
+        configured = options.docker_host or os.environ.get("DOCKER_HOST", "").strip()
 
         if not configured:
             if os.name != "nt" and not os.path.exists("/var/run/docker.sock") and sys.platform == "darwin":
@@ -161,13 +160,14 @@ class _DockerSdkClient:
         if lower.startswith("ssh://"):
             return configured, True, None
 
-        explicit_tls_verify = cls._parse_bool_option(cfg, "docker_tls_verify")
-        tls_verify_opt = explicit_tls_verify if explicit_tls_verify is not None else cls._parse_bool_option(cfg, "docker_tls_verify", "DOCKER_TLS_VERIFY")
-        tls_opt = cls._parse_bool_option(cfg, "docker_tls")
-        has_explicit_cert_opts = any(
-            bool(str(cfg.get(k) or "").strip())
-            for k in ("docker_cert_path", "docker_ca_cert", "docker_client_cert", "docker_client_key")
-        )
+        explicit_tls_verify = options.docker_tls_verify
+        tls_verify_opt = explicit_tls_verify
+        if tls_verify_opt is None:
+            tls_verify_opt = {"1": True, "true": True, "0": False, "false": False}.get(
+                os.environ.get("DOCKER_TLS_VERIFY", "").strip().lower())
+        tls_opt = options.docker_tls
+        has_explicit_cert_opts = bool(
+            options.docker_cert_path or options.docker_ca_cert or options.docker_client_cert or options.docker_client_key)
 
         if lower.startswith("tcp://"):
             use_tls = (
@@ -192,21 +192,21 @@ class _DockerSdkClient:
 
         verify_server = True if tls_verify_opt is None else tls_verify_opt
 
-        explicit_ca = cls._resolve_opt_path(cfg, "docker_ca_cert", base_dir)
+        explicit_ca = options.docker_ca_cert
         if explicit_ca and not os.path.isfile(explicit_ca):
             raise SandboxError("PROVIDER_ERROR", f"Configured [sandboxes].docker_ca_cert file does not exist: '{explicit_ca}'.")
 
-        explicit_cert = cls._resolve_opt_path(cfg, "docker_client_cert", base_dir)
+        explicit_cert = options.docker_client_cert
         if explicit_cert and not os.path.isfile(explicit_cert):
             raise SandboxError("PROVIDER_ERROR", f"Configured [sandboxes].docker_client_cert file does not exist: '{explicit_cert}'.")
 
-        explicit_key = cls._resolve_opt_path(cfg, "docker_client_key", base_dir)
+        explicit_key = options.docker_client_key
         if explicit_key and not os.path.isfile(explicit_key):
             raise SandboxError("PROVIDER_ERROR", f"Configured [sandboxes].docker_client_key file does not exist: '{explicit_key}'.")
 
         has_explicit_cert_files = bool(explicit_ca or explicit_cert or explicit_key)
 
-        explicit_cert_dir = cls._resolve_opt_path(cfg, "docker_cert_path", base_dir)
+        explicit_cert_dir = options.docker_cert_path
         if explicit_cert_dir and not os.path.isdir(explicit_cert_dir):
             raise SandboxError(
                 "PROVIDER_ERROR",
@@ -263,16 +263,6 @@ class _DockerSdkClient:
         }
         return endpoint, True, tls_spec
 
-    @staticmethod
-    def _resolve_base_url(cfg: dict[str, Any]) -> str | None:
-        endpoint, _, _ = _DockerSdkClient._resolve_endpoint_and_tls(cfg)
-        return endpoint
-
-    @classmethod
-    def _describe_endpoint(cls, cfg: dict[str, Any]) -> str:
-        endpoint, _, _ = cls._resolve_endpoint_and_tls(cfg)
-        return endpoint or cls._default_endpoint_description()
-
     def _get_client(self) -> Any:
         if self._client is not None:
             return self._client
@@ -293,7 +283,7 @@ class _DockerSdkClient:
                 if base_url:
                     kwargs: dict[str, Any] = {"base_url": base_url, "timeout": 60}
                     if base_url.lower().startswith("ssh://"):
-                        use_ssh_opt = self._parse_bool_option(self._cfg, "docker_use_ssh_client")
+                        use_ssh_opt = self._options.docker_use_ssh_client
                         if use_ssh_opt is None:
                             try:
                                 import paramiko  # type: ignore[import-not-found] # noqa: F401
@@ -864,14 +854,14 @@ class DockerSandbox(ShellSandbox):
     def __init__(
         self,
         provider: DockerSandboxProvider,
-        profile_cfg: dict[str, Any],
+        profile: SandboxProfileEntry,
         container_name: str,
         readonly_set: set[str],
         ro_mount_rels: set[str],
         lease: SandboxLeaseRef,
         hooks: SandboxRuntimeHooks | None,
     ) -> None:
-        super().__init__(provider, profile_cfg, readonly_set, lease, hooks)
+        super().__init__(provider, profile, readonly_set, lease, hooks)
         self._container = container_name
         self._ro_mount_rels = ro_mount_rels
 
@@ -895,7 +885,7 @@ class DockerSandbox(ShellSandbox):
         """
         hooks = self._hooks
         env: dict[str, str] = dict(hooks.container_env) if hooks is not None else {}
-        effective_proxy = resolve_effective_external_proxy_url(self._provider._cfg, self._profile, hooks)
+        effective_proxy = resolve_effective_external_proxy_url(self._provider._proxy, self._profile, hooks)
         if effective_proxy:
             for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
                 env[name] = effective_proxy
@@ -914,7 +904,7 @@ class DockerSandbox(ShellSandbox):
     ) -> SandboxExecResult:
         shell_cmd = (
             f'export PATH="${{AORG_TOOLS_PATH_PREFIX}}:$PATH"; {command}'
-            if bool(self._profile.get("persist_user_toolchains", True))
+            if self._profile.persist_user_toolchains
             else command
         )
         res = self._provider._exec_text(
@@ -945,7 +935,7 @@ class DockerSandbox(ShellSandbox):
         from docker.utils.socket import frames_iter  # type: ignore[import-not-found]
 
         cmd: list[str] = []
-        if bool(self._profile.get("persist_user_toolchains", True)):
+        if self._profile.persist_user_toolchains:
             cmd.extend(["sh", "-c", 'export PATH="${AORG_TOOLS_PATH_PREFIX}:$PATH"; exec "$@"', "_"])
         cmd.append(str(command))
         if args:
@@ -986,7 +976,7 @@ class DockerSandbox(ShellSandbox):
             provider._write_archive_gen(self._container, self.workdir, provider._store_archive(lease, self.export_workspace_tar_gz()))
 
         snap_id = lease.snapshot_id
-        if bool(provider._cfg.get("snapshot_on_idle", True)):
+        if provider._binding.snapshot_on_idle:
             tag = f"aorg-sbx-snap:{self.sandbox_id}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
             committed, _ = provider._docker.commit_container(self._container, tag, timeout_sec=60)
             if committed:
@@ -1011,9 +1001,10 @@ def _volume_name(sandbox_id: str) -> str:
 class DockerSandboxProvider(SandboxProviderBase):
     backend_name = "docker"
 
-    def __init__(self, sandboxes_cfg: dict[str, Any], **kwargs: Any) -> None:
-        super().__init__(sandboxes_cfg, **kwargs)
-        self._docker = _DockerSdkClient(sandboxes_cfg, base_dir=self._base_dir)
+    def __init__(self, binding: SandboxBindingEntry, **kwargs: Any) -> None:
+        super().__init__(binding, **kwargs)
+        self._docker_options = DockerOptions.read(self._options, self._base_dir)
+        self._docker = _DockerSdkClient(self._docker_options)
         self._is_remote_host = self._docker.is_remote
         self.backend_description = f"docker ({self._docker.endpoint_description})"
         self._build_lock = threading.Lock()
@@ -1040,12 +1031,11 @@ class DockerSandboxProvider(SandboxProviderBase):
     def _image_exists(self, tag: str) -> bool:
         return self._docker.image_exists(tag)
 
-    def _resolve_image_and_devcontainer(self, profile_cfg: dict[str, Any]) -> tuple[str, str | None]:
-        image = profile_cfg.get("image")
+    def _resolve_image_and_devcontainer(self, profile: SandboxProfileEntry) -> tuple[str, str | None]:
+        image = profile.image
         post_create = None
-        dc = profile_cfg.get("devcontainer")
-        if dc:
-            dc_path = resolve_path(str(dc), self._base_dir)
+        if profile.devcontainer_path:
+            dc_path = resolve_path(profile.devcontainer_path, self._base_dir)
             if dc_path.is_file():
                 data = json.loads(dc_path.read_text(encoding="utf-8"))
                 if not image and isinstance(data.get("image"), str):
@@ -1057,9 +1047,9 @@ class DockerSandboxProvider(SandboxProviderBase):
                     post_create = " ".join(str(x) for x in pc if x)
         return str(image or "python:3.12-slim").strip(), post_create
 
-    def _ensure_profile_image(self, profile_cfg: dict[str, Any], profile_hash: str) -> str:
-        base_img, post_create = self._resolve_image_and_devcontainer(profile_cfg)
-        setup_script = profile_cfg.get("setup_script")
+    def _ensure_profile_image(self, profile: SandboxProfileEntry, profile_hash: str) -> str:
+        base_img, post_create = self._resolve_image_and_devcontainer(profile)
+        setup_script = profile.setup_script
         if not setup_script and not post_create:
             return base_img
         cached_tag = f"aorg-sbx-profile:{profile_hash[:12]}"
@@ -1074,8 +1064,8 @@ class DockerSandboxProvider(SandboxProviderBase):
                 if post_create:
                     cmds.append(post_create)
                 if setup_script:
-                    sp = resolve_path(str(setup_script), self._base_dir)
-                    cmds.append(sp.read_text(encoding="utf-8") if sp.is_file() else str(setup_script))
+                    sp = resolve_path(setup_script, self._base_dir)
+                    cmds.append(sp.read_text(encoding="utf-8") if sp.is_file() else setup_script)
                 b64 = base64.b64encode("\n".join(cmds).encode("utf-8")).decode("ascii")
                 self._docker.create_container(
                     builder,
@@ -1163,26 +1153,26 @@ class DockerSandboxProvider(SandboxProviderBase):
                 pass
 
     def _resolve_ro_bind_mounts(
-        self, profile_cfg: dict[str, Any], workdir: str, *, require_sources: bool = False
+        self, profile: SandboxProfileEntry, workdir: str, *, require_sources: bool = False
     ) -> list[tuple[Path, str, str]]:
         mounts: list[tuple[Path, str, str]] = []
-        for sf in seed_entries(profile_cfg, readonly_only=True):
-            if not sf.get("src"):
+        for seed in profile.seed_files:
+            if not seed.read_only or not seed.source_path:
                 continue
-            sp = resolve_path(str(sf["src"]), self._base_dir)
+            sp = resolve_path(seed.source_path, self._base_dir)
             if not sp.exists():
                 if require_sources:
-                    raise seed_source_not_found(sf)
+                    raise seed_source_not_found(seed)
                 continue
-            dest_abs, dest_rel = resolve_jailed_posix_path(workdir, str(sf.get("dest", "/workspace")))
+            dest_abs, dest_rel = resolve_jailed_posix_path(workdir, seed.destination_path)
             if dest_rel == ".":
                 continue
             mounts.append((sp, dest_abs, dest_rel))
         return mounts
 
-    def _collect_ro_mount_rels(self, profile_cfg: dict[str, Any], workdir: str, readonly_set: set[str]) -> set[str]:
+    def _collect_ro_mount_rels(self, profile: SandboxProfileEntry, workdir: str, readonly_set: set[str]) -> set[str]:
         rels: set[str] = set()
-        for sp, _, dest_rel in self._resolve_ro_bind_mounts(profile_cfg, workdir):
+        for sp, _, dest_rel in self._resolve_ro_bind_mounts(profile, workdir):
             rels.add(dest_rel)
             readonly_set.add(dest_rel)
             if sp.is_dir():
@@ -1208,41 +1198,41 @@ class DockerSandboxProvider(SandboxProviderBase):
         )
         self._exec_text(container, ["sh", "-c", script, "_", workdir.rstrip("/"), *sorted(ro_mount_rels)], timeout_sec=30)
 
-    def _seed_files(self, container: str, workdir: str, profile_cfg: dict[str, Any], readonly_set: set[str]) -> None:
+    def _seed_files(self, container: str, workdir: str, profile: SandboxProfileEntry, readonly_set: set[str]) -> None:
         with tempfile.TemporaryDirectory() as td:
             staging = Path(td).resolve()
             any_copied = False
 
-            def on_copied(out: Path, seed: dict[str, Any]) -> None:
+            def on_copied(out: Path, seed: SandboxSeedFileEntry) -> None:
                 nonlocal any_copied
                 any_copied = True
-                if seed.get("readonly", False):
+                if seed.read_only:
                     readonly_set.add(out.relative_to(staging).as_posix())
 
             # Host readonly seeds are kernel-enforced via `:ro` mounts (bind mount locally, daemon-side named volume on remote hosts).
-            staged = [sf for sf in seed_entries(profile_cfg) if not (sf.get("readonly", False) and sf.get("src"))]
+            staged = [seed for seed in profile.seed_files if not (seed.read_only and seed.source_path)]
             copy_seed_files(staged, workdir, staging, self._base_dir, self._file_store, on_copied)
             if any_copied:
                 self._import_tar_gz(container, workdir, create_tar_gz_from_dir(staging))
 
     def _acquire_under_gate(
-        self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]
+        self, agent_name: str, thread_key: str, profile_name: str, profile: SandboxProfileEntry
     ) -> tuple[DockerSandbox, SandboxLeaseRef, bool, bool]:
-        profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
+        profile_hash = compute_profile_hash(profile, self._base_dir)
         existing = self._lease_store.load(agent_name, thread_key)
         sandbox_id = existing.sandbox_id if existing is not None else compute_sandbox_id(self.backend_name, agent_name, thread_key, self._org_scope)
         container = sandbox_id
         volume = _volume_name(sandbox_id)
-        workdir = str(profile_cfg.get("workdir") or "/workspace")
+        workdir = profile.workdir
 
         created = existing is None
         hydrated = False
         migration_count = existing.migration_count if existing is not None else 0
 
-        image = self._ensure_profile_image(profile_cfg, profile_hash)
+        image = self._ensure_profile_image(profile, profile_hash)
         exists, running = self._docker.inspect_container_running(container)
         hooks, hooks_minted = self._reuse_or_mint_hooks(
-            profile_cfg, agent_name, thread_key, profile_hash, sandbox_id, still_running=not created and exists and running
+            profile, agent_name, thread_key, profile_hash, sandbox_id, still_running=not created and exists and running
         )
         created_container = created_volume = False
         try:
@@ -1253,7 +1243,7 @@ class DockerSandboxProvider(SandboxProviderBase):
                     exists = False
 
             readonly_set = load_readonly_paths(existing)
-            ro_mount_rels = self._collect_ro_mount_rels(profile_cfg, workdir, readonly_set)
+            ro_mount_rels = self._collect_ro_mount_rels(profile, workdir, readonly_set)
             ro_volume_names = self._load_ro_volumes_from_lease(existing)
             vol_existed = False
 
@@ -1268,12 +1258,10 @@ class DockerSandboxProvider(SandboxProviderBase):
                     if (existing and existing.snapshot_id and self._image_exists(existing.snapshot_id))
                     else image
                 )
-                cpu = float(profile_cfg.get("cpu", 2.0))
-                mem_mb = int(profile_cfg.get("memory_mb", 2048))
-                egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+                egress = profile.egress
 
                 binds = [f"{volume}:{workdir}"]
-                ro_mounts = self._resolve_ro_bind_mounts(profile_cfg, workdir, require_sources=True)
+                ro_mounts = self._resolve_ro_bind_mounts(profile, workdir, require_sources=True)
                 if not self._is_remote_host:
                     for host_src, dest_abs, _ in ro_mounts:
                         binds.append(f"{host_src}:{dest_abs}:ro")
@@ -1292,20 +1280,20 @@ class DockerSandboxProvider(SandboxProviderBase):
                         ro_volume_names.add(seed_vol)
                         binds.append(f"{seed_vol}:{dest_abs}:ro")
 
-                custom_network = str(self._cfg.get("docker_network") or "").strip()
-                external_proxy_url = str(self._cfg.get("external_proxy_url") or "").strip()
-                proxy_public_url = str(self._cfg.get("proxy_public_url") or "").strip()
-                custom_proxy_host = str(self._cfg.get("proxy_host") or "").strip()
+                custom_network = self._docker_options.docker_network
+                external_proxy_url = self._proxy.external_proxy_url
+                proxy_public_url = self._proxy.proxy_public_url
+                custom_proxy_host = self._proxy.proxy_host or ""
                 has_custom_proxy_endpoint = bool(custom_proxy_host or proxy_public_url)
-                egress_enforced = _DockerSdkClient._parse_bool_option(self._cfg, "egress_enforced") is True
+                egress_enforced = self._proxy.egress_enforced
 
                 internal_network_gateway: str | None = None
                 host_config: dict[str, Any] = {
                     "CapDrop": ["ALL"],
                     "SecurityOpt": ["no-new-privileges"],
                     "PidsLimit": 256,
-                    "NanoCpus": int(round(cpu * 1_000_000_000)),
-                    "Memory": int(mem_mb) * 1024 * 1024,
+                    "NanoCpus": int(round(profile.cpu * 1_000_000_000)),
+                    "Memory": profile.memory_mb * 1024 * 1024,
                     "Binds": binds,
                 }
                 if egress == "deny_all":
@@ -1358,18 +1346,18 @@ class DockerSandboxProvider(SandboxProviderBase):
                     ]
 
                 env_map: dict[str, str] = {}
-                if bool(profile_cfg.get("persist_user_toolchains", True)):
+                if profile.persist_user_toolchains:
                     for ek, ev in build_workspace_toolchain_env(workdir, is_windows=False).items():
                         env_map[ek] = ev
 
-                secret_names = credential_env_names(profile_cfg)
-                for ek, ev in (profile_cfg.get("env") or {}).items():
-                    if str(ek) not in secret_names:
-                        env_map[str(ek)] = str(ev)
+                secret_names = credential_env_names(profile)
+                for ek, ev in profile.env.items():
+                    if ek not in secret_names:
+                        env_map[ek] = ev
                 if hooks is not None:
                     for ek, ev in hooks.container_env.items():
                         env_map[ek] = ev
-                effective_proxy = resolve_effective_external_proxy_url(self._cfg, profile_cfg, hooks)
+                effective_proxy = resolve_effective_external_proxy_url(self._proxy, profile, hooks)
                 if effective_proxy:
                     for pk in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
                         env_map[pk] = effective_proxy
@@ -1413,8 +1401,8 @@ class DockerSandboxProvider(SandboxProviderBase):
                         {"archiveFileId": archive_id, "fromNode": existing.host_node},
                     )
 
-            if not exists and (created or not vol_existed) and not hydrated and profile_cfg.get("seed_files"):
-                self._seed_files(container, workdir, profile_cfg, readonly_set)
+            if not exists and (created or not vol_existed) and not hydrated and profile.seed_files:
+                self._seed_files(container, workdir, profile, readonly_set)
 
             provision_proxy_ca(
                 hooks,
@@ -1431,7 +1419,7 @@ class DockerSandboxProvider(SandboxProviderBase):
                 agent_name, thread_key, profile_name, profile_hash, sandbox_id, existing, migration_count, meta
             )
             self._lease_store.save(lease)
-            sbx = DockerSandbox(self, profile_cfg, container, readonly_set, ro_mount_rels, lease, hooks)
+            sbx = DockerSandbox(self, profile, container, readonly_set, ro_mount_rels, lease, hooks)
             self._activate(sbx)
             self._record_audit(
                 "lifecycle",

@@ -187,9 +187,8 @@ def test_viz_ui_html_stays_synced_with_dotnet_ui_html() -> None:
 
 def test_python_review_regressions_topology_curate_edge_and_shadow_sample_rate_validation(tmp_path: Path) -> None:
     import pytest
-    from autoorg import ShadowEvaluationRunner, build_topology
-    from autoorg.bindings import OrgBindingsValidationError
-    from autoorg.telemetry import OrgTelemetry
+    from autoorg import build_topology
+    from autoorg.bindings import OrgBindingsValidationError, parse_bindings
 
     _, bundle = _build_bundle(tmp_path)
 
@@ -198,8 +197,7 @@ def test_python_review_regressions_topology_curate_edge_and_shadow_sample_rate_v
     assert any(e["source"] == "GateActor" and e["target"] == "Playbook" and e["label"] == "curate" for e in topo["edges"])
 
     # 2. Invalid [shadow].sample_rate (NaN or > 1.0) raises OrgBindingsValidationError
-    tel = OrgTelemetry()
     with pytest.raises(OrgBindingsValidationError):
-        ShadowEvaluationRunner(bundle, {"sample_rate": float("nan")}, tmp_path, tel)
+        parse_bindings({"shadow": {"sample_rate": float("nan")}})
     with pytest.raises(OrgBindingsValidationError):
-        ShadowEvaluationRunner(bundle, {"sample_rate": 1.5}, tmp_path, tel)
+        parse_bindings({"shadow": {"sample_rate": 1.5}})

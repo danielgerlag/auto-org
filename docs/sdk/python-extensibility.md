@@ -11,13 +11,11 @@ When `[sandboxes]` is configured in `bindings/aorg.<env>.toml` (`local_dir`, `do
 
 ```python
 if engine.sandboxes is not None:
-    profiles = engine.sandboxes.cfg.get("profiles") or {}
-    profile_name = "builder"
-    profile_cfg = profiles[profile_name]
+    profile = engine.sandboxes.binding.profiles["builder"]
 
     # Inside your tool handler(op, ctx, args):
     sandbox, _, _, _ = engine.sandboxes.acquire(
-        "GitWorkspace", ctx["correlation_id"], profile_name, profile_cfg
+        "GitWorkspace", ctx["correlation_id"], profile.name, profile
     )
     res = sandbox.exec("pytest -q", working_directory="/workspace/repo")
 ```
@@ -35,6 +33,7 @@ Register custom Python backends before calling `AutoOrgLangGraphEngine.from_file
 ```python
 from autoorg_core import (
     MemoryBackendBase,
+    SectionReader,
     register_actor_store,
     register_file_store,
     register_memory_backend,
@@ -44,11 +43,17 @@ from autoorg_core import (
 class RedisMemoryBackend(MemoryBackendBase):
     ...
 
-register_memory_backend("redis_kv", lambda store_key, kind, cfg, base_dir, embed: RedisMemoryBackend(cfg))
-register_actor_store("dynamodb", lambda cfg, base_dir: DynamoActorStore(cfg))
-register_thread_store("redis_threads", lambda cfg, base_dir, ttl_hours: RedisThreadStore(cfg, ttl_hours))
-register_file_store("custom_blob", lambda cfg, base_dir: MyFileStore(cfg))
+def create_redis_memory(store_key, kind, binding, base_dir, embed):
+    options = SectionReader(f"memories.{store_key}", binding.extra)
+    return RedisMemoryBackend(store_key, kind, options.required("url"), options.integer("db", 0))
+
+register_memory_backend("redis_kv", create_redis_memory)
+register_actor_store("dynamodb", lambda binding, base_dir: DynamoActorStore(binding.extra))
+register_thread_store("redis_threads", lambda binding, base_dir, ttl_hours: RedisThreadStore(binding.extra, ttl_hours))
+register_file_store("custom_blob", lambda binding, base_dir: MyFileStore(binding.path, binding.extra))
 ```
+
+Each factory gets the typed entry of its section from `autoorg_core.bindings`, such as `MemoryBindingEntry`. The keys that auto-org doesn't know are in `extra`, a read-only mapping. `SectionReader` reads it with the same conversion and the same errors as the built-in keys: a missing `url` above fails with `[memories.Orders].url is required.`
 
 | Extension point | Base class / protocol | Registration helper |
 | :--- | :--- | :--- |
@@ -57,22 +62,23 @@ register_file_store("custom_blob", lambda cfg, base_dir: MyFileStore(cfg))
 | Agent threads (`[threads]`) | `ThreadStore` | `register_thread_store(name, factory)` |
 | File attachments (`[files]`) | `FileStore` | `register_file_store(name, factory)` |
 | Reminders | `ReminderStore` | `autoorg_core.backends.register_reminder_store(name, factory)` |
+| Sandboxes (`[sandboxes]`) | `SandboxProviderBase` | `autoorg_core.sandbox.register_sandbox_provider(name, factory)` |
 
 ## 4. Custom model providers
 
 A `ModelDriver` serves every model tier and decision tier with its `provider` name, like `IOrgModelDriver` in .NET. Subclass it and implement what your provider supports. The defaults cover the rest:
 
 ```python
-from autoorg import ModelDriver, ModelTurn, ModelTurnRequest, register_model_driver
+from autoorg import ModelDriver, ModelTurn, ModelTurnRequest, OrgBindingsConfig, register_model_driver
 
 class AcmeDriver(ModelDriver):
     name = "acme"
 
-    def __init__(self, bindings: dict):
-        self.client = AcmeClient(**bindings["acme"])
+    def __init__(self, bindings: OrgBindingsConfig):
+        self.client = AcmeClient(api_key=bindings.provider_value("acme", "api_key"))
 
     def run_turn(self, request: ModelTurnRequest) -> ModelTurn:
-        reply = self.client.chat(request.tier["deployment"], request.instructions, request.messages, request.tools)
+        reply = self.client.chat(request.tier.deployment, request.instructions, request.messages, request.tools)
         return ModelTurn(
             messages=[reply.message],     # appended to the conversation and sent back on the next turn
             tool_calls=reply.tool_calls,  # [{"id": ..., "name": ..., "arguments": ...}]
@@ -92,6 +98,8 @@ api_key = "${ACME_API_KEY}"
 provider = "acme"
 deployment = "acme-large"
 ```
+
+`bindings.providers["acme"]` is the whole `[acme]` section, and `request.tier` is a `ModelTierEntry` whose `extra` has the tier keys that auto-org doesn't know.
 
 | Member | Purpose | Default |
 | :--- | :--- | :--- |

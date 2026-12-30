@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+from autoorg_core.bindings import OrgBindingsConfig
 from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker, ToolBudgetExceededError
 
 ToolAdapter = Callable[[str, dict[str, Any], dict[str, Any]], Any]
@@ -15,7 +16,7 @@ class BudgetGate:
     def __init__(
         self,
         ir: dict[str, Any],
-        bindings: dict[str, Any],
+        bindings: OrgBindingsConfig,
         record_flight: Callable[..., None],
         record_escalation: Callable[[str], None],
     ):

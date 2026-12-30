@@ -7,6 +7,8 @@ import pytest
 
 from autoorg import AutoOrgLangGraphEngine, ModelDrivers
 from autoorg.foundry_drivers import FoundryModelDriver
+from autoorg_core.bindings import ModelTierEntry, parse_bindings
+from model_fakes import judge_bindings
 
 
 @pytest.mark.parametrize("source", ["dotenv", "environment", "entra"])
@@ -134,8 +136,8 @@ def test_deepagents_foundry_uses_bound_key(monkeypatch):
     with httpx.Client(transport=httpx.MockTransport(handle)) as transport:
         monkeypatch.setattr(langchain_openai, "ChatOpenAI", lambda **kw: chat_openai(**kw, http_client=transport))
         model = build_deepagents_model(
-            {"provider": "deepagents", "deployment": "test-model"},
-            ModelDrivers([FoundryModelDriver({"foundry": {"endpoint": "https://foundry.example", "api_key": "bound-test-key"}})]),
+            ModelTierEntry(provider="deepagents", deployment="test-model"),
+            ModelDrivers([FoundryModelDriver(parse_bindings({"foundry": {"endpoint": "https://foundry.example", "api_key": "bound-test-key"}}))]),
         )
         assert model.invoke("hello").content == "OK"
 
@@ -146,12 +148,12 @@ def test_environment_key_requires_matching_https_endpoint(monkeypatch):
     monkeypatch.setenv("FOUNDRY_API_KEY", "test-key")
     monkeypatch.setenv("FOUNDRY_ENDPOINT", "https://resource.example")
     with pytest.raises(ValueError, match="only be used with"):
-        resolve_foundry_connection({"foundry": {"endpoint": "https://other-resource.example"}})
+        resolve_foundry_connection(parse_bindings({"foundry": {"endpoint": "https://other-resource.example"}}))
     monkeypatch.delenv("FOUNDRY_ENDPOINT")
     with pytest.raises(ValueError, match="HTTPS endpoint"):
-        resolve_foundry_connection({"foundry": {"endpoint": "https://resource.example"}})
+        resolve_foundry_connection(parse_bindings({"foundry": {"endpoint": "https://resource.example"}}))
     with pytest.raises(ValueError, match="HTTPS endpoint"):
-        resolve_foundry_connection({"foundry": {"endpoint": "http://resource.example", "api_key": "test-key"}})
+        resolve_foundry_connection(parse_bindings({"foundry": {"endpoint": "http://resource.example", "api_key": "test-key"}}))
 
 
 def test_native_judge_rejects_overriding_key_endpoint():
@@ -160,7 +162,7 @@ def test_native_judge_rejects_overriding_key_endpoint():
     endpoint = "https://resource.example"
     with create_foundry_openai_client(endpoint, "test-key") as client:
         judge = FoundryJudgeDriver(
-            client, {"judge": {"deployment": "test", "mode": "native_decisions", "endpoint": "https://other.example"}},
+            client, judge_bindings({"judge": {"deployment": "test", "mode": "native_decisions", "endpoint": "https://other.example"}}),
             foundry_endpoint=endpoint, api_key="test-key",
         )
         with pytest.raises(ValueError, match="cannot override"):
@@ -188,7 +190,7 @@ def test_foundry_native_decisions_error_returns_score_fallback_shape(monkeypatch
     with create_foundry_openai_client(endpoint, "test-key") as client:
         judge = FoundryJudgeDriver(
             client,
-            {"judge": {"deployment": "test", "mode": "native_decisions"}},
+            judge_bindings({"judge": {"deployment": "test", "mode": "native_decisions"}}),
             foundry_endpoint=endpoint,
             api_key="test-key",
         )

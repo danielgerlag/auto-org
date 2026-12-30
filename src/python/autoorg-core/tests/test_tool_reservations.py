@@ -4,22 +4,27 @@ from threading import Event
 
 import pytest
 
+from autoorg_core.bindings import OrgBindingsConfig, ToolBindingEntry
 from autoorg_core.budget import CorrelationBudgetTracker, ToolBudgetExceededError, ToolHistoryStats
 
 
 BUDGETS = [{"name": "Cap", "maxUsdPerCorrelation": 1.0}]
 
 
+def job_price(usd):
+    return OrgBindingsConfig(tools={"Job": ToolBindingEntry(cost_usd_per_call=usd)})
+
+
 @pytest.mark.parametrize("initial_cap, initial_cost", [(False, 0.0), (True, 0.0), (True, 0.25)])
 def test_retry_keeps_the_original_charge_across_price_changes(initial_cap, initial_cost):
     tracker = CorrelationBudgetTracker(
         BUDGETS if initial_cap else [],
-        bindings={"tools": {"Job": {"cost_usd_per_call": initial_cost}}},
+        bindings=job_price(initial_cost),
     )
     with tracker.reserve_tool_call("run", "Job", "effect"):
         assert tracker.get_snapshot("run").reserved_usd == initial_cost
 
-    tracker.update_rules(BUDGETS, bindings={"tools": {"Job": {"cost_usd_per_call": 0.75}}})
+    tracker.update_rules(BUDGETS, bindings=job_price(0.75))
     with tracker.reserve_tool_call("run", "Job", "effect"):
         assert tracker.get_snapshot("run").reserved_usd == 0
     assert tracker.get_snapshot("run").total_usd == initial_cost

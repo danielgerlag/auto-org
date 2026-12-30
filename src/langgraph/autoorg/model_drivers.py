@@ -11,14 +11,13 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol, runtime_checkable
 
 from autoorg_core.bindings import (
+    CompactionBindingEntry,
+    DecisionTierEntry,
+    ModelTierEntry,
+    OrgBindingsConfig,
     OrgBindingsValidationError,
-    require_decision_tier,
-    resolve_decision_tier,
-    resolve_model_provider,
-    resolve_model_tier,
 )
-from autoorg_core.compaction import resolve_compaction
-from ._provider_utils import JudgeResult, provider_name, tier_maps
+from ._provider_utils import JudgeResult
 
 _SUMMARY_INSTRUCTIONS = (
     "You are a precise conversation compactor. Summarize earlier messages concisely, "
@@ -45,7 +44,7 @@ class ModelTurnRequest:
 
     - Attached files are `{"type": "file_bytes", "media_type", "filename", "bytes"}` content blocks.
     - Records a driver returned in `ModelTurn.messages` come back unchanged."""
-    tier: dict[str, Any]
+    tier: ModelTierEntry
     instructions: str
     messages: list[dict[str, Any]]
     tools: list[dict[str, Any]]
@@ -77,13 +76,13 @@ class ModelDriver(Protocol):
         """False when the bindings call no model through this driver, so it has no client."""
         return True
 
-    def validate(self, bindings: dict[str, Any]) -> None:
+    def validate(self, bindings: OrgBindingsConfig) -> None:
         """Raises for bindings this provider rejects. Opens its client, so a missing SDK or credential fails here."""
 
     def run_turn(self, request: ModelTurnRequest) -> ModelTurn:
         raise NotImplementedError(f"Provider '{self.name}' does not run agent turns.")
 
-    def summarize(self, tier: dict[str, Any], transcript: str, message_count: int) -> str:
+    def summarize(self, tier: ModelTierEntry, transcript: str, message_count: int) -> str:
         """Condenses earlier messages for thread compaction."""
         turn = self.run_turn(ModelTurnRequest(
             tier=tier,
@@ -115,7 +114,7 @@ class ModelDriver(Protocol):
 class AgentHarnessRequest:
     """One whole agent activation, for a driver that runs its own tool loop."""
     agent_name: str
-    tier: dict[str, Any]
+    tier: ModelTierEntry
     drivers: ModelDrivers
     instructions: str
     history: list[dict[str, Any]]
@@ -124,8 +123,8 @@ class AgentHarnessRequest:
     tool_handlers: dict[str, Callable[[dict[str, Any]], str]]
     max_turns: int
     max_tokens: int
-    compaction: dict[str, Any] | None
-    summarizer_tier: dict[str, Any] | None
+    compaction: CompactionBindingEntry | None
+    summarizer_tier: ModelTierEntry | None
     sandbox: Any
     on_tool_call: Callable[[str], None]
     on_tool_error: Callable[[str, Exception], None]
@@ -149,15 +148,16 @@ class AgentHarness(Protocol):
 class LangChainBackend(Protocol):
     """A driver that can serve as the `backend_provider` of a Deep Agents tier."""
 
-    def langchain_model(self, tier: dict[str, Any]) -> Any: ...
+    def langchain_model(self, tier: ModelTierEntry) -> Any: ...
 
 
-ModelDriverFactory = Callable[[dict[str, Any]], ModelDriver]
+ModelDriverFactory = Callable[[OrgBindingsConfig], ModelDriver]
 _FACTORIES: dict[str, ModelDriverFactory] = {}
 
 
 def register_model_driver(name: str, factory: ModelDriverFactory) -> None:
-    """Serves `provider = "<name>"`. `factory` gets the bindings. A second registration replaces the first."""
+    """Serves `provider = "<name>"`. `factory` gets the bindings: the provider's own section is in `providers`, and keys
+    of a tier that only this provider knows are in the tier's `extra`. A second registration replaces the first."""
     _FACTORIES[_normalize(name)] = factory
 
 
@@ -172,7 +172,7 @@ class ModelDrivers:
         self._drivers = {_normalize(driver.name): driver for driver in drivers}
 
     @classmethod
-    def from_bindings(cls, bindings: dict[str, Any]) -> ModelDrivers:
+    def from_bindings(cls, bindings: OrgBindingsConfig) -> ModelDrivers:
         return cls(factory(bindings) for factory in _FACTORIES.values())
 
     def __iter__(self) -> Iterator[ModelDriver]:
@@ -194,21 +194,20 @@ class ModelDrivers:
             )
         return driver
 
-    def validate(self, bindings: dict[str, Any], ir: dict[str, Any]) -> None:
+    def validate(self, bindings: OrgBindingsConfig, ir: dict[str, Any]) -> None:
         """Fails at startup, not at the first turn, for bad bindings or a tier of this org that no driver serves."""
         for driver in self:
             driver.validate(bindings)
-        model_tiers, decision_tiers = tier_maps(bindings)
         for agent in ir.get("agents") or []:
-            tier = resolve_model_tier(model_tiers, agent.get("modelTier"))
+            tier = bindings.find_model_tier(agent.get("modelTier"))
             if tier is not None:
                 used_by = f" (model tier '{agent['modelTier']}', agent '{agent['name']}')"
                 # A harness can summarize with models that have no driver.
-                if not isinstance(self._require(provider_name(tier), used_by), AgentHarness):
-                    self._require_turns(provider_name(tier), used_by)
-                    self._validate_summarizer(bindings, model_tiers, agent["name"])
+                if not isinstance(self._require(tier.provider, used_by), AgentHarness):
+                    self._require_turns(tier.provider, used_by)
+                    self._validate_summarizer(bindings, agent["name"])
         for judge in ir.get("judges") or []:
-            tier = resolve_decision_tier(decision_tiers, judge.get("decisionTier"))
+            tier = bindings.find_decision_tier(judge.get("decisionTier"))
             if tier is not None:
                 self.for_judge(judge, tier)
 
@@ -216,18 +215,18 @@ class ModelDrivers:
         if type(self._require(provider, used_by)).run_turn is ModelDriver.run_turn:
             raise OrgBindingsValidationError(f"Provider '{provider}' does not run agent turns{used_by}.")
 
-    def _validate_summarizer(self, bindings: dict[str, Any], model_tiers: dict[str, Any], agent_name: str) -> None:
-        policy = resolve_compaction(bindings, agent_name)
-        if policy is None or policy["strategy"] != "summarize" or not policy["summarizer_tier"]:
+    def _validate_summarizer(self, bindings: OrgBindingsConfig, agent_name: str) -> None:
+        policy = bindings.resolve_compaction(agent_name)
+        if policy is None or policy.strategy != "summarize" or not policy.summarizer_tier:
             return
-        tier = resolve_model_tier(model_tiers, policy["summarizer_tier"])
+        tier = bindings.find_model_tier(policy.summarizer_tier)
         if tier is not None:
-            self._require_turns(resolve_model_provider(tier),
-                                f" (summarizer tier '{policy['summarizer_tier']}', agent '{agent_name}')")
+            self._require_turns(
+                tier.model_provider, f" (summarizer tier '{policy.summarizer_tier}', agent '{agent_name}')")
 
-    def for_judge(self, judge_ir: dict[str, Any], tier: dict[str, Any]) -> ModelDriver:
+    def for_judge(self, judge_ir: dict[str, Any], tier: DecisionTierEntry) -> ModelDriver:
         used_by = f" (decision tier '{judge_ir['decisionTier']}', judge '{judge_ir.get('name')}')"
-        driver = self._require(provider_name(tier), used_by)
+        driver = self._require(tier.provider, used_by)
         if not driver.supports_judges:
             raise OrgBindingsValidationError(f"Provider '{driver.name}' does not evaluate judges{used_by}.")
         return driver
@@ -251,10 +250,10 @@ class ModelDrivers:
 class RoutingJudgeDriver:
     """Sends each judge to the driver of its decision tier."""
 
-    def __init__(self, decision_tiers: dict[str, dict[str, Any]], drivers: ModelDrivers):
-        self._tiers = decision_tiers
+    def __init__(self, bindings: OrgBindingsConfig, drivers: ModelDrivers):
+        self._bindings = bindings
         self._drivers = drivers
 
     def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> JudgeResult:
-        tier = require_decision_tier(self._tiers, judge_ir["decisionTier"])
+        tier = self._bindings.require_decision_tier(judge_ir["decisionTier"])
         return self._drivers.for_judge(judge_ir, tier).evaluate_judge(judge_ir, evidence_values)

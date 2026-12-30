@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -27,6 +27,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import SplitResult, quote, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, Request, build_opener
 
+from .bindings import SandboxCredentialRuleEntry, SandboxProfileEntry, SectionReader
 from .sandbox import SandboxAuditEvent, SandboxError, SandboxRuntimeHooks, utc_now_iso
 
 MAX_PROXY_BODY_BYTES = 10 * 1024 * 1024
@@ -89,6 +90,40 @@ def parse_proxy_tls_intercept_mode(raw: Any) -> str:
         "PROVIDER_ERROR",
         f"Invalid [sandboxes].proxy_tls_intercept '{raw}': expected 'off', 'credentials', or 'all'.",
     )
+
+
+@dataclass(frozen=True)
+class SandboxProxyOptions:
+    """The `[sandboxes]` keys that say how a sandbox reaches the egress proxy and the identity broker."""
+    proxy_host: str | None = None
+    proxy_port: int = 0
+    proxy_public_url: str | None = None
+    external_proxy_url: str | None = field(default=None, repr=False)
+    proxy_tls: bool = False
+    proxy_tls_intercept: str = "off"
+    proxy_ca_cert: str | None = None
+    proxy_ca_key: str | None = None
+    proxy_tls_sans: tuple[str, ...] = ()
+    proxy_signing_secret: str | None = field(default=None, repr=False)
+    identity_port: int = 0
+    egress_enforced: bool = False
+
+    @classmethod
+    def read(cls, options: SectionReader) -> SandboxProxyOptions:
+        return cls(
+            proxy_host=options.text("proxy_host"),
+            proxy_port=options.integer("proxy_port", 0, maximum=65535),
+            proxy_public_url=options.text("proxy_public_url"),
+            external_proxy_url=options.text("external_proxy_url"),
+            proxy_tls=options.boolean("proxy_tls", False),
+            proxy_tls_intercept=parse_proxy_tls_intercept_mode(options.scalar("proxy_tls_intercept")),
+            proxy_ca_cert=options.text("proxy_ca_cert"),
+            proxy_ca_key=options.text("proxy_ca_key"),
+            proxy_tls_sans=tuple(name.strip() for name in (options.text("proxy_tls_sans") or "").split(",") if name.strip()),
+            proxy_signing_secret=options.text("proxy_signing_secret"),
+            identity_port=options.integer("identity_port", 0, maximum=65535),
+            egress_enforced=options.boolean("egress_enforced", False, zero_one=True),
+        )
 
 
 def normalize_tls_host(host: str | None) -> str:
@@ -859,15 +894,15 @@ def is_loopback_or_unspecified_host(host: str | None) -> bool:
         return False
 
 
-def get_configured_cloud_firewall_hosts(cfg: dict[str, Any], profile_cfg: dict[str, Any]) -> list[str]:
+def get_configured_cloud_firewall_hosts(options: SandboxProxyOptions, profile: SandboxProfileEntry) -> list[str]:
     hosts: list[str] = []
     seen: set[str] = set()
-    primary = get_configured_cloud_proxy_host(cfg)
+    primary = get_configured_cloud_proxy_host(options)
     if primary:
         hosts.append(primary)
         seen.add(primary.lower())
-    if profile_cfg.get("credentials"):
-        raw_proxy_host = str(cfg.get("proxy_host") or "").strip().strip("[]")
+    if profile.credentials:
+        raw_proxy_host = (options.proxy_host or "").strip("[]")
         if raw_proxy_host and not is_loopback_or_unspecified_host(raw_proxy_host) and raw_proxy_host.lower() not in seen:
             hosts.append(raw_proxy_host)
             seen.add(raw_proxy_host.lower())
@@ -894,42 +929,27 @@ def resolve_proxy_ipv4_cidrs_for_hosts(
     return ordered
 
 
-def has_cloud_identity(profile_cfg: dict[str, Any]) -> bool:
-    cid = profile_cfg.get("cloud_identity")
-    return isinstance(cid, dict) and bool(
-        cid.get("aws_role_arn") or cid.get("azure_managed_identity_client_id") or cid.get("gcp_service_account")
-    )
-
-
-def compute_runtime_policy_hash(profile_cfg: dict[str, Any]) -> str:
+def compute_runtime_policy_hash(profile: SandboxProfileEntry) -> str:
     import hashlib
-    parts = [f"v1|eg={str(profile_cfg.get('egress', 'deny_all')).strip().lower()}"]
-    ah = sorted(str(h).strip().lower() for h in (profile_cfg.get("allowed_hosts") or []) if str(h).strip())
-    if ah:
-        parts.append("|ah=" + ",".join(ah))
-    creds = []
-    for c in profile_cfg.get("credentials") or []:
-        if not isinstance(c, dict):
-            continue
-        hosts = ",".join(sorted(str(h).strip().lower() for h in (c.get("hosts") or []) if str(h).strip()))
-        creds.append(
-            f"{str(c.get('name') or '').strip().lower()}|{hosts}|"
-            f"{str(c.get('header') or 'Authorization').strip().lower()}|"
-            f"{str(c.get('scheme') if c.get('scheme') is not None else 'Bearer').strip()}|"
-            f"{str(c.get('secret_env') or '').strip()}"
-        )
-    if creds:
-        parts.append("|creds=" + ";".join(sorted(creds)))
-    cid = profile_cfg.get("cloud_identity")
-    if isinstance(cid, dict):
+    parts = [f"v1|eg={profile.egress}"]
+    if profile.allowed_hosts:
+        parts.append("|ah=" + _sorted_hosts(profile.allowed_hosts))
+    if profile.credentials:
+        parts.append("|creds=" + ";".join(sorted(
+            f"{rule.name.lower()}|{_sorted_hosts(rule.hosts)}|{rule.header.lower()}|{rule.scheme}|{rule.secret_env or ''}"
+            for rule in profile.credentials)))
+    identity = profile.cloud_identity
+    if identity is not None:
         parts.append(
-            f"|cid={str(cid.get('aws_role_arn') or '').strip()}|"
-            f"{str(cid.get('aws_region') or '').strip()}|"
-            f"{str(cid.get('azure_managed_identity_client_id') or '').strip()}|"
-            f"{str(cid.get('gcp_service_account') or '').strip()}|"
-            f"{int(cid.get('token_ttl_sec') or 600)}"
+            f"|cid={identity.aws_role_arn or ''}|{identity.aws_region or ''}|"
+            f"{identity.azure_managed_identity_client_id or ''}|{identity.gcp_service_account or ''}|"
+            f"{identity.token_ttl_seconds}"
         )
     return hashlib.sha256("".join(parts).encode("utf-8")).hexdigest()[:24]
+
+
+def _sorted_hosts(hosts: tuple[str, ...]) -> str:
+    return ",".join(sorted(host.lower() for host in hosts))
 
 
 def compute_network_policy_hash(
@@ -945,17 +965,12 @@ def compute_network_policy_hash(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
-def get_configured_cloud_proxy_host(cfg: dict[str, Any]) -> str | None:
-    proxy_public_url = str(cfg.get("proxy_public_url") or "").strip()
-    if proxy_public_url:
-        return (parse_http_proxy_url(proxy_public_url, "proxy_public_url").hostname or "").strip("[]") or None
-    external_proxy_url = str(cfg.get("external_proxy_url") or "").strip()
-    if external_proxy_url:
-        return (parse_http_proxy_url(external_proxy_url, "external_proxy_url").hostname or "").strip("[]") or None
-    proxy_host = str(cfg.get("proxy_host") or "").strip()
-    if proxy_host:
-        return proxy_host.strip("[]") or None
-    return None
+def get_configured_cloud_proxy_host(options: SandboxProxyOptions) -> str | None:
+    if options.proxy_public_url:
+        return (parse_http_proxy_url(options.proxy_public_url, "proxy_public_url").hostname or "").strip("[]") or None
+    if options.external_proxy_url:
+        return (parse_http_proxy_url(options.external_proxy_url, "external_proxy_url").hostname or "").strip("[]") or None
+    return (options.proxy_host or "").strip("[]") or None
 
 
 def _format_authority(parsed: SplitResult) -> str:
@@ -1001,23 +1016,22 @@ def extract_built_in_proxy_lease_token(hooks: SandboxRuntimeHooks | None) -> str
 
 
 def resolve_effective_external_proxy_url(
-    cfg: dict[str, Any],
-    profile_cfg: dict[str, Any],
+    options: SandboxProxyOptions,
+    profile: SandboxProfileEntry,
     hooks: SandboxRuntimeHooks | None,
 ) -> str | None:
-    if str(profile_cfg.get("egress", "deny_all")).strip().lower() == "deny_all":
+    if profile.egress == "deny_all":
         return None
 
-    proxy_public_url = str(cfg.get("proxy_public_url") or "").strip()
-    if proxy_public_url:
+    if options.proxy_public_url:
         token = extract_built_in_proxy_lease_token(hooks)
         return (
-            build_authenticated_proxy_url(proxy_public_url, token, "proxy_public_url")
+            build_authenticated_proxy_url(options.proxy_public_url, token, "proxy_public_url")
             if token
             else None
         )
 
-    ext_proxy = str(cfg.get("external_proxy_url") or "").strip()
+    ext_proxy = options.external_proxy_url
     if not ext_proxy:
         return None
 
@@ -1117,14 +1131,14 @@ def extract_provider_error_message(response_body: str | None) -> str:
     return trimmed[:400] + ("..." if len(trimmed) > 400 else "")
 
 
-class _NoRedirectHandler(HTTPRedirectHandler):
+class NoRedirectHandler(HTTPRedirectHandler):
     """Never follow 3xx redirects inside the host proxy (prevents SSRF / allowlist bypass / secret leaks)."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
         return None
 
 
-_NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler)
+_NO_REDIRECT_OPENER = build_opener(NoRedirectHandler)
 
 
 def _parse_connect_authority_detail(authority: str) -> tuple[str, int, bool] | None:
@@ -1172,7 +1186,7 @@ class EgressProxyLease:
     token: str
     agent_name: str
     thread_key: str
-    profile_cfg: dict[str, Any]
+    profile: SandboxProfileEntry
 
 
 def host_matches(pattern: str, host: str, port: int) -> bool:
@@ -1188,89 +1202,56 @@ def host_matches(pattern: str, host: str, port: int) -> bool:
     return False
 
 
-def is_host_allowed(profile_cfg: dict[str, Any], host: str, port: int) -> bool:
-    policy = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+def is_host_allowed(profile: SandboxProfileEntry, host: str, port: int) -> bool:
+    policy = profile.egress
     if policy == "allow_all":
         return True
     if policy == "deny_all":
         return False
-    candidates: list[str] = list(profile_cfg.get("allowed_hosts") or [])
-    for cred in profile_cfg.get("credentials") or []:
-        if isinstance(cred, dict):
-            candidates.extend(cred.get("hosts") or [])
-    return any(host_matches(str(p), host, port) for p in candidates)
+    patterns = (*profile.allowed_hosts, *(host for rule in profile.credentials for host in rule.hosts))
+    return any(host_matches(pattern, host, port) for pattern in patterns)
 
 
-def find_credential_rule(profile_cfg: dict[str, Any], host: str, port: int) -> dict[str, Any] | None:
-    for cred in profile_cfg.get("credentials") or []:
-        if not isinstance(cred, dict):
-            continue
-        for pat in cred.get("hosts") or []:
-            if host_matches(str(pat), host, port):
-                return cred
-    return None
+def find_credential_rule(profile: SandboxProfileEntry, host: str, port: int) -> SandboxCredentialRuleEntry | None:
+    return next((rule for rule in profile.credentials
+                 if any(host_matches(pattern, host, port) for pattern in rule.hosts)), None)
 
 
-def _resolve_secret(rule: dict[str, Any]) -> str | None:
-    env_name = str(rule.get("secret_env") or "").strip()
-    if env_name:
-        val = os.environ.get(env_name)
-        if val:
-            return val
-    raw = rule.get("secret_value")
-    return str(raw) if raw else None
+def _resolve_secret(rule: SandboxCredentialRuleEntry) -> str | None:
+    return (os.environ.get(rule.secret_env) if rule.secret_env else None) or rule.secret_value
 
 
-def scrub_credential_secrets(text: str, profile_cfg: dict[str, Any] | None) -> str:
-    if not text or not isinstance(profile_cfg, dict):
-        return text
-    creds = profile_cfg.get("credentials") or []
-    if not creds:
-        return text
+def _authorization_value(rule: SandboxCredentialRuleEntry, secret: str) -> str:
+    """`scheme = "Basic:<user>"` sends the secret as that user's password."""
+    if rule.scheme.lower().startswith("basic:"):
+        return "Basic " + base64.b64encode(f"{rule.scheme[6:]}:{secret}".encode("utf-8")).decode("ascii")
+    return f"{rule.scheme} {secret}" if rule.scheme else secret
+
+
+def _add_credential(profile: SandboxProfileEntry, host: str, port: int, headers: dict[str, str]) -> str:
+    """Adds the credential for this host to the request. Returns the name of its rule, or an empty string."""
+    rule = find_credential_rule(profile, host, port)
+    secret = _resolve_secret(rule) if rule is not None else None
+    if rule is None or not secret:
+        return ""
+    _set_header_case_insensitive(headers, rule.header, _authorization_value(rule, secret))
+    return rule.name
+
+
+def scrub_credential_secrets(text: str, profile: SandboxProfileEntry) -> str:
+    return _scrub_with_secrets(text, _collect_credential_secrets(profile)) if text else text
+
+
+def _collect_credential_secrets(profile: SandboxProfileEntry) -> list[str]:
+    """The secrets to redact, longest first. Shorter ones than 4 characters would match ordinary text."""
     secrets_set: set[str] = set()
-    for rule in creds:
-        if not isinstance(rule, dict):
-            continue
+    for rule in profile.credentials:
         secret = _resolve_secret(rule)
         if not secret or len(secret) < 4:
             continue
         secrets_set.add(secret)
-        raw_scheme = rule.get("scheme")
-        scheme = "Bearer" if raw_scheme is None else str(raw_scheme).strip()
-        if scheme.lower().startswith("basic:"):
-            user = scheme[6:]
-            encoded = base64.b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
-            if len(encoded) >= 4:
-                secrets_set.add(encoded)
-    if not secrets_set:
-        return text
-    out = text
-    for s in sorted(secrets_set, key=len, reverse=True):
-        out = out.replace(s, REDACTED_PLACEHOLDER)
-    return out
-
-
-def _collect_credential_secrets(profile_cfg: dict[str, Any] | None) -> list[str]:
-    if not isinstance(profile_cfg, dict):
-        return []
-    creds = profile_cfg.get("credentials") or []
-    if not creds:
-        return []
-    secrets_set: set[str] = set()
-    for rule in creds:
-        if not isinstance(rule, dict):
-            continue
-        secret = _resolve_secret(rule)
-        if not secret or len(secret) < 4:
-            continue
-        secrets_set.add(secret)
-        raw_scheme = rule.get("scheme")
-        scheme = "Bearer" if raw_scheme is None else str(raw_scheme).strip()
-        if scheme.lower().startswith("basic:"):
-            user = scheme[6:]
-            encoded = base64.b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
-            if len(encoded) >= 4:
-                secrets_set.add(encoded)
+        if rule.scheme.lower().startswith("basic:"):
+            secrets_set.add(_authorization_value(rule, secret).removeprefix("Basic "))
     return sorted(secrets_set, key=len, reverse=True)
 
 
@@ -1307,12 +1288,12 @@ def _scrub_json_obj(obj: Any, secrets: list[str]) -> tuple[Any, bool]:
     return obj, False
 
 
-def scrub_json_line(line: str, profile_cfg: dict[str, Any] | None) -> str:
+def scrub_json_line(line: str, profile: SandboxProfileEntry) -> str:
     """Scrub secrets from a streaming line that may contain serialized JSON (such as JSON-RPC 2.0 MCP frames).
     Decodes JSON string values before redacting so escaped quotes, backslashes, or \\uXXXX sequences cannot bypass scrubbing."""
-    if not line or not isinstance(profile_cfg, dict):
+    if not line:
         return line
-    secrets = _collect_credential_secrets(profile_cfg)
+    secrets = _collect_credential_secrets(profile)
     if not secrets:
         return line
     stripped = line.lstrip()
@@ -1357,35 +1338,27 @@ def _b64url_decode(text: str) -> bytes | None:
 def _create_signed_token(
     agent_name: str,
     thread_key: str,
-    profile_cfg: dict[str, Any],
+    profile: SandboxProfileEntry,
     key: bytes,
     ttl_sec: int,
 ) -> str:
     creds_payload: list[dict[str, Any]] = []
-    for c in profile_cfg.get("credentials") or []:
-        if not isinstance(c, dict):
-            continue
-        entry: dict[str, Any] = {
-            "n": str(c.get("name") or ""),
-            "h": [str(h) for h in (c.get("hosts") or [])],
-            "hd": str(c.get("header") or "Authorization"),
-            "s": "Bearer" if c.get("scheme") is None else str(c.get("scheme")),
-        }
-        if c.get("secret_env"):
-            entry["se"] = str(c["secret_env"])
+    for rule in profile.credentials:
+        entry: dict[str, Any] = {"n": rule.name, "h": list(rule.hosts), "hd": rule.header, "s": rule.scheme}
+        if rule.secret_env:
+            entry["se"] = rule.secret_env
         creds_payload.append(entry)
 
     payload: dict[str, Any] = {
         "a": agent_name,
         "t": thread_key,
-        "p": str(profile_cfg.get("name") or ""),
-        "e": str(profile_cfg.get("egress") or "deny_all"),
+        "p": profile.name,
+        "e": profile.egress,
         "exp": int(time.time()) + ttl_sec,
         "jti": secrets.token_hex(8),
     }
-    allowed_hosts = [str(h) for h in (profile_cfg.get("allowed_hosts") or [])]
-    if allowed_hosts:
-        payload["h"] = allowed_hosts
+    if profile.allowed_hosts:
+        payload["h"] = list(profile.allowed_hosts)
     if creds_payload:
         payload["c"] = creds_payload
 
@@ -1427,7 +1400,7 @@ class SandboxEgressProxy:
         proxy_tls_sans: list[str] | None = None,
         signing_secret: str | None = None,
         lease_ttl_sec: int = DEFAULT_LEASE_TTL_SEC,
-        resolve_profile: Callable[[str], dict[str, Any] | None] | None = None,
+        resolve_profile: Callable[[str], SandboxProfileEntry | None] | None = None,
     ) -> None:
         self._bind_host = bind_host
         self._on_audit = on_audit
@@ -1468,7 +1441,7 @@ class SandboxEgressProxy:
                     "localhost", extra_sans=self._proxy_tls_sans
                 )
         self._opener = (
-            build_opener(_NoRedirectHandler, HTTPSHandler(context=ssl_context))
+            build_opener(NoRedirectHandler, HTTPSHandler(context=ssl_context))
             if ssl_context is not None
             else _NO_REDIRECT_OPENER
         )
@@ -1515,12 +1488,12 @@ class SandboxEgressProxy:
                 self.end_headers()
                 self.wfile.write(data)
 
-            def _should_intercept_connect(self, profile_cfg: dict[str, Any], host: str, port: int) -> bool:
+            def _should_intercept_connect(self, profile: SandboxProfileEntry, host: str, port: int) -> bool:
                 if parent._ca is None or parent.tls_intercept_mode == "off":
                     return False
                 if parent.tls_intercept_mode == "all":
                     return True
-                return find_credential_rule(profile_cfg, host, port) is not None
+                return find_credential_rule(profile, host, port) is not None
 
             def _handle_intercepted_connect(self, lease: EgressProxyLease, host: str, port: int) -> None:
                 self.wfile.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -1632,21 +1605,7 @@ class SandboxEgressProxy:
                             continue
                         out_headers[k] = v
 
-                    rule = find_credential_rule(lease.profile_cfg, host, port)
-                    cred_name = ""
-                    if rule is not None:
-                        secret = _resolve_secret(rule)
-                        if secret:
-                            header_name = str(rule.get("header") or "Authorization").strip()
-                            raw_scheme = rule.get("scheme")
-                            scheme = "Bearer" if raw_scheme is None else str(raw_scheme).strip()
-                            if scheme.lower().startswith("basic:"):
-                                user = scheme[6:]
-                                encoded = base64.b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
-                                _set_header_case_insensitive(out_headers, header_name, f"Basic {encoded}")
-                            else:
-                                _set_header_case_insensitive(out_headers, header_name, f"{scheme} {secret}" if scheme else secret)
-                            cred_name = str(rule.get("name") or "")
+                    cred_name = _add_credential(lease.profile, host, port, out_headers)
 
                     parent._emit(
                         "egress_allow",
@@ -1724,11 +1683,11 @@ class SandboxEgressProxy:
                     self._send_text(400, f"Malformed CONNECT authority '{self.path}'.")
                     return
                 host, port = parsed_auth
-                if not is_host_allowed(lease.profile_cfg, host, port):
+                if not is_host_allowed(lease.profile, host, port):
                     parent._emit("egress_deny", lease, f"CONNECT denied to {host}:{port}", {"host": host, "port": str(port), "method": "CONNECT"})
                     self._send_text(403, f"AutoOrg sandbox egress policy denied host '{host}'.")
                     return
-                if self._should_intercept_connect(lease.profile_cfg, host, port):
+                if self._should_intercept_connect(lease.profile, host, port):
                     self._handle_intercepted_connect(lease, host, port)
                     return
                 parent._emit("egress_allow", lease, f"CONNECT allowed to {host}:{port}", {"host": host, "port": str(port), "method": "CONNECT"})
@@ -1788,15 +1747,14 @@ class SandboxEgressProxy:
                     rule_name = unquote(rest[:slash] if slash >= 0 else rest)
                     upstream_path = rest[slash:] if slash >= 0 else "/"
                     rule = next(
-                        (c for c in (lease.profile_cfg.get("credentials") or [])
-                         if isinstance(c, dict) and str(c.get("name") or "").lower() == rule_name.lower()),
+                        (rule for rule in lease.profile.credentials if rule.name.lower() == rule_name.lower()),
                         None,
                     )
                     if rule is None:
                         parent._emit("egress_deny", lease, f"Gateway denied unknown credential rule '{rule_name}'", {"rule": rule_name, "method": self.command})
                         self._send_text(403, f"Credential gateway rule '{rule_name}' is not authorized for this sandbox.")
                         return
-                    req_host = (self.headers.get("X-Aorg-Target-Host") or "").strip() or str((rule.get("hosts") or [""])[0]).strip()
+                    req_host = (self.headers.get("X-Aorg-Target-Host") or "").strip() or rule.hosts[0]
                     if req_host.startswith("*."):
                         self._send_text(400, "Wildcard credential rule requires an explicit X-Aorg-Target-Host header.")
                         return
@@ -1809,7 +1767,7 @@ class SandboxEgressProxy:
                         self._send_text(400, "X-Aorg-Target-Scheme: http is only permitted for loopback hosts; upstream credentials require HTTPS.")
                         return
                     gport = gp.port or (443 if gp.scheme == "https" else 80)
-                    if not gp.hostname or not any(host_matches(str(h), gp.hostname, gport) for h in (rule.get("hosts") or [])):
+                    if not gp.hostname or not any(host_matches(h, gp.hostname, gport) for h in rule.hosts):
                         parent._emit("egress_deny", lease, f"Gateway denied host '{gp.hostname}' for rule '{rule_name}'", {"host": gp.hostname or "", "rule": rule_name, "method": self.command})
                         self._send_text(403, f"Host '{gp.hostname}' is not permitted by credential rule '{rule_name}'.")
                         return
@@ -1820,7 +1778,7 @@ class SandboxEgressProxy:
                     return
                 host = parsed.hostname
                 port = parsed.port or (443 if parsed.scheme == "https" else 80)
-                if not is_host_allowed(lease.profile_cfg, host, port):
+                if not is_host_allowed(lease.profile, host, port):
                     parent._emit("egress_deny", lease, f"{self.command} denied to {host}:{port}", {"host": host, "port": str(port), "method": self.command})
                     self._send_text(403, f"AutoOrg sandbox egress policy denied host '{host}'.")
                     return
@@ -1860,21 +1818,7 @@ class SandboxEgressProxy:
                         continue
                     out_headers[k] = v
 
-                rule = find_credential_rule(lease.profile_cfg, host, port)
-                cred_name = ""
-                if rule is not None:
-                    secret = _resolve_secret(rule)
-                    if secret:
-                        header_name = str(rule.get("header") or "Authorization").strip()
-                        raw_scheme = rule.get("scheme")
-                        scheme = "Bearer" if raw_scheme is None else str(raw_scheme).strip()
-                        if scheme.lower().startswith("basic:"):
-                            user = scheme[6:]
-                            encoded = base64.b64encode(f"{user}:{secret}".encode("utf-8")).decode("ascii")
-                            _set_header_case_insensitive(out_headers, header_name, f"Basic {encoded}")
-                        else:
-                            _set_header_case_insensitive(out_headers, header_name, f"{scheme} {secret}" if scheme else secret)
-                        cred_name = str(rule.get("name") or "")
+                cred_name = _add_credential(lease.profile, host, port, out_headers)
 
                 parent._emit(
                     "egress_allow",
@@ -2048,44 +1992,31 @@ class SandboxEgressProxy:
 
         profile_name = str(payload.get("p") or "")
         local_profile = self._resolve_profile(profile_name) if (profile_name and self._resolve_profile) else None
-        local_creds = (local_profile.get("credentials") or []) if isinstance(local_profile, dict) else []
-
-        creds: list[dict[str, Any]] = []
-        for c in payload.get("c") or []:
-            if not isinstance(c, dict):
-                continue
-            cname = str(c.get("n") or "")
-            local_rule = next(
-                (r for r in local_creds if isinstance(r, dict) and str(r.get("name") or "").lower() == cname.lower()),
-                None,
+        # The token names its rules but never carries a secret, so `secret_value` comes from this replica's own profile.
+        secrets_by_rule = {rule.name.lower(): rule.secret_value for rule in local_profile.credentials} if local_profile else {}
+        credentials = tuple(
+            SandboxCredentialRuleEntry(
+                name=str(item.get("n") or ""),
+                hosts=tuple(item.get("h") or ()),
+                header=str(item.get("hd") or "Authorization"),
+                scheme=str(item.get("s") or ""),
+                secret_env=item.get("se"),
+                secret_value=secrets_by_rule.get(str(item.get("n") or "").lower()),
             )
-            rule: dict[str, Any] = {
-                "name": cname,
-                "hosts": list(c.get("h") or []),
-                "header": str(c.get("hd") or "Authorization"),
-                "scheme": "" if c.get("s") is None else str(c.get("s")),
-            }
-            if c.get("se"):
-                rule["secret_env"] = str(c["se"])
-            if local_rule and local_rule.get("secret_value"):
-                rule["secret_value"] = local_rule["secret_value"]
-            creds.append(rule)
+            for item in payload.get("c") or [] if isinstance(item, dict)
+        )
+        profile = SandboxProfileEntry(
+            name=profile_name, egress=str(payload.get("e") or "deny_all"),
+            allowed_hosts=tuple(payload.get("h") or ()), credentials=credentials)
+        return EgressProxyLease(token, str(payload.get("a") or ""), str(payload.get("t") or ""), profile)
 
-        profile_cfg: dict[str, Any] = {
-            "name": profile_name,
-            "egress": str(payload.get("e") or "deny_all"),
-            "allowed_hosts": list(payload.get("h") or []),
-            "credentials": creds,
-        }
-        return EgressProxyLease(token, str(payload.get("a") or ""), str(payload.get("t") or ""), profile_cfg)
-
-    def register_lease(self, agent_name: str, thread_key: str, profile_cfg: dict[str, Any]) -> str:
+    def register_lease(self, agent_name: str, thread_key: str, profile: SandboxProfileEntry) -> str:
         if self._signing_key is not None:
-            tok = _create_signed_token(agent_name, thread_key, profile_cfg, self._signing_key, self._lease_ttl_sec)
+            tok = _create_signed_token(agent_name, thread_key, profile, self._signing_key, self._lease_ttl_sec)
         else:
             tok = "aorg_px_" + secrets.token_hex(20)
         with self._lock:
-            self._leases[tok] = EgressProxyLease(tok, agent_name, thread_key, profile_cfg)
+            self._leases[tok] = EgressProxyLease(tok, agent_name, thread_key, profile)
         return tok
 
     def revoke_lease(self, token: str) -> bool:

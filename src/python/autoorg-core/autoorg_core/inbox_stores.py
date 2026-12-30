@@ -16,6 +16,7 @@ from typing import Any, Callable, Iterator
 import logging
 import uuid
 
+from .bindings import ActorStoreBindingEntry, resolve_path
 from .ingress_inbox import (
     InboxAdmitDecision, InboxAdmitResult, InboxClaim, InboxEntry, InboxLimits, InboxOutcome, InboxOutput, InboxPage,
     InboxStats, InboxStatus, InboxTransition, encode_length_prefixed, now_ms, output_to_dict, parse_entry,
@@ -836,62 +837,56 @@ class SqliteInboxStore(LocalInboxStore):
             self._conn.close()
 
 
-_LOCAL_BACKENDS = ("in_memory", "memory", "", "json_dir", "sqlite")
+_LOCAL_BACKENDS = ("in_memory", "json_dir", "sqlite")
 _DOCUMENT_BACKENDS = ("postgres", "azure_table", "cosmos")
 
 
-def inbox_supported(actors_cfg: dict[str, Any] | None) -> bool:
+def inbox_supported(actors: ActorStoreBindingEntry) -> bool:
     """True when `[actors]` names a backend with an inbox store (built in or registered by a plugin)."""
-    backend = str((actors_cfg or {}).get("backend", "in_memory")).strip().lower()
-    if backend in _LOCAL_BACKENDS or backend in _DOCUMENT_BACKENDS:
+    if actors.backend in _LOCAL_BACKENDS or actors.backend in _DOCUMENT_BACKENDS:
         return True
     from .backends import has_inbox_store
-    return has_inbox_store(backend)
+    return has_inbox_store(actors.backend)
 
 
-def ensure_inbox_supported(actors_cfg: dict[str, Any] | None) -> None:
+def ensure_inbox_supported(actors: ActorStoreBindingEntry) -> None:
     """Fails fast, before any store is opened, when `[actors]` names a backend without an inbox store."""
-    if inbox_supported(actors_cfg):
+    if inbox_supported(actors):
         return
-    backend = str((actors_cfg or {}).get("backend", "in_memory")).strip().lower()
     raise NotImplementedError(
-        f"[ingress] inbox = \"on\" needs an inbox store for [actors] backend '{backend}', and none is registered. Built-in "
+        f"[ingress] inbox = \"on\" needs an inbox store for [actors] backend '{actors.backend}', and none is registered. Built-in "
         "backends: in_memory, json_dir, sqlite, postgres, azure_table, cosmos. Set [ingress] inbox = \"off\" to use the "
         "synchronous path.")
 
 
-def inbox_enabled_for(mode: str, actors_cfg: dict[str, Any] | None) -> bool:
+def inbox_enabled_for(mode: str, actors: ActorStoreBindingEntry) -> bool:
     """Whether the inbox runs for `[ingress] inbox = mode` (default `"auto"`). `"auto"` falls back to the synchronous path,
     with a warning, only for a plugin actor store without an inbox store; `"on"` fails fast instead."""
     if mode not in ("on", "auto"):
         return False
     if mode == "on":
-        ensure_inbox_supported(actors_cfg)
+        ensure_inbox_supported(actors)
         return True
-    if inbox_supported(actors_cfg):
+    if inbox_supported(actors):
         return True
     import logging
     logging.getLogger(__name__).warning(
         "[ingress] inbox = \"auto\": [actors] backend '%s' has no inbox store; using the synchronous ingress path.",
-        (actors_cfg or {}).get("backend"))
+        actors.backend)
     return False
 
 
-def create_inbox_store(actors_cfg: dict[str, Any] | None, base_dir: Path, clock: Callable[[], float] | None = None) -> InboxStore:
+def create_inbox_store(actors: ActorStoreBindingEntry, base_dir: Path, clock: Callable[[], float] | None = None) -> InboxStore:
     """The inbox store that follows `[actors]`, like `create_reminder_store`."""
-    ensure_inbox_supported(actors_cfg)
-    cfg = actors_cfg or {}
-    backend = str(cfg.get("backend", "in_memory")).strip().lower()
-    if backend in ("in_memory", "memory", ""):
+    ensure_inbox_supported(actors)
+    if actors.backend == "in_memory":
         return InMemoryInboxStore(clock=clock)
-    if backend == "json_dir":
-        rel = Path(cfg.get("path", "data/actors"))
-        return JsonDirInboxStore((rel if rel.is_absolute() else (base_dir / rel)).resolve() / "_inbox", clock=clock)
-    if backend == "sqlite":
-        rel = Path(cfg.get("path", "data/actors.db"))
-        return SqliteInboxStore(rel if rel.is_absolute() else (base_dir / rel).resolve(), clock=clock)
+    if actors.backend == "json_dir":
+        return JsonDirInboxStore(resolve_path(actors.path or "data/actors", base_dir) / "_inbox", clock=clock)
+    if actors.backend == "sqlite":
+        return SqliteInboxStore(resolve_path(actors.path or "data/actors.db", base_dir), clock=clock)
     from .backends import resolve_inbox_store
-    resolved = resolve_inbox_store(backend, cfg, base_dir)
+    resolved = resolve_inbox_store(actors.backend, actors, base_dir)
     if resolved is None:
-        raise NotImplementedError(f"[actors] backend '{backend}' has no inbox store.")
+        raise NotImplementedError(f"[actors] backend '{actors.backend}' has no inbox store.")
     return resolved

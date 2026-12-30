@@ -14,7 +14,9 @@ from pathlib import Path
 import re
 import threading
 import uuid
+from collections.abc import Mapping
 from typing import Any, Callable
+from .bindings import MemoryBindingEntry, SectionReader, resolve_path
 from .actor_store import file_gate, fsync_dir
 
 
@@ -672,7 +674,7 @@ class ScopedMemoryBroker:
     def __init__(
         self,
         bundle: dict[str, Any],
-        memory_bindings: dict[str, dict[str, Any]] | None = None,
+        memory_bindings: Mapping[str, MemoryBindingEntry] | None = None,
         base_dir: Path | None = None,
         embed_factory: Callable[[str], Callable[[str], list[float] | None]] | None = None,
     ):
@@ -681,35 +683,39 @@ class ScopedMemoryBroker:
         self._shared: dict[str, MemoryBackendBase] = {}
         self._private: dict[str, MemoryBackendBase] = {}
         root = base_dir or Path.cwd()
-        mem_cfg = memory_bindings or {}
+        bindings = memory_bindings or {}
 
         def make_backend(store_key: str, kind: str) -> MemoryBackendBase:
-            b = mem_cfg.get(store_key)
-            if not b or b.get("backend", "in_memory") == "in_memory":
+            binding = bindings.get(store_key)
+            if binding is None or binding.backend == "in_memory":
                 return InMemoryStoreBackend(store_key, kind)
-            btype = b["backend"]
-            rel = b.get("path") or f"data/{store_key}.json"
-            path = Path(rel) if Path(rel).is_absolute() else (root / rel).resolve()
-            if btype == "json_kv":
-                return JsonFileKvMemoryBackend(store_key, path)
-            if btype == "jsonl_hash_log":
-                return HashChainedJsonlLogBackend(store_key, path)
-            if btype == "artifact_dir":
-                return ContentAddressedArtifactBackend(store_key, path)
-            if btype == "foundry_embeddings":
-                dep = b.get("deployment")
-                if dep and embed_factory is None:
+
+            def path(default: str) -> Path:
+                return resolve_path(binding.path or default, root)
+
+            backend = binding.backend
+            if backend == "json_kv":
+                return JsonFileKvMemoryBackend(store_key, path(f"data/{store_key}.json"))
+            if backend == "jsonl_hash_log":
+                return HashChainedJsonlLogBackend(store_key, path(f"data/{store_key}.jsonl"))
+            if backend == "artifact_dir":
+                return ContentAddressedArtifactBackend(store_key, path(f"data/{store_key}"))
+            if backend == "foundry_embeddings":
+                deployment = binding.deployment
+                if deployment and embed_factory is None:
                     raise ValueError("An embedding deployment is configured but no embedding provider is available")
-                efn = embed_factory(dep) if (embed_factory and dep) else None
-                return FoundrySemanticMemoryBackend(store_key, path, embed_fn=efn, deployment=dep, dimensions=b.get("dimensions"))
-            if btype == "git_memory_graph":
+                return FoundrySemanticMemoryBackend(
+                    store_key, path(f"data/{store_key}.vectors.json"),
+                    embed_fn=embed_factory(deployment) if embed_factory and deployment else None, deployment=deployment,
+                    dimensions=SectionReader(f"memories.{store_key}", binding.extra).optional_integer("dimensions", minimum=1))
+            if backend == "git_memory_graph":
                 from .memory_graph_backend import GitMemoryGraphBackend
-                return GitMemoryGraphBackend.from_binding(store_key, b, root)
+                return GitMemoryGraphBackend.from_binding(store_key, binding, root)
             from .backends import resolve_memory_backend
-            resolved = resolve_memory_backend(btype, store_key, kind, b, root, embed_factory)
+            resolved = resolve_memory_backend(backend, store_key, kind, binding, root, embed_factory)
             if resolved is not None:
                 return resolved
-            raise ValueError(f"Unsupported memory backend '{btype}' for '{store_key}'")
+            raise ValueError(f"Unsupported memory backend '{backend}' for '{store_key}'")
 
         for m in ir.get("memories", []):
             self._shared[m["name"]] = make_backend(m["name"], m["kind"])

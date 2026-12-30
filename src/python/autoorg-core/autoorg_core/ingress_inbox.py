@@ -25,6 +25,7 @@ import unicodedata
 import uuid
 import weakref
 
+from .bindings import IngressBindingEntry, validate_lane_concurrency
 from .budget import ToolBudgetExceededError
 from .cluster import ForwardedToolBudgetExceededError
 from .ingress_admission import compute_retry_after_sec
@@ -609,46 +610,29 @@ class IngressInboxOptions:
     exact_depth: bool = False
 
     @classmethod
-    def from_bindings(cls, cfg: dict[str, Any] | None) -> IngressInboxOptions:
-        """From an `[ingress]` table already checked by `bindings.validate_ingress_bindings`."""
-        c = cfg or {}
-        backoff = c.get("retry_backoff_sec") or [1, 300]
-        sync_wait = float(c.get("sync_wait_sec", 0))
-
-        def choice(key: str, default: str) -> str:
-            return str(c.get(key, default)).strip()
-
-        env_mode = os.environ.get("AORG_INGRESS_MODE")
-        mode_val = env_mode.strip().lower() if env_mode and env_mode.strip() else choice("mode", "sync")
-        if mode_val not in ("sync", "async"):
-            raise ValueError(f"AORG_INGRESS_MODE must be 'sync' or 'async' (got {mode_val!r}).")
-
+    def from_binding(cls, ingress: IngressBindingEntry) -> IngressInboxOptions:
         return cls(
-            async_by_default=mode_val == "async",
-            sync_wait_sec=sync_wait if sync_wait > 0 else None,
-            max_prefer_wait_sec=float(c.get("max_prefer_wait_sec", 60)),
-            release_at_handoff=choice("lane_release", "handoff") != "completed",
-            max_lane_depth=int(c.get("max_lane_depth", 1000)),
-            max_depth=int(c.get("max_depth", 100_000)),
-            dispatch_concurrency=int(c.get("dispatch_concurrency", 16)),
-            cascade_concurrency=int(c.get("cascade_concurrency", 64)),
-            lease_sec=float(c.get("lease_sec", 30)),
-            max_attempts=int(c.get("max_attempts", 8)),
-            retry_backoff_min_sec=float(backoff[0]),
-            retry_backoff_max_sec=float(backoff[1]),
-            block_lane_on_poison=choice("on_poison", "skip") == "block_lane",
-            dedup_retention_sec=float(c.get("dedup_retention_hours", 24)) * 3600.0,
-            dead_retention_sec=float(c.get("dead_retention_hours", 168)) * 3600.0,
-            require_idempotency_key=bool(c.get("require_idempotency_key", False)),
+            async_by_default=ingress.effective_mode == "async",
+            sync_wait_sec=ingress.sync_wait_seconds or None,
+            max_prefer_wait_sec=ingress.max_prefer_wait_seconds,
+            release_at_handoff=ingress.lane_release != "completed",
+            max_lane_depth=ingress.max_lane_depth,
+            max_depth=ingress.max_depth,
+            dispatch_concurrency=ingress.dispatch_concurrency,
+            cascade_concurrency=ingress.cascade_concurrency,
+            lease_sec=ingress.lease_seconds,
+            max_attempts=ingress.max_attempts,
+            retry_backoff_min_sec=ingress.retry_backoff_min_seconds,
+            retry_backoff_max_sec=ingress.retry_backoff_max_seconds,
+            block_lane_on_poison=ingress.on_poison == "block_lane",
+            dedup_retention_sec=ingress.dedup_retention_hours * 3600.0,
+            dead_retention_sec=ingress.dead_retention_hours * 3600.0,
+            require_idempotency_key=ingress.require_idempotency_key,
             target_max_concurrency={
-                name: int(t["max_concurrency"]) for name, t in (c.get("targets") or {}).items()
-                if isinstance(t, dict) and int(t.get("max_concurrency", 0)) > 0
-            },
+                name: target.max_concurrency for name, target in ingress.targets.items() if target.max_concurrency > 0},
             target_lane_concurrency={
-                name: int(t["lane_concurrency"]) for name, t in (c.get("targets") or {}).items()
-                if isinstance(t, dict) and int(t.get("lane_concurrency", 1)) > 1
-            },
-            exact_depth=bool(c.get("exact_depth", False)),
+                name: target.lane_concurrency for name, target in ingress.targets.items() if target.lane_concurrency > 1},
+            exact_depth=ingress.exact_depth,
         )
 
     def resolve_wait(self, prefer_header: str | None) -> tuple[float | None, str | None]:
@@ -776,7 +760,7 @@ class IngressInbox:
         self,
         engine: Any,
         store: Any,
-        options: IngressInboxOptions | dict[str, Any] | None = None,
+        options: IngressInboxOptions | IngressBindingEntry = IngressBindingEntry(),
         scope: str | None = None,
         pod_id: str | None = None,
         clock: Callable[[], float] | None = None,
@@ -789,13 +773,8 @@ class IngressInbox:
         self.recover_outboxes = recover_outboxes
         self.engine = engine
         self.store = store
-        self.options = options if isinstance(options, IngressInboxOptions) else IngressInboxOptions.from_bindings(options)
-        if self.options.target_lane_concurrency:
-            from .bindings import validate_ingress_targets_for_ir
-            validate_ingress_targets_for_ir(
-                {"ingress": {"targets": {k: {"lane_concurrency": v} for k, v in self.options.target_lane_concurrency.items()}}},
-                engine.ir,
-            )
+        self.options = options if isinstance(options, IngressInboxOptions) else IngressInboxOptions.from_binding(options)
+        validate_lane_concurrency(self.options.target_lane_concurrency, engine.ir)
         self.scope = scope or str(engine.ir.get("name") or "")
         self.pod_id = pod_id or socket.gethostname()
         self.clock = clock or time.time

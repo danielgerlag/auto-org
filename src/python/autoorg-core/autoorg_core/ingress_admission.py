@@ -11,6 +11,7 @@ import threading
 import time
 from typing import Any
 
+from .bindings import IngressBindingEntry
 from .telemetry import ingress_metrics
 
 INGRESS_SATURATED = "ingress_saturated"
@@ -71,9 +72,8 @@ class IngressAdmissionController:
         ingress_metrics().register(self)
 
     @classmethod
-    def from_bindings(cls, org_name: str, bindings: dict[str, Any] | None) -> IngressAdmissionController:
-        cfg = (bindings or {}).get("ingress") or {}
-        return cls(org_name, int(cfg.get("max_inflight", 0)), int(cfg.get("max_waiters_per_key", 0)))
+    def from_binding(cls, org_name: str, ingress: IngressBindingEntry) -> IngressAdmissionController:
+        return cls(org_name, ingress.max_inflight, ingress.max_waiters_per_key)
 
     @property
     def inflight(self) -> int:

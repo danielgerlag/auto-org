@@ -34,10 +34,9 @@ def open_store(backend: str):
     if backend == "azure_table":
         from autoorg_core.backends.azure_storage import AzureTableInboxDocumentStore
         return DocumentInboxStore(AzureTableInboxDocumentStore(os.environ["AUTOORG_PERSISTENCE_AZURE"], TABLE))
-    from autoorg_core.backends.cosmos import CosmosInboxDocumentStore
-    return DocumentInboxStore(CosmosInboxDocumentStore({
-        "connection_string": os.environ["AUTOORG_PERSISTENCE_COSMOS"], "database": COSMOS_DATABASE,
-        "inbox_container": COSMOS_CONTAINER}))
+    from autoorg_core.backends.cosmos import CosmosInboxDocumentStore, CosmosOptions
+    return DocumentInboxStore(CosmosInboxDocumentStore(CosmosOptions(
+        COSMOS_CONTAINER, connection_string=os.environ["AUTOORG_PERSISTENCE_COSMOS"], database=COSMOS_DATABASE)))
 
 
 def body(envelope_id: str) -> str:
@@ -87,7 +86,7 @@ def python_phase(directory: Path, backend: str) -> None:
             return inbox.admit(IngressSubmission(env, body(envelope_id), "python-pod")).receipt_id
 
         try:
-            with IngressInbox(engine, store, engine.bindings.get("ingress"), pod_id="python-pod") as inbox:
+            with IngressInbox(engine, store, engine.bindings.ingress, pod_id="python-pod") as inbox:
                 for envelope_id, receipt_id in dotnet.items():
                     entry = inbox.find_by_receipt(receipt_id)
                     assert entry is not None and entry.envelope_id == envelope_id and entry.status == InboxStatus.QUEUED, envelope_id
@@ -102,7 +101,7 @@ def python_phase(directory: Path, backend: str) -> None:
                 assert hits == ["1", "2", "1"], f".NET-admitted lanes did not drain FIFO exactly once: {hits}"
 
             # A second inbox whose dispatcher never starts admits entries for .NET to drain.
-            with IngressInbox(engine, store, engine.bindings.get("ingress"), pod_id="python-pod") as admitter:
+            with IngressInbox(engine, store, engine.bindings.ingress, pod_id="python-pod") as admitter:
                 python = {envelope_id: admit(admitter, envelope_id, key) for envelope_id, key in (("P-1", "M"), ("P-2", "M"), ("P-3", "N"))}
             assert store.lane_position(SCOPE, "P-2") == 1
             (directory / "python-receipts.json").write_text(json.dumps(python), encoding="utf-8")

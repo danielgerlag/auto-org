@@ -24,6 +24,7 @@ from typing import Any, Callable
 from urllib.parse import unquote, urlsplit
 import uuid
 
+from .bindings import ModelTierEntry, OrgBindingsConfig, SandboxProfileEntry
 from .ingress import validate_external_ingress, validate_external_ingress_target
 from .memory_backends import InMemoryStoreBackend
 
@@ -125,9 +126,8 @@ def _flatten_stmts(stmts: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def build_topology(bundle: dict[str, Any], bindings: dict[str, Any] | None = None) -> dict[str, Any]:
+def build_topology(bundle: dict[str, Any], bindings: OrgBindingsConfig = OrgBindingsConfig()) -> dict[str, Any]:
     ir = bundle["ir"]
-    cfg = bindings or {}
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
     edge_keys: set[str] = set()
@@ -150,12 +150,10 @@ def build_topology(bundle: dict[str, Any], bindings: dict[str, Any] | None = Non
     for ext, x, y in _place_vertical(externals, 105, 120, 320):
         nodes.append({"id": ext, "label": ext, "kind": "external", "subtitle": "World Stimulus", "x": x, "y": y, "metadata": {"role": "External Source"}})
 
-    from .bindings import resolve_decision_tier, resolve_model_tier
-
-    dec_tiers = (cfg.get("judges") or {}).get("decision_tiers") or {}
     jd_items: list[tuple[str, str, str, dict[str, Any]]] = []
     for j in ir.get("judges") or []:
-        dep = (resolve_decision_tier(dec_tiers, j["decisionTier"]) or {}).get("deployment", j["decisionTier"])
+        decision_tier = bindings.find_decision_tier(j["decisionTier"])
+        dep = (decision_tier.deployment if decision_tier is not None else "") or j["decisionTier"]
         jd_items.append((j["name"], "judge", f"System-1 · {dep}", {"tier": j["decisionTier"], "deployment": dep}))
     for d in ir.get("decisions") or []:
         jd_items.append((d["name"], "decision", f"table({d['hitPolicy']}) -> {d['returnType']}", {"hitPolicy": d["hitPolicy"], "returnType": d["returnType"]}))
@@ -177,10 +175,9 @@ def build_topology(bundle: dict[str, Any], bindings: dict[str, Any] | None = Non
             },
         })
 
-    model_tiers = (cfg.get("models") or {}).get("tiers") or {}
     for ag, x, y in _place_vertical(ir.get("agents") or [], 900, 190, 560):
-        mt = resolve_model_tier(model_tiers, ag["modelTier"]) or {}
-        dep = f"{mt.get('deployment', ag['modelTier'])} ({mt.get('protocol', 'chat_completions')})"
+        tier = bindings.find_model_tier(ag["modelTier"]) or ModelTierEntry()
+        dep = f"{tier.deployment or ag['modelTier']} ({tier.protocol or 'chat_completions'})"
         nodes.append({
             "id": ag["name"], "label": ag["name"], "kind": "agent", "subtitle": dep,
             "x": x, "y": y,
@@ -446,11 +443,9 @@ class AutoOrgVisualizerServer:
     def _create_inbox(self) -> Any:
         if not hasattr(self.engine, "create_ingress_inbox"):
             return None
-        from .bindings import effective_ingress_inbox
         from .inbox_stores import inbox_enabled_for
-        bindings = getattr(self.engine, "bindings", None) or {}
-        mode = effective_ingress_inbox(bindings.get("ingress"))
-        if not inbox_enabled_for(mode, bindings.get("actors")):
+        bindings = self.engine.bindings
+        if not inbox_enabled_for(bindings.ingress.effective_inbox, bindings.actors):
             return None
         from .ingress_inbox import acquire_shared_inbox
         # The visualizer runs no stale-batch reaper, so the inbox recovers the outbox itself.
@@ -948,40 +943,40 @@ class AutoOrgVisualizerServer:
                 except Exception as exc:
                     self._json(500, {"error": str(exc)})
 
-            def _redact_profile(self, name: str, p: dict[str, Any]) -> dict[str, Any]:
-                cid = p.get("cloud_identity") if isinstance(p.get("cloud_identity"), dict) else None
+            def _redact_profile(self, profile: SandboxProfileEntry) -> dict[str, Any]:
+                identity = profile.cloud_identity
                 return {
-                    "name": name,
-                    "image": p.get("image"),
-                    "devcontainer": p.get("devcontainer"),
-                    "hasSetupScript": bool(p.get("setup_script")),
-                    "workdir": p.get("workdir", "/workspace"),
-                    "persistUserToolchains": bool(p.get("persist_user_toolchains", True)),
-                    "cpu": p.get("cpu", 2.0),
-                    "memoryMb": p.get("memory_mb", 2048),
-                    "diskMb": p.get("disk_mb", 10240),
-                    "egress": p.get("egress", "deny_all"),
-                    "allowedHosts": list(p.get("allowed_hosts") or []),
-                    "envKeys": sorted(str(k) for k in (p.get("env") or {}).keys()),
+                    "name": profile.name,
+                    "image": profile.image,
+                    "devcontainer": profile.devcontainer_path,
+                    "hasSetupScript": profile.setup_script is not None,
+                    "workdir": profile.workdir,
+                    "persistUserToolchains": profile.persist_user_toolchains,
+                    "cpu": profile.cpu,
+                    "memoryMb": profile.memory_mb,
+                    "diskMb": profile.disk_mb,
+                    "egress": profile.egress,
+                    "allowedHosts": list(profile.allowed_hosts),
+                    "envKeys": sorted(profile.env),
                     "seedFiles": [
-                        {"src": s.get("src") or s.get("file_store_scope"), "dest": s.get("dest", "/workspace"), "readOnly": bool(s.get("readonly", False))}
-                        for s in (p.get("seed_files") or []) if isinstance(s, dict)
+                        {"src": seed.source_path or seed.file_store_scope, "dest": seed.destination_path, "readOnly": seed.read_only}
+                        for seed in profile.seed_files
                     ],
                     "credentialRules": [
                         {
-                            "name": c.get("name"),
-                            "hosts": list(c.get("hosts") or []),
-                            "header": c.get("header", "Authorization"),
-                            "scheme": c.get("scheme", "Bearer"),
-                            "secretSource": f"env:{c['secret_env']}" if c.get("secret_env") else "configured",
+                            "name": rule.name,
+                            "hosts": list(rule.hosts),
+                            "header": rule.header,
+                            "scheme": rule.scheme,
+                            "secretSource": f"env:{rule.secret_env}" if rule.secret_env else "configured",
                         }
-                        for c in (p.get("credentials") or []) if isinstance(c, dict)
+                        for rule in profile.credentials
                     ],
-                    "cloudIdentity": None if cid is None else {
-                        "awsRoleArn": cid.get("aws_role_arn"),
-                        "azureManagedIdentityClientId": cid.get("azure_managed_identity_client_id"),
-                        "gcpServiceAccount": cid.get("gcp_service_account"),
-                        "tokenTtlSeconds": cid.get("token_ttl_sec", 600),
+                    "cloudIdentity": None if identity is None else {
+                        "awsRoleArn": identity.aws_role_arn,
+                        "azureManagedIdentityClientId": identity.azure_managed_identity_client_id,
+                        "gcpServiceAccount": identity.gcp_service_account,
+                        "tokenTtlSeconds": identity.token_ttl_seconds,
                     },
                 }
 
@@ -1008,7 +1003,7 @@ class AutoOrgVisualizerServer:
                         and (not q_f or q_f in l.agent_name.lower() or q_f in l.thread_key.lower() or q_f in l.sandbox_id.lower() or q_f in l.profile_name.lower())
                     ]
                     filtered.sort(key=lambda l: l.last_active_utc or "", reverse=True)
-                    profiles = [self._redact_profile(k, v) for k, v in (mgr.cfg.get("profiles") or {}).items() if isinstance(v, dict)]
+                    profiles = [self._redact_profile(profile) for profile in mgr.binding.profiles.values()]
                     self._json(200, {
                         "enabled": True,
                         "backend": mgr.provider.backend_name,
@@ -1046,10 +1041,10 @@ class AutoOrgVisualizerServer:
                     if lease is None:
                         self._json(404, {"error": f"Sandbox '{ag}/{tk}' not found."})
                         return
-                    pcfg = mgr.get_profile(lease.profile_name)
+                    profile = mgr.binding.profiles.get(lease.profile_name)
                     self._json(200, {
                         "lease": lease.to_dict(),
-                        "profile": self._redact_profile(lease.profile_name, pcfg) if pcfg else None,
+                        "profile": self._redact_profile(profile) if profile is not None else None,
                         "recentEvents": [e.to_dict() for e in mgr.get_audit_events(ag, tk, limit=100)],
                     })
                     return

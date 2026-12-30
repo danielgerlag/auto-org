@@ -21,7 +21,7 @@ from collections.abc import Iterable
 from typing import Any, Callable
 
 from autoorg_core.actor_store import ActorStateStore, create_actor_state_store
-from autoorg_core.bindings import load_bindings, validate_bindings_config, validate_tunables
+from autoorg_core.bindings import IngressBindingEntry, load_bindings, resolve_path, validate_against_bundle, validate_tunables
 from autoorg_core.budget import CorrelationBudgetTracker
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
 from autoorg_core.file_store import FileStore, create_file_store
@@ -53,6 +53,7 @@ from .checkpointer import create_checkpointer
 from .agents.activation import AgentActivation
 from .agents.prompt_builder import PromptBuilder
 from .agents.tool import AgentToolContext, AgentToolUse
+from .agents.thread_compaction import ThreadCompactor
 from .agents.toolbox import AgentToolbox
 from .agents.turn_runner import AgentTurnRunner
 from .budget_gate import BudgetGate
@@ -87,7 +88,7 @@ class AutoOrgLangGraphEngine:
         externs: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
         on_external_output: Callable[[dict[str, Any]], None] | None = None,
         checkpointer: Any = None,
-        compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
+        compactor: ThreadCompactor | None = None,
         actor_store: ActorStateStore | None = None,
         on_signal: Callable[[str, str, dict[str, Any]], None] | None = None,
         reminder_store: ReminderStore | None = None,
@@ -106,7 +107,7 @@ class AutoOrgLangGraphEngine:
         ir = bundle["ir"]
         bpath = Path(bindings_path).resolve()
         self.bindings = load_bindings(bpath)
-        tunables = validate_bindings_config(self.bindings, bundle)
+        tunables = validate_against_bundle(self.bindings, bundle)
         base_dir = bpath.parent
         self.base_dir = base_dir
 
@@ -117,56 +118,50 @@ class AutoOrgLangGraphEngine:
 
         self.memory = ScopedMemoryBroker(
             bundle,
-            memory_bindings=self.bindings.get("memories", {}),
+            memory_bindings=self.bindings.memories,
             base_dir=base_dir,
             embed_factory=self.model_drivers.embed_factory,
         )
 
-        th_cfg = self.bindings.get("threads") or {}
-        th_backend = str(th_cfg.get("backend", "in_memory")).strip().lower()
-        th_ttl = float(th_cfg["ttl_hours"]) if th_cfg.get("ttl_hours") is not None else None
-        if th_backend == "json_dir":
-            rel = th_cfg.get("path", "data/threads")
-            tdir = Path(rel) if Path(rel).is_absolute() else (base_dir / rel).resolve()
-            self.threads: Any = JsonDirThreadStore(tdir, ttl_hours=th_ttl)
-        elif th_backend in ("in_memory", "memory"):
-            self.threads = InMemoryThreadStore(ttl_hours=th_ttl)
+        threads = self.bindings.threads
+        if threads.backend == "json_dir":
+            self.threads: Any = JsonDirThreadStore(
+                resolve_path(threads.path or "data/threads", base_dir), ttl_hours=threads.ttl_hours)
+        elif threads.backend == "in_memory":
+            self.threads = InMemoryThreadStore(ttl_hours=threads.ttl_hours)
         else:
             from autoorg_core.backends import resolve_thread_store
-            resolved_th = resolve_thread_store(th_backend, th_cfg, base_dir, th_ttl)
+            resolved_th = resolve_thread_store(threads.backend, threads, base_dir, threads.ttl_hours)
             if resolved_th is not None:
                 self.threads = resolved_th
             else:
                 raise ValueError(
-                    f"Unsupported [threads] backend '{th_backend}'. Expected 'in_memory', 'json_dir', 'postgres', 'azure_table', 'cosmos', or a registered plugin."
+                    f"Unsupported [threads] backend '{threads.backend}'. Expected 'in_memory', 'json_dir', 'postgres', 'azure_table', 'cosmos', or a registered plugin."
                 )
 
-        tel_cfg = self.bindings.get("telemetry") or {}
+        telemetry = self.bindings.telemetry
         self.telemetry = OrgTelemetry(
-            otlp_endpoint=tel_cfg.get("otlp_endpoint"),
-            service_name=tel_cfg.get("service_name") or ir.get("name", "auto-org"),
+            otlp_endpoint=telemetry.otlp_endpoint,
+            service_name=telemetry.service_name or ir.get("name", "auto-org"),
         )
-        replay_rel = tel_cfg.get("replay_log")
-        if replay_rel:
-            rpath = Path(replay_rel) if Path(replay_rel).is_absolute() else (base_dir / replay_rel).resolve()
-            self.replay_recorder: JsonlReplayRecorder | None = JsonlReplayRecorder(rpath)
-        else:
-            self.replay_recorder = None
+        self.replay_recorder: JsonlReplayRecorder | None = None
+        if telemetry.replay_log_path:
+            self.replay_recorder = JsonlReplayRecorder(resolve_path(telemetry.replay_log_path, base_dir))
 
         self._clock = clock or time.time
         self._owns_reminder_store = reminder_store is None
         self.reminders: ReminderStore = reminder_store if reminder_store is not None else create_reminder_store(
-            self.bindings.get("actors"), base_dir, clock=self._clock
+            self.bindings.actors, base_dir, clock=self._clock
         )
         self.timers = ActorTimerScheduler(self._dispatch_timer_fire, clock=self._clock)
         self.reminder_dispatcher: ReminderScheduler | None = None
         self._reminder_sched_lock = threading.Lock()
 
-        shadow_cfg = self.bindings.get("shadow") or {}
-        if shadow_cfg.get("bundle") or shadow_cfg.get("tunables_file"):
+        shadow = self.bindings.shadow
+        if shadow.bundle_path or shadow.tunables_file:
             from autoorg_core.shadow import ShadowEvaluationRunner
             self.shadow_runner: Any = ShadowEvaluationRunner(
-                bundle, shadow_cfg, base_dir, self.telemetry,
+                bundle, shadow, base_dir, self.telemetry,
                 proof_policy=self._proof_policy, proof_trusted_keys=self._proof_trusted_keys,
                 proof_min_verifier_version=self._proof_min_verifier_version,
             )
@@ -174,7 +169,7 @@ class AutoOrgLangGraphEngine:
             self.shadow_runner = None
 
         self.actor_store: ActorStateStore = actor_store if actor_store is not None else create_actor_state_store(
-            self.bindings.get("actors"), base_dir
+            self.bindings.actors, base_dir
         )
         self._instances = ActorInstances(self.actor_store, BundleVersion.load(bundle, tunables))
         self.budget_gate = BudgetGate(self.ir, self.bindings, self._record_flight, self._record_escalation)
@@ -192,8 +187,8 @@ class AutoOrgLangGraphEngine:
         self._outbox_stats_refreshed_at: float = 0.0
         self._outbox_stats_lock = threading.Lock()
         delivery_metrics().register_outbox_source(self)
-        self.ingress_admission = IngressAdmissionController.from_bindings(str(self.ir.get("name") or ""), self.bindings)
-        self.internal_delivery = InternalDeliveryController.from_bindings(str(self.ir.get("name") or ""), self.bindings)
+        self.ingress_admission = IngressAdmissionController.from_binding(self.org_name, self.bindings.ingress)
+        self.internal_delivery = InternalDeliveryController(self.org_name, self.bindings.delivery)
         for entry in self.actor_store.load_all():
             if entry.actor_name in self.actor_states:
                 coerce_state_fields(self.kernel.actors[entry.actor_name], entry.state.fields)
@@ -209,9 +204,9 @@ class AutoOrgLangGraphEngine:
             is_stateless=lambda name: bool(self.kernel.actors.get(name, {}).get("isStateless")),
             record_flight=self._record_flight, retry=lambda *batch: self._deliveries.retry(*batch),
         )
-        self._owner_cascade = threading.BoundedSemaphore(int((self.bindings.get("ingress") or {}).get("cascade_concurrency", 64)))
+        self._owner_cascade = threading.BoundedSemaphore(self.bindings.ingress.cascade_concurrency)
 
-        self.files: FileStore = file_store or create_file_store(self.bindings.get("files"), base_dir)
+        self.files: FileStore = file_store or create_file_store(self.bindings.files, base_dir)
         self.file_scope: str = str(self.bundle.get("orgName") or self.ir.get("name") or "default")
         self._correlation_files = CorrelationFiles(self.files, self.file_scope, require_known_files=pin_agent_correlation_keys)
 
@@ -266,7 +261,7 @@ class AutoOrgLangGraphEngine:
             sandboxes=self.sandboxes,
             toolbox=self._agent_toolbox,
             prompts=PromptBuilder(
-                self.memory, self._correlation_files, skill_bindings=self.bindings.get("skills"), base_dir=base_dir),
+                self.memory, self._correlation_files, skill_bindings=self.bindings.skills, base_dir=base_dir),
             budget=self.budget_gate,
             waits=self._receiver_waits,
             telemetry=self.telemetry,
@@ -277,7 +272,7 @@ class AutoOrgLangGraphEngine:
 
         self._pre_commit = PreCommitEffects(
             bindings=self.bindings,
-            judges=RoutingJudgeDriver(self.bindings.get("judges", {}).get("decision_tiers", {}), self.model_drivers),
+            judges=RoutingJudgeDriver(self.bindings, self.model_drivers),
             tools=self.tools,
             externs=self.externs,
             budget=self.budget_gate,
@@ -337,7 +332,7 @@ class AutoOrgLangGraphEngine:
         if checkpointer is not None:
             self._close_checkpointer: Callable[[], None] = lambda: None
         else:
-            checkpointer, self._close_checkpointer = create_checkpointer(self.bindings.get("checkpointer"), base_dir)
+            checkpointer, self._close_checkpointer = create_checkpointer(self.bindings.checkpointer, base_dir)
         self._deliveries = DeliveryGraph(
             instances=self._instances,
             store=self.actor_store,
@@ -414,7 +409,7 @@ class AutoOrgLangGraphEngine:
         externs: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
         on_external_output: Callable[[dict[str, Any]], None] | None = None,
         checkpointer: Any = None,
-        compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
+        compactor: ThreadCompactor | None = None,
         actor_store: ActorStateStore | None = None,
         proof_policy: ProofPolicy | str = ProofPolicy.DEV_BFS,
         proof_trusted_keys: list[Any] | None = None,
@@ -939,7 +934,7 @@ class AutoOrgLangGraphEngine:
                              hop_count=hop_count)
         return None
 
-    def create_ingress_inbox(self, store: Any = None, pod_id: str | None = None, ingress: dict[str, Any] | None = None,
+    def create_ingress_inbox(self, store: Any = None, pod_id: str | None = None, ingress: IngressBindingEntry | None = None,
                              recover_outboxes: bool = False) -> Any:
         """A durable ingress inbox for this engine from `[ingress]` (or `ingress`); without `store` it follows `[actors]`.
         `recover_outboxes` is for hosts that run no stale-batch reaper of their own (see `IngressInbox`)."""
@@ -947,8 +942,8 @@ class AutoOrgLangGraphEngine:
         from autoorg_core.ingress_inbox import IngressInbox
         owns = store is None
         if owns:
-            store = create_inbox_store(self.bindings.get("actors"), self.base_dir, clock=self._clock)
-        return IngressInbox(self, store, ingress if ingress is not None else self.bindings.get("ingress"), pod_id=pod_id,
+            store = create_inbox_store(self.bindings.actors, self.base_dir, clock=self._clock)
+        return IngressInbox(self, store, ingress or self.bindings.ingress, pod_id=pod_id,
                             clock=self._clock, owns_store=owns, recover_outboxes=recover_outboxes)
 
     def recover_stale_distributed_outboxes(self, min_age_seconds: float = 3.0) -> int:

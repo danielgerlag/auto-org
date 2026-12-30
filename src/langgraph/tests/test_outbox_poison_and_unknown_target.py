@@ -16,6 +16,7 @@ from autoorg_core.actor_store import (
 )
 from autoorg_core.ingress import OrgHttpIngressServer
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
+from autoorg_core.bindings import IngressBindingEntry
 
 
 def _config(tmp_path):
@@ -236,7 +237,7 @@ def test_poison_batch_reaches_dead_isolated_from_other_batches_and_requeue_deliv
         assert attempts["poison-1"] == 3
 
         # Admin HTTP list + requeue delivers once fixed!
-        server = OrgHttpIngressServer(engine, port=0, admin_token="secret-admin", inbox_bindings={"inbox": "off"})
+        server = OrgHttpIngressServer(engine, port=0, admin_token="secret-admin", inbox_binding=IngressBindingEntry(inbox="off"))
         server.start()
         try:
             base = f"http://127.0.0.1:{server.port}"

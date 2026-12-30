@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import deque
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import io
 import json
@@ -19,6 +20,7 @@ from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
 import uuid
 
+from .bindings import SandboxBindingEntry, SandboxProfileEntry, SandboxSeedFileEntry, SectionReader
 from .sandbox import (
     SandboxError,
     SandboxExecResult,
@@ -44,10 +46,10 @@ from .sandbox_base import (
     parse_export_result,
     provision_proxy_ca,
     revoke_quietly,
-    seed_entries,
     store_readonly_paths,
 )
 from .sandbox_proxy import (
+    SandboxProxyOptions,
     get_configured_cloud_proxy_host,
     is_loopback_or_unspecified_host,
     parse_http_proxy_url,
@@ -58,11 +60,34 @@ from .sandbox_proxy import (
 _DEFAULT_K8S_SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
 
 
+@dataclass(frozen=True)
+class KubernetesOptions:
+    """The `[sandboxes]` keys that say how to reach a Kubernetes API server."""
+    namespace: str | None = None
+    kubeconfig: str | None = None
+    kube_context: str | None = None
+    kube_api_server: str | None = None
+    kube_insecure_skip_tls_verify: bool = False
+    kube_ca_cert_file: str | None = None
+    kube_client_cert_file: str | None = None
+    kube_client_key_file: str | None = None
+    kube_token_file: str | None = None
+    kube_token: str | None = field(default=None, repr=False)
+
+    @classmethod
+    def read(cls, options: SectionReader) -> KubernetesOptions:
+        return cls(
+            options.text("namespace"), options.text("kubeconfig"), options.text("kube_context"),
+            options.text("kube_api_server"), options.boolean("kube_insecure_skip_tls_verify", False),
+            options.text("kube_ca_cert_file"), options.text("kube_client_cert_file"),
+            options.text("kube_client_key_file"), options.text("kube_token_file"), options.text("kube_token"))
+
+
 class _KubernetesSdkClient:
     """Thin adapter around the official `kubernetes` Python SDK (`pip install 'autoorg-core[kubernetes]'`)."""
 
-    def __init__(self, cfg: dict[str, Any]) -> None:
-        self._cfg = cfg
+    def __init__(self, options: KubernetesOptions) -> None:
+        self._options = options
         self._client_config: Any = None
         self._api_client: Any = None
         self.default_namespace: str | None = None
@@ -78,25 +103,18 @@ class _KubernetesSdkClient:
                 "Install it with: pip install 'autoorg-core[kubernetes]' (or 'autoorg-core[sandboxes]').",
             ) from exc
 
-        opts = self._cfg or {}
-        explicit_server = str(opts.get("kube_api_server") or "").strip()
+        opts = self._options
         try:
-            if explicit_server:
+            if opts.kube_api_server:
                 c = k8s_client.Configuration()
-                c.host = explicit_server.rstrip("/")
-                raw_insec = opts.get("kube_insecure_skip_tls_verify", False)
-                insecure = bool(raw_insec) if isinstance(raw_insec, bool) else str(raw_insec).strip().lower() == "true"
-                c.verify_ssl = not insecure
-                ca_file = str(opts.get("kube_ca_cert_file") or "").strip()
-                if ca_file:
-                    c.ssl_ca_cert = ca_file
-                cert_file = str(opts.get("kube_client_cert_file") or "").strip()
-                key_file = str(opts.get("kube_client_key_file") or "").strip()
-                if cert_file and key_file:
-                    c.cert_file = cert_file
-                    c.key_file = key_file
-                tok_file = str(opts.get("kube_token_file") or "").strip()
-                tok_val = str(opts.get("kube_token") or "").strip()
+                c.host = opts.kube_api_server.rstrip("/")
+                c.verify_ssl = not opts.kube_insecure_skip_tls_verify
+                if opts.kube_ca_cert_file:
+                    c.ssl_ca_cert = opts.kube_ca_cert_file
+                if opts.kube_client_cert_file and opts.kube_client_key_file:
+                    c.cert_file = opts.kube_client_cert_file
+                    c.key_file = opts.kube_client_key_file
+                tok_file = opts.kube_token_file
                 if tok_file:
                     # Refresh file-backed tokens on every request so projected ServiceAccount token rotation never 401s.
                     c.api_key_prefix = {"authorization": "Bearer"}
@@ -108,16 +126,15 @@ class _KubernetesSdkClient:
                         config_obj.api_key_prefix = {"authorization": "Bearer"}
 
                     c.refresh_api_key_hook = _refresh_token_from_file
-                elif tok_val:
-                    c.api_key = {"authorization": tok_val}
+                elif opts.kube_token:
+                    c.api_key = {"authorization": opts.kube_token}
                     c.api_key_prefix = {"authorization": "Bearer"}
-                self.default_namespace = str(opts.get("namespace") or "").strip() or None
+                self.default_namespace = opts.namespace
                 self._client_config = c
                 self._api_client = k8s_client.ApiClient(c)
                 return
 
-            kubeconfig = str(opts.get("kubeconfig") or "").strip() or None
-            kube_context = str(opts.get("kube_context") or "").strip() or None
+            kubeconfig, kube_context = opts.kubeconfig, opts.kube_context
             if kubeconfig:
                 c = k8s_client.Configuration()
                 k8s_config.load_kube_config(config_file=kubeconfig, context=kube_context, client_configuration=c)
@@ -457,27 +474,23 @@ def _http_json(
     return parsed
 
 
-def _validate_cloud_egress(backend: str, cfg: dict[str, Any], profile_cfg: dict[str, Any]) -> None:
-    egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
+def _validate_cloud_egress(backend: str, options: SandboxProxyOptions, profile: SandboxProfileEntry) -> None:
+    egress = profile.egress
     if egress == "allow_all":
         return
 
     kind = backend.strip().lower()
-    raw_enforced = cfg.get("egress_enforced", False)
-    enforced = bool(raw_enforced) if isinstance(raw_enforced, bool) else str(raw_enforced).strip().lower() == "true"
-
-    proxy_public_url = str(cfg.get("proxy_public_url") or "").strip()
-    external_proxy_url = str(cfg.get("external_proxy_url") or "").strip()
-    if proxy_public_url:
-        parse_http_proxy_url(proxy_public_url, "proxy_public_url")
-    if external_proxy_url:
-        parse_http_proxy_url(external_proxy_url, "external_proxy_url")
+    enforced = options.egress_enforced
+    if options.proxy_public_url:
+        parse_http_proxy_url(options.proxy_public_url, "proxy_public_url")
+    if options.external_proxy_url:
+        parse_http_proxy_url(options.external_proxy_url, "external_proxy_url")
 
     if kind in ("e2b", "daytona"):
         if egress == "deny_all":
             return
         if egress == "proxy_only":
-            configured_host = get_configured_cloud_proxy_host(cfg)
+            configured_host = get_configured_cloud_proxy_host(options)
             if configured_host and not is_loopback_or_unspecified_host(configured_host):
                 return
             if enforced and not configured_host:
@@ -494,8 +507,7 @@ def _validate_cloud_egress(backend: str, cfg: dict[str, Any], profile_cfg: dict[
                 "Configure [sandboxes].proxy_host (with optional proxy_port), [sandboxes].proxy_public_url, or [sandboxes].external_proxy_url (or set [sandboxes].egress_enforced = true / use egress='allow_all').",
             )
 
-    has_ext_proxy = bool(external_proxy_url)
-    if not enforced and not (egress == "proxy_only" and has_ext_proxy):
+    if not enforced and not (egress == "proxy_only" and options.external_proxy_url):
         raise SandboxError(
             "PROVIDER_ERROR",
             f"Cloud sandbox backend '{backend}' cannot enforce profile egress='{egress}' without provider-side network policy. "
@@ -505,27 +517,25 @@ def _validate_cloud_egress(backend: str, cfg: dict[str, Any], profile_cfg: dict[
 
 
 def _build_merged_remote_env(
-    profile_cfg: dict[str, Any],
-    cfg: dict[str, Any],
+    profile: SandboxProfileEntry,
+    options: SandboxProxyOptions,
     hooks: SandboxRuntimeHooks | None,
     extra_env: dict[str, str] | None,
 ) -> dict[str, str]:
-    workdir = str(profile_cfg.get("workdir") or "/workspace")
     env: dict[str, str] = {}
-    if bool(profile_cfg.get("persist_user_toolchains", True)):
-        env.update(build_workspace_toolchain_env(workdir, is_windows=False))
-    for k, v in (profile_cfg.get("env") or {}).items():
-        env[str(k)] = str(v)
+    if profile.persist_user_toolchains:
+        env.update(build_workspace_toolchain_env(profile.workdir, is_windows=False))
+    env.update(profile.env)
     if hooks is not None:
         env.update(hooks.container_env)
-    effective_proxy = resolve_effective_external_proxy_url(cfg, profile_cfg, hooks)
+    effective_proxy = resolve_effective_external_proxy_url(options, profile, hooks)
     if effective_proxy:
         for pk in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
             env[pk] = effective_proxy
     for k, v in (extra_env or {}).items():
         env[str(k)] = str(v)
     # Scrub AFTER all merges so neither the profile env nor extra_env can expose a secret.
-    for name in credential_env_names(profile_cfg):
+    for name in credential_env_names(profile):
         env.pop(name, None)
     return env
 
@@ -563,20 +573,20 @@ class KubernetesAgentSandbox(ShellSandbox):
     def __init__(
         self,
         provider: Any,
-        profile_cfg: dict[str, Any],
+        profile: SandboxProfileEntry,
         pod_namespace: str,
         pod_name: str,
         readonly_set: set[str],
         lease: SandboxLeaseRef,
         hooks: SandboxRuntimeHooks | None,
     ) -> None:
-        super().__init__(provider, profile_cfg, readonly_set, lease, hooks)
+        super().__init__(provider, profile, readonly_set, lease, hooks)
         self._pod_namespace = pod_namespace
         self._pod_name = pod_name
 
     def exec(self, command: str, working_directory: str | None = None, timeout_sec: int = 60, extra_env: dict[str, str] | None = None) -> SandboxExecResult:
         exec_dir = self._exec_dir(working_directory)
-        merged_env = _build_merged_remote_env(self._profile, self._provider._cfg, self._hooks, extra_env)
+        merged_env = _build_merged_remote_env(self._profile, self._provider._proxy, self._hooks, extra_env)
         if self._provider._router_url:
             res = self._provider._router_exec(self._pod_name, command, exec_dir, timeout_sec, merged_env)
             self._record_exec_activity()
@@ -642,7 +652,7 @@ class KubernetesAgentSandbox(ShellSandbox):
         from kubernetes.stream import stream as k8s_stream  # type: ignore[import-not-found]
 
         exec_dir = self._exec_dir(working_directory)
-        merged_env = _build_merged_remote_env(self._profile, self._provider._cfg, self._hooks, extra_env)
+        merged_env = _build_merged_remote_env(self._profile, self._provider._proxy, self._hooks, extra_env)
         cmd = [
             "sh",
             "-c",
@@ -1018,7 +1028,7 @@ class AcaSandbox(SandboxBase):
     ) -> SandboxExecResult:
         t0 = time.monotonic()
         provider = self._provider
-        merged_env = _build_merged_remote_env(self._profile, provider._cfg, self._hooks, extra_env)
+        merged_env = _build_merged_remote_env(self._profile, provider._proxy, self._hooks, extra_env)
         exec_dir = resolve_jailed_posix_path(self.workdir, working_directory)[0] if working_directory else None
         path = f"/executions?identifier={quote(self.sandbox_id, safe='')}"
         payload: dict[str, Any]
@@ -1053,24 +1063,22 @@ class AcaSandbox(SandboxBase):
 class KubernetesAgentSandboxProvider(SandboxProviderBase):
     backend_name = "k8s_agent_sandbox"
 
-    def __init__(self, sandboxes_cfg: dict[str, Any], **kwargs: Any) -> None:
-        super().__init__(sandboxes_cfg, **kwargs)
-        explicit_ns = str(sandboxes_cfg.get("namespace") or "").strip()
-        env_ns = os.environ.get("AORG_K8S_NAMESPACE", "").strip()
-        self._configured_namespace: str | None = explicit_ns or env_ns or None
-        self._template = str(sandboxes_cfg.get("template") or "").strip() or "aorg-agent-sandbox"
-        self._k8s_api_version = str(sandboxes_cfg.get("api_version") or "extensions.agents.x-k8s.io/v1beta1")
-        self._k8s_container: str | None = str(sandboxes_cfg.get("container") or "").strip() or None
-        raw_wait = sandboxes_cfg.get("wait_timeout_sec")
-        try:
-            self._k8s_wait_timeout = max(1, min(int(raw_wait), 600)) if raw_wait is not None else 60
-        except (TypeError, ValueError):
-            self._k8s_wait_timeout = 60
+    def __init__(self, binding: SandboxBindingEntry, **kwargs: Any) -> None:
+        super().__init__(binding, **kwargs)
+        options = self._options
+        self._k8s_options = KubernetesOptions.read(options)
+        self._configured_namespace = (
+            self._k8s_options.namespace or os.environ.get("AORG_K8S_NAMESPACE", "").strip() or None)
+        self._template = options.text("template") or "aorg-agent-sandbox"
+        self._warm_pool = options.text("warm_pool")
+        self._k8s_api_version = options.text("api_version") or "extensions.agents.x-k8s.io/v1beta1"
+        self._k8s_container = options.text("container")
+        self._k8s_wait_timeout = min(options.integer("wait_timeout_sec", 60, minimum=1), 600)
         self._k8s_lock = threading.Lock()
         self._k8s_client: _KubernetesSdkClient | None = None
         # Base URL of the HTTP sandbox router; empty when talking to the Kubernetes API directly.
-        self._router_url = str(sandboxes_cfg.get("api_endpoint") or "").strip().rstrip("/")
-        self._router_token = str(sandboxes_cfg.get("api_token") or os.environ.get("AORG_SANDBOX_TOKEN") or "").strip()
+        self._router_url = (options.text("api_endpoint") or "").rstrip("/")
+        self._router_token = options.text("api_token") or os.environ.get("AORG_SANDBOX_TOKEN", "").strip()
         self.backend_description = f"k8s_agent_sandbox ({self._resolve_k8s_namespace()})"
 
     def _get_or_create_k8s_client(self) -> _KubernetesSdkClient:
@@ -1078,7 +1086,7 @@ class KubernetesAgentSandboxProvider(SandboxProviderBase):
             return self._k8s_client
         with self._k8s_lock:
             if self._k8s_client is None:
-                self._k8s_client = _KubernetesSdkClient(self._cfg)
+                self._k8s_client = _KubernetesSdkClient(self._k8s_options)
             return self._k8s_client
 
     def _resolve_k8s_namespace(self, k8s: _KubernetesSdkClient | None = None) -> str:
@@ -1142,11 +1150,11 @@ class KubernetesAgentSandboxProvider(SandboxProviderBase):
         k8s.delete_sandbox_claim(ns or self._resolve_k8s_namespace(k8s), self._k8s_api_version, claim_name)
 
     def _acquire_under_gate(
-        self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]
+        self, agent_name: str, thread_key: str, profile_name: str, profile: SandboxProfileEntry
     ) -> tuple[KubernetesAgentSandbox, SandboxLeaseRef, bool, bool]:
-        _validate_cloud_egress(self.backend_name, self._cfg, profile_cfg)
+        _validate_cloud_egress(self.backend_name, self._proxy, profile)
         existing = self._lease_store.load(agent_name, thread_key)
-        profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
+        profile_hash = compute_profile_hash(profile, self._base_dir)
         created = existing is None
         claim_created = created
         claim_created_by_call = False
@@ -1154,12 +1162,9 @@ class KubernetesAgentSandboxProvider(SandboxProviderBase):
         sandbox_id = existing.sandbox_id if existing is not None else compute_sandbox_id(self.backend_name, agent_name, thread_key, self._org_scope)
         claim_name = sandbox_id.lower()
         resolved_namespace = self._resolve_k8s_namespace()
-        tpl = str(profile_cfg.get("k8s_template") or "").strip() or self._template
-        warm_pool = (
-            str(profile_cfg.get("k8s_warm_pool") or "").strip()
-            or str(self._cfg.get("warm_pool") or "").strip()
-            or tpl
-        )
+        overrides = SectionReader(f"sandboxes.profiles.{profile_name}", profile.extra)
+        tpl = overrides.text("k8s_template") or self._template
+        warm_pool = overrides.text("k8s_warm_pool") or self._warm_pool or tpl
 
         hooks: SandboxRuntimeHooks | None = None
         hooks_minted = False
@@ -1168,8 +1173,8 @@ class KubernetesAgentSandboxProvider(SandboxProviderBase):
                 status, resp = self._router_json_with_status("POST", "/sandboxes/claims", {
                     "claimName": claim_name, "namespace": resolved_namespace, "template": tpl, "warmPool": warm_pool,
                     "agentName": agent_name, "threadKey": thread_key,
-                    "egress": profile_cfg.get("egress", "deny_all"),
-                    "allowedHosts": profile_cfg.get("allowed_hosts") or [],
+                    "egress": profile.egress,
+                    "allowedHosts": list(profile.allowed_hosts),
                 })
                 if existing is not None and str(existing.state or "").lower() in ("archived", "terminated"):
                     claim_created = True
@@ -1211,7 +1216,7 @@ class KubernetesAgentSandboxProvider(SandboxProviderBase):
                 resolved_sandbox, resolved_pod = k8s.resolve_claim_to_pod(resolved_namespace, self._k8s_api_version, claim_name, ready_claim=ready_claim)
 
             hooks, hooks_minted = self._reuse_or_mint_hooks(
-                profile_cfg, agent_name, thread_key, profile_hash, sandbox_id,
+                profile, agent_name, thread_key, profile_hash, sandbox_id,
                 still_running=not created and not claim_created,
             )
             readonly_set = set() if created else load_readonly_paths(existing)
@@ -1220,12 +1225,12 @@ class KubernetesAgentSandboxProvider(SandboxProviderBase):
                 "sandboxName": str(resolved_sandbox),
                 "podName": str(resolved_pod),
                 "namespace": resolved_namespace,
-                "workdir": str(profile_cfg.get("workdir") or "/workspace"),
+                "workdir": profile.workdir,
             }
             lease = self._build_lease(
                 agent_name, thread_key, profile_name, profile_hash, sandbox_id, existing, self._count_migrations(existing), meta
             )
-            sbx = KubernetesAgentSandbox(self, profile_cfg, resolved_namespace, str(resolved_pod), readonly_set, lease, hooks)
+            sbx = KubernetesAgentSandbox(self, profile, resolved_namespace, str(resolved_pod), readonly_set, lease, hooks)
             provision_proxy_ca(
                 hooks, f"K8s sandbox pod '{resolved_pod}'", lambda cmd, timeout: sbx.exec(cmd, timeout_sec=timeout)
             )
@@ -1236,7 +1241,7 @@ class KubernetesAgentSandboxProvider(SandboxProviderBase):
                 sbx.import_workspace_tar_gz(tar_gz)
 
             # A restored workspace keeps its own files, so only read-only seeds are written again.
-            seeds = seed_entries(profile_cfg, readonly_only=hydrated) if created or claim_created else []
+            seeds = [seed for seed in profile.seed_files if seed.read_only or not hydrated] if created or claim_created else []
             if seeds:
                 readonly_set.clear()
                 apply_seed_files(sbx, self._base_dir, self._file_store, seeds, readonly_set)
@@ -1276,13 +1281,9 @@ class KubernetesAgentSandboxProvider(SandboxProviderBase):
         if persisted_workdir:
             workdir = persisted_workdir
         else:
-            profiles = self._cfg.get("profiles") or {}
-            profile_cfg = profiles.get(lease.profile_name) if isinstance(profiles, dict) else None
-            if (
-                isinstance(profile_cfg, dict)
-                and compute_profile_hash(profile_cfg, self._base_dir) == lease.profile_hash
-            ):
-                workdir = str(profile_cfg.get("workdir") or "/workspace")
+            profile = self._binding.profiles.get(lease.profile_name)
+            if profile is not None and compute_profile_hash(profile, self._base_dir) == lease.profile_hash:
+                workdir = profile.workdir
             else:
                 raise SandboxError(
                     "PROVIDER_ERROR",
@@ -1404,60 +1405,43 @@ class KubernetesAgentSandboxProvider(SandboxProviderBase):
 class AcaSandboxProvider(SandboxProviderBase):
     backend_name = "aca_sandbox"
 
-    def __init__(self, sandboxes_cfg: dict[str, Any], **kwargs: Any) -> None:
-        super().__init__(sandboxes_cfg, **kwargs)
-        self._endpoint = str(
-            sandboxes_cfg.get("pool_management_endpoint")
-            or sandboxes_cfg.get("endpoint")
-            or sandboxes_cfg.get("api_url")
-            or os.environ.get("AZURE_ACA_SANDBOX_ENDPOINT")
-            or ""
-        ).strip()
-        self._api_key = str(sandboxes_cfg.get("api_key") or os.environ.get("AZURE_ACA_SANDBOX_KEY") or "").strip()
-        self._aca_pool_type = str(
-            sandboxes_cfg.get("pool_type")
-            or sandboxes_cfg.get("container_type")
-            or "shell"
-        ).strip().lower()
+    def __init__(self, binding: SandboxBindingEntry, **kwargs: Any) -> None:
+        super().__init__(binding, **kwargs)
+        options = self._options
+        self._endpoint = (
+            options.text("pool_management_endpoint") or options.text("endpoint")
+            or os.environ.get("AZURE_ACA_SANDBOX_ENDPOINT", "").strip())
+        self._api_key = options.text("api_key") or os.environ.get("AZURE_ACA_SANDBOX_KEY", "").strip()
+        self._aca_pool_type = (options.text("pool_type") or options.text("container_type") or "shell").lower()
         self._aca_is_code_pool = self._aca_pool_type in ("python", "pythonlts", "code", "codeinterpreter", "code_interpreter")
-        explicit_api_ver = str(sandboxes_cfg.get("api_version") or "").strip()
-        self._api_version = explicit_api_ver or (_ACA_DEFAULT_CODE_API_VERSION if self._aca_is_code_pool else _ACA_DEFAULT_SHELL_API_VERSION)
+        self._api_version = options.text("api_version") or (
+            _ACA_DEFAULT_CODE_API_VERSION if self._aca_is_code_pool else _ACA_DEFAULT_SHELL_API_VERSION)
         self._aca_is_v2025 = _is_aca_v2025_or_newer(self._api_version)
-        self._aca_auth_scope = str(sandboxes_cfg.get("auth_scope") or _ACA_DEFAULT_SCOPE).strip()
-        self._aca_mi_client_id = str(sandboxes_cfg.get("managed_identity_client_id") or os.environ.get("AZURE_CLIENT_ID") or "").strip() or None
-        self._aca_default_workdir = str(sandboxes_cfg.get("workdir") or _ACA_DEFAULT_WORKDIR).strip() or _ACA_DEFAULT_WORKDIR
-        self._aca_token_acquirer: Callable[[str, str | None], tuple[str, float]] | None = sandboxes_cfg.get("_token_acquirer")
+        self._aca_auth_scope = options.text("auth_scope") or _ACA_DEFAULT_SCOPE
+        self._aca_mi_client_id = (
+            options.text("managed_identity_client_id") or os.environ.get("AZURE_CLIENT_ID", "").strip() or None)
+        self._aca_default_workdir = options.text("workdir") or _ACA_DEFAULT_WORKDIR
+        # Tests replace this. It takes the scope and the managed identity, and returns a token and when it expires.
+        self._aca_token_acquirer: Callable[[str, str | None], tuple[str, float]] | None = None
         self._aca_token_lock = threading.Lock()
         self._aca_cached_token: str | None = None
         self._aca_cached_expiry: float = 0.0
         self._aca_azure_cred: Any = None
         self.backend_description = f"aca_sandbox ({self._endpoint})"
 
-    def _resolve_aca_workdir(self, profile_cfg: dict[str, Any]) -> str:
-        raw = str(profile_cfg.get("workdir") or "").strip()
-        if not raw or raw == "/workspace":
-            return self._aca_default_workdir
-        return raw
+    def _normalize_profile(self, profile: SandboxProfileEntry) -> SandboxProfileEntry:
+        """ACA sessions have their own default working directory, so seeds under `/workspace` move there too."""
+        if profile.workdir != "/workspace":
+            return profile
+        workdir = self._aca_default_workdir
 
-    def _normalize_profile(self, profile_cfg: dict[str, Any]) -> dict[str, Any]:
-        raw = str(profile_cfg.get("workdir") or "").strip()
-        effective_workdir = self._resolve_aca_workdir(profile_cfg)
-        normalized = {**profile_cfg, "workdir": effective_workdir}
-        if (not raw or raw == "/workspace") and profile_cfg.get("seed_files"):
-            remapped = []
-            for sf in profile_cfg.get("seed_files") or []:
-                if not isinstance(sf, dict):
-                    remapped.append(sf)
-                    continue
-                dest = str(sf.get("dest") or "/workspace").replace("\\", "/").strip()
-                if dest == "/workspace":
-                    remapped.append({**sf, "dest": effective_workdir})
-                elif dest.startswith("/workspace/"):
-                    remapped.append({**sf, "dest": f"{effective_workdir}/{dest[len('/workspace/'):]}"})
-                else:
-                    remapped.append(sf)
-            normalized["seed_files"] = remapped
-        return normalized
+        def move(seed: SandboxSeedFileEntry) -> SandboxSeedFileEntry:
+            destination = seed.destination_path.replace("\\", "/")
+            if destination != "/workspace" and not destination.startswith("/workspace/"):
+                return seed
+            return replace(seed, destination_path=workdir + destination[len("/workspace"):])
+
+        return replace(profile, workdir=workdir, seed_files=tuple(move(seed) for seed in profile.seed_files))
 
     def _build_aca_list_path(self, sandbox_id: str, rel: str) -> str:
         id_esc = quote(sandbox_id, safe="")
@@ -1693,26 +1677,26 @@ class AcaSandboxProvider(SandboxProviderBase):
                     raise SandboxError("PROVIDER_ERROR", f"Failed to purge ACA session file '{entry.path}' (HTTP {err.code}).") from err
 
     def _acquire_under_gate(
-        self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]
+        self, agent_name: str, thread_key: str, profile_name: str, profile: SandboxProfileEntry
     ) -> tuple[AcaSandbox, SandboxLeaseRef, bool, bool]:
         if not self._endpoint:
             raise SandboxError("PROVIDER_ERROR", "[sandboxes] backend='aca_sandbox' requires 'pool_management_endpoint'.")
-        profile_cfg = self._normalize_profile(profile_cfg)
-        _validate_cloud_egress(self.backend_name, self._cfg, profile_cfg)
+        profile = self._normalize_profile(profile)
+        _validate_cloud_egress(self.backend_name, self._proxy, profile)
         existing = self._lease_store.load(agent_name, thread_key)
         created = existing is None
         sandbox_id = existing.sandbox_id if existing is not None else compute_sandbox_id(self.backend_name, agent_name, thread_key, self._org_scope)
         readonly_set = load_readonly_paths(existing)
-        hooks = self._mint_hooks(profile_cfg, agent_name, thread_key)
+        hooks = self._mint_hooks(profile, agent_name, thread_key)
         try:
             meta: dict[str, str] = {}
             lease = self._build_lease(
-                agent_name, thread_key, profile_name, compute_profile_hash(profile_cfg, self._base_dir),
+                agent_name, thread_key, profile_name, compute_profile_hash(profile, self._base_dir),
                 sandbox_id, existing, self._count_migrations(existing), meta,
             )
-            sbx = AcaSandbox(self, profile_cfg, readonly_set, lease, hooks)
+            sbx = AcaSandbox(self, profile, readonly_set, lease, hooks)
             if created:
-                apply_seed_files(sbx, self._base_dir, self._file_store, seed_entries(profile_cfg), readonly_set)
+                apply_seed_files(sbx, self._base_dir, self._file_store, profile.seed_files, readonly_set)
             store_readonly_paths(meta, readonly_set)
             self._lease_store.save(lease)
             self._activate(sbx)

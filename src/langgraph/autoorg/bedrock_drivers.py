@@ -18,8 +18,8 @@ import time
 from typing import Any, Iterator
 
 from . import _constrained_token as judge
-from autoorg_core.bindings import OrgBindingsValidationError, resolve_model_provider
-from ._provider_utils import JudgeResult, TokenUsage, clean_setting, provider_name, tier_maps
+from autoorg_core.bindings import ModelTierEntry, OrgBindingsConfig, OrgBindingsValidationError
+from ._provider_utils import JudgeResult, TokenUsage, clean_setting
 from .model_drivers import ModelDriver, ModelTurn, ModelTurnRequest, RetryPolicy, register_model_driver
 
 
@@ -104,93 +104,79 @@ class ConverseTurn:
     blocked: bool = False
 
 
-def resolve_bedrock_settings(bindings: dict[str, Any] | None) -> BedrockSettings:
-    raw = (bindings or {}).get("bedrock") or {}
-    if not isinstance(raw, dict):
-        raw = {}
+def resolve_bedrock_settings(bindings: OrgBindingsConfig) -> BedrockSettings:
+    def setting(key: str) -> str:
+        return bindings.provider_value("bedrock", key) or ""
+
     region = (
-        clean_setting(raw.get("region"))
+        setting("region")
         or clean_setting(os.environ.get("AWS_REGION"))
         or clean_setting(os.environ.get("AWS_DEFAULT_REGION"))
         or clean_setting(os.environ.get("BEDROCK_REGION"))
     )
-    profile = clean_setting(raw.get("profile")) or None
-    endpoint = clean_setting(raw.get("endpoint_url")) or clean_setting(os.environ.get("BEDROCK_ENDPOINT_URL")) or None
-    api_key = clean_setting(raw.get("api_key")) or clean_setting(os.environ.get(BEDROCK_API_KEY_ENV)) or None
-    retry_mode = clean_setting(raw.get("retry_mode")) or clean_setting(os.environ.get("AWS_RETRY_MODE"))
-    max_retries = _whole_number(raw.get("max_retries"))
+    profile = setting("profile") or None
+    endpoint = setting("endpoint_url") or clean_setting(os.environ.get("BEDROCK_ENDPOINT_URL")) or None
+    api_key = setting("api_key") or clean_setting(os.environ.get(BEDROCK_API_KEY_ENV)) or None
+    retry_mode = setting("retry_mode") or clean_setting(os.environ.get("AWS_RETRY_MODE"))
+    max_retries = _whole_number(setting("max_retries"))
     if max_retries is None:
         # AWS_MAX_ATTEMPTS counts the first call too.
-        max_retries = (_whole_number(os.environ.get("AWS_MAX_ATTEMPTS")) or BedrockSettings.max_retries + 1) - 1
+        max_retries = (_whole_number(os.environ.get("AWS_MAX_ATTEMPTS", "")) or BedrockSettings.max_retries + 1) - 1
     return BedrockSettings(
         region=region, profile=profile, endpoint_url=endpoint, api_key=api_key, max_retries=max_retries,
         retry_mode=retry_mode.lower() if retry_mode.lower() in RETRY_MODES else BedrockSettings.retry_mode,
     )
 
 
-def _whole_number(value: Any) -> int | None:
-    text = str(value).strip()
-    return int(text) if _WHOLE_NUMBER.fullmatch(text) else None
+def _whole_number(text: str) -> int | None:
+    return int(text) if _WHOLE_NUMBER.fullmatch(text.strip()) else None
 
 
-def bindings_use_bedrock(bindings: dict[str, Any] | None) -> bool:
-    if not bindings:
-        return False
-    tiers, judges = tier_maps(bindings)
-    return (any(isinstance(cfg, dict) and resolve_model_provider(cfg) == "bedrock" for cfg in tiers.values())
-            or any(isinstance(cfg, dict) and provider_name(cfg) == "bedrock" for cfg in judges.values()))
+def bindings_use_bedrock(bindings: OrgBindingsConfig) -> bool:
+    return (any(tier.model_provider == "bedrock" for tier in bindings.model_tiers.values())
+            or any(tier.provider == "bedrock" for tier in bindings.decision_tiers.values()))
 
 
-def bindings_need_converse_client(bindings: dict[str, Any] | None) -> bool:
+def bindings_need_converse_client(bindings: OrgBindingsConfig) -> bool:
     """True when the LangGraph loop or a judge calls Converse directly (not via Deep Agents)."""
-    if not bindings:
-        return False
-    tiers, judges = tier_maps(bindings)
-    return any(isinstance(cfg, dict) and provider_name(cfg) == "bedrock" for cfg in (*tiers.values(), *judges.values()))
+    return any(tier.provider == "bedrock" for tier in (*bindings.model_tiers.values(), *bindings.decision_tiers.values()))
 
 
-def validate_bedrock_bindings(bindings: dict[str, Any]) -> None:
+def validate_bedrock_bindings(bindings: OrgBindingsConfig) -> None:
     """Provider rules live with the Bedrock driver, not the neutral bindings loader."""
-    tiers = (bindings.get("models") or {}).get("tiers") or {}
-    judges = (bindings.get("judges") or {}).get("decision_tiers") or {}
-    if isinstance(tiers, dict):
-        for name, cfg in tiers.items():
-            if not isinstance(cfg, dict) or provider_name(cfg) != "bedrock":
-                continue
-            if not str(cfg.get("deployment") or "").strip():
-                raise OrgBindingsValidationError(
-                    f"[models.tiers.{name}] uses provider 'bedrock' and requires deployment set to a Bedrock model id or inference profile id."
-                )
-            protocol = str(cfg.get("protocol") or "converse").strip().lower()
-            if protocol != "converse":
-                raise OrgBindingsValidationError(
-                    f"[models.tiers.{name}] uses provider 'bedrock', which only supports protocol 'converse' (got '{protocol}')."
-                )
-    if isinstance(judges, dict):
-        for name, cfg in judges.items():
-            if not isinstance(cfg, dict) or provider_name(cfg) != "bedrock":
-                continue
-            if not str(cfg.get("deployment") or "").strip():
-                raise OrgBindingsValidationError(
-                    f"[judges.decision_tiers.{name}] uses provider 'bedrock' and requires deployment set to a Bedrock model id or inference profile id."
-                )
-            mode = str(cfg.get("mode") or "constrained_token").strip().lower()
-            if mode != "constrained_token":
-                raise OrgBindingsValidationError(
-                    f"[judges.decision_tiers.{name}] uses provider 'bedrock', which only supports mode 'constrained_token' (got '{mode}'). "
-                    "Foundry modes 'calibrated_logprobs' and 'native_decisions' are not available on Bedrock."
-                )
+    for name, tier in bindings.model_tiers.items():
+        if tier.provider != "bedrock":
+            continue
+        if not tier.deployment:
+            raise OrgBindingsValidationError(
+                f"[models.tiers.{name}] uses provider 'bedrock' and requires deployment set to a Bedrock model id or inference profile id."
+            )
+        if tier.protocol not in ("", "converse"):
+            raise OrgBindingsValidationError(
+                f"[models.tiers.{name}] uses provider 'bedrock', which only supports protocol 'converse' (got '{tier.protocol}')."
+            )
+    for name, tier in bindings.decision_tiers.items():
+        if tier.provider != "bedrock":
+            continue
+        if not tier.deployment:
+            raise OrgBindingsValidationError(
+                f"[judges.decision_tiers.{name}] uses provider 'bedrock' and requires deployment set to a Bedrock model id or inference profile id."
+            )
+        if tier.mode not in ("", "constrained_token"):
+            raise OrgBindingsValidationError(
+                f"[judges.decision_tiers.{name}] uses provider 'bedrock', which only supports mode 'constrained_token' (got '{tier.mode}'). "
+                "Foundry modes 'calibrated_logprobs' and 'native_decisions' are not available on Bedrock."
+            )
     settings = resolve_bedrock_settings(bindings)
     if settings.api_key and (settings.endpoint_url or "").lower().startswith("http://"):
         raise OrgBindingsValidationError(
             f"[bedrock].endpoint_url '{settings.endpoint_url}' uses http://, but a Bedrock API key is only sent over https://."
         )
-    section = bindings.get("bedrock") or {}
-    retry_mode = clean_setting(section.get("retry_mode"))
+    retry_mode = bindings.provider_value("bedrock", "retry_mode")
     if retry_mode and retry_mode.lower() not in RETRY_MODES:
         raise OrgBindingsValidationError(f"[bedrock].retry_mode '{retry_mode}' is invalid. Expected 'adaptive' or 'standard'.")
-    max_retries = section.get("max_retries")
-    if max_retries is not None and _whole_number(max_retries) is None and clean_setting(str(max_retries)):
+    max_retries = bindings.provider_value("bedrock", "max_retries")
+    if max_retries is not None and _whole_number(max_retries) is None:
         raise OrgBindingsValidationError(f"[bedrock].max_retries '{max_retries}' must be a non-negative integer.")
 
 
@@ -241,13 +227,12 @@ def _client_config(settings: BedrockSettings) -> Any:
     return Config(retries=retries, auth_scheme_preference=BEARER_AUTH_SCHEME if settings.api_key else None)
 
 
-def bedrock_model_settings(tier_cfg: dict[str, Any], settings: BedrockSettings) -> dict[str, Any]:
+def bedrock_model_settings(tier: ModelTierEntry, settings: BedrockSettings) -> dict[str, Any]:
     """Keyword arguments for LangChain ``ChatBedrockConverse``."""
-    deployment = str(tier_cfg.get("deployment") or "").strip()
-    if not deployment:
+    if not tier.deployment:
         raise ValueError("Deep Agents backend_provider 'bedrock' requires deployment set to a model id or inference profile id.")
     region = require_bedrock_region(settings)
-    kwargs: dict[str, Any] = {"model": deployment, "region_name": region, "config": _client_config(settings)}
+    kwargs: dict[str, Any] = {"model": tier.deployment, "region_name": region, "config": _client_config(settings)}
     if settings.api_key:
         # Both clients come from the driver so credential resolution is bypassed in bearer mode.
         kwargs["client"] = _create_bedrock_client(settings, "bedrock-runtime")
@@ -621,23 +606,20 @@ def run_converse_turn(
 class BedrockJudgeDriver:
     """Single-digit Converse readout. Confidence is 1.0 because Converse has no uniform logprobs."""
 
-    def __init__(self, client: BedrockConverseClient, decision_tiers: dict[str, dict[str, Any]]):
+    def __init__(self, client: BedrockConverseClient, bindings: OrgBindingsConfig):
         self._client = client
-        self._tiers = decision_tiers
+        self._bindings = bindings
 
     def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> JudgeResult:
-        from autoorg_core.bindings import require_decision_tier
         t0 = time.monotonic()
-        tier_cfg = require_decision_tier(self._tiers, judge_ir["decisionTier"])
-        if provider_name(tier_cfg) != "bedrock":
+        tier = self._bindings.require_decision_tier(judge_ir["decisionTier"])
+        if tier.provider != "bedrock":
             raise ValueError(f"Decision tier '{judge_ir['decisionTier']}' is not a Bedrock tier.")
-        mode = str(tier_cfg.get("mode") or "constrained_token").lower()
-        if mode != "constrained_token":
+        if tier.mode not in ("", "constrained_token"):
             raise ValueError(
                 f"Decision tier '{judge_ir['decisionTier']}' uses provider 'bedrock', which only supports "
-                f"mode 'constrained_token' (got '{mode}')."
+                f"mode 'constrained_token' (got '{tier.mode}')."
             )
-        deployment = str(tier_cfg.get("deployment") or "")
         evidence_text = "\n---\n".join("" if v is None else str(v) for v in evidence_values)
 
         usage = TokenUsage()
@@ -645,7 +627,7 @@ class BedrockJudgeDriver:
         def eval_one(question: dict[str, Any]) -> tuple[str, Any, str, bool]:
             prompt, labels = judge.prompt_for("Bedrock", question)
             request = build_converse_request(
-                model_id=deployment,
+                model_id=tier.deployment,
                 system=prompt,
                 messages=[{"role": "user", "content": [{"text": f"<EVIDENCE>\n{evidence_text}\n</EVIDENCE>"}]}],
                 tools=None,
@@ -679,7 +661,7 @@ class BedrockJudgeDriver:
         return judge.evaluate_questions(judge_ir["questions"], eval_one, t0, usage)
 
 
-def build_chat_bedrock(tier_cfg: dict[str, Any], settings: BedrockSettings) -> Any:
+def build_chat_bedrock(tier: ModelTierEntry, settings: BedrockSettings) -> Any:
     try:
         from langchain_aws import ChatBedrockConverse
     except ImportError as exc:
@@ -687,14 +669,14 @@ def build_chat_bedrock(tier_cfg: dict[str, Any], settings: BedrockSettings) -> A
             "Deep Agents backend_provider 'bedrock' requires langchain-aws. "
             "Install with: pip install 'autoorg-langgraph[bedrock,deepagents]'"
         ) from exc
-    return ChatBedrockConverse(**bedrock_model_settings(tier_cfg, settings))
+    return ChatBedrockConverse(**bedrock_model_settings(tier, settings))
 
 
 class BedrockModelDriver(ModelDriver):
     name = "bedrock"
     supports_judges = True
 
-    def __init__(self, bindings: dict[str, Any]):
+    def __init__(self, bindings: OrgBindingsConfig):
         self._bindings = bindings
         self.settings = resolve_bedrock_settings(bindings)
         self.retry = RetryPolicy(max_retries=self.settings.max_retries, all_transient=True)
@@ -718,7 +700,7 @@ class BedrockModelDriver(ModelDriver):
     def ready(self) -> bool:
         return self.turn_client is not None
 
-    def validate(self, bindings: dict[str, Any]) -> None:
+    def validate(self, bindings: OrgBindingsConfig) -> None:
         if bindings_use_bedrock(bindings):
             validate_bedrock_bindings(bindings)
             require_bedrock_region(self.settings)
@@ -730,7 +712,7 @@ class BedrockModelDriver(ModelDriver):
         try:
             turn = run_converse_turn(
                 self.turn_client,
-                model_id=str(request.tier["deployment"]),
+                model_id=request.tier.deployment,
                 instructions=request.instructions,
                 messages=request.messages,
                 tool_schemas=request.tools,
@@ -747,9 +729,9 @@ class BedrockModelDriver(ModelDriver):
     def evaluate_judge(self, judge_ir: dict[str, Any], evidence: list[Any]) -> JudgeResult:
         if self.client is None:
             raise RuntimeError("Provider 'bedrock' has no client. Set [bedrock].region or AWS_REGION.")
-        return BedrockJudgeDriver(self.client, tier_maps(self._bindings)[1]).evaluate(judge_ir, evidence)
+        return BedrockJudgeDriver(self.client, self._bindings).evaluate(judge_ir, evidence)
 
-    def langchain_model(self, tier: dict[str, Any]) -> Any:
+    def langchain_model(self, tier: ModelTierEntry) -> Any:
         return build_chat_bedrock(tier, self.settings)
 
     def close(self) -> None:

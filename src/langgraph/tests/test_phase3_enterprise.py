@@ -16,6 +16,7 @@ from autoorg import (
     migrate_actor_state,
     simulate_world,
 )
+from autoorg_core.bindings import parse_bindings
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -45,7 +46,7 @@ def test_python_budget_tracker_enforces_usd_and_token_caps():
         "models": {"tiers": {"fast": {"input_usd_per_1m": 100.0, "output_usd_per_1m": 200.0}}},
         "tools": {"ShippingApi": {"cost_usd_per_call": 0.20}},
     }
-    tracker = CorrelationBudgetTracker(budgets, bindings)
+    tracker = CorrelationBudgetTracker(budgets, parse_bindings(bindings))
     ok1, snap1 = tracker.record_tool_call("c1", "ShippingApi")
     assert ok1 is True
     assert snap1.breached is False
@@ -143,13 +144,13 @@ def test_second_replica_adopts_migrated_state_without_reinitializing_fields(tmp_
 
 
 def test_python_pricing_validation_and_judge_simulation_and_budget_preservation(tmp_path: Path):
-    from autoorg_core.bindings import OrgBindingsValidationError, validate_bindings_config
+    from autoorg_core.bindings import OrgBindingsValidationError
 
-    # Issue #4: Python validate_bindings_config must reject negative pricing fields
+    # Issue #4: Python parse_bindings must reject negative pricing fields
     with pytest.raises(OrgBindingsValidationError, match="input_usd_per_1m"):
-        validate_bindings_config({"models": {"tiers": {"fast": {"input_usd_per_1m": -1.0}}}})
+        parse_bindings({"models": {"tiers": {"fast": {"input_usd_per_1m": -1.0}}}})
     with pytest.raises(OrgBindingsValidationError, match="cost_usd_per_call"):
-        validate_bindings_config({"tools": {"PayApi": {"cost_usd_per_call": -0.5}}})
+        parse_bindings({"tools": {"PayApi": {"cost_usd_per_call": -0.5}}})
 
     # Issue #6: simulator.py must handle $type judge questions (noul/choice/score) without KeyError('kind')
     desk_aorg = REPO_ROOT / "examples/SimpleSupportDesk/desk.aorg"

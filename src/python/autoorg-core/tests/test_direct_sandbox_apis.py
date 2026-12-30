@@ -12,16 +12,19 @@ import struct
 import sys
 import threading
 import tempfile
+import time
 from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 
 import pytest
 
 from autoorg_core.sandbox import SandboxError, compute_sandbox_id
-from autoorg_core.sandbox_cloud import _KubernetesSdkClient
+from autoorg_core.sandbox_cloud import KubernetesOptions, _KubernetesSdkClient
 from autoorg_core.sandbox_local import LocalDirSandboxProvider
 from autoorg_core.sandbox_manager import AgentSandboxManager
 from autoorg_core.thread_store import InMemoryThreadStore
+
+from sandbox_tables import sandbox_binding, sandbox_profile
 
 
 def _encode_docker_frame(stream_type: int, payload: bytes) -> bytes:
@@ -272,10 +275,10 @@ def test_docker_engine_client_unix_socket_full_lifecycle(tmp_path: Path) -> None
         "workspace_archive": "none",
         "profiles": {"api-test": profile},
     }
-    mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None, host_node="py-api")
+    mgr = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None, host_node="py-api")
     try:
         assert sock_path in mgr.provider.backend_description
-        sbx, lease, created, _ = mgr.acquire("ApiCoder", "t-1", "api-test", profile)
+        sbx, lease, created, _ = mgr.acquire("ApiCoder", "t-1", "api-test", sandbox_profile(profile, "api-test"))
         assert created
         assert "python:3.12-alpine" in pulled
         assert any(tag.startswith("aorg-sbx-profile:") for tag in committed)
@@ -312,7 +315,7 @@ def test_docker_engine_client_unix_socket_full_lifecycle(tmp_path: Path) -> None
         missing_seed = {**profile, "seed_files": [{"src": str(tmp_path / "nope.txt"), "dest": "/workspace/a.txt"}]}
         failed_id = compute_sandbox_id("docker", "ApiCoder", "failed-seed")
         with pytest.raises(SandboxError, match="not found"):
-            mgr.acquire("ApiCoder", "failed-seed", "api-test", missing_seed)
+            mgr.acquire("ApiCoder", "failed-seed", "api-test", sandbox_profile(missing_seed, "api-test"))
         assert failed_id in deleted_containers
         assert f"aorg-ws-{failed_id[len('aorg-sbx-'):]}" in deleted_volumes
     finally:
@@ -451,9 +454,9 @@ def test_k8s_agent_sandbox_direct_api_and_websocket_exec() -> None:
         "kube_token": "py-k8s-token",
         "profiles": {"k8s-dev": profile},
     }
-    mgr = AgentSandboxManager(cfg, base_dir=None, threads=InMemoryThreadStore(), file_store=None, host_node="py-k8s")
+    mgr = AgentSandboxManager(sandbox_binding(cfg), base_dir=None, threads=InMemoryThreadStore(), file_store=None, host_node="py-k8s")
     try:
-        sbx, lease, created, _ = mgr.acquire("K8sCoder", "t-k8s", "k8s-dev", profile)
+        sbx, lease, created, _ = mgr.acquire("K8sCoder", "t-k8s", "k8s-dev", sandbox_profile(profile, "k8s-dev"))
         assert created
         assert observed_warm_pools[lease.metadata["claimName"]] == "warm-tpl"
         assert lease.metadata["sandboxName"] == "warm-sbx-7"
@@ -462,28 +465,28 @@ def test_k8s_agent_sandbox_direct_api_and_websocket_exec() -> None:
 
         # Blank warm_pool falls back to default template; explicit warm_pool and per-profile k8s_warm_pool override it.
         default_mgr = AgentSandboxManager(
-            {
+            sandbox_binding({
                 "backend": "k8s_agent_sandbox",
                 "namespace": "sbx-ns",
                 "warm_pool": "   ",
                 "kube_api_server": f"http://127.0.0.1:{port}",
                 "kube_token": "py-k8s-token",
                 "profiles": {"k8s-dev": profile},
-            },
+            }),
             base_dir=None,
             threads=InMemoryThreadStore(),
             file_store=None,
             host_node="py-k8s",
         )
         try:
-            _, def_lease, _, _ = default_mgr.acquire("K8sCoder", "t-default", "k8s-dev", profile)
+            _, def_lease, _, _ = default_mgr.acquire("K8sCoder", "t-default", "k8s-dev", sandbox_profile(profile, "k8s-dev"))
             assert observed_warm_pools[def_lease.metadata["claimName"]] == "aorg-agent-sandbox"
         finally:
             default_mgr.close()
 
         override_profile = {"egress": "allow_all", "k8s_warm_pool": "profile-pool"}
         pool_mgr = AgentSandboxManager(
-            {
+            sandbox_binding({
                 "backend": "k8s_agent_sandbox",
                 "namespace": "sbx-ns",
                 "template": "warm-tpl",
@@ -491,16 +494,16 @@ def test_k8s_agent_sandbox_direct_api_and_websocket_exec() -> None:
                 "kube_api_server": f"http://127.0.0.1:{port}",
                 "kube_token": "py-k8s-token",
                 "profiles": {"k8s-dev": profile, "k8s-override": override_profile},
-            },
+            }),
             base_dir=None,
             threads=InMemoryThreadStore(),
             file_store=None,
             host_node="py-k8s",
         )
         try:
-            _, exp_lease, _, _ = pool_mgr.acquire("K8sCoder", "t-explicit", "k8s-dev", profile)
+            _, exp_lease, _, _ = pool_mgr.acquire("K8sCoder", "t-explicit", "k8s-dev", sandbox_profile(profile, "k8s-dev"))
             assert observed_warm_pools[exp_lease.metadata["claimName"]] == "explicit-pool"
-            _, prof_lease, _, _ = pool_mgr.acquire("K8sCoder", "t-profile", "k8s-override", override_profile)
+            _, prof_lease, _, _ = pool_mgr.acquire("K8sCoder", "t-profile", "k8s-override", sandbox_profile(override_profile, "k8s-override"))
             assert observed_warm_pools[prof_lease.metadata["claimName"]] == "profile-pool"
         finally:
             pool_mgr.close()
@@ -529,7 +532,7 @@ def test_k8s_agent_sandbox_direct_api_and_websocket_exec() -> None:
         assert not errs, errs
         assert sorted(results) == [0, 0, 42, 42]
 
-        _, _, created2, _ = mgr.acquire("K8sCoder", "t-k8s", "k8s-dev", profile)
+        _, _, created2, _ = mgr.acquire("K8sCoder", "t-k8s", "k8s-dev", sandbox_profile(profile, "k8s-dev"))
         assert not created2 and patch_calls >= 1
 
         mgr.destroy("K8sCoder", "t-k8s", purge_workspace=True)
@@ -688,11 +691,11 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
         "profiles": {"k8s-dev": profile},
     }
     shared_threads = InMemoryThreadStore()
-    r1 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=shared_threads, file_store=None, host_node="replica-1")
-    r2 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=shared_threads, file_store=None, host_node="replica-2")
-    r3 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=shared_threads, file_store=None, host_node="replica-3")
+    r1 = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=shared_threads, file_store=None, host_node="replica-1")
+    r2 = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=shared_threads, file_store=None, host_node="replica-2")
+    r3 = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=shared_threads, file_store=None, host_node="replica-3")
     try:
-        sbx1, lease1, created1, _ = r1.acquire("K8sCoder", "t-ro", "k8s-dev", profile)
+        sbx1, lease1, created1, _ = r1.acquire("K8sCoder", "t-ro", "k8s-dev", sandbox_profile(profile, "k8s-dev"))
         assert created1
         assert "lifecycle" not in claim_specs[lease1.metadata["claimName"]]
 
@@ -701,14 +704,14 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
             sbx1.write_file_text("seed/readonly.txt", "tamper-1")
         assert exc1.value.code == "READ_ONLY_VIOLATION"
 
-        sbx2, lease2, created2, _ = r2.acquire("K8sCoder", "t-ro", "k8s-dev", profile)
+        sbx2, lease2, created2, _ = r2.acquire("K8sCoder", "t-ro", "k8s-dev", sandbox_profile(profile, "k8s-dev"))
         assert not created2
         assert "seed/readonly.txt" in lease2.metadata.get("readonlyPaths", "")
         with pytest.raises(SandboxError) as exc2:
             sbx2.write_file_text("seed/readonly.txt", "tamper-2")
         assert exc2.value.code == "READ_ONLY_VIOLATION"
 
-        sbx3, lease3, created3, _ = r3.acquire("K8sCoder", "t-ro", "k8s-dev", profile)
+        sbx3, lease3, created3, _ = r3.acquire("K8sCoder", "t-ro", "k8s-dev", sandbox_profile(profile, "k8s-dev"))
         assert not created3
         assert "seed/readonly.txt" in lease3.metadata.get("readonlyPaths", "")
         with pytest.raises(SandboxError) as exc3:
@@ -735,8 +738,8 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
         assert u124.exit_code == 124
 
         # Idle reaping respects active turns and deletes expired claims
-        _, idle_lease, _, _ = r1.acquire("K8sCoder", "t-idle", "k8s-dev", profile)
-        _, active_lease, _, _ = r1.acquire("K8sCoder", "t-active", "k8s-dev", profile)
+        _, idle_lease, _, _ = r1.acquire("K8sCoder", "t-idle", "k8s-dev", sandbox_profile(profile, "k8s-dev"))
+        _, active_lease, _, _ = r1.acquire("K8sCoder", "t-active", "k8s-dev", sandbox_profile(profile, "k8s-dev"))
         old_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
         idle_lease.last_active_utc = old_iso
         active_lease.last_active_utc = old_iso
@@ -760,10 +763,10 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
 
         fs = InMemoryFileStore()
         snap_threads = InMemoryThreadStore()
-        sr1 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=snap_threads, file_store=fs, host_node="snap-1")
-        sr2 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=snap_threads, file_store=fs, host_node="snap-2")
+        sr1 = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=snap_threads, file_store=fs, host_node="snap-1")
+        sr2 = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=snap_threads, file_store=fs, host_node="snap-2")
         try:
-            _, snap_lease, _, _ = sr1.acquire("K8sCoder", "t-snap", "k8s-dev", profile)
+            _, snap_lease, _, _ = sr1.acquire("K8sCoder", "t-snap", "k8s-dev", sandbox_profile(profile, "k8s-dev"))
             snap_lease.last_active_utc = old_iso
             sr1.lease_store.save(snap_lease)
             # sr2 has no local sandbox handle (simulating sr1 crash/replacement): snapshots via pod exec, deletes claim, and marks state archived
@@ -772,7 +775,7 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
             archived = sr2.lease_store.load("K8sCoder", "t-snap")
             assert archived is not None and archived.state == "archived" and archived.workspace_archive_file_id
 
-            re_sbx, _, _, hydrated = sr2.acquire("K8sCoder", "t-snap", "k8s-dev", profile)
+            re_sbx, _, _, hydrated = sr2.acquire("K8sCoder", "t-snap", "k8s-dev", sandbox_profile(profile, "k8s-dev"))
             assert hydrated is True
             assert any("tar -xzf" in c for c in observed_exec_cmds)
             with pytest.raises(SandboxError) as exc_h:
@@ -787,7 +790,7 @@ def test_k8s_agent_sandbox_timeout_readonly_cross_replica_and_idle_reaping(tmp_p
             assert sr2.lease_store.load("K8sCoder", "t-snap").state == "archived"
 
             # Orphaned lease whose SandboxClaim is already 404 is marked terminated instead of deferring forever
-            _, orphan_lease, _, _ = sr1.acquire("K8sCoder", "t-orphan", "k8s-dev", profile)
+            _, orphan_lease, _, _ = sr1.acquire("K8sCoder", "t-orphan", "k8s-dev", sandbox_profile(profile, "k8s-dev"))
             claims.pop(orphan_lease.metadata["claimName"], None)
             orphan_lease.last_active_utc = old_iso
             orphan_lease.metadata["podName"] = ""
@@ -894,12 +897,12 @@ def test_k8s_agent_sandbox_failed_acquisition_cleans_up_only_newly_created_claim
         "kube_token": "py-k8s-token",
         "profiles": {"k8s-dev": profile},
     }
-    mgr = AgentSandboxManager(cfg, base_dir=None, threads=InMemoryThreadStore(), file_store=None, host_node="py-cleanup")
+    mgr = AgentSandboxManager(sandbox_binding(cfg), base_dir=None, threads=InMemoryThreadStore(), file_store=None, host_node="py-cleanup")
     try:
         # 1. Newly created claim that times out is cleaned up automatically and leaves no untracked claim or lease
         timeout_claim = compute_sandbox_id("k8s_agent_sandbox", "K8sCoder", "t-timeout").lower()
         with pytest.raises(SandboxError) as exc_to:
-            mgr.acquire("K8sCoder", "t-timeout", "k8s-dev", profile)
+            mgr.acquire("K8sCoder", "t-timeout", "k8s-dev", sandbox_profile(profile, "k8s-dev"))
         assert "DependenciesNotReady" in str(exc_to.value)
         assert timeout_claim in deleted_claims
         assert timeout_claim not in claims
@@ -909,7 +912,7 @@ def test_k8s_agent_sandbox_failed_acquisition_cleans_up_only_newly_created_claim
         adopted_claim = compute_sandbox_id("k8s_agent_sandbox", "K8sCoder", "t-adopted").lower()
         claims[adopted_claim] = True
         with pytest.raises(SandboxError):
-            mgr.acquire("K8sCoder", "t-adopted", "k8s-dev", profile)
+            mgr.acquire("K8sCoder", "t-adopted", "k8s-dev", sandbox_profile(profile, "k8s-dev"))
         assert adopted_claim not in deleted_claims
         assert adopted_claim in claims
     finally:
@@ -1029,8 +1032,8 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
     }
     shared_threads = _LockingThreadStore()
     shared_files = InMemoryFileStore()
-    r1 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=shared_threads, file_store=shared_files, host_node="r1")
-    r2 = AgentSandboxManager(cfg, base_dir=tmp_path, threads=shared_threads, file_store=shared_files, host_node="r2")
+    r1 = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=shared_threads, file_store=shared_files, host_node="r1")
+    r2 = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=shared_threads, file_store=shared_files, host_node="r2")
     try:
         old_iso = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
 
@@ -1039,7 +1042,7 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
         state["explicit_created"] = False
         adopted_id = compute_sandbox_id("k8s_agent_sandbox", "K8sCoder", "t-router-adopted").lower()
         with pytest.raises(SandboxError):
-            r1.acquire("K8sCoder", "t-router-adopted", "k8s-fail", fail_profile)
+            r1.acquire("K8sCoder", "t-router-adopted", "k8s-fail", sandbox_profile(fail_profile, "k8s-fail"))
         assert adopted_id not in deleted_claims
 
         # 2. Router explicitly creates claim (201, created: true) even with stale running lease -> setup failure MUST delete claim
@@ -1061,17 +1064,17 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
             )
         )
         with pytest.raises(SandboxError):
-            r1.acquire("K8sCoder", "t-router-created", "k8s-fail", fail_profile)
+            r1.acquire("K8sCoder", "t-router-created", "k8s-fail", sandbox_profile(fail_profile, "k8s-fail"))
         assert created_id in deleted_claims
 
         # 3. Stale local handle on r1 after r2 reaps and recreates on a new pod -> r1 evicts stale handle and snapshots replacement pod
-        _, lease1, _, _ = r1.acquire("K8sCoder", "t-stale-handle", "k8s-ok", ok_profile)
+        _, lease1, _, _ = r1.acquire("K8sCoder", "t-stale-handle", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
         stale_claim = lease1.metadata["claimName"]
         lease1.last_active_utc = old_iso
         r1.lease_store.save(lease1)
         assert r2.reap_idle() == 1
         claim_pods[stale_claim] = f"pod-{stale_claim}-1"
-        _, lease2, _, _ = r2.acquire("K8sCoder", "t-stale-handle", "k8s-ok", ok_profile)
+        _, lease2, _, _ = r2.acquire("K8sCoder", "t-stale-handle", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
         assert lease2.metadata["podName"] == f"pod-{stale_claim}-2"
         lease2.last_active_utc = old_iso
         r2.lease_store.save(lease2)
@@ -1080,7 +1083,7 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
         assert r1.lease_store.load("K8sCoder", "t-stale-handle").state == "archived"
 
         # 4. Router exec 404 on cached pod: unconfirmed GET 500 retains claim; GET 200 with replacement pod retries & archives
-        _, rep_lease, _, _ = r1.acquire("K8sCoder", "t-pod-replaced", "k8s-ok", ok_profile)
+        _, rep_lease, _, _ = r1.acquire("K8sCoder", "t-pod-replaced", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
         rep_claim = rep_lease.metadata["claimName"]
         claim_pods[rep_claim] = f"pod-{rep_claim}-replaced"
         rep_lease.last_active_utc = old_iso
@@ -1094,7 +1097,7 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
         assert r2.lease_store.load("K8sCoder", "t-pod-replaced").state == "archived"
 
         # 5. Two-replica active-owner regression: r2 waits on distributed thread lock held by r1's active turn and sees refreshed lease
-        _, owner_lease, _, _ = r1.acquire("K8sCoder", "t-active-owner", "k8s-ok", ok_profile)
+        _, owner_lease, _, _ = r1.acquire("K8sCoder", "t-active-owner", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
         owner_claim = owner_lease.metadata["claimName"]
         owner_lease.last_active_utc = old_iso
         r1.lease_store.save(owner_lease)
@@ -1133,7 +1136,7 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
         assert "tar -czf -" not in export_cmd
 
         # 7. With workspace_archive="none", exec() and end_turn(touch_lease=True) persist last_active_utc so r2 honors idle TTL
-        sbx_act, act_lease, _, _ = r1.acquire("K8sCoder", "t-exec-activity", "k8s-ok", ok_profile)
+        sbx_act, act_lease, _, _ = r1.acquire("K8sCoder", "t-exec-activity", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
         act_claim = act_lease.metadata["claimName"]
         act_lease.last_active_utc = old_iso
         r1.lease_store.save(act_lease)
@@ -1151,7 +1154,7 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
 
         # 8. Threadless-agent regression: reaper locks __agent_processed__:{agent_name} matching agent_runner.py
         tl_r1 = AgentSandboxManager(
-            cfg,
+            sandbox_binding(cfg),
             base_dir=tmp_path,
             threads=shared_threads,
             file_store=shared_files,
@@ -1159,14 +1162,14 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
             resolve_turn_lock_agent=lambda name: f"__agent_processed__:{name}" if name == "ThreadlessBot" else name,
         )
         tl_r2 = AgentSandboxManager(
-            cfg,
+            sandbox_binding(cfg),
             base_dir=tmp_path,
             threads=shared_threads,
             file_store=shared_files,
             host_node="tl-r2",
         )
         try:
-            _, tl_lease, _, _ = tl_r1.acquire("ThreadlessBot", "env-42", "k8s-ok", ok_profile)
+            _, tl_lease, _, _ = tl_r1.acquire("ThreadlessBot", "env-42", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
             tl_claim = tl_lease.metadata["claimName"]
             assert tl_lease.metadata.get("turnLockAgent") == "__agent_processed__:ThreadlessBot"
             tl_lease.last_active_utc = old_iso
@@ -1196,7 +1199,7 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
             assert tl_r1.lease_store.load("ThreadlessBot", "env-42").state == "running"
 
             # 9. Direct acquire() outside begin_turn coordinates via the same distributed lock as reap_idle(); inside begin_turn it does not re-enter
-            _, direct_lease, _, _ = r1.acquire("K8sCoder", "t-direct-lock", "k8s-ok", ok_profile)
+            _, direct_lease, _, _ = r1.acquire("K8sCoder", "t-direct-lock", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
             direct_claim = direct_lease.metadata["claimName"]
             direct_lease.last_active_utc = old_iso
             r1.lease_store.save(direct_lease)
@@ -1205,7 +1208,7 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
 
             def _run_direct_acquire() -> None:
                 acq_started.set()
-                r1.acquire("K8sCoder", "t-direct-lock", "k8s-ok", ok_profile)
+                r1.acquire("K8sCoder", "t-direct-lock", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
                 acq_done.set()
 
             with shared_threads.acquire_distributed_lock("K8sCoder", "t-direct-lock"):
@@ -1220,20 +1223,20 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
             with shared_threads.acquire_distributed_lock("K8sCoder", "t-direct-lock"):
                 r1.begin_turn("K8sCoder", "t-direct-lock")
                 try:
-                    r1.acquire("K8sCoder", "t-direct-lock", "k8s-ok", ok_profile)
+                    r1.acquire("K8sCoder", "t-direct-lock", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
                 finally:
                     r1.end_turn("K8sCoder", "t-direct-lock", touch_lease=True)
 
             # 10. Persisted workdir is used even if profile is missing/changed; legacy lease without workdir & mismatched profile_hash retains claim
             custom_profile = {"egress": "allow_all", "workdir": "/custom/work"}
-            _, custom_lease, _, _ = r1.acquire("K8sCoder", "t-workdir", "k8s-custom", custom_profile)
+            _, custom_lease, _, _ = r1.acquire("K8sCoder", "t-workdir", "k8s-custom", sandbox_profile(custom_profile, "k8s-custom"))
             assert custom_lease.metadata.get("workdir") == "/custom/work"
             custom_lease.last_active_utc = old_iso
             r1.lease_store.save(custom_lease)
             assert r2.reap_idle() == 1
             assert r2.lease_store.load("K8sCoder", "t-workdir").state == "archived"
 
-            _, legacy_lease, _, _ = r1.acquire("K8sCoder", "t-legacy-mismatch", "k8s-ok", ok_profile)
+            _, legacy_lease, _, _ = r1.acquire("K8sCoder", "t-legacy-mismatch", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
             legacy_claim = legacy_lease.metadata["claimName"]
             legacy_lease.metadata.pop("workdir", None)
             legacy_lease.profile_hash = "stale-hash"
@@ -1243,7 +1246,7 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
             assert legacy_claim in claim_pods
 
             # 11. Direct exec() completing after another replica archived the lease must NOT overwrite "archived" or drop workspace_archive_file_id
-            race_sbx, race_lease, _, _ = r1.acquire("K8sCoder", "t-exec-archived-race", "k8s-ok", ok_profile)
+            race_sbx, race_lease, _, _ = r1.acquire("K8sCoder", "t-exec-archived-race", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
             race_lease.state = "archived"
             race_lease.workspace_archive_file_id = "arch-123"
             r2.lease_store.save(race_lease)
@@ -1259,7 +1262,7 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
 
             def _run_resolverless_acquire() -> None:
                 tl_acq_started.set()
-                tl_r2.acquire("ThreadlessBot", "env-42", "k8s-ok", ok_profile)
+                tl_r2.acquire("ThreadlessBot", "env-42", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
                 tl_acq_done.set()
 
             with shared_threads.acquire_distributed_lock("__agent_processed__:ThreadlessBot", "env-42"):
@@ -1273,7 +1276,7 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
             assert reacquired_tl.metadata.get("turnLockAgent") == "__agent_processed__:ThreadlessBot"
 
             # 13. Local-handle idle reap with snapshot_on_idle must NOT deadlock on non-reentrant _LockingThreadStore
-            _, local_lease, _, _ = r1.acquire("K8sCoder", "t-local-nonreentrant", "k8s-ok", ok_profile)
+            _, local_lease, _, _ = r1.acquire("K8sCoder", "t-local-nonreentrant", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
             local_lease.last_active_utc = old_iso
             r1.lease_store.save(local_lease)
             local_reap_out: list[int] = []
@@ -1290,7 +1293,7 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
             assert r1.lease_store.load("K8sCoder", "t-local-nonreentrant").state == "archived"
 
             # 14. Router snapshot export reporting timedOut=True with exitCode=0 retains claim instead of archiving partial/empty output
-            _, to_lease, _, _ = r1.acquire("K8sCoder", "t-router-export-timeout", "k8s-ok", ok_profile)
+            _, to_lease, _, _ = r1.acquire("K8sCoder", "t-router-export-timeout", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
             to_claim = to_lease.metadata["claimName"]
             to_lease.last_active_utc = old_iso
             r1.lease_store.save(to_lease)
@@ -1304,7 +1307,7 @@ def test_k8s_agent_sandbox_router_explicit_creation_exec404_stale_handle_and_act
             assert r2.reap_idle() == 1
 
             # 15. exec() after snapshot() transitions "snapshotted" lease back to "running" and refreshes last_active_utc
-            se_sbx, se_lease, _, _ = r1.acquire("K8sCoder", "t-snap-then-exec", "k8s-ok", ok_profile)
+            se_sbx, se_lease, _, _ = r1.acquire("K8sCoder", "t-snap-then-exec", "k8s-ok", sandbox_profile(ok_profile, "k8s-ok"))
             se_snap = se_sbx.snapshot()
             assert se_snap.state == "snapshotted"
             se_snap.last_active_utc = old_iso
@@ -1370,14 +1373,14 @@ users:
 """,
         encoding="utf-8",
     )
-    dev_client = _KubernetesSdkClient({"kubeconfig": str(yaml_kc)})
+    dev_client = _KubernetesSdkClient(KubernetesOptions(kubeconfig=str(yaml_kc)))
     try:
         assert dev_client._api_client.configuration.host.rstrip("/") == "https://dev.k8s.local:6443"
         assert dev_client.default_namespace == "dev-ns"
     finally:
         dev_client.close()
 
-    prod_client = _KubernetesSdkClient({"kubeconfig": str(yaml_kc), "kube_context": "prod-ctx"})
+    prod_client = _KubernetesSdkClient(KubernetesOptions(kubeconfig=str(yaml_kc), kube_context="prod-ctx"))
     try:
         assert prod_client._api_client.configuration.host.rstrip("/") == "https://prod.k8s.local:6443"
         assert prod_client.default_namespace == "prod-ns"
@@ -1386,13 +1389,8 @@ users:
 
     tok_file = tmp_path / "sa-token"
     tok_file.write_text("file-token-xyz\n", encoding="utf-8")
-    explicit_client = _KubernetesSdkClient(
-        {
-            "kube_api_server": "https://custom.k8s.local:6443",
-            "kube_token_file": str(tok_file),
-            "namespace": "custom-ns",
-        }
-    )
+    explicit_client = _KubernetesSdkClient(KubernetesOptions(
+        kube_api_server="https://custom.k8s.local:6443", kube_token_file=str(tok_file), namespace="custom-ns"))
     try:
         assert explicit_client._api_client.configuration.host.rstrip("/") == "https://custom.k8s.local:6443"
         assert explicit_client.default_namespace == "custom-ns"
@@ -1408,12 +1406,12 @@ users:
 def test_local_dir_missing_posix_shell_explicit_error_while_file_tools_work(tmp_path: Path) -> None:
     profile = {"egress": "allow_all"}
     cfg = {"backend": "local_dir", "root_dir": str(tmp_path), "profiles": {"dev": profile}}
-    mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None)
+    mgr = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None)
     try:
         assert isinstance(mgr.provider, LocalDirSandboxProvider)
         mgr.provider._posix_shell = "/nonexistent/chiseled/bin/sh"
 
-        sbx, _, _, _ = mgr.acquire("Coder", "t-chiseled", "dev", profile)
+        sbx, _, _, _ = mgr.acquire("Coder", "t-chiseled", "dev", sandbox_profile(profile, "dev"))
 
         # File tools remain fully functional without a shell
         sbx.write_file_text("hello.txt", "world")
@@ -1447,20 +1445,20 @@ def test_local_dir_edit_preserves_bytes_reaper_skips_active_turn_and_missing_see
         ],
     }
     cfg = {"backend": "local_dir", "root_dir": str(tmp_path / "r"), "idle_ttl_minutes": 1.0, "profiles": {"dev": profile}}
-    mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=InMemoryFileStore())
+    mgr = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=InMemoryFileStore())
     try:
         with pytest.raises(SandboxError) as missing:
-            mgr.acquire("Coder", "t-missing", "dev", missing_seed)
+            mgr.acquire("Coder", "t-missing", "dev", sandbox_profile(missing_seed, "dev"))
         assert missing.value.code == "NOT_FOUND"
         (tmp_path / "late.md").write_text("late", encoding="utf-8")
-        retried, _, _, _ = mgr.acquire("Coder", "t-missing", "dev", missing_seed)
+        retried, _, _, _ = mgr.acquire("Coder", "t-missing", "dev", sandbox_profile(missing_seed, "dev"))
         assert (retried.read_file_text("first.md"), retried.read_file_text("late.md")) == ("first", "late")
         # Another replica purged this lease, so the reaper has to drop the handle that still holds tokens.
         mgr.lease_store.delete("Coder", "t-missing")
         assert mgr.reap_idle() == 1
         assert mgr.provider.revoke_active_identity("Coder", "t-missing") is False
 
-        sbx, _, _, _ = mgr.acquire("Coder", "t-1", "dev", profile)
+        sbx, _, _, _ = mgr.acquire("Coder", "t-1", "dev", sandbox_profile(profile, "dev"))
         sbx.write_file_bytes("mixed.bin", b"\xef\xbb\xbfone\r\ntwo\r\n\xff\xfe")
         assert sbx.edit_file("mixed.bin", "two", "three")
         assert sbx.read_file_bytes("mixed.bin") == b"\xef\xbb\xbfone\r\nthree\r\n\xff\xfe"
@@ -1493,11 +1491,11 @@ def test_destroy_waits_for_ownership_lock_unless_this_process_runs_the_turn(tmp_
 
     profile = {"egress": "allow_all"}
     cfg = {"backend": "local_dir", "root_dir": str(tmp_path), "profiles": {"dev": profile}}
-    mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=_LockedThreadStore(), file_store=None)
+    mgr = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=_LockedThreadStore(), file_store=None)
     try:
-        sbx, _, _, _ = mgr.acquire("Coder", "t-1", "dev", profile)
+        sbx, _, _, _ = mgr.acquire("Coder", "t-1", "dev", sandbox_profile(profile, "dev"))
         for destroy in (lambda: mgr.destroy("Coder", "t-1"), sbx.destroy):
-            mgr.acquire("Coder", "t-1", "dev", profile)
+            mgr.acquire("Coder", "t-1", "dev", sandbox_profile(profile, "dev"))
             with lock:
                 pending = threading.Thread(target=destroy, daemon=True)
                 pending.start()
@@ -1507,7 +1505,7 @@ def test_destroy_waits_for_ownership_lock_unless_this_process_runs_the_turn(tmp_
             pending.join(timeout=5)
             assert mgr.lease_store.load("Coder", "t-1").state == "terminated"
 
-        mgr.acquire("Coder", "t-1", "dev", profile)
+        mgr.acquire("Coder", "t-1", "dev", sandbox_profile(profile, "dev"))
         with lock:
             mgr.begin_turn("Coder", "t-1")
             assert mgr.destroy("Coder", "t-1") is True
@@ -1547,7 +1545,7 @@ def test_shell_sandbox_file_commands_run_on_real_posix_shell(tmp_path: Path) -> 
     secret = root / "secret.txt"
     secret.write_text("TOP_SECRET", encoding="utf-8")
     lease = SandboxLeaseRef("A", "t", "p", "h", "host_shell", "id", "n", "running")
-    sbx = _HostShellSandbox(None, {"workdir": str(workdir)}, set(), lease, None)
+    sbx = _HostShellSandbox(None, sandbox_profile({"workdir": str(workdir)}), set(), lease, None)
 
     def assert_code(code: str, action, *args) -> None:  # noqa: ANN001
         with pytest.raises(SandboxError) as exc:
@@ -1619,7 +1617,7 @@ def _generate_test_mtls_certs(cert_dir: Path) -> bool:
 def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pytest.importorskip("docker")
     import ssl
-    from autoorg_core.sandbox_docker import _DockerSdkClient
+    from autoorg_core.sandbox_docker import DockerOptions, _DockerSdkClient
 
     # Choose the protocol and CA from the fixture, independent of local Docker and Requests settings.
     monkeypatch.delenv("DOCKER_TLS_VERIFY", raising=False)
@@ -1805,10 +1803,10 @@ def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path
         "workspace_archive": "none",
         "profiles": {"remote-tcp": profile},
     }
-    mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None, host_node="py-remote-tcp")
+    mgr = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None, host_node="py-remote-tcp")
     try:
         assert f"http://127.0.0.1:{port}" in mgr.provider.backend_description
-        sbx, _lease, _created, _ = mgr.acquire("RemotePyCoder", "t-tcp", "remote-tcp", profile)
+        sbx, _lease, _created, _ = mgr.acquire("RemotePyCoder", "t-tcp", "remote-tcp", sandbox_profile(profile, "remote-tcp"))
         sandbox_payloads = [p for p in create_payloads if any(":/workspace" in b for b in p["HostConfig"]["Binds"])]
         assert len(sandbox_payloads) == 1
         hc = sandbox_payloads[0]["HostConfig"]
@@ -1835,10 +1833,10 @@ def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path
         # Non-internal docker_network ("bridge") under proxy_only without egress_enforced must fail closed!
         br_profile = {"image": "python:3.12-alpine", "egress": "proxy_only"}
         br_cfg = {"backend": "docker", "docker_host": f"tcp://127.0.0.1:{port}", "docker_network": "bridge", "profiles": {"br": br_profile}}
-        br_mgr = AgentSandboxManager(br_cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None)
+        br_mgr = AgentSandboxManager(sandbox_binding(br_cfg), base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None)
         try:
             with pytest.raises(SandboxError) as br_exc:
-                br_mgr.acquire("BridgePy", "t-br", "br", br_profile)
+                br_mgr.acquire("BridgePy", "t-br", "br", sandbox_profile(br_profile, "br"))
             assert br_exc.value.code == "PROVIDER_ERROR"
             assert "--internal" in str(br_exc.value)
         finally:
@@ -1851,7 +1849,7 @@ def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path
             "seed_files": [{"src": str(ro_seed_dir / "policy.txt"), "dest": "/workspace/policy.txt", "readonly": True}],
         }
         with pytest.raises(SandboxError) as ro_file_exc:
-            mgr.acquire("RoFilePy", "t-rofile", "ro-file", ro_file_profile)
+            mgr.acquire("RoFilePy", "t-rofile", "ro-file", sandbox_profile(ro_file_profile, "ro-file"))
         assert ro_file_exc.value.code == "PROVIDER_ERROR"
         assert "directory" in str(ro_file_exc.value).lower()
     finally:
@@ -1879,10 +1877,10 @@ def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path
             "workspace_archive": "none",
             "profiles": {"remote-mtls": mtls_profile},
         }
-        mgr2 = AgentSandboxManager(mtls_cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None, host_node="py-mtls")
+        mgr2 = AgentSandboxManager(sandbox_binding(mtls_cfg), base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None, host_node="py-mtls")
         try:
             assert f"https://127.0.0.1:{tls_port}" in mgr2.provider.backend_description
-            sbx2, _, _, _ = mgr2.acquire("MtlsPyCoder", "t-mtls", "remote-mtls", mtls_profile)
+            sbx2, _, _, _ = mgr2.acquire("MtlsPyCoder", "t-mtls", "remote-mtls", sandbox_profile(mtls_profile, "remote-mtls"))
             res2 = sbx2.exec("echo remote-ok")
             assert res2.exit_code == 0 and res2.stdout == "remote-py-ok\n"
             sbx2.write_file_bytes("tls.txt", b"py-tls-stdin")
@@ -1906,9 +1904,9 @@ def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path
                 {"docker_host": f"https://127.0.0.1:{ow_port}", "docker_tls_verify": False},
             ):
                 ow_cfg = {"backend": "docker", **opts, "snapshot_on_idle": False, "workspace_archive": "none", "profiles": {"ow": mtls_profile}}
-                mgr3 = AgentSandboxManager(ow_cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None)
+                mgr3 = AgentSandboxManager(sandbox_binding(ow_cfg), base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None)
                 try:
-                    sbx3, _, _, _ = mgr3.acquire("OwPyCoder", "t-ow", "ow", mtls_profile)
+                    sbx3, _, _, _ = mgr3.acquire("OwPyCoder", "t-ow", "ow", sandbox_profile(mtls_profile, "ow"))
                     assert sbx3.exec("echo remote-ok").exit_code == 0
                     mgr3.destroy("OwPyCoder", "t-ow", purge_workspace=True)
                 finally:
@@ -1919,19 +1917,19 @@ def test_docker_engine_client_remote_tcp_and_mtls_https_lifecycle(tmp_path: Path
             t3.join(timeout=2)
 
     # 4. Endpoint / TLS validation edge cases (including ssh:// remote detection)
-    ep, is_rem, tls_spec = _DockerSdkClient._resolve_endpoint_and_tls({"docker_host": "ssh://ubuntu@10.0.0.5"})
+    ep, is_rem, tls_spec = _DockerSdkClient._resolve_endpoint_and_tls(DockerOptions("ssh://ubuntu@10.0.0.5"))
     assert ep == "ssh://ubuntu@10.0.0.5" and is_rem is True and tls_spec is None
 
     with pytest.raises(SandboxError) as bad_dir:
         _DockerSdkClient._resolve_endpoint_and_tls(
-            {"docker_host": "https://docker.internal:2376", "docker_cert_path": str(tmp_path / "missing-certs")}
+            DockerOptions("https://docker.internal:2376", docker_cert_path=str(tmp_path / "missing-certs"))
         )
     assert bad_dir.value.code == "PROVIDER_ERROR"
 
     if (cert_dir / "cert.pem").is_file():
         with pytest.raises(SandboxError) as unpaired:
             _DockerSdkClient._resolve_endpoint_and_tls(
-                {"docker_host": "https://docker.internal:2376", "docker_client_cert": str(cert_dir / "cert.pem")}
+                DockerOptions("https://docker.internal:2376", docker_client_cert=str(cert_dir / "cert.pem"))
             )
         assert unpaired.value.code == "PROVIDER_ERROR"
 
@@ -1996,7 +1994,7 @@ def test_egress_proxy_stateless_signed_lease_cross_replica_and_rejections(monkey
     proxy_short = SandboxEgressProxy(bind_host="127.0.0.1", port=0, signing_secret="shared-py-cluster-secret", lease_ttl_sec=1)
     try:
         assert proxy_a.uses_signed_tokens
-        tok = proxy_a.register_lease("Coder", "thread-py", profile)
+        tok = proxy_a.register_lease("Coder", "thread-py", sandbox_profile(profile))
         assert tok.startswith(SIGNED_TOKEN_PREFIX)
         assert secret_val not in tok
 
@@ -2032,7 +2030,7 @@ def test_egress_proxy_stateless_signed_lease_cross_replica_and_rejections(monkey
         assert status == 407
 
         # Expired token returns 407 on BOTH Replica B and the issuing replica
-        short_tok = proxy_short.register_lease("Coder", "thread-exp", profile)
+        short_tok = proxy_short.register_lease("Coder", "thread-exp", sandbox_profile(profile))
         time.sleep(1.5)
         status, _ = _get_via_proxy(proxy_b.port, short_tok, f"http://127.0.0.1:{up_port}/repos")
         assert status == 407
@@ -2058,30 +2056,30 @@ def test_sandbox_manager_eager_egress_proxy_startup(tmp_path: Path) -> None:
         "proxy_port": free_port,
         "proxy_signing_secret": "py-eager-secret",
     }
-    mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None)
+    mgr = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None)
     try:
         assert mgr.egress_proxy is not None
         assert mgr.egress_proxy.port == free_port
         assert mgr.egress_proxy.uses_signed_tokens
         with socket.create_connection(("127.0.0.1", free_port), timeout=3):
             pass
-        # Profile dict without explicit "name" key still embeds profile_name in signed token
+        # The signed token names its profile
         from autoorg_core.sandbox_proxy import SandboxEgressProxy
-        unnamed_profile = {"egress": "proxy_only", "allowed_hosts": ["example.com"]}
-        _sbx, _lease, _, _ = mgr.acquire("Coder", "t-name", "toml-profile-key", unnamed_profile)
+        signed_profile = {"egress": "proxy_only", "allowed_hosts": ["example.com"]}
+        _sbx, _lease, _, _ = mgr.acquire("Coder", "t-name", "toml-profile-key", sandbox_profile(signed_profile, "toml-profile-key"))
         assert mgr.egress_proxy._leases
         tok = next(iter(mgr.egress_proxy._leases.keys()))
         peer = SandboxEgressProxy(bind_host="127.0.0.1", port=0, signing_secret="py-eager-secret")
         try:
             validated = peer._try_validate_signed_token(tok)
             assert validated is not None
-            assert validated.profile_cfg["name"] == "toml-profile-key"
+            assert validated.profile.name == "toml-profile-key"
         finally:
             peer.close()
     finally:
         mgr.close()
 
-    lazy_mgr = AgentSandboxManager({"backend": "local_dir", "root_dir": str(tmp_path)}, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None)
+    lazy_mgr = AgentSandboxManager(sandbox_binding({"backend": "local_dir", "root_dir": str(tmp_path)}), base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None)
     try:
         assert lazy_mgr.egress_proxy is None
     finally:
@@ -2107,7 +2105,7 @@ def test_sandbox_exec_scrubs_configured_credential_secrets(tmp_path: Path, monke
         ],
     }
 
-    scrubbed = scrub_credential_secrets(f"Bearer {bearer_secret} Basic {basic_b64} ok", profile)
+    scrubbed = scrub_credential_secrets(f"Bearer {bearer_secret} Basic {basic_b64} ok", sandbox_profile(profile))
     assert bearer_secret not in scrubbed
     assert basic_b64 not in scrubbed
     assert REDACTED_PLACEHOLDER in scrubbed
@@ -2119,9 +2117,9 @@ def test_sandbox_exec_scrubs_configured_credential_secrets(tmp_path: Path, monke
         "trust_local_exec": True,
         "profiles": {"scrub-py": profile},
     }
-    mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None)
+    mgr = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=InMemoryThreadStore(), file_store=None)
     try:
-        sbx, _, _, _ = mgr.acquire("ScrubPy", "t-scrub", "scrub-py", profile)
+        sbx, _, _, _ = mgr.acquire("ScrubPy", "t-scrub", "scrub-py", sandbox_profile(profile, "scrub-py"))
         cmd = (
             f"echo stdout:{bearer_secret} & echo stderr:{basic_b64} 1>&2"
             if os.name == "nt"
@@ -2138,6 +2136,7 @@ def test_sandbox_exec_scrubs_configured_credential_secrets(tmp_path: Path, monke
 
 def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(tmp_path: Path) -> None:
     from autoorg_core.sandbox_cloud import _validate_cloud_egress
+    from autoorg_core.sandbox_proxy import SandboxProxyOptions
 
     captured: list[dict] = []
     state = {"status": 200, "error_body": None}
@@ -2211,9 +2210,9 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
 
         # 1. Daytona proxy_only with proxy_host (no egress_enforced): passes validation, wires networkAllowList + outboundProxyUrl, keeps lease token
         day_host_cfg = {"backend": "daytona", "api_url": mock_url, "proxy_host": "203.0.113.10", "profiles": {"p": proxy_profile}}
-        mgr = AgentSandboxManager(day_host_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        mgr = AgentSandboxManager(sandbox_binding(day_host_cfg), base_dir=tmp_path, threads=InMemoryThreadStore())
         try:
-            mgr.acquire("DayHostPy", "t-1", "p", proxy_profile)
+            mgr.acquire("DayHostPy", "t-1", "p", sandbox_profile(proxy_profile, "p"))
             payload = captured.pop(0)
             assert payload["networkAllowList"] == "203.0.113.10/32"
             env = payload["env"]
@@ -2228,10 +2227,10 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
 
         # 2. TLS proxy_public_url + DNS hostname resolution -> sorted IPv4 CIDRs & https:// proxy + gateway URLs
         day_tls_cfg = {"backend": "daytona", "api_url": mock_url, "proxy_public_url": "https://proxy.example.test", "profiles": {"p": proxy_profile}}
-        mgr = AgentSandboxManager(day_tls_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        mgr = AgentSandboxManager(sandbox_binding(day_tls_cfg), base_dir=tmp_path, threads=InMemoryThreadStore())
         try:
             mgr.provider._proxy_host_resolver = lambda _h: ["198.51.100.20", "198.51.100.10", "127.0.0.1"]
-            mgr.acquire("DayPyTls", "t-2", "p", proxy_profile)
+            mgr.acquire("DayPyTls", "t-2", "p", sandbox_profile(proxy_profile, "p"))
             payload = captured.pop(0)
             assert payload["networkAllowList"] == "198.51.100.10/32,198.51.100.20/32"
             env = payload["env"]
@@ -2245,9 +2244,9 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
 
         # 3. deny_all omits HTTP_PROXY even if external_proxy_url is configured
         day_deny_ext_cfg = {"backend": "daytona", "api_url": mock_url, "external_proxy_url": "http://203.0.113.99:3128", "profiles": {"d": deny_profile}}
-        mgr = AgentSandboxManager(day_deny_ext_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        mgr = AgentSandboxManager(sandbox_binding(day_deny_ext_cfg), base_dir=tmp_path, threads=InMemoryThreadStore())
         try:
-            mgr.acquire("DayPyDenyExt", "t-3", "d", deny_profile)
+            mgr.acquire("DayPyDenyExt", "t-3", "d", sandbox_profile(deny_profile, "d"))
             payload = captured.pop(0)
             assert payload["networkBlockAll"] is True
             assert "HTTP_PROXY" not in payload["env"]
@@ -2267,9 +2266,9 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
             "external_proxy_url": f"http://203.0.113.44:{free_port}",
             "profiles": {"p": proxy_profile},
         }
-        mgr = AgentSandboxManager(ext_bi_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        mgr = AgentSandboxManager(sandbox_binding(ext_bi_cfg), base_dir=tmp_path, threads=InMemoryThreadStore())
         try:
-            mgr.acquire("ExtBiPy", "t-4", "p", proxy_profile)
+            mgr.acquire("ExtBiPy", "t-4", "p", sandbox_profile(proxy_profile, "p"))
             payload = captured.pop(0)
             env = payload["env"]
             assert env["HTTP_PROXY"].startswith("http://aorg:aorg_px_")
@@ -2297,9 +2296,9 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
             "external_proxy_url": "http://corp:secret@203.0.113.66:3128",
             "profiles": {"p": proxy_profile},
         }
-        mgr = AgentSandboxManager(auth_ext_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        mgr = AgentSandboxManager(sandbox_binding(auth_ext_cfg), base_dir=tmp_path, threads=InMemoryThreadStore())
         try:
-            mgr.acquire("AuthExtPy", "t-4b", "p", proxy_profile)
+            mgr.acquire("AuthExtPy", "t-4b", "p", sandbox_profile(proxy_profile, "p"))
             payload = captured.pop(0)
             assert payload["env"]["HTTP_PROXY"] == "http://corp:secret@203.0.113.66:3128"
             assert payload["networkAllowList"] == "203.0.113.66/32"
@@ -2313,9 +2312,9 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
             "external_proxy_url": "http://203.0.113.55:3128",
             "profiles": {"p": proxy_profile},
         }
-        mgr = AgentSandboxManager(day_ext_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        mgr = AgentSandboxManager(sandbox_binding(day_ext_cfg), base_dir=tmp_path, threads=InMemoryThreadStore())
         try:
-            mgr.acquire("DayExtPy", "t-5", "p", proxy_profile)
+            mgr.acquire("DayExtPy", "t-5", "p", sandbox_profile(proxy_profile, "p"))
             payload = captured.pop(0)
             env = payload["env"]
             assert env["HTTP_PROXY"] == "http://203.0.113.55:3128"
@@ -2329,9 +2328,9 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
 
         # 6. Daytona deny_all -> networkBlockAll=True; proxy_only -> outboundProxyUrl + networkAllowList; Tier 1/2 rejection -> clear PROVIDER_ERROR
         day_deny_cfg = {"backend": "daytona", "api_url": mock_url, "profiles": {"d": deny_profile}}
-        mgr = AgentSandboxManager(day_deny_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        mgr = AgentSandboxManager(sandbox_binding(day_deny_cfg), base_dir=tmp_path, threads=InMemoryThreadStore())
         try:
-            mgr.acquire("DayDenyPy", "t-6", "d", deny_profile)
+            mgr.acquire("DayDenyPy", "t-6", "d", sandbox_profile(deny_profile, "d"))
             payload = captured.pop(0)
             assert payload["networkBlockAll"] is True
             assert "networkAllowList" not in payload
@@ -2340,9 +2339,9 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
             mgr.close()
 
         day_px_cfg = {"backend": "daytona", "api_url": mock_url, "proxy_host": "203.0.113.77", "profiles": {"p": proxy_profile}}
-        mgr = AgentSandboxManager(day_px_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        mgr = AgentSandboxManager(sandbox_binding(day_px_cfg), base_dir=tmp_path, threads=InMemoryThreadStore())
         try:
-            mgr.acquire("DayPxPy", "t-7", "p", proxy_profile)
+            mgr.acquire("DayPxPy", "t-7", "p", sandbox_profile(proxy_profile, "p"))
             payload = captured.pop(0)
             assert payload["networkAllowList"] == "203.0.113.77/32"
             assert payload["outboundProxyUrl"].startswith("http://aorg:aorg_px_")
@@ -2351,7 +2350,7 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
             assert "domainAllowList" not in payload
 
             # Same-thread reacquire preserves the active Daytona proxy lease token (no 407 revocation)
-            _, _, created2, _ = mgr.acquire("DayPxPy", "t-7", "p", proxy_profile)
+            _, _, created2, _ = mgr.acquire("DayPxPy", "t-7", "p", sandbox_profile(proxy_profile, "p"))
             assert created2 is False
             assert not captured
             from urllib.error import HTTPError as _HTTPError
@@ -2365,19 +2364,19 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
 
             # Reacquire with changed egress/network policy or narrower allowed_hosts fails closed
             with pytest.raises(SandboxError):
-                mgr.acquire("DayPxPy", "t-7", "d", deny_profile)
+                mgr.acquire("DayPxPy", "t-7", "d", sandbox_profile(deny_profile, "d"))
             with pytest.raises(SandboxError):
-                mgr.acquire("DayPxPy", "t-7", "p", {**proxy_profile, "allowed_hosts": []})
+                mgr.acquire("DayPxPy", "t-7", "p", sandbox_profile({**proxy_profile, "allowed_hosts": []}, "p"))
 
             # After revoke_active_identity, reacquiring the bound Daytona sandbox must fail closed
             assert mgr.provider.revoke_active_identity("DayPxPy", "t-7") is True
             with pytest.raises(SandboxError):
-                mgr.acquire("DayPxPy", "t-7", "p", proxy_profile)
+                mgr.acquire("DayPxPy", "t-7", "p", sandbox_profile(proxy_profile, "p"))
 
             state["status"] = 403
             state["error_body"] = json.dumps({"message": "Network access is restricted and cannot be overridden at the sandbox level."})
             with pytest.raises(SandboxError) as tier_exc:
-                mgr.acquire("DayPxPy", "t-7-tier", "p", proxy_profile)
+                mgr.acquire("DayPxPy", "t-7-tier", "p", sandbox_profile(proxy_profile, "p"))
             assert tier_exc.value.code == "PROVIDER_ERROR"
             assert "Network access is restricted and cannot be overridden at the sandbox level." in str(tier_exc.value)
             assert "Tier 3/4" in str(tier_exc.value)
@@ -2389,12 +2388,12 @@ def test_cloud_sandbox_egress_e2b_daytona_firewall_proxy_tokens_and_tier_errors(
 
         # 7. Validation checks: missing/loopback proxy_host fails for e2b/daytona proxy_only; k8s_agent_sandbox stays fail-closed
         with pytest.raises(SandboxError):
-            _validate_cloud_egress("e2b", {"api_url": mock_url}, proxy_profile)
+            _validate_cloud_egress("e2b", SandboxProxyOptions(), sandbox_profile(proxy_profile))
         with pytest.raises(SandboxError) as lb_exc:
-            _validate_cloud_egress("daytona", {"proxy_host": "127.0.0.1"}, proxy_profile)
+            _validate_cloud_egress("daytona", SandboxProxyOptions(proxy_host="127.0.0.1"), sandbox_profile(proxy_profile))
         assert "loopback" in str(lb_exc.value).lower()
         with pytest.raises(SandboxError):
-            _validate_cloud_egress("k8s_agent_sandbox", {"proxy_host": "203.0.113.10"}, proxy_profile)
+            _validate_cloud_egress("k8s_agent_sandbox", SandboxProxyOptions(proxy_host="203.0.113.10"), sandbox_profile(proxy_profile))
     finally:
         stop_ev.set()
         srv.close()
@@ -2465,7 +2464,7 @@ def test_egress_proxy_proxy_hop_tls_and_ca_tls_intercept_sni_host_and_shared_ca(
             assert proxy.tls_intercept_mode == "credentials"
             assert proxy.ca_cert_pem is not None
 
-            tok = proxy.register_lease("PyTlsAgent", "t-tls", profile)
+            tok = proxy.register_lease("PyTlsAgent", "t-tls", sandbox_profile(profile))
             assert proxy.build_proxy_url(tok, "127.0.0.1").startswith("https://aorg:")
             assert proxy.build_gateway_url("upstream_api", "127.0.0.1").startswith("https://127.0.0.1:")
 
@@ -2581,6 +2580,10 @@ def test_egress_proxy_proxy_hop_tls_and_ca_tls_intercept_sni_host_and_shared_ca(
                                 d = out_bio.read()
                                 if d:
                                     outer_tls.sendall(d)
+            # The proxy records the event after it sends the alert that ends the handshake.
+            deadline = time.monotonic() + 5
+            while not any("sni mismatch" in e.summary.lower() for e in audit_events) and time.monotonic() < deadline:
+                time.sleep(0.01)
             assert any(e.kind == "egress_deny" and "sni mismatch" in e.summary.lower() for e in audit_events)
 
             # 1d. Host header mismatch inside intercepted CONNECT must return 403 and emit egress_deny
@@ -2634,7 +2637,7 @@ def test_egress_proxy_proxy_hop_tls_and_ca_tls_intercept_sni_host_and_shared_ca(
             assert any(e.kind == "egress_deny" and "host header mismatch" in e.summary.lower() for e in audit_events)
 
             # 1e. Plaintext http:// downgrade, port mismatch, and lowercase authorization replacement inside intercepted CONNECT
-            from autoorg_core.sandbox_proxy import parse_connect_authority, resolve_effective_external_proxy_url
+            from autoorg_core.sandbox_proxy import SandboxProxyOptions, parse_connect_authority, resolve_effective_external_proxy_url
             assert parse_connect_authority("a.com,DNS:victim.com:443") is None
 
             for bad_req in (
@@ -2736,14 +2739,15 @@ def test_egress_proxy_proxy_hop_tls_and_ca_tls_intercept_sni_host_and_shared_ca(
             assert auth_hdr == "Bearer tok_py_secret_tls_99"
 
             # proxy_public_url must not inject unauthenticated HTTP_PROXY into allow_all non-credentialed profiles; aca_sandbox + proxy_tls fails closed
-            assert resolve_effective_external_proxy_url({"proxy_public_url": "https://proxy.example.test"}, {"egress": "allow_all"}, None) is None
+            assert resolve_effective_external_proxy_url(
+                SandboxProxyOptions(proxy_public_url="https://proxy.example.test"), sandbox_profile({"egress": "allow_all"}), None) is None
             aca_tls_mgr = AgentSandboxManager(
-                {"backend": "aca_sandbox", "endpoint": "http://127.0.0.1:9", "egress_enforced": True, "proxy_tls": True, "profiles": {"tls-mitm": profile}},
+                sandbox_binding({"backend": "aca_sandbox", "endpoint": "http://127.0.0.1:9", "egress_enforced": True, "proxy_tls": True, "profiles": {"tls-mitm": profile}}),
                 base_dir=tmp_path, threads=InMemoryThreadStore(), host_node="py-aca-tls",
             )
             try:
                 with pytest.raises(SandboxError) as aca_exc:
-                    aca_tls_mgr.acquire("AcaTlsPy", "t-aca", "tls-mitm", profile)
+                    aca_tls_mgr.acquire("AcaTlsPy", "t-aca", "tls-mitm", sandbox_profile(profile, "tls-mitm"))
                 assert aca_exc.value.code == "PROVIDER_ERROR"
                 assert "aca_sandbox" in str(aca_exc.value).lower()
             finally:
@@ -2786,11 +2790,11 @@ def test_egress_proxy_proxy_hop_tls_and_ca_tls_intercept_sni_host_and_shared_ca(
             "proxy_ca_key": str(ca_key_p),
             "profiles": {"tls-mitm": profile},
         }
-        mgr1 = AgentSandboxManager(shared_cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), host_node="py-node-1")
-        mgr2 = AgentSandboxManager(shared_cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), host_node="py-node-2")
+        mgr1 = AgentSandboxManager(sandbox_binding(shared_cfg), base_dir=tmp_path, threads=InMemoryThreadStore(), host_node="py-node-1")
+        mgr2 = AgentSandboxManager(sandbox_binding(shared_cfg), base_dir=tmp_path, threads=InMemoryThreadStore(), host_node="py-node-2")
         try:
-            mgr1.acquire("A", "t1", "tls-mitm", profile)
-            mgr2.acquire("A", "t2", "tls-mitm", profile)
+            mgr1.acquire("A", "t1", "tls-mitm", sandbox_profile(profile, "tls-mitm"))
+            mgr2.acquire("A", "t2", "tls-mitm", sandbox_profile(profile, "tls-mitm"))
             assert mgr1.egress_proxy is not None and mgr2.egress_proxy is not None
             assert mgr1.egress_proxy.ca_cert_pem == mgr2.egress_proxy.ca_cert_pem
         finally:
@@ -2805,10 +2809,10 @@ def test_egress_proxy_proxy_hop_tls_and_ca_tls_intercept_sni_host_and_shared_ca(
             "proxy_ca_cert": str(ca_cert_p),
             "profiles": {"tls-mitm": profile},
         }
-        bad_mgr = AgentSandboxManager(bad_cfg, base_dir=tmp_path, threads=InMemoryThreadStore(), host_node="py-bad")
+        bad_mgr = AgentSandboxManager(sandbox_binding(bad_cfg), base_dir=tmp_path, threads=InMemoryThreadStore(), host_node="py-bad")
         try:
             with pytest.raises(SandboxError) as exc:
-                bad_mgr.acquire("A", "t-bad", "tls-mitm", profile)
+                bad_mgr.acquire("A", "t-bad", "tls-mitm", sandbox_profile(profile, "tls-mitm"))
             assert exc.value.code == "PROVIDER_ERROR"
             assert "proxy_ca_key" in str(exc.value)
         finally:
@@ -2910,10 +2914,10 @@ def test_daytona_native_api_create_poll_exec_delete_snapshot_zsh_safe_workdir_an
             "target": "eu",
             "profiles": {"dev": profile},
         }
-        mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        mgr = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=InMemoryThreadStore())
         try:
             assert isinstance(mgr.provider, DaytonaSandboxProvider)
-            sbx, lease, created, _ = mgr.acquire("Worker", "th-1", "dev", profile)
+            sbx, lease, created, _ = mgr.acquire("Worker", "th-1", "dev", sandbox_profile(profile, "dev"))
             assert created is True
             assert lease.sandbox_id == "daytona-py-42"
             assert poll_count["n"] >= 2
@@ -3044,9 +3048,9 @@ def test_daytona_stale_lease_recovery_reap_idle_and_timed_out(tmp_path: Path) ->
             "snapshot_on_idle": True,
             "profiles": {"p": profile},
         }
-        mgr = AgentSandboxManager(day_cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        mgr = AgentSandboxManager(sandbox_binding(day_cfg), base_dir=tmp_path, threads=InMemoryThreadStore())
         try:
-            sbx, _, _, _ = mgr.acquire("Worker", "th-rec", "p", profile)
+            sbx, _, _, _ = mgr.acquire("Worker", "th-rec", "p", sandbox_profile(profile, "p"))
             assert sbx.sandbox_id == "day-1"
             assert sbx.exec("echo hi").stdout == "ok:day-1"
 
@@ -3069,7 +3073,7 @@ def test_daytona_stale_lease_recovery_reap_idle_and_timed_out(tmp_path: Path) ->
             assert to_client.timed_out is True and to_client.exit_code != 0
 
             # reap_idle respects active turns and snapshots before deleting
-            sbx_idle, idle_lease, _, _ = mgr.acquire("Worker", "th-idle", "p", profile)
+            sbx_idle, idle_lease, _, _ = mgr.acquire("Worker", "th-idle", "p", sandbox_profile(profile, "p"))
             assert sbx_idle.sandbox_id == "day-3"
             idle_lease.last_active_utc = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat().replace("+00:00", "Z")
             mgr.lease_store.save(idle_lease)
@@ -3096,7 +3100,7 @@ def test_daytona_stale_lease_recovery_reap_idle_and_timed_out(tmp_path: Path) ->
             assert counters["day"] == 4
 
             # Nor may it replace the sandbox that a later acquire created
-            new_sbx, _, _, _ = mgr.acquire("Worker", "th-rec", "p", profile)
+            new_sbx, _, _, _ = mgr.acquire("Worker", "th-rec", "p", sandbox_profile(profile, "p"))
             assert new_sbx.sandbox_id == "day-5"
             with pytest.raises(SandboxError, match="obsolete"):
                 sbx.exec("echo zombie")
@@ -3232,10 +3236,10 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
             "api_url": base_url,
             "profiles": {"p": profile},
         }
-        mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=InMemoryThreadStore())
+        mgr = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=InMemoryThreadStore())
         try:
             # 1. Initial acquire creates day-stop-1
-            sbx1, _, created1, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            sbx1, _, created1, _ = mgr.acquire("Worker", "th-stop", "p", sandbox_profile(profile, "p"))
             assert created1 is True
             assert sbx1.sandbox_id == "day-stop-1"
             assert sbx1.exec("echo 1").stdout == "ok:day-stop-1"
@@ -3243,14 +3247,14 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
             # 2. Policy mismatch on a stopped sandbox rejects BEFORE calling POST /sandbox/{id}/start
             states["day-stop-1"] = "stopped"
             with pytest.raises(SandboxError):
-                mgr.acquire("Worker", "th-stop", "p", deny_profile)
+                mgr.acquire("Worker", "th-stop", "p", sandbox_profile(deny_profile, "p"))
             assert "day-stop-1" not in start_calls
             assert states["day-stop-1"] == "stopped"
 
             # 3. Sandbox stops externally and start/poll omit toolboxProxyUrl -> restarts via POST /sandbox/{id}/start and refreshes URL via /toolbox-proxy-url
             omit_toolbox_url_ids.add("day-stop-1")
             toolbox_prefixes["day-stop-1"] = "/toolbox-v2"
-            sbx2, _, created2, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            sbx2, _, created2, _ = mgr.acquire("Worker", "th-stop", "p", sandbox_profile(profile, "p"))
             assert created2 is False
             assert sbx2.sandbox_id == "day-stop-1"
             assert "day-stop-1" in start_calls
@@ -3263,7 +3267,7 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
             starting_polls["day-stop-1"] = 0
             states["day-stop-1"] = "starting"
             toolbox_prefixes["day-stop-1"] = "/toolbox-v3"
-            sbx_starting, _, created_starting, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            sbx_starting, _, created_starting, _ = mgr.acquire("Worker", "th-stop", "p", sandbox_profile(profile, "p"))
             assert created_starting is False
             assert sbx_starting.exec("echo 2b").stdout == "ok:day-stop-1"
             assert "/toolbox-v3/day-stop-1/process/execute" in exec_targets
@@ -3271,7 +3275,7 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
             # 5. Sandbox stops and cannot be started -> acquire replaces with day-stop-2 and deletes old day-stop-1
             states["day-stop-1"] = "stopped"
             fail_start_ids.add("day-stop-1")
-            sbx3, _, created3, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            sbx3, _, created3, _ = mgr.acquire("Worker", "th-stop", "p", sandbox_profile(profile, "p"))
             assert created3 is True
             assert sbx3.sandbox_id == "day-stop-2"
             assert mgr.lease_store.load("Worker", "th-stop").sandbox_id == "day-stop-2"
@@ -3299,7 +3303,7 @@ def test_daytona_stopped_sandbox_restarts_or_replaces_on_acquire_and_exec(tmp_pa
             # 8. Sandbox in transitional "stopping" state during acquire waits until stopped, then starts day-stop-3
             stopping_polls["day-stop-3"] = 0
             states["day-stop-3"] = "stopping"
-            sbx4, _, created4, _ = mgr.acquire("Worker", "th-stop", "p", profile)
+            sbx4, _, created4, _ = mgr.acquire("Worker", "th-stop", "p", sandbox_profile(profile, "p"))
             assert created4 is False
             assert sbx4.sandbox_id == "day-stop-3"
             assert states["day-stop-3"] == "started"

@@ -23,6 +23,7 @@ from autoorg.openrouter_drivers import OpenRouterModelDriver
 from autoorg.vertex_drivers import VertexError, VertexModelDriver
 from autoorg_core.bindings import OrgBindingsValidationError
 from model_fakes import AgentTurns
+from autoorg_core.bindings import ModelTierEntry, OrgBindingsConfig, parse_bindings
 
 _ENV = (
     "FOUNDRY_ENDPOINT", "FOUNDRY_API_KEY", "OPENROUTER_API_KEY", "VERTEX_API_KEY", "GOOGLE_CLOUD_PROJECT", "GCLOUD_PROJECT",
@@ -91,7 +92,7 @@ def run(driver, provider):
 
 
 def foundry(url):
-    return FoundryModelDriver({"foundry": {"endpoint": url, "api_key": "k"}})
+    return FoundryModelDriver(parse_bindings({"foundry": {"endpoint": url, "api_key": "k"}}))
 
 
 @pytest.mark.parametrize("status", [429, 503])
@@ -127,7 +128,7 @@ def test_agent_turns_keep_the_http_client_of_a_custom_openai_client(waits):
         return httpx.Response(429, json={})
 
     http_client = httpx.Client(transport=httpx.MockTransport(handle))
-    driver = FoundryModelDriver({})
+    driver = FoundryModelDriver(OrgBindingsConfig())
     driver.client = OpenAI(api_key="k", base_url="https://private.invalid", http_client=http_client)
     _, retries = run(driver, "foundry")
     assert seen == ["private.invalid"] * 4 and len(retries) == 3
@@ -136,7 +137,7 @@ def test_agent_turns_keep_the_http_client_of_a_custom_openai_client(waits):
 
 def bedrock_driver(url, **settings):
     tiers = {"tier": {"provider": "bedrock", "deployment": "m"}}
-    return BedrockModelDriver({"bedrock": {"region": "us-east-1", "endpoint_url": url, **settings}, "models": {"tiers": tiers}})
+    return BedrockModelDriver(parse_bindings({"bedrock": {"region": "us-east-1", "endpoint_url": url, **settings}, "models": {"tiers": tiers}}))
 
 
 @pytest.fixture
@@ -181,7 +182,7 @@ def test_vertex_rate_limits_are_retried(waits):
             raise failures.pop(0)
         return response
 
-    driver = VertexModelDriver({})
+    driver = VertexModelDriver(OrgBindingsConfig())
     from autoorg.vertex_drivers import VertexGenerateClient
     driver.client = VertexGenerateClient(SimpleNamespace(models=SimpleNamespace(generate_content=generate_content)))
     escalated, retries = run(driver, "vertex")
@@ -220,7 +221,7 @@ def test_what_the_shared_retry_covers(waits, make, all_transient, retried):
 
 def test_bedrock_retry_settings_match_dotnet(monkeypatch):
     def resolved(**section):
-        settings = resolve_bedrock_settings({"bedrock": section})
+        settings = resolve_bedrock_settings(parse_bindings({"bedrock": section}))
         return settings.retry_mode, settings.max_retries
 
     assert resolved() == ("adaptive", 5)
@@ -238,13 +239,13 @@ def test_bedrock_retry_settings_match_dotnet(monkeypatch):
     ({"retry_mode": "legacy"}, "retry_mode 'legacy' is invalid"),
     ({"max_retries": -1}, "max_retries '-1' must be a non-negative integer"),
     ({"max_retries": 1.5}, "max_retries '1.5'"),
-    ({"max_retries": True}, "max_retries 'True'"),
+    ({"max_retries": True}, "max_retries 'true'"),
     ({"api_key": "k", "endpoint_url": "http://bedrock.internal"}, "only sent over https"),
 ])
 def test_invalid_bedrock_settings_are_rejected(section, match):
     tiers = {"tier": {"provider": "bedrock", "deployment": "m"}}
     with pytest.raises(OrgBindingsValidationError, match=match):
-        BedrockModelDriver({}).validate({"bedrock": {"region": "us-east-1", **section}, "models": {"tiers": tiers}})
+        BedrockModelDriver(OrgBindingsConfig()).validate(parse_bindings({"bedrock": {"region": "us-east-1", **section}, "models": {"tiers": tiers}}))
 
 
 @pytest.mark.parametrize("explicit,openrouter,vertex,ambient,expected", [
@@ -254,16 +255,17 @@ def test_invalid_bedrock_settings_are_rejected(section, match):
     (False, False, False, True, "foundry"),
 ])
 def test_embeddings_use_foundry_then_openrouter_then_vertex(monkeypatch, explicit, openrouter, vertex, ambient, expected):
-    bindings = {"models": {"tiers": {}}}
+    table = {"models": {"tiers": {}}}
     if explicit:
-        bindings["foundry"] = {"endpoint": "https://foundry.invalid", "api_key": "k"}
+        table["foundry"] = {"endpoint": "https://foundry.invalid", "api_key": "k"}
     if ambient:
         monkeypatch.setenv("FOUNDRY_ENDPOINT", "https://ambient.invalid")
         monkeypatch.setenv("FOUNDRY_API_KEY", "k")
     if openrouter:
-        bindings["openrouter"] = {"api_key": "k"}
+        table["openrouter"] = {"api_key": "k"}
     if vertex:
-        bindings["models"]["tiers"]["v"] = {"provider": "vertex", "deployment": "m"}
+        table["models"]["tiers"]["v"] = {"provider": "vertex", "deployment": "m"}
+    bindings = parse_bindings(table)
     drivers = [FoundryModelDriver(bindings), OpenRouterModelDriver(bindings), VertexModelDriver(bindings)]
     for driver in drivers:
         driver.embedder = lambda deployment, name=driver.name: lambda text: (name, deployment, text)
@@ -273,7 +275,7 @@ def test_embeddings_use_foundry_then_openrouter_then_vertex(monkeypatch, explici
 
 
 def test_embedding_without_a_provider_fails_when_text_is_embedded():
-    embed = ModelDrivers([BedrockModelDriver({})]).embed_factory("d")
+    embed = ModelDrivers([BedrockModelDriver(OrgBindingsConfig())]).embed_factory("d")
     with pytest.raises(ValueError, match="no model provider that can embed text"):
         embed("t")
 
@@ -321,7 +323,7 @@ def test_a_registered_provider_serves_agents_and_judges(tmp_path, monkeypatch):
         engine.submit_external("T", "Customer", "RefundGateActor", "CustomerTicket", {"ticket_id": "T", "body": "help"})
         assert paid == [40]
         assert engine.budgets.get_snapshot("T").total_tokens == 6
-        assert engine.model_drivers["echo"].requests[0].tier["deployment"] == "m"
+        assert engine.model_drivers["echo"].requests[0].tier.deployment == "m"
 
 
 @pytest.mark.parametrize("agent,judge,match", [
@@ -360,10 +362,10 @@ def test_responses_turn_sends_files_and_tool_results_in_its_own_format():
         sent.update(kwargs)
         return SimpleNamespace(output=[], usage=None)
 
-    driver = FoundryModelDriver({})
+    driver = FoundryModelDriver(OrgBindingsConfig())
     driver.turn_client = SimpleNamespace(responses=SimpleNamespace(create=create))
     driver.run_turn(ModelTurnRequest(
-        tier={"deployment": "m", "protocol": "responses"}, instructions="i", tools=[], max_output_tokens=10,
+        tier=ModelTierEntry("m", protocol="responses"), instructions="i", tools=[], max_output_tokens=10,
         messages=[
             {"role": "user", "content": [
                 {"type": "text", "text": "see"},

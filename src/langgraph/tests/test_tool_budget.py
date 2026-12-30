@@ -14,6 +14,7 @@ from autoorg_core.ingress import OrgHttpIngressServer
 from autoorg_core.ingress_inbox import IngressSubmission
 from autoorg_core.kernel import OrgEnvelope
 from model_fakes import AgentTurns, activation, foundry_drivers
+from autoorg_core.bindings import IngressBindingEntry
 
 
 @pytest.fixture(scope="module")
@@ -35,6 +36,7 @@ def engine_for(tmp_path, bundles, tool, price=None, action="halt", release="hand
     config = tmp_path / "bindings.toml"
     config.write_text('[actors]\nbackend = "sqlite"\npath = "state.db"\n'
                       f'[ingress]\ninbox = "on"\nlane_release = "{release}"\n'
+                      '[models.tiers.tier]\ndeployment = "fake"\n'
                       '[tools.Job]\nbackend = "native"\n'
                       + ("" if price is None else f"cost_usd_per_call = {price}\n"))
     return AutoOrgLangGraphEngine(bundles[action], config, tools={"Job": tool, "Lookup": tool})
@@ -160,7 +162,7 @@ def test_completed_lane_preserves_forwarded_tool_budget_refusal(tmp_path, bundle
     with (
         engine_for(owner_dir, bundles, tool) as owner,
         engine_for(tmp_path, bundles, tool, release="completed") as ingress,
-        OrgHttpIngressServer(owner, cluster_secret="test-secret", inbox_bindings={"inbox": "off"}) as server,
+        OrgHttpIngressServer(owner, cluster_secret="test-secret", inbox_binding=IngressBindingEntry(inbox="off")) as server,
         ingress.create_ingress_inbox() as inbox,
     ):
         router = OrgClusterRouter("ingress", "http://127.0.0.1:1", cluster_secret="test-secret",
@@ -248,7 +250,6 @@ def test_agent_tool_budget_is_checked_before_dispatch(tmp_path, bundles):
     with engine_for(tmp_path, bundles, lambda op, ctx, args: calls.append(args["index"]) or "ok",
                     action="escalate(Ops)") as engine:
         engine.model_drivers["foundry"].turn_client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
-        engine.bindings["models"] = {"tiers": {"tier": {"deployment": "fake"}}}
         engine.agent_runner.run(activation(engine.bundle, agent, {"id": "A"}, corr="run", msg="Read"))
         assert calls == [1]
         assert engine.escalations == ["Ops:run:BudgetExceeded"]

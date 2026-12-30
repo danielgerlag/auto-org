@@ -15,6 +15,7 @@ from autoorg.vertex_drivers import (
     resolve_vertex_settings,
 )
 from autoorg_core.bindings import OrgBindingsValidationError
+from autoorg_core.bindings import ModelTierEntry, parse_bindings
 
 _AWS_ENV = (
     "AWS_BEARER_TOKEN_BEDROCK",
@@ -50,16 +51,16 @@ class _Sent(Exception):
 
 
 def test_bedrock_api_key_prefers_toml_then_env_then_sigv4(clean_env):
-    signed = resolve_bedrock_settings({"bedrock": {"region": "us-west-2", "profile": "dev"}})
+    signed = resolve_bedrock_settings(parse_bindings({"bedrock": {"region": "us-west-2", "profile": "dev"}}))
     assert signed.api_key is None
     assert signed.auth_method == "sigv4"
-    assert resolve_bedrock_settings({"bedrock": {"api_key": "${MISSING}"}}).api_key is None
+    assert resolve_bedrock_settings(parse_bindings({"bedrock": {"api_key": "${MISSING}"}})).api_key is None
 
     clean_env.setenv("AWS_BEARER_TOKEN_BEDROCK", "env-key")
-    from_env = resolve_bedrock_settings({"bedrock": {"region": "us-west-2", "profile": "dev"}})
+    from_env = resolve_bedrock_settings(parse_bindings({"bedrock": {"region": "us-west-2", "profile": "dev"}}))
     assert from_env.api_key == "env-key"
     assert from_env.auth_method == "api_key"
-    assert resolve_bedrock_settings({"bedrock": {"api_key": " toml-key "}}).api_key == "toml-key"
+    assert resolve_bedrock_settings(parse_bindings({"bedrock": {"api_key": " toml-key "}})).api_key == "toml-key"
 
 
 def test_bedrock_api_key_is_redacted():
@@ -115,26 +116,26 @@ def test_bedrock_api_key_ignores_partial_aws_credentials_in_the_environment(clea
 def test_bedrock_deep_agents_model_uses_api_key_instead_of_profile(clean_env):
     pytest.importorskip("boto3", reason="Bedrock transport test requires the bedrock extra")
     clean_env.setenv("AWS_ACCESS_KEY_ID", "AKIAEXAMPLEONLY")
-    kwargs = bedrock_model_settings({"deployment": "amazon.nova-pro-v1:0"}, _bearer_settings())
+    kwargs = bedrock_model_settings(ModelTierEntry(deployment="amazon.nova-pro-v1:0"), _bearer_settings())
     assert "credentials_profile_name" not in kwargs
     assert "api_key" not in kwargs
     assert _authorization_sent_by(kwargs["client"]) == "Bearer test-bedrock-key"
 
 
 def test_vertex_api_key_prefers_toml_then_env_then_adc(clean_env):
-    adc = resolve_vertex_settings({"vertex": {"project": "acme"}})
+    adc = resolve_vertex_settings(parse_bindings({"vertex": {"project": "acme"}}))
     assert adc.api_key is None
     assert adc.auth_method == "adc"
-    assert resolve_vertex_settings({"vertex": {"api_key": "${MISSING}"}}).api_key is None
+    assert resolve_vertex_settings(parse_bindings({"vertex": {"api_key": "${MISSING}"}})).api_key is None
 
     clean_env.setenv("GOOGLE_API_KEY", "not-read")
-    assert resolve_vertex_settings({"vertex": {"project": "acme"}}).api_key is None
+    assert resolve_vertex_settings(parse_bindings({"vertex": {"project": "acme"}})).api_key is None
 
     clean_env.setenv("VERTEX_API_KEY", "env-key")
-    from_env = resolve_vertex_settings({"vertex": {"project": "acme"}})
+    from_env = resolve_vertex_settings(parse_bindings({"vertex": {"project": "acme"}}))
     assert from_env.api_key == "env-key"
     assert from_env.auth_method == "api_key"
-    assert resolve_vertex_settings({"vertex": {"api_key": "toml-key"}}).api_key == "toml-key"
+    assert resolve_vertex_settings(parse_bindings({"vertex": {"api_key": "toml-key"}})).api_key == "toml-key"
 
 
 def test_vertex_needs_a_project_or_an_api_key():
@@ -165,6 +166,6 @@ def test_vertex_api_key_uses_express_mode_even_with_project_env(clean_env):
 def test_vertex_deep_agents_model_uses_the_express_mode_client(clean_env):
     clean_env.setenv("GOOGLE_CLOUD_PROJECT", "ignored-project")
     clean_env.setenv("GOOGLE_API_KEY", "other-key")
-    chat = build_chat_vertex({"deployment": "gemini-2.5-flash"}, VertexSettings(project="", api_key="test-vertex-key"))
+    chat = build_chat_vertex(ModelTierEntry(deployment="gemini-2.5-flash"), VertexSettings(project="", api_key="test-vertex-key"))
     assert chat.client._api_client.api_key == "test-vertex-key"
     assert chat.client._api_client.project is None

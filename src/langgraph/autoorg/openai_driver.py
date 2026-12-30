@@ -8,6 +8,7 @@ from typing import Any
 
 from openai import OpenAI
 
+from autoorg_core.bindings import ModelTierEntry
 from autoorg_core.file_store import is_image_media_type
 from ._provider_utils import usage_split
 from .model_drivers import Embedder, ModelDriver, ModelTurn, ModelTurnRequest
@@ -50,17 +51,17 @@ class OpenAIModelDriver(ModelDriver):
     def ready(self) -> bool:
         return self.turn_client is not None
 
-    def chat_options(self, tier: dict[str, Any]) -> dict[str, Any]:
+    def chat_options(self, tier: ModelTierEntry) -> dict[str, Any]:
         return {}
 
-    def responses_options(self, tier: dict[str, Any]) -> dict[str, Any]:
+    def responses_options(self, tier: ModelTierEntry) -> dict[str, Any]:
         return {}
 
     def run_turn(self, request: ModelTurnRequest) -> ModelTurn:
         """Sends no output limit or temperature: reasoning models reject them on these APIs."""
         if self.turn_client is None:
             raise RuntimeError(self.missing_client)
-        if str(request.tier.get("protocol") or "").strip().lower() == "responses":
+        if request.tier.protocol == "responses":
             return self._run_responses(request)
         return self._run_chat(request)
 
@@ -69,7 +70,7 @@ class OpenAIModelDriver(ModelDriver):
         if request.tools:
             options["tools"] = [{"type": "function", "function": tool} for tool in request.tools]
         response = self.turn_client.chat.completions.create(
-            model=request.tier["deployment"],
+            model=request.tier.deployment,
             messages=[
                 {"role": "system", "content": request.instructions},
                 *({**message, "content": chat_content(message.get("content"))} for message in request.messages),
@@ -93,7 +94,7 @@ class OpenAIModelDriver(ModelDriver):
         if request.tools:
             options["tools"] = [{"type": "function", **tool} for tool in request.tools]
         response = self.turn_client.responses.create(
-            model=request.tier["deployment"],
+            model=request.tier.deployment,
             instructions=request.instructions,
             input=[_to_responses(message) for message in request.messages],
             **options,

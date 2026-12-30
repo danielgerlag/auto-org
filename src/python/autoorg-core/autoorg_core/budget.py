@@ -12,6 +12,8 @@ import threading
 import time
 from typing import Any
 
+from .bindings import DecisionTierEntry, ModelTierEntry, OrgBindingsConfig
+
 
 @dataclass
 class BudgetSnapshot:
@@ -37,10 +39,9 @@ class ToolHistoryStats:
     active_reservations: int
 
 
-def model_cost_usd(tier: dict[str, Any], input_tokens: int, output_tokens: int) -> float | None:
+def model_cost_usd(tier: ModelTierEntry | DecisionTierEntry, input_tokens: int, output_tokens: int) -> float | None:
     """USD cost of one model or judge call. None when the tier has no price or no usage was reported."""
-    input_rate = float(tier.get("input_usd_per_1m") or 0.0)
-    output_rate = float(tier.get("output_usd_per_1m") or 0.0)
+    input_rate, output_rate = tier.input_usd_per_1m, tier.output_usd_per_1m
     if (input_tokens <= 0 and output_tokens <= 0) or (input_rate <= 0 and output_rate <= 0):
         return None
     return round((max(0, input_tokens) * input_rate + max(0, output_tokens) * output_rate) / 1_000_000.0, 8)
@@ -75,7 +76,7 @@ class CorrelationBudgetTracker:
     def __init__(
         self,
         budgets: list[dict[str, Any]] | None = None,
-        bindings: dict[str, Any] | None = None,
+        bindings: OrgBindingsConfig | None = None,
         ir_tools: list[dict[str, Any]] | None = None,
     ) -> None:
         self._budgets = list(budgets or [])
@@ -87,7 +88,7 @@ class CorrelationBudgetTracker:
 
     def _apply_pricing(
         self,
-        bindings: dict[str, Any] | None,
+        bindings: OrgBindingsConfig | None,
         ir_tools: list[dict[str, Any]] | None,
     ) -> None:
         self._tier_pricing.clear()
@@ -95,21 +96,17 @@ class CorrelationBudgetTracker:
         for t in (ir_tools or []):
             if isinstance(t, dict) and t.get("costUsd") is not None and float(t["costUsd"]) > 0.0:
                 self._tool_pricing[str(t["name"])] = float(t["costUsd"])
-        if bindings:
-            tiers = (bindings.get("models") or {}).get("tiers") or {}
-            for name, cfg in tiers.items():
-                if isinstance(cfg, dict):
-                    inp = float(cfg.get("input_usd_per_1m") or 0.0)
-                    out = float(cfg.get("output_usd_per_1m") or 0.0)
-                    self._tier_pricing[name] = (inp, out)
-            for name, cfg in (bindings.get("tools") or {}).items():
-                if isinstance(cfg, dict) and cfg.get("cost_usd_per_call") is not None:
-                    self._tool_pricing[name] = float(cfg["cost_usd_per_call"])
+        if bindings is not None:
+            for name, tier in bindings.model_tiers.items():
+                self._tier_pricing[name] = (tier.input_usd_per_1m, tier.output_usd_per_1m)
+            for name, tool in bindings.tools.items():
+                if tool.cost_usd_per_call is not None:
+                    self._tool_pricing[name] = tool.cost_usd_per_call
 
     def update_rules(
         self,
         budgets: list[dict[str, Any]] | None = None,
-        bindings: dict[str, Any] | None = None,
+        bindings: OrgBindingsConfig | None = None,
         ir_tools: list[dict[str, Any]] | None = None,
     ) -> None:
         """Update budget caps and pricing across hot-swap/upgrade WITHOUT resetting in-flight correlation ledgers."""

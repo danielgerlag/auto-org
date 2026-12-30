@@ -30,12 +30,8 @@ def main() -> None:
             tools=tools_map,
         )
 
-        tiers = engine.bindings.get("models", {}).get("tiers", {})
-        print(
-            f"Models: kimi-scanner={tiers.get('kimi-scanner', {}).get('deployment')}, "
-            f"deepseek-scanner={tiers.get('deepseek-scanner', {}).get('deployment')}, "
-            f"collator-llm={tiers.get('collator-llm', {}).get('deployment')}"
-        )
+        tiers = ("kimi-scanner", "deepseek-scanner", "collator-llm")
+        print("Models: " + ", ".join(f"{name}={engine.bindings.require_model_tier(name).deployment}" for name in tiers))
 
         scan_id = f"SCAN-{datetime.now(timezone.utc):%Y%m%d%H%M%S}"
         print(f"\n--- Starting security scan `{scan_id}` on `{args.repo}` (dry_run={args.dry_run}) ---")

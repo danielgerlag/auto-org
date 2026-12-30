@@ -22,6 +22,8 @@ from autoorg.bedrock_drivers import (
 )
 from autoorg_core.bindings import OrgBindingsValidationError
 from autoorg.foundry_drivers import FoundryModelDriver
+from autoorg_core.bindings import ModelTierEntry, OrgBindingsConfig, parse_bindings
+from model_fakes import judge_bindings
 
 
 class _FakeRuntime:
@@ -42,14 +44,14 @@ class _FakeRuntime:
 def test_settings_follow_toml_then_aws_env(monkeypatch):
     for key in ("AWS_REGION", "AWS_DEFAULT_REGION", "BEDROCK_REGION", "BEDROCK_ENDPOINT_URL"):
         monkeypatch.delenv(key, raising=False)
-    assert resolve_bedrock_settings({}).region == ""
+    assert resolve_bedrock_settings(OrgBindingsConfig()).region == ""
     monkeypatch.setenv("BEDROCK_REGION", "eu-west-1")
     monkeypatch.setenv("BEDROCK_ENDPOINT_URL", "https://bedrock.internal")
-    settings = resolve_bedrock_settings({"bedrock": {"region": "${AWS_REGION}", "profile": "${AWS_PROFILE}"}})
+    settings = resolve_bedrock_settings(parse_bindings({"bedrock": {"region": "${AWS_REGION}", "profile": "${AWS_PROFILE}"}}))
     assert settings.region == "eu-west-1"
     assert settings.profile is None
     assert settings.endpoint_url == "https://bedrock.internal"
-    explicit = resolve_bedrock_settings({"bedrock": {"region": "us-west-2", "profile": "dev"}})
+    explicit = resolve_bedrock_settings(parse_bindings({"bedrock": {"region": "us-west-2", "profile": "dev"}}))
     assert explicit == BedrockSettings(region="us-west-2", profile="dev", endpoint_url="https://bedrock.internal")
     with pytest.raises(ValueError, match="region"):
         require_bedrock_region(BedrockSettings(region=""))
@@ -149,7 +151,7 @@ def test_judge_constrained_token_and_guardrail_fail_closed():
 
     client = BedrockConverseClient(_FakeRuntime(responder), region="us-east-1")
     tiers = {"risk": {"provider": "bedrock", "deployment": "amazon.nova-micro-v1:0", "mode": "constrained_token"}}
-    driver = BedrockJudgeDriver(client, tiers)
+    driver = BedrockJudgeDriver(client, judge_bindings(tiers))
     output, summary, _ms, *tokens = driver.evaluate({
         "name": "Screen",
         "decisionTier": "risk",
@@ -172,7 +174,7 @@ def test_judge_constrained_token_and_guardrail_fail_closed():
         "usage": {"inputTokens": 1, "outputTokens": 1},
         "output": {"message": {"content": [{"text": "maybe"}]}},
     }))
-    output, _, *_ = BedrockJudgeDriver(unparsed, tiers).evaluate({
+    output, _, *_ = BedrockJudgeDriver(unparsed, judge_bindings(tiers)).evaluate({
         "name": "Screen",
         "decisionTier": "risk",
         "questions": [{"$type": "noul", "name": "injection", "prompt": "bad?"}],
@@ -197,7 +199,7 @@ def test_unparsed_choice_and_score_keep_structured_shape():
         "output": {"message": {"content": [{"text": "maybe"}]}},
     }))
     tiers = {"risk": {"provider": "bedrock", "deployment": "amazon.nova-micro-v1:0"}}
-    output, _, *_ = BedrockJudgeDriver(client, tiers).evaluate({
+    output, _, *_ = BedrockJudgeDriver(client, judge_bindings(tiers)).evaluate({
         "name": "Screen",
         "decisionTier": "risk",
         "questions": [
@@ -218,7 +220,7 @@ def test_judge_error_is_logged_and_keeps_structured_shape(caplog):
     client = BedrockConverseClient(_FakeRuntime(_boom))
     tiers = {"risk": {"provider": "bedrock", "deployment": "anthropic.claude-sonnet-4-5-20250929-v1:0"}}
     with caplog.at_level("ERROR", logger="autoorg.bedrock"):
-        output, summary, *_ = BedrockJudgeDriver(client, tiers).evaluate({
+        output, summary, *_ = BedrockJudgeDriver(client, judge_bindings(tiers)).evaluate({
             "name": "Screen",
             "decisionTier": "risk",
             "questions": [
@@ -243,7 +245,7 @@ def test_judge_non_service_error_is_uncertain():
 
     client = BedrockConverseClient(_FakeRuntime(_no_creds))
     tiers = {"risk": {"provider": "bedrock", "deployment": "amazon.nova-lite-v1:0"}}
-    output, summary, *_ = BedrockJudgeDriver(client, tiers).evaluate({
+    output, summary, *_ = BedrockJudgeDriver(client, judge_bindings(tiers)).evaluate({
         "name": "Screen",
         "decisionTier": "risk",
         "questions": [{"$type": "noul", "name": "risky", "prompt": "Is it risky?"}],
@@ -265,31 +267,31 @@ def test_non_object_tool_arguments_are_rejected():
 
 def test_bedrock_driver_rejects_foundry_modes():
     with pytest.raises(OrgBindingsValidationError, match="converse"):
-        validate_bedrock_bindings({"models": {"tiers": {"writer": {
+        validate_bedrock_bindings(parse_bindings({"models": {"tiers": {"writer": {
             "provider": "bedrock", "deployment": "amazon.nova-lite-v1:0", "protocol": "responses",
-        }}}})
+        }}}}))
     with pytest.raises(OrgBindingsValidationError, match="constrained_token"):
-        validate_bedrock_bindings({"judges": {"decision_tiers": {"risk": {
+        validate_bedrock_bindings(parse_bindings({"judges": {"decision_tiers": {"risk": {
             "provider": "bedrock", "deployment": "amazon.nova-lite-v1:0", "mode": "native_decisions",
-        }}}})
+        }}}}))
 
 
-@pytest.mark.parametrize("tier_cfg", [
-    {"provider": "bedrock", "deployment": "amazon.nova-lite-v1:0"},
-    {"provider": "deepagents", "backend_provider": "bedrock", "deployment": "amazon.nova-lite-v1:0"},
+@pytest.mark.parametrize("tier", [
+    ModelTierEntry("amazon.nova-lite-v1:0", provider="bedrock"),
+    ModelTierEntry("amazon.nova-lite-v1:0", provider="deepagents", backend_provider="bedrock"),
 ])
-def test_deepagents_bedrock_tier_is_not_routed_to_foundry(monkeypatch, tier_cfg):
+def test_deepagents_bedrock_tier_is_not_routed_to_foundry(monkeypatch, tier):
     from unittest.mock import Mock
 
     from autoorg.deepagents_driver import build_deepagents_model
 
-    driver = BedrockModelDriver({"bedrock": {"region": "us-east-1"}})
+    driver = BedrockModelDriver(parse_bindings({"bedrock": {"region": "us-east-1"}}))
     model = object()
     build_bedrock = Mock(return_value=model)
     monkeypatch.setattr("autoorg.bedrock_drivers.build_chat_bedrock", build_bedrock)
 
-    assert build_deepagents_model(tier_cfg, ModelDrivers([driver])) is model
-    build_bedrock.assert_called_once_with(tier_cfg, driver.settings)
+    assert build_deepagents_model(tier, ModelDrivers([driver])) is model
+    build_bedrock.assert_called_once_with(tier, driver.settings)
 
 
 def test_routing_judge_skips_foundry_when_tier_is_bedrock():
@@ -299,9 +301,9 @@ def test_routing_judge_skips_foundry_when_tier_is_bedrock():
         "output": {"message": {"content": [{"text": "0"}]}},
     }))
     tiers = {"risk": {"provider": "bedrock", "deployment": "amazon.nova-micro-v1:0"}}
-    bedrock = BedrockModelDriver({"judges": {"decision_tiers": tiers}})
+    bedrock = BedrockModelDriver(parse_bindings({"judges": {"decision_tiers": tiers}}))
     bedrock.client = client
-    router = RoutingJudgeDriver(tiers, ModelDrivers([FoundryModelDriver({}), bedrock]))
+    router = RoutingJudgeDriver(judge_bindings(tiers), ModelDrivers([FoundryModelDriver(OrgBindingsConfig()), bedrock]))
     output, summary, *_ = router.evaluate({
         "name": "Screen",
         "decisionTier": "risk",
@@ -309,7 +311,7 @@ def test_routing_judge_skips_foundry_when_tier_is_bedrock():
     }, ["ok"])
     assert output["injection"] == 0.0
     assert "constrained_token" in summary
-    assert bindings_use_bedrock({"models": {"tiers": {"w": {"provider": "bedrock", "deployment": "m"}}}})
-    assert bindings_need_converse_client({"judges": {"decision_tiers": {"risk": {"provider": "bedrock"}}}})
-    assert not bindings_need_converse_client({"models": {"tiers": {"w": {"provider": "deepagents", "backend_provider": "bedrock", "deployment": "m"}}}})
-    assert bindings_use_bedrock({"models": {"tiers": {"w": {"provider": "deepagents", "backend_provider": "bedrock", "deployment": "m"}}}})
+    assert bindings_use_bedrock(parse_bindings({"models": {"tiers": {"w": {"provider": "bedrock", "deployment": "m"}}}}))
+    assert bindings_need_converse_client(parse_bindings({"judges": {"decision_tiers": {"risk": {"provider": "bedrock"}}}}))
+    assert not bindings_need_converse_client(parse_bindings({"models": {"tiers": {"w": {"provider": "deepagents", "backend_provider": "bedrock", "deployment": "m"}}}}))
+    assert bindings_use_bedrock(parse_bindings({"models": {"tiers": {"w": {"provider": "deepagents", "backend_provider": "bedrock", "deployment": "m"}}}}))
