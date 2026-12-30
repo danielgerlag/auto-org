@@ -282,8 +282,7 @@ public sealed class OutboxPoisonAndUnknownTargetTests
 
         var emptyCfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
         await using var agentEngine = new OrgFabricEngine(v2, ProofPolicy.DevBfs, emptyCfg, [], new AutoRespondRoleTaskHandler());
-        var host = new DeclarativeOrleansEffectHost(
-            v2, grains: null!, [], externs: null, memory: new ScopedMemoryBroker(v2.Spec), agentEngine: agentEngine);
+        var host = new DeclarativeOrleansEffectHost(agentEngine, grains: null!);
 
         var item = new PendingOutboxItemDto
         {

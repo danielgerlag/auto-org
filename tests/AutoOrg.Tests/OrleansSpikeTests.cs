@@ -25,7 +25,7 @@ public class OrleansSpikeTests
         public ConcurrentBag<(string Role, string Outcome)> SlaTimeouts { get; } = [];
         public ConcurrentDictionary<string, string> ApprovalHashes { get; } = new();
 
-        public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, PreCommitEffect effect, CancellationToken ct = default)
+        public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default)
             => Task.FromResult<object?>(new Dictionary<string, object?> { ["status"] = "Ok", ["prompt_injection"] = 0.01 });
 
         public Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default)
@@ -301,7 +301,7 @@ public class OrleansSpikeTests
         public bool FailIrreversibleTools { get; set; }
         public ConcurrentBag<(string Kind, string Target, string Op)> Dispatched { get; } = [];
 
-        public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, PreCommitEffect effect, CancellationToken ct = default)
+        public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default)
             => Task.FromResult<object?>(null);
 
         public async Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default)
@@ -670,8 +670,7 @@ public class OrleansSpikeTests
                         }
                     });
                 services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(
-                    bundle, sp.GetRequiredService<IGrainFactory>(), [], null, new ScopedMemoryBroker(bundle.Spec),
-                    agentEngine: engine, outputLog: outputLog));
+                    engine, sp.GetRequiredService<IGrainFactory>(), outputLog: outputLog));
             })
             .Build();
         await host.StartAsync();
