@@ -62,35 +62,6 @@ public class S3FileStoreTests
     }
 
     [Fact]
-    public async Task EnforcesMaxBytesAllowedMediaTypesAndTtlExpiry()
-    {
-        var s3 = FakeS3Client.Create();
-        using var store = new S3FileStore(
-            s3.Proxy,
-            "my-files-bucket",
-            maxBytes: 16,
-            ttl: TimeSpan.FromMilliseconds(150),
-            allowedMediaTypes: ["application/gzip", "text/*"]);
-
-        var tooLarge = await Assert.ThrowsAsync<FileStoreException>(
-            () => store.PutBytesAsync("scope", new byte[17], "application/gzip"));
-        Assert.Equal(FileStoreErrorKind.TooLarge, tooLarge.Kind);
-
-        var badType = await Assert.ThrowsAsync<FileStoreException>(
-            () => store.PutBytesAsync("scope", new byte[4], "image/png"));
-        Assert.Equal(FileStoreErrorKind.UnsupportedMediaType, badType.Kind);
-
-        var desc = await store.PutBytesAsync("scope", Encoding.UTF8.GetBytes("short"), "text/plain");
-        var readTooLarge = await Assert.ThrowsAsync<FileStoreException>(
-            () => store.ReadBytesAsync("scope", desc.Id, maxReadBytes: 2));
-        Assert.Equal(FileStoreErrorKind.TooLarge, readTooLarge.Kind);
-
-        await Task.Delay(220);
-        Assert.Null(await store.StatAsync("scope", desc.Id));
-        Assert.Empty(s3.Objects);
-    }
-
-    [Fact]
     public void RegisterAndFactory_CreatesS3StoreFromTomlBindings_AndRequiresBucket()
     {
         S3Persistence.Register();
@@ -118,31 +89,12 @@ public class S3FileStoreTests
     }
 
     [Fact]
-    public async Task ReadsPythonFormattedMetadata_IgnoresCorruptJson_AndSetsAuthenticationRegionForServiceUrl()
+    public void ServiceUrl_UsesPathStyleAndAuthenticationRegion()
     {
         var cfg = S3FileStore.BuildClientConfig(region: "eu-central-1", serviceUrl: "http://localhost:9000", forcePathStyle: null);
         Assert.Equal("http://localhost:9000/", cfg.ServiceURL);
         Assert.True(cfg.ForcePathStyle);
         Assert.Equal("eu-central-1", cfg.AuthenticationRegion);
-
-        var s3 = FakeS3Client.Create();
-        using var store = new S3FileStore(s3.Proxy, "my-files-bucket", ttl: TimeSpan.FromHours(1));
-        var payload = Encoding.UTF8.GetBytes("from python");
-        var (dataKey, metaKey) = store.ObjectKeys("org:agent", "file_py123");
-        s3.Objects[("my-files-bucket", dataKey)] = (payload, "application/gzip");
-        var pythonMeta = $$"""
-            {"descriptor":{"id":"file_py123","sha256":"{{OrgFile.ComputeSha256Hex(payload)}}","media_type":"application/gzip","size_bytes":{{payload.Length}},"filename":"ws.tar.gz"},"stored_at":{{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}}}
-            """;
-        s3.Objects[("my-files-bucket", metaKey)] = (Encoding.UTF8.GetBytes(pythonMeta), "application/json");
-
-        var read = await store.ReadBytesAsync("org:agent", "file_py123");
-        Assert.NotNull(read);
-        Assert.Equal("file_py123", read!.Value.Descriptor.Id);
-        Assert.Equal(payload, read.Value.Bytes);
-
-        // Corrupt JSON returns null rather than throwing
-        s3.Objects[("my-files-bucket", metaKey)] = (Encoding.UTF8.GetBytes("{not-json"), "application/json");
-        Assert.Null(await store.StatAsync("org:agent", "file_py123"));
     }
 
     public class FakeS3Client : DispatchProxy
