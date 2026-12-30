@@ -309,4 +309,4 @@ policy EnterpriseControls {
 ```
 
 - `deny agent(*) -> tool(<ToolName>)`: Prevents any agent from binding `<ToolName>` (`AORG001`).
-- `deny classification(<Class>) ~> external`: Transitively prevents `<Class>` data from reaching `External` or an `irreversible` tool bound on an agent across untrusted agent-to-agent `emits` or shared writable/appendable (`write`/`append`) memory channels without passing through a declassifying `actor` (`AORG003`). Quarantined `propose` grants do not propagate taint because proposals cannot be read canonically until curated.
+- `deny classification(<Class>) ~> external`: Transitively prevents `<Class>` data from reaching `External` or an `irreversible` tool bound on an agent across untrusted agent-to-agent `emits` (accepted by the recipient's `receives` ACL) or shared writable (`write`) memory channels without passing through a declassifying `actor` (`AORG003`). Quarantined `propose` grants and actor-only `append` grants do not propagate agent taint.

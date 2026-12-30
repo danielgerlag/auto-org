@@ -399,7 +399,6 @@ public static class StaticAnalyzer
 
                 bool canReadBinding = mg.AttenuatedPerms is null || mg.AttenuatedPerms.Contains("read");
                 bool canWriteBinding = mg.AttenuatedPerms is null || mg.AttenuatedPerms.Contains("write");
-                bool canAppendBinding = mg.AttenuatedPerms is null || mg.AttenuatedPerms.Contains("append");
 
                 foreach (var (memName, modes) in group.Grants)
                 {
@@ -417,13 +416,11 @@ public static class StaticAnalyzer
                         readers.Add(agent.Name);
                     }
 
-                    // Only direct canonical mutations (`write` / `append`) create an unmediated shared-memory
-                    // covert channel. `propose` stages entries into quarantine and cannot be read until
-                    // curated by a deterministic actor or curator.
-                    bool hasCanonicalWrite =
-                        (modes.Contains("write") && (canWriteBinding || canAppendBinding))
-                        || (modes.Contains("append") && canAppendBinding);
-                    if (hasCanonicalWrite && writableSeen.Add(memName))
+                    // Only effective `write` grants expose canonical mutation tools to agents in both runtimes
+                    // (`MemoryTools.cs` and `memory_tools.py`). `propose` stages entries into quarantine until
+                    // curated by a deterministic actor/curator, and `append` is an actor-only statement with no
+                    // agent mutation tool.
+                    if (canWriteBinding && modes.Contains("write") && writableSeen.Add(memName))
                         writable.Add(memName);
                 }
             }
@@ -473,7 +470,7 @@ public static class StaticAnalyzer
                     }
                 }
 
-                // Shared writable memory covert channel (`write`/`append` -> `read`)
+                // Shared writable memory covert channel (`write` -> `read`)
                 foreach (var memName in writableByAgent[current.AgentName])
                 {
                     if (!readersByMemory.TryGetValue(memName, out var readers))

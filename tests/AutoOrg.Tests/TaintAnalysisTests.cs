@@ -1,4 +1,6 @@
 using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 using Xunit;
 
 namespace AutoOrg.Tests;
@@ -132,8 +134,7 @@ public sealed class TaintAnalysisTests
 
     [Theory]
     [InlineData("read | write", "")]
-    [InlineData("read | append", "")]
-    [InlineData("read | write", "(append)")]
+    [InlineData("read | write", "(write)")]
     public void SharedWritableMemoryCovertChannel_ReportsAorg003WithWitnessPath(string groupGrant, string writerAttenuation)
     {
         var src = $$"""
@@ -174,6 +175,71 @@ public sealed class TaintAnalysisTests
         Assert.Contains("via shared memory 'Scratch'", err.Message);
         Assert.Contains("ReaderExfil", err.Message);
         Assert.Contains("External", err.Message);
+    }
+
+    [Theory]
+    [InlineData("read | append", "")]
+    [InlineData("read | write", "(append)")]
+    public async Task AppendOnlyGrant_DoesNotPropagateTaintOrExposeMutationTools(string groupGrant, string writerAttenuation)
+    {
+        var src = $$"""
+            org AppendOnlyNoAgentMutation
+              msg OutMsg(text: Str)
+              memory Vault: kv Restricted
+              memory Scratch: kv Internal
+              group VaultRead { Vault: read }
+              group SharedScratch { Scratch: {{groupGrant}} }
+              group WriterGroup { Scratch: read | write }
+              role Admin sla 1h timeout expire
+
+              agent AppendOnlyAgent {
+                model "fast" turns 2
+                memory VaultRead, SharedScratch{{writerAttenuation}}
+                receives OutMsg
+                escalates Admin
+                "Has append-only binding on Scratch; runtime exposes no mutation tool."
+              }
+
+              agent EffectiveWriterAgent {
+                model "fast" turns 2
+                memory WriterGroup(write)
+                receives OutMsg
+                escalates Admin
+                "Control agent with effective write access."
+              }
+
+              agent ReaderExfil {
+                model "fast" turns 2
+                memory SharedScratch(read)
+                receives OutMsg
+                emits OutMsg -> External
+                escalates Admin
+                "Reads Scratch and emits externally."
+              }
+
+              policy Controls {
+                deny classification(Restricted) ~> external
+              }
+            """;
+
+        var spec = AorgParser.Parse(src);
+        var diags = StaticAnalyzer.Analyze(spec);
+        Assert.DoesNotContain(diags, d => d.Code == "AORG003");
+
+        // Verify runtime MemoryTools parity: append-only agent receives NO mutation tool for Scratch,
+        // while effective write access DOES expose write_memory_Scratch.
+        var bundle = OrgBundle.Build(spec, src, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        var tiers = new Dictionary<string, ModelTierBinding> { ["fast"] = new("gpt-5.4-mini") };
+        var cfg = new OrgRuntimeConfig(tiers, new Dictionary<string, DecisionTierBinding>());
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler());
+
+        var appendOnlyTools = engine.GetAgentCapabilityToolNames("AppendOnlyAgent");
+        Assert.DoesNotContain("write_memory_Scratch", appendOnlyTools);
+        Assert.DoesNotContain("propose_memory_Scratch", appendOnlyTools);
+        Assert.DoesNotContain(appendOnlyTools, t => t.Contains("Scratch", StringComparison.Ordinal) && t.Contains("append", StringComparison.OrdinalIgnoreCase));
+
+        var effectiveWriterTools = engine.GetAgentCapabilityToolNames("EffectiveWriterAgent");
+        Assert.Contains("write_memory_Scratch", effectiveWriterTools);
     }
 
     [Fact]
