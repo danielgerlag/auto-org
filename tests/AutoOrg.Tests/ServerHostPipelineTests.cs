@@ -140,6 +140,37 @@ public sealed class ServerHostPipelineTests : IDisposable
     }
 
     [Fact]
+    public async Task AnUpgradeDuringTheUpload_DecidesWhichSendersAreInternal()
+    {
+        var before = EchoSource.Replace("from Client {", "from Client | Approver {");
+        var after = before.Replace("  verify P {", "  actor Approver { on p: Ping from Client { emit Ping(p.id) -> Echo } }\n  verify P {");
+        var port = GetFreePort();
+        await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            SpecPath = await FileAsync("org.aorg", before), BindingsPath = await FileAsync("aorg.toml", "[ingress]\ninbox = \"off\"\n"),
+            BindHost = "127.0.0.1", Port = port
+        });
+        await server.App.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+
+        const string body = """{"sender":"Approver","payload":{"id":"K1"}}""";
+        (await http.PostAsync("/v1/ingress/Echo/Ping", Json(body))).EnsureSuccessStatusCode();
+
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var upload = new HeldContent(Encoding.UTF8.GetBytes(body), finish.Task);
+        var pending = http.PostAsync("/v1/ingress/Echo/Ping", upload);
+        await upload.Started.WaitAsync(TimeSpan.FromSeconds(10));
+        await Task.Delay(300);
+        await server.Engine!.UpgradeBundleAsync(
+            OrgBundle.Build(AorgParser.Parse(after), after, new ProofAttestation("dev_bfs", true, 1, 1, [], "test")), UpgradePolicy.MigrateInPlace);
+        finish.SetResult();
+
+        Assert.Equal(HttpStatusCode.Forbidden, (await pending).StatusCode);
+        Assert.Equal(1, server.Engine.GetActorState("Echo", "K1")!["hits"]);
+        await server.App.StopAsync();
+    }
+
+    [Fact]
     public async Task Watch_ReloadsAnEditedSpec_UntilTheServerStops()
     {
         var port = GetFreePort();
@@ -208,6 +239,28 @@ public sealed class ServerHostPipelineTests : IDisposable
         server.TrackDisposable(new ActionDisposable(() => endedBeforeDisposables = probe.ExecuteTask!.IsCompleted));
         await server.DisposeAsync();
         Assert.True(endedBeforeDisposables);
+    }
+
+    /// <summary>Sends half of the body, and the rest once told to.</summary>
+    private sealed class HeldContent(byte[] body, Task finish) : HttpContent
+    {
+        private readonly TaskCompletionSource _started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Task Started => _started.Task;
+
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            await stream.WriteAsync(body.AsMemory(0, body.Length / 2));
+            await stream.FlushAsync();
+            _started.SetResult();
+            await finish;
+            await stream.WriteAsync(body.AsMemory(body.Length / 2));
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = body.Length;
+            return true;
+        }
     }
 
     private sealed class Repeating(IHostApplicationLifetime lifetime, Func<int, Task> pass)

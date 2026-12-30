@@ -488,7 +488,6 @@ public static class ApplianceHostBuilder
         ValueTask<(IngressHost?, IResult?)> ResolveIngress(HttpContext _) => new((new IngressHost
         {
             Engine = engine,
-            Spec = engine.ActiveBundle.Spec,
             Security = security,
             Inbox = inbox,
             DeliverAsync = IngressHttp.ToEngine(engine)
@@ -1115,7 +1114,6 @@ public static class ApplianceHostBuilder
         ValueTask<(IngressHost?, IResult?)> ResolveIngress(HttpContext _) => new((new IngressHost
         {
             Engine = engine,
-            Spec = bundle.Spec,
             Security = security,
             Inbox = inbox,
             DeliverAsync = DeliverIngressAsync

@@ -98,8 +98,6 @@ public static class ControlPlaneHostBuilder
         return ActorStateCodec.Digest([backend, binding?.Path ?? "", bindingsToml ?? "", .. settings]);
     }
 
-    private sealed record MountedVersion(long Generation, OrgSpec Spec);
-
     private sealed class MountedOrg : IAsyncDisposable
     {
         private string _status = "active";
@@ -107,9 +105,7 @@ public static class ControlPlaneHostBuilder
         public required string OrgId { get; init; }
         /// <summary>The deployment incarnation this mount serves (<see cref="OrgDeploymentRecord.InboxScope"/>); a redeploy after delete is a new one.</summary>
         public required string Incarnation { get; init; }
-        /// <summary>One value, so a request never pairs one deployment's spec with another's generation while an upgrade is under way.</summary>
-        public required MountedVersion Version { get; set; }
-        public long Generation => Version.Generation;
+        public long Generation { get; set; }
         /// <summary>The org's durable ingress inbox when `[ingress] inbox` is enabled in the server bindings.</summary>
         public IngressInbox? Inbox { get; init; }
         /// <summary>Setting a non-active status pauses the inbox dispatcher; `active` resumes it and drains the backlog.</summary>
@@ -469,7 +465,7 @@ public static class ControlPlaneHostBuilder
                 OrgId = rec.OrgId,
                 Incarnation = rec.InboxScope,
                 Inbox = inbox,
-                Version = new MountedVersion(rec.Generation, bundle.Spec),
+                Generation = rec.Generation,
                 Status = rec.Status,
                 Record = rec,
                 Engine = engine,
@@ -690,7 +686,7 @@ public static class ControlPlaneHostBuilder
                         if (existing.DeferredInbox is { } inbox)
                             await inbox.UpdateRolesAsync(nextBundle.Spec.Roles, syncCt).ConfigureAwait(false);
                         existing.WebhookBroker?.UpdateRoles(nextBundle.Spec.Roles);
-                        existing.Version = new MountedVersion(rec.Generation, nextBundle.Spec);
+                        existing.Generation = rec.Generation;
                         existing.Status = rec.Status;
                         existing.Record = rec;
                         NotifyDeployment();
@@ -1110,16 +1106,14 @@ public static class ControlPlaneHostBuilder
             var bufferWhilePaused = !m.IsActive && m.Inbox is { Options.AcceptWhilePaused: true };
             if (!m.IsActive && !bufferWhilePaused)
                 return (null, Results.Json(new { ok = false, error = $"Org '{orgId}' is currently {m.Status}." }, statusCode: 503));
-            var version = m.Version;
             return (new IngressHost
             {
                 Engine = m.Engine,
-                Spec = version.Spec,
                 Security = m.OrgSecurity,
                 Inbox = m.Inbox,
                 DeliverAsync = IngressHttp.ToEngine(m.Engine),
                 AnswerAtOnce = bufferWhilePaused,
-                Org = new IngressOrg(orgId, version.Generation)
+                Org = new IngressOrg(orgId, () => m.Generation)
             }, null);
         });
 

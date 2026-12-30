@@ -18,14 +18,14 @@ internal sealed record IngressDelivery(string? Outcome = null, IReadOnlyList<Ext
 internal delegate Task<IngressDelivery> IngressDeliver(OrgEnvelope envelope, CancellationToken ct);
 
 /// <summary>The deployed org an API-mode request addressed. Hosts that serve a single org have none.</summary>
-internal sealed record IngressOrg(string OrgId, long Generation);
+/// <param name="Generation">Read when a response is built, because an upgrade can finish while the request is under way.</param>
+internal sealed record IngressOrg(string OrgId, Func<long> Generation);
 
 /// <summary>Everything that differs between the hosts: which org a request addresses and how its envelope is delivered.</summary>
 internal sealed record IngressHost
 {
-    /// <summary>Owns the org's files and its admission limits.</summary>
+    /// <summary>Owns the org's active spec, its files and its admission limits.</summary>
     public required OrgFabricEngine Engine { get; init; }
-    public required OrgSpec Spec { get; init; }
     public required ServerSecurityPolicy Security { get; init; }
     /// <summary>The synchronous delivery, used when the org has no <see cref="Inbox"/>.</summary>
     public required IngressDeliver DeliverAsync { get; init; }
@@ -35,7 +35,7 @@ internal sealed record IngressHost
     public IngressOrg? Org { get; init; }
 
     /// <summary>Scope of an envelope id derived from a keyless signed request.</summary>
-    public string Scope => Org?.OrgId ?? Spec.Name;
+    public string Scope => Org?.OrgId ?? Engine.ActiveBundle.Spec.Name;
 }
 
 /// <summary>
@@ -72,7 +72,7 @@ internal static class IngressHttp
     {
         var engine = host.Engine;
         var (parsed, unreadable) = await FilesHttp.TryReadIngressAsync(
-            ctx, host.Spec, msgType, engine.Files, engine.FileScope, host.Security, ctx.RequestAborted);
+            ctx, engine.ActiveBundle.Spec, msgType, engine.Files, engine.FileScope, host.Security, ctx.RequestAborted);
         if (parsed is null) return Refused(host, unreadable!);
 
         var (env, explicitId) = ReadEnvelope(ctx, host, parsed, target, msgType);
@@ -88,7 +88,7 @@ internal static class IngressHttp
                 receiptBase: host.Org is null ? InboxHttp.ReceiptRoute : InboxHttp.OrgReceiptBase(host.Org.OrgId),
                 answerAtOnce: host.AnswerAtOnce,
                 extra: host.Org is null ? null
-                    : new Dictionary<string, object?> { ["orgId"] = host.Org.OrgId, ["generation"] = host.Org.Generation });
+                    : new Dictionary<string, object?> { ["orgId"] = host.Org.OrgId, ["generation"] = host.Org.Generation() });
 
         return await DeliverAsync(ctx, host, env, podIp, logger);
     }
@@ -115,11 +115,13 @@ internal static class IngressHttp
 
     private static IngressRefusal? Check(HttpContext ctx, IngressHost host, FilesHttp.ParsedIngressBody parsed, OrgEnvelope env)
     {
+        // Read only now: an upgrade during a slow upload can turn an outside sender's name into an internal one.
+        var spec = host.Engine.ActiveBundle.Spec;
         if (!host.Security.VerifyIngress(ctx, parsed.RawEnvelopeJson, out var signatureError))
             return new IngressRefusal(StatusCodes.Status401Unauthorized, signatureError);
-        if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(host.Spec, env.Sender, env.MsgType, out var senderError))
+        if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(spec, env.Sender, env.MsgType, out var senderError))
             return new IngressRefusal(StatusCodes.Status403Forbidden, senderError);
-        if (!ExternalIngressGuard.ValidateTarget(host.Spec, env.Target, out var targetError))
+        if (!ExternalIngressGuard.ValidateTarget(spec, env.Target, out var targetError))
             return new IngressRefusal(StatusCodes.Status404NotFound, targetError);
         return null;
     }
@@ -137,7 +139,7 @@ internal static class IngressHttp
             if (host.Org is { } org)
             {
                 body["orgId"] = org.OrgId;
-                body["generation"] = org.Generation;
+                body["generation"] = org.Generation();
             }
             if (delivery.Outcome is not null) body["outcome"] = delivery.Outcome;
             body["correlationId"] = env.CorrelationId;
