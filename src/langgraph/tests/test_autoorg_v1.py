@@ -760,7 +760,7 @@ def test_engine_pins_agent_emit_correlation_keys(monkeypatch, emitted_ticket, ex
         engine.submit_external("T-PIN", "Customer", "RefundGateActor", "CustomerTicket",
                                {"ticket_id": "T-PIN", "body": "refund $5"})
         if expect_error:
-            rejected, = [e for e in engine.flight_log if e["event_kind"] == "AGENT_EMIT_REJECTED"]
+            rejected, = [e for e in engine.flight_log if e["eventKind"] == "AGENT_EMIT_REJECTED"]
             assert "pinned to the inbound correlation key 'T-PIN'" in rejected["detail"]
             assert engine.get_actor_state("RefundGateActor", emitted_ticket) is None
             assert not payouts

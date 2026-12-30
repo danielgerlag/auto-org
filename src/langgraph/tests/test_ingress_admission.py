@@ -132,6 +132,21 @@ def test_key_cap_sheds_ingress_roots_on_a_busy_actor_key_but_not_internal_delive
     assert admission.sync_waiters == 0
 
 
+def test_a_shed_ingress_root_gives_back_the_actors_concurrency_permit(tmp_path):
+    tool = _Blocking()
+    tool.release.set()
+    config = "[ingress]\nmax_waiters_per_key = 1\n[delivery.targets.OrderActor]\nmax_concurrency = 1\n"
+    with AutoOrgLangGraphEngine(_key_cap_bundle(), _bindings(tmp_path, config), tools={"PayoutApi": tool}) as engine:
+        admission = engine.ingress_admission
+        busy = engine.internal_delivery.get_key_lock("OrderActor:K").acquire_unbounded()
+        with admission.enter_key_wait("OrderActor:K", True), pytest.raises(IngressBackpressureError):
+            engine.submit_external("s-1", "Client", "OrderActor", "PayOrder", _order("K"), ingress_root=True)
+        busy.release()
+        after = _start(engine.submit_external, "s-2", "Client", "OrderActor", "PayOrder", _order("K"), ingress_root=True)
+        after[0].join(5)
+        assert not after[0].is_alive() and "error" not in after[1]
+
+
 def test_defaults_never_shed_and_the_forwarder_sees_the_root_flag(tmp_path):
     tool = _Blocking()
     tool.release.set()

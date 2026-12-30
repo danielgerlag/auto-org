@@ -88,7 +88,7 @@ engine.OnSignal += sig =>
             busyProjects[sig.CorrelationId] = false;
             activities[sig.CorrelationId] = fe.Detail;
         }
-        Broadcast(new { type = "flight", project_id = sig.CorrelationId, event_kind = fe.EventKind, principal = fe.Principal, detail = fe.Detail });
+        Broadcast(new { type = "flight", project_id = sig.CorrelationId, eventKind = fe.EventKind, principal = fe.Principal, detail = fe.Detail });
     }
 };
 

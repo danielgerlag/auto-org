@@ -76,7 +76,7 @@ def main() -> None:
             ev: GitHubIssueEvent = {"issue_id": issue_id, "issue_number": num, "title": title, "body": body}
             engine.submit_external(issue_id, "GitHubWebhook", GitHubSoftwareFactoryNames.Actors.TriageActor, "GitHubIssueEvent", dict(ev))
             for fl in engine.flight_log[before:]:
-                print(f"  • {fl['event_kind']:24s} | {fl['principal']:34s} | {fl['detail']}")
+                print(f"  • {fl['eventKind']:24s} | {fl['principal']:34s} | {fl['detail']}")
             if engine.sandboxes is not None:
                 sbx_events = engine.sandboxes.get_audit_events(limit=1000)[before_sbx:]
                 if sbx_events:

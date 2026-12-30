@@ -531,8 +531,8 @@ def handle_tck_request(
                 overflow_raised = True
             overflow_codes = [
                 e["detail"].partition(":")[0] for e in eng.flight_log
-                if e["correlation_id"] == "overflow" and e["principal"] == "Sink[S]"
-                and e["event_kind"] == "CONTRACT_VIOLATION"
+                if e["correlationId"] == "overflow" and e["principal"] == "Sink[S]"
+                and e["eventKind"] == "CONTRACT_VIOLATION"
             ]
             after_overflow = eng.get_actor_state("Sink", "S")
 

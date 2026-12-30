@@ -190,7 +190,7 @@ def test_recovery_replays_timer_and_reminder_batch_effects(tmp_path):
         state, effects, [], bundle["lawSha256"], [], "order_id")
     store.commit("OrderActor", "key", state, batch)
     with AutoOrgLangGraphEngine(bundle, _config(tmp_path), actor_store=store) as restarted:
-        restarted._schedule_reminder("OrderActor", "key", "order_id", "old-correlation", "cancelled", "1h", None)
+        restarted.reminders.schedule("OrderActor", "key", "cancelled", "old-correlation", 3600.0, None)
         assert restarted.recover_pending_outboxes() == 4
         assert restarted.timers.active_count == 0
         active = restarted.reminders.list_active()
@@ -322,7 +322,7 @@ def test_unstash_survives_crash_with_original_envelope_and_correlation(tmp_path,
                            {"order_id": "key", "amount_usd": 3}, envelope_id="stashed-id")
     def fail(*args, **kwargs):
         raise RuntimeError("crash before replay")
-    monkeypatch.setattr(engine, "_flush_batch", fail)
+    monkeypatch.setattr(engine._deliveries._dispatcher, "dispatch", fail)
     with pytest.raises(RuntimeError, match="crash before replay"):
         engine.submit_external("wake-corr", "Client", "OrderActor", "Wake", {"order_id": "key"}, envelope_id="wake-id")
     row = store.load_one("OrderActor", "key")
@@ -593,7 +593,7 @@ def test_deliverer_that_lost_its_lease_neither_resumes_nor_acknowledges_the_batc
     assert store.try_claim_batch("OrderActor", "key", batch_id, "replacement", 60)
 
     first.resume_role_task("corr", {"response": {"approved": True}})
-    kinds = [e["event_kind"] for e in first.flight_log]
+    kinds = [e["eventKind"] for e in first.flight_log]
     assert "ROLE_TASK_ABANDONED" in kinds and "ROLE_TASK_RESPONDED" not in kinds
     assert not store.load_one("OrderActor", "key").state.fields.get("paid")
     assert [b["batch_id"] for b in store.load_one("OrderActor", "key").pending_batches] == [batch_id]
@@ -678,7 +678,7 @@ def test_fenced_acknowledgement_rejection_marks_handoff_incomplete(tmp_path, mon
         ))
         engine.deliver_pending(handoff)
         assert handoff.incomplete and not acknowledged
-        assert any(e["event_kind"] == "OUTBOX_DELIVERY_ABANDONED" for e in engine.flight_log)
+        assert any(e["eventKind"] == "OUTBOX_DELIVERY_ABANDONED" for e in engine.flight_log)
         pending = store.load_one("OrderActor", "key").pending_batches
         assert len(pending) == 1
         assert not store.try_claim_batch("OrderActor", "key", pending[0]["batch_id"], "third", 60)

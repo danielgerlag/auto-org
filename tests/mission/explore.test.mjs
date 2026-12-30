@@ -25,7 +25,7 @@ test('semantic lanes stay stable and separated with crowded and sparse snapshots
 test('only explicit actor turns light inbound routes; failures stay with the exact principal', () => {
   const { stats, routes } = traffic(nodes, [
     { principal: 'World:Shop', eventKind: 'EXTERNAL_IN', detail: 'Pay -> Order' },
-    { principal: 'Order[ab]', event_kind: 'ACTOR_TURN', detail: 'on Buy from Shop' },
+    { principal: 'Order[ab]', eventKind: 'ACTOR_TURN', detail: 'on Buy from Shop' },
     { principal: 'Order[a]', eventKind: 'CONTRACT_VIOLATION' },
     { principal: 'OrderExtra[a]', eventKind: 'OUTBOX_BATCH_DEAD' },
     { principal: 'Tool:Mail.send', eventKind: 'ACTOR_TOOL_CALL' },
@@ -88,7 +88,7 @@ test('map plays only the exact correlation from the full control log and clears 
       assert.equal(signal, controller.signal);
       return [
         { principal: 'Stock[k]', correlationId: 'a&bc' },
-        { principal: 'Order[k]', correlation_id: 'a&b', event_kind: 'ACTOR_TURN' },
+        { principal: 'Order[k]', correlationId: 'a&b', eventKind: 'ACTOR_TURN' },
         { principal: 'Judge:Stock', correlationId: 'a&b', eventKind: 'ERROR' },
         { principal: 'Tool:Mail.send', correlationId: 'a&b', eventKind: 'ACTOR_TOOL_CALL' },
       ];
@@ -129,7 +129,7 @@ test('recorded handoffs light only the current and earlier exact routes, includi
   data.topology.edges.push({ source: 'Stock', target: 'Mail', label: 'send' },
     { source: 'Stock', target: 'Mail', label: 'cancel' });
   data.flights = [
-    { principal: 'Stock[k]', event_kind: 'ACTOR_TURN', detail: 'on Reserve from Order' },
+    { principal: 'Stock[k]', eventKind: 'ACTOR_TURN', detail: 'on Reserve from Order' },
     { principal: 'Tool:Mail.send', eventKind: 'ACTOR_TOOL_CALL', detail: 'caller=Stock => ok' },
     { principal: 'Stock[k]', eventKind: 'ERROR', detail: 'missing data' },
   ].map(event => ({ ...event, correlationId: 'flight' }));
@@ -176,7 +176,7 @@ test('callerless evaluations and outbox calls connect only unique, visited actor
   data.flights = [
     { principal: 'Decision:Tier', eventKind: 'DECISION_EVAL' },
     { principal: 'Order[1]', eventKind: 'ACTOR_TURN', detail: 'on Buy from Shop' },
-    { principal: 'Tool:Mail.send', event_kind: 'OUTBOX_IRREVERSIBLE_CALL', detail: 'idem=abc' },
+    { principal: 'Tool:Mail.send', eventKind: 'OUTBOX_IRREVERSIBLE_CALL', detail: 'idem=abc' },
     { principal: 'Judge:Check', eventKind: 'JUDGE_EVAL' },
     { principal: 'Tool:Mail.send', eventKind: 'ACTOR_TOOL_CALL', detail: 'caller=Order => ok' },
   ].map(event => ({ ...event, correlationId: 'run' }));
@@ -416,12 +416,12 @@ test('live map updates exact routes, selected actor and failures without replaci
     signal('node_status', { nodeId: 'Stock', status: 'error', badge: 'Rejected' }),
     signal('actor_state', { actorName: 'Stock', key: 'c', state: { n: 3 } }),
     signal('flight', { principal: 'Stock[a]', eventKind: 'CONTRACT_VIOLATION' }),
-    signal('flight', { principal: 'Stock[b]', event_kind: 'ACTOR_TURN', detail: 'on Receive from Shop' }),
+    signal('flight', { principal: 'Stock[b]', eventKind: 'ACTOR_TURN', detail: 'on Receive from Shop' }),
   ]), true);
   assert.deepEqual(routes(), ['Order → Stock · Reserve']);
   assert.match(details.text, /error · Rejected.*State \(3 keys\).*2 events 1 failure.*Reserve · observed/);
   assert.match(node['aria-label'], /2 events · 1 failure.*Rejected/);
-  await root.update([signal('flight', { principal: 'Stock[b]', event_kind: 'ACTOR_TURN', detail: 'on Cancel from Order' })]);
+  await root.update([signal('flight', { principal: 'Stock[b]', eventKind: 'ACTOR_TURN', detail: 'on Cancel from Order' })]);
   assert.deepEqual(routes(), ['Order → Stock · Reserve', 'Order → Stock · Cancel']);
   assert.equal(await root.update([signal('ingress_queue', {})]), true);
   assert.equal(snapshots, 1);

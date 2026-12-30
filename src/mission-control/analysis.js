@@ -2,7 +2,7 @@ import { button, el, highlightCode, json, metric, table } from './ui.js';
 import { liveFlights, readFlights, retention, transport } from './evidence.js';
 import { levels, matrixRows } from './assurance-matrix.js';
 
-const kind = event => event.eventKind ?? event.event_kind;
+const kind = event => event.eventKind;
 const text = value => typeof value === 'string' && value.trim() ? value : null;
 const record = value => value && typeof value === 'object' && !Array.isArray(value);
 const count = value => Number.isSafeInteger(value) && value >= 0 ? value : null;
@@ -45,7 +45,7 @@ export function summarize(events) {
 }
 
 function flightLink(org, event) {
-  const correlation = text(event.correlationId ?? event.correlation_id);
+  const correlation = text(event.correlationId);
   if (!correlation) return 'No correlation ID';
   const link = el('a', '', correlation);
   link.href = `#flights?${new URLSearchParams({ org: org.id, correlation })}`;

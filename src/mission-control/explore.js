@@ -80,7 +80,7 @@ function recordedNode(stats, flight) {
 
 function recordedRoute(flight, id) {
   if (!id) return;
-  const kind = flight.eventKind ?? flight.event_kind;
+  const kind = flight.eventKind;
   if (kind === 'ACTOR_TURN') {
     const match = /^on (\S+) from (\S+)$/.exec(flight.detail);
     if (match) return [match[2], id, match[1]];
@@ -119,7 +119,7 @@ export function summarizeStat(stat) {
 }
 
 function record(stats, routes, flight, delta = 1) {
-  const kind = flight.eventKind ?? flight.event_kind;
+  const kind = flight.eventKind;
   const id = recordedNode(stats, flight);
   const stat = stats.get(id);
   if (!stat) return;
@@ -164,7 +164,7 @@ function nodeExecutions(flights, stats) {
   const map = new Map();
   for (let i = flights.length - 1; i >= 0; i--) {
     const flight = flights[i];
-    const corr = flight.correlationId ?? flight.correlation_id;
+    const corr = flight.correlationId;
     const id = recordedNode(stats, flight);
     if (!corr || !id) continue;
     let byCorr = map.get(id);
@@ -176,7 +176,7 @@ function nodeExecutions(flights, stats) {
       byCorr.set(corr, entry);
     }
     entry.count++;
-    const kind = flight.eventKind ?? flight.event_kind;
+    const kind = flight.eventKind;
     if (/(^|_)(FAIL(?:ED|URE)?|ERROR|DEAD|VIOLATION|TIMEOUT|EXCEEDED|LOST|REMOVED)(_|$)/i.test(kind))
       entry.failures++;
     const { latency } = eventReadings(flight);
@@ -202,7 +202,7 @@ function flightNetwork(flights, byId, stats, connected) {
       if (byId.has(key) && !visits.has(key)) visits.set(key, index);
     }
     if (!hop) {
-      const kind = event.eventKind ?? event.event_kind;
+      const kind = event.eventKind;
       let operation;
       if (kind === 'DECISION_EVAL' && byId.get(id)?.kind === 'decision') operation = 'decide';
       if (kind === 'JUDGE_EVAL' && byId.get(id)?.kind === 'judge') operation = 'judge';
@@ -399,7 +399,7 @@ function recordings(ctx, openLocal) {
       if (ctx.signal.aborted || !list.isConnected) return;
       const groups = new Map();
       for (let i = flights.length - 1; i >= 0; i--) {
-        const event = flights[i], id = event.correlationId ?? event.correlation_id;
+        const event = flights[i], id = event.correlationId;
         if (!id) continue;
         if (!groups.has(id)) groups.set(id, { count: 0, participants: new Set(), time: event.timestamp });
         const group = groups.get(id);
@@ -458,7 +458,7 @@ function replay(ctx, correlation, flights, stats, showStep, exit, scene) {
     current = showStep(id, hop, index, Number(rate.value), {
       previous: flights[index - 1], next: flights[index + 1], seek: step => player.seek(index + step),
     });
-    status.replaceChildren(...[el('code', 'badge', event.eventKind ?? event.event_kind),
+    status.replaceChildren(...[el('code', 'badge', event.eventKind),
       el('strong', '', event.principal), hop ? `${hop[0]} → ${hop[1]} · ${hop[2]}` : current ? `Node: ${id}` : 'Unknown node',
       stepTimingText ? el('span', 'badge', stepTimingText) : null,
       el('small', '', event.timestamp),
@@ -467,7 +467,7 @@ function replay(ctx, correlation, flights, stats, showStep, exit, scene) {
     strip.replaceChildren(...flights.slice(start, start + 5).map((row, offset) => {
       const step = start + offset;
       const chip = button('', () => player.seek(step));
-      chip.append(el('small', '', `${step + 1} · ${row.eventKind ?? row.event_kind}`),
+      chip.append(el('small', '', `${step + 1} · ${row.eventKind}`),
         el('strong', '', recordedNode(stats, row) ?? row.principal));
       chip.title = row.detail ?? row.principal;
       if (step === index) chip.setAttribute('aria-current', 'step');
@@ -483,7 +483,7 @@ function replay(ctx, correlation, flights, stats, showStep, exit, scene) {
       return index => {
         const event = flights[index];
         const id = record(counters, null, event);
-        return { id, counters, key: JSON.stringify(recordedRoute(event, id)), kind: event.eventKind ?? event.event_kind };
+        return { id, counters, key: JSON.stringify(recordedRoute(event, id)), kind: event.eventKind };
       };
     }));
   }
@@ -1035,13 +1035,13 @@ function topology(ctx, data, correlation, composer, exit, initialTelemetry) {
         dirty.add(id);
         recent.push(id);
         if (recent.length > 48) recent.shift();
-        const corr = value.correlationId ?? value.correlation_id ?? payload?.correlationId;
+        const corr = value.correlationId ?? payload?.correlationId;
         if (id && corr) {
           let byCorr = executions.get(id);
           if (!byCorr) executions.set(id, byCorr = new Map());
           const prev = byCorr.get(corr) ?? { correlation: corr, count: 0, failures: 0, maxLatency: null, lastTime: null };
           prev.count++;
-          const kind = value.eventKind ?? value.event_kind;
+          const kind = value.eventKind;
           if (/(^|_)(FAIL(?:ED|URE)?|ERROR|DEAD|VIOLATION|TIMEOUT|EXCEEDED|LOST|REMOVED)(_|$)/i.test(kind)) prev.failures++;
           const { latency } = eventReadings(value);
           if (latency != null && (prev.maxLatency == null || latency > prev.maxLatency)) prev.maxLatency = latency;
@@ -1363,7 +1363,7 @@ export async function render(ctx) {
     if (api.info.mode !== 'visualizer') lookup(ctx);
   } else {
     if (correlation) {
-      const flights = (fullLog ?? data.flights).filter(row => (row.correlationId ?? row.correlation_id) === correlation);
+      const flights = (fullLog ?? data.flights).filter(row => row.correlationId === correlation);
       topology(ctx, { ...data, flights, topology: data.topology ?? { nodes: [], edges: [] } }, correlation);
       return;
     }

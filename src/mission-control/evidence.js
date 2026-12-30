@@ -13,8 +13,8 @@ export async function readFlights({ api, org, signal }, query) {
 
 export function identity(raw) {
   if (raw.eventId) return raw.eventId;
-  return JSON.stringify([raw.timestamp, raw.correlationId ?? raw.correlation_id, raw.principal,
-    raw.eventKind ?? raw.event_kind, raw.detail, raw.latencyMs ?? raw.latency_ms,
+  return JSON.stringify([raw.timestamp, raw.correlationId, raw.principal,
+    raw.eventKind, raw.detail, raw.latencyMs ?? raw.latency_ms,
     raw.inputTokens ?? raw.input_tokens, raw.outputTokens ?? raw.output_tokens, raw.costUsd ?? raw.cost_usd]);
 }
 
@@ -35,9 +35,9 @@ export function liveFlights(ctx, initial, display) {
       for (const { eventType, payload } of events) {
         if (eventType !== 'flight') continue;
         const raw = payload?.data;
-        if (typeof (raw?.eventKind ?? raw?.event_kind) !== 'string' ||
+        if (typeof raw?.eventKind !== 'string' ||
             typeof (raw.principal ?? '') !== 'string') return false;
-        const row = raw.correlationId != null || raw.correlation_id != null ? raw
+        const row = raw.correlationId != null ? raw
           : { ...raw, correlationId: payload.correlationId };
         const key = identity(row);
         if (seen.has(key)) continue;
@@ -61,8 +61,8 @@ function flight(raw, index) {
   const name = principal.split('[', 1)[0];
   return {
     raw, number: index + 1, principal, actor: name.includes(':') ? '' : name,
-    correlation: raw.correlationId ?? raw.correlation_id ?? '',
-    kind: raw.eventKind ?? raw.event_kind, detail: raw.detail, timestamp: raw.timestamp,
+    correlation: raw.correlationId ?? '',
+    kind: raw.eventKind, detail: raw.detail, timestamp: raw.timestamp,
   };
 }
 
@@ -108,7 +108,7 @@ export function formatUsd(usd) {
 }
 
 export function eventReadings(raw) {
-  const kind = raw?.eventKind ?? raw?.event_kind ?? '';
+  const kind = raw?.eventKind ?? '';
   const category = modelKinds.has(kind) ? 'model' : executionKinds.has(kind) ? 'execution' : 'other';
   let latency = nonNegativeInt(raw?.latencyMs ?? raw?.latency_ms);
   if (latency === 0 && category === 'other') latency = null;
@@ -132,7 +132,7 @@ export function flightTiming(rows) {
   const steps = rows.map(entry => {
     const raw = entry?.raw ?? entry;
     const r = eventReadings(raw);
-    const corrKey = entry?.correlation ?? raw?.correlationId ?? raw?.correlation_id ?? '';
+    const corrKey = entry?.correlation ?? raw?.correlationId ?? '';
     distinctCorrs.add(corrKey);
     if (r.timestampMs != null) {
       if (firstTs == null) firstTs = r.timestampMs;

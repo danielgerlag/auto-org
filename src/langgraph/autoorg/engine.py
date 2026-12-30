@@ -9,43 +9,31 @@ as Microsoft Agent Framework (.NET), orchestrating:
 """
 from __future__ import annotations
 
-from contextlib import nullcontext
-from collections import OrderedDict
 from copy import deepcopy
-from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
-import sys
 import threading
 import time
 import uuid
 from collections.abc import Iterable
-from typing import Any, Callable, TypedDict
-from langchain_core.runnables import RunnableConfig
-from langgraph.errors import GraphBubbleUp
-from langgraph.graph import END, START, StateGraph
-from langgraph.types import Command, interrupt
+from typing import Any, Callable
 
-from autoorg_core.actor_store import (
-    ActorStateStore, UnknownEmitTargetError, create_actor_state_store, materialize_batch,
-)
+from autoorg_core.actor_store import ActorStateStore, create_actor_state_store
 from autoorg_core.bindings import load_bindings, validate_bindings_config, validate_tunables
-from autoorg_core.budget import CorrelationBudgetTracker, ToolBudgetExceededError, model_cost_usd
+from autoorg_core.budget import CorrelationBudgetTracker
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
-from autoorg_core.cluster import ForwardedToolBudgetExceededError
 from autoorg_core.file_store import FileStore, create_file_store
 from autoorg_core.sandbox_manager import AgentSandboxManager
 from autoorg_core.ingress_admission import IngressAdmissionController
-from autoorg_core.internal_delivery import DeliveryDeferredError, InternalDeliveryController
+from autoorg_core.internal_delivery import InternalDeliveryController
 from autoorg_core.ingress_inbox import IngressHandoff, InboxOutcome
 from autoorg_core.kernel import (
-    ActorInstanceState, OrgContractViolationError, OrgEnvelope, PythonOrgStepKernel, STATELESS_KEY, actor_instance_key,
+    ActorInstanceState, OrgEnvelope, PythonOrgStepKernel, REMINDER_SENDER, TIMER_SENDER, actor_instance_key,
+    reminder_msg_type, timer_msg_type,
 )
-from autoorg_core.value_types import (
-    coerce_payload, coerce_state_fields, coerce_tool_args,
-)
+from autoorg_core.value_types import coerce_state_fields
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.schedulers import (
     ActorTimerScheduler,
@@ -58,80 +46,35 @@ from autoorg_core.schedulers import (
 )
 from autoorg_core.migration import find_migration, migrate_actor_state
 from autoorg_core.telemetry import JsonlReplayRecorder, OrgTelemetry, delivery_metrics
-from autoorg_core.thread_store import InMemoryThreadStore, JsonDirThreadStore, ThreadStore
+from autoorg_core.thread_store import InMemoryThreadStore, JsonDirThreadStore
 from autoorg_core.tool_drivers import build_declarative_tools
-from ._provider_utils import JudgeResult
-from .outbox_leases import OutboxDeliveryLeases, _Lease
+from .outbox_leases import OutboxDeliveryLeases
 from .checkpointer import create_checkpointer
-from .agents.activation import AgentActivation, AgentBinding
+from .agents.activation import AgentActivation
 from .agents.prompt_builder import PromptBuilder
 from .agents.tool import AgentToolContext, AgentToolUse
 from .agents.toolbox import AgentToolbox
 from .agents.turn_runner import AgentTurnRunner
 from .budget_gate import BudgetGate
 from .correlation_files import CorrelationFiles
+from .delivery.actor_instances import ActorInstances, BundleVersion
+from .delivery.actor_turn_log import ActorTurnLog
+from .delivery.actor_turn_runner import ActorTurnRunner
+from .delivery.batch_delivery import TOOL_BUDGET_ERRORS, BatchDelivery
+from .delivery.context import CommittedBatch, DeliveryContext, Handoff
+from .delivery.envelope_router import ActorForwarder, EnvelopeRouter
+from .delivery.graph import DeliveryGraph, RoleTaskHandler
+from .delivery.outbox_dispatcher import OutboxDispatcher
+from .delivery.pre_commit_effects import PreCommitEffects
 from .model_drivers import ModelDriver, ModelDrivers, RoutingJudgeDriver
-from .model_failures import record_error_escalation
 from .receiver_wait_meter import ReceiverWaitMeter
 
 
-_CORRELATION_METADATA_KEY = "autoorg_correlation_id"
-_TOOL_BUDGET_ERRORS = (ToolBudgetExceededError, ForwardedToolBudgetExceededError)
 _log = logging.getLogger(__name__)
 
 
 class RoleTaskNotFoundError(LookupError):
     """No parked `interrupt()` role task matches the requested correlation/response."""
-
-
-def _elapsed_ms(started: float) -> int:
-    return int((time.monotonic() - started) * 1000)
-
-
-@dataclass(frozen=True)
-class _Attempt:
-    """Local callback identity. The lease must never enter serialized graph state."""
-    source: dict[str, Any]
-    index: int
-    lease: _Lease
-
-    @property
-    def origin(self) -> tuple[dict[str, Any], int]:
-        return self.source, self.index
-
-
-class _OuterOrgState(TypedDict):
-    correlation_id: str
-    queue: list[dict[str, Any]]
-    pending_role_tasks: list[dict[str, Any]]
-    receiver_commit_only: bool
-
-
-_TURN_OUTCOMES = {
-    "committed": InboxOutcome.COMMITTED,
-    "stashed": InboxOutcome.STASHED,
-    "guard_blocked": InboxOutcome.GUARD_BLOCKED,
-    "duplicate": InboxOutcome.DUPLICATE_IGNORED,
-}
-
-
-@dataclass
-class _HandoffContext:
-    """One `submit_external_with_handoff` root (or a `deliver_pending`) running on an outer-graph thread. `inbox_root_id`
-    is the durable inbox entry whose cascade this is (its External outputs are attributed to it); `skipped` records a
-    batch another deliverer holds, so the cascade cannot be claimed finished."""
-    root_envelope_id: str
-    await_cascade: bool
-    outcome: str | None = None
-    executed_pod: str | None = None
-    cascade_on_owner: bool = False
-    pending: list[tuple[str, str, dict[str, Any]]] = field(default_factory=list)
-    inbox_root_id: str | None = None
-    skipped: bool = False
-
-    def report(self, outcome: str | None) -> None:
-        if outcome and self.outcome is None:
-            self.outcome = outcome
 
 
 class AutoOrgLangGraphEngine:
@@ -140,7 +83,7 @@ class AutoOrgLangGraphEngine:
         bundle: dict[str, Any],
         bindings_path: str | Path,
         tools: dict[str, Callable[[str, dict[str, Any], dict[str, Any]], Any]] | None = None,
-        role_task_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        role_task_handler: RoleTaskHandler | None = None,
         externs: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
         on_external_output: Callable[[dict[str, Any]], None] | None = None,
         checkpointer: Any = None,
@@ -160,18 +103,17 @@ class AutoOrgLangGraphEngine:
         self._proof_policy = proof_policy
         self._proof_trusted_keys = proof_trusted_keys
         self._proof_min_verifier_version = proof_min_verifier_version
-        self.bundle = bundle
-        self.ir = bundle["ir"]
+        ir = bundle["ir"]
         bpath = Path(bindings_path).resolve()
         self.bindings = load_bindings(bpath)
-        self.tunable_overrides = validate_bindings_config(self.bindings, bundle)
+        tunables = validate_bindings_config(self.bindings, bundle)
         base_dir = bpath.parent
         self.base_dir = base_dir
 
         self.model_drivers = (
             ModelDrivers(model_drivers) if model_drivers is not None else ModelDrivers.from_bindings(self.bindings)
         )
-        self.model_drivers.validate(self.bindings, self.ir)
+        self.model_drivers.validate(self.bindings, ir)
 
         self.memory = ScopedMemoryBroker(
             bundle,
@@ -202,7 +144,7 @@ class AutoOrgLangGraphEngine:
         tel_cfg = self.bindings.get("telemetry") or {}
         self.telemetry = OrgTelemetry(
             otlp_endpoint=tel_cfg.get("otlp_endpoint"),
-            service_name=tel_cfg.get("service_name") or self.ir.get("name", "auto-org"),
+            service_name=tel_cfg.get("service_name") or ir.get("name", "auto-org"),
         )
         replay_rel = tel_cfg.get("replay_log")
         if replay_rel:
@@ -231,8 +173,10 @@ class AutoOrgLangGraphEngine:
         else:
             self.shadow_runner = None
 
-        self.kernel = PythonOrgStepKernel(bundle, self.tunable_overrides or None)
-        self._agent_bindings = AgentBinding.bind_all(bundle, self.tunable_overrides)
+        self.actor_store: ActorStateStore = actor_store if actor_store is not None else create_actor_state_store(
+            self.bindings.get("actors"), base_dir
+        )
+        self._instances = ActorInstances(self.actor_store, BundleVersion.load(bundle, tunables))
         self.budget_gate = BudgetGate(self.ir, self.bindings, self._record_flight, self._record_escalation)
         self.tools = build_declarative_tools(self.bindings, base_dir=base_dir)
         if tools:
@@ -240,29 +184,16 @@ class AutoOrgLangGraphEngine:
         self.externs = externs or {}
         self.on_external_output = on_external_output
         self.on_signal = on_signal
-        self.role_task_handler = role_task_handler
         self.flight_log: list[dict[str, Any]] = []
         self.external_outputs: list[dict[str, Any]] = []
         self.escalations: list[str] = []
-        self.actor_states: dict[str, dict[str, ActorInstanceState]] = {a["name"]: {} for a in self.ir["actors"]}
-        self._draining_bundles: dict[str, tuple[dict[str, Any], PythonOrgStepKernel]] = {}
-        self._upgrade_lock = threading.RLock()
         self._receiver_waits = ReceiverWaitMeter(self.org_name)
         self._cached_outbox_stats: tuple[int, float] = (0, 0.0)
         self._outbox_stats_refreshed_at: float = 0.0
         self._outbox_stats_lock = threading.Lock()
-        self._agent_envelope_lru: OrderedDict[str, None] = OrderedDict()
-        self._agent_lru_lock = threading.Lock()
-        self._agent_lru_capacity = 4096
-        self._verified_max_mailboxes = self._extract_verified_max_mailboxes(bundle)
         delivery_metrics().register_outbox_source(self)
-        self.cluster_actor_forwarder: Callable[[str, str, dict[str, Any]], bool] | None = None
         self.ingress_admission = IngressAdmissionController.from_bindings(str(self.ir.get("name") or ""), self.bindings)
         self.internal_delivery = InternalDeliveryController.from_bindings(str(self.ir.get("name") or ""), self.bindings)
-        self.on_actor_turn_executed: Callable[[str, str, str, str, str], None] | None = None
-        self.actor_store: ActorStateStore = actor_store if actor_store is not None else create_actor_state_store(
-            self.bindings.get("actors"), base_dir
-        )
         for entry in self.actor_store.load_all():
             if entry.actor_name in self.actor_states:
                 coerce_state_fields(self.kernel.actors[entry.actor_name], entry.state.fields)
@@ -272,22 +203,14 @@ class AutoOrgLangGraphEngine:
                 for effect in batch["effects"][:cursor]:
                     if effect["kind"] == "invoke_tool":
                         self.budgets.restore_tool_charge(batch["correlation_id"], effect["tool_name"], effect["idempotency_key"])
-        # Outer-graph threads that parked on an approval gate, per correlation (also discoverable via checkpoint metadata).
-        self._gate_threads: dict[str, list[str]] = {}
-        self._gate_threads_guard = threading.Lock()
         self.outbox_max_attempts = 8
         self._leases = OutboxDeliveryLeases(
             self.actor_store, self.internal_delivery, self.org_name,
             is_stateless=lambda name: bool(self.kernel.actors.get(name, {}).get("isStateless")),
-            record_flight=self._record_flight, retry=self._deliver_deferred_batch,
+            record_flight=self._record_flight, retry=lambda *batch: self._deliveries.retry(*batch),
         )
-        # Durable-inbox handoffs by outer-graph thread id (`submit_external_with_handoff`, awaited `deliver_pending`).
-        self._handoffs: dict[str, _HandoffContext] = {}
-        self._handoffs_guard = threading.Lock()
         self._owner_cascade = threading.BoundedSemaphore(int((self.bindings.get("ingress") or {}).get("cascade_concurrency", 64)))
 
-        decision_tiers = self.bindings.get("judges", {}).get("decision_tiers", {})
-        self.judge_driver = RoutingJudgeDriver(decision_tiers, self.model_drivers)
         self.files: FileStore = file_store or create_file_store(self.bindings.get("files"), base_dir)
         self.file_scope: str = str(self.bundle.get("orgName") or self.ir.get("name") or "default")
         self._correlation_files = CorrelationFiles(self.files, self.file_scope, require_known_files=pin_agent_correlation_keys)
@@ -335,7 +258,7 @@ class AutoOrgLangGraphEngine:
             self.tools, self.memory, self._correlation_files, self.budget_gate, self._record_flight,
             pin_correlation_keys=pin_agent_correlation_keys,
         )
-        self.agent_runner = AgentTurnRunner(
+        agent_turns = AgentTurnRunner(
             org_name=self.org_name,
             bindings=self.bindings,
             drivers=self.model_drivers,
@@ -352,12 +275,80 @@ class AutoOrgLangGraphEngine:
             thread_compactor=compactor,
         )
 
+        self._pre_commit = PreCommitEffects(
+            bindings=self.bindings,
+            judges=RoutingJudgeDriver(self.bindings.get("judges", {}).get("decision_tiers", {}), self.model_drivers),
+            tools=self.tools,
+            externs=self.externs,
+            budget=self.budget_gate,
+            files=self._correlation_files,
+            telemetry=self.telemetry,
+            record_flight=self._record_flight,
+        )
+        self._actor_turns = ActorTurnRunner(
+            instances=self._instances,
+            store=self.actor_store,
+            effects=self._pre_commit,
+            flow=self.internal_delivery,
+            admission=self.ingress_admission,
+            waits=self._receiver_waits,
+            files=self._correlation_files,
+            telemetry=self.telemetry,
+            log=ActorTurnLog(self._record_flight, self._emit_signal),
+            recorder=self.replay_recorder,
+            shadow=self.shadow_runner,
+        )
+        dispatcher = OutboxDispatcher(
+            instances=self._instances,
+            tools=self.tools,
+            memory=self.memory,
+            budget=self.budget_gate,
+            timers=self.timers,
+            reminders=self.reminders,
+            wake_reminders=self._wake_reminders,
+            flow=self.internal_delivery,
+            telemetry=self.telemetry,
+            record_flight=self._record_flight,
+            record_escalation=self._record_escalation,
+        )
+        batches = BatchDelivery(
+            instances=self._instances,
+            store=self.actor_store,
+            leases=self._leases,
+            dispatcher=dispatcher,
+            flow=self.internal_delivery,
+            max_attempts=lambda: self.outbox_max_attempts,
+            retry=lambda *batch: self._deliveries.retry(*batch),
+            record_flight=self._record_flight,
+            record_escalation=self._record_escalation,
+        )
+        self._router = EnvelopeRouter(
+            instances=self._instances,
+            actor_turns=self._actor_turns,
+            agent_turns=agent_turns,
+            batches=batches,
+            flow=self.internal_delivery,
+            admission=self.ingress_admission,
+            files=self._correlation_files,
+            telemetry=self.telemetry,
+            record_flight=self._record_flight,
+            deliver_output=self._deliver_output,
+        )
         if checkpointer is not None:
-            self._checkpointer = checkpointer
             self._close_checkpointer: Callable[[], None] = lambda: None
         else:
-            self._checkpointer, self._close_checkpointer = create_checkpointer(self.bindings.get("checkpointer"), base_dir)
-        self._outer_graph = self._build_outer_langgraph()
+            checkpointer, self._close_checkpointer = create_checkpointer(self.bindings.get("checkpointer"), base_dir)
+        self._deliveries = DeliveryGraph(
+            instances=self._instances,
+            store=self.actor_store,
+            leases=self._leases,
+            dispatcher=dispatcher,
+            batches=batches,
+            router=self._router,
+            record_flight=self._record_flight,
+            role_task_handler=role_task_handler,
+            checkpointer=checkpointer,
+        )
         if any(
             h.get("handlerKind") == "reminder"
             for a in self.ir.get("actors", [])
@@ -371,6 +362,11 @@ class AutoOrgLangGraphEngine:
                 self.reminder_dispatcher = ReminderScheduler(
                     self.reminders, self._dispatch_reminder_tick, clock=self._clock
                 )
+
+    def _wake_reminders(self) -> None:
+        self.start_reminder_scheduler()
+        if self.reminder_dispatcher is not None:
+            self.reminder_dispatcher.signal_wakeup()
 
     def close(self) -> None:
         self.internal_delivery.close()
@@ -414,7 +410,7 @@ class AutoOrgLangGraphEngine:
         bundle_path: str | Path,
         bindings_path: str | Path,
         tools: dict[str, Callable[[str, dict[str, Any], dict[str, Any]], Any]] | None = None,
-        role_task_handler: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        role_task_handler: RoleTaskHandler | None = None,
         externs: dict[str, Callable[[dict[str, Any]], Any]] | None = None,
         on_external_output: Callable[[dict[str, Any]], None] | None = None,
         checkpointer: Any = None,
@@ -458,7 +454,7 @@ class AutoOrgLangGraphEngine:
         supports `policy="migrate_in_place"` (declarative `migrate` actor state transformation + persistence)
         and `policy="drain_in_flight"` (pins existing active instances onto the prior kernel while routing new keys to `next_bundle`).
         """
-        with self._upgrade_lock:
+        with self._instances.upgrade_lock:
             effective_policy = proof_policy if proof_policy is not None else self._proof_policy
             ok, reason = can_hot_swap(
                 self.bundle, next_bundle, effective_policy, self._proof_trusted_keys,
@@ -466,73 +462,49 @@ class AutoOrgLangGraphEngine:
             )
             if not ok:
                 raise OrgBundleIntegrityError(f"Hot-swap refused: {reason}")
-            next_tunables = validate_tunables(self.bindings, next_bundle)
-            next_kernel = PythonOrgStepKernel(next_bundle, next_tunables or None)
-            prev_bundle = self.bundle
-            prev_version = str(self.ir.get("version", ""))
-            prev_kernel = self.kernel
+            previous = self._instances.current
+            upgraded = BundleVersion.load(next_bundle, validate_tunables(self.bindings, next_bundle))
 
             affected = 0
             if policy == "drain_in_flight":
-                for aname, by_key in self.actor_states.items():
-                    for akey in list(by_key.keys()):
-                        ck = f"{aname}::{akey}"
-                        # Preserve any earlier v1 pin across repeated drain_in_flight upgrades
-                        if ck not in self._draining_bundles:
-                            self._draining_bundles[ck] = (prev_bundle, prev_kernel)
-                            affected += 1
+                affected = sum(self._instances.pin(aname, akey, previous)
+                               for aname, by_key in self.actor_states.items() for akey in list(by_key))
             elif policy == "migrate_in_place":
-                target_version = str(next_bundle["ir"]["version"])
-                next_actors = {a["name"]: a for a in (next_bundle.get("ir") or {}).get("actors") or []}
                 if getattr(self.actor_store, "is_distributed", False):
                     for entry in self.actor_store.load_all():
                         if entry.actor_name in self.actor_states:
                             self.actor_states[entry.actor_name].setdefault(entry.key, entry.state)
                 for aname, by_key in self.actor_states.items():
-                    next_decl = next_actors.get(aname)
+                    next_decl = upgraded.actors.get(aname)
                     if next_decl is None:
                         continue
                     for akey in list(by_key.keys()):
-                        ck = f"{aname}::{akey}"
-                        src_version = (
-                            str((self._draining_bundles[ck][0].get("ir") or {}).get("version", prev_version))
-                            if ck in self._draining_bundles
-                            else prev_version
-                        )
-                        mig = find_migration(next_bundle, src_version)
-                        with self._lock_for_actor(aname, akey).acquire_unbounded(is_retry=True), self.actor_store.acquire_distributed_lock(aname, akey):
+                        source = self._instances.version_of(aname, akey)
+                        mig = find_migration(next_bundle, source.version)
+                        with self.internal_delivery.get_key_lock(f"{aname}:{akey}").acquire_unbounded(is_retry=True), self.actor_store.acquire_distributed_lock(aname, akey):
                             fresh = self.actor_store.load_one(aname, akey)
                             if fresh is not None:
                                 stored = fresh.state.actor_version
-                                if stored == target_version:
+                                if stored == upgraded.version:
                                     coerce_state_fields(next_decl, fresh.state.fields)
                                     by_key[akey] = fresh.state
                                     continue
-                                if stored is not None and stored != src_version:
-                                    raise RuntimeError(f"Cannot migrate {aname} from {src_version}: persisted version is {stored}")
-                                source = self._draining_bundles[ck][1] if ck in self._draining_bundles else prev_kernel
+                                if stored is not None and stored != source.version:
+                                    raise RuntimeError(f"Cannot migrate {aname} from {source.version}: persisted version is {stored}")
                                 if aname in source.actors:
                                     coerce_state_fields(source.actors[aname], fresh.state.fields)
                             migrated = migrate_actor_state(next_decl, fresh.state if fresh else by_key[akey], mig)
                             if getattr(self.actor_store, "is_distributed", False):
-                                migrated.actor_version = target_version
+                                migrated.actor_version = upgraded.version
                             self.actor_store.save_state(aname, akey, migrated)
                             by_key[akey] = migrated
                             affected += 1
-                self._draining_bundles.clear()
+                self._instances.clear_pins()
             else:
                 raise ValueError(f"Unknown upgrade policy '{policy}'. Expected 'migrate_in_place' or 'drain_in_flight'.")
 
-            self.bundle = next_bundle
-            self.ir = next_bundle["ir"]
-            self._verified_max_mailboxes = self._extract_verified_max_mailboxes(next_bundle)
-            self.tunable_overrides = next_tunables
-            self.kernel = next_kernel
+            self._instances.activate(upgraded)
             self.budget_gate.update_rules(self.ir)
-            for a in self.ir["actors"]:
-                self.actor_states.setdefault(a["name"], {})
-            self._agent_bindings = AgentBinding.bind_all(next_bundle, next_tunables)
-            self._outer_graph = self._build_outer_langgraph()
             self._record_flight(
                 "system",
                 "OrgFabric",
@@ -543,8 +515,74 @@ class AutoOrgLangGraphEngine:
             return affected
 
     @property
+    def bundle(self) -> dict[str, Any]:
+        return self._instances.current.bundle
+
+    @property
+    def ir(self) -> dict[str, Any]:
+        return self._instances.current.ir
+
+    @property
+    def kernel(self) -> PythonOrgStepKernel:
+        return self._instances.current.kernel
+
+    @property
+    def tunable_overrides(self) -> dict[str, float]:
+        return self._instances.current.tunables
+
+    @property
     def org_name(self) -> str:
-        return str(self.ir.get("name") or "")
+        return self._instances.current.org_name
+
+    @property
+    def actor_states(self) -> dict[str, dict[str, ActorInstanceState]]:
+        """Actor name to key to last committed state."""
+        return self._instances.states
+
+    @property
+    def judge_driver(self) -> Any:
+        """Evaluates judges for actor turns. Replace it to stub judges in a test."""
+        return self._pre_commit.judges
+
+    @judge_driver.setter
+    def judge_driver(self, value: Any) -> None:
+        self._pre_commit.judges = value
+
+    @property
+    def agent_runner(self) -> Any:
+        """Runs agent turns. Replace it to stub agents in a test."""
+        return self._router.agent_turns
+
+    @agent_runner.setter
+    def agent_runner(self, value: Any) -> None:
+        self._router.agent_turns = value
+
+    @property
+    def role_task_handler(self) -> RoleTaskHandler | None:
+        """Answers role tasks right away. Without one, each task parks its correlation until `resume_role_task`."""
+        return self._deliveries.role_task_handler
+
+    @role_task_handler.setter
+    def role_task_handler(self, value: RoleTaskHandler | None) -> None:
+        self._deliveries.role_task_handler = value
+
+    @property
+    def cluster_actor_forwarder(self) -> ActorForwarder | None:
+        """Offers a stateful actor's message to its owner pod and returns whether that pod took it."""
+        return self._router.forwarder
+
+    @cluster_actor_forwarder.setter
+    def cluster_actor_forwarder(self, value: ActorForwarder | None) -> None:
+        self._router.forwarder = value
+
+    @property
+    def on_actor_turn_executed(self) -> Callable[[str, str, str, str, str], None] | None:
+        """Called with (correlation, actor, key, message type, outcome) after each actor turn."""
+        return self._actor_turns.on_executed
+
+    @on_actor_turn_executed.setter
+    def on_actor_turn_executed(self, value: Callable[[str, str, str, str, str], None] | None) -> None:
+        self._actor_turns.on_executed = value
 
     @property
     def outbox_lease_owner(self) -> str:
@@ -572,22 +610,8 @@ class AutoOrgLangGraphEngine:
 
     def get_agent_capability_tool_names(self, agent_name: str) -> list[str]:
         """The tools an agent is offered, without the `sandbox_*` tools it gets once a turn binds its sandbox."""
-        activation = AgentActivation(self._agent_bindings[agent_name], "inspect", None, "inspect", "inspect", {})
+        activation = AgentActivation(self._instances.current.agents[agent_name], "inspect", None, "inspect", "inspect", {})
         return [tool.name for tool in self._agent_toolbox.build(AgentToolContext(activation, AgentToolUse()))]
-
-    def _record_agent_envelope_seen(self, agent_name: str, envelope_id: str) -> bool:
-        """Returns True if first time seen on this pod, False if rerun."""
-        if not envelope_id:
-            return True
-        key = f"{agent_name}\0{envelope_id}"
-        with self._agent_lru_lock:
-            if key in self._agent_envelope_lru:
-                self._agent_envelope_lru.move_to_end(key)
-                return False
-            self._agent_envelope_lru[key] = None
-            if len(self._agent_envelope_lru) > self._agent_lru_capacity:
-                self._agent_envelope_lru.popitem(last=False)
-            return True
 
     def cached_outbox_stats(self) -> tuple[int, float]:
         if not getattr(self.actor_store, "is_distributed", False):
@@ -618,41 +642,6 @@ class AutoOrgLangGraphEngine:
             "waiters": self.delivery_waiters,
         }
 
-    @staticmethod
-    def _extract_verified_max_mailboxes(bundle: dict[str, Any]) -> int | None:
-        default_mb = 4
-        min_bound: int | None = None
-        cert = (bundle.get("attestation") or {}).get("certificate") or {}
-        cert_bounds = cert.get("bounds") or []
-        if cert_bounds:
-            for b in cert_bounds:
-                raw = (b.get("bounds") or {}).get("MaxMailboxes")
-                val = default_mb
-                if isinstance(raw, list) and raw:
-                    try:
-                        parsed = int(raw[0])
-                        if parsed > 0:
-                            val = parsed
-                    except (TypeError, ValueError):
-                        pass
-                min_bound = val if min_bound is None else min(min_bound, val)
-            return min_bound
-        verifies = (bundle.get("ir") or {}).get("verifications") or []
-        if verifies:
-            for v in verifies:
-                raw = (v.get("bounds") or {}).get("MaxMailboxes")
-                val = default_mb
-                if isinstance(raw, list) and raw:
-                    try:
-                        parsed = int(raw[0])
-                        if parsed > 0:
-                            val = parsed
-                    except (TypeError, ValueError):
-                        pass
-                min_bound = val if min_bound is None else min(min_bound, val)
-            return min_bound
-        return None
-
     def try_finalize_tool_history(self, correlation_id: str) -> bool:
         """Release this engine's replay keys for a permanently retired correlation.
 
@@ -669,25 +658,6 @@ class AutoOrgLangGraphEngine:
     def recover_pending_outboxes(self) -> int:
         """Replay materialized batches at least once, without holding source turn locks."""
         return self._recover_entries(self.actor_store.load_all(), reason="startup")
-
-    def _record_batch_failure(
-        self, actor_name: str, key: str, batch_id: str, corr_id: str, error: str, *, lease: _Lease, permanent: bool = False,
-    ) -> dict[str, Any] | None:
-        updated = self._leases.record_failure(
-            actor_name, key, batch_id, error, self.outbox_max_attempts, permanent=permanent, expected=lease,
-        )
-        if updated is not None and updated.get("dead"):
-            self._record_flight(corr_id, f"{actor_name}[{key}]", "OUTBOX_BATCH_DEAD",
-                                f"batch={batch_id} attempts={updated.get('attempts', 0)} error={updated.get('last_error', '')}")
-            delivery_metrics().batch_dead_lettered({
-                "org.name": self.ir.get("name", ""),
-                "org.actor": actor_name,
-                "org.permanent": bool(permanent),
-            })
-        elif updated is not None:
-            self._record_flight(corr_id, f"{actor_name}[{key}]", "OUTBOX_BATCH_RETRY_FAILED",
-                                f"batch={batch_id} attempts={updated.get('attempts', 0)}/{self.outbox_max_attempts} error={updated.get('last_error', '')}")
-        return updated
 
     def list_dead_outbox_batches(self) -> list[dict[str, Any]]:
         dead: list[dict[str, Any]] = []
@@ -739,325 +709,18 @@ class AutoOrgLangGraphEngine:
                 if batch.get("dead"):
                     continue
                 try:
-                    if not self._recover_batch(entry.actor_name, entry.key, batch):
+                    if not self._deliveries.recover(CommittedBatch(entry.actor_name, entry.key, batch)):
                         continue
                     current = self.actor_store.load_one(entry.actor_name, entry.key)
                     if current is not None and not any(b["batch_id"] == batch["batch_id"] for b in current.pending_batches):
                         delivery_metrics().add_outbox_recovered(self.org_name, reason)
                         recovered += len(batch["effects"]) + len(batch["replay_envelopes"])
                 except Exception as exc:
-                    if not catch_per_batch and not isinstance(exc, _TOOL_BUDGET_ERRORS):
+                    if not catch_per_batch and not isinstance(exc, TOOL_BUDGET_ERRORS):
                         raise
         return recovered
 
-    def _recover_batch(self, actor_name: str, key: str, batch: dict[str, Any]) -> bool:
-        """Use the same lease and failure boundary for new deliveries and parked approvals."""
-        corr_id, batch_id = batch["correlation_id"], batch["batch_id"]
-        parked = self._parked_gate_for_batch(corr_id, batch_id)
-        # Never let a late recovery's thread cleanup release its successor.
-        thread_id = parked[0] if parked else f"{corr_id}#batch:{batch_id}:{uuid.uuid4().hex}"
-        lease = self._leases.acquire_durable(actor_name, key, batch, thread_id)
-        if lease is None:
-            return False
-        held = self._leases.thread_leases(thread_id) if parked else (lease,)
-        try:
-            graph_input: Any
-            if parked is not None:
-                self._track_gate(corr_id, thread_id, True)
-                if self.role_task_handler is None:
-                    return True
-                if lease not in held:
-                    return False
-                decision = self.role_task_handler(parked[1].interrupts[0].value)
-                if not self._leases.verify_acquisition(lease):
-                    return False
-                graph_input = Command(resume=decision)
-            else:
-                queue: list[dict[str, Any]] = []
-                approvals: list[dict[str, Any]] = []
-                self._flush_batch(actor_name, key, batch, queue, approvals, lease=lease)
-                graph_input = {
-                    "correlation_id": corr_id,
-                    "queue": queue,
-                    "pending_role_tasks": approvals,
-                    "receiver_commit_only": False,
-                }
-        except BaseException as exc:
-            self._fail_invocation(exc, held, lease)
-            raise
-        self._invoke_outer(corr_id, thread_id, graph_input, recovery_lease=lease)
-        return True
-
-    def _fail_invocation(
-        self, exc: BaseException, held: tuple[_Lease, ...], recovery: _Lease | None,
-    ) -> None:
-        try:
-            # Recovery must record the attempt under its live claim before releasing it.
-            if (recovery is not None and isinstance(exc, Exception)
-                    and not getattr(exc, "_aorg_batch_failure_recorded", False)):
-                self._record_batch_failure(
-                    recovery.actor, recovery.key, recovery.batch_id, recovery.correlation_id, str(exc), lease=recovery,
-                    permanent=isinstance(exc, (UnknownEmitTargetError, *_TOOL_BUDGET_ERRORS)),
-                )
-        finally:
-            self._leases.release_acquisitions(held)
-
-    @staticmethod
-    def _belongs_to_batch(item: dict[str, Any], source: dict[str, Any]) -> bool:
-        """Envelopes and transient approvals carry the durable batch that must replay them."""
-        owner = item.get("__batch") or item
-        return all(owner.get(k) == source[k] for k in ("actor", "key", "batch_id"))
-
-    def _checkpoint_prefix(
-        self, attempt: _Attempt, pending_role_tasks: list[dict[str, Any]],
-    ) -> int | None:
-        """Return the saved contiguous prefix, or None if we no longer own this batch."""
-        source, failed_index = attempt.origin
-        initial = int(source.get("delivered_through") or 0)
-        if failed_index <= initial:
-            return initial
-        actor, key, batch_id = source["actor"], source["key"], source["batch_id"]
-        pending_ids = set()
-        for task in pending_role_tasks:
-            if not self._belongs_to_batch(task, source):
-                continue
-            if "__batch" not in task:
-                pending_ids.add(task["task_id"])
-            else:
-                # A stateless receiver has no persisted gate. Replay its originating emit.
-                failed_index = min(failed_index, task["__effect_index"])
-        if pending_ids:
-            current = self.actor_store.load_one(actor, key)
-            batch = next((b for b in current.pending_batches if b["batch_id"] == batch_id), None) if current else None
-            if batch is None:
-                return None
-            # Queuing a gate does not complete it. Never checkpoint past an unanswered one.
-            for index, effect in enumerate(batch["effects"][:failed_index]):
-                if effect["effect_id"] in pending_ids:
-                    failed_index = index
-                    break
-        if failed_index <= initial:
-            return initial
-        return failed_index if self._leases.checkpoint(actor, key, batch_id, failed_index, expected=attempt.lease) else None
-
-    def _fail_delivery(
-        self, attempt: _Attempt, pending: list[dict[str, Any]], exc: Exception,
-    ) -> None:
-        """Save progress before recording the attempt. Never obscure the original adapter error."""
-        source = attempt.source
-        actor, key, batch_id = source["actor"], source["key"], source["batch_id"]
-        # The outer recovery boundary also handles errors from approval handlers outside dispatch.
-        setattr(exc, "_aorg_batch_failure_recorded", True)
-        try:
-            if self._checkpoint_prefix(attempt, pending) is None:
-                self._record_flight(source["correlation_id"], f"{actor}[{key}]", "OUTBOX_DELIVERY_ABANDONED",
-                                    f"batch {batch_id} lost ownership before checkpoint")
-                return
-        except Exception:
-            # The old prefix remains safe. Failure accounting has its own owner fence.
-            _log.exception("Checkpoint of %s[%s] batch %s failed", actor, key, batch_id)
-        try:
-            updated = self._record_batch_failure(
-                actor, key, batch_id, source["correlation_id"], str(exc), lease=attempt.lease,
-                permanent=isinstance(exc, (UnknownEmitTargetError, *_TOOL_BUDGET_ERRORS)),
-            )
-            if updated is not None and updated.get("dead"):
-                self._escalate_dead_agent_emit(updated, attempt.index, exc)
-        except Exception:
-            _log.exception("Recording failure of %s[%s] batch %s failed", actor, key, batch_id)
-
-    def _escalate_dead_agent_emit(self, batch: dict[str, Any], failed_index: int, exc: Exception) -> None:
-        """A parked batch never reaches its agent, so the agent's role has to hear about it."""
-        if failed_index >= len(batch["effects"]):
-            return
-        effect = batch["effects"][failed_index]
-        agent = self.kernel.agents.get(effect["envelope"]["target"]) if effect["kind"] == "emit" else None
-        if agent is None:
-            return
-        reason = record_error_escalation(self._record_flight, batch["correlation_id"], agent, exc)
-        if reason:
-            self._record_escalation(f"{agent['escalatesToRole']}:{batch['correlation_id']}:{reason}")
-
-    def _flush_batch(
-        self,
-        target: str,
-        ekey: str,
-        batch: dict[str, Any],
-        queue: list[dict[str, Any]],
-        pending_role_tasks: list[dict[str, Any]],
-        *, lease: _Lease | None,
-        start_index: int | None = None,
-        is_retry: bool = False,
-        parent_depth: int = 1,
-        transient_origin: tuple[dict[str, Any], int] | None = None,
-    ) -> None:
-        corr_id = batch["correlation_id"]
-        actor = self.kernel.actors[target]
-        key_field = actor["keyBy"]["name"] if actor.get("keyBy") else None
-        is_stateless = bool(actor.get("isStateless"))
-        initial_cursor = int(batch.get("delivered_through", 0) or 0)
-        cursor = initial_cursor if start_index is None else max(start_index, initial_cursor)
-        source = None if is_stateless else {
-            "actor": target, "key": ekey, "batch_id": batch["batch_id"],
-            "correlation_id": corr_id, "delivered_through": initial_cursor,
-        }
-        effects = batch["effects"]
-        replays = batch["replay_envelopes"]
-        hop_count = int(batch.get("hop_count", 0) or 0)
-        emitted_items: list[dict[str, Any]] = []
-        insert_at = 0 if start_index is not None else len(queue)
-        _effect_kind_map = {
-            "invoke_tool": "irreversible_tool",
-            "emit": "emit_message",
-        }
-
-        for idx in range(cursor, len(effects)):
-            ob = effects[idx]
-            eff_t0 = time.monotonic()
-            eff_kind = _effect_kind_map.get(ob["kind"], ob["kind"])
-            try:
-                if ob["kind"] == "invoke_tool":
-                    with self.telemetry.start_span("org.outbox", {
-                        "org.name": self.ir.get("name"),
-                        "org.correlation_id": corr_id,
-                        "org.actor": target,
-                        "org.outbox.kind": "irreversible_tool",
-                        "org.tool": f"{ob['tool_name']}.{ob['op_name']}",
-                        "org.idempotency_key": ob["idempotency_key"],
-                    }):
-                        actor_decl = self.kernel.actors.get(target) or {}
-                        ctx = {
-                            "correlation_id": corr_id,
-                            "caller_principal": target,
-                            "idempotency_key": ob["idempotency_key"],
-                            "caller_key": ekey if actor_decl.get("keyBy") else None,
-                        }
-                        args = coerce_tool_args(self.kernel.tools, ob["tool_name"], ob["op_name"], deepcopy(ob["args"]))
-                        res, cost = self.budget_gate.invoke_tool(self.tools[ob["tool_name"]], ob["tool_name"], ob["op_name"], ctx, args)
-                        self._record_flight(corr_id, f"Tool:{ob['tool_name']}.{ob['op_name']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}",
-                                            latency_ms=_elapsed_ms(eff_t0), cost_usd=cost)
-                elif ob["kind"] == "append_memory":
-                    self.memory.append_direct(target, batch["memory_groups"], ob["memory_name"], ob["entry"])
-                    self._record_flight(corr_id, f"Memory:{ob['memory_name']}", "MEMORY_APPEND", ob["entry"])
-                elif ob["kind"] == "curate_memory":
-                    promoted = self.memory.curate_direct(target, batch["memory_groups"], ob["memory_name"], ob["entry"])
-                    self._record_flight(corr_id, f"Memory:{ob['memory_name']}", "MEMORY_CURATED", f"promoted={promoted} entry={ob['entry']}")
-                elif ob["kind"] == "emit":
-                    next_hop = hop_count + 1
-                    if self.internal_delivery.is_hop_limit_exceeded(next_hop):
-                        self._record_flight(
-                            corr_id, f"{target}[{ekey}]", "DELIVERY_MAX_HOPS_EXCEEDED",
-                            f"dropped emit {ob['envelope']['msg_type']} -> {ob['envelope']['target']} at hop {next_hop} "
-                            f"(max_hops={self.internal_delivery.binding.max_hops})",
-                        )
-                        continue
-                    emitted = deepcopy(ob["envelope"])
-                    emitted["receiver_commit_only"] = True
-                    emitted["__effect_index"] = idx
-                    emitted["__hop_count"] = next_hop
-                    emitted["__depth"] = parent_depth + 1
-                    emitted["__emit_effect"] = True
-                    if is_retry:
-                        emitted["__is_retry"] = True
-                    if source is not None:
-                        emitted["__batch"] = dict(source)
-                    emitted_items.append(emitted)
-                    # Preserve strict effect order within the batch: pause before later effects until this emit commits.
-                    if idx + 1 < len(effects) or replays:
-                        cont: dict[str, Any] = {
-                            "__continue_batch": True, "actor": target, "key": ekey,
-                            "batch": batch, "start_index": idx + 1, "__is_retry": is_retry,
-                            "__depth": parent_depth,
-                        }
-                        if source is not None:
-                            cont["__batch"] = dict(source)
-                        emitted_items.append(cont)
-                    elif source is not None and start_index is None:
-                        emitted_items.append({"__ack_batch": True, **source})
-                    if transient_origin is not None:
-                        # Nested transient emits and their continuations still belong to
-                        # the original durable effect, regardless of the local index.
-                        for item in emitted_items:
-                            item["__batch"], item["__effect_index"] = transient_origin
-                            item["__via_stateless"] = True
-                    queue[insert_at:insert_at] = emitted_items
-                    if source is not None and start_index is None and not any(it.get("__ack_batch") for it in emitted_items):
-                        queue.insert(insert_at + len(emitted_items), {"__ack_batch": True, **source})
-                    return
-                elif ob["kind"] == "escalate":
-                    self._record_escalation(f"{ob['role_name']}:{ekey}:{ob['reason']}")
-                    self._record_flight(corr_id, f"Escalate:{ob['role_name']}", "ESCALATED", ob["reason"])
-                elif ob["kind"] == "schedule_timer":
-                    self._schedule_timer(target, ekey, key_field, corr_id, ob["timer_name"], ob["after_duration"], ob.get("every_duration"))
-                    self._record_flight(corr_id, f"{target}[{ekey}]", "TIMER_SCHEDULED", ob["timer_name"])
-                elif ob["kind"] == "cancel_timer":
-                    self._cancel_timer(target, ekey, ob["timer_name"])
-                    self._record_flight(corr_id, f"{target}[{ekey}]", "TIMER_CANCELLED", ob["timer_name"])
-                elif ob["kind"] == "schedule_reminder":
-                    self._schedule_reminder(target, ekey, key_field, corr_id, ob["reminder_name"], ob["after_duration"], ob.get("every_duration"))
-                    self._record_flight(corr_id, f"{target}[{ekey}]", "REMINDER_SCHEDULED", ob["reminder_name"])
-                elif ob["kind"] == "cancel_reminder":
-                    self._cancel_reminder(target, ekey, ob["reminder_name"])
-                    self._record_flight(corr_id, f"{target}[{ekey}]", "REMINDER_CANCELLED", ob["reminder_name"])
-                elif ob["kind"] == "assign_role_task":
-                    from autoorg_core.role_tasks import build_role_task_schema
-                    tname = ob["task_name"]
-                    tdecl = self.kernel.role_tasks.get(tname)
-                    schema = build_role_task_schema(self.ir, tdecl) if tdecl is not None else None
-                    self._record_flight(corr_id, f"RoleTask:{ob['role_name']}", "ROLE_TASK_REQUESTED", f"actor={target}[{ekey}] task={tname} hash={ob['bound_hash']}")
-                    pending_role_tasks.append({
-                        "task_id": ob["effect_id"],
-                        "batch_id": batch["batch_id"],
-                        "correlation_id": corr_id,
-                        "actor": target,
-                        "key": ekey,
-                        "role": ob["role_name"],
-                        "task": tname,
-                        "bound_hash": ob["bound_hash"],
-                        "context_args": deepcopy(ob.get("context_args") or {}),
-                        "schema": schema,
-                        "actor_state": deepcopy(batch["approval_fields"]),
-                        "law_sha256": batch["law_sha256"],
-                        "created_at_utc": batch["created_at_utc"],
-                        "response_envelope": deepcopy(ob["response_envelope"]),
-                    })
-                    if transient_origin is not None:
-                        task = pending_role_tasks[-1]
-                        task["__batch"], task["__effect_index"] = transient_origin
-                else:
-                    raise ValueError(f"Unknown actor effect {ob['kind']!r}")
-            except GraphBubbleUp:
-                raise
-            except Exception as exc:
-                if source is not None:
-                    assert lease is not None
-                    self._fail_delivery(_Attempt(source, idx, lease), pending_role_tasks, exc)
-                raise
-            finally:
-                if ob["kind"] != "emit":
-                    delivery_metrics().record_effect_latency(time.monotonic() - eff_t0, self.org_name, eff_kind)
-
-        replay_start = max(0, cursor - len(effects))
-        for r_idx in range(replay_start, len(replays)):
-            item = {
-                **deepcopy(replays[r_idx]),
-                "receiver_commit_only": True,
-                "__depth": parent_depth + 1,
-                "__effect_index": len(effects) + r_idx,
-                "__hop_count": hop_count,
-            }
-            if is_retry:
-                item["__is_retry"] = True
-            if source is not None:
-                item["__batch"] = dict(source)
-            emitted_items.append(item)
-        if source is not None and start_index is None:
-            # This marker follows receiver commits, but precedes their descendant outboxes.
-            emitted_items.append({"__ack_batch": True, **source})
-        queue[insert_at:insert_at] = emitted_items
-
     def _dispatch_timer_fire(self, fire: ScheduledTimerFire) -> None:
-        from autoorg_core.kernel import TIMER_SENDER, timer_msg_type
         actor = self.kernel.actors.get(fire.actor_name)
         key_field = actor["keyBy"]["name"] if (actor and actor.get("keyBy")) else None
         payload = {key_field: fire.key} if key_field else {}
@@ -1065,7 +728,6 @@ class AutoOrgLangGraphEngine:
         self.submit_external(fire.correlation_id, TIMER_SENDER, fire.actor_name, timer_msg_type(fire.timer_name), payload, env_id)
 
     def _dispatch_reminder_tick(self, tick: DueReminderTick) -> None:
-        from autoorg_core.kernel import REMINDER_SENDER, reminder_msg_type
         actor = self.kernel.actors.get(tick.actor_name)
         key_field = actor["keyBy"]["name"] if (actor and actor.get("keyBy")) else None
         payload = {key_field: tick.key} if key_field else {}
@@ -1073,162 +735,11 @@ class AutoOrgLangGraphEngine:
         env_id = f"rem_{tick.actor_name}_{tick.key}_{tick.reminder_name}_{sched_tag}{tick.tick_seq}"
         self.submit_external(tick.correlation_id, REMINDER_SENDER, tick.actor_name, reminder_msg_type(tick.reminder_name), payload, env_id)
 
-    def _schedule_timer(
-        self, actor_name: str, ekey: str, key_field: str | None, corr_id: str,
-        timer_name: str, after_dur: str, every_dur: str | None,
-    ) -> None:
-        from autoorg_core.kernel import parse_duration_seconds
-        delay = parse_duration_seconds(after_dur)
-        period = parse_duration_seconds(every_dur) if every_dur else None
-        self.timers.schedule(actor_name, ekey, timer_name, corr_id, delay, period)
-
-    def _cancel_timer(self, actor_name: str, ekey: str, timer_name: str) -> None:
-        self.timers.cancel(actor_name, ekey, timer_name)
-
-    def _schedule_reminder(
-        self, actor_name: str, ekey: str, key_field: str | None, corr_id: str,
-        reminder_name: str, after_dur: str, every_dur: str | None,
-    ) -> None:
-        from autoorg_core.kernel import parse_duration_seconds
-        delay = parse_duration_seconds(after_dur)
-        period = parse_duration_seconds(every_dur) if every_dur else None
-        self.reminders.schedule(actor_name, ekey, reminder_name, corr_id, delay, period)
-        self.start_reminder_scheduler()
-        if self.reminder_dispatcher is not None:
-            self.reminder_dispatcher.signal_wakeup()
-
-    def _cancel_reminder(self, actor_name: str, ekey: str, reminder_name: str) -> None:
-        self.reminders.cancel(actor_name, ekey, reminder_name)
-
     def poll_due_reminders(self) -> int:
         due = self.reminders.claim_due()
         for tick in due:
             dispatch_reminder_tick(self.reminders, self._dispatch_reminder_tick, tick)
         return len(due)
-
-    def _deliver_deferred_batch(
-        self, actor_name: str, key: str, batch_id: str, corr_id: str, inbox_root_id: str | None = None
-    ) -> None:
-        entry = self.actor_store.load_one(actor_name, key)
-        if entry is None:
-            return
-        batch = next((b for b in entry.pending_batches if b["batch_id"] == batch_id), None)
-        if batch is None:
-            return
-        # Always use a unique thread_id so concurrent retries for the same correlation never share lease cleanup.
-        thread_id = f"{corr_id}#retry:{batch_id}:{uuid.uuid4().hex[:8]}"
-        # Re-enter the ordinary dispatch node, including its ownership and failure accounting.
-        graph_input = {
-            "correlation_id": corr_id,
-            "queue": [{"__deliver_batch": True, "__is_retry": True, "actor": actor_name, "key": key, "batch": batch}],
-            "pending_role_tasks": [],
-            "receiver_commit_only": False,
-        }
-        if inbox_root_id is not None:
-            self._invoke_with_handoff(corr_id, thread_id, graph_input, _HandoffContext("", await_cascade=False, inbox_root_id=inbox_root_id))
-        else:
-            self._invoke_outer(corr_id, thread_id, graph_input)
-
-    @staticmethod
-    def _thread_config(thread_id: str, correlation_id: str) -> dict[str, Any]:
-        return {"configurable": {"thread_id": thread_id}, "metadata": {_CORRELATION_METADATA_KEY: correlation_id}}
-
-    def _parked_snapshot(self, thread_id: str) -> Any | None:
-        """The thread's state snapshot when it is suspended on an approval `interrupt()`, else None."""
-        snap = self._outer_graph.get_state({"configurable": {"thread_id": thread_id}})
-        return snap if snap.interrupts else None
-
-    def _gate_thread_candidates(self, correlation_id: str) -> list[str]:
-        with self._gate_threads_guard:
-            ids = [correlation_id, *self._gate_threads.get(correlation_id, [])]
-        if self._checkpointer is not None:
-            try:
-                for ckpt in self._checkpointer.list(None, filter={_CORRELATION_METADATA_KEY: correlation_id}):
-                    ids.append(ckpt.config["configurable"]["thread_id"])
-            except (NotImplementedError, TypeError, ValueError):
-                pass
-        return list(dict.fromkeys(ids))
-
-    def _parked_gates(self, correlation_id: str) -> list[tuple[str, Any]]:
-        out = []
-        for tid in self._gate_thread_candidates(correlation_id):
-            snap = self._parked_snapshot(tid)
-            if snap is not None:
-                out.append((tid, snap))
-        return out
-
-    def _parked_gate_for_batch(self, correlation_id: str, batch_id: str) -> tuple[str, Any] | None:
-        """The parked (thread_id, snapshot) still holding this batch's acknowledgement, if any."""
-        for thread_id, snap in self._parked_gates(correlation_id):
-            if any(item.get("__ack_batch") and item.get("batch_id") == batch_id for item in (snap.values.get("queue") or [])):
-                return thread_id, snap
-        return None
-
-    def _select_thread(self, correlation_id: str, discriminator: str) -> str:
-        """Fresh input must never start on a thread parked at `interrupt()`: that would discard the
-        gate's queue and pending approvals. Parked correlations get a side thread instead."""
-        if self._parked_snapshot(correlation_id) is None:
-            return correlation_id
-        side = f"{correlation_id}#{discriminator}"
-        if self._parked_snapshot(side) is None:
-            return side
-        return f"{side}#{uuid.uuid4().hex[:8]}"
-
-    def _track_gate(self, correlation_id: str, thread_id: str, parked: bool) -> None:
-        with self._gate_threads_guard:
-            threads = self._gate_threads.setdefault(correlation_id, [])
-            if parked and thread_id != correlation_id and thread_id not in threads:
-                threads.append(thread_id)
-            elif not parked and thread_id in threads:
-                threads.remove(thread_id)
-            if not threads:
-                self._gate_threads.pop(correlation_id, None)
-
-    def _invoke_outer(
-        self, correlation_id: str, thread_id: str, graph_input: Any, *, recovery_lease: _Lease | None = None,
-    ) -> dict[str, Any]:
-        cfg = self._thread_config(thread_id, correlation_id)
-        held = None
-        try:
-            result = self._outer_graph.invoke(graph_input, config=cfg)
-            # The public interrupt strips private metadata. Use graph state to
-            # retain the actual lease, including for a stateless descendant.
-            while "__interrupt__" in result and self.role_task_handler is not None:
-                intr = result["__interrupt__"][0]
-                task = result["pending_role_tasks"][0]
-                source = task.get("__batch") or task
-                handler_lease = None
-                if not self.kernel.actors[source["actor"]].get("isStateless"):
-                    handler_lease = self._leases.delivery_lease(
-                        source["actor"], source["key"], source["batch_id"], correlation_id, thread_id,
-                    )
-                    if handler_lease is None:
-                        break
-                # Recovery can acknowledge the original batch and park a different
-                # batch on this thread while the handler is blocked.
-                held = self._leases.thread_leases(thread_id)
-                if handler_lease is not None and handler_lease not in held:
-                    break
-                decision = self.role_task_handler(intr.value if hasattr(intr, "value") else intr)
-                if handler_lease is not None and not self._leases.verify_acquisition(handler_lease):
-                    break
-                held = None  # The next graph step may acquire additional batches.
-                result = self._outer_graph.invoke(Command(resume=decision), config=cfg)
-        except BaseException as exc:
-            if held is None:
-                held = self._leases.thread_leases(thread_id)
-            self._fail_invocation(exc, held, recovery_lease)
-            raise
-        parked = "__interrupt__" in result
-        self._track_gate(correlation_id, thread_id, parked)
-        if parked and self.role_task_handler is None:
-            task = result["pending_role_tasks"][0]
-            self._record_flight(correlation_id, f"RoleTask:{task['role']}", "ROLE_TASK_PARKED",
-                                f"actor={task['actor']}[{task['key']}] task={task['task']} hash={task['bound_hash']}")
-        if not parked:
-            # Batches flushed on this thread but never acknowledged go back to the reaper immediately.
-            self._leases.release_thread(thread_id)
-        return result
 
     def _emit_signal(self, sig_type: str, corr_id: str, data: dict[str, Any]) -> None:
         if self.on_signal is not None:
@@ -1247,10 +758,8 @@ class AutoOrgLangGraphEngine:
         ev = {
             "eventId": uuid.uuid4().hex,
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "correlation_id": corr_id,
             "correlationId": corr_id,
             "principal": principal,
-            "event_kind": kind,
             "eventKind": kind,
             "detail": detail,
             "latencyMs": latency_ms,
@@ -1261,6 +770,20 @@ class AutoOrgLangGraphEngine:
         self.flight_log.append(ev)
         self._emit_signal("flight", corr_id, ev)
 
+    def _deliver_output(self, envelope: OrgEnvelope) -> None:
+        output = {
+            "correlation_id": envelope.correlation_id,
+            "sender": envelope.sender,
+            "msg_type": envelope.msg_type,
+            "payload": envelope.payload,
+            "envelope_id": envelope.envelope_id,
+            "root_envelope_id": envelope.root_envelope_id,
+        }
+        self.external_outputs.append(output)
+        self._record_flight(envelope.correlation_id, envelope.sender, "EXTERNAL_OUT", f"{envelope.msg_type}({envelope.payload})")
+        if self.on_external_output is not None:
+            self.on_external_output(output)
+
     def get_external_outputs(self, correlation_id: str | None = None) -> list[dict[str, Any]]:
         if correlation_id is None:
             return list(self.external_outputs)
@@ -1270,649 +793,9 @@ class AutoOrgLangGraphEngine:
         st = self.actor_states.get(actor_name, {}).get(key)
         return deepcopy(st.fields) if st is not None else None
 
-    def _lock_for_actor(self, actor_name: str, key: str):
-        return self.internal_delivery.get_key_lock(f"{actor_name}:{key}")
-
-    def _build_outer_langgraph(self):
-        def dispatch_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
-            active_batch: list[_Attempt | None] = [None]
-            pending_role_tasks = list(state.get("pending_role_tasks") or [])
-            try:
-                return _dispatch_node_inner(state, config, active_batch, pending_role_tasks)
-            except GraphBubbleUp:
-                raise
-            except Exception as exc:
-                if active_batch[0] is not None:
-                    self._fail_delivery(active_batch[0], pending_role_tasks, exc)
-                raise
-
-        def _dispatch_node_inner(
-            state: dict[str, Any], config: RunnableConfig, active_batch: list[_Attempt | None],
-            pending_role_tasks: list[dict[str, Any]],
-        ) -> dict[str, Any]:
-            thread_id = config["configurable"]["thread_id"]
-            corr_id = state["correlation_id"]
-            queue = list(state["queue"])
-            with self._handoffs_guard:
-                hctx = self._handoffs.get(thread_id)
-            cascade_max_depth = 0
-            cascade_exceeded = False
-            hop_span_cm: Any = None
-            hop_emit_t0: float | None = None
-
-            def _defer_source_batch(reason: str) -> None:
-                attempt = active_batch[0]
-                assert attempt is not None
-                src = attempt.source
-                a_name, a_key, b_id = src["actor"], src["key"], src["batch_id"]
-                b_corr = src.get("correlation_id", corr_id)
-                saved = self._checkpoint_prefix(attempt, pending_role_tasks)
-                # Compute progress before transferring the unanswered gates. Only the
-                # retry can recreate them with a live lease and an acknowledgement.
-                queue[:] = [it for it in queue if not self._belongs_to_batch(it, src)]
-                pending_role_tasks[:] = [t for t in pending_role_tasks if not self._belongs_to_batch(t, src)]
-                self._leases.release(a_name, a_key, b_id, expected=attempt.lease)
-                if hctx is not None:
-                    hctx.skipped = True
-                if saved is None:
-                    return
-                self.internal_delivery.record_deferred()
-                self._record_flight(b_corr, f"{a_name}[{a_key}]", "OUTBOX_DEFERRED",
-                                    f"batch={b_id} delivered_through={saved} reason={reason}")
-                batch_key = self._leases.local_id(a_name, a_key, b_id)
-                captured_root = hctx.inbox_root_id if hctx is not None else None
-                self.internal_delivery.schedule_deferred_retry(
-                    batch_key, lambda: self._deliver_deferred_batch(a_name, a_key, b_id, b_corr, inbox_root_id=captured_root)
-                )
-
-            def _close_hop(exc_info: tuple[Any, Any, Any] = (None, None, None)) -> None:
-                nonlocal hop_span_cm, hop_emit_t0
-                if hop_emit_t0 is not None:
-                    delivery_metrics().record_effect_latency(time.monotonic() - hop_emit_t0, self.org_name, "emit_message")
-                    hop_emit_t0 = None
-                if hop_span_cm is not None:
-                    hop_span_cm.__exit__(*exc_info)
-                    hop_span_cm = None
-
-            try:
-                while queue:
-                    active_batch[0] = None
-                    _close_hop()
-                    if pending_role_tasks and queue[0].get("__ack_batch"):
-                        break
-                    raw = queue.pop(0)
-                    if raw.get("__ack_batch"):
-                        owned = self._leases.delivery_lease(
-                            raw["actor"], raw["key"], raw["batch_id"], corr_id, thread_id, verify=True,
-                        )
-                        if not owned or not self._leases.acknowledge(raw["actor"], raw["key"], raw["batch_id"], expected=owned):
-                            if hctx is not None:
-                                hctx.skipped = True
-                            self._record_flight(corr_id, f"{raw['actor']}[{raw['key']}]", "OUTBOX_DELIVERY_ABANDONED",
-                                                f"batch {raw['batch_id']} is delivered by another deliverer")
-                        continue
-                    source = raw.get("__batch")
-                    lease = None if source is None else self._leases.delivery_lease(
-                        source["actor"], source["key"], source["batch_id"], corr_id, thread_id,
-                    )
-                    if source is not None and lease is None:
-                        if hctx is not None:
-                            hctx.skipped = True
-                        continue
-                    if raw.get("__continue_batch"):
-                        if source is not None and self.kernel.actors[raw["actor"]].get("isStateless"):
-                            active_batch[0] = _Attempt(source, raw["__effect_index"], lease)
-                        self._flush_batch(
-                            raw["actor"], raw["key"], raw["batch"], queue, pending_role_tasks,
-                            lease=lease, start_index=int(raw["start_index"]), is_retry=bool(raw.get("__is_retry")),
-                            parent_depth=int(raw.get("__depth") or 1), transient_origin=active_batch[0].origin if active_batch[0] else None,
-                        )
-                        if pending_role_tasks:
-                            break
-                        continue
-                    if raw.get("__deliver_batch"):
-                        def _run_fresh_batch() -> bool:
-                            fresh = self._leases.acquire_durable(
-                                raw["actor"], raw["key"], raw["batch"], thread_id,
-                                defer_if_blocked=True, inbox_root_id=hctx.inbox_root_id if hctx else None,
-                            )
-                            if fresh is None:
-                                if hctx is not None:
-                                    hctx.skipped = True
-                                return False
-                            self._flush_batch(
-                                raw["actor"], raw["key"], raw["batch"], queue, pending_role_tasks,
-                                lease=fresh, is_retry=bool(raw.get("__is_retry")),
-                                parent_depth=int(raw.get("__depth") or 1),
-                            )
-                            return bool(pending_role_tasks)
-                        if bool(raw.get("__is_retry")):
-                            should_break = _run_fresh_batch()
-                        else:
-                            should_break = self.internal_delivery.run_in_internal_pool(_run_fresh_batch)
-                        if should_break:
-                            break
-                        continue
-                    corr_id = raw.get("correlation_id", state["correlation_id"])
-                    target = raw["target"]
-                    is_root = hctx is not None and source is None and raw.get("envelope_id") == hctx.root_envelope_id
-                    if source is not None:
-                        active_batch[0] = _Attempt(source, int(raw.get("__effect_index") or 0), lease)
-                    hop_depth = int(raw.get("__depth") or 1)
-                    if hop_depth > cascade_max_depth:
-                        cascade_max_depth = hop_depth
-                    active_max_mb = self._verified_max_mailboxes
-                    if target in self.kernel.actors and self._draining_bundles:
-                        with self._upgrade_lock:
-                            actor_def = self.kernel.actors[target]
-                            pinned_entry = self._draining_bundles.get(f"{target}::{actor_instance_key(actor_def, raw['payload'])}")
-                            if pinned_entry is not None:
-                                active_max_mb = self._extract_verified_max_mailboxes(pinned_entry[0])
-                    if (active_max_mb is not None
-                            and hop_depth > active_max_mb
-                            and not cascade_exceeded):
-                        cascade_exceeded = True
-                        self._record_flight(corr_id, target, "CASCADE_BOUND_EXCEEDED",
-                                            f"depth={hop_depth} exceeds verified MaxMailboxes={active_max_mb}")
-                    target_kind = ("actor" if target in self.kernel.actors
-                                   else "agent" if target in self.kernel.agents
-                                   else "external" if target == "External"
-                                   else "unknown")
-                    hop_emit_t0 = time.monotonic() if raw.get("__emit_effect") else None
-                    hop_span_cm = self.telemetry.start_span("org.delivery", {
-                        "org.name": self.org_name,
-                        "org.correlation_id": corr_id,
-                        "org.envelope_id": raw.get("envelope_id"),
-                        "org.sender": raw.get("sender"),
-                        "org.target": target,
-                        "org.target.kind": target_kind,
-                        "org.msg_type": raw.get("msg_type"),
-                        "org.cascade.depth": hop_depth,
-                    })
-                    hop_span_cm.__enter__()
-
-                    if target == "External":
-                        coerced_payload = coerce_payload(self.kernel.messages, raw["msg_type"], raw["payload"])
-                        out_ev = {
-                            "correlation_id": corr_id,
-                            "sender": raw["sender"],
-                            "msg_type": raw["msg_type"],
-                            "payload": coerced_payload,
-                            "envelope_id": raw["envelope_id"],
-                            "root_envelope_id": raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None),
-                        }
-                        self.external_outputs.append(out_ev)
-                        self._record_flight(corr_id, raw["sender"], "EXTERNAL_OUT", f"{raw['msg_type']}({coerced_payload})")
-                        if self.on_external_output is not None:
-                            self.on_external_output(out_ev)
-                        continue
-
-                    if (binding := self._agent_bindings.get(target)) is not None:
-                        is_internal_hop = source is not None and not raw.get("__ingress_root") and not raw.get("__from_agent")
-                        is_retry_hop = bool(raw.get("__is_retry"))
-                        try:
-                            agent_permit = self.internal_delivery.acquire_target_permit_or_defer(target, is_internal_hop, is_retry_hop)
-                        except DeliveryDeferredError as ex:
-                            assert source is not None
-                            _defer_source_batch(ex.reason)
-                            continue
-                        if not self._record_agent_envelope_seen(target, str(raw.get("envelope_id") or "")):
-                            delivery_metrics().add_agent_rerun(self.org_name, target)
-                        ingress_wait = None
-                        try:
-                            activation = AgentActivation(
-                                binding, corr_id, raw["envelope_id"], raw["sender"], raw["msg_type"],
-                                coerce_payload(binding.messages, raw["msg_type"], raw["payload"]),
-                            )
-                            if raw.get("__ingress_root"):
-                                # Shed a saturated conversation with `429` before any budget or model work.
-                                conversation_lock = self.agent_runner.find_conversation_lock(activation)
-                                if conversation_lock is not None:
-                                    ingress_wait = self.ingress_admission.enter_key_wait(*conversation_lock)
-                            self._correlation_files.register_envelope(corr_id, activation.msg_type, activation.payload, binding.messages)
-                            result = self.agent_runner.run(
-                                activation,
-                                # A stateless hop has no durable record of its own progress, so it escalates like .NET.
-                                retries_failed_turn=is_internal_hop and not raw.get("__via_stateless"),
-                                ingress_wait=ingress_wait,
-                            )
-                        finally:
-                            if ingress_wait is not None:
-                                ingress_wait.release()
-                            if agent_permit is not None:
-                                agent_permit.release()
-                        if is_root and result.outcome == InboxOutcome.BUDGET_EXCEEDED:
-                            hctx.report(result.outcome)
-                        agent_root_id = raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None)
-                        agent_next_hop = int(raw.get("__hop_count", 0) or 0) + 1
-                        allowed_emits: list[dict[str, Any]] = []
-                        for em in result.emitted:
-                            if self.internal_delivery.is_hop_limit_exceeded(agent_next_hop):
-                                self._record_flight(
-                                    corr_id, f"Agent:{target}", "DELIVERY_MAX_HOPS_EXCEEDED",
-                                    f"dropped agent emit {em.get('msg_type')} -> {em.get('target')} at hop {agent_next_hop} "
-                                    f"(max_hops={self.internal_delivery.binding.max_hops})",
-                                )
-                                continue
-                            enriched = {**em, "__hop_count": agent_next_hop, "__depth": hop_depth + 1}
-                            if agent_root_id is not None:
-                                enriched["root_envelope_id"] = enriched.get("root_envelope_id") or agent_root_id
-                            allowed_emits.append(enriched)
-                        if source is None:
-                            queue.extend(allowed_emits)
-                        else:
-                            # These emits exist only in this in-memory queue, so they go immediately ahead of later batch effects.
-                            queue[0:0] = [
-                                {**em, "receiver_commit_only": True, "__batch": dict(source), "__from_agent": True,
-                                 "__effect_index": raw.get("__effect_index", 0)} for em in allowed_emits
-                            ]
-                        continue
-
-                    if target in self.kernel.actors:
-                        with self._upgrade_lock:
-                            actor_default = self.kernel.actors[target]
-                            ekey = actor_instance_key(actor_default, raw["payload"])
-                            snap_key = f"{target}::{ekey}"
-                            pinned = self._draining_bundles.get(snap_key)
-                            active_bundle = pinned[0] if pinned is not None else self.bundle
-                            active_kernel = pinned[1] if pinned is not None else self.kernel
-                            active_actor = active_kernel.actors[target]
-                            key_field = active_actor["keyBy"]["name"] if active_actor.get("keyBy") else None
-
-                        is_stateless = bool(active_actor.get("isStateless"))
-                        if is_stateless:
-                            ekey = STATELESS_KEY
-                        # In multi-node cluster mode, forward stateful actor turn to its deterministic owner pod (stateless runs locally!)
-                        if not is_stateless and self.cluster_actor_forwarder is not None:
-                            # An awaited inbox cascade makes every forwarded hop answer only after the owner's whole cascade;
-                            # otherwise an inbox root forwarded at receiver-commit is drained and completed by the owner.
-                            await_cascade = hctx is not None and hctx.await_cascade
-                            fwd_root_id = raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None)
-                            forwarded = self.cluster_actor_forwarder(
-                                target,
-                                ekey,
-                                {
-                                    "envelope_id": raw["envelope_id"],
-                                    "correlation_id": corr_id,
-                                    "sender": raw["sender"],
-                                    "target": target,
-                                    "msg_type": raw["msg_type"],
-                                    "payload": raw["payload"],
-                                    "root_envelope_id": fwd_root_id,
-                                    "receiver_commit_only": False if await_cascade else raw.get("receiver_commit_only", state.get("receiver_commit_only", False)),
-                                    "ingress_root": bool(raw.get("__ingress_root")),
-                                    "await_cascade": await_cascade,
-                                    "inbox_root": is_root and not await_cascade,
-                                    "inbox_root_envelope_id": fwd_root_id,
-                                    "hop_count": int(raw.get("__hop_count", 0) or 0),
-                                },
-                            )
-                            if forwarded:
-                                if is_root:
-                                    hctx.report(InboxOutcome.COMMITTED)
-                                    hctx.cascade_on_owner = not await_cascade
-                                continue
-
-                        committed_batch = None
-                        principal = f"{target}[{'stateless' if is_stateless else ekey}]"
-                        is_internal_hop = source is not None and not raw.get("__ingress_root") and not raw.get("__from_agent")
-                        is_retry_hop = bool(raw.get("__is_retry"))
-                        target_permit = None
-                        local_lock = None if is_stateless else self._lock_for_actor(target, ekey)
-                        local_permit = None
-                        dist_lock_ctx = None
-                        locks_held = False
-
-                        def _acquire_locks(initial: bool = False) -> None:
-                            nonlocal local_permit, dist_lock_ctx, locks_held
-                            if is_stateless or locks_held:
-                                return
-                            assert local_lock is not None
-                            with self._receiver_waits.measure("actor"):
-                                if initial:
-                                    local_permit = self.internal_delivery.acquire_key_lock(
-                                        f"{target}:{ekey}", is_internal_hop, is_retry_hop
-                                    )
-                                else:
-                                    local_permit = local_lock.acquire_unbounded(is_retry=True)
-                                try:
-                                    dist_lock_ctx = self.actor_store.acquire_distributed_lock(target, ekey)
-                                    dist_lock_ctx.__enter__()
-                                    locks_held = True
-                                except BaseException:
-                                    local_permit.release()
-                                    local_permit = None
-                                    raise
-
-                        def _release_locks() -> None:
-                            nonlocal local_permit, dist_lock_ctx, locks_held
-                            if is_stateless or not locks_held:
-                                return
-                            locks_held = False
-                            try:
-                                if dist_lock_ctx is not None:
-                                    dist_lock_ctx.__exit__(None, None, None)
-                                    dist_lock_ctx = None
-                            finally:
-                                if local_permit is not None:
-                                    local_permit.release()
-                                    local_permit = None
-
-                        try:
-                            target_permit = self.internal_delivery.acquire_target_permit_or_defer(
-                                target, is_internal_hop, is_retry_hop
-                            )
-                        except DeliveryDeferredError as ex:
-                            assert source is not None
-                            _defer_source_batch(ex.reason)
-                            continue
-
-                        key_waiter = (self.ingress_admission.enter_key_wait(f"{target}:{ekey}", local_lock.is_busy)
-                                      if raw.get("__ingress_root") and local_lock is not None else None)
-                        try:
-                            try:
-                                _acquire_locks(initial=True)
-                            finally:
-                                if key_waiter is not None:
-                                    key_waiter.release()
-                        except DeliveryDeferredError as ex:
-                            if target_permit is not None:
-                                target_permit.release()
-                            assert source is not None
-                            _defer_source_batch(ex.reason)
-                            continue
-                        except BaseException:
-                            _release_locks()
-                            if target_permit is not None:
-                                target_permit.release()
-                            raise
-                        try:
-                            with self.telemetry.start_span("org.turn", {
-                                "org.name": (active_bundle.get("ir") or {}).get("name"),
-                                "org.law_sha256": active_bundle.get("lawSha256"),
-                                "org.actor": target,
-                                "org.key": ekey,
-                                "org.correlation_id": corr_id,
-                                "org.envelope_id": raw["envelope_id"],
-                                "org.msg_type": raw["msg_type"],
-                                "org.sender": raw["sender"],
-                            }) as turn_span:
-                                def load_turn_state() -> ActorInstanceState:
-                                    fresh = self.actor_store.load_one(target, ekey)
-                                    state = fresh.state if fresh is not None else active_kernel.create_initial_state(target)
-                                    if getattr(self.actor_store, "is_distributed", False):
-                                        version = str(active_bundle["ir"]["version"])
-                                        if state.actor_version is not None and state.actor_version != version:
-                                            raise RuntimeError(f"Cannot run {target} at version {version}: persisted version is {state.actor_version}")
-                                        state.actor_version = version
-                                    if fresh is not None:
-                                        coerce_state_fields(active_actor, state.fields)
-                                    return state
-
-                                st = active_kernel.create_initial_state(target) if is_stateless else load_turn_state()
-                                pre_turn_snapshot = st.clone() if self.shadow_runner is not None else None
-
-                                # Payloads arrive from JSON (ingress, persisted batches, checkpoints); restore declared field types.
-                                coerced_payload = coerce_payload(active_kernel.messages, raw["msg_type"], raw["payload"])
-                                self._correlation_files.register_envelope(corr_id, raw["msg_type"], coerced_payload, active_kernel.messages)
-                                env = OrgEnvelope(
-                                    envelope_id=raw["envelope_id"],
-                                    correlation_id=corr_id,
-                                    sender=raw["sender"],
-                                    target=target,
-                                    msg_type=raw["msg_type"],
-                                    payload=coerced_payload,
-                                    root_envelope_id=raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None),
-                                )
-                                turn_t0 = time.monotonic()
-                                sess = active_kernel.begin_turn(target, ekey, st, env)
-                                step = sess.advance()
-                                effect_results: list[Any] = []
-                                while step["outcome"] == "need_effect":
-                                    eff = step["effect"]
-                                    effect_t0 = time.monotonic()
-                                    yield_reentrant = sess.is_reentrant and not is_stateless
-                                    if yield_reentrant:
-                                        _release_locks()
-                                    try:
-                                        if eff["kind"] == "judge":
-                                            jdecl = active_kernel.judges[eff["judgeName"]]
-                                            with self.telemetry.start_span("org.judge", {
-                                                "org.name": (active_bundle.get("ir") or {}).get("name"),
-                                                "org.correlation_id": corr_id,
-                                                "org.actor": target,
-                                                "org.judge": jdecl["name"],
-                                            }) as jspan:
-                                                judged = JudgeResult(*self.judge_driver.evaluate(jdecl, eff["evidence"]))
-                                                jspan.set_attribute("org.latency_ms", judged.latency_ms)
-                                                jspan.set_attribute("org.summary", judged.summary)
-                                            from autoorg_core.bindings import resolve_decision_tier
-                                            dec_tiers = (self.bindings.get("judges") or {}).get("decision_tiers") or {}
-                                            j_tier = resolve_decision_tier(dec_tiers, jdecl["decisionTier"]) or {}
-                                            j_usd = model_cost_usd(j_tier, judged.input_tokens, judged.output_tokens)
-                                            self.budget_gate.record_model_usage(
-                                                corr_id, jdecl["decisionTier"], judged.input_tokens, judged.output_tokens, explicit_usd=j_usd or 0.0,
-                                            )
-                                            self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", judged.summary,
-                                                                latency_ms=judged.latency_ms, input_tokens=judged.input_tokens,
-                                                                output_tokens=judged.output_tokens, cost_usd=j_usd)
-                                            val = judged.value
-                                        elif eff["kind"] == "tool":
-                                            ctx = {
-                                                "correlation_id": corr_id,
-                                                "caller_principal": target,
-                                                "idempotency_key": None,
-                                                "caller_key": ekey if active_actor.get("keyBy") else None,
-                                            }
-                                            val, cost = self.budget_gate.invoke_tool(self.tools[eff["tool"]], eff["tool"], eff["op"], ctx, eff["args"])
-                                            tool_ms = _elapsed_ms(effect_t0)
-                                            tdecl = active_kernel.tools.get(eff["tool"]) or {}
-                                            op_decl = next((o for o in (tdecl.get("opDecls") or []) if o["name"] == eff["op"]), None)
-                                            if op_decl is not None:
-                                                self._correlation_files.register_returned(corr_id, str(op_decl.get("returnType") or ""), val)
-                                            self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}",
-                                                                latency_ms=tool_ms, cost_usd=cost)
-                                        elif eff["kind"] == "extern":
-                                            val = self.externs[eff["externName"]](eff["args"])
-                                            extern_ms = _elapsed_ms(effect_t0)
-                                            edecl = active_kernel.externs.get(eff["externName"]) or {}
-                                            self._correlation_files.register_returned(corr_id, str(edecl.get("returnType") or ""), val)
-                                            self._record_flight(corr_id, f"Extern:{eff['externName']}", "EXTERN_FN_CALL", f"=> {val}", latency_ms=extern_ms)
-                                        else:
-                                            raise ValueError(f"Unsupported pre-commit effect {eff}")
-                                    finally:
-                                        if yield_reentrant:
-                                            _acquire_locks()
-                                            sess.rebase_state(load_turn_state())
-                                    effect_results.append(val)
-                                    step = sess.resume(step["continuation_id"], val)
-
-                                turn_ms = _elapsed_ms(turn_t0)
-                                turn_span.set_attribute("org.outcome", step["outcome"])
-                                if self.replay_recorder is not None:
-                                    self.replay_recorder.record_actor_turn(
-                                        raw["envelope_id"], corr_id, raw["sender"], target, raw["msg_type"], raw["payload"], effect_results
-                                    )
-                                if self.shadow_runner is not None and pre_turn_snapshot is not None:
-                                    srec = self.shadow_runner.evaluate_turn(
-                                        str(active_bundle.get("lawSha256", "")),
-                                        target,
-                                        ekey,
-                                        pre_turn_snapshot,
-                                        env,
-                                        effect_results,
-                                        step,
-                                    )
-                                    if srec is not None and srec["Diverged"]:
-                                        self._record_flight(corr_id, f"Shadow:{target}[{ekey}]", "SHADOW_DIVERGED", f"primary={srec['PrimaryOutcome']} shadow={srec['ShadowOutcome']}")
-
-                                if step["outcome"] == "committed":
-                                    # .NET records no decisions for stateless turns either.
-                                    for made in () if is_stateless else step["decisions_evaluated"]:
-                                        self._record_flight(corr_id, f"Decision:{made['decision']}", "DECISION_EVAL", f"=> {made['result']}")
-                                    committed_batch = materialize_batch(
-                                        active_bundle["orgName"], target, ekey, env, step["state"],
-                                        list(step["outbox"]), list(step.get("unstashed", [])),
-                                        active_bundle["lawSha256"], list(active_actor["memoryGroups"]), key_field,
-                                        hop_count=int(raw.get("__hop_count", 0) or 0),
-                                    )
-                                    if not is_stateless:
-                                        self.actor_store.commit(target, ekey, step["state"], committed_batch)
-                                        self.actor_states[target][ekey] = step["state"]
-                                    self._record_flight(corr_id, principal, "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}", latency_ms=turn_ms)
-                                elif step["outcome"] == "stashed":
-                                    self.actor_store.save_state(target, ekey, step["state"])
-                                    self.actor_states[target][ekey] = step["state"]
-                                    self._record_flight(corr_id, principal, "ACTOR_STASHED", f"stash_until deferred {raw['msg_type']} on {principal}", latency_ms=turn_ms)
-                                elif step["outcome"] == "guard_blocked":
-                                    self._record_flight(corr_id, principal, "ACTOR_GUARD_BLOCK", f"on {raw['msg_type']}", latency_ms=turn_ms)
-                                elif step["outcome"] == "duplicate":
-                                    self._record_flight(corr_id, principal, "ACTOR_DEDUP", f"ignored duplicate envelope {raw['envelope_id']}")
-                                elif step["outcome"] == "contract_violation":
-                                    detail = f"{step.get('code')}: {step.get('detail') or step.get('invariant') or step.get('extern')}"
-                                    self._record_flight(corr_id, principal, "CONTRACT_VIOLATION", detail, latency_ms=turn_ms)
-                                    raise OrgContractViolationError(f"Org contract violation on {target}[{ekey}]: {detail}")
-                        finally:
-                            _release_locks()
-                            if target_permit is not None:
-                                target_permit.release()
-
-                        if is_root:
-                            hctx.report(InboxOutcome.STATELESS_COMPLETED if is_stateless and step["outcome"] == "committed"
-                                        else _TURN_OUTCOMES.get(step["outcome"]))
-
-                        if self.on_actor_turn_executed is not None:
-                            self.on_actor_turn_executed(corr_id, target, ekey, raw["msg_type"], step["outcome"])
-                        if step["outcome"] == "committed":
-                            self._emit_signal("actor_state", corr_id, {
-                                "actorName": target, "key": ekey,
-                                "state": {k: sorted(v) if isinstance(v, set) else deepcopy(v) for k, v in step["state"].fields.items()},
-                            })
-                            self._emit_signal("packet", corr_id, {"from": raw["sender"], "to": target, "label": raw["msg_type"], "category": "message"})
-                        if committed_batch is not None:
-                            if is_stateless:
-                                immediate: list[dict[str, Any]] = []
-                                self._flush_batch(
-                                    target, ekey, committed_batch, immediate, pending_role_tasks,
-                                    lease=None, parent_depth=hop_depth, transient_origin=active_batch[0].origin if active_batch[0] else None,
-                                )
-                                # Stateless hops have no durable batch to hand off before the source acknowledgement.
-                                queue[0:0] = immediate
-                            else:
-                                queue.append({"__deliver_batch": True, "actor": target, "key": ekey, "batch": committed_batch, "__depth": hop_depth})
-                        if state.get("receiver_commit_only") and not is_stateless:
-                            if is_root and committed_batch is not None:
-                                # The durable receiver point: the committed batch is handed to the caller instead of the reaper.
-                                hctx.pending.append((target, ekey, committed_batch))
-                            queue.clear()
-                            break
-                        continue
-                    self._record_flight(corr_id, raw["sender"], "EMIT_TARGET_REMOVED",
-                                        f"{raw['msg_type']} -> {target} (target not found)")
-                    delivery_metrics().dropped_unknown_target({
-                        "org.name": self.ir.get("name", ""),
-                        "org.sender": raw["sender"],
-                        "org.target": target,
-                        "org.msg_type": raw["msg_type"],
-                    })
-                    raise UnknownEmitTargetError(target, raw["sender"], raw["msg_type"], corr_id)
-            finally:
-                _close_hop(sys.exc_info())
-                if cascade_max_depth > 0:
-                    delivery_metrics().record_cascade_depth(cascade_max_depth, self.org_name)
-
-            return {"queue": queue, "pending_role_tasks": pending_role_tasks}
-
-        def role_task_node(state: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
-            from autoorg_core.kernel import ROLE_TASK_TIMEOUT_SENDER, role_task_timeout_msg_type
-            from autoorg_core.role_tasks import (
-                materialize_response_payload,
-                materialize_timeout_payload,
-                validate_role_task_response,
-            )
-            pending = list(state.get("pending_role_tasks") or [])
-            req = pending.pop(0)
-            # Keep checkpoint bookkeeping private to the graph, outside the public approval payload.
-            submission = interrupt({k: v for k, v in req.items() if k not in ("__batch", "__effect_index")})
-            source = req.get("__batch") or req
-            batch_id = source.get("batch_id")
-            if batch_id is not None and not self._leases.owns(
-                    source["actor"], source["key"], batch_id, req["correlation_id"], config["configurable"]["thread_id"], verify=True):
-                self._record_flight(req["correlation_id"], f"RoleTask:{req['role']}", "ROLE_TASK_ABANDONED",
-                                    f"batch {batch_id} is delivered by another deliverer")
-                return {"queue": [i for i in state["queue"] if not self._belongs_to_batch(i, source)],
-                        "pending_role_tasks": [a for a in pending if not self._belongs_to_batch(a, source)]}
-            timed_out = bool(submission.get("timed_out"))
-            principal = str(submission.get("principal") or "operator")
-            with self.telemetry.start_span("org.role_task", {
-                "org.name": self.ir.get("name"),
-                "org.correlation_id": req["correlation_id"],
-                "org.actor": req["actor"],
-                "org.role": req["role"],
-                "org.task": req["task"],
-                "org.bound_hash": req["bound_hash"],
-                "org.timed_out": timed_out,
-                "org.principal": principal,
-            }):
-                pass
-            queue = list(state["queue"])
-            actor_decl = self.kernel.actors.get(req["actor"])
-            # A transient handler may queue another approval. Both its response
-            # and its timeout are still part of the originating durable emit.
-            origin = {k: req[k] for k in ("__batch", "__effect_index") if k in req}
-            if timed_out:
-                self._record_flight(req["correlation_id"], f"Role:{req['role']}", "ROLE_TASK_EXPIRED",
-                                    f"task={req['task']} reason={submission.get('reason', 'expired')}")
-                to_type = role_task_timeout_msg_type(req["task"])
-                if actor_decl and any(h.get("handlerKind") == "role_task_timeout" and h.get("msgType") == to_type for h in actor_decl.get("handlers") or []):
-                    tp = materialize_timeout_payload(actor_decl, req["key"], req["role"], req["task"], req["bound_hash"])
-                    queue.insert(0, {
-                        **origin,
-                        "envelope_id": f"rtto_{req['task_id']}",
-                        "correlation_id": req["correlation_id"],
-                        "sender": ROLE_TASK_TIMEOUT_SENDER,
-                        "target": req["actor"],
-                        "msg_type": to_type,
-                        "payload": tp,
-                    })
-            else:
-                raw_resp = submission.get("response") if isinstance(submission.get("response"), dict) else {}
-                tdecl = self.kernel.role_tasks.get(req["task"])
-                validated = dict(raw_resp)
-                if tdecl is not None:
-                    vok, coerced, verr = validate_role_task_response(self.ir, tdecl, raw_resp)
-                    if not vok:
-                        raise ValueError(f"Invalid response for task '{req['task']}': {verr}")
-                    validated = coerced
-                self._record_flight(req["correlation_id"], f"Role:{req['role']}", "ROLE_TASK_RESPONDED",
-                                    f"task={req['task']} by={principal}")
-                payload = materialize_response_payload(actor_decl, req["key"], req["role"], principal, req["bound_hash"], validated)
-                env_out = deepcopy(req["response_envelope"])
-                env_out.update(origin)
-                env_out["sender"] = req["role"]
-                env_out["msg_type"] = req["task"]
-                env_out["payload"] = payload
-                queue.insert(0, env_out)
-            return {"queue": queue, "pending_role_tasks": pending}
-
-        def route(state: dict[str, Any]) -> str:
-            if state.get("pending_role_tasks"):
-                return "role_task"
-            if state.get("queue"):
-                return "dispatch"
-            return "done"
-
-        gb = StateGraph(_OuterOrgState)
-        gb.add_node("dispatch", dispatch_node)
-        gb.add_node("role_task", role_task_node)
-        gb.add_conditional_edges(START, route, {"role_task": "role_task", "dispatch": "dispatch", "done": END})
-        gb.add_conditional_edges("dispatch", route, {"role_task": "role_task", "dispatch": "dispatch", "done": END})
-        gb.add_edge("role_task", "dispatch")
-        return gb.compile(checkpointer=self._checkpointer)
-
     def pending_role_task_requests(self, correlation_id: str) -> list[dict[str, Any]]:
         """Role task requests currently parked on `interrupt()` gates for `correlation_id`."""
-        return [i.value for _, snap in self._parked_gates(correlation_id) for i in snap.interrupts]
+        return [i.value for _, snap in self._deliveries.gates.find_all(correlation_id) for i in snap.interrupts]
 
     def resume_role_task(
         self,
@@ -1921,11 +804,11 @@ class AutoOrgLangGraphEngine:
         match: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Resume a parked native LangGraph `interrupt()` role task for `correlation_id`."""
-        for thread_id, snap in self._parked_gates(correlation_id):
+        for thread_id, snap in self._deliveries.gates.find_all(correlation_id):
             req = snap.interrupts[0].value
             if match and any(req.get(k) != v for k, v in match.items()):
                 continue
-            return self._invoke_outer(correlation_id, thread_id, Command(resume=response))
+            return self._deliveries.resume(correlation_id, thread_id, response)
         raise RoleTaskNotFoundError(f"No pending role task for correlation '{correlation_id}'.")
 
     def submit_external(
@@ -1946,34 +829,11 @@ class AutoOrgLangGraphEngine:
         if receiver_commit_only:
             thread_id = f"{correlation_id}:{env_id}:{uuid.uuid4().hex[:6]}"
         else:
-            thread_id = self._select_thread(correlation_id, f"env:{env_id}")
-        root = {
-            "envelope_id": env_id,
-            "sender": external_sender,
-            "target": target,
-            "msg_type": msg_type,
-            "payload": payload,
-            "root_envelope_id": env_id,
-        }
-        if ingress_root:
-            root["__ingress_root"] = True
-        if hop_count > 0:
-            root["__hop_count"] = hop_count
-        return self._invoke_outer(correlation_id, thread_id, {
-            "correlation_id": correlation_id,
-            "queue": [root],
-            "pending_role_tasks": [],
-            "receiver_commit_only": receiver_commit_only,
-        })
-
-    def _invoke_with_handoff(self, correlation_id: str, thread_id: str, graph_input: Any, ctx: _HandoffContext) -> dict[str, Any]:
-        with self._handoffs_guard:
-            self._handoffs[thread_id] = ctx
-        try:
-            return self._invoke_outer(correlation_id, thread_id, graph_input)
-        finally:
-            with self._handoffs_guard:
-                self._handoffs.pop(thread_id, None)
+            thread_id = self._deliveries.gates.select_thread(correlation_id, f"env:{env_id}")
+        return self._deliveries.submit(
+            OrgEnvelope(env_id, correlation_id, external_sender, target, msg_type, payload, env_id),
+            DeliveryContext(hop_count=hop_count, ingress_root=ingress_root, commit_only=receiver_commit_only),
+            thread_id, stops_at_commit=receiver_commit_only)
 
     def submit_external_with_handoff(self, envelope: OrgEnvelope, await_forwarded_cascade: bool = False,
                                      inbox_root_id: str | None = None, hop_count: int = 0) -> IngressHandoff:
@@ -1994,24 +854,18 @@ class AutoOrgLangGraphEngine:
         default = (InboxOutcome.COMMITTED if commit_only
                    else InboxOutcome.STATELESS_COMPLETED if actor is not None else InboxOutcome.AGENT_COMPLETED)
         self._record_flight(env.correlation_id, f"World:{env.sender}", "EXTERNAL_IN", f"{env.msg_type} -> {env.target}")
-        ctx = _HandoffContext(env.envelope_id, await_forwarded_cascade, inbox_root_id=inbox_root_id or env.root_envelope_id or env.envelope_id)
-        thread_id = f"{env.correlation_id}:{env.envelope_id}:{uuid.uuid4().hex[:6]}"
-        root = {"envelope_id": env.envelope_id, "sender": env.sender, "target": env.target, "msg_type": env.msg_type,
-                "payload": dict(env.payload), "root_envelope_id": ctx.inbox_root_id}
-        if hop_count > 0:
-            root["__hop_count"] = hop_count
-        result = self._invoke_with_handoff(env.correlation_id, thread_id, {
-            "correlation_id": env.correlation_id,
-            "queue": [root],
-            "pending_role_tasks": [],
-            "receiver_commit_only": commit_only,
-        }, ctx)
-        outcome = ctx.outcome or default
+        root_id = inbox_root_id or env.root_envelope_id or env.envelope_id
+        delivery = Handoff(env.envelope_id, await_forwarded_cascade)
+        result = self._deliveries.submit(
+            OrgEnvelope(env.envelope_id, env.correlation_id, env.sender, env.target, env.msg_type, dict(env.payload), root_id),
+            DeliveryContext(hop_count=hop_count, inbox_root=root_id, commit_only=commit_only),
+            f"{env.correlation_id}:{env.envelope_id}:{uuid.uuid4().hex[:6]}", stops_at_commit=commit_only, handoff=delivery)
+        outcome = delivery.outcome or default
         # A redelivered root is ignored here, but the delivery that committed it may still own undelivered batches.
-        incomplete = ctx.skipped or (outcome == InboxOutcome.DUPLICATE_IGNORED and not ctx.cascade_on_owner
-                                     and self._has_pending_batches(env))
-        return IngressHandoff(outcome, list(ctx.pending), ctx.executed_pod or "", ctx.cascade_on_owner,
-                              [result] if "__interrupt__" in result else [], ctx.inbox_root_id, incomplete)
+        incomplete = delivery.left_batches or (outcome == InboxOutcome.DUPLICATE_IGNORED and not delivery.cascade_on_owner
+                                               and self._has_pending_batches(env))
+        return IngressHandoff(outcome, list(delivery.pending), delivery.executed_pod or "", delivery.cascade_on_owner,
+                              [result] if "__interrupt__" in result else [], root_id, incomplete)
 
     def _has_pending_batches(self, env: OrgEnvelope) -> bool:
         actor = self.kernel.actors.get(env.target)
@@ -2026,31 +880,20 @@ class AutoOrgLangGraphEngine:
         `await_forwarded_cascade` makes hops forwarded to other pods drain there first. Returns the outer-graph results;
         one parked on an approval `interrupt()` carries `__interrupt__`."""
         results = []
-        for actor_name, key, batch in handoff.pending:
-            corr = batch["correlation_id"]
-            thread_id = f"{corr}#batch:{batch['batch_id']}:{uuid.uuid4().hex[:6]}"
-            graph_input = {
-                "correlation_id": corr,
-                "queue": [{"__deliver_batch": True, "actor": actor_name, "key": key, "batch": batch}],
-                "pending_role_tasks": [],
-                "receiver_commit_only": False,
-            }
-            ctx = _HandoffContext("", await_forwarded_cascade, inbox_root_id=handoff.root_envelope_id)
+        context = DeliveryContext(inbox_root=handoff.root_envelope_id)
+        for pending in handoff.pending:
+            committed, delivery = CommittedBatch(*pending), Handoff(await_forwarded_cascade=await_forwarded_cascade)
+            batch = committed.batch
+            thread_id = f"{batch['correlation_id']}#batch:{batch['batch_id']}:{uuid.uuid4().hex[:6]}"
             results.append(self.internal_delivery.run_in_internal_pool(
-                lambda: self._invoke_with_handoff(corr, thread_id, graph_input, ctx)
-            ))
-            if ctx.skipped:
+                lambda: self._deliveries.deliver(committed, context, thread_id, delivery)))
+            if delivery.left_batches:
                 handoff.incomplete = True
         return results
 
     def report_forwarded_outcome(self, envelope_id: str, outcome: str | None, executed_pod: str | None) -> None:
         """Lets a cluster forwarder report the owner's outcome (`X-AutoOrg-Outcome`) and executing pod for a handoff root."""
-        with self._handoffs_guard:
-            contexts = [c for c in self._handoffs.values() if c.root_envelope_id and c.root_envelope_id == envelope_id]
-        for ctx in contexts:
-            ctx.report(outcome)
-            if executed_pod and ctx.executed_pod is None:
-                ctx.executed_pod = executed_pod
+        self._deliveries.report_forwarded_outcome(envelope_id, outcome, executed_pod)
 
     def record_ingress_event(self, correlation_id: str, kind: str, detail: str) -> None:
         """Records an `INGRESS_*` flight event for the durable inbox."""

@@ -250,7 +250,7 @@ export function organizationMap(ctx, model, select, correlation) {
     const section = el('div', 'mc-neighbors', el('h3', '', title));
     if (!event) return section;
     const action = button('', () => execution.seek(delta));
-    action.append(el('small', '', event.eventKind ?? event.event_kind), el('strong', '', event.principal));
+    action.append(el('small', '', event.eventKind), el('strong', '', event.principal));
     section.append(el('div', 'mc-person', action));
     return section;
   }

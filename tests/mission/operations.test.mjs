@@ -129,7 +129,7 @@ test('overview updates flight activity and staged counts locally; resync replace
   const fleet = root.children[2].children[0];
   const turn = { eventType: 'flight', payload: { data: { eventKind: 'ACTOR_TURN', principal: 'Shop[2]' } } };
   assert.equal(await root.update([turn, { eventType: 'packet' }, { ...turn, orgId: 'other' },
-    { eventType: 'flight', payload: { data: { event_kind: 'CONTRACT_VIOLATION' } } },
+    { eventType: 'flight', payload: { data: { eventKind: 'CONTRACT_VIOLATION' } } },
     { eventType: 'memory_state', payload: { data: { storeName: 'Notes', staged: [{}] } } },
   ]), true);
   assert.equal(snapshots, 1);

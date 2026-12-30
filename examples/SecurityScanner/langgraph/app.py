@@ -48,8 +48,8 @@ def main() -> None:
             dict(req),
         )
 
-        for ev in [f for f in engine.flight_log if f["correlation_id"] == scan_id]:
-            print(f"  • {ev['event_kind']:<24} | {ev['principal']:<30} | {ev['detail']}")
+        for ev in [f for f in engine.flight_log if f["correlationId"] == scan_id]:
+            print(f"  • {ev['eventKind']:<24} | {ev['principal']:<30} | {ev['detail']}")
 
         label = "previewed (dry-run)" if args.dry_run else "opened"
         print(f"\nIssues {label} ({len(opened_issues)}):")

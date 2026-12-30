@@ -108,7 +108,7 @@ def main() -> None:
                 before = len(engine.flight_log)
                 fn()
                 for fl in engine.flight_log[before:]:
-                    if fl.get("event_kind") in ("MAX_TURNS_ESCALATE", "ESCALATE"):
+                    if fl.get("eventKind") in ("MAX_TURNS_ESCALATE", "ESCALATE"):
                         busy_projects[pid] = False
                         activities[pid] = str(fl.get("detail", ""))
                     broadcast({"type": "flight", "project_id": pid, **fl})

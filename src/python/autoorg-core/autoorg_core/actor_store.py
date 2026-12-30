@@ -87,11 +87,11 @@ def _deserialize_state(raw: dict[str, Any]) -> ActorInstanceState:
         actor_version=raw.get("actor_version"),
         processed_envelope_ids=set(raw["processed_ids"]),
         effect_ledger=decode_effect_ledger(raw.get("effect_ledger", [])),
-        stashed_envelopes=[_decode_envelope(e) for e in raw["stashed_envelopes"]],
+        stashed_envelopes=[decode_envelope(e) for e in raw["stashed_envelopes"]],
     )
 
 
-def _decode_envelope(raw: dict[str, Any]) -> OrgEnvelope:
+def decode_envelope(raw: dict[str, Any]) -> OrgEnvelope:
     for name in ("envelope_id", "correlation_id", "sender", "target", "msg_type"):
         if not isinstance(raw[name], str):
             raise ValueError(f"Envelope {name} must be a string")
@@ -183,7 +183,7 @@ def _validate_batch(batch: dict[str, Any]) -> None:
             if type(batch[opt]) is not int or batch[opt] < 0:
                 raise ValueError(f"Batch {opt} must be a non-negative integer")
     for envelope in batch["replay_envelopes"]:
-        _decode_envelope(envelope)
+        decode_envelope(envelope)
     for effect in batch["effects"]:
         kind = effect["kind"]
         if kind not in _EFFECT_FIELDS:
@@ -193,7 +193,7 @@ def _validate_batch(batch: dict[str, Any]) -> None:
         for name in _EFFECT_FIELDS[kind]:
             value = effect[name]
             if name in ("envelope", "response_envelope"):
-                _decode_envelope(value)
+                decode_envelope(value)
             elif name in ("args", "context_args"):
                 if not isinstance(value, dict):
                     raise ValueError(f"Effect {name} must be an object")
