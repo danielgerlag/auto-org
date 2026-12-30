@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
-import { assertNotes, recordNotes } from './event-notes.mjs';
+import { assertNotes, listenerSaved, recordNotes } from './event-notes.mjs';
 import { eventService, protectedTool, resultOf } from './fakes.mjs';
 import { closeBrowser, connect, filesWith, fixture, machine, owner, root, sink, sleep, until } from './harness.mjs';
 
@@ -276,12 +276,14 @@ describe('events in', () => {
     await until('what appeared meanwhile', () => noted().includes('while-paused'));
 
     const folder = join(on.home, 'owner', 'events');
-    assert.equal(readdirSync(folder).length, 1);
+    // The tool can receive the item before the listener has persisted its receipt.
+    await until('one committed listener file with the resumed delivery and no siblings',
+      () => listenerSaved(folder, `${org}.new_item.json`, 1));
     const gone = await ai.call('delete_org', { org_id: org }, { fails: null });
     await approve(gone.data.consentUrl);
     await sleep(every);
     const last = service.reads.length;
-    await until('it to be forgotten', () => readdirSync(folder).length === 0, 30_000);
+    await until('all listener files to be removed', () => readdirSync(folder).length === 0, 30_000);
     assert.equal(service.reads.length, last);
   });
 

@@ -1,4 +1,21 @@
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+// DesktopFiles.WritePrivate flushes a temporary sibling before replacing the JSON.
+// Wait for the committed receipt and an exact directory match. A leaked file must
+// prevent success even if the expected document is already up to date.
+export function listenerSaved(folder, filename, delivered) {
+  const names = readdirSync(folder);
+  if (names.length !== 1 || names[0] !== filename) return false;
+  try {
+    return JSON.parse(readFileSync(join(folder, filename), 'utf8')).delivered === delivered;
+  } catch (error) {
+    // Another check can replace the document between listing and opening it on Windows.
+    if (['ENOENT', 'EBUSY', 'EPERM', 'EACCES'].includes(error.code)) return false;
+    throw error;
+  }
+}
 
 // The destination applies a write before the HTTP response. Its ledger survives a desktop host crash.
 export function recordNotes(log) {
