@@ -250,6 +250,9 @@ public static partial class RuntimeCertificationHarness
                         $"HTTP/1.1 {response.Status}\r\nContent-Type: application/json\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
                     await stream.WriteAsync(head, _stop.Token).ConfigureAwait(false);
                     await stream.WriteAsync(body, _stop.Token).ConfigureAwait(false);
+                    // Closing with unread request bytes would reset the connection and could lose the reply.
+                    client.Client.Shutdown(SocketShutdown.Send);
+                    await stream.CopyToAsync(Stream.Null, _stop.Token).ConfigureAwait(false);
                 }
                 catch (Exception ex) when (ex is IOException or OperationCanceledException or SocketException or System.Text.Json.JsonException) { }
             }
@@ -265,10 +268,14 @@ public static partial class RuntimeCertificationHarness
                     : Completion("", 100, 10, "emit_Answer_to_External", new JsonObject { ["id"] = "A", ["text"] = "ok" })),
                 ToolThenDrop when !afterTool => ("200 OK", Completion("", 100, 10, "decide_Tier", new JsonObject { ["score"] = 1 })),
                 Judge => ("200 OK", Completion("0", 40, 2)),
-                Reject => ("400 Bad Request", new JsonObject { ["error"] = new JsonObject { ["message"] = "tck rejection", ["type"] = "invalid_request_error" } }),
+                Reject => ("400 Bad Request", Error("tck rejection")),
+                null => ("411 Length Required", Error("The TCK model endpoint needs a JSON body with a Content-Length header.")),
                 _ => null
             };
         }
+
+        private static JsonObject Error(string message)
+            => new() { ["error"] = new JsonObject { ["message"] = message, ["type"] = "invalid_request_error" } };
 
         private static JsonObject Completion(string text, int input, int output, string? tool = null, JsonObject? arguments = null)
         {
@@ -294,6 +301,7 @@ public static partial class RuntimeCertificationHarness
             };
         }
 
+        /// <summary>The JSON body, empty when no Content-Length was sent, or null when the client disconnected.</summary>
         private static async Task<JsonObject?> ReadBodyAsync(NetworkStream stream, CancellationToken ct)
         {
             var received = new MemoryStream();
@@ -313,7 +321,7 @@ public static partial class RuntimeCertificationHarness
                     if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase))
                         length = int.Parse(line["Content-Length:".Length..], System.Globalization.CultureInfo.InvariantCulture);
             }
-            return length == 0 ? null : JsonNode.Parse(received.GetBuffer().AsSpan(bodyStart, length))?.AsObject();
+            return length == 0 ? [] : JsonNode.Parse(received.GetBuffer().AsSpan(bodyStart, length))?.AsObject();
         }
 
         public async ValueTask DisposeAsync()
