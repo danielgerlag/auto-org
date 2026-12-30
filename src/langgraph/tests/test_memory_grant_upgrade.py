@@ -320,6 +320,9 @@ def test_stores_with_one_backend_instance_close_it_after_the_last_operation_thro
         assert not shared.closed
         drop("Board", "Trail")
         assert not shared.closed
+        drop("Board")
+    assert not shared.closed
+    drop("Board", "Trail")
     assert shared.closed
 
 

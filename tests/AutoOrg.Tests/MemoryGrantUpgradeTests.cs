@@ -254,8 +254,11 @@ public sealed class MemoryGrantUpgradeTests
         Assert.False(shared.Closed);
         Keep();
         Assert.False(shared.Closed);
+        Keep("Trail");
         shared.Release();
         await read.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.False(shared.Closed);
+        Keep();
         Assert.True(shared.Closed);
     }
 

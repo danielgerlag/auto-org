@@ -119,6 +119,8 @@ public sealed class ScopedMemoryBroker
     private readonly string _baseDirectory;
     private readonly Func<string, string, float[]?>? _embedder;
     private volatile Snapshot _active;
+    /// <summary>Backends out of use whose last operation may still be running. Only upgrades touch this.</summary>
+    private List<OpenBackend> _retired = [];
 
     public ScopedMemoryBroker(
         OrgSpec spec,
@@ -149,8 +151,9 @@ public sealed class ScopedMemoryBroker
             _bindings?.TryGetValue(name, out binding);
             var instance = MemoryBackendFactory.Create(name, kind, binding, _baseDirectory, _embedder);
             // A plugin may give several stores the same instance, which then closes with the last of them.
-            var store = new Store(active.Stores.Concat(opened).Select(s => s.Backend).FirstOrDefault(b => ReferenceEquals(b.Instance, instance))
-                ?? new OpenBackend(instance), kind);
+            // It may also give back one that an earlier upgrade retired and that is still busy.
+            var store = new Store(active.Stores.Concat(opened).Select(s => s.Backend).Concat(_retired)
+                .FirstOrDefault(b => ReferenceEquals(b.Instance, instance) && b.TryKeep()) ?? new OpenBackend(instance), kind);
             opened.Add(store);
             return store;
         }
@@ -247,6 +250,13 @@ public sealed class ScopedMemoryBroker
     public int CurateStagedAtIndex(string curatorPrincipal, string storeName, int index, bool promote)
         => UseShared(storeName, backend => backend.CurateStagedAtIndex(index, promote));
 
+    /// <summary>
+    /// Curates the proposal at <paramref name="index"/> if it is still <paramref name="expected"/>. False when it isn't, or
+    /// when the store can't check that.
+    /// </summary>
+    public bool TryCurateStagedAtIndex(string storeName, int index, (string ProposedBy, string Entry) expected, bool promote)
+        => UseShared(storeName, backend => backend is InMemoryStoreBackend store && store.TryCurateStagedAtIndex(index, expected, promote));
+
     public IReadOnlyList<string> ReadPrivate(string callerAgent, string ownerAgent, string storeName)
         => UsePrivate(callerAgent, ownerAgent, storeName, "access", backend => backend.ReadAll());
 
@@ -331,9 +341,11 @@ public sealed class ScopedMemoryBroker
     }
 
     /// <summary>Closes the backends that no active store uses any more.</summary>
-    private static void Retire(IEnumerable<Store> stores, Snapshot active)
+    private void Retire(IEnumerable<Store> stores, Snapshot active)
     {
-        foreach (var backend in stores.Select(s => s.Backend).Except(active.Stores.Select(s => s.Backend))) backend.Retire();
+        var unused = stores.Select(s => s.Backend).Except(active.Stores.Select(s => s.Backend)).ToList();
+        foreach (var backend in unused) backend.Retire();
+        _retired = _retired.Union(unused).Where(b => b.IsDraining).ToList();
     }
 
     /// <summary>The memory of a bundle that isn't active yet. Disposing it without activating closes the stores it opened.</summary>
@@ -352,12 +364,12 @@ public sealed class ScopedMemoryBroker
             var previous = _broker._active;
             _broker._active = _next;
             _opened = [];
-            Retire(previous.Stores.Except(_next.Stores), _next);
+            _broker.Retire(previous.Stores, _next);
         }
 
         public void Dispose()
         {
-            Retire(_opened, _broker._active);
+            _broker.Retire(_opened, _broker._active);
             _opened = [];
         }
     }
@@ -381,6 +393,23 @@ public sealed class ScopedMemoryBroker
         private bool _retired;
 
         public IMemoryStoreBackend Instance => instance;
+
+        /// <summary>Whether it is retired and waits for its last operation.</summary>
+        public bool IsDraining
+        {
+            get { lock (_lock) return _retired && _operations > 0; }
+        }
+
+        /// <summary>Takes a retirement back. False when it has closed already.</summary>
+        public bool TryKeep()
+        {
+            lock (_lock)
+            {
+                if (_retired && _operations == 0) return false;
+                _retired = false;
+                return true;
+            }
+        }
 
         public bool TryEnter()
         {

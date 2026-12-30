@@ -720,6 +720,20 @@ class _OpenBackend:
         self._operations = 0
         self._retired = False
 
+    @property
+    def is_draining(self) -> bool:
+        """Whether it is retired and waits for its last operation."""
+        with self._lock:
+            return self._retired and self._operations > 0
+
+    def try_keep(self) -> bool:
+        """Takes a retirement back. False when it has closed already."""
+        with self._lock:
+            if self._retired and not self._operations:
+                return False
+            self._retired = False
+            return True
+
     def try_enter(self) -> bool:
         with self._lock:
             if self._retired:
@@ -770,13 +784,6 @@ class _Snapshot:
         return [*self.shared.values(), *self.private.values()]
 
 
-def _retire(stores: Iterable[_Store], active: _Snapshot) -> None:
-    """Closes the backends that no active store uses any more."""
-    used = {store.backend for store in active.stores}
-    for backend in {store.backend for store in stores} - used:
-        backend.retire()
-
-
 class MemoryUpgrade:
     """The memory of a bundle that isn't active yet. Leaving the `with` block without `activate` closes the stores it opened."""
 
@@ -787,13 +794,13 @@ class MemoryUpgrade:
         """Puts the bundle's grants and stores in force, then closes the stores it removed. Never fails."""
         previous, self._broker._active = self._broker._active, self._next
         self._opened = []
-        _retire(previous.stores, self._next)
+        self._broker._retire(previous.stores, self._next)
 
     def __enter__(self) -> MemoryUpgrade:
         return self
 
     def __exit__(self, *_: Any) -> None:
-        _retire(self._opened, self._broker._active)
+        self._broker._retire(self._opened, self._broker._active)
         self._opened = []
 
 
@@ -812,6 +819,8 @@ class ScopedMemoryBroker:
         self._root = base_dir or Path.cwd()
         self._embed_factory = embed_factory
         self._active = _Snapshot(MemoryGrants({}), {}, {})
+        # Backends out of use whose last operation may still be running. Only upgrades touch this.
+        self._retired: list[_OpenBackend] = []
         with self.prepare_upgrade(bundle) as initial:
             initial.activate()
 
@@ -826,7 +835,9 @@ class ScopedMemoryBroker:
                 return kept
             instance = self._create_backend(name, kind)
             # A plugin may give several stores the same instance, which then closes with the last of them.
-            shared = (s.backend for s in [*active.stores, *opened] if s.backend.instance is instance)
+            # It may also give back one that an earlier upgrade retired and that is still busy.
+            known = [*(s.backend for s in [*active.stores, *opened]), *self._retired]
+            shared = (b for b in known if b.instance is instance and b.try_keep())
             store = _Store(next(shared, None) or _OpenBackend(instance), kind)
             opened.append(store)
             return store
@@ -839,8 +850,15 @@ class ScopedMemoryBroker:
                  for agent in ir.get("agents") or [] for pm in agent.get("privateMemories") or []
                  for name in [f"{agent['name']}.{pm['name']}"]}), opened)
         except BaseException:
-            _retire(opened, active)
+            self._retire(opened, active)
             raise
+
+    def _retire(self, stores: Iterable[_Store], active: _Snapshot) -> None:
+        """Closes the backends that no active store uses any more."""
+        unused = {store.backend for store in stores} - {store.backend for store in active.stores}
+        for backend in unused:
+            backend.retire()
+        self._retired = [backend for backend in {*self._retired, *unused} if backend.is_draining]
 
     def _create_backend(self, store_key: str, kind: str) -> MemoryBackendBase:
         binding, embed_factory = self._bindings.get(store_key), self._embed_factory

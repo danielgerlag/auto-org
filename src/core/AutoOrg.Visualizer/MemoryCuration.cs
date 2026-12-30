@@ -11,6 +11,14 @@ public static class MemoryCuration
         string action, out int promoted)
     {
         promoted = 0;
+        try { return ApplyToStore(memory, storeName, curator, body, action, out promoted); }
+        catch (UnknownMemoryStoreException) { return UnknownStore(storeName); }
+    }
+
+    private static IResult? ApplyToStore(ScopedMemoryBroker memory, string storeName, string curator, JsonObject body,
+        string action, out int promoted)
+    {
+        promoted = 0;
         var promote = action != "discard";
         int? index = body["index"] is JsonValue value && value.TryGetValue<int>(out var i) ? i : null;
         if (body.TryGetPropertyValue("expectedProposal", out var expected))
@@ -20,25 +28,16 @@ public static class MemoryCuration
                 proposal["entry"] is not JsonValue text || !text.TryGetValue<string>(out var entry) ||
                 action is not ("promote" or "discard"))
                 return Results.BadRequest(new { ok = false, error = "Expected a nonnegative index, proposedBy and entry strings, and promote or discard." });
-            if (!memory.TryGetSharedBackend(storeName, out var store)) return UnknownStore(storeName);
-            if (store is not InMemoryStoreBackend backend ||
-                !backend.TryCurateStagedAtIndex(index.Value, (author, entry), promote))
+            if (!memory.TryCurateStagedAtIndex(storeName, index.Value, (author, entry), promote))
                 return Results.Conflict(new { ok = false, error = "Proposal changed or conditional curation is unsupported." });
             promoted = promote ? 1 : 0;
         }
+        else if (index is int position)
+            promoted = memory.CurateStagedAtIndex(curator, storeName, position, promote);
+        else if (promote)
+            promoted = memory.CurateStagedProposals(curator, storeName);
         else
-        {
-            try
-            {
-                if (index is int position)
-                    promoted = memory.CurateStagedAtIndex(curator, storeName, position, promote);
-                else if (promote)
-                    promoted = memory.CurateStagedProposals(curator, storeName);
-                else
-                    memory.ClearStaged(storeName);
-            }
-            catch (UnknownMemoryStoreException) { return UnknownStore(storeName); }
-        }
+            memory.ClearStaged(storeName);
         return null;
     }
 
