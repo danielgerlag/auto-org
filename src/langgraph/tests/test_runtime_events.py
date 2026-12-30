@@ -1,4 +1,5 @@
 """Model failures and flight events match the .NET MAF runtime (`OrgFabricEngine`)."""
+from copy import deepcopy
 from datetime import datetime
 import json
 from pathlib import Path
@@ -220,6 +221,22 @@ def test_redelivery_after_a_failed_turn_replays_its_messages_instead_of_running_
         assert delivered == ["failed", "Answer"] and not pending(engine)
         assert model.calls == calls
         assert len(events(engine, "AGENT_TOOL_CALL")) == len(events(engine, "AGENT_ERROR")) == 1
+
+
+def test_failed_compaction_after_an_emit_is_a_model_failure(tmp_path, bundle):
+    def compact(agent, messages, policy):
+        if messages[-1]["role"] == "assistant":
+            raise unreachable()
+        return messages
+
+    with engine_for(tmp_path, deepcopy(bundle), reply(("Lookup_find", {"id": "A"}), ANSWER), reply()) as engine:
+        engine.kernel.agents["Helper"]["threadByField"] = "id"
+        engine.agent_runner._bindings = {"threads": {"compaction": {"strategy": "sliding_window", "trigger_tokens": 1}}}
+        engine.agent_runner._custom_compactor = compact
+        ask(engine)
+        assert "emitted=True, error=APIConnectionError" in events(engine, "AGENT_ERROR")[0]["detail"]
+        assert [o["msg_type"] for o in engine.get_external_outputs("run")] == ["Answer"]
+        assert engine.threads.load("Helper", "A") is None and not pending(engine)
 
 
 def test_an_escalated_message_can_be_submitted_again(tmp_path, bundle):

@@ -1617,21 +1617,24 @@ class LangGraphAgentRunner:
                     prior_processed[inbound_envelope_id] = copy.deepcopy(emitted_out)
                     return [{"envelope_id": eid, "emitted": ems} for eid, ems in sorted(prior_processed.items())]
 
-                def persist(last_asst: str) -> None:
+                def persist(history: list[dict[str, Any]]) -> None:
                     processed = mark_processed()
                     if thread_key is None:
                         if processed is not None and processed_key is not None:
                             self._threads.save(processed_ns, processed_key, processed)
                         return
-                    history = list(loaded_prior or [])
-                    history.append({"role": "user", "content": user_prompt})
-                    emitted_summary = "; ".join(f"{e['msg_type']}({json.dumps(e['payload'])})" for e in emitted_out)
-                    history.append({"role": "assistant", "content": last_asst or emitted_summary})
-                    history = _apply_compaction(history)
                     if processed is None:
                         self._threads.save(agent_name, thread_key, history)
                     else:
                         self._threads.save_with_processed(agent_name, thread_key, history, processed)
+
+                def next_history(last_asst: str) -> list[dict[str, Any]]:
+                    emitted_summary = "; ".join(f"{e['msg_type']}({json.dumps(e['payload'])})" for e in emitted_out)
+                    return _apply_compaction([
+                        *(loaded_prior or []),
+                        {"role": "user", "content": user_prompt},
+                        {"role": "assistant", "content": last_asst or emitted_summary},
+                    ])
 
                 def run_model() -> tuple[dict[str, Any], str]:
                     nonlocal loaded_prior
@@ -1703,6 +1706,8 @@ class LangGraphAgentRunner:
 
                 try:
                     final, last_text = run_model()
+                    # Compaction may call a summarizer model, so it can fail like the run itself.
+                    history = next_history(last_text) if thread_key is not None else []
                 except (*_POLICY_ERRORS, GraphBubbleUp):
                     raise
                 except Exception as exc:
@@ -1711,7 +1716,7 @@ class LangGraphAgentRunner:
                     if emitted_out and (processed := mark_processed()) is not None:
                         self._threads.save(processed_ns, processed_key, processed)
                     return {"escalated": False, "model_error": exc}
-                persist(last_text)
+                persist(history)
                 return final
             finally:
                 if bound_sandbox is not None and self._sandboxes is not None:
