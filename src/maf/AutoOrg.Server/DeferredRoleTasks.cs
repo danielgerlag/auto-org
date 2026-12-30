@@ -6,6 +6,7 @@ using AutoOrg.Core;
 using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
+using AutoOrg.Runtime.Orleans;
 using Microsoft.AspNetCore.Http;
 using Npgsql;
 
@@ -595,6 +596,19 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
             if (!_store.CommitsDecisionBeforeDelivery)
                 try { await _store.ReleaseClaimAsync(_scope, taskId, CancellationToken.None).ConfigureAwait(false); } catch { }
             return OrleansRoleTaskHttpErrors.ServiceUnavailable(ctx, forRespond: true, ex);
+        }
+        catch (ActorBundleRejectedException ex)
+        {
+            // Only grains throw this, and their store has the decision already. It is delivered once the actor is migrated.
+            Console.Error.WriteLine($"[role-tasks] response held for {_scope}/{taskId}: {ex.Message}");
+            return Results.Json(new
+            {
+                resolved = false,
+                applied = false,
+                code = "bundle_rejected",
+                error = $"The response is recorded, but {claimed.ActorName} is stopped, because its stored bundle does not meet the server's proof policy. It is applied once the actor is migrated.",
+                ingressPod
+            }, statusCode: StatusCodes.Status409Conflict);
         }
         catch (Exception ex)
         {

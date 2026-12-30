@@ -202,10 +202,12 @@ Runtimes trust public keys from `AORG_PROOF_TRUSTED_KEYS`, a path-separator-deli
 | Runtime | Trusted keys | Minimum verifier version | Re-verify on load |
 | :--- | :--- | :--- | :--- |
 | `aorg-server` | `--trusted-key <pem\|dir>` (repeatable) or `AORG_PROOF_TRUSTED_KEYS` | `--min-verifier-version <semver>` or `AORG_PROOF_MIN_VERIFIER_VERSION` | On by default. Disable with `--no-proof-reverify` or `AORG_PROOF_REVERIFY=false`. |
-| `.NET` library | `OrgBundle.FromManifestJson(json, ProofPolicy.StrictFormal, new ProofTrustOptions { TrustedKeys = … })`, `OrgFabricEngine(..., proofTrust: …)` | `ProofTrustOptions.MinVerifierVersion` or `AORG_PROOF_MIN_VERIFIER_VERSION` | `ProofTrustOptions.None.WithReverification()` (`AutoOrg.Verify`) |
+| `.NET` library | `OrgBundle.FromManifestJson(json, ProofPolicy.StrictFormal, new ProofTrustOptions { TrustedKeys = … })`, `OrgFabricEngine(..., proofTrust: …)`, `new OrleansActorSettings(bundle, config, policy, trust)` | `ProofTrustOptions.MinVerifierVersion` or `AORG_PROOF_MIN_VERIFIER_VERSION` | `ProofTrustOptions.None.WithReverification()` (`AutoOrg.Verify`) |
 | Python | `verify_bundle_integrity(bundle, "strict_formal", trusted_keys=[pem, …])`, `AutoOrgLangGraphEngine(..., proof_trusted_keys=[…])` | `min_verifier_version="…"` / `proof_min_verifier_version="…"` or `AORG_PROOF_MIN_VERIFIER_VERSION` | Not available. Python runtimes need a signed certificate. |
 
 The trust-chain options in the next section are configured the same way in each runtime.
+
+The policy a host starts with also applies to every later upgrade, and the caller of an upgrade can't weaken it: `UpgradeBundleAsync` in .NET, `upgrade_bundle` and `hot_swap_bundle` in Python, and `MigrateStateAsync` on Orleans grains. A grain that stored a bundle checks it again when it activates, and [stops if the host refuses it](/sdk/dotnet-hosting#a-grain-whose-stored-bundle-is-refused). With re-verification on load, each silo proves each stored bundle once. If that takes longer than the Orleans activation timeout, calls fail until it is done, so prefer signed bundles.
 
 In tests, build a strict bundle with `ProofCertifier.Seal(spec, src, ProofCertifier.Certify(spec).Certificate!, testKey)` and trust `testKey`'s public key. Don't hand-construct `ProofAttestation("strict_formal", …)`, because `StrictFormal` ignores it.
 

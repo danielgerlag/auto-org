@@ -2,6 +2,7 @@ using System.Text.Json.Nodes;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
+using AutoOrg.Runtime.Orleans;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
@@ -161,6 +162,14 @@ internal static class IngressHttp
         catch (OrgValueTypeException ex)
         {
             return Failed(host, env, StatusCodes.Status400BadRequest, ex.Message, "invalid_payload");
+        }
+        // Retrying doesn't help until an operator migrates the actor. The log has the proof error.
+        catch (ActorBundleRejectedException ex)
+        {
+            logger.LogError(ex, "Ingress to a stopped actor for scope={Scope} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                host.Scope, env.CorrelationId, env.EnvelopeId, env.Target, env.MsgType);
+            return Failed(host, env, StatusCodes.Status409Conflict,
+                $"This {env.Target} is stopped, because its stored bundle does not meet the server's proof policy.", "bundle_rejected");
         }
         catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
         {

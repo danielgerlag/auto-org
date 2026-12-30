@@ -279,7 +279,7 @@ public class OrleansSpikeTests
             Assert.Equal("Committed", outcome);
 
             // Migrate using standard `ToManifestJson()` (previously threw NullReferenceException!)
-            bool migrated = await grain.MigrateStateAsync(b2.ToManifestJson(), ProofPolicy.DevBfs);
+            bool migrated = await grain.MigrateStateAsync(b2.ToManifestJson());
             Assert.True(migrated);
 
             var inspected = await grain.InspectStateAsync();

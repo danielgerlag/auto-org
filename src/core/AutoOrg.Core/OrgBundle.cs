@@ -650,8 +650,13 @@ public sealed record OrgBundle(
             reason = ex.Message;
             return false;
         }
+        return KeepsContractOf(current, out reason);
+    }
 
-        // Only the candidate was verified here. Compare against the contract actually running.
+    /// <summary>The second half of <see cref="CanHotSwapFrom(OrgBundle, ProofPolicy, ProofTrustOptions?, out string)"/>, for a bundle that is already verified.</summary>
+    internal bool KeepsContractOf(OrgBundle current, out string reason)
+    {
+        // Compare against the contract actually running, not the one its manifest claims.
         var activeContract = ComputeContractSha256(current.Spec);
         if (!string.Equals(ContractSha256, activeContract, StringComparison.Ordinal))
         {
@@ -684,6 +689,17 @@ public sealed record OrgBundle(
         => FromManifestJson(json, policy, trust, out _);
 
     public static OrgBundle FromManifestJson(string json, ProofPolicy policy, ProofTrustOptions? trust, out AcceptedProof? accepted)
+    {
+        var bundle = ReadWithoutVerifying(json);
+        accepted = bundle.CheckIntegrity(policy, trust);
+        return bundle;
+    }
+
+    /// <summary>
+    /// Parses a manifest without checking its hashes, its program or its proof. Never run the result: it only describes the
+    /// state that a refused bundle left behind.
+    /// </summary>
+    internal static OrgBundle ReadWithoutVerifying(string json)
     {
         JsonDocument doc;
         try { doc = JsonDocument.Parse(json); }
@@ -738,9 +754,7 @@ public sealed record OrgBundle(
                 }
             }
 
-            var bundle = new OrgBundle(spec, dto.RawSource, dto.ContractSha256, dto.LawSha256, dto.Attestation) { BundleVersion = version };
-            accepted = bundle.CheckIntegrity(policy, trust);
-            return bundle;
+            return new OrgBundle(spec, dto.RawSource, dto.ContractSha256, dto.LawSha256, dto.Attestation) { BundleVersion = version };
         }
     }
 

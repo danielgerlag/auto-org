@@ -167,12 +167,32 @@ builder.UseOrleans(silo =>
         .UseAzureTableReminderService(o => o.TableServiceClient = tableClient);
 });
 
+var proofTrust = ProofTrustOptions.FromEnvironment(); // AORG_PROOF_TRUSTED_KEYS and the other AORG_PROOF_* settings
+var bundle = OrgBundle.FromManifestJson(manifestJson, ProofPolicy.StrictFormal, proofTrust);
 var config = OrgRuntimeConfig.FromBindingsFile("bindings/aorg.prod.toml", bundle.Spec);
-builder.Services.AddSingleton(new OrleansActorSettings(bundle, config));
+builder.Services.AddSingleton(new OrleansActorSettings(bundle, config, ProofPolicy.StrictFormal, proofTrust));
 builder.Services.AddSingleton<IOrleansEffectHost, MyOrleansEffectHost>();
 ```
 
 `OrleansActorSettings` gives the grains the bundle they start from and the `[tunables]` overrides they decide with. A silo doesn't start without it, or when an override isn't declared by the bundle or is outside its proven range. `MigrateStateAsync` checks the overrides against the next bundle and leaves the grain unchanged when they don't fit, as `UpgradeBundleAsync` does for a whole engine. A grain can also come back with a stored bundle that newly deployed overrides don't fit. It then rejects messages with `OrgBindingsValidationException` until it is migrated or the overrides are changed.
+
+The proof policy and trust options are the minimum for every bundle a grain runs. Pass the same values as to `OrgFabricEngine`. The constructor throws `OrgBundleIntegrityException` when `bundle` doesn't meet them, and so does `MigrateStateAsync` for the next bundle. A stored bundle is checked again when its grain activates.
+
+#### A grain whose stored bundle is refused
+
+A stored bundle can stop meeting the policy, for example because you moved from `DevBfs` to `StrictFormal`, removed a trusted key, or the stored record was changed. The grain then stops. It never switches to the silo's bundle, because its state may not match.
+
+- **Turns, timeouts and reminders** don't run. Calls fail with `ActorBundleRejectedException`, which names the actor, the key and the reason. Reminders stay registered, so their next tick after recovery runs. The activation logs the same reason as an error.
+- **The outbox is held**, not delivered and not dead-lettered, and no attempts are used up. Its effects were decided by a program without accepted proof, and an irreversible tool call can't be taken back. Order matters too, so the harmless effects wait with the others.
+- **`InspectStateAsync`** still works.
+- **Senders give up after their usual retries.** Another actor's emit to the stopped grain is dead-lettered in the sender after 8 attempts. A durable inbox entry is dead-lettered after `max_attempts`, and you can requeue it later. A role-task response stays recorded and is retried once a minute.
+
+To recover:
+
+1. Read `PendingOutbox` with `InspectStateAsync` or `GET /v1/state/{actor}/{key}`. Remove each effect that must not happen with `AcknowledgeOutboxItemAsync(itemId)`.
+2. Call `MigrateStateAsync` with an accepted bundle that has the same contract. The same program works once it is signed, and needs no `migrate` block. The grain then runs again and **delivers the effects that are still pending**.
+
+Instead of step 2, you can make the host accept the stored bundle, for example by trusting its key again, and restart the silos. A silo remembers its answer for a bundle until it restarts. If the stored bundle can't be read at all, restore the grain's record from a backup.
 
 Implement `IOrleansEffectHost` to bridge pre-commit effects, post-commit outbox dispatch (tools, memories, emits to downstream `IOrgActorGrain`s or AI agents), and SLA escalations:
 

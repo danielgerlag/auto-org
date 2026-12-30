@@ -14,7 +14,9 @@ internal static class OrleansTestSettings
     /// <summary>For silos whose tests use only the inbox or role task grains.</summary>
     public static OrleansActorSettings NoActors { get; } = For(OrgBundle.Build(AorgParser.Parse(NoActorsSource), NoActorsSource));
 
-    /// <summary><paramref name="bundle"/> without bindings.</summary>
-    public static OrleansActorSettings For(OrgBundle bundle)
-        => new(bundle, new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()));
+    /// <summary><paramref name="bundle"/> without bindings, on a host that requires no proof.</summary>
+    public static OrleansActorSettings For(OrgBundle bundle) => For(bundle, new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()));
+
+    /// <summary>A host that requires no proof.</summary>
+    public static OrleansActorSettings For(OrgBundle bundle, OrgRuntimeConfig config) => new(bundle, config, ProofPolicy.UnsafeUnverified, ProofTrustOptions.None);
 }

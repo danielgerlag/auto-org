@@ -467,6 +467,7 @@ public static class ApplianceHostBuilder
         if (roleTaskMode == "webhook" && HasRoleTaskAssignments(bundle.Spec))
             throw new NotSupportedException("--role-tasks webhook is not supported with --cluster orleans; use --role-tasks deferred (GET /v1/role-tasks/pending, POST /v1/role-tasks/{taskId}/respond).");
 
+        var proofTrust = options.BuildProofTrust();
         var engine = new OrgFabricEngine(
             bundle,
             options.EffectiveProofPolicy,
@@ -476,7 +477,7 @@ public static class ApplianceHostBuilder
             externs,
             actorStateStore: new InMemoryActorStateStore(),
             reminderStore: new InMemoryReminderStore(),
-            proofTrust: options.BuildProofTrust());
+            proofTrust: proofTrust);
         var memory = engine.Memory;
         var egressUrl = config.ServerBinding?.EgressWebhookUrl;
         var egressSecret = config.ServerBinding?.EgressHmacSecret;
@@ -488,7 +489,7 @@ public static class ApplianceHostBuilder
             disposables.Add(egress);
         }
 
-        builder.Services.AddSingleton(new OrleansActorSettings(bundle, config));
+        builder.Services.AddSingleton(new OrleansActorSettings(bundle, config, options.EffectiveProofPolicy, proofTrust));
         builder.Services.AddSingleton(memory);
         builder.Services.AddSingleton(sp =>
             new OrleansRoleTaskGateway(bundle, sp.GetRequiredService<IGrainFactory>(), config, autoRespond: roleTaskMode == "auto"));

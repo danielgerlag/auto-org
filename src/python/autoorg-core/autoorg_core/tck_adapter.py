@@ -187,7 +187,7 @@ def handle_tck_request(
                 pre.get("payload") or {},
                 envelope_id=pre["envelopeId"],
             )
-            eng.hot_swap_bundle(next_bundle, proof_policy=policy)
+            eng.hot_swap_bundle(next_bundle)
             live_state = eng.actor_states.get(pre["target"], {}).get(pre["correlationId"])
             state_preserved = (
                 live_state is not None

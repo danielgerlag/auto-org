@@ -57,6 +57,9 @@ Grains apply `[tunables]` and `[delivery] max_hops` like the other modes. They d
 the other `[delivery]` settings, or `[delivery.targets.<Actor>]`. The server logs a warning at startup that names the ones you configured.
 Actor state follows `--orleans-provider`, not `[actors]`.
 
+Grains also apply `--proof-policy` and the trusted keys, to every bundle they migrate to and to the one they stored earlier.
+Before you raise the policy or remove a key, read [A grain whose stored bundle is refused](/sdk/dotnet-hosting#a-grain-whose-stored-bundle-is-refused).
+
 Run `bash scripts/verify_orleans.sh` to provision disposable PostgreSQL and Redis,
 initialize the pinned PostgreSQL schemas, and exercise two-silo HTTP routing,
 state recovery and deduplication after full cluster restart, and automatic durable
