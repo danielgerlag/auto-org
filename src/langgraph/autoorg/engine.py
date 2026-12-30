@@ -455,7 +455,7 @@ class AutoOrgLangGraphEngine:
             # Everything that can refuse the bundle comes first, so a failure leaves the current one fully active.
             if policy not in ("migrate_in_place", "drain_in_flight"):
                 raise ValueError(f"Unknown upgrade policy '{policy}'. Expected 'migrate_in_place' or 'drain_in_flight'.")
-            upgraded = BundleVersion.load(next_bundle, validate_against_bundle(self.bindings, next_bundle))
+            upgraded = BundleVersion.load(next_bundle, validate_against_bundle(self.bindings, next_bundle, running=self.bundle))
             with self.memory.prepare_upgrade(next_bundle) as memory:
                 return self._upgrade_to(upgraded, policy, memory)
 

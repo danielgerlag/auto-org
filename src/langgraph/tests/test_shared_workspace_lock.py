@@ -24,6 +24,7 @@ msg Build(id: Id)
 msg Review(id: Id)
 msg Check(id: Id)
 readonly tool Shell { run(id: Id) -> Str }
+readonly tool Other { run(id: Id) -> Str }
 role Owner sla 1h timeout expire
 agent Builder[id] {
   model "m" turns 2
@@ -100,7 +101,8 @@ def replicas(bundle, tmp_path):
     threads, engines = SharedThreads(), []
     register_thread_store("shared-test", lambda *_: threads)
 
-    def create(during=lambda request: None, *, agents, tool_workspace="repo", scope="entity", threads="shared-test", law=bundle):
+    def create(during=lambda request: None, *, agents, tool_workspace="repo", scope="entity", threads="shared-test", law=bundle,
+               other_workspace="repo"):
         config = tmp_path / f"replica-{len(engines)}.toml"
         config.write_text(f"""
 [models.tiers.m]
@@ -124,10 +126,14 @@ sandbox_workspace = "{workspace}"
 backend = "cli"
 command = '{Path(sys.executable).as_posix()}'
 sandbox_profile = "dev"
-{f'sandbox_workspace = "{tool_workspace}"' if tool_workspace else ""}
+sandbox_workspace = "{tool_workspace}"
 sandbox_scope = "{scope}"
-[tools.Shell.subcommand]
-run = '-c "print(1)"'
+subcommand.run = '-c "print(1)"'
+[tools.Other]
+backend = "cli"
+command = "unused"
+sandbox_profile = "dev"
+sandbox_workspace = "{other_workspace}"
 """, encoding="utf-8")
         engine = AutoOrgLangGraphEngine(law, config, proof_policy="unsafe_unverified", model_drivers=[Harness(during)])
         engines.append(engine)
@@ -208,18 +214,40 @@ def test_one_replica_needs_no_shared_database_to_take_turns(replicas, threads, t
     ({"Builder": "Scout", "Scout": "Builder"}, {}, "Builder -> Scout -> Builder"),
     # Two turns can have each other's thread key as their correlation.
     ({"Builder": "repo"}, {"scope": "correlation"}, "repo -> repo"),
-    # A tool without a workspace has one named after itself.
-    ({"Builder": "__tool__:Shell"}, {"tool_workspace": None, "scope": "correlation"}, "__tool__:Shell -> __tool__:Shell"),
-], ids=["conversations", "tool", "shared tool", "agent without a conversation", "crossed keys", "default workspace"])
+], ids=["conversations", "tool", "shared tool", "agent without a conversation", "crossed keys"])
 def test_bindings_whose_locks_form_a_circle_are_rejected(replicas, agents, tool, cycle):
     with pytest.raises(OrgBindingsValidationError, match=cycle):
         replicas(agents=agents, **tool)
 
 
+@pytest.mark.parametrize("workspace", ["__tool__:Shell", "__agent_processed__:Scout"])
+def test_the_runtimes_own_lock_names_are_not_allowed_as_a_workspace(replicas, workspace):
+    with pytest.raises(OrgBindingsValidationError, match="reserved"):
+        replicas(agents={"Builder": workspace})
+
+
+def _with_tools(bundle, **tools):
+    """The bundle with exactly these agents allowed to call one tool each."""
+    changed = deepcopy(bundle)
+    for agent in changed["ir"]["agents"]:
+        agent["tools"] = [{"toolName": tools[agent["name"]], "allowedOps": []}] if agent["name"] in tools else []
+    changed["lawSha256"] = compute_law_sha256(changed["ir"])
+    return changed
+
+
+def test_an_upgrade_is_refused_when_running_turns_could_lock_the_other_way_round(replicas, bundle):
+    # Builder's turns lock left, then right. After the upgrade, Reviewer's lock right, then left. Each bundle is fine alone.
+    bindings = {"agents": {"Builder": "left", "Reviewer": "right"}, "tool_workspace": "right", "other_workspace": "left"}
+    old, new = _with_tools(bundle, Builder="Shell"), _with_tools(bundle, Reviewer="Other")
+    replicas(**bindings, law=new)
+    engine = replicas(**bindings, law=old)
+    with pytest.raises(OrgBindingsValidationError, match="left -> right -> left"):
+        engine.hot_swap_bundle(new)
+    assert engine.bundle is old
+
+
 def test_an_upgrade_whose_locks_form_a_circle_is_refused(replicas, bundle):
-    before = deepcopy(bundle)
-    next(agent for agent in before["ir"]["agents"] if agent["name"] == "Builder")["tools"] = []
-    before["lawSha256"] = compute_law_sha256(before["ir"])
+    before = _with_tools(bundle)
     engine = replicas(agents={"Builder": "repo", "Reviewer": "Builder"}, tool_workspace="Reviewer", law=before)
     with pytest.raises(OrgBindingsValidationError, match="Builder -> Reviewer -> Builder"):
         engine.hot_swap_bundle(bundle)

@@ -1299,12 +1299,14 @@ def validate_tunables(bindings: OrgBindingsConfig, bundle: dict[str, Any]) -> di
     return dict(bindings.tunables)
 
 
-def validate_against_bundle(bindings: OrgBindingsConfig, bundle: dict[str, Any]) -> dict[str, float]:
+def validate_against_bundle(
+    bindings: OrgBindingsConfig, bundle: dict[str, Any], *, running: dict[str, Any] | None = None,
+) -> dict[str, float]:
     """Checks what only the organization can tell (.NET `OrgBindingsLoader.ValidateAgainstSpec`). Returns the tunable
-    overrides."""
+    overrides. `running` is the bundle an upgrade replaces, whose agent turns can still be in progress."""
     validate_lane_concurrency({name: target.lane_concurrency for name, target in bindings.ingress.targets.items()}, bundle["ir"])
     _validate_tool_sandboxes(bindings, bundle["ir"])
-    _validate_workspace_lock_order(bindings, bundle["ir"])
+    _validate_workspace_lock_order(bindings, [version["ir"] for version in (running, bundle) if version is not None])
     return validate_tunables(bindings, bundle)
 
 
@@ -1328,23 +1330,27 @@ def _called_tools(statements: list[dict[str, Any]]) -> Iterator[str]:
             yield from _called_tools(statement.get("elseBranch") or [])
 
 
-def _validate_workspace_lock_order(bindings: OrgBindingsConfig, ir: dict[str, Any]) -> None:
-    """Rejects bindings under which agents could wait for each other's locks forever.
+def _validate_workspace_lock_order(bindings: OrgBindingsConfig, versions: list[dict[str, Any]]) -> None:
+    """Rejects bindings under which agents of these organization versions could wait for each other's locks forever.
 
     A turn locks its conversation, then its workspace, then the workspace of each tool it calls. A workspace named after an
     agent shares the lock of that agent's conversation. Different turns can have equal keys of different kinds, such as one
     turn's thread key and another's correlation, so locks with one name count as the same lock here."""
+    for workspace in [entry.sandbox_workspace for entry in (*bindings.agent_sandboxes.values(), *bindings.tools.values())]:
+        if workspace and workspace.startswith("__"):
+            raise OrgBindingsValidationError(
+                f"sandbox_workspace = \"{workspace}\" is not allowed: names that start with \"__\" are reserved for the runtime's own locks.")
     taken_while_held: dict[str, set[str]] = {}
-    for agent in ir.get("agents") or []:
+    for agent in [agent for ir in versions for agent in ir.get("agents") or []]:
         name, sandbox = agent["name"], bindings.agent_sandboxes.get(agent["name"])
         turn_key = "thread" if agent.get("threadByField") else "correlation"
         held = [(name, "thread" if agent.get("threadByField") else "envelope")]
         if sandbox is not None:
             held.append((sandbox.sandbox_workspace or name, turn_key if sandbox.sandbox_workspace else held[0][1]))
         kinds = {"entity": turn_key, "correlation": "correlation", "shared": "default"}
-        tools = [(use["toolName"], bindings.tools.get(use["toolName"])) for use in agent.get("tools") or []]
-        called = [(tool.sandbox_workspace or f"__tool__:{tool_name}", kinds[tool.effective_sandbox_scope]) for tool_name, tool in tools
-                  if tool is not None and tool.effective_sandbox_scope in kinds]
+        tools = (bindings.tools.get(use["toolName"]) for use in agent.get("tools") or [])
+        called = [(tool.sandbox_workspace, kinds[tool.effective_sandbox_scope]) for tool in tools
+                  if tool is not None and tool.sandbox_workspace and tool.effective_sandbox_scope in kinds]
         for index, (lock, kind) in enumerate(held):
             following = taken_while_held.setdefault(lock, set())
             for other, other_kind in [*held[index + 1:], *called]:
