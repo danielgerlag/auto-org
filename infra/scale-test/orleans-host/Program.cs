@@ -327,7 +327,9 @@ sealed class ScaleOrleansEffectHost(
                     Sender = actorName,
                     Target = item.TargetOrTool,
                     MsgType = item.OpOrMsgType,
-                    PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal)
+                    PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal),
+                    FromOutbox = item.ItemId != Guid.Empty,
+                    IsRetry = item.IsRetry
                 };
                 var targetGrain = grains.GetGrain<IOrgActorGrain>($"{item.TargetOrTool}::{targetKey}");
                 await targetGrain.ReceiveEnvelopeAsync(nextDto);
