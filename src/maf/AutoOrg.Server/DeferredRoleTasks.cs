@@ -253,28 +253,6 @@ public sealed class DeferredRoleTaskInbox : IRoleTaskHandler
         return recovered;
     }
 
-    internal static async Task RunResponseRecoveryAsync(
-        Func<IEnumerable<(DeferredRoleTaskInbox Inbox, OrgFabricEngine Engine)>> getTargets,
-        CancellationToken ct)
-    {
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
-        try
-        {
-            do
-            {
-                foreach (var (inbox, engine) in getTargets())
-                {
-                    try { await inbox.RecoverStalledResponsesAsync(engine, ct: ct).ConfigureAwait(false); }
-                    catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-                    {
-                        Console.Error.WriteLine($"[role-tasks] response recovery failed for {inbox._scope}: {ex.Message}");
-                    }
-                }
-            } while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false));
-        }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-    }
-
     public Task<IReadOnlyList<DeferredRoleTaskTimeoutEvent>> SweepExpiredAsync(
         OrgFabricEngine engine,
         CancellationToken ct = default)

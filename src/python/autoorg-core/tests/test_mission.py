@@ -119,7 +119,7 @@ def test_bootstrap_dispatch_schema_tracks_external_routes_after_reload():
         }
         engine.ir = {}
         engine.bundle = {"ir": engine.ir}
-        engine.on_signal("flight", "reload", {"eventKind": "HOT_SWAP_LAW"})
+        engine.on_signal("flight", "reload", {"eventKind": "BUNDLE_HOT_SWAPPED"})
         assert schema() == {"routes": [], "messages": [], "enums": []}
 
 

@@ -105,7 +105,7 @@ def handle_tck_request(
         return {
             "runtime": runtime_name,
             "protocolVersion": "1.0",
-            "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes"],
+            "capabilities": ["bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events"],
         }
 
     if op == "verify_bundle":
@@ -606,6 +606,9 @@ def handle_tck_request(
     if inbox_result is not None:
         return inbox_result
 
+    if op == "runtime_events_test":
+        return _handle_runtime_events_test(p, engine_factory)
+
     if op == "internal_delivery_test":
         return _handle_internal_delivery_test(p, engine_factory)
 
@@ -614,6 +617,37 @@ def handle_tck_request(
         return sandbox_result
 
     raise ValueError(f"Unsupported TCK op '{op}'")
+
+
+def _handle_runtime_events_test(p: dict[str, Any], engine_factory: Callable[..., Any] | None) -> dict[str, Any]:
+    if engine_factory is None:
+        raise RuntimeError("runtime_events_test requires an engine_factory")
+    bundle = p["bundle"]
+    with engine_factory(
+        bundle,
+        Path(p["bindingsPath"]),
+        tools={t["name"]: lambda op_name, ctx, args: "ok" for t in bundle["ir"]["tools"]},
+        externs={"clamp_bonus": lambda args: max(0, int(args["amount"]))},
+    ) as eng:
+        if p.get("outboxMaxAttempts") is not None:
+            eng.outbox_max_attempts = int(p["outboxMaxAttempts"])
+        thrown = 0
+        for e in p["envelopes"]:
+            try:
+                eng.submit_external(e["correlationId"], e["sender"], e["target"], e["msgType"], e["payload"], envelope_id=e["envelopeId"])
+            except Exception:
+                thrown += 1
+        if p.get("hotSwap"):
+            eng.hot_swap_bundle(bundle)
+        batches = [b for entry in eng.actor_store.load_all() for b in entry.pending_batches]
+        dead = sum(1 for b in batches if b.get("dead"))
+        return {
+            "events": list(eng.flight_log),
+            "escalations": list(eng.escalations),
+            "pendingBatches": len(batches) - dead,
+            "deadBatches": dead,
+            "thrown": thrown,
+        }
 
 
 def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[..., Any] | None) -> dict[str, Any]:

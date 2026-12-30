@@ -149,7 +149,7 @@ def test_judge_constrained_token_and_guardrail_fail_closed():
     client = BedrockConverseClient(_FakeRuntime(responder), region="us-east-1")
     tiers = {"risk": {"provider": "bedrock", "deployment": "amazon.nova-micro-v1:0", "mode": "constrained_token"}}
     driver = BedrockJudgeDriver(client, tiers)
-    output, summary, _ms = driver.evaluate({
+    output, summary, _ms, *tokens = driver.evaluate({
         "name": "Screen",
         "decisionTier": "risk",
         "questions": [
@@ -164,13 +164,14 @@ def test_judge_constrained_token_and_guardrail_fail_closed():
     assert output["kind"]["confidence"] == 1.0
     assert output["severity"]["score"] == 1.0
     assert "guardrail" in summary
+    assert tokens == [15, 3]
 
     unparsed = BedrockConverseClient(_FakeRuntime(lambda _request: {
         "stopReason": "end_turn",
         "usage": {"inputTokens": 1, "outputTokens": 1},
         "output": {"message": {"content": [{"text": "maybe"}]}},
     }))
-    output, _, _ = BedrockJudgeDriver(unparsed, tiers).evaluate({
+    output, _, *_ = BedrockJudgeDriver(unparsed, tiers).evaluate({
         "name": "Screen",
         "decisionTier": "risk",
         "questions": [{"$type": "noul", "name": "injection", "prompt": "bad?"}],
@@ -195,7 +196,7 @@ def test_unparsed_choice_and_score_keep_structured_shape():
         "output": {"message": {"content": [{"text": "maybe"}]}},
     }))
     tiers = {"risk": {"provider": "bedrock", "deployment": "amazon.nova-micro-v1:0"}}
-    output, _, _ = BedrockJudgeDriver(client, tiers).evaluate({
+    output, _, *_ = BedrockJudgeDriver(client, tiers).evaluate({
         "name": "Screen",
         "decisionTier": "risk",
         "questions": [
@@ -216,7 +217,7 @@ def test_judge_error_is_logged_and_keeps_structured_shape(caplog):
     client = BedrockConverseClient(_FakeRuntime(_boom))
     tiers = {"risk": {"provider": "bedrock", "deployment": "anthropic.claude-sonnet-4-5-20250929-v1:0"}}
     with caplog.at_level("ERROR", logger="autoorg.bedrock"):
-        output, summary, _ = BedrockJudgeDriver(client, tiers).evaluate({
+        output, summary, *_ = BedrockJudgeDriver(client, tiers).evaluate({
             "name": "Screen",
             "decisionTier": "risk",
             "questions": [
@@ -241,7 +242,7 @@ def test_judge_non_service_error_is_uncertain():
 
     client = BedrockConverseClient(_FakeRuntime(_no_creds))
     tiers = {"risk": {"provider": "bedrock", "deployment": "amazon.nova-lite-v1:0"}}
-    output, summary, _ = BedrockJudgeDriver(client, tiers).evaluate({
+    output, summary, *_ = BedrockJudgeDriver(client, tiers).evaluate({
         "name": "Screen",
         "decisionTier": "risk",
         "questions": [{"$type": "noul", "name": "risky", "prompt": "Is it risky?"}],
@@ -302,7 +303,7 @@ def test_routing_judge_skips_foundry_when_tier_is_bedrock():
     }))
     tiers = {"risk": {"provider": "bedrock", "deployment": "amazon.nova-micro-v1:0"}}
     router = RoutingJudgeDriver(tiers, FoundryJudgeDriver(None, tiers), BedrockJudgeDriver(client, tiers))
-    output, summary, _ = router.evaluate({
+    output, summary, *_ = router.evaluate({
         "name": "Screen",
         "decisionTier": "risk",
         "questions": [{"$type": "noul", "name": "injection", "prompt": "bad?"}],

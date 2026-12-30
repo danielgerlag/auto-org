@@ -20,8 +20,12 @@ thread_keys = engine.threads.list_keys("ChatAgent")
 
 # Structured flight log (every JUDGE_EVAL, AGENT_RUN, ACTOR_TURN, OUTBOX_IRREVERSIBLE_CALL)
 for ev in engine.flight_log:
-    print(f"{ev['event_kind']} | {ev['principal']} | {ev['detail']}")
+    print(f"{ev['eventKind']} | {ev['principal']} | {ev['latencyMs']}ms | {ev['costUsd']} | {ev['detail']}")
 ```
+
+Event names and fields are the same as in .NET. See [Flight events](/runtime-target-spec#flight-events).
+
+A failed model call records `AGENT_ERROR` instead of raising from `submit_external`. The agent's `escalates` role is notified with `AGENT_ERROR_ESCALATE`. A transient failure still raises, and its outbox batch retries, when an actor sent the message and the agent had not yet called a tool or emitted anything. See [Model failures](/runtime-target-spec#model-failures).
 
 ---
 

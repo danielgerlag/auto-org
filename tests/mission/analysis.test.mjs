@@ -8,8 +8,8 @@ test('model sample excludes adjacent tools and escalations and counts only measu
   const summary = summarize([
     { eventKind: 'AGENT_RUN', inputTokens: 10, outputTokens: 2, latencyMs: 21, costUsd: .001 },
     { eventKind: 'AGENT_ERROR', inputTokens: 0, outputTokens: 0, latencyMs: 10 },
-    { event_kind: 'JUDGE_EVAL', detail: 'reject [33ms]' },
-    { eventKind: 'AGENT_RUN', detail: 'on Pay [turns=1] (15ms)', inputTokens: 5 },
+    { event_kind: 'JUDGE_EVAL', latencyMs: 33 },
+    { eventKind: 'AGENT_RUN', latencyMs: 15, inputTokens: 5 },
     { eventKind: 'AGENT_TOOL_CALL', inputTokens: 1, outputTokens: 5, latencyMs: 999 },
     { eventKind: 'AGENT_ERROR_ESCALATE' },
   ]);
@@ -66,7 +66,7 @@ test('live intelligence reconciles the scoped log without replacing configuratio
   assert.equal(await update([{ eventType: 'actor_state' }, send(flights[0]), send({ event_kind: 'AGENT_TOOL_CALL' })]), true);
   assert.equal(root.all('table')[0], activity);
   assert.match(root.text, /1 agent tool calls/);
-  await update([send({ event_kind: 'JUDGE_EVAL', detail: 'ok [23ms]' })]);
+  await update([send({ event_kind: 'JUDGE_EVAL', latencyMs: 23 })]);
   assert.match(root.text, /Model events 2/);
   assert.match(root.text, /P95 latency 23 ms/);
   flights = [];

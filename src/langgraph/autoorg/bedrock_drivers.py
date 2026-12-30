@@ -16,21 +16,30 @@ import time
 from typing import Any, Iterator
 
 from . import _constrained_token as judge
-from ._provider_utils import usage_response, clean_setting, tier_maps
+from ._provider_utils import JudgeResult, TokenUsage, usage_response, clean_setting, tier_maps
 
 
 DEFAULT_MAX_TOKENS = 4096
 _BLOCKED_STOPS = {"guardrail_intervened", "content_filtered"}
+_TRANSIENT_CODES = {
+    "throttlingexception", "throttling", "toomanyrequestsexception", "serviceunavailableexception",
+    "serviceunavailable", "requestlimitexceeded", "modelnotreadyexception", "slowdown",
+}
 
 
 _LOG = logging.getLogger("autoorg.bedrock")
 
 
 class BedrockConverseError(RuntimeError):
-    def __init__(self, code: str, message: str, *, content_filtered: bool = False):
+    def __init__(self, code: str, message: str, *, content_filtered: bool = False, status_code: int = 0):
         super().__init__(f"{code}: {message}" if code else message)
         self.code = code
         self.content_filtered = content_filtered
+        self.status_code = status_code
+
+    @property
+    def is_transient(self) -> bool:
+        return not self.content_filtered and (self.status_code in (429, 503) or self.code.lower() in _TRANSIENT_CODES)
 
 
 BEDROCK_API_KEY_ENV = "AWS_BEARER_TOKEN_BEDROCK"
@@ -242,7 +251,8 @@ def _error_from_exception(exc: Exception) -> BedrockConverseError | None:
         or "content filter" in message.lower()
         or code.lower() in _BLOCKED_STOPS
     )
-    return BedrockConverseError(code, message, content_filtered=filtered)
+    metadata = response.get("ResponseMetadata") or {}
+    return BedrockConverseError(code, message, content_filtered=filtered, status_code=int(metadata.get("HTTPStatusCode") or 0))
 
 
 def _parse_args(raw: Any) -> dict[str, Any]:
@@ -587,7 +597,7 @@ class BedrockJudgeDriver:
         self._client = client
         self._tiers = decision_tiers
 
-    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
+    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> JudgeResult:
         from autoorg_core.bindings import require_decision_tier
         t0 = time.monotonic()
         tier_cfg = require_decision_tier(self._tiers, judge_ir["decisionTier"])
@@ -602,6 +612,8 @@ class BedrockJudgeDriver:
             )
         deployment = str(tier_cfg.get("deployment") or "")
         evidence_text = "\n---\n".join("" if v is None else str(v) for v in evidence_values)
+
+        usage = TokenUsage()
 
         def eval_one(question: dict[str, Any]) -> tuple[str, Any, str, bool]:
             prompt, labels = judge.prompt_for("Bedrock", question)
@@ -631,12 +643,13 @@ class BedrockJudgeDriver:
                     detail = detail[:240]
                 name, value, summary = judge.uncertain(question, f"{question['name']}=ERR({code}): {detail}")
                 return name, value, summary, True
+            usage.add(turn.input_tokens, turn.output_tokens)
             if turn.blocked:
                 name, value, summary = judge.fail_closed(question, turn.stop_reason)
                 return name, value, summary, False
             return judge.parse_answer(question, turn.text, labels)
 
-        return judge.evaluate_questions(judge_ir["questions"], eval_one, t0)
+        return judge.evaluate_questions(judge_ir["questions"], eval_one, t0, usage)
 
 
 class RoutingJudgeDriver:
@@ -661,7 +674,7 @@ class RoutingJudgeDriver:
         self._openrouter = openrouter
         self._providers = {str(k).strip().lower(): v for k, v in (providers or {}).items()}
 
-    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
+    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> JudgeResult:
         from autoorg_core.bindings import require_decision_tier
         tier = require_decision_tier(self._tiers, judge_ir["decisionTier"])
         provider = str(tier.get("provider") or "foundry").strip().lower()

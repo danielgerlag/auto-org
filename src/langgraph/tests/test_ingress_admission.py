@@ -163,7 +163,7 @@ def test_key_cap_sheds_ingress_roots_on_a_busy_thread_by_agent_thread(tmp_path):
 
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     engine.agent_runner = LangGraphAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
-                                               ScopedMemoryBroker(bundle), InMemoryThreadStore(), {}, None, lambda *args: None)
+                                               ScopedMemoryBroker(bundle), InMemoryThreadStore(), {}, None, lambda *args, **fields: None)
     admission = engine.ingress_admission
 
     holder = _start(engine.submit_external, "t-a", "User", "Helper", "Ask", {"topic": "T1"}, ingress_root=True)

@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 import logging
 from pathlib import Path
@@ -30,7 +31,7 @@ from autoorg_core.actor_store import (
     ActorStateStore, UnknownEmitTargetError, create_actor_state_store, materialize_batch,
 )
 from autoorg_core.bindings import load_bindings, validate_bindings_config, validate_tunables
-from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker, ToolBudgetExceededError
+from autoorg_core.budget import BudgetSnapshot, CorrelationBudgetTracker, ToolBudgetExceededError, model_cost_usd
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
 from autoorg_core.cluster import ForwardedToolBudgetExceededError
 from autoorg_core.file_store import FileStore, create_file_store
@@ -58,6 +59,7 @@ from autoorg_core.migration import find_migration, migrate_actor_state
 from autoorg_core.telemetry import JsonlReplayRecorder, OrgTelemetry, delivery_metrics
 from autoorg_core.thread_store import InMemoryThreadStore, JsonDirThreadStore, ThreadStore
 from autoorg_core.tool_drivers import build_declarative_tools
+from ._provider_utils import JudgeResult
 from .outbox_leases import OutboxDeliveryLeases, _Lease
 from .checkpointer import create_checkpointer
 from .bedrock_drivers import (
@@ -72,6 +74,7 @@ from .bedrock_drivers import (
     validate_bedrock_bindings,
 )
 from .agent_runner import LangGraphAgentRunner
+from .model_failures import record_error_escalation
 from .foundry_drivers import (
     FoundryJudgeDriver,
     create_foundry_openai_client,
@@ -105,6 +108,10 @@ _log = logging.getLogger(__name__)
 
 class RoleTaskNotFoundError(LookupError):
     """No parked `interrupt()` role task matches the requested correlation/response."""
+
+
+def _elapsed_ms(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
 
 
 def _has_embedding_memory(bindings: dict[str, Any] | None) -> bool:
@@ -662,8 +669,9 @@ class AutoOrgLangGraphEngine:
             self._record_flight(
                 "system",
                 "OrgFabric",
-                "HOT_SWAP_LAW",
-                f"policy={policy} affected={affected} contract={next_bundle['contractSha256'][:12]} law={next_bundle['lawSha256'][:12]}",
+                "BUNDLE_HOT_SWAPPED",
+                f"policy={policy} affected={affected} law_sha256={next_bundle['lawSha256'][:12]} "
+                f"(contract_sha256 preserved={next_bundle['contractSha256'][:12]})",
             )
             return affected
 
@@ -930,11 +938,12 @@ class AutoOrgLangGraphEngine:
         if snap.on_exceeded_action == "escalate" and snap.escalate_role:
             self.escalations.append(f"{snap.escalate_role}:{snap.correlation_id}:BudgetExceeded")
 
-    def _invoke_budgeted_tool(self, name: str, op: str, ctx: dict[str, Any], args: dict[str, Any]) -> Any:
+    def _invoke_budgeted_tool(self, name: str, op: str, ctx: dict[str, Any], args: dict[str, Any]) -> tuple[Any, float | None]:
+        """The tool's result and what this call cost, or None when it was free."""
         tool = self.tools[name]
         try:
-            with self.budgets.reserve_tool_call(ctx["correlation_id"], name, ctx["idempotency_key"]):
-                return tool(op, ctx, args)
+            with self.budgets.reserve_tool_call(ctx["correlation_id"], name, ctx["idempotency_key"]) as cost:
+                return tool(op, ctx, args), cost or None
         except ToolBudgetExceededError as exc:
             self._report_tool_budget_exceeded(exc)
             raise
@@ -994,12 +1003,26 @@ class AutoOrgLangGraphEngine:
             # The old prefix remains safe. Failure accounting has its own owner fence.
             _log.exception("Checkpoint of %s[%s] batch %s failed", actor, key, batch_id)
         try:
-            self._record_batch_failure(
+            updated = self._record_batch_failure(
                 actor, key, batch_id, source["correlation_id"], str(exc), lease=attempt.lease,
                 permanent=isinstance(exc, (UnknownEmitTargetError, *_TOOL_BUDGET_ERRORS)),
             )
+            if updated is not None and updated.get("dead"):
+                self._escalate_dead_agent_emit(updated, attempt.index, exc)
         except Exception:
             _log.exception("Recording failure of %s[%s] batch %s failed", actor, key, batch_id)
+
+    def _escalate_dead_agent_emit(self, batch: dict[str, Any], failed_index: int, exc: Exception) -> None:
+        """A parked batch never reaches its agent, so the agent's role has to hear about it."""
+        if failed_index >= len(batch["effects"]):
+            return
+        effect = batch["effects"][failed_index]
+        agent = self.kernel.agents.get(effect["envelope"]["target"]) if effect["kind"] == "emit" else None
+        if agent is None:
+            return
+        reason = record_error_escalation(self._record_flight, batch["correlation_id"], agent, exc)
+        if reason:
+            self.escalations.append(f"{agent['escalatesToRole']}:{batch['correlation_id']}:{reason}")
 
     def _flush_batch(
         self,
@@ -1056,8 +1079,9 @@ class AutoOrgLangGraphEngine:
                             "caller_key": ekey if actor_decl.get("keyBy") else None,
                         }
                         args = coerce_tool_args(self.kernel.tools, ob["tool_name"], ob["op_name"], deepcopy(ob["args"]))
-                        res = self._invoke_budgeted_tool(ob["tool_name"], ob["op_name"], ctx, args)
-                        self._record_flight(corr_id, f"Tool:{ob['tool_name']}.{ob['op_name']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}")
+                        res, cost = self._invoke_budgeted_tool(ob["tool_name"], ob["op_name"], ctx, args)
+                        self._record_flight(corr_id, f"Tool:{ob['tool_name']}.{ob['op_name']}", "OUTBOX_IRREVERSIBLE_CALL", f"idem={ob['idempotency_key']} => {res}",
+                                            latency_ms=_elapsed_ms(eff_t0), cost_usd=cost)
                 elif ob["kind"] == "append_memory":
                     self.memory.append_direct(target, batch["memory_groups"], ob["memory_name"], ob["entry"])
                     self._record_flight(corr_id, f"Memory:{ob['memory_name']}", "MEMORY_APPEND", ob["entry"])
@@ -1101,6 +1125,7 @@ class AutoOrgLangGraphEngine:
                         # the original durable effect, regardless of the local index.
                         for item in emitted_items:
                             item["__batch"], item["__effect_index"] = transient_origin
+                            item["__via_stateless"] = True
                     queue[insert_at:insert_at] = emitted_items
                     if source is not None and start_index is None and not any(it.get("__ack_batch") for it in emitted_items):
                         queue.insert(insert_at + len(emitted_items), {"__ack_batch": True, **source})
@@ -1342,6 +1367,10 @@ class AutoOrgLangGraphEngine:
             raise
         parked = "__interrupt__" in result
         self._track_gate(correlation_id, thread_id, parked)
+        if parked and self.role_task_handler is None:
+            task = result["pending_role_tasks"][0]
+            self._record_flight(correlation_id, f"RoleTask:{task['role']}", "ROLE_TASK_PARKED",
+                                f"actor={task['actor']}[{task['key']}] task={task['task']} hash={task['bound_hash']}")
         if not parked:
             # Batches flushed on this thread but never acknowledged go back to the reaper immediately.
             self._leases.release_thread(thread_id)
@@ -1364,15 +1393,23 @@ class AutoOrgLangGraphEngine:
         if callable(fn):
             fn(corr_id, return_type, value)
 
-    def _record_flight(self, corr_id: str, principal: str, kind: str, detail: str) -> None:
+    def _record_flight(
+        self, corr_id: str, principal: str, kind: str, detail: str,
+        *, latency_ms: int = 0, input_tokens: int = 0, output_tokens: int = 0, cost_usd: float | None = None,
+    ) -> None:
         ev = {
             "eventId": uuid.uuid4().hex,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
             "correlation_id": corr_id,
             "correlationId": corr_id,
             "principal": principal,
             "event_kind": kind,
             "eventKind": kind,
             "detail": detail,
+            "latencyMs": latency_ms,
+            "inputTokens": input_tokens,
+            "outputTokens": output_tokens,
+            "costUsd": cost_usd,
         }
         self.flight_log.append(ev)
         self._emit_signal("flight", corr_id, ev)
@@ -1596,19 +1633,22 @@ class AutoOrgLangGraphEngine:
                                 "org.msg_type": raw["msg_type"],
                                 "org.budget.usd": bsnap.total_usd,
                                 "org.budget.tokens": bsnap.total_tokens,
-                            }):
-                                emitted, escalated = self.agent_runner.run_agent(
+                            }) as agent_span:
+                                emitted, escalation = self.agent_runner.run_agent(
                                     corr_id, raw["sender"], ag, raw["msg_type"], coerced_agent_payload, inbound_envelope_id=raw["envelope_id"],
                                     ingress_thread_waiter=thread_waiter,
                                     on_waiter_delta=self._inc_delivery_waiters,
+                                    # A stateless hop has no durable record of its own progress, so it escalates like .NET.
+                                    retry_transient=is_internal_hop and not raw.get("__via_stateless"),
+                                    on_model_error=lambda exc: self.telemetry.record_error(agent_span, exc),
                                 )
                         finally:
                             if thread_waiter is not None:
                                 thread_waiter.release()
                             if agent_permit is not None:
                                 agent_permit.release()
-                        if escalated and not emitted:
-                            self.escalations.append(f"{ag['escalatesToRole']}:{corr_id}:AgentEscalated")
+                        if escalation and not emitted:
+                            self.escalations.append(f"{ag['escalatesToRole']}:{corr_id}:{escalation}")
                         agent_root_id = raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None)
                         agent_next_hop = int(raw.get("__hop_count", 0) or 0) + 1
                         allowed_emits: list[dict[str, Any]] = []
@@ -1680,6 +1720,7 @@ class AutoOrgLangGraphEngine:
                                 continue
 
                         committed_batch = None
+                        principal = f"{target}[{'stateless' if is_stateless else ekey}]"
                         is_internal_hop = source is not None and not raw.get("__ingress_root") and not raw.get("__from_agent")
                         is_retry_hop = bool(raw.get("__is_retry"))
                         target_permit = None
@@ -1794,11 +1835,13 @@ class AutoOrgLangGraphEngine:
                                     payload=coerced_payload,
                                     root_envelope_id=raw.get("root_envelope_id") or (hctx.inbox_root_id if hctx is not None else None),
                                 )
+                                turn_t0 = time.monotonic()
                                 sess = active_kernel.begin_turn(target, ekey, st, env)
                                 step = sess.advance()
                                 effect_results: list[Any] = []
                                 while step["outcome"] == "need_effect":
                                     eff = step["effect"]
+                                    effect_t0 = time.monotonic()
                                     yield_reentrant = sess.is_reentrant and not is_stateless
                                     if yield_reentrant:
                                         _release_locks()
@@ -1811,19 +1854,20 @@ class AutoOrgLangGraphEngine:
                                                 "org.actor": target,
                                                 "org.judge": jdecl["name"],
                                             }) as jspan:
-                                                jval, jsumm, jms = self.judge_driver.evaluate(jdecl, eff["evidence"])
-                                                jspan.set_attribute("org.latency_ms", jms)
-                                                jspan.set_attribute("org.summary", jsumm)
+                                                judged = JudgeResult(*self.judge_driver.evaluate(jdecl, eff["evidence"]))
+                                                jspan.set_attribute("org.latency_ms", judged.latency_ms)
+                                                jspan.set_attribute("org.summary", judged.summary)
                                             from autoorg_core.bindings import resolve_decision_tier
                                             dec_tiers = (self.bindings.get("judges") or {}).get("decision_tiers") or {}
                                             j_tier = resolve_decision_tier(dec_tiers, jdecl["decisionTier"]) or {}
-                                            j_usd = (
-                                                (128 / 1_000_000.0) * float(j_tier.get("input_usd_per_1m") or 0.0)
-                                                + (32 / 1_000_000.0) * float(j_tier.get("output_usd_per_1m") or 0.0)
+                                            j_usd = model_cost_usd(j_tier, judged.input_tokens, judged.output_tokens)
+                                            self.budgets.record_model_usage(
+                                                corr_id, jdecl["decisionTier"], judged.input_tokens, judged.output_tokens, explicit_usd=j_usd or 0.0,
                                             )
-                                            self.budgets.record_model_usage(corr_id, jdecl["decisionTier"], 128, 32, explicit_usd=j_usd)
-                                            self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", f"{jsumm} [{jms}ms]")
-                                            val = jval
+                                            self._record_flight(corr_id, f"Judge:{jdecl['name']}", "JUDGE_EVAL", judged.summary,
+                                                                latency_ms=judged.latency_ms, input_tokens=judged.input_tokens,
+                                                                output_tokens=judged.output_tokens, cost_usd=j_usd)
+                                            val = judged.value
                                         elif eff["kind"] == "tool":
                                             ctx = {
                                                 "correlation_id": corr_id,
@@ -1831,17 +1875,20 @@ class AutoOrgLangGraphEngine:
                                                 "idempotency_key": None,
                                                 "caller_key": ekey if active_actor.get("keyBy") else None,
                                             }
-                                            val = self._invoke_budgeted_tool(eff["tool"], eff["op"], ctx, eff["args"])
+                                            val, cost = self._invoke_budgeted_tool(eff["tool"], eff["op"], ctx, eff["args"])
+                                            tool_ms = _elapsed_ms(effect_t0)
                                             tdecl = active_kernel.tools.get(eff["tool"]) or {}
                                             op_decl = next((o for o in (tdecl.get("opDecls") or []) if o["name"] == eff["op"]), None)
                                             if op_decl is not None:
                                                 self._register_returned_files(corr_id, str(op_decl.get("returnType") or ""), val)
-                                            self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}")
+                                            self._record_flight(corr_id, f"Tool:{eff['tool']}.{eff['op']}", "ACTOR_TOOL_CALL", f"caller={target} => {val}",
+                                                                latency_ms=tool_ms, cost_usd=cost)
                                         elif eff["kind"] == "extern":
                                             val = self.externs[eff["externName"]](eff["args"])
+                                            extern_ms = _elapsed_ms(effect_t0)
                                             edecl = active_kernel.externs.get(eff["externName"]) or {}
                                             self._register_returned_files(corr_id, str(edecl.get("returnType") or ""), val)
-                                            self._record_flight(corr_id, f"Extern:{eff['externName']}", "ACTOR_EXTERN_CALL", f"caller={target} => {val}")
+                                            self._record_flight(corr_id, f"Extern:{eff['externName']}", "EXTERN_FN_CALL", f"=> {val}", latency_ms=extern_ms)
                                         else:
                                             raise ValueError(f"Unsupported pre-commit effect {eff}")
                                     finally:
@@ -1851,6 +1898,7 @@ class AutoOrgLangGraphEngine:
                                     effect_results.append(val)
                                     step = sess.resume(step["continuation_id"], val)
 
+                                turn_ms = _elapsed_ms(turn_t0)
                                 turn_span.set_attribute("org.outcome", step["outcome"])
                                 if self.replay_recorder is not None:
                                     self.replay_recorder.record_actor_turn(
@@ -1870,6 +1918,9 @@ class AutoOrgLangGraphEngine:
                                         self._record_flight(corr_id, f"Shadow:{target}[{ekey}]", "SHADOW_DIVERGED", f"primary={srec['PrimaryOutcome']} shadow={srec['ShadowOutcome']}")
 
                                 if step["outcome"] == "committed":
+                                    # .NET records no decisions for stateless turns either.
+                                    for made in () if is_stateless else step["decisions_evaluated"]:
+                                        self._record_flight(corr_id, f"Decision:{made['decision']}", "DECISION_EVAL", f"=> {made['result']}")
                                     committed_batch = materialize_batch(
                                         active_bundle["orgName"], target, ekey, env, step["state"],
                                         list(step["outbox"]), list(step.get("unstashed", [])),
@@ -1879,17 +1930,18 @@ class AutoOrgLangGraphEngine:
                                     if not is_stateless:
                                         self.actor_store.commit(target, ekey, step["state"], committed_batch)
                                         self.actor_states[target][ekey] = step["state"]
-                                    self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}")
+                                    self._record_flight(corr_id, principal, "ACTOR_TURN", f"on {raw['msg_type']} from {raw['sender']}", latency_ms=turn_ms)
                                 elif step["outcome"] == "stashed":
                                     self.actor_store.save_state(target, ekey, step["state"])
                                     self.actor_states[target][ekey] = step["state"]
+                                    self._record_flight(corr_id, principal, "ACTOR_STASHED", f"stash_until deferred {raw['msg_type']} on {principal}", latency_ms=turn_ms)
                                 elif step["outcome"] == "guard_blocked":
-                                    self._record_flight(corr_id, f"{target}[{ekey}]", "ACTOR_GUARD_BLOCK", f"on {raw['msg_type']}")
+                                    self._record_flight(corr_id, principal, "ACTOR_GUARD_BLOCK", f"on {raw['msg_type']}", latency_ms=turn_ms)
                                 elif step["outcome"] == "duplicate":
-                                    self._record_flight(corr_id, f"{target}[{ekey}]", "DUPLICATE_IGNORED", f"env={raw['envelope_id']}")
+                                    self._record_flight(corr_id, principal, "ACTOR_DEDUP", f"ignored duplicate envelope {raw['envelope_id']}")
                                 elif step["outcome"] == "contract_violation":
                                     detail = f"{step.get('code')}: {step.get('detail') or step.get('invariant') or step.get('extern')}"
-                                    self._record_flight(corr_id, f"{target}[{ekey}]", "CONTRACT_VIOLATION", detail)
+                                    self._record_flight(corr_id, principal, "CONTRACT_VIOLATION", detail, latency_ms=turn_ms)
                                     raise OrgContractViolationError(f"Org contract violation on {target}[{ekey}]: {detail}")
                         finally:
                             _release_locks()

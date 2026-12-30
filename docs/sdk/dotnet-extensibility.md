@@ -47,7 +47,7 @@ Every pluggable subsystem in `AutoOrg.Runtime` and `AutoOrg.Runtime.Maf` exposes
 | Memory store (`[memories.<Name>]`) | `IMemoryStoreBackend` | `MemoryBackendFactory.Register("redis_kv", (name, kind, entry, baseDir, embed) => new RedisMemoryBackend(entry))` |
 | Actor state (`[actors]`) | `IActorStateStore` | `ActorStateStoreFactory.Register("dynamodb", (entry, baseDir) => new DynamoActorStore(entry))` |
 | Agent threads (`[threads]`) | `IAgentThreadStore` | `AgentThreadStoreFactory.Register("redis_threads", (entry, baseDir) => new RedisThreadStore(entry))` |
-| File attachments (`[files]`) | `IFileStore` | `FileStoreFactory.Register("custom_blob", (entry, baseDir) => new MyFileStore(entry))` |
+| File attachments (`[files]`) | `IFileStore` (derive from `ObjectFileStore` for an object storage bucket) | `FileStoreFactory.Register("custom_blob", (entry, baseDir) => new MyFileStore(entry))` |
 | Reminders / durable inbox | `IReminderStore`, `IInboxStore` | `ReminderStoreFactory.Register(...)`, `InboxStoreFactory.Register(...)` |
 | Sandbox provider (`[sandboxes]`) | `IAgentSandboxProvider` | `AgentSandboxFactory.Register("firecracker", ctx => new FirecrackerSandboxProvider(ctx))` |
 | Model / judge provider (`[models.tiers.*]`) | `IOrgModelDriverFactory` | `OrgModelDriverRegistry.Register(new MyModelDriverFactory())` |

@@ -110,14 +110,8 @@ export function formatUsd(usd) {
 export function eventReadings(raw) {
   const kind = raw?.eventKind ?? raw?.event_kind ?? '';
   const category = modelKinds.has(kind) ? 'model' : executionKinds.has(kind) ? 'execution' : 'other';
-  const rawLatency = raw?.latencyMs ?? raw?.latency_ms;
-  let latency = nonNegativeInt(rawLatency);
+  let latency = nonNegativeInt(raw?.latencyMs ?? raw?.latency_ms);
   if (latency === 0 && category === 'other') latency = null;
-  if (latency == null && rawLatency == null && typeof raw?.detail === 'string') {
-    const suffix = kind === 'JUDGE_EVAL' ? /\[(\d+)ms\]$/ : /\((\d+)ms\)$/;
-    const match = raw.detail.match(suffix);
-    if (match) latency = nonNegativeInt(Number(match[1]));
-  }
   const input = nonNegativeInt(raw?.inputTokens ?? raw?.input_tokens);
   const output = nonNegativeInt(raw?.outputTokens ?? raw?.output_tokens);
   const tokens = input != null && output != null && input + output > 0 ? nonNegativeInt(input + output) : null;

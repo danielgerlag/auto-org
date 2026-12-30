@@ -18,12 +18,13 @@ import time
 from typing import Any, Callable, TypedDict
 import uuid
 
+from langgraph.errors import GraphBubbleUp
 from langgraph.graph import END, START, StateGraph
 from openai import OpenAI
 
 from autoorg_core.actor_store import identity_digest
 from autoorg_core.bindings import resolve_agent_sandbox_profile, resolve_agent_sandbox_workspace, resolve_model_provider
-from autoorg_core.budget import ToolBudgetExceededError
+from autoorg_core.budget import ToolBudgetExceededError, model_cost_usd
 from autoorg_core.compaction import compact_messages, resolve_compaction
 from autoorg_core.sandbox import ActiveCallerSandbox, SandboxError, push_caller_sandbox
 from autoorg_core.file_store import (
@@ -42,11 +43,13 @@ from autoorg_core.file_store import (
     unwrap_optional_type,
 )
 from autoorg_core.ingress_inbox import agent_thread_key
-from autoorg_core.kernel import OrgContractViolationError, eval_decision
+from autoorg_core.kernel import OrgAclDeniedError, OrgContractViolationError, eval_decision
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.thread_store import ThreadStore
 from autoorg_core.value_types import OrgValueTypeError, coerce_payload, coerce_return_value
+from ._provider_utils import TokenUsage, usage_split
 from .bedrock_drivers import BedrockConverseClient, BedrockConverseError, BedrockSettings, run_converse_turn
+from .model_failures import is_transient_model_failure, record_error_escalation, summarize_error
 from .vertex_drivers import VertexError, VertexGenerateClient, run_vertex_turn
 
 class _AgentTurnState(TypedDict):
@@ -117,6 +120,9 @@ class _ToolCallError(Exception):
 # Model-input failures surfaced to the model as tool errors instead of aborting the agent run.
 _RECOVERABLE_TOOL_ERRORS = (_ToolCallError, ValueError, TypeError, KeyError, OverflowError, OrgContractViolationError)
 
+# Refusals by the org's own rules, never failures of the model.
+_POLICY_ERRORS = (PermissionError, OrgAclDeniedError, OrgContractViolationError)
+
 _log = logging.getLogger(__name__)
 
 
@@ -185,7 +191,7 @@ class LangGraphAgentRunner:
         threads: ThreadStore,
         tools_registry: dict[str, Callable[[str, dict[str, Any], dict[str, Any]], Any]],
         tunable_overrides: dict[str, float] | None,
-        record_flight: Callable[[str, str, str, str], None],
+        record_flight: Callable[..., None],
         skill_overrides: dict[str, Any] | None = None,
         base_dir: Path | None = None,
         foundry_endpoint: str = "",
@@ -689,9 +695,16 @@ class LangGraphAgentRunner:
         inbound_envelope_id: str | None = None,
         ingress_thread_waiter: Any = None,
         on_waiter_delta: Callable[[int, str], None] | None = None,
-    ) -> tuple[list[dict[str, Any]], bool]:
-        """`inbound_envelope_id` makes emitted envelope ids deterministic, so a redelivered inbound
-        message re-emits the same ids and receivers dedup them across restarts and replicas."""
+        retry_transient: bool = False,
+        on_model_error: Callable[[Exception], None] | None = None,
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Returns the emitted messages and, when the agent escalated, the reason.
+
+        `inbound_envelope_id` makes emitted envelope ids deterministic, so a redelivered inbound
+        message re-emits the same ids and receivers dedup them across restarts and replicas.
+        `retry_transient` says a durable batch will redeliver the message: a transient model failure
+        that had no side effects is then raised instead of escalated."""
+        started = time.monotonic()
         agent_name = agent_ir["name"]
         from autoorg_core.bindings import require_model_tier
         tier_cfg = require_model_tier(self._model_tiers, agent_ir["modelTier"])
@@ -740,6 +753,8 @@ class LangGraphAgentRunner:
         tool_schemas: list[dict[str, Any]] = []
         tool_handlers: dict[str, Callable[[dict[str, Any]], str]] = {}
         emitted_out: list[dict[str, Any]] = []
+        usage = TokenUsage()
+        tool_calls: list[str] = []
         emit_ordinal = [0]
         emit_ordinal_lock = threading.Lock()
 
@@ -891,8 +906,9 @@ class LangGraphAgentRunner:
                         }
                         tool = self._tools_registry[_tn]
                         budget = self._budgets.reserve_tool_call(corr_id, _tn) if self._budgets is not None else nullcontext()
+                        call_started = time.monotonic()
                         try:
-                            with push_caller_sandbox(active_caller_sandbox), budget:
+                            with push_caller_sandbox(active_caller_sandbox), budget as cost:
                                 res = tool(_op["name"], ctx, coerced)
                         except ToolBudgetExceededError as exc:
                             if self._on_tool_budget_exceeded is not None:
@@ -900,10 +916,12 @@ class LangGraphAgentRunner:
                             else:
                                 self._record_flight(corr_id, f"Budget:{exc.snapshot.breached_budget_name}", "BUDGET_EXCEEDED", str(exc))
                             return f"BUDGET_EXCEEDED: {exc}"
+                        latency_ms = int((time.monotonic() - call_started) * 1000)
                         if contains_file_type(_op["returnType"]):
                             res = coerce_return_value(f"{_tn}.{_op['name']}", _op["returnType"], res)
                             self.register_returned_files(corr_id, _op["returnType"], res)
-                        self._record_flight(corr_id, f"Tool:{_tn}.{_op['name']}", "AGENT_TOOL_CALL", f"caller={agent_name}")
+                        self._record_flight(corr_id, f"Tool:{_tn}.{_op['name']}", "AGENT_TOOL_CALL", f"caller={agent_name}",
+                                            latency_ms=latency_ms, cost_usd=cost or None)
                         if contains_file_type(_op["returnType"]) and res is not None:
                             return json.dumps(res)
                         return str(res)
@@ -1188,23 +1206,15 @@ class LangGraphAgentRunner:
         initial_msgs = list(prior_history) + [{"role": "user", "content": user_content}]
 
         # 4. Materialize a REAL LangGraph StateGraph for this agent's reasoning/tool loop!
-        def _usage_split(resp: Any) -> tuple[int, int]:
-            u = getattr(resp, "usage", None)
-            if u is None:
-                return (0, 0)
-            inp = int(getattr(u, "input_tokens", 0) or getattr(u, "prompt_tokens", 0) or 0)
-            out = int(getattr(u, "output_tokens", 0) or getattr(u, "completion_tokens", 0) or 0)
-            if inp == 0 and out == 0:
-                tot = getattr(u, "total_tokens", None)
-                if tot is not None:
-                    return (int(tot), 0)
-            return (inp, out)
-
-        def _record_llm_usage(resp: Any) -> int:
-            in_t, out_t = _usage_split(resp)
+        def _record_tokens(in_t: int, out_t: int) -> None:
+            usage.add(in_t, out_t)
             if self._budgets is not None and (in_t > 0 or out_t > 0):
                 self._budgets.record_model_usage(corr_id, agent_ir["modelTier"], in_t, out_t)
-            return in_t + out_t
+
+        def _record_llm_usage(resp: Any) -> int:
+            split = usage_split(resp)
+            _record_tokens(*split)
+            return sum(split)
 
         def _is_terminal_tool(name: str) -> bool:
             return name.startswith("emit_") or name.startswith("escalate_")
@@ -1429,7 +1439,9 @@ class LangGraphAgentRunner:
                     handler = tool_handlers.get(call["name"])
                     if handler is None:
                         raise _ToolCallError(f"unknown tool '{call['name']}'")
-                    out_str = handler(_parse_tool_arguments(call.get("arguments")))
+                    arguments = _parse_tool_arguments(call.get("arguments"))
+                    tool_calls.append(call["name"])
+                    out_str = handler(arguments)
                     if isinstance(max_tool_chars, int) and max_tool_chars > 0 and isinstance(out_str, str):
                         out_str = truncate_tool_result(out_str, max_tool_chars)
                 except _RECOVERABLE_TOOL_ERRORS as exc:
@@ -1577,8 +1589,7 @@ class LangGraphAgentRunner:
                     out[item] = []
             return out
 
-        def _invoke_and_persist() -> tuple[dict[str, Any], int]:
-            t0 = time.monotonic()
+        def _invoke_and_persist() -> dict[str, Any]:
             processed_ns = f"__agent_processed__:{agent_name}"
             processed_key = thread_key if thread_key is not None else inbound_envelope_id
             prior_processed: dict[str, list[dict[str, Any]]] | None = None
@@ -1588,14 +1599,12 @@ class LangGraphAgentRunner:
                     emitted_out.extend(copy.deepcopy(prior_processed[inbound_envelope_id]))
                     self._record_flight(corr_id, f"Agent:{agent_name}", "AGENT_DUPLICATE_IGNORED",
                                         f"env={inbound_envelope_id} thread={thread_key or 'stateless'} replayed={len(emitted_out)}")
-                    return {"turns_used": 0, "escalated": False, "messages": [], "duplicate": True}, 0
+                    return {"escalated": False, "duplicate": True}
             try:
                 _attach_sandbox_under_lock()
                 loaded_prior = self._threads.load(agent_name, thread_key) if thread_key is not None else None
-                if loaded_prior is not None:
-                    loaded_prior = _apply_compaction(list(loaded_prior))
 
-                def persist(last_asst: str) -> None:
+                def mark_processed() -> list[dict[str, Any]] | None:
                     # Required filestore checkpoint MUST succeed before marking the turn processed.
                     if (
                         bound_sandbox is not None
@@ -1603,25 +1612,54 @@ class LangGraphAgentRunner:
                         and str(self._sandboxes.cfg.get("workspace_archive", "none")).strip().lower() == "filestore"
                     ):
                         bound_sandbox.snapshot()
-                    processed = None
-                    if prior_processed is not None and inbound_envelope_id is not None:
-                        prior_processed[inbound_envelope_id] = copy.deepcopy(emitted_out)
-                        processed = [{"envelope_id": eid, "emitted": ems} for eid, ems in sorted(prior_processed.items())]
+                    if prior_processed is None or inbound_envelope_id is None:
+                        return None
+                    prior_processed[inbound_envelope_id] = copy.deepcopy(emitted_out)
+                    return [{"envelope_id": eid, "emitted": ems} for eid, ems in sorted(prior_processed.items())]
+
+                def persist(history: list[dict[str, Any]]) -> None:
+                    processed = mark_processed()
                     if thread_key is None:
                         if processed is not None and processed_key is not None:
                             self._threads.save(processed_ns, processed_key, processed)
                         return
-                    history = list(loaded_prior or [])
-                    history.append({"role": "user", "content": user_prompt})
-                    emitted_summary = "; ".join(f"{e['msg_type']}({json.dumps(e['payload'])})" for e in emitted_out)
-                    history.append({"role": "assistant", "content": last_asst or emitted_summary})
-                    history = _apply_compaction(history)
                     if processed is None:
                         self._threads.save(agent_name, thread_key, history)
                     else:
                         self._threads.save_with_processed(agent_name, thread_key, history, processed)
 
-                if provider_kind == "deepagents":
+                def next_history(last_asst: str) -> list[dict[str, Any]]:
+                    emitted_summary = "; ".join(f"{e['msg_type']}({json.dumps(e['payload'])})" for e in emitted_out)
+                    return _apply_compaction([
+                        *(loaded_prior or []),
+                        {"role": "user", "content": user_prompt},
+                        {"role": "assistant", "content": last_asst or emitted_summary},
+                    ])
+
+                def run_model() -> tuple[dict[str, Any], str]:
+                    nonlocal loaded_prior
+                    if loaded_prior is not None:
+                        loaded_prior = _apply_compaction(list(loaded_prior))
+                    if provider_kind == "deepagents":
+                        return run_deep_model()
+                    if loaded_prior is not None:
+                        run_msgs = _apply_compaction(list(loaded_prior) + [{"role": "user", "content": user_content}])
+                    else:
+                        run_msgs = _apply_compaction(list(initial_msgs))
+                    init_len = len(run_msgs)
+                    final = compiled_agent_graph.invoke({
+                        "messages": run_msgs,
+                        "turns_used": 0,
+                        "tokens_used": 0,
+                        "emitted": [],
+                        "pending_tool_calls": [],
+                        "escalated": False,
+                        "escalation_reason": "",
+                    })
+                    new_msgs = final["messages"][init_len:] if thread_key is not None else []
+                    return final, next((m["content"] for m in reversed(new_msgs) if m.get("role") == "assistant" and m.get("content")), "")
+
+                def run_deep_model() -> tuple[dict[str, Any], str]:
                     from .deepagents_driver import run_deep_agent
 
                     def _on_deep_tool_error(name: str, exc: Exception) -> None:
@@ -1631,7 +1669,7 @@ class LangGraphAgentRunner:
                     from autoorg_core.bindings import resolve_model_tier
                     sum_tier_name = (compaction_policy or {}).get("summarizer_tier")
                     sum_tier_cfg = resolve_model_tier(self._model_tiers, sum_tier_name) if sum_tier_name else None
-                    esc, esc_reason, turns_used, last_asst = run_deep_agent(
+                    esc, esc_reason, _turns, last_asst = run_deep_agent(
                         agent_name=agent_name,
                         tier_cfg=tier_cfg,
                         foundry_endpoint=self._foundry_endpoint,
@@ -1646,6 +1684,8 @@ class LangGraphAgentRunner:
                         tool_schemas=tool_schemas,
                         tool_handlers=tool_handlers,
                         on_tool_error=_on_deep_tool_error,
+                        on_usage=_record_tokens,
+                        on_tool_call=tool_calls.append,
                         max_turns=max_turns,
                         max_tokens=max_tokens,
                         compaction_policy=compaction_policy,
@@ -1662,29 +1702,22 @@ class LangGraphAgentRunner:
                             "MAX_TURNS_ESCALATE",
                             f"{esc_reason or 'DeepAgent escalated'} -> {agent_ir['escalatesToRole']}",
                         )
-                    res_st = {"turns_used": turns_used, "escalated": esc, "messages": []}
-                    elapsed = int((time.monotonic() - t0) * 1000)
-                    persist(last_asst)
-                    return res_st, elapsed
+                    return {"escalated": esc, "escalation_reason": esc_reason}, last_asst
 
-                if loaded_prior is not None:
-                    run_msgs = _apply_compaction(list(loaded_prior) + [{"role": "user", "content": user_content}])
-                else:
-                    run_msgs = _apply_compaction(list(initial_msgs))
-                init_len = len(run_msgs)
-                res_st = compiled_agent_graph.invoke({
-                    "messages": run_msgs,
-                    "turns_used": 0,
-                    "tokens_used": 0,
-                    "emitted": [],
-                    "pending_tool_calls": [],
-                    "escalated": False,
-                    "escalation_reason": "",
-                })
-                elapsed = int((time.monotonic() - t0) * 1000)
-                current_turn_msgs = res_st["messages"][init_len:] if thread_key is not None else []
-                persist(next((m["content"] for m in reversed(current_turn_msgs) if m.get("role") == "assistant" and m.get("content")), ""))
-                return res_st, elapsed
+                try:
+                    final, last_text = run_model()
+                    # Compaction may call a summarizer model, so it can fail like the run itself.
+                    history = next_history(last_text) if thread_key is not None else []
+                except (*_POLICY_ERRORS, GraphBubbleUp):
+                    raise
+                except Exception as exc:
+                    # The partial conversation is never saved. Messages already emitted are, so a redelivery replays
+                    # them instead of repeating the turn. Without any, the same message can be submitted again.
+                    if emitted_out and (processed := mark_processed()) is not None:
+                        self._threads.save(processed_ns, processed_key, processed)
+                    return {"escalated": False, "model_error": exc}
+                persist(history)
+                return final
             finally:
                 if bound_sandbox is not None and self._sandboxes is not None:
                     self._sandboxes.end_turn(bound_sandbox_owner or agent_name, bound_sandbox.thread_key, touch_lease=True)
@@ -1711,7 +1744,7 @@ class LangGraphAgentRunner:
                         else:
                             delivery_metrics().add_waiters(-1, org_name, "agent")
                         wait_recorded = True
-                        final_st, ms = _invoke_and_persist()
+                        final_st = _invoke_and_persist()
             finally:
                 if not wait_recorded:
                     delivery_metrics().record_receiver_wait(time.monotonic() - wait_t0, org_name, "agent")
@@ -1724,14 +1757,37 @@ class LangGraphAgentRunner:
             tlk = self._thread_lock(f"{proc_ns}::{inbound_envelope_id}")
             with tlk:
                 with self._threads.acquire_distributed_lock(proc_ns, inbound_envelope_id):
-                    final_st, ms = _invoke_and_persist()
+                    final_st = _invoke_and_persist()
         else:
-            final_st, ms = _invoke_and_persist()
+            final_st = _invoke_and_persist()
 
+        if final_st.get("duplicate"):
+            return emitted_out, None
+
+        model_error = final_st.get("model_error")
+        outcome = f"thread={thread_note}, toolCalls={len(tool_calls)}, emitted={bool(emitted_out)}"
+        if model_error is not None:
+            outcome += f", error={summarize_error(model_error)}"
+        elif final_st.get("escalation_reason"):
+            outcome += f", cap={final_st['escalation_reason']}"
         self._record_flight(
             corr_id,
             f"Agent:{agent_name}({deployment})",
-            "AGENT_RUN",
-            f"on {msg_type} [thread={thread_note}, turns={final_st['turns_used']}, emitted={len(emitted_out) > 0}] ({ms}ms)",
+            "AGENT_RUN" if model_error is None else "AGENT_ERROR",
+            f"on {msg_type} [{outcome}]",
+            latency_ms=int((time.monotonic() - started) * 1000),
+            input_tokens=usage.input_tokens,
+            output_tokens=usage.output_tokens,
+            cost_usd=model_cost_usd(tier_cfg, usage.input_tokens, usage.output_tokens),
         )
-        return emitted_out, bool(final_st["escalated"])
+        if model_error is None:
+            return emitted_out, "AgentEscalated" if final_st["escalated"] else None
+
+        _log.error("Agent %s (%s) failed on %s [corr=%s]: %s", agent_name, deployment, msg_type, corr_id, summarize_error(model_error))
+        if retry_transient and not emitted_out and not tool_calls and is_transient_model_failure(model_error):
+            raise model_error
+        if on_model_error is not None:
+            on_model_error(model_error)
+        if emitted_out:
+            return emitted_out, None
+        return [], record_error_escalation(self._record_flight, corr_id, agent_ir, model_error)

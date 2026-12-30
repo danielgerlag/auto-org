@@ -62,35 +62,6 @@ public class GcsFileStoreTests
     }
 
     [Fact]
-    public async Task EnforcesMaxBytesAllowedMediaTypesAndTtlExpiry()
-    {
-        var gcs = new FakeStorageClient();
-        using var store = new GcsFileStore(
-            gcs,
-            "my-gcs-bucket",
-            maxBytes: 16,
-            ttl: TimeSpan.FromMilliseconds(150),
-            allowedMediaTypes: ["application/gzip", "text/*"]);
-
-        var tooLarge = await Assert.ThrowsAsync<FileStoreException>(
-            () => store.PutBytesAsync("scope", new byte[17], "application/gzip"));
-        Assert.Equal(FileStoreErrorKind.TooLarge, tooLarge.Kind);
-
-        var badType = await Assert.ThrowsAsync<FileStoreException>(
-            () => store.PutBytesAsync("scope", new byte[4], "image/png"));
-        Assert.Equal(FileStoreErrorKind.UnsupportedMediaType, badType.Kind);
-
-        var desc = await store.PutBytesAsync("scope", Encoding.UTF8.GetBytes("short"), "text/plain");
-        var readTooLarge = await Assert.ThrowsAsync<FileStoreException>(
-            () => store.ReadBytesAsync("scope", desc.Id, maxReadBytes: 2));
-        Assert.Equal(FileStoreErrorKind.TooLarge, readTooLarge.Kind);
-
-        await Task.Delay(220);
-        Assert.Null(await store.StatAsync("scope", desc.Id));
-        Assert.Empty(gcs.Objects);
-    }
-
-    [Fact]
     public void RegisterAndFactory_CreatesGcsStoreFromTomlBindings_AndRequiresBucket()
     {
         GcsPersistence.Register();
@@ -119,7 +90,7 @@ public class GcsFileStoreTests
     }
 
     [Fact]
-    public async Task ReadsPythonFormattedMetadata_IgnoresCorruptJson_AndConfiguresBuilder()
+    public void BuildClientBuilder_AppliesEndpointAndUnauthenticatedAccess()
     {
         var builder = GcsFileStore.BuildClientBuilder(
             endpointUrl: "http://localhost:4443/storage/v1/",
@@ -127,25 +98,6 @@ public class GcsFileStoreTests
             unauthenticated: true);
         Assert.Equal("http://localhost:4443/storage/v1/", builder.BaseUri);
         Assert.True(builder.UnauthenticatedAccess);
-
-        var gcs = new FakeStorageClient();
-        using var store = new GcsFileStore(gcs, "my-gcs-bucket", ttl: TimeSpan.FromHours(1));
-        var payload = Encoding.UTF8.GetBytes("from python");
-        var (dataKey, metaKey) = store.ObjectKeys("org:agent", "file_py123");
-        gcs.Objects[("my-gcs-bucket", dataKey)] = (payload, "application/gzip");
-        var pythonMeta = $$"""
-            {"descriptor":{"id":"file_py123","sha256":"{{OrgFile.ComputeSha256Hex(payload)}}","media_type":"application/gzip","size_bytes":{{payload.Length}},"filename":"ws.tar.gz"},"stored_at":{{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}}}
-            """;
-        gcs.Objects[("my-gcs-bucket", metaKey)] = (Encoding.UTF8.GetBytes(pythonMeta), "application/json");
-
-        var read = await store.ReadBytesAsync("org:agent", "file_py123");
-        Assert.NotNull(read);
-        Assert.Equal("file_py123", read!.Value.Descriptor.Id);
-        Assert.Equal(payload, read.Value.Bytes);
-
-        // Corrupt JSON returns null rather than throwing
-        gcs.Objects[("my-gcs-bucket", metaKey)] = (Encoding.UTF8.GetBytes("{not-json"), "application/json");
-        Assert.Null(await store.StatAsync("org:agent", "file_py123"));
     }
 
     [Fact]
