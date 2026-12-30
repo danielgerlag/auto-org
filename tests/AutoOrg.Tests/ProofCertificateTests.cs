@@ -1689,6 +1689,123 @@ public sealed class ProofCertificateTests
         Assert.Equal("0.2.0", opts.BuildProofTrust().MinVerifierVersion);
     }
 
+    [Fact]
+    public async Task DomainApproximations_RecordedInCertificate_OmittedWhenAbsent_AndSurfacedInBuildAndVerifyBundle()
+    {
+        // 1. Spec with arithmetic accumulation populates DomainApproximations, survives DSSE sealing/verification,
+        //    does not block strict_formal, and is surfaced by both `aorg build` and `aorg verify-bundle`.
+        const string cardSrc = """
+            org PrepaidCard version "1.0.0"
+              msg TopUp(card_id: Id, amount: Int)
+              msg Withdraw(card_id: Id, amount: Int)
+              actor Card[card_id: Id] {
+                state { balance = 0 }
+                on t: TopUp from Customer {
+                  require t.amount >= 50 && t.amount <= 1000
+                  balance = balance + t.amount + 10
+                }
+                on w: Withdraw from Customer {
+                  require w.amount >= 20 && w.amount <= balance
+                  balance = balance - w.amount - 2
+                }
+              }
+              verify CardSafety {
+                bounds { Id: {"C1"} }
+                input Customer: TopUp -> Card
+                input Customer: Withdraw -> Card
+                for Card {
+                  invariant NeverOverdrawn: balance >= 0
+                }
+              }
+            """;
+
+        var cardSpec = AorgParser.Parse(cardSrc);
+        var cardCertRes = ProofCertifier.Certify(cardSpec);
+        Assert.True(cardCertRes.Passed, string.Join("; ", cardCertRes.Failures));
+        var cardCert = cardCertRes.Certificate!;
+        Assert.Equal(ProofTiers.StrictFormal, cardCert.Tier);
+        Assert.Empty(cardCert.StrictFormalBlockers());
+        var cardBounds = Assert.Single(cardCert.Bounds);
+        Assert.NotNull(cardBounds.DomainApproximations);
+        Assert.Contains(cardBounds.DomainApproximations!, note => note.Contains("msg:TopUp.amount", StringComparison.Ordinal) && note.Contains("flows through arithmetic", StringComparison.Ordinal));
+        Assert.DoesNotContain(cardBounds.DomainApproximations!, note => note.StartsWith("Bound: ", StringComparison.Ordinal));
+        Assert.DoesNotContain(cardBounds.DomainApproximations!, note => note.StartsWith("AutoDomains disabled:", StringComparison.Ordinal));
+
+        var (key, trust) = NewKey();
+        using (key)
+        {
+            var sealedCard = ProofCertifier.Seal(cardSpec, cardSrc, cardCert, key);
+            var manifestJson = sealedCard.ToManifestJson();
+            var loaded = OrgBundle.FromManifestJson(manifestJson, ProofPolicy.StrictFormal, trust, out var accepted);
+            Assert.NotNull(loaded);
+            var signedCert = Assert.IsType<AcceptedProof.Signed>(accepted).Certificate;
+            Assert.Equal(cardBounds.DomainApproximations, Assert.Single(signedCert.Bounds).DomainApproximations);
+
+            var manifestNode = JsonNode.Parse(manifestJson)!;
+            var approxNode = manifestNode["attestation"]!["certificate"]!["bounds"]![0]!["domainApproximations"]!.AsArray();
+            Assert.NotEmpty(approxNode);
+        }
+
+        var tmp = Directory.CreateTempSubdirectory("aorg-domain-approx-");
+        try
+        {
+            var specPath = Path.Combine(tmp.FullName, "card.aorg");
+            var bundlePath = Path.Combine(tmp.FullName, "card.orgir.json");
+            var keyPrefix = Path.Combine(tmp.FullName, "ci");
+            await File.WriteAllTextAsync(specPath, cardSrc);
+
+            var (rcKey, _, errKey) = await RunCliAsync(["keygen", "-o", keyPrefix]);
+            Assert.True(rcKey == 0, errKey);
+
+            var (rcBuild, outBuild, errBuild) = await RunCliAsync(["build", specPath, "-o", bundlePath, "--sign-key", keyPrefix + ".key.pem", "--strict"]);
+            Assert.True(rcBuild == 0, errBuild);
+            Assert.Contains("Domain approximation:", outBuild);
+            Assert.Contains("msg:TopUp.amount", outBuild);
+            Assert.Contains("--refine-domains", outBuild);
+            Assert.Contains("aorg prove", outBuild);
+
+            var builtManifest = JsonNode.Parse(await File.ReadAllTextAsync(bundlePath))!;
+            Assert.NotEmpty(builtManifest["attestation"]!["certificate"]!["bounds"]![0]!["domainApproximations"]!.AsArray());
+
+            var (rcVerify, outVerify, errVerify) = await RunCliAsync(["verify-bundle", bundlePath, "--trusted-key", keyPrefix + ".pub.pem"]);
+            Assert.True(rcVerify == 0, errVerify);
+            Assert.Contains("ACCEPTED", outVerify);
+            Assert.Contains("Domain approximation:", outVerify);
+            Assert.Contains("msg:TopUp.amount", outVerify);
+            Assert.Contains("aorg prove", outVerify);
+        }
+        finally
+        {
+            tmp.Delete(recursive: true);
+        }
+
+        // 2. Spec without domain approximations omits `domainApproximations` (null / absent from JSON),
+        //    even when `auto_domains: false` produces an "AutoDomains disabled:" warning.
+        var simpleSrc = ProgressSpec.Replace("temporal Finishes: eventually forall j in Job: !j.started || j.done",
+            "invariant Safe: forall j in Job: !j.done");
+        var simpleSpec = AorgParser.Parse(simpleSrc);
+        var simpleCert = ProofCertifier.Certify(simpleSpec).Certificate!;
+        Assert.Null(Assert.Single(simpleCert.Bounds).DomainApproximations);
+        var simpleJson = ProofCertifier.Seal(simpleSpec, simpleSrc, simpleCert).ToManifestJson();
+        Assert.DoesNotContain("domainApproximations", simpleJson, StringComparison.Ordinal);
+
+        var manualSpec = AorgParser.Parse(simpleSrc.Replace("Id: {\"J1\"}", "Id: {\"J1\"} auto_domains: false"));
+        var manualCert = ProofCertifier.Certify(manualSpec).Certificate!;
+        Assert.Null(Assert.Single(manualCert.Bounds).DomainApproximations);
+
+        // 3. An older certificate JSON without `domainApproximations` still passes StrictFormal.
+        var (legacyKey, legacyTrust) = NewKey();
+        using (legacyKey)
+        {
+            var legacyCert = cardCert with { Bounds = [cardBounds with { DomainApproximations = null }] };
+            var legacyBundle = ProofCertifier.Seal(cardSpec, cardSrc, legacyCert, legacyKey);
+            var legacyJson = legacyBundle.ToManifestJson();
+            Assert.DoesNotContain("domainApproximations", legacyJson, StringComparison.Ordinal);
+            OrgBundle.FromManifestJson(legacyJson, ProofPolicy.StrictFormal, legacyTrust, out var acceptedLegacy);
+            Assert.Null(Assert.Single(Assert.IsType<AcceptedProof.Signed>(acceptedLegacy).Certificate.Bounds).DomainApproximations);
+        }
+    }
+
     private static async Task<(int Code, string Stdout, string Stderr)> RunCliAsync(string[] args)
     {
         var swOut = new StringWriter();

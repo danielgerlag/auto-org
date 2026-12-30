@@ -81,6 +81,13 @@ public sealed record ProofBoundsRecord(
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public IReadOnlyDictionary<string, IReadOnlyList<string>>? RefinedBounds { get; init; }
+
+    /// <summary>
+    /// Domain approximation notes produced while deriving value domains (for example arithmetic accumulation or
+    /// capped string/collection sizes). Informational transparency evidence; omitted when none were reported.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? DomainApproximations { get; init; }
 }
 
 /// <summary>
@@ -238,7 +245,7 @@ public sealed record ProofCertificate(
             Coverage.DecisionsTotal != (long)Coverage.DecisionsProved + Coverage.DecisionsSkipped)
             b.Add("inconsistent decision coverage; rebuild the certificate");
         var props = Properties ?? [];
-        if (props.Any(p => p is null) || (Bounds ?? []).Any(r => r is null))
+        if (props.Any(p => p is null) || (Bounds ?? []).Any(r => r is null || r.DomainApproximations?.Any(n => n is null) == true))
         {
             b.Add("malformed property results or bounds");
             return b;
