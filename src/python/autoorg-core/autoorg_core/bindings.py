@@ -264,14 +264,15 @@ class SectionReader:
         return [SectionReader(name, item, quoted=self._quoted, repeated=True) for item in raw]
 
     def entries(self, parse: Callable[[str, SectionReader], _T], *, dotted: bool = False) -> dict[str, _T]:
-        """One entry for each `[section.<name>]`. With `dotted`, an unquoted `[section.a.b]` is the entry `a.b`."""
+        """One entry for each `[section.<name>]`. With `dotted`, an unquoted `[section.a.b]` is the entry `a.b`, as in
+        .NET. It also stays in the `extra` of `[section.a]`, because TOML writes a backend's own option table the same way."""
         def walk(prefix: str, table: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
             for name, value in table.items():
-                if (dotted and isinstance(value, Mapping) and value
-                        and all(isinstance(item, Mapping) for item in value.values())):
-                    yield from walk(f"{prefix}{name}.", value)
-                else:
+                nested = ({key: item for key, item in value.items() if isinstance(item, Mapping)}
+                          if dotted and isinstance(value, Mapping) else {})
+                if not nested or len(nested) < len(value):
                     yield f"{prefix}{name}", value
+                yield from walk(f"{prefix}{name}.", nested)
 
         return {name: parse(name, SectionReader(f"{self.section}.{name}", value, quoted=self._quoted))
                 for name, value in walk("", self._table)}
@@ -1108,7 +1109,7 @@ def parse_bindings(table: Mapping[str, Any]) -> OrgBindingsConfig:
     threads, thread_compaction = _parse_threads(section("threads"))
     agents = section("agents").entries(lambda _, s: (_parse_agent_sandbox(s), s.table("compaction")))
     skills = section("skills").entries(lambda _, s: s.text("source"))
-    tunables = section("tunables", quoted=False)
+    tunables = section("tunables")
     config = OrgBindingsConfig(
         providers=_parse_providers(table),
         model_tiers=section("models").named("tiers", _parse_model_tier, dotted=True),

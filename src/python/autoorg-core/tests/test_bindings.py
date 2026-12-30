@@ -115,6 +115,33 @@ deployment = "m"
     assert bindings.require_model_tier("gpt-5.4").deployment == "m"
 
 
+def test_a_name_and_the_dotted_name_below_it_are_separate_entries(tmp_path):
+    bindings = _load(tmp_path, """
+[models.tiers.gpt-5]
+deployment = "five"
+[models.tiers.gpt-5.4]
+deployment = "five-four"
+[memories.Agent]
+backend = "json_kv"
+[memories.Agent.notes]
+backend = "jsonl_hash_log"
+[memories.Agent.notes.old]
+backend = "artifact_dir"
+""")
+    assert {name: tier.deployment for name, tier in bindings.model_tiers.items()} == {"gpt-5": "five", "gpt-5.4": "five-four"}
+    assert {name: memory.backend for name, memory in bindings.memories.items()} == {
+        "Agent": "json_kv", "Agent.notes": "jsonl_hash_log", "Agent.notes.old": "artifact_dir"}
+
+
+def test_a_tunable_can_come_from_an_environment_variable(tmp_path, monkeypatch):
+    text = '[tunables]\n"Route#0" = "${AORG_TEST_THRESHOLD}"\n'
+    monkeypatch.setenv("AORG_TEST_THRESHOLD", "0.65")
+    assert _load(tmp_path, text).tunables == {"Route#0": 0.65}
+    monkeypatch.setenv("AORG_TEST_THRESHOLD", "nan")
+    with pytest.raises(OrgBindingsValidationError, match=r"\[tunables\]\.Route#0 must be a finite number"):
+        _load(tmp_path, text)
+
+
 def test_a_tier_falls_back_to_the_defaults_and_otherwise_names_the_missing_binding():
     bindings = parse_bindings({"models": {"tiers": {"default": {"deployment": "d"}, "fast": {"deployment": "f"}}}})
     assert [bindings.require_model_tier(name).deployment for name in ("fast", "other")] == ["f", "d"]

@@ -42,6 +42,8 @@ def _acquire_tool_sandbox(
         )
 
     profile = bindings.resolve_tool_sandbox_profile(tool) if bindings is not None else None
+    if profile is None and tool.sandbox_profile:
+        profile = sandboxes.binding.profiles.get(tool.sandbox_profile)
     if profile is None:
         raise RuntimeError(
             f"Tool '{tool_name}' could not resolve sandbox_profile '{tool.sandbox_profile or '(inherited)'}' under [sandboxes.profiles.*]."

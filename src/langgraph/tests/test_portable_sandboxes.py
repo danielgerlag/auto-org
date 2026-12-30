@@ -1251,6 +1251,9 @@ def test_pr212_review_regressions_json_scrub_safe_argv_write_timeout_hook_reuse_
                 sandboxes=mgr,
                 bindings=OrgBindingsConfig(sandboxes=sandbox_binding(sbx_cfg)),
             )
+            standalone = CliToolDriver("Standalone", cli.binding, base_dir=tmp_path, sandboxes=mgr)
+            assert standalone("echo", {"correlation_id": "c1", "caller_principal": "A"}, {"val": "ok"}) == "ok"
+
             tricky_arg = 'a" & echo PWNED & %PATH% $HOME ; id'
             assert cli("echo", {"correlation_id": "c1", "caller_principal": "A"}, {"val": tricky_arg}) == tricky_arg
 
