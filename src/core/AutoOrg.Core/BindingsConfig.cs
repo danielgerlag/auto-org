@@ -170,6 +170,7 @@ public sealed record IngressTargetEntry(int MaxConcurrency = 0, int LaneConcurre
 /// <summary>
 /// `[delivery]`: non-blocking, checkpointed flow control for internal outbox delivery.
 /// `ReceiverWaitMs` defaults to null (unbounded, zero extra cost when uncontended).
+/// The retry backoff defaults to null: each host has its own default.
 /// </summary>
 public sealed record DeliveryBindingEntry(
     int? ReceiverWaitMs = null,
@@ -177,8 +178,8 @@ public sealed record DeliveryBindingEntry(
     int MaxHops = 0,
     int InternalConcurrency = 64,
     int RetryConcurrency = 32,
-    double RetryBackoffMinMs = 25,
-    double RetryBackoffMaxMs = 2000,
+    double? RetryBackoffMinMs = null,
+    double? RetryBackoffMaxMs = null,
     IReadOnlyDictionary<string, DeliveryTargetEntry>? Targets = null)
 {
     public static readonly DeliveryBindingEntry Default = new();
@@ -1255,15 +1256,16 @@ public static class OrgBindingsLoader
             return n;
         }
 
-        double backoffMin = 25, backoffMax = 2000;
+        double? configuredMin = null, configuredMax = null;
         if (raw.TryGetValue("retry_backoff_ms", out var rawBackoff))
         {
             var parts = rawBackoff.Trim().TrimStart('[').TrimEnd(']').Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
             if (!rawBackoff.TrimStart().StartsWith('[') || parts.Length != 2
-                || !double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out backoffMin)
-                || !double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out backoffMax)
+                || !double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var backoffMin)
+                || !double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var backoffMax)
                 || !double.IsFinite(backoffMin) || !double.IsFinite(backoffMax) || backoffMin < 0 || backoffMax < backoffMin)
                 throw new OrgBindingsValidationException($"[delivery].retry_backoff_ms must be [min, max] milliseconds with 0 <= min <= max (got '{rawBackoff}').");
+            (configuredMin, configuredMax) = (backoffMin, backoffMax);
         }
 
         return new DeliveryBindingEntry(
@@ -1272,8 +1274,8 @@ public static class OrgBindingsLoader
             MaxHops: Int("max_hops", 0, 0),
             InternalConcurrency: Int("internal_concurrency", 64, 1),
             RetryConcurrency: Int("retry_concurrency", 32, 1),
-            RetryBackoffMinMs: backoffMin,
-            RetryBackoffMaxMs: backoffMax);
+            RetryBackoffMinMs: configuredMin,
+            RetryBackoffMaxMs: configuredMax);
     }
 
     private static DeliveryTargetEntry ParseDeliveryTargetSection(string target, Dictionary<string, string> raw)

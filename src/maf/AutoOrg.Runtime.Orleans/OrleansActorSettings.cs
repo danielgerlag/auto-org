@@ -26,7 +26,8 @@ public sealed class OrleansActorSettings
     /// <param name="proofTrust">The keys and checks for <paramref name="proofPolicy"/>. <see cref="ProofTrustOptions.None"/> trusts no key.</param>
     /// <exception cref="OrgBundleIntegrityException"><paramref name="bundle"/> doesn't meet <paramref name="proofPolicy"/>.</exception>
     /// <exception cref="OrgBindingsValidationException">
-    /// A <c>[tunables]</c> override isn't declared by <paramref name="bundle"/>, or is outside the range it was proven for.
+    /// A <c>[tunables]</c> override isn't declared by <paramref name="bundle"/>, or is outside the range it was proven for. Or a
+    /// <c>[delivery]</c> setting can't have any effect on grains.
     /// </exception>
     public OrleansActorSettings(OrgBundle bundle, OrgRuntimeConfig config, ProofPolicy proofPolicy, ProofTrustOptions proofTrust)
     {
@@ -35,6 +36,7 @@ public sealed class OrleansActorSettings
         _proofPolicy = proofPolicy;
         _proofTrust = proofTrust;
         _tunables = config.TunableOverrides;
+        Delivery = CreateDelivery(bundle.Spec.Name, config.DeliveryBinding ?? DeliveryBindingEntry.Default);
         Bundle = bundle;
         Kernel = CreateKernel(bundle.Spec);
     }
@@ -43,6 +45,42 @@ public sealed class OrleansActorSettings
 
     /// <summary>The kernel for <see cref="Bundle"/>, with the overrides.</summary>
     internal OrgStepKernel Kernel { get; }
+
+    /// <summary>
+    /// The <c>[delivery]</c> limits that the grains of this silo share. <c>max_hops</c> is not applied here: the effect host counts
+    /// hops when it sends an emit.
+    /// </summary>
+    internal InternalDeliveryController Delivery { get; }
+
+    private static InternalDeliveryController CreateDelivery(string orgName, DeliveryBindingEntry binding)
+    {
+        if (binding.MaxWaitersPerKey > 0)
+            throw new OrgBindingsValidationException(
+                "[delivery] max_waiters_per_key can't be applied on Orleans: messages for a busy grain wait in its Orleans queue, which can't be counted. Remove the setting.");
+        if (binding.ReceiverWaitMs is not null && binding.Targets?.Values.Any(t => t.MaxConcurrency > 0) != true)
+            throw new OrgBindingsValidationException(
+                "[delivery] receiver_wait_ms has no effect on Orleans without a [delivery.targets.<Target>] max_concurrency: a message sent to a busy grain can't be taken back from its Orleans queue. Remove the setting or add a limit.");
+        return new InternalDeliveryController(orgName, binding with
+        {
+            // An Orleans call times out, by default after 30 seconds. A sender that waited that long would count a failed attempt.
+            ReceiverWaitMs = binding.ReceiverWaitMs ?? 5000,
+            RetryBackoffMinMs = binding.RetryBackoffMinMs ?? 100,
+            RetryBackoffMaxMs = binding.RetryBackoffMaxMs ?? 5000
+        });
+    }
+
+    /// <summary>Waits for one of the actor's <c>[delivery.targets.&lt;Actor&gt;] max_concurrency</c> turns. Null when it has no limit.</summary>
+    /// <param name="fromOutbox">The sender keeps the message and sends it again, so it doesn't wait longer than <c>receiver_wait_ms</c>.</param>
+    /// <param name="isRetry">The message was refused before, so it goes first.</param>
+    /// <exception cref="ActorBusyException">The limit was still reached after <c>receiver_wait_ms</c>.</exception>
+    internal async Task<IDisposable?> AcquireTurnAsync(string actorName, bool fromOutbox, bool isRetry)
+    {
+        try { return await Delivery.AcquireTargetPermitOrDeferAsync(actorName, fromOutbox, isRetry, CancellationToken.None).ConfigureAwait(false); }
+        catch (DeliveryDeferredException)
+        {
+            throw new ActorBusyException($"{actorName} already runs its [delivery.targets.{actorName}] max_concurrency of turns on this silo. Send the message again later.");
+        }
+    }
 
     /// <summary>A kernel for a bundle a grain migrated to, whose tunables may differ.</summary>
     internal OrgStepKernel CreateKernel(OrgSpec spec)
@@ -87,6 +125,13 @@ internal sealed record BundleAdmission(OrgBundle? Bundle, string? Refusal);
 /// </summary>
 [GenerateSerializer]
 public sealed class ActorBundleRejectedException(string message) : Exception(message);
+
+/// <summary>
+/// The actor runs as many turns on this silo as <c>[delivery.targets.&lt;Actor&gt;] max_concurrency</c> allows. Only a message with
+/// <see cref="OrleansEnvelopeDto.FromOutbox"/> gets this. The turn didn't start, and the sending grain retries without counting a failure.
+/// </summary>
+[GenerateSerializer]
+public sealed class ActorBusyException(string message) : Exception(message);
 
 /// <summary>Stops a silo from starting without <see cref="OrleansActorSettings"/>: Orleans reads grain properties at startup.</summary>
 [AttributeUsage(AttributeTargets.Class)]

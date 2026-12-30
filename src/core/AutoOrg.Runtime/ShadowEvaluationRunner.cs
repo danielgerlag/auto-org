@@ -82,6 +82,10 @@ public sealed class ShadowEvaluationRunner
         }
     }
 
+    /// <param name="rebasedStates">
+    /// For a reentrant turn, the state it continued from after each effect. Turns that interleaved may have changed it, and the
+    /// candidate has to see the same.
+    /// </param>
     public ShadowComparisonRecord? EvaluateTurn(
         string primaryLawSha256,
         string actorName,
@@ -89,7 +93,8 @@ public sealed class ShadowEvaluationRunner
         ActorInstanceState preTurnState,
         OrgEnvelope env,
         IReadOnlyList<object?> recordedEffectResults,
-        StepOutcome primaryOutcome)
+        StepOutcome primaryOutcome,
+        IReadOnlyList<ActorInstanceState>? rebasedStates = null)
     {
         if (_sampleRate <= 0.0) return null;
         if (_sampleRate < 1.0 && Random.Shared.NextDouble() > _sampleRate) return null;
@@ -114,6 +119,7 @@ public sealed class ShadowEvaluationRunner
                     step = new ContractViolation("SHADOW_MISSING_EFFECT", $"Candidate requested extra pre-commit effect #{idx + 1} ({need.Effect.GetType().Name}) not recorded on primary turn.");
                     break;
                 }
+                if (idx < rebasedStates?.Count) session.RebaseState(rebasedStates[idx].Clone());
                 step = session.Resume(need.ContinuationId, recordedEffectResults[idx++]);
             }
             shadowOutcome = step;

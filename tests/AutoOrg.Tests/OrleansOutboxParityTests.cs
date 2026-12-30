@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Diagnostics.Metrics;
 using System.Text.Json;
 using AutoOrg.Core;
@@ -20,7 +21,7 @@ namespace AutoOrg.Tests;
 
 /// <summary>Runs actor turns on the MAF engine and on Orleans grains, then compares what they and their effects did and recorded.</summary>
 [Trait("Category", "OrleansCertification")]
-public sealed class OrleansOutboxParityTests
+public sealed partial class OrleansOutboxParityTests
 {
     private const string Source = """
         org OutboxParity version "1.0.0"
@@ -98,7 +99,10 @@ public sealed class OrleansOutboxParityTests
         IReadOnlyList<string> Signals,
         IReadOnlyList<string> Outputs,
         IReadOnlyList<string> TimedEffects,
-        IReadOnlyList<string> Tasks);
+        IReadOnlyList<string> Tasks,
+        IReadOnlyList<string> Spans,
+        IReadOnlyList<string> Replay,
+        IReadOnlyList<string> Shadow);
 
     private static OrgEnvelope Input(string target) => target == "Desk"
         ? new("e1", "corr-1", "Client", "Desk", "Work", new Dictionary<string, object?> { ["id"] = "K-7", ["note"] = "limit=5" })
@@ -111,7 +115,14 @@ public sealed class OrleansOutboxParityTests
         var timed = new ConcurrentQueue<string>();
         IOrgToolAdapter[] tools = [new RecordingTool("Lookup", calls), new RecordingTool("Ledger", calls)];
         var externs = new FixedQuote(calls);
-        var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+        using var files = new TempFolder();
+        var candidate = Source.Replace("v > 5", "v > 8");
+        await File.WriteAllTextAsync(files["candidate.orgir.json"], OrgBundle.Build(AorgParser.Parse(candidate), candidate).ToManifestJson());
+        var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(),
+            TelemetryBinding: new TelemetryBindingEntry(ReplayLogPath: files["replay.jsonl"]),
+            ShadowBinding: new ShadowBindingEntry(BundlePath: files["candidate.orgir.json"], DivergenceLogPath: files["shadow.jsonl"]));
+        var spans = new ConcurrentQueue<string>();
+        using var tracing = CollectTurnSpans(Bundle.Spec.Name, spans);
         var fabricTasks = new DeferredRoleTaskInbox(new InMemoryDeferredRoleTaskStore(), Bundle.Spec.Name);
         await using var engine = new OrgFabricEngine(Bundle, ProofPolicy.UnsafeUnverified, config, tools, fabricTasks, externs);
         engine.Memory.GetSharedBackend("Playbook").Propose("limit=5", "Worker");
@@ -192,7 +203,10 @@ public sealed class OrleansOutboxParityTests
             [.. signals],
             [.. engine.GetExternalOutputs().Select(o => $"{o.CorrelationId} {o.Sender} {o.MsgType} {JsonSerializer.Serialize(o.Payload)}")],
             [.. timed],
-            [.. tasks.Select(t => $"{t.ActorName}[{t.ActorKey}] {t.RoleName} {t.TaskName} {JsonSerializer.Serialize(t.ActorStateSnapshot)}")]);
+            [.. tasks.Select(t => $"{t.ActorName}[{t.ActorKey}] {t.RoleName} {t.TaskName} {JsonSerializer.Serialize(t.ActorStateSnapshot)}")],
+            [.. spans],
+            files.Lines("replay.jsonl"),
+            [.. files.Lines("shadow.jsonl").Select(line => JsonSerializer.Serialize(JsonSerializer.Deserialize<ShadowComparisonRecord>(line)! with { TimestampUtc = default }))]);
     }
 
     /// <summary>A live signal without its timestamp and measured duration. The ingress signals of the message itself are dropped.</summary>
@@ -231,7 +245,14 @@ public sealed class OrleansOutboxParityTests
             () => Assert.Equal(fabric.Signals, orleans.Signals),
             () => Assert.Equal(fabric.Outputs, orleans.Outputs),
             () => Assert.Equal(fabric.TimedEffects, orleans.TimedEffects),
-            () => Assert.Equal(fabric.Tasks, orleans.Tasks));
+            () => Assert.Equal(fabric.Tasks, orleans.Tasks),
+            () => Assert.Equal(fabric.Spans, orleans.Spans),
+            () => Assert.Equal(fabric.Replay, orleans.Replay),
+            () => Assert.Equal(fabric.Shadow, orleans.Shadow));
+        if (target != "Desk") return;
+        Assert.Contains("org.outcome=Committed", Assert.Single(fabric.Spans));
+        Assert.Contains("\"effectResults\":[\"ok\",7]", Assert.Single(fabric.Replay));
+        Assert.Contains("\"Diverged\":true", Assert.Single(fabric.Shadow));
     }
 
     /// <summary>Three kinds of actors that send what one tunable decides, so the output shows which threshold was used.</summary>
@@ -301,7 +322,10 @@ public sealed class OrleansOutboxParityTests
             {
                 services.AddKeyedSingleton("AutoOrgStore", storage ?? new SharedStorage());
                 services.AddSingleton(OrleansTestSettings.For(engine.ActiveBundle, config));
-                services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(engine, sp.GetRequiredService<IGrainFactory>()));
+                services.AddSingleton(sp => new OrleansRoleTaskGateway(engine.ActiveBundle, sp.GetRequiredService<IGrainFactory>(), config, autoRespond: false));
+                services.AddSingleton<IOrleansRoleTaskDeliverer>(sp => sp.GetRequiredService<OrleansRoleTaskGateway>());
+                services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(
+                    engine, sp.GetRequiredService<IGrainFactory>(), roleTasks: sp.GetRequiredService<OrleansRoleTaskGateway>()));
             })
             .Build();
 
@@ -486,23 +510,17 @@ public sealed class OrleansOutboxParityTests
         Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.ValidateTunables(overrides, spec));
     }
 
-    [Fact]
-    public void ApplianceNamesTheBindingsThatGrainsIgnore()
+    [Theory]
+    [InlineData("[delivery]\nmax_waiters_per_key = 2", "max_waiters_per_key")]
+    [InlineData("[delivery]\nreceiver_wait_ms = 50", "receiver_wait_ms")]
+    [InlineData("[delivery]\nreceiver_wait_ms = 50\n[delivery.targets.Left]\nmax_concurrency = 0", "receiver_wait_ms")]
+    [InlineData("[delivery]\nreceiver_wait_ms = 50\nmax_waiters_per_key = 0\nmax_hops = 4\ninternal_concurrency = 8\nretry_concurrency = 4\nretry_backoff_ms = [10, 500]\n[delivery.targets.Left]\nmax_concurrency = 1", null)]
+    public void DeliverySettingsThatGrainsCannotApplyAreRefused(string toml, string? refused)
     {
-        var spec = CycleBundle.Spec;
-        var config = TunableConfig() with
-        {
-            ShadowBinding = new ShadowBindingEntry(TunablesFile: "candidate.toml"),
-            TelemetryBinding = new TelemetryBindingEntry(ReplayLogPath: "flight.jsonl"),
-            DeliveryBinding = new DeliveryBindingEntry(MaxHops: 4, MaxWaitersPerKey: 2, Targets: new Dictionary<string, DeliveryTargetEntry> { ["Left"] = new(1), ["Helper"] = new(1) })
-        };
-        Assert.Equal(["[shadow]", "[telemetry] replay_log", "[delivery] settings other than max_hops", "[delivery.targets.Left]"],
-            ApplianceHostBuilder.SettingsGrainsIgnore(config, spec));
-
-        var applied = new DeliveryBindingEntry(MaxHops: 4, Targets: new Dictionary<string, DeliveryTargetEntry> { ["Helper"] = new(1) });
-        Assert.Empty(ApplianceHostBuilder.SettingsGrainsIgnore(TunableConfig() with { DeliveryBinding = applied }, spec));
+        var config = OrgRuntimeConfig.FromParsed(OrgBindingsLoader.Parse(toml), CycleBundle.Spec, null);
+        if (refused is null) OrleansTestSettings.For(CycleBundle, config);
+        else Assert.Contains(refused, Assert.Throws<OrgBindingsValidationException>(() => OrleansTestSettings.For(CycleBundle, config)).Message);
     }
-
     private const string CycleSource = """
         org HopParity version "1.0.0"
           msg Open(id: Id)

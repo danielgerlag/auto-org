@@ -4,8 +4,26 @@ using AutoOrg.Runtime;
 namespace AutoOrg.Runtime.Maf;
 
 /// <summary>What an actor turn records. Turns that another host runs (such as Orleans grains) are recorded here too, so they look the same.</summary>
-internal sealed class ActorTurnLog(OrgEventLog events)
+internal sealed class ActorTurnLog(OrgEventLog events, JsonlReplayRecorder? recorder, ShadowEvaluationRunner? shadow)
 {
+    /// <summary>Whether <see cref="Decided"/> needs the state from before the turn.</summary>
+    public bool Shadows => shadow is not null;
+
+    /// <summary>
+    /// Writes a stateful turn to the replay log and compares it with the shadow candidate. Call it while the turn still holds
+    /// the actor, before it commits, so the replay log keeps the order of the actor's turns.
+    /// </summary>
+    public void Decided(
+        OrgEnvelope env, string actorName, string key, string lawSha256, ActorInstanceState? before, IReadOnlyList<object?> effectResults,
+        IReadOnlyList<ActorInstanceState> rebasedStates, StepOutcome outcome)
+    {
+        recorder?.RecordActorTurn(env, effectResults);
+        if (before is not null
+            && shadow?.EvaluateTurn(lawSha256, actorName, key, before, env, effectResults, outcome, rebasedStates) is { Diverged: true } record)
+            events.RecordFlight(env.CorrelationId, $"Shadow:{actorName}[{key}]", "SHADOW_DIVERGED",
+                $"primary={record.PrimaryOutcome} shadow={record.ShadowOutcome}");
+    }
+
     public void Started(OrgEnvelope env, string actorName)
         => events.EmitNodeStatus(env.CorrelationId, actorName, "active", $"on {env.MsgType}");
 
@@ -73,8 +91,4 @@ internal sealed class ActorTurnLog(OrgEventLog events)
         };
         if (kind is not null) events.RecordFlight(env.CorrelationId, $"{actorName}[stateless]", kind, detail, elapsedMs);
     }
-
-    public void ShadowDiverged(string corrId, string actorName, string key, ShadowComparisonRecord record)
-        => events.RecordFlight(corrId, $"Shadow:{actorName}[{key}]", "SHADOW_DIVERGED",
-            $"primary={record.PrimaryOutcome} shadow={record.ShadowOutcome}");
 }

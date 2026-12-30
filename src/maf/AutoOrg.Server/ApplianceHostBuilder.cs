@@ -468,6 +468,7 @@ public static class ApplianceHostBuilder
             throw new NotSupportedException("--role-tasks webhook is not supported with --cluster orleans; use --role-tasks deferred (GET /v1/role-tasks/pending, POST /v1/role-tasks/{taskId}/respond).");
 
         var proofTrust = options.BuildProofTrust();
+        var actorSettings = new OrleansActorSettings(bundle, config, options.EffectiveProofPolicy, proofTrust);
         var engine = new OrgFabricEngine(
             bundle,
             options.EffectiveProofPolicy,
@@ -489,7 +490,7 @@ public static class ApplianceHostBuilder
             disposables.Add(egress);
         }
 
-        builder.Services.AddSingleton(new OrleansActorSettings(bundle, config, options.EffectiveProofPolicy, proofTrust));
+        builder.Services.AddSingleton(actorSettings);
         builder.Services.AddSingleton(memory);
         builder.Services.AddSingleton(sp =>
             new OrleansRoleTaskGateway(bundle, sp.GetRequiredService<IGrainFactory>(), config, autoRespond: roleTaskMode == "auto"));
@@ -522,9 +523,6 @@ public static class ApplianceHostBuilder
         var background = ServerBackgroundServices.AddTo(builder.Services);
         var app = builder.Build();
         security.ConfigureMiddleware(app, options);
-
-        if (SettingsGrainsIgnore(config, bundle.Spec) is { Count: > 0 } ignored)
-            app.Logger.LogWarning("--cluster orleans does not apply these bindings to actor turns: {Settings}", string.Join(", ", ignored));
 
         var orleansGrains = app.Services.GetRequiredService<IGrainFactory>();
         IngressInbox? inbox = null;
@@ -612,21 +610,6 @@ public static class ApplianceHostBuilder
         var built = new BuiltApplianceServer { App = app, Engine = engine, RoleTaskBroker = roleTaskBroker, Inbox = inbox, Background = background };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;
-    }
-
-    /// <summary>The configured bindings that change an actor turn on the MAF engine and that grains don't read.</summary>
-    internal static List<string> SettingsGrainsIgnore(OrgRuntimeConfig config, OrgSpec spec)
-    {
-        var ignored = new List<string>();
-        if (config.ShadowBinding is not null) ignored.Add("[shadow]");
-        if (!string.IsNullOrWhiteSpace(config.TelemetryBinding?.ReplayLogPath)) ignored.Add("[telemetry] replay_log");
-        if (config.DeliveryBinding is { } delivery)
-        {
-            if (delivery with { MaxHops = 0, Targets = null } != DeliveryBindingEntry.Default) ignored.Add("[delivery] settings other than max_hops");
-            // Limits on agents apply, because the engine still runs those.
-            ignored.AddRange(spec.Actors.Where(a => delivery.TargetMaxConcurrency(a.Name) > 0).Select(a => $"[delivery.targets.{a.Name}]"));
-        }
-        return ignored;
     }
 
     /// <summary>What a single org offers alike on both engines.</summary>
@@ -741,6 +724,9 @@ internal sealed class DeclarativeOrleansEffectHost(
         => engine.ExecutePreCommitEffectAsync(correlationId, actorName, CallerKey(actorName, entityKey), effect, ct);
 
     public void OnTurnStarted(OrgEnvelope envelope, string actorName) => engine.RecordActorTurnStarted(envelope, actorName);
+
+    public void OnTurnDecided(OrleansTurn turn) => engine.RecordActorDecision(
+        turn.Envelope, turn.ActorName, turn.EntityKey, turn.LawSha256, turn.StateBefore, turn.EffectResults, turn.RebasedStates, turn.Outcome);
 
     public Task OnTurnExecutedAsync(OrgEnvelope envelope, string actorName, string entityKey, StepOutcome outcome, TimeSpan elapsed, CancellationToken ct = default)
     {
@@ -860,7 +846,10 @@ internal sealed class DeclarativeOrleansEffectHost(
                 // The stored JSON goes on unchanged; the receiving grain restores the declared types.
                 PayloadJson = new Dictionary<string, string>(item.ArgsJson, StringComparer.Ordinal),
                 InboxRootEnvelopeId = envelope.RootEnvelopeId,
-                HopCount = hopCount
+                HopCount = hopCount,
+                // A stateless actor's effects are stored nowhere and get no item ID.
+                FromOutbox = item.ItemId != Guid.Empty,
+                IsRetry = item.IsRetry
             }).ConfigureAwait(false);
             return;
         }
@@ -868,7 +857,7 @@ internal sealed class DeclarativeOrleansEffectHost(
         {
             await engine.DispatchInternalOutboxEmitAsync(
                 envelope.CorrelationId, envelope.Sender, envelope.Target, envelope.MsgType, new Dictionary<string, object?>(envelope.Payload, StringComparer.Ordinal),
-                envelope.EnvelopeId, envelope.RootEnvelopeId, ct, hopCount).ConfigureAwait(false);
+                envelope.EnvelopeId, envelope.RootEnvelopeId, ct, hopCount, isStored: item.ItemId != Guid.Empty, item.IsRetry).ConfigureAwait(false);
             return;
         }
         if (envelope.Target != "External")

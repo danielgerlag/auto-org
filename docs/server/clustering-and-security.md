@@ -53,9 +53,28 @@ or selecting a durable provider without its required connection settings, fails 
 All silos must use the same provider, database, and org identity. Changing providers
 does not migrate existing state or reminders.
 
-Grains apply `[tunables]` and `[delivery] max_hops` like the other modes. They don't apply `[shadow]`, `[telemetry] replay_log`,
-the other `[delivery]` settings, or `[delivery.targets.<Actor>]`. The server logs a warning at startup that names the ones you configured.
-Actor state follows `--orleans-provider`, not `[actors]`.
+Actor state follows `--orleans-provider`, not `[actors]`. Grains apply `[tunables]`, `[shadow]` and `[telemetry] replay_log` like the other modes.
+Each silo writes the replay and divergence logs of the turns that ran on it, so collect the files from all silos.
+
+#### `[delivery]` on Orleans
+
+Limits count per silo.
+
+| Setting | On grains |
+| :--- | :--- |
+| `max_hops` | Same as in the other modes |
+| `internal_concurrency` | How many outbox effects the silo delivers at once, for the first time. Default 64. An emit to an agent holds its place until the agent's turn ends |
+| `retry_concurrency` | The same for effects that were tried before, counted separately. Default 32 |
+| `retry_backoff_ms` | The wait before an actor's outbox tries again, after a failure or a busy receiver. Default `[100, 5000]` |
+| `[delivery.targets.<Target>] max_concurrency` | How many turns of that actor, over all its keys, or of that agent run at once. It also limits stateless actors, which the other modes don't |
+| `receiver_wait_ms` | How long an emit waits for a receiver at its `max_concurrency`. The sender then tries again later, which doesn't count as a failed attempt. Default 5000 for actors and no limit for agents. Keep it below the Orleans response timeout. Refused at startup when no target has a `max_concurrency` |
+| `max_waiters_per_key` | Refused at startup |
+
+The last two depend on a queue that the runtime can't see. A message for a busy grain waits in the queue that Orleans keeps for that grain. It can't be
+counted there, and it can't be taken back. That is why `receiver_wait_ms` doesn't cover a receiver that is only busy with another message for the same key.
+
+A grain delivers its outbox in order, so its later effects wait while the first one is retried or its receiver is busy.
+#### Proof policy
 
 Grains also apply `--proof-policy` and the trusted keys, to every bundle they migrate to and to the one they stored earlier.
 Before you raise the policy or remove a key, read [A grain whose stored bundle is refused](/sdk/dotnet-hosting#a-grain-whose-stored-bundle-is-refused).

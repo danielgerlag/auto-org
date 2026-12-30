@@ -174,7 +174,7 @@ builder.Services.AddSingleton(new OrleansActorSettings(bundle, config, ProofPoli
 builder.Services.AddSingleton<IOrleansEffectHost, MyOrleansEffectHost>();
 ```
 
-`OrleansActorSettings` gives the grains the bundle they start from and the `[tunables]` overrides they decide with. A silo doesn't start without it, or when an override isn't declared by the bundle or is outside its proven range. `MigrateStateAsync` checks the overrides against the next bundle and leaves the grain unchanged when they don't fit, as `UpgradeBundleAsync` does for a whole engine. A grain can also come back with a stored bundle that newly deployed overrides don't fit. It then rejects messages with `OrgBindingsValidationException` until it is migrated or the overrides are changed.
+`OrleansActorSettings` gives the grains the bundle they start from, the `[tunables]` overrides they decide with and the [`[delivery]` limits](/server/clustering-and-security#delivery-on-orleans) they share on a silo. It throws `OrgBindingsValidationException` for a `[delivery]` setting that grains can't apply. A silo doesn't start without it, or when an override isn't declared by the bundle or is outside its proven range. `MigrateStateAsync` checks the overrides against the next bundle and leaves the grain unchanged when they don't fit, as `UpgradeBundleAsync` does for a whole engine. A grain can also come back with a stored bundle that newly deployed overrides don't fit. It then rejects messages with `OrgBindingsValidationException` until it is migrated or the overrides are changed.
 
 The proof policy and trust options are the minimum for every bundle a grain runs. Pass the same values as to `OrgFabricEngine`. The constructor throws `OrgBundleIntegrityException` when `bundle` doesn't meet them, and so does `MigrateStateAsync` for the next bundle. A stored bundle is checked again when its grain activates.
 
@@ -208,7 +208,9 @@ public sealed class MyOrleansEffectHost(
     public async Task DispatchOutboxItemAsync(string corrId, string actor, string key, PendingOutboxItemDto item, CancellationToken ct = default)
     {
         // Switch on item.Kind: "irreversible_tool", "append_memory", "emit", "assign_role_task"
-        // For "emit" targeting another actor, call OrleansOrgRouter.DeliverAsync(grains, target, targetKey, ...) with HopCount = item.HopCount + 1
+        // For "emit" targeting another actor, call OrleansOrgRouter.DeliverAsync(grains, target, targetKey, ...)
+        // with HopCount = item.HopCount + 1, FromOutbox = item.ItemId != Guid.Empty and IsRetry = item.IsRetry.
+        // Let ActorBusyException through: the grain then sends the emit again without counting a failure.
     }
 
     public Task RecordSlaEscalationAsync(string corrId, string actor, string key, string role, string outcome, CancellationToken ct = default)
@@ -220,14 +222,15 @@ public sealed class MyOrleansEffectHost(
 
 - `ExecutePreCommitAsync`: call `ExecutePreCommitEffectAsync` for judges, read-only tools and externs.
 - `DispatchOutboxItemAsync`: convert the item to an `ActorDeliveryBatch` with one effect and pass it to `engine.Outbox.DispatchAsync`, with an `IOutboxHost` that sends emits to grains and parks role tasks. The dispatcher runs tools, memory writes and escalations, and enforces `[delivery] max_hops`.
-- `OnTurnStarted` and `OnTurnExecutedAsync`: call `RecordActorTurnStarted` and `RecordActorTurn` for `ACTOR_TURN`, `DECISION_EVAL` and the other turn events.
+- `OnTurnDecided`: call `RecordActorDecision` for `[telemetry] replay_log` and `[shadow]`.
+- `OnTurnStarted` and `OnTurnExecutedAsync`: call `RecordActorTurnStarted` and `RecordActorTurn` for `ACTOR_TURN`, `DECISION_EVAL` and the other turn events. The grain records the `org.turn` span itself.
 
 `aorg-server --cluster orleans` does this in `DeclarativeOrleansEffectHost`.
 
 Every keyed `.aorg` actor maps to grain key `"{ActorName}::{EntityKey}"` (for example, `RefundGateActor::T-250`, or `MetricsActor::__singleton__` for unkeyed actors):
 1. `OrgActorGrain` runs `OrgStepKernel` in memory, writes `{FieldsJson, ProcessedEnvelopeIds, StashedEnvelopes, PendingOutbox}` atomically via `storage.WriteStateAsync()`, and only then flushes irreversible tool calls and downstream emits.
 2. Shared/private `[memories.*]` and AI agent `[threads]` stay on `auto-org`'s own `IMemoryStoreBackend` / `IAgentThreadStore` backends; `"AutoOrgStore"` stores only per-actor grain state.
-3. `assign` registers an Orleans Reminder for the role's `sla` duration so `timeout` fires reliably across restarts and silo migrations.
+3. When the outbox delivers an `assign`, the grain registers an Orleans Reminder for the role's `sla` duration so `timeout` fires reliably across restarts and silo migrations.
 
 See `infra/scale-test/orleans-host/Program.cs` for a complete clustered AKS host.
 

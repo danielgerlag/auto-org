@@ -93,7 +93,7 @@ In standalone MAF and LangGraph, each **stateful actor instance** delivers batch
 
 A Python store implementing `acknowledge(..., owner=...)` must return `True` only when it removes the pending batch under the owner's live lease. If ownership changes, return `False` and keep the successor's claim intact. LangGraph reports incomplete output when this check fails. During recovery, failed approval handlers count toward the retry limit while the worker still owns the batch.
 
-A tool acknowledgement must mean that the destination applied the write or durably sequenced it. A service that queues requests for asynchronous processing can still reorder them. Use idempotency keys for ambiguous responses and versions for replaceable values. During a rolling upgrade, drain old workers before relying on this guarantee. Orleans uses its own grain queue and terminal dead-letter policy.
+A tool acknowledgement must mean that the destination applied the write or durably sequenced it. A service that queues requests for asynchronous processing can still reorder them. Use idempotency keys for ambiguous responses and versions for replaceable values. During a rolling upgrade, drain old workers before relying on this guarantee. Orleans delivers each grain's effects in order too, but a dead-lettered turn doesn't hold back the tool calls of later turns. If you requeue it, its calls follow the ones already queued.
 
 #### Maintaining delivery leases
 
@@ -132,11 +132,11 @@ siloBuilder
     .UseAzureTableReminderService(opts => { /* durable SLA timeouts */ });
 ```
 
-`WriteStateAsync()` moves released stashed envelopes into `PendingOutbox` in the same write that removes them from the stash. The grain replays them after the releasing turn's effects. If an irreversible tool exhausts its retries, the remaining effects and replays from that turn go to `DeadOutbox` together. Each replay retains its original input and correlation. If a condition is still false, the grain restores the envelope to the stash and removes its pending replay in one write.
+`WriteStateAsync()` moves released stashed envelopes into `PendingOutbox` in the same write that removes them from the stash. The grain replays them after the releasing turn's effects. If an effect exhausts its retries or can't succeed, such as an `append` that the bundle no longer allows, the remaining effects and replays from that turn go to `DeadOutbox` with it. Effects of other turns are still delivered. `RequeueDeadOutboxAsync(itemId)` queues the failed effect and the rest of its turn again, in order and with their idempotency keys. Effects delivered before the failure don't run twice. Each replay retains its original input and correlation. If a condition is still false, the grain restores the envelope to the stash and removes its pending replay in one write.
 
 Ingress handoffs, reminders, and recovery share one outbox drain per grain. A slow delivery does not prevent another turn from committing. Explicit `escalate` actions produce the same `ESCALATED` event as standalone MAF, and the grain persists the escalation with its outbox acknowledgement.
 
-An interleaving grain timer flushes the outbox asynchronously so actor emit cycles (`A→A` and `A→B→A`) do not block the grain turn. `OnActivateAsync` resumes pending work, and a durable `aorg-outbox` reminder wakes idle grains. Ephemeral timers do not survive deactivation; scheduling the same timer again creates a new schedule ID so its first tick is not mistaken for a duplicate.
+An interleaving grain timer flushes the outbox asynchronously so actor emit cycles (`A→A` and `A→B→A`) do not block the grain turn. `OnActivateAsync` resumes pending work, and a durable `aorg-outbox` reminder wakes idle grains. Ephemeral timers do not survive deactivation; scheduling the same timer again creates a new schedule ID so its first tick is not mistaken for a duplicate. A grain starts and cancels timers when the turn commits, not through the outbox, so a dead-lettered effect doesn't stop a timer that its turn started.
 
 ### LangGraph (`Python 3.12`)
 
