@@ -5,13 +5,12 @@ from __future__ import annotations
 
 import base64
 import codecs
-from collections import deque
+from contextlib import suppress
 from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import queue
-import shutil
 import socket
 import sys
 import tempfile
@@ -20,33 +19,32 @@ import time
 from typing import Any, Callable
 import uuid
 
-from .file_store import FileStore
 from .sandbox import (
-    SandboxAuditEvent,
     SandboxError,
     SandboxExecResult,
-    SandboxFileEntry,
     SandboxLeaseRef,
     SandboxRuntimeHooks,
-    ThreadBackedSandboxLeaseStore,
-    archive_scope,
     build_workspace_toolchain_env,
     compute_profile_hash,
     compute_sandbox_id,
     create_tar_gz_from_dir,
-    extract_tar_gz_to_dir,
-    resolve_jailed_path,
     resolve_jailed_posix_path,
     resolve_path,
-    safe_token,
-    utc_now_iso,
 )
-from .sandbox_proxy import build_provision_proxy_ca_cmd, resolve_effective_external_proxy_url
-from .sandbox_local import list_directory_entries
-
-
-def _resolve_container_path(workdir: str, relative_path: str) -> str:
-    return resolve_jailed_posix_path(workdir, relative_path)[0]
+from .sandbox_base import (
+    SandboxProviderBase,
+    ShellSandbox,
+    copy_seed_files,
+    credential_env_names,
+    jailed_write_cmd,
+    load_readonly_paths,
+    provision_proxy_ca,
+    revoke_quietly,
+    seed_entries,
+    seed_source_not_found,
+    store_readonly_paths,
+)
+from .sandbox_proxy import resolve_effective_external_proxy_url
 
 
 def _split_repo_tag(image_ref: str) -> tuple[str, str]:
@@ -862,57 +860,50 @@ class _DockerSandboxProcess:
         self.kill()
 
 
-class DockerSandbox:
+class DockerSandbox(ShellSandbox):
     def __init__(
         self,
         provider: DockerSandboxProvider,
         profile_cfg: dict[str, Any],
         container_name: str,
-        volume_name: str,
-        workdir: str,
         readonly_set: set[str],
         ro_mount_rels: set[str],
         lease: SandboxLeaseRef,
         hooks: SandboxRuntimeHooks | None,
     ) -> None:
-        self._provider = provider
-        self._profile = profile_cfg
+        super().__init__(provider, profile_cfg, readonly_set, lease, hooks)
         self._container = container_name
-        self._volume = volume_name
-        self.workdir = workdir
-        self._readonly = readonly_set
         self._ro_mount_rels = ro_mount_rels
-        self.current_lease = lease
-        self._hooks = hooks
 
-        self.agent_name = lease.agent_name
-        self.thread_key = lease.thread_key
-        self.profile_name = lease.profile_name
-        self.backend = lease.backend
-        self.sandbox_id = lease.sandbox_id
+    def _run_file_command(self, command: str) -> SandboxExecResult:
+        return self._provider._exec_text(self._container, ["sh", "-c", command], timeout_sec=30)
 
-    def revoke_hooks(self) -> None:
-        h = self._hooks
-        self._hooks = None
-        if h is not None:
-            try:
-                h.revoke()
-            except Exception:
-                pass
+    def _run_write_command(self, target: str, data: bytes) -> SandboxExecResult:
+        # Docker streams the content over stdin, so a write is not limited by the maximum argument length.
+        return self._provider._exec_text(
+            self._container, ["sh", "-c", jailed_write_cmd(self.workdir, target, "cat")], timeout_sec=30, stdin_bytes=data
+        )
 
-    def _check_readonly(self, relative_path: str, check_descendants: bool = False) -> None:
-        _, rel = resolve_jailed_posix_path(self.workdir, relative_path)
-        if rel in self._readonly:
-            raise SandboxError("READ_ONLY_VIOLATION", f"Path '{relative_path}' is read-only.")
-        if check_descendants:
-            prefix = "" if rel == "." else rel + "/"
-            if any((not prefix) or ro.startswith(prefix) for ro in self._readonly):
-                raise SandboxError("READ_ONLY_VIOLATION", f"Directory '{relative_path}' contains read-only files.")
+    def _on_workspace_changed(self) -> None:
+        self._touch_lease()
 
-    def _touch(self) -> None:
-        self.current_lease.last_active_utc = utc_now_iso()
-        self.current_lease.state = "running"
-        self._provider._lease_store.save(self.current_lease)
+    def _build_exec_env(self, extra_env: dict[str, str] | None) -> list[str]:
+        """Build per-exec variables.
+
+        The container already carries the profile environment; callers cannot override hook variables or pass a
+        credential secret through.
+        """
+        hooks = self._hooks
+        env: dict[str, str] = dict(hooks.container_env) if hooks is not None else {}
+        effective_proxy = resolve_effective_external_proxy_url(self._provider._cfg, self._profile, hooks)
+        if effective_proxy:
+            for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+                env[name] = effective_proxy
+        hook_keys = {name.lower() for name in env}
+        env.update({k: v for k, v in (extra_env or {}).items() if k.lower() not in hook_keys})
+        for name in credential_env_names(self._profile):
+            env.pop(name, None)
+        return [f"{k}={v}" for k, v in env.items()]
 
     def exec(
         self,
@@ -921,22 +912,6 @@ class DockerSandbox:
         timeout_sec: int = 60,
         extra_env: dict[str, str] | None = None,
     ) -> SandboxExecResult:
-        exec_dir = _resolve_container_path(self.workdir, working_directory) if working_directory else self.workdir
-        env_map: dict[str, str] = {}
-        hook_keys: set[str] = set()
-        if self._hooks is not None:
-            for k, v in self._hooks.container_env.items():
-                hook_keys.add(k.lower())
-                env_map[k] = v
-        effective_proxy = resolve_effective_external_proxy_url(self._provider._cfg, self._profile, self._hooks)
-        if effective_proxy:
-            for pk in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-                hook_keys.add(pk.lower())
-                env_map[pk] = effective_proxy
-        for k, v in (extra_env or {}).items():
-            if k.lower() not in hook_keys:
-                env_map[k] = v
-        env_list = [f"{k}={v}" for k, v in env_map.items()]
         shell_cmd = (
             f'export PATH="${{AORG_TOOLS_PATH_PREFIX}}:$PATH"; {command}'
             if bool(self._profile.get("persist_user_toolchains", True))
@@ -945,8 +920,8 @@ class DockerSandbox:
         res = self._provider._exec_text(
             self._container,
             ["sh", "-c", shell_cmd],
-            working_dir=exec_dir,
-            env=env_list,
+            working_dir=self._exec_dir(working_directory),
+            env=self._build_exec_env(extra_env),
             timeout_sec=timeout_sec,
         )
         self._provider._record_audit(
@@ -956,7 +931,7 @@ class DockerSandbox:
             f"docker exec exit={res.exit_code} ({res.duration_ms}ms): {command[:120]}",
             {"exitCode": str(res.exit_code), "durationMs": str(res.duration_ms)},
         )
-        self._touch()
+        self._touch_lease()
         return res
 
     def start_process(
@@ -969,26 +944,6 @@ class DockerSandbox:
     ) -> _DockerSandboxProcess:
         from docker.utils.socket import frames_iter  # type: ignore[import-not-found]
 
-        exec_dir = _resolve_container_path(self.workdir, working_directory) if working_directory else self.workdir
-        env_map: dict[str, str] = {}
-        hook_keys: set[str] = set()
-        if self._hooks is not None:
-            for k, v in self._hooks.container_env.items():
-                hook_keys.add(k.lower())
-                env_map[k] = v
-        effective_proxy = resolve_effective_external_proxy_url(self._provider._cfg, self._profile, self._hooks)
-        if effective_proxy:
-            for pk in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-                hook_keys.add(pk.lower())
-                env_map[pk] = effective_proxy
-        for k, v in (extra_env or {}).items():
-            if k.lower() not in hook_keys:
-                env_map[k] = v
-        for cred in self._profile.get("credentials") or []:
-            if isinstance(cred, dict) and cred.get("secret_env"):
-                env_map.pop(str(cred["secret_env"]), None)
-        env_list = [f"{k}={v}" for k, v in env_map.items()]
-
         cmd: list[str] = []
         if bool(self._profile.get("persist_user_toolchains", True)):
             cmd.extend(["sh", "-c", 'export PATH="${AORG_TOOLS_PATH_PREFIX}:$PATH"; exec "$@"', "_"])
@@ -996,6 +951,7 @@ class DockerSandbox:
         if args:
             cmd.extend(str(a) for a in args)
 
+        exec_dir = self._exec_dir(working_directory)
         client = self._provider._docker._get_client()
         try:
             created = client.api.exec_create(
@@ -1006,7 +962,7 @@ class DockerSandbox:
                 stdin=True,
                 tty=False,
                 workdir=exec_dir,
-                environment=env_list or None,
+                environment=self._build_exec_env(extra_env) or None,
             )
             exec_id = created["Id"]
             sock = client.api.exec_start(exec_id, socket=True, demux=False)
@@ -1014,241 +970,53 @@ class DockerSandbox:
             raise SandboxError("PROVIDER_ERROR", f"Failed to start interactive Docker sandbox process: {exc}") from exc
 
         self._provider._record_audit("exec", self.agent_name, self.thread_key, f"docker stdio process started: {command[:120]}")
-        self._touch()
+        self._touch_lease()
         return _DockerSandboxProcess(sock, frames_iter)
 
-    def list_files(self, relative_path: str = ".") -> list[SandboxFileEntry]:
-        cpath = _resolve_container_path(self.workdir, relative_path)
-        script = (
-            'd="$1"; w=$(cd "$2" && pwd -P)\n'
-            '[ -d "$d" ] || { echo "NOT_FOUND" >&2; exit 44; }\n'
-            'rp=$(cd "$d" 2>/dev/null && pwd -P) || exit 45\n'
-            'case "$rp" in "$w"|"$w"/*) ;; *) exit 45 ;; esac\n'
-            'for p in "$d"/* "$d"/.[!.]* "$d"/..?*; do\n'
-            '  [ -e "$p" ] || continue\n'
-            '  rel="${p#$w/}"\n'
-            '  [ -d "$p" ] && t=d || t=f\n'
-            '  sz=$(wc -c < "$p" 2>/dev/null || echo 0)\n'
-            '  printf "%s\\t%s\\t%s\\n" "$t" "$sz" "$rel"\n'
-            'done\n'
-        )
-        res = self._provider._exec_text(
-            self._container, ["sh", "-c", script, "_", cpath, self.workdir.rstrip("/")], timeout_sec=15
-        )
-        if res.exit_code == 44:
-            raise SandboxError("NOT_FOUND", f"Directory '{relative_path}' not found.")
-        if res.exit_code == 45:
-            raise SandboxError("PATH_JAIL_VIOLATION", f"Directory '{relative_path}' escapes workspace via symlink.")
-        if res.exit_code != 0:
-            raise SandboxError("PROVIDER_ERROR", f"list_files failed: {res.stderr}")
-        now = utc_now_iso()
-        out: list[SandboxFileEntry] = []
-        for line in res.stdout.splitlines():
-            parts = line.split("\t")
-            if len(parts) < 3:
-                continue
-            is_dir = parts[0] == "d"
-            try:
-                sz = int(parts[1].strip())
-            except ValueError:
-                sz = 0
-            rel = parts[2].strip()
-            if rel == ".aorg-archive-gen":
-                continue
-            out.append(SandboxFileEntry(rel, is_dir, 0 if is_dir else sz, now, rel in self._readonly))
-        return sorted(out, key=lambda e: e.path)
-
-    def read_file_bytes(self, relative_path: str, max_bytes: int = 10 * 1024 * 1024) -> bytes:
-        cpath = _resolve_container_path(self.workdir, relative_path)
-        script = (
-            'f="$1"; w=$(cd "$2" && pwd -P); maxb="$3"\n'
-            '[ ! -L "$f" ] || exit 45\n'
-            '[ -f "$f" ] || exit 44\n'
-            'rp=$(readlink -f "$f" 2>/dev/null) || exit 45\n'
-            'case "$rp" in "$w"/*) ;; *) exit 45 ;; esac\n'
-            'sz=$(wc -c < "$f")\n'
-            '[ "$sz" -le "$maxb" ] || exit 47\n'
-            'base64 "$f" | tr -d "\\n"\n'
-        )
-        res = self._provider._exec_text(
-            self._container, ["sh", "-c", script, "_", cpath, self.workdir.rstrip("/"), str(max_bytes)],
-            timeout_sec=30,
-        )
-        if res.exit_code == 44:
-            raise SandboxError("NOT_FOUND", f"File '{relative_path}' not found.")
-        if res.exit_code == 45:
-            raise SandboxError("PATH_JAIL_VIOLATION", f"Symlink or path-jail escape denied for '{relative_path}'.")
-        if res.exit_code == 47:
-            raise SandboxError("PROVIDER_ERROR", f"File '{relative_path}' exceeds max {max_bytes} bytes.")
-        if res.exit_code != 0:
-            raise SandboxError("PROVIDER_ERROR", f"read_file failed: {res.stderr}")
-        return base64.b64decode(res.stdout.strip())
-
-    def read_file_text(self, relative_path: str, max_bytes: int = 2 * 1024 * 1024) -> str:
-        return self.read_file_bytes(relative_path, max_bytes).decode("utf-8", errors="replace")
-
-    def write_file_bytes(self, relative_path: str, data: bytes) -> None:
-        self._check_readonly(relative_path)
-        cpath = _resolve_container_path(self.workdir, relative_path)
-        script = (
-            'f="$1"; w=$(cd "$2" && pwd -P)\n'
-            '[ ! -L "$f" ] || exit 45\n'
-            'anc=$(dirname "$f")\n'
-            'while [ ! -e "$anc" ] && [ "$anc" != "/" ]; do anc=$(dirname "$anc"); done\n'
-            '[ ! -L "$anc" ] || exit 45\n'
-            'rp=$(cd "$anc" 2>/dev/null && pwd -P) || exit 45\n'
-            'case "$rp" in "$w"|"$w"/*) ;; *) exit 45 ;; esac\n'
-            'if [ -e "$f" ] && [ ! -w "$f" ]; then exit 46; fi\n'
-            'mkdir -p "$(dirname "$f")" && cat > "$f"\n'
-        )
-        res = self._provider._exec_text(
-            self._container,
-            ["sh", "-c", script, "_", cpath, self.workdir.rstrip("/")],
-            timeout_sec=30,
-            stdin_bytes=data,
-        )
-        if res.exit_code == 45:
-            raise SandboxError("PATH_JAIL_VIOLATION", f"Symlink write denied for '{relative_path}'.")
-        if res.exit_code == 46:
-            raise SandboxError("READ_ONLY_VIOLATION", f"Path '{relative_path}' is read-only.")
-        if res.exit_code != 0:
-            raise SandboxError("PROVIDER_ERROR", f"write_file failed: {res.stderr}")
-        self._touch()
-
-    def write_file_text(self, relative_path: str, content: str) -> None:
-        self.write_file_bytes(relative_path, content.encode("utf-8"))
-
-    def edit_file(self, relative_path: str, old_text: str, new_text: str) -> bool:
-        self._check_readonly(relative_path)
-        text = self.read_file_text(relative_path)
-        idx = text.find(old_text)
-        if idx < 0:
-            return False
-        self.write_file_text(relative_path, text[:idx] + new_text + text[idx + len(old_text) :])
-        return True
-
-    def delete_file(self, relative_path: str) -> bool:
-        self._check_readonly(relative_path, check_descendants=True)
-        cpath = _resolve_container_path(self.workdir, relative_path)
-        if cpath.rstrip("/") == self.workdir.rstrip("/"):
-            raise SandboxError("PATH_JAIL_VIOLATION", "Cannot delete workspace root.")
-        script = (
-            'f="$1"; w=$(cd "$2" && pwd -P)\n'
-            '[ -e "$f" ] || [ -L "$f" ] || exit 44\n'
-            'anc=$(dirname "$f")\n'
-            'rp=$(cd "$anc" 2>/dev/null && pwd -P) || exit 45\n'
-            'case "$rp" in "$w"|"$w"/*) ;; *) exit 45 ;; esac\n'
-            'rm -rf "$f"\n'
-        )
-        res = self._provider._exec_text(
-            self._container, ["sh", "-c", script, "_", cpath, self.workdir.rstrip("/")], timeout_sec=15
-        )
-        if res.exit_code == 44:
-            return False
-        if res.exit_code == 45:
-            raise SandboxError("PATH_JAIL_VIOLATION", f"Delete path '{relative_path}' escapes workspace via symlink.")
-        if res.exit_code != 0:
-            raise SandboxError("PROVIDER_ERROR", f"delete_file failed: {res.stderr}")
-        self._touch()
-        return True
-
     def export_workspace_tar_gz(self) -> bytes:
+        # The mounted read-only seeds and the archive marker stay out of the archive.
         return self._provider._export_tar_gz(self._container, self.workdir, self._ro_mount_rels)
 
     def import_workspace_tar_gz(self, data: bytes) -> None:
         self._provider._import_tar_gz(self._container, self.workdir, data)
 
     def snapshot(self) -> SandboxLeaseRef:
-        archive_id = self.current_lease.workspace_archive_file_id
-        archive_scope_val = self.current_lease.workspace_archive_scope
-        if (
-            self._provider._file_store is not None
-            and str(self._provider._cfg.get("workspace_archive", "none")).strip().lower() == "filestore"
-        ):
-            tar_gz = self.export_workspace_tar_gz()
-            archive_scope_val = archive_scope(self.agent_name, self._provider._org_scope)
-            stored = self._provider._file_store.put_bytes(
-                archive_scope_val, tar_gz, "application/gzip", f"{safe_token(self.thread_key)}.tar.gz"
-            )
-            archive_id = stored.id
-            self._provider._write_archive_gen(self._container, self.workdir, archive_id)
+        provider, lease = self._provider, self.current_lease
+        if provider._archives_to_file_store:
+            provider._write_archive_gen(self._container, self.workdir, provider._store_archive(lease, self.export_workspace_tar_gz()))
 
-        snap_id = self.current_lease.snapshot_id
-        if bool(self._provider._cfg.get("snapshot_on_idle", True)):
+        snap_id = lease.snapshot_id
+        if bool(provider._cfg.get("snapshot_on_idle", True)):
             tag = f"aorg-sbx-snap:{self.sandbox_id}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-            committed, _ = self._provider._docker.commit_container(self._container, tag, timeout_sec=60)
+            committed, _ = provider._docker.commit_container(self._container, tag, timeout_sec=60)
             if committed:
                 snap_id = tag
 
-        self.current_lease.state = "snapshotted"
-        self.current_lease.snapshot_id = snap_id
-        self.current_lease.workspace_archive_file_id = archive_id
-        self.current_lease.workspace_archive_scope = archive_scope_val
-        self.current_lease.last_active_utc = utc_now_iso()
-        self._provider._lease_store.save(self.current_lease)
-        self._provider._record_audit(
+        provider._save_snapshotted(lease, snap_id)
+        archive_id = lease.workspace_archive_file_id
+        provider._record_audit(
             "snapshot",
             self.agent_name,
             self.thread_key,
             f"Snapshotted Docker sandbox '{self._container}' -> image={snap_id or 'none'}, archive={archive_id or 'none'}.",
             {"snapshotId": snap_id or "", "archiveFileId": archive_id or ""},
         )
-        return self.current_lease
-
-    def destroy(self, purge_workspace: bool = False) -> None:
-        self.revoke_hooks()
-        self._provider._docker.remove_container(self._container, force=True)
-        if purge_workspace:
-            self._provider._docker.remove_volume(self._volume, force=True)
-            for ro_vol in self._provider._load_ro_volumes_from_lease(self.current_lease):
-                self._provider._docker.remove_volume(ro_vol, force=True)
-            self._provider._lease_store.delete(self.agent_name, self.thread_key)
-        else:
-            self.current_lease.state = "terminated"
-            self.current_lease.last_active_utc = utc_now_iso()
-            self._provider._lease_store.save(self.current_lease)
-        self._provider._record_audit(
-            "lifecycle", self.agent_name, self.thread_key, f"Destroyed Docker sandbox '{self._container}' (purge={purge_workspace})."
-        )
+        return lease
 
 
-class DockerSandboxProvider:
+def _volume_name(sandbox_id: str) -> str:
+    return f"aorg-ws-{sandbox_id[len('aorg-sbx-'):]}"
+
+
+class DockerSandboxProvider(SandboxProviderBase):
     backend_name = "docker"
 
-    def __init__(
-        self,
-        sandboxes_cfg: dict[str, Any],
-        *,
-        base_dir: Path | None,
-        lease_store: ThreadBackedSandboxLeaseStore,
-        file_store: FileStore | None = None,
-        host_node: str = "local",
-        on_audit_event: Callable[[SandboxAuditEvent], None] | None = None,
-        attach_runtime_hooks: Callable[[dict[str, Any], str, str], SandboxRuntimeHooks | None] | None = None,
-        org_scope: str | None = None,
-    ) -> None:
-        self._cfg = sandboxes_cfg
-        self._base_dir = base_dir
-        self._lease_store = lease_store
-        self._file_store = file_store
-        self._host_node = host_node
-        self._on_audit_event = on_audit_event
-        self._attach_hooks = attach_runtime_hooks
-        self._org_scope = (org_scope or "").strip() or None
-        self._docker = _DockerSdkClient(sandboxes_cfg, base_dir=base_dir)
+    def __init__(self, sandboxes_cfg: dict[str, Any], **kwargs: Any) -> None:
+        super().__init__(sandboxes_cfg, **kwargs)
+        self._docker = _DockerSdkClient(sandboxes_cfg, base_dir=self._base_dir)
         self._is_remote_host = self._docker.is_remote
         self.backend_description = f"docker ({self._docker.endpoint_description})"
-        self._active: dict[tuple[str, str], DockerSandbox] = {}
-        self._audit: deque[SandboxAuditEvent] = deque(maxlen=1000)
-        self._lock = threading.Lock()
         self._build_lock = threading.Lock()
-
-    def _record_audit(self, kind: str, agent_name: str, thread_key: str, summary: str, attrs: dict[str, str] | None = None) -> None:
-        ev = SandboxAuditEvent(utc_now_iso(), kind, agent_name, thread_key, summary, attrs or {})
-        with self._lock:
-            self._audit.append(ev)
-        if self._on_audit_event is not None:
-            self._on_audit_event(ev)
 
     def _exec_text(
         self,
@@ -1394,13 +1162,17 @@ class DockerSandboxProvider:
             except Exception:
                 pass
 
-    def _resolve_ro_bind_mounts(self, profile_cfg: dict[str, Any], workdir: str) -> list[tuple[Path, str, str]]:
+    def _resolve_ro_bind_mounts(
+        self, profile_cfg: dict[str, Any], workdir: str, *, require_sources: bool = False
+    ) -> list[tuple[Path, str, str]]:
         mounts: list[tuple[Path, str, str]] = []
-        for sf in profile_cfg.get("seed_files") or []:
-            if not isinstance(sf, dict) or not bool(sf.get("readonly", False)) or not sf.get("src"):
+        for sf in seed_entries(profile_cfg, readonly_only=True):
+            if not sf.get("src"):
                 continue
             sp = resolve_path(str(sf["src"]), self._base_dir)
             if not sp.exists():
+                if require_sources:
+                    raise seed_source_not_found(sf)
                 continue
             dest_abs, dest_rel = resolve_jailed_posix_path(workdir, str(sf.get("dest", "/workspace")))
             if dest_rel == ".":
@@ -1440,53 +1212,27 @@ class DockerSandboxProvider:
         with tempfile.TemporaryDirectory() as td:
             staging = Path(td).resolve()
             any_copied = False
-            for sf in profile_cfg.get("seed_files") or []:
-                if not isinstance(sf, dict):
-                    continue
-                is_ro = bool(sf.get("readonly", False))
-                # Host readonly seeds are kernel-enforced via `:ro` mounts (bind mount locally, daemon-side named volume on remote hosts).
-                if is_ro and sf.get("src"):
-                    continue
-                dest = resolve_jailed_path(staging, str(sf.get("dest", "/workspace")), workdir)
-                src = sf.get("src")
-                if src:
-                    sp = resolve_path(str(src), self._base_dir)
-                    if sp.is_dir():
-                        dest.mkdir(parents=True, exist_ok=True)
-                        for item in sp.rglob("*"):
-                            if not item.is_file():
-                                continue
-                            out = resolve_jailed_path(staging, (dest.relative_to(staging) / item.relative_to(sp)).as_posix(), workdir)
-                            out.parent.mkdir(parents=True, exist_ok=True)
-                            shutil.copy2(item, out)
-                            any_copied = True
-                    elif sp.is_file():
-                        out = dest / sp.name if dest.is_dir() else dest
-                        out.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(sp, out)
-                        any_copied = True
-                elif sf.get("file_store_scope") and sf.get("file_id") and self._file_store is not None:
-                    loaded = self._file_store.read_bytes(str(sf["file_store_scope"]), str(sf["file_id"]))
-                    if loaded is not None:
-                        desc, data = loaded
-                        out = dest / (desc.filename or desc.id) if dest.is_dir() else dest
-                        out.parent.mkdir(parents=True, exist_ok=True)
-                        out.write_bytes(data)
-                        any_copied = True
-                        if is_ro:
-                            readonly_set.add(out.relative_to(staging).as_posix())
+
+            def on_copied(out: Path, seed: dict[str, Any]) -> None:
+                nonlocal any_copied
+                any_copied = True
+                if seed.get("readonly", False):
+                    readonly_set.add(out.relative_to(staging).as_posix())
+
+            # Host readonly seeds are kernel-enforced via `:ro` mounts (bind mount locally, daemon-side named volume on remote hosts).
+            staged = [sf for sf in seed_entries(profile_cfg) if not (sf.get("readonly", False) and sf.get("src"))]
+            copy_seed_files(staged, workdir, staging, self._base_dir, self._file_store, on_copied)
             if any_copied:
                 self._import_tar_gz(container, workdir, create_tar_gz_from_dir(staging))
 
-    def acquire(
+    def _acquire_under_gate(
         self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]
     ) -> tuple[DockerSandbox, SandboxLeaseRef, bool, bool]:
-        now = utc_now_iso()
         profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
         existing = self._lease_store.load(agent_name, thread_key)
         sandbox_id = existing.sandbox_id if existing is not None else compute_sandbox_id(self.backend_name, agent_name, thread_key, self._org_scope)
         container = sandbox_id
-        volume = f"aorg-ws-{sandbox_id[len('aorg-sbx-'):]}"
+        volume = _volume_name(sandbox_id)
         workdir = str(profile_cfg.get("workdir") or "/workspace")
 
         created = existing is None
@@ -1495,23 +1241,10 @@ class DockerSandboxProvider:
 
         image = self._ensure_profile_image(profile_cfg, profile_hash)
         exists, running = self._docker.inspect_container_running(container)
-        hooks: SandboxRuntimeHooks | None = None
-        hooks_minted = False
-        with self._lock:
-            existing_active = self._active.get((agent_name, thread_key))
-        if (
-            not created
-            and exists
-            and running
-            and existing_active is not None
-            and existing_active._hooks is not None
-            and existing_active.current_lease.profile_hash == profile_hash
-            and existing_active.sandbox_id == sandbox_id
-        ):
-            hooks = existing_active._hooks
-        elif self._attach_hooks:
-            hooks = self._attach_hooks(profile_cfg, agent_name, thread_key)
-            hooks_minted = hooks is not None
+        hooks, hooks_minted = self._reuse_or_mint_hooks(
+            profile_cfg, agent_name, thread_key, profile_hash, sandbox_id, still_running=not created and exists and running
+        )
+        created_container = created_volume = False
         try:
             if exists and not running:
                 started, _ = self._docker.start_container(container, timeout_sec=30)
@@ -1519,12 +1252,7 @@ class DockerSandboxProvider:
                     self._docker.remove_container(container, force=True)
                     exists = False
 
-            readonly_set: set[str] = set()
-            if existing and existing.metadata.get("readonlyPaths"):
-                try:
-                    readonly_set.update(json.loads(existing.metadata["readonlyPaths"]))
-                except Exception:
-                    pass
+            readonly_set = load_readonly_paths(existing)
             ro_mount_rels = self._collect_ro_mount_rels(profile_cfg, workdir, readonly_set)
             ro_volume_names = self._load_ro_volumes_from_lease(existing)
             vol_existed = False
@@ -1533,6 +1261,7 @@ class DockerSandboxProvider:
                 vol_existed = self._docker.volume_exists(volume)
                 if not vol_existed:
                     self._docker.create_volume(volume)
+                    created_volume = True
 
                 run_img = (
                     existing.snapshot_id
@@ -1544,7 +1273,7 @@ class DockerSandboxProvider:
                 egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
 
                 binds = [f"{volume}:{workdir}"]
-                ro_mounts = self._resolve_ro_bind_mounts(profile_cfg, workdir)
+                ro_mounts = self._resolve_ro_bind_mounts(profile_cfg, workdir, require_sources=True)
                 if not self._is_remote_host:
                     for host_src, dest_abs, _ in ro_mounts:
                         binds.append(f"{host_src}:{dest_abs}:ro")
@@ -1633,10 +1362,7 @@ class DockerSandboxProvider:
                     for ek, ev in build_workspace_toolchain_env(workdir, is_windows=False).items():
                         env_map[ek] = ev
 
-                secret_names = {
-                    str(c["secret_env"]) for c in (profile_cfg.get("credentials") or [])
-                    if isinstance(c, dict) and c.get("secret_env")
-                }
+                secret_names = credential_env_names(profile_cfg)
                 for ek, ev in (profile_cfg.get("env") or {}).items():
                     if str(ek) not in secret_names:
                         env_map[str(ek)] = str(ev)
@@ -1664,77 +1390,49 @@ class DockerSandboxProvider:
                     "HostConfig": host_config,
                 }
                 self._docker.create_container(container, create_payload)
+                created_container = True
                 started_ok, start_err = self._docker.start_container(container, timeout_sec=60)
                 if not started_ok:
                     raise SandboxError("PROVIDER_ERROR", f"Failed to start sandbox container: {start_err}")
 
             # A -> B -> A reconciliation: compare container's archive generation against the durable lease!
-            if existing and existing.workspace_archive_file_id and self._file_store is not None:
-                local_gen = self._read_archive_gen(container, workdir)
-                if local_gen != existing.workspace_archive_file_id:
-                    scope = existing.workspace_archive_scope or archive_scope(agent_name, self._org_scope)
-                    loaded = self._file_store.read_bytes(scope, existing.workspace_archive_file_id)
-                    if loaded is not None:
-                        self._clear_workspace_for_hydration(container, workdir, ro_mount_rels)
-                        self._import_tar_gz(container, workdir, loaded[1])
-                        self._write_archive_gen(container, workdir, existing.workspace_archive_file_id)
-                        hydrated = True
-                        if existing.host_node != self._host_node:
-                            migration_count += 1
-                        self._record_audit(
-                            "hydrate",
-                            agent_name,
-                            thread_key,
-                            f"Hydrated Docker sandbox '{container}' from archive '{existing.workspace_archive_file_id}' (migrations={migration_count}).",
-                            {"archiveFileId": existing.workspace_archive_file_id, "fromNode": existing.host_node},
-                        )
+            archive_id = existing.workspace_archive_file_id if existing is not None and self._file_store is not None else None
+            if existing is not None and archive_id and self._read_archive_gen(container, workdir) != archive_id:
+                tar_gz = self._load_archive(existing)
+                if tar_gz is not None:
+                    self._clear_workspace_for_hydration(container, workdir, ro_mount_rels)
+                    self._import_tar_gz(container, workdir, tar_gz)
+                    self._write_archive_gen(container, workdir, archive_id)
+                    hydrated = True
+                    migration_count = self._count_migrations(existing)
+                    self._record_audit(
+                        "hydrate",
+                        agent_name,
+                        thread_key,
+                        f"Hydrated Docker sandbox '{container}' from archive '{archive_id}' (migrations={migration_count}).",
+                        {"archiveFileId": archive_id, "fromNode": existing.host_node},
+                    )
 
             if not exists and (created or not vol_existed) and not hydrated and profile_cfg.get("seed_files"):
                 self._seed_files(container, workdir, profile_cfg, readonly_set)
 
-            if hooks is not None and hooks.proxy_ca_pem:
-                ca_res = self._exec_text(
-                    container,
-                    ["sh", "-c", build_provision_proxy_ca_cmd(hooks.proxy_ca_pem)],
-                    working_dir=workdir,
-                    timeout_sec=30,
-                )
-                if ca_res.exit_code != 0:
-                    raise SandboxError(
-                        "PROVIDER_ERROR",
-                        f"Failed to provision proxy CA bundle in Docker sandbox '{container}': {ca_res.stderr}",
-                    )
+            provision_proxy_ca(
+                hooks,
+                f"Docker sandbox '{container}'",
+                lambda cmd, timeout: self._exec_text(container, ["sh", "-c", cmd], working_dir=workdir, timeout_sec=timeout),
+            )
 
             meta = {"container": container, "volume": volume, "image": image}
-            if readonly_set:
-                meta["readonlyPaths"] = json.dumps(sorted(readonly_set))
+            store_readonly_paths(meta, readonly_set)
             if ro_volume_names:
                 meta["roVolumes"] = json.dumps(sorted(ro_volume_names))
 
-            lease = SandboxLeaseRef(
-                agent_name=agent_name,
-                thread_key=thread_key,
-                profile_name=profile_name,
-                profile_hash=profile_hash,
-                backend=self.backend_name,
-                sandbox_id=sandbox_id,
-                host_node=self._host_node,
-                state="running",
-                snapshot_id=existing.snapshot_id if existing else None,
-                workspace_archive_file_id=existing.workspace_archive_file_id if existing else None,
-                workspace_archive_scope=existing.workspace_archive_scope if existing else None,
-                migration_count=migration_count,
-                created_at_utc=existing.created_at_utc if existing else now,
-                last_active_utc=now,
-                metadata=meta,
+            lease = self._build_lease(
+                agent_name, thread_key, profile_name, profile_hash, sandbox_id, existing, migration_count, meta
             )
             self._lease_store.save(lease)
-            sbx = DockerSandbox(self, profile_cfg, container, volume, workdir, readonly_set, ro_mount_rels, lease, hooks)
-            with self._lock:
-                prev = self._active.get((agent_name, thread_key))
-                if prev is not None and prev._hooks is not hooks:
-                    prev.revoke_hooks()
-                self._active[(agent_name, thread_key)] = sbx
+            sbx = DockerSandbox(self, profile_cfg, container, readonly_set, ro_mount_rels, lease, hooks)
+            self._activate(sbx)
             self._record_audit(
                 "lifecycle",
                 agent_name,
@@ -1744,11 +1442,15 @@ class DockerSandboxProvider:
             )
             return sbx, lease, created, hydrated
         except Exception:
-            if hooks_minted and hooks is not None:
-                try:
-                    hooks.revoke()
-                except Exception:
-                    pass
+            if hooks_minted:
+                revoke_quietly(hooks)
+            # Seeding only runs for a new container or volume, so a leftover one would make the next acquire skip it.
+            with suppress(Exception):
+                if created_container:
+                    self._docker.remove_container(container, force=True)
+            with suppress(Exception):
+                if created_volume:
+                    self._docker.remove_volume(volume, force=True)
             raise
 
     def _uses_local_linux_docker_host_gateway(self, hooks: SandboxRuntimeHooks | None, custom_proxy_host: str) -> bool:
@@ -1787,125 +1489,26 @@ class DockerSandboxProvider:
             f"Failed to create or inspect isolated Docker internal network '{net}'; refusing to fall back to default bridge for egress='proxy_only'. Detail: {err}",
         )
 
+    def _destroy_backend(self, lease: SandboxLeaseRef, purge_workspace: bool) -> None:
+        self._docker.remove_container(lease.sandbox_id, force=True)
+        if purge_workspace:
+            self._docker.remove_volume(lease.metadata.get("volume") or _volume_name(lease.sandbox_id), force=True)
+            for ro_vol in self._load_ro_volumes_from_lease(lease):
+                self._docker.remove_volume(ro_vol, force=True)
+
     def reap_idle(
         self,
         idle_ttl_sec: float,
         snapshot_on_idle: bool,
         is_turn_active: Callable[[str, str], bool] | None = None,
     ) -> int:
-        cutoff = datetime.now(timezone.utc).timestamp() - idle_ttl_sec
-        with self._lock:
-            items = list(self._active.items())
-        reaped = 0
-        for (ag, tk), sbx in items:
-            if is_turn_active is not None and is_turn_active(ag, tk):
-                continue
-            last_iso = sbx.current_lease.last_active_utc
-            if not last_iso:
-                continue
-            try:
-                last_ts = datetime.fromisoformat(last_iso.replace("Z", "+00:00")).timestamp()
-            except ValueError:
-                continue
-            if last_ts < cutoff:
-                if snapshot_on_idle:
-                    try:
-                        sbx.snapshot()
-                    except Exception:
-                        pass
-                self._docker.stop_container(sbx.sandbox_id, stop_timeout_sec=5)
-                sbx.revoke_hooks()
-                with self._lock:
-                    self._active.pop((ag, tk), None)
-                reaped += 1
-        return reaped
-
-    def snapshot(self, agent_name: str, thread_key: str) -> SandboxLeaseRef | None:
-        with self._lock:
-            sbx = self._active.get((agent_name, thread_key))
-        return sbx.snapshot() if sbx is not None else self._lease_store.load(agent_name, thread_key)
-
-    def destroy(self, agent_name: str, thread_key: str, purge_workspace: bool = False) -> bool:
-        with self._lock:
-            sbx = self._active.pop((agent_name, thread_key), None)
-        if sbx is not None:
-            sbx.destroy(purge_workspace=purge_workspace)
-            return True
-        existing = self._lease_store.load(agent_name, thread_key)
-        if existing is None:
-            return False
-        self._docker.remove_container(existing.sandbox_id, force=True)
-        if purge_workspace:
-            vol = existing.metadata.get("volume") or f"aorg-ws-{existing.sandbox_id[len('aorg-sbx-'):]}"
-            self._docker.remove_volume(vol, force=True)
-            for ro_vol in self._load_ro_volumes_from_lease(existing):
-                self._docker.remove_volume(ro_vol, force=True)
-            self._lease_store.delete(agent_name, thread_key)
-        else:
-            existing.state = "terminated"
-            existing.last_active_utc = utc_now_iso()
-            self._lease_store.save(existing)
-        return True
-
-    def list_leases(self, agent_name: str | None = None) -> list[SandboxLeaseRef]:
-        return self._lease_store.list_leases(agent_name)
-
-    def list_workspace_files(self, agent_name: str, thread_key: str, relative_path: str = ".") -> list[SandboxFileEntry] | None:
-        with self._lock:
-            sbx = self._active.get((agent_name, thread_key))
-        if sbx is not None:
-            return sbx.list_files(relative_path)
-        lease = self._lease_store.load(agent_name, thread_key)
-        if lease and lease.workspace_archive_file_id and self._file_store is not None:
-            loaded = self._file_store.read_bytes(lease.workspace_archive_scope or f"__sandbox__:{agent_name}", lease.workspace_archive_file_id)
-            if loaded is None:
-                return None
-            with tempfile.TemporaryDirectory() as td:
-                extract_tar_gz_to_dir(loaded[1], Path(td))
-                return list_directory_entries(Path(td), relative_path, "/workspace")
-        return None
-
-    def read_workspace_file(self, agent_name: str, thread_key: str, relative_path: str, max_bytes: int = 256 * 1024) -> tuple[bytes, str] | None:
-        with self._lock:
-            sbx = self._active.get((agent_name, thread_key))
-        if sbx is not None:
-            return sbx.read_file_bytes(relative_path, max_bytes), Path(relative_path).name
-        lease = self._lease_store.load(agent_name, thread_key)
-        if lease and lease.workspace_archive_file_id and self._file_store is not None:
-            loaded = self._file_store.read_bytes(lease.workspace_archive_scope or f"__sandbox__:{agent_name}", lease.workspace_archive_file_id)
-            if loaded is None:
-                return None
-            with tempfile.TemporaryDirectory() as td:
-                extract_tar_gz_to_dir(loaded[1], Path(td))
-                target = resolve_jailed_path(Path(td), relative_path)
-                if not target.is_file():
-                    return None
-                if target.stat().st_size > max_bytes:
-                    raise SandboxError("PROVIDER_ERROR", f"File '{relative_path}' exceeds preview limit.")
-                return target.read_bytes(), target.name
-        return None
-
-    def get_audit_events(self, agent_name: str | None = None, thread_key: str | None = None, limit: int = 200) -> list[SandboxAuditEvent]:
-        with self._lock:
-            items = list(self._audit)
-        filtered = [
-            e for e in items
-            if (not agent_name or e.agent_name == agent_name) and (not thread_key or e.thread_key == thread_key)
-        ]
-        return filtered[-max(1, min(limit, 1000)) :]
-
-    def revoke_active_identity(self, agent_name: str, thread_key: str) -> bool:
-        with self._lock:
-            sbx = self._active.get((agent_name, thread_key))
-        if sbx is None:
-            return False
-        sbx.revoke_hooks()
-        self._record_audit("identity_revoke", agent_name, thread_key, "Revoked active proxy & cloud identity lease tokens.")
-        return True
+        return self._reap_local_handles(
+            idle_ttl_sec,
+            snapshot_on_idle,
+            is_turn_active,
+            lambda active: self._docker.stop_container(active.sandbox_id, stop_timeout_sec=5),
+        )
 
     def close(self) -> None:
-        with self._lock:
-            for sbx in self._active.values():
-                sbx.revoke_hooks()
-            self._active.clear()
+        super().close()
         self._docker.close()

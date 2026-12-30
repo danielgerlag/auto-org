@@ -574,71 +574,43 @@ def create_sandbox_provider(
     is_turn_active: Callable[[str, str], bool] | None = None,
 ) -> Any:
     backend = str(sandboxes_cfg.get("backend", "local_dir")).strip().lower()
-    node = host_node or default_host_node()
-    if backend in _SANDBOX_PLUGINS:
-        return _SANDBOX_PLUGINS[backend](
-            sandboxes_cfg=sandboxes_cfg,
-            base_dir=base_dir,
-            lease_store=lease_store,
-            file_store=file_store,
-            host_node=node,
-            on_audit_event=on_audit_event,
-            attach_runtime_hooks=attach_runtime_hooks,
-            org_scope=org_scope,
-        )
-    if backend == "local_dir":
-        from .sandbox_local import LocalDirSandboxProvider
-
-        return LocalDirSandboxProvider(
-            sandboxes_cfg,
-            base_dir=base_dir,
-            lease_store=lease_store,
-            file_store=file_store,
-            host_node=node,
-            on_audit_event=on_audit_event,
-            attach_runtime_hooks=attach_runtime_hooks,
-            org_scope=org_scope,
-        )
-    if backend in ("docker", "oci"):
-        from .sandbox_docker import DockerSandboxProvider
-
-        return DockerSandboxProvider(
-            sandboxes_cfg,
-            base_dir=base_dir,
-            lease_store=lease_store,
-            file_store=file_store,
-            host_node=node,
-            on_audit_event=on_audit_event,
-            attach_runtime_hooks=attach_runtime_hooks,
-            org_scope=org_scope,
-        )
-    provider_kwargs = {
+    provider_kwargs: dict[str, Any] = {
         "base_dir": base_dir,
         "lease_store": lease_store,
         "file_store": file_store,
-        "host_node": node,
+        "host_node": host_node or default_host_node(),
         "on_audit_event": on_audit_event,
         "attach_runtime_hooks": attach_runtime_hooks,
         "org_scope": org_scope,
     }
+    if backend in _SANDBOX_PLUGINS:
+        return _SANDBOX_PLUGINS[backend](sandboxes_cfg=sandboxes_cfg, **provider_kwargs)
+    provider_kwargs["resolve_turn_lock_agent"] = resolve_turn_lock_agent
+    provider_kwargs["is_turn_active"] = is_turn_active
+    if backend == "local_dir":
+        from .sandbox_local import LocalDirSandboxProvider
+
+        return LocalDirSandboxProvider(sandboxes_cfg, **provider_kwargs)
+    if backend in ("docker", "oci"):
+        from .sandbox_docker import DockerSandboxProvider
+
+        return DockerSandboxProvider(sandboxes_cfg, **provider_kwargs)
     if backend == "e2b":
-        from .sandbox_e2b import create_e2b_sandbox_provider
+        from .sandbox_e2b import E2BSandboxProvider
 
-        return create_e2b_sandbox_provider(sandboxes_cfg, **provider_kwargs)
+        return E2BSandboxProvider(sandboxes_cfg, **provider_kwargs)
     if backend == "daytona":
-        from .sandbox_daytona import create_daytona_sandbox_provider
+        from .sandbox_daytona import DaytonaSandboxProvider
 
-        return create_daytona_sandbox_provider(sandboxes_cfg, **provider_kwargs)
-    if backend in ("k8s_agent_sandbox", "aca_sandbox"):
-        from .sandbox_cloud import create_cloud_sandbox_provider
+        return DaytonaSandboxProvider(sandboxes_cfg, **provider_kwargs)
+    if backend == "k8s_agent_sandbox":
+        from .sandbox_cloud import KubernetesAgentSandboxProvider
 
-        return create_cloud_sandbox_provider(
-            backend,
-            sandboxes_cfg,
-            resolve_turn_lock_agent=resolve_turn_lock_agent,
-            is_turn_active=is_turn_active,
-            **provider_kwargs,
-        )
+        return KubernetesAgentSandboxProvider(sandboxes_cfg, **provider_kwargs)
+    if backend == "aca_sandbox":
+        from .sandbox_cloud import AcaSandboxProvider
+
+        return AcaSandboxProvider(sandboxes_cfg, **provider_kwargs)
     raise ValueError(
         f"Unknown [sandboxes].backend '{backend}'. Built-in backends: local_dir, docker, k8s_agent_sandbox, aca_sandbox, daytona, e2b."
     )
