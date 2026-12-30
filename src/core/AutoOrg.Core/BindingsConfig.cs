@@ -1808,19 +1808,8 @@ public static class OrgBindingsLoader
         foreach (var dec in spec.Decisions)
         {
             int idx = 0;
-            void Scan(Expr e)
-            {
-                switch (e)
-                {
-                    case TunableExpr t:
-                        map[$"{dec.Name}#{idx++}"] = t;
-                        break;
-                    case UnaryExpr u: Scan(u.Operand); break;
-                    case BinaryExpr b: Scan(b.Left); Scan(b.Right); break;
-                    case CallExpr c: foreach (var a in c.Args) Scan(a); break;
-                }
-            }
-            foreach (var r in dec.Rows) { Scan(r.Condition); Scan(r.Result); }
+            foreach (var tunable in AorgSyntax.DecisionExpressions(dec).SelectMany(ExprEvaluator.TunablesInEvaluationOrder))
+                map[$"{dec.Name}#{idx++}"] = tunable;
         }
         return map;
     }

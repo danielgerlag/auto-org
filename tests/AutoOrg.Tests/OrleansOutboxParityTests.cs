@@ -468,6 +468,25 @@ public sealed class OrleansOutboxParityTests
     }
 
     [Fact]
+    public void UtilityDecisionTunablesCanBeOverridden()
+    {
+        const string source = """
+            org UtilityTunables version "1.0.0"
+              decision Rank(x: Float) -> Float utility {
+                require x >= tunable(0.5, 0.1..0.9)
+                maximize + 1.0 * linear(tunable(1.0, 0.5..2.0), 0..4)
+              }
+            """;
+        var spec = AorgParser.Parse(source);
+        var overrides = new Dictionary<string, double> { ["Rank#0"] = 0.2, ["Rank#1"] = 2.0 };
+        OrgBindingsLoader.ValidateTunables(overrides, spec);
+        Assert.Equal(0.5, ExprEvaluator.EvaluateDecision(spec.Decisions[0], new Dictionary<string, object?> { ["x"] = 0.3 }, overrides));
+
+        overrides["Rank#1"] = 2.5;
+        Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.ValidateTunables(overrides, spec));
+    }
+
+    [Fact]
     public void ApplianceNamesTheBindingsThatGrainsIgnore()
     {
         var spec = CycleBundle.Spec;
