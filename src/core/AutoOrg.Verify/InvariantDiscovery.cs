@@ -115,12 +115,18 @@ public static class InvariantDiscovery
             return new DiscoveryRanking(r.Subject, r.Ranking, check.Status, check.Detail, check.FuzzValidated);
         }).ToList();
         var complete = scenarios.Count > 0 && scenarios.All(s => s.Complete);
+        int refuted = 0;
+        var kept = new List<(NamedAssertion Assertion, DiscoveredInvariant Finding)>();
         foreach (var candidate in selected)
         {
             var a = candidate.Assertion;
             var check = unavailable ?? proof.Obligations.Single(o => o.Kind == "invariant" &&
                 o.Covers?.Contains($"{block}.{a.Name}") == true);
-            if (check.Status == InductionStatus.Violated) continue;
+            if (check.Status == InductionStatus.Violated)
+            {
+                refuted++;
+                continue;
+            }
             var evidence = check.Status switch
             {
                 InductionStatus.Proved or InductionStatus.ProvedWithLemmas => DiscoveryEvidence.Proved,
@@ -128,12 +134,135 @@ public static class InvariantDiscovery
                 _ => complete ? DiscoveryEvidence.Bounded : DiscoveryEvidence.Suggested
             };
             var declaration = $"invariant {a.Name}: forall {a.QuantifierVar} in {a.TargetCollection}: {AorgExprPrinter.Print(a.Predicate)}";
-            findings.Add(new(a.TargetCollection, declaration, evidence, candidate.Witnesses, check.Status, check.Detail, check.FuzzValidated));
+            kept.Add((a, new(a.TargetCollection, declaration, evidence, candidate.Witnesses, check.Status, check.Detail, check.FuzzValidated)));
         }
-        if (selected.Count > findings.Count)
-            notes.Add($"Discarded {selected.Count - findings.Count} candidate(s) refuted by symbolic checking.");
+        findings.AddRange(DropSubsumedNumericBounds(kept));
+        if (refuted > 0)
+            notes.Add($"Discarded {refuted} candidate(s) refuted by symbolic checking.");
         return new(spec.Name, proof.Solver, proof.SolverQueries + guardQueries, scenarios, findings, rankings, gaps, notes);
     }
+
+    internal static IReadOnlyList<DiscoveredInvariant> DropSubsumedNumericBounds(
+        IReadOnlyList<(NamedAssertion Assertion, DiscoveredInvariant Finding)> items)
+    {
+        var bounds = new NumericBound?[items.Count];
+        for (int i = 0; i < items.Count; i++)
+            bounds[i] = TryExtractNumericBound(items[i].Assertion);
+
+        var result = new List<DiscoveredInvariant>(items.Count);
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (bounds[i] is { } candidate && IsSubsumed(candidate, items[i].Finding.Evidence, i, items, bounds))
+                continue;
+            result.Add(items[i].Finding);
+        }
+        return result;
+    }
+
+    private readonly record struct NumericBound(string Actor, string? Guard, string Field, string Op, double Value);
+
+    private static NumericBound? TryExtractNumericBound(NamedAssertion assertion)
+    {
+        var (guard, body) = assertion.Predicate is BinaryExpr { Op: "implies" } imp
+            ? (AorgExprPrinter.Print(imp.Left), imp.Right)
+            : (null, assertion.Predicate);
+        if (body is not BinaryExpr { Op: "==" or "<" or "<=" or ">" or ">=" } cmp)
+            return null;
+        if (IsActorField(cmp.Left, assertion.QuantifierVar, out var leftField) && TryNumericConstant(cmp.Right, out var rightVal))
+            return new NumericBound(assertion.TargetCollection, guard, leftField, cmp.Op, rightVal);
+        if (TryNumericConstant(cmp.Left, out var leftVal) && IsActorField(cmp.Right, assertion.QuantifierVar, out var rightField))
+            return new NumericBound(assertion.TargetCollection, guard, rightField, FlipComparison(cmp.Op), leftVal);
+        return null;
+    }
+
+    private static bool IsActorField(Expr expr, string quantifierVar, out string field)
+    {
+        if (expr is MemberExpr { Target: IdentExpr id } m && id.Name == quantifierVar)
+        {
+            field = m.Member;
+            return true;
+        }
+        field = "";
+        return false;
+    }
+
+    private static bool TryNumericConstant(Expr expr, out double value)
+    {
+        switch (expr)
+        {
+            case LiteralExpr { Value: int i }: value = i; return true;
+            case LiteralExpr { Value: long l }: value = l; return true;
+            case LiteralExpr { Value: double d } when double.IsFinite(d): value = d; return true;
+            case LiteralExpr { Value: float f } when float.IsFinite(f): value = f; return true;
+            case LiteralExpr { Value: decimal m }: value = (double)m; return true;
+            case UnaryExpr { Op: "-" } u when TryNumericConstant(u.Operand, out var inner):
+                value = -inner;
+                return double.IsFinite(value);
+            case UnaryExpr { Op: "+" } u when TryNumericConstant(u.Operand, out var inner):
+                value = inner;
+                return double.IsFinite(value);
+            default:
+                value = 0;
+                return false;
+        }
+    }
+
+    private static string FlipComparison(string op) => op switch
+    {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        _ => op
+    };
+
+    private static int EvidenceRank(DiscoveryEvidence evidence) => evidence switch
+    {
+        DiscoveryEvidence.Proved => 3,
+        DiscoveryEvidence.Conditional => 2,
+        DiscoveryEvidence.Bounded => 1,
+        _ => 0
+    };
+
+    private static bool IsSubsumed(
+        NumericBound weaker,
+        DiscoveryEvidence weakerEvidence,
+        int weakerIndex,
+        IReadOnlyList<(NamedAssertion Assertion, DiscoveredInvariant Finding)> items,
+        NumericBound?[] bounds)
+    {
+        int weakerRank = EvidenceRank(weakerEvidence);
+        for (int j = 0; j < items.Count; j++)
+        {
+            if (j == weakerIndex || bounds[j] is not { } stronger) continue;
+            int strongerRank = EvidenceRank(items[j].Finding.Evidence);
+            if (strongerRank < weakerRank) continue;
+            if (!string.Equals(stronger.Actor, weaker.Actor, StringComparison.Ordinal)) continue;
+            if (!string.Equals(stronger.Guard, weaker.Guard, StringComparison.Ordinal)) continue;
+            if (!string.Equals(stronger.Field, weaker.Field, StringComparison.Ordinal)) continue;
+            if (StrictlySubsumes(stronger, weaker) ||
+                (stronger.Op == weaker.Op && stronger.Value == weaker.Value && strongerRank > weakerRank))
+                return true;
+        }
+        return false;
+    }
+
+    private static bool StrictlySubsumes(NumericBound stronger, NumericBound weaker) => (stronger.Op, weaker.Op) switch
+    {
+        ("==", "<=") => stronger.Value <= weaker.Value,
+        ("==", "<") => stronger.Value < weaker.Value,
+        ("==", ">=") => stronger.Value >= weaker.Value,
+        ("==", ">") => stronger.Value > weaker.Value,
+        ("<", "<") => stronger.Value < weaker.Value,
+        ("<", "<=") => stronger.Value <= weaker.Value,
+        ("<=", "<") => stronger.Value < weaker.Value,
+        ("<=", "<=") => stronger.Value < weaker.Value,
+        (">", ">") => stronger.Value > weaker.Value,
+        (">", ">=") => stronger.Value >= weaker.Value,
+        (">=", ">") => stronger.Value > weaker.Value,
+        (">=", ">=") => stronger.Value > weaker.Value,
+        _ => false
+    };
 
     private static List<Candidate> Candidates(OrgSpec spec, ActorDecl actor, HashSet<string> names, List<string> notes)
     {
