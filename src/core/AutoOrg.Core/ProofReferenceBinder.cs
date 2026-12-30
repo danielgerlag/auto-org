@@ -263,7 +263,7 @@ public static class ProofReferenceBinder
         foreach (var fn in spec.ExternFunctions)
             if (fn.Ensures is { } ensures)
                 errors.AddRange(Bind(spec, new(fn, fn.Name, $"extern fn '{fn.Name}' ensures"), ensures,
-                    fn.Params.Select(p => p.Name).Append("result")));
+                    fn.Params.Select(p => p.Name).Append("result"), allowEffectHash: true));
 
         return errors;
     }
@@ -320,7 +320,7 @@ public static class ProofReferenceBinder
 
     private static IReadOnlyList<ProofReferenceError> Bind(OrgSpec spec, Site site, Expr predicate,
         IEnumerable<string> names, string? variable = null, IEnumerable<string>? fields = null, EffectAssertion? effect = null,
-        IReadOnlyDictionary<string, IEnumerable<string>>? keyRelationRecords = null)
+        IReadOnlyDictionary<string, IEnumerable<string>>? keyRelationRecords = null, bool allowEffectHash = false)
     {
         var errors = new List<ProofReferenceError>();
         Visit(predicate);
@@ -378,6 +378,11 @@ public static class ProofReferenceBinder
                         errors.Add(site.Error($"in_flight({messageName}): unknown message type.", call));
                     else if (fieldName is not null && !msg.Fields.Any(f => f.Name == fieldName && f.TypeName == "Int"))
                         errors.Add(site.Error($"in_flight({messageName}.{fieldName}): expected an Int field of {messageName}.", call));
+                    break;
+                case CallExpr { FuncName: "effect_hash" } call when allowEffectHash:
+                    if (call.Args.Count == 0)
+                        errors.Add(site.Error("'effect_hash' expects at least 1 argument (operation name).", call));
+                    foreach (var arg in call.Args) Visit(arg);
                     break;
                 case CallExpr call:
                     int arity = AorgSyntax.ScalarBuiltinArity(call.FuncName);

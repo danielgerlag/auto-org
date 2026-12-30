@@ -344,7 +344,7 @@ internal sealed class FuzzGenerator(int seed)
         decls.AppendLine("  irreversible tool Bank { pay(id: Id, amount: Int, tag: Str, flag: Bool) -> Str }");
         decls.AppendLine("  decision PayHash(k: Id, amt: Int) -> Hash first { amt >= 0 => effect_hash(\"Bank.pay\", k, amt) else => effect_hash(\"Bank.pay\", k, 0) }");
         decls.AppendLine("  extern CalcFee(k: Id, amt: Int) -> Int ensures result >= 0 && result <= amt");
-        decls.AppendLine("  extern HashCheck(k: Id, amt: Int) -> Hash ensures non_empty(result) || result == \"\"");
+        decls.AppendLine($"  extern HashCheck(k: Id, amt: Int) -> Hash ensures {(P(0.7) ? "result == effect_hash(\"Bank.pay\", k, amt) || result == \"\"" : "result == effect_hash(\"Bank.pay\", k, amt)")}");
 
         var state = $"paid: Bool = false total: Int = 0 pending: Int = 0 pending_tag: Str = \"\" " +
                     $"digest: Hash = {(P(0.5) ? "effect_hash(\"init\")" : "\"\"")} roles: Set<Role> = {{}}";
@@ -359,20 +359,37 @@ internal sealed class FuzzGenerator(int seed)
             payBody.Add(new FSimple("let fee = extern CalcFee(id, m.amount)"));
             payBody.Add(new FSimple("require fee >= 0"));
         }
-        if (P(0.5))
-        {
-            payBody.Add(new FSimple("let eh = extern HashCheck(id, m.amount)"));
-            payBody.Add(new FSimple("require eh == effect_hash(\"Bank.pay\", id, m.amount) || eh == \"\""));
-        }
         var autoBranch = new List<FStmt>
         {
-            new FSimple("let h = PayHash(id, m.amount)"),
-            new FSimple("digest = h"),
-            new FSimple("require digest == effect_hash(\"Bank.pay\", id, m.amount)"),
-            new FSimple("total = m.amount"),
-            new FSimple("paid = true"),
-            new FSimple("call Bank.pay(id, m.amount, m.tag, m.flag)")
+            new FSimple("let h = PayHash(id, m.amount)")
         };
+        if (P(0.8))
+        {
+            // Rely directly on HashCheck's `ensures` postcondition without a duplicate `require`:
+            // if the prover's extern-postcondition assumption or the runtime ENSURES_VIOLATION rollback
+            // broke, the else branch would commit total = -1 and violate both PaidPositive and MatchesState.
+            autoBranch.Add(new FSimple("let eh = extern HashCheck(id, m.amount)"));
+            autoBranch.Add(new FIf("eh == \"\"", [new FSimple("digest = h")], [new FSimple("digest = eh")]));
+            autoBranch.Add(new FIf("digest == effect_hash(\"Bank.pay\", id, m.amount)",
+            [
+                new FSimple("total = m.amount"),
+                new FSimple("paid = true"),
+                new FSimple("call Bank.pay(id, m.amount, m.tag, m.flag)")
+            ],
+            [
+                new FSimple("total = -1"),
+                new FSimple("paid = true"),
+                new FSimple("call Bank.pay(id, -1, m.tag, m.flag)")
+            ]));
+        }
+        else
+        {
+            autoBranch.Add(new FSimple("digest = h"));
+            autoBranch.Add(new FSimple("require digest == effect_hash(\"Bank.pay\", id, m.amount)"));
+            autoBranch.Add(new FSimple("total = m.amount"));
+            autoBranch.Add(new FSimple("paid = true"));
+            autoBranch.Add(new FSimple("call Bank.pay(id, m.amount, m.tag, m.flag)"));
+        }
         var approveBranch = new List<FStmt>
         {
             new FSimple("pending = m.amount"),
@@ -455,7 +472,7 @@ internal sealed class FuzzGenerator(int seed)
         decls.AppendLine("  irreversible tool PayB { send(id: Id, x: Int, tag: Str, ok: Bool) -> Str }");
         decls.AppendLine($"  extern E0(x: Int) -> Int ensures {Pick(new[] { "result >= x", "result >= 0", "result > x || result == 0", "result <= x + 10", "result != x", "result == x" })}");
         decls.AppendLine("  extern E1(x: Int) -> Int ensures result >= 0 && result <= 100");
-        decls.AppendLine("  extern E2(k: Str, x: Int) -> Hash ensures non_empty(result) || result == \"\"");
+        decls.AppendLine($"  extern E2(k: Str, x: Int) -> Hash ensures {(P(0.75) ? "result == effect_hash(\"E2\", k, x) || result == \"\"" : "result == effect_hash(\"E2\", k, x)")}");
         decls.AppendLine("  judge J0(t: Str) { questions { risk: noul(\"r\") kind: choice { A: \"a\", B: \"b\" } grade: score [\"lo\", \"mid\", \"hi\"] } }");
         decls.AppendLine("  decision Route(j: Judgment) -> Str first { j.risk >= tunable(0.5, 0.0..1.0) => \"A\" else => \"B\" }");
         decls.AppendLine("  decision H0(k: Str, v: Int) -> Hash first { v >= 0 => effect_hash(\"PayA.send\", k, v) else => effect_hash(\"PayA.send\", k) }");
@@ -1029,7 +1046,7 @@ internal sealed class FuzzExecutor
     private sealed record Suspended(string ActorName, string Key, OrgStepKernel.TurnSession Session, NeedPreCommitEffect Need, string Label);
 
     /// <summary>Runs one random execution; returns the first claim it breaks, if any.</summary>
-    public FuzzBreak? Run(int seed, int steps, Action<OrgEnvelope, Committed>? onCommit = null)
+    public FuzzBreak? Run(int seed, int steps, Action<OrgEnvelope, Committed>? onCommit = null, Action<OrgEnvelope, StepOutcome>? onOutcome = null)
     {
         var r = new Random(seed);
         var trace = new List<string>();
@@ -1145,6 +1162,7 @@ internal sealed class FuzzExecutor
                         trace.Add($"  {label}: stashed");
                         return CheckState(actor.Name, s.UpdatedState, label, trace);
                     default:
+                        onOutcome?.Invoke(session.Envelope, outcome);
                         trace.Add($"  {label}: {outcome.GetType().Name}{(outcome is ContractViolation cv ? $" {cv.Code}" : "")}");
                         return null;
                 }
@@ -1450,7 +1468,10 @@ internal sealed class FuzzExecutor
             {
                 if (ee.ExternDecl.ReturnType is "Hash" or "Str")
                 {
-                    var scalarArgs = ee.NamedArgs.Values.Where(v => v is string or int or bool).ToList();
+                    var scalarArgs = ee.ExternDecl.Params
+                        .Select(p => ee.NamedArgs.GetValueOrDefault(p.Name))
+                        .Where(v => v is string or int or bool)
+                        .ToList();
                     if (scalarArgs.Count > 0 && r.NextDouble() < 0.65)
                     {
                         var op = ee.ExternDecl.Name == "HashCheck" ? "Bank.pay" : ee.ExternDecl.Name;

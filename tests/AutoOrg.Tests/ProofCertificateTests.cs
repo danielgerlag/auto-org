@@ -1094,10 +1094,15 @@ public sealed class ProofCertificateTests
         Assert.Contains(find, src);
         Assert.NotEmpty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(src.Replace(find, replace))));
 
-        // effect_hash in handlers, state defaults, and decisions is now inside the fuzz-validated fragment.
+        // effect_hash in handlers, state defaults, decisions, and extern ensures is now inside the fuzz-validated fragment.
         Assert.Empty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(src.Replace("n = s.v", "if s.v > 0 { require non_empty(effect_hash(\"Box.update\", id, s.v)) } n = s.v"))));
         Assert.Empty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(src.Replace("state { n: Int = 0 }", "state { n: Int = 0 digest: Str = effect_hash(\"initial\") }"))));
         Assert.Empty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(src.Replace("n = s.v", "let d = Digest(id) n = s.v"))));
+        var withExternHash = AorgParser.Parse(src
+            .Replace("  decision Digest(", "  extern HashCheck(k: Id, v: Int) -> Hash ensures result == effect_hash(\"Box.update\", k, v)\n  decision Digest(")
+            .Replace("n = s.v", "let eh = extern HashCheck(id, s.v)\n      n = s.v"));
+        Assert.DoesNotContain(StaticAnalyzer.Analyze(withExternHash), d => d.Severity == "ERROR");
+        Assert.Empty(InductionFuzzFragment.OutsideReasons(withExternHash));
     }
 
     [Fact]
@@ -1135,6 +1140,57 @@ public sealed class ProofCertificateTests
         Assert.Contains("Caps.InRange", cert.Coverage.VacuousProperties);
         Assert.Contains(cert.Properties, p => p is { IsUnbounded: true, Result: "proved", FuzzValidated: true, IsValidatedUnboundedProof: true });
         Assert.Equal(ProofTiers.StrictFormal, cert.Tier);
+    }
+
+    [SmtSolverFact]
+    public void EffectHashInExternEnsures_IsFuzzValidatedAndCertified()
+    {
+        var spec = AorgParser.Parse("""
+            org ExternHashBox version "1.0.0"
+              msg Set(id: Id, v: Int)
+              extern Digest(k: Id, v: Int) -> Hash ensures result == effect_hash("Box.update", k, v)
+              actor Box[id: Id] {
+                state { n: Int = 0 digest: Hash = "" }
+                on s: Set from Client {
+                  require s.v >= 0 && s.v <= 100
+                  let eh = extern Digest(id, s.v)
+                  digest = eh
+                  if digest == effect_hash("Box.update", id, s.v) {
+                    n = s.v
+                  } else {
+                    n = -1
+                  }
+                }
+              }
+              verify Caps {
+                bounds { Id: {"k1"} v: {0, 100} max_mailboxes: 2 }
+                input Client: Set -> Box
+                invariant InRange: forall b in Box: b.n >= 0 && b.n <= 100
+              }
+            """);
+        Assert.Empty(ProofReferenceBinder.Analyze(spec));
+        Assert.Empty(InductionFuzzFragment.OutsideReasons(spec));
+
+        var result = ProofCertifier.Certify(spec, "induction");
+        Assert.True(result.Passed, string.Join("\n", result.Failures));
+        var cert = result.Certificate!;
+        Assert.Contains(cert.Properties, p => p is { IsUnbounded: true, Result: "proved", FuzzValidated: true, IsValidatedUnboundedProof: true });
+        Assert.Equal(ProofTiers.StrictFormal, cert.Tier);
+
+        // ProofReferenceBinder must still reject invalid effect_hash calls in extern ensures and in invariants.
+        var badExtern = AorgParser.Parse("""
+            org BadExternHash version "1.0.0"
+              msg Set(id: Id, v: Int)
+              extern Digest(k: Id) -> Hash ensures result == effect_hash("Box.update", missing)
+              actor Box[id: Id] {
+                state { n: Int = 0 }
+                on s: Set from Client { n = s.v }
+              }
+            """);
+        Assert.Contains(ProofReferenceBinder.Analyze(badExtern), e => e.Diagnostic.Code == "AORG030" && e.Diagnostic.Message.Contains("missing"));
+
+        var badInv = AorgParser.Parse(InductiveSpec.Replace("b.n >= 0 && b.n <= 100", "effect_hash(\"Box.update\", b.n) != \"\""));
+        Assert.Contains(ProofReferenceBinder.Analyze(badInv), e => e.Diagnostic.Code == "AORG030" && e.Diagnostic.Message.Contains("effect_hash"));
     }
 
     [SmtSolverFact]

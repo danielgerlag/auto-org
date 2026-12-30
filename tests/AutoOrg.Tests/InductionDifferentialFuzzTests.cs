@@ -74,27 +74,60 @@ public sealed class InductionDifferentialFuzzTests(ITestOutputHelper output)
     public void GeneratedEffectTurns_CheckProvedEffectsAndEffectHashOnTheRuntimeKernel()
     {
         int committedCalls = 0;
+        int matchingHashCommits = 0;
+        int hashCheckEnsuresViolations = 0;
         int provedEffectInvariants = 0;
         int provedEffectOnce = 0;
         int unsupportedApprovals = 0;
+        string? hashCheckSource = null;
 
         for (int seed = 1; seed <= 12; seed++)
         {
-            var spec = AorgParser.Parse(new FuzzGenerator(seed).EffectTurns().Render());
+            var source = new FuzzGenerator(seed).EffectTurns().Render();
+            var spec = AorgParser.Parse(source);
             Assert.DoesNotContain(StaticAnalyzer.Analyze(spec), d => d.Severity == "ERROR");
+            Assert.Empty(InductionFuzzFragment.OutsideReasons(spec));
             var report = InductiveInvariantProver.Prove(spec, InductionFuzzer.Options(SmtSolverFactAttribute.Info));
             var claims = InductionFuzzer.Claims(spec, report);
             provedEffectInvariants += claims.Count(c => c.Kind == "effect_invariant");
             provedEffectOnce += claims.Count(c => c.Kind == "effect_once");
             unsupportedApprovals += report.Obligations.Count(o => o.Kind == "effect" && o.Status == InductionStatus.Unsupported && o.Detail.Contains("approved_by"));
 
+            bool usesHashCheck = source.Contains("let eh = extern HashCheck(", StringComparison.Ordinal);
+            if (usesHashCheck && hashCheckSource is null
+                && claims.Any(c => c.Kind == "invariant" && c.Subject == "Gate.PaidPositive")
+                && claims.Any(c => c.Kind == "effect_invariant" && c.Subject == "V.MatchesState"))
+            {
+                hashCheckSource = source;
+            }
+
             var executor = new FuzzExecutor(spec, claims);
             for (int run = 1; run <= 30; run++)
             {
-                var failure = executor.Run(seed * 1000 + run, 16, (_, c) =>
-                {
-                    committedCalls += c.Outbox.OfType<InvokeIrreversibleToolOutbox>().Count();
-                });
+                var failure = executor.Run(
+                    seed * 1000 + run,
+                    16,
+                    onCommit: (env, c) =>
+                    {
+                        var calls = c.Outbox.OfType<InvokeIrreversibleToolOutbox>().ToList();
+                        committedCalls += calls.Count;
+                        if (usesHashCheck && env.Target == "Gate" && calls.Count > 0
+                            && c.NewState.Fields.GetValueOrDefault("total") is int total && total > 0
+                            && c.NewState.Fields.GetValueOrDefault("digest") is string digest
+                            && env.Payload.GetValueOrDefault("id") is string key
+                            && digest == EffectContracts.Hash(["Bank.pay", key, total]))
+                        {
+                            matchingHashCommits++;
+                        }
+                    },
+                    onOutcome: (_, outcome) =>
+                    {
+                        if (outcome is ContractViolation { Code: "ENSURES_VIOLATION" } cv
+                            && cv.Detail.Contains("HashCheck", StringComparison.Ordinal))
+                        {
+                            hashCheckEnsuresViolations++;
+                        }
+                    });
                 Assert.Null(failure);
             }
         }
@@ -103,6 +136,20 @@ public sealed class InductionDifferentialFuzzTests(ITestOutputHelper output)
         Assert.True(provedEffectOnce > 0, "expected proved at_most_once effect contracts");
         Assert.True(unsupportedApprovals > 0, "expected mixed approved_by obligations to remain unsupported");
         Assert.True(committedCalls > 0, "expected committed irreversible tool calls to be exercised on the runtime kernel");
+        Assert.True(matchingHashCommits > 0, "expected matching effect_hash extern responses to commit");
+        Assert.True(hashCheckEnsuresViolations > 0, "expected non-matching extern responses to trigger HashCheck ENSURES_VIOLATION rollback");
+
+        // Confirm the proved claims genuinely rely on HashCheck's effect_hash postcondition:
+        // weakening HashCheck's ensures must stop PaidPositive and MatchesState from being proved.
+        Assert.NotNull(hashCheckSource);
+        var weakenedSource = System.Text.RegularExpressions.Regex.Replace(
+            hashCheckSource!,
+            @"extern HashCheck\(k: Id, amt: Int\)[^\n]+",
+            "extern HashCheck(k: Id, amt: Int) -> Hash ensures non_empty(result) || result == \"\"");
+        Assert.NotEqual(hashCheckSource, weakenedSource);
+        var weakenedReport = InductiveInvariantProver.Prove(AorgParser.Parse(weakenedSource), InductionFuzzer.Options(SmtSolverFactAttribute.Info));
+        Assert.DoesNotContain(weakenedReport.Obligations, o => o.Subject == "Gate.PaidPositive" && o.Status == InductionStatus.Proved);
+        Assert.DoesNotContain(weakenedReport.Obligations, o => o.Subject == "V.MatchesState" && o.Status == InductionStatus.Proved);
 
         // Oracle self-check: a false effect_invariant claim and a false at_most_once claim must be caught by FuzzExecutor.
         var badSpec = AorgParser.Parse("""
