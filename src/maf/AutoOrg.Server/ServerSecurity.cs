@@ -475,10 +475,6 @@ public sealed class ServerSecurityPolicy
         return ok;
     }
 
-    /// <summary>Overload kept for existing callers; the signed fields are always resolved from the request.</summary>
-    public bool VerifyIngress(HttpContext ctx, string rawBody, string sender, string? envelopeId, out string error)
-        => VerifyIngress(ctx, rawBody, out error);
-
     /// <summary>
     /// Envelope id for a keyless ingress request. With <c>ingress_hmac_secret</c> set (the request is then only
     /// accepted once verified), the id is derived from the signed fields so an in-window replay dedups (see

@@ -1,0 +1,229 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Server;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+/// <summary>What every host shares: one ingress contract, and background work that lives exactly as long as the host.</summary>
+public sealed class ServerHostPipelineTests : IDisposable
+{
+    private const string EchoSource = """
+        org PipelineOrg version "1.0.0"
+          msg Ping(id: Id)
+          msg Pong(id: Id)
+          actor Echo[id: Id] {
+            state { hits: Int = 0 }
+            on p: Ping from Client {
+              hits = hits + 1
+              emit Pong(p.id) -> External
+            }
+          }
+          verify P {
+            bounds { Id: {"1"} max_mailboxes: 2 max_agent_steps: 0 }
+            input Client: Ping -> Echo
+            invariant NonNeg: forall e in Echo: e.hits >= 0
+          }
+        """;
+
+    private readonly string _dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), $"aorg-pipeline-{Guid.NewGuid():N}")).FullName;
+
+    public void Dispose()
+    {
+        try { Directory.Delete(_dir, recursive: true); } catch { }
+    }
+
+    private async Task<string> FileAsync(string name, string content)
+    {
+        var path = Path.Combine(_dir, name);
+        await File.WriteAllTextAsync(path, content);
+        return path;
+    }
+
+    private static int GetFreePort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
+    }
+
+    private static StringContent Json(string body) => new(body, Encoding.UTF8, "application/json");
+
+    private static async Task<JsonElement> Body(HttpResponseMessage response)
+        => JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+
+    private static async Task Eventually(Func<bool> condition, string what)
+    {
+        for (var i = 0; i < 400; i++)
+        {
+            if (condition()) return;
+            await Task.Delay(50);
+        }
+        Assert.Fail($"Timed out waiting for {what}.");
+    }
+
+    [Fact]
+    public async Task Orleans_SynchronousIngress_AnswersLikeTheOtherHosts()
+    {
+        var port = GetFreePort();
+        await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            SpecPath = await FileAsync("org.aorg", EchoSource),
+            BindingsPath = await FileAsync("aorg.toml", "[ingress]\ninbox = \"off\"\n"),
+            ClusterMode = "orleans", OrleansUseLocalhost = true, OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort(),
+            BindHost = "127.0.0.1", Port = port, PodIp = "127.0.0.1"
+        });
+        var hosted = server.App.Services.GetServices<IHostedService>().ToList();
+        Assert.True(hosted.FindIndex(s => s is ServerBackgroundServices) > hosted.FindIndex(s => s.GetType().FullName!.StartsWith("Orleans.", StringComparison.Ordinal)),
+            "Background services call grains, so they must start after the silo and stop before it.");
+
+        await server.App.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+
+        var ok = await http.PostAsync("/v1/ingress/Echo/Ping", Json("""{"sender":"Client","payload":{"id":"K1"}}"""));
+        Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
+        Assert.Equal("127.0.0.1", ok.Headers.GetValues("X-AutoOrg-Ingress-Pod").Single());
+        Assert.Equal("Committed", (await Body(ok)).GetProperty("outcome").GetString());
+        Assert.False((await Body(ok)).TryGetProperty("externalOutputs", out _));
+
+        var denied = await http.PostAsync("/v1/ingress/Echo/Ping", Json("""{"sender":"Stranger","correlationId":"C2","payload":{"id":"K1"}}"""));
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, denied.StatusCode);
+        Assert.Contains("Stranger", (await Body(denied)).GetProperty("error").GetString());
+        Assert.Equal("C2", (await Body(denied)).GetProperty("correlationId").GetString());
+        await server.App.StopAsync();
+    }
+
+    [Fact]
+    public async Task ControlPlane_EveryIngressRefusalNamesTheOrg()
+    {
+        const string secret = "pipeline-secret";
+        const string clientBody = """{"sender":"Client","payload":{"id":"K1"}}""";
+        var port = GetFreePort();
+        await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            Mode = "api", BindingsPath = await FileAsync("server.toml", $"[server]\ningress_hmac_secret = \"{secret}\"\n"),
+            BindHost = "127.0.0.1", Port = port
+        });
+        await server.App.StartAsync();
+        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
+        (await http.PostAsync("/v1/orgs/acme/deploy", Json(JsonSerializer.Serialize(new { aorgSource = EchoSource })))).EnsureSuccessStatusCode();
+
+        async Task AssertRefused(HttpStatusCode expected, string target, string body, string sender = "Client", bool sign = true)
+        {
+            var path = $"/v1/orgs/acme/ingress/{target}/Ping";
+            using var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = Json(body) };
+            if (sign)
+            {
+                var timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString();
+                request.Headers.Add("X-AutoOrg-Timestamp", timestamp);
+                request.Headers.Add("X-AutoOrg-Signature", SignedRoleTaskVerifier.ComputeIngressSignature(
+                    secret, "POST", path, sender, null, null, timestamp, Encoding.UTF8.GetBytes(body)));
+            }
+            var response = await http.SendAsync(request);
+            Assert.Equal(expected, response.StatusCode);
+            Assert.Equal("acme", (await Body(response)).GetProperty("orgId").GetString());
+        }
+
+        await AssertRefused(HttpStatusCode.BadRequest, "Echo", "{not json", sender: "External");
+        await AssertRefused(HttpStatusCode.Unauthorized, "Echo", "{not json", sign: false);
+        await AssertRefused(HttpStatusCode.Unauthorized, "Echo", clientBody, sign: false);
+        await AssertRefused(HttpStatusCode.Forbidden, "Echo", clientBody.Replace("Client", "Echo"), sender: "Echo");
+        await AssertRefused(HttpStatusCode.NotFound, "Nope", clientBody);
+        await server.App.StopAsync();
+    }
+
+    [Fact]
+    public async Task Watch_ReloadsAnEditedSpec_UntilTheServerStops()
+    {
+        var port = GetFreePort();
+        var specPath = await FileAsync("org.aorg", EchoSource);
+        await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            SpecPath = specPath, Watch = true, BindHost = "127.0.0.1", Port = port
+        });
+        await server.App.StartAsync();
+
+        var original = server.Engine!.ActiveBundle.LawSha256;
+        await File.WriteAllTextAsync(specPath, EchoSource.Replace("hits + 1", "hits + 2"));
+        await Eventually(() => server.Engine!.ActiveBundle.LawSha256 != original, "the edited spec to load");
+
+        await server.App.StopAsync();
+        var stoppedOn = server.Engine!.ActiveBundle.LawSha256;
+        await File.WriteAllTextAsync(specPath, EchoSource.Replace("hits + 1", "hits + 3"));
+        await Task.Delay(700);
+        Assert.Equal(stoppedOn, server.Engine.ActiveBundle.LawSha256);
+    }
+
+    [Fact]
+    public async Task PeriodicService_OutlivesFailuresAndForeignCancellation_AndStopWaitsForThePassInProgress()
+    {
+        using var lifetime = new FakeLifetime();
+        var lastPass = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var service = new Repeating(lifetime, async pass =>
+        {
+            if (pass == 1) throw new InvalidOperationException("store down");
+            // What an HttpClient timeout looks like: a cancellation that has nothing to do with stopping.
+            if (pass == 2) throw new TaskCanceledException("timed out");
+            lastPass.TrySetResult();
+            await release.Task;
+        });
+        await service.StartAsync(CancellationToken.None);
+        await lastPass.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        lifetime.StopApplication();
+        var stopped = service.StopAsync(CancellationToken.None);
+        await Task.Delay(50);
+        Assert.False(stopped.IsCompleted);
+        release.SetResult();
+        await stopped.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(3, service.Passes);
+    }
+
+    [Fact]
+    public async Task DisposingARunningServer_EndsItsBackgroundWorkFirst()
+    {
+        using var lifetime = new FakeLifetime();
+        var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        {
+            SpecPath = await FileAsync("org.aorg", EchoSource), BindHost = "127.0.0.1", Port = GetFreePort()
+        });
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var probe = new Repeating(lifetime, _ => { started.TrySetResult(); return Task.CompletedTask; });
+        server.Background!.Add(probe);
+        Assert.Null(probe.ExecuteTask);
+
+        await server.App.StartAsync();
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Throws<InvalidOperationException>(() => server.Background.Add(probe));
+
+        var endedBeforeDisposables = false;
+        server.TrackDisposable(new ActionDisposable(() => endedBeforeDisposables = probe.ExecuteTask!.IsCompleted));
+        await server.DisposeAsync();
+        Assert.True(endedBeforeDisposables);
+    }
+
+    private sealed class Repeating(IHostApplicationLifetime lifetime, Func<int, Task> pass)
+        : PeriodicService(TimeSpan.FromMilliseconds(10), lifetime, NullLogger.Instance)
+    {
+        public int Passes { get; private set; }
+        protected override Task RunOnceAsync(CancellationToken stopping) => pass(++Passes);
+    }
+
+    private sealed class FakeLifetime : IHostApplicationLifetime, IDisposable
+    {
+        private readonly CancellationTokenSource _stopping = new();
+        public CancellationToken ApplicationStarted => CancellationToken.None;
+        public CancellationToken ApplicationStopping => _stopping.Token;
+        public CancellationToken ApplicationStopped => CancellationToken.None;
+        public void StopApplication() => _stopping.Cancel();
+        public void Dispose() => _stopping.Dispose();
+    }
+}

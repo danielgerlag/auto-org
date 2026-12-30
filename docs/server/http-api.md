@@ -31,6 +31,17 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 
 ---
 
+## Ingress responses
+
+Every host (appliance, Orleans and API mode) runs the same ingress steps and answers with the same bodies. These differences are intentional:
+
+- **API mode:** once the org is found and accepts ingress, responses carry its `orgId`, including refusals (`400`, `401`, `403`, unknown target `404`, `413`, `415`). Successful responses add `generation`.
+- **Orleans with `[ingress] inbox = "off"`:** the `200` body adds `outcome`. For an actor target it has no `externalOutputs`, because the grain delivers its outbox on its own turn.
+
+On `200`, `202`, `500` and `503` responses to a request that was admitted, `X-AutoOrg-Ingress-Pod` names the pod that took it.
+
+---
+
 ## Ingress request signing
 
 When `[server] ingress_hmac_secret` is set, every ingress request (`/v1/ingress/...`, `/ingress/...`, `/v1/orgs/{orgId}/ingress/...`) must carry `X-AutoOrg-Timestamp` and `X-AutoOrg-Signature`. A body-only signature or a request without a timestamp returns 401. The .NET runtime is the reference for this format, and the Python runtime uses the same bytes.
