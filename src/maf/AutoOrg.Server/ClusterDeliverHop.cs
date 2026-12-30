@@ -28,11 +28,8 @@ internal static class ClusterDeliverHop
         var rootEnvelopeId = obj["rootEnvelopeId"]?.GetValue<string>() is { Length: > 0 } explicitRoot
             ? explicitRoot
             : obj["inboxRootEnvelopeId"]?.GetValue<string>();
-        if (!string.IsNullOrEmpty(rootEnvelopeId))
-        {
-            engine.InboxRootEnvelopeId = rootEnvelopeId;
-            if (env.RootEnvelopeId is null) env = env with { RootEnvelopeId = rootEnvelopeId };
-        }
+        if (string.IsNullOrEmpty(rootEnvelopeId)) rootEnvelopeId = null;
+        env = env with { RootEnvelopeId = env.RootEnvelopeId ?? rootEnvelopeId };
 
         if (awaitCascade && !forwardedIngressRoot)
         {
@@ -74,6 +71,7 @@ internal static class ClusterDeliverHop
         }
         await engine.SubmitExternalAsync(env.CorrelationId, env.Sender, env.Target, env.MsgType, payload, env.EnvelopeId,
             receiverCommitOnly ? stopping : ctx.RequestAborted,
-            receiverCommitOnly: receiverCommitOnly, ingressRoot: forwardedIngressRoot, hopCount: hopCount).ConfigureAwait(false);
+            receiverCommitOnly: receiverCommitOnly, ingressRoot: forwardedIngressRoot, hopCount: hopCount,
+            rootEnvelopeId: rootEnvelopeId).ConfigureAwait(false);
     }
 }

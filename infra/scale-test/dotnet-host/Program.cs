@@ -78,11 +78,11 @@ var engine = new OrgFabricEngine(
     toolAdapters: [new InventoryTool(), new PostgresPaymentTool(connStr, podIp)],
     roleTaskHandler: new DeferOutOfBandRoleTaskHandler());
 
-engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, ct) =>
+engine.ClusterActorForwarder = async (hop, ct) =>
 {
-    var ingress = currentIngressPod.Value ?? podIp;
-    var (forwarded, _) = await router.RouteOrForwardAsync(actorName, key, env, ingress, ct, receiverCommitOnly: receiverCommitOnly);
-    return forwarded;
+    var (forwarded, executedOn) = await router.RouteOrForwardAsync(
+        hop.ActorName, hop.Key, hop.Envelope, currentIngressPod.Value ?? podIp, ct, receiverCommitOnly: hop.ReceiverCommitOnly);
+    return forwarded ? new ActorForwardResult(ExecutedPod: executedOn) : null;
 };
 
 engine.OnActorTurnExecuted = (corrId, actorName, key, msgType, outcome) =>

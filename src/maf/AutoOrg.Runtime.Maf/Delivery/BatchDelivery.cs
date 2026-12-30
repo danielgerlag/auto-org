@@ -1,0 +1,206 @@
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+
+namespace AutoOrg.Runtime.Maf;
+
+/// <summary>
+/// Delivers committed outbox batches at least once: takes the batch's lease, dispatches its effects and replays from the
+/// stored cursor, then acknowledges, defers, retries or dead-letters it. It also drains the batches a cascade leaves behind.
+/// </summary>
+internal sealed class BatchDelivery(
+    ActorInstances instances,
+    OutboxDeliveryLeases leases,
+    OutboxDispatcher dispatcher,
+    InternalDeliveryController flow,
+    EnclosingDelivery enclosing,
+    OrgEventLog events,
+    Func<int> maxAttempts,
+    Func<DeliveryContext, LocalOutboxHost> hostFor)
+{
+    /// <summary>
+    /// Runs <paramref name="entry"/>, then delivers the batches it left in the backlog, and theirs, until none is left. An
+    /// error stops it: the remaining batches are stored, so recovery delivers them.
+    /// </summary>
+    public async Task RunCascadeAsync(DeliveryContext context, Func<Task> entry, CancellationToken ct)
+    {
+        var ownsCascade = !enclosing.Exists;
+        try
+        {
+            await entry().ConfigureAwait(false);
+            while (context.Backlog.TryDequeue(out var next))
+                await DeliverAsync(next.Batch, context with { HopDepth = next.HopDepth }, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            if (ownsCascade && context.Cascade.Max > 0)
+                OrgTelemetry.CascadeDepth.Record(context.Cascade.Max,
+                    new KeyValuePair<string, object?>("org.name", instances.Current.Spec.Name));
+        }
+    }
+
+    /// <summary>
+    /// Delivers one batch and adds the batches it causes to the backlog. Returns false when the batch isn't finished: it was
+    /// deferred, or another deliverer holds or took its lease.
+    /// </summary>
+    public async Task<bool> DeliverAsync(CommittedBatch committed, DeliveryContext context, CancellationToken ct)
+    {
+        if (committed.Actor.IsStateless)
+        {
+            await DeliverUnstoredAsync(committed, context, ct).ConfigureAwait(false);
+            return true;
+        }
+        if (context.InInternalPool)
+            return await DeliverStoredAsync(committed, context, isRetry: false, ct).ConfigureAwait(false);
+
+        var delivered = false;
+        await flow.RunInInternalPoolAsync(async () => delivered = await DeliverStoredAsync(
+            committed, context with { InInternalPool = true }, isRetry: false, ct).ConfigureAwait(false), ct).ConfigureAwait(false);
+        return delivered;
+    }
+
+    /// <summary>
+    /// Delivers a stateless turn's batch. There is no stored cursor to resume from, so nothing below may defer: that would
+    /// rerun the effects that already happened.
+    /// </summary>
+    private async Task DeliverUnstoredAsync(CommittedBatch committed, DeliveryContext context, CancellationToken ct)
+    {
+        var (actor, key, batch) = committed;
+        var below = context.ForBatch() with { Internal = false, Retry = false };
+        enclosing.Enter(below);
+        await dispatcher.DispatchAsync(actor, key, batch, hostFor(below), ct: ct).ConfigureAwait(false);
+        await ReplayAsync(batch, below, start: 0, onDelivered: null, ct).ConfigureAwait(false);
+        AddToBacklog(context, below);
+    }
+
+    private async Task<bool> DeliverStoredAsync(CommittedBatch committed, DeliveryContext context, bool isRetry, CancellationToken ct)
+    {
+        var below = context.ForBatch() with { Internal = true, Retry = isRetry, InStoredBatch = true };
+        enclosing.Enter(below);
+        if (await DeliverUnderLeaseAsync(committed, below, ct).ConfigureAwait(false) is not { } end)
+        {
+            context.Tally?.RecordLeftBatch();
+            return false;
+        }
+        // The lease is released by now. A deferred batch still passes on what its delivered effects committed.
+        if (end.Deferred)
+        {
+            context.Tally?.RecordLeftBatch();
+            ScheduleRetry((committed.Actor, committed.Key, end.Batch), context.InboxRoot);
+        }
+        AddToBacklog(context, below);
+        return !end.Deferred;
+    }
+
+    /// <summary>Returns null when another deliverer has the batch, whether from the start or by taking the lease over.</summary>
+    private async Task<(ActorDeliveryBatch Batch, bool Deferred)?> DeliverUnderLeaseAsync(
+        CommittedBatch committed, DeliveryContext context, CancellationToken ct)
+    {
+        var (actor, key, _) = committed;
+        await using var lease = await leases.TryAcquireAsync(actor, key, committed.Batch, ct).ConfigureAwait(false);
+        if (lease is null) return null;
+
+        var batch = lease.Batch;
+        var cursor = batch.DeliveredThrough;
+        try
+        {
+            // Never wait for another batch while holding a lease, turn lock or pool slot. The retry checks the head again.
+            if (lease.Deferred) throw new DeliveryDeferredException("earlier_tool_batch");
+            // Losing the lease cancels its token: the new holder owns the remaining effects and the acknowledgement.
+            await dispatcher.DispatchAsync(actor, key, batch, hostFor(context), cursor, next => cursor = next, lease.Token).ConfigureAwait(false);
+            await ReplayAsync(batch, context, cursor - batch.Effects.Count, next => cursor = next, lease.Token).ConfigureAwait(false);
+            if (!await lease.TryAcknowledgeAsync().ConfigureAwait(false)) return null;
+            flow.MarkAcknowledged(RetryKey(actor, key, batch));
+            return (batch, false);
+        }
+        catch (DeliveryDeferredException ex) when (!ct.IsCancellationRequested)
+        {
+            if (cursor > batch.DeliveredThrough && !await lease.TryCheckpointAsync(cursor).ConfigureAwait(false)) return null;
+            flow.RecordDeferred(ex.Reason);
+            events.RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_DEFERRED",
+                $"batch={batch.BatchId} delivered_through={cursor} reason={ex.Reason}");
+            return (batch with { DeliveredThrough = cursor }, true);
+        }
+        catch (OperationCanceledException) when (lease.Lost && !ct.IsCancellationRequested)
+        {
+            return null;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+        {
+            if (cursor > batch.DeliveredThrough)
+            {
+                try { await lease.TryCheckpointAsync(cursor).ConfigureAwait(false); } catch { }
+            }
+            var permanent = ex is UnknownEmitTargetException or ToolBudgetExceededException;
+            if (await lease.RecordFailureAsync(ex.Message, maxAttempts(), permanent).ConfigureAwait(false) is { } failed)
+                RecordFailure(actor, key, failed, ex, permanent, cursor < batch.Effects.Count ? batch.Effects[cursor].Effect : null);
+            throw;
+        }
+    }
+
+    /// <summary>Sends the messages this turn unstashed, from index <paramref name="start"/>. They follow the batch's effects.</summary>
+    private async Task ReplayAsync(
+        ActorDeliveryBatch batch, DeliveryContext context, int start, Action<int>? onDelivered, CancellationToken ct)
+    {
+        var host = hostFor(context with { HopCount = batch.HopCount });
+        for (var index = Math.Max(0, start); index < batch.ReplayEnvelopes.Count; index++)
+        {
+            await host.ReplayAsync(batch.ReplayEnvelopes[index], ct).ConfigureAwait(false);
+            onDelivered?.Invoke(batch.Effects.Count + index + 1);
+        }
+    }
+
+    private static void AddToBacklog(DeliveryContext context, DeliveryContext below)
+    {
+        foreach (var child in below.Committed!) context.Backlog.Enqueue((child, context.HopDepth + 1));
+    }
+
+    /// <summary>The retry starts a new cascade on its own flow, so only the inbox root carries over.</summary>
+    private void ScheduleRetry(CommittedBatch committed, string? inboxRoot)
+        => flow.ScheduleDeferredRetry(RetryKey(committed.Actor, committed.Key, committed.Batch), ct =>
+        {
+            var context = enclosing.Begin() with { InboxRoot = inboxRoot };
+            return RunCascadeAsync(context, () => DeliverStoredAsync(committed, context, isRetry: true, ct), ct);
+        });
+
+    private void RecordFailure(
+        ActorDecl actor, string key, ActorDeliveryBatch batch, Exception ex, bool permanent, OutboxEffect? failedEffect)
+    {
+        var principal = $"{actor.Name}[{key}]";
+        if (!batch.Dead)
+        {
+            events.RecordFlight(batch.CorrelationId, principal, "OUTBOX_BATCH_RETRY_FAILED",
+                $"batch={batch.BatchId} attempts={batch.Attempts}/{maxAttempts()} error={batch.LastError}");
+            return;
+        }
+        events.RecordFlight(batch.CorrelationId, principal, "OUTBOX_BATCH_DEAD",
+            $"batch={batch.BatchId} attempts={batch.Attempts} error={batch.LastError}");
+        OrgTelemetry.DeliveryBatchDeadLettered.Add(1,
+            new KeyValuePair<string, object?>("org.name", instances.Current.Spec.Name),
+            new KeyValuePair<string, object?>("org.actor", actor.Name),
+            new KeyValuePair<string, object?>("org.permanent", permanent));
+        events.WriteError($"[autoorg.outbox] batch '{batch.BatchId}' for {principal} dead-lettered after {batch.Attempts} attempts: {ModelErrors.Summarize(ex)}");
+        // The agent's turn threw this failure instead of escalating it, so that the batch could retry. Now nothing will.
+        if (failedEffect is EmitMessageOutbox emit && instances.Current.Agents.TryGetValue(emit.Target, out var binding))
+            events.RecordHarnessEscalation(batch.CorrelationId, binding.Agent, "AGENT_ERROR_ESCALATE", $"ModelError:{ex.GetType().Name}");
+    }
+
+    private static string RetryKey(ActorDecl actor, string key, ActorDeliveryBatch batch) => $"{actor.Name}\n{key}\n{batch.BatchId}";
+}
+
+/// <summary>Connects the shared dispatcher to this engine for one batch: envelopes go through the router with the batch's context.</summary>
+internal sealed class LocalOutboxHost(EnvelopeRouter router, IRoleTaskHandler roleTasks, DeliveryContext context) : IOutboxHost
+{
+    public Task SendEmitAsync(OrgEnvelope envelope, int hopCount, CancellationToken ct)
+        => router.SendAsync(envelope, context with { HopCount = hopCount }, ct);
+
+    public Task ReplayAsync(OrgEnvelope envelope, CancellationToken ct) => router.SendAsync(envelope, context, ct);
+
+    public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest request, CancellationToken ct)
+        => roleTasks.AssignRoleTaskAsync(request.RootEnvelopeId is null ? request with { RootEnvelopeId = context.InboxRoot } : request, ct);
+
+    public Task SendRoleResponseAsync(OrgEnvelope response, CancellationToken ct) => router.SendAsync(response, context, ct);
+
+    /// <summary>The timeout turn's batch is delivered right away, before the effects that follow the role task.</summary>
+    public Task SendRoleTimeoutAsync(OrgEnvelope timeout, CancellationToken ct)
+        => router.RouteAsync(timeout, context with { Committed = null }, ct);
+}

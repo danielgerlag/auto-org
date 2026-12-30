@@ -221,10 +221,10 @@ public sealed class DeliveryInvariantTests
     {
         var hops = new ConcurrentQueue<(string MsgType, int HopCount, string? Root, bool CommitOnly, bool InboxRoot)>();
         await using var engine = Engine();
-        engine.ClusterActorForwarder = (actorName, _, envelope, receiverCommitOnly, _) =>
+        engine.ClusterActorForwarder = (hop, _) =>
         {
-            hops.Enqueue((envelope.MsgType, engine.CurrentHopCount, engine.InboxRootEnvelopeId, receiverCommitOnly, engine.IsForwardingInboxRoot));
-            return Task.FromResult(actorName == "Sink");
+            hops.Enqueue((hop.Envelope.MsgType, hop.HopCount, hop.InboxRootEnvelopeId, hop.ReceiverCommitOnly, hop.InboxRoot));
+            return Task.FromResult(hop.ActorName == "Sink" ? new ActorForwardResult() : null);
         };
 
         var handoff = await engine.SubmitExternalWithHandoffAsync(Envelope("Start", "start", root: "inbox-root"), default, awaitForwardedCascade: false, hopCount: 3);

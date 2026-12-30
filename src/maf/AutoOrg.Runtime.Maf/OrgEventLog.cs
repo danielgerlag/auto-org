@@ -61,6 +61,17 @@ internal sealed class OrgEventLog
         EmitSignal("flight", corrId, ev);
     }
 
+    /// <summary>Records a message whose receiver the active bundle no longer declares.</summary>
+    public void RecordEmitTargetRemoved(string orgName, string corrId, string sender, string target, string msgType)
+    {
+        RecordFlight(corrId, sender, "EMIT_TARGET_REMOVED", $"{msgType} -> {target} (target not found)");
+        OrgTelemetry.DeliveryDroppedUnknownTarget.Add(1,
+            new KeyValuePair<string, object?>("org.name", orgName),
+            new KeyValuePair<string, object?>("org.sender", sender),
+            new KeyValuePair<string, object?>("org.target", target),
+            new KeyValuePair<string, object?>("org.msg_type", msgType));
+    }
+
     public void RecordEscalation(string escalation)
     {
         lock (_escalations) _escalations.Add(escalation);

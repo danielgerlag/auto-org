@@ -399,11 +399,11 @@ public sealed class RuntimeValueTypeFidelityTests
         await using var nonOwner = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler(), actorStateStore: sharedStore);
 
         var forwarded = new List<string>();
-        nonOwner.ClusterActorForwarder = async (_, _, env, _, ct) =>
+        nonOwner.ClusterActorForwarder = async (hop, ct) =>
         {
-            forwarded.Add(env.EnvelopeId);
-            await owner.SubmitExternalWithHandoffAsync(env, ct);
-            return true;
+            forwarded.Add(hop.Envelope.EnvelopeId);
+            await owner.SubmitExternalWithHandoffAsync(hop.Envelope, ct);
+            return new ActorForwardResult();
         };
 
         var recovered = await nonOwner.RecoverPendingOutboxesAsync();

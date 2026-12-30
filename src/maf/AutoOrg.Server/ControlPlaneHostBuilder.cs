@@ -438,23 +438,16 @@ public static class ControlPlaneHostBuilder
                 var orgId = rec.OrgId;
                 var deliverPath = $"/internal/orgs/{Uri.EscapeDataString(orgId)}/deliver";
                 if (proofScope is not null) deliverPath += $"?proofScope={Uri.EscapeDataString(proofScope)}";
-                engine.ClusterActorForwarder = async (actorName, key, env, receiverCommitOnly, forwardCt) =>
+                engine.ClusterActorForwarder = async (hop, forwardCt) =>
                 {
-                    var ingressRoot = engine.IsForwardingIngressRoot;
-                    var inboxRoot = engine.IsForwardingInboxRoot;
-                    var inboxRootEnvelopeId = engine.InboxRootEnvelopeId;
-                    var awaitCascade = engine.IsAwaitingForwardedCascade;
-                    var hopCount = engine.CurrentHopCount;
-                    var ingress = currentIngressPod.Value ?? options.PodIp;
+                    string? outcome = null;
                     var (forwarded, executedOn) = await router.RouteOrForwardAsync(
-                        $"{orgId}::{actorName}", key, env, ingress, forwardCt,
-                        deliverPath: deliverPath, receiverCommitOnly: receiverCommitOnly,
-                        ingressRoot: ingressRoot,
-                        onOutcome: outcome => engine.ReportForwardedOutcome(env.EnvelopeId, outcome, null),
-                        awaitCascade: awaitCascade, inboxRoot: inboxRoot, inboxRootEnvelopeId: inboxRootEnvelopeId,
-                        hopCount: hopCount).ConfigureAwait(false);
-                    if (forwarded) engine.ReportForwardedOutcome(env.EnvelopeId, null, executedOn);
-                    return forwarded;
+                        $"{orgId}::{hop.ActorName}", hop.Key, hop.Envelope, currentIngressPod.Value ?? options.PodIp, forwardCt,
+                        deliverPath: deliverPath, receiverCommitOnly: hop.ReceiverCommitOnly,
+                        ingressRoot: hop.IngressRoot, onOutcome: reported => outcome = reported,
+                        awaitCascade: hop.AwaitCascade, inboxRoot: hop.InboxRoot, inboxRootEnvelopeId: hop.InboxRootEnvelopeId,
+                        hopCount: hop.HopCount).ConfigureAwait(false);
+                    return forwarded ? new ActorForwardResult(outcome, executedOn) : null;
                 };
             }
 
