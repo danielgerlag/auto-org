@@ -13,6 +13,8 @@ namespace AutoOrg.Runtime;
 /// </summary>
 public abstract class ObjectFileStore : IFileStore
 {
+    private static readonly JsonDocumentOptions MetadataOptions = new() { AllowDuplicateProperties = false };
+
     private readonly string _prefix;
     private readonly TimeSpan? _ttl;
 
@@ -154,7 +156,7 @@ public abstract class ObjectFileStore : IFileStore
         {
             try
             {
-                using var doc = await JsonDocument.ParseAsync(content, cancellationToken: ct).ConfigureAwait(false);
+                using var doc = await JsonDocument.ParseAsync(content, MetadataOptions, ct).ConfigureAwait(false);
                 if (!TryReadMetadata(doc.RootElement, out descriptor, out storedAt))
                     return null;
             }
@@ -176,13 +178,21 @@ public abstract class ObjectFileStore : IFileStore
     {
         descriptor = null;
         storedAt = 0;
-        return root.ValueKind == JsonValueKind.Object
-            && root.TryGetProperty("stored_at", out var storedAtElement)
-            && storedAtElement.ValueKind == JsonValueKind.Number
-            && storedAtElement.TryGetDouble(out storedAt)
-            && double.IsFinite(storedAt)
-            && root.TryGetProperty("descriptor", out var descriptorElement)
-            && OrgFile.TryFromObject(descriptorElement, out descriptor, out _);
+        try
+        {
+            return root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("stored_at", out var storedAtElement)
+                && storedAtElement.ValueKind == JsonValueKind.Number
+                && storedAtElement.TryGetDouble(out storedAt)
+                && double.IsFinite(storedAt)
+                && root.TryGetProperty("descriptor", out var descriptorElement)
+                && OrgFile.TryFromObject(descriptorElement, out descriptor, out _);
+        }
+        catch (InvalidOperationException)
+        {
+            // JsonElement accepts a string with an unpaired surrogate escape when parsing but throws when it is read.
+            return false;
+        }
     }
 
     private static double UnixSecondsNow() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0;

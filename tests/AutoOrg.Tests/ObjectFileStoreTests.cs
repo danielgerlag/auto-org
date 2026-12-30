@@ -44,6 +44,8 @@ public class ObjectFileStoreTests
     [InlineData("[]")]
     [InlineData("""{"descriptor":{"id":"file_x","sha256":"abc","media_type":"text/plain","size_bytes":1}}""")]
     [InlineData("""{"descriptor":{"id":"file_x","sha256":"abc","media_type":"text/plain","size_bytes":-1},"stored_at":1700000000}""")]
+    [InlineData("""{"descriptor":{"id":"file_y","id":"file_x","sha256":"abc","media_type":"text/plain","size_bytes":1},"stored_at":1700000000}""")]
+    [InlineData("""{"descriptor":{"id":"file_x","sha256":"abc","media_type":"text/plain","size_bytes":1,"filename":"\ud800"},"stored_at":1700000000}""")]
     public async Task UnreadableMetadata_ReadsAsMissingButCanStillBeDeleted(string metadata)
     {
         var store = new InMemoryObjects();
