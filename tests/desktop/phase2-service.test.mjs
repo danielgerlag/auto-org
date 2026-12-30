@@ -261,13 +261,14 @@ describe('phase 2: notifications', () => {
 
   test('P2-13b a deadline is announced once, at 80% of its time', async () => {
     await on.start();
-    await deploy('requests', followUp.replace('sla 20s', 'sla 10s'));
+    // The host looks every 2 s, so the last 20% has to be several times longer or a slow check can miss it.
+    await deploy('requests', followUp.replace('sla 20s', 'sla 30s'));
     await work('requests', 'RequestOpened', { request_id: 'R1' });
     const sent = Date.now();
-    await until('both notifications', () => on.notified().length === 2, 15_000);
-    assert.ok(Date.now() - sent > 6000);
+    await until('both notifications', () => on.notified().length === 2, 35_000);
+    assert.ok(Date.now() - sent > 20_000);
     assert.deepEqual(on.notified().map(n => n.title), ['Decision needed', 'Decision due soon']);
-    await sleep(4500);
+    await sleep(7000);
     assert.equal(on.notified().length, 2);
   });
 
