@@ -246,6 +246,20 @@ def test_an_upgrade_is_refused_when_running_turns_could_lock_the_other_way_round
     assert engine.bundle is old
 
 
+def test_an_upgrade_names_the_locks_like_a_fresh_replica(replicas, bundle):
+    old = deepcopy(bundle)
+    next(agent for agent in old["ir"]["agents"] if agent["name"] == "Reviewer")["threadByField"] = None
+    old["lawSha256"] = compute_law_sha256(old["ir"])
+    # The actor's tool joins a workspace named after an agent that gets a conversation in the new bundle.
+    bindings = {"agents": {"Reviewer": "Reviewer"}, "tool_workspace": "Reviewer"}
+    upgraded = replicas(**bindings, law=old)
+    upgraded.hot_swap_bundle(bundle)
+    for engine in (upgraded, replicas(**bindings)):
+        replicas.threads.log.clear()
+        _submit(engine, "Gate", "Check", envelope_id=str(id(engine)))
+        assert replicas.threads.log == ["+Reviewer/k", "-Reviewer/k"]
+
+
 def test_an_upgrade_whose_locks_form_a_circle_is_refused(replicas, bundle):
     before = _with_tools(bundle)
     engine = replicas(agents={"Builder": "repo", "Reviewer": "Builder"}, tool_workspace="Reviewer", law=before)

@@ -227,11 +227,10 @@ class AutoOrgLangGraphEngine:
                 except Exception:
                     pass
 
-        _agents_by_name = {a["name"]: a for a in (self.ir.get("agents") or []) if isinstance(a, dict) and a.get("name")}
-
         def _resolve_turn_lock_agent(agent_name: str) -> str:
-            ag = _agents_by_name.get(agent_name)
-            if ag is not None and not str(ag.get("threadByField") or "").strip():
+            # Read the current bundle: after an upgrade, this replica has to name the lock like one that just started.
+            binding = self._instances.current.agents.get(agent_name)
+            if binding is not None and not str(binding.agent.get("threadByField") or "").strip():
                 return f"__agent_processed__:{agent_name}"
             return agent_name
 
