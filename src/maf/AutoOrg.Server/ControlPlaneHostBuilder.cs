@@ -207,6 +207,7 @@ public static class ControlPlaneHostBuilder
         builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(5));
         var hosted = desktop?.Hosted;
         if (hosted is not null) HostedMcp.AddTo(builder.Services, hosted);
+        var background = ServerBackgroundServices.AddTo(builder.Services);
         var app = builder.Build();
         serverSecurity.ConfigureMiddleware(app, options);
         var gate = desktop is null ? null : new OwnerGate(desktop, registry, app);
@@ -232,6 +233,7 @@ public static class ControlPlaneHostBuilder
         var stream = options.EnableUi ? new MissionStream(app, serverSecurity.AuthorizeRead, options.SseHeartbeatInterval,
             hosted is null ? null : ctx => OwnerGate.CallerOf(ctx).Owner.Owns) : null;
         var mountLocks = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
+        // Set only while a peer's forwarded hop runs; everything else enters the cluster on this pod.
         var currentIngressPod = new AsyncLocal<string>();
 
         // One inbox store per distinct [actors] backend on this host, shared by every mounted org (each pinned to its
@@ -740,100 +742,17 @@ public static class ControlPlaneHostBuilder
         await registry.StartChangeListenerAsync((orgId, _) => ReconcileAsync(orgId, app.Lifetime.ApplicationStopping),
             app.Lifetime.ApplicationStopping).ConfigureAwait(false);
 
-        // Reliable path (`PollRegistry` in MultiOrgControlPlane.tla): 5s periodic reconciliation + 2s outbox reaper
-        _ = Task.Run(async () =>
-        {
-            while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
-            {
-                try
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(5), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                    await PurgePendingAsync().ConfigureAwait(false);
-                    var all = await registry.ListAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                    var liveIds = all.Select(r => r.OrgId).ToHashSet(StringComparer.Ordinal);
-                    foreach (var rec in all)
-                        await ReconcileAsync(rec.OrgId, app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                    // The list is a snapshot: an org missing from it may have been deployed since. Re-read each one under its
-                    // mount gate; only a confirmed deletion purges its scope.
-                    foreach (var staleId in mounted.Keys.Where(id => !liveIds.Contains(id)).ToList())
-                        await ReconcileAsync(staleId, app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) when (app.Lifetime.ApplicationStopping.IsCancellationRequested) { break; }
-                catch (Exception ex) { app.Logger.LogError(ex, "Registry reconciliation failed; will retry"); }
-            }
-        });
-
-        var recovering = new ConcurrentDictionary<string, bool>(StringComparer.Ordinal);
-        var recoveriesOf = new ConcurrentDictionary<string, SemaphoreSlim>(StringComparer.Ordinal);
-        var recoveries = new SemaphoreSlim(8, 8);
-        _ = Task.Run(async () =>
-        {
-            while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
-            {
-                try
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                    currentIngressPod.Value = options.PodIp;
-                    foreach (var m in mounted.Values)
-                        if (recovering.TryAdd(m.OrgId, true)) _ = RecoverAsync(m);
-                }
-                catch (OperationCanceledException) { break; }
-                catch { }
-            }
-        });
-
-        // Each organization on its own: a delivery that hangs or fails in one mustn't hold up the others.
-        async Task RecoverAsync(MountedOrg m)
-        {
-            var places = hosted is null ? recoveries : recoveriesOf.GetOrAdd(hosted.OwnerOf(m.OrgId).Key, _ => new SemaphoreSlim(2, 2));
-            try
-            {
-                await places.WaitAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                try
-                {
-                    var stats = await m.Engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                    if (m.Engine.ActorStore.IsDistributed || router is not null || m.Inbox is not null || stats.PendingBatches > 0)
-                        await m.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                }
-                finally { places.Release(); }
-            }
-            catch (OperationCanceledException) when (app.Lifetime.ApplicationStopping.IsCancellationRequested) { }
-            catch (Exception ex) { app.Logger.LogWarning(ex, "Recovery of {OrgId} failed; will retry", m.OrgId); }
-            finally { recovering.TryRemove(m.OrgId, out _); }
-        }
-
-        var controlPlaneSlaStopping = app.Lifetime.ApplicationStopping;
-        _ = Task.Run(() => DeferredRoleTaskInbox.RunResponseRecoveryAsync(
-            () => mounted.Values.Where(m => m.DeferredInbox is not null).Select(m => (m.DeferredInbox!, m.Engine)),
-            controlPlaneSlaStopping));
-        _ = Task.Run(async () =>
-        {
-            while (!controlPlaneSlaStopping.IsCancellationRequested)
-            {
-                try
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(1), controlPlaneSlaStopping).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) { break; }
-
-                foreach (var m in mounted.Values)
-                {
-                    if (m.DeferredInbox is null) continue;
-                    try
-                    {
-                        await m.DeferredInbox.SweepExpiredAsync(ct: controlPlaneSlaStopping).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) when (controlPlaneSlaStopping.IsCancellationRequested)
-                    {
-                        return;
-                    }
-                    catch (Exception ex)
-                    {
-                        Console.Error.WriteLine($"[role-tasks] SLA sweep failed for org '{m.OrgId}': {ex.Message}");
-                    }
-                }
-            }
-        });
+        // Reliable path: periodic reconciliation, plus the recovery of whatever a stopped process left behind.
+        background.Add(new RegistryReconciliationService(registry, () => mounted.Keys, ReconcileAsync, PurgePendingAsync, app.Lifetime, app.Logger));
+        background.Add(new OutboxRecoveryService(
+            () => mounted.Values.Select(m => new OutboxRecoveryTarget(m.OrgId, m.Engine,
+                Always: m.Engine.ActorStore.IsDistributed || router is not null || m.Inbox is not null,
+                Owner: hosted?.OwnerOf(m.OrgId).Key)),
+            app.Lifetime, app.Logger));
+        background.Add(new RoleTaskResponseRecoveryService(
+            () => mounted.Values.Where(m => m.DeferredInbox is not null).Select(m => (m.OrgId, m.DeferredInbox!, m.Engine)), app.Lifetime, app.Logger));
+        background.Add(new RoleTaskSlaService(
+            () => mounted.Values.Where(m => m.DeferredInbox is not null).Select(m => (m.OrgId, m.DeferredInbox!)), app.Lifetime, app.Logger));
 
         // ==================== HEALTH & RING ====================
         app.MapGet("/healthz", () => hosted is not null ? Results.Json(new { ok = true }) : Results.Json(new
@@ -1176,119 +1095,26 @@ public static class ControlPlaneHostBuilder
             return await FilesHttp.HandleDownloadAsync(ctx, m.Engine.Files, m.Engine.FileScope, fileId, m.OrgSecurity, reqCt);
         });
 
-        app.MapPost("/v1/orgs/{orgId}/ingress/{target}/{msgType}", async (string orgId, string target, string msgType, HttpContext ctx, CancellationToken reqCt) =>
+        IngressHttp.MapEndpoint(app, IngressHttp.OrgRoute, options.PodIp, async ctx =>
         {
+            var orgId = ctx.Request.RouteValues["orgId"] as string ?? "";
             if (!OrgIdValidator.IsValid(orgId))
-                return Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400);
-            var m = await EnsureOrgUpToDateAsync(orgId, reqCt);
-            if (m is null) return Results.NotFound(new { ok = false, error = $"Org '{orgId}' not found." });
-            // `accept_while_paused = true` buffers a paused org's requests in its inbox (202); otherwise today's 503.
+                return (null, Results.Json(new { ok = false, error = $"Invalid orgId '{orgId}'." }, statusCode: 400));
+            var m = await EnsureOrgUpToDateAsync(orgId, ctx.RequestAborted);
+            if (m is null) return (null, Results.NotFound(new { ok = false, error = $"Org '{orgId}' not found." }));
+            // `accept_while_paused = true` buffers a paused org's requests in its inbox (202); otherwise 503.
             var bufferWhilePaused = !m.IsActive && m.Inbox is { Options.AcceptWhilePaused: true };
             if (!m.IsActive && !bufferWhilePaused)
-                return Results.Json(new { ok = false, error = $"Org '{orgId}' is currently {m.Status}." }, statusCode: 503);
-
-            var (parsed, parseResult) = await FilesHttp.TryReadIngressAsync(
-                ctx, m.Engine.ActiveBundle.Spec, msgType, m.Engine.Files, m.Engine.FileScope, m.OrgSecurity, reqCt);
-            if (parseResult is not null) return parseResult;
-            var rawBody = parsed!.RawEnvelopeJson;
-            var obj = parsed.EnvelopeObject;
-            var uploadedFileIds = parsed.UploadedFileIds;
-
-            var corrId = obj["correlationId"]?.GetValue<string>()
-                ?? ctx.Request.Headers["X-Correlation-Id"].FirstOrDefault()
-                ?? $"corr_{Guid.NewGuid():N}"[..16];
-            var sender = obj["sender"]?.GetValue<string>()
-                ?? ctx.Request.Headers["X-Sender"].FirstOrDefault()
-                ?? "External";
-            var envId = obj["envelopeId"]?.GetValue<string>()
-                ?? ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault()
-                ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
-                ?? m.OrgSecurity.KeylessIngressEnvelopeId(ctx, rawBody, orgId);
-            if (!m.OrgSecurity.VerifyIngress(ctx, rawBody, out var ingErr))
+                return (null, Results.Json(new { ok = false, error = $"Org '{orgId}' is currently {m.Status}." }, statusCode: 503));
+            return (new IngressHost
             {
-                await FilesHttp.CleanupAsync(m.Engine.Files, m.Engine.FileScope, uploadedFileIds);
-                return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
-            }
-            if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(m.Engine.ActiveBundle.Spec, sender, msgType, out var spoofErr))
-            {
-                await FilesHttp.CleanupAsync(m.Engine.Files, m.Engine.FileScope, uploadedFileIds);
-                return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
-            }
-            if (!ExternalIngressGuard.ValidateTarget(m.Engine.ActiveBundle.Spec, target, out var targetErr))
-            {
-                await FilesHttp.CleanupAsync(m.Engine.Files, m.Engine.FileScope, uploadedFileIds);
-                return Results.Json(new { ok = false, error = targetErr, orgId }, statusCode: 404);
-            }
-
-            var payload = parsed.Payload;
-
-            if (m.Inbox is not null)
-            {
-                var explicitId = obj["envelopeId"] is not null
-                    || !string.IsNullOrEmpty(ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault())
-                    || !string.IsNullOrEmpty(ctx.Request.Headers["Idempotency-Key"].FirstOrDefault());
-                return await InboxHttp.SubmitAsync(ctx, m.Inbox, new OrgEnvelope(envId, corrId, sender, target, msgType, payload),
-                    rawBody, explicitId, m.OrgSecurity.HasIngressSecret ? "hmac" : "none", options.PodIp,
-                    receiptBase: InboxHttp.OrgReceiptBase(orgId), answerAtOnce: bufferWhilePaused,
-                    extra: new Dictionary<string, object?> { ["orgId"] = orgId, ["generation"] = m.Generation });
-            }
-
-            IDisposable admission;
-            try { admission = m.Engine.IngressAdmission.Admit(); }
-            catch (IngressBackpressureException ex) { return ServerJsonHelpers.Backpressure(ctx, ex, corrId, orgId); }
-            using var admitted = admission;
-
-            currentIngressPod.Value = options.PodIp;
-            var priorOutCount = m.Engine.GetExternalOutputs(corrId).Count;
-            try
-            {
-                await m.Engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, reqCt, ingressRoot: true);
-            }
-            catch (IngressBackpressureException ex)
-            {
-                return ServerJsonHelpers.Backpressure(ctx, ex, corrId, orgId);
-            }
-            catch (OrgSecurityViolationException ex)
-            {
-                return Results.Json(new { ok = false, error = ex.Message, orgId, correlationId = corrId }, statusCode: 422);
-            }
-            // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error.
-            catch (OrgValueTypeException ex)
-            {
-                return Results.Json(new { ok = false, code = "invalid_payload", error = ex.Message, orgId, correlationId = corrId }, statusCode: 400);
-            }
-            catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
-            {
-                app.Logger.LogWarning(ex, "Transient store error on ingress for orgId={OrgId} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
-                    orgId, corrId, envId, target, msgType);
-                ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
-                return StoreErrorHttp.UnavailableResult(ctx, retryAfter, corrId, orgId);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException || !reqCt.IsCancellationRequested)
-            {
-                app.Logger.LogError(ex, "Unhandled ingress error for orgId={OrgId} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
-                    orgId, corrId, envId, target, msgType);
-                ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
-                return Results.Json(new
-                {
-                    ok = false,
-                    code = "internal_error",
-                    error = "Internal server error.",
-                    orgId,
-                    correlationId = corrId,
-                    envelopeId = envId,
-                    ingressPod = options.PodIp
-                }, statusCode: 500);
-            }
-
-            var outs = m.Engine.GetExternalOutputs(corrId).Skip(priorOutCount).ToList();
-            ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
-            return Results.Json(new
-            {
-                ok = true, orgId, generation = m.Generation, correlationId = corrId, envelopeId = envId,
-                ingressPod = options.PodIp,
-                externalOutputs = outs.Select(o => new { o.Sender, o.MsgType, o.Payload })
-            });
+                Engine = m.Engine,
+                Security = m.OrgSecurity,
+                Inbox = m.Inbox,
+                DeliverAsync = IngressHttp.ToEngine(m.Engine),
+                AnswerAtOnce = bufferWhilePaused,
+                Org = new IngressOrg(orgId, () => m.Generation)
+            }, null);
         });
 
         if (inboxEnabled)
@@ -1924,7 +1750,8 @@ public static class ControlPlaneHostBuilder
             App = app,
             Engine = null,
             RoleTaskBroker = new InteractiveRoleTaskBroker { InteractiveMode = false },
-            Router = router
+            Router = router,
+            Background = background
         };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;

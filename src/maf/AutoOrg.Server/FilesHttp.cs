@@ -116,7 +116,7 @@ internal static class FilesHttp
     /// <c>envelope</c> JSON part plus named file parts. Uploaded file parts are streamed into <paramref name="files"/>
     /// and their <see cref="OrgFile"/> descriptors are merged into <c>payload</c>.
     /// </summary>
-    public static async Task<(ParsedIngressBody? Body, IResult? Error)> TryReadIngressAsync(
+    public static async Task<(ParsedIngressBody? Body, IngressRefusal? Refusal)> TryReadIngressAsync(
         HttpContext ctx,
         OrgSpec spec,
         string msgType,
@@ -129,12 +129,12 @@ internal static class FilesHttp
         {
             var (tooLarge, rawBody) = await ServerSecurityPolicy.TryReadBoundedBodyAsync(ctx, ct).ConfigureAwait(false);
             if (tooLarge)
-                return (null, Results.Json(new { ok = false, error = $"Request body exceeds maximum size ({ServerSecurityPolicy.MaxIngressBodyBytes} bytes)." }, statusCode: 413));
+                return (null, new IngressRefusal(413, $"Request body exceeds maximum size ({ServerSecurityPolicy.MaxIngressBodyBytes} bytes)."));
             if (!ServerJsonHelpers.TryParseJsonObject(rawBody, out var obj, out var parseErr))
             {
                 if (!security.VerifyIngress(ctx, rawBody, out var authErr))
-                    return (null, Results.Json(new { ok = false, error = authErr }, statusCode: 401));
-                return (null, Results.Json(new { ok = false, error = parseErr }, statusCode: 400));
+                    return (null, new IngressRefusal(401, authErr));
+                return (null, new IngressRefusal(400, parseErr));
             }
             var payload = ServerJsonHelpers.ConvertPayload(obj!["payload"]?.AsObject());
             return (new ParsedIngressBody(rawBody, obj!, payload, []), null);
@@ -156,7 +156,7 @@ internal static class FilesHttp
                 if (++partCount > MaxMultipartParts)
                 {
                     await CleanupAsync(files, scope, uploadedIds).ConfigureAwait(false);
-                    return (null, Results.Json(new { ok = false, error = $"Multipart request exceeds maximum of {MaxMultipartParts} parts." }, statusCode: 400));
+                    return (null, new IngressRefusal(400, $"Multipart request exceeds maximum of {MaxMultipartParts} parts."));
                 }
                 if (!ContentDispositionHeaderValue.TryParse(section.ContentDisposition, out var cd))
                     continue;
@@ -172,7 +172,7 @@ internal static class FilesHttp
                     if (tooLarge)
                     {
                         await CleanupAsync(files, scope, uploadedIds).ConfigureAwait(false);
-                        return (null, Results.Json(new { ok = false, error = $"Envelope part exceeds maximum size ({ServerSecurityPolicy.MaxIngressBodyBytes} bytes)." }, statusCode: 413));
+                        return (null, new IngressRefusal(413, $"Envelope part exceeds maximum size ({ServerSecurityPolicy.MaxIngressBodyBytes} bytes)."));
                     }
                     rawEnvelope = text;
                 }
@@ -193,12 +193,12 @@ internal static class FilesHttp
         catch (FileStoreException ex)
         {
             await CleanupAsync(files, scope, uploadedIds).ConfigureAwait(false);
-            return (null, MapError(ex));
+            return (null, Refusal(ex));
         }
         catch (InvalidDataException ex)
         {
             await CleanupAsync(files, scope, uploadedIds).ConfigureAwait(false);
-            return (null, Results.Json(new { ok = false, error = $"Malformed multipart request: {ex.Message}" }, statusCode: 400));
+            return (null, new IngressRefusal(400, $"Malformed multipart request: {ex.Message}"));
         }
         catch
         {
@@ -212,8 +212,8 @@ internal static class FilesHttp
         {
             await CleanupAsync(files, scope, uploadedIds).ConfigureAwait(false);
             if (!security.VerifyIngress(ctx, signedBody, out var authErr))
-                return (null, Results.Json(new { ok = false, error = authErr }, statusCode: 401));
-            return (null, Results.Json(new { ok = false, error = envErr }, statusCode: 400));
+                return (null, new IngressRefusal(401, authErr));
+            return (null, new IngressRefusal(400, envErr));
         }
 
         var mergedPayload = ServerJsonHelpers.ConvertPayload(envObj!["payload"]?.AsObject());
@@ -323,11 +323,17 @@ internal static class FilesHttp
         return (false, Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length));
     }
 
-    internal static IResult MapError(FileStoreException ex) => ex.Kind switch
+    private static IResult MapError(FileStoreException ex)
     {
-        FileStoreErrorKind.TooLarge => Results.Json(new { ok = false, code = "file_too_large", error = ex.Message }, statusCode: 413),
-        FileStoreErrorKind.UnsupportedMediaType => Results.Json(new { ok = false, code = "unsupported_media_type", error = ex.Message }, statusCode: 415),
-        FileStoreErrorKind.NotFound => Results.Json(new { ok = false, code = "not_found", error = ex.Message }, statusCode: 404),
-        _ => Results.Json(new { ok = false, code = "invalid_file", error = ex.Message }, statusCode: 400)
+        var refusal = Refusal(ex);
+        return Results.Json(new { ok = false, code = refusal.Code, error = refusal.Error }, statusCode: refusal.Status);
+    }
+
+    private static IngressRefusal Refusal(FileStoreException ex) => ex.Kind switch
+    {
+        FileStoreErrorKind.TooLarge => new(413, ex.Message, "file_too_large"),
+        FileStoreErrorKind.UnsupportedMediaType => new(415, ex.Message, "unsupported_media_type"),
+        FileStoreErrorKind.NotFound => new(404, ex.Message, "not_found"),
+        _ => new(400, ex.Message, "invalid_file")
     };
 }

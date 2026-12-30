@@ -210,8 +210,9 @@ SAFEGUARDS = [
      "(_, open) => open + 1) > MaxStreams)", "(_, open) => open + 1) > int.MaxValue)", "E3-11"),
     ("a stream on a server ends in time", EVENTS + "EventsServer.cs",
      "ended.CancelAfter(_maxStream);", "", "E3-10"),
-    ("organizations recover independently", "src/maf/AutoOrg.Server/ControlPlaneHostBuilder.cs",
-     "if (recovering.TryAdd(m.OrgId, true)) _ = RecoverAsync(m);", "await RecoverAsync(m);", "one person’s stuck deliveries"),
+    ("organizations recover independently", "src/maf/AutoOrg.Server/Background/OutboxRecoveryService.cs",
+     "_running[target.OrgId] = RecoverAsync(target, PlacesFor(target.Owner), stopping);",
+     "RecoverAsync(target, PlacesFor(target.Owner), stopping).GetAwaiter().GetResult();", "one person’s stuck deliveries"),
 ]
 
 

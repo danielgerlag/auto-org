@@ -49,12 +49,16 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
     public Func<CancellationToken, Task<(bool Reloaded, string Detail)>>? TryReloadSpecAsync { get; init; }
     /// <summary>The durable ingress inbox when `[ingress] inbox` is enabled (fabric appliance and Orleans; API mode keeps one per mounted org).</summary>
     public IngressInbox? Inbox { get; init; }
+    internal ServerBackgroundServices? Background { get; init; }
 
     private readonly List<IDisposable> _disposables = [];
     internal void TrackDisposable(IDisposable d) => _disposables.Add(d);
 
     public async ValueTask DisposeAsync()
     {
+        // The host may not have been stopped, and background work must not outlive what it works on.
+        using (var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5)))
+            if (Background is not null) await Background.StopAsync(limit.Token);
         foreach (var d in _disposables)
         {
             try { d.Dispose(); } catch { }
@@ -307,6 +311,7 @@ public static class ApplianceHostBuilder
         List<IDisposable> disposables,
         CancellationToken ct)
     {
+        var background = ServerBackgroundServices.AddTo(builder.Services);
         var app = builder.Build();
         security.ConfigureMiddleware(app, options);
         var ingressBinding = config.IngressBinding ?? IngressBindingEntry.Default;
@@ -347,6 +352,7 @@ public static class ApplianceHostBuilder
         ServerSecurityPolicy.RequireClusterSecret(rendezvousEnabled, clusterSecret, options.BindHost, "/internal/deliver");
 
         OrgClusterRouter? router = null;
+        // Set only while a peer's forwarded hop runs; everything else enters the cluster on this pod.
         var currentIngressPod = new AsyncLocal<string>();
         if (rendezvousEnabled)
         {
@@ -388,44 +394,16 @@ public static class ApplianceHostBuilder
 
         // The reaper finishes batches whose deliverer crashed; the inbox relies on it after every handoff.
         bool recoverOutboxes = engine.ActorStore.IsDistributed || rendezvousEnabled || inbox is not null;
-        _ = Task.Run(async () =>
-        {
-            while (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
-            {
-                try
-                {
-                    await Task.Delay(TimeSpan.FromSeconds(2), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                    currentIngressPod.Value = options.PodIp;
-                    var stats = await engine.RefreshOutboxStatsAsync(app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                    if (recoverOutboxes || stats.PendingBatches > 0)
-                        await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(3), app.Lifetime.ApplicationStopping).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) { break; }
-                catch { /* retry next tick */ }
-            }
-        });
+        background.Add(new OutboxRecoveryService(
+            () => [new OutboxRecoveryTarget(bundle.Spec.Name, engine, recoverOutboxes)], app.Lifetime, app.Logger));
 
         if (deferredInbox is not null)
         {
-            var slaStopping = app.Lifetime.ApplicationStopping;
-            _ = Task.Run(() => DeferredRoleTaskInbox.RunResponseRecoveryAsync(
-                () => [(deferredInbox, engine)], slaStopping));
-            _ = Task.Run(async () =>
-            {
-                while (!slaStopping.IsCancellationRequested)
-                {
-                    try
-                    {
-                        await Task.Delay(TimeSpan.FromSeconds(1), slaStopping).ConfigureAwait(false);
-                        await deferredInbox.SweepExpiredAsync(ct: slaStopping).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) { break; }
-                    catch { /* retry next tick */ }
-                }
-            });
+            background.Add(new RoleTaskResponseRecoveryService(() => [(bundle.Spec.Name, deferredInbox, engine)], app.Lifetime, app.Logger));
+            background.Add(new RoleTaskSlaService(() => [(bundle.Spec.Name, deferredInbox)], app.Lifetime, app.Logger));
         }
 
-        // Hot-reload watcher for dev `--spec ... --watch`
+        // Hot reload for dev `--spec ... --watch`
         var latestRawSource = rawSource;
         var appliedRoles = bundle.Spec.Roles;
         var reloadLock = new SemaphoreSlim(1, 1);
@@ -476,57 +454,7 @@ public static class ApplianceHostBuilder
         }
 
         if (options.Watch && !string.IsNullOrWhiteSpace(options.SpecPath))
-        {
-            var fullSpec = Path.GetFullPath(options.SpecPath);
-            var dir = Path.GetDirectoryName(fullSpec)!;
-            var fileName = Path.GetFileName(fullSpec);
-            var watcher = new FileSystemWatcher(dir, fileName)
-            {
-                NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.FileName,
-                EnableRaisingEvents = true
-            };
-            var debounceLock = new object();
-            CancellationTokenSource? debounceCts = null;
-            void OnChanged(object? _, FileSystemEventArgs __)
-            {
-                CancellationToken token;
-                lock (debounceLock)
-                {
-                    if (debounceCts is not null)
-                    {
-                        try { debounceCts.Cancel(); } catch { }
-                        debounceCts.Dispose();
-                    }
-                    debounceCts = new CancellationTokenSource();
-                    token = debounceCts.Token;
-                }
-                _ = Task.Run(async () =>
-                {
-                    try
-                    {
-                        await Task.Delay(250, token);
-                        var (ok, msg) = await TryReloadSpecAsync(app.Lifetime.ApplicationStopping);
-                        Console.WriteLine($"[aorg-server watch] {(ok ? "RELOADED" : "SKIPPED")}: {msg}");
-                    }
-                    catch (OperationCanceledException) { }
-                });
-            }
-            watcher.Changed += OnChanged;
-            watcher.Renamed += (_, e) => OnChanged(null, e);
-            disposables.Add(watcher);
-            disposables.Add(new ActionDisposable(() =>
-            {
-                lock (debounceLock)
-                {
-                    if (debounceCts is not null)
-                    {
-                        try { debounceCts.Cancel(); } catch { }
-                        debounceCts.Dispose();
-                        debounceCts = null;
-                    }
-                }
-            }));
-        }
+            background.Add(new SpecWatchService(options.SpecPath, TryReloadSpecAsync, app.Lifetime));
 
         bool IsAuthorizedWrite(HttpContext ctx, string rawBody)
             => security.AuthorizeAdminWrite(ctx);
@@ -557,114 +485,15 @@ public static class ApplianceHostBuilder
             return Results.Json(new { cluster = options.ClusterMode, self = options.PodIp, podName = options.PodName, peers });
         });
 
-        async Task<IResult> HandleIngressAsync(string target, string msgType, HttpContext ctx)
+        ValueTask<(IngressHost?, IResult?)> ResolveIngress(HttpContext _) => new((new IngressHost
         {
-            var (parsed, parseResult) = await FilesHttp.TryReadIngressAsync(
-                ctx, engine.ActiveBundle.Spec, msgType, engine.Files, engine.FileScope, security, ctx.RequestAborted);
-            if (parseResult is not null) return parseResult;
-            var rawBody = parsed!.RawEnvelopeJson;
-            var obj = parsed.EnvelopeObject;
-            var uploadedFileIds = parsed.UploadedFileIds;
-
-            var corrId = obj["correlationId"]?.GetValue<string>()
-                ?? ctx.Request.Headers["X-Correlation-Id"].FirstOrDefault()
-                ?? $"corr_{Guid.NewGuid():N}"[..16];
-            var sender = obj["sender"]?.GetValue<string>()
-                ?? ctx.Request.Headers["X-Sender"].FirstOrDefault()
-                ?? "External";
-            var envId = obj["envelopeId"]?.GetValue<string>()
-                ?? ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault()
-                ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
-                ?? security.KeylessIngressEnvelopeId(ctx, rawBody, engine.ActiveBundle.Spec.Name);
-
-            if (!security.VerifyIngress(ctx, rawBody, out var ingErr))
-            {
-                await FilesHttp.CleanupAsync(engine.Files, engine.FileScope, uploadedFileIds);
-                return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
-            }
-            if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(engine.ActiveBundle.Spec, sender, msgType, out var spoofErr))
-            {
-                await FilesHttp.CleanupAsync(engine.Files, engine.FileScope, uploadedFileIds);
-                return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
-            }
-            if (!ExternalIngressGuard.ValidateTarget(engine.ActiveBundle.Spec, target, out var targetErr))
-            {
-                await FilesHttp.CleanupAsync(engine.Files, engine.FileScope, uploadedFileIds);
-                return Results.Json(new { ok = false, error = targetErr }, statusCode: 404);
-            }
-
-            var payload = parsed.Payload;
-
-            if (inbox is not null)
-            {
-                var explicitId = obj["envelopeId"] is not null
-                    || !string.IsNullOrEmpty(ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault())
-                    || !string.IsNullOrEmpty(ctx.Request.Headers["Idempotency-Key"].FirstOrDefault());
-                return await InboxHttp.SubmitAsync(ctx, inbox, new OrgEnvelope(envId, corrId, sender, target, msgType, payload),
-                    rawBody, explicitId, security.HasIngressSecret ? "hmac" : "none", options.PodIp);
-            }
-
-            IDisposable admission;
-            try { admission = engine.IngressAdmission.Admit(); }
-            catch (IngressBackpressureException ex) { return ServerJsonHelpers.Backpressure(ctx, ex, corrId); }
-            using var admitted = admission;
-
-            currentIngressPod.Value = options.PodIp;
-            var priorOutputCount = engine.GetExternalOutputs(corrId).Count;
-            try
-            {
-                await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted, ingressRoot: true);
-            }
-            catch (IngressBackpressureException ex)
-            {
-                return ServerJsonHelpers.Backpressure(ctx, ex, corrId);
-            }
-            catch (OrgSecurityViolationException ex)
-            {
-                return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
-            }
-            // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error.
-            catch (OrgValueTypeException ex)
-            {
-                return Results.Json(new { ok = false, code = "invalid_payload", error = ex.Message, correlationId = corrId }, statusCode: 400);
-            }
-            catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
-            {
-                app.Logger.LogWarning(ex, "Transient store error on ingress for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
-                    corrId, envId, target, msgType);
-                ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
-                return StoreErrorHttp.UnavailableResult(ctx, retryAfter, corrId);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
-            {
-                app.Logger.LogError(ex, "Unhandled ingress error for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
-                    corrId, envId, target, msgType);
-                ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
-                return Results.Json(new
-                {
-                    ok = false,
-                    code = "internal_error",
-                    error = "Internal server error.",
-                    correlationId = corrId,
-                    envelopeId = envId,
-                    ingressPod = options.PodIp
-                }, statusCode: 500);
-            }
-
-            var outs = engine.GetExternalOutputs(corrId).Skip(priorOutputCount).ToList();
-            ctx.Response.Headers["X-AutoOrg-Ingress-Pod"] = options.PodIp;
-            return Results.Json(new
-            {
-                ok = true,
-                correlationId = corrId,
-                envelopeId = envId,
-                ingressPod = options.PodIp,
-                externalOutputs = outs.Select(o => new { o.Sender, o.MsgType, o.Payload })
-            });
-        }
-
-        app.MapPost("/v1/ingress/{target}/{msgType}", HandleIngressAsync);
-        app.MapPost("/ingress/{target}/{msgType}", HandleIngressAsync);
+            Engine = engine,
+            Security = security,
+            Inbox = inbox,
+            DeliverAsync = IngressHttp.ToEngine(engine)
+        }, null));
+        IngressHttp.MapEndpoint(app, IngressHttp.Route, options.PodIp, ResolveIngress);
+        IngressHttp.MapEndpoint(app, IngressHttp.AliasRoute, options.PodIp, ResolveIngress);
         FilesHttp.MapEndpoints(app, engine.Files, engine.FileScope, security);
         if (inbox is not null)
             InboxHttp.MapEndpoints(app, inbox, security);
@@ -1028,7 +857,8 @@ public static class ApplianceHostBuilder
             RoleTaskBroker = roleTaskBroker,
             Router = router,
             TryReloadSpecAsync = TryReloadSpecAsync,
-            Inbox = inbox
+            Inbox = inbox,
+            Background = background
         };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;
@@ -1163,6 +993,7 @@ public static class ApplianceHostBuilder
             }
         });
 
+        var background = ServerBackgroundServices.AddTo(builder.Services);
         var app = builder.Build();
         security.ConfigureMiddleware(app, options);
 
@@ -1254,125 +1085,41 @@ public static class ApplianceHostBuilder
             return Results.Json(new { cluster = "orleans", self = options.PodIp, podName = options.PodName, peers });
         });
 
-        async Task<IResult> HandleOrleansIngressAsync(string target, string msgType, HttpContext ctx, IGrainFactory grains)
+        // Grain mailboxes are not observable, so Orleans applies only max_inflight (not max_waiters_per_key).
+        var deliverToAgent = IngressHttp.ToEngine(engine, limitKeyWaiters: false);
+        async Task<IngressDelivery> DeliverIngressAsync(OrgEnvelope env, CancellationToken deliverCt)
         {
-            var (parsed, parseResult) = await FilesHttp.TryReadIngressAsync(
-                ctx, bundle.Spec, msgType, engine.Files, engine.FileScope, security, ctx.RequestAborted);
-            if (parseResult is not null) return parseResult;
-            var rawBody = parsed!.RawEnvelopeJson;
-            var obj = parsed.EnvelopeObject;
-            var uploadedFileIds = parsed.UploadedFileIds;
-
-            var corrId = obj["correlationId"]?.GetValue<string>()
-                ?? ctx.Request.Headers["X-Correlation-Id"].FirstOrDefault()
-                ?? $"corr_{Guid.NewGuid():N}"[..16];
-            var sender = obj["sender"]?.GetValue<string>()
-                ?? ctx.Request.Headers["X-Sender"].FirstOrDefault()
-                ?? "External";
-            var envId = obj["envelopeId"]?.GetValue<string>()
-                ?? ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault()
-                ?? ctx.Request.Headers["Idempotency-Key"].FirstOrDefault()
-                ?? security.KeylessIngressEnvelopeId(ctx, rawBody, bundle.Spec.Name);
-            if (!security.VerifyIngress(ctx, rawBody, sender, envId, out var ingErr))
+            if (!actorDecls.TryGetValue(env.Target, out var actor))
+                return await deliverToAgent(env, deliverCt) with { Outcome = "Dispatched" };
+            var dto = new OrleansEnvelopeDto
             {
-                await FilesHttp.CleanupAsync(engine.Files, engine.FileScope, uploadedFileIds);
-                return Results.Json(new { ok = false, error = ingErr }, statusCode: 401);
-            }
-            if (!ServerSecurityPolicy.ValidateExternalIngressEnvelope(bundle.Spec, sender, msgType, out var spoofErr))
-            {
-                await FilesHttp.CleanupAsync(engine.Files, engine.FileScope, uploadedFileIds);
-                return Results.Json(new { ok = false, error = spoofErr }, statusCode: 403);
-            }
-            if (!ExternalIngressGuard.ValidateTarget(bundle.Spec, target, out var targetErr))
-            {
-                await FilesHttp.CleanupAsync(engine.Files, engine.FileScope, uploadedFileIds);
-                return Results.Json(new { ok = false, error = targetErr }, statusCode: 404);
-            }
-
-            var payload = parsed.Payload;
-
-            if (inbox is not null)
-            {
-                var explicitId = obj["envelopeId"] is not null
-                    || !string.IsNullOrEmpty(ctx.Request.Headers["X-Idempotency-Key"].FirstOrDefault())
-                    || !string.IsNullOrEmpty(ctx.Request.Headers["Idempotency-Key"].FirstOrDefault());
-                return await InboxHttp.SubmitAsync(ctx, inbox, new OrgEnvelope(envId, corrId, sender, target, msgType, payload),
-                    rawBody, explicitId, security.HasIngressSecret ? "hmac" : "none", options.PodIp);
-            }
-
-            var actor = bundle.Spec.Actors.FirstOrDefault(a => a.Name == target);
-
-            // Grain mailboxes are not observable, so Orleans applies only max_inflight (not max_waiters_per_key).
-            IDisposable admission;
-            try { admission = engine.IngressAdmission.Admit(); }
-            catch (IngressBackpressureException ex) { return ServerJsonHelpers.Backpressure(ctx, ex, corrId); }
-            using var admitted = admission;
-
+                EnvelopeId = env.EnvelopeId,
+                CorrelationId = env.CorrelationId,
+                Sender = env.Sender,
+                Target = env.Target,
+                MsgType = env.MsgType,
+                PayloadJson = env.Payload.ToDictionary(k => k.Key, k => JsonSerializer.Serialize(k.Value), StringComparer.Ordinal)
+            };
             try
             {
-                if (actor is not null)
-                {
-                    var key = OrgStepKernel.ResolveEntityKey(actor, payload);
-
-                    var dto = new OrleansEnvelopeDto
-                    {
-                        EnvelopeId = envId,
-                        CorrelationId = corrId,
-                        Sender = sender,
-                        Target = target,
-                        MsgType = msgType,
-                        PayloadJson = payload.ToDictionary(k => k.Key, k => JsonSerializer.Serialize(k.Value), StringComparer.Ordinal)
-                    };
-                    var outcome = await OrleansOrgRouter.DeliverAsync(grains, actor, key, dto);
-                    return Results.Json(new { ok = true, outcome, correlationId = corrId, envelopeId = envId, ingressPod = options.PodIp });
-                }
-
-                var priorOutputCount = engine.GetExternalOutputs(corrId).Count;
-                await engine.SubmitExternalAsync(corrId, sender, target, msgType, payload, envId, ctx.RequestAborted);
-                var outs = engine.GetExternalOutputs(corrId).Skip(priorOutputCount).ToList();
-                return Results.Json(new
-                {
-                    ok = true,
-                    outcome = "Dispatched",
-                    correlationId = corrId,
-                    envelopeId = envId,
-                    ingressPod = options.PodIp,
-                    externalOutputs = outs.Select(o => new { o.Sender, o.MsgType, o.Payload })
-                });
+                // No outputs: the grain flushes its outbox on its own turn, possibly after this reply and on another silo.
+                return new IngressDelivery(await OrleansOrgRouter.DeliverAsync(orleansGrains, actor, OrgStepKernel.ResolveEntityKey(actor, env.Payload), dto));
             }
-            catch (OrgSecurityViolationException ex)
+            catch (OrgAclDeniedException ex)
             {
-                return Results.Json(new { ok = false, error = ex.Message, correlationId = corrId }, statusCode: 422);
-            }
-            // A payload its declared types can't hold (e.g. an Int beyond int32) is the client's error.
-            catch (OrgValueTypeException ex)
-            {
-                return Results.Json(new { ok = false, code = "invalid_payload", error = ex.Message, correlationId = corrId }, statusCode: 400);
-            }
-            catch (Exception ex) when (StoreErrorHttp.IsTransientStoreError(ex, out var retryAfter))
-            {
-                app.Logger.LogWarning(ex, "Transient store error on Orleans ingress for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
-                    corrId, envId, target, msgType);
-                return StoreErrorHttp.UnavailableResult(ctx, retryAfter, corrId);
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
-            {
-                app.Logger.LogError(ex, "Unhandled Orleans ingress error for correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
-                    corrId, envId, target, msgType);
-                return Results.Json(new
-                {
-                    ok = false,
-                    code = "internal_error",
-                    error = "Internal server error.",
-                    correlationId = corrId,
-                    envelopeId = envId,
-                    ingressPod = options.PodIp
-                }, statusCode: 500);
+                throw new OrgSecurityViolationException(ex.Message);
             }
         }
 
-        app.MapPost("/v1/ingress/{target}/{msgType}", HandleOrleansIngressAsync);
-        app.MapPost("/ingress/{target}/{msgType}", HandleOrleansIngressAsync);
+        ValueTask<(IngressHost?, IResult?)> ResolveIngress(HttpContext _) => new((new IngressHost
+        {
+            Engine = engine,
+            Security = security,
+            Inbox = inbox,
+            DeliverAsync = DeliverIngressAsync
+        }, null));
+        IngressHttp.MapEndpoint(app, IngressHttp.Route, options.PodIp, ResolveIngress);
+        IngressHttp.MapEndpoint(app, IngressHttp.AliasRoute, options.PodIp, ResolveIngress);
         FilesHttp.MapEndpoints(app, engine.Files, engine.FileScope, security);
         if (inbox is not null)
             InboxHttp.MapEndpoints(app, inbox, security);
@@ -1456,23 +1203,7 @@ public static class ApplianceHostBuilder
                 $"rtto_{ev.ExpiredTask.TaskId}");
             _ = roleTaskGateway.NotifyActorTimeoutAsync(ev);
         };
-        var orleansSlaStopping = app.Lifetime.ApplicationStopping;
-        app.Lifetime.ApplicationStarted.Register(() =>
-        {
-            _ = Task.Run(async () =>
-            {
-                while (!orleansSlaStopping.IsCancellationRequested)
-                {
-                    try
-                    {
-                        await Task.Delay(TimeSpan.FromSeconds(1), orleansSlaStopping).ConfigureAwait(false);
-                        await roleTaskGateway.Inbox.SweepExpiredAsync(ct: orleansSlaStopping).ConfigureAwait(false);
-                    }
-                    catch (OperationCanceledException) { break; }
-                    catch { /* retry next tick */ }
-                }
-            });
-        });
+        background.Add(new RoleTaskSlaService(() => [(bundle.Spec.Name, roleTaskGateway.Inbox)], app.Lifetime, app.Logger));
 
         app.MapGet("/v1/role-tasks/pending", async (HttpContext ctx, CancellationToken reqCt) =>
         {
@@ -1541,7 +1272,7 @@ public static class ApplianceHostBuilder
                     ServerOpenApi.BuildDocsHtml($"aorg-server (Orleans) — {bundle.Spec.Name}", "/openapi.json"),
                     "text/html; charset=utf-8"));
 
-        var built = new BuiltApplianceServer { App = app, Engine = engine, RoleTaskBroker = roleTaskBroker, Inbox = inbox };
+        var built = new BuiltApplianceServer { App = app, Engine = engine, RoleTaskBroker = roleTaskBroker, Inbox = inbox, Background = background };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;
     }
