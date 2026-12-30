@@ -322,7 +322,10 @@ public sealed partial class OrleansOutboxParityTests
             {
                 services.AddKeyedSingleton("AutoOrgStore", storage ?? new SharedStorage());
                 services.AddSingleton(OrleansTestSettings.For(engine.ActiveBundle, config));
-                services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(engine, sp.GetRequiredService<IGrainFactory>()));
+                services.AddSingleton(sp => new OrleansRoleTaskGateway(engine.ActiveBundle, sp.GetRequiredService<IGrainFactory>(), config, autoRespond: false));
+                services.AddSingleton<IOrleansRoleTaskDeliverer>(sp => sp.GetRequiredService<OrleansRoleTaskGateway>());
+                services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(
+                    engine, sp.GetRequiredService<IGrainFactory>(), roleTasks: sp.GetRequiredService<OrleansRoleTaskGateway>()));
             })
             .Build();
 

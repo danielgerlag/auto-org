@@ -14,11 +14,12 @@ internal sealed class ActorTurnLog(OrgEventLog events, JsonlReplayRecorder? reco
     /// the actor, before it commits, so the replay log keeps the order of the actor's turns.
     /// </summary>
     public void Decided(
-        OrgEnvelope env, string actorName, string key, string lawSha256, ActorInstanceState? before, IReadOnlyList<object?> effectResults, StepOutcome outcome)
+        OrgEnvelope env, string actorName, string key, string lawSha256, ActorInstanceState? before, IReadOnlyList<object?> effectResults,
+        IReadOnlyList<ActorInstanceState> rebasedStates, StepOutcome outcome)
     {
         recorder?.RecordActorTurn(env, effectResults);
         if (before is not null
-            && shadow?.EvaluateTurn(lawSha256, actorName, key, before, env, effectResults, outcome) is { Diverged: true } record)
+            && shadow?.EvaluateTurn(lawSha256, actorName, key, before, env, effectResults, outcome, rebasedStates) is { Diverged: true } record)
             events.RecordFlight(env.CorrelationId, $"Shadow:{actorName}[{key}]", "SHADOW_DIVERGED",
                 $"primary={record.PrimaryOutcome} shadow={record.ShadowOutcome}");
     }

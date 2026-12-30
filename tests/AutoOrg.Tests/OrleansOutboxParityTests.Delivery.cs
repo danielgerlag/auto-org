@@ -81,6 +81,12 @@ public sealed partial class OrleansOutboxParityTests
               hits = hits + 1
             }
           }
+          stateless actor Relay {
+            on a: Ask from Client {
+              call Ledger.charge(a.id, "relay")
+              emit Ask(a.id) -> Helper
+            }
+          }
           role Owner sla 1h timeout expire
           agent Helper {
             model "m" turns 2
@@ -213,22 +219,105 @@ public sealed partial class OrleansOutboxParityTests
     }
 
     [Fact]
-    public async Task ARoleTaskThatWasNeverAssignedDoesNotTimeOut()
+    public async Task ARoleTaskHasADeadlineOnlyOnceItIsAssigned()
     {
         await using var silo = await FlowSilo.StartAsync(null);
         var grain = silo.Grain("Desk", "K");
         Assert.True(await grain.MigrateStateAsync(FlowBundle("2.0.0", "read").ToManifestJson()));
         await silo.TellAsync("Desk", "K", "Review");
         await UntilAsync(async () => (await grain.InspectStateAsync()).DeadOutbox.Count == 2, "the denial");
+        var dead = (await grain.InspectStateAsync()).DeadOutbox[1];
+        var deadline = $"sla:Owner:Approve:K:{dead.OpOrMsgType.Split('|')[1]}";
+        async Task<bool> HasDeadlineAsync() => await silo.Host.Services.GetRequiredService<IReminderTable>().ReadRow(grain.GetGrainId(), deadline) is not null;
+        Assert.False(await HasDeadlineAsync());
 
-        var assignment = (await grain.InspectStateAsync()).DeadOutbox.Single(item => item.Kind == "assign_role_task");
-        var hash = assignment.OpOrMsgType.Split('|')[1];
-        await grain.TriggerReminderForTestAsync($"sla:Owner:Approve:K:{hash}");
-        var state = await grain.InspectStateAsync();
-        Assert.Equal("false", state.FieldsJson["expired"]);
-        Assert.Empty(state.ResolvedRoleTaskGates);
+        // Queued behind an effect that hangs, it still has none.
+        Assert.True(await grain.MigrateStateAsync(FlowBundle("3.0.0").ToManifestJson()));
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        silo.Ledger.During = _ => release.Task;
+        await silo.TellAsync("Desk", "K", "Work");
+        await UntilAsync(() => Task.FromResult(!silo.Ledger.Calls.IsEmpty), "the slow effect");
+        Assert.Equal(2, await grain.RequeueDeadOutboxAsync(dead.ItemId));
+        Assert.False(await HasDeadlineAsync());
+        release.SetResult();
+        await UntilAsync(HasDeadlineAsync, "the deadline");
+
+        // A dead assignment of the same task doesn't take the deadline of the live one away.
+        Assert.True(await grain.MigrateStateAsync(FlowBundle("4.0.0", "read").ToManifestJson()));
+        await silo.TellAsync("Desk", "K", "Review", "again");
+        await UntilAsync(async () => (await grain.InspectStateAsync()).DeadOutbox.Count == 2, "the second denial");
+        await grain.TriggerReminderForTestAsync(deadline);
+        Assert.Equal("true", (await grain.InspectStateAsync()).FieldsJson["expired"]);
     }
 
+    [Fact]
+    public async Task AStatelessActorWaitsForABusyAgentInsteadOfRunningAgain()
+    {
+        await using var silo = await FlowSilo.StartAsync(new DeliveryBindingEntry(ReceiverWaitMs: 1,
+            Targets: new Dictionary<string, DeliveryTargetEntry> { ["Helper"] = new(1) }));
+        Task<string> relay;
+        using (await silo.Engine.InternalDelivery.AcquireTargetPermitOrDeferAsync("Helper", isInternal: false, isRetry: false, default))
+        {
+            relay = silo.Host.Services.GetRequiredService<IGrainFactory>().GetGrain<IOrgStatelessWorkerGrain>("Relay").ReceiveEnvelopeAsync(new OrleansEnvelopeDto
+            {
+                EnvelopeId = "ask", CorrelationId = "K", Sender = "Client", Target = "Relay", MsgType = "Ask", PayloadJson = new() { ["id"] = "\"K\"" }
+            });
+            await UntilAsync(() => Task.FromResult(!silo.Ledger.Calls.IsEmpty), "the first effect");
+            await Task.Delay(300);
+            Assert.False(relay.IsCompleted);
+        }
+        Assert.Equal("Committed", await relay);
+        Assert.Single(silo.Ledger.Calls);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TheShadowSeesWhatInterleavedTurnsChanged(bool orleans)
+    {
+        const string source = """
+            org ShadowRebase version "1.0.0"
+              msg Ask(id: Id)
+              msg Open(id: Id)
+              msg Yes(id: Id)
+              msg No(id: Id)
+              readonly tool Lookup { peek(id: Id) -> Str }
+              reentrant actor Gate[id: Id] {
+                state { open: Bool = false }
+                on a: Ask from Client {
+                  let hit = call Lookup.peek(a.id)
+                  if open { emit Yes(a.id) -> External } else { emit No(a.id) -> External }
+                }
+                on o: Open from Client { open = true }
+              }
+            """;
+        var bundle = OrgBundle.Build(AorgParser.Parse(source), source);
+        using var files = new TempFolder();
+        await File.WriteAllTextAsync(files["same.orgir.json"], bundle.ToManifestJson());
+        var config = TunableConfig() with { ShadowBinding = new ShadowBindingEntry(BundlePath: files["same.orgir.json"]) };
+        var lookup = new GatedTool("Lookup");
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        lookup.During = _ => release.Task;
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [lookup], new AutoRespondRoleTaskHandler());
+        using var silo = orleans ? TunableSilo(engine, config) : null;
+        if (silo is not null) await silo.StartAsync();
+        Task TellAsync(string type) => silo is null
+            ? engine.SubmitExternalAsync("K", "Client", "Gate", type, new Dictionary<string, object?> { ["id"] = "K" }, type)
+            : OrleansOrgRouter.DeliverAsync(silo.Services.GetRequiredService<IGrainFactory>(), bundle.Spec.Actors[0], "K", new OrleansEnvelopeDto
+            {
+                EnvelopeId = type, CorrelationId = "K", Sender = "Client", Target = "Gate", MsgType = type, PayloadJson = new() { ["id"] = "\"K\"" }
+            });
+
+        var asked = Task.Run(() => TellAsync("Ask"));
+        await UntilAsync(() => Task.FromResult(!lookup.Calls.IsEmpty), "the lookup");
+        await TellAsync("Open");
+        release.SetResult();
+        await asked;
+        await UntilAsync(() => Task.FromResult(engine.GetExternalOutputs().Count == 1), "the answer");
+        Assert.Equal("Yes", engine.GetExternalOutputs()[0].MsgType);
+        Assert.Equal([false, false], engine.ShadowRunner!.Records.Select(record => record.Diverged));
+        if (silo is not null) await silo.StopAsync();
+    }
     [Fact]
     public async Task ATargetLimitCapsTheTurnsOfAnActorAndABusyReceiverUsesUpNoAttempts()
     {

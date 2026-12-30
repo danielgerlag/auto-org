@@ -50,7 +50,8 @@ public sealed class PendingOutboxItemDto
     [Id(12)] public Dictionary<string, string>? ActorStateJson { get; set; }
     /// <summary>The hop count of the envelope whose turn committed this item. An emit is one hop further.</summary>
     [Id(13)] public int HopCount { get; set; }
-    /// <summary>How often the receiver was at its `[delivery.targets]` limit. These don't count as <see cref="Attempts"/>.</summary>
+    /// <summary>How often the receiver was at its `[delivery.targets]` limit. These don't count as <see cref="Attempts"/>.
+    /// A deferral alone isn't written to storage, so a restarted grain can forget it. Its next try then queues like a first one.</summary>
     [Id(14)] public int Deferrals { get; set; }
 
     /// <summary>Whether this item was sent before, and not delivered.</summary>
@@ -188,9 +189,10 @@ public static class OrleansOrgRouter
 /// <param name="LawSha256">The bundle it ran under, which can differ from the silo's after a migration.</param>
 /// <param name="StateBefore">The actor's state when the turn began. Don't change it.</param>
 /// <param name="EffectResults">The results of its pre-commit effects, in order.</param>
+/// <param name="RebasedStates">For a reentrant turn, the state it continued from after each of those effects. Empty for others.</param>
 public sealed record OrleansTurn(
     OrgEnvelope Envelope, string ActorName, string EntityKey, string LawSha256,
-    ActorInstanceState StateBefore, IReadOnlyList<object?> EffectResults, StepOutcome Outcome);
+    ActorInstanceState StateBefore, IReadOnlyList<object?> EffectResults, IReadOnlyList<ActorInstanceState> RebasedStates, StepOutcome Outcome);
 
 public interface IOrleansEffectHost
 {
@@ -495,6 +497,7 @@ public abstract class OrgActorGrainBase(
                     throw;
                 }
                 var effectResults = new List<object?>();
+                var rebasedStates = new List<ActorInstanceState>();
                 bool reentrant = decl.IsReentrant || session.Handler.IsReentrant;
                 step = session.Advance();
 
@@ -512,12 +515,13 @@ public abstract class OrgActorGrainBase(
                     {
                         await _stateLock.WaitAsync();
                         lockHeld = true;
-                        session.RebaseState(RehydrateState(decl));
+                        rebasedStates.Add(RehydrateState(decl));
+                        session.RebaseState(rebasedStates[^1]);
                     }
                     step = session.Resume(need.ContinuationId, val);
                 }
                 elapsed = Stopwatch.GetElapsedTime(started);
-                effectHost.OnTurnDecided(new OrleansTurn(env, actorName, entityKey, lawSha256, stateBefore, effectResults, step));
+                effectHost.OnTurnDecided(new OrleansTurn(env, actorName, entityKey, lawSha256, stateBefore, effectResults, rebasedStates, step));
 
                 switch (step)
                 {
@@ -622,10 +626,6 @@ public abstract class OrgActorGrainBase(
                         await reminderRegistry.UnregisterReminder(this.GetGrainId(), rem);
                 }
 
-                // Register real Orleans SLA Reminders for any `assign` role_task outbox items!
-                foreach (var req in committed.Outbox.OfType<RoleTaskOutbox>())
-                    await RegisterSlaReminderAsync(req.RoleName, $"sla:{req.RoleName}:{req.TaskName}:{dto.CorrelationId}:{req.BoundHash}");
-
                 // Ephemeral Grain Timers (`timer` / `cancel timer`); durable reminders flush via PendingOutbox for crash safety!
                 foreach (var eff in committed.Outbox)
                 {
@@ -648,17 +648,18 @@ public abstract class OrgActorGrainBase(
         }
     }
 
-    private Task RegisterSlaReminderAsync(string roleName, string reminderName)
-    {
-        var due = ParseSlaDuration(_activeBundle.Spec.Roles.FirstOrDefault(r => r.Name == roleName)?.SlaDuration);
-        return reminderRegistry.RegisterOrUpdateReminder(this.GetGrainId(), reminderName, dueTime: due, period: due);
-    }
-
-    /// <summary>The reminder of a stored `assign_role_task` item, which stores its task and hash as `task|hash`.</summary>
-    private static string SlaReminderName(PendingOutboxItemDto assignment)
+    /// <summary>
+    /// Starts the deadline of a role task that was just assigned. An assignment that is still queued or dead has none, because
+    /// nobody was asked yet.
+    /// </summary>
+    private async Task StartRoleSlaAsync(PendingOutboxItemDto assignment)
     {
         var task = assignment.OpOrMsgType.Split('|', 2);
-        return $"sla:{assignment.TargetOrTool}:{task[0]}:{assignment.CorrelationId}:{task.ElementAtOrDefault(1)}";
+        var gateId = $"sla:{assignment.TargetOrTool}:{task[0]}:{assignment.CorrelationId}:{task.ElementAtOrDefault(1)}";
+        // The answer can be faster than this. A reminder that is registered anyway removes itself on its first tick.
+        if (storage.State.ResolvedRoleTaskGates.GetValueOrDefault(gateId) is not (null or ResponseHeld)) return;
+        var due = ParseSlaDuration(_activeBundle.Spec.Roles.FirstOrDefault(r => r.Name == assignment.TargetOrTool)?.SlaDuration);
+        await reminderRegistry.RegisterOrUpdateReminder(this.GetGrainId(), gateId, dueTime: due, period: due);
     }
 
     private static string RoleTaskGateId(object role, OrleansEnvelopeDto dto, IReadOnlyDictionary<string, object?> payload)
@@ -879,6 +880,7 @@ public abstract class OrgActorGrainBase(
                         throw new MemoryAccessDeniedException(
                             $"OrgFabric Memory ACL Deny: Principal '{actorName}' lacks access for '{next.Kind}' on memory '{next.TargetOrTool}'.");
                     await effectHost.DispatchOutboxItemAsync(corr, actorName, entityKey, next);
+                    if (next.Kind == "assign_role_task") await StartRoleSlaAsync(next);
                 }
             }
             catch (Exception ex) when (IsDeferral(ex))
@@ -1007,9 +1009,6 @@ public abstract class OrgActorGrainBase(
             if (storage.State.DeadOutbox.Find(item => item.ItemId == itemId) is not { } requested) return 0;
             // Dead items keep the order of their turn, starting with the one that failed. Delivered effects are no longer stored.
             turn = storage.State.DeadOutbox.Where(item => IsSameTurn(item, requested)).ToList();
-            // Nobody was asked yet, so the role gets its whole time again.
-            foreach (var assignment in turn.Where(item => item.Kind == "assign_role_task"))
-                await RegisterSlaReminderAsync(assignment.TargetOrTool, SlaReminderName(assignment));
             await EnsureOutboxReminderAsync();
             var before = CloneRecord(storage.State);
             foreach (var item in turn)
@@ -1054,13 +1053,6 @@ public abstract class OrgActorGrainBase(
         ThrowIfRejected();
         if (reminderName.StartsWith("sla:", StringComparison.Ordinal))
         {
-            // The assignment is a dead letter, so nobody was asked and nobody is late. A requeue registers the reminder again.
-            if (storage.State.DeadOutbox.Any(item => item.Kind == "assign_role_task" && SlaReminderName(item) == reminderName))
-            {
-                if (await reminderRegistry.GetReminder(this.GetGrainId(), reminderName) is { } unasked)
-                    await reminderRegistry.UnregisterReminder(this.GetGrainId(), unasked);
-                return;
-            }
             var parts = reminderName.Split(':', 5);
             var roleName = parts.Length > 1 ? parts[1] : "UnknownRole";
             var taskName = parts.Length > 2 ? parts[2] : "";

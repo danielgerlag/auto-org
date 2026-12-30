@@ -53,6 +53,7 @@ internal sealed class ActorTurnRunner(
         }
 
         var results = new List<object?>();
+        var rebasedStates = new List<ActorInstanceState>();
         var step = session.Advance();
         while (step is NeedPreCommitEffect need)
         {
@@ -65,13 +66,15 @@ internal sealed class ActorTurnRunner(
             {
                 await locks.ReacquireAsync(ct).ConfigureAwait(false);
                 // Rebase onto what interleaved turns committed, so their field writes, processed ids and stashes survive.
-                session.RebaseState(await instances.LoadCommittedAsync(actor, key, version.Spec.Version, ct).ConfigureAwait(false));
+                var latest = await instances.LoadCommittedAsync(actor, key, version.Spec.Version, ct).ConfigureAwait(false);
+                if (log.Shadows) rebasedStates.Add(latest.Clone());
+                session.RebaseState(latest);
             }
             step = session.Resume(need.ContinuationId, result);
         }
         clock.Stop();
 
-        log.Decided(env, actor.Name, key, version.Bundle.LawSha256, beforeTurn, results, step);
+        log.Decided(env, actor.Name, key, version.Bundle.LawSha256, beforeTurn, results, rebasedStates, step);
         activity?.SetTag("org.outcome", step.GetType().Name);
         OnExecuted?.Invoke(env.CorrelationId, actor.Name, key, env.MsgType, step.GetType().Name);
 

@@ -726,7 +726,7 @@ internal sealed class DeclarativeOrleansEffectHost(
     public void OnTurnStarted(OrgEnvelope envelope, string actorName) => engine.RecordActorTurnStarted(envelope, actorName);
 
     public void OnTurnDecided(OrleansTurn turn) => engine.RecordActorDecision(
-        turn.Envelope, turn.ActorName, turn.EntityKey, turn.LawSha256, turn.StateBefore, turn.EffectResults, turn.Outcome);
+        turn.Envelope, turn.ActorName, turn.EntityKey, turn.LawSha256, turn.StateBefore, turn.EffectResults, turn.RebasedStates, turn.Outcome);
 
     public Task OnTurnExecutedAsync(OrgEnvelope envelope, string actorName, string entityKey, StepOutcome outcome, TimeSpan elapsed, CancellationToken ct = default)
     {
@@ -857,7 +857,7 @@ internal sealed class DeclarativeOrleansEffectHost(
         {
             await engine.DispatchInternalOutboxEmitAsync(
                 envelope.CorrelationId, envelope.Sender, envelope.Target, envelope.MsgType, new Dictionary<string, object?>(envelope.Payload, StringComparer.Ordinal),
-                envelope.EnvelopeId, envelope.RootEnvelopeId, ct, hopCount, item.IsRetry).ConfigureAwait(false);
+                envelope.EnvelopeId, envelope.RootEnvelopeId, ct, hopCount, isStored: item.ItemId != Guid.Empty, item.IsRetry).ConfigureAwait(false);
             return;
         }
         if (envelope.Target != "External")

@@ -230,7 +230,7 @@ public sealed class MyOrleansEffectHost(
 Every keyed `.aorg` actor maps to grain key `"{ActorName}::{EntityKey}"` (for example, `RefundGateActor::T-250`, or `MetricsActor::__singleton__` for unkeyed actors):
 1. `OrgActorGrain` runs `OrgStepKernel` in memory, writes `{FieldsJson, ProcessedEnvelopeIds, StashedEnvelopes, PendingOutbox}` atomically via `storage.WriteStateAsync()`, and only then flushes irreversible tool calls and downstream emits.
 2. Shared/private `[memories.*]` and AI agent `[threads]` stay on `auto-org`'s own `IMemoryStoreBackend` / `IAgentThreadStore` backends; `"AutoOrgStore"` stores only per-actor grain state.
-3. `assign` registers an Orleans Reminder for the role's `sla` duration so `timeout` fires reliably across restarts and silo migrations.
+3. When the outbox delivers an `assign`, the grain registers an Orleans Reminder for the role's `sla` duration so `timeout` fires reliably across restarts and silo migrations.
 
 See `infra/scale-test/orleans-host/Program.cs` for a complete clustered AKS host.
 
