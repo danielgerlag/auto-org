@@ -142,6 +142,11 @@ public sealed class DesktopConnectionsTests : IDisposable
         var failure = new System.ClientModel.ClientResultException("model-key-1 is over its limit", new StubResponse(429));
         var safe = Assert.IsType<HttpRequestException>(redactor.Redact(failure));
         Assert.Equal(("[secret] is over its limit", System.Net.HttpStatusCode.TooManyRequests), (safe.Message, safe.StatusCode));
+
+        var throttled = Assert.IsAssignableFrom<AutoOrg.Runtime.Maf.ITransientModelError>(redactor.Redact(
+            new AutoOrg.Runtime.Bedrock.BedrockConverseException("ThrottlingException", "model-key-1 is over its limit", contentFiltered: false)));
+        Assert.Equal(("ThrottlingException", true), (throttled.ErrorCode, throttled.IsTransient));
+        Assert.DoesNotContain("model-key-1", throttled.ToString(), StringComparison.Ordinal);
     }
 
     private sealed class StubResponse(int status) : System.ClientModel.Primitives.PipelineResponse

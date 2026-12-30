@@ -3,6 +3,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
 using Microsoft.AspNetCore.Builder;
 
 namespace AutoOrg.Server;
@@ -81,7 +82,7 @@ internal sealed class SecretRedactor
 
     public object? Redact(object? value) => value is string text ? Redact(text) : value;
 
-    /// <summary>The same failure without the secret, keeping the HTTP status that decides whether it is retried.</summary>
+    /// <summary>The same failure without the secret, keeping what decides whether it is retried.</summary>
     public Exception Redact(Exception ex)
     {
         var text = ex.ToString();
@@ -91,8 +92,17 @@ internal sealed class SecretRedactor
         {
             HttpRequestException http => new HttpRequestException(http.HttpRequestError, message, null, http.StatusCode),
             System.ClientModel.ClientResultException { Status: > 0 } result => new HttpRequestException(message, null, (System.Net.HttpStatusCode)result.Status),
+            ITransientModelError model => new RedactedModelException(message, model),
             _ => new InvalidOperationException(message)
         };
+    }
+
+    private sealed class RedactedModelException(string message, ITransientModelError failure) : Exception(message), ITransientModelError
+    {
+        public string ErrorCode { get; } = failure.ErrorCode;
+        public int? StatusCode { get; } = failure.StatusCode;
+        public bool IsTransient { get; } = failure.IsTransient;
+        public TimeSpan? RetryAfter { get; } = failure.RetryAfter;
     }
 
     public static TextWriter Wrap(TextWriter writer, Func<string, string> redact) => new Writer(redact, writer);
