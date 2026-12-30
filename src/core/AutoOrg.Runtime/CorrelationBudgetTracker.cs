@@ -37,6 +37,10 @@ public sealed class ToolCallReservation : IDisposable
     public void Dispose() => Interlocked.Exchange(ref _settle, null)?.Invoke();
 }
 
+/// <summary>Engine-local retention counts. No correlation or tool identifiers are exposed.</summary>
+public sealed record ToolHistoryStats(
+    long Correlations, long FinalizedCorrelations, long ReplayKeys, long ActiveReservations);
+
 public sealed record BudgetDecision(
     bool Allowed,
     BudgetSnapshot Snapshot);
@@ -54,6 +58,15 @@ public sealed class CorrelationBudgetTracker
         public double TotalUsd;
         public double ReservedUsd;
         public HashSet<string>? PricedEffects;
+        public int ActiveReservations;
+        public bool ToolHistoryFinalized;
+
+        public void EnsureToolHistoryOpen()
+        {
+            if (ToolHistoryFinalized)
+                throw new InvalidOperationException("Tool history has been finalized for this correlation.");
+        }
+
         public int TotalTokens;
         public bool Breached;
         public string? BreachedBudgetName;
@@ -134,6 +147,42 @@ public sealed class CorrelationBudgetTracker
     }
 
     /// <summary>
+    /// Permanently close tool accounting for an existing correlation on this tracker.
+    /// The host must first fence new work and drain all producers and replay sources, including
+    /// other replicas and dead letters. Use the engine helper to also check its actor store.
+    /// Returns false for an unknown correlation or an outstanding reservation.
+    /// </summary>
+    public bool TryFinalizeToolHistory(string correlationId)
+    {
+        if (!_ledgers.TryGetValue(correlationId, out var ledger)) return false;
+        lock (ledger.Gate)
+        {
+            if (ledger.ActiveReservations != 0) return false;
+            // Keep totals, breach state and a terminal marker. A late request must never see a fresh balance.
+            ledger.ToolHistoryFinalized = true;
+            ledger.PricedEffects = null;
+            return true;
+        }
+    }
+
+    /// <summary>Point-in-time counts per ledger, sampled without locking other correlations.</summary>
+    public ToolHistoryStats GetToolHistoryStats()
+    {
+        long correlations = 0, finalized = 0, keys = 0, active = 0;
+        foreach (var (_, ledger) in _ledgers)
+        {
+            lock (ledger.Gate)
+            {
+                correlations++;
+                if (ledger.ToolHistoryFinalized) finalized++;
+                keys += ledger.PricedEffects?.Count ?? 0;
+                active += ledger.ActiveReservations;
+            }
+        }
+        return new(correlations, finalized, keys, active);
+    }
+
+    /// <summary>
     /// Check spent + all outstanding reservations + this price under one correlation lock.
     /// A retry with the same outbox key reuses its original charge. Once an invocation starts
     /// even an exception can mean that the remote service applied it, so settle conservatively.
@@ -143,6 +192,7 @@ public sealed class CorrelationBudgetTracker
         var ledger = _ledgers.GetOrAdd(correlationId, _ => new CorrelationLedger());
         lock (ledger.Gate)
         {
+            ledger.EnsureToolHistoryOpen();
             bool replay = idempotencyKey is not null && ledger.PricedEffects?.Contains(idempotencyKey) == true;
             double cost = replay ? 0 : ToolPrice(toolName);
             EvaluateLocked(ledger, projectedUsd: cost);
@@ -152,14 +202,15 @@ public sealed class CorrelationBudgetTracker
             // Even a free effect can be retried after a hot swap introduces a price or a cap.
             if (!replay && idempotencyKey is not null)
                 (ledger.PricedEffects ??= new(StringComparer.Ordinal)).Add(idempotencyKey);
-            if (cost == 0 && !HasBudgets)
-                return new ToolCallReservation(ToSnapshotLocked(correlationId, ledger), 0, null);
 
+            // A free call or retry is still in flight even when ReservedUsd is zero.
+            ledger.ActiveReservations++;
             ledger.ReservedUsd += cost;
             return new ToolCallReservation(ToSnapshotLocked(correlationId, ledger), cost, () =>
             {
                 lock (ledger.Gate)
                 {
+                    ledger.ActiveReservations--;
                     ledger.ReservedUsd = Math.Max(0, ledger.ReservedUsd - cost);
                     ledger.TotalUsd += cost;
                     EvaluateLocked(ledger);
@@ -174,6 +225,7 @@ public sealed class CorrelationBudgetTracker
         var ledger = _ledgers.GetOrAdd(correlationId, _ => new CorrelationLedger());
         lock (ledger.Gate)
         {
+            ledger.EnsureToolHistoryOpen();
             var cost = ToolPrice(toolName);
             if (!(ledger.PricedEffects ??= new(StringComparer.Ordinal)).Add(idempotencyKey)) return;
             ledger.TotalUsd += cost;
@@ -192,14 +244,18 @@ public sealed class CorrelationBudgetTracker
     public BudgetDecision RecordToolCall(string correlationId, string toolName, double? explicitUsd = null)
     {
         double usd = explicitUsd ?? (_toolCallPricing.TryGetValue(toolName, out var c) ? c : 0.0);
-        return RecordUsage(correlationId, 0, usd);
+        return RecordUsageCore(correlationId, 0, usd, isTool: true);
     }
 
     public BudgetDecision RecordUsage(string correlationId, int tokens, double usd)
+        => RecordUsageCore(correlationId, tokens, usd, isTool: false);
+
+    private BudgetDecision RecordUsageCore(string correlationId, int tokens, double usd, bool isTool)
     {
         var ledger = _ledgers.GetOrAdd(correlationId, _ => new CorrelationLedger());
         lock (ledger.Gate)
         {
+            if (isTool) ledger.EnsureToolHistoryOpen();
             ledger.TotalTokens += Math.Max(0, tokens);
             ledger.TotalUsd += Math.Max(0.0, usd);
             EvaluateLocked(ledger);

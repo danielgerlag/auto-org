@@ -10,6 +10,8 @@ from pathlib import Path
 import subprocess
 import sys
 
+from check_desktop_safeguards import SAFEGUARDS
+
 
 JOBS = {
     "helm": "helm-chart",
@@ -24,7 +26,12 @@ JOBS = {
     "binaries": "build-binaries",
     "tlaps": "tlaps-proofs",
     "desktop": "desktop-apps",
+    "desktop_safeguards": "desktop-safeguards",
     "windows_arm": "windows-arm",
+}
+# The mutation suite only needs rerunning when a code line it breaks, or the tests that must notice, change.
+SAFEGUARD_INPUTS = {file for _, file, *_ in SAFEGUARDS} | {
+    "scripts/check_desktop_safeguards.py", "scripts/test_desktop_safeguards.py",
 }
 DOTNET = {"dotnet", "dotnet_examples", "snippets", "binaries"}
 SHARED_RUNTIME = DOTNET | {"python", "orleans", "persistence", "persistence_tla", "desktop", "windows_arm"}
@@ -87,7 +94,7 @@ RULES = (
     (("tests/desktop/harness.mjs", "tests/desktop/wasm.test.mjs"), {"desktop", "windows_arm"}),
     (("tests/desktop/*", "tools/map-app/*", "templates/*", "packaging/agents/*", "assets/icons/*",
       ".claude-plugin/*", ".agents/plugins/*", "scripts/*verify_templates.py",
-      "scripts/*build_agent_packages.py", "scripts/*desktop_safeguards.py",
+      "scripts/*build_agent_packages.py", "scripts/check_desktop_safeguards.py", "scripts/test_desktop_safeguards.py",
       "scripts/test_server_dockerfiles.py", ".dockerignore"), {"desktop"}),
     (("scripts/*check_spec_and_skill_drift.py", "libs/*", "skills/*", "evals/skills/*"), {"snippets"}),
     (("scripts/*build_verification_playground.py",), {"dotnet_examples"}),
@@ -107,6 +114,8 @@ def select_jobs(paths: list[str]) -> set[str]:
             continue
         if path.startswith("docs/"):
             continue
+        if path in SAFEGUARD_INPUTS or fnmatchcase(path, "tests/desktop/*"):
+            selected.add("desktop_safeguards")
         # First match wins: specific infrastructure rules precede the general one.
         for patterns, jobs in RULES:
             if any(fnmatchcase(path, pattern) for pattern in patterns):

@@ -13,6 +13,110 @@ public sealed class TlaKernelParityTests
     private static void Agrees(string src, bool expectedPass, string? property = null)
         => TlaVerificationTests.AssertTlcAgreesWithBfs(src, expectedPass, property);
 
+    // Check both a witness and complete exploration. A missing alternative can still pass an
+    // invariant, so pin the distinct state count on the complete runs against the old emitter.
+    private static void CheckBranches(string source, string? violated, int traceLength, int? completeStates)
+    {
+        var spec = AorgParser.Parse(source);
+        var verify = spec.Verifications.Single();
+        var bfs = OrgModelChecker.Verify(spec, verify);
+        Assert.Equal(violated is null, bfs.Passed);
+        Assert.Equal(violated, bfs.ViolatedProperty);
+        Assert.Empty(SymbolicBackends.UntypedVariables(SymbolicBackends.EmitTypedTlaModule(spec, verify)));
+        if (!TlcRunner.IsAvailable()) return;
+
+        foreach (bool typed in new[] { false, true })
+        {
+            var tlc = TlcRunner.VerifyOrgSpec(spec, verify, workers: 1, snowcatTyped: typed);
+            Assert.Null(tlc.BackendError);
+            Assert.Equal(bfs.Passed, tlc.Passed);
+            Assert.Equal(violated, tlc.Counterexample?.AorgProperty);
+            Assert.Equal(traceLength, tlc.Counterexample?.Steps.Count ?? 0);
+            if (completeStates is int states) Assert.Equal(states, tlc.DistinctStates);
+        }
+    }
+
+    [Theory]
+    [InlineData("1.00", "Spend", 3, null)]
+    [InlineData("1.25", null, 0, 12)]
+    public void PricedEscalationAndAgentEmitsHaveIndependentFrames(string limit, string? violated, int length, int? states)
+        => CheckBranches($$"""
+            org PaidChoice version "1.0"
+            msg Request(id: Id)
+            msg Work(id: Id)
+            msg Reply(id: Id)
+            msg Notice(id: Id)
+            role Boss sla 1h timeout expire
+            readonly tool Look { get(id: Id) -> Str cost_usd: 0.50 }
+            agent Worker {
+              model "fast" turns 2
+              tools Look
+              receives Work
+              emits Reply -> Desk, Notice -> External
+              escalates Boss
+              "go"
+            }
+            actor Desk[id: Id] {
+              state { done: Bool = false }
+              on r: Request from Client { emit Work(id) -> Worker }
+              on r: Reply from Worker { done = true }
+            }
+            verify V {
+              bounds { Id: {"A"} max_world_inputs_per_key: 1 max_agent_steps: 1 }
+              input Client: Request -> Desk
+              invariant Spend: correlation_cost <= {{limit}}
+            }
+            """, violated, length, states);
+
+    [Theory]
+    [InlineData("!d.timedOut", "Resolved", 5, null)]
+    [InlineData("!(d.granted && d.timedOut)", null, 0, 12)]
+    public void RoleResponseAndEscalatedTimeoutKeepSeparateFrames(string condition, string? violated, int length, int? states)
+        => CheckBranches($$"""
+            org Resolution version "1.0"
+            msg Request(id: Id)
+            role Review sla 1h timeout escalate(Boss)
+            role Boss sla 1h timeout expire
+            task Vote() { prompt "Approve?" response { approved: Bool } authorizes when approved }
+            actor Desk[id: Id] {
+              state { granted: Bool = false timedOut: Bool = false }
+              on r: Request from Client { assign Vote() -> {Review} on_hash id }
+              on v: Vote from Review | Boss { require v.approved granted = true }
+              on timeout t: Vote { timedOut = true }
+            }
+            verify V {
+              bounds { Id: {"A"} max_world_inputs_per_key: 1 max_agent_steps: 0 }
+              input Client: Request -> Desk
+              invariant Resolved: forall d in Desk: {{condition}}
+            }
+            """, violated, length, states);
+
+    [Fact]
+    public void StashedAndBlockedResumptionsLeaveTheRightVariablesUnchanged()
+        => CheckBranches("""
+            org Interrupted version "1.0"
+            msg Open(id: Id)
+            msg Request(id: Id)
+            readonly tool Look { get(id: Id) -> Str cost_usd: 0.50 }
+            actor Desk[id: Id] {
+              state { opened: Bool = false done: Bool = false }
+              on o: Open from Client { opened = true }
+              reentrant on r: Request from Client {
+                stash_until opened
+                call Look.get(id)
+                require !opened
+                done = true
+              }
+            }
+            verify V {
+              bounds { Id: {"A"} max_world_inputs_per_key: 1 max_agent_steps: 0 }
+              input Client: Request -> Desk
+              input Client: Open -> Desk
+              invariant Blocked: forall d in Desk: !d.done
+              temporal Opened: eventually forall d in Desk: d.opened
+            }
+            """, null, 0, 13);
+
     // --- #254: strings and null stay distinct ---
 
     [Fact]

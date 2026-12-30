@@ -413,18 +413,6 @@ public static partial class TlaEmitter
     internal static IReadOnlyDictionary<string, string> MangledPayloadNames(OrgSpec spec) =>
         CollectPayloadNaming(spec).Names.ToDictionary(kv => kv.Value, kv => kv.Key.Id, StringComparer.Ordinal);
 
-    /// <summary>
-    /// The frame condition closing every step: variables not in <paramref name="modified"/> stay unchanged, and
-    /// `stepParity` (when present) flips.
-    /// </summary>
-    private static string UnchangedClause(IReadOnlyList<string> allVars, IEnumerable<string> modified)
-    {
-        var modSet = new HashSet<string>(modified, StringComparer.Ordinal) { "stepParity" };
-        var kept = allVars.Where(v => !modSet.Contains(v)).ToList();
-        var parity = allVars.Contains("stepParity") ? "/\\ stepParity' = 1 - stepParity " : "";
-        return kept.Count > 0 ? $"{parity}/\\ UNCHANGED <<{string.Join(", ", kept)}>>" : parity.Length > 0 ? parity.TrimEnd() : "/\\ TRUE";
-    }
-
     /// <summary>Whether handler <paramref name="h"/> accepts `_ao_msg` (its type, from an allowed source; `*` allows any).</summary>
     private static string HandlerAccepts(ActorHandler h) =>
         h.AllowedSources.Contains("*")
@@ -835,7 +823,6 @@ public static partial class TlaEmitter
             sb.AppendLine($"TunableSpace == [{string.Join(", ", tFields)}]");
             sb.AppendLine();
         }
-        string FormatUnchanged(params string[] omitted) => UnchangedClause(vars, omitted);
 
         sb.AppendLine($@"\* --- Pure Deterministic Decision Operators (floats/probabilities scaled *{floatEnc.Scale}{(floatEnc.UsePairs ? ", pair-encoded" : "")}) ---");
         // `protocol` decisions call their approver decision, which TLA+ requires to be defined first.
@@ -922,62 +909,6 @@ public static partial class TlaEmitter
         }
         sb.AppendLine();
 
-        var nextDisjuncts = new List<string>();
-        var worldFairnessClasses = new List<List<string>>();
-        sb.AppendLine(@"\* --- World External Input Steps (repeatable payloads; one counter per declaration and key) ---");
-        int maxWorldPerKey = OrgModelChecker.IntBound(verify, OrgModelChecker.MaxWorldInputsPerKeyBound, OrgModelChecker.DefaultMaxWorldInputsPerKey);
-        int worldInputId = 0;
-        int worldGroupCount = 0;
-        for (int wi = 0; wi < verify.ExternalEmits.Count; wi++)
-        {
-            var we = verify.ExternalEmits[wi];
-            var mdecl = msgByName[we.MsgType];
-            var targetActor = actorByName.GetValueOrDefault(we.TargetActor);
-
-            var payloads = EnumerateTlaPayloads(emission, mdecl, verify, spec, domains, floatEnc, we.TargetActor);
-            var groupIds = new Dictionary<string, int>(StringComparer.Ordinal);
-            // Optional declarations still contribute every step to Next, but none to Fairness.
-            var worldClass = new List<string>();
-            if (!we.Optional) worldFairnessClasses.Add(worldClass);
-            foreach (var pl in payloads)
-            {
-                var keyExpr = targetActor is not null ? RuntimeKeyExpr(targetActor, mdecl, pl) : Quote(OrgStepKernel.SingletonKey);
-                // Same grouping as the BFS checker: the target actor's key, else the payload's Id fields.
-                var group = targetActor is not null
-                    ? keyExpr
-                    : string.Join(",", mdecl.Fields.Where(f => f.TypeName == "Id").Select(f => pl[f.Name]));
-                if (!groupIds.TryGetValue(group, out int groupId))
-                    groupIds[group] = groupId = ++worldGroupCount;
-
-                var stepName = $"World_{worldInputId++}_{SafeId(we.ExternalName)}_{SafeId(we.MsgType)}_Step";
-                nextDisjuncts.Add(stepName);
-                worldClass.Add(stepName);
-
-                var payloadStr = mdecl.Fields.Count == 0
-                    ? "[_empty |-> TRUE]"
-                    : "[" + string.Join(", ", mdecl.Fields.Select(f => $"{emission.PayloadId(f.Name, f.TypeName)} |-> {pl[f.Name]}")) + "]";
-
-                sb.AppendLine($"{stepName} ==");
-                sb.AppendLine($"  /\\ worldFired[{groupId}] < {maxWorldPerKey}");
-                sb.AppendLine(snowcatTyped ? "  /\\ pendingCount < MaxMailboxes" : $"  /\\ {pending} < MaxMailboxes");
-                sb.AppendLine($"  /\\ worldFired' = [worldFired EXCEPT ![{groupId}] = @ + 1]");
-                // Each world input starts a new request; its id is unique per declaration group and firing.
-                var worldEnvMsg = MsgEnvelope(Quote(we.ExternalName), Quote(we.TargetActor), Quote(we.MsgType), keyExpr, payloadStr, snowcatTyped,
-                    trackCorr ? $"{(groupId - 1) * maxWorldPerKey + 1} + worldFired[{groupId}]" : null);
-                sb.AppendLine($"  /\\ mailboxes' = {AddToMailbox("mailboxes", snowcatTyped ? MsgChannelField(we.MsgType) : null, [worldEnvMsg], snowcatTyped)}");
-                if (snowcatTyped)
-                {
-                    sb.AppendLine("  /\\ pendingCount' = pendingCount + 1");
-                    sb.AppendLine($"  {FormatUnchanged("worldFired", "mailboxes", "pendingCount")}");
-                }
-                else
-                {
-                    sb.AppendLine($"  {FormatUnchanged("worldFired", "mailboxes")}");
-                }
-                sb.AppendLine();
-            }
-        }
-
         var env = new EmitEnv
         {
             Spec = spec,
@@ -1000,6 +931,9 @@ public static partial class TlaEmitter
             MaxRepeatTicks = maxRepeatTicks,
             TrackCorr = trackCorr
         };
+
+        var (worldText, nextDisjuncts, worldFairnessClasses, worldGroupCount) = RenderWorldActions(env, pending);
+        sb.Append(worldText);
 
         sb.AppendLine(@"\* --- Deterministic Actor Handler Steps ---");
         // Fairness class handler(A,i): the handler's delivery step plus all of its resume steps.
@@ -1148,11 +1082,12 @@ public static partial class TlaEmitter
             {
                 var accepted = a.Handlers.Count == 0 ? "FALSE" : string.Join(" \\/ ", a.Handlers.Select(HandlerAccepts));
                 sb.AppendLine("  \\E _ao_msg \\in DOMAIN mailboxes :");
-                sb.AppendLine($"    /\\ _ao_msg.dst = {Quote(a.Name)}");
-                sb.AppendLine($"    /\\ _ao_msg.src \\notin {{{Quote(OrgStepKernel.TimerSender)}, {Quote(OrgStepKernel.ReminderSender)}}}");
-                sb.AppendLine($"    /\\ ~({accepted})");
-                sb.AppendLine($"    /\\ mailboxes' = {RemoveOneCopy("mailboxes", "_ao_msg")}");
-                sb.AppendLine($"    {FormatUnchanged("mailboxes")}");
+                var dropped = new ActionBranch(vars)
+                    .When($"_ao_msg.dst = {Quote(a.Name)}")
+                    .When($"_ao_msg.src \\notin {{{Quote(OrgStepKernel.TimerSender)}, {Quote(OrgStepKernel.ReminderSender)}}}")
+                    .When($"~({accepted})")
+                    .Assign("mailboxes", RemoveOneCopy("mailboxes", "_ao_msg"));
+                sb.AppendLine(dropped.Render("    ", Environment.NewLine));
             }
             else
             {
@@ -1163,15 +1098,12 @@ public static partial class TlaEmitter
                     var matchingHandlers = a.Handlers.Where(h => h.MsgType == ch.MsgType).ToList();
                     if (matchingHandlers.Any(h => h.AllowedSources.Contains("*"))) continue;
                     var allowed = matchingHandlers.SelectMany(h => h.AllowedSources).Distinct(StringComparer.Ordinal).ToList();
-                    var b = new StringBuilder();
-                    b.AppendLine($"(\\E _ao_msg \\in DOMAIN mailboxes.{ch.FieldName} :");
-                    b.AppendLine($"      /\\ _ao_msg.dst = {Quote(a.Name)}");
+                    var dropped = new ActionBranch(vars).When($"_ao_msg.dst = {Quote(a.Name)}");
                     if (allowed.Count > 0)
-                        b.AppendLine($"      /\\ _ao_msg.src \\notin {{{string.Join(", ", allowed.Select(Quote))}}}");
-                    b.AppendLine($"      /\\ mailboxes' = {RemoveFromMailbox("mailboxes", ch.FieldName, "_ao_msg", snowcatTyped: true)}");
-                    b.AppendLine("      /\\ pendingCount' = pendingCount - 1");
-                    b.Append($"      {FormatUnchanged("mailboxes", "pendingCount")})");
-                    dropBranches.Add(b.ToString());
+                        dropped.When($"_ao_msg.src \\notin {{{string.Join(", ", allowed.Select(Quote))}}}");
+                    dropped.Assign("mailboxes", RemoveFromMailbox("mailboxes", ch.FieldName, "_ao_msg", snowcatTyped: true))
+                        .Assign("pendingCount", "pendingCount - 1");
+                    dropBranches.Add(dropped.Quantified([$"_ao_msg \\in DOMAIN mailboxes.{ch.FieldName}"], "      ", Environment.NewLine));
                 }
                 sb.AppendLine(dropBranches.Count == 0 ? "  FALSE" : "  \\/ " + string.Join("\n  \\/ ", dropBranches));
             }
@@ -1257,421 +1189,17 @@ public static partial class TlaEmitter
             sb.AppendLine();
         }
 
-        sb.AppendLine(@"\* --- Demonic Nondeterministic Agent Abstractions ---");
-        int agentStepCostCents = verify.Bounds.TryGetValue("AgentStepCostUsd", out var acv) && acv.Count > 0
-            ? ToCents(Convert.ToDouble(acv[0], CultureInfo.InvariantCulture), "AgentStepCostUsd")
-            : 25;
-        int agentStepTokens = verify.Bounds.TryGetValue("AgentStepTokens", out var atv) && atv.Count > 0
-            ? Convert.ToInt32(atv[0], CultureInfo.InvariantCulture)
-            : 1000;
-
-        // Agents imply per-correlation tallies: an activation's steps, cost and budgets are its own request's.
-        const string agentCorr = "_ao_msg.corr";
-        string agentStepsOf = Spent("agentSteps", agentCorr);
-        // Budgets in declaration order: the first one the next step would exceed applies its own action.
-        var budgetChecks = new List<(string Ok, bool Escalates)>();
-        foreach (var b in spec.Budgets)
-        {
-            var guards = new List<string>();
-            if (b.MaxUsdPerCorrelation is double mu)
-                guards.Add($"{Spent("correlationCostCents", agentCorr)} + {agentStepCostCents} <= {ToCents(mu, "max_usd_per_correlation")}");
-            if (b.MaxTokensPerCorrelation is int mt)
-                guards.Add($"{Spent("correlationTokens", agentCorr)} + {agentStepTokens} <= {mt}");
-            if (guards.Count == 0) continue;
-            bool escalates = string.Equals(b.OnExceededAction, "escalate", StringComparison.OrdinalIgnoreCase) && b.EscalateRole is not null;
-            budgetChecks.Add(("(" + string.Join(" /\\ ", guards) + ")", escalates));
-        }
-        string budgetOkExpr = budgetChecks.Count > 0 ? string.Join(" /\\ ", budgetChecks.Select(c => c.Ok)) : "TRUE";
-        string ChargeAgentStep(string extraCents, string indent) =>
-            $"{indent}/\\ agentSteps' = _ao_Add(agentSteps, {agentCorr}, 1)\n" +
-            $"{indent}/\\ correlationCostCents' = _ao_Add(correlationCostCents, {agentCorr}, {agentStepCostCents}{extraCents})\n" +
-            $"{indent}/\\ correlationTokens' = _ao_Add(correlationTokens, {agentCorr}, {agentStepTokens})";
-        string consumedAgentMsg = RemoveOneCopy("mailboxes", "_ao_msg");
-        string agentEscKey = AgentEscalationKeyExpr(emission, msgByName.Values);
-
-        foreach (var ag in spec.Agents)
-        {
-            var stepName = $"Agent_{IdPart(ag.Name)}_Step";
-            nextDisjuncts.Add(stepName);
-
-            bool pinKeys = !(verify.Bounds.TryGetValue(OrgModelChecker.AgentKeyPinningBound, out var pk) && pk.Count > 0 && !ExprEvaluator.ToBool(pk[0]));
-            var spendSet = $"Agent_{IdPart(ag.Name)}_Spends";
-            List<OrgModelChecker.AgentSpend> spends;
-            try { spends = maxAgentSteps > 0 ? OrgModelChecker.AgentToolSpends(ag, spec, OrgModelChecker.IntBound(verify, "MaxStates", int.MaxValue)) : []; }
-            catch (OrgModelChecker.ExpansionException ex) { throw new TlaEmitException(ex.Message); }
-            bool priced = spends.Count > 1;
-            if (priced)
-            {
-                var choices = spends.Select(s => $"[cents |-> {ToCents(s.Usd, $"tool spend of agent {ag.Name}")}, calls |-> {s.Calls}]");
-                sb.AppendLine($"{spendSet} == {{{string.Join(", ", choices)}}}");
-            }
-            // A paid escalation (the activation never emitted) may follow up to `turns` priced tool calls.
-            var escSpendSet = $"Agent_{IdPart(ag.Name)}_EscalationSpends";
-            List<OrgModelChecker.AgentSpend> escSpends;
-            try { escSpends = OrgModelChecker.AgentToolSpends(ag, spec, OrgModelChecker.IntBound(verify, "MaxStates", int.MaxValue), ag.MaxTurns).Where(s => s.Calls <= Math.Max(ag.MaxTurns, 0)).ToList(); }
-            catch (OrgModelChecker.ExpansionException ex) { throw new TlaEmitException(ex.Message); }
-            bool escalationPriced = escSpends.Count > 1 || escSpends.Any(s => s.Usd != 0);
-            if (escalationPriced)
-            {
-                var choices = escSpends.Select(s => $"[cents |-> {ToCents(s.Usd, $"tool spend of agent {ag.Name}")}]").Distinct();
-                sb.AppendLine($"{escSpendSet} == {{{string.Join(", ", choices)}}}");
-            }
-            int maxEmits = OrgModelChecker.IntBound(verify, OrgModelChecker.MaxAgentEmitsPerActivationBound, OrgModelChecker.DefaultMaxAgentEmitsPerActivation);
-
-            string RenderAgentBody(MsgDecl? inMsg, string indent)
-            {
-                var asb = new StringBuilder();
-                string? inCh = inMsg is not null ? MsgChannelField(inMsg.Name) : null;
-                string mbDom = inCh is not null ? $"mailboxes.{inCh}" : "mailboxes";
-                string consumedMsg = RemoveFromMailbox("mailboxes", inCh, "_ao_msg", snowcatTyped);
-                string escKey;
-                if (inMsg is null)
-                {
-                    escKey = agentEscKey;
-                }
-                else if (OrgStepKernel.CorrelationKeyField(inMsg) is { } cf)
-                {
-                    var inField = inMsg.Fields.FirstOrDefault(f => f.Name == cf);
-                    var ft = inField is not null ? TypeOfDecl(inField.TypeName) : VType.Str;
-                    var access = $"_ao_msg.payload.{emission.PayloadId(cf, ft)}";
-                    escKey = ft.Kind == VKind.Str
-                        ? $"(IF {access} \\notin {{\"\", {NullValue}}} THEN {access} ELSE {Quote(OrgStepKernel.GlobalCorrelationKey)})"
-                        : ToStr(access, ft, $"correlation key of {inMsg.Name}");
-                }
-                else
-                {
-                    escKey = Quote(OrgStepKernel.GlobalCorrelationKey);
-                }
-
-                string pcConsume = "(IF _ao_msg.turn = 0 THEN 1 ELSE 0)";
-
-                asb.AppendLine($"{indent}\\E _ao_msg \\in DOMAIN {mbDom} :");
-                asb.AppendLine($"{indent}  /\\ _ao_msg.dst = {Quote(ag.Name)}");
-                // Disjunct 1: MaxAgentSteps reached -> escalate!
-                asb.AppendLine($"{indent}  /\\ (\\/ (/\\ {agentStepsOf} >= MaxAgentSteps");
-                asb.AppendLine($"{indent}          /\\ escalated' = escalated \\cup {{{escKey}}}");
-                asb.AppendLine($"{indent}          /\\ mailboxes' = {consumedMsg}");
-                if (snowcatTyped)
-                {
-                    asb.AppendLine($"{indent}          /\\ pendingCount' = pendingCount - {pcConsume}");
-                    asb.AppendLine($"{indent}          {FormatUnchanged("escalated", "mailboxes", "pendingCount")})");
-                }
-                else
-                {
-                    asb.AppendLine($"{indent}          {FormatUnchanged("escalated", "mailboxes")})");
-                }
-
-                // Disjunct 2: the first budget the next step would exceed -> its own escalate or halt.
-                for (int bi = 0; bi < budgetChecks.Count; bi++)
-                {
-                    var exceeded = string.Concat(budgetChecks.Take(bi).Select(c => $" /\\ {c.Ok}")) + $" /\\ ~{budgetChecks[bi].Ok}";
-                    asb.AppendLine($"{indent}      \\/ (/\\ {agentStepsOf} < MaxAgentSteps{exceeded}");
-                    asb.AppendLine($"{indent}          /\\ mailboxes' = {consumedMsg}");
-                    if (snowcatTyped)
-                        asb.AppendLine($"{indent}          /\\ pendingCount' = pendingCount - {pcConsume}");
-                    if (budgetChecks[bi].Escalates)
-                    {
-                        asb.AppendLine($"{indent}          /\\ escalated' = escalated \\cup {{{escKey}}}");
-                        asb.AppendLine($"{indent}          {(snowcatTyped ? FormatUnchanged("escalated", "mailboxes", "pendingCount") : FormatUnchanged("escalated", "mailboxes"))})");
-                    }
-                    else
-                    {
-                        asb.AppendLine($"{indent}          {(snowcatTyped ? FormatUnchanged("mailboxes", "pendingCount") : FormatUnchanged("mailboxes"))})");
-                    }
-                }
-
-                // Both emits and priced calls consume the same activation's turn budget.
-                string turnExpr = snowcatTyped
-                    ? "_ao_msg.turn"
-                    : "(IF \"_ao_turn\" \\in DOMAIN _ao_msg.payload THEN _ao_msg.payload[\"_ao_turn\"] ELSE 0)";
-
-                // Disjunct 3: Normal demonic agent step within step & budget caps. Escalating is a paid model call when
-                // the activation never emitted (it may also have spent its turns on priced tools first); after an
-                // emit it only ends the activation.
-                asb.AppendLine($"{indent}      \\/ (/\\ {agentStepsOf} < MaxAgentSteps{(budgetChecks.Count > 0 ? $" /\\ {budgetOkExpr}" : "")}");
-                string escUnchanged(params string[] extra) => snowcatTyped
-                    ? FormatUnchanged(["escalated", "mailboxes", "pendingCount", .. extra])
-                    : FormatUnchanged(["escalated", "mailboxes", .. extra]);
-                asb.AppendLine($"{indent}          /\\ (\\/ (/\\ {turnExpr} = 0");
-                if (escalationPriced) asb.AppendLine($"{indent}                  /\\ \\E _ao_ec \\in {escSpendSet} :");
-                var escInd = escalationPriced ? $"{indent}                       " : $"{indent}                  ";
-                asb.AppendLine($"{escInd}/\\ escalated' = escalated \\cup {{{escKey}}}");
-                asb.AppendLine($"{escInd}/\\ mailboxes' = {consumedMsg}");
-                if (snowcatTyped) asb.AppendLine($"{escInd}/\\ pendingCount' = pendingCount - {pcConsume}");
-                asb.AppendLine(ChargeAgentStep(escalationPriced ? " + _ao_ec.cents" : "", escInd));
-                asb.AppendLine($"{escInd}{escUnchanged("agentSteps", "correlationCostCents", "correlationTokens")})");
-                asb.AppendLine($"{indent}              \\/ (/\\ {turnExpr} > 0");
-                asb.AppendLine($"{indent}                  /\\ escalated' = escalated \\cup {{{escKey}}}");
-                asb.AppendLine($"{indent}                  /\\ mailboxes' = {consumedMsg}");
-                if (snowcatTyped) asb.AppendLine($"{indent}                  /\\ pendingCount' = pendingCount - {pcConsume}");
-                asb.AppendLine($"{indent}                  {escUnchanged()})");
-                string turnsUsed = priced ? $"{turnExpr} + _ao_msg.toolCalls + _ao_tc.calls + 1" : $"{turnExpr} + 1";
-                string updateCalls = priced ? ", !.toolCalls = @ + _ao_tc.calls" : "";
-                string continued = snowcatTyped
-                    ? $"[_ao_msg EXCEPT !.turn = @ + 1{updateCalls}]"
-                    : $"[_ao_msg EXCEPT !.payload = (\"_ao_turn\" :> {turnExpr} + 1) @@ _ao_msg.payload{updateCalls}]";
-
-                foreach (var route in ag.Emits)
-                {
-                    var mdecl = msgByName[route.MsgType];
-                    foreach (var tgt in route.Targets)
-                    {
-                        // Same choices as the BFS checker: optional priced tool spend, and whether the activation keeps going
-                        // after this emit (`_ao_cont`, only while another agent step remains).
-                        var quantifiers = new List<string>();
-                        if (priced) quantifiers.Add($"_ao_tc \\in {spendSet}");
-                        quantifiers.Add("_ao_cont \\in BOOLEAN");
-                        string remaining = snowcatTyped
-                            ? $"(IF _ao_cont THEN [mailboxes EXCEPT !.{inCh} = _ao_BagAdd(_ao_BagRemoveOne(@, _ao_msg), _ao_BagSingle({continued}))] ELSE {consumedMsg})"
-                            : $"(IF _ao_cont THEN {AddToBag(consumedMsg, [continued])} ELSE {consumedMsg})";
-                        string mailboxUpdate;
-
-                        if (tgt == "External")
-                        {
-                            mailboxUpdate = remaining;
-                        }
-                        else
-                        {
-                            var tgtActor = actorByName.GetValueOrDefault(tgt);
-                            var fieldExprs = new List<(string Name, string Expr)>();
-                            foreach (var f in mdecl.Fields)
-                            {
-                                var dom = DomainForField(emission, mdecl, f, verify, spec, domains, floatEnc, tgt);
-                                var sid = emission.PayloadId(f.Name, VType.Str);
-                                var qv = $"_ao_v_{SafeId(f.Name)}";
-                                if (f.TypeName == "Id" && pinKeys)
-                                {
-                                    if (!snowcatTyped)
-                                    {
-                                        // The BFS checker pins the raw inbound value; a number in an Id slot would mix types in TLC.
-                                        if (PossibleInboundMsgTypes(spec, verify, ag.Name).Select(m => (m, fd: m.Fields.FirstOrDefault(x => x.Name == f.Name)))
-                                                .FirstOrDefault(p => p.fd is not null && TypeOfDecl(p.fd.TypeName).Kind != VKind.Str) is { fd: { } badField } bad)
-                                            throw new TlaEmitException(
-                                                $"agent '{ag.Name}' pins outbound Id field '{mdecl.Name}.{f.Name}' from non-string inbound field '{bad.m.Name}.{badField.Name}' ({badField.TypeName}); TLA+ cannot represent it exactly; use the BFS checker");
-                                        // Correlation-key pinning: a same-named inbound field fixes the value; otherwise it is free.
-                                        quantifiers.Add($"{qv} \\in (IF \"{sid}\" \\in DOMAIN _ao_msg.payload /\\ _ao_msg.payload.{sid} \\notin {{\"\", {NullValue}}} THEN {{_ao_msg.payload.{sid}}} ELSE {{{string.Join(", ", dom)}}})");
-                                        fieldExprs.Add((f.Name, qv));
-                                    }
-                                    else if (inMsg?.Fields.FirstOrDefault(x => x.Name == f.Name) is { } inField)
-                                    {
-                                        var inType = TypeOfDecl(inField.TypeName);
-                                        if (inType.Kind == VKind.Str)
-                                        {
-                                            quantifiers.Add($"{qv} \\in (IF _ao_msg.payload.{sid} \\notin {{\"\", {NullValue}}} THEN {{_ao_msg.payload.{sid}}} ELSE {{{string.Join(", ", dom)}}})");
-                                            fieldExprs.Add((f.Name, qv));
-                                        }
-                                        else
-                                        {
-                                            throw new TlaEmitException(
-                                                $"agent '{ag.Name}' pins outbound Id field '{mdecl.Name}.{f.Name}' from non-string inbound field '{inMsg.Name}.{inField.Name}' ({inField.TypeName}); the Snowcat-typed TLA+ backend only supports string/Id correlation-key pinning.");
-                                        }
-                                    }
-                                    else if (dom.Count == 1)
-                                    {
-                                        fieldExprs.Add((f.Name, dom[0]));
-                                    }
-                                    else
-                                    {
-                                        quantifiers.Add($"{qv} \\in {{{string.Join(", ", dom)}}}");
-                                        fieldExprs.Add((f.Name, qv));
-                                    }
-                                }
-                                else if (dom.Count == 1)
-                                {
-                                    fieldExprs.Add((f.Name, dom[0]));
-                                }
-                                else
-                                {
-                                    quantifiers.Add($"{qv} \\in {{{string.Join(", ", dom)}}}");
-                                    fieldExprs.Add((f.Name, qv));
-                                }
-                            }
-
-                            var keyExpr = tgtActor is not null
-                                ? RuntimeKeyExpr(tgtActor, mdecl, fieldExprs.ToDictionary(fe => fe.Name, fe => fe.Expr, StringComparer.Ordinal))
-                                : Quote(OrgStepKernel.SingletonKey);
-                            var pStr = fieldExprs.Count == 0 ? "[_empty |-> TRUE]" : "[" + string.Join(", ", fieldExprs.Select(fe => $"{emission.PayloadId(fe.Name, mdecl.Fields.First(x => x.Name == fe.Name).TypeName)} |-> {fe.Expr}")) + "]";
-                            var newMsg = MsgEnvelope(Quote(ag.Name), Quote(tgt), Quote(route.MsgType), keyExpr, pStr, snowcatTyped, agentCorr);
-                            if (snowcatTyped)
-                            {
-                                var outCh = MsgChannelField(route.MsgType);
-                                mailboxUpdate = outCh == inCh
-                                    ? $"(IF _ao_cont THEN [mailboxes EXCEPT !.{inCh} = _ao_BagAdd(_ao_BagAdd(_ao_BagRemoveOne(@, _ao_msg), _ao_BagSingle({continued})), _ao_BagSingle({newMsg}))] ELSE [mailboxes EXCEPT !.{inCh} = _ao_BagAdd(_ao_BagRemoveOne(@, _ao_msg), _ao_BagSingle({newMsg}))])"
-                                    : $"(IF _ao_cont THEN [mailboxes EXCEPT !.{inCh} = _ao_BagAdd(_ao_BagRemoveOne(@, _ao_msg), _ao_BagSingle({continued})), !.{outCh} = _ao_BagAdd(@, _ao_BagSingle({newMsg}))] ELSE [mailboxes EXCEPT !.{inCh} = _ao_BagRemoveOne(@, _ao_msg), !.{outCh} = _ao_BagAdd(@, _ao_BagSingle({newMsg}))])";
-                            }
-                            else
-                            {
-                                mailboxUpdate = AddToBag(remaining, [newMsg]);
-                            }
-                        }
-
-                        asb.AppendLine($"{indent}              \\/ (\\E {string.Join(", ", quantifiers)} :");
-                        asb.AppendLine($"{indent}                    /\\ {turnsUsed} <= {ag.MaxTurns}");
-                        asb.AppendLine($"{indent}                    /\\ (_ao_cont => ({agentStepsOf} + 1 < MaxAgentSteps /\\ {turnExpr} + 1 < {maxEmits} /\\ {turnsUsed} < {ag.MaxTurns}))");
-                        asb.AppendLine(ChargeAgentStep(priced ? " + _ao_tc.cents" : "", $"{indent}                    "));
-                        asb.AppendLine($"{indent}                    /\\ mailboxes' = {mailboxUpdate}");
-                        if (snowcatTyped)
-                        {
-                            asb.AppendLine($"{indent}                    /\\ pendingCount' = pendingCount - {pcConsume}{(tgt == "External" ? "" : " + 1")}");
-                            asb.AppendLine($"{indent}                    {FormatUnchanged("agentSteps", "correlationCostCents", "correlationTokens", "mailboxes", "pendingCount")})");
-                        }
-                        else
-                        {
-                            asb.AppendLine($"{indent}                    {FormatUnchanged("agentSteps", "correlationCostCents", "correlationTokens", "mailboxes")})");
-                        }
-                    }
-                }
-                asb.Append($"{indent}             )))");
-                return asb.ToString();
-            }
-
-            sb.AppendLine($"{stepName} ==");
-            if (!snowcatTyped)
-            {
-                sb.AppendLine(RenderAgentBody(null, "  "));
-            }
-            else
-            {
-                var inboundMsgs = PossibleInboundMsgTypes(spec, verify, ag.Name);
-                if (inboundMsgs.Count == 0)
-                    sb.AppendLine("  FALSE");
-                else if (inboundMsgs.Count == 1)
-                    sb.AppendLine(RenderAgentBody(inboundMsgs[0], "  "));
-                else
-                    sb.AppendLine("  \\/ " + string.Join("\n  \\/ ", inboundMsgs.Select(m => "(\n" + RenderAgentBody(m, "      ") + "\n     )")));
-            }
-            sb.AppendLine();
-        }
+        var agents = RenderAgentActions(env, maxAgentSteps);
+        sb.Append(agents.Text);
+        nextDisjuncts.AddRange(agents.Steps);
 
         var roleFairness = new List<string>();
         if (assignedPairs.Count > 0)
         {
             nextDisjuncts.Add("Role_Task_Step");
-
-            var escalatableRoles = spec.Roles
-                .Where(r => r.TimeoutAction == "escalate" && !string.IsNullOrWhiteSpace(r.EscalateTarget))
-                .ToList();
-
-            List<Dictionary<string, string>> EnumerateTlaRoleTaskResponses(RoleTaskDecl rt)
-            {
-                var list = new List<Dictionary<string, string>> { new(StringComparer.Ordinal) };
-                foreach (var rf in rt.ResponseFields)
-                {
-                    var dom = FormatDomain(emission, Checked(() => domains.RoleTaskFieldDomain(rt, rf)), rf.TypeName, $"domain of {rt.Name}.{rf.Name}", spec, verify, floatEnc);
-                    var next = new List<Dictionary<string, string>>();
-                    foreach (var p in list)
-                    {
-                        foreach (var v in dom)
-                        {
-                            var copy = new Dictionary<string, string>(p, StringComparer.Ordinal) { [rf.Name] = v };
-                            next.Add(copy);
-                        }
-                    }
-                    list = next;
-                }
-                return list;
-            }
-
-            void AppendResolution(string? role)
-            {
-                var branches = new List<string>();
-                foreach (var (aa, rt) in assignedPairs)
-                {
-                    foreach (var resp in EnumerateTlaRoleTaskResponses(rt))
-                    {
-                        var payloadRec = RoleTaskPayloadRecord(emission, aa, rt, resp);
-                        if (snowcatTyped)
-                        {
-                            var respMsg = MsgEnvelope("_ao_pa.role", "_ao_pa.actor", Quote(rt.Name), "_ao_pa.key", payloadRec, snowcatTyped: true, trackCorr ? "_ao_pa.corr" : null);
-                            branches.Add(
-                                $"(/\\ _ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
-                                "            /\\ pendingCount < MaxMailboxes\n" +
-                                "            /\\ roleTasks' = _ao_BagRemoveOne(roleTasks, _ao_pa)\n" +
-                                $"            /\\ mailboxes' = {AddToMailbox("mailboxes", RoleTaskChannelField(aa.Name, rt.Name), [respMsg], snowcatTyped: true)}\n" +
-                                "            /\\ pendingCount' = pendingCount + 1\n" +
-                                $"            {FormatUnchanged("roleTasks", "mailboxes", "pendingCount")})");
-                        }
-                        else
-                        {
-                            branches.Add(
-                                $"(/\\ _ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
-                                $"            /\\ {pending} < MaxMailboxes\n" +
-                                "            /\\ roleTasks' = roleTasks (-) SetToBag({_ao_pa})\n" +
-                                $"            /\\ mailboxes' = {AddToBag("mailboxes", [$"[src |-> _ao_pa.role, dst |-> _ao_pa.actor, type |-> {Quote(rt.Name)}, key |-> _ao_pa.key{CorrField(trackCorr ? "_ao_pa.corr" : null)}, payload |-> {payloadRec}]"])}\n" +
-                                $"            {FormatUnchanged("roleTasks", "mailboxes")})");
-                        }
-                    }
-                }
-                // Timeout/Escalation branch: honor `timeout escalate(TargetRole)` chains!
-                foreach (var er in escalatableRoles)
-                {
-                    var escExpr = snowcatTyped
-                        ? $"_ao_BagAdd(_ao_BagRemoveOne(roleTasks, _ao_pa), _ao_BagSingle([_ao_pa EXCEPT !.role = {Quote(er.EscalateTarget!)}]))"
-                        : $"(roleTasks (-) SetToBag({{_ao_pa}})) (+) SetToBag({{[_ao_pa EXCEPT !.role = {Quote(er.EscalateTarget!)}]}}) ";
-                    branches.Add(
-                        $"(/\\ _ao_pa.role = {Quote(er.Name)}\n" +
-                        $"            /\\ roleTasks' = {escExpr.TrimEnd()}\n" +
-                        $"            {FormatUnchanged("roleTasks")})");
-                }
-                var nonEscGuard = escalatableRoles.Count > 0
-                    ? $"_ao_pa.role \\notin {{{string.Join(", ", escalatableRoles.Select(r => Quote(r.Name)))}}}\n            /\\ "
-                    : "";
-                foreach (var (aa, rt) in assignedPairs)
-                {
-                    var timeoutMsgType = OrgStepKernel.RoleTaskTimeoutMsgType(rt.Name);
-                    bool hasTimeoutHandler = aa.Handlers.Any(h => h.HandlerKind == "role_task_timeout" && h.MsgType == timeoutMsgType);
-                    if (hasTimeoutHandler)
-                    {
-                        var tpRec = RoleTaskTimeoutPayloadRecord(emission, aa, rt.Name);
-                        if (snowcatTyped)
-                        {
-                            var toMsg = MsgEnvelope(Quote(OrgStepKernel.RoleTaskTimeoutSender), "_ao_pa.actor", Quote(timeoutMsgType), "_ao_pa.key", tpRec, snowcatTyped: true, trackCorr ? "_ao_pa.corr" : null);
-                            branches.Add(
-                                $"(/\\ {nonEscGuard}_ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
-                                "            /\\ pendingCount < MaxMailboxes\n" +
-                                "            /\\ roleTasks' = _ao_BagRemoveOne(roleTasks, _ao_pa)\n" +
-                                $"            /\\ mailboxes' = {AddToMailbox("mailboxes", RoleTaskTimeoutChannelField(aa.Name, rt.Name), [toMsg], snowcatTyped: true)}\n" +
-                                "            /\\ pendingCount' = pendingCount + 1\n" +
-                                $"            {FormatUnchanged("roleTasks", "mailboxes", "pendingCount")})");
-                        }
-                        else
-                        {
-                            branches.Add(
-                                $"(/\\ {nonEscGuard}_ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
-                                $"            /\\ {pending} < MaxMailboxes\n" +
-                                "            /\\ roleTasks' = roleTasks (-) SetToBag({_ao_pa})\n" +
-                                $"            /\\ mailboxes' = {AddToBag("mailboxes", [$"[src |-> {Quote(OrgStepKernel.RoleTaskTimeoutSender)}, dst |-> _ao_pa.actor, type |-> {Quote(timeoutMsgType)}, key |-> _ao_pa.key{CorrField(trackCorr ? "_ao_pa.corr" : null)}, payload |-> {tpRec}]"])}\n" +
-                                $"            {FormatUnchanged("roleTasks", "mailboxes")})");
-                        }
-                    }
-                    else
-                    {
-                        var removeExpr = snowcatTyped ? "_ao_BagRemoveOne(roleTasks, _ao_pa)" : "roleTasks (-) SetToBag({_ao_pa})";
-                        branches.Add(
-                            $"(/\\ {nonEscGuard}_ao_pa.actor = {Quote(aa.Name)} /\\ _ao_pa.task = {Quote(rt.Name)}\n" +
-                            $"            /\\ roleTasks' = {removeExpr}\n" +
-                            "            /\\ escalated' = escalated \\cup {_ao_pa.key}\n" +
-                            $"            {FormatUnchanged("roleTasks", "escalated")})");
-                    }
-                }
-
-                sb.AppendLine("  \\E _ao_pa \\in DOMAIN roleTasks :");
-                if (role is not null) sb.AppendLine($"    /\\ _ao_pa.role = {Quote(role)}");
-                sb.AppendLine("    /\\ (\\/ " + string.Join("\n        \\/ ", branches) + ")");
-                sb.AppendLine();
-            }
-
-            sb.AppendLine(@"\* --- Role Task Response & SLA Timeout/Escalation Steps ---");
-            sb.AppendLine("Role_Task_Step ==");
-            AppendResolution(null);
-            // Fairness class role(R): resolve some pending role task currently assigned to R.
-            foreach (var r in spec.Roles)
-            {
-                var opName = $"Role_Task_Role_{SafeId(r.Name)}";
-                sb.AppendLine($"{opName} ==");
-                AppendResolution(r.Name);
-                roleFairness.Add(opName);
-            }
+            var roles = RenderRoleActions(env, assignedPairs, pending);
+            sb.Append(roles.Text);
+            roleFairness.AddRange(roles.Fairness);
         }
 
         sb.AppendLine(@"\* --- Specification (Init / Next / Fairness) ---");
@@ -1708,7 +1236,7 @@ public static partial class TlaEmitter
         var fairness = new List<string>();
         fairness.AddRange(handlerFairnessClasses.Values.Select(steps => $"WF_vars({string.Join(" \\/ ", steps)})"));
         fairness.AddRange(dropSteps.Select(step => $"WF_vars({step})"));
-        fairness.AddRange(spec.Agents.Select(ag => $"WF_vars(Agent_{IdPart(ag.Name)}_Step)"));
+        fairness.AddRange(agents.Steps.Select(step => $"WF_vars({step})"));
         fairness.AddRange(roleFairness.Select(op => $"WF_vars({op})"));
         fairness.AddRange(worldFairnessClasses.Where(c => c.Count > 0).Select(steps => $"WF_vars({string.Join(" \\/ ", steps)})"));
         sb.AppendLine("Fairness ==");
@@ -2053,26 +1581,23 @@ public static partial class TlaEmitter
             DirtyMsgFields: env.Rounding.MsgFields.GetValueOrDefault(t.Actor.Handlers[t.HandlerIdx].MsgType));
     }
 
-    /// <summary>`correlationCostCents' = ...` for <paramref name="cents"/> plus a symbolic amount, or null when nothing is charged.</summary>
-    private static string? CostUpdate(EmitEnv env, long cents, string? symbolic)
+    /// <summary>Charge just the resolved spend at this point in the turn.</summary>
+    private static void ChargeTurn(ActionBranch branch, EmitEnv env, long cents, string? symbolic = null)
     {
         var parts = new List<string>();
         if (cents != 0) parts.Add(cents.ToString(CultureInfo.InvariantCulture));
         if (symbolic is not null and not "0") parts.Add(symbolic);
-        if (parts.Count == 0) return null;
-        return env.TrackCorr
-            ? $"correlationCostCents' = _ao_Add(correlationCostCents, {TurnCorr}, {string.Join(" + ", parts)})"
-            : $"correlationCostCents' = correlationCostCents + {string.Join(" + ", parts)}";
+        if (parts.Count == 0) return;
+        var amount = string.Join(" + ", parts);
+        branch.Assign("correlationCostCents", env.TrackCorr
+            ? $"_ao_Add(correlationCostCents, {TurnCorr}, {amount})"
+            : $"correlationCostCents + {amount}");
     }
 
     private static string IrrOwed(TurnPath p) =>
         p.IrrBase == "0" ? p.IrrCents.ToString(CultureInfo.InvariantCulture)
         : p.IrrCents == 0 ? p.IrrBase
         : $"{p.IrrBase} + {p.IrrCents.ToString(CultureInfo.InvariantCulture)}";
-
-    /// <summary>A bullet-aligned conjunction of <paramref name="items"/>, each prefixed with <c>/\</c> at <paramref name="indent"/>.</summary>
-    private static string Conj(string indent, IEnumerable<string> items) =>
-        string.Join("\n", items.Select(i => $"{indent}/\\ {i}"));
 
     /// <summary>The disjunction of two blocks already rendered at (at least) <paramref name="indent"/> plus four spaces.</summary>
     private static string Disj(string indent, string a, string b) =>
@@ -2082,7 +1607,6 @@ public static partial class TlaEmitter
     private static string RenderCommit(EmitEnv env, TurnInfo t, TurnPath p, string indent)
     {
         var actorVar = $"actor_{t.Actor.Name}";
-        var mod = new List<string> { actorVar, "mailboxes", "roleTasks", "escalated" };
         var mailbox = p.Mb;
         bool hasStash = env.AllVars.Contains("stashed");
         if (hasStash)
@@ -2090,63 +1614,31 @@ public static partial class TlaEmitter
             var released = $"_ao_SelectStash(stashed, {Quote(t.Actor.Name)}, _ao_key, TRUE)";
             mailbox = env.SnowcatTyped ? $"AddMailboxes({mailbox}, {released})" : $"({mailbox} (+) {released})";
         }
-        var items = new List<string>
-        {
-            $"{actorVar}' = (_ao_key :> {p.St}) @@ {actorVar}",
-            $"mailboxes' = {mailbox}",
-            $"roleTasks' = {p.Ap}",
-            $"escalated' = {p.Es}"
-        };
+        var branch = new ActionBranch(env.AllVars)
+            .Assign(actorVar, $"(_ao_key :> {p.St}) @@ {actorVar}")
+            .Assign("mailboxes", mailbox)
+            .Assign("roleTasks", p.Ap)
+            .Assign("escalated", p.Es);
         if (hasStash)
-        {
-            mod.Add("stashed");
-            items.Add($"stashed' = _ao_SelectStash(stashed, {Quote(t.Actor.Name)}, _ao_key, FALSE)");
-        }
-        if (p.Pc is not null)
-        {
-            items.Add($"pendingCount' = {p.Pc}");
-            mod.Add("pendingCount");
-        }
-        if (p.Su is not null)
-        {
-            items.Add($"suspended' = {p.Su}");
-            mod.Add("suspended");
-        }
-        if (CostUpdate(env, p.PreCents + p.IrrCents, p.IrrBase) is { } cost)
-        {
-            items.Add(cost);
-            mod.Add("correlationCostCents");
-        }
-        return Conj(indent, items) + "\n" + indent + UnchangedClause(env.AllVars, mod);
+            branch.Assign("stashed", $"_ao_SelectStash(stashed, {Quote(t.Actor.Name)}, _ao_key, FALSE)");
+        if (p.Pc is not null) branch.Assign("pendingCount", p.Pc);
+        if (p.Su is not null) branch.Assign("suspended", p.Su);
+        ChargeTurn(branch, env, p.PreCents + p.IrrCents, p.IrrBase);
+        return branch.Render(indent);
     }
 
     /// <summary>A failed `require` ends the turn as GuardBlocked: the outbox is discarded, pre-commit spend stays charged.</summary>
     private static string RenderBlocked(EmitEnv env, TurnInfo t, TurnPath p, string indent, bool stash = false)
     {
-        var actorVar = $"actor_{t.Actor.Name}";
-        var mod = new List<string> { actorVar, "mailboxes" };
-        var items = new List<string> { $"{actorVar}' = EnsureInst_{t.Actor.Name}(_ao_key)", $"mailboxes' = {p.BaseMb}" };
+        var branch = new ActionBranch(env.AllVars)
+            .Assign($"actor_{t.Actor.Name}", $"EnsureInst_{t.Actor.Name}(_ao_key)")
+            .Assign("mailboxes", p.BaseMb);
         if (stash)
-        {
-            mod.Add("stashed");
-            items.Add($"stashed' = {AddToMailbox("stashed", t.Channel, ["_ao_msg"], env.SnowcatTyped)}");
-        }
-        if (p.BasePc is not null)
-        {
-            items.Add($"pendingCount' = {p.BasePc}" + (stash ? " + 1" : ""));
-            mod.Add("pendingCount");
-        }
-        if (p.Su is not null)
-        {
-            items.Add($"suspended' = {p.Su}");
-            mod.Add("suspended");
-        }
-        if (CostUpdate(env, p.PreCents, null) is { } cost)
-        {
-            items.Add(cost);
-            mod.Add("correlationCostCents");
-        }
-        return Conj(indent, items) + "\n" + indent + UnchangedClause(env.AllVars, mod);
+            branch.Assign("stashed", AddToMailbox("stashed", t.Channel, ["_ao_msg"], env.SnowcatTyped));
+        if (p.BasePc is not null) branch.Assign("pendingCount", p.BasePc + (stash ? " + 1" : ""));
+        if (p.Su is not null) branch.Assign("suspended", p.Su);
+        ChargeTurn(branch, env, p.PreCents);
+        return branch.Render(indent);
     }
 
     /// <summary>
@@ -2204,27 +1696,15 @@ public static partial class TlaEmitter
         if (externArgExprs.Count > 0)
             parts.Add($"eargs |-> {Rec(externArgNames.Zip(externArgExprs))}");
 
-        var actorVar = $"actor_{t.Actor.Name}";
-        var mod = new List<string> { actorVar, "mailboxes", "suspended" };
-        var items = new List<string>
-        {
-            env.SnowcatTyped
-                ? $"suspended' = [{p.Su} EXCEPT !.y{yid} = @ \\cup {{[{string.Join(", ", parts)}]}}]"
-                : $"suspended' = {p.Su} \\cup {{[{string.Join(", ", parts)}]}}",
-            $"{actorVar}' = EnsureInst_{t.Actor.Name}(_ao_key)",
-            $"mailboxes' = {p.BaseMb}"
-        };
-        if (p.BasePc is not null)
-        {
-            items.Add($"pendingCount' = {p.BasePc}");
-            mod.Add("pendingCount");
-        }
-        if (CostUpdate(env, p.PreCents + pendingCents, null) is { } cost)
-        {
-            items.Add(cost);
-            mod.Add("correlationCostCents");
-        }
-        return Conj(indent, items) + "\n" + indent + UnchangedClause(env.AllVars, mod);
+        var branch = new ActionBranch(env.AllVars)
+            .Assign("suspended", env.SnowcatTyped
+                ? $"[{p.Su} EXCEPT !.y{yid} = @ \\cup {{[{string.Join(", ", parts)}]}}]"
+                : $"{p.Su} \\cup {{[{string.Join(", ", parts)}]}}")
+            .Assign($"actor_{t.Actor.Name}", $"EnsureInst_{t.Actor.Name}(_ao_key)")
+            .Assign("mailboxes", p.BaseMb);
+        if (p.BasePc is not null) branch.Assign("pendingCount", p.BasePc);
+        ChargeTurn(branch, env, p.PreCents + pendingCents);
+        return branch.Render(indent);
     }
 
     /// <summary>
@@ -2666,7 +2146,7 @@ public static partial class TlaEmitter
 
     /// <summary>A step into the failure state the always-checked <c>Inv_ContractViolation</c> rejects.</summary>
     private static string RenderContractViolation(EmitEnv env, string code, string indent) =>
-        $"{indent}/\\ {ContractViolationVar}' = {Quote(code)}\n{indent}{UnchangedClause(env.AllVars, [ContractViolationVar])}";
+        new ActionBranch(env.AllVars).Assign(ContractViolationVar, Quote(code)).Render(indent);
 
     private const string ContractViolationVar = "contractViolation";
 

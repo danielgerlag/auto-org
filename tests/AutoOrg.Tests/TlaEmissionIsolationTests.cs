@@ -6,6 +6,64 @@ namespace AutoOrg.Tests;
 public sealed class TlaEmissionIsolationTests
 {
     [Fact]
+    public void FramesFollowEachAlternativeAndReserveTheParityUpdate()
+    {
+        string[] variables = ["mailboxes", "pendingCount", "stepParity", "escalated"];
+        var send = new TlaEmitter.ActionBranch(variables)
+            .When("pendingCount < MaxMailboxes")
+            .Assign("mailboxes", "next")
+            .Assign("pendingCount", "pendingCount + 1");
+        var stop = new TlaEmitter.ActionBranch(variables).Assign("escalated", "TRUE");
+
+        Assert.Equal("""
+            (\E next \in Choices :
+              /\ pendingCount < MaxMailboxes
+              /\ mailboxes' = next
+              /\ pendingCount' = pendingCount + 1
+              /\ stepParity' = 1 - stepParity /\ UNCHANGED <<escalated>>)
+            """.ReplaceLineEndings("\n"), send.Quantified(["next \\in Choices"], "  ", "\n"));
+        Assert.Equal("""
+            (/\ escalated' = TRUE
+              /\ stepParity' = 1 - stepParity /\ UNCHANGED <<mailboxes, pendingCount>>)
+            """.ReplaceLineEndings("\n"), stop.Alternative("  "));
+        Assert.Throws<TlaEmitException>(() => send.Assign("pendingCount", "0"));
+        Assert.Throws<TlaEmitException>(() => stop.Assign("stepParity", "0"));
+        Assert.Throws<TlaEmitException>(() => stop.Assign("undeclared", "1"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void WorldInjectionAndDropExcludeEveryUpdatedVariableFromTheirFrames(bool typed)
+    {
+        var spec = AorgParser.Parse("""
+            org Branches
+            msg Start(id: Id)
+            actor Desk[id: Id] {
+              state { seen: Bool = false }
+              on s: Start from Client { seen = true }
+            }
+            verify V {
+              bounds { Id: {"A"} max_world_inputs_per_key: 1 }
+              input Client: Start -> Desk
+              temporal Seen: eventually forall d in Desk: d.seen
+            }
+            """);
+        var module = TlaEmitter.EmitTlaModule(spec, spec.Verifications.Single(), snowcatTyped: typed);
+        var world = module[module.IndexOf("World_0_Client_Start_Step ==", StringComparison.Ordinal)..
+            module.IndexOf("Deterministic Actor Handler Steps", StringComparison.Ordinal)];
+        var drop = module[module.IndexOf("Unhandled_Desk_Step ==", StringComparison.Ordinal)..
+            module.IndexOf("Demonic Nondeterministic Agent Abstractions", StringComparison.Ordinal)];
+        Assert.Contains("worldFired' =", world);
+        Assert.Contains("mailboxes' =", world);
+        Assert.Contains("mailboxes' =", drop);
+        Assert.Equal(typed, world.Contains("pendingCount' = pendingCount + 1"));
+        Assert.Equal(typed, drop.Contains("pendingCount' = pendingCount - 1"));
+        Assert.Contains(@"stepParity' = 1 - stepParity /\ UNCHANGED <<roleTasks, escalated, agentSteps, correlationCostCents, correlationTokens, actor_Desk>>", world);
+        Assert.Contains(@"stepParity' = 1 - stepParity /\ UNCHANGED <<roleTasks, escalated, worldFired, agentSteps, correlationCostCents, correlationTokens, actor_Desk>>", drop);
+    }
+
+    [Fact]
     public void TypedAndOrdinaryModulesRemainIsolatedAcrossFailuresAndParallelCalls()
     {
         var spec = AorgParser.Parse("""

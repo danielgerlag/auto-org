@@ -19,7 +19,7 @@ class ScopeTests(unittest.TestCase):
         self.assertEqual(set(), select_jobs(["docs/public/logo.svg", "docs/public/auto-org-mark-dark.svg", "docs/package.json"]))
 
     def test_runtime_and_harness_dependencies(self):
-        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos"}
+        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos", "desktop_safeguards"}
         cases = {
             "src/core/AutoOrg.Core/OrgStepKernel.cs": shared_runtime,
             "src/core/AutoOrg.Runtime/OrgActor.cs": shared_runtime,
@@ -85,14 +85,34 @@ class ScopeTests(unittest.TestCase):
             "libs/stripe/stripe.aorg": {"snippets"},
             "evals/skills/grade.py": {"snippets"},
             "scripts/publish_binaries.sh": {"binaries", "windows_arm"},
-            "tests/desktop/wasm.test.mjs": {"desktop", "windows_arm"},
-            "tests/desktop/phase1.test.mjs": {"desktop"},
+            "tests/desktop/wasm.test.mjs": {"desktop", "desktop_safeguards", "windows_arm"},
+            "tests/desktop/phase1.test.mjs": {"desktop", "desktop_safeguards"},
             "tools/map-app/main.js": {"desktop"},
             "templates/schema.json": {"desktop"},
             "examples/LiveTreasuryBank/app/server.py": {"dotnet", "dotnet_examples", "python", "snippets", "desktop"},
             "examples/RequestBoard/board.py": {"dotnet", "dotnet_examples", "python", "snippets", "desktop"},
             "examples/GitHubSoftwareFactory/ai-app/server.py": {"dotnet", "dotnet_examples", "python", "snippets", "desktop"},
             "packaging/agents/manifest.json": {"desktop"},
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                self.assertEqual(expected, select_jobs([path]))
+
+    def test_safeguard_mutations_run_only_for_safeguards_and_their_tests(self):
+        server = {"dotnet", "orleans", "persistence", "persistence_tla", "binaries", "desktop", "windows_arm"}
+        shared_runtime = set(JOBS) - {"helm", "tlaps", "microsaas_macos"}
+        cases = {
+            "src/maf/AutoOrg.Server/Desktop/OwnerGate.cs": server | {"desktop_safeguards"},
+            "src/maf/AutoOrg.Server/Desktop/DesktopHost.cs": server | {"desktop_safeguards"},
+            "src/core/AutoOrg.Core/AorgParser.cs": shared_runtime,
+            "src/core/AutoOrg.Runtime/InboxStores.cs": shared_runtime,
+            "tests/desktop/phase1.cases.mjs": {"desktop", "desktop_safeguards"},
+            "scripts/check_desktop_safeguards.py": {"desktop", "desktop_safeguards"},
+            "scripts/test_desktop_safeguards.py": {"desktop", "desktop_safeguards"},
+            "tests/desktop/safeguard-reporter.mjs": {"desktop", "desktop_safeguards"},
+            "src/maf/AutoOrg.Server/Program.cs": server,
+            "src/core/AutoOrg.Verify/TlaEmitter.cs":
+                {"dotnet", "dotnet_examples", "python", "snippets", "binaries", "desktop"},
         }
         for path, expected in cases.items():
             with self.subTest(path=path):

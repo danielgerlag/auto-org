@@ -25,6 +25,7 @@ jobs:
       binaries: ${{ steps.scope.outputs.binaries }}
       tlaps: ${{ steps.scope.outputs.tlaps }}
       desktop: ${{ steps.scope.outputs.desktop }}
+      desktop_safeguards: ${{ steps.scope.outputs.desktop_safeguards }}
       windows_arm: ${{ steps.scope.outputs.windows_arm }}
     steps:
       - uses: actions/checkout@v4
@@ -512,18 +513,7 @@ jobs:
           npm run check
           npm test
       - name: Build, run and approve organizations as an AI app and its user
-        run: |
-          cd tests/desktop
-          if [ "$RUNNER_OS" = Linux ]; then
-            # Keep the usual console report and record the same passing run as the mutation controls.
-            export NODE_OPTIONS="--test-reporter=spec --test-reporter-destination=stdout --test-reporter=$PWD/safeguard-reporter.mjs --test-reporter-destination=$RUNNER_TEMP/desktop-controls.jsonl"
-          fi
-          npm test
-      - name: Prove the acceptance tests notice a missing safeguard
-        if: runner.os == 'Linux'
-        run: |
-          python -m unittest discover -s scripts -p 'test_desktop_safeguards.py'
-          python scripts/check_desktop_safeguards.py --control "$RUNNER_TEMP/desktop-controls.jsonl"
+        run: cd tests/desktop && npm test
       - name: Verify and run the starter templates
         run: |
           EXE=""; if [ "$RUNNER_OS" = "Windows" ]; then EXE=".exe"; fi
@@ -537,6 +527,42 @@ jobs:
           python -m unittest discover -s scripts -p 'test_build_agent_packages.py'
           python -m unittest discover -s scripts -p 'test_server_dockerfiles.py'
           python scripts/build_agent_packages.py --check --server "src/maf/AutoOrg.Server/bin/Debug/net10.0/aorg-server$EXE"
+
+  # Breaks each safeguard in turn (~30 minutes), so it runs beside desktop-apps and only when a safeguard or its tests change.
+  desktop-safeguards:
+    needs: changes
+    if: needs.changes.outputs.desktop_safeguards == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: ${{ runner.os }}-nuget-net10-${{ hashFiles('**/*.csproj', '**/*.props', '**/*.targets', '**/NuGet.Config', '**/nuget.config', 'global.json') }}
+          restore-keys: ${{ runner.os }}-nuget-net10-
+      - name: Build aorg-server and aorg
+        run: |
+          dotnet build src/maf/AutoOrg.Server --nologo -v:q
+          dotnet build src/core/AutoOrg.Cli --nologo -v:q
+      - name: Install test tools
+        run: |
+          (cd tests/desktop && npm ci --no-audit --no-fund)
+          (cd tools/map-app && npm ci --no-audit --no-fund)
+          cd tests/desktop && npx playwright install --with-deps chromium-headless-shell
+      - name: Test the safeguard verdicts
+        run: python -m unittest discover -s scripts -p 'test_desktop_safeguards.py'
+      - name: Prove the acceptance tests notice a missing safeguard
+        run: python scripts/check_desktop_safeguards.py
 
   # There is no Arm build for Windows: Windows 11 on Arm runs the x64 one. This checks the released form of it there.
   windows-arm:
@@ -602,6 +628,7 @@ jobs:
       - build-binaries
       - tlaps-proofs
       - desktop-apps
+      - desktop-safeguards
       - windows-arm
     runs-on: ubuntu-latest
     steps:

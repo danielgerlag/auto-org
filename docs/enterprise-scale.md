@@ -47,6 +47,20 @@ For example, three irreversible calls priced at $0.60 each can commit in a singl
 - **Receipts.** In standalone MAF and LangGraph, a tool denial while the inbox still owns the lane fails the request with `budget_exceeded` (HTTP 422) and incomplete outputs. A remote owner signals the same refusal with `X-AutoOrg-Outcome: budget_exceeded`. After early handoff the receipt preserves the root's commit and reports `outputsComplete=false`. Inspect the flight log and dead letters for the denial. Orleans uses its own grain receipts and parks refused outbox items in the grain's dead queue.
 - **Scope.** The tool ledger belongs to one engine. On startup, MAF and LangGraph recover known spend for the checkpointed prefix of pending batches at current prices. A crash before the cursor advances can lead to a fresh reservation and redelivery with the original key. Acknowledged batches, stateless workers, other replicas and earlier model usage have no such replay history in this ledger. Use a durable, shared spending control at the service boundary when the cap must span restarts or multiple engines.
 
+### Retiring tool replay history
+
+By default, a running engine remembers each keyed tool effect, including free calls. An acknowledgement alone cannot establish that every producer, stale worker or manual retry has finished. A timeout can also hide a successful write. The tracker never drops keys based on their age or on an acknowledgement.
+
+A host that owns the **entire lifetime** of a correlation can explicitly retire its replay keys.
+
+1. Permanently stop accepting work for that correlation across all replicas. Drain producers, inboxes, stateless workers, agents and in-flight calls. Resolve parked approvals, delayed retries and dead letters. Fence stale workers and snapshots. Never reuse the correlation ID.
+2. In standalone MAF, call `await engine.TryFinalizeToolHistoryAsync(correlationId)`. In LangGraph, call `engine.try_finalize_tool_history(correlation_id)`. Do this on every affected engine. Each helper scans its actor store for pending batches, including dead letters. A scan cannot prevent a concurrent commit. The host owns that synchronization. Avoid the scan in the delivery hot path.
+3. A false result means the tracker has no such row, a reservation is active or an outbox still needs the correlation. Investigate before retrying. Store errors propagate. If the host cannot prove completion, leave the keys in place.
+
+Success releases the per-effect set and is idempotent. A small ledger row still retains totals, breach state and the terminal marker. Further tool reservations, restores or direct tool charges on that row raise `InvalidOperationException` or `RuntimeError` before changing the balance. Other correlations and non-tool accounting continue as before. This marker is local to the current tracker. The host must enforce its decision across restart, takeover and hot upgrades. The API does not change stored actor records, bundle formats, restart pricing or distributed budget enforcement.
+
+Sample `engine.Budgets.GetToolHistoryStats()` or `engine.budgets.tool_history_stats()` for aggregate correlations, finalized correlations, replay keys and active reservations. Sampling visits the in-memory ledgers and exposes no operation IDs. Budget for one row per correlation for the engine lifetime plus one key per distinct effect that can still replay. Monitor both counts. In one local Linux run, 100,000 distinct 64-character keys in one open correlation retained about 18.3 MB in .NET and 14.7 MB in Python. Finalization reduced the replay-key count to zero. 100,000 separately finalized correlations still retained about 26.1 MB and 29.2 MB respectively. These are managed allocation estimates after garbage collection, independent of actor history and process RSS.
+
 ## 2. Multi-domain composition (`domain`)
 
 Large organizations can split actors, agents, decisions, and memory across separate `.aorg` files and compose them with explicit interface contracts:
