@@ -122,7 +122,7 @@ public sealed class E2BSandboxProvider : SandboxProviderBase
         long expectedRecoveryGeneration,
         CancellationToken ct)
     {
-        using var gate = await EnterGateAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false);
+        await using var exclusive = await EnterExclusiveAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false);
         if (sandbox.IsDestroyed)
         {
             throw new SandboxException(SandboxErrorCode.ProviderError,
@@ -132,7 +132,7 @@ public sealed class E2BSandboxProvider : SandboxProviderBase
             || !string.Equals(sandbox.SandboxId, failedSandboxId, StringComparison.Ordinal))
             return;
 
-        var stored = await LoadRecoverableLeaseAsync(sandbox, failedSandboxId, "E2B", ct).ConfigureAwait(false);
+        var stored = await LoadRecoverableLeaseAsync(sandbox, ct).ConfigureAwait(false);
         var reconnectSnapshotted = string.Equals(stored.State, "snapshotted", StringComparison.OrdinalIgnoreCase)
             || sandbox.IsPaused;
 
@@ -1074,7 +1074,7 @@ public sealed class E2BSandboxProvider : SandboxProviderBase
 
         public override async Task<SandboxLeaseRef> SnapshotAsync(CancellationToken ct = default)
         {
-            using var gate = await _provider.EnterGateAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
+            await using var exclusive = await _provider.EnterExclusiveAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
             string targetSandboxId;
             SandboxLeaseRef targetLease;
             bool isDestroyed;
@@ -1090,7 +1090,7 @@ public sealed class E2BSandboxProvider : SandboxProviderBase
                     $"E2B sandbox '{targetSandboxId}' has been destroyed and cannot be snapshotted.");
             }
 
-            await _provider.EnsureNotReplacedAsync(this, ct).ConfigureAwait(false);
+            await _provider.LoadLeaseForCurrentHandleAsync(this, ct).ConfigureAwait(false);
 
             using var request = _provider.CreateApiRequest(HttpMethod.Post,
                 $"/sandboxes/{Uri.EscapeDataString(targetSandboxId)}/pause");

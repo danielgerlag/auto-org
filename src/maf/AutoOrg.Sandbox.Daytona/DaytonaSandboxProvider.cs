@@ -218,7 +218,7 @@ public sealed class DaytonaSandboxProvider : SandboxProviderBase
 
     internal async Task RecoverStaleSandboxAsync(DaytonaSandbox sandbox, SandboxProfileEntry profile, string failedSandboxId, CancellationToken ct)
     {
-        using var gate = await EnterGateAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false);
+        await using var exclusive = await EnterExclusiveAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false);
         if (!string.Equals(sandbox.SandboxId, failedSandboxId, StringComparison.Ordinal))
             return;
 
@@ -227,11 +227,11 @@ public sealed class DaytonaSandboxProvider : SandboxProviderBase
 
     internal async Task RecoverStoppedSandboxAsync(DaytonaSandbox sandbox, SandboxProfileEntry profile, string failedSandboxId, CancellationToken ct)
     {
-        using var gate = await EnterGateAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false);
+        await using var exclusive = await EnterExclusiveAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false);
         if (!string.Equals(sandbox.SandboxId, failedSandboxId, StringComparison.Ordinal))
             return;
 
-        await LoadRecoverableLeaseAsync(sandbox, failedSandboxId, "Daytona", ct).ConfigureAwait(false);
+        await LoadRecoverableLeaseAsync(sandbox, ct).ConfigureAwait(false);
         var shouldDeleteOldSandbox = false;
         var probe = await ProbeRemoteSandboxAsync(failedSandboxId, ct).ConfigureAwait(false);
         if (probe.Exists)
@@ -302,7 +302,7 @@ public sealed class DaytonaSandboxProvider : SandboxProviderBase
 
     private async Task ReplaceStaleSandboxUnderLockAsync(DaytonaSandbox sandbox, SandboxProfileEntry profile, string failedSandboxId, CancellationToken ct)
     {
-        var stored = await LoadRecoverableLeaseAsync(sandbox, failedSandboxId, "Daytona", ct).ConfigureAwait(false);
+        var stored = await LoadRecoverableLeaseAsync(sandbox, ct).ConfigureAwait(false);
         Deactivate(sandbox);
         sandbox.RevokeHooks();
 
@@ -871,7 +871,7 @@ public sealed class DaytonaSandboxProvider : SandboxProviderBase
     {
         if (GetActive(agentName, threadKey) is { } sbx)
             return await sbx.SnapshotAsync(ct).ConfigureAwait(false);
-        using var gate = await EnterGateAsync(agentName, threadKey, ct).ConfigureAwait(false);
+        await using var exclusive = await EnterExclusiveAsync(agentName, threadKey, ct).ConfigureAwait(false);
         var existing = await Context.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
         return existing is null ? null : await SnapshotLeaseAsync(existing, ct).ConfigureAwait(false);
     }
@@ -1077,8 +1077,8 @@ public sealed class DaytonaSandboxProvider : SandboxProviderBase
 
         public override async Task<SandboxLeaseRef> SnapshotAsync(CancellationToken ct = default)
         {
-            using var gate = await _provider.EnterGateAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
-            await _provider.EnsureNotReplacedAsync(this, ct).ConfigureAwait(false);
+            await using var exclusive = await _provider.EnterExclusiveAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
+            await _provider.LoadLeaseForCurrentHandleAsync(this, ct).ConfigureAwait(false);
             UpdateLease(await _provider.SnapshotLeaseAsync(CurrentLease, ct).ConfigureAwait(false));
             return CurrentLease;
         }

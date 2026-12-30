@@ -263,7 +263,7 @@ class E2BSandboxProvider(SandboxProviderBase):
         failed_sandbox_id: str,
         expected_recovery_generation: int,
     ) -> None:
-        with self._gate(sandbox.agent_name, sandbox.thread_key):
+        with self._exclusive(sandbox.agent_name, sandbox.thread_key):
             if sandbox._is_destroyed():
                 raise SandboxError(
                     "PROVIDER_ERROR",
@@ -271,7 +271,7 @@ class E2BSandboxProvider(SandboxProviderBase):
                 )
             if sandbox._get_recovery_generation() != expected_recovery_generation or sandbox.sandbox_id != failed_sandbox_id:
                 return
-            stored = self._load_recoverable_lease(sandbox, failed_sandbox_id, "E2B")
+            stored = self._load_recoverable_lease(sandbox)
             reconnect_snapshotted = str(stored.state or "").lower() == "snapshotted" or sandbox._is_paused()
 
             sandbox._begin_recovery()
@@ -882,7 +882,7 @@ class E2BSandbox(ShellSandbox):
         )
 
     def snapshot(self) -> SandboxLeaseRef:
-        with self._provider._gate(self.agent_name, self.thread_key):
+        with self._provider._exclusive(self.agent_name, self.thread_key):
             with self._activity_lock:
                 target_sandbox_id = self.sandbox_id
                 target_lease = self.current_lease
@@ -892,7 +892,7 @@ class E2BSandbox(ShellSandbox):
                     "PROVIDER_ERROR",
                     f"E2B sandbox '{target_sandbox_id}' has been destroyed and cannot be snapshotted.",
                 )
-            self._provider._ensure_not_replaced(self)
+            self._provider._load_lease_for_current_handle(self)
 
             self._provider._api_request(
                 "POST",

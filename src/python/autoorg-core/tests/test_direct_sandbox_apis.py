@@ -1484,6 +1484,38 @@ def test_local_dir_edit_preserves_bytes_reaper_skips_active_turn_and_missing_see
         mgr.close()
 
 
+def test_destroy_waits_for_ownership_lock_unless_this_process_runs_the_turn(tmp_path: Path) -> None:
+    lock = threading.Lock()
+
+    class _LockedThreadStore(InMemoryThreadStore):
+        def acquire_distributed_lock(self, agent_name: str, thread_key: str):  # noqa: ANN202
+            return lock
+
+    profile = {"egress": "allow_all"}
+    cfg = {"backend": "local_dir", "root_dir": str(tmp_path), "profiles": {"dev": profile}}
+    mgr = AgentSandboxManager(cfg, base_dir=tmp_path, threads=_LockedThreadStore(), file_store=None)
+    try:
+        sbx, _, _, _ = mgr.acquire("Coder", "t-1", "dev", profile)
+        for destroy in (lambda: mgr.destroy("Coder", "t-1"), sbx.destroy):
+            mgr.acquire("Coder", "t-1", "dev", profile)
+            with lock:
+                pending = threading.Thread(target=destroy, daemon=True)
+                pending.start()
+                pending.join(timeout=0.1)
+                assert pending.is_alive()
+                assert mgr.lease_store.load("Coder", "t-1").state == "running"
+            pending.join(timeout=5)
+            assert mgr.lease_store.load("Coder", "t-1").state == "terminated"
+
+        mgr.acquire("Coder", "t-1", "dev", profile)
+        with lock:
+            mgr.begin_turn("Coder", "t-1")
+            assert mgr.destroy("Coder", "t-1") is True
+            mgr.end_turn("Coder", "t-1")
+    finally:
+        mgr.close()
+
+
 def test_invalid_readonly_metadata_fails_closed() -> None:
     from autoorg_core.sandbox import SandboxLeaseRef
     from autoorg_core.sandbox_base import load_readonly_paths

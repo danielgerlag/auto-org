@@ -96,7 +96,7 @@ internal abstract class SandboxBase(
 
     public async Task DestroyAsync(bool purgeWorkspace = false, CancellationToken ct = default)
     {
-        using var gate = await provider.EnterGateAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
+        await using var exclusive = await provider.EnterExclusiveAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
         await DestroyUnderGateAsync(purgeWorkspace, ct).ConfigureAwait(false);
     }
 

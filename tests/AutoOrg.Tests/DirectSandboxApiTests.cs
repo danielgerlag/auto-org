@@ -1344,6 +1344,43 @@ public sealed class DirectSandboxApiTests
         }
     }
 
+    [Fact]
+    public async Task Destroy_WaitsForOwnershipLock_UnlessThisProcessRunsTheTurn()
+    {
+        var root = Directory.CreateTempSubdirectory("aorg-destroy-").FullName;
+        try
+        {
+            var profile = new SandboxProfileEntry("dev", Egress: "allow_all");
+            var binding = new SandboxBindingEntry("local_dir", root, Profiles: new Dictionary<string, SandboxProfileEntry> { ["dev"] = profile });
+            var threads = new NonReentrantLockThreadStore();
+            await using var mgr = AgentSandboxManager.TryCreate(binding, root, threads, null)!;
+            var sandbox = (await mgr.AcquireAsync("Coder", "t-1", profile)).Sandbox;
+
+            foreach (var destroy in new Func<Task>[] { () => mgr.DestroyAsync("Coder", "t-1"), () => sandbox.DestroyAsync() })
+            {
+                await mgr.AcquireAsync("Coder", "t-1", profile);
+                var otherReplica = await threads.AcquireDistributedLockAsync("Coder", "t-1");
+                var pending = destroy();
+                await Task.Delay(100);
+                Assert.False(pending.IsCompleted);
+                Assert.Equal("running", (await mgr.LeaseStore.LoadAsync("Coder", "t-1"))!.State);
+                await otherReplica.DisposeAsync();
+                await pending.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.Equal("terminated", (await mgr.LeaseStore.LoadAsync("Coder", "t-1"))!.State);
+            }
+
+            await mgr.AcquireAsync("Coder", "t-1", profile);
+            await using var turnLock = await threads.AcquireDistributedLockAsync("Coder", "t-1");
+            mgr.BeginTurn("Coder", "t-1");
+            Assert.True(await mgr.DestroyAsync("Coder", "t-1").WaitAsync(TimeSpan.FromSeconds(5)));
+            mgr.EndTurn("Coder", "t-1");
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     private sealed class NonReentrantLockThreadStore : IAgentThreadStore
     {
         private readonly InMemoryAgentThreadStore _inner = new();

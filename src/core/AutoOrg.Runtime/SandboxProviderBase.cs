@@ -61,6 +61,36 @@ public abstract class SandboxProviderBase : IAgentSandboxProvider
         return new GateScope(gate);
     }
 
+    /// <summary>
+    /// Takes the ownership lock and the gate, so no replica can acquire a replacement while a handle changes the
+    /// sandbox or its lease. A turn running in this process already owns the workspace, and waiting for it here would
+    /// stop an operator from destroying a sandbox mid-turn.
+    /// </summary>
+    internal async Task<IAsyncDisposable> EnterExclusiveAsync(string agentName, string threadKey, CancellationToken ct)
+    {
+        var ownership = IsTurnActive(agentName, threadKey)
+            ? NoopAsyncDisposable.Instance
+            : await LockOwnershipAsync(agentName, threadKey, ct).ConfigureAwait(false);
+        try
+        {
+            return new ExclusiveScope(ownership, await EnterGateAsync(agentName, threadKey, ct).ConfigureAwait(false));
+        }
+        catch
+        {
+            await ownership.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+    }
+
+    private sealed class ExclusiveScope(IAsyncDisposable ownership, IDisposable gate) : IAsyncDisposable
+    {
+        public ValueTask DisposeAsync()
+        {
+            gate.Dispose();
+            return ownership.DisposeAsync();
+        }
+    }
+
     internal IDisposable? TryEnterGate(string agentName, string threadKey)
     {
         var gate = GetGate(agentName, threadKey);
@@ -206,16 +236,24 @@ public abstract class SandboxProviderBase : IAgentSandboxProvider
         return stored is not null && !string.Equals(stored.SandboxId, sandbox.SandboxId, StringComparison.Ordinal) ? stored.SandboxId : null;
     }
 
-    internal async Task EnsureNotReplacedAsync(SandboxBase sandbox, CancellationToken ct)
+    /// <summary>
+    /// Loads the lease for a change made through <paramref name="sandbox"/>, and rejects a handle that is no longer the
+    /// published one. An older handle to the same sandbox is rejected too, because it would save outdated lease data.
+    /// </summary>
+    internal async Task<SandboxLeaseRef?> LoadLeaseForCurrentHandleAsync(SandboxBase sandbox, CancellationToken ct)
     {
-        if (await FindReplacementIdAsync(sandbox, ct).ConfigureAwait(false) is { } replacementId)
+        if (GetActive(sandbox.AgentName, sandbox.ThreadKey) is { } active && !ReferenceEquals(active, sandbox))
             throw new SandboxException(SandboxErrorCode.ProviderError,
-                $"{BackendName} sandbox handle for '{sandbox.SandboxId}' is obsolete; '{replacementId}' replaced it.");
+                $"{BackendName} sandbox handle for '{sandbox.SandboxId}' is obsolete; active sandbox is '{active.SandboxId}'.");
+        var stored = await Context.LeaseStore.LoadAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false);
+        if (stored is not null && !string.Equals(stored.SandboxId, sandbox.SandboxId, StringComparison.Ordinal))
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"{BackendName} sandbox handle for '{sandbox.SandboxId}' is obsolete; persisted lease references '{stored.SandboxId}'.");
+        return stored;
     }
-
     public async Task<bool> DestroyAsync(string agentName, string threadKey, bool purgeWorkspace = false, CancellationToken ct = default)
     {
-        using var gate = await EnterGateAsync(agentName, threadKey, ct).ConfigureAwait(false);
+        await using var exclusive = await EnterExclusiveAsync(agentName, threadKey, ct).ConfigureAwait(false);
         if (GetActive(agentName, threadKey) is { } sandbox
             && await sandbox.DestroyUnderGateAsync(purgeWorkspace, ct).ConfigureAwait(false))
             return true;
@@ -251,22 +289,15 @@ public abstract class SandboxProviderBase : IAgentSandboxProvider
     /// purpose or another handle already took over; a retained handle would otherwise bring it back, or orphan the
     /// newer sandbox, on its next command.
     /// </summary>
-    internal async Task<SandboxLeaseRef> LoadRecoverableLeaseAsync(
-        SandboxBase sandbox, string sandboxId, string providerLabel, CancellationToken ct)
+    internal async Task<SandboxLeaseRef> LoadRecoverableLeaseAsync(SandboxBase sandbox, CancellationToken ct)
     {
-        if (GetActive(sandbox.AgentName, sandbox.ThreadKey) is { } active && !ReferenceEquals(active, sandbox))
-            throw new SandboxException(SandboxErrorCode.ProviderError,
-                $"{providerLabel} sandbox handle for '{sandboxId}' is obsolete; active sandbox is '{active.SandboxId}'.");
-        var stored = await Context.LeaseStore.LoadAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false);
+        var stored = await LoadLeaseForCurrentHandleAsync(sandbox, ct).ConfigureAwait(false);
         if (stored is null)
             throw new SandboxException(SandboxErrorCode.ProviderError,
-                $"{providerLabel} sandbox lease for '{sandboxId}' was removed and cannot be recovered.");
+                $"{BackendName} sandbox lease for '{sandbox.SandboxId}' was removed and cannot be recovered.");
         if (string.Equals(stored.Metadata?.GetValueOrDefault("explicitlyDestroyed"), "true", StringComparison.OrdinalIgnoreCase))
             throw new SandboxException(SandboxErrorCode.ProviderError,
-                $"{providerLabel} sandbox '{sandboxId}' has been destroyed and cannot be recovered.");
-        if (!string.Equals(stored.SandboxId, sandboxId, StringComparison.Ordinal))
-            throw new SandboxException(SandboxErrorCode.ProviderError,
-                $"{providerLabel} sandbox handle for '{sandboxId}' is obsolete; persisted lease references '{stored.SandboxId}'.");
+                $"{BackendName} sandbox '{sandbox.SandboxId}' has been destroyed and cannot be recovered.");
         return stored;
     }
 

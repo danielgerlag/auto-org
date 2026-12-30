@@ -1703,6 +1703,8 @@ def test_e2b_snapshot_serializes_with_recovery_and_rejects_obsolete_handle() -> 
             return _Response()
         if path == "/v2/sandboxes/sbx-1/connect":
             raise HTTPError(request.full_url, 404, "gone", None, None)
+        if path == "/v2/sandboxes/sbx-2/connect":
+            return _Response(b'{"sandboxID":"sbx-2","envdAccessToken":"tok-2"}')
         if path == "/process.Process/Start":
             sbx_id = _headers(request)["e2b-sandbox-id"]
             proc = json.loads(request.data[5:].decode())["process"]
@@ -1748,5 +1750,17 @@ def test_e2b_snapshot_serializes_with_recovery_and_rejects_obsolete_handle() -> 
         with pytest.raises(SandboxError, match="obsolete"):
             sbx.snapshot()
         assert paused_ids == ["sbx-1"]
+
+        # Reaping and reconnecting the same sandbox publishes a new handle; the old one would save outdated lease data.
+        persisted.sandbox_id = "sbx-2"
+        persisted.last_active_utc = "2020-01-01T00:00:00Z"
+        lease_store.save(persisted)
+        threading.Event().wait(0.02)
+        assert provider.reap_idle(0, True) == 1
+        reconnected, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        assert reconnected.sandbox_id == "sbx-2" and reconnected is not sbx
+        with pytest.raises(SandboxError, match="obsolete"):
+            sbx.snapshot()
+        assert lease_store.load("Agent", "thread").state == "running"
     finally:
         provider.close()

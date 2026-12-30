@@ -485,7 +485,7 @@ class SandboxBase:
         return True
 
     def destroy(self, purge_workspace: bool = False) -> None:
-        with self._provider._gate(self.agent_name, self.thread_key):
+        with self._provider._exclusive(self.agent_name, self.thread_key):
             self._destroy_under_gate(purge_workspace)
 
     def _destroy_under_gate(self, purge_workspace: bool) -> bool:
@@ -690,7 +690,7 @@ class SandboxProviderBase:
     def acquire(
         self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]
     ) -> tuple[Any, SandboxLeaseRef, bool, bool]:
-        with self._lock_ownership(agent_name, thread_key), self._gate(agent_name, thread_key):
+        with self._exclusive(agent_name, thread_key):
             return self._acquire_under_gate(agent_name, thread_key, profile_name, profile_cfg)
 
     # -- Locking
@@ -720,6 +720,12 @@ class SandboxProviderBase:
         if self._is_turn_active is not None and self._is_turn_active(agent_name, thread_key):
             return nullcontext()
         return self._lease_store.lock_sandbox(self._resolve_lock_agent(agent_name, thread_key, lease), thread_key)
+
+    @contextmanager
+    def _exclusive(self, agent_name: str, thread_key: str) -> Iterator[None]:
+        """Hold the ownership lock and the gate, so no replica can acquire a replacement during a change."""
+        with self._lock_ownership(agent_name, thread_key), self._gate(agent_name, thread_key):
+            yield
 
     # -- Active sandboxes and runtime hooks
 
@@ -774,28 +780,19 @@ class SandboxProviderBase:
 
     # -- Leases
 
-    def _load_recoverable_lease(self, sandbox: SandboxBase, sandbox_id: str, provider_label: str) -> SandboxLeaseRef:
+    def _load_recoverable_lease(self, sandbox: SandboxBase) -> SandboxLeaseRef:
         """Load the lease of a lost remote sandbox so its handle can replace it.
 
         Refuses when the sandbox was destroyed on purpose or another handle already took over; a retained handle would
         otherwise bring it back, or orphan the newer sandbox, on its next command.
         """
-        active = self._get_active(sandbox.agent_name, sandbox.thread_key)
-        if active is not None and active is not sandbox:
-            raise SandboxError(
-                "PROVIDER_ERROR",
-                f"{provider_label} sandbox handle for '{sandbox_id}' is obsolete; active sandbox is '{active.sandbox_id}'.",
-            )
-        stored = self._lease_store.load(sandbox.agent_name, sandbox.thread_key)
+        stored = self._load_lease_for_current_handle(sandbox)
         if stored is None:
-            raise SandboxError("PROVIDER_ERROR", f"{provider_label} sandbox lease for '{sandbox_id}' was removed and cannot be recovered.")
-        if str(stored.metadata.get("explicitlyDestroyed") or "").lower() == "true":
-            raise SandboxError("PROVIDER_ERROR", f"{provider_label} sandbox '{sandbox_id}' has been destroyed and cannot be recovered.")
-        if stored.sandbox_id != sandbox_id:
             raise SandboxError(
-                "PROVIDER_ERROR",
-                f"{provider_label} sandbox handle for '{sandbox_id}' is obsolete; persisted lease references '{stored.sandbox_id}'.",
+                "PROVIDER_ERROR", f"{self.backend_name} sandbox lease for '{sandbox.sandbox_id}' was removed and cannot be recovered."
             )
+        if str(stored.metadata.get("explicitlyDestroyed") or "").lower() == "true":
+            raise SandboxError("PROVIDER_ERROR", f"{self.backend_name} sandbox '{sandbox.sandbox_id}' has been destroyed and cannot be recovered.")
         return stored
 
     def _find_replacement_id(self, sandbox: SandboxBase) -> str | None:
@@ -809,14 +806,24 @@ class SandboxProviderBase:
         stored = self._lease_store.load(sandbox.agent_name, sandbox.thread_key)
         return stored.sandbox_id if stored is not None and stored.sandbox_id != sandbox.sandbox_id else None
 
-    def _ensure_not_replaced(self, sandbox: SandboxBase) -> None:
-        replacement_id = self._find_replacement_id(sandbox)
-        if replacement_id is not None:
+    def _load_lease_for_current_handle(self, sandbox: SandboxBase) -> SandboxLeaseRef | None:
+        """Load the lease for a change made through `sandbox`, and reject a handle that is no longer the published one.
+
+        An older handle to the same sandbox is rejected too, because it would save outdated lease data.
+        """
+        active = self._get_active(sandbox.agent_name, sandbox.thread_key)
+        if active is not None and active is not sandbox:
             raise SandboxError(
                 "PROVIDER_ERROR",
-                f"{self.backend_name} sandbox handle for '{sandbox.sandbox_id}' is obsolete; '{replacement_id}' replaced it.",
+                f"{self.backend_name} sandbox handle for '{sandbox.sandbox_id}' is obsolete; active sandbox is '{active.sandbox_id}'.",
             )
-
+        stored = self._lease_store.load(sandbox.agent_name, sandbox.thread_key)
+        if stored is not None and stored.sandbox_id != sandbox.sandbox_id:
+            raise SandboxError(
+                "PROVIDER_ERROR",
+                f"{self.backend_name} sandbox handle for '{sandbox.sandbox_id}' is obsolete; persisted lease references '{stored.sandbox_id}'.",
+            )
+        return stored
     @staticmethod
     def _is_live_state(state: str | None) -> bool:
         return str(state or "").lower() in _LIVE_STATES
@@ -872,7 +879,7 @@ class SandboxProviderBase:
         return sandbox.snapshot() if sandbox is not None else self._lease_store.load(agent_name, thread_key)
 
     def destroy(self, agent_name: str, thread_key: str, purge_workspace: bool = False) -> bool:
-        with self._gate(agent_name, thread_key):
+        with self._exclusive(agent_name, thread_key):
             sandbox = self._get_active(agent_name, thread_key)
             if sandbox is not None and sandbox._destroy_under_gate(purge_workspace):
                 return True

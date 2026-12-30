@@ -313,8 +313,8 @@ class DaytonaSandbox(ShellSandbox):
         return SandboxExecResult(exit_code, stdout, stderr, elapsed_ms, timed_out=timed_out)
 
     def snapshot(self) -> SandboxLeaseRef:
-        with self._provider._gate(self.agent_name, self.thread_key):
-            self._provider._ensure_not_replaced(self)
+        with self._provider._exclusive(self.agent_name, self.thread_key):
+            self._provider._load_lease_for_current_handle(self)
             return self._provider._snapshot_lease(self.current_lease)
 
 
@@ -741,16 +741,16 @@ class DaytonaSandboxProvider(SandboxProviderBase):
         return sbx, lease, needs_create, hydrated
 
     def _recover_stale_sandbox(self, sandbox: DaytonaSandbox, profile_cfg: dict[str, Any], failed_sandbox_id: str) -> None:
-        with self._gate(sandbox.agent_name, sandbox.thread_key):
+        with self._exclusive(sandbox.agent_name, sandbox.thread_key):
             if sandbox.sandbox_id != failed_sandbox_id:
                 return
             self._replace_stale_sandbox_under_lock(sandbox, profile_cfg, failed_sandbox_id)
 
     def _recover_stopped_sandbox(self, sandbox: DaytonaSandbox, profile_cfg: dict[str, Any], failed_sandbox_id: str) -> None:
-        with self._gate(sandbox.agent_name, sandbox.thread_key):
+        with self._exclusive(sandbox.agent_name, sandbox.thread_key):
             if sandbox.sandbox_id != failed_sandbox_id:
                 return
-            self._load_recoverable_lease(sandbox, failed_sandbox_id, "Daytona")
+            self._load_recoverable_lease(sandbox)
             should_delete_old = False
             exists, probed_state, probed_toolbox_url = self._probe_remote_sandbox(failed_sandbox_id)
             if exists:
@@ -801,7 +801,7 @@ class DaytonaSandboxProvider(SandboxProviderBase):
             )
 
     def _replace_stale_sandbox_under_lock(self, sandbox: DaytonaSandbox, profile_cfg: dict[str, Any], failed_sandbox_id: str) -> None:
-        stored = self._load_recoverable_lease(sandbox, failed_sandbox_id, "Daytona")
+        stored = self._load_recoverable_lease(sandbox)
         self._deactivate(sandbox.agent_name, sandbox.thread_key, only=sandbox)
         sandbox.revoke_hooks()
 
@@ -962,7 +962,7 @@ class DaytonaSandboxProvider(SandboxProviderBase):
         sbx = self._get_active(agent_name, thread_key)
         if sbx is not None:
             return sbx.snapshot()
-        with self._gate(agent_name, thread_key):
+        with self._exclusive(agent_name, thread_key):
             existing = self._lease_store.load(agent_name, thread_key)
             return self._snapshot_lease(existing) if existing is not None else None
 

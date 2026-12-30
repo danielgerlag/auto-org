@@ -272,7 +272,7 @@ sandbox_scope = "caller"            # rejected at startup if bound by an actor o
 2. **Explicit workflow cleanup:** For bounded workflows (such as an issue-to-PR run), call `sandboxes.DestroyAsync(agentName, key, purgeWorkspace: true)` once the workflow reaches a terminal state to remove the container, volume, and lease immediately.
 3. **Operator controls:** Use Mission Control (**Explore → Sandboxes**) to **Snapshot**, **Revoke**, or **Destroy / Purge** any sandbox on demand.
 
-Destroying a sandbox without a purge keeps its lease, marked `terminated`. Code still holding the old sandbox handle can't bring a destroyed Daytona or E2B sandbox back; acquire it again instead. If the backend refuses to delete the sandbox, the call fails and the lease stays as it was, so you can retry.
+Destroying a sandbox without a purge keeps its lease, marked `terminated`. Code still holding the old sandbox handle can't bring a destroyed Daytona or E2B sandbox back; acquire it again instead. If the backend refuses to delete the sandbox, the call fails and the lease stays as it was, so you can retry. If another replica is running a turn in the sandbox, the call waits for that turn to finish.
 
 The Docker reaper also scans at startup. Expired containers without a lease, or whose profile no longer exists, are stopped without deleting their workspaces. After migration it removes the old container, but only deletes its volume when the current lease points to a workspace archive. Multi-node Docker recovery assumes a Docker daemon and stable node ID per node, plus a shared thread store with distributed locking (such as Postgres) to serialize acquisition and recovery.
 
