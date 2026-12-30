@@ -59,7 +59,7 @@ public sealed class OrleansIngressExecutor(
                         var grain = OrleansOrgRouter.GetStatefulActor(grains, actor, key);
                         return IngressExecution.HandedOff(
                             MapOutcome(commit.Outcome, actor), podId,
-                            flushCt => grain.FlushPendingOutboxAsync().WaitAsync(flushCt));
+                            flushCt => DeliverAsync(grain, dto.InboxRootEnvelopeId, flushCt));
                     }
                     return IngressExecution.Completed(MapOutcome(commit.Outcome, actor), podId);
                 }
@@ -89,6 +89,18 @@ public sealed class OrleansIngressExecutor(
                 env.EnvelopeId, env.CorrelationId, env.Target, env.MsgType);
             return IngressExecution.Fail(InboxOutcome.InternalError, ex.Message);
         }
+    }
+
+    /// <summary>
+    /// Delivers what the entry committed. Throws when some of it is dead, so that its receipt doesn't report complete outputs.
+    /// Another flush may have dead-lettered it before this one began, so the grain's stored record decides.
+    /// </summary>
+    private static async Task DeliverAsync(IOrgActorGrain grain, string rootEnvelopeId, CancellationToken ct)
+    {
+        await grain.FlushPendingOutboxAsync().WaitAsync(ct).ConfigureAwait(false);
+        var state = await grain.InspectStateAsync().WaitAsync(ct).ConfigureAwait(false);
+        if (state.DeadOutbox.Find(item => item.InboxRootEnvelopeId == rootEnvelopeId) is { } dead)
+            throw new InvalidOperationException($"Effects of inbox envelope '{rootEnvelopeId}' were dead-lettered: {dead.LastError}");
     }
 
     /// <summary>Grain step names to the shared outcome vocabulary.</summary>

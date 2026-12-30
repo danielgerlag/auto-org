@@ -99,8 +99,8 @@ public interface IOrgActorGrain : IGrainWithStringKey
     /// </summary>
     Task<int> RequeueDeadOutboxAsync(Guid itemId);
     /// <summary>
-    /// Delivers the grain's outbox and returns how many items were delivered. Throws when some were not: a failure or a busy
-    /// receiver stops the delivery until its retry. A dead-lettered turn doesn't, so its error is thrown after the other turns.
+    /// Delivers the grain's outbox and returns how many items were delivered. Throws when a failure or a busy receiver stopped it
+    /// until its retry. A dead-lettered turn doesn't stop it: look for those in <see cref="OrleansActorRecord.DeadOutbox"/>.
     /// </summary>
     [AlwaysInterleave] Task<int> FlushPendingOutboxAsync();
     Task<OrleansActorRecord> InspectStateAsync();
@@ -824,7 +824,6 @@ public abstract class OrgActorGrainBase(
     {
         var (actorName, entityKey, _) = ResolveIdentity();
         int flushed = 0;
-        System.Runtime.ExceptionServices.ExceptionDispatchInfo? deadLettered = null;
         while (true)
         {
             PendingOutboxItemDto next;
@@ -834,8 +833,6 @@ public abstract class OrgActorGrainBase(
                 if (storage.State.PendingOutbox.Count == 0)
                 {
                     await StopOutboxReminderAsync();
-                    // Other turns were delivered, but the caller must not report complete outputs.
-                    deadLettered?.Throw();
                     return flushed;
                 }
                 await EnsureOutboxReminderAsync();
@@ -901,7 +898,6 @@ public abstract class OrgActorGrainBase(
                 var permanent = ex is UnknownEmitTargetException or ToolBudgetExceededException || IsRevoked(actorName, next);
                 var dead = await RecordOutboxFailureAsync(next, next.ItemId, ex.Message, permanent);
                 if (!dead) throw;
-                deadLettered ??= System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
                 continue;
             }
 

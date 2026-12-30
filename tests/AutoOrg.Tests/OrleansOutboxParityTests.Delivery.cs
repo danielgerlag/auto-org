@@ -230,9 +230,11 @@ public sealed partial class OrleansOutboxParityTests
             new InboxAdmissionInfo(DateTimeOffset.UtcNow, "silo", "body"), "receipt"), default);
 
         var denied = await HandOffAsync("Work");
-        await HandOffAsync("Done");
-        // The lane marks the outputs complete only when this succeeds.
-        await Assert.ThrowsAsync<MemoryAccessDeniedException>(() => denied.DeferredFlush!(default));
+        var other = await HandOffAsync("Done");
+        // Something else flushes first. The lane marks the outputs complete only when its own flush succeeds.
+        await grain.FlushPendingOutboxAsync();
+        await other.DeferredFlush!(default);
+        Assert.Contains("Trail", (await Assert.ThrowsAsync<InvalidOperationException>(() => denied.DeferredFlush!(default))).Message);
         Assert.Equal(3, (await grain.InspectStateAsync()).DeadOutbox.Count);
         Assert.Equal("Done", Assert.Single(silo.Engine.GetExternalOutputs()).MsgType);
     }
