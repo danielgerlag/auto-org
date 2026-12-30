@@ -279,20 +279,30 @@ describe(name, { skip }, () => {
 
   test('P1-12 resetting the passkey approves nothing', async () => {
     const { ai, user } = await liveDesk();
-    await ai.call('send_work', claim('C1'));
-    await ai.call('propose_change', { org_id: org, source: withoutGate(source) });
+    const sent = await ai.call('send_work', claim('C1'));
+    assert.equal(sent.data.status, 'awaiting_role_task');
+    const [original] = await tasks();
+    assert.ok(typeof original?.taskId === 'string' && original.taskId.length);
+    const change = await ai.call('propose_change', { org_id: org, source: withoutGate(source) });
+    assert.equal(change.data.status, 'consent_required');
     on.reset();
     const shown = await ai.call('show_org', { org_id: org });
     assert.equal(shown.data.mode, 'draft');
     const waiting = await approvals(ai);
-    assert.deepEqual([waiting.decisions.length, waiting.changes.length], [0, 0], "a reset discards what was waiting");
+    assert.deepEqual([waiting.decisions.length, waiting.changes.length], [0, 0]);
     const next = await person();
     const proposal = await ai.call('propose_change', { org_id: org, go_live: true });
     await user.open(proposal.data.consentUrl);
     await user.page.getByRole('button', { name: 'Set up passkey' }).waitFor();
     await next.enroll(proposal.data.consentUrl);
     await next.decide(proposal.data.consentUrl);
-    assert.equal((await tasks()).length, 0, 'the old request is gone, not answerable by the new passkey');
+    // Drafts have a separate inbox. Only going live again exposes a decision left in the old one.
+    assert.equal((await ai.call('show_org', { org_id: org })).data.mode, 'live');
+    const live = await on.http('GET', `/v1/orgs/${org}/role-tasks/pending`);
+    assert.equal(live.status, 200);
+    assert.ok(Array.isArray(live.json?.pending));
+    if (live.json.pending.some(task => task.taskId === original.taskId)) assert.fail("a reset discards what was waiting");
+    assert.equal(live.json.pending.length, 0);
     assert.equal(bank.requests.length, 0);
   });
 

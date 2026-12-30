@@ -60,8 +60,11 @@ SAFEGUARDS = [
      'if (record.Status != "active" && !action.Equals("upgrade", StringComparison.OrdinalIgnoreCase)) return true;', "", "redeploying identical"),
     ("source is self-contained", "src/core/AutoOrg.Core/AorgParser.cs",
      "if (_selfContained)", "if (false)", "source can’t pull in"),
-    ("running a program needs the owner", DESKTOP + "OwnerGate.cs",
-     ": mine.FirstConsent(body))", ": null)", "P2-11 running a program"),
+    # Proposal and inspection both consult this decision. Mutating only the proposal
+    # leaves the inspection blocked and tests an internal error instead of the invariant.
+    ("running a program needs the owner", DESKTOP + "DesktopConnections.cs",
+     'return ($"Connect the tool {target.Name}", points);',
+     'return target.Url is null ? null : ($"Connect the tool {target.Name}", points);', "P2-11 running a program"),
     ("raising a spending limit needs the owner", DESKTOP + "DesktopConnections.cs",
      'return next > Spend.LimitFor(orgId, org.InboxScope) ? "Raising a spending limit needs your passkey." : null;', "return null;", "P2-10 raising"),
     ("a live organization's secrets need the owner", DESKTOP + "DesktopConnections.cs",
@@ -227,6 +230,8 @@ ASSERTIONS = {"a repeated check has the same key": "listener replay must reuse t
 # for the observed regression. An ordinary comparison with the same message
 # (e.g. child exit 1 vs 0) is insufficient evidence.
 EXPLICIT_FAILURES = {
+    "whoever answers proves to be the host", "a proof is good for one port",
+    "a reset discards what was waiting", "running a program needs the owner",
     "the environment is not readable", "organizations reach only the public internet",
     "only listed bindings are allowed", "ids lead only into the caller's own part",
     "an approval holds the connections on every replica", "a decision has one name on every replica",

@@ -461,11 +461,14 @@ describe('phase 2: connections', () => {
     assert.match((await ai.call('connect_tool', local, { fails: true })).text, /has to store notes_key/);
     await addSecret('notes_key', 'value-for-the-program');
     const asked = await ai.call('connect_tool', local);
-    assert.equal(asked.data.status, 'consent_required', "running a program needs the owner");
+    // Only this program writes the marker. A failed inspection alone says nothing about execution.
+    const exposed = filesWith(on, 'value-for-the-program');
+    if (exposed.includes(marker)) assert.fail("running a program needs the owner");
+    assert.equal(asked.data.status, 'consent_required');
     assert.match(asked.text, /Runs this program on your computer/);
     assert.match(asked.text, /Gives it these stored secrets: notes_key/);
     assert.match(asked.data.points[0].detail, /NOTES_KEY = \$\{secret:notes_key\}$/, 'a variable can change what the program does');
-    assert.equal(filesWith(on, 'value-for-the-program').length, 0, 'it did not run');
+    assert.deepEqual(exposed, []);
     assert.equal((await ai.call('list_approvals')).data.changes.length, 1);
     await user.enroll(asked.data.consentUrl);
     await user.decide(asked.data.consentUrl);

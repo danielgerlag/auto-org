@@ -104,5 +104,8 @@ export function expectOneOffer(replies, changes, marker) {
       urls.push(reply.data.approvalUrl);
     }
   }
-  if (urls.length !== 2 || new Set(urls).size !== 1 || changes.length !== 1) assert.fail(marker);
+  // Missing responses or proposals are not evidence that competing offers were accepted.
+  assert.ok(urls.length >= 2, 'expected two successful copies of the winning offer');
+  assert.ok(changes.length >= 1, 'expected a pending approval');
+  if (urls.length > 2 || new Set(urls).size > 1 || changes.length > 1) assert.fail(marker);
 }

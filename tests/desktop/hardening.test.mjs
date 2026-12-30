@@ -1,7 +1,7 @@
 // Ways an agent might get around the owner without touching the passkey, each found by trying it.
 import assert from 'node:assert/strict';
 import { expectProposal } from './safeguard-assertions.mjs';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { after, afterEach, beforeEach, test } from 'node:test';
@@ -36,13 +36,16 @@ test('redeploying identical source does not resume a paused live organization', 
 
 test('whoever has the port of a stopped host never gets the token, not even by passing on what the real one says', async () => {
   await ai.call('list_orgs');
-  const { port } = on.endpoint(), heard = [], asked = [];
+  const { port } = on.endpoint(), asked = [];
+  const file = join(on.home, 'endpoint.json');
+  let sentAuthorization = false;
   await on.kill();
-  let real, putBack;
+  let real, putBack = () => unlinkSync(file);
   const stranger = createServer(async (request, reply) => {
-    heard.push(request.headers.authorization);
+    // Record only the violation. The reporter must never serialize the header.
+    sentAuthorization ||= Boolean(request.headers.authorization);
     asked.push(request.url);
-    if (!real || request.headers.authorization) return reply.writeHead(200, { 'Content-Type': 'application/json' }).end('{"orgs":[]}');
+    if (!real || request.headers.authorization) return reply.writeHead(200, { 'Content-Type': 'application/json' }).end('{"orgs":[],"tasks":[]}');
     // Before the answer: a client that looks again and still finds this one would start another host, which outlives the test.
     putBack();
     const said = await call(`http://127.0.0.1:${real}${request.url}`);
@@ -53,22 +56,28 @@ test('whoever has the port of a stopped host never gets the token, not even by p
   await until('the port', () => new Promise(done => stranger.once('error', () => done(false)).listen(port, '127.0.0.1', () => done(true))), 60_000);
   try {
     // The number of a process that ended is given to another one sooner or later.
-    const file = join(on.home, 'endpoint.json'), pretend = changes => writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, 'utf8')), port, processId: process.pid, ...changes }));
+    const pretend = () => writeFileSync(file, JSON.stringify({ ...on.endpoint(), port, processId: process.pid }));
     pretend();
     assert.match((await ai.call('list_orgs')).text, /no organizations yet/);
     real = on.endpoint().port;
-    assert.deepEqual(heard.filter(Boolean), [], "whoever answers proves to be the host");
-    assert.notEqual(real, port, "whoever answers proves to be the host");
+    if (sentAuthorization) assert.fail("whoever answers proves to be the host");
+    assert.notEqual(real, port);
     const own = on.endpoint(), before = asked.length;
     putBack = () => writeFileSync(file, JSON.stringify(own));
     pretend();
     await ai.call('list_orgs');
-    assert.deepEqual(heard.filter(Boolean), [], "a proof is good for one port");
+    if (sentAuthorization) assert.fail("a proof is good for one port");
     assert.ok(asked.length > before, 'the question was passed on');
-    assert.equal(on.endpoint().processId, own.processId, "a proof is good for one port");
-  } finally { stranger.closeAllConnections(); stranger.close(); }
+    assert.equal(on.endpoint().processId, own.processId);
+  } finally {
+    stranger.closeAllConnections();
+    stranger.close();
+    // A failed assertion must not leave the test runner as the PID for dispose() to kill.
+    const current = on.endpoint();
+    if (current?.port === port && current.processId === process.pid) putBack();
+  }
   assert.ok(asked.length > 0 && asked.every(url => url.startsWith('/desktop/identity?challenge=')), asked.join(' '));
-  assert.deepEqual(heard.filter(Boolean), [], "whoever answers proves to be the host");
+  assert.equal(sentAuthorization, false);
 });
 
 test('source can’t pull in a file from this computer', async () => {

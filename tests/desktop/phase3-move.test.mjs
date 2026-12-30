@@ -314,7 +314,7 @@ describe('phase 3: moving', { skip }, () => {
     expectOneOffer(many, changes, "one offer arrives at a time");
     const [{ json }] = await db.query("SELECT json FROM autoorg_host_documents WHERE name = $1", [`parcels/${id(101)}`]);
     const title = JSON.parse(JSON.parse(json).json).title;
-    if (!changes[0].title.includes(`Take in ${title} from`)) assert.fail("one offer arrives at a time");
+    assert.ok(changes[0].title.includes(`Take in ${title} from`), 'the pending approval must match the stored offer');
     // The release alone doesn't start it, nor does accepting without it. An AI app can't accept.
     assert.match((await ai.call('receive_org', { step: 'activate', transfer_id: id(100), release }, { fails: true })).text, /hasn't accepted/);
     assert.equal((await on.http('POST', `/desktop/moves/${id(100)}/accept`, {}, { cookie: await signIn(on, 'ana'), origin: on.origin })).status, 403);

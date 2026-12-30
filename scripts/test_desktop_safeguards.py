@@ -101,6 +101,18 @@ class SafeguardTests(unittest.TestCase):
         body = f"test('P1-06 fixture', async t => {{ const tag = {marker!r}; {statement} }});"
         return gate.detected(self.run_case(body), self.identity, marker)
 
+    def test_setup_or_metadata_failures_do_not_prove_a_desktop_regression(self):
+        for marker, incidental in (
+            ("a reset discards what was waiting", "assert.equal(1, 0, tag)"),
+            ("running a program needs the owner", "assert.equal(undefined, 'consent_required', tag)"),
+            ("whoever answers proves to be the host", "assert.notEqual(1234, 1234, tag)"),
+            ("a proof is good for one port", "assert.equal(1234, 5678, tag)"),
+        ):
+            with self.subTest(marker=marker):
+                with self.assertRaises(gate.Inconclusive):
+                    self.classify(marker, incidental)
+                self.assertTrue(self.classify(marker, "assert.fail(tag)"))
+
     def test_only_a_still_running_child_marks_a_shutdown_regression(self):
         def shutdown(action, *, timeout=5000):
             return f"""
@@ -155,6 +167,9 @@ class SafeguardTests(unittest.TestCase):
             (replay, "assert.deepEqual(failed.json.tasks, [], tag)"),
             (offer, "expectOneOffer([won, {isError:true,text:'HTTP 500'}], [], tag)"),
             (offer, "expectOneOffer([won, {data:{}}], [], tag)"),
+            (offer, "expectOneOffer(Array(8).fill(conflict), [], tag)"),
+            (offer, "expectOneOffer([won, ...Array(7).fill(conflict)], [{}], tag)"),
+            (offer, "expectOneOffer([won, won], [], tag)"),
             (offer, "assert.deepEqual([0,1,1], [1,1,1], tag)"),
         ]:
             with self.subTest(statement=statement), self.assertRaises(gate.Inconclusive):
@@ -166,7 +181,11 @@ class SafeguardTests(unittest.TestCase):
             (replay, "expectNoReplayedDecision(tasks, tasks, 'old', tag)",
              "expectNoReplayedDecision(tasks, tasks, 'other', tag)"),
             (offer, "expectOneOffer([won, won, conflict], [{}], tag)",
-             "expectOneOffer([won, won, won], [{},{}], tag)"),
+             "expectOneOffer([won, won, won], [{}], tag)"),
+            (offer, "expectOneOffer([won, won], [{}], tag)",
+             "expectOneOffer([won, {data:{phase:'offered',approvalUrl:'two'}}], [{}], tag)"),
+            (offer, "expectOneOffer([won, won], [{}], tag)",
+             "expectOneOffer([won, won], [{},{}], tag)"),
         ]:
             with self.subTest(marker=marker):
                 self.assertFalse(self.classify(marker, setup + control))
