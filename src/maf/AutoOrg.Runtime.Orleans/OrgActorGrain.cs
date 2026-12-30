@@ -390,8 +390,20 @@ public abstract class OrgActorGrainBase(
 
     public Task<OrleansCommitResult> CommitMixedAsync(OrleansEnvelopeDto dto) => CommitEnvelopeAsync(dto);
 
-    public Task<OrleansCommitResult> CommitEnvelopeAsync(OrleansEnvelopeDto dto)
-        => CommitEnvelopeCoreAsync(dto, replay: null);
+    public async Task<OrleansCommitResult> CommitEnvelopeAsync(OrleansEnvelopeDto dto)
+    {
+        OrleansCommitResult result;
+        try { result = await CommitEnvelopeCoreAsync(dto, replay: null); }
+        catch (Exception ex) when (ex is OrgSecurityViolationException or OrgAclDeniedException or OrgValueTypeException)
+        {
+            // Delivering the response again can't succeed. After any other failure it can, so the gate stays held.
+            await ReleaseHeldGateAsync(dto);
+            throw;
+        }
+        // A commit has replaced the mark. Any other outcome means that the response changed nothing.
+        await ReleaseHeldGateAsync(dto);
+        return result;
+    }
 
     private async Task<OrleansCommitResult> CommitEnvelopeCoreAsync(OrleansEnvelopeDto dto, PendingOutboxItemDto? replay)
     {
@@ -522,14 +534,6 @@ public abstract class OrgActorGrainBase(
                             break;
                         }
                 }
-
-                // The held response has had its turn. If it changed nothing, the gate can time out again.
-                if (step is not Committed && roleTaskGateId is not null && storage.State.ResolvedRoleTaskGates.GetValueOrDefault(roleTaskGateId) == ResponseHeld)
-                {
-                    var before = CloneRecord(storage.State);
-                    storage.State.ResolvedRoleTaskGates.Remove(roleTaskGateId);
-                    await PersistStateOrRestoreAsync(before);
-                }
             }
         }
         finally
@@ -621,6 +625,24 @@ public abstract class OrgActorGrainBase(
             var before = CloneRecord(storage.State);
             if (storage.State.ResolvedRoleTaskGates.TryAdd(RoleTaskGateId(role, dto, payload), ResponseHeld))
                 await PersistStateOrRestoreAsync(before);
+        }
+        finally { _stateLock.Release(); }
+    }
+
+    /// <summary>The held response has had its turn: if its gate is still open, it can time out again.</summary>
+    private async Task ReleaseHeldGateAsync(OrleansEnvelopeDto dto)
+    {
+        if (!storage.State.ResolvedRoleTaskGates.ContainsValue(ResponseHeld)) return;
+        var payload = OrleansWire.Decode(dto.PayloadJson);
+        if (payload.GetValueOrDefault("role") is not string role) return;
+        var gateId = RoleTaskGateId(role, dto, payload);
+        await _stateLock.WaitAsync();
+        try
+        {
+            if (storage.State.ResolvedRoleTaskGates.GetValueOrDefault(gateId) != ResponseHeld) return;
+            var before = CloneRecord(storage.State);
+            storage.State.ResolvedRoleTaskGates.Remove(gateId);
+            await PersistStateOrRestoreAsync(before);
         }
         finally { _stateLock.Release(); }
     }

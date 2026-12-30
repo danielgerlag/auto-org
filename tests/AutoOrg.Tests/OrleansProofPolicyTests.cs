@@ -31,6 +31,7 @@ public sealed class OrleansProofPolicyTests : IDisposable
     private readonly ConcurrentQueue<string> _delivered = new();
     private readonly LogCapture _logs = new();
     private int _reverified;
+    private Exception? _lookupError;
 
     public void Dispose() => _key.Dispose();
 
@@ -45,9 +46,18 @@ public sealed class OrleansProofPolicyTests : IDisposable
         }
     };
 
-    private static string Source(string version, int count) => $$"""
+    private const string Response = """
+        on a: Approve from Owner {
+              let hit = call Lookup.peek(a.id)
+              require count < 2
+              count = 3
+            }
+        """;
+
+    private static string Source(string version, int count, string response = Response) => $$"""
         org PolicyDesk version "{{version}}"
           msg Charge(id: Id)
+          readonly tool Lookup { peek(id: Id) -> Str }
           irreversible tool Ledger { charge(id: Id) -> Str }
           task Approve(id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
           role Owner sla 1h timeout expire
@@ -57,10 +67,7 @@ public sealed class OrleansProofPolicyTests : IDisposable
               count = {{count}}
               call Ledger.charge(c.id)
             }
-            on a: Approve from Owner {
-              require count < 2
-              count = 3
-            }
+            {{response}}
             on timeout Approve { count = 5 }
           }
           verify Desks {
@@ -73,10 +80,10 @@ public sealed class OrleansProofPolicyTests : IDisposable
     private static OrgBundle Unsigned(string version, int count)
         => OrgBundle.Build(AorgParser.Parse(Source(version, count)), Source(version, count), new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
 
-    private OrgBundle Signed(string version, int count)
+    private OrgBundle Signed(string version, int count, string response = Response)
     {
-        var spec = AorgParser.Parse(Source(version, count));
-        return ProofCertifier.Seal(spec, Source(version, count), ProofCertifier.Certify(spec).Certificate!, _key);
+        var spec = AorgParser.Parse(Source(version, count, response));
+        return ProofCertifier.Seal(spec, Source(version, count, response), ProofCertifier.Certify(spec).Certificate!, _key);
     }
 
     private async Task WithSiloAsync(OrleansActorSettings settings, Func<IGrainFactory, Task> run)
@@ -87,7 +94,7 @@ public sealed class OrleansProofPolicyTests : IDisposable
             {
                 services.AddKeyedSingleton<IGrainStorage>("AutoOrgStore", _storage);
                 services.AddSingleton(settings);
-                services.AddSingleton<IOrleansEffectHost>(new RecordingEffectHost(_delivered));
+                services.AddSingleton<IOrleansEffectHost>(new RecordingEffectHost(_delivered, () => _lookupError));
                 services.AddLogging(logging => logging.AddProvider(_logs));
             })
             .Build();
@@ -186,8 +193,11 @@ public sealed class OrleansProofPolicyTests : IDisposable
         });
     }
 
-    [Fact]
-    public async Task AHeldResponseThatIsRefusedAfterTheMigrationLetsTheTaskTimeOut()
+    [Theory]
+    [InlineData("guard")]
+    [InlineData("budget")]
+    [InlineData("route")]
+    public async Task AHeldResponseThatFailsForGoodAfterTheMigrationLetsTheTaskTimeOut(string failure)
     {
         await StoreUnsignedAsync(json => json, "K");
         await OnStrictHostAsync(async grains =>
@@ -199,11 +209,19 @@ public sealed class OrleansProofPolicyTests : IDisposable
                 PayloadJson = new() { ["id"] = "\"K\"", ["role"] = "\"Owner\"", ["hash"] = "\"h\"", ["approved"] = "true" }
             };
             await Assert.ThrowsAsync<ActorBundleRejectedException>(() => grain.ReceiveEnvelopeAsync(response));
-            Assert.True(await grain.MigrateStateAsync(Signed("2.0.0", 2).ToManifestJson()));
+            Assert.True(await grain.MigrateStateAsync(Signed("2.0.0", 2, failure == "route" ? "" : Response).ToManifestJson()));
 
+            if (failure != "route")
+            {
+                _lookupError = new TimeoutException("try again");
+                await Assert.ThrowsAsync<TimeoutException>(() => grain.ReceiveEnvelopeAsync(response));
+            }
             await grain.ResolveSlaTimeoutAsync("Owner", "Approve", "K", "h");
             Assert.Equal("2", (await grain.InspectStateAsync()).FieldsJson["count"]);
-            Assert.Equal("GuardBlocked", await grain.ReceiveEnvelopeAsync(response));
+
+            _lookupError = failure == "budget" ? new ToolBudgetExceededException("spent") : null;
+            if (failure == "guard") Assert.Equal("GuardBlocked", await grain.ReceiveEnvelopeAsync(response));
+            else await Assert.ThrowsAnyAsync<Exception>(() => grain.ReceiveEnvelopeAsync(response));
             await grain.ResolveSlaTimeoutAsync("Owner", "Approve", "K", "h");
             Assert.Equal("5", (await grain.InspectStateAsync()).FieldsJson["count"]);
         });
@@ -278,10 +296,10 @@ public sealed class OrleansProofPolicyTests : IDisposable
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
-    private sealed class RecordingEffectHost(ConcurrentQueue<string> delivered) : IOrleansEffectHost
+    private sealed class RecordingEffectHost(ConcurrentQueue<string> delivered, Func<Exception?> lookupError) : IOrleansEffectHost
     {
         public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default)
-            => Task.FromResult<object?>(null);
+            => lookupError() is { } error ? Task.FromException<object?>(error) : Task.FromResult<object?>("ok");
 
         public Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default)
         {
