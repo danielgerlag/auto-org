@@ -355,7 +355,7 @@ public sealed class ActorFeaturesTests
     {
         public ConcurrentBag<(string Target, string MsgType, Dictionary<string, string> Args)> Emits { get; } = [];
 
-        public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, PreCommitEffect effect, CancellationToken ct = default)
+        public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default)
         {
             if (tool is not null && effect is InvokePreCommitToolEffect te)
                 return tool.InvokeAsync(te.OpName, new OrgCallContext(correlationId, actorName), te.NamedArgs, ct);

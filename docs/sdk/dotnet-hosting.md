@@ -174,7 +174,7 @@ public sealed class MyOrleansEffectHost(
     IGrainFactory grains,
     IMemoryStoreBackend auditLog) : IOrleansEffectHost
 {
-    public Task<object?> ExecutePreCommitAsync(string corrId, string actor, PreCommitEffect effect, CancellationToken ct = default)
+    public Task<object?> ExecutePreCommitAsync(string corrId, string actor, string key, PreCommitEffect effect, CancellationToken ct = default)
         => /* invoke read-only tools, extern, or judge driver */;
 
     public async Task DispatchOutboxItemAsync(string corrId, string actor, string key, PendingOutboxItemDto item, CancellationToken ct = default)
@@ -187,6 +187,8 @@ public sealed class MyOrleansEffectHost(
         => /* notify escalation channel */;
 }
 ```
+
+`key` is the grain's entity key. For actors declared with a key, pass it as `OrgCallContext.CallerKey`: tools with `sandbox_scope = "entity"` use it to pick their sandbox. To run and record effects exactly as MAF does, delegate to `OrgFabricEngine`: `ExecutePreCommitEffectAsync` for judges, read-only tools and externs, and `InvokeIrreversibleToolAsync`, `AppendActorMemory`, `CurateActorMemory`, `RecordActorEscalation` and `RecordExternalOutput` for outbox items. `aorg-server --cluster orleans` does this.
 
 Every keyed `.aorg` actor maps to grain key `"{ActorName}::{EntityKey}"` (for example, `RefundGateActor::T-250`, or `MetricsActor::__singleton__` for unkeyed actors):
 1. `OrgActorGrain` runs `OrgStepKernel` in memory, writes `{FieldsJson, ProcessedEnvelopeIds, StashedEnvelopes, PendingOutbox}` atomically via `storage.WriteStateAsync()`, and only then flushes irreversible tool calls and downstream emits.
