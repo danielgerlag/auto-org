@@ -235,6 +235,9 @@ public sealed partial class OrleansOutboxParityTests
         await grain.FlushPendingOutboxAsync();
         await other.DeferredFlush!(default);
         Assert.Contains("Trail", (await Assert.ThrowsAsync<InvalidOperationException>(() => denied.DeferredFlush!(default))).Message);
+        // A lane that restarts hands the entries over again.
+        Assert.False((await HandOffAsync("Work")).OutputsComplete);
+        Assert.True((await HandOffAsync("Done")).OutputsComplete);
         Assert.Equal(3, (await grain.InspectStateAsync()).DeadOutbox.Count);
         Assert.Equal("Done", Assert.Single(silo.Engine.GetExternalOutputs()).MsgType);
     }

@@ -53,15 +53,18 @@ public sealed class OrleansIngressExecutor(
                 if (!actor.IsStateless && releaseAtCommit)
                 {
                     var commit = await OrleansOrgRouter.CommitAsync(grains, actor, key, dto).ConfigureAwait(false);
+                    var grain = OrleansOrgRouter.GetStatefulActor(grains, actor, key);
                     if (commit.HasPendingWork)
                     {
                         // The interleavable grain drain serializes handoff, reminder and recovery delivery.
-                        var grain = OrleansOrgRouter.GetStatefulActor(grains, actor, key);
                         return IngressExecution.HandedOff(
                             MapOutcome(commit.Outcome, actor), podId,
                             flushCt => DeliverAsync(grain, dto.InboxRootEnvelopeId, flushCt));
                     }
-                    return IngressExecution.Completed(MapOutcome(commit.Outcome, actor), podId);
+                    // An earlier attempt committed a duplicate, and its effects may be dead by now.
+                    var delivered = commit.Outcome != "DuplicateIgnored"
+                        || await FindDeadAsync(grain, dto.InboxRootEnvelopeId, ct).ConfigureAwait(false) is null;
+                    return IngressExecution.Completed(MapOutcome(commit.Outcome, actor), podId, outputsComplete: delivered);
                 }
                 var outcome = await OrleansOrgRouter.DeliverAsync(grains, actor, key, dto).ConfigureAwait(false);
                 return IngressExecution.Completed(MapOutcome(outcome, actor), podId, outputsComplete: outputsComplete);
@@ -98,10 +101,12 @@ public sealed class OrleansIngressExecutor(
     private static async Task DeliverAsync(IOrgActorGrain grain, string rootEnvelopeId, CancellationToken ct)
     {
         await grain.FlushPendingOutboxAsync().WaitAsync(ct).ConfigureAwait(false);
-        var state = await grain.InspectStateAsync().WaitAsync(ct).ConfigureAwait(false);
-        if (state.DeadOutbox.Find(item => item.InboxRootEnvelopeId == rootEnvelopeId) is { } dead)
+        if (await FindDeadAsync(grain, rootEnvelopeId, ct).ConfigureAwait(false) is { } dead)
             throw new InvalidOperationException($"Effects of inbox envelope '{rootEnvelopeId}' were dead-lettered: {dead.LastError}");
     }
+
+    private static async Task<PendingOutboxItemDto?> FindDeadAsync(IOrgActorGrain grain, string rootEnvelopeId, CancellationToken ct)
+        => (await grain.InspectStateAsync().WaitAsync(ct).ConfigureAwait(false)).DeadOutbox.Find(item => item.InboxRootEnvelopeId == rootEnvelopeId);
 
     /// <summary>Grain step names to the shared outcome vocabulary.</summary>
     public static string MapOutcome(string grainOutcome, ActorDecl actor) => grainOutcome switch
