@@ -45,8 +45,13 @@ internal sealed class OrgEventLog
         EmitSignal("node_status", corrId, new { nodeId, status, badge, ts = DateTimeOffset.UtcNow });
     }
 
-    public void BroadcastMemorySnapshot(ScopedMemoryBroker memory, string storeName, string corrId)
-        => EmitSignal("memory_state", corrId, OrgFabricEngine.MemorySnapshot(memory, storeName));
+    /// <summary>Shows a store's content after a change, and returns it. Null when an upgrade has removed the store since.</summary>
+    public MemoryStoreView? BroadcastMemorySnapshot(ScopedMemoryBroker memory, string storeName, string corrId)
+    {
+        var view = memory.FindView(storeName);
+        if (view is not null) EmitSignal("memory_state", corrId, OrgFabricEngine.MemorySnapshot(view, storeName));
+        return view;
+    }
 
     public void RecordFlight(string corrId, string principal, string kind, string detail, long ms = 0, int inTok = 0, int outTok = 0, double? costUsd = null)
     {

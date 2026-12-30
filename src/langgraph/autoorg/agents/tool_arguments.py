@@ -9,14 +9,17 @@ from autoorg_core.file_store import (
     contains_file_type, is_file_list_type, is_file_type, is_optional_type, unwrap_optional_type,
 )
 from autoorg_core.kernel import OrgContractViolationError
+from autoorg_core.memory_backends import MemoryAccessDeniedError
 
 
 class ToolCallError(Exception):
     """A tool call that can't be executed as the model wrote it."""
 
 
-# Failures the model sees as a tool result and can correct. Anything else ends the turn.
-RECOVERABLE_TOOL_ERRORS = (ToolCallError, ValueError, TypeError, KeyError, OverflowError, OrgContractViolationError)
+# Failures the model sees as a tool result and can correct. Anything else ends the turn. An upgrade during the turn may have
+# revoked the memory a tool uses, and the turn goes on without it.
+RECOVERABLE_TOOL_ERRORS = (
+    ToolCallError, ValueError, TypeError, KeyError, OverflowError, OrgContractViolationError, MemoryAccessDeniedError)
 
 
 def object_schema(properties: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:

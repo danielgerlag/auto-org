@@ -95,7 +95,7 @@ internal sealed class PromptBuilder(OrgRuntimeConfig config, ScopedMemoryBroker 
                     events.EmitPacket(activation.CorrelationId, storeName, agent.Name, $"read ({items.Count})", "memory");
                     sections.Add($"[Memory:{storeName}]\n- " + string.Join("\n- ", items));
                 }
-                catch (OrgSecurityViolationException) { /* read not granted */ }
+                catch (MemoryAccessDeniedException) { /* read not granted */ }
             }
         }
         return sections;
@@ -106,9 +106,13 @@ internal sealed class PromptBuilder(OrgRuntimeConfig config, ScopedMemoryBroker 
         var sections = new List<string>();
         foreach (var declared in agent.PrivateMemoryDecls)
         {
-            var items = memory.ReadPrivate(agent.Name, agent.Name, declared.Name);
-            if (items.Count > 0)
-                sections.Add($"[PrivateMemory:{declared.Name}]\n- " + string.Join("\n- ", items));
+            try
+            {
+                var items = memory.ReadPrivate(agent.Name, agent.Name, declared.Name);
+                if (items.Count > 0)
+                    sections.Add($"[PrivateMemory:{declared.Name}]\n- " + string.Join("\n- ", items));
+            }
+            catch (MemoryAccessDeniedException) { /* removed by an upgrade since this message was routed */ }
         }
         return sections;
     }

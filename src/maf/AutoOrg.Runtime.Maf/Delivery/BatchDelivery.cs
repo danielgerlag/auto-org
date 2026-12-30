@@ -130,9 +130,12 @@ internal sealed class BatchDelivery(
             {
                 try { await lease.TryCheckpointAsync(cursor).ConfigureAwait(false); } catch { }
             }
-            var permanent = ex is UnknownEmitTargetException or ToolBudgetExceededException;
+            var failedEffect = cursor < batch.Effects.Count ? batch.Effects[cursor].Effect : null;
+            // Only a batch's own memory effect stays denied. A receiver that was denied runs again under the active bundle.
+            var permanent = ex is UnknownEmitTargetException or ToolBudgetExceededException
+                || (ex is MemoryAccessDeniedException && failedEffect is AppendMemoryOutbox or CurateMemoryOutbox);
             if (await lease.RecordFailureAsync(ex.Message, maxAttempts(), permanent).ConfigureAwait(false) is { } failed)
-                RecordFailure(actor, key, failed, ex, permanent, cursor < batch.Effects.Count ? batch.Effects[cursor].Effect : null);
+                RecordFailure(actor, key, failed, ex, permanent, failedEffect);
             throw;
         }
     }

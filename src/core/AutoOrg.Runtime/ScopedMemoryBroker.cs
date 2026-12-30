@@ -1,8 +1,12 @@
+using System.Diagnostics.CodeAnalysis;
 using AutoOrg.Core;
 
 namespace AutoOrg.Runtime;
 
 public class OrgSecurityViolationException(string message) : Exception(message);
+
+/// <summary>The active bundle does not grant this principal the memory access it asked for.</summary>
+public sealed class MemoryAccessDeniedException(string message) : OrgSecurityViolationException(message);
 
 /// <summary>A denied tool call is a permanent budget refusal, including during post-commit delivery.</summary>
 public sealed class ToolBudgetExceededException(string message) : OrgSecurityViolationException(message);
@@ -96,12 +100,22 @@ public sealed record IngressHandoff(
     string? RootEnvelopeId = null,
     bool Incomplete = false);
 
+/// <summary>What a shared store holds right now.</summary>
+public sealed record MemoryStoreView(
+    IReadOnlyList<string> Canonical,
+    IReadOnlyList<(string ProposedBy, string Entry)> Staged,
+    bool SupportsConditionalCuration);
+
+/// <summary>
+/// Mediates every memory access. The active bundle decides at the moment of each access, whichever bundle the caller's
+/// work began under: an upgrade can take access away from work in progress, but never adds to it.
+/// </summary>
 public sealed class ScopedMemoryBroker
 {
-    private readonly Dictionary<string, MemoryDecl> _stores;
-    private readonly Dictionary<string, MemoryGroupDecl> _groups;
-    private readonly Dictionary<string, IMemoryStoreBackend> _sharedBackends = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, IMemoryStoreBackend> _privateBackends = new(StringComparer.Ordinal);
+    private readonly IReadOnlyDictionary<string, MemoryBindingEntry>? _bindings;
+    private readonly string _baseDirectory;
+    private readonly Func<string, string, float[]?>? _embedder;
+    private volatile Snapshot _active;
 
     public ScopedMemoryBroker(
         OrgSpec spec,
@@ -109,186 +123,299 @@ public sealed class ScopedMemoryBroker
         string? baseDirectory = null,
         Func<string, string, float[]?>? embedder = null)
     {
-        _stores = spec.Memories.ToDictionary(m => m.Name, StringComparer.Ordinal);
-        _groups = spec.MemoryGroups.ToDictionary(g => g.Name, StringComparer.Ordinal);
-        var root = baseDirectory ?? Directory.GetCurrentDirectory();
+        _bindings = memoryBindings;
+        _baseDirectory = baseDirectory ?? Directory.GetCurrentDirectory();
+        _embedder = embedder;
+        _active = Snapshot.Empty;
+        using var initial = PrepareUpgrade(spec);
+        initial.Activate();
+    }
 
-        foreach (var m in spec.Memories)
+    /// <summary>
+    /// Opens the stores that <paramref name="next"/> adds, and changes nothing else until <see cref="Upgrade.Activate"/>.
+    /// Throws without a trace when one can't be opened. Prepare one upgrade at a time.
+    /// </summary>
+    public Upgrade PrepareUpgrade(OrgSpec next)
+    {
+        var active = _active;
+        var opened = new List<Store>();
+        Store Open(IReadOnlyDictionary<string, Store> current, string name, MemoryKind kind)
         {
+            if (current.TryGetValue(name, out var kept) && kept.Kind == kind) return kept;
             MemoryBindingEntry? binding = null;
-            memoryBindings?.TryGetValue(m.Name, out binding);
-            _sharedBackends[m.Name] = MemoryBackendFactory.Create(m.Name, m.Kind, binding, root, embedder);
+            _bindings?.TryGetValue(name, out binding);
+            var store = new Store(MemoryBackendFactory.Create(name, kind, binding, _baseDirectory, _embedder), kind);
+            opened.Add(store);
+            return store;
         }
 
-        foreach (var ag in spec.Agents)
+        try
         {
-            foreach (var pm in ag.PrivateMemoryDecls)
-            {
-                var compositeKey = $"{ag.Name}.{pm.Name}";
-                MemoryBindingEntry? binding = null;
-                memoryBindings?.TryGetValue(compositeKey, out binding);
-                _privateBackends[compositeKey] = MemoryBackendFactory.Create(compositeKey, pm.Kind, binding, root, embedder);
-            }
+            return new Upgrade(this, new Snapshot(
+                new MemoryGrants(next),
+                next.Memories.ToDictionary(m => m.Name, m => Open(active.Shared, m.Name, m.Kind), StringComparer.Ordinal),
+                next.Agents.SelectMany(agent => agent.PrivateMemoryDecls, (agent, memory) => (Name: $"{agent.Name}.{memory.Name}", memory.Kind))
+                    .ToDictionary(m => m.Name, m => Open(active.Private, m.Name, m.Kind), StringComparer.Ordinal)), opened);
+        }
+        catch
+        {
+            Retire(opened, active);
+            throw;
         }
     }
 
-    public IMemoryStoreBackend GetSharedBackend(string storeName) => _sharedBackends[storeName];
-    public IMemoryStoreBackend GetPrivateBackend(string ownerAgent, string storeName) => _privateBackends[$"{ownerAgent}.{storeName}"];
+    /// <summary>The store's backend. It bypasses the grants, and an upgrade that removes the store closes it.</summary>
+    public IMemoryStoreBackend GetSharedBackend(string storeName) => FindShared(_active, storeName).Backend;
+
+    /// <inheritdoc cref="GetSharedBackend"/>
+    public bool TryGetSharedBackend(string storeName, [NotNullWhen(true)] out IMemoryStoreBackend? backend)
+        => (backend = _active.Shared.GetValueOrDefault(storeName)?.Backend) is not null;
+
+    /// <inheritdoc cref="GetSharedBackend"/>
+    public IMemoryStoreBackend GetPrivateBackend(string ownerAgent, string storeName) => _active.Private[$"{ownerAgent}.{storeName}"].Backend;
 
     public void SeedCanonical(string storeName, params string[] entries)
-    {
-        if (!_sharedBackends.TryGetValue(storeName, out var backend))
-            throw new KeyNotFoundException($"Unknown memory store '{storeName}'");
-        foreach (var e in entries)
-            backend.WriteOrAppend(null, e, "seed");
-    }
+        => UseShared(storeName, backend =>
+        {
+            foreach (var e in entries) backend.WriteOrAppend(null, e, "seed");
+        });
 
     public void SeedKeyValue(string storeName, string key, string value)
-    {
-        if (!_sharedBackends.TryGetValue(storeName, out var backend))
-            throw new KeyNotFoundException($"Unknown memory store '{storeName}'");
-        backend.WriteOrAppend(key, value, "seed");
-    }
+        => UseShared(storeName, backend => backend.WriteOrAppend(key, value, "seed"));
 
     public IReadOnlyList<string> ReadCanonical(string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName)
-    {
-        AssertPermission(caller, bindings, storeName, "read");
-        return _sharedBackends[storeName].ReadAll();
-    }
+        => UseGranted(caller, bindings, storeName, "read", backend => backend.ReadAll());
 
     public IReadOnlyList<string> QueryCanonical(string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName, string query, int topK = 5)
-    {
-        AssertPermission(caller, bindings, storeName, "read");
-        return _sharedBackends[storeName].Query(query, topK);
-    }
+        => UseGranted(caller, bindings, storeName, "read", backend => backend.Query(query, topK));
 
     public IReadOnlyList<string> QueryGraphFiltered(
         string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName,
         string? query, string? kind = null, string? tag = null, int topK = 5)
-    {
-        AssertPermission(caller, bindings, storeName, "read");
-        if (_sharedBackends[storeName] is not IGraphTraversalCapability cap)
-            throw new NotSupportedException($"Memory store '{storeName}' backend does not opt into IGraphTraversalCapability.");
-        return cap.QueryFiltered(query, kind, tag, topK);
-    }
+        => UseGranted(caller, bindings, storeName, "read",
+            backend => Require<IGraphTraversalCapability>(backend, storeName).QueryFiltered(query, kind, tag, topK));
 
     public IReadOnlyList<GitMemoryGraphNodeResult> GetGraphNeighbors(
         string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName,
         string nodeId, string direction = "both", string? edgeLabel = null, int depth = 1)
-    {
-        AssertPermission(caller, bindings, storeName, "read");
-        if (_sharedBackends[storeName] is not IGraphTraversalCapability cap)
-            throw new NotSupportedException($"Memory store '{storeName}' backend does not opt into IGraphTraversalCapability.");
-        return cap.GetNeighbors(nodeId, direction, edgeLabel, depth);
-    }
+        => UseGranted(caller, bindings, storeName, "read",
+            backend => Require<IGraphTraversalCapability>(backend, storeName).GetNeighbors(nodeId, direction, edgeLabel, depth));
 
     public string LinkGraphNodes(
         string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName,
         string fromNodeId, string edgeLabel, string toNodeId)
-    {
-        AssertPermission(caller, bindings, storeName, "write");
-        if (_sharedBackends[storeName] is not IGraphMutationCapability cap)
-            throw new NotSupportedException($"Memory store '{storeName}' backend does not opt into IGraphMutationCapability.");
-        return cap.LinkNodes(fromNodeId, edgeLabel, toNodeId);
-    }
+        => UseGranted(caller, bindings, storeName, "write",
+            backend => Require<IGraphMutationCapability>(backend, storeName).LinkNodes(fromNodeId, edgeLabel, toNodeId));
 
     public string UnlinkGraphNodes(
         string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName,
         string fromNodeId, string edgeLabel, string toNodeId)
-    {
-        AssertPermission(caller, bindings, storeName, "write");
-        if (_sharedBackends[storeName] is not IGraphMutationCapability cap)
-            throw new NotSupportedException($"Memory store '{storeName}' backend does not opt into IGraphMutationCapability.");
-        return cap.UnlinkNodes(fromNodeId, edgeLabel, toNodeId);
-    }
+        => UseGranted(caller, bindings, storeName, "write",
+            backend => Require<IGraphMutationCapability>(backend, storeName).UnlinkNodes(fromNodeId, edgeLabel, toNodeId));
 
     public (string ReplacementNodeId, string Commit) SupersedeGraphNode(
         string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName,
         string oldNodeId, string newLabel, string newBody, string? sourceUri = null)
-    {
-        AssertPermission(caller, bindings, storeName, "write");
-        if (_sharedBackends[storeName] is not IGraphLineageCapability cap)
-            throw new NotSupportedException($"Memory store '{storeName}' backend does not opt into IGraphLineageCapability.");
-        return cap.SupersedeNode(oldNodeId, newLabel, newBody, caller, sourceUri);
-    }
+        => UseGranted(caller, bindings, storeName, "write",
+            backend => Require<IGraphLineageCapability>(backend, storeName).SupersedeNode(oldNodeId, newLabel, newBody, caller, sourceUri));
 
     public IReadOnlyList<string> ListGraphReviewItems(
         string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName)
-    {
-        AssertPermission(caller, bindings, storeName, "read");
-        if (_sharedBackends[storeName] is not IGraphLineageCapability cap)
-            throw new NotSupportedException($"Memory store '{storeName}' backend does not opt into IGraphLineageCapability.");
-        return cap.ListReviewItems();
-    }
+        => UseGranted(caller, bindings, storeName, "read",
+            backend => Require<IGraphLineageCapability>(backend, storeName).ListReviewItems());
 
     public void WriteCanonical(string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName, string? key, string content)
-    {
-        AssertPermission(caller, bindings, storeName, "write");
-        _sharedBackends[storeName].WriteOrAppend(key, content, caller);
-    }
+        => UseGranted(caller, bindings, storeName, "write", backend => backend.WriteOrAppend(key, content, caller));
 
     public void Propose(string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName, string content)
-    {
-        AssertPermission(caller, bindings, storeName, "propose");
-        _sharedBackends[storeName].Propose(content, caller);
-    }
+        => UseGranted(caller, bindings, storeName, "propose", backend => backend.Propose(content, caller));
 
     public void AppendDirect(string caller, IEnumerable<string> groupNames, string storeName, string content)
-    {
-        var bindings = groupNames.Select(g => new MemoryGroupBinding(g, null));
-        AssertPermission(caller, bindings, storeName, "append");
-        _sharedBackends[storeName].WriteOrAppend(null, content, caller);
-    }
+        => UseGranted(caller, groupNames.Select(g => new MemoryGroupBinding(g, null)), storeName, "append",
+            backend => backend.WriteOrAppend(null, content, caller));
 
     public int CurateDirect(string caller, IEnumerable<string> groupNames, string storeName, string entry)
-    {
-        var bindings = groupNames.Select(g => new MemoryGroupBinding(g, null));
-        AssertPermission(caller, bindings, storeName, "curate");
-        return _sharedBackends[storeName].CurateMatchingStaged(entry, caller);
-    }
+        => UseGranted(caller, groupNames.Select(g => new MemoryGroupBinding(g, null)), storeName, "curate",
+            backend => backend.CurateMatchingStaged(entry, caller));
 
     public int CurateStagedAtIndex(string curatorPrincipal, string storeName, int index, bool promote)
-        => _sharedBackends[storeName].CurateStagedAtIndex(index, promote);
+        => UseShared(storeName, backend => backend.CurateStagedAtIndex(index, promote));
 
     public IReadOnlyList<string> ReadPrivate(string callerAgent, string ownerAgent, string storeName)
-    {
-        if (!string.Equals(callerAgent, ownerAgent, StringComparison.Ordinal))
-            throw new OrgSecurityViolationException(
-                $"OrgFabric Private Memory Isolation Deny: '{callerAgent}' cannot access private_memory '{ownerAgent}.{storeName}'.");
-        return _privateBackends[$"{ownerAgent}.{storeName}"].ReadAll();
-    }
+        => UsePrivate(callerAgent, ownerAgent, storeName, "access", backend => backend.ReadAll());
 
     public void WritePrivate(string callerAgent, string ownerAgent, string storeName, string? key, string content)
-    {
-        if (!string.Equals(callerAgent, ownerAgent, StringComparison.Ordinal))
-            throw new OrgSecurityViolationException(
-                $"OrgFabric Private Memory Isolation Deny: '{callerAgent}' cannot mutate private_memory '{ownerAgent}.{storeName}'.");
-        _privateBackends[$"{ownerAgent}.{storeName}"].WriteOrAppend(key, content, callerAgent);
-    }
+        => UsePrivate(callerAgent, ownerAgent, storeName, "mutate", backend =>
+        {
+            backend.WriteOrAppend(key, content, callerAgent);
+            return true;
+        });
 
     public int CurateStagedProposals(string curatorPrincipal, string storeName, Func<string, bool>? filter = null)
-        => _sharedBackends[storeName].CurateStaged(filter);
+        => UseShared(storeName, backend => backend.CurateStaged(filter));
 
     public IReadOnlyList<(string ProposedBy, string Entry)> PeekStaged(string storeName)
-        => _sharedBackends[storeName].PeekStaged();
+        => UseShared(storeName, backend => backend.PeekStaged());
 
     public IReadOnlyList<string> PeekCanonical(string storeName)
-        => _sharedBackends[storeName].ReadAll();
+        => UseShared(storeName, backend => backend.ReadAll());
+
+    /// <summary>The store's content for an operator's view, or null when the active bundle has no such store.</summary>
+    public MemoryStoreView? FindView(string storeName)
+        => Use(active => active.Shared.GetValueOrDefault(storeName),
+            backend => new MemoryStoreView(backend.ReadAll(), backend.PeekStaged(), backend is InMemoryStoreBackend));
 
     public void ClearStaged(string storeName)
-        => _sharedBackends[storeName].ClearStaged();
+        => UseShared(storeName, backend => backend.ClearStaged());
 
-    private void AssertPermission(string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName, string mode)
-    {
-        foreach (var b in bindings)
+    private T UseGranted<T>(
+        string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName, string mode, Func<IMemoryStoreBackend, T> operation)
+        => Use(active => active.Grants.Allow(caller, bindings, storeName, mode) && active.Shared.TryGetValue(storeName, out var store)
+            ? store
+            : throw new MemoryAccessDeniedException(
+                $"OrgFabric Memory ACL Deny: Principal '{caller}' lacks '{mode}' permission on memory '{storeName}'."), operation)!;
+
+    private void UseGranted(
+        string caller, IEnumerable<MemoryGroupBinding> bindings, string storeName, string mode, Action<IMemoryStoreBackend> operation)
+        => UseGranted(caller, bindings, storeName, mode, backend =>
         {
-            if (!_groups.TryGetValue(b.GroupName, out var grp)) continue;
-            if (!grp.Grants.TryGetValue(storeName, out var modes)) continue;
-            if (b.AttenuatedPerms is not null && !b.AttenuatedPerms.Contains(mode)) continue;
-            if (modes.Contains(mode) || (mode == "append" && modes.Contains("write")))
-                return;
+            operation(backend);
+            return true;
+        });
+
+    private T UsePrivate<T>(string callerAgent, string ownerAgent, string storeName, string verb, Func<IMemoryStoreBackend, T> operation)
+        => Use(active => string.Equals(callerAgent, ownerAgent, StringComparison.Ordinal)
+            && active.Private.TryGetValue($"{ownerAgent}.{storeName}", out var store)
+                ? store
+                : throw new MemoryAccessDeniedException(
+                    $"OrgFabric Private Memory Isolation Deny: '{callerAgent}' cannot {verb} private_memory '{ownerAgent}.{storeName}'."), operation)!;
+
+    private T UseShared<T>(string storeName, Func<IMemoryStoreBackend, T> operation) => Use(active => FindShared(active, storeName), operation)!;
+
+    private void UseShared(string storeName, Action<IMemoryStoreBackend> operation)
+        => UseShared(storeName, backend =>
+        {
+            operation(backend);
+            return true;
+        });
+
+    private static Store FindShared(Snapshot active, string storeName)
+        => active.Shared.GetValueOrDefault(storeName) ?? throw new KeyNotFoundException($"Unknown memory store '{storeName}'.");
+
+    private static T Require<T>(IMemoryStoreBackend backend, string storeName) where T : class
+        => backend as T ?? throw new NotSupportedException($"Memory store '{storeName}' backend does not opt into {typeof(T).Name}.");
+
+    /// <summary>
+    /// Runs one operation on the store that <paramref name="find"/> authorizes. Once an upgrade is active, no operation starts
+    /// under the grants before it. One that started already finishes before its store closes.
+    /// </summary>
+    private T? Use<T>(Func<Snapshot, Store?> find, Func<IMemoryStoreBackend, T> operation)
+    {
+        while (true)
+        {
+            var active = _active;
+            var store = find(active);
+            if (store is null) return default;
+            if (!store.TryEnter()) continue;
+            try
+            {
+                if (ReferenceEquals(active, _active)) return operation(store.Backend);
+            }
+            finally { store.Exit(); }
         }
-        throw new OrgSecurityViolationException(
-            $"OrgFabric Memory ACL Deny: Principal '{caller}' lacks '{mode}' permission on memory '{storeName}'.");
+    }
+
+    /// <summary>Closes the stores that nothing uses any more. A backend plugin may have given two stores the same instance.</summary>
+    private static void Retire(IEnumerable<Store> stores, Snapshot active)
+    {
+        var used = new HashSet<IMemoryStoreBackend>(active.Stores.Select(s => s.Backend), ReferenceEqualityComparer.Instance);
+        foreach (var store in stores.Where(s => used.Add(s.Backend))) store.Retire();
+    }
+
+    /// <summary>The memory of a bundle that isn't active yet. Disposing it without activating closes the stores it opened.</summary>
+    public sealed class Upgrade : IDisposable
+    {
+        private readonly ScopedMemoryBroker _broker;
+        private readonly Snapshot _next;
+        private IReadOnlyList<Store> _opened;
+
+        internal Upgrade(ScopedMemoryBroker broker, Snapshot next, IReadOnlyList<Store> opened)
+            => (_broker, _next, _opened) = (broker, next, opened);
+
+        /// <summary>Puts the bundle's grants and stores in force, then closes the stores it removed. Never fails.</summary>
+        public void Activate()
+        {
+            var previous = _broker._active;
+            _broker._active = _next;
+            _opened = [];
+            Retire(previous.Stores.Except(_next.Stores), _next);
+        }
+
+        public void Dispose()
+        {
+            Retire(_opened, _broker._active);
+            _opened = [];
+        }
+    }
+
+    internal sealed record Snapshot(
+        MemoryGrants Grants, IReadOnlyDictionary<string, Store> Shared, IReadOnlyDictionary<string, Store> Private)
+    {
+        public static readonly Snapshot Empty = new(
+            MemoryGrants.None, new Dictionary<string, Store>(), new Dictionary<string, Store>());
+
+        public IEnumerable<Store> Stores => Shared.Values.Concat(Private.Values);
+    }
+
+    /// <summary>An open store. It closes once it is retired and its last operation has finished.</summary>
+    internal sealed class Store(IMemoryStoreBackend backend, MemoryKind kind)
+    {
+        private readonly object _lock = new();
+        private int _operations;
+        private bool _retired;
+
+        public IMemoryStoreBackend Backend => backend;
+        public MemoryKind Kind => kind;
+
+        public bool TryEnter()
+        {
+            lock (_lock)
+            {
+                if (_retired) return false;
+                _operations++;
+                return true;
+            }
+        }
+
+        public void Exit()
+        {
+            lock (_lock)
+                if (--_operations > 0 || !_retired) return;
+            Close();
+        }
+
+        public void Retire()
+        {
+            lock (_lock)
+            {
+                _retired = true;
+                if (_operations > 0) return;
+            }
+            Close();
+        }
+
+        private void Close()
+        {
+            try
+            {
+                if (backend is IDisposable disposable) disposable.Dispose();
+                else if (backend is IAsyncDisposable asyncDisposable) asyncDisposable.DisposeAsync().AsTask().GetAwaiter().GetResult();
+            }
+            catch (Exception ex)
+            {
+                // The store is out of use already, so neither the upgrade nor the last operation may fail over it.
+                Console.Error.WriteLine($"[autoorg.memory] closing store '{backend.StoreName}' failed: {ex.Message}");
+            }
+        }
     }
 }

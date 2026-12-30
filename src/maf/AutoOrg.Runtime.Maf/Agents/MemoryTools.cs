@@ -61,7 +61,8 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
             {
                 bool Can(string mode) => modes.Contains(mode) && (group.AttenuatedPerms is null || group.AttenuatedPerms.Contains(mode));
                 bool canRead = Can("read"), canWrite = Can("write");
-                var backend = memory.GetSharedBackend(storeName);
+                // An upgrade may have removed the store since this message was routed.
+                if (!memory.TryGetSharedBackend(storeName, out var backend)) continue;
                 var store = new SharedStore(group, storeName, activation.Spec.Memories.FirstOrDefault(m => m.Name == storeName)?.Kind, backend);
 
                 if (canRead && store.Kind is MemoryKind.Semantic or MemoryKind.Graph) AddQuery(tools, turn, store);
@@ -332,8 +333,8 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
                 var text = ToolArguments.Extract(args, "lesson", "Str")?.ToString() ?? "";
                 events.EmitPacket(corrId, agent.Name, storeName, "propose (quarantine)", "memory");
                 memory.Propose(agent.Name, [mgb], storeName, text);
-                events.BroadcastMemorySnapshot(memory, storeName, corrId);
-                events.EmitNodeStatus(corrId, storeName, "waiting_role", $"Staged ({memory.PeekStaged(storeName).Count})");
+                var view = events.BroadcastMemorySnapshot(memory, storeName, corrId);
+                events.EmitNodeStatus(corrId, storeName, "waiting_role", $"Staged ({view?.Staged.Count})");
                 events.RecordFlight(corrId, $"Agent:{agent.Name}", "MEMORY_PROPOSE", $"{storeName}: {text}");
                 return ValueTask.FromResult<object?>("Staged in quarantine for curation.");
             }));

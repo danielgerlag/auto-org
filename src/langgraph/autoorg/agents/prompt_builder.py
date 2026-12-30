@@ -8,7 +8,7 @@ from typing import Any
 
 from autoorg_core.bindings import SkillBindingEntry, resolve_path
 from autoorg_core.file_store import FileStoreError, OrgFile, extract_files, has_file_fields, is_text_media_type
-from autoorg_core.memory_backends import ScopedMemoryBroker
+from autoorg_core.memory_backends import MemoryAccessDeniedError, ScopedMemoryBroker
 from autoorg_core.sandbox import ActiveCallerSandbox
 
 from ..correlation_files import CorrelationFiles
@@ -107,7 +107,10 @@ class PromptBuilder:
         agent_name = activation.agent_name
         sections = []
         for declared in activation.agent.get("privateMemories") or []:
-            items = self._memory.read_private(agent_name, agent_name, declared["name"])
+            try:
+                items = self._memory.read_private(agent_name, agent_name, declared["name"])
+            except MemoryAccessDeniedError:
+                continue  # removed by an upgrade since this message was routed
             if items:
                 sections.append(f"[PrivateMemory:{declared['name']}]\n- " + "\n- ".join(items))
         return sections
@@ -118,7 +121,7 @@ class PromptBuilder:
             for store_name in activation.binding.memory_groups[group["groupName"]]["grants"]:
                 try:
                     items = self._memory.read_canonical(activation.agent_name, [group], store_name)
-                except PermissionError:
+                except MemoryAccessDeniedError:
                     continue  # read not granted
                 if items:
                     sections.append(f"[Memory:{store_name}]\n- " + "\n- ".join(items))

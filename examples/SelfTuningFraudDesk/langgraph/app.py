@@ -37,18 +37,10 @@ def main() -> None:
             "velocity_rule: flag cards with >3 declined attempts in 10 minutes",
         )
         if not engine.memory.peek_staged(SelfTuningFraudDeskNames.Memories.FraudPlaybook):
-            engine.memory.propose(
-                "FraudAnalyst",
-                [{"groupName": "DeskOps", "attenuatedPerms": None}],
-                SelfTuningFraudDeskNames.Memories.FraudPlaybook,
-                "velocity_rule: flag cards with >3 declined attempts in 5 minutes",
-            )
-            engine.memory.propose(
-                "FraudAnalyst",
-                [{"groupName": "DeskOps", "attenuatedPerms": None}],
-                SelfTuningFraudDeskNames.Memories.FraudPlaybook,
-                "geo_rule: require RiskLead when billing country differs from IP country",
-            )
+            # The analyst is a person, not an agent the bundle grants memory to, so the app stages these itself.
+            playbook = engine.memory.get_shared_backend(SelfTuningFraudDeskNames.Memories.FraudPlaybook)
+            playbook.propose("velocity_rule: flag cards with >3 declined attempts in 5 minutes", "FraudAnalyst")
+            playbook.propose("geo_rule: require RiskLead when billing country differs from IP country", "FraudAnalyst")
 
         batch: list[TransactionSubmitted] = [
             {"tx_id": "TX-101", "amount_usd": 80,   "risk_score": 0.18},

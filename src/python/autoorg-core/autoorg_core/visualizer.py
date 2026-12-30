@@ -704,7 +704,10 @@ class AutoOrgVisualizerServer:
                 if path == "/api/bootstrap":
                     memories = {}
                     for m in parent.engine.ir.get("memories") or []:
-                        b = parent.engine.memory.get_shared_backend(m["name"])
+                        try:
+                            b = parent.engine.memory.get_shared_backend(m["name"])
+                        except KeyError:
+                            continue  # an upgrade is changing the stores right now
                         memories[m["name"]] = {
                             "kind": m["kind"],
                             "classification": m["classification"],
@@ -905,7 +908,7 @@ class AutoOrgVisualizerServer:
                                 self._json(409, {"error": "Staged proposal has changed"})
                                 return
                         elif isinstance(idx, int):
-                            count = parent.engine.memory.curate_staged_at_index(store_name, idx, promote=(action != "discard"))
+                            count = b.curate_staged_at_index(idx, promote=(action != "discard"))
                         elif action == "discard":
                             b.clear_staged()
                             count = 0

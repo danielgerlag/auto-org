@@ -66,8 +66,11 @@ class SharedMemoryTools:
         for group in turn.activation.agent.get("memoryGroups", []):
             attenuated = group.get("attenuatedPerms")
             for name, modes in binding.memory_groups[group["groupName"]]["grants"].items():
-                store = _SharedStore(turn.activation, [group], name, binding.memories.get(name, {}).get("kind"),
-                                     self._memory.get_shared_backend(name))
+                try:
+                    backend = self._memory.get_shared_backend(name)
+                except KeyError:
+                    continue  # removed by an upgrade since this message was routed
+                store = _SharedStore(turn.activation, [group], name, binding.memories.get(name, {}).get("kind"), backend)
                 tools += self._store_tools(store, {m for m in modes if attenuated is None or m in attenuated})
         return tools
 

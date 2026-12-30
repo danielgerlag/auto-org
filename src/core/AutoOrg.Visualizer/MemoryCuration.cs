@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Http;
 
 namespace AutoOrg.Visualizer;
 
+/// <summary>Promotes or discards what waits for a curator.</summary>
 public static class MemoryCuration
 {
     public static IResult? Apply(ScopedMemoryBroker memory, string storeName, string curator, JsonObject body,
@@ -19,17 +20,25 @@ public static class MemoryCuration
                 proposal["entry"] is not JsonValue text || !text.TryGetValue<string>(out var entry) ||
                 action is not ("promote" or "discard"))
                 return Results.BadRequest(new { ok = false, error = "Expected a nonnegative index, proposedBy and entry strings, and promote or discard." });
-            if (memory.GetSharedBackend(storeName) is not InMemoryStoreBackend backend ||
+            if (!memory.TryGetSharedBackend(storeName, out var store)) return UnknownStore(storeName);
+            if (store is not InMemoryStoreBackend backend ||
                 !backend.TryCurateStagedAtIndex(index.Value, (author, entry), promote))
                 return Results.Conflict(new { ok = false, error = "Proposal changed or conditional curation is unsupported." });
             promoted = promote ? 1 : 0;
         }
-        else if (index is int position)
-            promoted = memory.CurateStagedAtIndex(curator, storeName, position, promote);
-        else if (promote)
-            promoted = memory.CurateStagedProposals(curator, storeName);
         else
-            memory.ClearStaged(storeName);
+        {
+            if (!memory.TryGetSharedBackend(storeName, out _)) return UnknownStore(storeName);
+            if (index is int position)
+                promoted = memory.CurateStagedAtIndex(curator, storeName, position, promote);
+            else if (promote)
+                promoted = memory.CurateStagedProposals(curator, storeName);
+            else
+                memory.ClearStaged(storeName);
+        }
         return null;
     }
+
+    /// <summary>The answer for a store the active bundle doesn't have.</summary>
+    public static IResult UnknownStore(string storeName) => Results.NotFound(new { error = $"Unknown memory store '{storeName}'." });
 }

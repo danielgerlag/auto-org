@@ -818,6 +818,30 @@ public static partial class RuntimeCertificationHarness
         bool refusedBreak = !rBad.Ok || !(rBad.Result?["swapped"]?.GetValue<bool>() ?? true);
         checks.Add(new("3.2", "Refuses hot-swap when contractSha256 changes", refusedBreak, refusedBreak ? "refused as required" : "unexpectedly allowed breaking hot-swap"));
 
+        // The next law takes away GateActor's append and WorkerAgent's read, and gives WorkerAgent a new store.
+        var regrantedSrc = TckSpecV1
+            .Replace("AuditTrail: read | append", "AuditTrail: read")
+            .Replace("memory AuditTrail : log Internal", "memory AuditTrail : log Internal\n  memory FieldNotes : kv Internal")
+            .Replace("group OpsReadOnly { SharedPlaybook: read }", "group OpsReadOnly { FieldNotes: read | write }");
+        var regranted = OrgBundle.Build(AorgParser.Parse(regrantedSrc), regrantedSrc,
+            new ProofAttestation("dev_bfs", true, 10, 10, ["NonNegativeSettled"], "TCK"));
+        foreach (var (id, policy) in new[] { ("3.3", "migrate_in_place"), ("3.4", "drain_in_flight") })
+        {
+            var r = await adapter.InvokeAsync("memory_upgrade_test", new JsonObject
+            {
+                ["bundle"] = ParseBundleObj(v1),
+                ["nextBundle"] = ParseBundleObj(regranted),
+                ["bindingsPath"] = bindingsPath,
+                ["policy"] = policy
+            }, ct);
+            int Count(string field) => r.Result?[field]?.GetValue<int>() ?? -1;
+            bool Holds(string field) => r.Result?[field]?.GetValue<bool>() ?? false;
+            var enforced = r.Ok && Count("appendsBefore") == 1 && Count("appendsAfter") == 1 && Count("deadBatches") == 2
+                && Count("toolCallsAfterDenial") == 0 && Holds("revokedReadDenied") && Holds("retainedEntry") && Holds("addedStoreWritable");
+            checks.Add(new(id, $"{policy} applies the new memory grants at once, also to actors that started before it",
+                enforced, enforced ? "revoked access denied, kept data retained, added store usable" : $"{r.ErrorMessage} {r.Result}"));
+        }
+
         return new(3, "hot-swap", "Zero-Downtime Law Hot-Swap", checks.All(c => c.Passed), checks);
     }
 
