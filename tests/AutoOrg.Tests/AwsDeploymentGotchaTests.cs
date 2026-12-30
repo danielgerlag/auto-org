@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Http.Headers;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
@@ -50,7 +49,7 @@ public class AwsDeploymentGotchaTests
     [Fact]
     public async Task Healthcheck_ExitsNonZeroWhenNothingListens()
     {
-        var code = await ServerHealthcheck.ProbeAsync($"http://127.0.0.1:{FreePort()}/healthz");
+        var code = await ServerHealthcheck.ProbeAsync($"http://127.0.0.1:{GetFreePort()}/healthz");
         Assert.Equal(1, code);
     }
 
@@ -73,7 +72,7 @@ public class AwsDeploymentGotchaTests
                 invariant NonNeg: forall e in Echo: e.n >= 0
               }
             """);
-        var port = FreePort();
+        var port = GetFreePort();
         await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
         {
             SpecPath = spec,
@@ -258,7 +257,7 @@ public class AwsDeploymentGotchaTests
             role_task_hmac_secret = "test-approval-secret"
             role_principal.FinanceLead = "*@finance.corp"
             """);
-        var port = FreePort();
+        var port = GetFreePort();
         await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
         {
             SpecPath = spec,
@@ -364,12 +363,5 @@ public class AwsDeploymentGotchaTests
             payload = new { claim_id = id, amount_usd = amount }
         });
         return await http.PostAsync("/v1/ingress/Gate/Claim", new StringContent(body, Encoding.UTF8, "application/json"));
-    }
-
-    private static int FreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 }

@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
@@ -75,13 +74,6 @@ public sealed class IngressAndSignedApprovalTests
             Paid.Add(Convert.ToInt32(args["amount_usd"]));
             return Task.FromResult<object?>("ok");
         }
-    }
-
-    private static int GetFreePort()
-    {
-        using var l = new TcpListener(IPAddress.Loopback, 0);
-        l.Start();
-        return ((IPEndPoint)l.LocalEndpoint).Port;
     }
 
     [Fact]

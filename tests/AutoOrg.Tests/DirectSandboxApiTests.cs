@@ -2227,11 +2227,8 @@ public sealed class DirectSandboxApiTests
             }
 
             // 4. external_proxy_url paired with proxy_port preserves aorg:<token>@, routes gateway to external_proxy_url, and authenticates against the live SandboxEgressProxy (no 407)
-            using (var probeListener = new TcpListener(IPAddress.Loopback, 0))
             {
-                probeListener.Start();
-                int freePort = ((IPEndPoint)probeListener.LocalEndpoint).Port;
-                probeListener.Stop();
+                var freePort = GetFreePort();
 
                 var extBuiltInBinding = new SandboxBindingEntry(
                     Backend: "daytona",

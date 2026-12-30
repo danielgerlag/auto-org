@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Net;
-using System.Net.Sockets;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
@@ -88,13 +87,6 @@ public sealed class OrleansApprovalInboxTests
             try { await Host.StopAsync(); } catch { }
             Host.Dispose();
         }
-    }
-
-    private static int GetFreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
     private static async Task<TestSilo> StartSiloAsync()

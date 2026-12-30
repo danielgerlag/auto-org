@@ -466,11 +466,7 @@ public sealed class ModelFailureTests : IDisposable
 
         public ModelServer(int status)
         {
-            using (var probe = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0))
-            {
-                probe.Start();
-                Url = $"http://127.0.0.1:{((IPEndPoint)probe.LocalEndpoint).Port}/";
-            }
+            Url = $"http://127.0.0.1:{GetFreePort()}/";
             _listener.Prefixes.Add(Url);
             _listener.Start();
             _ = Task.Run(async () =>

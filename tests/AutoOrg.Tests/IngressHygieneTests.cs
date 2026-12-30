@@ -38,13 +38,6 @@ public sealed class IngressHygieneTests
 
     private static OrgRuntimeConfig EmptyConfig => new(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
 
-    private static int GetFreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
-
     private static HttpRequestMessage Signed(string path, string body, string secret, string ts, string sender = "Client", string? correlationId = null, string? idempotencyKey = null)
     {
         var req = new HttpRequestMessage(HttpMethod.Post, path) { Content = new StringContent(body, Encoding.UTF8, "application/json") };

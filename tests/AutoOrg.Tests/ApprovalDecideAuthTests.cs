@@ -1,7 +1,6 @@
 using System.IdentityModel.Tokens.Jwt;
 using System.Net;
 using System.Net.Http.Headers;
-using System.Net.Sockets;
 using System.Security.Claims;
 using System.Security.Cryptography;
 using System.Text;
@@ -115,8 +114,8 @@ public sealed class ApprovalDecideAuthTests
                 [server]
                 admin_api_key = "{adminKey}"
                 """);
-            var pub = FreePort();
-            var admin = FreePort();
+            var pub = GetFreePort();
+            var admin = GetFreePort();
             await using var server = await Start(spec, bindings, pub, admin, "deferred", ui: false);
             using var pubHttp = Client(pub);
             using var adminHttp = Client(admin);
@@ -189,7 +188,7 @@ public sealed class ApprovalDecideAuthTests
         try
         {
             var spec = await WriteSpec(tmp);
-            var port = FreePort();
+            var port = GetFreePort();
             await using var appliance = await Start(spec, bindings: null, port, adminPort: null, "deferred", ui: false, bindHost: "127.0.0.1");
             using var http = Client(port);
             await PostClaim(http, "/v1/ingress/Gate/Claim", "C-LOCAL", 300);
@@ -199,8 +198,8 @@ public sealed class ApprovalDecideAuthTests
             Assert.True(await Paid(http, "/v1/state/Gate/C-LOCAL", apiKey: null));
             await appliance.App.StopAsync();
 
-            var openPort = FreePort();
-            var openAdmin = FreePort();
+            var openPort = GetFreePort();
+            var openAdmin = GetFreePort();
             await using var wide = await Start(spec, bindings: null, openPort, openAdmin, "deferred", ui: true, bindHost: "0.0.0.0");
             using var widePub = Client(openPort);
             using var wideAdmin = Client(openAdmin);
@@ -218,8 +217,8 @@ public sealed class ApprovalDecideAuthTests
             Assert.Equal(HttpStatusCode.Unauthorized, resolveDenied.Status);
             await wide.App.StopAsync();
 
-            var cpPort = FreePort();
-            var cpAdmin = FreePort();
+            var cpPort = GetFreePort();
+            var cpAdmin = GetFreePort();
             await using var plane = await StartApi(bindings: null, cpPort, cpAdmin, bindHost: "127.0.0.1");
             using var pub = Client(cpPort);
             using var adm = Client(cpAdmin);
@@ -233,8 +232,8 @@ public sealed class ApprovalDecideAuthTests
 
             // A wide bind without credentials refuses control-plane mutations, so seed the registry from a loopback plane.
             var registry = new InMemoryOrgRegistryStore();
-            var seedPort = FreePort();
-            var seedAdmin = FreePort();
+            var seedPort = GetFreePort();
+            var seedAdmin = GetFreePort();
             await using (var seed = await StartApi(bindings: null, seedPort, seedAdmin, registry: registry))
             {
                 using var seedHttp = Client(seedAdmin);
@@ -242,8 +241,8 @@ public sealed class ApprovalDecideAuthTests
                 await seed.App.StopAsync();
             }
 
-            var wideCp = FreePort();
-            var wideCpAdmin = FreePort();
+            var wideCp = GetFreePort();
+            var wideCpAdmin = GetFreePort();
             await using var widePlane = await StartApi(bindings: null, wideCp, wideCpAdmin, bindHost: "0.0.0.0", registry: registry);
             using var wideCpPub = Client(wideCp);
             using var wideCpAdm = Client(wideCpAdmin);
@@ -278,8 +277,8 @@ public sealed class ApprovalDecideAuthTests
                 [server]
                 admin_api_key = "{adminKey}"
                 """);
-            var pub = FreePort();
-            var admin = FreePort();
+            var pub = GetFreePort();
+            var admin = GetFreePort();
             await using var server = await StartApi(bindings, pub, admin);
             using var pubHttp = Client(pub);
             using var adminHttp = Client(admin);
@@ -316,8 +315,8 @@ public sealed class ApprovalDecideAuthTests
                 admin_api_key = "{hostKey}"
                 """);
             var registry = new InMemoryOrgRegistryStore();
-            var pub = FreePort();
-            var admin = FreePort();
+            var pub = GetFreePort();
+            var admin = GetFreePort();
             await using var server = await StartApi(hostBindings, pub, admin, registry: registry);
             using var pubHttp = Client(pub);
             using var adminHttp = Client(admin);
@@ -392,7 +391,7 @@ public sealed class ApprovalDecideAuthTests
                 role_task_hmac_secret = "{secret}"
                 role_principal.FinanceLead = "*@finance.corp"
                 """);
-            var port = FreePort();
+            var port = GetFreePort();
             await using var server = await Start(spec, bindings, port, adminPort: null, "deferred", ui: false);
             using var http = Client(port);
             await PostClaim(http, "/v1/ingress/Gate/Claim", "C-HI", 300);
@@ -453,7 +452,7 @@ public sealed class ApprovalDecideAuthTests
                 jwt_issuer = "{issuer}"
                 jwt_audience = "{audience}"
                 """);
-            var port = FreePort();
+            var port = GetFreePort();
             await using var server = await Start(spec, bindings, port, adminPort: null, "deferred", ui: false);
             using var http = Client(port);
             await PostClaim(http, "/v1/ingress/Gate/Claim", "C-JWT", 300);
@@ -494,7 +493,7 @@ public sealed class ApprovalDecideAuthTests
                 [server]
                 admin_api_key = "{adminKey}"
                 """);
-            var lockedPort = FreePort();
+            var lockedPort = GetFreePort();
             await using var locked = await Start(spec, bindings, lockedPort, adminPort: null, "interactive", ui: true);
             using var lockedHttp = Client(lockedPort);
             var blocked = SendClaim(lockedHttp, "/v1/ingress/Gate/Claim", "C-UI", 300);
@@ -508,7 +507,7 @@ public sealed class ApprovalDecideAuthTests
             Assert.True(await Paid(lockedHttp, "/v1/state/Gate/C-UI", adminKey));
             await locked.App.StopAsync();
 
-            var openPort = FreePort();
+            var openPort = GetFreePort();
             await using var open = await Start(spec, bindings: null, openPort, adminPort: null, "interactive", ui: true);
             using var openHttp = Client(openPort);
             var openBlocked = SendClaim(openHttp, "/v1/ingress/Gate/Claim", "C-LOCAL", 300);
@@ -532,7 +531,7 @@ public sealed class ApprovalDecideAuthTests
         try
         {
             var spec = await WriteSpec(tmp);
-            var port = FreePort();
+            var port = GetFreePort();
             await using var server = await Start(spec, bindings: null, port, adminPort: null, "deferred", ui: true);
             using var http = Client(port);
             await PostClaim(http, "/v1/ingress/Gate/Claim", "C-FORGE", 300);
@@ -577,7 +576,7 @@ public sealed class ApprovalDecideAuthTests
                 admin_api_key = "{adminKey}"
                 role_task_hmac_secret = "{secret}"
                 """);
-            var port = FreePort();
+            var port = GetFreePort();
             await using var server = await Start(spec, bindings, port, adminPort: null, "interactive", ui: true);
             using var http = Client(port);
             var verifier = new SignedRoleTaskVerifier("DeferredGate", secret);
@@ -640,7 +639,7 @@ public sealed class ApprovalDecideAuthTests
         try
         {
             var spec = await WriteSpec(tmp);
-            var port = FreePort();
+            var port = GetFreePort();
             await using var server = await Start(spec, bindings: null, port, adminPort: null, "interactive", ui: true);
             using var http = Client(port);
             const string body = """{"interactive":false}""";
@@ -682,7 +681,7 @@ public sealed class ApprovalDecideAuthTests
                 [server]
                 admin_api_key = "{adminKey}"
                 """);
-            var port = FreePort();
+            var port = GetFreePort();
             await using var server = await Start(spec, bindings, port, adminPort: null, "deferred", ui: true);
             using var http = Client(port);
             var dispatch = JsonSerializer.Serialize(new { externalSender = "Employee", targetActor = "Gate", msgType = "Claim", payload = new { claim_id = "C-W", amount_usd = 10 } });
@@ -694,7 +693,7 @@ public sealed class ApprovalDecideAuthTests
             await server.App.StopAsync();
 
             // With no admin credential, writes are allowed only on a loopback bind.
-            var widePort = FreePort();
+            var widePort = GetFreePort();
             await using var wide = await Start(spec, bindings: null, widePort, adminPort: null, "deferred", ui: true, bindHost: "0.0.0.0");
             using var wideHttp = Client(widePort);
             Assert.Equal(HttpStatusCode.Unauthorized, (await PostDecide(wideHttp, "/api/dispatch", body: dispatch)).Status);
@@ -723,8 +722,8 @@ public sealed class ApprovalDecideAuthTests
                 jwt_audience = "aorg-api"
                 ingress_hmac_secret = "{ingressSecret}"
                 """);
-            var pub = FreePort();
-            var admin = FreePort();
+            var pub = GetFreePort();
+            var admin = GetFreePort();
             await using var server = await StartApi(bindings, pub, admin);
             using var adminHttp = Client(admin);
 
@@ -761,7 +760,7 @@ public sealed class ApprovalDecideAuthTests
         try
         {
             var spec = await WriteSpec(tmp);
-            var port = FreePort();
+            var port = GetFreePort();
             var ex = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
                 await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
                 {
@@ -814,8 +813,8 @@ public sealed class ApprovalDecideAuthTests
         try
         {
             var spec = await WriteSpec(tmp);
-            var port = FreePort();
-            var adminPort = FreePort();
+            var port = GetFreePort();
+            var adminPort = GetFreePort();
             await using var server = await Start(spec, bindings: null, port, adminPort, "deferred", ui: false);
             using var pub = Client(port);
             foreach (var path in new[] { "/v1/flights/", "/ring/", "/v1/role-tasks/pending/", "/V1/FLIGHTS" })
@@ -858,7 +857,7 @@ public sealed class ApprovalDecideAuthTests
                 [server]
                 ingress_hmac_secret = "{secret}"
                 """);
-            var port = FreePort();
+            var port = GetFreePort();
             await using var server = await Start(spec, bindings, port, adminPort: null, "deferred", ui: false);
             using var http = Client(port);
             const string path = "/v1/ingress/Gate/Claim";
@@ -901,8 +900,8 @@ public sealed class ApprovalDecideAuthTests
                 admin_api_key = "{adminKey}"
                 """);
         }
-        var pub = FreePort();
-        var admin = FreePort();
+        var pub = GetFreePort();
+        var admin = GetFreePort();
         await using var server = await StartApi(hostBindings, pub, admin);
         using var pubHttp = Client(pub);
         using var adminHttp = Client(admin);
@@ -922,7 +921,7 @@ public sealed class ApprovalDecideAuthTests
                 admin_api_key = "{adminKey}"
                 """);
         }
-        var port = FreePort();
+        var port = GetFreePort();
         await using var server = await Start(spec, bindings, port, adminPort: null, "deferred", ui: false);
         using var http = Client(port);
         await PostClaim(http, "/v1/ingress/Gate/Claim", claimId, 300);
@@ -953,15 +952,15 @@ public sealed class ApprovalDecideAuthTests
             await Assert.ThrowsAsync<NotSupportedException>(async () => await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
                 SpecPath = spec, BindingsPath = webhookBindings, MockTools = true, RoleTaskModeOverride = "webhook",
-                ClusterMode = "orleans", OrleansUseLocalhost = true, Port = FreePort()
+                ClusterMode = "orleans", OrleansUseLocalhost = true, Port = GetFreePort()
             }));
 
-            var port = FreePort();
+            var port = GetFreePort();
             await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
                 SpecPath = spec, BindingsPath = bindings, MockTools = true, RoleTaskModeOverride = "deferred",
                 ClusterMode = "orleans", OrleansUseLocalhost = true,
-                OrleansSiloPort = FreePort(), OrleansGatewayPort = FreePort(),
+                OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort(),
                 BindHost = "127.0.0.1", Port = port, PodIp = "127.0.0.1",
                 PodIpOrigin = AdvertisedAddressResolver.ConfigSource
             });
@@ -1175,13 +1174,6 @@ public sealed class ApprovalDecideAuthTests
     private static void TryDelete(string dir)
     {
         try { Directory.Delete(dir, true); } catch { }
-    }
-
-    private static int FreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 }
 

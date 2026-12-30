@@ -1,7 +1,6 @@
 using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Headers;
-using System.Net.Sockets;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
@@ -139,13 +138,6 @@ public sealed class OutboxPoisonAndUnknownTargetTests
         return OrgBundle.Build(spec, source, new ProofAttestation(
             "dev_bfs", true, rep.ExploredStates, rep.TransitionsExplored,
             spec.Verifications[0].Invariants.Select(i => i.Name).ToArray(), "test"));
-    }
-
-    private static int FreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
     [Fact]
@@ -331,7 +323,7 @@ public sealed class OutboxPoisonAndUnknownTargetTests
                 with { CreatedAtUtc = DateTimeOffset.UtcNow.AddMinutes(-5), Attempts = 8, LastError = "boom", Dead = true };
             await seedStore.CommitAsync("SenderActor", "I-99", new ActorInstanceState(new() { ["sent"] = true }), deadBatch);
 
-            var port = FreePort();
+            var port = GetFreePort();
             await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
                 Mode = "appliance",

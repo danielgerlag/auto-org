@@ -209,7 +209,7 @@ public sealed partial class ServerRouteAuthorizationTests : IDisposable
     [InlineData("api")]
     public async Task EveryMappedRoute_HasADecision_AndKeepsToIt(string host)
     {
-        var port = FreePort();
+        var port = GetFreePort();
         await using var server = await ApplianceHostBuilder.BuildAsync(Options(host, port));
         await server.App.StartAsync();
         var http = new HttpClient(new SocketsHttpHandler { UseCookies = false, AllowAutoRedirect = false }) { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
@@ -325,7 +325,7 @@ public sealed partial class ServerRouteAuthorizationTests : IDisposable
             "orleans" => new AutoOrgServerOptions
             {
                 SpecPath = File("org.aorg", Spec), BindingsPath = File("aorg.toml", ServerBindings + McpBindings), BindHost = "127.0.0.1", Port = port, EnableUi = true,
-                ClusterMode = "orleans", OrleansUseLocalhost = true, OrleansSiloPort = FreePort(), OrleansGatewayPort = FreePort(), PodIp = "127.0.0.1"
+                ClusterMode = "orleans", OrleansUseLocalhost = true, OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort(), PodIp = "127.0.0.1"
             },
             _ => new AutoOrgServerOptions
             {
@@ -333,12 +333,5 @@ public sealed partial class ServerRouteAuthorizationTests : IDisposable
                 ClusterMode = "rendezvous", ClusterSecret = ClusterSecret, PodIp = "127.0.0.1", StaticPeers = [new ClusterPeer("127.0.0.1", $"http://127.0.0.1:{port}")]
             }
         };
-    }
-
-    private static int FreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 }

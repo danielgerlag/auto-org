@@ -218,7 +218,9 @@ describe('phase 3: moving', { skip }, () => {
   test('a move that is cancelled while the server is down is taken back once it answers again', async () => {
     const { ai, user, ana } = await ready();
     await user.decide((await status(ai)).data.consentUrl);
-    const offered = `/owner/api/proposals/${(await acceptUrl(ai)).split('/').at(-1)}`, waiting = () => { try { return readdirSync(join(home.home, 'owner', 'withdrawals')).length; } catch { return 0; } };
+    const offered = `/owner/api/proposals/${(await acceptUrl(ai)).split('/').at(-1)}`;
+    // Each retry saves the withdrawal through a .tmp file beside it, which a kill can leave behind. The host reads only .json.
+    const waiting = () => { try { return readdirSync(join(home.home, 'owner', 'withdrawals')).filter(name => name.endsWith('.json')).length; } catch { return 0; } };
     const cancel = await ai.call('move_org', { org_id: org, cancel: true });
     await on.kill(0);
     await user.decide(cancel.data.consentUrl);

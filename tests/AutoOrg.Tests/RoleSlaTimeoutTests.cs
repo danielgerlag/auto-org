@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
@@ -313,7 +312,7 @@ public sealed class RoleSlaTimeoutTests
         {
             var rejectSpecPath = Path.Combine(tmp, "reject.aorg");
             await File.WriteAllTextAsync(rejectSpecPath, ExpirySpec);
-            var port1 = FreePort();
+            var port1 = GetFreePort();
             await using (var server = await StartAppliance(rejectSpecPath, port1))
             {
                 using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port1}") };
@@ -343,7 +342,7 @@ public sealed class RoleSlaTimeoutTests
 
             var escSpecPath = Path.Combine(tmp, "escalate.aorg");
             await File.WriteAllTextAsync(escSpecPath, EscalateSpec);
-            var port2 = FreePort();
+            var port2 = GetFreePort();
             await using (var server = await StartAppliance(escSpecPath, port2))
             {
                 using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port2}") };
@@ -636,7 +635,7 @@ public sealed class RoleSlaTimeoutTests
         {
             var rejectSpecPath = Path.Combine(tmp, "orleans-reject.aorg");
             await File.WriteAllTextAsync(rejectSpecPath, ExpirySpec);
-            var port1 = FreePort();
+            var port1 = GetFreePort();
             await using (var server = await StartOrleansAppliance(rejectSpecPath, port1))
             {
                 using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port1}") };
@@ -670,7 +669,7 @@ public sealed class RoleSlaTimeoutTests
 
             var escSpecPath = Path.Combine(tmp, "orleans-escalate.aorg");
             await File.WriteAllTextAsync(escSpecPath, EscalateSpec);
-            var port2 = FreePort();
+            var port2 = GetFreePort();
             await using (var server = await StartOrleansAppliance(escSpecPath, port2))
             {
                 using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port2}") };
@@ -728,8 +727,8 @@ public sealed class RoleSlaTimeoutTests
             RoleTaskModeOverride = "deferred",
             ClusterMode = "orleans",
             OrleansUseLocalhost = true,
-            OrleansSiloPort = FreePort(),
-            OrleansGatewayPort = FreePort()
+            OrleansSiloPort = GetFreePort(),
+            OrleansGatewayPort = GetFreePort()
         });
         await server.App.StartAsync();
         return server;
@@ -762,13 +761,6 @@ public sealed class RoleSlaTimeoutTests
             await Task.Delay(50);
         }
         return await predicate();
-    }
-
-    private static int FreePort()
-    {
-        using var l = new TcpListener(IPAddress.Loopback, 0);
-        l.Start();
-        return ((IPEndPoint)l.LocalEndpoint).Port;
     }
 
     private static string NewDir()

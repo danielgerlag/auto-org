@@ -223,13 +223,6 @@ public sealed partial class OrleansOutboxParityTests
         };
     }
 
-    private static int GetFreePort()
-    {
-        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
-        listener.Start();
-        return ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
-    }
-
     [Theory]
     [InlineData("Desk")]
     [InlineData("Relayer")]

@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
@@ -48,13 +47,6 @@ public sealed class ServerHostPipelineTests : IDisposable
         var path = Path.Combine(_dir, name);
         await File.WriteAllTextAsync(path, content);
         return path;
-    }
-
-    private static int GetFreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
     private static StringContent Json(string body) => new(body, Encoding.UTF8, "application/json");
