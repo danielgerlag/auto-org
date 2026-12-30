@@ -7,16 +7,29 @@ namespace AutoOrg.Runtime.Maf;
 /// <summary>What an agent's tools did during one turn, and the sandbox they run in once it is bound.</summary>
 internal sealed class AgentToolUse
 {
+    private readonly List<OrgEnvelope> _emits = [];
     private int _calls;
 
     public int Calls => Volatile.Read(ref _calls);
-    public bool Emitted { get; set; }
+    public bool Emitted => Emits.Count > 0;
+    public IReadOnlyList<OrgEnvelope> Emits { get { lock (_emits) return _emits.ToArray(); } }
     public string? CapReason { get; set; }
     /// <summary>Set when a tool was denied by a budget, so the turn does not record the same breach again.</summary>
     public bool BudgetBreachRecorded { get; set; }
     public ActiveCallerSandbox? CallerSandbox { get; set; }
 
     public void CountCall() => Interlocked.Increment(ref _calls);
+    public void RecordEmit(OrgEnvelope envelope) { lock (_emits) _emits.Add(envelope); }
+}
+
+/// <summary>Counts a tool's calls. After the first one, a failed turn is never run again.</summary>
+internal sealed class CountedTool(AIFunction inner, AgentToolUse use) : DelegatingAIFunction(inner)
+{
+    protected override ValueTask<object?> InvokeCoreAsync(AIFunctionArguments arguments, CancellationToken cancellationToken)
+    {
+        use.CountCall();
+        return base.InvokeCoreAsync(arguments, cancellationToken);
+    }
 }
 
 /// <summary>What a tool family needs to build one turn's tools.</summary>
@@ -69,16 +82,19 @@ internal sealed class AgentToolbox(
         tools.AddRange(memoryTools.Cast<AIFunction>().Select(tool => new MemoryTool(tool, turn.Activation, events)));
         _external.AddTo(tools, turn);
         _files.AddTo(tools, turn);
-        return tools;
+        return Counted(tools, turn.Use);
     }
 
     /// <summary>Builds the <c>sandbox_*</c> tools for a sandbox bound to this turn.</summary>
-    public IList<AITool> BuildSandboxTools(AgentActivation activation, ActiveCallerSandbox sandbox)
-        => SandboxAiTools.Build(
+    public List<AITool> BuildSandboxTools(AgentActivation activation, AgentToolUse use, ActiveCallerSandbox sandbox)
+        => Counted(SandboxAiTools.Build(
             sandbox.Sandbox,
             files.Store,
             files.Scope,
             onAudit: (kind, detail) => events.RecordFlight(activation.CorrelationId, $"Sandbox:{activation.Agent.Name}", kind, detail),
             onFileCreated: file => files.Register(activation.CorrelationId, [file]),
-            profile: sandbox.Profile);
+            profile: sandbox.Profile), use);
+
+    private static List<AITool> Counted(IEnumerable<AITool> tools, AgentToolUse use)
+        => tools.Select(tool => (AITool)new CountedTool((AIFunction)tool, use)).ToList();
 }

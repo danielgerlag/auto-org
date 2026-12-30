@@ -27,7 +27,9 @@ public sealed class OpenRouterChatDriver : IOrgModelDriver
 {
     private readonly OrgRuntimeConfig _config;
     private readonly OpenRouterSettings _settings;
+    /// <summary>For embeddings, which only the SDK retries.</summary>
     private readonly Lazy<OpenAIClient?> _client;
+    private readonly Lazy<OpenAIClient?> _turnClient;
     private readonly Lazy<OpenRouterJudgeDriver> _judge;
     private readonly ConcurrentDictionary<string, IChatClient> _chats = new(StringComparer.Ordinal);
     private readonly HttpClient? _injectedJudgeHttp;
@@ -38,6 +40,8 @@ public sealed class OpenRouterChatDriver : IOrgModelDriver
         _settings = OpenRouterSettings.FromConfig(config);
         _injectedJudgeHttp = judgeHttpClient;
         _client = new Lazy<OpenAIClient?>(() => CreateClient(_settings, httpClient), LazyThreadSafetyMode.ExecutionAndPublication);
+        _turnClient = new Lazy<OpenAIClient?>(
+            () => CreateClient(_settings, httpClient, new HostRetriedClientPolicy()), LazyThreadSafetyMode.ExecutionAndPublication);
         _judge = new Lazy<OpenRouterJudgeDriver>(
             () => new OpenRouterJudgeDriver(_config, _settings, _injectedJudgeHttp),
             LazyThreadSafetyMode.ExecutionAndPublication);
@@ -89,7 +93,7 @@ public sealed class OpenRouterChatDriver : IOrgModelDriver
     {
         if (!OpenRouterProviders.IsOpenRouter(tier.Provider) || string.IsNullOrWhiteSpace(tier.Deployment))
             return null;
-        var client = _client.Value;
+        var client = _turnClient.Value;
         if (client is null) return null;
         return _chats.GetOrAdd(tier.Deployment, dep => client.GetChatClient(dep).AsIChatClient());
     }
@@ -133,15 +137,16 @@ public sealed class OpenRouterChatDriver : IOrgModelDriver
     {
         if (_judge.IsValueCreated)
             _judge.Value.Dispose();
-        if (_client.IsValueCreated)
-            (_client.Value as IDisposable)?.Dispose();
+        foreach (var client in new[] { _client, _turnClient })
+            if (client.IsValueCreated)
+                (client.Value as IDisposable)?.Dispose();
         return ValueTask.CompletedTask;
     }
 
-    private static OpenAIClient? CreateClient(OpenRouterSettings settings, HttpClient? httpClient)
+    private static OpenAIClient? CreateClient(OpenRouterSettings settings, HttpClient? httpClient, PipelinePolicy? retryPolicy = null)
     {
         if (string.IsNullOrWhiteSpace(settings.ApiKey)) return null;
-        var opts = new OpenAIClientOptions { Endpoint = new Uri(settings.Endpoint) };
+        var opts = new OpenAIClientOptions { Endpoint = new Uri(settings.Endpoint), RetryPolicy = retryPolicy };
         if (httpClient is not null) opts.Transport = new HttpClientPipelineTransport(httpClient);
         if (!string.IsNullOrWhiteSpace(settings.SiteUrl) || !string.IsNullOrWhiteSpace(settings.AppName))
             opts.AddPolicy(new OpenRouterHeadersPolicy(settings.SiteUrl, settings.AppName), PipelinePosition.PerCall);

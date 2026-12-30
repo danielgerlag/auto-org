@@ -430,10 +430,10 @@ public sealed class OutboxPoisonAndUnknownTargetTests
     private static OrgRuntimeConfig CreateFakeBedrockConfig() => new(
         new Dictionary<string, ModelTierBinding> { ["support"] = new("fake-model", "converse", "bedrock") },
         new Dictionary<string, DecisionTierBinding>(),
-        Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2")));
+        Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2"), ("max_retries", "0")));
 
     [Fact]
-    public async Task AgentEmitDownstreamFailure_DoesNotMarkAgentProcessed_RetryDeliversDownstreamActor()
+    public async Task AgentEmitDownstreamFailure_RetryDeliversTheSavedEmitWithoutRunningTheModelAgain()
     {
         var spec = AorgParser.Parse(ActorAgentActorSpec);
         var bundle = OrgBundle.Build(spec, ActorAgentActorSpec);
@@ -476,22 +476,23 @@ public sealed class OutboxPoisonAndUnknownTargetTests
         Assert.False(pendingBatch.Dead);
         Assert.Null(await innerStore.LoadOneAsync(gate.Name, runId, gate));
 
-        // Attempt 2 (reaper): SupportAgent MUST NOT be skipped as AGENT_DUPLICATE_IGNORED; Draft must reach ResolutionGate.
+        // Attempt 2 (reaper): SupportAgent does not run again, but its Draft must reach ResolutionGate.
+        var callsBeforeReplay = Volatile.Read(ref modelCalls);
         var recovered = await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero);
         Assert.Equal(1, recovered);
         var gateEntry = await innerStore.LoadOneAsync(gate.Name, runId, gate);
         Assert.NotNull(gateEntry);
         Assert.True((bool)gateEntry!.State.Fields["drafted"]!);
         Assert.Empty((await innerStore.LoadOneAsync(triage.Name, runId, triage))!.PendingBatches);
-        Assert.DoesNotContain(engine.FlightLog, f => f.EventKind == "AGENT_DUPLICATE_IGNORED");
+        Assert.Equal(callsBeforeReplay, Volatile.Read(ref modelCalls));
+        Assert.Single(engine.FlightLog, f => f.EventKind == "AGENT_DUPLICATE_IGNORED");
 
-        // Now that downstream delivery succeeded, replaying the exact same agent envelope IS deduplicated.
+        // Another redelivery sends the Draft again, which ResolutionGate ignores.
         var agentEnvId = pendingBatch.Effects[0].Envelope!.EnvelopeId;
-        var callsBeforeReplay = Volatile.Read(ref modelCalls);
         await engine.DispatchInternalOutboxEmitAsync(runId, "TriageDesk", "SupportAgent", "Ticket",
             new Dictionary<string, object?> { ["run_id"] = runId }, agentEnvId);
         Assert.Equal(callsBeforeReplay, Volatile.Read(ref modelCalls));
-        Assert.Contains(engine.FlightLog, f => f.EventKind == "AGENT_DUPLICATE_IGNORED");
+        Assert.Contains(engine.FlightLog, f => f.EventKind == "ACTOR_DEDUP");
     }
 
     [Fact]

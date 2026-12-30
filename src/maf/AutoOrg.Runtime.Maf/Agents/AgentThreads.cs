@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.Json.Nodes;
+using AutoOrg.Core;
 using AutoOrg.Runtime;
 
 namespace AutoOrg.Runtime.Maf;
@@ -28,14 +30,6 @@ internal sealed class AgentThreads(IAgentThreadStore store, ReceiverWaitMeter wa
     {
         using var wait = activation.ThreadKey is not null ? waits.Begin("agent") : null;
         return await OpenAsync(activation, ingressWait, ct).ConfigureAwait(false);
-    }
-
-    /// <summary>Marks an envelope processed after its turn gave up the lock, keeping what other turns saved since.</summary>
-    public async Task MarkProcessedAsync(AgentActivation activation, CancellationToken ct)
-    {
-        await using var thread = await OpenAsync(activation, ingressWait: null, ct).ConfigureAwait(false);
-        await thread.LoadProcessedAsync(ct).ConfigureAwait(false);
-        await thread.SaveAsync(session: null, markProcessed: true, ct).ConfigureAwait(false);
     }
 
     private async Task<AgentThread> OpenAsync(AgentActivation activation, IDisposable? ingressWait, CancellationToken ct)
@@ -68,50 +62,65 @@ internal sealed class AgentThreads(IAgentThreadStore store, ReceiverWaitMeter wa
             : (AgentThread.ProcessedName(activation.Agent.Name), activation.EnvelopeId);
 }
 
-/// <summary>A held agent thread: its saved session and the envelope ids it processed.</summary>
+/// <summary>A held agent thread: its saved session, and what it emitted for each envelope it processed.</summary>
 internal sealed class AgentThread(AgentActivation activation, IThreadTurn turn, SemaphoreSlim gate) : IAsyncDisposable
 {
     private readonly string _agentName = activation.Agent.Name;
     private readonly string _processedName = ProcessedName(activation.Agent.Name);
-    private readonly HashSet<string> _processed = new(StringComparer.Ordinal);
+    private readonly SortedDictionary<string, JsonElement> _processed = new(StringComparer.Ordinal);
 
     public static string ProcessedName(string agentName) => $"__agent_processed__:{agentName}";
 
-    /// <summary>Loads the processed envelope ids and returns whether this activation's is among them.</summary>
-    public async Task<bool> LoadProcessedAsync(CancellationToken ct)
+    /// <summary>The saved conversation. <see cref="FindReplayAsync"/> loads it, unless the envelope was already processed.</summary>
+    public JsonElement? Session { get; private set; }
+
+    /// <summary>The messages an earlier turn emitted for this envelope, or null when no turn processed it.</summary>
+    public async Task<IReadOnlyList<OrgEnvelope>?> FindReplayAsync(CancellationToken ct)
     {
-        var saved = await turn.LoadAsync(_processedName, ct).ConfigureAwait(false);
-        if (saved is { ValueKind: JsonValueKind.Array } ids)
+        if (await turn.LoadAsync(_processedName, ct).ConfigureAwait(false) is { ValueKind: JsonValueKind.Array } entries)
+            foreach (var entry in entries.EnumerateArray()) AddProcessed(entry);
+
+        if (!_processed.ContainsKey(activation.EnvelopeId) && activation.ThreadKey is not null
+            && await turn.LoadAsync(_agentName, ct).ConfigureAwait(false) is { ValueKind: JsonValueKind.Object } saved)
         {
-            foreach (var item in ids.EnumerateArray())
-            {
-                if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("envelope_id", out var id) && id.ValueKind == JsonValueKind.String)
-                    _processed.Add(id.GetString()!);
-                else if (item.ValueKind == JsonValueKind.String)
-                    _processed.Add(item.GetString()!);
-            }
+            // Not every store writes the session and the processed list together. After a crash in between, only the session
+            // has its turn.
+            AddProcessed(saved);
+            Session = saved.TryGetProperty("session", out var session) ? session : saved;
         }
-        return _processed.Contains(activation.EnvelopeId);
+        return _processed.TryGetValue(activation.EnvelopeId, out var emitted) ? ReadEmits(emitted) : null;
     }
 
-    public Task<JsonElement?> LoadSessionAsync(CancellationToken ct) => turn.LoadAsync(_agentName, ct);
-
-    /// <summary>Saves the session, the processed marker, or both together.</summary>
-    public async Task SaveAsync(JsonElement? session, bool markProcessed, CancellationToken ct)
+    /// <summary>Marks the envelope processed, together with the session when there is one to save.</summary>
+    public async Task SaveAsync(JsonElement? session, IReadOnlyList<OrgEnvelope> emits, CancellationToken ct)
     {
-        if (!markProcessed)
+        var emitted = JsonSerializer.SerializeToElement(emits.Select(e => new
         {
-            if (session is { } only) await turn.SaveAsync(_agentName, only, ct).ConfigureAwait(false);
-            return;
-        }
-        _processed.Add(activation.EnvelopeId);
-        var processed = JsonSerializer.SerializeToElement(_processed.Order(StringComparer.Ordinal)
-            .Select(id => new Dictionary<string, string>(StringComparer.Ordinal) { ["envelope_id"] = id }).ToArray());
+            envelope_id = e.EnvelopeId,
+            sender = e.Sender,
+            target = e.Target,
+            msg_type = e.MsgType,
+            payload = JsonNode.Parse(InboxEntryCodec.SerializePayload(e.Payload))
+        }));
+        _processed[activation.EnvelopeId] = emitted;
+        var processed = JsonSerializer.SerializeToElement(_processed.Select(p => new { envelope_id = p.Key, emitted = p.Value }));
         if (session is { } updated)
-            await turn.SaveWithProcessedAsync(_agentName, updated, processed, ct).ConfigureAwait(false);
+            await turn.SaveWithProcessedAsync(_agentName,
+                JsonSerializer.SerializeToElement(new { envelope_id = activation.EnvelopeId, emitted, session = updated }), processed, ct).ConfigureAwait(false);
         else
             await turn.SaveAsync(_processedName, processed, ct).ConfigureAwait(false);
     }
+
+    private void AddProcessed(JsonElement entry)
+    {
+        if (entry.ValueKind == JsonValueKind.Object && entry.TryGetProperty("envelope_id", out var id) && id.GetString() is { } envelopeId)
+            _processed[envelopeId] = entry.TryGetProperty("emitted", out var emitted) ? emitted : JsonSerializer.SerializeToElement(Array.Empty<object>());
+    }
+
+    private List<OrgEnvelope> ReadEmits(JsonElement emitted)
+        => emitted.EnumerateArray().Select(e => new OrgEnvelope(
+            e.GetProperty("envelope_id").GetString()!, activation.CorrelationId, _agentName, e.GetProperty("target").GetString()!,
+            e.GetProperty("msg_type").GetString()!, InboxEntryCodec.ParsePayload(e.GetProperty("payload").GetRawText()))).ToList();
 
     public async ValueTask DisposeAsync()
     {

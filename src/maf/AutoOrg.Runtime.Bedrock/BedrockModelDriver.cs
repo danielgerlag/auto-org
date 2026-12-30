@@ -24,7 +24,9 @@ public sealed class BedrockChatDriver : IOrgModelDriver
 {
     private readonly OrgRuntimeConfig _config;
     private readonly bool _ownsClient;
+    /// <summary>For judges, which only the SDK retries.</summary>
     private readonly Lazy<IBedrockConverseClient?> _client;
+    private readonly Lazy<IBedrockConverseClient?> _turnClient;
     private readonly Lazy<BedrockJudgeDriver?> _judge;
     private readonly ConcurrentDictionary<string, IChatClient> _chats = new(StringComparer.Ordinal);
 
@@ -32,8 +34,12 @@ public sealed class BedrockChatDriver : IOrgModelDriver
     {
         _config = config;
         _ownsClient = client is null;
-        _client = new Lazy<IBedrockConverseClient?>(
-            () => client ?? (UsesBedrock(config) ? AmazonBedrockConverseClient.Create(BedrockSettings.FromConfig(config)) : null),
+        var settings = BedrockSettings.FromConfig(config);
+        Retry = new ModelRetryPolicy(settings.MaxRetries ?? AmazonBedrockConverseClient.DefaultMaxRetries, AllTransient: true);
+        _client = Open(settings);
+        _turnClient = Open(settings with { MaxRetries = 0 });
+        Lazy<IBedrockConverseClient?> Open(BedrockSettings settings) => new(
+            () => client ?? (UsesBedrock(config) ? AmazonBedrockConverseClient.Create(settings) : null),
             LazyThreadSafetyMode.ExecutionAndPublication);
         _judge = new Lazy<BedrockJudgeDriver?>(
             () => _client.Value is { } runtime ? new BedrockJudgeDriver(config, runtime) : null,
@@ -41,6 +47,9 @@ public sealed class BedrockChatDriver : IOrgModelDriver
     }
 
     public string Name => BedrockProviders.Name;
+
+    /// <summary>Repeats agent turns and summaries instead of the AWS SDK, whose <c>retry_mode</c> still paces the requests.</summary>
+    public ModelRetryPolicy Retry { get; }
 
     public void Validate(OrgRuntimeConfig config)
     {
@@ -95,7 +104,7 @@ public sealed class BedrockChatDriver : IOrgModelDriver
     public IChatClient? TryCreateChatClient(ModelTierBinding tier)
     {
         if (!BedrockProviders.IsBedrock(tier.Provider) || string.IsNullOrWhiteSpace(tier.Deployment)) return null;
-        var runtime = _client.Value;
+        var runtime = _turnClient.Value;
         if (runtime is null) return null;
         var region = BedrockSettings.FromConfig(_config).Region;
         return _chats.GetOrAdd(tier.Deployment, deployment => new BedrockConverseChatClient(deployment, runtime, region));
@@ -130,8 +139,9 @@ public sealed class BedrockChatDriver : IOrgModelDriver
 
     public ValueTask DisposeAsync()
     {
-        if (_ownsClient && _client.IsValueCreated && _client.Value is IDisposable disposable)
-            disposable.Dispose();
+        foreach (var client in new[] { _client, _turnClient })
+            if (_ownsClient && client.IsValueCreated)
+                (client.Value as IDisposable)?.Dispose();
         return ValueTask.CompletedTask;
     }
 

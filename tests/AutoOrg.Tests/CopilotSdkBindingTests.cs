@@ -140,7 +140,8 @@ public sealed class CopilotSdkBindingTests
 
         // 4. allow_builtin_tools aliases ("read", "shell") expand consistently across AvailableTools, OnPermissionRequest & OnPreToolUse!
         var tierWithRead = new ModelTierBinding("claude-sonnet-5", Provider: "copilot_sdk", AllowBuiltinTools: ["read", "shell"]);
-        var cfgRead = CopilotSdkAgentHost.BuildSessionConfig(agent, tierWithRead, null, Path.GetTempPath(), "STRICT", [emitTool]);
+        var readTracker = new CopilotSessionBudgetTracker(maxTurns: 10, maxTotalTokens: 1_000);
+        var cfgRead = CopilotSdkAgentHost.BuildSessionConfig(agent, tierWithRead, null, Path.GetTempPath(), "STRICT", [emitTool], readTracker);
         Assert.Contains("view", cfgRead.AvailableTools!);
         Assert.Contains("bash", cfgRead.AvailableTools!);
         Assert.DoesNotContain("edit", cfgRead.AvailableTools!);
@@ -148,6 +149,9 @@ public sealed class CopilotSdkBindingTests
         var denyEdit = await cfgRead.Hooks!.OnPreToolUse!(new PreToolUseHookInput { ToolName = "edit" }, new HookInvocation { SessionId = "s1" });
         Assert.Equal("allow", allowView!.PermissionDecision);
         Assert.Equal("deny", denyEdit!.PermissionDecision);
+        // The host counts the tools it bound itself.
+        await cfgRead.Hooks!.OnPreToolUse!(new PreToolUseHookInput { ToolName = "emit_Done_to_External" }, new HookInvocation { SessionId = "s1" });
+        Assert.Equal(1, readTracker.BuiltInToolCalls);
     }
 
     [Fact]

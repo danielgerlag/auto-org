@@ -58,13 +58,17 @@ public sealed class CopilotSdkDriverFactory : IOrgModelDriverFactory
 public sealed class FoundryChatDriver : IOrgModelDriver
 {
     private readonly FoundryJudgeDriver _judge;
+    /// <summary>For embeddings, which only the SDK retries.</summary>
     private readonly Lazy<OpenAIClient?> _client;
+    private readonly Lazy<OpenAIClient?> _turnClient;
 
     public FoundryChatDriver(OrgRuntimeConfig config, TokenCredential? credential = null)
     {
         var apiKey = FoundryAuthentication.ResolveApiKey(config);
         _judge = new FoundryJudgeDriver(config, credential, httpClient: null, apiKey: apiKey);
         _client = new Lazy<OpenAIClient?>(() => CreateClient(config, credential, apiKey), LazyThreadSafetyMode.ExecutionAndPublication);
+        _turnClient = new Lazy<OpenAIClient?>(
+            () => CreateClient(config, credential, apiKey, new HostRetriedClientPolicy()), LazyThreadSafetyMode.ExecutionAndPublication);
     }
 
     public string Name => "foundry";
@@ -84,7 +88,7 @@ public sealed class FoundryChatDriver : IOrgModelDriver
     public IChatClient? TryCreateChatClient(ModelTierBinding tier)
     {
         if (!IsFoundry(tier.Provider) || string.IsNullOrWhiteSpace(tier.Deployment)) return null;
-        var client = _client.Value;
+        var client = _turnClient.Value;
         return client is null ? null : client.GetChatClient(tier.Deployment).AsIChatClient();
     }
 
@@ -95,7 +99,7 @@ public sealed class FoundryChatDriver : IOrgModelDriver
 
     public async Task<PreparedModelAgent> PrepareAgentAsync(ModelAgentRequest request)
     {
-        var client = _client.Value ?? throw new InvalidOperationException(
+        var client = _turnClient.Value ?? throw new InvalidOperationException(
             $"Model tier '{request.Agent.ModelTier}' uses provider 'foundry' but [foundry].endpoint is empty.");
         var deployment = request.Tier.Deployment;
         AIAgent agent;
@@ -132,18 +136,21 @@ public sealed class FoundryChatDriver : IOrgModelDriver
 
     public ValueTask DisposeAsync()
     {
-        if (_client.IsValueCreated)
-            (_client.Value as IDisposable)?.Dispose();
+        foreach (var client in new[] { _client, _turnClient })
+            if (client.IsValueCreated)
+                (client.Value as IDisposable)?.Dispose();
         return ValueTask.CompletedTask;
     }
 
-    private static OpenAIClient? CreateClient(OrgRuntimeConfig config, TokenCredential? credential, string? apiKey)
+    private static OpenAIClient? CreateClient(
+        OrgRuntimeConfig config, TokenCredential? credential, string? apiKey, PipelinePolicy? retryPolicy = null)
     {
         var endpoint = config.ProviderValue("foundry", "endpoint");
         if (string.IsNullOrWhiteSpace(endpoint)) return null;
         var options = new OpenAIClientOptions
         {
-            Endpoint = new Uri($"{endpoint.TrimEnd('/')}/openai/v1")
+            Endpoint = new Uri($"{endpoint.TrimEnd('/')}/openai/v1"),
+            RetryPolicy = retryPolicy
         };
 #pragma warning disable OPENAI001
         return apiKey is not null
@@ -226,7 +233,8 @@ public sealed class CopilotSdkDriver : IOrgModelDriver
         {
             Agent = agent,
             RunToken = budgetCts.Token,
-            ReadBudget = () => new HarnessBudgetSnapshot(budget.InputTokens, budget.OutputTokens, budget.ExceededReason),
+            ReadBudget = () => new HarnessBudgetSnapshot(
+                budget.InputTokens, budget.OutputTokens, budget.ExceededReason, budget.BuiltInToolCalls),
             Release = () =>
             {
                 budgetCts.Dispose();

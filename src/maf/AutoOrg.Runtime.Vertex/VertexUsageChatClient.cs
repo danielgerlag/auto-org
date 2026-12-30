@@ -1,4 +1,5 @@
 using System.Runtime.CompilerServices;
+using Google.GenAI;
 using Microsoft.Extensions.AI;
 
 namespace AutoOrg.Runtime.Vertex;
@@ -7,6 +8,7 @@ namespace AutoOrg.Runtime.Vertex;
 /// The Google Gen AI SDK reports Gemini thinking tokens in <see cref="UsageDetails.ReasoningTokenCount"/>,
 /// separate from <see cref="UsageDetails.OutputTokenCount"/>. Gemini bills thinking tokens as output, so this
 /// wrapper folds them into the output count once. The harness ceilings and budget accounting then include them.
+/// It also turns the SDK's errors into <see cref="VertexApiException"/>, whose HTTP status the host can read.
 /// </summary>
 internal sealed class VertexUsageChatClient(IChatClient innerClient) : DelegatingChatClient(innerClient)
 {
@@ -15,9 +17,16 @@ internal sealed class VertexUsageChatClient(IChatClient innerClient) : Delegatin
         ChatOptions? options = null,
         CancellationToken cancellationToken = default)
     {
-        var response = await base.GetResponseAsync(messages, options, cancellationToken).ConfigureAwait(false);
-        IncludeReasoningTokens(response.Usage);
-        return response;
+        try
+        {
+            var response = await base.GetResponseAsync(messages, options, cancellationToken).ConfigureAwait(false);
+            IncludeReasoningTokens(response.Usage);
+            return response;
+        }
+        catch (ApiException ex)
+        {
+            throw VertexApiException.From(ex);
+        }
     }
 
     public override async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(

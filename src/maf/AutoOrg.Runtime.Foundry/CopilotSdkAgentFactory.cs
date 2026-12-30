@@ -23,13 +23,17 @@ public sealed class CopilotSessionBudgetTracker(int maxTurns, int maxTotalTokens
     private int _turnsUsed;
     private long _inputTokens;
     private long _outputTokens;
+    private int _builtInToolCalls;
     private string? _exceededReason;
 
     public int TurnsUsed => Volatile.Read(ref _turnsUsed);
+    public int BuiltInToolCalls => Volatile.Read(ref _builtInToolCalls);
     public long InputTokens => Interlocked.Read(ref _inputTokens);
     public long OutputTokens => Interlocked.Read(ref _outputTokens);
     public long TotalTokens => InputTokens + OutputTokens;
     public string? ExceededReason => Volatile.Read(ref _exceededReason);
+
+    internal void RecordBuiltInToolCall() => Interlocked.Increment(ref _builtInToolCalls);
 
     internal void RecordTurnStart()
     {
@@ -637,6 +641,7 @@ public sealed class CopilotSdkAgentHost : IAsyncDisposable
                         });
                     }
 
+                    if (!allowedCustomToolNames.Contains(input.ToolName)) tracker.RecordBuiltInToolCall();
                     return Task.FromResult<PreToolUseHookOutput?>(new PreToolUseHookOutput { PermissionDecision = "allow" });
                 }
             }

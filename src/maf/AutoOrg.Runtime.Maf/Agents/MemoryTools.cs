@@ -10,7 +10,7 @@ internal sealed class PrivateMemoryTools(ScopedMemoryBroker memory, OrgEventLog 
 {
     public void AddTo(List<AITool> tools, AgentToolContext turn)
     {
-        var (activation, use, _) = turn;
+        var activation = turn.Activation;
         var agent = activation.Agent;
         var corrId = activation.CorrelationId;
 
@@ -34,7 +34,6 @@ internal sealed class PrivateMemoryTools(ScopedMemoryBroker memory, OrgEventLog 
                 schema: writeSchema,
                 handler: (args, _) =>
                 {
-                    use.CountCall();
                     var k = ToolArguments.Extract(args, "key", "Str")?.ToString() ?? corrId;
                     var v = ToolArguments.Extract(args, "value", "Str")?.ToString() ?? "";
                     memory.WritePrivate(agent.Name, agent.Name, pm.Name, k, v);
@@ -83,7 +82,7 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
 
     private void AddQuery(List<AITool> tools, AgentToolContext turn, SharedStore store)
     {
-        var (activation, use, _) = turn;
+        var activation = turn.Activation;
         var (agent, corrId) = (activation.Agent, activation.CorrelationId);
         var (mgb, storeName, memKind, sharedBackend) = store;
         bool hasGraphTraversal = sharedBackend is IGraphTraversalCapability;
@@ -114,7 +113,6 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
             schema: qSchema,
             handler: (args, _) =>
             {
-                use.CountCall();
                 var q = ToolArguments.Extract(args, "query", "Str")?.ToString() ?? "";
                 IReadOnlyList<string> hits;
                 if (hasGraphTraversal)
@@ -135,7 +133,7 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
 
     private void AddGraphTraversal(List<AITool> tools, AgentToolContext turn, SharedStore store)
     {
-        var (activation, use, _) = turn;
+        var activation = turn.Activation;
         var (agent, corrId) = (activation.Agent, activation.CorrelationId);
         var (mgb, storeName, _, _) = store;
         var nbSchema = JsonSerializer.SerializeToElement(new
@@ -157,7 +155,6 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
             schema: nbSchema,
             handler: (args, _) =>
             {
-                use.CountCall();
                 var nid = ToolArguments.Extract(args, "node_id", "Str")?.ToString() ?? "";
                 var dir = ToolArguments.Extract(args, "direction", "Str")?.ToString();
                 var elbl = ToolArguments.Extract(args, "edge_label", "Str")?.ToString();
@@ -174,7 +171,7 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
 
     private void AddGraphEdges(List<AITool> tools, AgentToolContext turn, SharedStore store)
     {
-        var (activation, use, _) = turn;
+        var activation = turn.Activation;
         var (agent, corrId) = (activation.Agent, activation.CorrelationId);
         var (mgb, storeName, _, _) = store;
         var edgeSchema = JsonSerializer.SerializeToElement(new
@@ -195,7 +192,6 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
             schema: edgeSchema,
             handler: (args, _) =>
             {
-                use.CountCall();
                 var f = ToolArguments.Extract(args, "from_node_id", "Str")?.ToString() ?? "";
                 var l = ToolArguments.Extract(args, "edge_label", "Str")?.ToString() ?? "";
                 var t = ToolArguments.Extract(args, "to_node_id", "Str")?.ToString() ?? "";
@@ -210,7 +206,6 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
             schema: edgeSchema,
             handler: (args, _) =>
             {
-                use.CountCall();
                 var f = ToolArguments.Extract(args, "from_node_id", "Str")?.ToString() ?? "";
                 var l = ToolArguments.Extract(args, "edge_label", "Str")?.ToString() ?? "";
                 var t = ToolArguments.Extract(args, "to_node_id", "Str")?.ToString() ?? "";
@@ -223,7 +218,7 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
 
     private void AddGraphSupersede(List<AITool> tools, AgentToolContext turn, SharedStore store)
     {
-        var (activation, use, _) = turn;
+        var activation = turn.Activation;
         var (agent, corrId) = (activation.Agent, activation.CorrelationId);
         var (mgb, storeName, _, _) = store;
         var supSchema = JsonSerializer.SerializeToElement(new
@@ -245,7 +240,6 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
             schema: supSchema,
             handler: (args, _) =>
             {
-                use.CountCall();
                 var oldId = ToolArguments.Extract(args, "old_node_id", "Str")?.ToString() ?? "";
                 var lbl = ToolArguments.Extract(args, "label", "Str")?.ToString() ?? "";
                 var body = ToolArguments.Extract(args, "body", "Str")?.ToString() ?? "";
@@ -259,7 +253,7 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
 
     private void AddGraphReview(List<AITool> tools, AgentToolContext turn, SharedStore store)
     {
-        var (activation, use, _) = turn;
+        var activation = turn.Activation;
         var (agent, corrId) = (activation.Agent, activation.CorrelationId);
         var (mgb, storeName, _, _) = store;
         var revSchema = JsonSerializer.SerializeToElement(new { type = "object", properties = new { }, additionalProperties = false });
@@ -269,7 +263,6 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
             schema: revSchema,
             handler: (_, _) =>
             {
-                use.CountCall();
                 var items = memory.ListGraphReviewItems(agent.Name, [mgb], storeName);
                 events.EmitPacket(corrId, storeName, agent.Name, $"review ({items.Count})", "memory");
                 events.RecordFlight(corrId, $"Memory:{storeName}", "MEMORY_GRAPH_REVIEW", $"{items.Count} item(s)");
@@ -279,7 +272,7 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
 
     private void AddWrite(List<AITool> tools, AgentToolContext turn, SharedStore store)
     {
-        var (activation, use, _) = turn;
+        var activation = turn.Activation;
         var (agent, corrId) = (activation.Agent, activation.CorrelationId);
         var (mgb, storeName, _, _) = store;
         var wSchema = JsonSerializer.SerializeToElement(new
@@ -299,7 +292,6 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
             schema: wSchema,
             handler: (args, _) =>
             {
-                use.CountCall();
                 var k = ToolArguments.Extract(args, "key", "Str")?.ToString() ?? corrId;
                 var v = ToolArguments.Extract(args, "value", "Str")?.ToString() ?? "";
                 events.EmitPacket(corrId, agent.Name, storeName, $"write ({k})", "memory");
@@ -312,7 +304,7 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
 
     private void AddPropose(List<AITool> tools, AgentToolContext turn, SharedStore store)
     {
-        var (activation, use, _) = turn;
+        var activation = turn.Activation;
         var (agent, corrId) = (activation.Agent, activation.CorrelationId);
         var (mgb, storeName, _, _) = store;
         var schema = JsonSerializer.SerializeToElement(new
@@ -329,7 +321,6 @@ internal sealed class SharedMemoryTools(ScopedMemoryBroker memory, OrgEventLog e
             schema: schema,
             handler: (args, _) =>
             {
-                use.CountCall();
                 var text = ToolArguments.Extract(args, "lesson", "Str")?.ToString() ?? "";
                 events.EmitPacket(corrId, agent.Name, storeName, "propose (quarantine)", "memory");
                 memory.Propose(agent.Name, [mgb], storeName, text);

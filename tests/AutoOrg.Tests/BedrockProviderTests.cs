@@ -1114,7 +1114,7 @@ public class BedrockProviderTests
                 ["support-llm"] = new("us.amazon.nova-micro-v1:0", "converse", "bedrock")
             },
             DecisionTiers: new Dictionary<string, DecisionTierBinding>(),
-            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2")));
+            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2"), ("max_retries", "0")));
 
         var throttled = true;
         var emitted = false;
@@ -1207,7 +1207,7 @@ public class BedrockProviderTests
                 ["writer"] = new("us.amazon.nova-micro-v1:0", "converse", "bedrock")
             },
             DecisionTiers: new Dictionary<string, DecisionTierBinding>(),
-            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2")));
+            Providers: OrgRuntimeConfig.Section("bedrock", ("region", "us-west-2"), ("max_retries", "0")));
 
         var fake = new FakeBedrock
         {

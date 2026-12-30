@@ -682,14 +682,20 @@ def _handle_runtime_events_test(p: dict[str, Any], engine_factory: Callable[...,
     ) as eng:
         if p.get("outboxMaxAttempts") is not None:
             eng.outbox_max_attempts = int(p["outboxMaxAttempts"])
-        thrown = 0
-        for e in p["envelopes"]:
-            try:
-                eng.submit_external(e["correlationId"], e["sender"], e["target"], e["msgType"], e["payload"], envelope_id=e["envelopeId"])
-            except Exception:
-                thrown += 1
+
+        def submit(envelopes: list[dict[str, Any]]) -> int:
+            thrown = 0
+            for e in envelopes:
+                try:
+                    eng.submit_external(e["correlationId"], e["sender"], e["target"], e["msgType"], e["payload"], envelope_id=e["envelopeId"])
+                except Exception:
+                    thrown += 1
+            return thrown
+
+        thrown = submit(p["envelopes"])
         if p.get("hotSwap"):
-            eng.hot_swap_bundle(bundle)
+            eng.hot_swap_bundle(p.get("hotSwapBundle") or bundle)
+        thrown += submit(p.get("envelopesAfterHotSwap") or [])
         batches = [b for entry in eng.actor_store.load_all() for b in entry.pending_batches]
         dead = sum(1 for b in batches if b.get("dead"))
         return {

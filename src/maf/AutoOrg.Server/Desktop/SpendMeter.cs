@@ -187,6 +187,7 @@ internal sealed class MeteredModelDriver(IOrgModelDriver inner, SpendMeter meter
     private string? _problem;
 
     public string Name => inner.Name;
+    public ModelRetryPolicy Retry => inner.Retry;
 
     public void Validate(OrgRuntimeConfig config)
     {

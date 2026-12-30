@@ -87,7 +87,12 @@ internal sealed class SecretRedactor
         var text = ex.ToString();
         if (Redact(text) == text) return ex;
         var message = Redact(ex.InnerException is { } inner ? $"{ex.Message} {inner.Message}" : ex.Message);
-        return ex is HttpRequestException http ? new HttpRequestException(http.HttpRequestError, message, null, http.StatusCode) : new InvalidOperationException(message);
+        return ex switch
+        {
+            HttpRequestException http => new HttpRequestException(http.HttpRequestError, message, null, http.StatusCode),
+            System.ClientModel.ClientResultException { Status: > 0 } result => new HttpRequestException(message, null, (System.Net.HttpStatusCode)result.Status),
+            _ => new InvalidOperationException(message)
+        };
     }
 
     public static TextWriter Wrap(TextWriter writer, Func<string, string> redact) => new Writer(redact, writer);

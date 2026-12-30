@@ -135,6 +135,28 @@ public sealed class DesktopConnectionsTests : IDisposable
     }
 
     [Fact]
+    public void A_model_failure_keeps_its_status_when_a_secret_is_masked()
+    {
+        var redactor = new SecretRedactor();
+        redactor.Add("model-key-1", "model");
+        var failure = new System.ClientModel.ClientResultException("model-key-1 is over its limit", new StubResponse(429));
+        var safe = Assert.IsType<HttpRequestException>(redactor.Redact(failure));
+        Assert.Equal(("[secret] is over its limit", System.Net.HttpStatusCode.TooManyRequests), (safe.Message, safe.StatusCode));
+    }
+
+    private sealed class StubResponse(int status) : System.ClientModel.Primitives.PipelineResponse
+    {
+        public override int Status => status;
+        public override string ReasonPhrase => "";
+        public override Stream? ContentStream { get; set; }
+        public override BinaryData Content => BinaryData.FromString("");
+        protected override System.ClientModel.Primitives.PipelineResponseHeaders HeadersCore => throw new NotSupportedException();
+        public override BinaryData BufferContent(CancellationToken cancellationToken = default) => Content;
+        public override ValueTask<BinaryData> BufferContentAsync(CancellationToken cancellationToken = default) => ValueTask.FromResult(Content);
+        public override void Dispose() { }
+    }
+
+    [Fact]
     public void An_organization_masks_only_the_secrets_it_uses()
     {
         var redactor = new SecretRedactor();
