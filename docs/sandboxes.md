@@ -221,7 +221,7 @@ When `[sandboxes]` is configured, `aorg-server` (`appliance`, `orleans`, `api` c
 - **Declarative agent bindings (`[agents.<Name>].sandbox_profile`):** Isolated per agent by default.
   - Threaded agents such as `agent Builder[issue_id]` reuse one sandbox across turns for `(agent_name, thread_key)`.
   - Stateless agents (no `[thread_field]`) get a fresh sandbox per activation keyed by `(agent_name, inboundEnvelopeId)` so concurrent messages never race.
-- **Declarative shared workspaces (`sandbox_workspace`):** Set `sandbox_workspace = "<name>"` on `[agents.<Name>]` and/or `[tools.<Name>]` to share one portable `/workspace` across multiple agents and deterministic actors (keyed by `correlation_id` or `entity` key). All agents and tools sharing a `sandbox_workspace` must resolve to the same `sandbox_profile`.
+- **Declarative shared workspaces (`sandbox_workspace`):** Set `sandbox_workspace = "<name>"` on `[agents.<Name>]` and/or `[tools.<Name>]` to share one portable `/workspace` across multiple agents and deterministic actors (keyed by `correlation_id` or `entity` key). All agents and tools sharing a `sandbox_workspace` must resolve to the same `sandbox_profile`. With `[threads] backend = "postgres"`, replicas take turns: an agent holds the workspace for its whole turn, and a tool for one call. Other thread stores don't lock across processes, so run a single replica with them.
 - **Cross-agent file handoff without sharing a container:** Publish artifacts with `sandbox_publish_file` into `[files]` and pass `OrgFile` references downstream.
 
 ---

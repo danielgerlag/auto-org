@@ -3,6 +3,9 @@ unified audit stream, and cancellable background idle maintenance."""
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 import os
 from pathlib import Path
@@ -149,6 +152,8 @@ class AgentSandboxManager:
         self._lock = threading.Lock()
         self._audit: deque[SandboxAuditEvent] = deque(maxlen=1000)
         self._active_turns: dict[tuple[str, str], int] = {}
+        self._resolve_turn_lock_agent = resolve_turn_lock_agent
+        self._held_locks: ContextVar[frozenset[tuple[str, str]]] = ContextVar("held_workspace_locks", default=frozenset())
         self.egress_proxy: SandboxEgressProxy | None = None
         self.identity_broker: SandboxIdentityBroker | None = None
         self._loaded_proxy_ca: ProxyCertificateAuthority | None = None
@@ -212,6 +217,32 @@ class AgentSandboxManager:
             if (not agent_name or e.agent_name == agent_name) and (not thread_key or e.thread_key == thread_key)
         ]
         return filtered[-max(1, min(limit, 1000)) :]
+
+    @property
+    def held_locks(self) -> frozenset[tuple[str, str]]:
+        """The thread store locks the caller holds, as (name, key)."""
+        return self._held_locks.get()
+
+    @contextmanager
+    def holding_locks(self, locks: Iterable[tuple[str, str]]) -> Iterator[None]:
+        """Tells `lock_workspace` that the caller already holds these thread store locks."""
+        token = self._held_locks.set(self._held_locks.get().union(locks))
+        try:
+            yield
+        finally:
+            self._held_locks.reset(token)
+
+    @contextmanager
+    def lock_workspace(self, owner: str, key: str) -> Iterator[None]:
+        """Keeps other replicas out of a workspace (.NET `WithWorkspaceLockAsync`) unless the caller already does. Take it
+        before `begin_turn`, after which this process no longer waits for the lock."""
+        resolve = self._resolve_turn_lock_agent
+        lock = ((resolve(owner) if resolve is not None else None) or owner, key)
+        if lock in self.held_locks:
+            yield
+            return
+        with self.lease_store.lock_sandbox(*lock), self.holding_locks([lock]):
+            yield
 
     def begin_turn(self, agent_name: str, thread_key: str) -> None:
         with self._lock:

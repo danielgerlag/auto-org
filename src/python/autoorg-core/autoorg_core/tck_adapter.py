@@ -10,6 +10,8 @@ import base64
 import json
 from pathlib import Path
 import sys
+import threading
+import time
 from typing import Any, Callable
 
 from .bindings import OrgBindingsConfig, load_bindings, resolve_path, validate_against_bundle
@@ -455,8 +457,6 @@ def handle_tck_request(
     if op == "actor_features_test":
         if engine_factory is None:
             raise RuntimeError("actor_features_test requires an engine_factory")
-        import threading
-        import time
         from .actor_store import create_actor_state_store
         from .kernel import OrgContractViolationError
         from .value_types import OrgValueTypeError
@@ -660,6 +660,9 @@ def handle_tck_request(
     if op == "runtime_events_test":
         return _handle_runtime_events_test(p, engine_factory)
 
+    if op == "workspace_lock_test":
+        return _handle_workspace_lock_test(p, engine_factory)
+
     if op == "internal_delivery_test":
         return _handle_internal_delivery_test(p, engine_factory)
 
@@ -699,6 +702,44 @@ def _handle_runtime_events_test(p: dict[str, Any], engine_factory: Callable[...,
             "deadBatches": dead,
             "thrown": thrown,
         }
+
+
+def _handle_workspace_lock_test(p: dict[str, Any], engine_factory: Callable[..., Any] | None) -> dict[str, Any]:
+    """Runs one envelope while "another replica" holds a workspace, and reports whether it waited and what it locked."""
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from contextlib import contextmanager
+
+    from .backends import register_thread_store
+    from .thread_store import InMemoryThreadStore
+
+    if engine_factory is None:
+        raise RuntimeError("workspace_lock_test requires an engine_factory")
+    acquired: list[str] = []
+    locks: dict[tuple[str, str], threading.Lock] = {}
+
+    class LockingThreadStore(InMemoryThreadStore):
+        """Its locks are not reentrant, as when each replica opens its own database session."""
+
+        @contextmanager
+        def acquire_distributed_lock(self, agent_name: str, thread_key: str):
+            with locks.setdefault((agent_name, thread_key), threading.Lock()):
+                acquired.append(f"{agent_name}/{thread_key}")
+                yield
+
+    threads = LockingThreadStore()
+    register_thread_store("tck_locking", lambda *_: threads)
+    source = Path(p["bindingsPath"])
+    bindings = source.with_name(f"{source.stem}-py.toml")
+    bindings.write_text(source.read_text(encoding="utf-8") + '\n[threads]\nbackend = "tck_locking"\n', encoding="utf-8")
+    e = p["envelope"]
+    with engine_factory(p["bundle"], bindings) as eng, ThreadPoolExecutor(1) as pool:
+        with threads.acquire_distributed_lock(p["lock"]["owner"], p["lock"]["key"]):
+            acquired.clear()
+            submitted = pool.submit(eng.submit_external, e["correlationId"], e["sender"], e["target"], e["msgType"],
+                                    e["payload"], envelope_id=e["envelopeId"])
+            finished = bool(wait([submitted], timeout=1.0).done)
+        submitted.result(timeout=30.0)
+    return {"finishedWhileHeld": finished, "locks": acquired}
 
 
 def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[..., Any] | None) -> dict[str, Any]:
@@ -803,6 +844,40 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
                 return {
                     "completed": True,
                     "remainingPendingBatches": remaining,
+                }
+
+        if scenario == "stateless_busy_receiver":
+            bpath.write_text(
+                "[delivery]\nreceiver_wait_ms = 20\nretry_backoff_ms = [20, 100]\n"
+                "[delivery.targets.Receiver]\nmax_concurrency = 1\n",
+                encoding="utf-8",
+            )
+            with engine_factory(bundle, bpath) as eng, concurrent.futures.ThreadPoolExecutor(1) as pool:
+                permit = eng.internal_delivery.acquire_target_permit_or_defer("Receiver", False, False)
+                try:
+                    submitted = pool.submit(eng.submit_external, "c-relay", "Client", "Front", "Relay", {"id": "A"}, "env-relay-1")
+                    time.sleep(0.3)
+                finally:
+                    permit.release()
+                submitted.result(timeout=10.0)
+                eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=5.0)
+                return {
+                    "deferredCount": eng.internal_delivery.deferred_count,
+                    "memoryAppends": len(eng.memory.peek_canonical("AuditLog")),
+                    "receiverHits": int((eng.get_actor_state("Receiver", "A") or {}).get("hits", 0)),
+                    "remainingPendingBatches": sum(len(e.pending_batches) for e in eng.actor_store.load_all()),
+                }
+
+        if scenario == "hops_after_role_answer":
+            bpath.write_text("[delivery]\nmax_hops = 2\n", encoding="utf-8")
+            with engine_factory(
+                bundle, bpath, role_task_handler=lambda _: {"response": {"approved": True}, "principal": "tck"},
+            ) as eng:
+                eng.submit_external("c-answer", "Client", "Front", "Review", {"id": "A"}, "env-answer-1")
+                return {
+                    "maxHopsExceeded": eng.internal_delivery.max_hops_exceeded_count,
+                    "rounds": int((eng.get_actor_state("Front", "A") or {}).get("rounds", 0)),
+                    "remainingPendingBatches": sum(len(e.pending_batches) for e in eng.actor_store.load_all()),
                 }
 
     raise ValueError(f"Unknown internal_delivery_test scenario {scenario!r}")

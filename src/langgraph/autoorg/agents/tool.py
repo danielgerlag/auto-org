@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 import itertools
 from typing import Any
@@ -30,6 +31,9 @@ class AgentToolUse:
         self.calls: list[str] = []
         self.emitted: list[dict[str, Any]] = []
         self.caller_sandbox: ActiveCallerSandbox | None = None
+        self.holding_locks: Callable[[], AbstractContextManager[None]] = nullcontext
+        """Entered by each call of an external tool, so its sandbox doesn't wait for a lock this turn holds. A harness can
+        call tools from its own threads, which can't tell."""
         self._emit_ordinals = itertools.count(1)
 
     def next_emit_ordinal(self) -> int:

@@ -65,7 +65,7 @@ class ExternalTools:
         adapter = self._adapters[tool_name]
         started = time.monotonic()
         try:
-            with push_caller_sandbox(turn.use.caller_sandbox):
+            with push_caller_sandbox(turn.use.caller_sandbox), turn.use.holding_locks():
                 result, cost = self._budget.invoke_tool(adapter, tool_name, op["name"], ctx, coerced)
         except ToolBudgetExceededError as exc:
             return f"BUDGET_EXCEEDED: {exc}"
