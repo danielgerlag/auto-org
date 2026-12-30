@@ -57,7 +57,11 @@ public sealed class OrleansProofPolicyTests : IDisposable
               count = {{count}}
               call Ledger.charge(c.id)
             }
-            on a: Approve from Owner { count = 3 }
+            on a: Approve from Owner {
+              require count < 2
+              count = 3
+            }
+            on timeout Approve { count = 5 }
           }
           verify Desks {
             bounds { Id: {"K"} max_mailboxes: 3 max_agent_steps: 0 }
@@ -183,6 +187,29 @@ public sealed class OrleansProofPolicyTests : IDisposable
     }
 
     [Fact]
+    public async Task AHeldResponseThatIsRefusedAfterTheMigrationLetsTheTaskTimeOut()
+    {
+        await StoreUnsignedAsync(json => json, "K");
+        await OnStrictHostAsync(async grains =>
+        {
+            var grain = grains.GetGrain<IOrgActorGrain>("Desk::K");
+            var response = new OrleansEnvelopeDto
+            {
+                EnvelopeId = "r1", CorrelationId = "K", Sender = "Owner", Target = "Desk", MsgType = "Approve",
+                PayloadJson = new() { ["id"] = "\"K\"", ["role"] = "\"Owner\"", ["hash"] = "\"h\"", ["approved"] = "true" }
+            };
+            await Assert.ThrowsAsync<ActorBundleRejectedException>(() => grain.ReceiveEnvelopeAsync(response));
+            Assert.True(await grain.MigrateStateAsync(Signed("2.0.0", 2).ToManifestJson()));
+
+            await grain.ResolveSlaTimeoutAsync("Owner", "Approve", "K", "h");
+            Assert.Equal("2", (await grain.InspectStateAsync()).FieldsJson["count"]);
+            Assert.Equal("GuardBlocked", await grain.ReceiveEnvelopeAsync(response));
+            await grain.ResolveSlaTimeoutAsync("Owner", "Approve", "K", "h");
+            Assert.Equal("5", (await grain.InspectStateAsync()).FieldsJson["count"]);
+        });
+    }
+
+    [Fact]
     public async Task AGrainWhoseStoredBundleCannotBeReadStaysStoppedAndInspectable()
     {
         await StoreUnsignedAsync(_ => "{", "K");
@@ -234,8 +261,9 @@ public sealed class OrleansProofPolicyTests : IDisposable
             Assert.Equal((HttpStatusCode.Conflict, "bundle_rejected"), await PostAsync("/v1/ingress/Desk/Charge", new { sender = "Client", payload = new { id = "K" } }));
             Assert.Equal((HttpStatusCode.Conflict, "bundle_rejected"), await PostAsync("/v1/role-tasks/t1/respond", new { response = new { approved = true } }));
 
-            // The person's decision outlives the refusal.
+            // The person's decision outlives the refusal, even if the deadline passed meanwhile and its reminder comes first.
             Assert.True(await grain.MigrateStateAsync(Signed("2.0.0", 2).ToManifestJson()));
+            await grain.TriggerReminderForTestAsync("sla:Owner:Approve:K:");
             await grains.GetGrain<IOrgRoleTaskGrain>(OrgRoleTaskShards.TaskKey("PolicyDesk", "t1")).AsReference<IRemindable>().ReceiveReminder(OrgRoleTaskGrain.DeliverReminder, default);
             Assert.Equal("3", (await grain.InspectStateAsync()).FieldsJson["count"]);
             await server.App.StopAsync();

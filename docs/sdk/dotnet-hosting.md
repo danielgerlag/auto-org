@@ -185,7 +185,7 @@ A stored bundle can stop meeting the policy, for example because you moved from 
 - **Turns, timeouts and reminders** don't run. Calls fail with `ActorBundleRejectedException`, which names the actor, the key and the reason. Reminders stay registered, so their next tick after recovery runs. The activation logs the same reason as an error.
 - **The outbox is held**, not delivered and not dead-lettered, and no attempts are used up. Its effects were decided by a program without accepted proof, and an irreversible tool call can't be taken back. Order matters too, so the harmless effects wait with the others.
 - **`InspectStateAsync`** still works.
-- **Senders give up after their usual retries.** Another actor's emit to the stopped grain is dead-lettered in the sender after 8 attempts. A durable inbox entry is dead-lettered after `max_attempts`, and you can requeue it later. A role-task response stays recorded and is retried once a minute.
+- **Senders give up after their usual retries.** Another actor's emit to the stopped grain is dead-lettered in the sender after 8 attempts. A durable inbox entry is dead-lettered after `max_attempts`, and you can requeue it later. A role-task response stays recorded and is retried once a minute. It wins over a deadline that passes in the meantime.
 
 To recover:
 

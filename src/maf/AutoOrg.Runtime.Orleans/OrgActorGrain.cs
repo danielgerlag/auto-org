@@ -198,6 +198,8 @@ public abstract class OrgActorGrainBase(
     public const string OutboxPendingReminder = "aorg-outbox";
     private static readonly TimeSpan OutboxReminderPeriod = TimeSpan.FromMinutes(1);
     private const int OutboxMaxAttempts = 8;
+    /// <summary>The gate's response arrived while the grain was stopped and will be delivered again, so the gate can't time out yet.</summary>
+    private const string ResponseHeld = "RESPONSE_HELD";
 
     private readonly OrleansActorSettings _settings = settings;
     private OrgBundle _activeBundle = settings.Bundle;
@@ -393,6 +395,7 @@ public abstract class OrgActorGrainBase(
 
     private async Task<OrleansCommitResult> CommitEnvelopeCoreAsync(OrleansEnvelopeDto dto, PendingOutboxItemDto? replay)
     {
+        if (_rejected is not null) await HoldRoleTaskResponseAsync(dto);
         ThrowIfRejected();
         var (actorName, entityKey, decl) = ResolveIdentity();
 
@@ -404,10 +407,7 @@ public abstract class OrgActorGrainBase(
         string? roleTaskGateId = null;
         if (_activeBundle.Spec.RoleTaskDecls.Any(rt => rt.Name == dto.MsgType)
             && env.Payload.TryGetValue("role", out var gateRole) && gateRole is not null)
-        {
-            var gateHash = env.Payload.GetValueOrDefault("hash")?.ToString() ?? "";
-            roleTaskGateId = $"sla:{gateRole}:{dto.MsgType}:{dto.CorrelationId}:{gateHash}";
-        }
+            roleTaskGateId = RoleTaskGateId(gateRole, dto, env.Payload);
 
         StepOutcome step;
         TimeSpan elapsed;
@@ -522,6 +522,14 @@ public abstract class OrgActorGrainBase(
                             break;
                         }
                 }
+
+                // The held response has had its turn. If it changed nothing, the gate can time out again.
+                if (step is not Committed && roleTaskGateId is not null && storage.State.ResolvedRoleTaskGates.GetValueOrDefault(roleTaskGateId) == ResponseHeld)
+                {
+                    var before = CloneRecord(storage.State);
+                    storage.State.ResolvedRoleTaskGates.Remove(roleTaskGateId);
+                    await PersistStateOrRestoreAsync(before);
+                }
             }
         }
         finally
@@ -592,6 +600,29 @@ public abstract class OrgActorGrainBase(
             default:
                 return new OrleansCommitResult { Outcome = step.GetType().Name };
         }
+    }
+
+    private static string RoleTaskGateId(object role, OrleansEnvelopeDto dto, IReadOnlyDictionary<string, object?> payload)
+        => $"sla:{role}:{dto.MsgType}:{dto.CorrelationId}:{payload.GetValueOrDefault("hash")}";
+
+    /// <summary>
+    /// A stopped grain refuses a role task response, which its sender keeps and delivers again. Without this mark, an overdue
+    /// reminder could time the gate out first after the recovery, and the person's decision would be lost.
+    /// </summary>
+    private async Task HoldRoleTaskResponseAsync(OrleansEnvelopeDto dto)
+    {
+        // The rejected bundle has the contract that its senders used, unless it can't be read.
+        if ((_rejected?.Bundle ?? _activeBundle).Spec.RoleTaskDecls.All(rt => rt.Name != dto.MsgType)) return;
+        var payload = OrleansWire.Decode(dto.PayloadJson);
+        if (payload.GetValueOrDefault("role") is not string role || role != dto.Sender) return;
+        await _stateLock.WaitAsync();
+        try
+        {
+            var before = CloneRecord(storage.State);
+            if (storage.State.ResolvedRoleTaskGates.TryAdd(RoleTaskGateId(role, dto, payload), ResponseHeld))
+                await PersistStateOrRestoreAsync(before);
+        }
+        finally { _stateLock.Release(); }
     }
 
     // The handoff can be retried after recovery. Only the durable queue owns replay work.
@@ -994,6 +1025,9 @@ public abstract class OrgActorGrainBase(
     private async Task ResolveSlaTimeoutCoreAsync(
         string reminderName, string roleName, string taskName, string corrId, string boundHash, bool notifyEffectHost)
     {
+        // The reminder stays, in case the response is refused.
+        if (storage.State.ResolvedRoleTaskGates.GetValueOrDefault(reminderName) == ResponseHeld) return;
+
         // Mutual exclusion with role_task response & idempotency across duplicate reminder ticks / silo failover
         if (storage.State.ResolvedRoleTaskGates.ContainsKey(reminderName))
         {
