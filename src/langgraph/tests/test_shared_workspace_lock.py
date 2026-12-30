@@ -122,7 +122,7 @@ sandbox_workspace = "{workspace}"
 backend = "cli"
 command = '{Path(sys.executable).as_posix()}'
 sandbox_profile = "dev"
-sandbox_workspace = "{tool_workspace}"
+{f'sandbox_workspace = "{tool_workspace}"' if tool_workspace else ""}
 sandbox_scope = "{scope}"
 [tools.Shell.subcommand]
 run = '-c "print(1)"'
@@ -206,7 +206,9 @@ def test_one_replica_needs_no_shared_database_to_take_turns(replicas, threads, t
     ({"Builder": "Scout", "Scout": "Builder"}, {}, "Builder -> Scout -> Builder"),
     # Two turns can have each other's thread key as their correlation.
     ({"Builder": "repo"}, {"scope": "correlation"}, "repo -> repo"),
-], ids=["conversations", "tool", "shared tool", "agent without a conversation", "crossed keys"])
+    # A tool without a workspace has one named after itself.
+    ({"Builder": "__tool__:Shell"}, {"tool_workspace": None, "scope": "correlation"}, "__tool__:Shell -> __tool__:Shell"),
+], ids=["conversations", "tool", "shared tool", "agent without a conversation", "crossed keys", "default workspace"])
 def test_bindings_whose_locks_form_a_circle_are_rejected(replicas, agents, tool, cycle):
     with pytest.raises(OrgBindingsValidationError, match=cycle):
         replicas(agents=agents, **tool)

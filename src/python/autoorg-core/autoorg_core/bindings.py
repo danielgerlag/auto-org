@@ -1342,9 +1342,9 @@ def _validate_workspace_lock_order(bindings: OrgBindingsConfig, ir: dict[str, An
         if sandbox is not None:
             held.append((sandbox.sandbox_workspace or name, turn_key if sandbox.sandbox_workspace else held[0][1]))
         kinds = {"entity": turn_key, "correlation": "correlation", "shared": "default"}
-        tools = (bindings.tools.get(use["toolName"]) for use in agent.get("tools") or [])
-        called = [(tool.sandbox_workspace, kinds[tool.effective_sandbox_scope]) for tool in tools
-                  if tool is not None and tool.sandbox_workspace and tool.effective_sandbox_scope in kinds]
+        tools = [(use["toolName"], bindings.tools.get(use["toolName"])) for use in agent.get("tools") or []]
+        called = [(tool.sandbox_workspace or f"__tool__:{tool_name}", kinds[tool.effective_sandbox_scope]) for tool_name, tool in tools
+                  if tool is not None and tool.effective_sandbox_scope in kinds]
         for index, (lock, kind) in enumerate(held):
             following = taken_while_held.setdefault(lock, set())
             for other, other_kind in [*held[index + 1:], *called]:
