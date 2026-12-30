@@ -135,6 +135,54 @@ public sealed class ToolBudgetTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CompletedPrefixSurvivesAdapterFailure(bool restart)
+    {
+        // Same three effects and failure point as LangGraph's test_retry_keeps_the_successful_prefix.
+        int attempts = 0;
+        var tool = new Recorder
+        {
+            OnCall = _ => ++attempts == 2 ? Task.FromException(new IOException("second reply lost")) : Task.CompletedTask
+        };
+        var store = new InMemoryActorStateStore();
+        var env = new OrgEnvelope("e-A", "run", "Client", "Desk", "Start", new Dictionary<string, object?> { ["id"] = "A" });
+
+        async Task Recover(OrgFabricEngine engine)
+        {
+            Assert.Equal(3, await engine.RecoverPendingOutboxesAsync());
+            var state = await store.LoadOneAsync("Desk", "A", engine.ActiveBundle.Spec.Actors.Single());
+            Assert.Empty(state!.PendingBatches);
+            var calls = tool.Calls.ToArray();
+            Assert.Equal([1, 2, 2, 3], calls.Select(c => c.Index));
+            Assert.Equal(calls[1], calls[2]);
+            Assert.All(calls, c => Assert.NotNull(c.Key));
+            Assert.Equal(3, calls.Select(c => c.Key).Distinct().Count());
+            var snap = engine.Budgets.GetSnapshot("run");
+            Assert.Equal((0.75, 0.0, false), (snap.TotalUsd, snap.ReservedUsd, snap.Breached));
+        }
+
+        await using (var first = Engine(tool, "0.25", store: store))
+        {
+            var handoff = await first.SubmitExternalWithHandoffAsync(env);
+            await Assert.ThrowsAsync<IOException>(() => first.DeliverPendingAsync(handoff));
+            var state = await store.LoadOneAsync("Desk", "A", first.ActiveBundle.Spec.Actors.Single());
+            var batch = Assert.Single(state!.PendingBatches);
+            Assert.Equal((1, 1, false), (batch.DeliveredThrough, batch.Attempts, batch.Dead));
+            Assert.True((await first.SubmitExternalWithHandoffAsync(env)).Incomplete);
+            Assert.Equal(0.50, first.Budgets.GetSnapshot("run").TotalUsd);
+            if (!restart)
+            {
+                await Recover(first);
+                return;
+            }
+        }
+        await using var restarted = Engine(tool, "0.25", store: store);
+        Assert.Equal(0.25, restarted.Budgets.GetSnapshot("run").TotalUsd);
+        await Recover(restarted);
+    }
+
+    [Theory]
     [InlineData("handoff", InboxStatus.Completed, InboxOutcome.Committed)]
     [InlineData("completed", InboxStatus.Failed, InboxOutcome.BudgetExceeded)]
     public async Task InboxNeverReportsCompleteOutputsAfterDenial(string release, string status, string outcome)

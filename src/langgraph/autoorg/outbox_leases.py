@@ -71,16 +71,21 @@ class OutboxDeliveryLeases:
         if renewer is not None and renewer is not threading.current_thread():
             renewer.join()
 
-    def _lookup(self, actor: str, key: str, batch_id: str) -> _Lease | None:
+    def _lookup(
+        self, actor: str, key: str, batch_id: str, expected: _Lease | None = None,
+    ) -> _Lease | None:
         with self._held_leases_guard:
-            return self._held_batch_leases.get(self.local_id(actor, key, batch_id))
+            lease = self._held_batch_leases.get(self.local_id(actor, key, batch_id))
+            # The store owner is shared across this engine's acquisitions. A late
+            # callback must never pick up a new lease for the same batch.
+            return lease if expected is None or lease is expected else None
 
     def _active(self, lease: _Lease) -> bool:
         with self._held_leases_guard:
             return lease.phase == "active" and not self._lease_stop.is_set()
 
-    def checkpoint(self, actor: str, key: str, batch_id: str, cursor: int) -> bool:
-        lease = self._lookup(actor, key, batch_id)
+    def checkpoint(self, actor: str, key: str, batch_id: str, cursor: int, *, expected: _Lease | None = None) -> bool:
+        lease = self._lookup(actor, key, batch_id, expected)
         if lease is None:
             return False
         with lease.operation:
@@ -89,9 +94,9 @@ class OutboxDeliveryLeases:
             )
 
     def record_failure(
-        self, actor: str, key: str, batch_id: str, error: str, max_attempts: int, permanent: bool,
+        self, actor: str, key: str, batch_id: str, error: str, max_attempts: int, permanent: bool, *, expected: _Lease | None = None,
     ) -> dict[str, Any] | None:
-        lease = self._lookup(actor, key, batch_id)
+        lease = self._lookup(actor, key, batch_id, expected)
         if lease is None:
             return None
         with lease.operation:
@@ -128,29 +133,35 @@ class OutboxDeliveryLeases:
         self, actor_name: str, key: str, batch: dict[str, Any], thread_id: str,
         *, defer_if_blocked: bool = False, inbox_root_id: str | None = None,
     ) -> bool:
+        return self._is_stateless(actor_name) or self.acquire_durable(
+            actor_name, key, batch, thread_id, defer_if_blocked=defer_if_blocked, inbox_root_id=inbox_root_id,
+        ) is not None
+
+    def acquire_durable(
+        self, actor_name: str, key: str, batch: dict[str, Any], thread_id: str,
+        *, defer_if_blocked: bool = False, inbox_root_id: str | None = None,
+    ) -> _Lease | None:
         """Takes exclusive delivery of a persisted batch: skips it when this engine is already flushing it
         or another deliverer holds a live lease, and re-reads the store after claiming so a batch
         acknowledged since it was loaded is never flushed again."""
-        if self._is_stateless(actor_name):
-            return True
         batch_id = batch["batch_id"]
         local_id = self.local_id(actor_name, key, batch_id)
         lease = _Lease(actor_name, key, batch_id, batch["correlation_id"], thread_id, self.owner)
         with lease.operation:
             with self._held_leases_guard:
                 if self._lease_stop.is_set() or local_id in self._held_batch_leases:
-                    return False
+                    return None
                 self._held_batch_leases[local_id] = lease
             claimed = None
             activated = False
             try:
                 claimed = self._claim(lease)
                 if not claimed:
-                    return False
+                    return None
                 lease.acquired_at = time.monotonic()
                 pending, fresh = self._pending(lease)
                 if fresh is None:
-                    return False
+                    return None
                 earlier = self._earlier_tool_batch(pending, fresh)
                 if earlier is None:
                     for name in ("delivered_through", "hop_count"):
@@ -158,11 +169,11 @@ class OutboxDeliveryLeases:
                             batch[name] = fresh[name]
                     with self._held_leases_guard:
                         if lease.phase != "acquiring" or self._lease_stop.is_set():
-                            return False
+                            return None
                         self._ensure_lease_renewer()
                         lease.phase = "active"
                         activated = True
-                        return True
+                        return lease
             finally:
                 if not activated:
                     # A cancelled claim may have reached the store before it raised.
@@ -174,7 +185,7 @@ class OutboxDeliveryLeases:
             self.internal_delivery.schedule_deferred_retry(
                 local_id, lambda: self._retry(actor_name, key, batch_id, corr, inbox_root_id)
             )
-        return False
+        return None
 
     def _pending(self, lease: _Lease) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         current = self.actor_store.load_one(lease.actor, lease.key)
@@ -236,35 +247,53 @@ class OutboxDeliveryLeases:
             finally:
                 self._retire(lease, release=not removed)
 
-    def release_thread(self, thread_id: str) -> None:
+    def thread_leases(self, thread_id: str) -> tuple[_Lease, ...]:
+        """Capture acquisitions before handing control to an approval handler."""
         with self._held_leases_guard:
-            leases = [lease for lease in self._held_batch_leases.values() if lease.thread_id == thread_id]
+            return tuple(lease for lease in self._held_batch_leases.values() if lease.thread_id == thread_id)
+
+    def release_acquisitions(self, leases: tuple[_Lease, ...]) -> None:
+        # _finish only drains the captured object, even after a same-thread takeover.
         for lease in leases:
             self._finish(lease)
 
-    def acknowledge(self, actor_name: str, key: str, batch_id: str) -> bool:
-        lease = self._lookup(actor_name, key, batch_id)
+    def release_thread(self, thread_id: str) -> None:
+        self.release_acquisitions(self.thread_leases(thread_id))
+
+    def acknowledge(self, actor_name: str, key: str, batch_id: str, *, expected: _Lease | None = None) -> bool:
+        lease = self._lookup(actor_name, key, batch_id, expected)
         return lease is not None and self._finish(lease, acknowledge=True)
 
-    def release(self, actor_name: str, key: str, batch_id: str) -> None:
-        lease = self._lookup(actor_name, key, batch_id)
+    def release(self, actor_name: str, key: str, batch_id: str, *, expected: _Lease | None = None) -> None:
+        lease = self._lookup(actor_name, key, batch_id, expected)
         if lease is not None:
             self._finish(lease)
 
     def owns(
         self, actor_name: str, key: str, batch_id: str, correlation_id: str, thread_id: str, verify: bool = False,
     ) -> bool:
+        return self._is_stateless(actor_name) or self.delivery_lease(
+            actor_name, key, batch_id, correlation_id, thread_id, verify,
+        ) is not None
+
+    def delivery_lease(
+        self, actor_name: str, key: str, batch_id: str, correlation_id: str, thread_id: str, verify: bool = False,
+    ) -> _Lease | None:
         """Whether `thread_id` may keep delivering the batch. A lease lost to another deliverer (or never held
         here, e.g. a gate resumed after a restart) must be re-established first; `verify` re-checks a held
         lease against the store before irreversible steps (resuming an approval, acknowledging)."""
-        if self._is_stateless(actor_name):
-            return True
         lease = self._lookup(actor_name, key, batch_id)
         if lease is None:
-            return self.try_acquire(actor_name, key, {"batch_id": batch_id, "correlation_id": correlation_id}, thread_id)
+            return self.acquire_durable(actor_name, key, {"batch_id": batch_id, "correlation_id": correlation_id}, thread_id)
         if lease.thread_id != thread_id or not self._active(lease):
-            return False
-        return not verify or self._renew(lease, verify=True)
+            return None
+        if verify and not self._renew(lease, verify=True):
+            return None
+        return lease
+
+    def verify_acquisition(self, lease: _Lease) -> bool:
+        """Recheck the original acquisition after an external callback, without reacquiring."""
+        return self._renew(lease, verify=True)
 
     def _renew(self, lease: _Lease, *, verify: bool = False) -> bool:
         # Explicit verification must serialize with writes. The shared renewer can
