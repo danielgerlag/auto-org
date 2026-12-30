@@ -202,6 +202,65 @@ def test_failure_after_an_emit_delivers_the_message_without_escalating(tmp_path,
         assert not engine.escalations and not pending(engine)
 
 
+def test_redelivery_after_a_failed_turn_replays_its_messages_instead_of_running_again(tmp_path, bundle):
+    with engine_for(tmp_path, bundle, reply(("Lookup_find", {"id": "A"}), ANSWER), unreachable()) as engine:
+        delivered, model = [], engine.agent_runner._client
+
+        def deliver(output):
+            if model.calls and not delivered:
+                delivered.append("failed")
+                raise RuntimeError("receiver down")
+            delivered.append(output["msg_type"])
+
+        engine.on_external_output = deliver
+        with pytest.raises(RuntimeError, match="receiver down"):
+            ask(engine)
+        calls = model.calls
+        engine.recover_pending_outboxes()
+        assert delivered == ["failed", "Answer"] and not pending(engine)
+        assert model.calls == calls
+        assert len(events(engine, "AGENT_TOOL_CALL")) == len(events(engine, "AGENT_ERROR")) == 1
+
+
+def test_an_escalated_message_can_be_submitted_again(tmp_path, bundle):
+    with engine_for(tmp_path, bundle, status_error(401), reply(ANSWER), reply()) as engine:
+        for _ in range(2):
+            submit(engine, "Question", {"body": "hi"}, target="Helper")
+        assert len(engine.escalations) == 1
+        assert [o["msg_type"] for o in engine.get_external_outputs("run")] == ["Answer"]
+
+
+def test_deep_agent_built_in_tools_count_as_side_effects(tmp_path, bundle, monkeypatch):
+    pytest.importorskip("deepagents")
+    from langchain_core.language_models.chat_models import BaseChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    turns = []
+
+    class DroppedAfterBuiltIn(BaseChatModel):
+        @property
+        def _llm_type(self):
+            return "fake"
+
+        def bind_tools(self, tools, **kwargs):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+            turns.append(1)
+            if len(turns) > 1:
+                raise unreachable()
+            call = {"id": "t", "name": "write_todos", "args": {"todos": []}}
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[call]))])
+
+    monkeypatch.setattr("autoorg.deepagents_driver.build_deepagents_model", lambda *a, **k: DroppedAfterBuiltIn())
+    with engine_for(tmp_path, bundle, reply()) as engine:
+        engine.agent_runner._model_tiers["worker"]["provider"] = "deepagents"
+        ask(engine)
+        assert "toolCalls=1, emitted=False" in events(engine, "AGENT_ERROR")[0]["detail"]
+        assert engine.escalations == ["Lead:run:ModelError:APIConnectionError"] and not pending(engine)
+
+
 def test_transient_failure_without_a_durable_batch_escalates(tmp_path, bundle):
     with engine_for(tmp_path, bundle, unreachable()) as engine:
         submit(engine, "Question", {"body": "hi"}, target="Helper")

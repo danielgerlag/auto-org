@@ -1216,12 +1216,6 @@ class LangGraphAgentRunner:
             _record_tokens(*split)
             return sum(split)
 
-        def _counted(name: str, handler: Callable[[dict[str, Any]], str]) -> Callable[[dict[str, Any]], str]:
-            def _handle(args: dict[str, Any]) -> str:
-                tool_calls.append(name)
-                return handler(args)
-            return _handle
-
         def _is_terminal_tool(name: str) -> bool:
             return name.startswith("emit_") or name.startswith("escalate_")
 
@@ -1445,7 +1439,9 @@ class LangGraphAgentRunner:
                     handler = tool_handlers.get(call["name"])
                     if handler is None:
                         raise _ToolCallError(f"unknown tool '{call['name']}'")
-                    out_str = handler(_parse_tool_arguments(call.get("arguments")))
+                    arguments = _parse_tool_arguments(call.get("arguments"))
+                    tool_calls.append(call["name"])
+                    out_str = handler(arguments)
                     if isinstance(max_tool_chars, int) and max_tool_chars > 0 and isinstance(out_str, str):
                         out_str = truncate_tool_result(out_str, max_tool_chars)
                 except _RECOVERABLE_TOOL_ERRORS as exc:
@@ -1606,11 +1602,9 @@ class LangGraphAgentRunner:
                     return {"escalated": False, "duplicate": True}
             try:
                 _attach_sandbox_under_lock()
-                for name, handler in tool_handlers.items():
-                    tool_handlers[name] = _counted(name, handler)
                 loaded_prior = self._threads.load(agent_name, thread_key) if thread_key is not None else None
 
-                def persist(last_asst: str) -> None:
+                def mark_processed() -> list[dict[str, Any]] | None:
                     # Required filestore checkpoint MUST succeed before marking the turn processed.
                     if (
                         bound_sandbox is not None
@@ -1618,10 +1612,13 @@ class LangGraphAgentRunner:
                         and str(self._sandboxes.cfg.get("workspace_archive", "none")).strip().lower() == "filestore"
                     ):
                         bound_sandbox.snapshot()
-                    processed = None
-                    if prior_processed is not None and inbound_envelope_id is not None:
-                        prior_processed[inbound_envelope_id] = copy.deepcopy(emitted_out)
-                        processed = [{"envelope_id": eid, "emitted": ems} for eid, ems in sorted(prior_processed.items())]
+                    if prior_processed is None or inbound_envelope_id is None:
+                        return None
+                    prior_processed[inbound_envelope_id] = copy.deepcopy(emitted_out)
+                    return [{"envelope_id": eid, "emitted": ems} for eid, ems in sorted(prior_processed.items())]
+
+                def persist(last_asst: str) -> None:
+                    processed = mark_processed()
                     if thread_key is None:
                         if processed is not None and processed_key is not None:
                             self._threads.save(processed_ns, processed_key, processed)
@@ -1685,6 +1682,7 @@ class LangGraphAgentRunner:
                         tool_handlers=tool_handlers,
                         on_tool_error=_on_deep_tool_error,
                         on_usage=_record_tokens,
+                        on_tool_call=tool_calls.append,
                         max_turns=max_turns,
                         max_tokens=max_tokens,
                         compaction_policy=compaction_policy,
@@ -1708,7 +1706,10 @@ class LangGraphAgentRunner:
                 except (*_POLICY_ERRORS, GraphBubbleUp):
                     raise
                 except Exception as exc:
-                    # Neither the thread nor the processed marker is saved, so a redelivery runs again.
+                    # The partial conversation is never saved. Messages already emitted are, so a redelivery replays
+                    # them instead of repeating the turn. Without any, the same message can be submitted again.
+                    if emitted_out and (processed := mark_processed()) is not None:
+                        self._threads.save(processed_ns, processed_key, processed)
                     return {"escalated": False, "model_error": exc}
                 persist(last_text)
                 return final

@@ -462,6 +462,7 @@ def build_capability_jailed_deep_agent(
     summarizer_model: Any = None,
     on_tool_error: Callable[[str, Exception], None] | None = None,
     on_usage: Callable[[int, int], None] | None = None,
+    on_tool_call: Callable[[str], None] | None = None,
     sandbox: Any = None,
 ) -> tuple[Any, dict[str, Any]]:
     """
@@ -615,6 +616,8 @@ def build_capability_jailed_deep_agent(
                     tool_call_id=tc_id,
                     name=tname,
                 )
+            if on_tool_call is not None:
+                on_tool_call(tname)
             return handler(request)
 
     fs_tools = {"ls", "read_file", "write_file", "edit_file", "glob", "grep"}
@@ -700,6 +703,7 @@ def run_deep_agent(
     summarizer_tier_cfg: dict[str, Any] | None = None,
     on_tool_error: Callable[[str, Exception], None] | None = None,
     on_usage: Callable[[int, int], None] | None = None,
+    on_tool_call: Callable[[str], None] | None = None,
     sandbox: Any = None,
 ) -> tuple[bool, str, int, str]:
     """
@@ -736,6 +740,7 @@ def run_deep_agent(
         summarizer_model=sum_model,
         on_tool_error=on_tool_error,
         on_usage=on_usage,
+        on_tool_call=on_tool_call,
         sandbox=sandbox,
     )
 
