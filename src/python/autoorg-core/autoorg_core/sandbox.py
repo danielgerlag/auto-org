@@ -14,6 +14,7 @@ import tarfile
 import threading
 from typing import Any, Callable, Iterator, Protocol
 
+from .bindings import SandboxBindingEntry, SandboxProfileEntry, resolve_path
 from .file_store import FileStore
 from .thread_store import ThreadStore
 
@@ -167,8 +168,7 @@ class ActiveCallerSandbox:
     sandbox: Any
     owner_name: str
     lease_key: str
-    profile_name: str
-    profile_cfg: dict[str, Any]
+    profile: SandboxProfileEntry
 
 
 _CALLER_SANDBOX_VAR: ContextVar[ActiveCallerSandbox | None] = ContextVar("autoorg_caller_sandbox", default=None)
@@ -218,39 +218,25 @@ def archive_scope(agent_name: str, org_scope: str | None = None) -> str:
     return f"__sandbox__:{agent_name}"
 
 
-def resolve_path(path_str: str, base_dir: Path | None) -> Path:
-    p = Path(path_str)
-    if p.is_absolute():
-        return p.resolve()
-    root = base_dir if base_dir is not None else Path.cwd()
-    return (root / p).resolve()
-
-
-def compute_profile_hash(profile_cfg: dict[str, Any], base_dir: Path | None) -> str:
+def compute_profile_hash(profile: SandboxProfileEntry, base_dir: Path | None) -> str:
     parts = [
-        f"v1|img={profile_cfg.get('image') or ''}",
-        f"|dc={profile_cfg.get('devcontainer') or ''}",
-        f"|wd={profile_cfg.get('workdir') or '/workspace'}",
-        f"|tc={bool(profile_cfg.get('persist_user_toolchains', True))}",
-        f"|eg={str(profile_cfg.get('egress') or 'deny_all').strip().lower()}",
+        f"v1|img={profile.image or ''}",
+        f"|dc={profile.devcontainer_path or ''}",
+        f"|wd={profile.workdir}",
+        f"|tc={profile.persist_user_toolchains}",
+        f"|eg={profile.egress}",
     ]
-    setup = profile_cfg.get("setup_script")
-    if setup:
-        rp = resolve_path(str(setup), base_dir)
-        if rp.is_file():
-            parts.append("|setup=" + hashlib.sha256(rp.read_bytes()).hexdigest())
-        else:
-            parts.append(f"|setup={setup}")
-    dc = profile_cfg.get("devcontainer")
-    if dc:
-        rp_dc = resolve_path(str(dc), base_dir)
-        if rp_dc.is_file():
-            parts.append("|dcsha=" + hashlib.sha256(rp_dc.read_bytes()).hexdigest())
-    for sf in profile_cfg.get("seed_files") or []:
-        if isinstance(sf, dict):
-            parts.append(
-                f"|seed={sf.get('src') or sf.get('file_store_scope')}->{sf.get('dest', '/workspace')}:{bool(sf.get('readonly', False))}"
-            )
+    if profile.setup_script:
+        script = resolve_path(profile.setup_script, base_dir)
+        content = hashlib.sha256(script.read_bytes()).hexdigest() if script.is_file() else profile.setup_script
+        parts.append(f"|setup={content}")
+    if profile.devcontainer_path:
+        devcontainer = resolve_path(profile.devcontainer_path, base_dir)
+        if devcontainer.is_file():
+            parts.append("|dcsha=" + hashlib.sha256(devcontainer.read_bytes()).hexdigest())
+    parts.extend(
+        f"|seed={seed.source_path or seed.file_store_scope}->{seed.destination_path}:{seed.read_only}"
+        for seed in profile.seed_files)
     return hashlib.sha256("".join(parts).encode("utf-8")).hexdigest()[:24]
 
 
@@ -557,23 +543,25 @@ _SANDBOX_PLUGINS: dict[str, Callable[..., Any]] = {}
 
 
 def register_sandbox_provider(backend_name: str, factory: Callable[..., Any]) -> None:
+    """Serves `[sandboxes] backend = "<name>"`. `factory` gets `binding` and the other arguments of
+    `create_sandbox_provider`. Keys that only this backend knows are in `binding.extra` and in each profile's `extra`."""
     _SANDBOX_PLUGINS[backend_name.strip().lower()] = factory
 
 
 def create_sandbox_provider(
-    sandboxes_cfg: dict[str, Any],
+    binding: SandboxBindingEntry,
     *,
     base_dir: Path | None,
     lease_store: ThreadBackedSandboxLeaseStore,
     file_store: FileStore | None = None,
     host_node: str | None = None,
     on_audit_event: Callable[[SandboxAuditEvent], None] | None = None,
-    attach_runtime_hooks: Callable[[dict[str, Any], str, str], SandboxRuntimeHooks | None] | None = None,
+    attach_runtime_hooks: Callable[[SandboxProfileEntry, str, str], SandboxRuntimeHooks | None] | None = None,
     org_scope: str | None = None,
     resolve_turn_lock_agent: Callable[[str], str] | None = None,
     is_turn_active: Callable[[str, str], bool] | None = None,
 ) -> Any:
-    backend = str(sandboxes_cfg.get("backend", "local_dir")).strip().lower()
+    backend = binding.backend
     provider_kwargs: dict[str, Any] = {
         "base_dir": base_dir,
         "lease_store": lease_store,
@@ -584,33 +572,33 @@ def create_sandbox_provider(
         "org_scope": org_scope,
     }
     if backend in _SANDBOX_PLUGINS:
-        return _SANDBOX_PLUGINS[backend](sandboxes_cfg=sandboxes_cfg, **provider_kwargs)
+        return _SANDBOX_PLUGINS[backend](binding=binding, **provider_kwargs)
     provider_kwargs["resolve_turn_lock_agent"] = resolve_turn_lock_agent
     provider_kwargs["is_turn_active"] = is_turn_active
     if backend == "local_dir":
         from .sandbox_local import LocalDirSandboxProvider
 
-        return LocalDirSandboxProvider(sandboxes_cfg, **provider_kwargs)
+        return LocalDirSandboxProvider(binding, **provider_kwargs)
     if backend in ("docker", "oci"):
         from .sandbox_docker import DockerSandboxProvider
 
-        return DockerSandboxProvider(sandboxes_cfg, **provider_kwargs)
+        return DockerSandboxProvider(binding, **provider_kwargs)
     if backend == "e2b":
         from .sandbox_e2b import E2BSandboxProvider
 
-        return E2BSandboxProvider(sandboxes_cfg, **provider_kwargs)
+        return E2BSandboxProvider(binding, **provider_kwargs)
     if backend == "daytona":
         from .sandbox_daytona import DaytonaSandboxProvider
 
-        return DaytonaSandboxProvider(sandboxes_cfg, **provider_kwargs)
+        return DaytonaSandboxProvider(binding, **provider_kwargs)
     if backend == "k8s_agent_sandbox":
         from .sandbox_cloud import KubernetesAgentSandboxProvider
 
-        return KubernetesAgentSandboxProvider(sandboxes_cfg, **provider_kwargs)
+        return KubernetesAgentSandboxProvider(binding, **provider_kwargs)
     if backend == "aca_sandbox":
         from .sandbox_cloud import AcaSandboxProvider
 
-        return AcaSandboxProvider(sandboxes_cfg, **provider_kwargs)
+        return AcaSandboxProvider(binding, **provider_kwargs)
     raise ValueError(
         f"Unknown [sandboxes].backend '{backend}'. Built-in backends: local_dir, docker, k8s_agent_sandbox, aca_sandbox, daytona, e2b."
     )

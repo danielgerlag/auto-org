@@ -17,7 +17,6 @@ import uuid
 import psycopg
 
 from autoorg import AutoOrgLangGraphEngine, OrgClusterRouter, ProofPolicy
-from autoorg_core.bindings import server_timeout_sec
 from autoorg_core.ingress_admission import IngressBackpressureError
 
 BUNDLE_PATH = Path(os.environ.get("BUNDLE_PATH", "/app/order-mesh.orgir.json"))
@@ -105,7 +104,7 @@ engine = AutoOrgLangGraphEngine(
 router = OrgClusterRouter(
     POD_IP, f"http://{POD_IP}:{PEER_PORT}", headless_dns_host=HEADLESS_HOST, peer_port=PEER_PORT,
     cluster_secret=CLUSTER_SECRET,
-    forward_timeout_sec=server_timeout_sec(engine.bindings, "cluster_forward_timeout_sec"),
+    forward_timeout_sec=engine.bindings.server.cluster_forward_timeout_seconds,
 )
 
 

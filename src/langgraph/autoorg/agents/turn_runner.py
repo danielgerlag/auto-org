@@ -13,18 +13,15 @@ import uuid
 
 from langgraph.errors import GraphBubbleUp
 
-from autoorg_core.bindings import (
-    require_model_tier, resolve_agent_sandbox_profile, resolve_agent_sandbox_workspace,
-)
+from autoorg_core.bindings import ModelTierEntry, OrgBindingsConfig, SandboxProfileEntry
 from autoorg_core.budget import model_cost_usd
-from autoorg_core.compaction import resolve_compaction
 from autoorg_core.ingress_inbox import InboxOutcome
 from autoorg_core.kernel import OrgAclDeniedError, OrgContractViolationError
 from autoorg_core.sandbox import ActiveCallerSandbox
 from autoorg_core.telemetry import OrgTelemetry
 from autoorg_core.thread_store import ThreadStore
 
-from .._provider_utils import TokenUsage, provider_name
+from .._provider_utils import TokenUsage
 from ..budget_gate import BudgetGate
 from ..model_drivers import AgentHarness, AgentHarnessRequest, ModelDriver, ModelDrivers
 from ..model_failures import is_transient_model_failure, record_error_escalation, summarize_error
@@ -48,7 +45,7 @@ _log = logging.getLogger(__name__)
 class _Turn:
     """One turn's inputs, and what running it produced."""
     activation: AgentActivation
-    tier: dict[str, Any]
+    tier: ModelTierEntry
     driver: ModelDriver
     use: AgentToolUse
     tools: list[AgentTool]
@@ -66,8 +63,7 @@ class _Turn:
 class _SandboxClaim:
     owner: str
     key: str
-    profile_name: str
-    profile: dict[str, Any]
+    profile: SandboxProfileEntry
 
 
 class AgentTurnRunner:
@@ -78,7 +74,7 @@ class AgentTurnRunner:
         self,
         *,
         org_name: str,
-        bindings: dict[str, Any],
+        bindings: OrgBindingsConfig,
         drivers: ModelDrivers,
         thread_store: ThreadStore,
         sandboxes: Any,
@@ -153,20 +149,19 @@ class AgentTurnRunner:
         return replayed
 
     def _prepare(self, activation: AgentActivation) -> _Turn:
-        model_tiers = self._bindings.get("models", {}).get("tiers", {})
-        tier = require_model_tier(model_tiers, activation.agent["modelTier"])
-        driver = self._drivers[provider_name(tier)]
+        tier = self._bindings.require_model_tier(activation.agent["modelTier"])
+        driver = self._drivers[tier.provider]
         use = AgentToolUse()
         tools = self._toolbox.build(AgentToolContext(activation, use))
         instructions = self._prompts.build_instructions(activation)
         user_prompt = self._prompts.build_user_prompt(activation)
         user_content = self._prompts.build_user_content(activation, user_prompt)
         models = ModelCaller(activation, self._record_flight)
-        policy = resolve_compaction(self._bindings, activation.agent_name)
+        policy = self._bindings.resolve_compaction(activation.agent_name)
         return _Turn(
             activation=activation, tier=tier, driver=driver, use=use, tools=tools, instructions=instructions,
             user_prompt=user_prompt, user_content=user_content, models=models,
-            compaction=ThreadCompaction(activation, policy, tier, model_tiers, self._drivers, models,
+            compaction=ThreadCompaction(activation, policy, tier, self._bindings, self._drivers, models,
                                         self._thread_compactor, self._record_flight),
         )
 
@@ -179,10 +174,9 @@ class AgentTurnRunner:
             return
         self._sandboxes.begin_turn(claim.owner, claim.key)
         try:
-            sandbox, *_ = self._sandboxes.acquire(claim.owner, claim.key, claim.profile_name, claim.profile)
+            sandbox, *_ = self._sandboxes.acquire(claim.owner, claim.key, claim.profile.name, claim.profile)
             bound = ActiveCallerSandbox(
-                sandbox=sandbox, owner_name=claim.owner, lease_key=claim.key,
-                profile_name=claim.profile_name, profile_cfg=claim.profile)
+                sandbox=sandbox, owner_name=claim.owner, lease_key=claim.key, profile=claim.profile)
             turn.use.caller_sandbox = bound
             turn.instructions += self._prompts.sandbox_instructions(bound)
             turn.tools.extend(self._toolbox.build_sandbox_tools(bound))
@@ -191,16 +185,16 @@ class AgentTurnRunner:
             self._sandboxes.end_turn(claim.owner, claim.key, touch_lease=turn.use.caller_sandbox is not None)
 
     def _find_sandbox(self, activation: AgentActivation) -> _SandboxClaim | None:
-        profile = resolve_agent_sandbox_profile(self._bindings, activation.agent_name) if self._sandboxes is not None else None
+        profile = self._bindings.resolve_sandbox_profile(activation.agent_name) if self._sandboxes is not None else None
         if profile is None:
             return None
-        workspace = resolve_agent_sandbox_workspace(self._bindings, activation.agent_name)
+        workspace = self._bindings.agent_sandboxes[activation.agent_name].sandbox_workspace
         # Stateless agents get a sandbox per envelope, so concurrent envelopes in one correlation never race. A named
         # workspace is keyed by thread or correlation, so the agents that share it resolve the same lease.
         key = (activation.thread_key
                or (activation.correlation_id if workspace else activation.envelope_id)
                or f"{activation.correlation_id}:{uuid.uuid4().hex[:12]}")
-        return _SandboxClaim(workspace or activation.agent_name, key, *profile)
+        return _SandboxClaim(workspace or activation.agent_name, key, profile)
 
     def _run_and_save(self, turn: _Turn, thread: AgentThread) -> None:
         saved = thread.load_history()
@@ -275,7 +269,7 @@ class AgentTurnRunner:
     def _save(self, turn: _Turn, thread: AgentThread, history: list[dict[str, Any]] | None) -> None:
         bound = turn.use.caller_sandbox
         # With filestore workspace archiving, the checkpoint must succeed before the turn is marked processed.
-        if bound is not None and str(self._sandboxes.cfg.get("workspace_archive", "none")).strip().lower() == "filestore":
+        if bound is not None and self._sandboxes.binding.workspace_archive == "filestore":
             bound.sandbox.snapshot()
         thread.save(history, turn.use.emitted)
 
@@ -289,7 +283,7 @@ class AgentTurnRunner:
             outcome += f", cap={turn.run.cap_reason}"
         self._record_flight(
             activation.correlation_id,
-            f"Agent:{activation.agent_name}({turn.tier['deployment']})",
+            f"Agent:{activation.agent_name}({turn.tier.deployment})",
             "AGENT_RUN" if turn.error is None else "AGENT_ERROR",
             f"on {activation.msg_type} [{outcome}]",
             latency_ms=elapsed_ms,
@@ -303,7 +297,7 @@ class AgentTurnRunner:
         if turn.error is None:
             return "AgentEscalated" if turn.run.escalated else None
         activation = turn.activation
-        _log.error("Agent %s (%s) failed on %s [corr=%s]: %s", activation.agent_name, turn.tier["deployment"],
+        _log.error("Agent %s (%s) failed on %s [corr=%s]: %s", activation.agent_name, turn.tier.deployment,
                    activation.msg_type, activation.correlation_id, summarize_error(turn.error))
         if (retries_failed_turn and not turn.use.emitted and not turn.use.calls
                 and is_transient_model_failure(turn.error)):

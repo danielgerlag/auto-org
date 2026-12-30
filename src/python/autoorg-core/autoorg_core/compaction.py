@@ -9,31 +9,10 @@ import hashlib
 import json
 from typing import Any, Callable
 
-from .bindings import VALID_COMPACTION_STRATEGIES, parse_compaction_binding
-
-VALID_STRATEGIES = VALID_COMPACTION_STRATEGIES
+from .bindings import CompactionBindingEntry
 
 # Cache summaries by (agent_name, sha256(head_transcript)) so intra-turn tool loops never re-summarize the same prefix.
 _SUMMARY_CACHE: dict[tuple[str, str], str] = {}
-
-
-def _parse_compaction_entry(raw: dict[str, Any], section: str) -> dict[str, Any]:
-    return parse_compaction_binding(raw, section)
-
-
-def resolve_compaction(bindings: dict[str, Any], agent_name: str) -> dict[str, Any] | None:
-    """Resolves per-agent `[agents.<Name>.compaction]` override, falling back to `[threads.compaction]`."""
-    agents_cfg = bindings.get("agents") or {}
-    if isinstance(agents_cfg, dict):
-        ag_entry = agents_cfg.get(agent_name)
-        if isinstance(ag_entry, dict) and isinstance(ag_entry.get("compaction"), dict):
-            return _parse_compaction_entry(ag_entry["compaction"], f"agents.{agent_name}.compaction")
-
-    threads_cfg = bindings.get("threads") or {}
-    if isinstance(threads_cfg, dict) and isinstance(threads_cfg.get("compaction"), dict):
-        return _parse_compaction_entry(threads_cfg["compaction"], "threads.compaction")
-
-    return None
 
 
 def _summarize_content_blocks(content: Any) -> str:
@@ -172,29 +151,29 @@ def _format_transcript(messages: list[dict[str, Any]]) -> str:
 def compact_messages(
     agent_name: str,
     messages: list[dict[str, Any]],
-    policy: dict[str, Any] | None,
+    policy: CompactionBindingEntry | None,
     *,
     summarize_fn: Callable[[str, int], str] | None = None,
-    custom_compactor: Callable[[str, list[dict[str, Any]], dict[str, Any]], list[dict[str, Any]]] | None = None,
+    custom_compactor: Callable[[str, list[dict[str, Any]], CompactionBindingEntry], list[dict[str, Any]]] | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """
     Applies declarative thread compaction (`none` | `sliding_window` | `summarize` | `prune_tools`)
     to conversation messages.
     Returns `(messages_out, detail_str_if_compacted)`.
     """
-    if not policy or policy.get("strategy", "none") == "none":
+    if policy is None or policy.strategy == "none":
         return messages, None
 
     est_before = estimate_messages_tokens(messages)
-    if est_before < int(policy["trigger_tokens"]):
+    if est_before < policy.trigger_tokens:
         return messages, None
 
     if custom_compactor is not None:
         out = list(custom_compactor(agent_name, list(messages), policy))
         return out, f"custom ({len(messages)} -> {len(out)} msgs, ~{est_before} tok)"
 
-    strategy = policy["strategy"]
-    keep_last = int(policy["keep_last_turns"])
+    strategy = policy.strategy
+    keep_last = policy.keep_last_turns
 
     if strategy == "prune_tools":
         pruned, pruned_count = _prune_older_tool_results(messages, keep_last)

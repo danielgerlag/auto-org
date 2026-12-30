@@ -122,9 +122,9 @@ class Model:
         return step
 
 
-def engine_for(tmp_path, bundle, *script):
+def engine_for(tmp_path, bundle, *script, bindings=BINDINGS):
     config = tmp_path / "bindings.toml"
-    config.write_text(BINDINGS, encoding="utf-8")
+    config.write_text(bindings, encoding="utf-8")
     engine = AutoOrgLangGraphEngine(bundle, config, externs={"clamp": lambda args: args["amount"]},
                                     tools={"Audit": lambda op, ctx, args: "noted", "Lookup": lambda op, ctx, args: "found"})
     engine.judge_driver = SimpleNamespace(evaluate=lambda judge, evidence: ({"status": "Ok", "risky": 0.0}, "safe", 7, 40, 2))
@@ -230,9 +230,9 @@ def test_failed_compaction_after_an_emit_is_a_model_failure(tmp_path, bundle):
             raise unreachable()
         return messages
 
-    with engine_for(tmp_path, deepcopy(bundle), reply(("Lookup_find", {"id": "A"}), ANSWER), reply()) as engine:
+    bindings = BINDINGS + '[threads.compaction]\nstrategy = "sliding_window"\ntrigger_tokens = 1\n'
+    with engine_for(tmp_path, deepcopy(bundle), reply(("Lookup_find", {"id": "A"}), ANSWER), reply(), bindings=bindings) as engine:
         engine.kernel.agents["Helper"]["threadByField"] = "id"
-        engine.bindings["threads"] = {"compaction": {"strategy": "sliding_window", "trigger_tokens": 1}}
         engine.agent_runner._thread_compactor = compact
         ask(engine)
         assert "emitted=True, error=APIConnectionError" in events(engine, "AGENT_ERROR")[0]["detail"]
@@ -272,8 +272,8 @@ def test_deep_agent_built_in_tools_count_as_side_effects(tmp_path, bundle, monke
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content="", tool_calls=[call]))])
 
     monkeypatch.setattr("autoorg.deepagents_driver.build_deepagents_model", lambda *a, **k: DroppedAfterBuiltIn())
-    with engine_for(tmp_path, bundle, reply()) as engine:
-        engine.bindings["models"]["tiers"]["worker"]["provider"] = "deepagents"
+    bindings = BINDINGS.replace("[models.tiers.worker]", '[models.tiers.worker]\nprovider = "deepagents"')
+    with engine_for(tmp_path, bundle, reply(), bindings=bindings) as engine:
         ask(engine)
         assert "toolCalls=1, emitted=False" in events(engine, "AGENT_ERROR")[0]["detail"]
         assert engine.escalations == ["Lead:run:ModelError:APIConnectionError"] and not pending(engine)

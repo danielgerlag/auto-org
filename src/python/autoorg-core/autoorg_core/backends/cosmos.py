@@ -1,6 +1,7 @@
 """Azure Cosmos DB persistence backends for `autoorg-langgraph` (`[cosmos]` extra)."""
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import json
 import math
@@ -12,6 +13,7 @@ from ..actor_store import (
     ActorLeaseLostError, ActorStateStore, ConditionalBatchClaims, LeaseLock, PersistedActorEntry,
     _deserialize_entry, held_lease, serialize_actor_entry,
 )
+from ..bindings import SectionReader
 from ..memory_backends import MemoryBackendBase
 from .azure_storage import encode_azure_key
 from ..thread_store import ThreadStore
@@ -19,19 +21,36 @@ from ..thread_store import ThreadStore
 _COSMOS_CLIENT_CACHE: dict[tuple[str, str, str, bool], Any] = {}
 
 
-def _cosmos_container(cfg: dict[str, Any], default_container: str, enable_ttl: bool = False):
+@dataclass(frozen=True)
+class CosmosOptions:
+    """How a store reaches Cosmos DB: a connection string, or an endpoint and Entra ID."""
+    container: str
+    connection_string: str | None = field(default=None, repr=False)
+    endpoint: str | None = None
+    managed_identity_client_id: str | None = None
+    database: str = "autoorg"
+    disable_ssl_verify: bool = False
+
+    @classmethod
+    def read(cls, options: SectionReader, container_key: str, default_container: str) -> CosmosOptions:
+        return cls(
+            options.text(container_key) or default_container, options.text("connection_string"),
+            options.text("endpoint"), options.text("managed_identity_client_id"), options.text("database") or "autoorg",
+            options.boolean("disable_ssl_verify", False))
+
+
+def _cosmos_container(options: CosmosOptions, enable_ttl: bool = False):
     try:
         from azure.cosmos import CosmosClient, PartitionKey  # type: ignore[import-not-found]
     except ImportError as exc:
         raise ImportError("Cosmos DB backend requires [cosmos] extra: pip install 'autoorg-langgraph[cosmos]'") from exc
-    conn = str(cfg.get("connection_string") or "").strip()
-    endpoint = str(cfg.get("endpoint") or "").strip()
+    conn, endpoint = options.connection_string or "", options.endpoint or ""
     if not conn and not endpoint:
         raise ValueError("Cosmos DB backend requires 'connection_string' or 'endpoint'")
     if conn and endpoint:
         raise ValueError("Specify either 'connection_string' or 'endpoint' for Cosmos DB backend, not both")
     uses_entra_id = not conn
-    client_id = str(cfg.get("managed_identity_client_id") or "").strip()
+    client_id = options.managed_identity_client_id or ""
     if not uses_entra_id and client_id:
         raise ValueError("'managed_identity_client_id' cannot be combined with 'connection_string'; use 'endpoint'")
     normalized_endpoint = endpoint
@@ -47,9 +66,8 @@ def _cosmos_container(cfg: dict[str, Any], default_container: str, enable_ttl: b
             port = None
         netloc = f"{host}:{port}" if port is not None else host
         normalized_endpoint = urlunparse((scheme, netloc, parsed.path or "/", "", "", ""))
-    db_name = cfg.get("database", "autoorg")
-    cont_name = cfg.get("container", default_container)
-    verify_ssl = str(cfg.get("disable_ssl_verify", "false")).lower() != "true"
+    db_name, cont_name = options.database, options.container
+    verify_ssl = not options.disable_ssl_verify
     cache_key = (
         "endpoint" if uses_entra_id else "connection_string",
         normalized_endpoint if uses_entra_id else conn,
@@ -81,10 +99,10 @@ def _cosmos_container(cfg: dict[str, Any], default_container: str, enable_ttl: b
 
 class CosmosKvMemoryBackend(MemoryBackendBase):
     capabilities = {**MemoryBackendBase.capabilities, "durability": "item"}
-    def __init__(self, store_name: str, kind: str, cfg: dict[str, Any]) -> None:
+    def __init__(self, store_name: str, kind: str, options: CosmosOptions) -> None:
         self.store_name = store_name
         self.kind = kind
-        self._container = _cosmos_container(cfg, "autoorg-memories")
+        self._container = _cosmos_container(options)
         self.backend_description = f"cosmos_kv ({store_name})"
 
     def read_all(self) -> list[str]:
@@ -201,8 +219,8 @@ class CosmosActorStateStore(ConditionalBatchClaims, ActorStateStore):
     lock_ttl_sec = 30.0
     lock_wait_sec = 120.0
 
-    def __init__(self, cfg: dict[str, Any]) -> None:
-        self._container = _cosmos_container(cfg, "autoorg-actors")
+    def __init__(self, options: CosmosOptions) -> None:
+        self._container = _cosmos_container(options)
 
     def load_all(self) -> list[PersistedActorEntry]:
         items = list(self._container.query_items(
@@ -413,9 +431,9 @@ class CosmosActorStateStore(ConditionalBatchClaims, ActorStateStore):
 
 class CosmosThreadStore(ThreadStore):
     capabilities = {**ThreadStore.capabilities, "durability": "item"}
-    def __init__(self, cfg: dict[str, Any], ttl_hours: float | None = None) -> None:
+    def __init__(self, options: CosmosOptions, ttl_hours: float | None = None) -> None:
         self._ttl = timedelta(hours=ttl_hours) if ttl_hours else None
-        self._container = _cosmos_container(cfg, "autoorg-threads", enable_ttl=True)
+        self._container = _cosmos_container(options, enable_ttl=True)
         self.backend_description = f"cosmos (ttl={ttl_hours}h)" if ttl_hours else "cosmos"
 
     def load(self, agent_name: str, thread_key: str) -> list[dict[str, Any]] | None:
@@ -471,15 +489,10 @@ class CosmosReminderStore:
     safety_reconcile_sec: float | None = 2.0
     lease_sec: float = 60.0
 
-    def __init__(self, cfg: dict[str, Any]) -> None:
+    def __init__(self, options: CosmosOptions) -> None:
         import threading
         from azure.core import MatchConditions  # type: ignore[import-not-found]
-        rem_cfg = dict(cfg)
-        if "reminders_container" in cfg:
-            rem_cfg["container"] = cfg["reminders_container"]
-        elif "container" in rem_cfg:
-            rem_cfg.pop("container")
-        self._container = _cosmos_container(rem_cfg, "autoorg-reminders")
+        self._container = _cosmos_container(options)
         self._match_conditions = MatchConditions
         self._lock = threading.Lock()
         self._listeners: list[Callable[[], None]] = []
@@ -624,16 +637,8 @@ class CosmosInboxDocumentStore:
 
     _SYSTEM = frozenset(("id", "pk", "_rid", "_self", "_etag", "_attachments", "_ts"))
 
-    def __init__(self, cfg: dict[str, Any], container: Any = None) -> None:
-        if container is not None:
-            self._container = container
-            return
-        inbox_cfg = dict(cfg)
-        if "inbox_container" in cfg:
-            inbox_cfg["container"] = cfg["inbox_container"]
-        else:
-            inbox_cfg.pop("container", None)
-        self._container = _cosmos_container(inbox_cfg, "autoorg-inbox")
+    def __init__(self, options: CosmosOptions) -> None:
+        self._container = _cosmos_container(options)
 
     @classmethod
     def _doc(cls, item: dict[str, Any]) -> Any:
@@ -670,11 +675,11 @@ class CosmosInboxDocumentStore:
         if id_to is not None:
             clauses.append(f"c.id < {param(id_to)}")
         ops = {"eq": "=", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
-        for field, op, value in filters:
+        for name, op, value in filters:
             if op == "in":
-                clauses.append(f'ARRAY_CONTAINS({param(value)}, c["{field}"])')
+                clauses.append(f'ARRAY_CONTAINS({param(value)}, c["{name}"])')
             else:
-                clauses.append(f'c["{field}"] {ops[op]} {param(value)}')
+                clauses.append(f'c["{name}"] {ops[op]} {param(value)}')
         sql = (f"SELECT TOP {int(take)} * FROM c" if take is not None else "SELECT * FROM c")
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
@@ -710,9 +715,3 @@ class CosmosInboxDocumentStore:
             if exc.status_code in (404, 409, 412):
                 return False
             raise
-
-
-def cosmos_inbox_store(cfg: dict[str, Any]) -> Any:
-    """The `[actors] backend = "cosmos"` inbox store."""
-    from ..inbox_documents import DocumentInboxStore
-    return DocumentInboxStore(CosmosInboxDocumentStore(cfg))

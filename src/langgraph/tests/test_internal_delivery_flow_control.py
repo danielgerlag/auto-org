@@ -10,7 +10,7 @@ import time
 import pytest
 
 from autoorg_core.actor_store import InMemoryActorStateStore, PersistedActorEntry, materialize_batch, serialize_actor_entry
-from autoorg_core.bindings import OrgBindingsValidationError, validate_delivery_bindings
+from autoorg_core.bindings import OrgBindingsValidationError, parse_bindings
 from autoorg_core.internal_delivery import PriorityPermitGate
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
 from autoorg.engine import AutoOrgLangGraphEngine
@@ -93,7 +93,7 @@ def _compile_bundle(tmp_path: Path, name: str, source: str) -> dict:
 
 
 def test_delivery_bindings_validation() -> None:
-    validate_delivery_bindings({
+    parse_bindings({
         "delivery": {
             "receiver_wait_ms": 25,
             "max_waiters_per_key": 4,
@@ -105,13 +105,13 @@ def test_delivery_bindings_validation() -> None:
         }
     })
     with pytest.raises(OrgBindingsValidationError):
-        validate_delivery_bindings({"delivery": {"receiver_wait_ms": -1}})
+        parse_bindings({"delivery": {"receiver_wait_ms": -1}})
     with pytest.raises(OrgBindingsValidationError):
-        validate_delivery_bindings({"delivery": {"unknown_key": 1}})
+        parse_bindings({"delivery": {"unknown_key": 1}})
     with pytest.raises(OrgBindingsValidationError):
-        validate_delivery_bindings({"delivery": {"retry_backoff_ms": [200, 10]}})
+        parse_bindings({"delivery": {"retry_backoff_ms": [200, 10]}})
     with pytest.raises(OrgBindingsValidationError):
-        validate_delivery_bindings({"delivery": {"targets": {"Sink": {"max_concurrency": -1}}}})
+        parse_bindings({"delivery": {"targets": {"Sink": {"max_concurrency": -1}}}})
 
 
 def test_priority_permit_gate_aging_serves_retries_before_fresh() -> None:

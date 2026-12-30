@@ -527,53 +527,36 @@ def test_extern_and_tool_int_return_values_validated_in_kernel() -> None:
 
 def test_tier_fallback_resolution_and_budget_pricing() -> None:
     import pytest
-    from autoorg_core.bindings import (
-        require_decision_tier,
-        require_model_tier,
-        resolve_decision_tier,
-        resolve_model_tier,
-    )
+    from autoorg_core.bindings import DecisionTierEntry, ModelTierEntry, OrgBindingsConfig
     from autoorg_core.budget import CorrelationBudgetTracker
 
-    models = {
-        "chat-llm": {"deployment": "exact-chat"},
-        "*": {"deployment": "wildcard-model"},
-        "default": {"deployment": "default-model"},
-        "default-llm": {"deployment": "default-llm-model"},
-    }
-    judges = {
-        "fast-judge": {"deployment": "exact-judge"},
-        "*": {"deployment": "wildcard-judge"},
-        "default": {"deployment": "default-judge-alias"},
-        "default-judge": {"deployment": "default-judge-model"},
-    }
+    def model(tier: str, *bound: str) -> str:
+        return OrgBindingsConfig(model_tiers={name: ModelTierEntry(name) for name in bound}).require_model_tier(tier).deployment
 
-    assert require_model_tier(models, "chat-llm")["deployment"] == "exact-chat"
-    assert require_model_tier(models, "org-llm")["deployment"] == "wildcard-model"
-    assert require_model_tier({"default": {"deployment": "d"}, "default-llm": {"deployment": "l"}}, "org-llm")["deployment"] == "d"
-    assert require_model_tier({"default-llm": {"deployment": "l"}}, "org-llm")["deployment"] == "l"
-    assert resolve_model_tier({"other": {"deployment": "o"}}, "org-llm") is None
+    def judge(tier: str, *bound: str) -> str:
+        return OrgBindingsConfig(
+            decision_tiers={name: DecisionTierEntry(name) for name in bound}).require_decision_tier(tier).deployment
+
+    assert model("chat-llm", "chat-llm", "*", "default", "default-llm") == "chat-llm"
+    assert model("org-llm", "chat-llm", "*", "default", "default-llm") == "*"
+    assert model("org-llm", "default", "default-llm") == "default"
+    assert model("org-llm", "default-llm") == "default-llm"
     with pytest.raises(KeyError, match="Missing ModelTier binding for 'org-llm'"):
-        require_model_tier({"other": {"deployment": "o"}}, "org-llm")
+        model("org-llm", "other")
 
-    assert require_decision_tier(judges, "fast-judge")["deployment"] == "exact-judge"
-    assert require_decision_tier(judges, "risk-judge")["deployment"] == "wildcard-judge"
-    assert require_decision_tier({"default": {"deployment": "d"}, "default-judge": {"deployment": "j"}}, "risk-judge")["deployment"] == "d"
-    assert require_decision_tier({"default-judge": {"deployment": "j"}}, "risk-judge")["deployment"] == "j"
-    assert resolve_decision_tier({"other": {"deployment": "o"}}, "risk-judge") is None
+    assert judge("fast-judge", "fast-judge", "*", "default", "default-judge") == "fast-judge"
+    assert judge("risk-judge", "fast-judge", "*", "default", "default-judge") == "*"
+    assert judge("risk-judge", "default", "default-judge") == "default"
+    assert judge("risk-judge", "default-judge") == "default-judge"
     with pytest.raises(KeyError, match="Missing DecisionTier binding for 'risk-judge'"):
-        require_decision_tier({"other": {"deployment": "o"}}, "risk-judge")
+        judge("risk-judge", "other")
 
     tracker = CorrelationBudgetTracker(
         budgets=[],
-        bindings={
-            "models": {
-                "tiers": {
-                    "free-llm": {"deployment": "local", "input_usd_per_1m": 0.0, "output_usd_per_1m": 0.0},
-                    "*": {"input_usd_per_1m": 2.0, "output_usd_per_1m": 4.0},
-                }
-            }
-        },
+        bindings=OrgBindingsConfig(model_tiers={
+            "free-llm": ModelTierEntry("local"),
+            "*": ModelTierEntry(input_usd_per_1m=2.0, output_usd_per_1m=4.0),
+        }),
     )
     _, snap = tracker.record_model_usage("c1", "chat-llm", 1_000_000, 500_000)
     assert snap.total_usd == pytest.approx(4.0)

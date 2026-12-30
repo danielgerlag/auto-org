@@ -12,6 +12,9 @@ from autoorg_core.sandbox import SandboxError, ThreadBackedSandboxLeaseStore, cr
 from autoorg_core.sandbox_e2b import E2BSandboxProvider
 from autoorg_core.thread_store import InMemoryThreadStore
 
+from autoorg_core.bindings import SandboxProfileEntry
+from sandbox_tables import sandbox_binding, sandbox_profile
+
 
 def _frame(payload: dict, flags: int = 0) -> bytes:
     encoded = json.dumps(payload, separators=(",", ":")).encode()
@@ -60,7 +63,7 @@ def _payload(request) -> dict:
 
 def _provider(opener, *, config: dict | None = None) -> E2BSandboxProvider:
     return E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}, **(config or {})},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}, **(config or {})}),
         base_dir=None,
         lease_store=ThreadBackedSandboxLeaseStore(InMemoryThreadStore()),
         file_store=None,
@@ -96,19 +99,18 @@ def test_e2b_create_connect_execution_pause_delete_and_daytona_routing() -> None
             return _Response()
         raise AssertionError(f"unhandled {request.get_method()} {path}")
 
-    provider = _provider(opener, config={"api_url": "https://api.mock"})
+    provider = _provider(opener, config={"api_url": "https://api.mock", "timeout_seconds": 90})
     assert isinstance(provider, E2BSandboxProvider)
     profile = {
         "image": "configured-template",
         "workdir": "/workspace/unsafe ; value",
-        "timeout": 90,
         "egress": "proxy_only",
         "allowed_hosts": ["*.example.org", "registry.example:443"],
         "env": {"PROFILE_VALUE": "yes"},
         "persist_user_toolchains": False,
     }
     try:
-        sandbox, lease, created, resumed = provider.acquire("Agent", "thread-1", "profile", profile)
+        sandbox, lease, created, resumed = provider.acquire("Agent", "thread-1", "profile", sandbox_profile(profile, "profile"))
         assert created and not resumed
         assert lease.sandbox_id == "sbx-1"
         assert set(lease.metadata.keys()) == {"networkPolicyHash"}
@@ -165,7 +167,7 @@ def test_e2b_create_connect_execution_pause_delete_and_daytona_routing() -> None
         assert _payload(pause_request) == {"memory": True}
         assert _headers(pause_request)["x-api-key"] == "test-key"
 
-        resumed_sandbox, _, created_again, _ = provider.acquire("Agent", "thread-1", "profile", profile)
+        resumed_sandbox, _, created_again, _ = provider.acquire("Agent", "thread-1", "profile", sandbox_profile(profile, "profile"))
         assert not created_again
         connect_request = next(req for req, _ in requests if urlparse(req.full_url).path.endswith("/connect"))
         assert urlparse(connect_request.full_url).path == "/v2/sandboxes/sbx-1/connect"
@@ -182,7 +184,7 @@ def test_e2b_create_connect_execution_pause_delete_and_daytona_routing() -> None
         from autoorg_core.sandbox_daytona import DaytonaSandboxProvider
 
         daytona = create_sandbox_provider(
-            {"backend": "daytona"},
+            sandbox_binding({"backend": "daytona"}),
             base_dir=None,
             lease_store=ThreadBackedSandboxLeaseStore(InMemoryThreadStore()),
         )
@@ -190,7 +192,7 @@ def test_e2b_create_connect_execution_pause_delete_and_daytona_routing() -> None
         assert daytona.backend_name == "daytona"
         daytona.close()
         e2b_route = create_sandbox_provider(
-            {"backend": "e2b", "api_key": "test-key"},
+            sandbox_binding({"backend": "e2b", "api_key": "test-key"}),
             base_dir=None,
             lease_store=ThreadBackedSandboxLeaseStore(InMemoryThreadStore()),
         )
@@ -220,7 +222,7 @@ def test_e2b_terminal_connect_error_is_reported() -> None:
 
     provider = _provider(opener)
     try:
-        sandbox, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "template", "egress": "allow_all"})
+        sandbox, _, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "template", "egress": "allow_all"}, "profile"))
         with pytest.raises(SandboxError, match="permission_denied.*blocked"):
             sandbox.exec("false")
     finally:
@@ -251,7 +253,7 @@ def test_e2b_failed_new_sandbox_acquisition_deletes_remote_sandbox() -> None:
                 "Agent",
                 "thread-cleanup",
                 "profile",
-                {"image": "template", "workdir": "/workspace"},
+                sandbox_profile({"image": "template", "workdir": "/workspace"}, "profile"),
             )
         delete = next(request for request in requests if request.get_method() == "DELETE")
         assert urlparse(delete.full_url).path == "/sandboxes/sbx-cleanup"
@@ -280,7 +282,7 @@ def test_e2b_timeout_terminates_started_process() -> None:
 
     provider = _provider(opener)
     try:
-        sandbox, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "template"})
+        sandbox, _, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "template"}, "profile"))
         result = sandbox.exec("sleep 100", timeout_sec=1)
         assert result.timed_out
         assert result.exit_code == -1
@@ -297,7 +299,7 @@ def test_e2b_api_http_errors_propagate() -> None:
     provider = _provider(opener)
     try:
         with pytest.raises(SandboxError, match="HTTP 401"):
-            provider.acquire("Agent", "thread", "profile", {"image": "template"})
+            provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "template"}, "profile"))
     finally:
         provider.close()
 
@@ -313,7 +315,7 @@ def test_e2b_deny_all_and_invalid_egress_fail_closed() -> None:
 
     provider = _provider(opener)
     try:
-        provider.acquire("Agent", "deny", "profile", {"image": "template", "egress": "deny_all"})
+        provider.acquire("Agent", "deny", "profile", sandbox_profile({"image": "template", "egress": "deny_all"}, "profile"))
         create = next(req for req in calls if urlparse(req.full_url).path == "/v2/sandboxes")
         payload = _payload(create)
         assert payload["templateID"] == "template"
@@ -325,7 +327,7 @@ def test_e2b_deny_all_and_invalid_egress_fail_closed() -> None:
             "denyOut": ["0.0.0.0/0"],
         }
         with pytest.raises(SandboxError, match="Unsupported E2B egress"):
-            provider.acquire("Agent", "bad", "profile", {"image": "template", "egress": "unrestricted-ish"})
+            provider.acquire("Agent", "bad", "profile", SandboxProfileEntry("profile", image="template", egress="unrestricted-ish"))
         assert len([req for req in calls if urlparse(req.full_url).path == "/v2/sandboxes"]) == 1
     finally:
         provider.close()
@@ -361,7 +363,7 @@ def test_e2b_proxy_host_cidr_firewall_lease_token_and_ca_provisioning() -> None:
         proxy_ca_pem="-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
     )
     provider = E2BSandboxProvider(
-        {"api_key": "test-key", "proxy_public_url": "https://proxy.example.test:8888", "proxy_tls": True},
+        sandbox_binding({"api_key": "test-key", "proxy_public_url": "https://proxy.example.test:8888", "proxy_tls": True}),
         base_dir=None,
         lease_store=ThreadBackedSandboxLeaseStore(InMemoryThreadStore()),
         attach_runtime_hooks=lambda *_args: hooks,
@@ -373,13 +375,13 @@ def test_e2b_proxy_host_cidr_firewall_lease_token_and_ca_provisioning() -> None:
             "Agent",
             "px",
             "profile",
-            {
+            sandbox_profile({
                 "image": "template",
                 "egress": "proxy_only",
                 "allowed_hosts": ["example.com"],
                 "credentials": [{"name": "github", "hosts": ["api.github.com"], "secret_env": "SECRET_ENV"}],
                 "env": {"SECRET_ENV": "scrub-me"},
-            },
+            }, "profile"),
         )
         create = next(req for req in calls if urlparse(req.full_url).path == "/v2/sandboxes")
         payload = _payload(create)
@@ -429,7 +431,7 @@ def test_e2b_proto3_omitted_exit_code_and_nonzero_end_error() -> None:
 
     provider = _provider(opener)
     try:
-        sandbox, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        sandbox, _, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
         ok = sandbox.exec("echo ok")
         assert ok.exit_code == 0
         assert ok.stdout == "ok"
@@ -466,7 +468,7 @@ def test_e2b_ensure_workdir_falls_back_to_sudo_on_permission_denied() -> None:
 
     provider = _provider(opener)
     try:
-        _, lease, created, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "workdir": "/workspace", "egress": "allow_all"})
+        _, lease, created, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "workdir": "/workspace", "egress": "allow_all"}, "profile"))
         assert created
         assert lease.sandbox_id == "sbx-sudo"
         assert len(started) == 2
@@ -508,14 +510,14 @@ def test_e2b_acquire_recovers_stale_lease_on_connect_404_or_502(stale_status: in
         state="running",
     ))
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
         http_open=opener,
     )
     try:
-        _, lease, created, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        _, lease, created, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
         assert created
         assert lease.sandbox_id == "fresh-sbx"
         assert "/v2/sandboxes/stale-sbx/connect" in paths
@@ -550,7 +552,7 @@ def test_e2b_exec_recovers_stale_sandbox_on_404_or_502(stale_status: int) -> Non
 
     provider = _provider(opener)
     try:
-        sandbox, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        sandbox, _, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
         assert sandbox.sandbox_id == "sbx-1"
         res = sandbox.exec("echo recovered")
         assert res.exit_code == 0
@@ -585,7 +587,7 @@ def test_e2b_reap_idle_destroys_or_pauses_and_skips_active_turns() -> None:
     lease_store.save(SandboxLeaseRef("Agent", "recent", "p", "h", "e2b", "sbx-recent", "tests", "running", created_at_utc=fresh_iso, last_active_utc=fresh_iso))
 
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
@@ -634,7 +636,7 @@ def test_e2b_seed_write_stale_404_during_provisioning_does_not_deadlock_and_clea
         raise AssertionError(f"unhandled {request.get_method()} {path}")
 
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=ThreadBackedSandboxLeaseStore(InMemoryThreadStore()),
         host_node="tests",
@@ -647,11 +649,11 @@ def test_e2b_seed_write_stale_404_during_provisioning_does_not_deadlock_and_clea
                 "Agent",
                 "thread",
                 "profile",
-                {
+                sandbox_profile({
                     "image": "base",
                     "egress": "allow_all",
                     "seed_files": [{"src": str(seed_file), "dest": "/workspace/seed.txt", "readonly": False}],
-                },
+                }, "profile"),
             )
         assert revoked["called"] is True
         assert deleted == ["sbx-seed-fail"]
@@ -681,7 +683,7 @@ def test_e2b_lease_save_failure_after_create_deletes_remote_sandbox_and_revokes_
             raise RuntimeError("lease save failed")
 
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=_FailingSaveLeaseStore(InMemoryThreadStore()),
         host_node="tests",
@@ -690,7 +692,7 @@ def test_e2b_lease_save_failure_after_create_deletes_remote_sandbox_and_revokes_
     )
     try:
         with pytest.raises(RuntimeError, match="lease save failed"):
-            provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+            provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
         assert revoked["called"] is True
         assert deleted == ["sbx-save-fail"]
     finally:
@@ -734,14 +736,14 @@ def test_e2b_reap_idle_skips_other_host_nodes_inflight_commands_and_recent_timeo
                                      "other-node", "running", created_at_utc=old_iso, last_active_utc=old_iso))
 
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="node-a",
         http_open=opener,
     )
     try:
-        sandbox, lease, _, _ = provider.acquire("Agent", "local-thread", "profile", {"image": "base", "egress": "allow_all"})
+        sandbox, lease, _, _ = provider.acquire("Agent", "local-thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
         lease.created_at_utc = old_iso
         lease.last_active_utc = old_iso
         lease_store.save(lease)
@@ -799,7 +801,7 @@ def test_e2b_obsolete_handle_receiving_404_is_rejected_without_replacing_active_
 
     lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
@@ -808,10 +810,10 @@ def test_e2b_obsolete_handle_receiving_404_is_rejected_without_replacing_active_
     )
     try:
         profile = {"image": "base", "egress": "allow_all"}
-        old_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", profile)
+        old_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile(profile, "profile"))
         assert old_sbx.sandbox_id == "sbx-1"
 
-        new_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", profile)
+        new_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile(profile, "profile"))
         assert new_sbx.sandbox_id == "sbx-2"
 
         with pytest.raises(SandboxError, match="obsolete"):
@@ -851,14 +853,14 @@ def test_e2b_retained_handle_after_idle_pause_reconnects_snapshotted_sandbox() -
 
     lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
         http_open=opener,
     )
     try:
-        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
         old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
         lease.created_at_utc = old_iso
         lease.last_active_utc = old_iso
@@ -925,7 +927,7 @@ def test_e2b_concurrent_commands_after_idle_pause_reuse_single_reconnect() -> No
 
     lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
@@ -933,7 +935,7 @@ def test_e2b_concurrent_commands_after_idle_pause_reuse_single_reconnect() -> No
         http_open=opener,
     )
     try:
-        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
         old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
         lease.created_at_utc = old_iso
         lease.last_active_utc = old_iso
@@ -1002,14 +1004,14 @@ def test_e2b_concurrent_command_during_recovery_workdir_setup_waits_until_commit
 
     lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
         http_open=opener,
     )
     try:
-        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
         old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
         lease.created_at_utc = old_iso
         lease.last_active_utc = old_iso
@@ -1061,14 +1063,14 @@ def test_e2b_recovery_rejects_purged_lease_on_late_404_without_recreating() -> N
 
     lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
         http_open=opener,
     )
     try:
-        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
         lease_store.delete("Agent", "thread")
         with pytest.raises(SandboxError, match="removed"):
             sbx.exec("echo late")
@@ -1143,7 +1145,7 @@ def test_e2b_recovery_on_502_gates_concurrent_commands_uses_fresh_hooks_and_sign
         return SandboxRuntimeHooks(f"lease-{seq}", {"HOOK_CRED": f"cred-{seq}"}, {}, lambda: None)
 
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=ThreadBackedSandboxLeaseStore(InMemoryThreadStore()),
         host_node="tests",
@@ -1151,7 +1153,7 @@ def test_e2b_recovery_on_502_gates_concurrent_commands_uses_fresh_hooks_and_sign
         http_open=opener,
     )
     try:
-        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
 
         slow_res: list = []
         t_slow = threading.Thread(target=lambda: slow_res.append(sbx.exec("slow-cmd", timeout_sec=5)))
@@ -1215,7 +1217,7 @@ def test_e2b_inflight_command_spanning_reacquire_blocks_reap_idle() -> None:
 
     lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
@@ -1223,13 +1225,13 @@ def test_e2b_inflight_command_spanning_reacquire_blocks_reap_idle() -> None:
     )
     try:
         profile = {"image": "base", "egress": "allow_all"}
-        first_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", profile)
+        first_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile(profile, "profile"))
         results: list = []
         worker = threading.Thread(target=lambda: results.append(first_sbx.exec("span-cmd", timeout_sec=10)))
         worker.start()
         assert exec_started.wait(timeout=5.0)
 
-        second_sbx, second_lease, _, _ = provider.acquire("Agent", "thread", "profile", profile)
+        second_sbx, second_lease, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile(profile, "profile"))
         assert second_sbx is first_sbx
 
         old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
@@ -1286,14 +1288,14 @@ def test_e2b_delayed_command_completion_does_not_overwrite_recovered_lease() -> 
 
     lease_store = _TrackingLeaseStore(InMemoryThreadStore())
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
         http_open=opener,
     )
     try:
-        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
         slow_res: list = []
         t_slow = threading.Thread(target=lambda: slow_res.append(sbx.exec("slow-ok", timeout_sec=10)))
         t_slow.start()
@@ -1344,7 +1346,7 @@ def test_e2b_explicit_destroy_without_purge_rejects_late_404_and_allows_fresh_ac
 
     lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
@@ -1352,7 +1354,7 @@ def test_e2b_explicit_destroy_without_purge_rejects_late_404_and_allows_fresh_ac
     )
     try:
         profile = {"image": "base", "egress": "allow_all"}
-        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", profile)
+        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile(profile, "profile"))
 
         errors: list[BaseException] = []
 
@@ -1376,7 +1378,7 @@ def test_e2b_explicit_destroy_without_purge_rejects_late_404_and_allows_fresh_ac
         assert create_count == 1
         assert lease_store.load("Agent", "thread").state == "terminated"
 
-        fresh_sbx, _, created, _ = provider.acquire("Agent", "thread", "profile", profile)
+        fresh_sbx, _, created, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile(profile, "profile"))
         assert created is True
         assert fresh_sbx.sandbox_id == "sbx-2"
     finally:
@@ -1405,8 +1407,8 @@ def test_e2b_reacquire_allow_all_with_updated_profile_updates_reused_handle_work
         p1 = {"image": "base", "workdir": "/workspace/v1", "egress": "allow_all", "env": {"VER": "1"}}
         p2 = {"image": "base", "workdir": "/workspace/v2", "egress": "allow_all", "env": {"VER": "2"}}
 
-        first_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile-v1", p1)
-        second_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile-v2", p2)
+        first_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile-v1", sandbox_profile(p1, "profile-v1"))
+        second_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile-v2", sandbox_profile(p2, "profile-v2"))
         assert second_sbx is first_sbx
         assert second_sbx.workdir == "/workspace/v2"
         assert second_sbx.profile_name == "profile-v2"
@@ -1439,7 +1441,7 @@ def test_e2b_pause_then_destroy_without_purge_rejects_retained_handle_execution(
 
     lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
@@ -1447,7 +1449,7 @@ def test_e2b_pause_then_destroy_without_purge_rejects_retained_handle_execution(
     )
     try:
         profile = {"image": "base", "egress": "allow_all"}
-        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", profile)
+        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile(profile, "profile"))
         old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
         lease.created_at_utc = old_iso
         lease.last_active_utc = old_iso
@@ -1464,7 +1466,7 @@ def test_e2b_pause_then_destroy_without_purge_rejects_retained_handle_execution(
         assert create_count == 1
         assert lease_store.load("Agent", "thread").state == "terminated"
 
-        fresh_sbx, _, created, _ = provider.acquire("Agent", "thread", "profile", profile)
+        fresh_sbx, _, created, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile(profile, "profile"))
         assert created is True
         assert fresh_sbx.sandbox_id == "sbx-pd-2"
     finally:
@@ -1507,7 +1509,7 @@ def test_e2b_connect_502_replacement_gates_old_handle_and_obsolete_destroy_prese
 
     lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
@@ -1515,11 +1517,11 @@ def test_e2b_connect_502_replacement_gates_old_handle_and_obsolete_destroy_prese
     )
     try:
         profile = {"image": "base", "egress": "allow_all"}
-        first_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", profile)
+        first_sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile(profile, "profile"))
         assert first_sbx.sandbox_id == "sbx-1"
 
         reacquire_res: list = []
-        t_reacquire = threading.Thread(target=lambda: reacquire_res.append(provider.acquire("Agent", "thread", "profile", profile)))
+        t_reacquire = threading.Thread(target=lambda: reacquire_res.append(provider.acquire("Agent", "thread", "profile", sandbox_profile(profile, "profile"))))
         t_reacquire.start()
         assert second_create_entered.wait(timeout=5.0)
 
@@ -1587,14 +1589,14 @@ def test_e2b_post_pause_lease_save_failure_reconnects_paused_sandbox() -> None:
 
     lease_store = _ConditionalFailLeaseStore(InMemoryThreadStore())
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
         http_open=opener,
     )
     try:
-        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
         old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
         lease.created_at_utc = old_iso
         lease.last_active_utc = old_iso
@@ -1641,14 +1643,14 @@ def test_e2b_queued_command_during_failed_idle_pause_reuses_original_sandbox() -
 
     lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
         http_open=opener,
     )
     try:
-        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        sbx, lease, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
         old_iso = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
         lease.created_at_utc = old_iso
         lease.last_active_utc = old_iso
@@ -1715,14 +1717,14 @@ def test_e2b_snapshot_serializes_with_recovery_and_rejects_obsolete_handle() -> 
 
     lease_store = ThreadBackedSandboxLeaseStore(InMemoryThreadStore())
     provider = E2BSandboxProvider(
-        {"backend": "e2b", "api_key": "test-key", "profiles": {}},
+        sandbox_binding({"backend": "e2b", "api_key": "test-key", "profiles": {}}),
         base_dir=None,
         lease_store=lease_store,
         host_node="tests",
         http_open=opener,
     )
     try:
-        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        sbx, _, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
 
         snap_res: list = []
         t_snap = threading.Thread(target=lambda: snap_res.append(sbx.snapshot()))
@@ -1757,7 +1759,7 @@ def test_e2b_snapshot_serializes_with_recovery_and_rejects_obsolete_handle() -> 
         lease_store.save(persisted)
         threading.Event().wait(0.02)
         assert provider.reap_idle(0, True) == 1
-        reconnected, _, _, _ = provider.acquire("Agent", "thread", "profile", {"image": "base", "egress": "allow_all"})
+        reconnected, _, _, _ = provider.acquire("Agent", "thread", "profile", sandbox_profile({"image": "base", "egress": "allow_all"}, "profile"))
         assert reconnected.sandbox_id == "sbx-2" and reconnected is not sbx
         with pytest.raises(SandboxError, match="obsolete"):
             sbx.snapshot()

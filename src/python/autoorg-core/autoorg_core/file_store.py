@@ -11,8 +11,10 @@ import time
 from typing import Any, Callable, Iterable, Mapping
 import uuid
 
-DEFAULT_MAX_BYTES = 25 * 1024 * 1024
-DEFAULT_MAX_MODEL_BYTES = 10 * 1024 * 1024
+from .bindings import FileStoreBindingEntry, SectionReader, resolve_path
+
+DEFAULT_MAX_BYTES = FileStoreBindingEntry.max_bytes
+DEFAULT_MAX_MODEL_BYTES = FileStoreBindingEntry.max_model_bytes
 
 FILE_MEMBER_NAMES = frozenset({"id", "sha256", "media_type", "filename", "size_bytes"})
 
@@ -433,69 +435,50 @@ class LocalFileStore(FileStore):
         return existed
 
 
-_FILE_STORE_REGISTRY: dict[str, Callable[[dict[str, Any], Path | None], FileStore]] = {}
+_FILE_STORE_REGISTRY: dict[str, Callable[[FileStoreBindingEntry, Path | None], FileStore]] = {}
 
 
-def register_file_store(backend: str, factory: Callable[[dict[str, Any], Path | None], FileStore]) -> None:
+def register_file_store(backend: str, factory: Callable[[FileStoreBindingEntry, Path | None], FileStore]) -> None:
     _FILE_STORE_REGISTRY[backend.strip().lower()] = factory
 
 
-def create_file_store(files_cfg: Mapping[str, Any] | None, base_dir: Path | None = None) -> FileStore:
-    cfg = dict(files_cfg or {})
-    backend = str(cfg.get("backend") or "in_memory").strip().lower()
-    max_bytes = int(cfg.get("max_bytes") or DEFAULT_MAX_BYTES)
-    max_model_bytes = int(cfg.get("max_model_bytes") or DEFAULT_MAX_MODEL_BYTES)
-    ttl_hours = float(cfg["ttl_hours"]) if cfg.get("ttl_hours") is not None else None
-    allowed = [str(x) for x in cfg["allowed_media_types"]] if cfg.get("allowed_media_types") else None
-
+def create_file_store(binding: FileStoreBindingEntry, base_dir: Path | None = None) -> FileStore:
+    backend = binding.backend
     if backend in _FILE_STORE_REGISTRY:
-        return _FILE_STORE_REGISTRY[backend](cfg, base_dir)
+        return _FILE_STORE_REGISTRY[backend](binding, base_dir)
+    limits: dict[str, Any] = {
+        "max_bytes": binding.max_bytes,
+        "max_model_bytes": binding.max_model_bytes,
+        "ttl_hours": binding.ttl_hours,
+        "allowed_media_types": list(binding.allowed_media_types or ()) or None,
+    }
     if backend in ("in_memory", "memory"):
-        return InMemoryFileStore(max_bytes=max_bytes, max_model_bytes=max_model_bytes, ttl_hours=ttl_hours, allowed_media_types=allowed)
+        return InMemoryFileStore(**limits)
     if backend in ("local", "file", "filesystem"):
-        raw_path = str(cfg.get("path") or ".aorg-files")
-        p = Path(raw_path)
-        if not p.is_absolute() and base_dir is not None:
-            p = (base_dir / p).resolve()
-        return LocalFileStore(p, max_bytes=max_bytes, max_model_bytes=max_model_bytes, ttl_hours=ttl_hours, allowed_media_types=allowed)
+        return LocalFileStore(resolve_path(binding.path or ".aorg-files", base_dir), **limits)
+    options = SectionReader("files", binding.extra)
     if backend == "gcs":
         from .backends.gcs import GcsFileStore
-        raw_unauth = cfg.get("unauthenticated")
-        unauth = (
-            raw_unauth
-            if isinstance(raw_unauth, bool)
-            else str(raw_unauth or "").strip().lower() == "true"
-        )
         return GcsFileStore(
-            bucket=str(cfg.get("bucket") or ""),
-            prefix=str(cfg["prefix"]) if cfg.get("prefix") is not None else None,
-            project=str(cfg["project"]) if cfg.get("project") is not None else None,
-            endpoint_url=str(cfg.get("endpoint") or cfg.get("endpoint_url") or "") or None,
-            credentials_path=str(cfg.get("credentials_path") or cfg.get("credentials_file") or "") or None,
-            unauthenticated=unauth,
-            max_bytes=max_bytes,
-            max_model_bytes=max_model_bytes,
-            ttl_hours=ttl_hours,
-            allowed_media_types=allowed,
+            bucket=options.required("bucket"),
+            prefix=options.text("prefix"),
+            project=options.text("project"),
+            endpoint_url=options.text("endpoint") or options.text("endpoint_url"),
+            credentials_path=options.text("credentials_path") or options.text("credentials_file"),
+            unauthenticated=options.boolean("unauthenticated", False),
+            **limits,
         )
     if backend == "s3":
         from .backends.s3 import S3FileStore
-        raw_fps = cfg.get("force_path_style")
-        fps: bool | None = None
-        if raw_fps is not None:
-            fps = str(raw_fps).strip().lower() == "true" if not isinstance(raw_fps, bool) else raw_fps
         return S3FileStore(
-            bucket=str(cfg.get("bucket") or ""),
-            prefix=str(cfg["prefix"]) if cfg.get("prefix") is not None else None,
-            region=str(cfg["region"]) if cfg.get("region") is not None else None,
-            endpoint_url=str(cfg.get("endpoint") or cfg.get("endpoint_url") or "") or None,
-            force_path_style=fps,
-            access_key_id=str(cfg["access_key_id"]) if cfg.get("access_key_id") is not None else None,
-            secret_access_key=str(cfg["secret_access_key"]) if cfg.get("secret_access_key") is not None else None,
-            session_token=str(cfg["session_token"]) if cfg.get("session_token") is not None else None,
-            max_bytes=max_bytes,
-            max_model_bytes=max_model_bytes,
-            ttl_hours=ttl_hours,
-            allowed_media_types=allowed,
+            bucket=options.required("bucket"),
+            prefix=options.text("prefix"),
+            region=options.text("region"),
+            endpoint_url=options.text("endpoint") or options.text("endpoint_url"),
+            force_path_style=options.optional_boolean("force_path_style"),
+            access_key_id=options.text("access_key_id"),
+            secret_access_key=options.text("secret_access_key"),
+            session_token=options.text("session_token"),
+            **limits,
         )
     raise ValueError(f"Unknown [files].backend '{backend}'. Expected 'in_memory', 'local', 'gcs', 's3', or a registered plugin.")

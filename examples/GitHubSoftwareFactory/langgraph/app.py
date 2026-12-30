@@ -52,19 +52,17 @@ def main() -> None:
             tools=tools_map,
         )
         if engine.sandboxes is not None:
-            profiles = (engine.sandboxes.cfg.get("profiles") or {})
-            profile_name = "gh-builder" if "gh-builder" in profiles else next(iter(profiles), None)
-            if profile_name and isinstance(profiles.get(profile_name), dict):
-                prof_cfg = profiles[profile_name]
-                pool.attach_sandboxes(engine.sandboxes, profile_name, prof_cfg)
-                print(f"Sandbox: {engine.sandboxes.cfg.get('backend')} (profile={profile_name}, egress={prof_cfg.get('egress', 'deny_all')})")
-                for cred in prof_cfg.get("credentials") or []:
-                    env_name = str(cred.get("secret_env") or "")
-                    if env_name and not os.environ.get(env_name):
-                        print(f'  ⚠ Host env `{env_name}` is unset — run `export {env_name}="$(gh auth token)"` so the egress proxy can inject `{cred.get("name")}` credentials.')
+            profiles = engine.sandboxes.binding.profiles
+            profile = profiles.get("gh-builder") or next(iter(profiles.values()), None)
+            if profile is not None:
+                pool.attach_sandboxes(engine.sandboxes, profile)
+                print(f"Sandbox: {engine.sandboxes.binding.backend} (profile={profile.name}, egress={profile.egress})")
+                for rule in profile.credentials:
+                    if rule.secret_env and not os.environ.get(rule.secret_env):
+                        print(f'  ⚠ Host env `{rule.secret_env}` is unset — run `export {rule.secret_env}="$(gh auth token)"` so the egress proxy can inject `{rule.name}` credentials.')
 
-        builder_tier = engine.bindings.get("models", {}).get("tiers", {}).get("builder-llm", {})
-        print(f"Bindings: {bindings_path.name} (builder-llm={builder_tier.get('provider')}/{builder_tier.get('deployment')})")
+        builder_tier = engine.bindings.require_model_tier("builder-llm")
+        print(f"Bindings: {bindings_path.name} (builder-llm={builder_tier.provider}/{builder_tier.deployment})")
 
         issues = fetch_github_issues(args.repo, args.issue)
         print(f"Processing {len(issues)} GitHub issue(s) on `{args.repo}` via LangGraph...\n")

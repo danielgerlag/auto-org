@@ -18,10 +18,10 @@ def cosmos():
 
 def test_cosmos_inbox_store_passes_the_inbox_contract_across_replicas(cosmos):
     from azure.cosmos import CosmosClient
-    from autoorg_core.backends.cosmos import CosmosInboxDocumentStore
+    from autoorg_core.backends.cosmos import CosmosInboxDocumentStore, CosmosOptions
     container = "inbox-" + uuid.uuid4().hex
-    cfg = {"connection_string": cosmos, "database": "autoorg-contracts", "inbox_container": container}
+    options = CosmosOptions(container, connection_string=cosmos, database="autoorg-contracts")
     try:
-        document_inbox_contract(lambda: CosmosInboxDocumentStore(cfg), "contracts")
+        document_inbox_contract(lambda: CosmosInboxDocumentStore(options), "contracts")
     finally:
         CosmosClient.from_connection_string(cosmos).get_database_client("autoorg-contracts").delete_container(container)

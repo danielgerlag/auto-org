@@ -14,6 +14,7 @@ from time import perf_counter
 # Use the checkout under test, even if the active environment has an installed release.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src/python/autoorg-core"))
 from autoorg_core.actor_store import create_actor_state_store
+from autoorg_core.bindings import ActorStoreBindingEntry
 from autoorg_core.kernel import ActorInstanceState
 
 
@@ -37,23 +38,24 @@ def measure(backend: str, count: int, samples: int) -> tuple[int, float, float]:
     state = seed.clone()
     state.fields["n"] = count
     state.processed_envelope_ids.add(f"{count - 1:032x}")
-    config = {"backend": backend, "path": "actors.db" if backend == "sqlite" else "actors"}
+    path = "actors.db" if backend == "sqlite" else "actors"
+    binding = ActorStoreBindingEntry(backend, path)
     commits, reloads = [], []
     for _ in range(samples):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            store = create_actor_state_store(config, root)
+            store = create_actor_state_store(binding, root)
             store.commit("Counter", "A", seed, None)
             start = perf_counter()
             store.commit("Counter", "A", state, None)
             committed = perf_counter()
-            entries = create_actor_state_store(config, root).load_all()
+            entries = create_actor_state_store(binding, root).load_all()
             loaded = perf_counter()
             if len(entries) != 1 or entries[0].state != state:
                 raise RuntimeError(f"{backend} failed to restore all {count} processed IDs")
             commits.append((committed - start) * 1000)
             reloads.append((loaded - committed) * 1000)
-            size = record_size(backend, root / config["path"])
+            size = record_size(backend, root / path)
     return size, statistics.median(commits), statistics.median(reloads)
 
 

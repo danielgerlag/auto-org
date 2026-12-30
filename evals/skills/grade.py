@@ -21,13 +21,7 @@ AUTOORG_CORE_PATH = ROOT / "src/python/autoorg-core"
 if str(AUTOORG_CORE_PATH) not in sys.path:
     sys.path.insert(0, str(AUTOORG_CORE_PATH))
 
-from autoorg_core.bindings import (  # noqa: E402
-    validate_bindings_config,
-    validate_delivery_bindings,
-    validate_ingress_bindings,
-    validate_ingress_targets_for_ir,
-    validate_sandbox_bindings,
-)
+from autoorg_core.bindings import parse_bindings, validate_against_bundle  # noqa: E402
 
 
 _BUNDLE_CACHE: dict[str, dict[str, Any]] = {}
@@ -356,12 +350,9 @@ def grade_implement_task(
         bundle = _build_bundle_cached(spec_source, root=root)
 
     try:
-        validate_bindings_config(parsed, bundle)
-        validate_ingress_bindings(parsed)
-        validate_delivery_bindings(parsed)
-        validate_sandbox_bindings(parsed)
+        bindings = parse_bindings(parsed)
         if bundle is not None:
-            validate_ingress_targets_for_ir(parsed, bundle.get("ir"))
+            validate_against_bundle(bindings, bundle)
         checks["bindings_valid"] = True
     except Exception as exc:  # noqa: BLE001
         checks["bindings_valid"] = False

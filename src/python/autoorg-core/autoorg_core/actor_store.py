@@ -18,6 +18,7 @@ import uuid
 import warnings
 from typing import Any, Callable
 
+from .bindings import ActorStoreBindingEntry, resolve_path
 from .effects import decode_effect_ledger
 from .kernel import ActorInstanceState, OrgEnvelope
 from .value_types import to_json_value
@@ -860,18 +861,16 @@ class SqliteActorStateStore(ActorStateStore):
         return _accumulate_pending_batch_stats(rows)
 
 
-def create_actor_state_store(cfg: dict[str, Any] | None, base_dir: Path) -> ActorStateStore:
-    if not cfg:
-        return InMemoryActorStateStore()
-    backend = str(cfg.get("backend", "in_memory")).strip().lower()
+def create_actor_state_store(actors: ActorStoreBindingEntry, base_dir: Path) -> ActorStateStore:
+    backend = actors.backend
     if backend == "in_memory":
         return InMemoryActorStateStore()
-    if backend in ("json_dir", "sqlite"):
-        rel = Path(cfg.get("path", "data/actors" if backend == "json_dir" else "data/actors.db"))
-        path = rel if rel.is_absolute() else (base_dir / rel).resolve()
-        return JsonDirActorStateStore(path) if backend == "json_dir" else SqliteActorStateStore(path)
+    if backend == "json_dir":
+        return JsonDirActorStateStore(resolve_path(actors.path or "data/actors", base_dir))
+    if backend == "sqlite":
+        return SqliteActorStateStore(resolve_path(actors.path or "data/actors.db", base_dir))
     from .backends import resolve_actor_store
-    resolved = resolve_actor_store(backend, cfg, base_dir)
+    resolved = resolve_actor_store(backend, actors, base_dir)
     if resolved is not None:
         if type(resolved).acquire_distributed_lock is ActorStateStore.acquire_distributed_lock:
             warnings.warn(

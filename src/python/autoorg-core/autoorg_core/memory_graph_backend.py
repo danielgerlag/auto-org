@@ -21,6 +21,7 @@ import threading
 from typing import Any, Callable, Protocol, runtime_checkable
 import uuid
 
+from .bindings import MemoryBindingEntry, SectionReader, resolve_path
 from .memory_backends import (
     MemoryBackendBase,
     _load_staged_sidecar,
@@ -164,40 +165,33 @@ class GitMemoryGraphBackend(MemoryBackendBase):
         self._staged: list[tuple[str, str]] = _load_staged_sidecar(self._staged_path)
 
     @classmethod
-    def from_binding(cls, store_name: str, binding: dict[str, Any], base_dir: Path) -> GitMemoryGraphBackend:
-        rel = binding.get("path") or f"data/{store_name}"
-        store_dir = Path(rel) if Path(rel).is_absolute() else (base_dir / rel).resolve()
+    def from_binding(cls, store_name: str, binding: MemoryBindingEntry, base_dir: Path) -> GitMemoryGraphBackend:
+        options = SectionReader(f"memories.{store_name}", binding.extra)
 
-        def resolve_opt(key: str) -> str | None:
-            raw = binding.get(key)
-            if not raw or not isinstance(raw, str):
-                return None
-            if raw.startswith("~/"):
-                return str(Path.home() / raw[2:])
-            if "/" in raw or "\\" in raw:
-                p = Path(raw)
-                return str(p if p.is_absolute() else (base_dir / p).resolve())
-            return raw
-
-        def as_bool(key: str, default: bool) -> bool:
-            raw = binding.get(key, default)
-            return raw if isinstance(raw, bool) else str(raw).lower() != "false" if default else str(raw).lower() == "true"
+        def executable(key: str) -> str | None:
+            """A path, or the name of a command on `PATH`."""
+            value = options.text(key)
+            if value is None or not ("/" in value or "\\" in value):
+                return value
+            if value.startswith("~/"):
+                return str(Path.home() / value[2:])
+            return str(resolve_path(value, base_dir))
 
         return cls(
             store_name=store_name,
-            store_dir=store_dir,
-            python_exe=resolve_opt("python"),
-            script_path=resolve_opt("script"),
-            scope=binding.get("scope", store_name),
-            node_kind=str(binding.get("node_kind") or "claim"),
-            auto_init=as_bool("auto_init", True),
-            named_store=binding.get("store"),
-            remote_url=binding.get("remote"),
-            remote_name=str(binding.get("remote_name") or "origin"),
-            remote_mode=str(binding.get("mode") or "propose"),
-            token=binding.get("token"),
-            sync_on_start=as_bool("sync_on_start", True),
-            auto_publish=as_bool("auto_publish", False),
+            store_dir=resolve_path(binding.path or f"data/{store_name}", base_dir),
+            python_exe=executable("python"),
+            script_path=executable("script"),
+            scope=options.text("scope") or store_name,
+            node_kind=options.text("node_kind") or "claim",
+            auto_init=options.boolean("auto_init", True),
+            named_store=options.text("store"),
+            remote_url=options.text("remote"),
+            remote_name=options.text("remote_name") or "origin",
+            remote_mode=options.text("mode") or "propose",
+            token=options.secret("token"),
+            sync_on_start=options.boolean("sync_on_start", True),
+            auto_publish=options.boolean("auto_publish", False),
         )
 
     def _is_initialized(self) -> bool:

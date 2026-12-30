@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from autoorg import AgentTurnResult, AutoOrgLangGraphEngine, compute_contract_sha256
+from autoorg_core.bindings import CheckpointerBindingEntry
 from autoorg_core.actor_store import InMemoryActorStateStore, JsonDirActorStateStore, materialize_batch
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
 from autoorg_core.ingress import WebhookEgressDispatcher
@@ -626,7 +627,7 @@ def test_restart_takes_over_a_gate_parked_by_a_dead_deliverer_once_its_lease_exp
     from autoorg_core.actor_store import SqliteActorStateStore
     pytest.importorskip("langgraph.checkpoint.sqlite")
     bundle = _approval_bundle()
-    checkpoints = {"backend": "sqlite", "path": str(tmp_path / "checkpoints.db")}
+    checkpoints = CheckpointerBindingEntry("sqlite", path=str(tmp_path / "checkpoints.db"))
     saver, close_first = create_checkpointer(checkpoints, tmp_path)
     first = AutoOrgLangGraphEngine(bundle, _config(tmp_path), checkpointer=saver,
                                    actor_store=SqliteActorStateStore(tmp_path / "actors.db"))

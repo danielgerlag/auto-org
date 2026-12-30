@@ -15,18 +15,18 @@ import time
 from typing import Any, Callable
 from urllib.request import Request, urlopen
 
-from .bindings import effective_tool_sandbox_scope, resolve_tool_sandbox_profile, tool_uses_sandbox
+from .bindings import OrgBindingsConfig, ToolBindingEntry, resolve_path
 from .sandbox import get_caller_sandbox
 
 
 def _acquire_tool_sandbox(
     tool_name: str,
-    cfg: dict[str, Any],
+    tool: ToolBindingEntry,
     ctx: dict[str, Any],
     sandboxes: Any,
-    bindings: dict[str, Any] | None,
+    bindings: OrgBindingsConfig | None,
 ) -> tuple[Any, str, str, bool]:
-    scope = effective_tool_sandbox_scope(cfg) or "shared"
+    scope = tool.effective_sandbox_scope or "shared"
     if scope == "caller":
         active = get_caller_sandbox()
         if active is None:
@@ -41,20 +41,12 @@ def _acquire_tool_sandbox(
             f"Tool '{tool_name}' requires sandbox execution, but no AgentSandboxManager is configured on this runtime."
         )
 
-    resolved = resolve_tool_sandbox_profile(bindings, cfg) if bindings is not None else None
-    if resolved is None:
-        pname = str(cfg.get("sandbox_profile") or "").strip()
-        profiles = (getattr(sandboxes, "cfg", None) or {}).get("profiles") or {}
-        if pname and isinstance(profiles.get(pname), dict):
-            resolved = (pname, profiles[pname])
-    if resolved is None:
+    profile = bindings.resolve_tool_sandbox_profile(tool) if bindings is not None else None
+    if profile is None:
         raise RuntimeError(
-            f"Tool '{tool_name}' could not resolve sandbox_profile '{cfg.get('sandbox_profile') or '(inherited)'}' under [sandboxes.profiles.*]."
+            f"Tool '{tool_name}' could not resolve sandbox_profile '{tool.sandbox_profile or '(inherited)'}' under [sandboxes.profiles.*]."
         )
-
-    profile_name, profile_cfg = resolved
-    ws = str(cfg.get("sandbox_workspace") or "").strip()
-    owner = ws if ws else f"__tool__:{tool_name}"
+    owner = tool.sandbox_workspace or f"__tool__:{tool_name}"
     if scope == "shared":
         key = "default"
     elif scope == "correlation":
@@ -66,7 +58,7 @@ def _acquire_tool_sandbox(
 
     sandboxes.begin_turn(owner, key)
     try:
-        sbx, _lease, _created, _hydrated = sandboxes.acquire(owner, key, profile_name, profile_cfg)
+        sbx, _lease, _created, _hydrated = sandboxes.acquire(owner, key, profile.name, profile)
         return sbx, owner, key, True
     except Exception:
         sandboxes.end_turn(owner, key)
@@ -96,9 +88,7 @@ def _substitute_template_token(template: str, values: dict[str, str]) -> str:
 def _resolve_cwd(cwd: str | None, base_dir: Path | None) -> str:
     if not cwd:
         return str(base_dir) if base_dir is not None else os.getcwd()
-    p = Path(_expand_tokens(cwd, base_dir))
-    if not p.is_absolute() and base_dir is not None:
-        p = (base_dir / p).resolve()
+    p = resolve_path(_expand_tokens(cwd, base_dir), base_dir)
     p.mkdir(parents=True, exist_ok=True)
     return str(p)
 
@@ -127,14 +117,15 @@ class McpToolDriver:
     def __init__(
         self,
         tool_name: str,
-        cfg: dict[str, Any],
+        binding: ToolBindingEntry,
         base_dir: Path | None = None,
         *,
         sandboxes: Any = None,
-        bindings: dict[str, Any] | None = None,
+        bindings: OrgBindingsConfig | None = None,
     ):
         self.tool_name = tool_name
-        self.cfg = cfg
+        self.binding = binding
+        self._timeout = max(5, binding.timeout_seconds)
         self.base_dir = base_dir
         self._sandboxes = sandboxes
         self._bindings = bindings
@@ -145,17 +136,16 @@ class McpToolDriver:
         self._next_id = 0
         self._initialized = False
         self._http_session_id: str | None = None
-        self._op_map: dict[str, str] = dict(cfg.get("map") or {})
 
-    def attach_sandbox_manager(self, sandboxes: Any, bindings: dict[str, Any] | None) -> None:
+    def attach_sandbox_manager(self, sandboxes: Any, bindings: OrgBindingsConfig | None) -> None:
         self._sandboxes = sandboxes
         self._bindings = bindings
 
     def __call__(self, op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
-        remote_name = self._op_map.get(op_name, op_name)
-        transport = str(self.cfg.get("transport") or ("http" if self.cfg.get("url") else "stdio")).lower()
+        remote_name = self.binding.op_map.get(op_name, op_name)
+        transport = self.binding.effective_transport
         clean_args = {k: v for k, v in args.items() if v is not None}
-        if tool_uses_sandbox(self.cfg):
+        if self.binding.uses_sandbox:
             if transport != "stdio":
                 raise RuntimeError(
                     f"MCP tool '{self.tool_name}' only supports sandbox execution with transport='stdio' (got '{transport}')."
@@ -168,7 +158,7 @@ class McpToolDriver:
 
     def _invoke_sandboxed_stdio(self, remote_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
         sbx, owner, key, entered_turn = _acquire_tool_sandbox(
-            self.tool_name, self.cfg, ctx, self._sandboxes, self._bindings
+            self.tool_name, self.binding, ctx, self._sandboxes, self._bindings
         )
         try:
             start_fn = getattr(sbx, "start_process", None)
@@ -201,7 +191,7 @@ class McpToolDriver:
                 with removed.lock:
                     removed.reset()
 
-            timeout = max(5, int(self.cfg.get("timeout_sec") or 120))
+            timeout = self._timeout
             with session.lock:
                 self._ensure_sandbox_session(session, sbx, timeout)
                 session.next_id += 1
@@ -231,17 +221,16 @@ class McpToolDriver:
         if session.initialized and session.proc is not None and not session.proc.has_exited:
             return
         session.reset()
-        cmd = self.cfg.get("command")
+        cmd = self.binding.command
         if not cmd:
             raise ValueError(f"MCP stdio tool '{self.tool_name}' requires 'command' in bindings.")
-        expanded_cmd = _expand_tokens(str(cmd), self.base_dir)
-        expanded_args = [_expand_tokens(str(a), self.base_dir) for a in (self.cfg.get("args") or [])]
-        extra_env = {str(k): str(v) for k, v in (self.cfg.get("env") or {}).items()} or None
+        expanded_cmd = _expand_tokens(cmd, self.base_dir)
+        expanded_args = [_expand_tokens(a, self.base_dir) for a in self.binding.args]
         session.proc = sbx.start_process(
             expanded_cmd,
             args=expanded_args,
-            working_directory=self.cfg.get("cwd"),
-            extra_env=extra_env,
+            working_directory=self.binding.working_directory,
+            extra_env=dict(self.binding.env) or None,
         )
         try:
             session.next_id += 1
@@ -297,15 +286,13 @@ class McpToolDriver:
         if self._initialized and self._proc is not None and self._proc.poll() is None:
             return
         self.close()
-        cmd = self.cfg.get("command")
+        cmd = self.binding.command
         if not cmd:
             raise ValueError(f"MCP stdio tool '{self.tool_name}' requires 'command' in bindings.")
-        argv = [_expand_tokens(str(cmd), self.base_dir)] + [
-            _expand_tokens(str(a), self.base_dir) for a in (self.cfg.get("args") or [])
+        argv = [_expand_tokens(cmd, self.base_dir)] + [
+            _expand_tokens(a, self.base_dir) for a in self.binding.args
         ]
-        env = os.environ.copy()
-        for k, v in (self.cfg.get("env") or {}).items():
-            env[str(k)] = str(v)
+        env = {**os.environ, **self.binding.env}
 
         self._proc = subprocess.Popen(
             argv,
@@ -314,7 +301,7 @@ class McpToolDriver:
             stderr=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
-            cwd=_resolve_cwd(self.cfg.get("cwd"), self.base_dir),
+            cwd=_resolve_cwd(self.binding.working_directory, self.base_dir),
             env=env,
         )
         self._next_id += 1
@@ -362,10 +349,10 @@ class McpToolDriver:
         return self._extract_result(resp, remote_name)
 
     def _invoke_http(self, remote_name: str, args: dict[str, Any]) -> str:
-        url = str(self.cfg.get("url") or "")
+        url = self.binding.url
         if not url:
             raise ValueError(f"MCP http tool '{self.tool_name}' requires 'url' in bindings.")
-        timeout = int(self.cfg.get("timeout_sec") or 120)
+        timeout = self._timeout
         if not self._initialized:
             self._next_id += 1
             self._send_http_rpc(url, {
@@ -389,7 +376,8 @@ class McpToolDriver:
         return self._extract_result(resp, remote_name)
 
     def _send_http_rpc(self, url: str, payload: dict[str, Any], timeout: int) -> dict[str, Any]:
-        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        headers = {
+            "Content-Type": "application/json", "Accept": "application/json, text/event-stream", **self.binding.headers}
         if self._http_session_id:
             headers["Mcp-Session-Id"] = self._http_session_id
         req = Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
@@ -448,25 +436,25 @@ class CliToolDriver:
     def __init__(
         self,
         tool_name: str,
-        cfg: dict[str, Any],
+        binding: ToolBindingEntry,
         base_dir: Path | None = None,
         *,
         sandboxes: Any = None,
-        bindings: dict[str, Any] | None = None,
+        bindings: OrgBindingsConfig | None = None,
     ):
         self.tool_name = tool_name
-        self.cfg = cfg
+        self.binding = binding
+        self._timeout = max(5, binding.timeout_seconds)
         self.base_dir = base_dir
         self._sandboxes = sandboxes
         self._bindings = bindings
-        self._subcommands: dict[str, str] = dict(cfg.get("subcommand") or {})
 
-    def attach_sandbox_manager(self, sandboxes: Any, bindings: dict[str, Any] | None) -> None:
+    def attach_sandbox_manager(self, sandboxes: Any, bindings: OrgBindingsConfig | None) -> None:
         self._sandboxes = sandboxes
         self._bindings = bindings
 
     def __call__(self, op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
-        cmd = self.cfg.get("command")
+        cmd = self.binding.command
         if not cmd:
             raise ValueError(f"CLI tool '{self.tool_name}' requires 'command' in bindings.")
 
@@ -477,9 +465,9 @@ class CliToolDriver:
         def sub(tok: str) -> str:
             return _substitute_template_token(_expand_tokens(tok, self.base_dir), values)
 
-        argv = [_expand_tokens(str(cmd), self.base_dir)] + [sub(str(a)) for a in (self.cfg.get("args") or [])]
-        if op_name in self._subcommands:
-            argv.extend(sub(t) for t in shlex.split(str(self._subcommands[op_name])))
+        argv = [_expand_tokens(cmd, self.base_dir)] + [sub(a) for a in self.binding.args]
+        if op_name in self.binding.subcommands:
+            argv.extend(sub(t) for t in shlex.split(self.binding.subcommands[op_name]))
         else:
             argv.append(op_name)
             for k, v in args.items():
@@ -487,19 +475,19 @@ class CliToolDriver:
                     continue
                 argv.extend([f"--{k.replace('_', '-')}", str(v)])
 
-        if tool_uses_sandbox(self.cfg):
+        if self.binding.uses_sandbox:
             sbx, owner, key, entered_turn = _acquire_tool_sandbox(
-                self.tool_name, self.cfg, ctx, self._sandboxes, self._bindings
+                self.tool_name, self.binding, ctx, self._sandboxes, self._bindings
             )
             try:
                 is_local_dir = str(getattr(sbx, "backend", "")).lower() == "local_dir"
                 quoted_cmd = " ".join(shlex.quote(a) for a in argv)
-                extra_env = {str(k): str(v) for k, v in (self.cfg.get("env") or {}).items()} or None
-                timeout = max(5, int(self.cfg.get("timeout_sec") or 120))
+                extra_env = dict(self.binding.env) or None
+                timeout = self._timeout
                 if is_local_dir:
                     res = sbx.exec(
                         quoted_cmd,
-                        working_directory=self.cfg.get("cwd"),
+                        working_directory=self.binding.working_directory,
                         timeout_sec=timeout,
                         extra_env=extra_env,
                         argv=argv,
@@ -507,7 +495,7 @@ class CliToolDriver:
                 else:
                     res = sbx.exec(
                         quoted_cmd,
-                        working_directory=self.cfg.get("cwd"),
+                        working_directory=self.binding.working_directory,
                         timeout_sec=timeout,
                         extra_env=extra_env,
                     )
@@ -522,17 +510,15 @@ class CliToolDriver:
                 if entered_turn and self._sandboxes is not None:
                     self._sandboxes.end_turn(owner, key)
 
-        env = os.environ.copy()
-        for k, v in (self.cfg.get("env") or {}).items():
-            env[str(k)] = str(v)
+        env = {**os.environ, **self.binding.env}
 
         proc = subprocess.run(
             argv,
-            cwd=_resolve_cwd(self.cfg.get("cwd"), self.base_dir),
+            cwd=_resolve_cwd(self.binding.working_directory, self.base_dir),
             env=env,
             capture_output=True,
             text=True,
-            timeout=int(self.cfg.get("timeout_sec") or 120),
+            timeout=self._timeout,
             shell=False,
         )
         if proc.returncode != 0:
@@ -541,19 +527,13 @@ class CliToolDriver:
 
 
 def build_declarative_tools(
-    bindings: dict[str, Any],
+    bindings: OrgBindingsConfig,
     base_dir: Path | None = None,
     *,
     sandboxes: Any = None,
 ) -> dict[str, Callable[[str, dict[str, Any], dict[str, Any]], Any]]:
-    tools_cfg = bindings.get("tools") or {}
-    out: dict[str, Callable[[str, dict[str, Any], dict[str, Any]], Any]] = {}
-    for name, entry in tools_cfg.items():
-        if not isinstance(entry, dict):
-            continue
-        backend = str(entry.get("backend") or "native").lower()
-        if backend == "mcp":
-            out[name] = McpToolDriver(name, entry, base_dir, sandboxes=sandboxes, bindings=bindings)
-        elif backend == "cli":
-            out[name] = CliToolDriver(name, entry, base_dir, sandboxes=sandboxes, bindings=bindings)
-    return out
+    drivers = {"mcp": McpToolDriver, "cli": CliToolDriver}
+    return {
+        name: drivers[tool.backend](name, tool, base_dir, sandboxes=sandboxes, bindings=bindings)
+        for name, tool in bindings.tools.items() if tool.backend in drivers
+    }

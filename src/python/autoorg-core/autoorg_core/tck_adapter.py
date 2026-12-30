@@ -12,7 +12,7 @@ from pathlib import Path
 import sys
 from typing import Any, Callable
 
-from .bindings import load_bindings, validate_bindings_config
+from .bindings import OrgBindingsConfig, load_bindings, resolve_path, validate_against_bundle
 from .bundle import ProofPolicy, verify_bundle_integrity
 from .effects import decode_effect_ledger
 from .ingress import SignedRoleTaskVerifier
@@ -238,14 +238,14 @@ def handle_tck_request(
     if op == "memory_test":
         bundle = p["bundle"]
         bpath = Path(p["bindingsPath"])
-        cfg = load_bindings(bpath)
-        broker = ScopedMemoryBroker(bundle, cfg.get("memories") or {}, base_dir=bpath.parent)
+        bindings = load_bindings(bpath)
+        broker = ScopedMemoryBroker(bundle, bindings.memories, base_dir=bpath.parent)
         broker.seed_canonical("SharedPlaybook", "canon-1")
         broker.propose("GateActor", [{"groupName": "OpsFull", "attenuatedPerms": None}], "SharedPlaybook", "prop-a")
         broker.propose("GateActor", [{"groupName": "OpsFull", "attenuatedPerms": None}], "SharedPlaybook", "prop-b")
 
         propose_quarantined = len(broker.peek_canonical("SharedPlaybook")) == 1 and len(broker.peek_staged("SharedPlaybook")) == 2
-        reloaded = ScopedMemoryBroker(bundle, cfg.get("memories") or {}, base_dir=bpath.parent)
+        reloaded = ScopedMemoryBroker(bundle, bindings.memories, base_dir=bpath.parent)
         quarantine_verified = len(reloaded.peek_staged("SharedPlaybook")) == 2
 
         broker.curate_staged_at_index("SharedPlaybook", 0, promote=True)
@@ -279,8 +279,8 @@ def handle_tck_request(
     if op == "validate_bindings":
         bundle = p["bundle"]
         bpath = Path(p["bindingsPath"])
-        cfg = load_bindings(bpath)
-        validate_bindings_config(cfg, bundle)
+        bindings = load_bindings(bpath)
+        validate_against_bundle(bindings, bundle)
         return {"valid": True}
 
     if op == "verify_crypto":
@@ -357,8 +357,8 @@ def handle_tck_request(
     if op == "budget_test":
         from .budget import CorrelationBudgetTracker
         bundle = p["bundle"]
-        cfg = load_bindings(Path(p["bindingsPath"]))
-        tracker = CorrelationBudgetTracker((bundle.get("ir") or {}).get("budgetDecls"), cfg)
+        bindings = load_bindings(Path(p["bindingsPath"]))
+        tracker = CorrelationBudgetTracker((bundle.get("ir") or {}).get("budgetDecls"), bindings)
         tracker.record_tool_call("corr-budget-1", "LedgerApi")
         snap = tracker.get_snapshot("corr-budget-1")
         return {
@@ -412,8 +412,8 @@ def handle_tck_request(
 
         bundle = p["bundle"]
         bpath = Path(p["bindingsPath"])
-        cfg = load_bindings(bpath)
-        inner_store = create_actor_state_store(cfg.get("actors") or {}, base_dir=bpath.parent)
+        bindings = load_bindings(bpath)
+        inner_store = create_actor_state_store(bindings.actors, base_dir=bpath.parent)
         written_actors: set[str] = set()
 
         class _SpyStore:
@@ -771,7 +771,7 @@ def _inbox_session(p: dict[str, Any], engine_factory: Callable[..., Any] | None)
         from .inbox_stores import InMemoryInboxStore
         from .ingress_inbox import IngressInbox
         engine = engine_factory(p["bundle"], Path(p["bindingsPath"]))
-        session = _INBOX_SESSIONS[p["session"]] = (engine, IngressInbox(engine, InMemoryInboxStore(), engine.bindings.get("ingress")))
+        session = _INBOX_SESSIONS[p["session"]] = (engine, IngressInbox(engine, InMemoryInboxStore(), engine.bindings.ingress))
     return session[1]
 
 
@@ -829,10 +829,10 @@ def _close_inbox_sessions() -> None:
     _SANDBOX_MANAGERS.clear()
 
 
-_SANDBOX_MANAGERS: dict[str, tuple[Any, dict[str, Any]]] = {}
+_SANDBOX_MANAGERS: dict[str, tuple[Any, OrgBindingsConfig]] = {}
 
 
-def _get_sandbox_manager(bindings_path: str, host_node: str | None = None) -> tuple[Any, dict[str, Any]]:
+def _get_sandbox_manager(bindings_path: str, host_node: str | None = None) -> tuple[Any, OrgBindingsConfig]:
     from .file_store import create_file_store
     from .sandbox_manager import AgentSandboxManager
     from .thread_store import InMemoryThreadStore, JsonDirThreadStore
@@ -840,47 +840,39 @@ def _get_sandbox_manager(bindings_path: str, host_node: str | None = None) -> tu
     full = str(Path(bindings_path).resolve())
     if full in _SANDBOX_MANAGERS:
         return _SANDBOX_MANAGERS[full]
-    cfg = load_bindings(full)
-    validate_bindings_config(cfg)
+    bindings = load_bindings(full)
     base_dir = Path(full).parent
-    th_cfg = cfg.get("threads") or {}
-    if str(th_cfg.get("backend", "in_memory")).strip().lower() == "json_dir" and th_cfg.get("path"):
-        tp = Path(str(th_cfg["path"]))
-        if not tp.is_absolute():
-            tp = (base_dir / tp).resolve()
-        threads = JsonDirThreadStore(tp)
+    if bindings.threads.backend == "json_dir" and bindings.threads.path:
+        threads = JsonDirThreadStore(resolve_path(bindings.threads.path, base_dir))
     else:
         threads = InMemoryThreadStore()
-    files = create_file_store(cfg.get("files"), base_dir)
-    mgr = AgentSandboxManager.try_create(cfg, base_dir=base_dir, threads=threads, file_store=files, host_node=host_node)
+    files = create_file_store(bindings.files, base_dir)
+    mgr = AgentSandboxManager.try_create(bindings, base_dir=base_dir, threads=threads, file_store=files, host_node=host_node)
     if mgr is None:
         raise RuntimeError("Bindings file has no [sandboxes] section.")
-    _SANDBOX_MANAGERS[full] = (mgr, cfg)
-    return mgr, cfg
+    _SANDBOX_MANAGERS[full] = (mgr, bindings)
+    return mgr, bindings
 
 
 def _handle_sandbox_op(op: str, p: dict[str, Any]) -> dict[str, Any] | None:
     import os
     from http.client import HTTPConnection, HTTPSConnection
-    from .bindings import resolve_agent_sandbox_profile
     from .sandbox import SandboxError
 
     if op == "sandbox_acquire":
-        mgr, cfg = _get_sandbox_manager(p["bindingsPath"], p.get("hostNode"))
+        mgr, bindings = _get_sandbox_manager(p["bindingsPath"], p.get("hostNode"))
         ag, tk = p["agentName"], p["threadKey"]
-        resolved = resolve_agent_sandbox_profile(cfg, ag)
-        assert resolved is not None
-        pname, pcfg = resolved
-        _, lease, created, hydrated = mgr.acquire(ag, tk, pname, pcfg)
+        profile = bindings.resolve_sandbox_profile(ag)
+        assert profile is not None
+        _, lease, created, hydrated = mgr.acquire(ag, tk, profile.name, profile)
         return {"sandboxId": lease.sandbox_id, "created": created, "hydrated": hydrated, "migrationCount": lease.migration_count}
 
     if op == "sandbox_op":
-        mgr, cfg = _get_sandbox_manager(p["bindingsPath"])
+        mgr, bindings = _get_sandbox_manager(p["bindingsPath"])
         ag, tk, action = p["agentName"], p["threadKey"], p["action"]
-        resolved = resolve_agent_sandbox_profile(cfg, ag)
-        assert resolved is not None
-        pname, pcfg = resolved
-        sbx, _, _, _ = mgr.acquire(ag, tk, pname, pcfg)
+        profile = bindings.resolve_sandbox_profile(ag)
+        assert profile is not None
+        sbx, _, _, _ = mgr.acquire(ag, tk, profile.name, profile)
         try:
             if action == "write":
                 sbx.write_file_text(p["path"], p["content"])
@@ -903,24 +895,23 @@ def _handle_sandbox_op(op: str, p: dict[str, Any]) -> dict[str, Any] | None:
         return {"snapshotId": (lease.snapshot_id if lease else "") or "", "archiveFileId": (lease.workspace_archive_file_id if lease else "") or ""}
 
     if op == "sandbox_proxy_check":
-        mgr, cfg = _get_sandbox_manager(p["bindingsPath"])
+        mgr, bindings = _get_sandbox_manager(p["bindingsPath"])
         ag, tk = p["agentName"], p["threadKey"]
         target_url = p["targetUrl"]
         secret_env = p["secretEnvName"]
         secret_val = p["secretValue"]
-        resolved = resolve_agent_sandbox_profile(cfg, ag)
-        assert resolved is not None
-        pname, pcfg = resolved
+        profile = bindings.resolve_sandbox_profile(ag)
+        assert profile is not None
         prev = os.environ.get(secret_env)
         os.environ[secret_env] = secret_val
         try:
-            sbx, _, _, _ = mgr.acquire(ag, tk, pname, pcfg)
+            sbx, _, _, _ = mgr.acquire(ag, tk, profile.name, profile)
             cmd = f"echo %{secret_env}%" if os.name == "nt" else f'printf "%s" "${{{secret_env}:-}}"'
             env_res = sbx.exec(cmd)
             leaked = secret_val in env_res.stdout
             proxy = mgr.egress_proxy
             assert proxy is not None
-            tok = proxy.register_lease(ag, tk, pcfg)
+            tok = proxy.register_lease(ag, tk, profile)
             try:
                 # TCK 14.6 must exercise the sandbox proxy even on hosts with
                 # NO_PROXY=localhost,127.0.0.1. Connect to it explicitly, leaving

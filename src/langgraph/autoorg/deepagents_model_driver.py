@@ -1,7 +1,7 @@
 """Registers `provider = "deepagents"`. Kept apart from `deepagents_driver`, which imports the optional packages."""
 from __future__ import annotations
 
-from typing import Any
+from autoorg_core.bindings import OrgBindingsConfig
 
 from .model_drivers import AgentHarnessRequest, AgentHarnessResult, ModelDriver, register_model_driver
 
@@ -11,7 +11,7 @@ class DeepAgentsModelDriver(ModelDriver):
 
     name = "deepagents"
 
-    def __init__(self, bindings: dict[str, Any]):
+    def __init__(self, bindings: OrgBindingsConfig):
         pass
 
     def run_agent(self, request: AgentHarnessRequest) -> AgentHarnessResult:
@@ -19,7 +19,7 @@ class DeepAgentsModelDriver(ModelDriver):
 
         escalated, reason, _turns, text = run_deep_agent(
             agent_name=request.agent_name,
-            tier_cfg=request.tier,
+            tier=request.tier,
             drivers=request.drivers,
             instructions=request.instructions,
             prior_history=request.history,
@@ -29,7 +29,7 @@ class DeepAgentsModelDriver(ModelDriver):
             max_turns=request.max_turns,
             max_tokens=request.max_tokens,
             compaction_policy=request.compaction,
-            summarizer_tier_cfg=request.summarizer_tier,
+            summarizer_tier=request.summarizer_tier,
             sandbox=request.sandbox,
             on_tool_call=request.on_tool_call,
             on_tool_error=request.on_tool_error,

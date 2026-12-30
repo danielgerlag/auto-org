@@ -9,15 +9,13 @@ from .actor_store import (
 )
 from .backends import register_actor_store, register_memory_backend, register_thread_store
 from .bindings import (
+    OrgBindingsConfig,
     OrgBindingsValidationError,
+    SectionReader,
     extract_tunable_bounds,
     load_bindings,
-    require_decision_tier,
-    require_model_tier,
-    resolve_decision_tier,
-    resolve_model_provider,
-    resolve_model_tier,
-    validate_bindings_config,
+    parse_bindings,
+    validate_against_bundle,
     validate_tunables,
 )
 from .budget import BudgetSnapshot, CorrelationBudgetTracker
@@ -29,7 +27,7 @@ from .bundle import (
     verify_bundle_integrity,
 )
 from .cluster import ClusterPeer, OrgClusterRouter, pick_owner, rendezvous_score
-from .compaction import compact_messages, resolve_compaction
+from .compaction import compact_messages
 from .file_store import (
     FileStore,
     FileStoreError,
@@ -116,6 +114,7 @@ __all__ = [
     "LearnLoopResult",
     "MemoryBackendBase",
     "OrgAclDeniedError",
+    "OrgBindingsConfig",
     "OrgBindingsValidationError",
     "OrgBundleIntegrityError",
     "OrgClusterRouter",
@@ -128,6 +127,7 @@ __all__ = [
     "ProofPolicy",
     "PythonOrgStepKernel",
     "ScopedMemoryBroker",
+    "SectionReader",
     "ShadowEvaluationRunner",
     "SignedRoleTaskVerifier",
     "SqliteActorStateStore",
@@ -155,15 +155,14 @@ __all__ = [
     "load_bindings",
     "migrate_actor_state",
     "optimize_tunables",
+    "parse_bindings",
     "pick_owner",
     "register_actor_store",
     "register_memory_backend",
     "register_thread_store",
     "rendezvous_score",
-    "resolve_compaction",
-    "resolve_model_provider",
     "simulate_world",
-    "validate_bindings_config",
+    "validate_against_bundle",
     "validate_tunables",
     "verify_bundle_integrity",
 ]

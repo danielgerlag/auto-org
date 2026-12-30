@@ -160,7 +160,7 @@ replay_log = "flight.jsonl"
 
     # Engine 1 pauses at native LangGraph interrupt() on Manager gate (no role_task_handler!)
     with AutoOrgLangGraphEngine(bundle, toml_path, tools={"PayoutApi": pay_tool}) as eng1:
-        assert eng1.bindings["telemetry"]["service_name"] == "py-unit-svc"
+        assert eng1.bindings.telemetry.service_name == "py-unit-svc"
         res = eng1.submit_external("ORD-250", "Client", "OrderActor", "SubmitOrder", {"order_id": "ORD-250", "amount_usd": 250})
         assert "__interrupt__" in res
         assert payouts == []

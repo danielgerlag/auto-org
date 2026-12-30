@@ -14,6 +14,7 @@ import time
 from typing import Any, Callable
 import uuid
 
+from .bindings import SandboxBindingEntry, SandboxProfileEntry, SandboxSeedFileEntry, resolve_path
 from .sandbox import (
     SandboxError,
     SandboxExecResult,
@@ -26,7 +27,6 @@ from .sandbox import (
     create_tar_gz_from_dir,
     extract_tar_gz_to_dir,
     resolve_jailed_path,
-    resolve_path,
     safe_token,
     utc_now_iso,
 )
@@ -39,7 +39,6 @@ from .sandbox_base import (
     list_directory_entries,
     read_directory_preview,
     revoke_quietly,
-    seed_entries,
 )
 
 
@@ -71,22 +70,22 @@ def _write_archive_gen(meta_dir: Path, archive_id: str) -> None:
 
 def _build_local_env(
     workspace_root: Path,
-    profile_cfg: dict[str, Any],
+    profile: SandboxProfileEntry,
     hooks: SandboxRuntimeHooks | None,
     extra_env: dict[str, str] | None,
 ) -> dict[str, str]:
     """Layer toolchain, profile, hook and per-call variables over the inherited host environment."""
     env = dict(os.environ)
-    if bool(profile_cfg.get("persist_user_toolchains", True)):
+    if profile.persist_user_toolchains:
         tc = build_workspace_toolchain_env(str(workspace_root), is_windows=(os.name == "nt"))
         path_prefix = tc.pop("AORG_TOOLS_PATH_PREFIX")
         env.update(tc)
         current_path = env.get("PATH", "")
         env["PATH"] = f"{path_prefix}{os.pathsep}{current_path}" if current_path else path_prefix
-    for layer in (profile_cfg.get("env"), hooks.host_env if hooks is not None else None, extra_env):
-        env.update({str(k): str(v) for k, v in (layer or {}).items()})
+    for layer in (profile.env, hooks.host_env if hooks is not None else None, extra_env):
+        env.update(layer or {})
     # Scrub AFTER all merges so neither the host environment, profile env nor extra_env can expose a secret.
-    for name in credential_env_names(profile_cfg):
+    for name in credential_env_names(profile):
         env.pop(name, None)
     return env
 
@@ -173,14 +172,14 @@ class LocalDirSandbox(SandboxBase):
     def __init__(
         self,
         provider: LocalDirSandboxProvider,
-        profile_cfg: dict[str, Any],
+        profile: SandboxProfileEntry,
         workspace_dir: Path,
         meta_dir: Path,
         readonly_rel_paths: set[str],
         lease: SandboxLeaseRef,
         hooks: SandboxRuntimeHooks | None,
     ) -> None:
-        super().__init__(provider, profile_cfg, readonly_rel_paths, lease, hooks)
+        super().__init__(provider, profile, readonly_rel_paths, lease, hooks)
         self._workspace_dir = workspace_dir
         self._meta_dir = meta_dir
         self._virtual_workdir = self.workdir
@@ -202,7 +201,7 @@ class LocalDirSandbox(SandboxBase):
                 raise SandboxError("READ_ONLY_VIOLATION", f"Directory '{relative_path}' contains read-only files.")
 
     def _ensure_local_exec_trusted(self, what: str) -> None:
-        egress = str(self._profile.get("egress", "deny_all")).strip().lower()
+        egress = self._profile.egress
         if not self._provider._trust_local_exec and egress != "allow_all":
             raise SandboxError(
                 "PROVIDER_ERROR",
@@ -315,14 +314,12 @@ class LocalDirSandbox(SandboxBase):
 class LocalDirSandboxProvider(SandboxProviderBase):
     backend_name = "local_dir"
 
-    def __init__(self, sandboxes_cfg: dict[str, Any], **kwargs: Any) -> None:
-        super().__init__(sandboxes_cfg, **kwargs)
-        raw_trust = sandboxes_cfg.get("trust_local_exec", False)
-        self._trust_local_exec = bool(raw_trust) if isinstance(raw_trust, bool) else str(raw_trust).strip().lower() == "true"
-        raw_root = sandboxes_cfg.get("root_dir") or sandboxes_cfg.get("path")
+    def __init__(self, binding: SandboxBindingEntry, **kwargs: Any) -> None:
+        super().__init__(binding, **kwargs)
+        self._trust_local_exec = self._options.boolean("trust_local_exec", False)
         base_root = (
-            resolve_path(str(raw_root), self._base_dir)
-            if raw_root
+            resolve_path(binding.root_dir, self._base_dir)
+            if binding.root_dir
             else Path(tempfile.gettempdir()) / "autoorg-sandboxes"
         )
         self._root_dir = (base_root / safe_token(self._org_scope)) if self._org_scope else base_root
@@ -336,9 +333,9 @@ class LocalDirSandboxProvider(SandboxProviderBase):
         return instance / "workspace", instance / ".aorg-meta"
 
     def _acquire_under_gate(
-        self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]
+        self, agent_name: str, thread_key: str, profile_name: str, profile: SandboxProfileEntry
     ) -> tuple[LocalDirSandbox, SandboxLeaseRef, bool, bool]:
-        profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
+        profile_hash = compute_profile_hash(profile, self._base_dir)
         existing = self._lease_store.load(agent_name, thread_key)
         sandbox_id = existing.sandbox_id if existing is not None else compute_sandbox_id(self.backend_name, agent_name, thread_key, self._org_scope)
 
@@ -370,7 +367,7 @@ class LocalDirSandboxProvider(SandboxProviderBase):
                 )
 
         ro_set = _load_readonly_set(meta_dir)
-        seeds = seed_entries(profile_cfg)
+        seeds = profile.seed_files
         if seeds and (hydrated or created or not existed):
             root = workspace_dir.resolve()
 
@@ -381,14 +378,14 @@ class LocalDirSandboxProvider(SandboxProviderBase):
                 except OSError:
                     pass
 
-            vwd = str(profile_cfg.get("workdir") or "/workspace")
             try:
                 if hydrated:
-                    self._reapply_readonly_seed_markers(root, seed_entries(profile_cfg, readonly_only=True), vwd, mark_readonly)
+                    self._reapply_readonly_seed_markers(
+                        root, [seed for seed in seeds if seed.read_only], profile.workdir, mark_readonly)
                 else:
                     copy_seed_files(
-                        seeds, vwd, root, self._base_dir, self._file_store,
-                        lambda out, seed: mark_readonly(out) if seed.get("readonly", False) else None,
+                        seeds, profile.workdir, root, self._base_dir, self._file_store,
+                        lambda out, seed: mark_readonly(out) if seed.read_only else None,
                     )
                 _save_readonly_set(meta_dir, ro_set)
             except Exception:
@@ -397,19 +394,18 @@ class LocalDirSandboxProvider(SandboxProviderBase):
                     force_rmtree(workspace_dir)
                 raise
 
-        setup_script = profile_cfg.get("setup_script")
         setup_marker = meta_dir / f"setup-{profile_hash}.done"
-        if setup_script and not setup_marker.exists():
-            script_path = resolve_path(str(setup_script), self._base_dir)
+        if profile.setup_script and not setup_marker.exists():
+            script_path = resolve_path(profile.setup_script, self._base_dir)
             if script_path.is_file():
                 cmd = f'"{script_path}"' if os.name == "nt" else f'sh "{script_path}"'
-                res = self._run_local_command(cmd, workspace_dir, workspace_dir, profile_cfg, timeout_sec=120)
+                res = self._run_local_command(cmd, workspace_dir, workspace_dir, profile, timeout_sec=120)
                 if res.exit_code != 0:
                     raise SandboxError("PROVIDER_ERROR", f"setup_script failed (exit={res.exit_code}): {res.stderr}")
                 setup_marker.write_text(utc_now_iso(), encoding="utf-8")
 
         hooks, hooks_minted = self._reuse_or_mint_hooks(
-            profile_cfg, agent_name, thread_key, profile_hash, sandbox_id, still_running=not created and not hydrated
+            profile, agent_name, thread_key, profile_hash, sandbox_id, still_running=not created and not hydrated
         )
         try:
             lease = self._build_lease(
@@ -417,7 +413,7 @@ class LocalDirSandboxProvider(SandboxProviderBase):
                 {"workspaceDir": str(workspace_dir)},
             )
             self._lease_store.save(lease)
-            sbx = LocalDirSandbox(self, profile_cfg, workspace_dir, meta_dir, ro_set, lease, hooks)
+            sbx = LocalDirSandbox(self, profile, workspace_dir, meta_dir, ro_set, lease, hooks)
             self._activate(sbx)
             self._record_audit(
                 "lifecycle",
@@ -434,10 +430,10 @@ class LocalDirSandboxProvider(SandboxProviderBase):
 
     @staticmethod
     def _reapply_readonly_seed_markers(
-        root: Path, readonly_seeds: list[dict[str, Any]], virtual_workdir: str, mark_readonly: Callable[[Path], None]
+        root: Path, readonly_seeds: list[SandboxSeedFileEntry], virtual_workdir: str, mark_readonly: Callable[[Path], None]
     ) -> None:
         for seed in readonly_seeds:
-            dest = resolve_jailed_path(root, str(seed.get("dest", "/workspace")), virtual_workdir)
+            dest = resolve_jailed_path(root, seed.destination_path, virtual_workdir)
             for item in dest.rglob("*") if dest.is_dir() else [dest]:
                 if item.is_file():
                     mark_readonly(item)
@@ -447,13 +443,13 @@ class LocalDirSandboxProvider(SandboxProviderBase):
         command: str,
         workspace_root: Path,
         working_dir: Path,
-        profile_cfg: dict[str, Any],
+        profile: SandboxProfileEntry,
         timeout_sec: int = 60,
         extra_env: dict[str, str] | None = None,
         hooks: SandboxRuntimeHooks | None = None,
         argv: list[str] | None = None,
     ) -> SandboxExecResult:
-        env = _build_local_env(workspace_root, profile_cfg, hooks, extra_env)
+        env = _build_local_env(workspace_root, profile, hooks, extra_env)
         direct_argv = bool(argv)
         if direct_argv:
             exec_argv = [str(a) for a in (argv or [])]

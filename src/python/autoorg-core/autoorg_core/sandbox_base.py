@@ -21,8 +21,9 @@ import stat
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 
+from .bindings import SandboxBindingEntry, SandboxProfileEntry, SandboxSeedFileEntry, SectionReader, resolve_path
 from .file_store import FileStore
 from .sandbox import (
     SandboxAuditEvent,
@@ -36,11 +37,10 @@ from .sandbox import (
     extract_tar_gz_to_dir,
     resolve_jailed_path,
     resolve_jailed_posix_path,
-    resolve_path,
     safe_token,
     utc_now_iso,
 )
-from .sandbox_proxy import build_provision_proxy_ca_cmd
+from .sandbox_proxy import SandboxProxyOptions, build_provision_proxy_ca_cmd
 
 
 _MAX_AUDIT_EVENTS = 1000
@@ -157,12 +157,8 @@ def env_exports(env: dict[str, str]) -> str:
     )
 
 
-def credential_env_names(profile_cfg: dict[str, Any]) -> set[str]:
-    return {
-        str(cred["secret_env"])
-        for cred in profile_cfg.get("credentials") or []
-        if isinstance(cred, dict) and cred.get("secret_env")
-    }
+def credential_env_names(profile: SandboxProfileEntry) -> set[str]:
+    return {rule.secret_env for rule in profile.credentials if rule.secret_env}
 
 
 # ---- Read-only paths and seed files --------------------------------------------------------------------------------
@@ -204,34 +200,26 @@ def store_readonly_paths(metadata: dict[str, str], readonly_set: set[str]) -> No
         metadata["readonlyPaths"] = json.dumps(sorted(readonly_set))
 
 
-def seed_entries(profile_cfg: dict[str, Any], *, readonly_only: bool = False) -> list[dict[str, Any]]:
-    return [
-        seed
-        for seed in profile_cfg.get("seed_files") or []
-        if isinstance(seed, dict) and (not readonly_only or bool(seed.get("readonly", False)))
-    ]
+def seed_source_not_found(seed: SandboxSeedFileEntry) -> SandboxError:
+    return SandboxError("NOT_FOUND", f"Seed source path '{seed.source_path}' not found.")
 
 
-def seed_source_not_found(seed: dict[str, Any]) -> SandboxError:
-    return SandboxError("NOT_FOUND", f"Seed source path '{seed.get('src')}' not found.")
-
-
-def _load_stored_seed(file_store: FileStore | None, seed: dict[str, Any]) -> tuple[str, bytes] | None:
+def _load_stored_seed(file_store: FileStore | None, seed: SandboxSeedFileEntry) -> tuple[str, bytes] | None:
     """Load a seed held in the file store, or return None when the seed does not name one."""
-    if not seed.get("file_store_scope") or not seed.get("file_id"):
+    if not seed.file_store_scope or not seed.file_id:
         return None
     if file_store is None:
         raise SandboxError("PROVIDER_ERROR", "Seed file references file_store_scope but no FileStore is configured.")
-    loaded = file_store.read_bytes(str(seed["file_store_scope"]), str(seed["file_id"]))
+    loaded = file_store.read_bytes(seed.file_store_scope, seed.file_id)
     if loaded is None:
-        raise SandboxError("NOT_FOUND", f"Seed file '{seed['file_id']}' not found in scope '{seed['file_store_scope']}'.")
+        raise SandboxError("NOT_FOUND", f"Seed file '{seed.file_id}' not found in scope '{seed.file_store_scope}'.")
     desc, data = loaded
     return desc.filename or desc.id, data
 
 
-def _host_seed_files(base_dir: Path | None, seed: dict[str, Any], dest_rel: str) -> Iterator[tuple[Path, str]]:
+def _host_seed_files(base_dir: Path | None, seed: SandboxSeedFileEntry, dest_rel: str) -> Iterator[tuple[Path, str]]:
     """Map a host seed to the files it writes, as `(host_path, workspace_relative_path)`."""
-    source = resolve_path(str(seed["src"]), base_dir)
+    source = resolve_path(seed.source_path or "", base_dir)
     if source.is_dir():
         for item in sorted(source.rglob("*"), key=lambda p: p.as_posix()):
             if item.is_file():
@@ -247,19 +235,19 @@ def apply_seed_files(
     sandbox: Any,
     base_dir: Path | None,
     file_store: FileStore | None,
-    seeds: list[dict[str, Any]],
+    seeds: Iterable[SandboxSeedFileEntry],
     readonly_set: set[str],
 ) -> None:
     """Write seeds through the sandbox's own file API."""
 
-    def write(seed: dict[str, Any], rel_out: str, data: bytes) -> None:
+    def write(seed: SandboxSeedFileEntry, rel_out: str, data: bytes) -> None:
         sandbox.write_file_bytes(rel_out, data)
-        if seed.get("readonly", False):
+        if seed.read_only:
             readonly_set.add(rel_out)
 
     for seed in seeds:
-        _, dest_rel = resolve_jailed_posix_path(sandbox.workdir, str(seed.get("dest", "/workspace")))
-        if seed.get("src"):
+        _, dest_rel = resolve_jailed_posix_path(sandbox.workdir, seed.destination_path)
+        if seed.source_path:
             for host_path, rel_out in _host_seed_files(base_dir, seed, dest_rel):
                 write(seed, rel_out, host_path.read_bytes())
         else:
@@ -268,17 +256,17 @@ def apply_seed_files(
                 write(seed, stored[0] if dest_rel == "." else dest_rel, stored[1])
 
 
-def prepare_seed_targets_writable(sandbox: Any, base_dir: Path | None, seeds: list[dict[str, Any]]) -> None:
+def prepare_seed_targets_writable(sandbox: Any, base_dir: Path | None, seeds: Iterable[SandboxSeedFileEntry]) -> None:
     """Make existing seed targets writable during trusted provisioning, such as after a snapshot restore."""
     targets: set[str] = set()
     for seed in seeds:
-        dest_abs, dest_rel = resolve_jailed_posix_path(sandbox.workdir, str(seed.get("dest", "/workspace")))
-        if seed.get("src"):
+        dest_abs, dest_rel = resolve_jailed_posix_path(sandbox.workdir, seed.destination_path)
+        if seed.source_path:
             targets.update(
                 resolve_jailed_posix_path(sandbox.workdir, rel_out)[0]
                 for _, rel_out in _host_seed_files(base_dir, seed, dest_rel)
             )
-        elif seed.get("file_store_scope") and seed.get("file_id") and dest_rel != ".":
+        elif seed.file_store_scope and seed.file_id and dest_rel != ".":
             targets.add(dest_abs)
     if targets:
         quoted = " ".join(shlex.quote(p) for p in sorted(targets))
@@ -300,17 +288,17 @@ def enforce_readonly_seed_files(sandbox: Any, readonly_paths: set[str]) -> None:
 
 
 def copy_seed_files(
-    seeds: list[dict[str, Any]],
+    seeds: Iterable[SandboxSeedFileEntry],
     virtual_workdir: str,
     root_dir: Path,
     base_dir: Path | None,
     file_store: FileStore | None,
-    on_copied: Callable[[Path, dict[str, Any]], None],
+    on_copied: Callable[[Path, SandboxSeedFileEntry], None],
 ) -> None:
     """Copy seeds into a host directory, calling `on_copied` with each written file."""
     root = root_dir.resolve()
     for seed in seeds:
-        dest = resolve_jailed_path(root, str(seed.get("dest", "/workspace")), virtual_workdir)
+        dest = resolve_jailed_path(root, seed.destination_path, virtual_workdir)
 
         def prepare(out: Path) -> Path:
             # An acquire that failed after seeding leaves read-only seeds behind, and the retry has to replace them.
@@ -322,8 +310,8 @@ def copy_seed_files(
         def place(name: str, dest: Path = dest) -> Path:
             return prepare(dest / name if dest.is_dir() else dest)
 
-        if seed.get("src"):
-            source = resolve_path(str(seed["src"]), base_dir)
+        if seed.source_path:
+            source = resolve_path(seed.source_path or "", base_dir)
             if source.is_dir():
                 dest.mkdir(parents=True, exist_ok=True)
                 for item in source.rglob("*"):
@@ -412,19 +400,19 @@ class SandboxBase:
     def __init__(
         self,
         provider: Any,
-        profile_cfg: dict[str, Any],
+        profile: SandboxProfileEntry,
         readonly_set: set[str],
         lease: SandboxLeaseRef,
         hooks: SandboxRuntimeHooks | None,
     ) -> None:
         self._provider = provider
-        self._profile = profile_cfg
+        self._profile = profile
         self._readonly = readonly_set
         self.current_lease = lease
         self._hooks = hooks
         self._hooks_attached_monotonic = time.monotonic()
         self._last_exec_ts: float | None = None
-        self.workdir = str(profile_cfg.get("workdir") or "/workspace")
+        self.workdir = profile.workdir
 
     @property
     def agent_name(self) -> str:
@@ -650,19 +638,21 @@ class SandboxProviderBase:
 
     def __init__(
         self,
-        sandboxes_cfg: dict[str, Any],
+        binding: SandboxBindingEntry,
         *,
         base_dir: Path | None,
         lease_store: ThreadBackedSandboxLeaseStore,
         file_store: FileStore | None = None,
         host_node: str = "local",
         on_audit_event: Callable[[SandboxAuditEvent], None] | None = None,
-        attach_runtime_hooks: Callable[[dict[str, Any], str, str], SandboxRuntimeHooks | None] | None = None,
+        attach_runtime_hooks: Callable[[SandboxProfileEntry, str, str], SandboxRuntimeHooks | None] | None = None,
         org_scope: str | None = None,
         resolve_turn_lock_agent: Callable[[str], str] | None = None,
         is_turn_active: Callable[[str, str], bool] | None = None,
     ) -> None:
-        self._cfg = sandboxes_cfg
+        self._binding = binding
+        self._options = SectionReader("sandboxes", binding.extra)
+        self._proxy = SandboxProxyOptions.read(self._options)
         self._base_dir = base_dir
         self._lease_store = lease_store
         self._file_store = file_store
@@ -678,7 +668,7 @@ class SandboxProviderBase:
         self._audit: deque[SandboxAuditEvent] = deque(maxlen=_MAX_AUDIT_EVENTS)
 
     def _acquire_under_gate(
-        self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]
+        self, agent_name: str, thread_key: str, profile_name: str, profile: SandboxProfileEntry
     ) -> tuple[Any, SandboxLeaseRef, bool, bool]:
         """Acquire a sandbox while holding both the workspace ownership lock and the in-process gate."""
         raise NotImplementedError
@@ -688,10 +678,10 @@ class SandboxProviderBase:
         raise NotImplementedError
 
     def acquire(
-        self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]
+        self, agent_name: str, thread_key: str, profile_name: str, profile: SandboxProfileEntry
     ) -> tuple[Any, SandboxLeaseRef, bool, bool]:
         with self._exclusive(agent_name, thread_key):
-            return self._acquire_under_gate(agent_name, thread_key, profile_name, profile_cfg)
+            return self._acquire_under_gate(agent_name, thread_key, profile_name, profile)
 
     # -- Locking
 
@@ -750,12 +740,12 @@ class SandboxProviderBase:
                 return None
             return self._active.pop((agent_name, thread_key))
 
-    def _mint_hooks(self, profile_cfg: dict[str, Any], agent_name: str, thread_key: str) -> SandboxRuntimeHooks | None:
-        return self._attach_hooks(profile_cfg, agent_name, thread_key) if self._attach_hooks else None
+    def _mint_hooks(self, profile: SandboxProfileEntry, agent_name: str, thread_key: str) -> SandboxRuntimeHooks | None:
+        return self._attach_hooks(profile, agent_name, thread_key) if self._attach_hooks else None
 
     def _reuse_or_mint_hooks(
         self,
-        profile_cfg: dict[str, Any],
+        profile: SandboxProfileEntry,
         agent_name: str,
         thread_key: str,
         profile_hash: str,
@@ -775,7 +765,7 @@ class SandboxProviderBase:
             and active.sandbox_id == sandbox_id
         ):
             return active._hooks, False
-        hooks = self._mint_hooks(profile_cfg, agent_name, thread_key)
+        hooks = self._mint_hooks(profile, agent_name, thread_key)
         return hooks, hooks is not None
 
     # -- Leases
@@ -1029,7 +1019,7 @@ class SandboxProviderBase:
 
     @property
     def _archives_to_file_store(self) -> bool:
-        return self._file_store is not None and str(self._cfg.get("workspace_archive", "none")).strip().lower() == "filestore"
+        return self._file_store is not None and self._binding.workspace_archive == "filestore"
 
     def _store_archive(self, lease: SandboxLeaseRef, tar_gz: bytes) -> str:
         """Archive the workspace, record it on the lease and return its file ID. Does not save the lease."""

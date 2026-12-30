@@ -9,7 +9,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from autoorg_core.bindings import OrgBindingsValidationError, validate_bindings_config
+from autoorg_core.bindings import IngressBindingEntry, OrgBindingsValidationError, parse_bindings
 from autoorg_core.cluster import ClusterPeer, OrgClusterRouter, pick_owner
 from autoorg_core.ingress import OrgHttpIngressServer
 from autoorg_core.ingress_admission import (
@@ -21,18 +21,18 @@ from autoorg_core.ingress_admission import (
 )
 
 # These tests cover the synchronous path, which `[ingress] inbox = "off"` keeps.
-SYNC_PATH = {"inbox": "off"}
+SYNC_PATH = IngressBindingEntry(inbox="off")
 
 
 def test_ingress_bindings_are_validated():
-    validate_bindings_config({"ingress": {"max_inflight": 64, "max_waiters_per_key": 0}})
-    validate_bindings_config({"ingress": {}})
+    parse_bindings({"ingress": {"max_inflight": 64, "max_waiters_per_key": 0}})
+    parse_bindings({"ingress": {}})
     for bad in ({"max_inflight": -1}, {"max_inflight": 1.5}, {"max_inflight": "2"}, {"max_inflight": True},
                 {"max_waiters_per_key": -3}, {"inbox": "maybe"}):
         with pytest.raises(OrgBindingsValidationError):
-            validate_bindings_config({"ingress": bad})
+            parse_bindings({"ingress": bad})
     with pytest.raises(OrgBindingsValidationError):
-        validate_bindings_config({"ingress": 5})
+        parse_bindings({"ingress": 5})
 
 
 def test_retry_after_is_the_clamped_ewma_formula():
@@ -44,7 +44,7 @@ def test_retry_after_is_the_clamped_ewma_formula():
 
 
 def test_admission_caps_inflight_and_key_waiters():
-    admission = IngressAdmissionController.from_bindings("Org", {"ingress": {"max_inflight": 1, "max_waiters_per_key": 1}})
+    admission = IngressAdmissionController.from_binding("Org", IngressBindingEntry(max_inflight=1, max_waiters_per_key=1))
     lease = admission.admit()
     with pytest.raises(IngressBackpressureError) as exc:
         admission.admit()
@@ -64,7 +64,7 @@ def test_admission_caps_inflight_and_key_waiters():
     waiter.release()
     assert admission.sync_waiters == 0
 
-    unbounded = IngressAdmissionController.from_bindings("Org", {})
+    unbounded = IngressAdmissionController.from_binding("Org", IngressBindingEntry())
     leases = [unbounded.admit() for _ in range(50)]
     assert unbounded.inflight == 50
     for lease in leases:
@@ -160,7 +160,7 @@ def _post(base_url: str, target: str):
 def test_ingress_server_429s_when_saturated_after_target_checks():
     engine = _Engine()
     engine.ingress_admission = IngressAdmissionController("AdmissionOrg", max_inflight=1)
-    with OrgHttpIngressServer(engine, port=0, inbox_bindings=SYNC_PATH) as srv:
+    with OrgHttpIngressServer(engine, port=0, inbox_binding=SYNC_PATH) as srv:
         assert srv.ingress_admission is engine.ingress_admission
         lease = srv.ingress_admission.admit()
         assert _post(srv.base_url, "Nope")[0] == 404
@@ -176,7 +176,7 @@ def test_ingress_server_429s_when_saturated_after_target_checks():
 
 
 def test_ingress_server_maps_key_saturation_to_429_and_defaults_are_unbounded():
-    with OrgHttpIngressServer(_Engine(raise_key_saturated=True), port=0, inbox_bindings=SYNC_PATH) as srv:
+    with OrgHttpIngressServer(_Engine(raise_key_saturated=True), port=0, inbox_binding=SYNC_PATH) as srv:
         assert (srv.ingress_admission.max_inflight, srv.ingress_admission.max_waiters_per_key) == (0, 0)
         status, headers, body = _post(srv.base_url, "Echo")
         assert (status, headers["Retry-After"], body["code"]) == (429, "4", KEY_SATURATED)

@@ -16,7 +16,14 @@ from urllib.request import ProxyHandler, Request, build_opener, proxy_bypass, ur
 import pytest
 
 from autoorg.deepagents_driver import AutoOrgSandboxBackend
-from autoorg_core.bindings import OrgBindingsValidationError, load_bindings, validate_bindings_config
+from autoorg_core.bindings import (
+    OrgBindingsConfig,
+    OrgBindingsValidationError,
+    ToolBindingEntry,
+    load_bindings,
+    parse_bindings,
+    validate_against_bundle,
+)
 from autoorg_core.file_store import LocalFileStore
 from autoorg_core.sandbox import SandboxError
 from autoorg_core.sandbox_identity import SandboxIdentityBroker
@@ -24,6 +31,8 @@ from autoorg_core.sandbox_manager import AgentSandboxManager
 from autoorg_core.sandbox_proxy import SandboxEgressProxy
 from autoorg_core.thread_store import JsonDirThreadStore
 from autoorg_core.visualizer import AutoOrgVisualizerServer
+
+from sandbox_tables import sandbox_binding, sandbox_profile
 
 
 def _container_engine_available() -> bool:
@@ -61,17 +70,17 @@ sandbox_profile = "builder"
 """,
         encoding="utf-8",
     )
-    validate_bindings_config(load_bindings(good))
+    load_bindings(good)
 
     bad_profile = tmp_path / "bad_profile.toml"
     bad_profile.write_text('[sandboxes]\nbackend = "local_dir"\n[agents.Coder]\nsandbox_profile = "missing"\n', encoding="utf-8")
     with pytest.raises(OrgBindingsValidationError):
-        validate_bindings_config(load_bindings(bad_profile))
+        load_bindings(bad_profile)
 
     bad_egress = tmp_path / "bad_egress.toml"
     bad_egress.write_text('[sandboxes.profiles.p]\negress = "invalid"\n', encoding="utf-8")
     with pytest.raises(OrgBindingsValidationError):
-        validate_bindings_config(load_bindings(bad_egress))
+        load_bindings(bad_egress)
 
 
 def test_local_dir_isolation_path_jail_migration_and_deepagents_backend(tmp_path: Path) -> None:
@@ -99,10 +108,10 @@ def test_local_dir_isolation_path_jail_migration_and_deepagents_backend(tmp_path
     }
     cfg_b = {**cfg_a, "root_dir": str(tmp_path / "node-b")}
 
-    mgr_a = AgentSandboxManager(cfg_a, base_dir=tmp_path, threads=JsonDirThreadStore(shared_threads), file_store=LocalFileStore(shared_files), host_node="py-node-a")
-    mgr_b = AgentSandboxManager(cfg_b, base_dir=tmp_path, threads=JsonDirThreadStore(shared_threads), file_store=LocalFileStore(shared_files), host_node="py-node-b")
+    mgr_a = AgentSandboxManager(sandbox_binding(cfg_a), base_dir=tmp_path, threads=JsonDirThreadStore(shared_threads), file_store=LocalFileStore(shared_files), host_node="py-node-a")
+    mgr_b = AgentSandboxManager(sandbox_binding(cfg_b), base_dir=tmp_path, threads=JsonDirThreadStore(shared_threads), file_store=LocalFileStore(shared_files), host_node="py-node-b")
     try:
-        sbx_a, lease_a, created, hydrated = mgr_a.acquire("Coder", "thread-1", "dev", profile_cfg)
+        sbx_a, lease_a, created, hydrated = mgr_a.acquire("Coder", "thread-1", "dev", sandbox_profile(profile_cfg, "dev"))
         assert created and not hydrated
         assert sbx_a.read_file_text("seed/policy.txt") == "immutable-seed"
 
@@ -155,7 +164,7 @@ def test_local_dir_isolation_path_jail_migration_and_deepagents_backend(tmp_path
         # Snapshot on Node A -> migrate to Node B
         snap = sbx_a.snapshot()
         assert snap.workspace_archive_file_id
-        sbx_b, lease_b, created_b, hydrated_b = mgr_b.acquire("Coder", "thread-1", "dev", profile_cfg)
+        sbx_b, lease_b, created_b, hydrated_b = mgr_b.acquire("Coder", "thread-1", "dev", sandbox_profile(profile_cfg, "dev"))
         assert not created_b and hydrated_b
         assert lease_b.migration_count == 1
         assert "a + b + 1" in sbx_b.read_file_text("src/app.py")
@@ -218,7 +227,7 @@ def test_egress_proxy_and_identity_broker_zero_secret(monkeypatch: pytest.Monkey
             "allowed_hosts": [f"127.0.0.1:{up_port}"],
             "credentials": [{"name": "github", "hosts": [f"127.0.0.1:{up_port}"], "header": "Authorization", "scheme": "Bearer", "secret_env": secret_env}],
         }
-        tok = proxy.register_lease("Coder", "t1", profile)
+        tok = proxy.register_lease("Coder", "t1", sandbox_profile(profile))
         opener = build_opener(ProxyHandler({"http": proxy.build_proxy_url(tok, "127.0.0.1")}))
 
         with opener.open(f"http://127.0.0.1:{up_port}/v1/test", timeout=10) as resp:
@@ -236,12 +245,12 @@ def test_egress_proxy_and_identity_broker_zero_secret(monkeypatch: pytest.Monkey
         assert revoked.value.code == 407
 
         # Identity broker fails closed (503) by default when no upstream STS/IMDS/GCP endpoint or minter is configured
-        id_cfg = {
+        id_cfg = sandbox_profile({"cloud_identity": {
             "aws_role_arn": "arn:aws:iam::123456789012:role/aorg-test",
             "azure_managed_identity_client_id": "22222222-3333-4444-5555-666666666666",
             "gcp_service_account": "sbx@proj.iam.gserviceaccount.com",
             "token_ttl_sec": 300,
-        }
+        }}).cloud_identity
         fc_tok = fail_closed_broker.register_lease("Coder", "t-fc", id_cfg)
         fc_env = fail_closed_broker.build_sandbox_env(fc_tok, id_cfg, "127.0.0.1")
         with pytest.raises(HTTPError) as fc_err:
@@ -274,7 +283,7 @@ def test_python_visualizer_sandbox_mission_api(tmp_path: Path) -> None:
         "credentials": [{"name": "gh", "hosts": ["api.github.com"], "secret_env": "GITHUB_TOKEN"}],
     }
     sbx_cfg = {"backend": "local_dir", "root_dir": str(tmp_path / "sbx"), "workspace_archive": "filestore", "profiles": {"dev": profile}}
-    mgr = AgentSandboxManager(sbx_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th"), file_store=LocalFileStore(tmp_path / "fs"), host_node="py-viz")
+    mgr = AgentSandboxManager(sandbox_binding(sbx_cfg), base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th"), file_store=LocalFileStore(tmp_path / "fs"), host_node="py-viz")
 
     class _FakeEngine:
         ir = {"name": "PyVizOrg", "version": "1.0.0", "actors": [], "agents": [], "messages": [], "memories": [], "memoryGroups": [], "roles": [], "roleTasks": [], "tools": [], "judges": [], "decisions": []}
@@ -291,7 +300,7 @@ def test_python_visualizer_sandbox_mission_api(tmp_path: Path) -> None:
         memory = _Mem()
 
     try:
-        sbx, _, _, _ = mgr.acquire("Coder", "py-t1", "dev", profile)
+        sbx, _, _, _ = mgr.acquire("Coder", "py-t1", "dev", sandbox_profile(profile, "dev"))
         sbx.write_file_text("page.html", "<script>alert(1)</script>")
 
         with AutoOrgVisualizerServer(_FakeEngine(), port=0, allow_anonymous_loopback=True) as viz:
@@ -341,11 +350,11 @@ def test_docker_sandbox_real_container_baking_install_and_node_migration(tmp_pat
     cfg = {"backend": "docker", "snapshot_on_idle": False, "workspace_archive": "filestore", "profiles": {f"py-{run_id}": profile}}
     threads_dir = tmp_path / "threads"
     files_dir = tmp_path / "files"
-    mgr_a = AgentSandboxManager(cfg, base_dir=tmp_path, threads=JsonDirThreadStore(threads_dir), file_store=LocalFileStore(files_dir), host_node="py-node-1")
-    mgr_b = AgentSandboxManager(cfg, base_dir=tmp_path, threads=JsonDirThreadStore(threads_dir), file_store=LocalFileStore(files_dir), host_node="py-node-2")
+    mgr_a = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=JsonDirThreadStore(threads_dir), file_store=LocalFileStore(files_dir), host_node="py-node-1")
+    mgr_b = AgentSandboxManager(sandbox_binding(cfg), base_dir=tmp_path, threads=JsonDirThreadStore(threads_dir), file_store=LocalFileStore(files_dir), host_node="py-node-2")
     tk = f"py-mig-{run_id}"
     try:
-        sbx_a, _, created, _ = mgr_a.acquire("PyBuilder", tk, f"py-{run_id}", profile)
+        sbx_a, _, created, _ = mgr_a.acquire("PyBuilder", tk, f"py-{run_id}", sandbox_profile(profile, f"py-{run_id}"))
         assert created
         res = sbx_a.exec('cat /etc/aorg-py-baked.txt && printf "|%s" "$PY_DOCKER_E2E"')
         assert res.exit_code == 0 and "py-baked-v1" in res.stdout and "yes" in res.stdout
@@ -362,7 +371,7 @@ def test_docker_sandbox_real_container_baking_install_and_node_migration(tmp_pat
         subprocess.run(["docker", "volume", "rm", "-f", snap.metadata["volume"]], capture_output=True, timeout=15)
 
         # Node 2 hydrates workspace and runs the package installed on Node 1!
-        sbx_b, lease_b, _, hydrated = mgr_b.acquire("PyBuilder", tk, f"py-{run_id}", profile)
+        sbx_b, lease_b, _, hydrated = mgr_b.acquire("PyBuilder", tk, f"py-{run_id}", sandbox_profile(profile, f"py-{run_id}"))
         assert hydrated and lease_b.migration_count == 1
         assert sbx_b.read_file_text("data/out.txt") == "migrated-from-py-node-1"
         run_b = sbx_b.exec('python3 -c "import portable_mod; print(portable_mod.VALUE)"')
@@ -411,7 +420,7 @@ def test_python_proxy_no_redirect_empty_scheme_and_visualizer_composite_thread_k
             "allowed_hosts": [f"127.0.0.1:{up_port}"],
             "credentials": [{"name": "raw", "hosts": [f"127.0.0.1:{up_port}"], "header": "X-API-Key", "scheme": "", "secret_env": secret_env}],
         }
-        tok = proxy.register_lease("Coder", "t1", profile)
+        tok = proxy.register_lease("Coder", "t1", sandbox_profile(profile))
         opener = build_opener(ProxyHandler({"http": proxy.build_proxy_url(tok, "127.0.0.1")}))
 
         # Empty scheme sends raw secret without 'Bearer ' prefix
@@ -433,7 +442,7 @@ def test_python_proxy_no_redirect_empty_scheme_and_visualizer_composite_thread_k
 
         # Composite threadKey containing '/' works via /v1/sandboxes/lease?agent=...&thread=...
         sbx_cfg = {"backend": "local_dir", "root_dir": str(tmp_path / "sbx"), "profiles": {"dev": {"egress": "deny_all"}}}
-        mgr = AgentSandboxManager(sbx_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th"), file_store=LocalFileStore(tmp_path / "fs"))
+        mgr = AgentSandboxManager(sandbox_binding(sbx_cfg), base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th"), file_store=LocalFileStore(tmp_path / "fs"))
 
         class _FakeEngine:
             ir = {"name": "PyVizOrg", "version": "1.0.0", "actors": [], "agents": [], "messages": [], "memories": [], "memoryGroups": [], "roles": [], "roleTasks": [], "tools": [], "judges": [], "decisions": []}
@@ -450,7 +459,7 @@ def test_python_proxy_no_redirect_empty_scheme_and_visualizer_composite_thread_k
             memory = _Mem()
 
         try:
-            sbx, _, _, _ = mgr.acquire("Coder", "org/repo#42", "dev", {"egress": "deny_all"})
+            sbx, _, _, _ = mgr.acquire("Coder", "org/repo#42", "dev", sandbox_profile({"egress": "deny_all"}, "dev"))
             sbx.write_file_text("note.txt", "composite-key-ok")
             with AutoOrgVisualizerServer(_FakeEngine(), port=0, allow_anonymous_loopback=True) as viz:
                 with urlopen(f"{viz.base_url}/v1/sandboxes/lease/files?agent=Coder&thread=org%2Frepo%2342&read=1&path=note.txt", timeout=10) as r:
@@ -537,9 +546,9 @@ sandbox_profile = "shared"
     }])
 
     py_cfg = {"backend": "local_dir", "root_dir": str(node_python), "workspace_archive": "filestore", "profiles": {"shared": {"workdir": "/workspace", "egress": "deny_all"}}}
-    py_mgr = AgentSandboxManager(py_cfg, base_dir=tmp_path, threads=tstore, file_store=fstore, host_node="python-langgraph-node-2")
+    py_mgr = AgentSandboxManager(sandbox_binding(py_cfg), base_dir=tmp_path, threads=tstore, file_store=fstore, host_node="python-langgraph-node-2")
     try:
-        sbx, lease, created, hydrated = py_mgr.acquire("PolyglotAgent", "t-poly", "shared", py_cfg["profiles"]["shared"])
+        sbx, lease, created, hydrated = py_mgr.acquire("PolyglotAgent", "t-poly", "shared", sandbox_profile(py_cfg["profiles"]["shared"], "shared"))
         assert not created and hydrated
         assert lease.sandbox_id == "aorg-sbx-dotnet-origin"
         assert lease.migration_count == 1
@@ -560,9 +569,9 @@ def test_pr152_review_regressions_fail_closed_aba_symlinks_org_scope_gateway_and
         }
         # 1. Fail-closed local_dir exec under deny_all without trust_local_exec
         u_cfg = {"backend": "local_dir", "root_dir": str(tmp_path / "untrusted"), "profiles": {"strict": profile}}
-        u_mgr = AgentSandboxManager(u_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "uth"), file_store=LocalFileStore(tmp_path / "ufs"))
+        u_mgr = AgentSandboxManager(sandbox_binding(u_cfg), base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "uth"), file_store=LocalFileStore(tmp_path / "ufs"))
         try:
-            u_sbx, _, _, _ = u_mgr.acquire("Coder", "t-u", "strict", profile)
+            u_sbx, _, _, _ = u_mgr.acquire("Coder", "t-u", "strict", sandbox_profile(profile, "strict"))
             with pytest.raises(SandboxError):
                 u_sbx.exec("echo nope")
         finally:
@@ -573,11 +582,11 @@ def test_pr152_review_regressions_fail_closed_aba_symlinks_org_scope_gateway_and
         shared_fs = tmp_path / "shared-fs"
         cfg_a = {"backend": "local_dir", "root_dir": str(tmp_path / "na"), "workspace_archive": "filestore", "trust_local_exec": True, "profiles": {"strict": profile}}
         cfg_b = {**cfg_a, "root_dir": str(tmp_path / "nb")}
-        mgr_a = AgentSandboxManager(cfg_a, base_dir=tmp_path, threads=JsonDirThreadStore(shared_th), file_store=LocalFileStore(shared_fs), host_node="node-a", org_scope="OrgAlpha")
-        mgr_b = AgentSandboxManager(cfg_b, base_dir=tmp_path, threads=JsonDirThreadStore(shared_th), file_store=LocalFileStore(shared_fs), host_node="node-b", org_scope="OrgAlpha")
-        mgr_beta = AgentSandboxManager(cfg_a, base_dir=tmp_path, threads=JsonDirThreadStore(shared_th), file_store=LocalFileStore(shared_fs), host_node="node-a", org_scope="OrgBeta")
+        mgr_a = AgentSandboxManager(sandbox_binding(cfg_a), base_dir=tmp_path, threads=JsonDirThreadStore(shared_th), file_store=LocalFileStore(shared_fs), host_node="node-a", org_scope="OrgAlpha")
+        mgr_b = AgentSandboxManager(sandbox_binding(cfg_b), base_dir=tmp_path, threads=JsonDirThreadStore(shared_th), file_store=LocalFileStore(shared_fs), host_node="node-b", org_scope="OrgAlpha")
+        mgr_beta = AgentSandboxManager(sandbox_binding(cfg_a), base_dir=tmp_path, threads=JsonDirThreadStore(shared_th), file_store=LocalFileStore(shared_fs), host_node="node-a", org_scope="OrgBeta")
         try:
-            sbx_a, lease_a, _, _ = mgr_a.acquire("Coder", "t-aba", "strict", profile)
+            sbx_a, lease_a, _, _ = mgr_a.acquire("Coder", "t-aba", "strict", sandbox_profile(profile, "strict"))
             env_out = sbx_a.exec(f'printf "%s" "${secret_env}"').stdout
             assert "py-secret-never-in-sandbox" not in env_out
             assert "leaked-via-profile-env" not in env_out
@@ -589,7 +598,7 @@ def test_pr152_review_regressions_fail_closed_aba_symlinks_org_scope_gateway_and
             sbx_a.snapshot()
 
             # Node B hydrates -> sees internal symlink & +x bit, writes gen-2, snapshots
-            sbx_b, _, _, hydrated_b = mgr_b.acquire("Coder", "t-aba", "strict", profile)
+            sbx_b, _, _, hydrated_b = mgr_b.acquire("Coder", "t-aba", "strict", sandbox_profile(profile, "strict"))
             assert hydrated_b
             assert (Path(sbx_b.workdir) / "ver-link.txt").is_symlink()
             assert os.readlink(Path(sbx_b.workdir) / "ver-link.txt") == "ver.txt"
@@ -599,13 +608,13 @@ def test_pr152_review_regressions_fail_closed_aba_symlinks_org_scope_gateway_and
             sbx_b.snapshot()
 
             # Return to Node A (stale gen-1 on disk) -> reconciles to gen-2!
-            sbx_a2, _, _, hydrated_a2 = mgr_a.acquire("Coder", "t-aba", "strict", profile)
+            sbx_a2, _, _, hydrated_a2 = mgr_a.acquire("Coder", "t-aba", "strict", sandbox_profile(profile, "strict"))
             assert hydrated_a2
             assert sbx_a2.read_file_text("ver.txt") == "gen-2-b"
             assert sbx_a2.read_file_text("from-b.txt") == "new-file"
 
             # OrgBeta is isolated from OrgAlpha
-            sbx_beta, lease_beta, _, _ = mgr_beta.acquire("Coder", "t-aba", "strict", profile)
+            sbx_beta, lease_beta, _, _ = mgr_beta.acquire("Coder", "t-aba", "strict", sandbox_profile(profile, "strict"))
             assert lease_beta.sandbox_id != lease_a.sandbox_id
             with pytest.raises(SandboxError):
                 sbx_beta.read_file_text("ver.txt")
@@ -621,9 +630,9 @@ def test_pr152_review_regressions_fail_closed_aba_symlinks_org_scope_gateway_and
             "credentials": [{"name": "github", "hosts": ["api.github.com"], "header": "Authorization", "scheme": "Bearer", "secret_env": secret_env}],
         }
         gw_cfg = {"backend": "local_dir", "root_dir": str(tmp_path / "gw"), "trust_local_exec": True, "profiles": {"gw": gw_profile}}
-        gw_mgr = AgentSandboxManager(gw_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "gwth"), file_store=LocalFileStore(tmp_path / "gwfs"))
+        gw_mgr = AgentSandboxManager(sandbox_binding(gw_cfg), base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "gwth"), file_store=LocalFileStore(tmp_path / "gwfs"))
         try:
-            gw_sbx, _, _, _ = gw_mgr.acquire("lease", "t-gw", "gw", gw_profile)
+            gw_sbx, _, _, _ = gw_mgr.acquire("lease", "t-gw", "gw", sandbox_profile(gw_profile, "gw"))
             gw_url = gw_sbx.exec('printf "%s" "$AORG_CRED_GATEWAY_GITHUB"').stdout.strip()
             gw_tok = gw_sbx.exec('printf "%s" "$AORG_CRED_GATEWAY_TOKEN"').stdout.strip()
             assert "/_aorg_gateway/github" in gw_url and gw_tok
@@ -644,10 +653,10 @@ def test_pr152_review_regressions_fail_closed_aba_symlinks_org_scope_gateway_and
 
             # Cloud provider fail-closed egress check
             aca_cfg = {"backend": "aca_sandbox", "endpoint": "http://127.0.0.1:9", "profiles": {"strict": profile}}
-            aca_mgr = AgentSandboxManager(aca_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "acath"))
+            aca_mgr = AgentSandboxManager(sandbox_binding(aca_cfg), base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "acath"))
             try:
                 with pytest.raises(SandboxError):
-                    aca_mgr.acquire("CloudCoder", "t-aca", "strict", profile)
+                    aca_mgr.acquire("CloudCoder", "t-aca", "strict", sandbox_profile(profile, "strict"))
             finally:
                 aca_mgr.close()
         finally:
@@ -804,12 +813,12 @@ def test_aca_sandbox_shell_python_files_and_entra_auth_refresh(tmp_path: Path) -
             "backend": "aca_sandbox",
             "pool_management_endpoint": endpoint,
             "managed_identity_client_id": "mi-py-123",
-            "_token_acquirer": _fake_acquirer,
             "profiles": {"shell": shell_profile},
         }
-        mgr = AgentSandboxManager(shell_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th1"))
+        mgr = AgentSandboxManager(sandbox_binding(shell_cfg), base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th1"))
+        mgr.provider._aca_token_acquirer = _fake_acquirer
         try:
-            sbx, _, _, _ = mgr.acquire("ShellPy", "t-1", "shell", shell_profile)
+            sbx, _, _, _ = mgr.acquire("ShellPy", "t-1", "shell", sandbox_profile(shell_profile, "shell"))
             assert sbx.workdir == "/mnt/data"
 
             r1 = sbx.exec("echo hi", working_directory="sub")
@@ -849,9 +858,9 @@ def test_aca_sandbox_shell_python_files_and_entra_auth_refresh(tmp_path: Path) -
             "api_key": "static-py-key",
             "profiles": {"py": py_profile},
         }
-        py_mgr = AgentSandboxManager(py_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th2"))
+        py_mgr = AgentSandboxManager(sandbox_binding(py_cfg), base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th2"))
         try:
-            py_sbx, _, _, _ = py_mgr.acquire("PyPool", "t-2", "py", py_profile)
+            py_sbx, _, _, _ = py_mgr.acquire("PyPool", "t-2", "py", sandbox_profile(py_profile, "py"))
             res = py_sbx.exec("print(1)")
             assert res.exit_code == 0 and res.stdout == "py-ok" and res.duration_ms == 9
             py_sbx.write_file_text("hello.txt", "file-bytes")
@@ -924,10 +933,9 @@ sandbox_scope = "caller"
 """,
         encoding="utf-8",
     )
-    validate_bindings_config(load_bindings(good_toml), fake_bundle)
-    from autoorg_core.bindings import effective_tool_sandbox_scope
-    assert effective_tool_sandbox_scope({"backend": "mcp", "sandbox_workspace": "repo"}) == "entity"
-    assert effective_tool_sandbox_scope({"backend": "mcp", "sandbox_profile": "dev"}) == "shared"
+    validate_against_bundle(load_bindings(good_toml), fake_bundle)
+    assert ToolBindingEntry(backend="mcp", sandbox_workspace="repo").effective_sandbox_scope == "entity"
+    assert ToolBindingEntry(backend="mcp", sandbox_profile="dev").effective_sandbox_scope == "shared"
 
     # Reject sandbox_scope="caller" when an actor calls the tool
     bad_actor_caller = tmp_path / "bad_actor_caller.toml"
@@ -950,7 +958,7 @@ sandbox_scope = "caller"
         encoding="utf-8",
     )
     with pytest.raises(OrgBindingsValidationError, match="GateActor"):
-        validate_bindings_config(load_bindings(bad_actor_caller), fake_bundle)
+        validate_against_bundle(load_bindings(bad_actor_caller), fake_bundle)
 
     # Reject targeting stateless agent without explicit sandbox_workspace when called by an actor
     bad_stateless = tmp_path / "bad_stateless.toml"
@@ -972,7 +980,7 @@ sandbox_scope = "entity"
         encoding="utf-8",
     )
     with pytest.raises(OrgBindingsValidationError, match="StatelessCoder"):
-        validate_bindings_config(load_bindings(bad_stateless), fake_bundle)
+        validate_against_bundle(load_bindings(bad_stateless), fake_bundle)
 
     # Reject conflicting profiles on the same sandbox_workspace
     bad_conflict = tmp_path / "bad_conflict.toml"
@@ -997,7 +1005,7 @@ sandbox_workspace = "repo"
         encoding="utf-8",
     )
     with pytest.raises(OrgBindingsValidationError, match="conflicting sandbox_profile"):
-        validate_bindings_config(load_bindings(bad_conflict), fake_bundle)
+        validate_against_bundle(load_bindings(bad_conflict), fake_bundle)
 
     # Live sandboxed stdio MCP + CLI execution with shared workspace + secret scrubbing
     mcp_script = tmp_path / "ws_mcp.py"
@@ -1034,7 +1042,7 @@ for line in sys.stdin:
             "egress": "allow_all",
             "credentials": [{"name": "api", "hosts": ["api.example.com"], "secret_env": secret_env}],
         }
-        bindings = {
+        bindings = parse_bindings({
             "sandboxes": {
                 "backend": "local_dir",
                 "root_dir": str(tmp_path / "sbx"),
@@ -1059,11 +1067,11 @@ for line in sys.stdin:
                     "sandbox_scope": "entity",
                 },
             },
-        }
-        mgr = AgentSandboxManager(bindings["sandboxes"], base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th"))
+        })
+        mgr = AgentSandboxManager(bindings.sandboxes, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th"))
         tools = build_declarative_tools(bindings, base_dir=tmp_path, sandboxes=mgr)
         try:
-            sbx, _, _, _ = mgr.acquire("repo", "ISS-99", "dev", profile_cfg)
+            sbx, _, _, _ = mgr.acquire("repo", "ISS-99", "dev", sandbox_profile(profile_cfg, "dev"))
             sbx.write_file_text("patch.txt", "py-shared-workspace-ok")
 
             actor_ctx = {"correlation_id": "req-uuid-123", "caller_principal": "GateActor", "caller_key": "ISS-99"}
@@ -1079,7 +1087,7 @@ for line in sys.stdin:
             # Caller scope works inside push_caller_sandbox and fails closed outside it
             caller_mcp = McpToolDriver(
                 "CallerMcp",
-                {"backend": "mcp", "transport": "stdio", "command": sys.executable, "args": [str(mcp_script)], "sandbox_scope": "caller"},
+                ToolBindingEntry("mcp", transport="stdio", command=sys.executable, args=[str(mcp_script)], sandbox_scope="caller"),
                 base_dir=tmp_path,
                 sandboxes=mgr,
                 bindings=bindings,
@@ -1087,7 +1095,7 @@ for line in sys.stdin:
             try:
                 with pytest.raises(RuntimeError, match="sandbox_scope='caller'"):
                     caller_mcp("read_ws", actor_ctx, {"path": "patch.txt"})
-                with push_caller_sandbox(ActiveCallerSandbox(sbx, "repo", "ISS-99", "dev", profile_cfg)):
+                with push_caller_sandbox(ActiveCallerSandbox(sbx, "repo", "ISS-99", sandbox_profile(profile_cfg, "dev"))):
                     out2 = caller_mcp("read_ws", {"correlation_id": "c1", "caller_principal": "ThreadedCoder", "caller_key": "ISS-99"}, {"path": "patch.txt"})
                     assert out2.startswith("py-shared-workspace-ok|cwd=")
             finally:
@@ -1100,9 +1108,9 @@ for line in sys.stdin:
                 def exec(self, command, working_directory=None, timeout_sec=60, extra_env=None):
                     return SandboxExecResult(0, "py-exec-ok\n", "", 1)
 
-            non_stream_mcp = McpToolDriver("NsMcp", {"backend": "mcp", "transport": "stdio", "command": "python3", "sandbox_scope": "caller"})
-            non_stream_cli = CliToolDriver("NsCli", {"backend": "cli", "command": "echo", "subcommand": {"say": "{msg}"}, "sandbox_scope": "caller"})
-            with push_caller_sandbox(ActiveCallerSandbox(_FakeNonInteractive(), "Coder", "t1", "aca", {})):
+            non_stream_mcp = McpToolDriver("NsMcp", ToolBindingEntry("mcp", transport="stdio", command="python3", sandbox_scope="caller"))
+            non_stream_cli = CliToolDriver("NsCli", ToolBindingEntry("cli", command="echo", subcommands={"say": "{msg}"}, sandbox_scope="caller"))
+            with push_caller_sandbox(ActiveCallerSandbox(_FakeNonInteractive(), "Coder", "t1", sandbox_profile({}, "aca"))):
                 with pytest.raises(RuntimeError, match="does not support persistent bidirectional stdio streams"):
                     non_stream_mcp("ping", {"correlation_id": "c1", "caller_principal": "Coder"}, {})
                 assert non_stream_cli("say", {"correlation_id": "c1", "caller_principal": "Coder"}, {"msg": "hi"}) == "py-exec-ok"
@@ -1123,13 +1131,13 @@ def test_docker_sandbox_persistent_stdio_mcp_server(tmp_path: Path) -> None:
     profile_cfg = {"image": "python:3.12-alpine", "workdir": "/workspace", "egress": "deny_all"}
     sbx_cfg = {"backend": "docker", "profiles": {"py-mcp": profile_cfg}}
     mgr = AgentSandboxManager(
-        sbx_cfg,
+        sandbox_binding(sbx_cfg),
         base_dir=tmp_path,
         threads=JsonDirThreadStore(tmp_path / "th"),
         org_scope=f"PyDockerMcp_{uuid.uuid4().hex[:8]}",
     )
     try:
-        sbx, _, _, _ = mgr.acquire("repo", "ISS-DOCKER-PY", "py-mcp", profile_cfg)
+        sbx, _, _, _ = mgr.acquire("repo", "ISS-DOCKER-PY", "py-mcp", sandbox_profile(profile_cfg, "py-mcp"))
         try:
             sbx.write_file_text("data.txt", "py-hello-inside-docker")
             sbx.write_file_text(
@@ -1159,18 +1167,18 @@ for line in sys.stdin:
             )
             driver = McpToolDriver(
                 "DockerMcp",
-                {
-                    "backend": "mcp",
-                    "transport": "stdio",
-                    "command": "python3",
-                    "args": ["/workspace/mcp_srv.py"],
-                    "sandbox_profile": "py-mcp",
-                    "sandbox_workspace": "repo",
-                    "sandbox_scope": "entity",
-                },
+                ToolBindingEntry(
+                    backend="mcp",
+                    transport="stdio",
+                    command="python3",
+                    args=["/workspace/mcp_srv.py"],
+                    sandbox_profile="py-mcp",
+                    sandbox_workspace="repo",
+                    sandbox_scope="entity",
+                ),
                 base_dir=tmp_path,
                 sandboxes=mgr,
-                bindings={"sandboxes": sbx_cfg},
+                bindings=OrgBindingsConfig(sandboxes=sandbox_binding(sbx_cfg)),
             )
             try:
                 ctx = {"correlation_id": "corr-99", "caller_principal": "GateActor", "caller_key": "ISS-DOCKER-PY"}
@@ -1204,7 +1212,7 @@ def test_pr212_review_regressions_json_scrub_safe_argv_write_timeout_hook_reuse_
         # 1. JSON-aware scrubbing catches quotes, backslashes, and \uXXXX escaped non-ASCII secrets
         wire_json = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": f"v={tricky_secret}"}]}}, ensure_ascii=True)
         assert tricky_secret not in wire_json
-        scrubbed = scrub_json_line(wire_json, profile_cfg)
+        scrubbed = scrub_json_line(wire_json, sandbox_profile(profile_cfg))
         decoded = json.loads(scrubbed)["result"]["content"][0]["text"]
         assert tricky_secret not in decoded
         assert REDACTED_PLACEHOLDER in decoded
@@ -1215,33 +1223,33 @@ def test_pr212_review_regressions_json_scrub_safe_argv_write_timeout_hook_reuse_
             "trust_local_exec": True,
             "profiles": {"reg": profile_cfg},
         }
-        mgr = AgentSandboxManager(sbx_cfg, base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th"))
+        mgr = AgentSandboxManager(sandbox_binding(sbx_cfg), base_dir=tmp_path, threads=JsonDirThreadStore(tmp_path / "th"))
         try:
             # 2. Reacquiring a live sandbox preserves active proxy/identity hooks until explicitly revoked
-            sbx1, _, _, _ = mgr.acquire("repo", "hook-k", "reg", profile_cfg)
+            sbx1, _, _, _ = mgr.acquire("repo", "hook-k", "reg", sandbox_profile(profile_cfg, "reg"))
             tok1 = sbx1.exec("", argv=[sys.executable, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]).stdout.strip()
             assert tok1
-            sbx2, _, _, _ = mgr.acquire("repo", "hook-k", "reg", profile_cfg)
+            sbx2, _, _, _ = mgr.acquire("repo", "hook-k", "reg", sandbox_profile(profile_cfg, "reg"))
             tok2 = sbx2.exec("", argv=[sys.executable, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]).stdout.strip()
             assert tok2 == tok1
             assert mgr.provider.revoke_active_identity("repo", "hook-k") is True
-            sbx3, _, _, _ = mgr.acquire("repo", "hook-k", "reg", profile_cfg)
+            sbx3, _, _, _ = mgr.acquire("repo", "hook-k", "reg", sandbox_profile(profile_cfg, "reg"))
             tok3 = sbx3.exec("", argv=[sys.executable, "-c", "import os; print(os.environ.get('AORG_CRED_GATEWAY_TOKEN',''))"]).stdout.strip()
             assert tok3 and tok3 != tok1
 
             # 3. Safe-argv local_dir CLI execution does not invoke cmd.exe/sh or expand %VAR%/$HOME
             cli = CliToolDriver(
                 "SafeCli",
-                {
-                    "backend": "cli",
-                    "command": sys.executable,
-                    "subcommand": {"echo": '-c "import sys; print(sys.argv[1])" {val}'},
-                    "sandbox_profile": "reg",
-                    "sandbox_scope": "shared",
-                },
+                ToolBindingEntry(
+                    backend="cli",
+                    command=sys.executable,
+                    subcommands={"echo": '-c "import sys; print(sys.argv[1])" {val}'},
+                    sandbox_profile="reg",
+                    sandbox_scope="shared",
+                ),
                 base_dir=tmp_path,
                 sandboxes=mgr,
-                bindings={"sandboxes": sbx_cfg},
+                bindings=OrgBindingsConfig(sandboxes=sandbox_binding(sbx_cfg)),
             )
             tricky_arg = 'a" & echo PWNED & %PATH% $HOME ; id'
             assert cli("echo", {"correlation_id": "c1", "caller_principal": "A"}, {"val": tricky_arg}) == tricky_arg
@@ -1273,18 +1281,18 @@ for line in sys.stdin:
             )
             mcp = McpToolDriver(
                 "PrefixMcp",
-                {
-                    "backend": "mcp",
-                    "transport": "stdio",
-                    "command": sys.executable,
-                    "args": [str(counter_script)],
-                    "sandbox_profile": "reg",
-                    "sandbox_workspace": "repo",
-                    "sandbox_scope": "entity",
-                },
+                ToolBindingEntry(
+                    backend="mcp",
+                    transport="stdio",
+                    command=sys.executable,
+                    args=[str(counter_script)],
+                    sandbox_profile="reg",
+                    sandbox_workspace="repo",
+                    sandbox_scope="entity",
+                ),
                 base_dir=tmp_path,
                 sandboxes=mgr,
-                bindings={"sandboxes": sbx_cfg},
+                bindings=OrgBindingsConfig(sandboxes=sandbox_binding(sbx_cfg)),
             )
             try:
                 assert mcp("tick", {"correlation_id": "c1", "caller_principal": "A", "caller_key": "ISS::child"}, {}) == "count=1"

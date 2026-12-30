@@ -3,11 +3,12 @@ from __future__ import annotations
 
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
 import random
 import threading
 import time
 from typing import Any, Callable
+
+from .bindings import DeliveryBindingEntry
 
 
 class DeliveryDeferredError(Exception):
@@ -17,46 +18,6 @@ class DeliveryDeferredError(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(f"Internal delivery deferred: {reason}")
         self.reason = reason
-
-
-@dataclass(frozen=True)
-class DeliveryBinding:
-    receiver_wait_ms: int | None = None
-    max_waiters_per_key: int = 0
-    max_hops: int = 0
-    internal_concurrency: int = 64
-    retry_concurrency: int = 32
-    retry_backoff_min_ms: float = 25.0
-    retry_backoff_max_ms: float = 2000.0
-    targets: dict[str, int] = field(default_factory=dict)
-
-    @classmethod
-    def from_bindings(cls, bindings: dict[str, Any] | None) -> "DeliveryBinding":
-        section = (bindings or {}).get("delivery") or {}
-        if not isinstance(section, dict):
-            return cls()
-        backoff = section.get("retry_backoff_ms")
-        bmin, bmax = (float(backoff[0]), float(backoff[1])) if isinstance(backoff, list) and len(backoff) == 2 else (25.0, 2000.0)
-        targets: dict[str, int] = {}
-        raw_targets = section.get("targets") or {}
-        if isinstance(raw_targets, dict):
-            for tname, tcfg in raw_targets.items():
-                if isinstance(tcfg, dict) and tcfg.get("max_concurrency") is not None:
-                    targets[str(tname)] = int(tcfg["max_concurrency"])
-        wait_raw = section.get("receiver_wait_ms")
-        return cls(
-            receiver_wait_ms=int(wait_raw) if wait_raw is not None else None,
-            max_waiters_per_key=int(section.get("max_waiters_per_key") or 0),
-            max_hops=int(section.get("max_hops") or 0),
-            internal_concurrency=max(1, int(section.get("internal_concurrency") or 64)),
-            retry_concurrency=max(1, int(section.get("retry_concurrency") or 32)),
-            retry_backoff_min_ms=bmin,
-            retry_backoff_max_ms=bmax,
-            targets=targets,
-        )
-
-    def target_max_concurrency(self, target: str) -> int:
-        return self.targets.get(target, 0)
 
 
 class _Permit:
@@ -171,9 +132,9 @@ class InternalDeliveryController:
     """Manages per-target concurrency permits, per-key locks with waiter caps and aging,
     separate concurrency pools for fresh internal vs. deferred-retry work, and `max_hops` cycle breaking."""
 
-    def __init__(self, org_name: str, binding: DeliveryBinding | None = None) -> None:
+    def __init__(self, org_name: str, binding: DeliveryBindingEntry = DeliveryBindingEntry()) -> None:
         self.org_name = org_name
-        self.binding = binding or DeliveryBinding()
+        self.binding = binding
         self._guard = threading.Lock()
         self._target_gates: dict[str, PriorityPermitGate] = {}
         self._key_locks: dict[str, PriorityPermitGate] = {}
@@ -192,10 +153,6 @@ class InternalDeliveryController:
         self._deferred_count = 0
         self._retry_count = 0
         self._max_hops_exceeded_count = 0
-
-    @classmethod
-    def from_bindings(cls, org_name: str, bindings: dict[str, Any] | None) -> "InternalDeliveryController":
-        return cls(org_name, DeliveryBinding.from_bindings(bindings))
 
     @property
     def deferred_count(self) -> int:

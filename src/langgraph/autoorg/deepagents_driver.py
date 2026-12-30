@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from autoorg_core.bindings import resolve_model_provider
+from autoorg_core.bindings import CompactionBindingEntry, ModelTierEntry
 from .agents.tool_arguments import RECOVERABLE_TOOL_ERRORS
 from .model_drivers import LangChainBackend, ModelDrivers
 from .openai_driver import chat_content
@@ -45,18 +45,17 @@ def _import_deepagents() -> tuple[Any, ...]:
     )
 
 
-def build_deepagents_model(tier_cfg: dict[str, Any], drivers: ModelDrivers) -> Any:
+def build_deepagents_model(tier: ModelTierEntry, drivers: ModelDrivers) -> Any:
     """The LangChain chat model of a tier's backend, for `create_deep_agent`.
 
     A backend that is not one of `drivers` becomes a LangChain model string, such as `anthropic:claude-sonnet-5`."""
-    provider = resolve_model_provider(tier_cfg)
+    provider = tier.model_provider
     driver = drivers.get(provider)
     if isinstance(driver, LangChainBackend):
-        return driver.langchain_model(tier_cfg)
+        return driver.langchain_model(tier)
     if driver is not None:
         raise ValueError(f"Provider '{provider}' cannot be the backend_provider of a Deep Agents tier.")
-    deployment = str(tier_cfg.get("deployment") or "")
-    return deployment if ":" in deployment else f"{provider}:{deployment}"
+    return tier.deployment if ":" in tier.deployment else f"{provider}:{tier.deployment}"
 
 
 def _json_type_to_py(jtype: str) -> type:
@@ -393,7 +392,7 @@ def build_capability_jailed_deep_agent(
     max_turns: int,
     max_tokens: int,
     allow_builtin_tools: list[str] | None = None,
-    compaction_policy: dict[str, Any] | None = None,
+    compaction_policy: CompactionBindingEntry | None = None,
     summarizer_model: Any = None,
     on_tool_error: Callable[[str, Exception], None] | None = None,
     on_usage: Callable[[int, int], None] | None = None,
@@ -447,8 +446,8 @@ def build_capability_jailed_deep_agent(
             def _call(**kwargs: Any) -> str:
                 try:
                     out = str(_h(kwargs))
-                    max_chars = (compaction_policy or {}).get("max_tool_result_chars")
-                    if isinstance(max_chars, int) and max_chars > 0:
+                    max_chars = compaction_policy.max_tool_result_chars if compaction_policy is not None else None
+                    if max_chars is not None:
                         from autoorg_core.compaction import truncate_tool_result
                         out = truncate_tool_result(out, max_chars)
                     return out
@@ -559,7 +558,7 @@ def build_capability_jailed_deep_agent(
     ]
     backend = AutoOrgSandboxBackend(sandbox) if sandbox is not None else StateBackend()
     middlewares: list[Any] = [_AutoOrgDeepAgentGuard()]
-    if compaction_policy and compaction_policy.get("strategy") == "summarize":
+    if compaction_policy is not None and compaction_policy.strategy == "summarize":
         from deepagents.middleware.summarization import SummarizationMiddleware
 
         middlewares.insert(
@@ -567,8 +566,8 @@ def build_capability_jailed_deep_agent(
             SummarizationMiddleware(
                 model=summarizer_model if summarizer_model is not None else model,
                 backend=backend,
-                trigger=("tokens", int(compaction_policy["trigger_tokens"])),
-                keep=("messages", max(2, int(compaction_policy["keep_last_turns"]) * 2)),
+                trigger=("tokens", compaction_policy.trigger_tokens),
+                keep=("messages", max(2, compaction_policy.keep_last_turns * 2)),
             ),
         )
 
@@ -587,7 +586,7 @@ def build_capability_jailed_deep_agent(
 def run_deep_agent(
     *,
     agent_name: str,
-    tier_cfg: dict[str, Any],
+    tier: ModelTierEntry,
     drivers: ModelDrivers,
     instructions: str,
     prior_history: list[dict[str, Any]],
@@ -597,8 +596,8 @@ def run_deep_agent(
     max_turns: int,
     max_tokens: int,
     model_override: Any = None,
-    compaction_policy: dict[str, Any] | None = None,
-    summarizer_tier_cfg: dict[str, Any] | None = None,
+    compaction_policy: CompactionBindingEntry | None = None,
+    summarizer_tier: ModelTierEntry | None = None,
     on_tool_error: Callable[[str, Exception], None] | None = None,
     on_usage: Callable[[int, int], None] | None = None,
     on_tool_call: Callable[[str], None] | None = None,
@@ -608,12 +607,11 @@ def run_deep_agent(
     Runs a capability-jailed LangGraph Deep Agent for one `.aorg` activation.
     Returns `(escalated, escalation_reason, turns_used, last_assistant_text)`.
     """
-    model = model_override if model_override is not None else build_deepagents_model(tier_cfg, drivers)
+    model = model_override if model_override is not None else build_deepagents_model(tier, drivers)
     sum_model = (
-        build_deepagents_model(summarizer_tier_cfg, drivers)
-        if summarizer_tier_cfg is not None and model_override is None else None
+        build_deepagents_model(summarizer_tier, drivers)
+        if summarizer_tier is not None and model_override is None else None
     )
-    allow_builtin = tier_cfg.get("allow_builtin_tools")
     graph, counters = build_capability_jailed_deep_agent(
         agent_name=agent_name,
         model=model,
@@ -622,7 +620,7 @@ def run_deep_agent(
         tool_handlers=tool_handlers,
         max_turns=max_turns,
         max_tokens=max_tokens,
-        allow_builtin_tools=list(allow_builtin) if allow_builtin is not None else None,
+        allow_builtin_tools=None if tier.allow_builtin_tools is None else list(tier.allow_builtin_tools),
         compaction_policy=compaction_policy,
         summarizer_model=sum_model,
         on_tool_error=on_tool_error,

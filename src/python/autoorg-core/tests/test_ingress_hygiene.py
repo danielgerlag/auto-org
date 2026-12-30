@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from autoorg_core.bindings import OrgBindingsValidationError, server_timeout_sec, validate_bindings_config
+from autoorg_core.bindings import IngressBindingEntry, OrgBindingsValidationError, parse_bindings
 from autoorg_core.cluster import ClusterPeer, OrgClusterRouter, pick_owner
 from autoorg_core.ingress import (
     OrgHttpIngressServer,
@@ -22,7 +22,7 @@ from autoorg_core.ingress import (
 from autoorg_core.kernel import SINGLETON_KEY, actor_instance_key
 
 # The server tests below cover the synchronous path, which `[ingress] inbox = "off"` keeps.
-SYNC_PATH = {"inbox": "off"}
+SYNC_PATH = IngressBindingEntry(inbox="off")
 
 
 def test_derive_ingress_envelope_id_matches_the_shared_golden_vectors():
@@ -58,15 +58,13 @@ def test_actor_instance_key_falls_back_to_the_singleton_like_dotnet():
 
 
 def test_server_timeouts_are_validated_and_default_when_absent():
-    bindings = {"server": {"cluster_forward_timeout_sec": 2.5, "orleans_response_timeout_sec": "45"}}
-    validate_bindings_config(bindings)
-    assert server_timeout_sec(bindings, "cluster_forward_timeout_sec") == 2.5
-    assert server_timeout_sec(bindings, "orleans_response_timeout_sec") == 45.0
-    assert server_timeout_sec({}, "cluster_forward_timeout_sec", 15.0) == 15.0
+    server = parse_bindings({"server": {"cluster_forward_timeout_sec": 2.5, "orleans_response_timeout_sec": "45"}}).server
+    assert (server.cluster_forward_timeout_seconds, server.orleans_response_timeout_seconds) == (2.5, 45.0)
+    assert parse_bindings({}).server.cluster_forward_timeout_seconds is None
     for bad in (0, -1, "soon", True):
         for key in ("cluster_forward_timeout_sec", "orleans_response_timeout_sec"):
             with pytest.raises(OrgBindingsValidationError):
-                validate_bindings_config({"server": {key: bad}})
+                parse_bindings({"server": {key: bad}})
 
 
 def _remote_key(ring: list[ClusterPeer], owner: str) -> str:
@@ -147,7 +145,7 @@ def _post(base_url: str, path: str, raw: bytes, secret: str | None, ts: str) -> 
 def test_ingress_server_404s_bad_targets_and_derives_keyless_signed_envelope_ids():
     raw = json.dumps({"id": "K1"}).encode("utf-8")
     engine = _RecordingEngine()
-    with OrgHttpIngressServer(engine, port=0, ingress_hmac_secret="ing-sec", inbox_bindings=SYNC_PATH) as srv:
+    with OrgHttpIngressServer(engine, port=0, ingress_hmac_secret="ing-sec", inbox_binding=SYNC_PATH) as srv:
         for target in ("Nope", "External"):
             assert _post(srv.base_url, f"/ingress/{target}/Ping", raw, "ing-sec", str(int(time.time()))) == 404
         assert engine.calls == []
@@ -159,7 +157,7 @@ def test_ingress_server_404s_bad_targets_and_derives_keyless_signed_envelope_ids
     assert [c["envelope_id"] for c in engine.calls] == [expected, expected]
 
     unsigned = _RecordingEngine()
-    with OrgHttpIngressServer(unsigned, port=0, inbox_bindings=SYNC_PATH) as srv:
+    with OrgHttpIngressServer(unsigned, port=0, inbox_binding=SYNC_PATH) as srv:
         assert _post(srv.base_url, "/ingress/External/Ping", raw, None, "") == 404
         assert _post(srv.base_url, "/ingress/Echo/Ping", raw, None, "") == 202
     assert [c["envelope_id"] for c in unsigned.calls] == [None]

@@ -5,7 +5,7 @@ from collections.abc import Callable
 import time
 from typing import Any
 
-from autoorg_core.bindings import resolve_decision_tier
+from autoorg_core.bindings import DecisionTierEntry, OrgBindingsConfig
 from autoorg_core.budget import model_cost_usd
 from autoorg_core.telemetry import OrgTelemetry
 
@@ -21,7 +21,7 @@ class PreCommitEffects:
     def __init__(
         self,
         *,
-        bindings: dict[str, Any],
+        bindings: OrgBindingsConfig,
         judges: Any,
         tools: dict[str, ToolAdapter],
         externs: dict[str, Callable[[dict[str, Any]], Any]],
@@ -30,7 +30,7 @@ class PreCommitEffects:
         telemetry: OrgTelemetry,
         record_flight: Callable[..., None],
     ):
-        self._decision_tiers = (bindings.get("judges") or {}).get("decision_tiers") or {}
+        self._bindings = bindings
         self.judges = judges
         self._tools = tools
         self._externs = externs
@@ -63,7 +63,7 @@ class PreCommitEffects:
             result = JudgeResult(*self.judges.evaluate(judge, effect["evidence"]))
             span.set_attribute("org.latency_ms", result.latency_ms)
             span.set_attribute("org.summary", result.summary)
-        tier = resolve_decision_tier(self._decision_tiers, judge["decisionTier"]) or {}
+        tier = self._bindings.find_decision_tier(judge["decisionTier"]) or DecisionTierEntry()
         cost = model_cost_usd(tier, result.input_tokens, result.output_tokens)
         self._budget.record_model_usage(
             corr_id, judge["decisionTier"], result.input_tokens, result.output_tokens, explicit_usd=cost or 0.0)

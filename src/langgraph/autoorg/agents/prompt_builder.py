@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from autoorg_core.bindings import SkillBindingEntry, resolve_path
 from autoorg_core.file_store import FileStoreError, OrgFile, extract_files, has_file_fields, is_text_media_type
 from autoorg_core.memory_backends import ScopedMemoryBroker
 from autoorg_core.sandbox import ActiveCallerSandbox
@@ -20,7 +21,7 @@ class PromptBuilder:
         memory: ScopedMemoryBroker,
         files: CorrelationFiles,
         *,
-        skill_bindings: Mapping[str, Any] | None = None,
+        skill_bindings: Mapping[str, SkillBindingEntry] | None = None,
         base_dir: Path | None = None,
     ):
         self._memory = memory
@@ -50,7 +51,7 @@ class PromptBuilder:
         sandbox = bound.sandbox
         return (
             f"\n\nPORTABLE SANDBOX WORKSPACE:\n"
-            f"- Profile: {bound.profile_name} (backend={sandbox.backend}, id={sandbox.sandbox_id}, workdir={sandbox.workdir})\n"
+            f"- Profile: {bound.profile.name} (backend={sandbox.backend}, id={sandbox.sandbox_id}, workdir={sandbox.workdir})\n"
             f"- Use your `sandbox_*` tools to read, write, edit, list files, and run commands inside your persistent workspace."
         )
 
@@ -136,9 +137,7 @@ class PromptBuilder:
     def _read_bound_skill(self, name: str) -> str | None:
         """The file that `[skills.<name>]` puts in place of the bundled skill, or None when there is none."""
         bound = self._skill_bindings.get(name)
-        if not isinstance(bound, dict) or not bound.get("source"):
+        if bound is None:
             return None
-        path = Path(str(bound["source"]))
-        if not path.is_absolute() and self._base_dir is not None:
-            path = (self._base_dir / path).resolve()
+        path = resolve_path(bound.source_path, self._base_dir)
         return path.read_text(encoding="utf-8") if path.exists() else None

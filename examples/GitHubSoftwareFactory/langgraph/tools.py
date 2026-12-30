@@ -16,6 +16,8 @@ import tarfile
 import tempfile
 from typing import Any
 
+from autoorg_core.bindings import SandboxProfileEntry
+
 
 def _run(cmd: list[str], cwd: Path) -> tuple[int, str, str]:
     p = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=90)
@@ -41,38 +43,32 @@ class RepoClonePool:
         self.runtime_tag = runtime_tag
         self._clones: dict[str, Path] = {}
         self._sandboxes: Any | None = None
-        self._sandbox_profile_name: str | None = None
-        self._sandbox_profile_cfg: dict[str, Any] | None = None
+        self._sandbox_profile: SandboxProfileEntry | None = None
         self._sandbox_repos: dict[str, Any] = {}
 
     @property
     def is_sandboxed(self) -> bool:
-        return self._sandboxes is not None and self._sandbox_profile_name is not None and self._sandbox_profile_cfg is not None
+        return self._sandboxes is not None and self._sandbox_profile is not None
 
-    def attach_sandboxes(self, sandboxes: Any, profile_name: str, profile_cfg: dict[str, Any]) -> None:
+    def attach_sandboxes(self, sandboxes: Any, profile: SandboxProfileEntry) -> None:
         self._sandboxes = sandboxes
-        self._sandbox_profile_name = profile_name
-        self._sandbox_profile_cfg = profile_cfg
+        self._sandbox_profile = profile
 
     def ensure_sandbox_repo(self, correlation_id: str) -> Any:
-        if not self.is_sandboxed:
+        profile = self._sandbox_profile
+        if self._sandboxes is None or profile is None:
             raise RuntimeError("Sandboxes are not attached to this RepoClonePool.")
         if correlation_id in self._sandbox_repos:
             return self._sandbox_repos[correlation_id]
 
-        sandbox, _, _, _ = self._sandboxes.acquire(
-            "GitWorkspace", correlation_id, self._sandbox_profile_name, self._sandbox_profile_cfg
-        )
+        sandbox, _, _, _ = self._sandboxes.acquire("GitWorkspace", correlation_id, profile.name, profile)
         chk = sandbox.exec("test -d /workspace/repo/.git")
         if chk.exit_code != 0:
             if not all(c.isalnum() or c in "/-_." for c in self.repo_slug):
                 raise RuntimeError(f"Unsupported repository slug '{self.repo_slug}'.")
-            creds = self._sandbox_profile_cfg.get("credentials") or []
-            has_gateway = any(isinstance(c, dict) and str(c.get("name", "")).lower() == "github" for c in creds)
+            has_gateway = any(rule.name.lower() == "github" for rule in profile.credentials)
             if has_gateway:
-                from autoorg_core.sandbox_proxy import parse_proxy_tls_intercept_mode
-                intercept_mode = parse_proxy_tls_intercept_mode((self._sandboxes.cfg or {}).get("proxy_tls_intercept"))
-                if intercept_mode != "off":
+                if self._sandboxes.proxy_options.proxy_tls_intercept != "off":
                     cmd = f'git clone --depth=1 "https://github.com/{self.repo_slug}.git" /workspace/repo'
                 else:
                     cmd = (

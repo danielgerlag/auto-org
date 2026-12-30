@@ -21,8 +21,8 @@ from urllib.parse import urlparse
 
 from openai import OpenAI
 
-from autoorg_core.bindings import OrgBindingsValidationError, resolve_model_provider
-from ._provider_utils import JudgeResult, TokenUsage, tier_maps
+from autoorg_core.bindings import ModelTierEntry, OrgBindingsConfig, OrgBindingsValidationError
+from ._provider_utils import JudgeResult, TokenUsage, clean_setting
 from .model_drivers import register_model_driver
 from .openai_driver import OpenAIModelDriver
 
@@ -35,16 +35,9 @@ OPENROUTER_DEFAULT_JUDGE_MODE = "calibrated_logprobs"
 OPENROUTER_CONSTRAINED_MODE = "constrained_token"
 
 
-def _clean(value: Any) -> str:
-    text = str(value or "").strip()
-    if not text or "${" in text:
-        return ""
-    return text
-
-
-def _first(*values: Any) -> str:
+def _first(*values: str | None) -> str:
     for v in values:
-        c = _clean(v)
+        c = clean_setting(v)
         if c:
             return c
     return ""
@@ -66,17 +59,19 @@ class OpenRouterSettings:
         return headers
 
 
-def resolve_openrouter_settings(bindings: dict[str, Any] | None) -> OpenRouterSettings:
-    sec = (bindings or {}).get("openrouter") or {}
-    api_key = _first(sec.get("api_key"), os.environ.get("OPENROUTER_API_KEY"))
+def resolve_openrouter_settings(bindings: OrgBindingsConfig) -> OpenRouterSettings:
+    def setting(key: str) -> str | None:
+        return bindings.provider_value(OPENROUTER_PROVIDER, key)
+
+    api_key = _first(setting("api_key"), os.environ.get("OPENROUTER_API_KEY"))
     endpoint = _first(
-        sec.get("endpoint"),
-        sec.get("base_url"),
+        setting("endpoint"),
+        setting("base_url"),
         os.environ.get("OPENROUTER_BASE_URL"),
         OPENROUTER_DEFAULT_ENDPOINT,
     ).rstrip("/")
-    site_url = _first(sec.get("site_url"), sec.get("http_referer"), os.environ.get("OPENROUTER_SITE_URL"))
-    app_name = _first(sec.get("app_name"), sec.get("x_title"), os.environ.get("OPENROUTER_APP_NAME"), "auto-org")
+    site_url = _first(setting("site_url"), setting("http_referer"), os.environ.get("OPENROUTER_SITE_URL"))
+    app_name = _first(setting("app_name"), setting("x_title"), os.environ.get("OPENROUTER_APP_NAME"), "auto-org")
     return OpenRouterSettings(
         api_key=api_key,
         endpoint=endpoint,
@@ -85,76 +80,49 @@ def resolve_openrouter_settings(bindings: dict[str, Any] | None) -> OpenRouterSe
     )
 
 
-def bindings_use_openrouter(bindings: dict[str, Any] | None) -> bool:
-    b = bindings or {}
-    tiers = (b.get("models") or {}).get("tiers") or {}
-    for cfg in tiers.values():
-        if isinstance(cfg, dict) and resolve_model_provider(cfg) == OPENROUTER_PROVIDER:
-            return True
-    judges = (b.get("judges") or {}).get("decision_tiers") or {}
-    for cfg in judges.values():
-        if isinstance(cfg, dict) and str(cfg.get("provider") or "foundry").strip().lower() == OPENROUTER_PROVIDER:
-            return True
-    return False
+def bindings_use_openrouter(bindings: OrgBindingsConfig) -> bool:
+    return (any(tier.model_provider == OPENROUTER_PROVIDER for tier in bindings.model_tiers.values())
+            or any(tier.provider == OPENROUTER_PROVIDER for tier in bindings.decision_tiers.values()))
 
 
-def bindings_need_openrouter_client(bindings: dict[str, Any] | None) -> bool:
-    b = bindings or {}
-    tiers = (b.get("models") or {}).get("tiers") or {}
-    for cfg in tiers.values():
-        if not isinstance(cfg, dict):
-            continue
-        raw_provider = str(cfg.get("provider") or "foundry").strip().lower()
-        if raw_provider == OPENROUTER_PROVIDER:
-            return True
-    judges = (b.get("judges") or {}).get("decision_tiers") or {}
-    for cfg in judges.values():
-        if isinstance(cfg, dict) and str(cfg.get("provider") or "foundry").strip().lower() == OPENROUTER_PROVIDER:
-            return True
-    if resolve_openrouter_settings(b).api_key:
-        if b.get("openrouter") or bindings_use_openrouter(b):
-            return True
-        memories = b.get("memories") or {}
-        if any(isinstance(m, dict) and m.get("deployment") for m in memories.values()):
-            return True
-    return False
+def bindings_need_openrouter_client(bindings: OrgBindingsConfig) -> bool:
+    if any(tier.provider == OPENROUTER_PROVIDER
+           for tier in (*bindings.model_tiers.values(), *bindings.decision_tiers.values())):
+        return True
+    # Only memory embeddings and Deep Agents can still need it, and neither can work without a key.
+    return bool(resolve_openrouter_settings(bindings).api_key) and (
+        OPENROUTER_PROVIDER in bindings.providers or bindings_use_openrouter(bindings)
+        or any(memory.deployment for memory in bindings.memories.values()))
 
 
-def validate_openrouter_bindings(bindings: dict[str, Any] | None) -> None:
-    b = bindings or {}
-    settings = resolve_openrouter_settings(b)
+def validate_openrouter_bindings(bindings: OrgBindingsConfig) -> None:
+    settings = resolve_openrouter_settings(bindings)
     parsed = urlparse(settings.endpoint)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise OrgBindingsValidationError(
             f"Invalid [openrouter].endpoint '{settings.endpoint}'. Expected an absolute http:// or https:// URL."
         )
-
-    tiers = (b.get("models") or {}).get("tiers") or {}
-    for tier_name, cfg in tiers.items():
-        if not isinstance(cfg, dict) or resolve_model_provider(cfg) != OPENROUTER_PROVIDER:
+    for name, tier in bindings.model_tiers.items():
+        if tier.model_provider != OPENROUTER_PROVIDER:
             continue
-        proto = str(cfg.get("protocol") or OPENROUTER_CHAT_PROTOCOL).strip().lower()
-        if proto != OPENROUTER_CHAT_PROTOCOL:
+        if tier.protocol not in ("", OPENROUTER_CHAT_PROTOCOL):
             raise OrgBindingsValidationError(
-                f"Model tier '{tier_name}' uses provider 'openrouter', which only supports protocol 'chat_completions' (got '{proto}')."
+                f"Model tier '{name}' uses provider 'openrouter', which only supports protocol 'chat_completions' (got '{tier.protocol}')."
             )
-        if not str(cfg.get("deployment") or "").strip():
+        if not tier.deployment:
             raise OrgBindingsValidationError(
-                f"Model tier '{tier_name}' uses provider 'openrouter' and requires deployment set to an OpenRouter model slug."
+                f"Model tier '{name}' uses provider 'openrouter' and requires deployment set to an OpenRouter model slug."
             )
-
-    judges = (b.get("judges") or {}).get("decision_tiers") or {}
-    for tier_name, cfg in judges.items():
-        if not isinstance(cfg, dict) or str(cfg.get("provider") or "foundry").strip().lower() != OPENROUTER_PROVIDER:
+    for name, tier in bindings.decision_tiers.items():
+        if tier.provider != OPENROUTER_PROVIDER:
             continue
-        mode = str(cfg.get("mode") or OPENROUTER_DEFAULT_JUDGE_MODE).strip().lower()
-        if mode not in (OPENROUTER_DEFAULT_JUDGE_MODE, OPENROUTER_CONSTRAINED_MODE):
+        if tier.mode not in ("", OPENROUTER_DEFAULT_JUDGE_MODE, OPENROUTER_CONSTRAINED_MODE):
             raise OrgBindingsValidationError(
-                f"Decision tier '{tier_name}' uses provider 'openrouter', which supports mode 'calibrated_logprobs' or 'constrained_token' (got '{mode}')."
+                f"Decision tier '{name}' uses provider 'openrouter', which supports mode 'calibrated_logprobs' or 'constrained_token' (got '{tier.mode}')."
             )
-        if not str(cfg.get("deployment") or "").strip():
+        if not tier.deployment:
             raise OrgBindingsValidationError(
-                f"Decision tier '{tier_name}' uses provider 'openrouter' and requires deployment set to an OpenRouter model slug."
+                f"Decision tier '{name}' uses provider 'openrouter' and requires deployment set to an OpenRouter model slug."
             )
 
 
@@ -175,20 +143,20 @@ def create_openrouter_openai_client(settings: OpenRouterSettings) -> OpenAI:
     )
 
 
-def build_chat_openrouter(tier_cfg: dict[str, Any], settings: OpenRouterSettings) -> Any:
+def build_chat_openrouter(tier: ModelTierEntry, settings: OpenRouterSettings) -> Any:
     require_openrouter_api_key(settings)
     from langchain_openai import ChatOpenAI
 
     kwargs: dict[str, Any] = {
-        "model": str(tier_cfg.get("deployment") or ""),
+        "model": tier.deployment,
         "base_url": settings.endpoint,
         "api_key": settings.api_key,
     }
     headers = settings.default_headers()
     if headers:
         kwargs["default_headers"] = headers
-    if tier_cfg.get("reasoning_effort"):
-        kwargs["reasoning_effort"] = str(tier_cfg["reasoning_effort"])
+    if tier.reasoning_effort:
+        kwargs["reasoning_effort"] = tier.reasoning_effort
     return ChatOpenAI(**kwargs)
 
 
@@ -231,17 +199,15 @@ def _uncertain(q: dict[str, Any], reason: str) -> tuple[str, Any, str, bool]:
 class OpenRouterJudgeDriver:
     """Evaluates `.aorg` System-1 `judge` blocks via OpenRouter (calibrated logprobs with single-digit fallback)."""
 
-    def __init__(self, client: OpenAI, decision_tiers: dict[str, dict[str, Any]]):
+    def __init__(self, client: OpenAI, bindings: OrgBindingsConfig):
         self._client = client
-        self._tiers = decision_tiers
+        self._bindings = bindings
 
     def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> JudgeResult:
-        from autoorg_core.bindings import require_decision_tier
         t0 = time.monotonic()
-        tier_cfg = require_decision_tier(self._tiers, judge_ir["decisionTier"])
-        deployment = tier_cfg["deployment"]
-        mode = str(tier_cfg.get("mode") or OPENROUTER_DEFAULT_JUDGE_MODE).strip().lower()
-        request_logprobs = mode != OPENROUTER_CONSTRAINED_MODE
+        tier = self._bindings.require_decision_tier(judge_ir["decisionTier"])
+        deployment = tier.deployment
+        request_logprobs = tier.mode != OPENROUTER_CONSTRAINED_MODE
         evidence_text = "\n---\n".join("" if v is None else str(v) for v in evidence_values)
 
         output: dict[str, Any] = {"status": "Ok"}
@@ -388,7 +354,7 @@ class OpenRouterModelDriver(OpenAIModelDriver):
     supports_judges = True
     missing_client = "Provider 'openrouter' has no API key. Set [openrouter].api_key or OPENROUTER_API_KEY."
 
-    def __init__(self, bindings: dict[str, Any]):
+    def __init__(self, bindings: OrgBindingsConfig):
         self._bindings = bindings
         self.settings = resolve_openrouter_settings(bindings)
 
@@ -396,7 +362,7 @@ class OpenRouterModelDriver(OpenAIModelDriver):
     def client(self) -> OpenAI | None:
         return create_openrouter_openai_client(self.settings) if bindings_need_openrouter_client(self._bindings) else None
 
-    def validate(self, bindings: dict[str, Any]) -> None:
+    def validate(self, bindings: OrgBindingsConfig) -> None:
         if bindings_use_openrouter(bindings):
             validate_openrouter_bindings(bindings)
             require_openrouter_api_key(self.settings)
@@ -405,12 +371,12 @@ class OpenRouterModelDriver(OpenAIModelDriver):
     def evaluate_judge(self, judge_ir: dict[str, Any], evidence: list[Any]) -> JudgeResult:
         if self.client is None:
             raise RuntimeError(self.missing_client)
-        return OpenRouterJudgeDriver(self.client, tier_maps(self._bindings)[1]).evaluate(judge_ir, evidence)
+        return OpenRouterJudgeDriver(self.client, self._bindings).evaluate(judge_ir, evidence)
 
     def embedding_rank(self) -> int | None:
         return 1 if self.client is not None else None
 
-    def langchain_model(self, tier: dict[str, Any]) -> Any:
+    def langchain_model(self, tier: ModelTierEntry) -> Any:
         return build_chat_openrouter(tier, self.settings)
 
 

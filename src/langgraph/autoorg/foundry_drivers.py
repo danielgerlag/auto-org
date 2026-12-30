@@ -17,14 +17,12 @@ from urllib.parse import urlsplit
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 from openai import OpenAI
 
-from autoorg_core.bindings import OrgBindingsValidationError
-from ._provider_utils import JudgeResult, TokenUsage, provider_name, tier_maps
+from autoorg_core.bindings import (
+    DecisionTierEntry, ModelTierEntry, OrgBindingsConfig, OrgBindingsValidationError, SectionReader,
+)
+from ._provider_utils import JudgeResult, TokenUsage, clean_setting
 from .model_drivers import register_model_driver
 from .openai_driver import OpenAIModelDriver
-
-
-def _configured(value: Any) -> str | None:
-    return value.strip() if isinstance(value, str) and value.strip() and "${" not in value else None
 
 
 def _key_endpoint(endpoint: str | None) -> tuple[str, str, int, str]:
@@ -40,20 +38,19 @@ def _key_endpoint(endpoint: str | None) -> tuple[str, str, int, str]:
     raise ValueError("Foundry API keys require an HTTPS endpoint without credentials, query, or fragment (HTTP is allowed on loopback IPs only).")
 
 
-def resolve_foundry_connection(bindings: dict[str, Any]) -> tuple[str, str | None]:
-    foundry = bindings.get("foundry") or {}
-    endpoint = _configured(foundry.get("endpoint"))
-    binding_key = _configured(foundry.get("api_key"))
+def resolve_foundry_connection(bindings: OrgBindingsConfig) -> tuple[str, str | None]:
+    endpoint = bindings.provider_value("foundry", "endpoint")
+    binding_key = bindings.provider_value("foundry", "api_key")
     if binding_key:
         _key_endpoint(endpoint)
         return endpoint or "", binding_key
 
-    host_endpoint = _configured(os.environ.get("FOUNDRY_ENDPOINT"))
-    key = _configured(os.environ.get("FOUNDRY_API_KEY"))
+    host_endpoint = clean_setting(os.environ.get("FOUNDRY_ENDPOINT"))
+    key = clean_setting(os.environ.get("FOUNDRY_API_KEY"))
     if key and (endpoint or host_endpoint):
         if _key_endpoint(host_endpoint) != _key_endpoint(endpoint or host_endpoint):
             raise ValueError("FOUNDRY_API_KEY can only be used with the configured FOUNDRY_ENDPOINT.")
-    return host_endpoint or endpoint or "", key if host_endpoint else None
+    return host_endpoint or endpoint or "", (key or None) if host_endpoint else None
 
 
 def create_foundry_token_provider() -> Callable[[], str]:
@@ -75,12 +72,12 @@ class FoundryJudgeDriver:
     def __init__(
         self,
         client: OpenAI,
-        decision_tiers: dict[str, dict[str, Any]],
+        bindings: OrgBindingsConfig,
         foundry_endpoint: str | None = None,
         api_key: str | None = None,
     ):
         self._client = client
-        self._tiers = decision_tiers
+        self._bindings = bindings
         self._endpoint = (foundry_endpoint or "").rstrip("/")
         self._api_key = api_key
         self._token_provider: Callable[[], str] | None = None
@@ -92,7 +89,7 @@ class FoundryJudgeDriver:
 
     def _evaluate_native_decisions(
         self,
-        tier_cfg: dict[str, Any],
+        tier: DecisionTierEntry,
         judge_ir: dict[str, Any],
         evidence_text: str,
         t0: float,
@@ -106,7 +103,7 @@ class FoundryJudgeDriver:
                 endpoint = base[: -len("/openai/v1")]
             else:
                 endpoint = base
-        override = tier_cfg.get("endpoint")
+        override = SectionReader(f"judges.decision_tiers.{judge_ir['decisionTier']}", tier.extra).text("endpoint")
         if self._api_key and override and _key_endpoint(override) != _key_endpoint(endpoint):
             raise ValueError("A Foundry decision tier cannot override the endpoint associated with its API key.")
         endpoint = (override or endpoint).rstrip("/")
@@ -146,7 +143,7 @@ class FoundryJudgeDriver:
             url,
             headers=auth,
             json={
-                "model": tier_cfg["deployment"],
+                "model": tier.deployment,
                 "state": evidence_text,
                 "questions": questions_payload,
             },
@@ -200,14 +197,13 @@ class FoundryJudgeDriver:
         )
 
     def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> JudgeResult:
-        from autoorg_core.bindings import require_decision_tier
         t0 = time.monotonic()
-        tier_cfg = require_decision_tier(self._tiers, judge_ir["decisionTier"])
-        deployment = tier_cfg["deployment"]
+        tier = self._bindings.require_decision_tier(judge_ir["decisionTier"])
+        deployment = tier.deployment
         evidence_text = "\n---\n".join("" if v is None else str(v) for v in evidence_values)
 
-        if str(tier_cfg.get("mode", "")).lower() in ("native_decisions", "systemone"):
-            return self._evaluate_native_decisions(tier_cfg, judge_ir, evidence_text, t0)
+        if tier.mode in ("native_decisions", "systemone"):
+            return self._evaluate_native_decisions(tier, judge_ir, evidence_text, t0)
 
         output: dict[str, Any] = {"status": "Ok"}
         summaries: list[str] = []
@@ -306,7 +302,7 @@ class FoundryModelDriver(OpenAIModelDriver):
     supports_judges = True
     missing_client = "A tier uses provider 'foundry' but [foundry].endpoint is empty."
 
-    def __init__(self, bindings: dict[str, Any]):
+    def __init__(self, bindings: OrgBindingsConfig):
         self._bindings = bindings
         self.endpoint, self.api_key = resolve_foundry_connection(bindings)
 
@@ -314,21 +310,18 @@ class FoundryModelDriver(OpenAIModelDriver):
     def client(self) -> OpenAI | None:
         return create_foundry_openai_client(self.endpoint, self.api_key) if self.endpoint else None
 
-    def validate(self, bindings: dict[str, Any]) -> None:
-        for name, tier in tier_maps(bindings)[0].items():
-            if not isinstance(tier, dict) or provider_name(tier) != self.name:
-                continue
-            protocol = str(tier.get("protocol") or "chat_completions").strip().lower()
-            if protocol not in ("chat_completions", "responses"):
+    def validate(self, bindings: OrgBindingsConfig) -> None:
+        for name, tier in bindings.model_tiers.items():
+            if tier.provider == self.name and tier.protocol not in ("", "chat_completions", "responses"):
                 raise OrgBindingsValidationError(
                     f"Model tier '{name}' uses provider 'foundry', which supports protocol 'chat_completions' or "
-                    f"'responses' (got '{protocol}')."
+                    f"'responses' (got '{tier.protocol}')."
                 )
         _ = self.turn_client
 
     @cached_property
     def _judge(self) -> FoundryJudgeDriver:
-        return FoundryJudgeDriver(self.client, tier_maps(self._bindings)[1], self.endpoint, self.api_key)
+        return FoundryJudgeDriver(self.client, self._bindings, self.endpoint, self.api_key)
 
     def evaluate_judge(self, judge_ir: dict[str, Any], evidence: list[Any]) -> JudgeResult:
         if self.client is None:
@@ -339,25 +332,25 @@ class FoundryModelDriver(OpenAIModelDriver):
         if self.client is None:
             return None
         # An endpoint that only comes from FOUNDRY_ENDPOINT must not take over an org bound to another provider.
-        return 0 if (self._bindings.get("foundry") or {}).get("endpoint") else 3
+        return 0 if self._bindings.provider_value(self.name, "endpoint") else 3
 
     @cached_property
     def _token_provider(self) -> Callable[[], str]:
         return create_foundry_token_provider()
 
-    def langchain_model(self, tier: dict[str, Any]) -> Any:
+    def langchain_model(self, tier: ModelTierEntry) -> Any:
         from langchain_openai import ChatOpenAI
 
         if not self.endpoint:
             raise ValueError(self.missing_client)
         kwargs: dict[str, Any] = {
-            "model": str(tier.get("deployment") or ""),
+            "model": tier.deployment,
             "base_url": f"{self.endpoint.rstrip('/')}/openai/v1",
             "api_key": self.api_key or self._token_provider,
-            "use_responses_api": str(tier.get("protocol") or "").strip().lower() == "responses",
+            "use_responses_api": tier.protocol == "responses",
         }
-        if tier.get("reasoning_effort"):
-            kwargs["reasoning_effort"] = str(tier["reasoning_effort"])
+        if tier.reasoning_effort:
+            kwargs["reasoning_effort"] = tier.reasoning_effort
         return ChatOpenAI(**kwargs)
 
 

@@ -10,7 +10,9 @@ import pytest
 
 from inbox_contract import assert_inbox_contract, entry
 from autoorg_core.ingress_inbox import InboxAdmitDecision
-from autoorg_core.bindings import OrgBindingsValidationError, validate_bindings_config
+from autoorg_core.bindings import (
+    ActorStoreBindingEntry, IngressBindingEntry, OrgBindingsValidationError, parse_bindings, validate_against_bundle,
+)
 from autoorg_core.inbox_stores import (
     InMemoryInboxStore, JsonDirInboxStore, LocalInboxStore, SqliteInboxStore, create_inbox_store,
 )
@@ -36,6 +38,10 @@ def vectors_ir():
         else:
             agents.append({"name": name, "threadByField": t.get("threadBy"), "receives": ["Ask"]})
     return {"name": "LaneVectors", "actors": actors, "agents": agents, "roles": [{"name": "Ops"}]}
+
+
+def ingress(table: dict) -> IngressBindingEntry:
+    return parse_bindings({"ingress": table}).ingress
 
 
 # ==================== lane function, codec, bindings ====================
@@ -127,15 +133,14 @@ def test_ingress_bindings_validate_the_inbox_block_like_dotnet():
         "dead_retention_hours": 48, "require_idempotency_key": True, "accept_while_paused": True,
         "targets": {"Slow": {"max_concurrency": 2}},
     }}
-    validate_bindings_config(full)
-    o = IngressInboxOptions.from_bindings(full["ingress"])
+    o = IngressInboxOptions.from_binding(ingress(full["ingress"]))
     assert (o.async_by_default, o.sync_wait_sec, o.max_prefer_wait_sec, o.release_at_handoff, o.max_lane_depth, o.max_depth) == \
         (True, 25.0, 30.0, False, 5, 50)
     assert (o.dispatch_concurrency, o.cascade_concurrency, o.lease_sec, o.max_attempts, o.retry_backoff_min_sec,
             o.retry_backoff_max_sec, o.block_lane_on_poison) == (4, 8, 10.0, 3, 0.5, 20.0, True)
     assert o.require_idempotency_key and o.target_max_concurrency == {"Slow": 2}
     assert o.dedup_retention_sec == 7200 and o.dead_retention_sec == 48 * 3600
-    d = IngressInboxOptions.from_bindings({})
+    d = IngressInboxOptions.from_binding(IngressBindingEntry())
     assert (d.async_by_default, d.sync_wait_sec, d.release_at_handoff, d.max_lane_depth, d.max_depth, d.block_lane_on_poison) == \
         (False, None, True, 1000, 100_000, False)
     for bad in ({"inbox": "maybe"}, {"inbox": True}, {"mode": "fast"}, {"lane_release": "never"}, {"on_poison": "drop"},
@@ -143,19 +148,19 @@ def test_ingress_bindings_validate_the_inbox_block_like_dotnet():
                 {"require_idempotency_key": "yes"}, {"sync_wait_sec": -1}, {"bogus": 1},
                 {"targets": {"X": {"lane_concurrency": 0}}}, {"targets": {"X": {"weight": 2}}}):
         with pytest.raises(OrgBindingsValidationError):
-            validate_bindings_config({"ingress": bad})
+            ingress(bad)
     # lane_concurrency > 1 is allowed for reentrant actors and rejected for non-reentrant ones.
     reentrant_bundle = {"ir": {"decisions": [], "actors": [
         {"name": "Fast", "isReentrant": True, "keyBy": {"name": "id"}},
         {"name": "Serial", "isReentrant": False, "keyBy": {"name": "id"}},
     ]}}
-    validate_bindings_config({"ingress": {"targets": {"Fast": {"lane_concurrency": 4}}}}, reentrant_bundle)
+    validate_against_bundle(parse_bindings({"ingress": {"targets": {"Fast": {"lane_concurrency": 4}}}}), reentrant_bundle)
     with pytest.raises(OrgBindingsValidationError):
-        validate_bindings_config({"ingress": {"targets": {"Serial": {"lane_concurrency": 2}}}}, reentrant_bundle)
+        validate_against_bundle(parse_bindings({"ingress": {"targets": {"Serial": {"lane_concurrency": 2}}}}), reentrant_bundle)
 
 
 def test_prefer_header_resolves_the_wait():
-    sync = IngressInboxOptions.from_bindings({"inbox": "on"})
+    sync = IngressInboxOptions.from_binding(ingress({"inbox": "on"}))
     assert sync.resolve_wait(None) == (None, None)
     assert sync.resolve_wait("respond-async") == (0.0, "respond-async")
     assert sync.resolve_wait("wait=5") == (5.0, "wait=5")
@@ -163,27 +168,27 @@ def test_prefer_header_resolves_the_wait():
     assert sync.resolve_wait("respond-async, wait=2") == (2.0, "respond-async, wait=2")
     assert sync.resolve_wait("wait=1.23456") == (1.23456, "wait=1.235")
     assert sync.resolve_wait("wait=abc") == (None, None)
-    assert IngressInboxOptions.from_bindings({"inbox": "on", "sync_wait_sec": 3}).resolve_wait("") == (3.0, None)
-    assert IngressInboxOptions.from_bindings({"inbox": "on", "mode": "async"}).resolve_wait(None) == (0.0, None)
+    assert IngressInboxOptions.from_binding(ingress({"inbox": "on", "sync_wait_sec": 3})).resolve_wait("") == (3.0, None)
+    assert IngressInboxOptions.from_binding(ingress({"inbox": "on", "mode": "async"})).resolve_wait(None) == (0.0, None)
 
 
 def test_store_factory_follows_actors_and_fails_fast_for_unsupported_backends(tmp_path, caplog):
     from autoorg_core.inbox_stores import ensure_inbox_supported, inbox_enabled_for
-    assert isinstance(create_inbox_store(None, tmp_path), InMemoryInboxStore)
-    jd = create_inbox_store({"backend": "json_dir", "path": "actors"}, tmp_path)
+    assert isinstance(create_inbox_store(ActorStoreBindingEntry(), tmp_path), InMemoryInboxStore)
+    jd = create_inbox_store(ActorStoreBindingEntry("json_dir", "actors"), tmp_path)
     assert isinstance(jd, JsonDirInboxStore) and (tmp_path / "actors" / "_inbox" / "entries").is_dir()
-    sq = create_inbox_store({"backend": "sqlite", "path": "actors.db"}, tmp_path)
+    sq = create_inbox_store(ActorStoreBindingEntry("sqlite", "actors.db"), tmp_path)
     assert isinstance(sq, SqliteInboxStore)
     sq.close()
     for backend in ("postgres", "cosmos", "azure_table"):
-        ensure_inbox_supported({"backend": backend})
-    plugin = {"backend": "plugin_without_inbox"}
+        ensure_inbox_supported(ActorStoreBindingEntry(backend))
+    plugin = ActorStoreBindingEntry("plugin_without_inbox")
     with pytest.raises(NotImplementedError, match="needs an inbox store"):
         create_inbox_store(plugin, tmp_path)
     with pytest.raises(NotImplementedError):
         inbox_enabled_for("on", plugin)
     assert not inbox_enabled_for("auto", plugin) and "synchronous ingress path" in caplog.text
-    assert inbox_enabled_for("auto", None) and not inbox_enabled_for("off", None)
+    assert inbox_enabled_for("auto", ActorStoreBindingEntry()) and not inbox_enabled_for("off", ActorStoreBindingEntry())
 
 
 def test_document_store_passes_the_inbox_contract_across_replicas():
@@ -600,7 +605,7 @@ def test_dispatcher_runs_lanes_in_fifo_order_one_at_a_time_and_lanes_in_parallel
         return IngressHandoff(InboxOutcome.COMMITTED)
 
     engine = FakeEngine(handler)
-    with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on", "dispatch_concurrency": 4}) as inbox:
+    with IngressInbox(engine, InMemoryInboxStore(), ingress({"inbox": "on", "dispatch_concurrency": 4})) as inbox:
         for i in range(6):
             admit(inbox, f"K-{i}", "K")
             admit(inbox, f"L-{i}", "L")
@@ -643,7 +648,7 @@ def _concurrency_probe():
 
 def test_dispatcher_inline_and_loop_claims_share_the_reserved_slots_under_concurrent_admissions():
     engine, state = _concurrency_probe()
-    with IngressInbox(engine, SlowClaims(), {"inbox": "on", "dispatch_concurrency": 1}) as inbox:
+    with IngressInbox(engine, SlowClaims(), ingress({"inbox": "on", "dispatch_concurrency": 1})) as inbox:
         inbox.start()
         threads = [threading.Thread(target=admit, args=(inbox, f"A-{i}", f"K{i}")) for i in range(8)]
         for t in threads:
@@ -658,7 +663,7 @@ def test_dispatcher_inline_and_loop_claims_share_the_reserved_slots_under_concur
 
 def test_dispatcher_claim_batches_never_exceed_a_targets_remaining_capacity():
     engine, state = _concurrency_probe()
-    cfg = {"inbox": "on", "dispatch_concurrency": 16, "targets": {"Keyed": {"max_concurrency": 1}}}
+    cfg = ingress({"inbox": "on", "dispatch_concurrency": 16, "targets": {"Keyed": {"max_concurrency": 1}}})
     with IngressInbox(engine, InMemoryInboxStore(), cfg) as inbox:
         for i in range(6):
             admit(inbox, f"B-{i}", f"K{i}")
@@ -670,7 +675,7 @@ def test_dispatcher_claim_batches_never_exceed_a_targets_remaining_capacity():
 
 def test_dispatcher_inline_path_honors_the_cap_of_a_free_lanes_target():
     engine, state = _concurrency_probe()
-    cfg = {"inbox": "on", "dispatch_concurrency": 16, "targets": {"Free": {"max_concurrency": 1}}}
+    cfg = ingress({"inbox": "on", "dispatch_concurrency": 16, "targets": {"Free": {"max_concurrency": 1}}})
     with IngressInbox(engine, InMemoryInboxStore(), cfg) as inbox:
         inbox.start()
         for i in range(6):
@@ -703,7 +708,7 @@ def test_dispatcher_is_fenced_out_after_a_takeover_and_never_moves_the_new_holde
 
     engine = FakeEngine(handler)
     store = StalledRenewals()
-    with IngressInbox(engine, store, {"inbox": "on", "lease_sec": 0.3, "dispatch_concurrency": 1}) as inbox:
+    with IngressInbox(engine, store, ingress({"inbox": "on", "lease_sec": 0.3, "dispatch_concurrency": 1})) as inbox:
         inbox.start()
         admitted = admit(inbox, "F-1", "K")
         assert entered.wait(5)
@@ -730,7 +735,7 @@ def test_dispatcher_retries_with_backoff_then_dead_letters_per_poison_policy(on_
         return IngressHandoff(InboxOutcome.COMMITTED)
 
     engine = FakeEngine(handler)
-    cfg = {"inbox": "on", "max_attempts": 3, "retry_backoff_sec": [0.05, 0.1], "on_poison": on_poison}
+    cfg = ingress({"inbox": "on", "max_attempts": 3, "retry_backoff_sec": [0.05, 0.1], "on_poison": on_poison})
     with IngressInbox(engine, InMemoryInboxStore(), cfg) as inbox:
         admit(inbox, "poison", "K")
         admit(inbox, "next", "K")
@@ -758,7 +763,7 @@ def test_dispatcher_fails_non_retryable_violations_without_retrying():
         raise OrgAclDeniedError("Routing ACL deny: nope")
 
     engine = FakeEngine(handler)
-    with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on"}) as inbox:
+    with IngressInbox(engine, InMemoryInboxStore(), ingress({"inbox": "on"})) as inbox:
         admit(inbox, "acl", "K")
         admit(inbox, "budget", "B")
         admit(inbox, "spoof", "S", sender="Ops")
@@ -785,7 +790,7 @@ def test_dispatcher_claims_complete_outputs_only_when_this_call_delivered_the_wh
             handoff.incomplete = True
 
     engine.deliver = deliver
-    with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on", "lane_release": lane_release}) as inbox:
+    with IngressInbox(engine, InMemoryInboxStore(), ingress({"inbox": "on", "lane_release": lane_release})) as inbox:
         admit(inbox, "H-1", "K")
         inbox.start()
         eventually(lambda: inbox.store.get(inbox.scope, "H-1").status == InboxStatus.COMPLETED, "completion")
@@ -802,7 +807,7 @@ def test_dispatcher_sweep_leaves_a_live_cascade_and_completes_an_abandoned_one()
         release.wait(10)
 
     engine.deliver = deliver
-    with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on", "lease_sec": 0.3}) as inbox:
+    with IngressInbox(engine, InMemoryInboxStore(), ingress({"inbox": "on", "lease_sec": 0.3})) as inbox:
         inbox.dispatcher.handoff_sweep_age_sec = 0.05
         inbox.dispatcher.housekeeping_interval_sec = 0.05
         admit(inbox, "live", "K")
@@ -825,7 +830,7 @@ def test_inbox_receipts_return_only_outputs_attributed_to_the_entry():
         return IngressHandoff(InboxOutcome.COMMITTED, root_envelope_id=env.envelope_id)
 
     engine = FakeEngine(handler)
-    with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on"}) as inbox:
+    with IngressInbox(engine, InMemoryInboxStore(), ingress({"inbox": "on"})) as inbox:
         inbox.start()
         admitted = []
         for i, key in ((1, "A"), (2, "B")):
@@ -843,7 +848,7 @@ def test_inbox_receipts_return_only_outputs_attributed_to_the_entry():
 @pytest.mark.parametrize("lane_release", ["handoff", "completed"])
 def test_dispatcher_fails_a_root_the_receivers_budget_refused(lane_release):
     engine = FakeEngine(lambda env: IngressHandoff(InboxOutcome.BUDGET_EXCEEDED))
-    with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on", "lane_release": lane_release}) as inbox:
+    with IngressInbox(engine, InMemoryInboxStore(), ingress({"inbox": "on", "lane_release": lane_release})) as inbox:
         admitted = admit(inbox, "over", "K")
         inbox.start()
         failed = inbox.wait_for_terminal("over", 10)
@@ -863,11 +868,11 @@ def test_unmarked_peer_422_remains_a_contract_violation():
 
     owner = FakeEngine()
     owner.deliver_forwarded = reject
-    with OrgHttpIngressServer(owner, cluster_secret="test-secret", inbox_bindings={"inbox": "off"}) as server:
+    with OrgHttpIngressServer(owner, cluster_secret="test-secret", inbox_binding=IngressBindingEntry(inbox="off")) as server:
         router = OrgClusterRouter("ingress", "http://127.0.0.1:1", cluster_secret="test-secret",
                                   static_peers=[ClusterPeer("owner", server.base_url)])
         engine = FakeEngine(lambda env: router.route_or_forward(env.target, "K", vars(env), "ingress"))
-        with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on", "lane_release": "completed"}) as inbox:
+        with IngressInbox(engine, InMemoryInboxStore(), ingress({"inbox": "on", "lane_release": "completed"})) as inbox:
             admitted = admit(inbox, "ordinary", "K")
             inbox.start()
             failed = inbox.wait_for_terminal("ordinary", 10)
@@ -884,7 +889,7 @@ def test_dispatcher_releases_unfinished_leases_on_shutdown_so_a_peer_takes_over_
         return IngressHandoff(InboxOutcome.COMMITTED)
 
     store = InMemoryInboxStore()
-    inbox = IngressInbox(FakeEngine(handler), store, {"inbox": "on"})
+    inbox = IngressInbox(FakeEngine(handler), store, ingress({"inbox": "on"}))
     inbox.start()
     admit(inbox, "S-1", "K")
     assert entered.wait(5)
@@ -907,7 +912,7 @@ class SharedMemoryInboxStore(InMemoryInboxStore):
 def test_dispatcher_awaits_forwarded_cascades_unless_an_owner_can_complete_the_shared_entry(lane_release, shared, expect_await):
     engine = FakeEngine()
     store = SharedMemoryInboxStore() if shared else InMemoryInboxStore()
-    with IngressInbox(engine, store, {"inbox": "on", "lane_release": lane_release}) as inbox:
+    with IngressInbox(engine, store, ingress({"inbox": "on", "lane_release": lane_release})) as inbox:
         admit(inbox, "A-1", "K")
         inbox.start()
         assert inbox.wait_for_terminal("A-1", 10).status == InboxStatus.COMPLETED
@@ -917,17 +922,17 @@ def test_dispatcher_awaits_forwarded_cascades_unless_an_owner_can_complete_the_s
 def test_dispatcher_leaves_an_owner_drained_root_handed_off_until_the_owner_completes_it():
     engine = FakeEngine(lambda env: IngressHandoff(InboxOutcome.COMMITTED, executed_pod="owner-pod", cascade_on_owner=True))
     store = SharedMemoryInboxStore()
-    with IngressInbox(engine, store, {"inbox": "on"}, pod_id="ingress-pod") as ingress, \
-            IngressInbox(FakeEngine(), store, {"inbox": "on"}, pod_id="owner-pod") as owner:
-        admit(ingress, "R-1", "K")
-        ingress.start()
-        eventually(lambda: store.get(ingress.scope, "R-1").status == InboxStatus.HANDED_OFF, "the handoff")
+    with IngressInbox(engine, store, ingress({"inbox": "on"}), pod_id="ingress-pod") as public, \
+            IngressInbox(FakeEngine(), store, ingress({"inbox": "on"}), pod_id="owner-pod") as owner:
+        admit(public, "R-1", "K")
+        public.start()
+        eventually(lambda: store.get(public.scope, "R-1").status == InboxStatus.HANDED_OFF, "the handoff")
         assert engine.submits == [("R-1", False)]
         time.sleep(0.3)
-        assert ingress.wait_for_terminal("R-1", 0.2).status == InboxStatus.HANDED_OFF
+        assert public.wait_for_terminal("R-1", 0.2).status == InboxStatus.HANDED_OFF
         assert "INGRESS_CASCADE_ON_OWNER" in engine.events
         assert owner.complete_forwarded_root("R-1")
-        done = ingress.wait_for_terminal("R-1", 10)
+        done = public.wait_for_terminal("R-1", 10)
         assert (done.status, done.outputs_complete, done.executed_pod) == (InboxStatus.COMPLETED, True, "owner-pod")
         assert not owner.complete_forwarded_root("R-1")
         assert not owner.complete_forwarded_root("unknown")
@@ -937,7 +942,7 @@ def test_inbox_logs_outputs_from_the_engine_hook_and_rejects_conflicts_and_full_
     engine = FakeEngine()
     calls = []
     engine.on_external_output = calls.append
-    with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on", "max_lane_depth": 2, "max_depth": 3}) as inbox:
+    with IngressInbox(engine, InMemoryInboxStore(), ingress({"inbox": "on", "max_lane_depth": 2, "max_depth": 3})) as inbox:
         first = admit(inbox, "O-1", "K")
         assert not first.duplicate and first.lane_position == 0
         assert first.receipt_id == inbox.receipt_id_for("O-1")
@@ -973,7 +978,7 @@ def test_dispatcher_registers_parked_approval_gates_and_hands_off_pending_batche
     engine = FakeEngine(lambda env: IngressHandoff(InboxOutcome.COMMITTED, [("Keyed", "K", batch)]))
     engine.deliver_pending = lambda handoff, await_forwarded_cascade=False: (engine.delivered.append(handoff), [parked, {}])[1]
     seen = []
-    with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on"}) as inbox:
+    with IngressInbox(engine, InMemoryInboxStore(), ingress({"inbox": "on"})) as inbox:
         inbox.on_interrupt = lambda corr, res: seen.append((corr, res))
         admit(inbox, "G-1", "K")
         inbox.start()
@@ -989,7 +994,6 @@ def test_issue58_reentrant_lane_concurrency_and_exact_depth_and_env_overrides(mo
     assert ingress_lane(ir, "Fast", {"id": "K1"}, "env-0", "C1", lane_concurrency=4) in lanes
 
     from autoorg_core.inbox_documents import DocumentInboxStore, InMemoryInboxDocumentStore
-    from autoorg_core.bindings import ingress_inbox_enabled
     from autoorg_core.ingress import OrgHttpIngressServer
     docs = InMemoryInboxDocumentStore()
     doc_store = DocumentInboxStore(docs)
@@ -998,15 +1002,15 @@ def test_issue58_reentrant_lane_concurrency_and_exact_depth_and_env_overrides(mo
         doc_store.try_admit(entry("ExactOrg", "ed-1", "5:actor;5:Keyed;2:K1", "b1"), limits)
 
     monkeypatch.setenv("AORG_INGRESS_INBOX", "off")
-    assert ingress_inbox_enabled({"ingress": {"inbox": "on"}}) is False
+    assert IngressBindingEntry(inbox="on").effective_inbox == "off"
     # Server construction honors AORG_INGRESS_INBOX=off
     eng_override = FakeEngine(lambda env: IngressHandoff(InboxOutcome.COMMITTED))
-    srv_off = OrgHttpIngressServer(eng_override, port=0, inbox_bindings={"inbox": "on"})
+    srv_off = OrgHttpIngressServer(eng_override, port=0, inbox_binding=IngressBindingEntry(inbox="on"))
     assert srv_off.inbox is None
     srv_off._server.server_close()
 
     monkeypatch.setenv("AORG_INGRESS_MODE", "async")
-    assert IngressInboxOptions.from_bindings({"mode": "sync"}).async_by_default is True
+    assert IngressInboxOptions.from_binding(ingress({"mode": "sync"})).async_by_default is True
 
 
 def test_issue58_python_inbox_telemetry_spans_and_internal_deliver_endpoint():
@@ -1035,7 +1039,7 @@ def test_issue58_python_inbox_telemetry_spans_and_internal_deliver_endpoint():
     engine.telemetry = RecordingTelemetry()
     engine.deliver_forwarded = lambda fwd, inbox=None: (forwarded.append(fwd), InboxOutcome.COMMITTED)[1]
 
-    with IngressInbox(engine, InMemoryInboxStore(), {"inbox": "on"}) as inbox:
+    with IngressInbox(engine, InMemoryInboxStore(), ingress({"inbox": "on"})) as inbox:
         admit(inbox, "tel-1", "K")
         inbox.start()
         assert inbox.wait_for_terminal("tel-1", 10).status == InboxStatus.COMPLETED
@@ -1045,7 +1049,7 @@ def test_issue58_python_inbox_telemetry_spans_and_internal_deliver_endpoint():
     assert "org.ingress.cascade" in span_names
 
     # Without cluster_secret, /internal/deliver is disabled (403)
-    srv_unauth = OrgHttpIngressServer(engine, port=0, inbox_bindings={"inbox": "off"})
+    srv_unauth = OrgHttpIngressServer(engine, port=0, inbox_binding=IngressBindingEntry(inbox="off"))
     srv_unauth.start()
     try:
         unauth_payload = json.dumps({
@@ -1059,7 +1063,7 @@ def test_issue58_python_inbox_telemetry_spans_and_internal_deliver_endpoint():
     finally:
         srv_unauth.stop()
 
-    srv = OrgHttpIngressServer(engine, port=0, inbox_bindings={"inbox": "off"}, cluster_secret="s3cr3t", pod_id="pod-py-1")
+    srv = OrgHttpIngressServer(engine, port=0, inbox_binding=IngressBindingEntry(inbox="off"), cluster_secret="s3cr3t", pod_id="pod-py-1")
     srv.start()
     try:
         payload = json.dumps({

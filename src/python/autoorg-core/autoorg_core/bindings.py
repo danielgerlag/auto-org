@@ -1,127 +1,1191 @@
-"""Declarative `aorg.<env>.toml` bindings loader + tunable interval validator (Python 3.11+ stdlib `tomllib`)."""
+"""Typed `aorg.<env>.toml` bindings (.NET `OrgBindingsConfig` and `OrgRuntimeConfig`).
+
+`load_bindings` parses, defaults, normalizes and validates a file once. The rest of the code reads fields. Stores, model
+tiers and sandboxes keep the keys this module does not know in `extra`, for the backend that does.
+"""
 from __future__ import annotations
 
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field, fields
 import math
 import os
 from pathlib import Path
 import re
 import tomllib
-from typing import Any
+from types import MappingProxyType
+from typing import Any, TypeVar
 
 
 class OrgBindingsValidationError(ValueError):
     pass
 
 
-VALID_COMPACTION_STRATEGIES = frozenset({"none", "sliding_window", "summarize", "prune_tools"})
+# ---- Reading TOML tables --------------------------------------------------------------------------------------------
+
+_INT32_MAX = 2**31 - 1
+_INT64_MAX = 2**63 - 1
+_WHOLE_NUMBER = re.compile(r"[+-]?\d+")
+_EMPTY: Mapping[str, Any] = MappingProxyType({})
+_T = TypeVar("_T")
 
 
-def parse_compaction_binding(raw: dict[str, Any], section: str) -> dict[str, Any]:
-    strategy = str(raw.get("strategy", "none")).strip().lower()
-    if strategy not in VALID_COMPACTION_STRATEGIES:
-        raise OrgBindingsValidationError(
-            f"[{section}].strategy '{strategy}' is invalid "
-            "(expected none|sliding_window|summarize|prune_tools)."
-        )
+def resolve_path(path: str, base_dir: Path | None) -> Path:
+    """A path in a bindings file is relative to that file."""
+    return ((base_dir or Path.cwd()) / path).resolve()
 
-    trigger_tokens = int(raw.get("trigger_tokens", 60_000))
-    if trigger_tokens <= 0:
-        raise OrgBindingsValidationError(f"[{section}].trigger_tokens must be > 0 (got {trigger_tokens}).")
 
-    trigger_ratio = float(raw.get("trigger_ratio", 0.80))
-    if not math.isfinite(trigger_ratio) or trigger_ratio <= 0.0 or trigger_ratio > 1.0:
-        raise OrgBindingsValidationError(f"[{section}].trigger_ratio must be in (0.0, 1.0] (got {trigger_ratio}).")
+def _freeze(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({key: _freeze(item) for key, item in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze(item) for item in value)
+    return value
 
-    keep_last_turns = int(raw.get("keep_last_turns", 6))
-    if keep_last_turns < 1:
-        raise OrgBindingsValidationError(f"[{section}].keep_last_turns must be >= 1 (got {keep_last_turns}).")
 
+def _toml_text(value: Any) -> str | None:
+    """A string, or a number or boolean as TOML writes it. None for anything else."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return str(value) if isinstance(value, (str, int, float)) else None
+
+
+def _type_name(value: Any) -> str:
+    names = ((bool, "a boolean"), (str, "a string"), ((int, float), "a number"), (Mapping, "a table"),
+             ((list, tuple), "an array"))
+    return next((name for kind, name in names if isinstance(value, kind)), type(value).__name__)
+
+
+class SectionReader:
+    """Reads the keys of one TOML table, converting each value once.
+
+    Every error names the section and the key. A string of the wrong type is reported without its value, because it may
+    be a secret. `quoted` says whether numbers and booleans may be written as text, such as `"${TIMEOUT}"`."""
+
+    def __init__(self, section: str, table: Any, *, quoted: bool = True, repeated: bool = False):
+        self.section = section
+        self.label = f"[[{section}]]" if repeated else f"[{section}]"
+        if not isinstance(table, Mapping):
+            raise OrgBindingsValidationError(f"{self.label} must be a table.")
+        self._table = table
+        self._quoted = quoted
+        self._read: set[str] = set()
+
+    def __contains__(self, key: str) -> bool:
+        return self._table.get(key) is not None
+
+    def error(self, key: str, problem: str) -> OrgBindingsValidationError:
+        return OrgBindingsValidationError(f"{self.label}.{key} {problem}")
+
+    def _take(self, key: str) -> Any:
+        self._read.add(key)
+        return self._table.get(key)
+
+    def allow_only(self, *keys: str) -> None:
+        for key in self._table:
+            if key not in keys:
+                raise OrgBindingsValidationError(
+                    f"Unknown key '{key}' in {self.label}. Expected one of: {', '.join(keys)}.")
+
+    def extra(self) -> Mapping[str, Any]:
+        """The keys nothing has read."""
+        return _freeze({key: value for key, value in self._table.items() if key not in self._read})
+
+    def text(self, key: str, *, strip: bool = True, blank: bool = True) -> str | None:
+        """None when the key is absent or blank. With `blank=False`, a blank value is an error."""
+        raw = self._take(key)
+        if raw is None:
+            return None
+        if not isinstance(raw, str):
+            raise self.error(key, f"must be a string (got {_type_name(raw)}).")
+        if raw.strip():
+            return raw.strip() if strip else raw
+        if not blank:
+            raise self.error(key, "cannot be empty.")
+        return None
+
+    def secret(self, key: str) -> str | None:
+        """Text that is kept exactly as written."""
+        return self.text(key, strip=False)
+
+    def scalar(self, key: str) -> str | None:
+        """Text, or a number or boolean as TOML writes it."""
+        raw = self._take(key)
+        value = _toml_text(raw)
+        if raw is not None and value is None:
+            raise self.error(key, f"must be a string (got {_type_name(raw)}).")
+        return (value or "").strip() or None
+
+    def required(self, key: str) -> str:
+        value = self.text(key)
+        if value is None:
+            raise self.error(key, "is required.")
+        return value
+
+    def name(self, key: str, default: str) -> str:
+        """A case-insensitive name, such as a provider."""
+        return (self.text(key) or default).lower()
+
+    def backend(self, default: str) -> str:
+        return (self.text("backend", blank=False) or default).lower()
+
+    def choice(self, key: str, default: str, allowed: Iterable[str], *, ignore_case: bool = True) -> str:
+        if key not in self:
+            return default
+        value = self.text(key) or ""
+        normalized = value.lower() if ignore_case else value
+        if normalized not in allowed:
+            raise self.error(key, f"must be one of {_quoted_list(allowed)} (got '{value}').")
+        return normalized
+
+    def integer(self, key: str, default: int, *, minimum: int = 0, maximum: int = _INT32_MAX) -> int:
+        value = self.optional_integer(key, minimum=minimum, maximum=maximum)
+        return default if value is None else value
+
+    def optional_integer(self, key: str, *, minimum: int = 0, maximum: int = _INT32_MAX) -> int | None:
+        raw = self._take(key)
+        if raw is None:
+            return None
+        value: int | None = None
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            value = raw
+        elif isinstance(raw, str) and self._quoted and _WHOLE_NUMBER.fullmatch(raw.strip()):
+            value = int(raw)
+        if value is not None and minimum <= value <= maximum:
+            return value
+        too_large = value is not None and value > maximum
+        bounds = f"in [{minimum}, {maximum}]" if too_large or maximum < _INT32_MAX else f">= {minimum}"
+        raise self.error(key, f"must be an integer {bounds} (got '{raw}').")
+
+    def number(
+        self, key: str, default: float, *, positive: bool = False, minimum: float | None = 0.0,
+        maximum: float | None = None,
+    ) -> float:
+        value = self.optional_number(key, positive=positive, minimum=minimum, maximum=maximum)
+        return default if value is None else value
+
+    def optional_number(
+        self, key: str, *, positive: bool = False, minimum: float | None = 0.0, maximum: float | None = None,
+        quoted: bool = False,
+    ) -> float | None:
+        """`positive` also rejects zero."""
+        raw = self._take(key)
+        if raw is None:
+            return None
+        value = math.nan
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            value = float(raw)
+        elif isinstance(raw, str) and (self._quoted or quoted):
+            try:
+                value = float(raw)
+            except ValueError:
+                pass
+        if (math.isfinite(value) and (minimum is None or value >= minimum) and not (positive and value <= 0)
+                and (maximum is None or value <= maximum)):
+            return value
+        expected = ""
+        if maximum is not None:
+            expected = f" in {'(' if positive else '['}{minimum}, {maximum}]"
+        elif minimum is not None:
+            expected = f" {'>' if positive else '>='} {minimum:g}"
+        raise self.error(key, f"must be a finite number{expected} (got '{raw}').")
+
+    def interval(self, key: str, default: tuple[float, float], unit: str) -> tuple[float, float]:
+        raw = self._take(key)
+        if raw is None:
+            return default
+        if (isinstance(raw, (list, tuple)) and len(raw) == 2
+                and all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in raw)
+                and 0 <= raw[0] <= raw[1] < math.inf):
+            return float(raw[0]), float(raw[1])
+        raise self.error(key, f"must be [min, max] {unit} with 0 <= min <= max (got '{raw}').")
+
+    def boolean(self, key: str, default: bool, *, zero_one: bool = False) -> bool:
+        value = self.optional_boolean(key, zero_one=zero_one)
+        return default if value is None else value
+
+    def optional_boolean(self, key: str, *, zero_one: bool = False) -> bool | None:
+        """`zero_one` also accepts 1 and 0."""
+        raw = self._take(key)
+        if raw is None or isinstance(raw, bool):
+            return raw
+        text = "" if isinstance(raw, str) and not self._quoted else (_toml_text(raw) or "").strip().lower()
+        if text == "true" or (zero_one and text == "1"):
+            return True
+        if text == "false" or (zero_one and text == "0"):
+            return False
+        raise self.error(key, f"must be true or false{', or 1 or 0' if zero_one else ''} (got '{raw}').")
+
+    def strings(self, key: str, *, skip_blank: bool = False) -> tuple[str, ...] | None:
+        raw = self._take(key)
+        if raw is None:
+            return None
+        if (not isinstance(raw, (list, tuple)) or not all(isinstance(item, str) for item in raw)
+                or not (skip_blank or all(item.strip() for item in raw))):
+            raise self.error(key, "must be an array of non-empty strings.")
+        return tuple(item.strip() for item in raw if item.strip())
+
+    def arguments(self, key: str) -> tuple[str, ...]:
+        """Command-line arguments, which may be empty or have outer spaces."""
+        raw = self._take(key)
+        if raw is None:
+            return ()
+        items = [_toml_text(item) for item in raw] if isinstance(raw, (list, tuple)) else [None]
+        if None in items:
+            raise self.error(key, "must be an array of strings.")
+        return tuple(item for item in items if item is not None)
+
+    def text_map(self, key: str) -> Mapping[str, str]:
+        """A table of text, such as `env.NAME = "value"`. A number or boolean becomes text as TOML writes it."""
+        raw = self._take(key)
+        if raw is None:
+            return _EMPTY
+        if not isinstance(raw, Mapping):
+            raise self.error(key, f"must be a table (got {_type_name(raw)}).")
+        result: dict[str, str] = {}
+        for name, value in raw.items():
+            text = _toml_text(value)
+            if text is None:
+                raise self.error(f"{key}.{name}", f"must be a string (got {_type_name(value)}).")
+            result[name] = text
+        return result
+
+    def table(self, key: str) -> SectionReader | None:
+        raw = self._take(key)
+        return None if raw is None else SectionReader(f"{self.section}.{key}", raw, quoted=self._quoted)
+
+    def tables(self, key: str) -> list[SectionReader]:
+        """An array of tables: `[[section.key]]`."""
+        raw = self._take(key)
+        if raw is None:
+            return []
+        name = f"{self.section}.{key}"
+        if not isinstance(raw, (list, tuple)):
+            raise OrgBindingsValidationError(f"[{name}] must be an array of tables (use [[{name}]]).")
+        return [SectionReader(name, item, quoted=self._quoted, repeated=True) for item in raw]
+
+    def entries(self, parse: Callable[[str, SectionReader], _T], *, dotted: bool = False) -> dict[str, _T]:
+        """One entry for each `[section.<name>]`. With `dotted`, an unquoted `[section.a.b]` is the entry `a.b`."""
+        def walk(prefix: str, table: Mapping[str, Any]) -> Iterator[tuple[str, Any]]:
+            for name, value in table.items():
+                if (dotted and isinstance(value, Mapping) and value
+                        and all(isinstance(item, Mapping) for item in value.values())):
+                    yield from walk(f"{prefix}{name}.", value)
+                else:
+                    yield f"{prefix}{name}", value
+
+        return {name: parse(name, SectionReader(f"{self.section}.{name}", value, quoted=self._quoted))
+                for name, value in walk("", self._table)}
+
+    def named(self, key: str, parse: Callable[[str, SectionReader], _T], *, dotted: bool = False) -> dict[str, _T]:
+        """One entry for each `[section.key.<name>]`."""
+        group = self.table(key)
+        return {} if group is None else group.entries(parse, dotted=dotted)
+
+
+def _quoted_list(items: Iterable[str]) -> str:
+    return ", ".join(f'"{item}"' for item in items)
+
+
+# ---- Entries ---------------------------------------------------------------------------------------------------------
+
+
+class _Frozen:
+    """Makes read-only copies of the containers passed to an entry."""
+
+    def __post_init__(self) -> None:
+        for item in fields(self):  # type: ignore[arg-type]
+            value = getattr(self, item.name)
+            if isinstance(value, (dict, list)):
+                object.__setattr__(self, item.name, _freeze(value))
+
+
+def _mapping(*, repr: bool = True) -> Any:
+    return field(default_factory=lambda: _EMPTY, repr=repr)
+
+
+def _hidden(default: Any = None) -> Any:
+    """A field that can hold a secret, so `repr` leaves it out."""
+    return field(default=default, repr=False)
+
+
+@dataclass(frozen=True)
+class ModelTierEntry(_Frozen):
+    """`[models.tiers.<name>]`. An empty `protocol` is the provider's own default."""
+    deployment: str = ""
+    protocol: str = ""
+    provider: str = "foundry"
+    reasoning_effort: str | None = None
+    allow_builtin_tools: tuple[str, ...] | None = None
+    system_message_mode: str | None = None
+    input_usd_per_1m: float = 0.0
+    output_usd_per_1m: float = 0.0
+    cached_input_usd_per_1m: float = 0.0
+    backend_provider: str | None = None
+    extra: Mapping[str, Any] = _mapping(repr=False)
+
+    @property
+    def model_provider(self) -> str:
+        """The vendor that serves the model. `deepagents` is a harness, so its tiers name one in `backend_provider`."""
+        return (self.backend_provider or "foundry") if self.provider == "deepagents" else self.provider
+
+
+@dataclass(frozen=True)
+class DecisionTierEntry(_Frozen):
+    """`[judges.decision_tiers.<name>]`. An empty `mode` is the provider's own default."""
+    deployment: str = ""
+    mode: str = ""
+    provider: str = "foundry"
+    input_usd_per_1m: float = 0.0
+    output_usd_per_1m: float = 0.0
+    extra: Mapping[str, Any] = _mapping(repr=False)
+
+
+@dataclass(frozen=True)
+class MemoryBindingEntry(_Frozen):
+    """`[memories.<Store>]`, or `[memories."<Agent>.<store>"]` for private memory."""
+    backend: str = "in_memory"
+    path: str | None = None
+    deployment: str | None = None
+    extra: Mapping[str, Any] = _mapping(repr=False)
+
+
+@dataclass(frozen=True)
+class ThreadStoreBindingEntry(_Frozen):
+    """`[threads]`."""
+    backend: str = "in_memory"
+    path: str | None = None
+    ttl_hours: float | None = None
+    extra: Mapping[str, Any] = _mapping(repr=False)
+
+
+@dataclass(frozen=True)
+class ActorStoreBindingEntry(_Frozen):
+    """`[actors]`: actor state, and the reminders and ingress inbox that follow it."""
+    backend: str = "in_memory"
+    path: str | None = None
+    extra: Mapping[str, Any] = _mapping(repr=False)
+
+
+@dataclass(frozen=True)
+class FileStoreBindingEntry(_Frozen):
+    """`[files]`."""
+    backend: str = "in_memory"
+    path: str | None = None
+    max_bytes: int = 25 * 1024 * 1024
+    max_model_bytes: int = 10 * 1024 * 1024
+    ttl_hours: float | None = None
+    allowed_media_types: tuple[str, ...] | None = None
+    extra: Mapping[str, Any] = _mapping(repr=False)
+
+
+@dataclass(frozen=True)
+class CheckpointerBindingEntry(_Frozen):
+    """`[checkpointer]`."""
+    backend: str = "memory"
+    path: str | None = None
+    connection_string: str | None = _hidden()
+    extra: Mapping[str, Any] = _mapping(repr=False)
+
+
+@dataclass(frozen=True)
+class TelemetryBindingEntry(_Frozen):
+    """`[telemetry]`."""
+    otlp_endpoint: str | None = None
+    service_name: str | None = None
+    replay_log_path: str | None = None
+
+
+@dataclass(frozen=True)
+class ShadowBindingEntry(_Frozen):
+    """`[shadow]`."""
+    bundle_path: str | None = None
+    tunables_file: str | None = None
+    divergence_log_path: str | None = None
+    sample_rate: float = 1.0
+
+
+@dataclass(frozen=True)
+class CompactionBindingEntry(_Frozen):
+    """`[threads.compaction]` or `[agents.<name>.compaction]`."""
+    strategy: str = "none"
+    trigger_tokens: int = 60_000
+    trigger_ratio: float = 0.80
+    keep_last_turns: int = 6
+    summarizer_tier: str | None = None
     max_tool_result_chars: int | None = None
-    if raw.get("max_tool_result_chars") is not None:
-        max_tool_result_chars = int(raw["max_tool_result_chars"])
-        if max_tool_result_chars <= 0:
+
+
+@dataclass(frozen=True)
+class CopilotBindingEntry(_Frozen):
+    """`[copilot]`, which only the .NET Copilot SDK driver uses."""
+    working_directory: str | None = None
+    github_token: str | None = _hidden()
+    use_logged_in_user: bool = True
+    cli_path: str | None = None
+
+
+@dataclass(frozen=True)
+class ToolBindingEntry(_Frozen):
+    """`[tools.<Name>]`. `cost_usd_per_call` is None when omitted: the organization's declared price then applies."""
+    backend: str = "native"
+    transport: str | None = None
+    command: str | None = None
+    args: tuple[str, ...] = _hidden(())
+    url: str | None = _hidden()
+    working_directory: str | None = None
+    timeout_seconds: int = 120
+    op_map: Mapping[str, str] = _mapping()
+    subcommands: Mapping[str, str] = _mapping()
+    env: Mapping[str, str] = _mapping(repr=False)
+    cost_usd_per_call: float | None = None
+    headers: Mapping[str, str] = _mapping(repr=False)
+    sandbox_profile: str | None = None
+    sandbox_scope: str | None = None
+    sandbox_workspace: str | None = None
+
+    @property
+    def effective_transport(self) -> str:
+        return self.transport or ("http" if self.url else "stdio")
+
+    @property
+    def uses_sandbox(self) -> bool:
+        return self.effective_sandbox_scope is not None
+
+    @property
+    def effective_sandbox_scope(self) -> str | None:
+        if self.sandbox_scope:
+            return self.sandbox_scope
+        if self.sandbox_workspace:
+            return "entity"
+        return "shared" if self.sandbox_profile else None
+
+
+@dataclass(frozen=True)
+class ExternBindingEntry(_Frozen):
+    """`[externs.<name>]`, which only .NET uses. A Python host passes its externs as functions."""
+    backend: str = "http"
+    url: str | None = _hidden()
+    timeout_seconds: int = 30
+    headers: Mapping[str, str] = _mapping(repr=False)
+    module_path: str | None = None
+    export_name: str | None = None
+    fuel_limit: int = 1_000_000
+
+
+@dataclass(frozen=True)
+class ServerBindingEntry(_Frozen):
+    """`[server]`, for `aorg-server` and for Python hosts that pass these values to their own server."""
+    ingress_hmac_secret: str | None = _hidden()
+    egress_webhook_url: str | None = _hidden()
+    egress_hmac_secret: str | None = _hidden()
+    role_task_mode: str | None = None
+    role_task_hmac_secret: str | None = _hidden()
+    role_task_webhook_url: str | None = _hidden()
+    role_principals: Mapping[str, tuple[str, ...]] = _mapping()
+    admin_api_key: str | None = _hidden()
+    oidc_authority: str | None = None
+    oidc_audience: str | None = None
+    jwt_hmac_secret: str | None = _hidden()
+    jwt_issuer: str | None = None
+    jwt_audience: str | None = None
+    ingress_require_timestamp: bool = False
+    ingress_max_skew_seconds: int = 300
+    admin_role: str | None = None
+    cluster_forward_timeout_seconds: float | None = None
+    orleans_response_timeout_seconds: float | None = None
+
+
+@dataclass(frozen=True)
+class IngressTargetEntry(_Frozen):
+    """`[ingress.targets.<Target>]`."""
+    max_concurrency: int = 0
+    lane_concurrency: int = 1
+
+
+@dataclass(frozen=True)
+class IngressBindingEntry(_Frozen):
+    """`[ingress]`: limits of the synchronous path (0 is unbounded), and the durable inbox, which is on by default."""
+    max_inflight: int = 0
+    max_waiters_per_key: int = 0
+    inbox: str = "auto"
+    mode: str = "sync"
+    sync_wait_seconds: float = 0.0
+    max_prefer_wait_seconds: float = 60.0
+    lane_release: str = "handoff"
+    max_lane_depth: int = 1000
+    max_depth: int = 100_000
+    dispatch_concurrency: int = 16
+    cascade_concurrency: int = 64
+    lease_seconds: float = 30.0
+    max_attempts: int = 8
+    retry_backoff_min_seconds: float = 1.0
+    retry_backoff_max_seconds: float = 300.0
+    on_poison: str = "skip"
+    dedup_retention_hours: float = 24.0
+    dead_retention_hours: float = 168.0
+    require_idempotency_key: bool = False
+    accept_while_paused: bool = False
+    targets: Mapping[str, IngressTargetEntry] = _mapping()
+    exact_depth: bool = False
+
+    @property
+    def effective_inbox(self) -> str:
+        """`inbox`, unless `AORG_INGRESS_INBOX` is set."""
+        return _environment_choice("AORG_INGRESS_INBOX", ("off", "on", "auto")) or self.inbox
+
+    @property
+    def effective_mode(self) -> str:
+        """`mode`, unless `AORG_INGRESS_MODE` is set."""
+        return _environment_choice("AORG_INGRESS_MODE", ("sync", "async")) or self.mode
+
+
+@dataclass(frozen=True)
+class DeliveryTargetEntry(_Frozen):
+    """`[delivery.targets.<Target>]`."""
+    max_concurrency: int = 0
+
+
+@dataclass(frozen=True)
+class DeliveryBindingEntry(_Frozen):
+    """`[delivery]`: flow control for internal delivery. Without `receiver_wait_ms`, a delivery waits indefinitely."""
+    receiver_wait_ms: int | None = None
+    max_waiters_per_key: int = 0
+    max_hops: int = 0
+    internal_concurrency: int = 64
+    retry_concurrency: int = 32
+    retry_backoff_min_ms: float = 25.0
+    retry_backoff_max_ms: float = 2000.0
+    targets: Mapping[str, DeliveryTargetEntry] = _mapping()
+
+    def target_max_concurrency(self, target: str) -> int:
+        entry = self.targets.get(target)
+        return entry.max_concurrency if entry is not None else 0
+
+
+@dataclass(frozen=True)
+class McpServerToolEntry(_Frozen):
+    """`[mcp_server.tools.<name>]`."""
+    target: str
+    message: str
+    sender: str
+    description: str | None = None
+    title: str | None = None
+    destructive: bool = True
+
+
+@dataclass(frozen=True)
+class McpServerBindingEntry(_Frozen):
+    """`[mcp_server]`, which `aorg-server` serves."""
+    enabled: bool = True
+    token: str | None = _hidden()
+    jwt_role: str | None = None
+    allowed_origins: tuple[str, ...] | None = None
+    wait_seconds: float = 20.0
+    instructions: str | None = None
+    tools: Mapping[str, McpServerToolEntry] = _mapping()
+
+
+@dataclass(frozen=True)
+class SkillBindingEntry(_Frozen):
+    """`[skills.<name>]`."""
+    source_path: str
+
+
+@dataclass(frozen=True)
+class SandboxSeedFileEntry(_Frozen):
+    """`[[sandboxes.profiles.<name>.seed_files]]`."""
+    source_path: str | None = None
+    file_store_scope: str | None = None
+    file_id: str | None = None
+    destination_path: str = "/workspace"
+    read_only: bool = False
+
+
+@dataclass(frozen=True)
+class SandboxCredentialRuleEntry(_Frozen):
+    """`[[sandboxes.profiles.<name>.credentials]]`. An empty `scheme` sends the secret alone."""
+    name: str
+    hosts: tuple[str, ...]
+    header: str = "Authorization"
+    scheme: str = "Bearer"
+    secret_env: str | None = None
+    secret_value: str | None = _hidden()
+
+
+@dataclass(frozen=True)
+class SandboxCloudIdentityEntry(_Frozen):
+    """`[sandboxes.profiles.<name>.cloud_identity]`."""
+    aws_role_arn: str | None = None
+    aws_region: str | None = None
+    aws_sts_endpoint: str | None = None
+    azure_managed_identity_client_id: str | None = None
+    azure_tenant_id: str | None = None
+    azure_token_endpoint: str | None = None
+    gcp_service_account: str | None = None
+    gcp_token_endpoint: str | None = None
+    token_ttl_seconds: int = 600
+
+
+@dataclass(frozen=True)
+class SandboxProfileEntry(_Frozen):
+    """`[sandboxes.profiles.<name>]`."""
+    name: str
+    image: str | None = None
+    devcontainer_path: str | None = None
+    setup_script: str | None = None
+    workdir: str = "/workspace"
+    persist_user_toolchains: bool = True
+    cpu: float = 2.0
+    memory_mb: int = 2048
+    disk_mb: int = 10240
+    egress: str = "deny_all"
+    allowed_hosts: tuple[str, ...] = ()
+    env: Mapping[str, str] = _mapping(repr=False)
+    seed_files: tuple[SandboxSeedFileEntry, ...] = ()
+    credentials: tuple[SandboxCredentialRuleEntry, ...] = ()
+    cloud_identity: SandboxCloudIdentityEntry | None = None
+    extra: Mapping[str, Any] = _mapping(repr=False)
+
+    @property
+    def needs_proxy(self) -> bool:
+        return self.egress == "proxy_only" or bool(self.credentials)
+
+    @property
+    def needs_identity(self) -> bool:
+        cloud = self.cloud_identity
+        return cloud is not None and bool(
+            cloud.aws_role_arn or cloud.azure_managed_identity_client_id or cloud.gcp_service_account)
+
+
+@dataclass(frozen=True)
+class SandboxBindingEntry(_Frozen):
+    """`[sandboxes]`."""
+    backend: str = "local_dir"
+    root_dir: str | None = None
+    idle_ttl_minutes: float = 30.0
+    snapshot_on_idle: bool = True
+    workspace_archive: str = "none"
+    container_cli: str | None = None
+    profiles: Mapping[str, SandboxProfileEntry] = _mapping()
+    extra: Mapping[str, Any] = _mapping(repr=False)
+
+
+@dataclass(frozen=True)
+class AgentSandboxBindingEntry(_Frozen):
+    """The sandbox keys of `[agents.<name>]`."""
+    sandbox_profile: str
+    sandbox_workspace: str | None = None
+
+
+@dataclass(frozen=True)
+class OrgBindingsConfig(_Frozen):
+    """A validated bindings file. An absent section has its defaults, or is None when absence turns the feature off."""
+    providers: Mapping[str, Mapping[str, Any]] = _mapping(repr=False)
+    model_tiers: Mapping[str, ModelTierEntry] = _mapping()
+    decision_tiers: Mapping[str, DecisionTierEntry] = _mapping()
+    tunables: Mapping[str, float] = _mapping()
+    memories: Mapping[str, MemoryBindingEntry] = _mapping()
+    threads: ThreadStoreBindingEntry = ThreadStoreBindingEntry()
+    tools: Mapping[str, ToolBindingEntry] = _mapping()
+    skills: Mapping[str, SkillBindingEntry] = _mapping()
+    copilot: CopilotBindingEntry = CopilotBindingEntry()
+    thread_compaction: CompactionBindingEntry | None = None
+    agent_compactions: Mapping[str, CompactionBindingEntry] = _mapping()
+    actors: ActorStoreBindingEntry = ActorStoreBindingEntry()
+    checkpointer: CheckpointerBindingEntry = CheckpointerBindingEntry()
+    telemetry: TelemetryBindingEntry = TelemetryBindingEntry()
+    shadow: ShadowBindingEntry = ShadowBindingEntry()
+    externs: Mapping[str, ExternBindingEntry] = _mapping()
+    server: ServerBindingEntry = ServerBindingEntry()
+    ingress: IngressBindingEntry = IngressBindingEntry()
+    delivery: DeliveryBindingEntry = DeliveryBindingEntry()
+    files: FileStoreBindingEntry = FileStoreBindingEntry()
+    sandboxes: SandboxBindingEntry | None = None
+    agent_sandboxes: Mapping[str, AgentSandboxBindingEntry] = _mapping()
+    mcp_server: McpServerBindingEntry | None = None
+
+    def provider_value(self, provider: str, key: str) -> str | None:
+        """A setting from a model vendor's own section, such as `[foundry]`. None when it is blank or names an
+        environment variable that is not set."""
+        value = self.providers.get(provider.lower(), _EMPTY).get(key)
+        return value.strip() if isinstance(value, str) and value.strip() and "${" not in value else None
+
+    def find_model_tier(self, name: str | None) -> ModelTierEntry | None:
+        """The tier with this name, or else `*`, `default` or `default-llm`."""
+        return _find_tier(self.model_tiers, name, "default-llm")
+
+    def require_model_tier(self, name: str) -> ModelTierEntry:
+        tier = self.find_model_tier(name)
+        if tier is None:
+            raise KeyError(f"Missing ModelTier binding for '{name}'.")
+        return tier
+
+    def find_decision_tier(self, name: str | None) -> DecisionTierEntry | None:
+        """The tier with this name, or else `*`, `default` or `default-judge`."""
+        return _find_tier(self.decision_tiers, name, "default-judge")
+
+    def require_decision_tier(self, name: str) -> DecisionTierEntry:
+        tier = self.find_decision_tier(name)
+        if tier is None:
+            raise KeyError(f"Missing DecisionTier binding for '{name}'.")
+        return tier
+
+    def resolve_compaction(self, agent_name: str) -> CompactionBindingEntry | None:
+        """`[agents.<name>.compaction]`, or else `[threads.compaction]`."""
+        return self.agent_compactions.get(agent_name, self.thread_compaction)
+
+    def resolve_sandbox_profile(self, agent_name: str) -> SandboxProfileEntry | None:
+        agent = self.agent_sandboxes.get(agent_name)
+        return self._sandbox_profile(agent.sandbox_profile) if agent is not None else None
+
+    def resolve_tool_sandbox_profile(self, tool: ToolBindingEntry) -> SandboxProfileEntry | None:
+        """The tool's own profile, or the profile of an agent that uses the tool's workspace."""
+        return self._sandbox_profile(self._tool_profile_name(tool))
+
+    def _sandbox_profile(self, name: str | None) -> SandboxProfileEntry | None:
+        return self.sandboxes.profiles.get(name) if self.sandboxes is not None and name else None
+
+    def _tool_profile_name(self, tool: ToolBindingEntry) -> str | None:
+        workspace = tool.sandbox_workspace
+        if tool.sandbox_profile or not workspace:
+            return tool.sandbox_profile
+        owner = self.agent_sandboxes.get(workspace)
+        if owner is not None and owner.sandbox_workspace in (None, workspace):
+            return owner.sandbox_profile
+        return next((agent.sandbox_profile for agent in self.agent_sandboxes.values()
+                     if agent.sandbox_workspace == workspace), None)
+
+
+def _find_tier(tiers: Mapping[str, _T], name: str | None, last_fallback: str) -> _T | None:
+    return next((tiers[key] for key in (name, "*", "default", last_fallback) if key and key in tiers), None)
+
+
+def _environment_choice(variable: str, allowed: tuple[str, ...]) -> str | None:
+    value = os.environ.get(variable, "").strip().lower()
+    if value and value not in allowed:
+        raise OrgBindingsValidationError(f"{variable} must be one of {_quoted_list(allowed)} (got '{value}').")
+    return value or None
+
+
+# ---- Parsing ---------------------------------------------------------------------------------------------------------
+
+
+def _parse_model_tier(_: str, s: SectionReader) -> ModelTierEntry:
+    return ModelTierEntry(
+        deployment=s.text("deployment") or "",
+        protocol=s.name("protocol", ""),
+        provider=s.name("provider", "foundry"),
+        reasoning_effort=s.text("reasoning_effort"),
+        allow_builtin_tools=s.strings("allow_builtin_tools"),
+        system_message_mode=s.text("system_message_mode"),
+        input_usd_per_1m=s.number("input_usd_per_1m", 0.0),
+        output_usd_per_1m=s.number("output_usd_per_1m", 0.0),
+        cached_input_usd_per_1m=s.number("cached_input_usd_per_1m", 0.0),
+        backend_provider=s.name("backend_provider", "") or None,
+        extra=s.extra(),
+    )
+
+
+def _parse_decision_tier(_: str, s: SectionReader) -> DecisionTierEntry:
+    return DecisionTierEntry(
+        deployment=s.text("deployment") or "",
+        mode=s.name("mode", ""),
+        provider=s.name("provider", "foundry"),
+        input_usd_per_1m=s.number("input_usd_per_1m", 0.0),
+        output_usd_per_1m=s.number("output_usd_per_1m", 0.0),
+        extra=s.extra(),
+    )
+
+
+def _parse_memory(_: str, s: SectionReader) -> MemoryBindingEntry:
+    return MemoryBindingEntry(s.backend("in_memory"), s.text("path"), s.text("deployment"), s.extra())
+
+
+def _parse_threads(s: SectionReader) -> tuple[ThreadStoreBindingEntry, CompactionBindingEntry | None]:
+    compaction = s.table("compaction")
+    entry = ThreadStoreBindingEntry(
+        s.backend("in_memory"), s.text("path"), s.optional_number("ttl_hours", positive=True), s.extra())
+    return entry, None if compaction is None else _parse_compaction(compaction)
+
+
+def _parse_compaction(s: SectionReader) -> CompactionBindingEntry:
+    return CompactionBindingEntry(
+        strategy=s.choice("strategy", "none", ("none", "sliding_window", "summarize", "prune_tools")),
+        trigger_tokens=s.integer("trigger_tokens", 60_000, minimum=1),
+        trigger_ratio=s.number("trigger_ratio", 0.80, positive=True, maximum=1.0),
+        keep_last_turns=s.integer("keep_last_turns", 6, minimum=1),
+        summarizer_tier=s.text("summarizer_tier"),
+        max_tool_result_chars=s.optional_integer("max_tool_result_chars", minimum=1),
+    )
+
+
+def _parse_actors(s: SectionReader) -> ActorStoreBindingEntry:
+    return ActorStoreBindingEntry(s.backend("in_memory"), s.text("path"), s.extra())
+
+
+def _parse_files(s: SectionReader) -> FileStoreBindingEntry:
+    return FileStoreBindingEntry(
+        backend=s.backend("in_memory"),
+        path=s.text("path"),
+        max_bytes=s.integer("max_bytes", 25 * 1024 * 1024, minimum=1, maximum=_INT64_MAX),
+        max_model_bytes=s.integer("max_model_bytes", 10 * 1024 * 1024, minimum=1, maximum=_INT64_MAX),
+        ttl_hours=s.optional_number("ttl_hours", positive=True, quoted=True),
+        allowed_media_types=s.strings("allowed_media_types"),
+        extra=s.extra(),
+    )
+
+
+def _parse_checkpointer(s: SectionReader) -> CheckpointerBindingEntry:
+    return CheckpointerBindingEntry(
+        s.choice("backend", "memory", ("memory", "sqlite", "postgres")), s.text("path"), s.text("connection_string"),
+        s.extra())
+
+
+def _parse_telemetry(s: SectionReader) -> TelemetryBindingEntry:
+    return TelemetryBindingEntry(s.text("otlp_endpoint"), s.text("service_name"), s.text("replay_log"))
+
+
+def _parse_shadow(s: SectionReader) -> ShadowBindingEntry:
+    return ShadowBindingEntry(
+        s.text("bundle"), s.text("tunables_file"), s.text("divergence_log"), s.number("sample_rate", 1.0, maximum=1.0))
+
+
+def _parse_copilot(s: SectionReader) -> CopilotBindingEntry:
+    return CopilotBindingEntry(
+        s.text("cwd"), s.text("github_token"), s.boolean("use_logged_in_user", True), s.text("cli_path"))
+
+
+def _parse_tool(_: str, s: SectionReader) -> ToolBindingEntry:
+    return ToolBindingEntry(
+        backend=s.name("backend", "native"),
+        transport=s.name("transport", "") or None,
+        command=s.text("command"),
+        args=s.arguments("args"),
+        url=s.text("url"),
+        working_directory=s.text("cwd"),
+        timeout_seconds=s.integer("timeout_sec", 120),
+        op_map=s.text_map("map"),
+        subcommands=s.text_map("subcommand"),
+        env=s.text_map("env"),
+        cost_usd_per_call=s.optional_number("cost_usd_per_call"),
+        headers=s.text_map("header"),
+        sandbox_profile=s.text("sandbox_profile", blank=False),
+        sandbox_scope=s.choice("sandbox_scope", "", ("shared", "correlation", "entity", "caller")) or None,
+        sandbox_workspace=s.text("sandbox_workspace", blank=False),
+    )
+
+
+def _parse_extern(_: str, s: SectionReader) -> ExternBindingEntry:
+    return ExternBindingEntry(
+        backend=s.name("backend", "http"),
+        url=s.text("url"),
+        timeout_seconds=s.integer("timeout_sec", 30),
+        headers=s.text_map("header"),
+        module_path=s.text("module"),
+        export_name=s.text("export"),
+        fuel_limit=s.integer("fuel", 1_000_000, minimum=1, maximum=_INT64_MAX),
+    )
+
+
+def _parse_server(s: SectionReader) -> ServerBindingEntry:
+    # `role_principal.Reviewer = "ana, bo"`, or the same roles in a `[server.role_principals]` table.
+    listed = {**s.text_map("role_principal"), **s.text_map("role_principals")}
+    principals = {role: tuple(name.strip() for name in names.split(",") if name.strip()) for role, names in listed.items()}
+    return ServerBindingEntry(
+        ingress_hmac_secret=s.secret("ingress_hmac_secret"),
+        egress_webhook_url=s.text("egress_webhook_url"),
+        egress_hmac_secret=s.secret("egress_hmac_secret"),
+        role_task_mode=s.text("role_task_mode"),
+        role_task_hmac_secret=s.secret("role_task_hmac_secret"),
+        role_task_webhook_url=s.text("role_task_webhook_url"),
+        role_principals={role: names for role, names in principals.items() if names},
+        admin_api_key=s.secret("admin_api_key"),
+        oidc_authority=s.text("oidc_authority"),
+        oidc_audience=s.text("oidc_audience"),
+        jwt_hmac_secret=s.secret("jwt_hmac_secret"),
+        jwt_issuer=s.text("jwt_issuer"),
+        jwt_audience=s.text("jwt_audience"),
+        ingress_require_timestamp=s.boolean("ingress_require_timestamp", False),
+        ingress_max_skew_seconds=s.integer("ingress_max_skew_sec", 300, minimum=1),
+        admin_role=s.text("admin_role"),
+        cluster_forward_timeout_seconds=s.optional_number("cluster_forward_timeout_sec", positive=True),
+        orleans_response_timeout_seconds=s.optional_number("orleans_response_timeout_sec", positive=True),
+    )
+
+
+def _parse_ingress(s: SectionReader) -> IngressBindingEntry:
+    s.allow_only(
+        "max_inflight", "max_waiters_per_key", "inbox", "mode", "sync_wait_sec", "max_prefer_wait_sec", "lane_release",
+        "max_lane_depth", "max_depth", "dispatch_concurrency", "cascade_concurrency", "lease_sec", "max_attempts",
+        "retry_backoff_sec", "on_poison", "dedup_retention_hours", "dead_retention_hours", "require_idempotency_key",
+        "accept_while_paused", "exact_depth", "targets")
+    backoff = s.interval("retry_backoff_sec", (1.0, 300.0), "seconds")
+
+    def target(_: str, t: SectionReader) -> IngressTargetEntry:
+        t.allow_only("max_concurrency", "lane_concurrency")
+        return IngressTargetEntry(t.integer("max_concurrency", 0), t.integer("lane_concurrency", 1, minimum=1))
+
+    return IngressBindingEntry(
+        max_inflight=s.integer("max_inflight", 0),
+        max_waiters_per_key=s.integer("max_waiters_per_key", 0),
+        inbox=s.choice("inbox", "auto", ("off", "on", "auto"), ignore_case=False),
+        mode=s.choice("mode", "sync", ("sync", "async"), ignore_case=False),
+        sync_wait_seconds=s.number("sync_wait_sec", 0.0),
+        max_prefer_wait_seconds=s.number("max_prefer_wait_sec", 60.0),
+        lane_release=s.choice("lane_release", "handoff", ("handoff", "completed"), ignore_case=False),
+        max_lane_depth=s.integer("max_lane_depth", 1000, minimum=1),
+        max_depth=s.integer("max_depth", 100_000, minimum=1),
+        dispatch_concurrency=s.integer("dispatch_concurrency", 16, minimum=1),
+        cascade_concurrency=s.integer("cascade_concurrency", 64, minimum=1),
+        lease_seconds=s.number("lease_sec", 30.0, positive=True),
+        max_attempts=s.integer("max_attempts", 8, minimum=1),
+        retry_backoff_min_seconds=backoff[0],
+        retry_backoff_max_seconds=backoff[1],
+        on_poison=s.choice("on_poison", "skip", ("skip", "block_lane"), ignore_case=False),
+        dedup_retention_hours=s.number("dedup_retention_hours", 24.0, positive=True),
+        dead_retention_hours=s.number("dead_retention_hours", 168.0, positive=True),
+        require_idempotency_key=s.boolean("require_idempotency_key", False),
+        accept_while_paused=s.boolean("accept_while_paused", False),
+        targets=s.named("targets", target),
+        exact_depth=s.boolean("exact_depth", False),
+    )
+
+
+def _parse_delivery(s: SectionReader) -> DeliveryBindingEntry:
+    s.allow_only("receiver_wait_ms", "max_waiters_per_key", "max_hops", "internal_concurrency", "retry_concurrency",
+                 "retry_backoff_ms", "targets")
+    backoff = s.interval("retry_backoff_ms", (25.0, 2000.0), "milliseconds")
+
+    def target(_: str, t: SectionReader) -> DeliveryTargetEntry:
+        t.allow_only("max_concurrency")
+        return DeliveryTargetEntry(t.integer("max_concurrency", 0))
+
+    return DeliveryBindingEntry(
+        receiver_wait_ms=s.optional_integer("receiver_wait_ms"),
+        max_waiters_per_key=s.integer("max_waiters_per_key", 0),
+        max_hops=s.integer("max_hops", 0),
+        internal_concurrency=s.integer("internal_concurrency", 64, minimum=1),
+        retry_concurrency=s.integer("retry_concurrency", 32, minimum=1),
+        retry_backoff_min_ms=backoff[0],
+        retry_backoff_max_ms=backoff[1],
+        targets=s.named("targets", target),
+    )
+
+
+def _parse_mcp_server(s: SectionReader) -> McpServerBindingEntry:
+    s.allow_only("enabled", "token", "jwt_role", "allowed_origins", "wait_sec", "instructions", "tools")
+
+    def tool(name: str, t: SectionReader) -> McpServerToolEntry:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
             raise OrgBindingsValidationError(
-                f"[{section}].max_tool_result_chars must be > 0 (got {max_tool_result_chars})."
-            )
+                f"{t.label}: MCP tool names must be 1-64 characters of A-Z, a-z, 0-9, '_' or '-'.")
+        t.allow_only("target", "message", "sender", "description", "title", "destructive")
+        return McpServerToolEntry(
+            t.required("target"), t.required("message"), t.required("sender"), t.text("description"), t.text("title"),
+            t.boolean("destructive", True))
 
-    return {
-        "strategy": strategy,
-        "trigger_tokens": trigger_tokens,
-        "trigger_ratio": trigger_ratio,
-        "keep_last_turns": keep_last_turns,
-        "summarizer_tier": raw.get("summarizer_tier"),
-        "max_tool_result_chars": max_tool_result_chars,
-    }
-
-
-def resolve_model_provider(tier_cfg: dict[str, Any] | None) -> str:
-    """Which model vendor actually serves a tier.
-
-    An omitted ``provider`` is Foundry. ``provider = "deepagents"`` selects the
-    LangChain harness and uses ``backend_provider`` (also Foundry when omitted).
-    Every other provider name is used as written, so a Bedrock summarizer tier
-    does not inherit the calling agent's provider.
-    """
-    cfg = tier_cfg or {}
-    provider = str(cfg.get("provider") or "foundry").strip().lower() or "foundry"
-    if provider == "deepagents":
-        return str(cfg.get("backend_provider") or "foundry").strip().lower() or "foundry"
-    return provider
+    return McpServerBindingEntry(
+        enabled=s.boolean("enabled", True),
+        token=s.text("token", blank=False),
+        jwt_role=s.text("jwt_role", blank=False),
+        allowed_origins=s.strings("allowed_origins"),
+        wait_seconds=s.number("wait_sec", 20.0, maximum=300.0),
+        instructions=s.text("instructions"),
+        tools=s.named("tools", tool),
+    )
 
 
-_MODEL_TIER_FALLBACKS = ("*", "default", "default-llm")
-_DECISION_TIER_FALLBACKS = ("*", "default", "default-judge")
+def _parse_sandboxes(s: SectionReader) -> SandboxBindingEntry:
+    root_dir, path = s.text("root_dir"), s.text("path")
+    return SandboxBindingEntry(
+        backend=s.backend("local_dir"),
+        root_dir=root_dir or path,
+        idle_ttl_minutes=s.number("idle_ttl_minutes", 30.0, positive=True),
+        snapshot_on_idle=s.boolean("snapshot_on_idle", True),
+        workspace_archive=s.choice("workspace_archive", "none", ("none", "filestore")),
+        container_cli=s.text("container_cli"),
+        profiles=s.named("profiles", _parse_sandbox_profile),
+        extra=s.extra(),
+    )
 
 
-def resolve_model_tier(
-    model_tiers: dict[str, dict[str, Any]] | None,
-    tier_name: str | None,
-) -> dict[str, Any] | None:
-    """Resolve a model tier by exact name, then '*', 'default', or 'default-llm'."""
-    if not isinstance(model_tiers, dict):
+def _parse_sandbox_profile(name: str, s: SectionReader) -> SandboxProfileEntry:
+    identity = s.table("cloud_identity")
+    return SandboxProfileEntry(
+        name=name,
+        image=s.text("image"),
+        devcontainer_path=s.text("devcontainer"),
+        setup_script=s.text("setup_script"),
+        workdir=s.text("workdir") or "/workspace",
+        persist_user_toolchains=s.boolean("persist_user_toolchains", True),
+        cpu=s.number("cpu", 2.0, positive=True),
+        memory_mb=s.integer("memory_mb", 2048, minimum=1),
+        disk_mb=s.integer("disk_mb", 10240, minimum=1),
+        egress=s.choice("egress", "deny_all", ("deny_all", "proxy_only", "allow_all")),
+        allowed_hosts=s.strings("allowed_hosts") or (),
+        env=s.text_map("env"),
+        seed_files=tuple(_parse_seed_file(item) for item in s.tables("seed_files")),
+        credentials=tuple(_parse_credential_rule(item) for item in s.tables("credentials")),
+        cloud_identity=None if identity is None else _parse_cloud_identity(identity),
+        extra=s.extra(),
+    )
+
+
+def _parse_seed_file(s: SectionReader) -> SandboxSeedFileEntry:
+    source, scope = s.text("src"), s.text("file_store_scope")
+    if source is None and scope is None:
+        raise OrgBindingsValidationError(f"{s.label} requires either 'src' or 'file_store_scope'.")
+    return SandboxSeedFileEntry(
+        source, scope, s.text("file_id"), s.text("dest", blank=False) or "/workspace", s.boolean("readonly", False))
+
+
+def _parse_credential_rule(s: SectionReader) -> SandboxCredentialRuleEntry:
+    name, hosts = s.required("name"), s.strings("hosts", skip_blank=True)
+    if not hosts:
+        raise OrgBindingsValidationError(f"{s.label} '{name}' requires at least one entry in 'hosts'.")
+    secret_env, secret_value = s.text("secret_env"), s.secret("secret_value")
+    if secret_env is None and secret_value is None:
+        raise OrgBindingsValidationError(f"{s.label} '{name}' requires 'secret_env' (or 'secret_value').")
+    scheme = s.text("scheme")
+    return SandboxCredentialRuleEntry(
+        name, hosts, s.text("header", blank=False) or "Authorization",
+        scheme or ("" if "scheme" in s else "Bearer"), secret_env, secret_value)
+
+
+def _parse_cloud_identity(s: SectionReader) -> SandboxCloudIdentityEntry:
+    return SandboxCloudIdentityEntry(
+        aws_role_arn=s.text("aws_role_arn"),
+        aws_region=s.text("aws_region"),
+        aws_sts_endpoint=s.text("aws_sts_endpoint"),
+        azure_managed_identity_client_id=s.text("azure_managed_identity_client_id"),
+        azure_tenant_id=s.text("azure_tenant_id"),
+        azure_token_endpoint=s.text("azure_token_endpoint"),
+        gcp_service_account=s.text("gcp_service_account"),
+        gcp_token_endpoint=s.text("gcp_token_endpoint"),
+        token_ttl_seconds=s.integer("token_ttl_sec", 600, minimum=60, maximum=43200),
+    )
+
+
+def _parse_agent_sandbox(s: SectionReader) -> AgentSandboxBindingEntry | None:
+    profile, workspace = s.text("sandbox_profile", blank=False), s.text("sandbox_workspace", blank=False)
+    if profile is None:
+        if workspace is not None:
+            raise s.error("sandbox_workspace", "requires sandbox_profile to be set.")
         return None
-    if tier_name and tier_name in model_tiers:
-        return model_tiers[tier_name]
-    for fb in _MODEL_TIER_FALLBACKS:
-        if fb in model_tiers:
-            return model_tiers[fb]
-    return None
+    return AgentSandboxBindingEntry(profile, workspace)
 
 
-def require_model_tier(
-    model_tiers: dict[str, dict[str, Any]] | None,
-    tier_name: str,
-) -> dict[str, Any]:
-    cfg = resolve_model_tier(model_tiers, tier_name)
-    if cfg is None:
-        raise KeyError(f"Missing ModelTier binding for '{tier_name}'.")
-    return cfg
+# Any other section is a model vendor's own.
+_SECTIONS = frozenset((
+    "models", "judges", "memories", "tools", "externs", "skills", "tunables", "threads", "actors", "files",
+    "checkpointer", "telemetry", "shadow", "copilot", "server", "ingress", "delivery", "sandboxes", "agents",
+    "mcp_server", "events",
+))
 
 
-def resolve_decision_tier(
-    decision_tiers: dict[str, dict[str, Any]] | None,
-    tier_name: str | None,
-) -> dict[str, Any] | None:
-    """Resolve a decision tier by exact name, then '*', 'default', or 'default-judge'."""
-    if not isinstance(decision_tiers, dict):
-        return None
-    if tier_name and tier_name in decision_tiers:
-        return decision_tiers[tier_name]
-    for fb in _DECISION_TIER_FALLBACKS:
-        if fb in decision_tiers:
-            return decision_tiers[fb]
-    return None
+def _parse_providers(table: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    providers: dict[str, dict[str, Any]] = {}
+    for name, values in table.items():
+        if name in _SECTIONS or not isinstance(values, Mapping):
+            continue
+        provider = providers.setdefault(name.lower(), {})
+        for key, value in values.items():
+            text = _toml_text(value)
+            provider[key] = value if text is None else text
+    return providers
 
 
-def require_decision_tier(
-    decision_tiers: dict[str, dict[str, Any]] | None,
-    tier_name: str,
-) -> dict[str, Any]:
-    cfg = resolve_decision_tier(decision_tiers, tier_name)
-    if cfg is None:
-        raise KeyError(f"Missing DecisionTier binding for '{tier_name}'.")
-    return cfg
+def parse_bindings(table: Mapping[str, Any]) -> OrgBindingsConfig:
+    """Validates a parsed TOML document. `load_bindings` also reads the file and fills in `${NAME}` variables."""
+    if table.get("events"):
+        raise OrgBindingsValidationError(
+            f"[events.{next(iter(table['events']))}] works only in organizations created from an AI app "
+            "(aorg-server --profile desktop or hosted). Nothing listens to it here.")
 
+    def section(name: str, *, quoted: bool = True) -> SectionReader:
+        return SectionReader(name, table.get(name, {}), quoted=quoted)
+
+    threads, thread_compaction = _parse_threads(section("threads"))
+    agents = section("agents").entries(lambda _, s: (_parse_agent_sandbox(s), s.table("compaction")))
+    skills = section("skills").entries(lambda _, s: s.text("source"))
+    tunables = section("tunables", quoted=False)
+    config = OrgBindingsConfig(
+        providers=_parse_providers(table),
+        model_tiers=section("models").named("tiers", _parse_model_tier, dotted=True),
+        decision_tiers=section("judges").named("decision_tiers", _parse_decision_tier, dotted=True),
+        tunables={key: tunables.number(key, 0.0, minimum=None) for key in table.get("tunables", {})},
+        memories=section("memories").entries(_parse_memory, dotted=True),
+        threads=threads,
+        tools=section("tools").entries(_parse_tool),
+        skills={name: SkillBindingEntry(source) for name, source in skills.items() if source},
+        copilot=_parse_copilot(section("copilot")),
+        thread_compaction=thread_compaction,
+        agent_compactions={name: _parse_compaction(s) for name, (_, s) in agents.items() if s is not None},
+        actors=_parse_actors(section("actors")),
+        checkpointer=_parse_checkpointer(section("checkpointer")),
+        telemetry=_parse_telemetry(section("telemetry")),
+        shadow=_parse_shadow(section("shadow")),
+        externs=section("externs").entries(_parse_extern),
+        server=_parse_server(section("server")),
+        ingress=_parse_ingress(section("ingress", quoted=False)),
+        delivery=_parse_delivery(section("delivery", quoted=False)),
+        files=_parse_files(section("files", quoted=False)),
+        sandboxes=_parse_sandboxes(section("sandboxes", quoted=False)) if "sandboxes" in table else None,
+        agent_sandboxes={name: sandbox for name, (sandbox, _) in agents.items() if sandbox is not None},
+        mcp_server=_parse_mcp_server(section("mcp_server", quoted=False)) if "mcp_server" in table else None,
+    )
+    _validate_sandbox_references(config)
+    return config
+
+
+def _validate_sandbox_references(config: OrgBindingsConfig) -> None:
+    profiles = config.sandboxes.profiles if config.sandboxes is not None else _EMPTY
+    workspaces: dict[str, tuple[str, str]] = {}
+
+    def register_workspace(workspace: str, profile: str, source: str) -> None:
+        first_profile, first_source = workspaces.setdefault(workspace, (profile, source))
+        if first_profile != profile:
+            raise OrgBindingsValidationError(
+                f"Shared sandbox_workspace '{workspace}' has conflicting sandbox_profile bindings: "
+                f"'{first_profile}' ({first_source}) vs '{profile}' ({source}).")
+
+    for name, agent in config.agent_sandboxes.items():
+        if agent.sandbox_profile not in profiles:
+            raise OrgBindingsValidationError(
+                f"[agents.{name}].sandbox_profile '{agent.sandbox_profile}' is not defined under [sandboxes.profiles.*].")
+        register_workspace(agent.sandbox_workspace or name, agent.sandbox_profile, f"[agents.{name}]")
+
+    for name, tool in config.tools.items():
+        if not tool.uses_sandbox:
+            continue
+        if tool.backend != "cli" and (tool.backend, tool.effective_transport) != ("mcp", "stdio"):
+            raise OrgBindingsValidationError(
+                f"[tools.{name}] sandbox options are only supported for backend='cli' or backend='mcp' with transport='stdio' "
+                f"(got backend='{tool.backend}', transport='{tool.effective_transport}').")
+        if config.sandboxes is None:
+            raise OrgBindingsValidationError(
+                f"[tools.{name}] specifies sandbox execution, but no [sandboxes] section is configured.")
+        if tool.sandbox_scope == "caller":
+            if tool.sandbox_workspace:
+                raise OrgBindingsValidationError(
+                    f"[tools.{name}] cannot combine sandbox_scope = \"caller\" with sandbox_workspace.")
+            if tool.sandbox_profile:
+                raise OrgBindingsValidationError(
+                    f"[tools.{name}] cannot combine sandbox_scope = \"caller\" with sandbox_profile "
+                    "(the calling agent's own sandbox profile is always used).")
+            continue
+        profile = config._tool_profile_name(tool)
+        if profile is None:
+            raise OrgBindingsValidationError(
+                f"[tools.{name}] requires sandbox_profile (or a sandbox_workspace referencing an agent with sandbox_profile).")
+        if profile not in profiles:
+            raise OrgBindingsValidationError(
+                f"[tools.{name}].sandbox_profile '{profile}' is not defined under [sandboxes.profiles.*].")
+        if tool.sandbox_workspace:
+            register_workspace(tool.sandbox_workspace, profile, f"[tools.{name}]")
+
+
+# ---- Files and environment variables ---------------------------------------------------------------------------------
 
 _ENV_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
@@ -176,11 +1240,15 @@ def _expand_env(obj: Any, fallback_env: dict[str, str] | None = None) -> Any:
     return obj
 
 
-def load_bindings(path: str | Path) -> dict[str, Any]:
+def load_bindings(path: str | Path) -> OrgBindingsConfig:
+    """Reads a bindings file. `${NAME}` comes from the environment, or else from the nearest `.env` file."""
     p = Path(path).resolve()
     dotenv = _load_nearest_dotenv(p.parent)
     with open(p, "rb") as f:
-        return _expand_env(tomllib.load(f), dotenv)
+        return parse_bindings(_expand_env(tomllib.load(f), dotenv))
+
+
+# ---- Checks against an organization ----------------------------------------------------------------------------------
 
 
 def extract_tunable_bounds(bundle: dict[str, Any]) -> dict[str, tuple[float, float]]:
@@ -208,655 +1276,77 @@ def extract_tunable_bounds(bundle: dict[str, Any]) -> dict[str, tuple[float, flo
     return bounds
 
 
-def validate_tunables(bindings: dict[str, Any], bundle: dict[str, Any]) -> dict[str, float]:
-    overrides = bindings.get("tunables", {})
+def validate_tunables(bindings: OrgBindingsConfig, bundle: dict[str, Any]) -> dict[str, float]:
+    """The `[tunables]` overrides, each inside the range the organization was verified with."""
     bounds = extract_tunable_bounds(bundle)
-    validated: dict[str, float] = {}
-    for k, val in overrides.items():
-        if k not in bounds:
-            raise OrgBindingsValidationError(f"Unknown tunable override '{k}'")
-        lo, hi = bounds[k]
-        fval = float(val)
-        if not math.isfinite(fval) or fval < lo or fval > hi:
-            raise OrgBindingsValidationError(f"Tunable '{k}={fval}' outside proven finite range [{lo}..{hi}]")
-        validated[k] = fval
-    return validated
+    for name, value in bindings.tunables.items():
+        if name not in bounds:
+            raise OrgBindingsValidationError(f"Unknown tunable override '{name}'")
+        lo, hi = bounds[name]
+        if not lo <= value <= hi:
+            raise OrgBindingsValidationError(f"Tunable '{name}={value}' outside proven finite range [{lo}..{hi}]")
+    return dict(bindings.tunables)
 
 
-def validate_bindings_config(bindings: dict[str, Any], bundle: dict[str, Any] | None = None) -> dict[str, float]:
-    """Eagerly validate TOML binding sections matching `.NET` `OrgBindingsLoader` rules."""
-    if bindings.get("events"):
-        raise OrgBindingsValidationError(
-            f"[events.{next(iter(bindings['events']))}] works only in organizations created from an AI app "
-            "(aorg-server --profile desktop or hosted). Nothing listens to it here."
-        )
-    th = bindings.get("threads") or {}
-    if th.get("ttl_hours") is not None:
-        ttl = float(th["ttl_hours"])
-        if not math.isfinite(ttl) or ttl <= 0.0:
-            raise OrgBindingsValidationError(f"[threads].ttl_hours must be a finite number > 0 (got {ttl}).")
-
-    sh = bindings.get("shadow") or {}
-    if sh.get("sample_rate") is not None:
-        sr = float(sh["sample_rate"])
-        if not math.isfinite(sr) or sr < 0.0 or sr > 1.0:
-            raise OrgBindingsValidationError(f"[shadow].sample_rate must be a finite number in [0.0, 1.0] (got {sr}).")
-
-    for section_name, comp in _iter_compaction_sections(bindings):
-        parse_compaction_binding(comp, section_name)
-
-    # Phase 3: validate model tier & tool cost pricing fields (finite numbers >= 0) matching .NET BindingsConfig
-    tiers = (bindings.get("models") or {}).get("tiers") or {}
-    if isinstance(tiers, dict):
-        for tname, tcfg in tiers.items():
-            if not isinstance(tcfg, dict):
-                continue
-            for pkey in ("input_usd_per_1m", "output_usd_per_1m"):
-                if tcfg.get(pkey) is not None:
-                    pval = float(tcfg[pkey])
-                    if not math.isfinite(pval) or pval < 0.0:
-                        raise OrgBindingsValidationError(f"[models.tiers.{tname}].{pkey} must be a finite number >= 0 (got {pval}).")
-    tools_cfg = bindings.get("tools") or {}
-    if isinstance(tools_cfg, dict):
-        for tname, tcfg in tools_cfg.items():
-            if isinstance(tcfg, dict) and tcfg.get("cost_usd_per_call") is not None:
-                cval = float(tcfg["cost_usd_per_call"])
-                if not math.isfinite(cval) or cval < 0.0:
-                    raise OrgBindingsValidationError(f"[tools.{tname}].cost_usd_per_call must be a finite number >= 0 (got {cval}).")
-
-    for key in SERVER_TIMEOUT_KEYS:
-        server_timeout_sec(bindings, key)
-
-    files_cfg = bindings.get("files")
-    if files_cfg is not None:
-        if not isinstance(files_cfg, dict):
-            raise OrgBindingsValidationError("[files] must be a table.")
-        backend = str(files_cfg.get("backend", "in_memory")).strip()
-        if not backend:
-            raise OrgBindingsValidationError("[files].backend cannot be empty.")
-        for key in ("max_bytes", "max_model_bytes"):
-            if files_cfg.get(key) is not None:
-                raw = files_cfg[key]
-                if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
-                    raise OrgBindingsValidationError(f"[files].{key} must be an integer > 0 (got '{raw}').")
-        if files_cfg.get("ttl_hours") is not None:
-            ttl = float(files_cfg["ttl_hours"])
-            if not math.isfinite(ttl) or ttl <= 0.0:
-                raise OrgBindingsValidationError(f"[files].ttl_hours must be > 0 (got {ttl}).")
-        if files_cfg.get("allowed_media_types") is not None:
-            amt = files_cfg["allowed_media_types"]
-            if not isinstance(amt, list) or not all(isinstance(x, str) and x.strip() for x in amt):
-                raise OrgBindingsValidationError("[files].allowed_media_types must be an array of non-empty MIME strings.")
-
-    validate_ingress_bindings(bindings)
-    validate_delivery_bindings(bindings)
-    validate_sandbox_bindings(bindings)
-    if bundle is not None:
-        ir = bundle.get("ir") if isinstance(bundle, dict) else None
-        validate_ingress_targets_for_ir(bindings, ir)
-        validate_tool_sandbox_for_ir(bindings, ir)
-
-    return validate_tunables(bindings, bundle) if bundle is not None else {}
+def validate_against_bundle(bindings: OrgBindingsConfig, bundle: dict[str, Any]) -> dict[str, float]:
+    """Checks what only the organization can tell (.NET `OrgBindingsLoader.ValidateAgainstSpec`). Returns the tunable
+    overrides."""
+    validate_ingress_targets(bindings.ingress, bundle["ir"])
+    _validate_tool_sandboxes(bindings, bundle["ir"])
+    return validate_tunables(bindings, bundle)
 
 
-INGRESS_KEYS = (
-    "max_inflight", "max_waiters_per_key", "inbox", "mode", "sync_wait_sec", "max_prefer_wait_sec", "lane_release",
-    "max_lane_depth", "max_depth", "dispatch_concurrency", "cascade_concurrency", "lease_sec", "max_attempts",
-    "retry_backoff_sec", "on_poison", "dedup_retention_hours", "dead_retention_hours", "require_idempotency_key",
-    "accept_while_paused", "exact_depth",
-)
-_INGRESS_INTS = {"max_inflight": 0, "max_waiters_per_key": 0, "max_lane_depth": 1, "max_depth": 1,
-                 "dispatch_concurrency": 1, "cascade_concurrency": 1, "max_attempts": 1}
-_INGRESS_SECONDS = {"sync_wait_sec": False, "max_prefer_wait_sec": False, "lease_sec": True,
-                    "dedup_retention_hours": True, "dead_retention_hours": True}
-_INGRESS_CHOICES = {"inbox": ("off", "on", "auto"), "mode": ("sync", "async"), "lane_release": ("handoff", "completed"),
-                    "on_poison": ("skip", "block_lane")}
-
-
-def _is_number(raw: Any) -> bool:
-    return isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(raw)
-
-
-def validate_ingress_bindings(bindings: dict[str, Any]) -> None:
-    """`[ingress]` and `[ingress.targets.<Target>]`, matching .NET `IngressBindingEntry` parsing: synchronous-path
-    limits (`max_inflight`, `max_waiters_per_key`; 0 = unbounded) and the durable inbox keys (`inbox` defaults to
-    `"auto"`: the inbox is on and its store follows `[actors]`; `"off"` is the synchronous path)."""
-    if "ingress" not in bindings:
-        return
-    section = bindings["ingress"]
-    if not isinstance(section, dict):
-        raise OrgBindingsValidationError("[ingress] must be a table.")
-    for key, raw in section.items():
-        if key == "targets":
-            _validate_ingress_targets(raw)
-        elif key not in INGRESS_KEYS:
-            raise OrgBindingsValidationError(f"Unknown key '{key}' in [ingress]. Expected one of: {', '.join(INGRESS_KEYS)}.")
-        elif key in _INGRESS_INTS:
-            low = _INGRESS_INTS[key]
-            if isinstance(raw, bool) or not isinstance(raw, int) or raw < low:
-                raise OrgBindingsValidationError(f"[ingress].{key} must be an integer >= {low} (got '{raw}').")
-        elif key in _INGRESS_SECONDS:
-            positive = _INGRESS_SECONDS[key]
-            if not _is_number(raw) or raw < 0 or (positive and raw == 0):
-                raise OrgBindingsValidationError(f"[ingress].{key} must be a finite number {'>' if positive else '>='} 0 (got '{raw}').")
-        elif key in _INGRESS_CHOICES:
-            allowed = _INGRESS_CHOICES[key]
-            if not isinstance(raw, str) or raw.strip() not in allowed:
-                raise OrgBindingsValidationError(
-                    f"[ingress].{key} must be one of {', '.join(f'{chr(34)}{a}{chr(34)}' for a in allowed)} (got {raw!r}).")
-        elif key == "retry_backoff_sec":
-            if (not isinstance(raw, list) or len(raw) != 2 or not all(_is_number(v) for v in raw)
-                    or raw[0] < 0 or raw[1] < raw[0]):
-                raise OrgBindingsValidationError(
-                    f"[ingress].retry_backoff_sec must be [min, max] seconds with 0 <= min <= max (got '{raw}').")
-        elif not isinstance(raw, bool):
-            raise OrgBindingsValidationError(f"[ingress].{key} must be true or false (got '{raw}').")
-
-
-def _validate_ingress_targets(targets: Any) -> None:
-    if not isinstance(targets, dict):
-        raise OrgBindingsValidationError("[ingress.targets] must contain one table per target.")
-    for target, cfg in targets.items():
-        if not isinstance(cfg, dict):
-            raise OrgBindingsValidationError(f"[ingress.targets.{target}] must be a table.")
-        for key, raw in cfg.items():
-            if key not in ("max_concurrency", "lane_concurrency"):
-                raise OrgBindingsValidationError(
-                    f"Unknown key '{key}' in [ingress.targets.{target}]. Expected 'max_concurrency' or 'lane_concurrency'.")
-            low = 0 if key == "max_concurrency" else 1
-            if isinstance(raw, bool) or not isinstance(raw, int) or raw < low:
-                raise OrgBindingsValidationError(f"[ingress.targets.{target}].{key} must be an integer >= {low} (got '{raw}').")
-
-
-def validate_ingress_targets_for_ir(bindings: dict[str, Any] | None, ir: dict[str, Any] | None) -> None:
-    if not bindings or not ir:
-        return
-    targets = ((bindings.get("ingress") or {}).get("targets")) if isinstance(bindings.get("ingress"), dict) else None
-    if not isinstance(targets, dict):
-        return
-    actors = {a["name"]: a for a in (ir.get("actors") or []) if isinstance(a, dict) and "name" in a}
-    for target, cfg in targets.items():
-        if not isinstance(cfg, dict):
-            continue
-        lc = cfg.get("lane_concurrency", 1)
-        if isinstance(lc, int) and not isinstance(lc, bool) and lc > 1:
-            actor = actors.get(target)
-            reentrant = actor is not None and (
-                bool(actor.get("isReentrant"))
-                or any(bool(h.get("isReentrant")) for h in (actor.get("handlers") or []) if isinstance(h, dict))
-            )
-            if not reentrant:
-                raise OrgBindingsValidationError(
-                    f"[ingress.targets.{target}].lane_concurrency > 1 is only supported for reentrant actors.")
-
-
-def effective_ingress_inbox(cfg: dict[str, Any] | None) -> str:
-    env_val = os.environ.get("AORG_INGRESS_INBOX")
-    if env_val is not None and env_val.strip():
-        v = env_val.strip().lower()
-        if v not in ("off", "on", "auto"):
-            raise OrgBindingsValidationError(f"AORG_INGRESS_INBOX must be one of \"off\", \"on\", \"auto\" (got {env_val!r}).")
-        return v
-    return str((cfg or {}).get("inbox", "auto")).strip()
-
-
-def ingress_inbox_enabled(bindings: dict[str, Any] | None) -> bool:
-    return effective_ingress_inbox((bindings or {}).get("ingress")) in ("on", "auto")
-
-
-DELIVERY_KEYS = (
-    "receiver_wait_ms", "max_waiters_per_key", "max_hops",
-    "internal_concurrency", "retry_concurrency", "retry_backoff_ms",
-)
-_DELIVERY_INTS = {
-    "receiver_wait_ms": 0, "max_waiters_per_key": 0, "max_hops": 0,
-    "internal_concurrency": 1, "retry_concurrency": 1,
-}
-
-
-def validate_delivery_bindings(bindings: dict[str, Any]) -> None:
-    """`[delivery]` and `[delivery.targets.<Target>]`, matching .NET `DeliveryBindingEntry` parsing."""
-    if "delivery" not in bindings:
-        return
-    section = bindings["delivery"]
-    if not isinstance(section, dict):
-        raise OrgBindingsValidationError("[delivery] must be a table.")
-    for key, raw in section.items():
-        if key == "targets":
-            _validate_delivery_targets(raw)
-        elif key not in DELIVERY_KEYS:
+def validate_ingress_targets(ingress: IngressBindingEntry, ir: dict[str, Any]) -> None:
+    reentrant = {
+        actor["name"] for actor in ir.get("actors") or []
+        if actor.get("isReentrant") or any(handler.get("isReentrant") for handler in actor.get("handlers") or [])
+    }
+    for name, target in ingress.targets.items():
+        if target.lane_concurrency > 1 and name not in reentrant:
             raise OrgBindingsValidationError(
-                f"Unknown key '{key}' in [delivery]. Expected one of: {', '.join(DELIVERY_KEYS)}."
-            )
-        elif key in _DELIVERY_INTS:
-            low = _DELIVERY_INTS[key]
-            if isinstance(raw, bool) or not isinstance(raw, int) or raw < low:
-                raise OrgBindingsValidationError(f"[delivery].{key} must be an integer >= {low} (got '{raw}').")
-        elif key == "retry_backoff_ms":
-            if (not isinstance(raw, list) or len(raw) != 2 or not all(_is_number(v) for v in raw)
-                    or raw[0] < 0 or raw[1] < raw[0]):
-                raise OrgBindingsValidationError(
-                    f"[delivery].retry_backoff_ms must be [min, max] milliseconds with 0 <= min <= max (got '{raw}')."
-                )
+                f"[ingress.targets.{name}].lane_concurrency > 1 is only supported for reentrant actors.")
 
 
-def _validate_delivery_targets(targets: Any) -> None:
-    if not isinstance(targets, dict):
-        raise OrgBindingsValidationError("[delivery.targets] must contain one table per target.")
-    for target, cfg in targets.items():
-        if not isinstance(cfg, dict):
-            raise OrgBindingsValidationError(f"[delivery.targets.{target}] must be a table.")
-        for key, raw in cfg.items():
-            if key != "max_concurrency":
-                raise OrgBindingsValidationError(
-                    f"Unknown key '{key}' in [delivery.targets.{target}]. Expected 'max_concurrency'."
-                )
-            if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
-                raise OrgBindingsValidationError(
-                    f"[delivery.targets.{target}].max_concurrency must be an integer >= 0 (got '{raw}')."
-                )
+def _called_tools(statements: list[dict[str, Any]]) -> Iterator[str]:
+    for statement in statements:
+        if statement["$type"] == "let_call":
+            yield statement["toolName"]
+        elif statement["$type"] == "if":
+            yield from _called_tools(statement.get("thenBranch") or [])
+            yield from _called_tools(statement.get("elseBranch") or [])
 
 
-SERVER_TIMEOUT_KEYS = ("cluster_forward_timeout_sec", "orleans_response_timeout_sec")
-
-
-def server_timeout_sec(bindings: dict[str, Any], key: str, default: float | None = None) -> float | None:
-    """A validated `[server]` timeout in seconds, matching .NET `ServerBindingEntry` parsing: absent returns
-    `default`; present must be a finite number > 0."""
-    raw = (bindings.get("server") or {}).get(key)
-    if raw is None:
-        return default
-    try:
-        value = float(raw) if not isinstance(raw, bool) else math.nan
-    except (TypeError, ValueError):
-        value = math.nan
-    if not math.isfinite(value) or value <= 0.0:
-        raise OrgBindingsValidationError(f"[server].{key} must be a finite number > 0 (got '{raw}').")
-    return value
-
-
-def _iter_compaction_sections(bindings: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    out: list[tuple[str, dict[str, Any]]] = []
-    tc = (bindings.get("threads") or {}).get("compaction")
-    if isinstance(tc, dict):
-        out.append(("threads.compaction", tc))
-    agents = bindings.get("agents") or {}
-    if isinstance(agents, dict):
-        for ag_name, ag_cfg in agents.items():
-            if isinstance(ag_cfg, dict) and isinstance(ag_cfg.get("compaction"), dict):
-                out.append((f"agents.{ag_name}.compaction", ag_cfg["compaction"]))
-    return out
-
-
-def validate_sandbox_bindings(bindings: dict[str, Any]) -> None:
-    """Validate `[sandboxes]`, `[sandboxes.profiles.*]`, and `[agents.*].sandbox_profile` matching .NET."""
-    sandboxes = bindings.get("sandboxes")
-    profiles: dict[str, dict[str, Any]] = {}
-    if sandboxes is not None:
-        if not isinstance(sandboxes, dict):
-            raise OrgBindingsValidationError("[sandboxes] must be a table.")
-        backend = str(sandboxes.get("backend", "local_dir")).strip()
-        if not backend:
-            raise OrgBindingsValidationError("[sandboxes].backend cannot be empty.")
-        if sandboxes.get("idle_ttl_minutes") is not None:
-            ttl = sandboxes["idle_ttl_minutes"]
-            if not _is_number(ttl) or float(ttl) <= 0.0:
-                raise OrgBindingsValidationError(
-                    f"[sandboxes].idle_ttl_minutes must be a finite number > 0 (got '{ttl}')."
-                )
-        if sandboxes.get("snapshot_on_idle") is not None and not isinstance(sandboxes["snapshot_on_idle"], bool):
-            raise OrgBindingsValidationError(
-                f"[sandboxes].snapshot_on_idle must be true or false (got '{sandboxes['snapshot_on_idle']}')."
-            )
-        archive = str(sandboxes.get("workspace_archive", "none")).strip().lower()
-        if archive not in ("none", "filestore"):
-            raise OrgBindingsValidationError(
-                f"[sandboxes].workspace_archive must be \"none\" or \"filestore\" (got '{archive}')."
-            )
-
-        raw_profiles = sandboxes.get("profiles")
-        if raw_profiles is not None:
-            if not isinstance(raw_profiles, dict):
-                raise OrgBindingsValidationError("[sandboxes.profiles] must be a table.")
-            for pname, pcfg in raw_profiles.items():
-                if not isinstance(pcfg, dict):
-                    raise OrgBindingsValidationError(f"[sandboxes.profiles.{pname}] must be a table.")
-                profiles[pname] = pcfg
-                if pcfg.get("cpu") is not None:
-                    if not _is_number(pcfg["cpu"]) or float(pcfg["cpu"]) <= 0.0:
-                        raise OrgBindingsValidationError(
-                            f"[sandboxes.profiles.{pname}].cpu must be a finite number > 0 (got '{pcfg['cpu']}')."
-                        )
-                for ikey in ("memory_mb", "disk_mb"):
-                    if pcfg.get(ikey) is not None:
-                        v = pcfg[ikey]
-                        if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
-                            raise OrgBindingsValidationError(
-                                f"[sandboxes.profiles.{pname}].{ikey} must be an integer > 0 (got '{v}')."
-                            )
-                if pcfg.get("persist_user_toolchains") is not None and not isinstance(pcfg["persist_user_toolchains"], bool):
-                    raise OrgBindingsValidationError(
-                        f"[sandboxes.profiles.{pname}].persist_user_toolchains must be true or false."
-                    )
-                egress = str(pcfg.get("egress", "deny_all")).strip().lower()
-                if egress not in ("deny_all", "proxy_only", "allow_all"):
-                    raise OrgBindingsValidationError(
-                        f"[sandboxes.profiles.{pname}].egress must be \"deny_all\", \"proxy_only\", or \"allow_all\" (got '{egress}')."
-                    )
-                if pcfg.get("allowed_hosts") is not None:
-                    ah = pcfg["allowed_hosts"]
-                    if not isinstance(ah, list) or not all(isinstance(x, str) and x.strip() for x in ah):
-                        raise OrgBindingsValidationError(
-                            f"[sandboxes.profiles.{pname}].allowed_hosts must be an array of host strings."
-                        )
-                if pcfg.get("env") is not None and not isinstance(pcfg["env"], dict):
-                    raise OrgBindingsValidationError(f"[sandboxes.profiles.{pname}].env must be a table.")
-                seeds = pcfg.get("seed_files")
-                if seeds is not None:
-                    if not isinstance(seeds, list):
-                        raise OrgBindingsValidationError(f"[sandboxes.profiles.{pname}].seed_files must be an array of tables.")
-                    for item in seeds:
-                        if not isinstance(item, dict):
-                            raise OrgBindingsValidationError(f"[[sandboxes.profiles.{pname}.seed_files]] entries must be tables.")
-                        if not str(item.get("src") or "").strip() and not str(item.get("file_store_scope") or "").strip():
-                            raise OrgBindingsValidationError(
-                                f"[[sandboxes.profiles.{pname}.seed_files]] requires either 'src' or 'file_store_scope'."
-                            )
-                        if not str(item.get("dest", "/workspace")).strip():
-                            raise OrgBindingsValidationError(
-                                f"[[sandboxes.profiles.{pname}.seed_files]].dest cannot be empty."
-                            )
-                        if item.get("readonly") is not None and not isinstance(item["readonly"], bool):
-                            raise OrgBindingsValidationError(
-                                f"[[sandboxes.profiles.{pname}.seed_files]].readonly must be true or false."
-                            )
-                creds = pcfg.get("credentials")
-                if creds is not None:
-                    if not isinstance(creds, list):
-                        raise OrgBindingsValidationError(f"[sandboxes.profiles.{pname}].credentials must be an array of tables.")
-                    for item in creds:
-                        if not isinstance(item, dict):
-                            raise OrgBindingsValidationError(f"[[sandboxes.profiles.{pname}.credentials]] entries must be tables.")
-                        cname = str(item.get("name") or "").strip()
-                        if not cname:
-                            raise OrgBindingsValidationError(f"[[sandboxes.profiles.{pname}.credentials]].name is required.")
-                        hosts = item.get("hosts")
-                        if not isinstance(hosts, list) or not [h for h in hosts if isinstance(h, str) and h.strip()]:
-                            raise OrgBindingsValidationError(
-                                f"[[sandboxes.profiles.{pname}.credentials]] '{cname}' requires at least one entry in 'hosts'."
-                            )
-                        if not str(item.get("header", "Authorization")).strip():
-                            raise OrgBindingsValidationError(
-                                f"[[sandboxes.profiles.{pname}.credentials]] '{cname}'.header cannot be empty."
-                            )
-                        if not str(item.get("secret_env") or "").strip() and not item.get("secret_value"):
-                            raise OrgBindingsValidationError(
-                                f"[[sandboxes.profiles.{pname}.credentials]] '{cname}' requires 'secret_env' (or 'secret_value')."
-                            )
-                cid = pcfg.get("cloud_identity")
-                if cid is not None:
-                    if not isinstance(cid, dict):
-                        raise OrgBindingsValidationError(f"[sandboxes.profiles.{pname}.cloud_identity] must be a table.")
-                    if cid.get("token_ttl_sec") is not None:
-                        ttl_s = cid["token_ttl_sec"]
-                        if isinstance(ttl_s, bool) or not isinstance(ttl_s, int) or ttl_s < 60 or ttl_s > 43200:
-                            raise OrgBindingsValidationError(
-                                f"[sandboxes.profiles.{pname}.cloud_identity].token_ttl_sec must be in [60, 43200] (got '{ttl_s}')."
-                            )
-
-    workspace_profiles: dict[str, tuple[str, str]] = {}
-
-    def _register_workspace(ws: str, pname: str, source: str) -> None:
-        existing = workspace_profiles.get(ws)
-        if existing is not None and existing[0] != pname:
-            raise OrgBindingsValidationError(
-                f"Shared sandbox_workspace '{ws}' has conflicting sandbox_profile bindings: "
-                f"'{existing[0]}' ({existing[1]}) vs '{pname}' ({source})."
-            )
-        workspace_profiles[ws] = (pname, source)
-
-    agents = bindings.get("agents")
-    if isinstance(agents, dict):
-        for ag_name, ag_cfg in agents.items():
-            if not isinstance(ag_cfg, dict):
-                continue
-            sp: str | None = None
-            if "sandbox_profile" in ag_cfg:
-                sp = str(ag_cfg.get("sandbox_profile") or "").strip()
-                if not sp:
-                    raise OrgBindingsValidationError(f"[agents.{ag_name}].sandbox_profile cannot be empty.")
-                if sp not in profiles:
-                    raise OrgBindingsValidationError(
-                        f"[agents.{ag_name}].sandbox_profile '{sp}' is not defined under [sandboxes.profiles.*]."
-                    )
-            sw: str | None = None
-            if "sandbox_workspace" in ag_cfg:
-                sw = str(ag_cfg.get("sandbox_workspace") or "").strip()
-                if not sw:
-                    raise OrgBindingsValidationError(f"[agents.{ag_name}].sandbox_workspace cannot be empty.")
-                if sp is None:
-                    raise OrgBindingsValidationError(
-                        f"[agents.{ag_name}].sandbox_workspace requires sandbox_profile to be set."
-                    )
-            if sp is not None:
-                _register_workspace(sw or ag_name, sp, f"[agents.{ag_name}]")
-
-    tools = bindings.get("tools")
-    if isinstance(tools, dict):
-        for tname, tcfg in tools.items():
-            if not isinstance(tcfg, dict) or not tool_uses_sandbox(tcfg):
-                continue
-            backend = str(tcfg.get("backend") or "native").strip().lower()
-            transport = str(tcfg.get("transport") or ("http" if tcfg.get("url") else "stdio")).strip().lower()
-            if not (backend == "cli" or (backend == "mcp" and transport == "stdio")):
-                raise OrgBindingsValidationError(
-                    f"[tools.{tname}] sandbox options are only supported for backend='cli' or backend='mcp' with transport='stdio' "
-                    f"(got backend='{backend}', transport='{transport}')."
-                )
-            if sandboxes is None:
-                raise OrgBindingsValidationError(
-                    f"[tools.{tname}] specifies sandbox execution, but no [sandboxes] section is configured."
-                )
-            if "sandbox_profile" in tcfg and not str(tcfg.get("sandbox_profile") or "").strip():
-                raise OrgBindingsValidationError(f"[tools.{tname}].sandbox_profile cannot be empty.")
-            if "sandbox_workspace" in tcfg and not str(tcfg.get("sandbox_workspace") or "").strip():
-                raise OrgBindingsValidationError(f"[tools.{tname}].sandbox_workspace cannot be empty.")
-            scope = effective_tool_sandbox_scope(tcfg)
-            if scope not in ("shared", "correlation", "entity", "caller"):
-                raise OrgBindingsValidationError(
-                    f"[tools.{tname}].sandbox_scope must be \"shared\", \"correlation\", \"entity\", or \"caller\" "
-                    f"(got '{tcfg.get('sandbox_scope')}')."
-                )
-            ws = str(tcfg.get("sandbox_workspace") or "").strip() or None
-            if scope == "caller":
-                if ws:
-                    raise OrgBindingsValidationError(
-                        f"[tools.{tname}] cannot combine sandbox_scope = \"caller\" with sandbox_workspace."
-                    )
-                if str(tcfg.get("sandbox_profile") or "").strip():
-                    raise OrgBindingsValidationError(
-                        f"[tools.{tname}] cannot combine sandbox_scope = \"caller\" with sandbox_profile "
-                        "(the calling agent's own sandbox profile is always used)."
-                    )
-                continue
-            resolved_pname = resolve_effective_tool_sandbox_profile_name(bindings, tcfg)
-            if not resolved_pname:
-                raise OrgBindingsValidationError(
-                    f"[tools.{tname}] requires sandbox_profile (or a sandbox_workspace referencing an agent with sandbox_profile)."
-                )
-            if resolved_pname not in profiles:
-                raise OrgBindingsValidationError(
-                    f"[tools.{tname}].sandbox_profile '{resolved_pname}' is not defined under [sandboxes.profiles.*]."
-                )
-            if ws:
-                _register_workspace(ws, resolved_pname, f"[tools.{tname}]")
-
-
-def tool_uses_sandbox(tool_cfg: dict[str, Any] | None) -> bool:
-    if not isinstance(tool_cfg, dict):
-        return False
-    return any(k in tool_cfg and tool_cfg[k] is not None for k in ("sandbox_profile", "sandbox_scope", "sandbox_workspace"))
-
-
-def effective_tool_sandbox_scope(tool_cfg: dict[str, Any] | None) -> str | None:
-    if not isinstance(tool_cfg, dict):
-        return None
-    raw_scope = tool_cfg.get("sandbox_scope")
-    if raw_scope is not None:
-        return str(raw_scope).strip().lower()
-    if str(tool_cfg.get("sandbox_workspace") or "").strip():
-        return "entity"
-    if str(tool_cfg.get("sandbox_profile") or "").strip():
-        return "shared"
-    return None
-
-
-def resolve_effective_tool_sandbox_profile_name(bindings: dict[str, Any] | None, tool_cfg: dict[str, Any]) -> str | None:
-    explicit = str(tool_cfg.get("sandbox_profile") or "").strip()
-    if explicit:
-        return explicit
-    ws = str(tool_cfg.get("sandbox_workspace") or "").strip()
-    if not ws or not isinstance(bindings, dict):
-        return None
-    agents = bindings.get("agents")
-    if not isinstance(agents, dict):
-        return None
-    direct = agents.get(ws)
-    if isinstance(direct, dict):
-        dsp = str(direct.get("sandbox_profile") or "").strip()
-        dsw = str(direct.get("sandbox_workspace") or "").strip()
-        if dsp and (not dsw or dsw == ws):
-            return dsp
-    for ag_cfg in agents.values():
-        if isinstance(ag_cfg, dict) and str(ag_cfg.get("sandbox_workspace") or "").strip() == ws:
-            sp = str(ag_cfg.get("sandbox_profile") or "").strip()
-            if sp:
-                return sp
-    return None
-
-
-def resolve_tool_sandbox_profile(bindings: dict[str, Any] | None, tool_cfg: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
-    if not isinstance(bindings, dict):
-        return None
-    pname = resolve_effective_tool_sandbox_profile_name(bindings, tool_cfg)
-    if not pname:
-        return None
-    profiles = (bindings.get("sandboxes") or {}).get("profiles") or {}
-    pcfg = profiles.get(pname)
-    if not isinstance(pcfg, dict):
-        return None
-    return pname, pcfg
-
-
-def resolve_agent_sandbox_workspace(bindings: dict[str, Any] | None, agent_name: str) -> str | None:
-    if not isinstance(bindings, dict):
-        return None
-    agents = bindings.get("agents")
-    if not isinstance(agents, dict):
-        return None
-    ag_cfg = agents.get(agent_name)
-    if not isinstance(ag_cfg, dict):
-        return None
-    ws = str(ag_cfg.get("sandbox_workspace") or "").strip()
-    return ws or None
-
-
-def validate_tool_sandbox_for_ir(bindings: dict[str, Any] | None, ir: dict[str, Any] | None) -> None:
-    if not isinstance(bindings, dict) or not isinstance(ir, dict):
+def _validate_tool_sandboxes(bindings: OrgBindingsConfig, ir: dict[str, Any]) -> None:
+    sandboxed = {name: tool for name, tool in bindings.tools.items() if tool.uses_sandbox}
+    if not sandboxed:
         return
-    tools = bindings.get("tools")
-    if not isinstance(tools, dict) or not tools:
-        return
-
-    actor_callers: dict[str, set[str]] = {}
-
-    def _scan_stmts(actor_name: str, stmts: list[Any]) -> None:
-        for stmt in stmts or []:
-            if not isinstance(stmt, dict):
-                continue
-            kind = stmt.get("$type") or stmt.get("kind")
-            if kind == "let_call":
-                tn = stmt.get("toolName") or stmt.get("tool_name")
-                if tn:
-                    actor_callers.setdefault(str(tn), set()).add(actor_name)
-            elif kind == "if":
-                _scan_stmts(actor_name, stmt.get("thenBranch") or stmt.get("then_branch") or [])
-                _scan_stmts(actor_name, stmt.get("elseBranch") or stmt.get("else_branch") or [])
-
+    actors_by_tool: dict[str, set[str]] = {}
     for actor in ir.get("actors") or []:
-        if not isinstance(actor, dict):
-            continue
-        aname = str(actor.get("name") or "")
-        for h in actor.get("handlers") or []:
-            if isinstance(h, dict):
-                _scan_stmts(aname, h.get("body") or [])
+        for handler in actor.get("handlers") or []:
+            for tool_name in _called_tools(handler.get("body") or []):
+                actors_by_tool.setdefault(tool_name, set()).add(actor["name"])
+    agents = {agent["name"]: agent for agent in ir.get("agents") or []}
 
-    agent_callers: dict[str, list[dict[str, Any]]] = {}
-    agents_by_name: dict[str, dict[str, Any]] = {}
-    for ag in ir.get("agents") or []:
-        if not isinstance(ag, dict):
-            continue
-        aname = str(ag.get("name") or "")
-        agents_by_name[aname] = ag
-        for tb in ag.get("tools") or []:
-            tn = tb.get("toolName") if isinstance(tb, dict) else str(tb)
-            if tn:
-                agent_callers.setdefault(str(tn), []).append(ag)
-
-    agents_cfg = bindings.get("agents") if isinstance(bindings.get("agents"), dict) else {}
-    for tname, tcfg in tools.items():
-        if not isinstance(tcfg, dict) or not tool_uses_sandbox(tcfg):
-            continue
-        scope = effective_tool_sandbox_scope(tcfg)
-        calling_actors = sorted(actor_callers.get(tname) or ())
-        calling_agents = agent_callers.get(tname) or []
-
-        if scope == "caller":
-            if calling_actors:
+    for name, tool in sandboxed.items():
+        if tool.sandbox_scope == "caller":
+            if name in actors_by_tool:
                 raise OrgBindingsValidationError(
-                    f"[tools.{tname}] uses sandbox_scope = \"caller\" (agent-only), but actor(s) [{', '.join(calling_actors)}] call it. "
-                    "Use sandbox_workspace + sandbox_scope = \"correlation\" or \"entity\" so actors and agents share the workspace."
-                )
-            for ag in calling_agents:
-                aname = str(ag.get("name") or "")
-                acfg = agents_cfg.get(aname) if isinstance(agents_cfg, dict) else None
-                if not isinstance(acfg, dict) or not str(acfg.get("sandbox_profile") or "").strip():
+                    f"[tools.{name}] uses sandbox_scope = \"caller\" (agent-only), but actor(s) "
+                    f"[{', '.join(sorted(actors_by_tool[name]))}] call it. "
+                    "Use sandbox_workspace + sandbox_scope = \"correlation\" or \"entity\" so actors and agents share the workspace.")
+            for agent_name, agent in agents.items():
+                if (agent_name not in bindings.agent_sandboxes
+                        and any(use["toolName"] == name for use in agent.get("tools") or [])):
                     raise OrgBindingsValidationError(
-                        f"[tools.{tname}] uses sandbox_scope = \"caller\", but agent '{aname}' has no [agents.{aname}].sandbox_profile."
-                    )
-        else:
-            ws = str(tcfg.get("sandbox_workspace") or "").strip()
-            if ws:
-                target_agent = agents_by_name.get(ws)
-                acfg = agents_cfg.get(ws) if isinstance(agents_cfg, dict) else None
-                if (
-                    target_agent is not None
-                    and isinstance(acfg, dict)
-                    and not str(acfg.get("sandbox_workspace") or "").strip()
-                    and not str(target_agent.get("threadByField") or "").strip()
-                ):
-                    raise OrgBindingsValidationError(
-                        f"[tools.{tname}] targets agent '{ws}' via sandbox_workspace = \"{ws}\", "
-                        f"but agent '{ws}' has no thread key and no explicit [agents.{ws}].sandbox_workspace "
-                        "(stateless agents key their sandbox by inboundEnvelopeId, which cannot be addressed by workspace name). "
-                        f"Declare agent {ws}[field] or set sandbox_workspace = \"{ws}\" on [agents.{ws}]."
-                    )
-
-
-def resolve_agent_sandbox_profile(bindings: dict[str, Any] | None, agent_name: str) -> tuple[str, dict[str, Any]] | None:
-    if not isinstance(bindings, dict):
-        return None
-    agents = bindings.get("agents")
-    if not isinstance(agents, dict):
-        return None
-    ag_cfg = agents.get(agent_name)
-    if not isinstance(ag_cfg, dict):
-        return None
-    pname = str(ag_cfg.get("sandbox_profile") or "").strip()
-    if not pname:
-        return None
-    profiles = (bindings.get("sandboxes") or {}).get("profiles") or {}
-    pcfg = profiles.get(pname)
-    if not isinstance(pcfg, dict):
-        return None
-    return pname, pcfg
+                        f"[tools.{name}] uses sandbox_scope = \"caller\", but agent '{agent_name}' has no "
+                        f"[agents.{agent_name}].sandbox_profile.")
+            continue
+        workspace = tool.sandbox_workspace or ""
+        owner = bindings.agent_sandboxes.get(workspace)
+        if (workspace in agents and owner is not None and owner.sandbox_workspace is None
+                and not agents[workspace].get("threadByField")):
+            raise OrgBindingsValidationError(
+                f"[tools.{name}] targets agent '{workspace}' via sandbox_workspace = \"{workspace}\", "
+                f"but agent '{workspace}' has no thread key and no explicit [agents.{workspace}].sandbox_workspace "
+                "(stateless agents key their sandbox by inboundEnvelopeId, which cannot be addressed by workspace name). "
+                f"Declare agent {workspace}[field] or set sandbox_workspace = \"{workspace}\" on [agents.{workspace}].")

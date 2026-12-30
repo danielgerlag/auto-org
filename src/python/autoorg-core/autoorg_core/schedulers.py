@@ -22,6 +22,8 @@ import time
 from typing import Any, Callable
 import uuid
 
+from .bindings import ActorStoreBindingEntry, resolve_path
+
 _log = logging.getLogger(__name__)
 
 # How long a claimed reminder stays invisible to other claimers before it is redelivered.
@@ -734,24 +736,18 @@ class SqliteReminderStore(ReminderStore):
 
 
 def create_reminder_store(
-    actors_cfg: dict[str, Any] | None,
+    actors: ActorStoreBindingEntry,
     base_dir: Path,
     clock: Callable[[], float] | None = None,
 ) -> ReminderStore:
-    cfg = actors_cfg or {}
-    backend = str(cfg.get("backend", "in_memory")).strip().lower()
-    if backend in ("in_memory", "memory", ""):
+    if actors.backend == "in_memory":
         return InMemoryReminderStore(clock=clock)
-    if backend == "json_dir":
-        rel = cfg.get("path", "data/actors")
-        adir = Path(rel) if Path(rel).is_absolute() else (base_dir / rel).resolve()
-        return JsonDirReminderStore(adir / "_reminders", clock=clock)
-    if backend == "sqlite":
-        rel = cfg.get("path", "data/actors.db")
-        db_path = Path(rel) if Path(rel).is_absolute() else (base_dir / rel).resolve()
-        return SqliteReminderStore(db_path, clock=clock)
+    if actors.backend == "json_dir":
+        return JsonDirReminderStore(resolve_path(actors.path or "data/actors", base_dir) / "_reminders", clock=clock)
+    if actors.backend == "sqlite":
+        return SqliteReminderStore(resolve_path(actors.path or "data/actors.db", base_dir), clock=clock)
     from .backends import resolve_reminder_store
-    resolved = resolve_reminder_store(backend, cfg, base_dir)
+    resolved = resolve_reminder_store(actors.backend, actors, base_dir)
     return resolved if resolved is not None else InMemoryReminderStore(clock=clock)
 
 

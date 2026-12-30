@@ -81,7 +81,6 @@ To scale `AutoOrgLangGraphEngine` horizontally across multiple Kubernetes pods b
 ```python
 import os, threading, time
 from autoorg import AutoOrgLangGraphEngine, OrgClusterRouter
-from autoorg_core.bindings import server_timeout_sec
 
 router = OrgClusterRouter(
     self_peer_id=pod_ip,
@@ -89,7 +88,7 @@ router = OrgClusterRouter(
     headless_dns_host="autoorg-python-headless.autoorg-scale.svc.cluster.local",
     peer_port=8080,
     cluster_secret=os.environ.get("AORG_CLUSTER_SECRET"),  # sent as X-AutoOrg-Cluster-Secret, like .NET
-    forward_timeout_sec=server_timeout_sec(engine.bindings, "cluster_forward_timeout_sec"),  # default 15
+    forward_timeout_sec=engine.bindings.server.cluster_forward_timeout_seconds,  # default 15
 )
 
 def forward_actor(actor_name: str, key: str, env: dict) -> bool:

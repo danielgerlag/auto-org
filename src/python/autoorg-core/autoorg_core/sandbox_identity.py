@@ -12,6 +12,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request, urlopen
 
+from .bindings import SandboxCloudIdentityEntry
 from .sandbox import SandboxAuditEvent, utc_now_iso
 
 
@@ -20,7 +21,7 @@ class CloudIdentityLease:
     token: str
     agent_name: str
     thread_key: str
-    identity_cfg: dict[str, Any]
+    identity: SandboxCloudIdentityEntry
     expires_at: float
 
 
@@ -73,17 +74,17 @@ class SandboxIdentityBroker:
                     return
                 parsed = urlsplit(self.path)
                 qs = parse_qs(parsed.query)
-                id_cfg = lease.identity_cfg
-                ttl = int(id_cfg.get("token_ttl_sec", 600))
+                identity = lease.identity
+                ttl = identity.token_ttl_seconds
                 exp_dt = datetime.now(timezone.utc) + timedelta(seconds=ttl)
 
                 try:
                     if parsed.path == "/aws/credentials":
-                        role = str(id_cfg.get("aws_role_arn") or "").strip()
+                        role = identity.aws_role_arn
                         if not role:
                             self._send_json(403, {"error": "AWS role not configured on profile."})
                             return
-                        ep = str(id_cfg.get("aws_sts_endpoint") or "").strip()
+                        ep = identity.aws_sts_endpoint
                         if ep:
                             sep = "&" if "?" in ep else "?"
                             url = f"{ep.rstrip('/')}{sep}{urlencode({'Action': 'AssumeRole', 'Version': '2011-06-15', 'RoleArn': role, 'RoleSessionName': f'aorg-{lease.agent_name}-{lease.thread_key}', 'DurationSeconds': ttl})}"
@@ -110,12 +111,12 @@ class SandboxIdentityBroker:
                         return
 
                     if parsed.path == "/azure/token":
-                        cid = str(id_cfg.get("azure_managed_identity_client_id") or "").strip()
+                        cid = identity.azure_managed_identity_client_id
                         if not cid:
                             self._send_json(403, {"error": "Azure Managed Identity not configured on profile."})
                             return
                         resource = (qs.get("resource") or ["https://management.azure.com/"])[0]
-                        ep = str(id_cfg.get("azure_token_endpoint") or "").strip()
+                        ep = identity.azure_token_endpoint
                         if ep:
                             sep = "&" if "?" in ep else "?"
                             url = f"{ep.rstrip('/')}{sep}{urlencode({'resource': resource, 'client_id': cid})}"
@@ -142,12 +143,12 @@ class SandboxIdentityBroker:
                         return
 
                     if parsed.path == "/gcp/token":
-                        sa = str(id_cfg.get("gcp_service_account") or "").strip()
+                        sa = identity.gcp_service_account
                         if not sa:
                             self._send_json(403, {"error": "GCP service account not configured on profile."})
                             return
                         scope = (qs.get("scope") or ["https://www.googleapis.com/auth/cloud-platform"])[0]
-                        ep = str(id_cfg.get("gcp_token_endpoint") or "").strip()
+                        ep = identity.gcp_token_endpoint
                         if ep:
                             sep = "&" if "?" in ep else "?"
                             url = f"{ep.rstrip('/')}{sep}{urlencode({'service_account': sa, 'scope': scope})}"
@@ -178,30 +179,30 @@ class SandboxIdentityBroker:
         if self._on_audit is not None:
             self._on_audit(SandboxAuditEvent(utc_now_iso(), kind, lease.agent_name, lease.thread_key, summary, attrs))
 
-    def register_lease(self, agent_name: str, thread_key: str, identity_cfg: dict[str, Any]) -> str:
+    def register_lease(self, agent_name: str, thread_key: str, identity: SandboxCloudIdentityEntry) -> str:
         tok = "aorg_id_" + secrets.token_hex(20)
-        ttl = int(identity_cfg.get("token_ttl_sec", 600))
+        ttl = identity.token_ttl_seconds
         with self._lock:
-            self._leases[tok] = CloudIdentityLease(tok, agent_name, thread_key, identity_cfg, time.time() + ttl)
+            self._leases[tok] = CloudIdentityLease(tok, agent_name, thread_key, identity, time.time() + ttl)
         return tok
 
     def revoke_lease(self, token: str) -> bool:
         with self._lock:
             return self._leases.pop(token, None) is not None
 
-    def build_sandbox_env(self, lease_token: str, identity_cfg: dict[str, Any], host_override: str | None = None) -> dict[str, str]:
+    def build_sandbox_env(self, lease_token: str, identity: SandboxCloudIdentityEntry, host_override: str | None = None) -> dict[str, str]:
         base = f"http://{host_override or self.bind_host}:{self.port}"
         env: dict[str, str] = {}
-        if identity_cfg.get("aws_role_arn"):
+        if identity.aws_role_arn:
             env["AWS_CONTAINER_CREDENTIALS_FULL_URI"] = f"{base}/aws/credentials"
             env["AWS_CONTAINER_AUTHORIZATION_TOKEN"] = lease_token
-            if identity_cfg.get("aws_region"):
-                env["AWS_REGION"] = str(identity_cfg["aws_region"])
-        if identity_cfg.get("azure_managed_identity_client_id"):
+            if identity.aws_region:
+                env["AWS_REGION"] = identity.aws_region
+        if identity.azure_managed_identity_client_id:
             env["IDENTITY_ENDPOINT"] = f"{base}/azure/token"
             env["IDENTITY_HEADER"] = lease_token
-            env["AZURE_CLIENT_ID"] = str(identity_cfg["azure_managed_identity_client_id"])
-        if identity_cfg.get("gcp_service_account"):
+            env["AZURE_CLIENT_ID"] = identity.azure_managed_identity_client_id
+        if identity.gcp_service_account:
             env["AORG_GCP_IDENTITY_ENDPOINT"] = f"{base}/gcp/token"
             env["AORG_GCP_IDENTITY_TOKEN"] = lease_token
         return env

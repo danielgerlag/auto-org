@@ -4,6 +4,7 @@ import io
 import pytest
 
 from autoorg_core.backends.s3 import S3FileStore
+from autoorg_core.bindings import FileStoreBindingEntry
 from autoorg_core.file_store import FileStoreError, create_file_store
 
 
@@ -68,7 +69,7 @@ def test_s3_file_store_round_trip_and_scope_isolation() -> None:
 
 def test_s3_file_store_requires_bucket() -> None:
     with pytest.raises(ValueError, match="bucket"):
-        create_file_store({"backend": "s3"})
+        create_file_store(FileStoreBindingEntry("s3"))
 
 
 def test_s3_aborts_oversized_download_and_closes_body(monkeypatch) -> None:

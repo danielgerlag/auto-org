@@ -5,6 +5,7 @@ v1 Python/LangGraph Test Suite:
   3. Runs the LangGraph engine with memory quarantine and an interrupt() human gate.
   4. Runs Z3 SMT universal decision-table completeness proofs on the .NET-compiled OrgBundle.
 """
+from dataclasses import replace
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +24,8 @@ from autoorg import (
 )
 from autoorg.bindings import OrgBindingsValidationError
 from autoorg_core.bundle import ProofPolicy, compute_law_sha256
+from autoorg_core.bindings import ModelTierEntry, OrgBindingsConfig, parse_bindings
+from model_fakes import judge_bindings
 
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -83,7 +86,7 @@ def test_toml_bindings_and_tunable_bounds_enforcement():
     validated = validate_tunables(bindings, bundle)
     assert validated["ScreenRoute#0"] == 0.65
 
-    bad = {"tunables": {"ScreenRoute#0": 0.99}}
+    bad = OrgBindingsConfig(tunables={"ScreenRoute#0": 0.99})
     with pytest.raises(OrgBindingsValidationError):
         validate_tunables(bad, bundle)
 
@@ -278,12 +281,12 @@ def test_all_example_langgraph_bundles_load_in_python_kernel(rel_bundle):
 def test_review_regressions_pending_effect_nan_tunables_idem_escape_and_thread_keys(tmp_path):
     from autoorg_core.thread_store import JsonDirThreadStore
 
-    # 1. NaN / Inf tunables are rejected by validate_tunables
+    # 1. NaN / Inf tunables are rejected at load
     bundle = load_bundle()
     with pytest.raises(OrgBindingsValidationError):
-        validate_tunables({"tunables": {"ScreenRoute#0": float("nan")}}, bundle)
+        parse_bindings({"tunables": {"ScreenRoute#0": float("nan")}})
     with pytest.raises(OrgBindingsValidationError):
-        validate_tunables({"tunables": {"ScreenRoute#0": float("inf")}}, bundle)
+        parse_bindings({"tunables": {"ScreenRoute#0": float("inf")}})
 
     # 2. advance() raises if pending pre-commit effect has not been resumed
     kernel = PythonOrgStepKernel(bundle)
@@ -344,7 +347,7 @@ def test_declarative_cli_and_mcp_tool_drivers(tmp_path: Path):
             },
         }
     }
-    tools = build_declarative_tools(bindings, base_dir=tmp_path)
+    tools = build_declarative_tools(parse_bindings(bindings), base_dir=tmp_path)
     ctx = {"correlation_id": "c-7", "caller_principal": "AgentA"}
     assert tools["demo.Cli"]("greet", ctx, {"name": "Sam"}) == "PYCLI:hi|Sam|c-7"
     # Substituted values are not re-expanded and negative numbers stay allowed
@@ -422,7 +425,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     # 1. Happy path: ambient read_file/write_file/ls/task are stripped; only .aorg tool (+ write_todos) exposed!
     esc, reason, turns, last_txt = run_deep_agent(
         agent_name="Worker",
-        tier_cfg={"provider": "deepagents", "deployment": "fake"},
+        tier=ModelTierEntry("fake", provider="deepagents"),
         drivers=ModelDrivers([]),
         instructions="Do work.",
         prior_history=[],
@@ -449,7 +452,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     # 2. Hard max_turns=2 stops runaway tool loop deterministically
     esc2, reason2, turns2, _ = run_deep_agent(
         agent_name="Spinner",
-        tier_cfg={"provider": "deepagents", "deployment": "fake"},
+        tier=ModelTierEntry("fake", provider="deepagents"),
         drivers=ModelDrivers([]),
         instructions="Spin",
         prior_history=[],
@@ -466,7 +469,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     # 3. Hard max_tokens=500 stops expensive turn (700 tokens)
     esc3, reason3, _, _ = run_deep_agent(
         agent_name="Expensive",
-        tier_cfg={"provider": "deepagents", "deployment": "fake"},
+        tier=ModelTierEntry("fake", provider="deepagents"),
         drivers=ModelDrivers([]),
         instructions="Expensive",
         prior_history=[],
@@ -515,7 +518,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     opt_emitted: list[dict] = []
     esc4, _, _, last4 = run_deep_agent(
         agent_name="ThreadWorker",
-        tier_cfg={"provider": "deepagents", "deployment": "fake"},
+        tier=ModelTierEntry("fake", provider="deepagents"),
         drivers=ModelDrivers([]),
         instructions="Work",
         prior_history=[{"role": "user", "content": "old q"}, {"role": "assistant", "content": "OLD_REPLY_DO_NOT_DUP"}],
@@ -532,7 +535,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
 
     esc5, reason5, _, _ = run_deep_agent(
         agent_name="MetaBudget",
-        tier_cfg={"provider": "deepagents", "deployment": "fake"},
+        tier=ModelTierEntry("fake", provider="deepagents"),
         drivers=ModelDrivers([]),
         instructions="Work",
         prior_history=[],
@@ -561,9 +564,9 @@ def test_engine_boots_without_foundry_endpoint_for_non_foundry_deepagents(tmp_pa
 
 
 def test_declarative_thread_compaction_sliding_window_summarize_and_per_agent_override():
-    from autoorg.compaction import compact_messages, resolve_compaction
+    from autoorg.compaction import compact_messages
 
-    bindings = {
+    bindings = parse_bindings({
         "threads": {
             "backend": "in_memory",
             "compaction": {
@@ -577,11 +580,11 @@ def test_declarative_thread_compaction_sliding_window_summarize_and_per_agent_ov
         "agents": {
             "ComplianceAgent": {"compaction": {"strategy": "none"}},
         },
-    }
-    p_default = resolve_compaction(bindings, "ChatAgent")
-    p_comp = resolve_compaction(bindings, "ComplianceAgent")
-    assert p_default is not None and p_default["strategy"] == "summarize" and p_default["keep_last_turns"] == 1
-    assert p_comp is not None and p_comp["strategy"] == "none"
+    })
+    p_default = bindings.resolve_compaction("ChatAgent")
+    p_comp = bindings.resolve_compaction("ComplianceAgent")
+    assert p_default is not None and p_default.strategy == "summarize" and p_default.keep_last_turns == 1
+    assert p_comp is not None and p_comp.strategy == "none"
 
     long_msgs = [
         {"role": "user", "content": "A" * 160},
@@ -597,7 +600,7 @@ def test_declarative_thread_compaction_sliding_window_summarize_and_per_agent_ov
     assert detail_none is None and len(out_none) == 6
 
     # 2. "sliding_window" trims older turns while keeping the last turn verbatim
-    out_win, detail_win = compact_messages("ChatAgent", long_msgs, {**p_default, "strategy": "sliding_window"})
+    out_win, detail_win = compact_messages("ChatAgent", long_msgs, replace(p_default, strategy="sliding_window"))
     assert detail_win and "sliding_window" in detail_win
     assert len(out_win) == 3
     assert out_win[1]["content"] == "LATEST_Q"
@@ -655,7 +658,7 @@ def test_foundry_judge_driver_native_microsoft_decision_1_1(monkeypatch):
 
     driver = FoundryJudgeDriver(
         client=None,  # type: ignore[arg-type]
-        decision_tiers={"fast-judge": {"deployment": "Decision-1.1", "mode": "native_decisions"}},
+        bindings=judge_bindings({"fast-judge": {"deployment": "Decision-1.1", "mode": "native_decisions"}}),
         foundry_endpoint="https://example.cognitiveservices.azure.com",
     )
     driver._token_provider = lambda: "fake-token"
@@ -731,7 +734,7 @@ def test_deepagents_recoverable_tool_error_returns_to_model():
     ]
     esc, reason, turns, _ = run_deep_agent(
         agent_name="Coder",
-        tier_cfg={"provider": "deepagents", "deployment": "fake"},
+        tier=ModelTierEntry("fake", provider="deepagents"),
         drivers=ModelDrivers([]),
         instructions="Work.",
         prior_history=[],
