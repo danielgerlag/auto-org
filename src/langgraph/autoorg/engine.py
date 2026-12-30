@@ -1447,8 +1447,7 @@ class AutoOrgLangGraphEngine:
                             self.on_external_output(out_ev)
                         continue
 
-                    if target in self.kernel.agents:
-                        ag = self.kernel.agents[target]
+                    if (binding := self._agent_bindings.get(target)) is not None:
                         is_internal_hop = source is not None and not raw.get("__ingress_root") and not raw.get("__from_agent")
                         is_retry_hop = bool(raw.get("__is_retry"))
                         try:
@@ -1457,11 +1456,10 @@ class AutoOrgLangGraphEngine:
                             assert source is not None
                             _defer_source_batch(ex.reason)
                             continue
-                        if not self._record_agent_envelope_seen(ag["name"], str(raw.get("envelope_id") or "")):
-                            delivery_metrics().add_agent_rerun(self.org_name, ag["name"])
+                        if not self._record_agent_envelope_seen(target, str(raw.get("envelope_id") or "")):
+                            delivery_metrics().add_agent_rerun(self.org_name, target)
                         ingress_wait = None
                         try:
-                            binding = self._agent_bindings[target]
                             activation = AgentActivation(
                                 binding, corr_id, raw["envelope_id"], raw["sender"], raw["msg_type"],
                                 coerce_payload(binding.messages, raw["msg_type"], raw["payload"]),
@@ -1491,7 +1489,7 @@ class AutoOrgLangGraphEngine:
                         for em in result.emitted:
                             if self.internal_delivery.is_hop_limit_exceeded(agent_next_hop):
                                 self._record_flight(
-                                    corr_id, f"Agent:{ag['name']}", "DELIVERY_MAX_HOPS_EXCEEDED",
+                                    corr_id, f"Agent:{target}", "DELIVERY_MAX_HOPS_EXCEEDED",
                                     f"dropped agent emit {em.get('msg_type')} -> {em.get('target')} at hop {agent_next_hop} "
                                     f"(max_hops={self.internal_delivery.binding.max_hops})",
                                 )
