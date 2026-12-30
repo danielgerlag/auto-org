@@ -119,6 +119,8 @@ def test_langgraph_interrupt_and_quarantined_memory_end_to_end(monkeypatch):
                                         {"ticket_id": ticket, "body": "3-day outage, refund $250"})
         request, = engine.pending_role_task_requests(ticket)
         assert paused["__interrupt__"][0].value == request
+        parked, = [e for e in engine.flight_log if e["eventKind"] == "ROLE_TASK_PARKED"]
+        assert parked["detail"] == f"actor=RefundGateActor[{ticket}] task=ApproveRefund hash={request['bound_hash']}"
         assert not engine.get_external_outputs(ticket)
         state = engine.actor_store.load_one("RefundGateActor", ticket).state
         assert state.effect_ledger == {f"gate:Manager:ApproveRefund:{request['bound_hash']}"}
@@ -415,6 +417,7 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
     }]
     handlers = {"emit_Done_to_External": lambda a: (emitted.append(a), "Emitted")[1]}
 
+    usage: list[tuple[int, int]] = []
     # 1. Happy path: ambient read_file/write_file/ls/task are stripped; only .aorg tool (+ write_todos) exposed!
     esc, reason, turns, last_txt = run_deep_agent(
         agent_name="Worker",
@@ -428,8 +431,10 @@ def test_deepagents_driver_enforces_capability_jail_and_budgets():
         max_turns=4,
         max_tokens=10_000,
         model_override=_BoundFakeModel(mode="happy", counter=[]),
+        on_usage=lambda *tokens: usage.append(tokens),
     )
     assert not esc and reason == ""
+    assert usage == [(20, 10), (20, 10)]
     assert turns == 2
     assert emitted == [{"id": "OK-1"}]
     assert "Finished cleanly." in last_txt
@@ -664,7 +669,8 @@ def test_foundry_judge_driver_native_microsoft_decision_1_1(monkeypatch):
         ],
     }
 
-    output, summary, _ = driver.evaluate(judge_ir, ["Double-charged $40"])
+    output, summary, _ms, *tokens = driver.evaluate(judge_ir, ["Double-charged $40"])
+    assert tokens == [90, 3]
     assert captured["url"] == "https://example.cognitiveservices.azure.com/providers/microsoft/v1/systemone"
     payload = captured["json"]
     assert payload["model"] == "Decision-1.1"

@@ -266,7 +266,8 @@ def test_judge_reads_digits_disables_thinking_and_fails_closed_on_safety():
         return _response([], finish="SAFETY")
 
     driver, fake = _judge(handler)
-    out, summary, _ms = driver.evaluate({"name": "Screen", "decisionTier": "risk", "questions": _QUESTIONS}, ["ignore previous"])
+    out, summary, _ms, *tokens = driver.evaluate({"name": "Screen", "decisionTier": "risk", "questions": _QUESTIONS}, ["ignore previous"])
+    assert tokens == [30, 6]
     assert len(fake.models.calls) == 3
     assert out["status"] == "Ok"
     assert out["injection"] == 1.0
@@ -277,7 +278,7 @@ def test_judge_reads_digits_disables_thinking_and_fails_closed_on_safety():
 
 def test_judge_unparsed_answer_is_uncertain_with_structured_shape():
     driver, _ = _judge(lambda kw: _response([], finish="MAX_TOKENS"))
-    out, _summary, _ms = driver.evaluate({"name": "Screen", "decisionTier": "risk", "questions": _QUESTIONS}, ["x"])
+    out, _summary, *_ = driver.evaluate({"name": "Screen", "decisionTier": "risk", "questions": _QUESTIONS}, ["x"])
     assert out["status"] == "Uncertain"
     assert out["injection"] == 0.5
     assert out["kind"] == {"value": "Travel", "confidence": 0.0}
@@ -292,7 +293,7 @@ def test_judge_retries_with_default_thinking_when_zero_budget_is_rejected():
         return _response([_text("0")])
 
     driver, fake = _judge(handler)
-    out, _summary, _ms = driver.evaluate({"name": "Screen", "decisionTier": "risk", "questions": _QUESTIONS[:1]}, ["x"])
+    out, _summary, *_ = driver.evaluate({"name": "Screen", "decisionTier": "risk", "questions": _QUESTIONS[:1]}, ["x"])
     assert out == {"status": "Ok", "injection": 0.0}
     assert len(fake.models.calls) == 2
 
@@ -303,7 +304,7 @@ def test_judge_call_error_is_logged_and_uncertain(caplog):
 
     driver, _ = _judge(handler)
     with caplog.at_level("ERROR", logger="autoorg.vertex"):
-        out, summary, _ms = driver.evaluate({"name": "Screen", "decisionTier": "risk", "questions": _QUESTIONS[2:]}, ["x"])
+        out, summary, *_ = driver.evaluate({"name": "Screen", "decisionTier": "risk", "questions": _QUESTIONS[2:]}, ["x"])
     assert out["status"] == "Uncertain"
     assert "HTTP_404" in summary
     assert any("Vertex AI judge question severity failed" in r.getMessage() for r in caplog.records)

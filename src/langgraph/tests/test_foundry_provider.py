@@ -192,7 +192,7 @@ def test_foundry_native_decisions_error_returns_score_fallback_shape(monkeypatch
             foundry_endpoint=endpoint,
             api_key="test-key",
         )
-        output, summary, _ = judge.evaluate(judge_ir, ["evidence"])
+        output, summary, *_ = judge.evaluate(judge_ir, ["evidence"])
         assert output["status"] == "Uncertain"
         assert output["risk"] == 0.5
         assert output["cat"] == {"value": "A", "confidence": 0.0}

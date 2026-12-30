@@ -48,7 +48,7 @@ public static class AorgCliRunner
         ["learn"] = "aorg learn <spec.aorg> --trace <flight.jsonl> --labels <eval.jsonl> [--learn <Name>] [--bindings <toml>] [--out <candidate.toml>] [--apply] [--approved-by <Role>]\n  Run bounded counterfactual replay optimization inside proven tunable [min..max] intervals.",
         ["redesign"] = RedesignCommand.Usage,
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
-        ["certify"] = "aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-14|id>] [--json]\n  Run the Runtime Certification Harness (TCK). Use --suite actor-features for runtime parity checks.",
+        ["certify"] = "aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-15|id>] [--json]\n  Run the Runtime Certification Harness (TCK). Use --suite actor-features for runtime parity checks.",
         ["init"] = "aorg init <dir> --target <maf|langgraph>\n  Scaffold a clean starter autonomous organization project.",
         ["run"] = "aorg run <spec.aorg> [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--auto-approve]\n  Execute scenarios for any .aorg spec in the terminal.",
         ["viz"] = "aorg viz <spec.aorg> [--port 5179] [--bindings <aorg.dev.toml>] [--tools-assembly <path.dll>] [--opt k=v] [--mock-tools] [--prove]\n  Launch the interactive real-time SVG network visualizer.\n  --prove also runs `aorg prove` and, when BFS passes, animates its first reachable violation or counterexample to induction.",
@@ -245,7 +245,7 @@ public static class AorgCliRunner
         w.WriteLine("      Approval-gated structural redesign (routes, delegates, reviewers, escalations) from replayed history.");
         w.WriteLine(Cmd("shadow-report", "<shadow-diff.jsonl> [--json]"));
         w.WriteLine("      Summarize primary vs shadow turn divergences and outbox deltas.");
-        w.WriteLine(Cmd("certify", "(--builtin dotnet | --adapter \"<cmd>\") [--suite <1-14|id>] [--json]"));
+        w.WriteLine(Cmd("certify", "(--builtin dotnet | --adapter \"<cmd>\") [--suite <1-15|id>] [--json]"));
         w.WriteLine("      Run the Runtime Certification Harness (TCK). Use --suite actor-features for runtime parity checks.");
         w.WriteLine(Cmd("conformance", "<spec.aorg> -o <vectors.json>"));
         w.WriteLine("      Export golden OrgStepKernel conformance vectors for cross-runtime parity.");
@@ -2145,7 +2145,7 @@ public static class AorgCliRunner
 
         if (string.IsNullOrWhiteSpace(builtin) && string.IsNullOrWhiteSpace(adapterCmd))
         {
-            stderr.WriteLine("Usage: aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-14|id>] [--json]");
+            stderr.WriteLine("Usage: aorg certify (--builtin dotnet | --adapter \"<command>\") [--suite <1-15|id>] [--json]");
             return 1;
         }
 

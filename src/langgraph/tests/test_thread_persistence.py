@@ -64,7 +64,7 @@ def test_thread_context_covers_fresh_load_compaction_model_tools_and_save():
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     def runner():
         return LangGraphAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
-            ScopedMemoryBroker(bundle), store, {"Probe": tool}, None, lambda *args: None,
+            ScopedMemoryBroker(bundle), store, {"Probe": tool}, None, lambda *args, **fields: None,
             bindings={"threads": {"compaction": {"strategy": "sliding_window", "trigger_tokens": 1}}},
             custom_compactor=compact)
     first, second = runner(), runner()
@@ -77,8 +77,8 @@ def test_thread_context_covers_fresh_load_compaction_model_tools_and_save():
     assert len(InMemoryThreadStore.load(store, "Agent", "shared")) == 5
     assert {"load", "compact", "model", "tool", "save"} <= set(phases)
     fail = True
-    with pytest.raises(RuntimeError, match="model fault"):
-        first.run_agent("fault", "Caller", agent, "Start", {"key": "shared"})
+    assert first.run_agent("fault", "Caller", agent, "Start", {"key": "shared"}) == ([], "ModelError:RuntimeError")
+    assert len(InMemoryThreadStore.load(store, "Agent", "shared")) == 5
     assert gate.acquire(timeout=1)
     gate.release()
 
@@ -115,7 +115,7 @@ def test_bad_tool_calls_return_errors_and_emit_ids_derive_from_inbound_envelope(
     def run(inbound):
         client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=make_create())))
         runner = LangGraphAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
-                                      ScopedMemoryBroker(bundle), InMemoryThreadStore(), {}, None, lambda *args: None)
+                                      ScopedMemoryBroker(bundle), InMemoryThreadStore(), {}, None, lambda *args, **fields: None)
         return runner.run_agent("corr", "Caller", agent, "Start", {}, inbound_envelope_id=inbound)
 
     emitted, escalated = run("env-7")
@@ -160,7 +160,7 @@ def _pinning_run(script, pin=True):
     client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
     runner = LangGraphAgentRunner(bundle, client, {"tier": {"deployment": "fake"}},
                                   ScopedMemoryBroker(bundle), InMemoryThreadStore(), {}, None,
-                                  lambda *args: flights.append(args), pin_agent_correlation_keys=pin)
+                                  lambda *args, **fields: flights.append(args), pin_agent_correlation_keys=pin)
     emitted, escalated = runner.run_agent("corr", "Caller", agent, "Job", {"id": "k", "note": "in"}, inbound_envelope_id="env-1")
     return emitted, escalated, feedback, flights
 

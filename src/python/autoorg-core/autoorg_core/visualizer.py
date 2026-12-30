@@ -389,7 +389,7 @@ class AutoOrgVisualizerServer:
         prev_signal = engine.on_signal
 
         def _on_sig(sig_type: str, corr_id: str, data: dict[str, Any]) -> None:
-            if sig_type == "flight" and data.get("eventKind") == "HOT_SWAP_LAW":
+            if sig_type == "flight" and data.get("eventKind") == "BUNDLE_HOT_SWAPPED":
                 self._topology = build_topology(engine.bundle, engine.bindings)
                 self._default_entry = _derive_default_entry(engine.bundle)
                 self.broadcast("deployment", {})

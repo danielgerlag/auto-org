@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 from azure.identity import DefaultAzureCredential, get_bearer_token_provider
 from openai import OpenAI
 
+from ._provider_utils import JudgeResult, TokenUsage
+
 
 def _configured(value: Any) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() and "${" not in value else None
@@ -90,7 +92,7 @@ class FoundryJudgeDriver:
         judge_ir: dict[str, Any],
         evidence_text: str,
         t0: float,
-    ) -> tuple[dict[str, Any], str, int]:
+    ) -> JudgeResult:
         import httpx
 
         endpoint = self._endpoint
@@ -160,9 +162,10 @@ class FoundryJudgeDriver:
                     fallback[qname] = {"value": keys[0] if keys else "", "confidence": 0.0}
                 elif qkind == "score":
                     fallback[qname] = {"score": 0.0, "confidence": 0.0}
-            return fallback, f"NATIVE_ERR({resp.status_code}): {snippet}", ms
+            return JudgeResult(fallback, f"NATIVE_ERR({resp.status_code}): {snippet}", ms)
 
         data = resp.json()
+        reported = data.get("usage") or {}
         answers = data.get("answers") or {}
         output: dict[str, Any] = {"status": "Ok"}
         summaries: list[str] = []
@@ -188,9 +191,11 @@ class FoundryJudgeDriver:
                 output[qname] = {"score": sc, "confidence": sconf}
                 summaries.append(f"{qname}(score)={sc:.2f}[conf={sconf:.3f}]")
 
-        return output, "; ".join(summaries), ms
+        return JudgeResult(
+            output, "; ".join(summaries), ms, int(reported.get("input_tokens") or 0), int(reported.get("output_tokens") or 0),
+        )
 
-    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
+    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> JudgeResult:
         from autoorg_core.bindings import require_decision_tier
         t0 = time.monotonic()
         tier_cfg = require_decision_tier(self._tiers, judge_ir["decisionTier"])
@@ -202,6 +207,7 @@ class FoundryJudgeDriver:
 
         output: dict[str, Any] = {"status": "Ok"}
         summaries: list[str] = []
+        usage = TokenUsage()
 
         def eval_one(q: dict[str, Any]) -> tuple[str, Any, str]:
             qkind = q["$type"]
@@ -257,6 +263,7 @@ class FoundryJudgeDriver:
                     return qname, {"score": float(len(q["levels"]) - 1), "confidence": 1.0}, f"{qname}(score)=max[content_filter]"
                 raise
 
+            usage.add_response(resp)
             raw_mass = {lbl: 1e-6 for lbl in labels}
             lp_content = resp.choices[0].logprobs.content if resp.choices[0].logprobs else None
             if lp_content:
@@ -287,4 +294,4 @@ class FoundryJudgeDriver:
                 summaries.append(summ)
 
         ms = int((time.monotonic() - t0) * 1000)
-        return output, "; ".join(summaries), ms
+        return JudgeResult(output, "; ".join(summaries), ms, usage.input_tokens, usage.output_tokens)

@@ -4,6 +4,8 @@ from concurrent.futures import ThreadPoolExecutor
 import time
 from typing import Any
 
+from ._provider_utils import JudgeResult, TokenUsage
+
 
 def uncertain(question: dict[str, Any], summary: str) -> tuple[str, Any, str]:
     kind = question["$type"]
@@ -90,7 +92,8 @@ def evaluate_questions(
     questions: list[dict[str, Any]],
     eval_one: Callable[[dict[str, Any]], tuple[str, Any, str, bool]],
     t0: float,
-) -> tuple[dict[str, Any], str, int]:
+    usage: TokenUsage,
+) -> JudgeResult:
     output: dict[str, Any] = {"status": "Ok"}
     summaries: list[str] = []
     with ThreadPoolExecutor(max_workers=max(1, len(questions))) as pool:
@@ -99,4 +102,4 @@ def evaluate_questions(
             summaries.append(summary)
             if uncertain:
                 output["status"] = "Uncertain"
-    return output, "; ".join(summaries), int((time.monotonic() - t0) * 1000)
+    return JudgeResult(output, "; ".join(summaries), int((time.monotonic() - t0) * 1000), usage.input_tokens, usage.output_tokens)

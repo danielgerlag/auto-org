@@ -14,21 +14,15 @@ const modelEvents = new Set(['AGENT_RUN', 'AGENT_ERROR', 'JUDGE_EVAL']);
 const interventions = new Set(['AGENT_ERROR_ESCALATE', 'MAX_TURNS_ESCALATE', 'AGENT_TOOL_ERROR',
   'AGENT_EMIT_REJECTED', 'BUDGET_EXCEEDED', 'THREAD_COMPACTED']);
 const governance = new Set(['ACTOR_GUARD_BLOCK', 'CONTRACT_VIOLATION', 'BUDGET_EXCEEDED', 'ESCALATED',
-  'BUNDLE_HOT_SWAPPED', 'HOT_SWAP_LAW', 'LEGACY_UNVERIFIED_REPLAY', 'SHADOW_DIVERGED',
+  'BUNDLE_HOT_SWAPPED', 'LEGACY_UNVERIFIED_REPLAY', 'SHADOW_DIVERGED',
   'OUTBOX_IRREVERSIBLE_CALL', 'CASCADE_BOUND_EXCEEDED', 'DELIVERY_MAX_HOPS_EXCEEDED']);
 
 function readings(event) {
   const input = count(event.inputTokens ?? event.input_tokens);
   const output = count(event.outputTokens ?? event.output_tokens);
   const usd = event.costUsd ?? event.cost_usd;
-  let latency = count(event.latencyMs ?? event.latency_ms);
-  // Python records elapsed time as a terminal suffix, not a structured field.
-  if (latency == null && typeof event.detail === 'string') {
-    const suffix = kind(event) === 'JUDGE_EVAL' ? /\[(\d+)ms\]$/ : /\((\d+)ms\)$/;
-    latency = count(Number(event.detail.match(suffix)?.[1]));
-  }
   return {
-    latency,
+    latency: count(event.latencyMs ?? event.latency_ms),
     // FlightEvent defaults both counters to zero even without usage telemetry.
     tokens: input != null && output != null && input + output > 0 ? count(input + output) : null,
     cost: Number.isFinite(usd) && usd >= 0 ? usd : null,

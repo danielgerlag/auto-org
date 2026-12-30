@@ -166,7 +166,7 @@ test('flightTiming distinguishes queue wait, model inference and execution laten
     { principal: 'World:Shop', eventKind: 'EXTERNAL_IN', timestamp: '2026-12-16T10:00:00.000Z', latencyMs: 0, inputTokens: 0, outputTokens: 0 },
     { principal: 'Order[1]', eventKind: 'ACTOR_TURN', timestamp: '2026-12-16T10:00:00.500Z', latencyMs: 80, detail: 'on Buy from Shop' },
     { principal: 'Agent:Planner', eventKind: 'AGENT_RUN', timestamp: '2026-12-16T10:00:02.000Z', latencyMs: 1200, inputTokens: 400, outputTokens: 100, costUsd: 0.012 },
-    { principal: 'Judge:Risk', event_kind: 'JUDGE_EVAL', timestamp: '2026-12-16T10:00:02.300Z', detail: 'ok [250ms]' },
+    { principal: 'Judge:Risk', event_kind: 'JUDGE_EVAL', timestamp: '2026-12-16T10:00:02.300Z', latencyMs: 250 },
   ];
   assert.equal(eventReadings(events[0]).latency, null);
   assert.equal(eventReadings(events[0]).tokens, null);

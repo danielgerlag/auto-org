@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 from openai import OpenAI
 
 from autoorg_core.bindings import OrgBindingsValidationError, resolve_model_provider
+from ._provider_utils import JudgeResult, TokenUsage
 
 logger = logging.getLogger("autoorg.openrouter")
 
@@ -231,7 +232,7 @@ class OpenRouterJudgeDriver:
         self._client = client
         self._tiers = decision_tiers
 
-    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> tuple[dict[str, Any], str, int]:
+    def evaluate(self, judge_ir: dict[str, Any], evidence_values: list[Any]) -> JudgeResult:
         from autoorg_core.bindings import require_decision_tier
         t0 = time.monotonic()
         tier_cfg = require_decision_tier(self._tiers, judge_ir["decisionTier"])
@@ -242,6 +243,7 @@ class OpenRouterJudgeDriver:
 
         output: dict[str, Any] = {"status": "Ok"}
         summaries: list[str] = []
+        usage = TokenUsage()
 
         def eval_one(q: dict[str, Any]) -> tuple[str, Any, str, bool]:
             qkind = q["$type"]
@@ -303,6 +305,7 @@ class OpenRouterJudgeDriver:
                 print(f"[autoorg.openrouter] Judge '{qname}' failed: {exc}", file=sys.stderr)
                 return _uncertain(q, f"ERR({type(exc).__name__})")
 
+            usage.add_response(resp)
             try:
                 err_payload = getattr(resp, "error", None)
                 if err_payload:
@@ -374,4 +377,4 @@ class OpenRouterJudgeDriver:
                     output["status"] = "Uncertain"
 
         ms = int((time.monotonic() - t0) * 1000)
-        return output, "; ".join(summaries), ms
+        return JudgeResult(output, "; ".join(summaries), ms, usage.input_tokens, usage.output_tokens)
