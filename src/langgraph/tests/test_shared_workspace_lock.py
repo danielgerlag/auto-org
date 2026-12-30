@@ -1,6 +1,7 @@
 """A named `sandbox_workspace` has one user at a time across replicas, for a whole agent turn (.NET `AgentTurnRunner`)."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from copy import deepcopy
 import json
 from pathlib import Path
 import subprocess
@@ -14,6 +15,7 @@ from autoorg import AutoOrgLangGraphEngine
 from autoorg.model_drivers import AgentHarnessResult, ModelDriver
 from autoorg_core.backends import _THREAD_REGISTRY, register_thread_store
 from autoorg_core.bindings import OrgBindingsValidationError
+from autoorg_core.bundle import compute_law_sha256
 from autoorg_core.thread_store import InMemoryThreadStore
 
 SOURCE = """
@@ -98,7 +100,7 @@ def replicas(bundle, tmp_path):
     threads, engines = SharedThreads(), []
     register_thread_store("shared-test", lambda *_: threads)
 
-    def create(during=lambda request: None, *, agents, tool_workspace="repo", scope="entity", threads="shared-test"):
+    def create(during=lambda request: None, *, agents, tool_workspace="repo", scope="entity", threads="shared-test", law=bundle):
         config = tmp_path / f"replica-{len(engines)}.toml"
         config.write_text(f"""
 [models.tiers.m]
@@ -127,7 +129,7 @@ sandbox_scope = "{scope}"
 [tools.Shell.subcommand]
 run = '-c "print(1)"'
 """, encoding="utf-8")
-        engine = AutoOrgLangGraphEngine(bundle, config, proof_policy="unsafe_unverified", model_drivers=[Harness(during)])
+        engine = AutoOrgLangGraphEngine(law, config, proof_policy="unsafe_unverified", model_drivers=[Harness(during)])
         engines.append(engine)
         return engine
 
@@ -212,6 +214,16 @@ def test_one_replica_needs_no_shared_database_to_take_turns(replicas, threads, t
 def test_bindings_whose_locks_form_a_circle_are_rejected(replicas, agents, tool, cycle):
     with pytest.raises(OrgBindingsValidationError, match=cycle):
         replicas(agents=agents, **tool)
+
+
+def test_an_upgrade_whose_locks_form_a_circle_is_refused(replicas, bundle):
+    before = deepcopy(bundle)
+    next(agent for agent in before["ir"]["agents"] if agent["name"] == "Builder")["tools"] = []
+    before["lawSha256"] = compute_law_sha256(before["ir"])
+    engine = replicas(agents={"Builder": "repo", "Reviewer": "Builder"}, tool_workspace="Reviewer", law=before)
+    with pytest.raises(OrgBindingsValidationError, match="Builder -> Reviewer -> Builder"):
+        engine.hot_swap_bundle(bundle)
+    assert engine.bundle is before
 
 
 def test_a_shared_tool_in_the_agents_own_workspace_is_accepted(replicas):
