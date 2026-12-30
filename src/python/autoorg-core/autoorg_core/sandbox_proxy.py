@@ -1131,14 +1131,14 @@ def extract_provider_error_message(response_body: str | None) -> str:
     return trimmed[:400] + ("..." if len(trimmed) > 400 else "")
 
 
-class _NoRedirectHandler(HTTPRedirectHandler):
+class NoRedirectHandler(HTTPRedirectHandler):
     """Never follow 3xx redirects inside the host proxy (prevents SSRF / allowlist bypass / secret leaks)."""
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
         return None
 
 
-_NO_REDIRECT_OPENER = build_opener(_NoRedirectHandler)
+_NO_REDIRECT_OPENER = build_opener(NoRedirectHandler)
 
 
 def _parse_connect_authority_detail(authority: str) -> tuple[str, int, bool] | None:
@@ -1441,7 +1441,7 @@ class SandboxEgressProxy:
                     "localhost", extra_sans=self._proxy_tls_sans
                 )
         self._opener = (
-            build_opener(_NoRedirectHandler, HTTPSHandler(context=ssl_context))
+            build_opener(NoRedirectHandler, HTTPSHandler(context=ssl_context))
             if ssl_context is not None
             else _NO_REDIRECT_OPENER
         )

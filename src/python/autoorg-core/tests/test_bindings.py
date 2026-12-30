@@ -1,8 +1,10 @@
 """The typed bindings model: one parse, with errors that name the key."""
+from contextlib import contextmanager
 from dataclasses import FrozenInstanceError
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from urllib.error import HTTPError
 
 import pytest
 
@@ -194,7 +196,9 @@ def test_file_memory_without_a_path_uses_the_dotnet_default(tmp_path, backend, k
     assert (tmp_path / path).exists()
 
 
-def test_http_mcp_tools_send_the_configured_headers():
+@contextmanager
+def _mcp_server(redirect_to=None):
+    """Yields the URL and the received requests. Answers every call, or redirects it."""
     seen = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -202,22 +206,40 @@ def test_http_mcp_tools_send_the_configured_headers():
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append(self.headers["X-Team"])
             result = {"content": [{"type": "text", "text": "ok"}]} if request["method"] == "tools/call" else {}
-            body = json.dumps({"jsonrpc": "2.0", "id": request.get("id"), "result": result}).encode()
-            self.send_response(200)
+            body = b"" if redirect_to else json.dumps({"jsonrpc": "2.0", "id": request.get("id"), "result": result}).encode()
+            self.send_response(302 if redirect_to else 200)
+            if redirect_to:
+                self.send_header("Location", redirect_to)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
+        def do_GET(self):
+            seen.append(self.headers["X-Team"])
+            self.send_error(405)
+
         def log_message(self, *_):
             pass
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    try:
-        tool = McpToolDriver("Api", ToolBindingEntry("mcp", url=f"http://127.0.0.1:{server.server_port}", headers={"X-Team": "ops"}))
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}", seen
+        finally:
+            server.shutdown()
+
+
+def test_http_mcp_tools_send_the_configured_headers():
+    with _mcp_server() as (url, seen):
+        tool = McpToolDriver("Api", ToolBindingEntry("mcp", url=url, headers={"X-Team": "ops"}))
         assert tool("find", {}, {}) == "ok"
         assert set(seen) == {"ops"}
-    finally:
-        server.shutdown()
-        server.server_close()
+
+
+def test_http_mcp_tools_do_not_take_their_headers_to_another_server():
+    with _mcp_server() as (other, leaked), _mcp_server(redirect_to=other) as (url, seen):
+        tool = McpToolDriver("Api", ToolBindingEntry("mcp", url=url, headers={"X-Team": "ops"}))
+        with pytest.raises(HTTPError, match="302"):
+            tool("find", {}, {})
+        assert seen and not leaked

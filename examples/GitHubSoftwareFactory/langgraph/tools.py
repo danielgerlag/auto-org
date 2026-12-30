@@ -14,9 +14,10 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from autoorg_core.bindings import SandboxProfileEntry
+if TYPE_CHECKING:  # ai-app/server.py uses these tools without installing auto-org.
+    from autoorg_core.bindings import SandboxProfileEntry
 
 
 def _run(cmd: list[str], cwd: Path) -> tuple[int, str, str]:

@@ -12,6 +12,7 @@ import struct
 import sys
 import threading
 import tempfile
+import time
 from urllib.parse import parse_qs, unquote, urlparse
 import uuid
 
@@ -2579,6 +2580,10 @@ def test_egress_proxy_proxy_hop_tls_and_ca_tls_intercept_sni_host_and_shared_ca(
                                 d = out_bio.read()
                                 if d:
                                     outer_tls.sendall(d)
+            # The proxy records the event after it sends the alert that ends the handshake.
+            deadline = time.monotonic() + 5
+            while not any("sni mismatch" in e.summary.lower() for e in audit_events) and time.monotonic() < deadline:
+                time.sleep(0.01)
             assert any(e.kind == "egress_deny" and "sni mismatch" in e.summary.lower() for e in audit_events)
 
             # 1d. Host header mismatch inside intercepted CONNECT must return 403 and emit egress_deny

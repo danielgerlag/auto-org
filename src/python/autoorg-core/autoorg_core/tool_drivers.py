@@ -13,10 +13,11 @@ import subprocess
 import threading
 import time
 from typing import Any, Callable
-from urllib.request import Request, urlopen
+from urllib.request import Request, build_opener
 
 from .bindings import OrgBindingsConfig, ToolBindingEntry, resolve_path
 from .sandbox import get_caller_sandbox
+from .sandbox_proxy import NoRedirectHandler
 
 
 def _acquire_tool_sandbox(
@@ -383,7 +384,8 @@ class McpToolDriver:
         if self._http_session_id:
             headers["Mcp-Session-Id"] = self._http_session_id
         req = Request(url, data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST")
-        with urlopen(req, timeout=timeout) as r:
+        # A redirect would send the configured headers to another server, and turn this POST into a GET.
+        with build_opener(NoRedirectHandler).open(req, timeout=timeout) as r:
             sid = r.headers.get("Mcp-Session-Id")
             if sid:
                 self._http_session_id = sid
