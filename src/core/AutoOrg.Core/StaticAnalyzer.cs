@@ -66,32 +66,8 @@ public static class StaticAnalyzer
             }
         }
 
-        // 2. Information-Flow Taint Check: Restricted memory -> Generative Agent -> External target
-        var forbiddenClassifications = spec.Policies
-            .SelectMany(p => p.Rules.OfType<DenyClassificationExternalRule>())
-            .Select(r => r.Classification)
-            .ToHashSet(StringComparer.Ordinal);
-
-        foreach (var agent in spec.Agents)
-        {
-            var readableClasses = agent.MemoryGroups
-                .Where(mg => (mg.AttenuatedPerms is null || mg.AttenuatedPerms.Contains("read"))
-                    && groups.ContainsKey(mg.GroupName))
-                .SelectMany(mg => groups[mg.GroupName].Grants)
-                .Where(kv => kv.Value.Contains("read") && memories.ContainsKey(kv.Key))
-                .Select(kv => memories[kv.Key].Classification)
-                .ToHashSet(StringComparer.Ordinal);
-
-            bool emitsToExternal = agent.Emits.Any(e => e.Targets.Any(t => t == "External"));
-            foreach (var fc in forbiddenClassifications)
-            {
-                if (readableClasses.Contains(fc) && emitsToExternal)
-                {
-                    diags.Add(new StaticDiagnostic("ERROR", "AORG003",
-                        $"Information-flow violation: Agent '{agent.Name}' reads '{fc}' memory and emits directly to External without declassification."));
-                }
-            }
-        }
+        // 2. Information-Flow Taint Check: Transitive closure across untrusted agent emits and shared writable memories
+        AnalyzeInformationFlowTaint(spec, tools, memories, groups, diags);
 
         var roleNames = spec.Roles.Select(r => r.Name).ToHashSet(StringComparer.Ordinal);
         var roleTaskNames = spec.RoleTaskDecls.Select(rt => rt.Name).ToHashSet(StringComparer.Ordinal);
@@ -385,6 +361,178 @@ public static class StaticAnalyzer
 
         diags.AddRange(ProofReferenceBinder.Analyze(spec).Select(e => e.Diagnostic));
         return diags;
+    }
+
+    private sealed record TaintNode(string AgentName, string SourceMemory, TaintNode? Parent, string? HopDescription);
+
+    private static void AnalyzeInformationFlowTaint(
+        OrgSpec spec,
+        IReadOnlyDictionary<string, ToolDecl> tools,
+        IReadOnlyDictionary<string, MemoryDecl> memories,
+        IReadOnlyDictionary<string, MemoryGroupDecl> groups,
+        List<StaticDiagnostic> diags)
+    {
+        var forbiddenClassifications = spec.Policies
+            .SelectMany(p => p.Rules.OfType<DenyClassificationExternalRule>())
+            .Select(r => r.Classification)
+            .Distinct(StringComparer.Ordinal)
+            .ToList();
+        if (forbiddenClassifications.Count == 0 || spec.Agents.Count == 0)
+            return;
+
+        var agentsByName = spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
+        var readableByAgent = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var writableByAgent = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+        var readersByMemory = new Dictionary<string, List<string>>(StringComparer.Ordinal);
+
+        foreach (var agent in spec.Agents)
+        {
+            var readable = new List<string>();
+            var readableSeen = new HashSet<string>(StringComparer.Ordinal);
+            var writable = new List<string>();
+            var writableSeen = new HashSet<string>(StringComparer.Ordinal);
+
+            foreach (var mg in agent.MemoryGroups)
+            {
+                if (!groups.TryGetValue(mg.GroupName, out var group))
+                    continue;
+
+                bool canReadBinding = mg.AttenuatedPerms is null || mg.AttenuatedPerms.Contains("read");
+                bool canWriteBinding = mg.AttenuatedPerms is null || mg.AttenuatedPerms.Contains("write");
+                bool canAppendBinding = mg.AttenuatedPerms is null || mg.AttenuatedPerms.Contains("append");
+
+                foreach (var (memName, modes) in group.Grants)
+                {
+                    if (!memories.ContainsKey(memName))
+                        continue;
+
+                    if (canReadBinding && modes.Contains("read") && readableSeen.Add(memName))
+                    {
+                        readable.Add(memName);
+                        if (!readersByMemory.TryGetValue(memName, out var readers))
+                        {
+                            readers = [];
+                            readersByMemory[memName] = readers;
+                        }
+                        readers.Add(agent.Name);
+                    }
+
+                    // Only direct canonical mutations (`write` / `append`) create an unmediated shared-memory
+                    // covert channel. `propose` stages entries into quarantine and cannot be read until
+                    // curated by a deterministic actor or curator.
+                    bool hasCanonicalWrite =
+                        (modes.Contains("write") && (canWriteBinding || canAppendBinding))
+                        || (modes.Contains("append") && canAppendBinding);
+                    if (hasCanonicalWrite && writableSeen.Add(memName))
+                        writable.Add(memName);
+                }
+            }
+
+            readableByAgent[agent.Name] = readable;
+            writableByAgent[agent.Name] = writable;
+        }
+
+        foreach (var fc in forbiddenClassifications)
+        {
+            var tainted = new Dictionary<string, TaintNode>(StringComparer.Ordinal);
+            var queue = new Queue<TaintNode>();
+
+            // 1. Seed agents with effective `read` access to any memory of classification `fc`.
+            foreach (var agent in spec.Agents)
+            {
+                var sourceMem = readableByAgent[agent.Name]
+                    .FirstOrDefault(m => string.Equals(memories[m].Classification, fc, StringComparison.Ordinal));
+                if (sourceMem is not null)
+                {
+                    var seed = new TaintNode(agent.Name, sourceMem, null, null);
+                    tainted[agent.Name] = seed;
+                    queue.Enqueue(seed);
+                }
+            }
+
+            // 2. Propagate taint via BFS across untrusted agent/memory hops only.
+            //    Deterministic `actor`s act as declassification/redaction gates and do NOT propagate taint.
+            while (queue.Count > 0)
+            {
+                var current = queue.Dequeue();
+                var currentAgent = agentsByName[current.AgentName];
+
+                // Agent-to-agent message relay
+                foreach (var emit in currentAgent.Emits)
+                {
+                    foreach (var target in emit.Targets)
+                    {
+                        if (agentsByName.ContainsKey(target) && !tainted.ContainsKey(target))
+                        {
+                            var next = new TaintNode(target, current.SourceMemory, current, $"emits '{emit.MsgType}'");
+                            tainted[target] = next;
+                            queue.Enqueue(next);
+                        }
+                    }
+                }
+
+                // Shared writable memory covert channel (`write`/`append` -> `read`)
+                foreach (var memName in writableByAgent[current.AgentName])
+                {
+                    if (!readersByMemory.TryGetValue(memName, out var readers))
+                        continue;
+
+                    foreach (var reader in readers)
+                    {
+                        if (!tainted.ContainsKey(reader))
+                        {
+                            var next = new TaintNode(reader, current.SourceMemory, current, $"via shared memory '{memName}'");
+                            tainted[reader] = next;
+                            queue.Enqueue(next);
+                        }
+                    }
+                }
+            }
+
+            // 3. Report AORG003 for any tainted agent with direct external egress (External emit or ExternalIrreversible tool).
+            foreach (var agent in spec.Agents)
+            {
+                if (!tainted.TryGetValue(agent.Name, out var node))
+                    continue;
+
+                bool emitsToExternal = agent.Emits.Any(e => e.Targets.Any(t => t == ExternalIngressGuard.ExternalTarget));
+                if (emitsToExternal)
+                {
+                    var message = node.Parent is null
+                        ? $"Information-flow violation: Agent '{agent.Name}' reads '{fc}' memory '{node.SourceMemory}' and emits directly to External without declassification."
+                        : $"Information-flow violation: '{fc}' data can reach External via untrusted path without actor declassification: {FormatTaintWitness(node, fc)} -> External.";
+                    diags.Add(new StaticDiagnostic("ERROR", "AORG003", message));
+                }
+
+                foreach (var toolName in agent.Tools.Select(tb => tb.ToolName).Distinct(StringComparer.Ordinal))
+                {
+                    if (tools.TryGetValue(toolName, out var tdecl) && tdecl.Effect == EffectKind.ExternalIrreversible)
+                    {
+                        var message = node.Parent is null
+                            ? $"Information-flow violation: Agent '{agent.Name}' reads '{fc}' memory '{node.SourceMemory}' and binds external irreversible tool '{toolName}' without declassification."
+                            : $"Information-flow violation: '{fc}' data can reach external irreversible tool '{toolName}' via untrusted path without actor declassification: {FormatTaintWitness(node, fc)} -> tool '{toolName}'.";
+                        diags.Add(new StaticDiagnostic("ERROR", "AORG003", message));
+                    }
+                }
+            }
+        }
+    }
+
+    private static string FormatTaintWitness(TaintNode leaf, string classification)
+    {
+        var chain = new Stack<TaintNode>();
+        for (var cur = leaf; cur is not null; cur = cur.Parent)
+            chain.Push(cur);
+
+        var root = chain.Pop();
+        var sb = new System.Text.StringBuilder();
+        sb.Append($"Agent '{root.AgentName}' (reads '{classification}' memory '{root.SourceMemory}')");
+        while (chain.Count > 0)
+        {
+            var step = chain.Pop();
+            sb.Append($" --[{step.HopDescription}]--> Agent '{step.AgentName}'");
+        }
+        return sb.ToString();
     }
 
     private static void ValidateActorStatements(
