@@ -1808,19 +1808,8 @@ public static class OrgBindingsLoader
         foreach (var dec in spec.Decisions)
         {
             int idx = 0;
-            void Scan(Expr e)
-            {
-                switch (e)
-                {
-                    case TunableExpr t:
-                        map[$"{dec.Name}#{idx++}"] = t;
-                        break;
-                    case UnaryExpr u: Scan(u.Operand); break;
-                    case BinaryExpr b: Scan(b.Left); Scan(b.Right); break;
-                    case CallExpr c: foreach (var a in c.Args) Scan(a); break;
-                }
-            }
-            foreach (var r in dec.Rows) { Scan(r.Condition); Scan(r.Result); }
+            foreach (var tunable in AorgSyntax.DecisionExpressions(dec).SelectMany(ExprEvaluator.TunablesInEvaluationOrder))
+                map[$"{dec.Name}#{idx++}"] = tunable;
         }
         return map;
     }
@@ -1830,19 +1819,30 @@ public static class OrgBindingsLoader
         if (config.Events.Count > 0)
             throw new OrgBindingsValidationException(
                 $"[events.{config.Events.Keys.First()}] works only in organizations created from an AI app (aorg-server --profile desktop or hosted). Nothing listens to it here.");
-        var declaredTunables = ExtractTunableBounds(spec);
-        foreach (var (key, val) in config.Tunables)
-        {
-            if (!declaredTunables.TryGetValue(key, out var bounds))
-                throw new OrgBindingsValidationException(
-                    $"Tunable override '{key}' is not declared in OrgSpec '{spec.Name}'. Declared keys: [{string.Join(", ", declaredTunables.Keys)}].");
+        ValidateTunables(config.Tunables, spec);
+        ValidateIngressTargets(config.Ingress, spec);
+        ValidateToolSandboxSpecCompatibility(config, spec);
+    }
 
-            if (val < bounds.MinVal || val > bounds.MaxVal)
+    /// <summary>
+    /// Requires <paramref name="spec"/> to declare every `[tunables]` override and its value to be in the range the spec was
+    /// proven for. Check again when the spec changes: an upgrade can remove a tunable or narrow its range.
+    /// </summary>
+    public static void ValidateTunables(IReadOnlyDictionary<string, double>? overrides, OrgSpec spec)
+    {
+        if (overrides is not { Count: > 0 }) return;
+        var declared = ExtractTunableBounds(spec);
+        foreach (var (key, val) in overrides)
+        {
+            if (!declared.TryGetValue(key, out var bounds))
+                throw new OrgBindingsValidationException(
+                    $"Tunable override '{key}' is not declared in OrgSpec '{spec.Name}'. Declared keys: [{string.Join(", ", declared.Keys)}].");
+
+            // Written so that NaN fails too.
+            if (!(val >= bounds.MinVal && val <= bounds.MaxVal))
                 throw new OrgBindingsValidationException(
                     $"Tunable override '{key}={val}' violates proven bounds [{bounds.MinVal}..{bounds.MaxVal}]! Refusing to violate formal proof envelope.");
         }
-        ValidateIngressTargets(config.Ingress, spec);
-        ValidateToolSandboxSpecCompatibility(config, spec);
     }
 
     private static void ValidateToolSandboxSpecCompatibility(OrgBindingsConfig config, OrgSpec spec)

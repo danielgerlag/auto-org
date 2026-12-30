@@ -4,7 +4,6 @@ using System.Text.Json.Nodes;
 using AutoOrg.Core;
 using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
-using AutoOrg.Runtime.Foundry;
 using AutoOrg.Runtime.Orleans;
 using Azure.Data.Tables;
 using Azure.Identity;
@@ -16,6 +15,7 @@ using Orleans.Runtime;
 PostgresPersistence.Register();
 
 var bundlePath = Environment.GetEnvironmentVariable("BUNDLE_PATH") ?? "/app/order-mesh.orgir.json";
+var bindingsPath = Environment.GetEnvironmentVariable("BINDINGS_PATH");
 var connStr = Environment.GetEnvironmentVariable("POSTGRES_CONN")
     ?? throw new InvalidOperationException("POSTGRES_CONN env var is required.");
 var storageConn = Environment.GetEnvironmentVariable("ORLEANS_STORAGE_CONN");
@@ -69,6 +69,10 @@ for (int attempt = 1; attempt <= 60; attempt++)
 }
 
 var bundle = OrgBundle.FromManifestJson(await File.ReadAllTextAsync(bundlePath), ProofPolicy.DevBfs);
+// This host wires its own tools and stores, so the bindings only supply [tunables].
+var config = string.IsNullOrWhiteSpace(bindingsPath)
+    ? new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>())
+    : OrgRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
 var auditLog = new PostgresHashLogMemoryBackend("OrderAuditLog", connStr);
 
 TableServiceClient CreateTableClient() => !string.IsNullOrWhiteSpace(storageConn)
@@ -78,7 +82,7 @@ TableServiceClient CreateTableClient() => !string.IsNullOrWhiteSpace(storageConn
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls("http://0.0.0.0:8080");
 
-builder.Services.AddSingleton(bundle);
+builder.Services.AddSingleton(new OrleansActorSettings(bundle, config));
 builder.Services.AddSingleton(auditLog);
 builder.Services.AddSingleton<SiloRingCache>(sp => new SiloRingCache(sp.GetRequiredService<IGrainFactory>(), podIp));
 builder.Services.AddSingleton<IOrleansEffectHost>(sp =>

@@ -17,9 +17,11 @@ internal sealed record BundleVersion(
 {
     private const int DefaultMaxMailboxes = 4;
 
+    /// <exception cref="OrgBindingsValidationException">A <c>[tunables]</c> override doesn't fit the bundle.</exception>
     public static BundleVersion Load(OrgBundle bundle, OrgRuntimeConfig config)
     {
         var spec = bundle.Spec;
+        OrgBindingsLoader.ValidateTunables(config.TunableOverrides, spec);
         var messages = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
         return new BundleVersion(
             bundle,

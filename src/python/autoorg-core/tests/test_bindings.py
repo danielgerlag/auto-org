@@ -8,7 +8,7 @@ import threading
 import pytest
 
 from autoorg_core import register_memory_backend
-from autoorg_core.bindings import OrgBindingsValidationError, SectionReader, ToolBindingEntry, load_bindings, parse_bindings
+from autoorg_core.bindings import OrgBindingsValidationError, SectionReader, ToolBindingEntry, load_bindings, parse_bindings, validate_tunables
 from autoorg_core.memory_backends import InMemoryStoreBackend, ScopedMemoryBroker
 from autoorg_core.sandbox import create_sandbox_provider, register_sandbox_provider
 from autoorg_core.tool_drivers import McpToolDriver
@@ -242,3 +242,15 @@ def test_http_mcp_tools_do_not_take_their_headers_to_another_server():
         with pytest.raises(RuntimeError, match="MCP tool 'Api' returned HTTP 302"):
             tool("find", {}, {})
         assert seen and not leaked
+
+def test_utility_decision_tunables_can_be_overridden():
+    def tunable(low, high):
+        return {"$type": "tunable", "defaultVal": low, "minVal": low, "maxVal": high}
+
+    bundle = {"ir": {"decisions": [{"name": "Rank", "rows": [], "utility": {
+        "hardConstraints": [{"$type": "binary", "op": ">=", "left": {"$type": "ident", "name": "x"}, "right": tunable(0.1, 0.9)}],
+        "terms": [{"valueExpr": tunable(0.5, 2.0)}]}}]}}
+    overrides = {"Rank#0": 0.2, "Rank#1": 2.0}
+    assert validate_tunables(parse_bindings({"tunables": overrides}), bundle) == overrides
+    with pytest.raises(OrgBindingsValidationError, match="outside proven"):
+        validate_tunables(parse_bindings({"tunables": {"Rank#1": 2.5}}), bundle)

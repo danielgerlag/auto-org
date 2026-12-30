@@ -1268,12 +1268,22 @@ def extract_tunable_bounds(bundle: dict[str, Any]) -> dict[str, tuple[float, flo
         elif k == "call":
             for a in expr["args"]:
                 scan(a, dec_name, counter)
+        elif k == "member":
+            scan(expr["target"], dec_name, counter)
+        elif k == "set":
+            for element in expr["elements"]:
+                scan(element, dec_name, counter)
 
     for dec in bundle["ir"]["decisions"]:
         c = [0]
         for row in dec["rows"]:
             scan(row["condition"], dec["name"], c)
             scan(row["result"], dec["name"], c)
+        utility = dec.get("utility") or {}
+        for constraint in utility.get("hardConstraints") or []:
+            scan(constraint, dec["name"], c)
+        for term in utility.get("terms") or []:
+            scan(term["valueExpr"], dec["name"], c)
     return bounds
 
 

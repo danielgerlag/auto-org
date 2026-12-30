@@ -185,6 +185,38 @@ public sealed class MemoryGrantUpgradeTests
         Assert.Equal(swap == "drain_in_flight" ? 3 : 12, desk.Engine.GetActorState("Clerk", "K1")!["notes"]);
     }
 
+    [Theory, MemberData(nameof(Swaps))]
+    public async Task ABundleTheTunableOverridesDoNotFit_LeavesTheOldBundleActive(string swap)
+    {
+        var opened = 0;
+        MemoryBackendFactory.Register("grant_upgrade_counted", (name, kind, _, _, _) =>
+        {
+            opened++;
+            return new InMemoryStoreBackend(name, kind);
+        });
+        static string Tuned(string source, string threshold)
+            => source.Replace("  role Lead", $"  decision Loud(x: Float) -> Bool first {{ x >= {threshold} => true else => false }}\n  role Lead");
+        await using var desk = new Desk(new Dictionary<string, MemoryBindingEntry> { ["Extra"] = new("grant_upgrade_counted") },
+            Tuned(Source, "tunable(0.5, 0.1..0.9)"), new Dictionary<string, double> { ["Loud#0"] = 0.2 });
+        await desk.NoteAsync("K1", "before");
+        var law = desk.Engine.ActiveBundle.LawSha256;
+
+        var next = AppendRevoked.Replace("memory Trail", "memory Extra : kv Internal\n  memory Trail").Replace("notes: Int = 0", "notes: Int = 0 extra: Int = 7");
+        foreach (var threshold in new[] { "tunable(0.5, 0.3..0.9)", "0.5" })
+            await Assert.ThrowsAsync<OrgBindingsValidationException>(() => desk.SwapAsync(swap, Tuned(next, threshold)));
+
+        Assert.Equal(0, opened);
+        Assert.Equal(law, desk.Engine.ActiveBundle.LawSha256);
+        Assert.False(desk.Engine.GetActorState("Clerk", "K1")!.ContainsKey("extra"));
+        await desk.NoteAsync("K1", "after");
+        Assert.Equal(["before", "after"], desk.Engine.Memory.PeekCanonical("Trail"));
+
+        // No pin is left behind either: the next upgrade reaches K1.
+        await desk.SwapAsync(swap, Tuned(Source, "tunable(0.6, 0.1..0.9)").Replace("notes + 1", "notes + 10"));
+        await desk.NoteAsync("K1", "later");
+        Assert.Equal(swap == "drain_in_flight" ? 3 : 12, desk.Engine.GetActorState("Clerk", "K1")!["notes"]);
+    }
+
     [Fact]
     public async Task ARemovedStore_ClosesAfterTheOperationInProgress_AndOthersKeepTheirBackend()
     {
@@ -296,7 +328,7 @@ public sealed class MemoryGrantUpgradeTests
         using var host = Host.CreateDefaultBuilder()
             .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: FreePort(), gatewayPort: FreePort())
                 .AddMemoryGrainStorage("AutoOrgStore").UseInMemoryReminderService())
-            .ConfigureServices(services => services.AddSingleton(Bundle(Source)).AddSingleton<IOrleansEffectHost>(
+            .ConfigureServices(services => services.AddSingleton(OrleansTestSettings.For(Bundle(Source))).AddSingleton<IOrleansEffectHost>(
                 sp => new DeclarativeOrleansEffectHost(desk.Engine, sp.GetRequiredService<IGrainFactory>())))
             .Build();
         await host.StartAsync();
@@ -347,10 +379,10 @@ public sealed class MemoryGrantUpgradeTests
         private readonly ConcurrentDictionary<string, AgentTurn> _turns = [];
         private int _sent;
 
-        public Desk(IReadOnlyDictionary<string, MemoryBindingEntry>? memories = null, string source = Source)
+        public Desk(IReadOnlyDictionary<string, MemoryBindingEntry>? memories = null, string source = Source, IReadOnlyDictionary<string, double>? tunables = null)
         {
             var config = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding> { ["m"] = new("fake") },
-                new Dictionary<string, DecisionTierBinding>(), MemoryBindings: memories);
+                new Dictionary<string, DecisionTierBinding>(), MemoryBindings: memories, TunableOverrides: tunables);
             Engine = new OrgFabricEngine(Bundle(source), ProofPolicy.UnsafeUnverified, config, [], new AutoRespondRoleTaskHandler(), actorStateStore: _store);
             Engine.RegisterExternalAgent("Scribe", shell =>
             {

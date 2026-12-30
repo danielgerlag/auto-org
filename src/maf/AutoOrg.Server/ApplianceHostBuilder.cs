@@ -488,7 +488,7 @@ public static class ApplianceHostBuilder
             disposables.Add(egress);
         }
 
-        builder.Services.AddSingleton(bundle);
+        builder.Services.AddSingleton(new OrleansActorSettings(bundle, config));
         builder.Services.AddSingleton(memory);
         builder.Services.AddSingleton(sp =>
             new OrleansRoleTaskGateway(bundle, sp.GetRequiredService<IGrainFactory>(), config, autoRespond: roleTaskMode == "auto"));
@@ -521,6 +521,9 @@ public static class ApplianceHostBuilder
         var background = ServerBackgroundServices.AddTo(builder.Services);
         var app = builder.Build();
         security.ConfigureMiddleware(app, options);
+
+        if (SettingsGrainsIgnore(config, bundle.Spec) is { Count: > 0 } ignored)
+            app.Logger.LogWarning("--cluster orleans does not apply these bindings to actor turns: {Settings}", string.Join(", ", ignored));
 
         var orleansGrains = app.Services.GetRequiredService<IGrainFactory>();
         IngressInbox? inbox = null;
@@ -608,6 +611,21 @@ public static class ApplianceHostBuilder
         var built = new BuiltApplianceServer { App = app, Engine = engine, RoleTaskBroker = roleTaskBroker, Inbox = inbox, Background = background };
         foreach (var d in disposables) built.TrackDisposable(d);
         return built;
+    }
+
+    /// <summary>The configured bindings that change an actor turn on the MAF engine and that grains don't read.</summary>
+    internal static List<string> SettingsGrainsIgnore(OrgRuntimeConfig config, OrgSpec spec)
+    {
+        var ignored = new List<string>();
+        if (config.ShadowBinding is not null) ignored.Add("[shadow]");
+        if (!string.IsNullOrWhiteSpace(config.TelemetryBinding?.ReplayLogPath)) ignored.Add("[telemetry] replay_log");
+        if (config.DeliveryBinding is { } delivery)
+        {
+            if (delivery with { MaxHops = 0, Targets = null } != DeliveryBindingEntry.Default) ignored.Add("[delivery] settings other than max_hops");
+            // Limits on agents apply, because the engine still runs those.
+            ignored.AddRange(spec.Actors.Where(a => delivery.TargetMaxConcurrency(a.Name) > 0).Select(a => $"[delivery.targets.{a.Name}]"));
+        }
+        return ignored;
     }
 
     /// <summary>What a single org offers alike on both engines.</summary>

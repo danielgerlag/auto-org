@@ -134,7 +134,7 @@ with AutoOrgLangGraphEngine.from_files("company.orgir.json", "bindings/aorg.prod
 
 ## 3. Deterministic offline time-travel replay (`aorg replay`)
 
-When `[telemetry].replay_log` is configured, every actor turn appends one JSON line containing the inbound envelope and the exact ordered pre-commit `effectResults` returned by System-1 judges, `readonly` tools, and `extern` helpers.
+When `[telemetry].replay_log` is configured, every actor turn appends one JSON line containing the inbound envelope and the exact ordered pre-commit `effectResults` returned by System-1 judges, `readonly` tools, and `extern` helpers. Turns that run on Orleans grains are not recorded.
 
 Replay any production or test trace offline through the verified Sans-I/O `OrgStepKernel` without touching LLMs, databases, or external APIs:
 
