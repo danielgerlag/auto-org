@@ -368,7 +368,9 @@ public sealed class InvariantDiscoveryTests
             return (assertion, new DiscoveredInvariant(actor, decl, evidence, 1, status, "", null));
         }
 
-        // 1. Equality subsumes weaker upper and lower bounds under the same guard and evidence.
+        var intFields = new HashSet<(string Actor, string Field)> { ("A", "total"), ("A", "n"), ("B", "n") };
+
+        // 1. Equality on declared Int fields with exact integer constants subsumes weaker upper and lower bounds.
         var eqKept = InvariantDiscovery.DropSubsumedNumericBounds([
             Item("Eq", "A", "!x.paid implies x.total == 0", DiscoveryEvidence.Proved),
             Item("Le0", "A", "!x.paid implies x.total <= 0", DiscoveryEvidence.Proved),
@@ -377,10 +379,10 @@ public sealed class InvariantDiscoveryTests
             Item("Lt100", "A", "!x.paid implies x.total < 100", DiscoveryEvidence.Proved),
             Item("GeNeg", "A", "!x.paid implies x.total >= -5", DiscoveryEvidence.Bounded),
             Item("GtNeg", "A", "!x.paid implies x.total > -5", DiscoveryEvidence.Suggested),
-        ]);
+        ], intFields);
         Assert.Equal(["Eq"], eqKept.Select(f => f.Declaration.Split(':')[0].Split(' ')[1]).ToArray());
 
-        // 2. Strict vs non-strict upper and lower bounds (unguarded).
+        // 2. Strict vs non-strict upper and lower bounds (exact IEEE-754 order; applies to Float and Int alike).
         var rangeKept = InvariantDiscovery.DropSubsumedNumericBounds([
             Item("Lt10", "A", "x.n < 10", DiscoveryEvidence.Bounded),
             Item("Le10", "A", "x.n <= 10", DiscoveryEvidence.Bounded),
@@ -413,8 +415,84 @@ public sealed class InvariantDiscoveryTests
             Item("OtherActor", "B", "x.a implies x.n <= 0", DiscoveryEvidence.Proved),
             Item("ConditionalWeaker", "A", "x.c implies x.n <= 50", DiscoveryEvidence.Conditional),
             Item("SuggestedStronger", "A", "x.c implies x.n < 10", DiscoveryEvidence.Suggested),
-        ]);
+        ], intFields);
         Assert.Equal(7, preserved.Count);
+
+        // 5. Float / non-Int fields: `==` uses a 1e-9 tolerance, so `x.f == 0` must NOT subsume any inequality
+        // (e.g., 5e-10 satisfies `== 0` but not `<= 0`), while exact inequalities still subsume weaker inequalities.
+        var floatKept = InvariantDiscovery.DropSubsumedNumericBounds([
+            Item("Eq0", "A", "x.f == 0", DiscoveryEvidence.Proved),
+            Item("Le0", "A", "x.f <= 0", DiscoveryEvidence.Proved),
+            Item("Ge0", "A", "x.f >= 0", DiscoveryEvidence.Proved),
+            Item("LeHalfNano", "A", "x.f <= 0.0000000005", DiscoveryEvidence.Proved),
+            Item("LtOneNano", "A", "x.f < 0.000000001", DiscoveryEvidence.Proved),
+            Item("GeNegHalfNano", "A", "x.f >= -0.0000000005", DiscoveryEvidence.Proved),
+            Item("GtNegOneNano", "A", "x.f > -0.000000001", DiscoveryEvidence.Proved),
+        ], intFields);
+        // `Le0` subsumes `LeHalfNano` and `LtOneNano`, and `Ge0` subsumes `GeNegHalfNano` and `GtNegOneNano`,
+        // but `Eq0` does not subsume `Le0` or `Ge0`.
+        Assert.Equal(["Eq0", "Le0", "Ge0"], floatKept.Select(f => f.Declaration.Split(':')[0].Split(' ')[1]).ToArray());
+
+        // Without `Le0`/`Ge0`, nearby strict and non-strict fractional thresholds are also retained alongside `Eq0`.
+        var nearThresholdKept = InvariantDiscovery.DropSubsumedNumericBounds([
+            Item("Eq0", "A", "x.f == 0", DiscoveryEvidence.Proved),
+            Item("LeHalfNano", "A", "x.f <= 0.0000000005", DiscoveryEvidence.Proved),
+            Item("LtOneNano", "A", "x.f < 0.000000001", DiscoveryEvidence.Proved),
+            Item("GtNegOneNano", "A", "x.f > -0.000000001", DiscoveryEvidence.Proved),
+        ], intFields);
+        Assert.Equal(["Eq0", "LeHalfNano", "GtNegOneNano"], nearThresholdKept.Select(f => f.Declaration.Split(':')[0].Split(' ')[1]).ToArray());
+
+        // Fractional constant equality does not subsume inequalities even on an Int field.
+        var fracOnInt = InvariantDiscovery.DropSubsumedNumericBounds([
+            Item("EqHalf", "A", "x.n == 0.5", DiscoveryEvidence.Proved),
+            Item("Le1", "A", "x.n <= 1", DiscoveryEvidence.Proved),
+        ], intFields);
+        Assert.Equal(["EqHalf", "Le1"], fracOnInt.Select(f => f.Declaration.Split(':')[0].Split(' ')[1]).ToArray());
+    }
+
+    [Fact]
+    public void FloatFieldDiscovery_RetainsExactInequalitiesAlongsideEquality()
+    {
+        var previous = Environment.GetEnvironmentVariable(SmtSolverLocator.EnvVar);
+        try
+        {
+            Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, "none");
+            const string src = """
+                org FloatGauge version "1.0.0"
+                  msg Settle(id: Id, ok: Bool)
+                  actor Gauge[id: Id] {
+                    state { err: Float = 1.0 settled: Bool = false }
+                    on s: Settle from World {
+                      if s.ok { settled = true err = 0.0 }
+                      else { err = -1.0 }
+                    }
+                  }
+                  verify V {
+                    bounds { Id: {"K"} ok: {true, false} max_world_inputs_per_key: 1 }
+                    input World: Settle -> Gauge
+                  }
+                """;
+            var floatReport = InvariantDiscovery.Discover(AorgParser.Parse(src));
+            Assert.Contains(floatReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err == 0"));
+            Assert.Contains(floatReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err <= 0"));
+            Assert.Contains(floatReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err >= 0"));
+            // Weaker upper bound `<= 1` / `< 1` is still subsumed by exact inequality `<= 0`.
+            Assert.DoesNotContain(floatReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err <= 1"));
+            Assert.DoesNotContain(floatReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err < 1"));
+
+            // Equivalent Int field still subsumes `<= 0` and `>= 0` under `== 0`.
+            var intReport = InvariantDiscovery.Discover(AorgParser.Parse(
+                src.Replace("err: Float = 1.0", "err: Int = 1")
+                    .Replace("err = 0.0", "err = 0")
+                    .Replace("err = -1.0", "err = -1")));
+            Assert.Contains(intReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err == 0"));
+            Assert.DoesNotContain(intReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err <= 0"));
+            Assert.DoesNotContain(intReport.Invariants, i => i.Declaration.EndsWith("x.settled implies x.err >= 0"));
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(SmtSolverLocator.EnvVar, previous);
+        }
     }
 
     [Fact]

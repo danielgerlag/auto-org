@@ -136,14 +136,20 @@ public static class InvariantDiscovery
             var declaration = $"invariant {a.Name}: forall {a.QuantifierVar} in {a.TargetCollection}: {AorgExprPrinter.Print(a.Predicate)}";
             kept.Add((a, new(a.TargetCollection, declaration, evidence, candidate.Witnesses, check.Status, check.Detail, check.FuzzValidated)));
         }
-        findings.AddRange(DropSubsumedNumericBounds(kept));
+        var intFields = spec.Actors
+            .SelectMany(a => a.StateFields
+                .Where(f => SymbolicEncoder.SortOfType(f.TypeName) == SSort.Int)
+                .Select(f => (a.Name, f.Name)))
+            .ToHashSet();
+        findings.AddRange(DropSubsumedNumericBounds(kept, intFields));
         if (refuted > 0)
             notes.Add($"Discarded {refuted} candidate(s) refuted by symbolic checking.");
         return new(spec.Name, proof.Solver, proof.SolverQueries + guardQueries, scenarios, findings, rankings, gaps, notes);
     }
 
     internal static IReadOnlyList<DiscoveredInvariant> DropSubsumedNumericBounds(
-        IReadOnlyList<(NamedAssertion Assertion, DiscoveredInvariant Finding)> items)
+        IReadOnlyList<(NamedAssertion Assertion, DiscoveredInvariant Finding)> items,
+        IReadOnlySet<(string Actor, string Field)>? intFields = null)
     {
         var bounds = new NumericBound?[items.Count];
         for (int i = 0; i < items.Count; i++)
@@ -152,7 +158,7 @@ public static class InvariantDiscovery
         var result = new List<DiscoveredInvariant>(items.Count);
         for (int i = 0; i < items.Count; i++)
         {
-            if (bounds[i] is { } candidate && IsSubsumed(candidate, items[i].Finding.Evidence, i, items, bounds))
+            if (bounds[i] is { } candidate && IsSubsumed(candidate, items[i].Finding.Evidence, i, items, bounds, intFields))
                 continue;
             result.Add(items[i].Finding);
         }
@@ -224,14 +230,19 @@ public static class InvariantDiscovery
         _ => 0
     };
 
+    private static bool IsExactIntegerConstant(double value) =>
+        double.IsFinite(value) && value >= int.MinValue && value <= int.MaxValue && Math.Truncate(value) == value;
+
     private static bool IsSubsumed(
         NumericBound weaker,
         DiscoveryEvidence weakerEvidence,
         int weakerIndex,
         IReadOnlyList<(NamedAssertion Assertion, DiscoveredInvariant Finding)> items,
-        NumericBound?[] bounds)
+        NumericBound?[] bounds,
+        IReadOnlySet<(string Actor, string Field)>? intFields)
     {
         int weakerRank = EvidenceRank(weakerEvidence);
+        bool isIntField = intFields is not null && intFields.Contains((weaker.Actor, weaker.Field));
         for (int j = 0; j < items.Count; j++)
         {
             if (j == weakerIndex || bounds[j] is not { } stronger) continue;
@@ -240,29 +251,45 @@ public static class InvariantDiscovery
             if (!string.Equals(stronger.Actor, weaker.Actor, StringComparison.Ordinal)) continue;
             if (!string.Equals(stronger.Guard, weaker.Guard, StringComparison.Ordinal)) continue;
             if (!string.Equals(stronger.Field, weaker.Field, StringComparison.Ordinal)) continue;
-            if (StrictlySubsumes(stronger, weaker) ||
+            if (StrictlySubsumes(stronger, weaker, isIntField) ||
                 (stronger.Op == weaker.Op && stronger.Value == weaker.Value && strongerRank > weakerRank))
                 return true;
         }
         return false;
     }
 
-    private static bool StrictlySubsumes(NumericBound stronger, NumericBound weaker) => (stronger.Op, weaker.Op) switch
+    private static bool StrictlySubsumes(NumericBound stronger, NumericBound weaker, bool isIntField)
     {
-        ("==", "<=") => stronger.Value <= weaker.Value,
-        ("==", "<") => stronger.Value < weaker.Value,
-        ("==", ">=") => stronger.Value >= weaker.Value,
-        ("==", ">") => stronger.Value > weaker.Value,
-        ("<", "<") => stronger.Value < weaker.Value,
-        ("<", "<=") => stronger.Value <= weaker.Value,
-        ("<=", "<") => stronger.Value < weaker.Value,
-        ("<=", "<=") => stronger.Value < weaker.Value,
-        (">", ">") => stronger.Value > weaker.Value,
-        (">", ">=") => stronger.Value >= weaker.Value,
-        (">=", ">") => stronger.Value > weaker.Value,
-        (">=", ">=") => stronger.Value > weaker.Value,
-        _ => false
-    };
+        if (stronger.Op == "==")
+        {
+            // ExprEvaluator.ValuesEqual uses an absolute tolerance (< 1e-9), so equality on non-Int fields
+            // (e.g. Float) does not imply exact inequalities (5e-10 == 0 holds, but 5e-10 <= 0 does not).
+            if (!isIntField || !IsExactIntegerConstant(stronger.Value))
+                return false;
+            return weaker.Op switch
+            {
+                "<=" => stronger.Value <= weaker.Value,
+                "<" => stronger.Value < weaker.Value,
+                ">=" => stronger.Value >= weaker.Value,
+                ">" => stronger.Value > weaker.Value,
+                _ => false
+            };
+        }
+
+        // Ordering operators (<, <=, >, >=) compare exact IEEE-754 doubles without tolerance.
+        return (stronger.Op, weaker.Op) switch
+        {
+            ("<", "<") => stronger.Value < weaker.Value,
+            ("<", "<=") => stronger.Value <= weaker.Value,
+            ("<=", "<") => stronger.Value < weaker.Value,
+            ("<=", "<=") => stronger.Value < weaker.Value,
+            (">", ">") => stronger.Value > weaker.Value,
+            (">", ">=") => stronger.Value >= weaker.Value,
+            (">=", ">") => stronger.Value > weaker.Value,
+            (">=", ">=") => stronger.Value > weaker.Value,
+            _ => false
+        };
+    }
 
     private static List<Candidate> Candidates(OrgSpec spec, ActorDecl actor, HashSet<string> names, List<string> notes)
     {
