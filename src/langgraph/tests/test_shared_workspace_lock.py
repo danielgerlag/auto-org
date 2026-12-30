@@ -13,6 +13,7 @@ import pytest
 from autoorg import AutoOrgLangGraphEngine
 from autoorg.model_drivers import AgentHarnessResult, ModelDriver
 from autoorg_core.backends import _THREAD_REGISTRY, register_thread_store
+from autoorg_core.bindings import OrgBindingsValidationError
 from autoorg_core.thread_store import InMemoryThreadStore
 
 SOURCE = """
@@ -97,14 +98,15 @@ def replicas(bundle, tmp_path):
     threads, engines = SharedThreads(), []
     register_thread_store("shared-test", lambda *_: threads)
 
-    def create(during=lambda request: None, *, agents, tool_workspace="repo", scope="entity"):
+    def create(during=lambda request: None, *, agents, tool_workspace="repo", scope="entity", threads="shared-test"):
         config = tmp_path / f"replica-{len(engines)}.toml"
         config.write_text(f"""
 [models.tiers.m]
 provider = "fake"
 deployment = "m"
 [threads]
-backend = "shared-test"
+backend = "{threads}"
+path = '{(tmp_path / "threads").as_posix()}'
 [sandboxes]
 backend = "local_dir"
 root_dir = '{(tmp_path / "sandboxes").as_posix()}'
@@ -166,6 +168,43 @@ def test_a_workspace_is_held_for_the_whole_turn_across_replicas(replicas, target
         other.result(timeout=10)
     held = [entry for entry in replicas.threads.log if entry.endswith("repo/k")]
     assert held == ["+repo/k", "-repo/k"] * 2
+
+
+@pytest.mark.parametrize("threads", ["in_memory", "json_dir"])
+@pytest.mark.parametrize("target, msg_type", [("Reviewer", "Review"), ("Gate", "Check")], ids=["agent", "actor tool"])
+def test_one_replica_needs_no_shared_database_to_take_turns(replicas, threads, target, msg_type):
+    entered, release, reviewed = threading.Event(), threading.Event(), []
+
+    def during(request):
+        if request.agent_name == "Reviewer":
+            reviewed.append(release.is_set())
+            return
+        entered.set()
+        assert release.wait(10)
+
+    engine = replicas(during, agents=SHARED, threads=threads)
+    with ThreadPoolExecutor(2) as pool:
+        building = pool.submit(_submit, engine, "Builder", "Build")
+        try:
+            assert entered.wait(10)
+            other = pool.submit(_submit, engine, target, msg_type, "e2", "other")
+            time.sleep(0.3)
+            assert not other.done()
+        finally:
+            release.set()
+        building.result(timeout=10)
+        other.result(timeout=10)
+    assert reviewed == ([True] if target == "Reviewer" else [])
+    assert not engine.threads._process_locks._locks
+
+
+@pytest.mark.parametrize("agents, tool_workspace, cycle", [
+    ({"Builder": "Reviewer", "Reviewer": "Builder"}, "repo", "Builder -> Reviewer -> Builder"),
+    ({"Builder": "repo", "Reviewer": "Builder"}, "Reviewer", "Builder -> Reviewer -> Builder"),
+])
+def test_bindings_whose_locks_form_a_circle_are_rejected(replicas, agents, tool_workspace, cycle):
+    with pytest.raises(OrgBindingsValidationError, match=cycle):
+        replicas(agents=agents, tool_workspace=tool_workspace)
 
 
 def test_the_conversation_is_locked_before_the_workspace(replicas):

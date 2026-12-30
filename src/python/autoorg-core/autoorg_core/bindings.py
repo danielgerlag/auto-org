@@ -1304,6 +1304,7 @@ def validate_against_bundle(bindings: OrgBindingsConfig, bundle: dict[str, Any])
     overrides."""
     validate_lane_concurrency({name: target.lane_concurrency for name, target in bindings.ingress.targets.items()}, bundle["ir"])
     _validate_tool_sandboxes(bindings, bundle["ir"])
+    _validate_workspace_lock_order(bindings, bundle["ir"])
     return validate_tunables(bindings, bundle)
 
 
@@ -1325,6 +1326,41 @@ def _called_tools(statements: list[dict[str, Any]]) -> Iterator[str]:
         elif statement["$type"] == "if":
             yield from _called_tools(statement.get("thenBranch") or [])
             yield from _called_tools(statement.get("elseBranch") or [])
+
+
+def _validate_workspace_lock_order(bindings: OrgBindingsConfig, ir: dict[str, Any]) -> None:
+    """Rejects bindings under which agents could wait for each other's locks forever.
+
+    A turn locks its conversation, then its workspace, then the workspace of each tool it calls. A workspace named after an
+    agent shares the lock of that agent's conversation. A tool with scope "shared" locks a key that no turn holds."""
+    taken_while_held: dict[str, set[str]] = {}
+    for agent in ir.get("agents") or []:
+        name, sandbox = agent["name"], bindings.agent_sandboxes.get(agent["name"])
+        held = [name] if agent.get("threadByField") else []
+        if sandbox is not None:
+            held.append(sandbox.sandbox_workspace or name)
+        tools = (bindings.tools.get(use["toolName"]) for use in agent.get("tools") or [])
+        called = {tool.sandbox_workspace for tool in tools if tool is not None and tool.sandbox_workspace
+                  and tool.effective_sandbox_scope in ("entity", "correlation")}
+        for index, lock in enumerate(held):
+            taken_while_held.setdefault(lock, set()).update({*held[index + 1:], *called} - {lock})
+
+    def find_cycle(path: list[str]) -> list[str] | None:
+        for following in sorted(taken_while_held.get(path[-1], ())):
+            if following in path:
+                return path[path.index(following):] + [following]
+            if following not in cleared and (cycle := find_cycle([*path, following])):
+                return cycle
+        cleared.add(path[-1])
+        return None
+
+    cleared: set[str] = set()
+    for start in sorted(taken_while_held):
+        cycle = find_cycle([start]) if start not in cleared else None
+        if cycle:
+            raise OrgBindingsValidationError(
+                f"sandbox_workspace bindings can deadlock: agents lock {' -> '.join(cycle)} in a circle. "
+                "Give the agents and tools that work together the same sandbox_workspace, with a name that is not an agent's.")
 
 
 def _validate_tool_sandboxes(bindings: OrgBindingsConfig, ir: dict[str, Any]) -> None:
