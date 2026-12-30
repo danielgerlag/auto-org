@@ -480,7 +480,7 @@ public static class ApplianceHostBuilder
         var memory = engine.Memory;
         var egressUrl = config.ServerBinding?.EgressWebhookUrl;
         var egressSecret = config.ServerBinding?.EgressHmacSecret;
-        HttpClient? egressHttp = !string.IsNullOrWhiteSpace(egressUrl) ? new HttpClient { Timeout = TimeSpan.FromSeconds(15) } : null;
+        HttpClient? egressHttp = !string.IsNullOrWhiteSpace(egressUrl) ? NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(15)) : null;
         if (egressHttp is not null) disposables.Add(egressHttp);
         if (!string.IsNullOrWhiteSpace(egressUrl))
         {

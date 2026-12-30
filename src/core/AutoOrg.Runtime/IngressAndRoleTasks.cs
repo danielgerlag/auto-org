@@ -364,7 +364,7 @@ public sealed class WebhookRoleTaskBroker : IRoleTaskHandler, IDisposable
     private readonly TimeProvider _time;
     private volatile OrgSpec? _spec;
     private volatile Dictionary<string, RoleDecl> _roles;
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private readonly HttpClient _http = NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(15));
     private readonly ConcurrentDictionary<string, TaskCompletionSource<RoleTaskResponse>> _chains = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, (RoleTaskRequest Request, TaskCompletionSource<(RoleTaskResponse Response, bool TimedOut)> Tcs)> _pending = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, TaskCompletionSource<(RoleTaskResponse Response, bool TimedOut)>> _announced = new(StringComparer.Ordinal);
@@ -702,7 +702,7 @@ public sealed class WebhookEgressDispatcher : IDisposable
     private readonly string _egressUrl;
     private readonly string? _hmacSecret;
     private readonly int _maxRetries;
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(15) };
+    private readonly HttpClient _http = NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(15));
 
     public WebhookEgressDispatcher(IOrgIngressEngine engine, string egressUrl, string? hmacSecret = null, int maxRetries = 3)
     {
@@ -716,6 +716,7 @@ public sealed class WebhookEgressDispatcher : IDisposable
     private Task DeliverAsync(ExternalOutputEvent ev, CancellationToken ct)
         => PostAsync(_http, _egressUrl, _hmacSecret, ev, _maxRetries, ct);
 
+    /// <summary>Posts one signed output. <paramref name="http"/> must not follow redirects (see <see cref="NoRedirectHttp"/>).</summary>
     public static async Task PostAsync(
         HttpClient http,
         string egressUrl,

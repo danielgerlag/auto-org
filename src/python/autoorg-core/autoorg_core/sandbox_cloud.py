@@ -17,10 +17,11 @@ import time
 from typing import Any, Callable
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
 import uuid
 
 from .bindings import SandboxBindingEntry, SandboxProfileEntry, SandboxSeedFileEntry, SectionReader
+from .outbound_http import open_no_redirect
 from .sandbox import (
     SandboxError,
     SandboxExecResult,
@@ -456,7 +457,7 @@ def _http_json_with_status(
         data = json.dumps(payload).encode("utf-8")
         hdrs.setdefault("Content-Type", "application/json")
     req = Request(url, data=data, headers=hdrs, method=method)
-    with urlopen(req, timeout=timeout) as resp:
+    with open_no_redirect(req, timeout=timeout) as resp:
         status = int(getattr(resp, "status", 200) or 200)
         raw = resp.read().decode("utf-8")
         parsed = json.loads(raw) if raw.strip().startswith("{") else {"raw": raw}
@@ -1504,7 +1505,7 @@ class AcaSandboxProvider(SandboxProviderBase):
                 if self._aca_mi_client_id:
                     url += f"&client_id={quote(self._aca_mi_client_id, safe='')}"
                 req = Request(url, headers={"X-IDENTITY-HEADER": id_hdr}, method="GET")
-                with urlopen(req, timeout=15) as resp:
+                with open_no_redirect(req, timeout=15) as resp:
                     return _parse_oauth_token_response(json.loads(resp.read().decode("utf-8")))
             except Exception as exc:
                 errors.append(f"IDENTITY_ENDPOINT: {exc}")
@@ -1528,7 +1529,7 @@ class AcaSandboxProvider(SandboxProviderBase):
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                     method="POST",
                 )
-                with urlopen(req, timeout=15) as resp:
+                with open_no_redirect(req, timeout=15) as resp:
                     return _parse_oauth_token_response(json.loads(resp.read().decode("utf-8")))
             except Exception as exc:
                 errors.append(f"ServicePrincipal: {exc}")
@@ -1551,7 +1552,7 @@ class AcaSandboxProvider(SandboxProviderBase):
                     headers={"Content-Type": "application/x-www-form-urlencoded"},
                     method="POST",
                 )
-                with urlopen(req, timeout=15) as resp:
+                with open_no_redirect(req, timeout=15) as resp:
                     return _parse_oauth_token_response(json.loads(resp.read().decode("utf-8")))
             except Exception as exc:
                 errors.append(f"WorkloadIdentity: {exc}")
@@ -1562,7 +1563,7 @@ class AcaSandboxProvider(SandboxProviderBase):
             if self._aca_mi_client_id:
                 imds_url += f"&client_id={quote(self._aca_mi_client_id, safe='')}"
             req = Request(imds_url, headers={"Metadata": "true"}, method="GET")
-            with urlopen(req, timeout=2) as resp:
+            with open_no_redirect(req, timeout=2) as resp:
                 return _parse_oauth_token_response(json.loads(resp.read().decode("utf-8")))
         except Exception as exc:
             errors.append(f"IMDS: {exc}")
@@ -1625,7 +1626,7 @@ class AcaSandboxProvider(SandboxProviderBase):
                 hdrs["Content-Type"] = content_type
             req = Request(url, data=body, headers=hdrs, method=method)
             try:
-                with urlopen(req, timeout=timeout) as resp:
+                with open_no_redirect(req, timeout=timeout) as resp:
                     return resp.read(max_bytes + 1) if max_bytes is not None else resp.read()
             except HTTPError as err:
                 if err.code == 401 and attempt == 0 and not self._api_key:

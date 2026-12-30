@@ -10,9 +10,10 @@ import time
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from .bindings import SandboxBindingEntry, SandboxProfileEntry
+from .outbound_http import open_no_redirect
 from .sandbox import (
     SandboxError,
     SandboxExecResult,
@@ -125,7 +126,7 @@ class E2BSandboxProvider(SandboxProviderBase):
         self._timeout_seconds = self._options.integer("timeout_seconds", 300, minimum=1)
         if not self._api_key:
             raise SandboxError("PROVIDER_ERROR", "E2B sandbox backend requires api_key or E2B_API_KEY.")
-        self._open = http_open or urlopen
+        self._open = http_open or open_no_redirect
         self.backend_description = f"e2b ({self._endpoint})"
 
     def _api_headers(self) -> dict[str, str]:

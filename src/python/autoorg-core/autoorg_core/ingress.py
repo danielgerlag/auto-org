@@ -18,7 +18,7 @@ import threading
 import time
 from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote
-from urllib.request import Request, urlopen
+from urllib.request import Request
 import uuid
 
 from .actor_store import identity_digest
@@ -40,6 +40,7 @@ from .kernel import (
     role_task_timeout_msg_type,
     timer_msg_type,
 )
+from .outbound_http import open_no_redirect
 from .role_tasks import compute_response_sha256, validate_role_task_response
 from email import policy as email_policy
 from email.parser import BytesParser
@@ -485,7 +486,7 @@ class WebhookRoleTaskBroker:
                 card = format_role_task_card(req, self._card_format)
                 raw = json.dumps(card).encode("utf-8")
                 r = Request(self._notify_url, data=raw, headers={"Content-Type": "application/json"}, method="POST")
-                with urlopen(r, timeout=15):
+                with open_no_redirect(r, timeout=15):
                     pass
             with self._lock:
                 self._announced[gate_id] = ev
@@ -600,7 +601,7 @@ class WebhookEgressDispatcher:
         for attempt in range(1, self.max_retries + 1):
             try:
                 req = Request(self.egress_url, data=raw, headers=headers, method="POST")
-                with urlopen(req, timeout=15) as resp:
+                with open_no_redirect(req, timeout=15) as resp:
                     if 200 <= resp.status < 300:
                         return
             except Exception:
@@ -720,7 +721,7 @@ class OrgHttpIngressServer:
         card = format_role_task_card(req, self.card_format)
         raw = json.dumps(card).encode("utf-8")
         r = Request(self.notify_webhook_url, data=raw, headers={"Content-Type": "application/json"}, method="POST")
-        with urlopen(r, timeout=15):
+        with open_no_redirect(r, timeout=15):
             pass
 
     def _register_interrupt_if_any(self, corr_id: str, res: dict[str, Any]) -> None:

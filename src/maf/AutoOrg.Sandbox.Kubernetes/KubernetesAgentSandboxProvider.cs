@@ -39,7 +39,7 @@ public sealed class KubernetesAgentSandboxProvider : SandboxProviderBase
     private readonly string _apiVersion;
     private readonly string? _containerName;
     private readonly int _waitTimeoutSec;
-    private readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(120) };
+    private readonly HttpClient _http = NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(120));
     private readonly object _k8sLock = new();
     private k8s.Kubernetes? _k8sClient;
     private string? _configDefaultNamespace;

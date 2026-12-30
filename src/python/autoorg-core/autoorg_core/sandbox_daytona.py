@@ -16,9 +16,10 @@ import time
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from .bindings import SandboxBindingEntry, SandboxProfileEntry
+from .outbound_http import open_no_redirect
 from .sandbox import (
     SandboxError,
     SandboxExecResult,
@@ -323,7 +324,7 @@ class DaytonaSandboxProvider(SandboxProviderBase):
 
     def __init__(self, binding: SandboxBindingEntry, *, opener: Callable[..., Any] | None = None, **kwargs: Any) -> None:
         super().__init__(binding, **kwargs)
-        self._opener = opener or urlopen
+        self._opener = opener or open_no_redirect
         options = self._options
         self._endpoint = (
             options.text("api_url") or os.environ.get("DAYTONA_API_URL", "").strip() or _DEFAULT_API_URL).rstrip("/")

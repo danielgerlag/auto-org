@@ -51,7 +51,7 @@ public sealed class OrgClusterRouter
         _headlessDnsHost = string.IsNullOrWhiteSpace(headlessDnsHost) ? null : headlessDnsHost.Trim();
         _peerPort = peerPort;
         _staticPeers = staticPeers;
-        _http = httpClient ?? new HttpClient { Timeout = forwardTimeout ?? TimeSpan.FromSeconds(DefaultForwardTimeoutSeconds) };
+        _http = httpClient ?? NoRedirectHttp.CreateClient(forwardTimeout ?? TimeSpan.FromSeconds(DefaultForwardTimeoutSeconds));
         _dnsCacheTtl = dnsCacheTtl ?? TimeSpan.FromMilliseconds(500);
         _clusterSecret = string.IsNullOrWhiteSpace(clusterSecret) ? null : clusterSecret;
     }
