@@ -167,15 +167,18 @@ builder.UseOrleans(silo =>
         .UseAzureTableReminderService(o => o.TableServiceClient = tableClient);
 });
 
-builder.Services.AddSingleton(bundle);
+var config = OrgRuntimeConfig.FromBindingsFile("bindings/aorg.prod.toml", bundle.Spec);
+builder.Services.AddSingleton(new OrleansActorSettings(bundle, config));
 builder.Services.AddSingleton<IOrleansEffectHost, MyOrleansEffectHost>();
 ```
+
+`OrleansActorSettings` gives the grains the bundle they start from and the `[tunables]` overrides they decide with. A silo doesn't start without it, or when an override isn't declared by the bundle or is outside its proven range. `MigrateStateAsync` checks the overrides against the next bundle and leaves the grain unchanged when they don't fit, as `UpgradeBundleAsync` does for a whole engine. A grain can also come back with a stored bundle that newly deployed overrides don't fit. It then rejects messages with `OrgBindingsValidationException` until it is migrated or the overrides are changed.
 
 Implement `IOrleansEffectHost` to bridge pre-commit effects, post-commit outbox dispatch (tools, memories, emits to downstream `IOrgActorGrain`s or AI agents), and SLA escalations:
 
 ```csharp
 public sealed class MyOrleansEffectHost(
-    OrgBundle bundle,
+    OrleansActorSettings settings, // settings.Bundle is the bundle the grains start from
     IGrainFactory grains,
     IMemoryStoreBackend auditLog) : IOrleansEffectHost
 {

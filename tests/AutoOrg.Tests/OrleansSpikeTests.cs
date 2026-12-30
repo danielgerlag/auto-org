@@ -70,7 +70,7 @@ public class OrleansSpikeTests
             })
             .ConfigureServices(services =>
             {
-                services.AddSingleton(bundle);
+                services.AddSingleton(OrleansTestSettings.For(bundle));
                 services.AddSingleton<IOrleansEffectHost>(effectHost);
             })
             .Build();
@@ -250,7 +250,7 @@ public class OrleansSpikeTests
             })
             .ConfigureServices(services =>
             {
-                services.AddSingleton(b1);
+                services.AddSingleton(OrleansTestSettings.For(b1));
                 services.AddSingleton<IOrleansEffectHost>(effectHost);
             })
             .Build();
@@ -408,7 +408,7 @@ public class OrleansSpikeTests
             })
             .ConfigureServices(services =>
             {
-                services.AddSingleton(bundle);
+                services.AddSingleton(OrleansTestSettings.For(bundle));
                 services.AddSingleton<IOrleansEffectHost>(sp => effectHost = new RoutingEffectHost(bundle, sp.GetRequiredService<IGrainFactory>()));
             })
             .Build();
@@ -501,7 +501,7 @@ public class OrleansSpikeTests
             })
             .ConfigureServices(services =>
             {
-                services.AddSingleton(bundle);
+                services.AddSingleton(OrleansTestSettings.For(bundle));
                 services.AddSingleton<IOrleansEffectHost>(sp =>
                 {
                     effectHost = new RoutingEffectHost(bundle, sp.GetRequiredService<IGrainFactory>()) { FailAllOutbox = true };
@@ -659,7 +659,7 @@ public class OrleansSpikeTests
                 .UseInMemoryReminderService())
             .ConfigureServices(services =>
             {
-                services.AddSingleton(bundle);
+                services.AddSingleton(OrleansTestSettings.For(bundle));
                 services.AddKeyedSingleton<Orleans.Storage.IGrainStorage>("AutoOrgStore", (sp, _) =>
                     new InterceptingGrainStorage(sp.GetRequiredKeyedService<Orleans.Storage.IGrainStorage>("RecoveryStore"))
                     {
@@ -916,7 +916,7 @@ public class OrleansSpikeTests
             })
             .ConfigureServices(services =>
             {
-                services.AddSingleton(bundle);
+                services.AddSingleton(OrleansTestSettings.For(bundle));
                 services.AddSingleton<IOrleansEffectHost>(new FaultInjectingEffectHost());
                 services.AddKeyedSingleton<Orleans.Storage.IGrainStorage>("AutoOrgStore", (sp, _) =>
                 {
@@ -989,7 +989,7 @@ public class OrleansSpikeTests
             })
             .ConfigureServices(services =>
             {
-                services.AddSingleton(bundle);
+                services.AddSingleton(OrleansTestSettings.For(bundle));
                 services.AddSingleton<IOrleansEffectHost>(sp => effectHost = new RoutingEffectHost(bundle, sp.GetRequiredService<IGrainFactory>()));
                 services.AddKeyedSingleton<Orleans.Storage.IGrainStorage>("AutoOrgStore", (sp, _) =>
                 {
@@ -1095,7 +1095,7 @@ public class OrleansSpikeTests
                 .UseInMemoryReminderService())
             .ConfigureServices(services =>
             {
-                services.AddSingleton(bundle);
+                services.AddSingleton(OrleansTestSettings.For(bundle));
                 services.AddSingleton<IOrleansEffectHost>(sp =>
                     effectHost = new RoutingEffectHost(bundle, sp.GetRequiredService<IGrainFactory>()) { FailIrreversibleTools = true });
             })

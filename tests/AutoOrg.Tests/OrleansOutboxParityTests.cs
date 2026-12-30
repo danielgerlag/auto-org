@@ -12,6 +12,8 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Orleans;
 using Orleans.Hosting;
+using Orleans.Runtime;
+using Orleans.Storage;
 using Xunit;
 
 namespace AutoOrg.Tests;
@@ -140,7 +142,7 @@ public sealed class OrleansOutboxParityTests
                     .UseInMemoryReminderService())
                 .ConfigureServices(services =>
                 {
-                    services.AddSingleton(Bundle);
+                    services.AddSingleton(new OrleansActorSettings(Bundle, config));
                     services.AddSingleton(sp => new OrleansRoleTaskGateway(Bundle, sp.GetRequiredService<IGrainFactory>(), config, autoRespond: false));
                     services.AddSingleton<IOrleansRoleTaskDeliverer>(sp => sp.GetRequiredService<OrleansRoleTaskGateway>());
                     services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(
@@ -232,6 +234,245 @@ public sealed class OrleansOutboxParityTests
             () => Assert.Equal(fabric.Tasks, orleans.Tasks));
     }
 
+    /// <summary>Three kinds of actors that send what one tunable decides, so the output shows which threshold was used.</summary>
+    private static OrgBundle TunableBundle(string version, string threshold)
+    {
+        var handler = $$"""
+            on s: Score from Client {
+              let route = Route(s.risk)
+              emit Routed(s.id, route) -> External
+            }
+            """;
+        var source = $$"""
+            org TunableParity version "{{version}}"
+              msg Score(id: Id, risk: Float)
+              msg Routed(id: Id, route: Str)
+              msg Wait(id: Id)
+              msg Open(id: Id)
+              decision Route(risk: Float) -> Str first { risk >= {{threshold}} => "Review" else => "Auto" }
+              actor Desk[id: Id] {
+                state { open: Bool = false }
+                {{handler}}
+                on w: Wait from Client { stash_until open }
+                on o: Open from Client { open = true }
+              }
+              reentrant actor Queue[id: Id] { state { open: Bool = false } {{handler}} }
+              stateless actor Relay { {{handler}} }
+            """;
+        return OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+    }
+
+    private static OrgRuntimeConfig TunableConfig(params (string Key, double Value)[] tunables) => new(
+        new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(),
+        TunableOverrides: tunables.ToDictionary(t => t.Key, t => t.Value));
+
+    private static OrgFabricEngine TunableEngine(OrgBundle bundle, OrgRuntimeConfig config)
+        => new(bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
+
+    private static async Task<string?> RouteOnFabricAsync(OrgFabricEngine engine, string target, string id)
+    {
+        await engine.SubmitExternalAsync(id, "Client", target, "Score", new Dictionary<string, object?> { ["id"] = id, ["risk"] = 0.7 }, id);
+        return engine.GetExternalOutputs(id).Single().Payload["route"]?.ToString();
+    }
+
+    private static async Task<string?> RouteOnOrleansAsync(OrgFabricEngine engine, IGrainFactory grains, string target, string id, string key = "K")
+    {
+        var actor = engine.ActiveBundle.Spec.Actors.Single(a => a.Name == target);
+        Assert.Equal("Committed", await OrleansOrgRouter.DeliverAsync(grains, actor, key, new OrleansEnvelopeDto
+        {
+            EnvelopeId = id, CorrelationId = id, Sender = "Client", Target = target, MsgType = "Score",
+            PayloadJson = new() { ["id"] = $"\"{key}\"", ["risk"] = "0.7" }
+        }));
+        if (!actor.IsStateless) await OrleansOrgRouter.GetStatefulActor(grains, actor, key).FlushPendingOutboxAsync();
+        return engine.GetExternalOutputs(id).Single().Payload["route"]?.ToString();
+    }
+
+    private static IHost TunableSilo(OrgFabricEngine engine, OrgRuntimeConfig config, IGrainStorage? storage = null)
+        => Host.CreateDefaultBuilder()
+            .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
+                .UseInMemoryReminderService())
+            .ConfigureServices(services =>
+            {
+                services.AddKeyedSingleton("AutoOrgStore", storage ?? new SharedStorage());
+                services.AddSingleton(new OrleansActorSettings(engine.ActiveBundle, config));
+                services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(engine, sp.GetRequiredService<IGrainFactory>()));
+            })
+            .Build();
+
+    /// <summary>Grain state that outlives a silo.</summary>
+    private sealed class SharedStorage : IGrainStorage
+    {
+        private readonly ConcurrentDictionary<string, object> _states = new();
+
+        public Task ReadStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
+        {
+            if (_states.TryGetValue($"{stateName}/{grainId}", out var stored)) (grainState.State, grainState.RecordExists) = ((T)stored, true);
+            return Task.CompletedTask;
+        }
+
+        public Task WriteStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
+        {
+            _states[$"{stateName}/{grainId}"] = grainState.State!;
+            grainState.RecordExists = true;
+            return Task.CompletedTask;
+        }
+
+        public Task ClearStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
+        {
+            _states.TryRemove($"{stateName}/{grainId}", out _);
+            grainState.RecordExists = false;
+            return Task.CompletedTask;
+        }
+    }
+
+    [Theory]
+    [InlineData("Desk")]
+    [InlineData("Queue")]
+    [InlineData("Relay")]
+    public async Task TunableOverridesDecideAlikeOnBothHosts(string target)
+    {
+        var bundle = TunableBundle("1.0.0", "tunable(0.80, 0.50..0.90)");
+        var config = TunableConfig(("Route#0", 0.6));
+        await using var fabric = TunableEngine(bundle, config);
+        await using var engine = TunableEngine(bundle, config);
+        using var silo = TunableSilo(engine, config);
+        await silo.StartAsync();
+        try
+        {
+            Assert.Equal("Review", await RouteOnFabricAsync(fabric, target, "e1"));
+            Assert.Equal("Review", await RouteOnOrleansAsync(engine, silo.Services.GetRequiredService<IGrainFactory>(), target, "e1"));
+        }
+        finally { await silo.StopAsync(); }
+    }
+
+    [Theory]
+    [InlineData("Desk")]
+    [InlineData("Queue")]
+    public async Task MigrationKeepsTunableOverridesThatFitAndRejectsABundleTheyDoNot(string target)
+    {
+        var config = TunableConfig(("Route#0", 0.6));
+        var next = TunableBundle("2.0.0", "tunable(0.85, 0.50..0.95)");
+        OrgBundle[] unfit = [TunableBundle("3.0.0", "tunable(0.85, 0.65..0.95)"), TunableBundle("3.0.0", "0.85")];
+        await using var fabric = TunableEngine(TunableBundle("1.0.0", "tunable(0.80, 0.50..0.90)"), config);
+        await using var engine = TunableEngine(fabric.ActiveBundle, config);
+        var storage = new SharedStorage();
+        using (var silo = TunableSilo(engine, config, storage))
+        {
+            await silo.StartAsync();
+            try
+            {
+                var grains = silo.Services.GetRequiredService<IGrainFactory>();
+                var grain = OrleansOrgRouter.GetStatefulActor(grains, engine.ActiveBundle.Spec.Actors.Single(a => a.Name == target), "K");
+                Assert.Equal("Review", await RouteOnFabricAsync(fabric, target, "before"));
+                Assert.Equal("Review", await RouteOnOrleansAsync(engine, grains, target, "before"));
+
+                await fabric.UpgradeBundleAsync(next);
+                Assert.True(await grain.MigrateStateAsync(next.ToManifestJson()));
+                Assert.Equal("Review", await RouteOnFabricAsync(fabric, target, "migrated"));
+                Assert.Equal("Review", await RouteOnOrleansAsync(engine, grains, target, "migrated"));
+
+                foreach (var bundle in unfit)
+                {
+                    await Assert.ThrowsAsync<OrgBindingsValidationException>(() => fabric.UpgradeBundleAsync(bundle));
+                    await Assert.ThrowsAsync<OrgBindingsValidationException>(() => grain.MigrateStateAsync(bundle.ToManifestJson()));
+                    Assert.Equal(next.LawSha256, fabric.ActiveBundle.LawSha256);
+                    Assert.Equal(next.ToManifestJson(), (await grain.InspectStateAsync()).ActiveBundleJson);
+                }
+            }
+            finally { await silo.StopAsync(); }
+        }
+
+        using var restarted = TunableSilo(engine, config, storage);
+        await restarted.StartAsync();
+        try
+        {
+            Assert.Equal("Review", await RouteOnOrleansAsync(engine, restarted.Services.GetRequiredService<IGrainFactory>(), target, "restarted"));
+        }
+        finally { await restarted.StopAsync(); }
+    }
+
+    [Fact]
+    public async Task GrainWhoseStoredBundleNoLongerFitsTheOverridesRejectsMessagesUntilItMigrates()
+    {
+        var storage = new SharedStorage();
+        var stored = TunableBundle("2.0.0", "tunable(0.85, 0.50..0.95)");
+        await using (var before = TunableEngine(TunableBundle("1.0.0", "tunable(0.80, 0.50..0.90)"), TunableConfig()))
+        {
+            using var silo = TunableSilo(before, TunableConfig(), storage);
+            await silo.StartAsync();
+            var grain = silo.Services.GetRequiredService<IGrainFactory>().GetGrain<IOrgActorGrain>("Desk::K");
+            Assert.True(await grain.MigrateStateAsync(stored.ToManifestJson()));
+            // Stops between the commit that releases a message and its replay.
+            foreach (var type in new[] { "Wait", "Open" })
+                await grain.CommitEnvelopeAsync(new OrleansEnvelopeDto
+                {
+                    EnvelopeId = type, CorrelationId = "K", Sender = "Client", Target = "Desk", MsgType = type, PayloadJson = new() { ["id"] = "\"K\"" }
+                });
+            await silo.StopAsync();
+        }
+
+        var config = TunableConfig(("Route#0", 0.3));
+        await using var engine = TunableEngine(TunableBundle("3.0.0", "tunable(0.40, 0.10..0.90)"), config);
+        using var restarted = TunableSilo(engine, config, storage);
+        await restarted.StartAsync();
+        try
+        {
+            var grains = restarted.Services.GetRequiredService<IGrainFactory>();
+            var grain = grains.GetGrain<IOrgActorGrain>("Desk::K");
+            await Assert.ThrowsAsync<OrgBindingsValidationException>(() => RouteOnOrleansAsync(engine, grains, "Desk", "unfit"));
+            await Assert.ThrowsAsync<OrgBindingsValidationException>(() => grain.FlushPendingOutboxAsync());
+            var replay = Assert.Single((await grain.InspectStateAsync()).PendingOutbox);
+            Assert.Equal(("Wait", 0), (replay.ReplayEnvelope?.EnvelopeId, replay.Attempts));
+
+            Assert.True(await grain.MigrateStateAsync(engine.ActiveBundle.ToManifestJson()));
+            Assert.Equal("Review", await RouteOnOrleansAsync(engine, grains, "Desk", "unfit"));
+            Assert.Contains("Wait", (await grain.InspectStateAsync()).ProcessedEnvelopeIds);
+        }
+        finally { await restarted.StopAsync(); }
+    }
+
+    [Fact]
+    public async Task SiloDoesNotStartWithoutActorSettings()
+    {
+        using var host = Host.CreateDefaultBuilder()
+            .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
+                .AddMemoryGrainStorage("AutoOrgStore")
+                .UseInMemoryReminderService())
+            .Build();
+
+        var error = await Assert.ThrowsAnyAsync<Exception>(() => host.StartAsync());
+        Assert.Contains(nameof(OrleansActorSettings), error.ToString());
+    }
+
+    [Theory]
+    [InlineData("Route#0", 0.95)]
+    [InlineData("Route#0", double.NaN)]
+    [InlineData("Missing#0", 0.6)]
+    public void BothHostsRejectOverridesTheirBundleWasNotProvenFor(string key, double value)
+    {
+        var bundle = TunableBundle("1.0.0", "tunable(0.80, 0.50..0.90)");
+        var config = TunableConfig((key, value));
+        Assert.Throws<OrgBindingsValidationException>(() => TunableEngine(bundle, config));
+        Assert.Throws<OrgBindingsValidationException>(() => new OrleansActorSettings(bundle, config));
+    }
+
+    [Fact]
+    public void ApplianceNamesTheBindingsThatGrainsIgnore()
+    {
+        var spec = CycleBundle.Spec;
+        var config = TunableConfig() with
+        {
+            ShadowBinding = new ShadowBindingEntry(TunablesFile: "candidate.toml"),
+            TelemetryBinding = new TelemetryBindingEntry(ReplayLogPath: "flight.jsonl"),
+            DeliveryBinding = new DeliveryBindingEntry(MaxHops: 4, MaxWaitersPerKey: 2, Targets: new Dictionary<string, DeliveryTargetEntry> { ["Left"] = new(1), ["Helper"] = new(1) })
+        };
+        Assert.Equal(["[shadow]", "[telemetry] replay_log", "[delivery] settings other than max_hops", "[delivery.targets.Left]"],
+            ApplianceHostBuilder.SettingsGrainsIgnore(config, spec));
+
+        var applied = new DeliveryBindingEntry(MaxHops: 4, Targets: new Dictionary<string, DeliveryTargetEntry> { ["Helper"] = new(1) });
+        Assert.Empty(ApplianceHostBuilder.SettingsGrainsIgnore(TunableConfig() with { DeliveryBinding = applied }, spec));
+    }
+
     private const string CycleSource = """
         org HopParity version "1.0.0"
           msg Open(id: Id)
@@ -307,7 +548,7 @@ public sealed class OrleansOutboxParityTests
                     .UseInMemoryReminderService())
                 .ConfigureServices(services =>
                 {
-                    services.AddSingleton(CycleBundle);
+                    services.AddSingleton(new OrleansActorSettings(CycleBundle, config));
                     services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(engine, sp.GetRequiredService<IGrainFactory>()));
                 })
                 .Build();

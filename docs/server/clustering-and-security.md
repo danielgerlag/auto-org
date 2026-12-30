@@ -53,6 +53,10 @@ or selecting a durable provider without its required connection settings, fails 
 All silos must use the same provider, database, and org identity. Changing providers
 does not migrate existing state or reminders.
 
+Grains apply `[tunables]` and `[delivery] max_hops` like the other modes. They don't apply `[shadow]`, `[telemetry] replay_log`,
+the other `[delivery]` settings, or `[delivery.targets.<Actor>]`. The server logs a warning at startup that names the ones you configured.
+Actor state follows `--orleans-provider`, not `[actors]`.
+
 Run `bash scripts/verify_orleans.sh` to provision disposable PostgreSQL and Redis,
 initialize the pinned PostgreSQL schemas, and exercise two-silo HTTP routing,
 state recovery and deduplication after full cluster restart, and automatic durable

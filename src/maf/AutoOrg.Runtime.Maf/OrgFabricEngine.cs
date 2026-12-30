@@ -461,6 +461,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         }
 
         var previous = Current;
+        // Loaded before any state is migrated, because it rejects a bundle that the [tunables] overrides don't fit.
+        var next = BundleVersion.Load(nextBundle, _config);
 
         int affected = 0;
         if (policy == UpgradePolicy.DrainInFlight)
@@ -525,7 +527,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             _instances.ClearPins();
         }
 
-        _instances.Activate(BundleVersion.Load(nextBundle, _config));
+        _instances.Activate(next);
         _budgetGate.UpdateRules(nextBundle.Spec);
 
         RecordFlight("system", "OrgFabric", "BUNDLE_HOT_SWAPPED",

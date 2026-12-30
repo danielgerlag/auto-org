@@ -400,7 +400,7 @@ public sealed class ActorFeaturesTests
             })
             .ConfigureServices(services =>
             {
-                services.AddSingleton(bundle);
+                services.AddSingleton(OrleansTestSettings.For(bundle));
                 services.AddSingleton<IOrleansEffectHost>(effectHost);
             })
             .Build();

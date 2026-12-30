@@ -184,7 +184,7 @@ public interface IOrleansEffectHost
 /// durable reminders (`IRemindable`), two-phase outbox persistence, and live bundle migrations.
 /// </summary>
 public abstract class OrgActorGrainBase(
-    OrgBundle bundle,
+    OrleansActorSettings settings,
     IOrleansEffectHost effectHost,
     IReminderRegistry reminderRegistry,
     IPersistentState<OrleansActorRecord> storage,
@@ -195,8 +195,9 @@ public abstract class OrgActorGrainBase(
     private static readonly TimeSpan OutboxReminderPeriod = TimeSpan.FromMinutes(1);
     private const int OutboxMaxAttempts = 8;
 
-    private OrgBundle _activeBundle = bundle;
-    private OrgStepKernel _kernel = new(bundle.Spec);
+    private readonly OrleansActorSettings _settings = settings;
+    private OrgBundle _activeBundle = settings.Bundle;
+    private OrgStepKernel? _kernel = settings.Kernel;
     private readonly ILogger<OrgActorGrainBase>? _logger = logger;
     private readonly Dictionary<string, IGrainTimer> _grainTimers = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _stateLock = new(1, 1);
@@ -222,12 +223,16 @@ public abstract class OrgActorGrainBase(
         if (!string.IsNullOrWhiteSpace(storage.State.ActiveBundleJson))
         {
             _activeBundle = OrgBundle.FromManifestJson(storage.State.ActiveBundleJson, ProofPolicy.DevBfs);
-            _kernel = new OrgStepKernel(_activeBundle.Spec);
+            // Built on the first turn: the overrides may have changed since this bundle was stored. A grain they no longer
+            // fit rejects its messages, but can still be inspected, deliver its outbox and migrate to a bundle they fit.
+            _kernel = null;
         }
         if (storage.State.PendingOutbox.Count > 0)
             ScheduleOutboxFlush(TimeSpan.Zero);
         return base.OnActivateAsync(cancellationToken);
     }
+
+    private OrgStepKernel ActiveKernel => _kernel ??= _settings.CreateKernel(_activeBundle.Spec);
 
     private (string ActorName, string EntityKey, ActorDecl Decl) ResolveIdentity()
     {
@@ -245,6 +250,7 @@ public abstract class OrgActorGrainBase(
         var nextBundle = OrgBundle.FromManifestJson(nextBundleJson, proofPolicy);
         if (!nextBundle.CanHotSwapFrom(_activeBundle, proofPolicy, out var reason))
             throw new OrgBundleIntegrityException(reason);
+        var nextKernel = _settings.CreateKernel(nextBundle.Spec);
 
         var (actorName, _, oldDecl) = ResolveIdentity();
         var nextDecl = nextBundle.Spec.Actors.FirstOrDefault(a => a.Name == actorName);
@@ -268,7 +274,7 @@ public abstract class OrgActorGrainBase(
         }
         finally { _stateLock.Release(); }
         _activeBundle = nextBundle;
-        _kernel = new OrgStepKernel(nextBundle.Spec);
+        _kernel = nextKernel;
         return true;
     }
 
@@ -377,7 +383,7 @@ public abstract class OrgActorGrainBase(
             }
             else
             {
-                var session = _kernel.BeginTurn(decl, entityKey, RehydrateState(decl), env);
+                var session = ActiveKernel.BeginTurn(decl, entityKey, RehydrateState(decl), env);
                 bool reentrant = decl.IsReentrant || session.Handler.IsReentrant;
                 step = session.Advance();
 
@@ -660,6 +666,8 @@ public abstract class OrgActorGrainBase(
             }
             finally { _stateLock.Release(); }
 
+            // Overrides that don't fit the bundle must not use up a released message's attempts.
+            if (next.Kind == "stash_replay") _ = ActiveKernel;
             var corr = string.IsNullOrEmpty(next.CorrelationId) ? entityKey : next.CorrelationId;
             try
             {
@@ -1113,13 +1121,14 @@ public abstract class OrgActorGrainBase(
 /// Standard single-threaded Plane 1 Microsoft Orleans Virtual Grain (`actor`).
 /// Key format: "{ActorName}::{EntityKey}".
 /// </summary>
+[RequiresActorSettings]
 public sealed class OrgActorGrain(
-    OrgBundle bundle,
+    OrleansActorSettings settings,
     IOrleansEffectHost effectHost,
     IReminderRegistry reminderRegistry,
     [PersistentState("orgActor", "AutoOrgStore")] IPersistentState<OrleansActorRecord> storage,
     ILogger<OrgActorGrainBase>? logger = null)
-    : OrgActorGrainBase(bundle, effectHost, reminderRegistry, storage, logger)
+    : OrgActorGrainBase(settings, effectHost, reminderRegistry, storage, logger)
 {
 }
 
@@ -1127,14 +1136,14 @@ public sealed class OrgActorGrain(
 /// Reentrant Plane 1 Microsoft Orleans Virtual Grain (`reentrant actor`), interleaving turns across external awaits.
 /// Key format: "{ActorName}::{EntityKey}".
 /// </summary>
-[Reentrant]
+[Reentrant, RequiresActorSettings]
 public sealed class OrgReentrantActorGrain(
-    OrgBundle bundle,
+    OrleansActorSettings settings,
     IOrleansEffectHost effectHost,
     IReminderRegistry reminderRegistry,
     [PersistentState("orgActor", "AutoOrgStore")] IPersistentState<OrleansActorRecord> storage,
     ILogger<OrgActorGrainBase>? logger = null)
-    : OrgActorGrainBase(bundle, effectHost, reminderRegistry, storage, logger), IOrgReentrantActorGrain
+    : OrgActorGrainBase(settings, effectHost, reminderRegistry, storage, logger), IOrgReentrantActorGrain
 {
 }
 
@@ -1142,22 +1151,23 @@ public sealed class OrgReentrantActorGrain(
 /// Stateless worker grain (`stateless actor`): zero persistence, automatic silo-local horizontal parallelism.
 /// Key format: "{ActorName}".
 /// </summary>
-[StatelessWorker]
+[StatelessWorker, RequiresActorSettings]
 public sealed class OrgStatelessWorkerGrain(
-    OrgBundle bundle,
+    OrleansActorSettings settings,
     IOrleansEffectHost effectHost)
     : Grain, IOrgStatelessWorkerGrain
 {
-    private readonly OrgStepKernel _kernel = new(bundle.Spec);
+    private readonly OrgSpec _spec = settings.Bundle.Spec;
+    private readonly OrgStepKernel _kernel = settings.Kernel;
 
     public async Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
     {
         var actorName = this.GetPrimaryKeyString();
-        var decl = bundle.Spec.Actors.First(a => a.Name == actorName);
+        var decl = _spec.Actors.First(a => a.Name == actorName);
         var emptyState = ActorInstanceState.CreateInitial(decl);
         var env = new OrgEnvelope(
             dto.EnvelopeId, dto.CorrelationId, dto.Sender, dto.Target, dto.MsgType,
-            OrleansWire.DecodePayload(bundle.Spec, dto.MsgType, dto.PayloadJson));
+            OrleansWire.DecodePayload(_spec, dto.MsgType, dto.PayloadJson));
 
         var started = Stopwatch.GetTimestamp();
         var session = _kernel.BeginTurn(decl, OrgStepKernel.StatelessKey, emptyState, env);
@@ -1192,7 +1202,7 @@ public sealed class OrgStatelessWorkerGrain(
         {
             if (eff is ScheduleTimerOutbox or CancelTimerOutbox or ScheduleReminderOutbox or CancelReminderOutbox)
                 continue;
-            var item = OrgActorGrainBase.ToOutboxDto(eff, bundle.Spec.Name, actorName, OrgStepKernel.StatelessKey, dto, ordinal++, turn.NewState);
+            var item = OrgActorGrainBase.ToOutboxDto(eff, _spec.Name, actorName, OrgStepKernel.StatelessKey, dto, ordinal++, turn.NewState);
             item.InboxRootEnvelopeId = dto.InboxRootEnvelopeId;
             item.HopCount = dto.HopCount;
             await effectHost.DispatchOutboxItemAsync(dto.CorrelationId, actorName, OrgStepKernel.StatelessKey, item);
