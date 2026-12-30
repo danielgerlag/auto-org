@@ -109,6 +109,8 @@ public abstract class ObjectFileStore : IFileStore
             return null;
         await using (content.ConfigureAwait(false))
         {
+            if (content is MemoryStream buffered)
+                return (descriptor, buffered.ToArray());
             using var ms = new MemoryStream();
             await content.CopyToAsync(ms, ct).ConfigureAwait(false);
             return (descriptor, ms.ToArray());
