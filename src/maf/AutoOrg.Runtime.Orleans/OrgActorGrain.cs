@@ -928,6 +928,8 @@ public abstract class OrgActorGrainBase(
             return;
         }
 
+        // Before the gate is stored as timed out: a later tick skips it, so the timeout handler must be able to run now.
+        _ = ActiveKernel;
         var (actorName, entityKey, decl) = ResolveIdentity();
         var role = _activeBundle.Spec.Roles.FirstOrDefault(r => r.Name == roleName);
         var escalateTarget = role?.TimeoutAction == "escalate" && !string.IsNullOrWhiteSpace(role.EscalateTarget)

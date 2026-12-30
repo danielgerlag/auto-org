@@ -249,10 +249,16 @@ public sealed class OrleansOutboxParityTests
               msg Routed(id: Id, route: Str)
               msg Wait(id: Id)
               msg Open(id: Id)
+              task Approve(id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
+              role Owner sla 1h timeout expire
               decision Route(risk: Float) -> Str first { risk >= {{threshold}} => "Review" else => "Auto" }
               actor Desk[id: Id] {
-                state { open: Bool = false }
+                state {
+                  open: Bool = false
+                  expired: Bool = false
+                }
                 {{handler}}
+                on timeout Approve { expired = true }
                 on w: Wait from Client { stash_until open }
                 on o: Open from Client { open = true }
               }
@@ -423,10 +429,15 @@ public sealed class OrleansOutboxParityTests
             await Assert.ThrowsAsync<OrgBindingsValidationException>(() => grain.FlushPendingOutboxAsync());
             var replay = Assert.Single((await grain.InspectStateAsync()).PendingOutbox);
             Assert.Equal(("Wait", 0), (replay.ReplayEnvelope?.EnvelopeId, replay.Attempts));
+            const string deadline = "sla:Owner:Approve:K:hash";
+            await Assert.ThrowsAsync<OrgBindingsValidationException>(() => grain.TriggerReminderForTestAsync(deadline));
 
             Assert.True(await grain.MigrateStateAsync(engine.ActiveBundle.ToManifestJson()));
             Assert.Equal("Review", await RouteOnOrleansAsync(engine, grains, "Desk", "unfit"));
             Assert.Contains("Wait", (await grain.InspectStateAsync()).ProcessedEnvelopeIds);
+            // The next tick of the reminder still runs the timeout handler.
+            await grain.TriggerReminderForTestAsync(deadline);
+            Assert.Equal("true", (await grain.InspectStateAsync()).FieldsJson["expired"]);
         }
         finally { await restarted.StopAsync(); }
     }
