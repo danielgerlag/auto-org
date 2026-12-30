@@ -62,3 +62,25 @@ test('contract violations are not described as traces from the initial state', (
   assert.equal(row.level, 'violated');
   assert.equal(row.reasonKind, 'violated-obligation');
 });
+
+test('fuzz-validated effects classify as unbounded-validated and unvalidated effects use cone reasons', () => {
+  const rows = assuranceMatrix({
+    engines: [
+      { name: 'bfs', completed: true },
+      { name: 'induction', completed: true, detail: 'x; outside the fuzz-validated fragment: state field Gate.seen has type Set<Int>' },
+    ],
+    properties: [
+      { verify: 'V', name: 'Matches', kind: 'effect', result: 'proved', engine: 'bfs', scope: 'bounded' },
+      { verify: 'V', name: 'Matches', kind: 'effect', result: 'proved', engine: 'induction', scope: 'unbounded', fuzzValidated: true, inductionStatus: 'Proved' },
+      { verify: 'V', name: 'Once', kind: 'effect', result: 'proved', engine: 'bfs', scope: 'bounded' },
+      { verify: 'V', name: 'Once', kind: 'effect', result: 'proved', engine: 'induction', scope: 'unbounded', fuzzValidated: false, inductionStatus: 'Proved' },
+    ],
+  });
+  const byName = Object.fromEntries(rows.map(r => [r.property, r]));
+  assert.equal(byName['V.Matches'].level, 'unbounded-validated');
+  assert.equal(byName['V.Matches'].reasonKind, undefined);
+  assert.equal(byName['V.Once'].level, 'unbounded-not-counted');
+  assert.equal(byName['V.Once'].reasonKind, 'state-field-type');
+  assert.equal(fragmentAdvice('irreversible effect contracts').kind, 'effect-contract');
+  assert.equal(fragmentAdvice('effect_hash').kind, 'effect-hash');
+});

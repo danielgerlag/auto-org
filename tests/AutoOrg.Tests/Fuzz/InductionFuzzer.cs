@@ -41,14 +41,26 @@ internal sealed record FDomain(
 
 internal sealed record FInvariant(string VerifyName, string Name, string Actor, string QuantVar, string Expr);
 
+internal sealed record FEffect(
+    string VerifyName,
+    string Name,
+    string Tool,
+    string Op,
+    string Actor,
+    string? Predicate,
+    string? KeyArgument);
+
 internal sealed record FSpec(
     int Seed,
     string Decls,
     IReadOnlyList<FActor> Actors,
     IReadOnlyList<FAgent> Agents,
     IReadOnlyList<FDomain> Domains,
-    IReadOnlyList<FInvariant> Invariants)
+    IReadOnlyList<FInvariant> Invariants,
+    IReadOnlyList<FEffect>? Effects = null)
 {
+    public IReadOnlyList<FEffect> EffectList => Effects ?? [];
+
     public string Render()
     {
         var sb = new StringBuilder();
@@ -90,11 +102,26 @@ internal sealed record FSpec(
                 sb.Append($" {c.Kind} {c.Name}: forall {c.QuantVar} in {c.Msg}: {c.Expr}");
             sb.AppendLine(" }");
         }
-        foreach (var grp in Invariants.GroupBy(i => i.VerifyName, StringComparer.Ordinal))
+        var verifyNames = Invariants.Select(i => i.VerifyName)
+            .Concat(EffectList.Select(e => e.VerifyName))
+            .Distinct(StringComparer.Ordinal);
+        foreach (var vName in verifyNames)
         {
-            sb.AppendLine($"  verify {grp.Key} {{");
-            foreach (var inv in grp)
+            sb.AppendLine($"  verify {vName} {{");
+            foreach (var inv in Invariants.Where(i => i.VerifyName == vName))
                 sb.AppendLine($"    invariant {inv.Name}: forall {inv.QuantVar} in {inv.Actor}: {inv.Expr}");
+            foreach (var grp in EffectList.Where(e => e.VerifyName == vName).GroupBy(e => (e.Tool, e.Op, e.Actor)))
+            {
+                sb.AppendLine($"    effect {grp.Key.Tool}.{grp.Key.Op} from {grp.Key.Actor} {{");
+                foreach (var ef in grp)
+                {
+                    if (ef.KeyArgument is not null)
+                        sb.AppendLine($"      at_most_once {ef.Name} by {ef.KeyArgument}");
+                    else
+                        sb.AppendLine($"      invariant {ef.Name}: {ef.Predicate}");
+                }
+                sb.AppendLine("    }");
+            }
             sb.AppendLine("  }");
         }
         return sb.ToString();
@@ -169,11 +196,13 @@ internal sealed class FuzzGenerator(int seed)
         public required bool Keyed { get; init; }
         public required IReadOnlyList<string> PeerActors { get; init; }
         public string? AgentName { get; init; }
+        public string? EffectTool { get; init; }
         public bool HasTimer { get; init; }
         public bool HasReminder { get; init; }
         public bool EmitsOut { get; set; }
         public bool EmitsBridge { get; set; }
         public bool EmitsBack { get; set; }
+        public bool CalledEffect { get; set; }
     }
 
     private bool P(double p) => _r.NextDouble() < p;
@@ -218,6 +247,17 @@ internal sealed class FuzzGenerator(int seed)
     }
 
     private string Str(Scope s) => s.Strs.Count > 0 && P(0.6) ? Pick(s.Strs) : Pick(StrLits);
+
+    private string EffectHashExpr(Scope s, string opName)
+    {
+        return _r.Next(4) switch
+        {
+            0 => $"effect_hash(\"{opName}\")",
+            1 => $"effect_hash(\"{opName}\", {Str(s)})",
+            2 => $"effect_hash(\"{opName}\", {Str(s)}, {Int(s, 1)})",
+            _ => $"effect_hash(\"{opName}\", {Str(s)}, {Int(s, 1)}, {Bool(s, 0)})"
+        };
+    }
 
     // Values of `enum Lvl`: variants, enum state and message fields. Payloads may still carry any string.
     private static readonly string[] LvlLits = ["Low", "Mid", "High"];
@@ -288,9 +328,119 @@ internal sealed class FuzzGenerator(int seed)
         ]);
     }
 
+    // Keep a randomized provable effect + effect_hash family alongside arbitrary programs so every fuzz run
+    // exercises proved effect invariants, at_most_once witnesses, effect_hash expressions, and mixed approved_by specs.
+    public FSpec EffectTurns()
+    {
+        bool reentrant = P(0.25);
+        bool withApproval = P(0.45);
+        bool withProducer = P(0.35);
+        int cap = Pick(new[] { 50, 100, 250 });
+        var decls = new StringBuilder();
+        decls.AppendLine("  msg PayReq(id: Id, amount: Int, tag: Str, flag: Bool)");
+        decls.AppendLine("  msg ForwardPay(id: Id, amount: Int, tag: Str, flag: Bool)");
+        decls.AppendLine("  msg Ping(id: Id, delta: Int)");
+        decls.Append(RoleDecls);
+        decls.AppendLine("  irreversible tool Bank { pay(id: Id, amount: Int, tag: Str, flag: Bool) -> Str }");
+        decls.AppendLine("  decision PayHash(k: Id, amt: Int) -> Hash first { amt >= 0 => effect_hash(\"Bank.pay\", k, amt) else => effect_hash(\"Bank.pay\", k, 0) }");
+        decls.AppendLine("  extern CalcFee(k: Id, amt: Int) -> Int ensures result >= 0 && result <= amt");
+        decls.AppendLine("  extern HashCheck(k: Id, amt: Int) -> Hash ensures non_empty(result) || result == \"\"");
+
+        var state = $"paid: Bool = false total: Int = 0 pending: Int = 0 pending_tag: Str = \"\" " +
+                    $"digest: Hash = {(P(0.5) ? "effect_hash(\"init\")" : "\"\"")} roles: Set<Role> = {{}}";
+
+        var payBody = new List<FStmt>
+        {
+            new FSimple("require !paid && pending == 0"),
+            new FSimple("require m.amount > 0")
+        };
+        if (P(0.5))
+        {
+            payBody.Add(new FSimple("let fee = extern CalcFee(id, m.amount)"));
+            payBody.Add(new FSimple("require fee >= 0"));
+        }
+        if (P(0.5))
+        {
+            payBody.Add(new FSimple("let eh = extern HashCheck(id, m.amount)"));
+            payBody.Add(new FSimple("require eh == effect_hash(\"Bank.pay\", id, m.amount) || eh == \"\""));
+        }
+        var autoBranch = new List<FStmt>
+        {
+            new FSimple("let h = PayHash(id, m.amount)"),
+            new FSimple("digest = h"),
+            new FSimple("require digest == effect_hash(\"Bank.pay\", id, m.amount)"),
+            new FSimple("total = m.amount"),
+            new FSimple("paid = true"),
+            new FSimple("call Bank.pay(id, m.amount, m.tag, m.flag)")
+        };
+        var approveBranch = new List<FStmt>
+        {
+            new FSimple("pending = m.amount"),
+            new FSimple("pending_tag = m.tag"),
+            new FSimple("digest = effect_hash(\"Bank.pay\", id, m.amount)"),
+            new FSimple("assign Approve(id) -> {Boss} for Bank.pay(id, m.amount, m.tag, true)")
+        };
+        payBody.Add(new FIf($"m.amount <= {cap}", autoBranch, approveBranch));
+
+        var approveBody = new List<FStmt>
+        {
+            new FSimple("require !paid && pending > 0"),
+            new FSimple("roles += g.role"),
+            new FSimple("total = pending"),
+            new FSimple("digest = effect_hash(\"Bank.pay\", id, pending)"),
+            new FSimple("paid = true"),
+            new FSimple("call Bank.pay(id, pending, pending_tag, true)")
+        };
+
+        var pingBody = new List<FStmt>
+        {
+            new FSimple("require !paid"),
+            new FSimple("digest = effect_hash(\"ping\", id, p.delta)")
+        };
+
+        var gateHandlers = new List<FHandler>
+        {
+            new("message", "m", withProducer ? "ForwardPay" : "PayReq", withProducer ? "Front" : "Ext", reentrant, payBody),
+            new("message", "g", "Approve", "Boss", false, approveBody),
+            new("message", "p", "Ping", "Ext", false, pingBody)
+        };
+
+        var actors = new List<FActor> { new("Gate", true, false, state, gateHandlers) };
+        if (withProducer)
+        {
+            var frontHandler = new FHandler("message", "m", "PayReq", "Ext", false,
+            [
+                new FSimple("require m.amount > 0"),
+                new FSimple("emit ForwardPay(id, m.amount, m.tag, m.flag) -> Gate")
+            ]);
+            actors.Insert(0, new FActor("Front", true, false, "seen: Bool = false", [frontHandler]));
+        }
+
+        var invs = new List<FInvariant>
+        {
+            new("V", "HighNeedsBoss", "Gate", "g", $"(g.paid && g.total > {cap}) implies (Boss in g.roles)"),
+            new("V", "PaidPositive", "Gate", "g", "g.paid implies g.total > 0")
+        };
+
+        var effects = new List<FEffect>
+        {
+            new("V", "MatchesState", "Bank", "pay", "Gate",
+                "state.paid && amount > 0 && amount == state.total", null),
+            new("V", "HighNeedsRole", "Bank", "pay", "Gate",
+                $"amount > {cap} implies (Boss in state.roles)", null)
+        };
+        if (!reentrant)
+            effects.Add(new("V", "OncePerKey", "Bank", "pay", "Gate", null, "id"));
+        if (withApproval)
+            effects.Add(new("V", "ApprovalGate", "Bank", "pay", "Gate", $"amount > {cap} implies approved_by(Boss)", null));
+
+        return new FSpec(seed, decls.ToString(), actors, [], [], invs, effects);
+    }
+
     public FSpec Generate()
     {
-        if (P(0.1)) return RoleTurns(Pick(Sizes), Pick(Emptiness));
+        if (P(0.10)) return RoleTurns(Pick(Sizes), Pick(Emptiness));
+        if (P(0.22)) return EffectTurns();
         var decls = new StringBuilder();
         decls.AppendLine("  msg M0(id: Id, a: Int, b: Int, f: Float, s: Str, flag: Bool, dv: Double, dc: Decimal)");
         decls.AppendLine("  enum Lvl { Low, Mid, High }");
@@ -301,10 +451,14 @@ internal sealed class FuzzGenerator(int seed)
         decls.AppendLine("  msg Out(v: Int, ok: Bool)");
         decls.AppendLine("  readonly tool T0 { get(x: Int) -> Int }");
         decls.AppendLine("  irreversible tool T1 { fire(x: Int) -> Str }");
+        decls.AppendLine("  irreversible tool PayA { send(id: Id, x: Int, tag: Str, ok: Bool) -> Str }");
+        decls.AppendLine("  irreversible tool PayB { send(id: Id, x: Int, tag: Str, ok: Bool) -> Str }");
         decls.AppendLine($"  extern E0(x: Int) -> Int ensures {Pick(new[] { "result >= x", "result >= 0", "result > x || result == 0", "result <= x + 10", "result != x", "result == x" })}");
         decls.AppendLine("  extern E1(x: Int) -> Int ensures result >= 0 && result <= 100");
+        decls.AppendLine("  extern E2(k: Str, x: Int) -> Hash ensures non_empty(result) || result == \"\"");
         decls.AppendLine("  judge J0(t: Str) { questions { risk: noul(\"r\") kind: choice { A: \"a\", B: \"b\" } grade: score [\"lo\", \"mid\", \"hi\"] } }");
         decls.AppendLine("  decision Route(j: Judgment) -> Str first { j.risk >= tunable(0.5, 0.0..1.0) => \"A\" else => \"B\" }");
+        decls.AppendLine("  decision H0(k: Str, v: Int) -> Hash first { v >= 0 => effect_hash(\"PayA.send\", k, v) else => effect_hash(\"PayA.send\", k) }");
 
         var pq = new Scope { Ints = ["p", "q"] };
         var policy = P(0.8) ? "first" : "unique";
@@ -375,6 +529,7 @@ internal sealed class FuzzGenerator(int seed)
                 Keyed = keyed,
                 PeerActors = peers,
                 AgentName = agentName,
+                EffectTool = keyed ? (name == "A" ? "PayA" : "PayB") : null,
                 HasTimer = hasTimer,
                 HasReminder = hasReminder
             };
@@ -384,10 +539,17 @@ internal sealed class FuzzGenerator(int seed)
             var xDefault = P(0.05) ? Pick(new[] { "1.5", "2.0" }) : Pick(ints);
             var zDefault = P(0.20) ? Pick(new[] { "0", "1" }) : "0.0";
             var wDefault = P(0.15) ? "0" : "0.0";
+            var hsDefault = _r.Next(5) switch
+            {
+                0 => "effect_hash(\"init\")",
+                1 => "effect_hash(\"init\", 1, true)",
+                2 => "\"A\"",
+                _ => "\"\""
+            };
             var state = $"x: Int = {xDefault} y: Int = {Pick(ints)} z: Float = {zDefault} w: Double = {wDefault} b: Bool = {(P(0.5) ? "true" : "false")} " +
                         $"s: Str = {(P(0.5) ? "\"\"" : "\"A\"")} tags: Set<Str> = {(P(0.7) ? "{}" : "{\"A\"}")} " +
                         $"roles: Set<Role> = {(P(0.75) ? "{}" : "{Lead}")} " +
-                        $"lv: Lvl = {(P(0.7) ? "Low" : "Mid")} hs: Hash = {(P(0.7) ? "\"\"" : "\"A\"")}";
+                        $"lv: Lvl = {(P(0.7) ? "Low" : "Mid")} hs: Hash = {hsDefault}";
 
             var handlers = new List<FHandler>();
             var usedRoutes = new HashSet<(string Msg, string Src)>();
@@ -475,6 +637,7 @@ internal sealed class FuzzGenerator(int seed)
 
         // Invariants across all actors, occasionally split across 2 verify blocks.
         var invs = new List<FInvariant>();
+        var effects = new List<FEffect>();
         bool twoVerifies = P(0.15);
         foreach (var actor in actors)
         {
@@ -509,6 +672,35 @@ internal sealed class FuzzGenerator(int seed)
                 };
                 var vName = twoVerifies && P(0.4) ? "V1" : "V";
                 invs.Add(new FInvariant(vName, $"I{actor.Name}{i}", actor.Name, qv, e));
+            }
+
+            var ctx = ctxByActor[actor.Name];
+            if (ctx.EffectTool is { } tool && ctx.CalledEffect && P(0.75))
+            {
+                var vName = twoVerifies && P(0.4) ? "V1" : "V";
+                var effScope = new Scope
+                {
+                    Ints = ["x", "state.x", "state.y"],
+                    Floats = ["state.z", "state.w"],
+                    Bools = ["ok", "state.b"],
+                    Strs = ["id", "tag", "state.s", "state.hs"],
+                    Sets = ["state.tags", "state.roles"],
+                    Lvls = ["state.lv"]
+                };
+                var pred = _r.Next(6) switch
+                {
+                    0 => "x == state.x",
+                    1 => "state.b && x >= 0",
+                    2 => "x > 0 implies non_empty(state.hs)",
+                    3 => "ok implies state.b",
+                    4 => "tag == state.s",
+                    _ => Bool(effScope, 1)
+                };
+                effects.Add(new FEffect(vName, $"E{actor.Name}Inv", tool, "send", actor.Name, pred, null));
+                if (P(0.65))
+                    effects.Add(new FEffect(vName, $"E{actor.Name}Once", tool, "send", actor.Name, null, "id"));
+                if (P(0.25))
+                    effects.Add(new FEffect(vName, $"E{actor.Name}Appr", tool, "send", actor.Name, "x > 100 implies approved_by(Boss)", null));
             }
         }
 
@@ -601,7 +793,7 @@ internal sealed class FuzzGenerator(int seed)
             }
         }
 
-        return new FSpec(seed, decls.ToString(), actors, agents, domains, invs);
+        return new FSpec(seed, decls.ToString(), actors, agents, domains, invs, effects);
     }
 
     private static bool SourcesOverlap(string a, string b)
@@ -617,11 +809,29 @@ internal sealed class FuzzGenerator(int seed)
         int n = _r.Next(1, depth == 0 ? 7 : 3);
         for (int i = 0; i < n; i++)
         {
-            int k = _r.Next(110);
+            int k = _r.Next(118);
             bool top = depth == 0;
             // Int64 payloads are ints in the int range and longs (computed in doubles) beyond it.
             if (s.Long is not null && P(0.03)) { list.Add(new FSimple($"require {s.Long} {Pick(Cmp)} {Pick(IntLits)}")); continue; }
-            if (k >= 107) list.Add(new FSimple($"append LogEntries({(P(0.8) ? Str(s) : Int(s, 2))})"));
+            if (k >= 114 && top)
+            {
+                var strArg = P(0.5) ? "s" : Pick(StrLits);
+                var v = Local("eh");
+                if (P(0.5))
+                    list.Add(new FSimple($"let {v} = H0({strArg}, {Int(s, 1)})"));
+                else
+                    list.Add(new FSimple($"let {v} = extern E2({strArg}, {Int(s, 1)})"));
+                s.Strs.Add(v);
+            }
+            else if (k >= 110)
+            {
+                var op = ctx.EffectTool is { } et ? $"{et}.send" : "T1.fire";
+                var h = EffectHashExpr(s, op);
+                if (P(0.5)) list.Add(new FSimple($"hs = {h}"));
+                else if (P(0.5)) list.Add(new FSimple($"tags += {h}"));
+                else list.Add(new FSimple($"require {h} == hs || non_empty({h})"));
+            }
+            else if (k >= 107) list.Add(new FSimple($"append LogEntries({(P(0.8) ? Str(s) : Int(s, 2))})"));
             else if (k >= 104) list.Add(new FSimple($"curate Notes({(P(0.8) ? Str(s) : Int(s, 2))})"));
             else if (k >= 102) list.Add(new FSimple("escalate Lead reason \"review\""));
             else if (k >= 100) list.Add(new FSimple(P(0.7) ? "roles += Boss" : "roles = {Lead}"));
@@ -665,7 +875,20 @@ internal sealed class FuzzGenerator(int seed)
             }
             else if (k < 79 && top) { var v = Local("e"); list.Add(new FSimple($"let {v} = extern {(P(0.6) ? "E0" : "E1")}({Int(s, 1)})")); s.Ints.Add(v); }
             else if (k < 81 && top) { var v = Local("t"); list.Add(new FSimple($"let {v} = call T0.get({Int(s, 1)})")); s.Ints.Add(v); }
-            else if (k < 83) list.Add(new FSimple($"call T1.fire({Int(s, 1)})"));
+            else if (k < 85)
+            {
+                if (ctx.EffectTool is { } et && P(0.75))
+                {
+                    ctx.CalledEffect = true;
+                    var keyArg = P(0.85) ? "id" : "\"k2\"";
+                    var tagArg = P(0.6) ? "s" : Pick(StrLits);
+                    list.Add(new FSimple($"call {et}.send({keyArg}, {Int(s, 1)}, {tagArg}, {Bool(s, 1)})"));
+                }
+                else
+                {
+                    list.Add(new FSimple($"call T1.fire({Int(s, 1)})"));
+                }
+            }
             else if (k < 91)
             {
                 var idExpr = ctx.Keyed ? "id" : "\"k1\"";
@@ -704,7 +927,11 @@ internal sealed class FuzzGenerator(int seed)
             {
                 var rolesExpr = s.Sets.Count > 1 && P(0.4) ? Pick(s.Sets) : "{Boss}";
                 var keyExpr = ctx.Keyed ? "id" : "\"k1\"";
-                list.Add(new FSimple($"assign Approve({keyExpr}) -> {rolesExpr} on_hash {keyExpr}"));
+                var tagArg = P(0.6) ? "s" : Pick(StrLits);
+                if (ctx.EffectTool is { } et && P(0.6))
+                    list.Add(new FSimple($"assign Approve({keyExpr}) -> {rolesExpr} for {et}.send({keyExpr}, {Int(s, 1)}, {tagArg}, {Bool(s, 1)})"));
+                else
+                    list.Add(new FSimple($"assign Approve({keyExpr}) -> {rolesExpr} on_hash {keyExpr}"));
             }
         }
         return list;
@@ -723,8 +950,17 @@ internal sealed class FuzzGenerator(int seed)
 /// - `guarantee`: checked on <see cref="MsgType"/> emitted by any member of <see cref="Owner"/> (domain name).
 /// - `assumption`: checked on <see cref="MsgType"/> emitted by any member of a peer domain exporting <see cref="MsgType"/>.
 /// - `contract`: an inferred sender contract, checked on every <see cref="MsgType"/> the actor <see cref="Owner"/> emits.
+/// - `effect_invariant`: checked on every committed irreversible <see cref="MsgType"/> (`Tool.op`) emitted by <see cref="Owner"/>.
+/// - `effect_once`: checked across the run on every committed irreversible <see cref="MsgType"/> (`Tool.op`) emitted by <see cref="Owner"/>.
 /// </summary>
-internal sealed record FuzzClaim(string Kind, string Subject, string Owner, string? MsgType, string QuantVar, Expr Predicate);
+internal sealed record FuzzClaim(
+    string Kind,
+    string Subject,
+    string Owner,
+    string? MsgType,
+    string QuantVar,
+    Expr? Predicate,
+    string? KeyArgument = null);
 
 internal sealed record FuzzBreak(FuzzClaim Claim, string Detail, IReadOnlyList<string> Trace);
 
@@ -765,7 +1001,7 @@ internal sealed class FuzzExecutor
     public FuzzExecutor(OrgSpec spec, IReadOnlyList<FuzzClaim> claims)
     {
         _enums = spec.Enums.ToDictionary(e => e.Name, e => e.Values, StringComparer.Ordinal);
-        _spec = spec with { Verifications = [] }; // no runtime invariant rollback: proofs must not depend on it
+        _spec = spec with { Verifications = [] }; // no runtime invariant or effect-contract rollback: proofs must not depend on it
         _actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
         _agents = spec.Agents.ToDictionary(a => a.Name, StringComparer.Ordinal);
         _internalNames = _actors.Keys.Concat(_agents.Keys).ToHashSet(StringComparer.Ordinal);
@@ -834,6 +1070,7 @@ internal sealed class FuzzExecutor
         var sent = new List<OrgEnvelope>();
         var activeTimers = new Dictionary<(string Actor, string Key, string Name), bool>();
         var activeReminders = new Dictionary<(string Actor, string Key, string Name), bool>();
+        var committedOnce = new HashSet<(string Subject, string KeyValue)>();
         int envSeq = 0;
 
         FuzzBreak? Drive(ActorDecl actor, string key, OrgStepKernel.TurnSession session, Func<StepOutcome> first, string label, bool reentrant)
@@ -869,7 +1106,10 @@ internal sealed class FuzzExecutor
                         states[(actor.Name, key)] = c.NewState;
                         onCommit?.Invoke(session.Envelope, c);
                         var emitDescs = c.Outbox.OfType<EmitMessageOutbox>().Select(e => $"{e.MsgType}{Fmt(e.Payload)}->{e.Target}").ToList();
-                        trace.Add($"  {label}: COMMITTED {actor.Name}[{key}]={Fmt(c.NewState.Fields)}{(emitDescs.Count > 0 ? " emits " + string.Join("; ", emitDescs) : "")}");
+                        var callDescs = c.Outbox.OfType<InvokeIrreversibleToolOutbox>().Select(t => $"{t.ToolName}.{t.OpName}{Fmt(t.NamedArgs)}").ToList();
+                        trace.Add($"  {label}: COMMITTED {actor.Name}[{key}]={Fmt(c.NewState.Fields)}" +
+                                  $"{(emitDescs.Count > 0 ? " emits " + string.Join("; ", emitDescs) : "")}" +
+                                  $"{(callDescs.Count > 0 ? " calls " + string.Join("; ", callDescs) : "")}");
                         foreach (var e in c.UnstashedToReplay) pending.Enqueue(e);
                         foreach (var eff in c.Outbox)
                         {
@@ -880,6 +1120,10 @@ internal sealed class FuzzExecutor
                                     if (brEmit is not null) return brEmit;
                                     if (_actors.ContainsKey(em.Target))
                                         pending.Enqueue(new OrgEnvelope($"e{envSeq++}", "c1", actor.Name, em.Target, em.MsgType, new Dictionary<string, object?>(em.Payload, StringComparer.Ordinal)));
+                                    break;
+                                case InvokeIrreversibleToolOutbox call:
+                                    var brEff = CheckEffect(actor.Name, key, call, c.NewState, committedOnce, label, trace);
+                                    if (brEff is not null) return brEff;
                                     break;
                                 case ScheduleTimerOutbox st:
                                     activeTimers[(actor.Name, key, st.TimerName)] = st.EveryDuration is not null;
@@ -1047,6 +1291,62 @@ internal sealed class FuzzExecutor
         return null;
     }
 
+    private FuzzBreak? CheckEffect(
+        string actorName,
+        string key,
+        InvokeIrreversibleToolOutbox call,
+        ActorInstanceState state,
+        HashSet<(string Subject, string KeyValue)> committedOnce,
+        string at,
+        List<string> trace)
+    {
+        var op = $"{call.ToolName}.{call.OpName}";
+        foreach (var c in _claims.Where(c => c.Kind is "effect_invariant" or "effect_once" && c.Owner == actorName && c.MsgType == op))
+        {
+            if (c.Kind == "effect_once")
+            {
+                if (call.NamedArgs.GetValueOrDefault(c.KeyArgument!) is not string keyVal)
+                    return new FuzzBreak(c, $"{c.Subject} breaks on {op}{Fmt(call.NamedArgs)} in {at}: key argument '{c.KeyArgument}' is not a string", [.. trace]);
+                if (keyVal != key)
+                    return new FuzzBreak(c, $"{c.Subject} breaks on {op}{Fmt(call.NamedArgs)} in {at}: business key '{keyVal}' differs from actor key '{key}'", [.. trace]);
+                if (!committedOnce.Add((c.Subject, keyVal)))
+                    return new FuzzBreak(c, $"{c.Subject} breaks on {op}{Fmt(call.NamedArgs)} in {at}: at_most_once violated for key '{keyVal}'", [.. trace]);
+            }
+            else
+            {
+                if (!EffectPredicateHolds(c.Predicate!, call.NamedArgs, state.Fields, out var why))
+                    return new FuzzBreak(c, $"{c.Subject} breaks on {op}{Fmt(call.NamedArgs)} with state {Fmt(state.Fields)} in {at}: {why}", [.. trace]);
+            }
+        }
+        return null;
+    }
+
+    private static bool EffectPredicateHolds(Expr predicate, IReadOnlyDictionary<string, object?> args, IReadOnlyDictionary<string, object?> stateFields, out string why)
+    {
+        try
+        {
+            var env = new Dictionary<string, object?>(args, StringComparer.Ordinal) { ["state"] = stateFields };
+            var check = predicate;
+            if (check is BinaryExpr { Op: "implies" } imp)
+            {
+                if (!ExprEvaluator.ToBool(ExprEvaluator.Evaluate(imp.Left, env)))
+                {
+                    why = "antecedent false";
+                    return true;
+                }
+                check = imp.Right;
+            }
+            var v = ExprEvaluator.Evaluate(check, env);
+            why = $"evaluates to {Fmt(v)}";
+            return v is true;
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+        {
+            why = "evaluation throws: " + ex.Message;
+            return false;
+        }
+    }
+
     private FuzzBreak? CheckEmit(string senderName, string msgType, IReadOnlyDictionary<string, object?> payload, string at, List<string> trace)
     {
         foreach (var c in _claims.Where(c => c.Kind == "contract" && c.Owner == senderName && c.MsgType == msgType))
@@ -1075,7 +1375,7 @@ internal sealed class FuzzExecutor
         try
         {
             var env = new Dictionary<string, object?>(StringComparer.Ordinal) { [c.QuantVar] = value };
-            var v = ExprEvaluator.Evaluate(c.Predicate, env);
+            var v = ExprEvaluator.Evaluate(c.Predicate!, env);
             why = $"evaluates to {Fmt(v)}";
             return ExprEvaluator.ToBool(v);
         }
@@ -1148,6 +1448,16 @@ internal sealed class FuzzExecutor
                 return res;
             case InvokeExternFnEffect ee:
             {
+                if (ee.ExternDecl.ReturnType is "Hash" or "Str")
+                {
+                    var scalarArgs = ee.NamedArgs.Values.Where(v => v is string or int or bool).ToList();
+                    if (scalarArgs.Count > 0 && r.NextDouble() < 0.65)
+                    {
+                        var op = ee.ExternDecl.Name == "HashCheck" ? "Bank.pay" : ee.ExternDecl.Name;
+                        return EffectContracts.Hash([op, .. scalarArgs]);
+                    }
+                    return r.NextDouble() < 0.5 ? "" : Pick(r, StrPool);
+                }
                 var near = ee.NamedArgs.Values.OfType<int>().SelectMany(a => new long[] { a, (long)a + 1, (long)a - 1, (long)a + 10 })
                     .Where(v => v >= int.MinValue && v <= int.MaxValue).Select(v => (int)v).ToList();
                 return near.Count > 0 && r.NextDouble() < 0.5 ? Pick(r, near) : Pick(r, IntPool);
@@ -1191,12 +1501,12 @@ internal sealed record FuzzFailure(int Seed, FuzzBreak Break, string MinimizedSp
 
 internal sealed class FuzzStats
 {
-    public int Specs, HarnessErrors, ParseErrors, ProverErrors, ProvedInvariants, ProvedGuarantees, ProvedAssumptions, ProvedLemmas, InferredContracts, Executions;
+    public int Specs, HarnessErrors, ParseErrors, ProverErrors, ProvedInvariants, ProvedEffects, ProvedGuarantees, ProvedAssumptions, ProvedLemmas, InferredContracts, Executions;
     public Dictionary<string, int> Statuses { get; } = new(StringComparer.Ordinal);
 
     public override string ToString()
         => $"specs={Specs} harnessErrors={HarnessErrors} parseErrors={ParseErrors} proverErrors={ProverErrors} provedInvariants={ProvedInvariants} " +
-           $"provedLemmas={ProvedLemmas} provedGuarantees={ProvedGuarantees} provedAssumptions={ProvedAssumptions} inferredContracts={InferredContracts} executions={Executions} " +
+           $"provedEffects={ProvedEffects} provedLemmas={ProvedLemmas} provedGuarantees={ProvedGuarantees} provedAssumptions={ProvedAssumptions} inferredContracts={InferredContracts} executions={Executions} " +
            $"statuses=[{string.Join(", ", Statuses.OrderBy(kv => kv.Key).Select(kv => $"{kv.Key}:{kv.Value}"))}]";
 }
 
@@ -1210,13 +1520,16 @@ internal static class InductionFuzzer
         TimeoutMs = 8_000
     };
 
-    /// <summary>What the prover claims for <paramref name="spec"/>: proven invariants, their lemmas, guarantees, and assumptions.</summary>
+    /// <summary>What the prover claims for <paramref name="spec"/>: proven invariants, their lemmas, effects, guarantees, and assumptions.</summary>
     public static List<FuzzClaim> Claims(OrgSpec spec, InductionReport report)
     {
         var claims = new List<FuzzClaim>();
         var invByVerify = spec.Verifications
             .SelectMany(v => v.Invariants.Select(i => (Key: $"{v.Name}.{i.Name}", Inv: i)))
             .ToDictionary(x => x.Key, x => x.Inv, StringComparer.Ordinal);
+        var effectByVerify = spec.Verifications
+            .SelectMany(v => v.EffectList.Select(e => (Key: $"{v.Name}.{e.Name}", Effect: e)))
+            .ToDictionary(x => x.Key, x => x.Effect, StringComparer.Ordinal);
         var contractsByKey = spec.Domains
             .SelectMany(d => d.ContractList.Select(c => (Key: $"{d.Name}.{c.Name}", Domain: d.Name, Contract: c)))
             .ToDictionary(x => x.Key, x => (x.Domain, x.Contract), StringComparer.Ordinal);
@@ -1231,6 +1544,14 @@ internal static class InductionFuzzer
                     var parts = l.Split(' ', 5); // "forall <v> in <Actor>: <expr>"
                     claims.Add(new FuzzClaim("lemma", $"{o.Subject} lemma `{l}`", parts[3].TrimEnd(':'), null, parts[1], AorgParser.ParseExpression(parts[4])));
                 }
+            }
+            else if (o.Kind == "effect" && effectByVerify.TryGetValue(o.Subject, out var eff))
+            {
+                var op = $"{eff.ToolName}.{eff.OpName}";
+                if (eff.KeyArgument is { } keyArg)
+                    claims.Add(new FuzzClaim("effect_once", o.Subject, eff.ActorName, op, "", null, keyArg));
+                else
+                    claims.Add(new FuzzClaim("effect_invariant", o.Subject, eff.ActorName, op, "", eff.Predicate));
             }
             else if (o.Kind is "guarantee" or "assumption" && contractsByKey.TryGetValue(o.Subject, out var dc))
             {
@@ -1293,6 +1614,7 @@ internal static class InductionFuzzer
                 if (result.Inconclusive is not null && Environment.GetEnvironmentVariable("AORG_FUZZ_VERBOSE") == "1")
                     log?.Invoke($"seed {seed}: inconclusive {result.Inconclusive}");
                 stats.ProvedInvariants += result.Claims.Count(c => c.Kind == "invariant");
+                stats.ProvedEffects += result.Claims.Count(c => c.Kind is "effect_invariant" or "effect_once");
                 stats.ProvedLemmas += result.Claims.Count(c => c.Kind == "lemma");
                 stats.ProvedGuarantees += result.Claims.Count(c => c.Kind == "guarantee");
                 stats.ProvedAssumptions += result.Claims.Count(c => c.Kind == "assumption");
@@ -1330,7 +1652,7 @@ internal static class InductionFuzzer
 
     // ---------------------------------------------------------------- shrinking
 
-    /// <summary>Greedily removes agents, domains, actors, handlers, invariants and statements while the prover still claims and the runtime still breaks.</summary>
+    /// <summary>Greedily removes agents, domains, actors, handlers, invariants, effects and statements while the prover still claims and the runtime still breaks.</summary>
     public static (FSpec Spec, FuzzBreak Break) Shrink(SmtSolverInfo solver, FSpec spec, FuzzClaim claim, int runs, int steps, int maxAttempts = 400)
     {
         var current = spec;
@@ -1376,14 +1698,22 @@ internal static class InductionFuzzer
                 yield return s with { Invariants = s.Invariants.Where((_, j) => j != i).ToList() };
         }
 
+        for (int e = 0; e < s.EffectList.Count; e++)
+        {
+            var ef = s.EffectList[e];
+            if (claim.Kind is not ("effect_invariant" or "effect_once") || $"{ef.VerifyName}.{ef.Name}" != claim.Subject)
+                yield return s with { Effects = s.EffectList.Where((_, j) => j != e).ToList() };
+        }
+
         for (int a = 0; a < s.Actors.Count; a++)
         {
             var actor = s.Actors[a];
-            if (s.Actors.Count > 1 && (claim.Kind is not ("invariant" or "lemma") || actor.Name != claim.Owner))
+            if (s.Actors.Count > 1 && (claim.Kind is not ("invariant" or "lemma" or "effect_invariant" or "effect_once") || actor.Name != claim.Owner))
                 yield return s with
                 {
                     Actors = s.Actors.Where((_, i) => i != a).ToList(),
-                    Invariants = s.Invariants.Where(inv => inv.Actor != actor.Name).ToList()
+                    Invariants = s.Invariants.Where(inv => inv.Actor != actor.Name).ToList(),
+                    Effects = s.EffectList.Where(ef => ef.Actor != actor.Name).ToList()
                 };
             if (actor.Reentrant)
                 yield return s with { Actors = Replace(s.Actors, a, actor with { Reentrant = false }) };

@@ -51,19 +51,6 @@ def _records(rows: Any, label: str) -> list[dict]:
     return rows
 
 
-def _calls_effect_hash(*nodes: Any) -> bool:
-    pending = list(nodes)
-    while pending:
-        node = pending.pop()
-        if isinstance(node, list):
-            pending.extend(node)
-        elif isinstance(node, dict):
-            if node.get("$type") == "call" and node.get("funcName") == "effect_hash":
-                return True
-            pending.extend(node.values())
-    return False
-
-
 def _emitted(actor: dict) -> set[str]:
     from .effects import _statements
 
@@ -90,7 +77,7 @@ def _induction_cone(ir: dict, roots: list[str]) -> list[dict]:
     return cone
 
 
-def _induction_roots(ir: dict, result: dict) -> list[str] | None:
+def _induction_roots(ir: dict, result: dict, approval_properties: set[tuple[str, str]] = frozenset()) -> list[str] | None:
     """Mirror InductionFragment.Roots for one fuzz-validated unbounded result (None: no such declaration)."""
     kind, verify, name = result["kind"], result["verify"], result["name"]
     emitters = {a["name"]: _emitted(a) for a in _records(ir["actors"], "actor")}
@@ -102,6 +89,15 @@ def _induction_roots(ir: dict, result: dict) -> list[str] | None:
                     target = claim.get("targetCollection")
                     if claim["name"] == name and isinstance(target, str) and target != "__global__":
                         return [target]
+    elif kind == "effect":
+        if (verify, name) in approval_properties:
+            return None
+        for block in ir["verifications"]:
+            if block["name"] == verify:
+                for effect in block.get("effects") or []:
+                    actor = effect.get("actorName")
+                    if effect["name"] == name and isinstance(actor, str):
+                        return [actor]
     elif kind == "guarantee":
         for d in domains:
             for c in d.get("contracts") or []:
@@ -132,10 +128,7 @@ def _check_induction_fragment(ir: dict, roots: list[str]) -> None:
     if not _records(ir["actors"], "actor"):
         raise ValueError("fuzz-validated induction needs actors")
     cone = _induction_cone(ir, roots)
-    names = {a["name"] for a in cone}
     enums = {e["name"] for e in _records(ir["enums"], "enum")}
-    if any(e.get("actorName") in names for v in ir["verifications"] for e in v.get("effects") or []):
-        raise ValueError("irreversible effect contracts are outside fuzz-validated induction")
     statements = [stmt for actor in cone for handler in _records(actor["handlers"], "handler")
                   for stmt in _statements(handler["body"])]
     decisions = _index(ir["decisions"], "decision")
@@ -147,10 +140,6 @@ def _check_induction_fragment(ir: dict, roots: list[str]) -> None:
             inner = (decisions[name].get("protocol") or {}).get("approversDecisionName")
             if inner:
                 pending.append(inner)
-    externs = {s["externName"] for s in statements if s["$type"] == "let_extern"}
-    used_externs = [f.get("ensures") for f in ir.get("externFns") or [] if f["name"] in externs]
-    if _calls_effect_hash(cone, [decisions[d] for d in reached], used_externs):
-        raise ValueError("effect_hash is outside fuzz-validated induction")
     for name in reached:
         if decisions[name]["hitPolicy"] not in {"first", "unique", "utility", "collect", "protocol"}:
             raise ValueError(f"{name}: hit policy outside fuzz-validated induction")
@@ -442,7 +431,8 @@ def _check_inventory(ir: dict, cert: dict, policy: dict) -> None:
     properties = _records(cert["properties"], "property")
     for p in properties:
         # Undeclared subjects are rejected with their specific diagnostics below.
-        if p.get("scope") == "unbounded" and p.get("fuzzValidated") is True and (roots := _induction_roots(ir, p)) is not None:
+        if (p.get("scope") == "unbounded" and p.get("fuzzValidated") is True
+                and (roots := _induction_roots(ir, p, contracts.approval_properties)) is not None):
             _check_induction_fragment(ir, roots)
     for result in properties:
         key = result["verify"], result["name"]
@@ -464,7 +454,7 @@ def _check_inventory(ir: dict, cert: dict, policy: dict) -> None:
                     raise ValueError(f"{key}: ranked response results do not match the verify claims in the IR")
                 _check_rank(ir, rule)
             elif result["kind"] == "effect":
-                if (result.get("fuzzValidated") is not False or expected.get(key) != "effect"
+                if (type(result.get("fuzzValidated")) is not bool or expected.get(key) != "effect"
                         or key in contracts.approval_properties):
                     raise ValueError(f"{key}: unsupported unbounded effect claim; approval history is bounded only")
             elif result["kind"] in ("assumption", "guarantee"):

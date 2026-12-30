@@ -526,7 +526,7 @@ def test_assurance_fuzz_fragment_ignores_constructs_outside_the_obligation_cone(
 
 
 @pytest.mark.parametrize("site", ["default", "nested", "decision", "extern"])
-def test_effect_hash_without_effect_contract_cannot_support_signed_induction(site):
+def test_effect_hash_is_accepted_under_signed_induction(site):
     bundle, cert = _assured(unboundedSafety=True)
     ir = bundle["ir"]
     call = {"$type": "call", "funcName": "effect_hash", "args": [{"$type": "lit", "value": "op"}]}
@@ -547,11 +547,54 @@ def test_effect_hash_without_effect_contract_cannot_support_signed_induction(sit
             {"$type": "let_extern", "varName": "digest", "externName": "Digest", "args": []})
     cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
     cert["properties"].append(dict(_unbounded("proved", True), inductionStatus="Proved"))
-    with pytest.raises(OrgBundleIntegrityError, match="effect_hash"):
-        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
-    call.update({"$type": "lit", "value": "effect_hash"})
-    del call["funcName"], call["args"]
     verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+
+def test_assurance_accepts_fuzz_validated_non_approval_effects_and_rejects_approved_by_or_outside_cone():
+    bundle, cert = _assured(json.loads(SUPPORT_DESK.read_text(encoding="utf-8")),
+                            unboundedSafety=True, protectedIrreversibleEffects=True)
+    cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
+    cert["properties"].append(dict(verify="SupportGuarantees", name="HighRefundRequiresManager",
+                                   kind="inductive_invariant", result="proved", engine="induction",
+                                   scope="unbounded", fuzzValidated=True, inductionStatus="Proved"))
+    cert["properties"].append(dict(verify="SupportGuarantees", name="RefundMatchesRecord",
+                                   kind="effect", result="proved", engine="induction",
+                                   scope="unbounded", fuzzValidated=True, inductionStatus="Proved"))
+    cert["properties"].append(dict(verify="SupportGuarantees", name="OneRefundPerTicket",
+                                   kind="effect", result="proved", engine="induction",
+                                   scope="unbounded", fuzzValidated=True, inductionStatus="Proved"))
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+
+    # Forging fuzzValidated=None on an unbounded effect is rejected.
+    cert["properties"][-1]["fuzzValidated"] = None
+    with pytest.raises(OrgBundleIntegrityError, match="unsupported unbounded effect"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    cert["properties"][-1]["fuzzValidated"] = True
+
+    # Forging an unbounded proof for an approved_by effect is rejected (both fuzzValidated=True and False).
+    for flag in (True, False):
+        cert["properties"].append(dict(verify="SupportGuarantees", name="RefundRequiresApproval",
+                                       kind="effect", result="proved", engine="induction",
+                                       scope="unbounded", fuzzValidated=flag, inductionStatus="Proved"))
+        with pytest.raises(OrgBundleIntegrityError, match="approval history"):
+            verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+        cert["properties"].pop()
+
+    # An outside-fragment construct on the effect's actor rejects fuzzValidated=True on the effect proof.
+    bundle["ir"]["actors"][0]["stateFields"].append(
+        dict(name="seen", typeName="Set<Int>", defaultValue={"$type": "set", "elements": []}))
+    with pytest.raises(OrgBundleIntegrityError, match="fuzz-validated induction"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    bundle["ir"]["actors"][0]["stateFields"].pop()
+
+    # An unbounded fuzz-validated effect proof still cannot discharge a vacuous bounded effect property.
+    bounded_match = next(p for p in cert["properties"]
+                         if p["name"] == "RefundMatchesRecord" and p.get("scope") == "bounded")
+    bounded_match["result"] = "vacuous"
+    cert["coverage"]["vacuousProperties"] = ["SupportGuarantees.RefundMatchesRecord"]
+    cert["coverage"]["propertiesProved"] -= 1
+    with pytest.raises(OrgBundleIntegrityError, match="vacuous"):
+        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
 @pytest.mark.parametrize("invalid", ["undeclared", "missing", "ambiguous"])
@@ -659,15 +702,14 @@ def test_assurance_requires_irreversible_operations_and_positive_effect_triggers
         verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
-def test_assurance_does_not_accept_fuzz_claim_for_specs_with_effects():
+def test_assurance_accepts_fuzz_claim_for_specs_with_effects():
     bundle, cert = _protected()
     bundle["ir"]["assurance"]["unboundedSafety"] = True
     invariant = next(p for p in cert["properties"] if p["kind"] == "invariant")
     cert["engines"].append(dict(name="induction", completed=True, passed=True, decisionsSkipped=0))
     cert["properties"].append(dict(_unbounded("proved", True), verify=invariant["verify"], name=invariant["name"],
                                    inductionStatus="Proved"))
-    with pytest.raises(OrgBundleIntegrityError, match="fuzz-validated induction"):
-        verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
+    verify_bundle_integrity(bundle, trusted_keys=_sign(bundle, cert))
 
 
 @pytest.mark.parametrize("validated", [False, True])

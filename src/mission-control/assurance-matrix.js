@@ -21,8 +21,9 @@ const fragmentRules = [
   ['no-actors', /^0 actors/, 'Declare at least one actor.'],
   ['enum', /^enums$/, 'Model the value as Str constrained by `require x in {...}`, or accept bounded assurance for this spec.'],
   ['effect-contract', /^irreversible effect contracts$/,
-    "An effect contract on an actor this proof depends on keeps it out of the fragment; keep effect contracts off the proof's cone of influence (or in a separate spec)."],
-  ['effect-hash', /^effect_hash$/, 'Avoid effect_hash() in the actors, decisions and externs this proof depends on, or accept bounded assurance.'],
+    'Rebuild with the current verifier (non-approved_by effect contracts are in the fragment), or accept bounded assurance.'],
+  ['effect-hash', /^effect_hash$/,
+    'Rebuild with the current verifier (effect_hash is in the fragment), or accept bounded assurance.'],
   ['decision-policy', /^decision \S+ uses /, 'Use a first, unique, utility, collect or protocol hit policy.'],
   ['message-field-type', /^message field \S+ has type /,
     'Use a scalar field type (Id, Int, Float, Double, Decimal, Int64, Bool, Str or Hash), for example a Str reference instead of a file or list.'],
@@ -135,7 +136,7 @@ function declare(cert, induction) {
 }
 
 const isUnbounded = p => p.scope === 'unbounded';
-const isValidated = p => !['ranked_response', 'conservation'].includes(p.kind) && isUnbounded(p)
+const isValidated = p => !['ranked_response', 'conservation', 'key_invariant'].includes(p.kind) && isUnbounded(p)
   && p.fuzzValidated === true && p.result === 'proved';
 
 function assumptions(d, matched) {
@@ -155,8 +156,8 @@ function notCounted(proof, outside) {
     kind: 'conditional', fix: 'Ranked responses never count toward strict_formal; the bounded response check is the counted evidence.' };
   if (proof.kind === 'conservation') return { reason: 'conditional on fresh keys, enforced ingress and reliable logical delivery',
     kind: 'conditional', fix: 'Conservation proofs never count toward strict_formal; they hold under their stated delivery assumptions.' };
-  if (proof.kind === 'effect') return { reason: 'effect obligations are outside the fuzz-validated fragment', kind: 'effect-contract',
-    fix: 'Effect proofs never count toward strict_formal; the bounded effect check is the counted evidence.' };
+  if (proof.kind === 'key_invariant') return { reason: 'same-key relations have no bounded evidence and hold under reliable logical delivery',
+    kind: 'conditional', fix: 'Same-key relations never count toward strict_formal; they hold under their stated delivery assumptions.' };
   if (proof.fuzzValidated == null) return { reason: 'fuzz-fragment coverage not recorded', kind: 'fragment-unknown',
     fix: 'Rebuild the evidence with the current verifier.' };
   if (!outside.length) return { reason: 'outside the fuzz-validated fragment', kind: 'fragment', fix: otherFix };

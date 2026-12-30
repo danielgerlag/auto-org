@@ -66,7 +66,69 @@ public sealed class InductionDifferentialFuzzTests(ITestOutputHelper output)
         Assert.True(stats.ParseErrors == 0, "generator produced unparsable specs:\n" + report);
         Assert.True(stats.ProverErrors == 0, "prover errors:\n" + report);
         Assert.True(stats.ProvedInvariants + stats.ProvedGuarantees > 0, "fuzzing proved nothing, so it checked nothing:\n" + report);
+        Assert.True(stats.ProvedEffects > 0, "fuzzing proved no effect contracts, so it checked none:\n" + report);
         Assert.True(failures.Count == 0, $"{failures.Count} false proof(s):\n{report}");
+    }
+
+    [SmtSolverFact]
+    public void GeneratedEffectTurns_CheckProvedEffectsAndEffectHashOnTheRuntimeKernel()
+    {
+        int committedCalls = 0;
+        int provedEffectInvariants = 0;
+        int provedEffectOnce = 0;
+        int unsupportedApprovals = 0;
+
+        for (int seed = 1; seed <= 12; seed++)
+        {
+            var spec = AorgParser.Parse(new FuzzGenerator(seed).EffectTurns().Render());
+            Assert.DoesNotContain(StaticAnalyzer.Analyze(spec), d => d.Severity == "ERROR");
+            var report = InductiveInvariantProver.Prove(spec, InductionFuzzer.Options(SmtSolverFactAttribute.Info));
+            var claims = InductionFuzzer.Claims(spec, report);
+            provedEffectInvariants += claims.Count(c => c.Kind == "effect_invariant");
+            provedEffectOnce += claims.Count(c => c.Kind == "effect_once");
+            unsupportedApprovals += report.Obligations.Count(o => o.Kind == "effect" && o.Status == InductionStatus.Unsupported && o.Detail.Contains("approved_by"));
+
+            var executor = new FuzzExecutor(spec, claims);
+            for (int run = 1; run <= 30; run++)
+            {
+                var failure = executor.Run(seed * 1000 + run, 16, (_, c) =>
+                {
+                    committedCalls += c.Outbox.OfType<InvokeIrreversibleToolOutbox>().Count();
+                });
+                Assert.Null(failure);
+            }
+        }
+
+        Assert.True(provedEffectInvariants > 0, "expected proved effect invariants");
+        Assert.True(provedEffectOnce > 0, "expected proved at_most_once effect contracts");
+        Assert.True(unsupportedApprovals > 0, "expected mixed approved_by obligations to remain unsupported");
+        Assert.True(committedCalls > 0, "expected committed irreversible tool calls to be exercised on the runtime kernel");
+
+        // Oracle self-check: a false effect_invariant claim and a false at_most_once claim must be caught by FuzzExecutor.
+        var badSpec = AorgParser.Parse("""
+            org BadEffects version "1.0.0"
+              msg Pay(id: Id, amount: Int)
+              irreversible tool Bank { pay(id: Id, amount: Int) -> Str }
+              actor Gate[id: Id] {
+                state { total: Int = 0 }
+                on p: Pay from Ext {
+                  total = p.amount
+                  call Bank.pay(id, p.amount)
+                }
+              }
+              verify V {
+                effect Bank.pay from Gate {
+                  invariant Positive: amount > 0
+                  at_most_once Once by id
+                }
+              }
+            """);
+        var falseInv = new FuzzClaim("effect_invariant", "V.Positive", "Gate", "Bank.pay", "", AorgParser.ParseExpression("amount > 0"));
+        var invBreak = Enumerable.Range(1, 32).Select(s => new FuzzExecutor(badSpec, [falseInv]).Run(s, 6)).FirstOrDefault(b => b is not null);
+        Assert.NotNull(invBreak);
+        var falseOnce = new FuzzClaim("effect_once", "V.Once", "Gate", "Bank.pay", "", null, "id");
+        var onceBreak = Enumerable.Range(1, 32).Select(s => new FuzzExecutor(badSpec, [falseOnce]).Run(s, 10)).FirstOrDefault(b => b is not null);
+        Assert.NotNull(onceBreak);
     }
 
     [SmtSolverFact]

@@ -245,8 +245,6 @@ public sealed class ProofCertificateTests
     [Theory]
     [InlineData("forall j in Job: !j.done", "correlation_cost <= 1.00", "global")]
     [InlineData("state { started:", "state { seen: Set<Int> = {} started:", "state field Job.seen")]
-    [InlineData("started = true", "if !started { require non_empty(effect_hash(\"Job.start\", id)) } started = true", "effect_hash")]
-    [InlineData("state { started:", "state { digest: Str = effect_hash(\"initial\") started:", "effect_hash")]
     public void AssuranceRejectsUnsupportedSignedInduction(string find, string replace, string reason)
     {
         var source = Assured("require no_vacuity").Replace(find, replace);
@@ -269,6 +267,64 @@ public sealed class ProofCertificateTests
         var error = Assert.Throws<OrgBundleIntegrityException>(() => signed.VerifyIntegrity(ProofPolicy.StrictFormal, trust));
         Assert.Contains("Jobs.Safe", error.Message);
         Assert.Contains(reason, error.Message);
+    }
+
+    [SmtSolverFact]
+    public void AssuranceCombinesUnboundedSafetyWithProtectedIrreversibleEffectsAndEffectHash()
+    {
+        const string src = """
+            org GuardedPay version "1.0.0"
+              msg Pay(id: Id, amount: Int)
+              irreversible tool Bank { pay(id: Id, amount: Int) -> Str }
+              actor Gate[id: Id] {
+                state { paid: Bool = false total: Int = 0 digest: Hash = effect_hash("init") }
+                on p: Pay from Client {
+                  require !paid && p.amount > 0
+                  total = p.amount
+                  digest = effect_hash("Bank.pay", id, p.amount)
+                  paid = true
+                  call Bank.pay(id, p.amount)
+                }
+              }
+              verify V {
+                bounds { Id: {"P1"} amount: {10} max_mailboxes: 2 }
+                input Client: Pay -> Gate
+                invariant Positive: forall g in Gate: g.paid implies g.total > 0
+                effect Bank.pay from Gate {
+                  invariant MatchesRecord: state.paid && amount > 0 && amount == state.total
+                  at_most_once OncePerId by id
+                }
+              }
+              assurance Production {
+                require unbounded safety
+                require protected irreversible_effects
+                require no_vacuity
+              }
+            """;
+        var spec = AorgParser.Parse(src);
+        var result = ProofCertifier.Certify(spec);
+        Assert.True(result.Passed, string.Join("; ", result.Failures));
+        var cert = result.Certificate!;
+        Assert.Equal(ProofTiers.StrictFormal, cert.Tier);
+        var run = Assert.Single(cert.Engines, e => e.Name == "induction");
+        Assert.True(run.FuzzValidatedFragment, run.Detail);
+        Assert.Contains(cert.Properties, p => p is { Verify: "V", Name: "Positive", Kind: "inductive_invariant", FuzzValidated: true, IsValidatedUnboundedProof: true });
+        Assert.Contains(cert.Properties, p => p is { Verify: "V", Name: "MatchesRecord", Kind: "effect", Scope: ProofScopes.Unbounded, FuzzValidated: true, IsValidatedUnboundedProof: true });
+        Assert.Contains(cert.Properties, p => p is { Verify: "V", Name: "OncePerId", Kind: "effect", Scope: ProofScopes.Unbounded, FuzzValidated: true, IsValidatedUnboundedProof: true });
+
+        var (key, trust) = NewKey();
+        using var signingKey = key;
+        var sealedBundle = ProofCertifier.Seal(spec, src, cert, key);
+        sealedBundle.VerifyIntegrity(ProofPolicy.StrictFormal, trust);
+
+        // Unbounded fuzz-validated effect proofs still cannot rescue a vacuous bounded effect property.
+        var vacuousEffect = cert with
+        {
+            Coverage = cert.Coverage with { VacuousProperties = ["V.MatchesRecord"], PropertiesProved = 2 },
+            Properties = cert.Properties.Select(p => p is { Name: "MatchesRecord", Kind: "effect", IsUnbounded: false }
+                ? p with { Result = ProofPropertyResults.Vacuous } : p).ToArray()
+        };
+        Assert.Contains(vacuousEffect.StrictFormalBlockers(), b => b.Contains("V.MatchesRecord"));
     }
 
     [SmtSolverFact]
@@ -1028,9 +1084,6 @@ public sealed class ProofCertificateTests
     [Theory]
     [InlineData("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int, tags: List<Str>)")]
     [InlineData("state { n: Int = 0 }", "state { n: Int = 0  seen: Set<Int> = {} }")]
-    [InlineData("n = s.v", "if s.v > 0 { require non_empty(effect_hash(\"Box.update\", id, s.v)) } n = s.v")]
-    [InlineData("state { n: Int = 0 }", "state { n: Int = 0 digest: Str = effect_hash(\"initial\") }")]
-    [InlineData("n = s.v", "let d = Digest(id) n = s.v")]
     [InlineData("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int, roles: Set<Role>)")]
     [InlineData("on s: Set from Client {\n      require s.v >= 0 && s.v <= 100\n      n = s.v\n    }", "on s: Set from Client {\n      require s.v >= 0 && s.v <= 100\n      n = s.v\n    }\n    on s2: Set from Client {\n      n = 0\n    }")]
     public void FuzzFragment_IsAnAllowListOfWhatTheFuzzerGenerates(string find, string replace)
@@ -1040,6 +1093,11 @@ public sealed class ProofCertificateTests
             "  decision Digest(k: Id) -> Str first { else => effect_hash(\"op\", k) }");
         Assert.Contains(find, src);
         Assert.NotEmpty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(src.Replace(find, replace))));
+
+        // effect_hash in handlers, state defaults, and decisions is now inside the fuzz-validated fragment.
+        Assert.Empty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(src.Replace("n = s.v", "if s.v > 0 { require non_empty(effect_hash(\"Box.update\", id, s.v)) } n = s.v"))));
+        Assert.Empty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(src.Replace("state { n: Int = 0 }", "state { n: Int = 0 digest: Str = effect_hash(\"initial\") }"))));
+        Assert.Empty(InductionFuzzFragment.OutsideReasons(AorgParser.Parse(src.Replace("n = s.v", "let d = Digest(id) n = s.v"))));
     }
 
     [Fact]
@@ -1065,7 +1123,7 @@ public sealed class ProofCertificateTests
     }
 
     [SmtSolverFact]
-    public void HashInOrdinaryHandlerCannotRescueVacuousBoundedEvidence()
+    public void HashInOrdinaryHandlerIsFuzzValidatedAndCanRescueVacuousInvariant()
     {
         var spec = AorgParser.Parse(InductiveSpec
             .Replace("n: Int = 0", "n: Int = 0 digest: Str = \"\"")
@@ -1075,33 +1133,62 @@ public sealed class ProofCertificateTests
         Assert.True(result.Passed, string.Join("\n", result.Failures));
         var cert = result.Certificate!;
         Assert.Contains("Caps.InRange", cert.Coverage.VacuousProperties);
-        Assert.Contains(cert.Properties, p => p is { IsUnbounded: true, Result: "proved", FuzzValidated: false });
-        Assert.Equal(ProofTiers.DevBfs, cert.Tier);
+        Assert.Contains(cert.Properties, p => p is { IsUnbounded: true, Result: "proved", FuzzValidated: true, IsValidatedUnboundedProof: true });
+        Assert.Equal(ProofTiers.StrictFormal, cert.Tier);
     }
 
     [SmtSolverFact]
-    public void SupportDesk_StateInvariantIsExercisedButEffectHashIsNotFuzzValidated()
+    public void SupportDesk_StateInvariantAndNonApprovalEffectsAreFuzzValidated()
     {
         var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
         var desk = AorgParser.ParseFile(Path.Combine(root, "examples", "SimpleSupportDesk", "desk.aorg"));
-        Assert.Contains("irreversible effect contracts", InductionFuzzFragment.OutsideReasons(desk));
-        // Even without the effect claims, the approval request still uses the ungenerated builtin.
-        var spec = desk with { Verifications = [desk.Verifications.Single() with { Effects = null }] };
-        Assert.Equal(["effect_hash"], InductionFuzzFragment.OutsideReasons(spec));
+        Assert.Empty(InductionFuzzFragment.OutsideReasons(desk));
+
+        // On full desk.aorg, HighRefundRequiresManager, RefundMatchesRecord and OneRefundPerTicket are all
+        // fuzz-validated, while RefundRequiresApproval stays UNSUPPORTED (approved_by requires bounded history).
+        var fullReport = InductiveInvariantProver.Prove(desk);
+        Assert.Empty(fullReport.OutsideFragmentReasons);
+        var stateOb = Assert.Single(fullReport.Obligations, o => o.Kind == "invariant" && o.Subject.EndsWith(".HighRefundRequiresManager"));
+        Assert.True(stateOb.Holds && stateOb.FuzzValidated == true);
+        var matchOb = Assert.Single(fullReport.Obligations, o => o.Kind == "effect" && o.Subject == "SupportGuarantees.RefundMatchesRecord");
+        Assert.True(matchOb.Holds && matchOb.FuzzValidated == true);
+        var onceOb = Assert.Single(fullReport.Obligations, o => o.Kind == "effect" && o.Subject == "SupportGuarantees.OneRefundPerTicket");
+        Assert.True(onceOb.Holds && onceOb.FuzzValidated == true);
+        var approvalOb = Assert.Single(fullReport.Obligations, o => o.Kind == "effect" && o.Subject == "SupportGuarantees.RefundRequiresApproval");
+        Assert.Equal(InductionStatus.Unsupported, approvalOb.Status);
+        Assert.Null(approvalOb.FuzzValidated);
+        Assert.False(InductionFuzzFragment.Covers(desk, approvalOb));
+
+        // Without the bounded-only approved_by effect, induction certification succeeds with every proof fuzz-validated.
+        var nonApproval = desk.Verifications.Single().EffectList.Where(e => !AorgSyntax.ContainsApproval(e.Predicate)).ToList();
+        var spec = desk with { Verifications = [desk.Verifications.Single() with { Effects = nonApproval }] };
+        Assert.Empty(InductionFuzzFragment.OutsideReasons(spec));
         var result = ProofCertifier.Certify(spec, "induction");
         Assert.True(result.Passed, string.Join("\n", result.Failures));
         var certificate = result.Certificate!;
         Assert.Equal(ProofTiers.StrictFormal, certificate.Tier);
         var run = Assert.Single(certificate.Engines, e => e.Name == "induction");
-        Assert.False(run.FuzzValidatedFragment, run.Detail);
+        Assert.True(run.FuzzValidatedFragment, run.Detail);
         Assert.Contains(certificate.Properties, p => p is
         {
             Verify: "SupportGuarantees", Name: "HighRefundRequiresManager", Engine: "induction",
-            Result: ProofPropertyResults.Proved, FuzzValidated: false, IsValidatedUnboundedProof: false
+            Result: ProofPropertyResults.Proved, FuzzValidated: true, IsValidatedUnboundedProof: true
+        });
+        Assert.Contains(certificate.Properties, p => p is
+        {
+            Verify: "SupportGuarantees", Name: "RefundMatchesRecord", Kind: "effect", Engine: "induction",
+            Scope: ProofScopes.Unbounded, Result: ProofPropertyResults.Proved, FuzzValidated: true, IsValidatedUnboundedProof: true
+        });
+        Assert.Contains(certificate.Properties, p => p is
+        {
+            Verify: "SupportGuarantees", Name: "OneRefundPerTicket", Kind: "effect", Engine: "induction",
+            Scope: ProofScopes.Unbounded, Result: ProofPropertyResults.Proved, FuzzValidated: true, IsValidatedUnboundedProof: true
         });
 
         var claims = InductionFuzzer.Claims(spec, InductiveInvariantProver.Prove(spec));
         Assert.Contains(claims, c => c.Kind == "invariant");
+        Assert.Contains(claims, c => c.Kind == "effect_invariant" && c.Subject == "SupportGuarantees.RefundMatchesRecord");
+        Assert.Contains(claims, c => c.Kind == "effect_once" && c.Subject == "SupportGuarantees.OneRefundPerTicket");
         var executor = new FuzzExecutor(spec, claims);
         bool exercised = false;
         for (int seed = 1; seed <= 100; seed++)

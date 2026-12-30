@@ -47,7 +47,8 @@ public sealed class EffectInductionTests
         {
             Assert.Equal("effect", o.Kind);
             Assert.Equal(o.Subject, Assert.Single(o.Covers!));
-            Assert.False(InductionFuzzFragment.Covers(spec, o));
+            Assert.True(InductionFuzzFragment.Covers(spec, o));
+            Assert.True(o.FuzzValidated);
         });
     }
 
@@ -109,11 +110,42 @@ public sealed class EffectInductionTests
             total = p.amount
             """, Amount + "\ninvariant Consent: amount > 100 implies approved_by(Manager)");
         var report = InductiveInvariantProver.Prove(spec);
-        Assert.True(Assert.Single(report.Obligations, o => o.Subject == "V.Amount").Holds);
+        var amount = Assert.Single(report.Obligations, o => o.Subject == "V.Amount");
+        Assert.True(amount.Holds);
+        Assert.True(amount.FuzzValidated);
+        Assert.True(InductionFuzzFragment.Covers(spec, amount));
         var approval = Assert.Single(report.Obligations, o => o.Subject == "V.Consent");
         Assert.Equal(InductionStatus.Unsupported, approval.Status);
+        Assert.Null(approval.FuzzValidated);
+        Assert.False(InductionFuzzFragment.Covers(spec, approval));
+        Assert.Null(InductionFragment.Roots(spec, "effect", "V", "Consent"));
         Assert.Contains("approved_by", approval.Detail);
         Assert.False(report.Passed);
+        Assert.Empty(report.OutsideFragmentReasons);
+    }
+
+    [ExternalZ3Fact]
+    public void EffectOutsideFragment_IsProvedButNotFuzzValidated()
+    {
+        var spec = AorgParser.Parse("""
+            org OutsideEffect version "1.0.0"
+              msg Pay(id: Id, amount: Int)
+              irreversible tool Bank { pay(id: Id, amount: Int) -> Str }
+              actor Gate[id: Id] {
+                state { total: Int = 0 seen: Set<Int> = {} }
+                on p: Pay from Customer {
+                  total = p.amount
+                  call Bank.pay(id, p.amount)
+                }
+              }
+              verify V { effect Bank.pay from Gate { invariant Amount: amount == state.total } }
+            """);
+        var report = InductiveInvariantProver.Prove(spec);
+        var obligation = Assert.Single(report.Obligations);
+        Assert.True(obligation.Holds);
+        Assert.False(obligation.FuzzValidated);
+        Assert.False(InductionFuzzFragment.Covers(spec, obligation));
+        Assert.Contains(report.OutsideFragmentReasons, r => r.Contains("Gate.seen"));
     }
 
     [ExternalZ3Theory]

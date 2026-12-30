@@ -52,7 +52,7 @@ public static class AssurancePolicy
                     p.Ranking is not null && blocks.Any(v => v.Name == p.Verify &&
                         (v.Responses ?? []).Any(r => r.Name == p.Name && r.WithinSteps is null && r.Ranking == p.Ranking &&
                             RankedResponseFragment.UnsupportedReason(spec, r, p.Ranking) is null)),
-                "effect" => p.FuzzValidated == false && blocks.Any(v => v.Name == p.Verify &&
+                "effect" => p.FuzzValidated is true or false && blocks.Any(v => v.Name == p.Verify &&
                     v.EffectList.Any(e => e.Name == p.Name && !AorgSyntax.ContainsApproval(e.Predicate))),
                 "assumption" or "guarantee" => p.Verify == "" && DeclaresContract(spec, p),
                 _ => false
