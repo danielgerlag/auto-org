@@ -1,5 +1,4 @@
 using System.Buffers.Binary;
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Text;
@@ -19,7 +18,7 @@ public static class E2BSandboxProviders
 /// E2B platform API and envd adapter. Platform credentials and per-sandbox envd tokens are kept
 /// separate: only the latter are retained by an active sandbox instance.
 /// </summary>
-public sealed class E2BSandboxProvider : IAgentSandboxProvider
+public sealed class E2BSandboxProvider : SandboxProviderBase
 {
     private const string DefaultApiUrl = "https://api.e2b.app";
     private const string ProcessUrl = "https://sandbox.e2b.app";
@@ -37,18 +36,14 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         string[] AllowOut,
         string[] DenyOut);
 
-    private readonly SandboxProviderContext _ctx;
     private readonly string _apiUrl;
     private readonly string? _apiKey;
     private readonly int _sandboxTimeoutSeconds;
     private readonly HttpClient _http;
     private readonly bool _ownsHttp;
-    private readonly ConcurrentDictionary<string, E2BSandbox> _active = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, SemaphoreSlim> _sandboxLocks = new(StringComparer.Ordinal);
-    private readonly ConcurrentQueue<SandboxAuditEvent> _audit = new();
 
-    public string BackendName => "e2b";
-    public string BackendDescription => $"e2b ({_apiUrl})";
+    public override string BackendName => "e2b";
+    public override string BackendDescription => $"e2b ({_apiUrl})";
     internal Func<string, CancellationToken, Task<IPAddress[]>>? ProxyHostResolver { get; set; }
 
     public E2BSandboxProvider(SandboxProviderContext ctx)
@@ -61,9 +56,8 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
     {
     }
 
-    private E2BSandboxProvider(SandboxProviderContext ctx, HttpClient http, bool ownsHttp)
+    private E2BSandboxProvider(SandboxProviderContext ctx, HttpClient http, bool ownsHttp) : base(ctx)
     {
-        _ctx = ctx;
         _http = http;
         _ownsHttp = ownsHttp;
         var options = ctx.Binding.Options;
@@ -81,72 +75,31 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 "[sandboxes].timeout_seconds must be a positive integer for E2B.");
     }
 
-    private SemaphoreSlim GetSandboxLock(string agentName, string threadKey)
-        => _sandboxLocks.GetOrAdd(Key(agentName, threadKey), _ => new SemaphoreSlim(1, 1));
-
-    private static bool IsLiveLeaseState(string? state)
-        => string.Equals(state, "running", StringComparison.OrdinalIgnoreCase)
-           || string.Equals(state, "snapshotted", StringComparison.OrdinalIgnoreCase);
-
-    internal static bool IsStaleStatus(HttpStatusCode statusCode)
-        => statusCode is HttpStatusCode.NotFound or HttpStatusCode.BadGateway;
-
-    public async Task<SandboxAcquireResult> AcquireAsync(
-        string agentName,
-        string threadKey,
-        SandboxProfileEntry profile,
-        CancellationToken ct = default)
+    private protected override async Task<SandboxAcquireResult> AcquireUnderGateAsync(
+        string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(_apiKey))
             throw new SandboxException(SandboxErrorCode.ProviderError,
                 "E2B requires an API key in [sandboxes].api_key or E2B_API_KEY.");
 
-        var gate = GetSandboxLock(agentName, threadKey);
-        await gate.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            return await AcquireUnderLockAsync(agentName, threadKey, profile, ct).ConfigureAwait(false);
-        }
-        finally
-        {
-            gate.Release();
-        }
-    }
-
-    private async Task<SandboxAcquireResult> AcquireUnderLockAsync(
-        string agentName,
-        string threadKey,
-        SandboxProfileEntry profile,
-        CancellationToken ct)
-    {
-        var network = await BuildNetworkPolicyAsync(profile, _ctx.Binding, ct).ConfigureAwait(false);
-        var existing = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
-        var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
+        var network = await BuildNetworkPolicyAsync(profile, Context.Binding, ct).ConfigureAwait(false);
+        var existing = await Context.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
+        var profileHash = SandboxConventions.ComputeProfileHash(profile, Context.BaseDirectory);
         var requestedEgress = profile.Egress.Trim().ToLowerInvariant();
         string? networkPolicyHash = requestedEgress is "deny_all" or "proxy_only"
             ? CloudSandboxHelpers.ComputeNetworkPolicyHash(BackendName, requestedEgress, network.AllowOut, network.DenyOut)
             : null;
-        var existingIsLive = existing is not null && IsLiveLeaseState(existing.State);
-        if (existingIsLive && requestedEgress is "deny_all" or "proxy_only")
-        {
-            var storedNetHash = existing!.Metadata?.GetValueOrDefault("networkPolicyHash");
-            if (!string.Equals(existing.ProfileHash, profileHash, StringComparison.Ordinal)
-                || !string.Equals(storedNetHash, networkPolicyHash, StringComparison.Ordinal))
-            {
-                throw new SandboxException(SandboxErrorCode.ProviderError,
-                    $"Existing E2B sandbox '{existing.SandboxId}' does not match the requested profile/network policy under egress='{requestedEgress}'. " +
-                    "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.");
-            }
-        }
+        var existingIsLive = existing is not null && IsLiveState(existing.State);
+        if (existingIsLive)
+            EnsureEgressPolicyUnchanged(existing!, profileHash, networkPolicyHash, requestedEgress, "E2B");
 
         var (provisional, lease, created) = await ProvisionSandboxAsync(
             agentName, threadKey, profile, network, profileHash, networkPolicyHash,
             existingIsLive ? existing : null, needsCreate: !existingIsLive, ct).ConfigureAwait(false);
 
-        var activeKey = Key(agentName, threadKey);
         E2BSandbox sandbox;
         if (!created
-            && _active.TryGetValue(activeKey, out var previous)
+            && GetActive(agentName, threadKey) is E2BSandbox previous
             && string.Equals(previous.SandboxId, lease.SandboxId, StringComparison.Ordinal))
         {
             previous.ApplyRecoveredState(provisional);
@@ -155,12 +108,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         else
         {
             sandbox = provisional;
-            _active.AddOrUpdate(activeKey, sandbox, (_, old) =>
-            {
-                if (!ReferenceEquals(old, sandbox))
-                    old.RevokeHooks();
-                return sandbox;
-            });
+            Activate(sandbox);
         }
         RecordAudit("lifecycle", agentName, threadKey,
             $"Acquired E2B sandbox '{lease.SandboxId}' (created={created}).");
@@ -174,84 +122,50 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         long expectedRecoveryGeneration,
         CancellationToken ct)
     {
-        var gate = GetSandboxLock(sandbox.AgentName, sandbox.ThreadKey);
-        await gate.WaitAsync(ct).ConfigureAwait(false);
+        using var gate = await EnterGateAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false);
+        if (sandbox.IsDestroyed)
+        {
+            throw new SandboxException(SandboxErrorCode.ProviderError,
+                $"E2B sandbox '{failedSandboxId}' has been destroyed and cannot be recovered.");
+        }
+        if (sandbox.RecoveryGeneration != expectedRecoveryGeneration
+            || !string.Equals(sandbox.SandboxId, failedSandboxId, StringComparison.Ordinal))
+            return;
+
+        var stored = await LoadRecoverableLeaseAsync(sandbox, failedSandboxId, "E2B", ct).ConfigureAwait(false);
+        var reconnectSnapshotted = string.Equals(stored.State, "snapshotted", StringComparison.OrdinalIgnoreCase)
+            || sandbox.IsPaused;
+
+        sandbox.BeginRecovery();
         try
         {
-            if (sandbox.IsDestroyed)
-            {
-                throw new SandboxException(SandboxErrorCode.ProviderError,
-                    $"E2B sandbox '{failedSandboxId}' has been destroyed and cannot be recovered.");
-            }
-            if (sandbox.RecoveryGeneration != expectedRecoveryGeneration
-                || !string.Equals(sandbox.SandboxId, failedSandboxId, StringComparison.Ordinal))
-                return;
+            Deactivate(sandbox);
+            sandbox.RevokeHooks();
 
-            var activeKey = Key(sandbox.AgentName, sandbox.ThreadKey);
-            if (_active.TryGetValue(activeKey, out var currentActive)
-                && (!ReferenceEquals(currentActive, sandbox)
-                    || !string.Equals(currentActive.SandboxId, failedSandboxId, StringComparison.Ordinal)))
-            {
-                throw new SandboxException(SandboxErrorCode.ProviderError,
-                    $"E2B sandbox handle for '{failedSandboxId}' is obsolete; active sandbox is '{currentActive.SandboxId}'.");
-            }
+            var network = await BuildNetworkPolicyAsync(profile, Context.Binding, ct).ConfigureAwait(false);
+            var profileHash = SandboxConventions.ComputeProfileHash(profile, Context.BaseDirectory);
+            var requestedEgress = profile.Egress.Trim().ToLowerInvariant();
+            string? networkPolicyHash = requestedEgress is "deny_all" or "proxy_only"
+                ? CloudSandboxHelpers.ComputeNetworkPolicyHash(BackendName, requestedEgress, network.AllowOut, network.DenyOut)
+                : null;
 
-            var stored = await _ctx.LeaseStore.LoadAsync(sandbox.AgentName, sandbox.ThreadKey, ct).ConfigureAwait(false);
-            if (stored is null)
-            {
-                throw new SandboxException(SandboxErrorCode.ProviderError,
-                    $"E2B sandbox lease for '{failedSandboxId}' was removed and cannot be recovered.");
-            }
-            if (string.Equals(stored.Metadata?.GetValueOrDefault("explicitlyDestroyed"), "true", StringComparison.OrdinalIgnoreCase))
-            {
-                sandbox.MarkDestroyed();
-                throw new SandboxException(SandboxErrorCode.ProviderError,
-                    $"E2B sandbox '{failedSandboxId}' has been destroyed and cannot be recovered.");
-            }
-            if (!string.Equals(stored.SandboxId, failedSandboxId, StringComparison.Ordinal))
-            {
-                throw new SandboxException(SandboxErrorCode.ProviderError,
-                    $"E2B sandbox handle for '{failedSandboxId}' is obsolete; persisted lease references '{stored.SandboxId}'.");
-            }
+            var (provisional, newLease, created) = await ProvisionSandboxAsync(
+                sandbox.AgentName, sandbox.ThreadKey, profile, network, profileHash, networkPolicyHash,
+                existing: reconnectSnapshotted ? stored : null,
+                needsCreate: !reconnectSnapshotted,
+                ct).ConfigureAwait(false);
 
-            var reconnectSnapshotted = string.Equals(stored.State, "snapshotted", StringComparison.OrdinalIgnoreCase)
-                || sandbox.IsPaused;
-
-            sandbox.BeginRecovery();
-            try
-            {
-                _active.TryRemove(new KeyValuePair<string, E2BSandbox>(activeKey, sandbox));
-                sandbox.RevokeHooks();
-
-                var network = await BuildNetworkPolicyAsync(profile, _ctx.Binding, ct).ConfigureAwait(false);
-                var profileHash = SandboxConventions.ComputeProfileHash(profile, _ctx.BaseDirectory);
-                var requestedEgress = profile.Egress.Trim().ToLowerInvariant();
-                string? networkPolicyHash = requestedEgress is "deny_all" or "proxy_only"
-                    ? CloudSandboxHelpers.ComputeNetworkPolicyHash(BackendName, requestedEgress, network.AllowOut, network.DenyOut)
-                    : null;
-
-                var (provisional, newLease, created) = await ProvisionSandboxAsync(
-                    sandbox.AgentName, sandbox.ThreadKey, profile, network, profileHash, networkPolicyHash,
-                    existing: reconnectSnapshotted ? stored : null,
-                    needsCreate: !reconnectSnapshotted,
-                    ct).ConfigureAwait(false);
-
-                sandbox.ApplyRecoveredState(provisional);
-                _active[activeKey] = sandbox;
-                RecordAudit("lifecycle", sandbox.AgentName, sandbox.ThreadKey,
-                    !created && reconnectSnapshotted
-                        ? $"Reconnected paused E2B sandbox '{newLease.SandboxId}'."
-                        : $"Recovered stale E2B sandbox '{failedSandboxId}' -> '{newLease.SandboxId}'.");
-            }
-            catch
-            {
-                sandbox.AbortRecovery();
-                throw;
-            }
+            sandbox.ApplyRecoveredState(provisional);
+            Activate(sandbox);
+            RecordAudit("lifecycle", sandbox.AgentName, sandbox.ThreadKey,
+                !created && reconnectSnapshotted
+                    ? $"Reconnected paused E2B sandbox '{newLease.SandboxId}'."
+                    : $"Recovered stale E2B sandbox '{failedSandboxId}' -> '{newLease.SandboxId}'.");
         }
-        finally
+        catch
         {
-            gate.Release();
+            sandbox.AbortRecovery();
+            throw;
         }
     }
 
@@ -266,18 +180,16 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         bool needsCreate,
         CancellationToken ct)
     {
-        var now = DateTimeOffset.UtcNow;
         var created = needsCreate || existing is null;
-        var activeKey = Key(agentName, threadKey);
-        var hooks = _ctx.AttachRuntimeHooks?.Invoke(profile, agentName, threadKey);
+        var hooks = MintHooks(profile, agentName, threadKey);
         string? remoteCreatedId = null;
         E2BSandbox? gatedStale = null;
 
         try
         {
-            var env = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, _ctx.Binding, hooks, null);
+            var env = CloudSandboxHelpers.BuildMergedRemoteEnv(profile, Context.Binding, hooks, null);
             var sandboxId = created
-                ? SandboxConventions.ComputeSandboxId(BackendName, agentName, threadKey, _ctx.OrgScope)
+                ? SandboxConventions.ComputeSandboxId(BackendName, agentName, threadKey, Context.OrgScope)
                 : existing!.SandboxId;
             JsonElement response = default;
 
@@ -290,7 +202,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 }
                 catch (E2BStaleSandboxException staleEx)
                 {
-                    if (_active.TryRemove(activeKey, out var staleSbx))
+                    if (Deactivate(agentName, threadKey) is E2BSandbox staleSbx)
                     {
                         staleSbx.BeginRecovery();
                         gatedStale = staleSbx;
@@ -300,7 +212,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                         $"Detected stale E2B sandbox '{sandboxId}' during connect (HTTP {(int)staleEx.StatusCode}); provisioning replacement.");
                     created = true;
                     existing = null;
-                    sandboxId = SandboxConventions.ComputeSandboxId(BackendName, agentName, threadKey, _ctx.OrgScope);
+                    sandboxId = SandboxConventions.ComputeSandboxId(BackendName, agentName, threadKey, Context.OrgScope);
                 }
             }
 
@@ -346,29 +258,13 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 : new Dictionary<string, string>(existing.Metadata, StringComparer.Ordinal);
             if (!string.IsNullOrWhiteSpace(networkPolicyHash))
                 metadata["networkPolicyHash"] = networkPolicyHash;
-            var lease = new SandboxLeaseRef(
-                SchemaVersion: 1,
-                AgentName: agentName,
-                ThreadKey: threadKey,
-                ProfileName: profile.Name,
-                ProfileHash: profileHash,
-                Backend: BackendName,
-                SandboxId: sandboxId,
-                HostNode: _ctx.HostNodeId,
-                State: "running",
-                SnapshotId: created ? null : existing?.SnapshotId,
-                WorkspaceArchiveFileId: created ? null : existing?.WorkspaceArchiveFileId,
-                WorkspaceArchiveScope: created ? null : existing?.WorkspaceArchiveScope,
-                MigrationCount: !created && existing is not null && existing.HostNode != _ctx.HostNodeId
-                    ? existing.MigrationCount + 1
-                    : (!created ? existing?.MigrationCount ?? 0 : 0),
-                CreatedAtUtc: created ? now : existing?.CreatedAtUtc ?? now,
-                LastActiveUtc: now,
-                Metadata: metadata);
+            // A new sandbox starts empty, so it does not inherit snapshot or archive references.
+            var carried = created ? null : existing;
+            var lease = BuildLease(agentName, threadKey, profile, profileHash, sandboxId, carried, CountMigrations(carried), metadata);
 
-            var sandbox = new E2BSandbox(this, _ctx, profile, readOnlySet, lease, hooks, accessToken);
+            var sandbox = new E2BSandbox(this, profile, readOnlySet, lease, hooks, accessToken);
 
-            using (sandbox.SuppressRecovery())
+            using (sandbox.RecoverySuppression.Enter())
             {
                 try
                 {
@@ -376,9 +272,9 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 }
                 catch (E2BStaleSandboxException staleEx) when (!created)
                 {
-                    try { hooks?.Revoke(); } catch { }
+                    RevokeQuietly(hooks);
                     hooks = null;
-                    if (_active.TryRemove(activeKey, out var staleSbx))
+                    if (Deactivate(agentName, threadKey) is E2BSandbox staleSbx)
                     {
                         staleSbx.BeginRecovery();
                         gatedStale = staleSbx;
@@ -391,30 +287,14 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                         existing: null, needsCreate: true, ct).ConfigureAwait(false);
                 }
 
-                if (!string.IsNullOrWhiteSpace(hooks?.ProxyCaCertificatePem))
-                {
-                    var caRes = await sandbox.ExecInternalAsync(
-                        new SandboxExecRequest(CloudSandboxHelpers.BuildProvisionProxyCaCmd(hooks.ProxyCaCertificatePem)),
-                        allowRecovery: false, ct).ConfigureAwait(false);
-                    if (caRes.ExitCode != 0)
-                        throw new SandboxException(SandboxErrorCode.ProviderError,
-                            $"Failed to provision proxy CA bundle in E2B sandbox '{sandboxId}': {caRes.Stderr}");
-                }
-                if (created && profile.SeedFiles is { Count: > 0 })
-                {
-                    await CloudSandboxHelpers.ApplySeedFilesAsync(sandbox, _ctx, profile, readOnlySet, ct)
-                        .ConfigureAwait(false);
-                    if (readOnlySet.Count > 0)
-                    {
-                        metadata["readonlyPaths"] = JsonSerializer.Serialize(
-                            readOnlySet.OrderBy(path => path, StringComparer.Ordinal));
-                        lease = lease with { Metadata = metadata };
-                        sandbox.UpdateLease(lease);
-                    }
-                }
+                await ProvisionProxyCaAsync(hooks, $"E2B sandbox '{sandboxId}'",
+                    req => sandbox.ExecInternalAsync(req, allowRecovery: false, ct)).ConfigureAwait(false);
+                if (created)
+                    await CloudSandboxHelpers.ApplySeedFilesAsync(sandbox, Context, profile, readOnlySet, ct).ConfigureAwait(false);
+                CloudSandboxHelpers.StoreReadOnlyPaths(metadata, readOnlySet);
             }
 
-            await _ctx.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
+            await Context.LeaseStore.SaveAsync(lease, ct).ConfigureAwait(false);
             return (sandbox, lease, created);
         }
         catch (Exception acquisitionError)
@@ -442,8 +322,6 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             gatedStale?.AbortRecovery();
         }
     }
-
-    private static string Key(string agentName, string threadKey) => $"{agentName}::{threadKey}";
 
     private async Task<E2BNetworkPolicy> BuildNetworkPolicyAsync(
         SandboxProfileEntry profile,
@@ -534,7 +412,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         if (!response.IsSuccessStatusCode)
         {
             var message = $"E2B API {method} {path} failed (HTTP {(int)response.StatusCode}): {LimitErrorText(text)}";
-            if (detectStale && IsStaleStatus(response.StatusCode))
+            if (detectStale && CloudSandboxHelpers.IsStaleStatus(response.StatusCode))
                 throw new E2BStaleSandboxException(response.StatusCode, message);
             throw new SandboxException(SandboxErrorCode.ProviderError, message);
         }
@@ -610,20 +488,6 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             $"{summary} (HTTP {(int)response.StatusCode}): {LimitErrorText(body)}");
     }
 
-    private void RecordAudit(string kind, string agentName, string threadKey, string summary,
-        IReadOnlyDictionary<string, string>? attributes = null)
-    {
-        var entry = new SandboxAuditEvent(DateTimeOffset.UtcNow, kind, agentName, threadKey, summary, attributes);
-        _audit.Enqueue(entry);
-        while (_audit.Count > 1000 && _audit.TryDequeue(out _)) { }
-        _ctx.OnAuditEvent?.Invoke(entry);
-    }
-
-    public async Task<SandboxLeaseRef?> SnapshotAsync(string agentName, string threadKey, CancellationToken ct = default)
-        => _active.TryGetValue(Key(agentName, threadKey), out var sandbox)
-            ? await sandbox.SnapshotAsync(ct).ConfigureAwait(false)
-            : await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
-
     private async Task<bool> PauseRemoteAsync(string sandboxId, CancellationToken ct)
     {
         using var request = CreateApiRequest(HttpMethod.Post, $"/sandboxes/{Uri.EscapeDataString(sandboxId)}/pause");
@@ -636,231 +500,72 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         return true;
     }
 
-    public async Task<bool> DestroyAsync(string agentName, string threadKey, bool purgeWorkspace = false,
-        CancellationToken ct = default)
-    {
-        var gate = GetSandboxLock(agentName, threadKey);
-        await gate.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            if (_active.TryRemove(Key(agentName, threadKey), out var sandbox))
+    internal override Task DestroyBackendAsync(SandboxLeaseRef lease, bool purgeWorkspace, CancellationToken ct)
+        => DeleteRemoteAsync(lease.SandboxId, ct);
+
+    /// <summary>
+    /// Pauses or deletes this node's idle sandboxes. E2B keeps a paused sandbox under the same ID, so its lease
+    /// stays reconnectable instead of being archived.
+    /// </summary>
+    public override Task<int> ReapIdleAsync(TimeSpan idleTtl, bool snapshotOnIdle, CancellationToken ct = default)
+        => ReapIdleLeasesAsync(idleTtl,
+            lease => (string.IsNullOrWhiteSpace(lease.HostNode)
+                      || string.Equals(lease.HostNode, Context.HostNodeId, StringComparison.Ordinal))
+                     && (snapshotOnIdle
+                         ? string.Equals(lease.State, "running", StringComparison.OrdinalIgnoreCase)
+                         : IsLiveState(lease.State)),
+            async (lease, active, cutoff) =>
             {
-                await sandbox.DestroyUnderLockAsync(purgeWorkspace, ct).ConfigureAwait(false);
-                return true;
-            }
+                var sandbox = active as E2BSandbox;
+                if (sandbox is not null && !sandbox.TryBeginReap(cutoff)) return false;
 
-            var lease = await _ctx.LeaseStore.LoadAsync(agentName, threadKey, ct).ConfigureAwait(false);
-            if (lease is null) return false;
-            await DeleteRemoteAsync(lease.SandboxId, ct).ConfigureAwait(false);
-            if (purgeWorkspace)
-                await _ctx.LeaseStore.DeleteAsync(agentName, threadKey, ct).ConfigureAwait(false);
-            else
-            {
-                var meta = lease.Metadata is null
-                    ? new Dictionary<string, string>(StringComparer.Ordinal)
-                    : new Dictionary<string, string>(lease.Metadata, StringComparer.Ordinal);
-                meta["explicitlyDestroyed"] = "true";
-                await _ctx.LeaseStore.SaveAsync(
-                    lease with { State = "terminated", LastActiveUtc = DateTimeOffset.UtcNow, Metadata = meta }, ct)
-                    .ConfigureAwait(false);
-            }
-            RecordAudit("lifecycle", agentName, threadKey,
-                $"Destroyed E2B sandbox '{lease.SandboxId}' (purge={purgeWorkspace}).");
-            return true;
-        }
-        finally
-        {
-            gate.Release();
-        }
-    }
-
-    public async Task<int> ReapIdleAsync(TimeSpan idleTtl, bool snapshotOnIdle, CancellationToken ct = default)
-    {
-        var cutoff = DateTimeOffset.UtcNow - idleTtl;
-        var candidates = await _ctx.LeaseStore.ListAsync(null, ct).ConfigureAwait(false);
-        int reaped = 0;
-
-        foreach (var candidate in candidates)
-        {
-            ct.ThrowIfCancellationRequested();
-            if (!string.Equals(candidate.Backend, BackendName, StringComparison.OrdinalIgnoreCase))
-                continue;
-            if (!string.IsNullOrWhiteSpace(candidate.HostNode)
-                && !string.Equals(candidate.HostNode, _ctx.HostNodeId, StringComparison.Ordinal))
-                continue;
-            if (snapshotOnIdle
-                ? !string.Equals(candidate.State, "running", StringComparison.OrdinalIgnoreCase)
-                : !IsLiveLeaseState(candidate.State))
-                continue;
-            if (_ctx.IsTurnActive?.Invoke(candidate.AgentName, candidate.ThreadKey) == true)
-                continue;
-
-            var gate = GetSandboxLock(candidate.AgentName, candidate.ThreadKey);
-            if (!gate.Wait(0, ct))
-                continue;
-            try
-            {
-                if (_ctx.IsTurnActive?.Invoke(candidate.AgentName, candidate.ThreadKey) == true)
-                    continue;
-
-                var lease = await _ctx.LeaseStore.LoadAsync(candidate.AgentName, candidate.ThreadKey, ct).ConfigureAwait(false);
-                if (lease is null
-                    || !string.Equals(lease.Backend, BackendName, StringComparison.OrdinalIgnoreCase)
-                    || (!string.IsNullOrWhiteSpace(lease.HostNode)
-                        && !string.Equals(lease.HostNode, _ctx.HostNodeId, StringComparison.Ordinal))
-                    || (snapshotOnIdle
-                        ? !string.Equals(lease.State, "running", StringComparison.OrdinalIgnoreCase)
-                        : !IsLiveLeaseState(lease.State)))
-                    continue;
-
-                var activeKey = Key(lease.AgentName, lease.ThreadKey);
-                _active.TryGetValue(activeKey, out var activeSbx);
-                var storedLast = lease.LastActiveUtc != default ? lease.LastActiveUtc : lease.CreatedAtUtc;
-                var execLast = activeSbx?.LastExecUtc;
-                var lastActive = execLast is { } execTs && execTs > storedLast ? execTs : storedLast;
-                if (lastActive >= cutoff)
-                    continue;
-
-                if (activeSbx is not null && !activeSbx.TryBeginReap(cutoff))
-                    continue;
-
-                if (snapshotOnIdle)
+                var paused = false;
+                var remoteDone = false;
+                try
                 {
-                    var remotePaused = false;
-                    try
-                    {
-                        var paused = await PauseRemoteAsync(lease.SandboxId, ct).ConfigureAwait(false);
-                        remotePaused = true;
-                        if (paused)
-                            activeSbx?.MarkPaused();
-                        if (_active.TryRemove(activeKey, out var removed))
-                            removed.RevokeHooks();
-                        var updated = lease with
-                        {
-                            State = paused ? "snapshotted" : "terminated",
-                            LastActiveUtc = DateTimeOffset.UtcNow
-                        };
-                        await _ctx.LeaseStore.SaveAsync(updated, ct).ConfigureAwait(false);
-                        reaped++;
-                        RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
-                            paused
-                                ? $"Paused idle E2B sandbox '{lease.SandboxId}' (idleTtl={idleTtl.TotalMinutes:F1}m)."
-                                : $"Reaped already-missing idle E2B sandbox '{lease.SandboxId}' (idleTtl={idleTtl.TotalMinutes:F1}m).");
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
-                    {
-                        if (!remotePaused)
-                            activeSbx?.CancelReap();
-                        RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
-                            $"Pause before idle reap failed for E2B sandbox '{lease.SandboxId}'; retaining sandbox: {ex.Message}");
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        if (!remotePaused)
-                            activeSbx?.CancelReap();
-                        throw;
-                    }
-                }
-                else
-                {
-                    var remoteDeleted = false;
-                    try
-                    {
+                    if (snapshotOnIdle)
+                        paused = await PauseRemoteAsync(lease.SandboxId, ct).ConfigureAwait(false);
+                    else
                         await DeleteRemoteAsync(lease.SandboxId, ct).ConfigureAwait(false);
-                        remoteDeleted = true;
-                        if (_active.TryRemove(activeKey, out var removed))
-                            removed.RevokeHooks();
-                        var updated = lease with
-                        {
-                            State = "terminated",
-                            LastActiveUtc = DateTimeOffset.UtcNow
-                        };
-                        await _ctx.LeaseStore.SaveAsync(updated, ct).ConfigureAwait(false);
-                        reaped++;
-                        RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
-                            $"Reaped idle E2B sandbox '{lease.SandboxId}' (idleTtl={idleTtl.TotalMinutes:F1}m).");
-                    }
-                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    remoteDone = true;
+                    if (paused) sandbox?.MarkPaused();
+                    Deactivate(lease.AgentName, lease.ThreadKey)?.RevokeHooks();
+                    await Context.LeaseStore.SaveAsync(lease with
                     {
-                        if (!remoteDeleted)
-                            activeSbx?.CancelReap();
-                        RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
-                            $"Delete during idle reap failed for E2B sandbox '{lease.SandboxId}'; retaining sandbox: {ex.Message}");
-                    }
-                    catch (OperationCanceledException)
-                    {
-                        if (!remoteDeleted)
-                            activeSbx?.CancelReap();
-                        throw;
-                    }
+                        State = paused ? "snapshotted" : "terminated",
+                        LastActiveUtc = DateTimeOffset.UtcNow
+                    }, ct).ConfigureAwait(false);
+                    var action = paused ? "Paused idle" : snapshotOnIdle ? "Reaped already-missing idle" : "Reaped idle";
+                    RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
+                        $"{action} E2B sandbox '{lease.SandboxId}' (idleTtl={idleTtl.TotalMinutes:F1}m).");
+                    return true;
                 }
-            }
-            finally
-            {
-                gate.Release();
-            }
-        }
+                catch (Exception ex)
+                {
+                    if (!remoteDone) sandbox?.CancelReap();
+                    if (ex is OperationCanceledException) throw;
+                    RecordAudit("lifecycle", lease.AgentName, lease.ThreadKey,
+                        $"{(snapshotOnIdle ? "Pause" : "Delete")} during idle reap failed for E2B sandbox '{lease.SandboxId}'; retaining sandbox: {ex.Message}");
+                    return false;
+                }
+            }, ct);
 
-        return reaped;
-    }
-
-    public Task<IReadOnlyList<SandboxLeaseRef>> ListLeasesAsync(string? agentName = null, CancellationToken ct = default)
-        => _ctx.LeaseStore.ListAsync(agentName, ct);
-
-    public async Task<IReadOnlyList<SandboxFileEntry>?> ListWorkspaceFilesAsync(
-        string agentName, string threadKey, string relativePath = ".", CancellationToken ct = default)
-        => _active.TryGetValue(Key(agentName, threadKey), out var sandbox)
-            ? await sandbox.ListFilesAsync(relativePath, ct).ConfigureAwait(false)
-            : null;
-
-    public async Task<(byte[] Bytes, string FileName)?> ReadWorkspaceFileAsync(
-        string agentName, string threadKey, string relativePath, long maxBytes = 256 * 1024,
-        CancellationToken ct = default)
-        => _active.TryGetValue(Key(agentName, threadKey), out var sandbox)
-            ? (await sandbox.ReadFileBytesAsync(relativePath, maxBytes, ct).ConfigureAwait(false),
-                Path.GetFileName(relativePath))
-            : null;
-
-    public IReadOnlyList<SandboxAuditEvent> GetAuditEvents(
-        string? agentName = null, string? threadKey = null, int limit = 200)
-        => _audit.Where(entry =>
-                (string.IsNullOrWhiteSpace(agentName) || entry.AgentName == agentName)
-                && (string.IsNullOrWhiteSpace(threadKey) || entry.ThreadKey == threadKey))
-            .TakeLast(Math.Clamp(limit, 1, 1000))
-            .ToList();
-
-    public bool RevokeActiveIdentity(string agentName, string threadKey)
+    public override async ValueTask DisposeAsync()
     {
-        if (!_active.TryGetValue(Key(agentName, threadKey), out var sandbox)) return false;
-        sandbox.RevokeHooks();
-        RecordAudit("identity_revoke", agentName, threadKey, "Revoked active sandbox identity hooks.");
-        return true;
-    }
-
-    public ValueTask DisposeAsync()
-    {
-        foreach (var sandbox in _active.Values) sandbox.RevokeHooks();
-        _active.Clear();
+        await base.DisposeAsync().ConfigureAwait(false);
         if (_ownsHttp) _http.Dispose();
-        return ValueTask.CompletedTask;
     }
 
     internal sealed class E2BSandbox(
-        E2BSandboxProvider provider,
-        SandboxProviderContext ctx,
+        E2BSandboxProvider owner,
         SandboxProfileEntry profile,
         HashSet<string> readOnlySet,
         SandboxLeaseRef lease,
         SandboxRuntimeHooks? hooks,
-        string accessToken) : IAgentSandbox
+        string accessToken) : ShellSandbox(owner, profile, readOnlySet, lease, hooks)
     {
-        private SandboxProfileEntry _profile = profile;
-        private HashSet<string> _readOnlySet = readOnlySet;
-        private SandboxLeaseRef _lease = lease;
-        private SandboxRuntimeHooks? _hooks = hooks;
+        private readonly E2BSandboxProvider _provider = owner;
         private string? _accessToken = accessToken;
-        private long _lastExecUtcTicks;
-        private int _suppressRecoveryDepth;
         private readonly object _activityLock = new();
         private int _inFlightExecs;
         private bool _reaped;
@@ -868,6 +573,8 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
         private bool _recovering;
         private bool _destroyed;
         private long _recoveryGeneration;
+
+        internal RecoverySuppression RecoverySuppression { get; } = new();
 
         internal bool IsPaused
         {
@@ -896,15 +603,6 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 {
                     return _destroyed;
                 }
-            }
-        }
-
-        internal void MarkDestroyed()
-        {
-            lock (_activityLock)
-            {
-                _destroyed = true;
-                _reaped = true;
             }
         }
 
@@ -958,71 +656,23 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             }
         }
 
-        internal IDisposable SuppressRecovery()
-        {
-            Interlocked.Increment(ref _suppressRecoveryDepth);
-            return new RecoveryScope(this);
-        }
-
-        private sealed class RecoveryScope(E2BSandbox owner) : IDisposable
-        {
-            private int _disposed;
-            public void Dispose()
-            {
-                if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                    Interlocked.Decrement(ref owner._suppressRecoveryDepth);
-            }
-        }
-
-        public string AgentName => _lease.AgentName;
-        public string ThreadKey => _lease.ThreadKey;
-        public string ProfileName => _lease.ProfileName;
-        public string Backend => _lease.Backend;
-        public string SandboxId => _lease.SandboxId;
-        public string Workdir => _profile.Workdir;
-        public SandboxLeaseRef CurrentLease => _lease;
-
-        internal DateTimeOffset? LastExecUtc
-        {
-            get
-            {
-                var ticks = Interlocked.Read(ref _lastExecUtcTicks);
-                return ticks == 0 ? null : new DateTimeOffset(ticks, TimeSpan.Zero);
-            }
-        }
-
-        private void TouchLastExecUtc()
-            => Interlocked.Exchange(ref _lastExecUtcTicks, DateTimeOffset.UtcNow.UtcTicks);
-
-        internal void UpdateLease(SandboxLeaseRef value) => _lease = value;
-
         internal void ApplyRecoveredState(E2BSandbox provisional)
         {
-            var transferredHooks = Interlocked.Exchange(ref provisional._hooks, null);
+            var transferredHooks = provisional.ExchangeHooks(null);
             SandboxRuntimeHooks? previousHooks;
             lock (_activityLock)
             {
-                previousHooks = _hooks;
-                _profile = provisional._profile;
-                _lease = provisional._lease;
-                _hooks = transferredHooks;
+                Profile = provisional.Profile;
+                UpdateLease(provisional.CurrentLease);
+                previousHooks = ExchangeHooks(transferredHooks);
                 _accessToken = provisional._accessToken;
-                _readOnlySet = provisional._readOnlySet;
+                ReadOnlyPaths = provisional.ReadOnlyPaths;
                 _reaped = false;
                 _paused = false;
                 _recovering = false;
                 _recoveryGeneration++;
             }
-            if (previousHooks is not null && !ReferenceEquals(previousHooks, transferredHooks))
-            {
-                try { previousHooks.Revoke(); } catch { }
-            }
-        }
-
-        internal void RevokeHooks()
-        {
-            var activeHooks = Interlocked.Exchange(ref _hooks, null);
-            try { activeHooks?.Revoke(); } catch { }
+            if (!ReferenceEquals(previousHooks, transferredHooks)) RevokeQuietly(previousHooks);
         }
 
         private string GetAccessToken()
@@ -1034,7 +684,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             var sandboxId = SandboxId;
             var accessToken = GetAccessToken();
             var workdir = Workdir;
-            var env = CloudSandboxHelpers.BuildMergedRemoteEnv(_profile, ctx.Binding, _hooks, null);
+            var env = CloudSandboxHelpers.BuildMergedRemoteEnv(Profile, Context.Binding, ActiveHooks, null);
             var result = await StartProcessAsync(sandboxId, accessToken, "/bin/mkdir", ["-p", workdir],
                 env, "/", 30, ct, _ => { }, detectStale).ConfigureAwait(false);
             if (result.ExitCode == 0)
@@ -1051,8 +701,8 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                     (string.IsNullOrWhiteSpace(sudoResult.Stderr) ? "" : $" (sudo fallback: {sudoResult.Stderr})"));
         }
 
-        public Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
-            => ExecInternalAsync(request, allowRecovery: Volatile.Read(ref _suppressRecoveryDepth) == 0, ct);
+        public override Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
+            => ExecInternalAsync(request, allowRecovery: !RecoverySuppression.IsActive, ct);
 
         internal async Task<SandboxExecResult> ExecInternalAsync(
             SandboxExecRequest request,
@@ -1071,8 +721,8 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             {
                 currentSandboxId = SandboxId;
                 capturedToken = _accessToken;
-                capturedHooks = _hooks;
-                capturedProfile = _profile;
+                capturedHooks = ActiveHooks;
+                capturedProfile = Profile;
                 recoveryGeneration = _recoveryGeneration;
                 isDestroyed = _destroyed;
                 if (!_destroyed && !_reaped && !_recovering)
@@ -1090,7 +740,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             {
                 if (allowRecovery)
                 {
-                    await provider.RecoverStaleSandboxAsync(this, capturedProfile, currentSandboxId, recoveryGeneration, ct).ConfigureAwait(false);
+                    await _provider.RecoverStaleSandboxAsync(this, capturedProfile, currentSandboxId, recoveryGeneration, ct).ConfigureAwait(false);
                     return await ExecInternalAsync(request, allowRecovery: false, ct).ConfigureAwait(false);
                 }
                 throw new SandboxException(SandboxErrorCode.ProviderError,
@@ -1121,11 +771,11 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 var execDir = string.IsNullOrWhiteSpace(request.WorkingDirectory)
                     ? capturedProfile.Workdir
                     : SandboxConventions.ResolveJailedPosixPath(capturedProfile.Workdir, request.WorkingDirectory).AbsolutePath;
-                var env = CloudSandboxHelpers.BuildMergedRemoteEnv(capturedProfile, ctx.Binding, capturedHooks, request.ExtraEnv);
+                var env = CloudSandboxHelpers.BuildMergedRemoteEnv(capturedProfile, Context.Binding, capturedHooks, request.ExtraEnv);
                 var result = await StartProcessAsync(currentSandboxId, accessToken, "/bin/sh", ["-c", request.Command], env, execDir,
                     request.TimeoutSeconds, linked.Token, pid => processId = pid, detectStale: allowRecovery).ConfigureAwait(false);
                 stopwatch.Stop();
-                provider.RecordAudit("exec", AgentName, ThreadKey, "Executed command in E2B sandbox.",
+                _provider.RecordAudit("exec", AgentName, ThreadKey, "Executed command in E2B sandbox.",
                     new Dictionary<string, string>
                     {
                         ["exitCode"] = result.ExitCode.ToString(System.Globalization.CultureInfo.InvariantCulture),
@@ -1136,7 +786,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             catch (E2BStaleSandboxException) when (allowRecovery)
             {
                 ExitExec();
-                await provider.RecoverStaleSandboxAsync(this, capturedProfile, currentSandboxId, recoveryGeneration, ct).ConfigureAwait(false);
+                await _provider.RecoverStaleSandboxAsync(this, capturedProfile, currentSandboxId, recoveryGeneration, ct).ConfigureAwait(false);
                 return await ExecInternalAsync(request, allowRecovery: false, ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (timeout.IsCancellationRequested && !ct.IsCancellationRequested)
@@ -1145,7 +795,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 if (processId is { } pid)
                     await StopProcessAsync(currentSandboxId, accessToken, pid).ConfigureAwait(false);
                 var timeoutMessage = $"Command timed out after {Math.Max(1, request.TimeoutSeconds)}s.";
-                provider.RecordAudit("exec", AgentName, ThreadKey, "Command timed out in E2B sandbox.",
+                _provider.RecordAudit("exec", AgentName, ThreadKey, "Command timed out in E2B sandbox.",
                     new Dictionary<string, string> { ["timedOut"] = "true" });
                 return new SandboxExecResult(-1, "", timeoutMessage, stopwatch.ElapsedMilliseconds, TimedOut: true);
             }
@@ -1154,7 +804,7 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 stopwatch.Stop();
                 if (processId is { } pid)
                     await StopProcessAsync(currentSandboxId, accessToken, pid).ConfigureAwait(false);
-                provider.RecordAudit("exec", AgentName, ThreadKey, "Command cancelled in E2B sandbox.",
+                _provider.RecordAudit("exec", AgentName, ThreadKey, "Command cancelled in E2B sandbox.",
                     new Dictionary<string, string> { ["cancelled"] = "true" });
                 throw;
             }
@@ -1192,13 +842,13 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
             request.Content.Headers.ContentType =
                 new System.Net.Http.Headers.MediaTypeHeaderValue("application/connect+json");
 
-            using var response = await provider._http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+            using var response = await _provider._http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
                 .ConfigureAwait(false);
             if (!response.IsSuccessStatusCode)
             {
                 var body = await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                 var message = $"E2B Process.Start failed (HTTP {(int)response.StatusCode}): {LimitErrorText(body)}";
-                if (detectStale && IsStaleStatus(response.StatusCode))
+                if (detectStale && CloudSandboxHelpers.IsStaleStatus(response.StatusCode))
                     throw new E2BStaleSandboxException(response.StatusCode, message);
                 throw new SandboxException(SandboxErrorCode.ProviderError, message);
             }
@@ -1415,163 +1065,63 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 process = new { pid },
                 signal
             }), Encoding.UTF8, "application/json");
-            using var response = await provider._http.SendAsync(request, timeout.Token).ConfigureAwait(false);
+            using var response = await _provider._http.SendAsync(request, timeout.Token).ConfigureAwait(false);
             if (response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.NotFound) return;
             var body = await response.Content.ReadAsStringAsync(timeout.Token).ConfigureAwait(false);
             throw new SandboxException(SandboxErrorCode.ProviderError,
                 $"E2B Process.SendSignal ({signal}) failed (HTTP {(int)response.StatusCode}): {LimitErrorText(body)}");
         }
 
-        public async Task<IReadOnlyList<SandboxFileEntry>> ListFilesAsync(
-            string relativePath = ".", CancellationToken ct = default)
+        public override async Task<SandboxLeaseRef> SnapshotAsync(CancellationToken ct = default)
         {
-            var (target, _) = SandboxConventions.ResolveJailedPosixPath(Workdir, relativePath);
-            var result = await ExecAsync(new SandboxExecRequest(
-                CloudSandboxHelpers.BuildJailedListCmd(Workdir, target)), ct).ConfigureAwait(false);
-            if (result.ExitCode == 44) throw new SandboxException(SandboxErrorCode.NotFound, $"Directory '{relativePath}' not found.");
-            if (result.ExitCode == 45) throw new SandboxException(SandboxErrorCode.PathJailViolation, $"Directory '{relativePath}' escapes workspace.");
-            if (result.ExitCode != 0) throw new SandboxException(SandboxErrorCode.ProviderError, result.Stderr);
-            return CloudSandboxHelpers.ParseListOutput(result.Stdout, _readOnlySet);
-        }
-
-        public async Task<byte[]> ReadFileBytesAsync(
-            string relativePath, long maxBytes = 10 * 1024 * 1024, CancellationToken ct = default)
-        {
-            var (target, _) = SandboxConventions.ResolveJailedPosixPath(Workdir, relativePath);
-            var result = await ExecAsync(new SandboxExecRequest(
-                CloudSandboxHelpers.BuildJailedReadCmd(Workdir, target, maxBytes)), ct).ConfigureAwait(false);
-            if (result.ExitCode == 44) throw new SandboxException(SandboxErrorCode.NotFound, $"File '{relativePath}' not found.");
-            if (result.ExitCode == 45) throw new SandboxException(SandboxErrorCode.PathJailViolation, $"File '{relativePath}' escapes workspace.");
-            if (result.ExitCode == 47) throw new SandboxException(SandboxErrorCode.ProviderError, $"File '{relativePath}' exceeds max {maxBytes} bytes.");
-            if (result.ExitCode != 0) throw new SandboxException(SandboxErrorCode.ProviderError, result.Stderr);
-            return Convert.FromBase64String(result.Stdout.Trim());
-        }
-
-        public async Task<string> ReadFileTextAsync(
-            string relativePath, long maxBytes = 2 * 1024 * 1024, CancellationToken ct = default)
-            => Encoding.UTF8.GetString(await ReadFileBytesAsync(relativePath, maxBytes, ct).ConfigureAwait(false));
-
-        public async Task WriteFileBytesAsync(string relativePath, ReadOnlyMemory<byte> bytes, CancellationToken ct = default)
-        {
-            CloudSandboxHelpers.CheckNotReadOnly(Workdir, relativePath, _readOnlySet);
-            var (target, _) = SandboxConventions.ResolveJailedPosixPath(Workdir, relativePath);
-            var result = await ExecAsync(new SandboxExecRequest(
-                CloudSandboxHelpers.BuildJailedWriteCmd(Workdir, target, Convert.ToBase64String(bytes.Span))), ct)
-                .ConfigureAwait(false);
-            if (result.ExitCode == 45) throw new SandboxException(SandboxErrorCode.PathJailViolation, $"Write '{relativePath}' escapes workspace.");
-            if (result.ExitCode != 0) throw new SandboxException(SandboxErrorCode.ProviderError, result.Stderr);
-        }
-
-        public Task WriteFileTextAsync(string relativePath, string content, CancellationToken ct = default)
-            => WriteFileBytesAsync(relativePath, Encoding.UTF8.GetBytes(content), ct);
-
-        public async Task<bool> EditFileAsync(
-            string relativePath, string oldText, string newText, CancellationToken ct = default)
-        {
-            CloudSandboxHelpers.CheckNotReadOnly(Workdir, relativePath, _readOnlySet);
-            var current = await ReadFileTextAsync(relativePath, ct: ct).ConfigureAwait(false);
-            var index = current.IndexOf(oldText, StringComparison.Ordinal);
-            if (index < 0) return false;
-            await WriteFileTextAsync(relativePath,
-                current[..index] + newText + current[(index + oldText.Length)..], ct).ConfigureAwait(false);
-            return true;
-        }
-
-        public async Task<bool> DeleteFileAsync(string relativePath, CancellationToken ct = default)
-        {
-            CloudSandboxHelpers.CheckNotReadOnly(Workdir, relativePath, _readOnlySet, checkDescendants: true);
-            var (target, rel) = SandboxConventions.ResolveJailedPosixPath(Workdir, relativePath);
-            if (rel == ".") throw new SandboxException(SandboxErrorCode.PathJailViolation, "Cannot delete workspace root.");
-            var result = await ExecAsync(new SandboxExecRequest(
-                CloudSandboxHelpers.BuildJailedDeleteCmd(Workdir, target)), ct).ConfigureAwait(false);
-            if (result.ExitCode == 44) return false;
-            if (result.ExitCode == 45) throw new SandboxException(SandboxErrorCode.PathJailViolation, $"Delete '{relativePath}' escapes workspace.");
-            return result.ExitCode == 0;
-        }
-
-        public async Task<byte[]> ExportWorkspaceTarGzAsync(CancellationToken ct = default)
-            => Convert.FromBase64String((await ExecAsync(new SandboxExecRequest(
-                $"tar -czf - -C {CloudSandboxHelpers.ShellQuote(Workdir)} . | base64 | tr -d '\\n'"), ct)
-                .ConfigureAwait(false)).Stdout.Trim());
-
-        public Task ImportWorkspaceTarGzAsync(ReadOnlyMemory<byte> tarGzBytes, CancellationToken ct = default)
-            => ExecAsync(new SandboxExecRequest(
-                $"printf '%s' {CloudSandboxHelpers.ShellQuote(Convert.ToBase64String(tarGzBytes.Span))} | base64 -d | tar -xzf - -C {CloudSandboxHelpers.ShellQuote(Workdir)}"), ct);
-
-        public async Task<SandboxLeaseRef> SnapshotAsync(CancellationToken ct = default)
-        {
-            var gate = provider.GetSandboxLock(AgentName, ThreadKey);
-            await gate.WaitAsync(ct).ConfigureAwait(false);
-            try
+            using var gate = await _provider.EnterGateAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
+            string targetSandboxId;
+            SandboxLeaseRef targetLease;
+            bool isDestroyed;
+            lock (_activityLock)
             {
-                string targetSandboxId;
-                SandboxLeaseRef targetLease;
-                bool isDestroyed;
-                lock (_activityLock)
-                {
-                    targetSandboxId = SandboxId;
-                    targetLease = _lease;
-                    isDestroyed = _destroyed;
-                }
-                if (isDestroyed)
-                {
-                    throw new SandboxException(SandboxErrorCode.ProviderError,
-                        $"E2B sandbox '{targetSandboxId}' has been destroyed and cannot be snapshotted.");
-                }
-
-                var activeKey = Key(AgentName, ThreadKey);
-                if (provider._active.TryGetValue(activeKey, out var currentActive)
-                    && !ReferenceEquals(currentActive, this))
-                {
-                    throw new SandboxException(SandboxErrorCode.ProviderError,
-                        $"E2B sandbox handle for '{targetSandboxId}' is obsolete; active sandbox is '{currentActive.SandboxId}'.");
-                }
-
-                var stored = await ctx.LeaseStore.LoadAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
-                if (stored is not null && !string.Equals(stored.SandboxId, targetSandboxId, StringComparison.Ordinal))
-                {
-                    throw new SandboxException(SandboxErrorCode.ProviderError,
-                        $"E2B sandbox handle for '{targetSandboxId}' is obsolete; persisted lease references '{stored.SandboxId}'.");
-                }
-
-                using var request = provider.CreateApiRequest(HttpMethod.Post,
-                    $"/sandboxes/{Uri.EscapeDataString(targetSandboxId)}/pause");
-                request.Content = new StringContent("""{"memory":true}""", Encoding.UTF8, "application/json");
-                using var response = await provider._http.SendAsync(request, ct).ConfigureAwait(false);
-                if (!response.IsSuccessStatusCode)
-                    throw await PlatformErrorAsync(response, $"Failed to pause E2B sandbox '{targetSandboxId}'", ct).ConfigureAwait(false);
-
-                var updated = targetLease with { State = "snapshotted", LastActiveUtc = DateTimeOffset.UtcNow };
-                lock (_activityLock)
-                {
-                    _lease = updated;
-                    _paused = true;
-                }
-                await ctx.LeaseStore.SaveAsync(updated, ct).ConfigureAwait(false);
-                provider.RecordAudit("snapshot", AgentName, ThreadKey, $"Paused E2B sandbox '{targetSandboxId}'.");
-                return updated;
+                targetSandboxId = SandboxId;
+                targetLease = CurrentLease;
+                isDestroyed = _destroyed;
             }
-            finally
+            if (isDestroyed)
             {
-                gate.Release();
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"E2B sandbox '{targetSandboxId}' has been destroyed and cannot be snapshotted.");
             }
+
+            if (_provider.GetActive(AgentName, ThreadKey) is { } currentActive && !ReferenceEquals(currentActive, this))
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"E2B sandbox handle for '{targetSandboxId}' is obsolete; active sandbox is '{currentActive.SandboxId}'.");
+            }
+
+            var stored = await Context.LeaseStore.LoadAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
+            if (stored is not null && !string.Equals(stored.SandboxId, targetSandboxId, StringComparison.Ordinal))
+            {
+                throw new SandboxException(SandboxErrorCode.ProviderError,
+                    $"E2B sandbox handle for '{targetSandboxId}' is obsolete; persisted lease references '{stored.SandboxId}'.");
+            }
+
+            using var request = _provider.CreateApiRequest(HttpMethod.Post,
+                $"/sandboxes/{Uri.EscapeDataString(targetSandboxId)}/pause");
+            request.Content = new StringContent("""{"memory":true}""", Encoding.UTF8, "application/json");
+            using var response = await _provider._http.SendAsync(request, ct).ConfigureAwait(false);
+            if (!response.IsSuccessStatusCode)
+                throw await PlatformErrorAsync(response, $"Failed to pause E2B sandbox '{targetSandboxId}'", ct).ConfigureAwait(false);
+
+            var updated = targetLease with { State = "snapshotted", LastActiveUtc = DateTimeOffset.UtcNow };
+            lock (_activityLock)
+            {
+                UpdateLease(updated);
+                _paused = true;
+            }
+            await Context.LeaseStore.SaveAsync(updated, ct).ConfigureAwait(false);
+            _provider.RecordAudit("snapshot", AgentName, ThreadKey, $"Paused E2B sandbox '{targetSandboxId}'.");
+            return updated;
         }
 
-        public async Task DestroyAsync(bool purgeWorkspace = false, CancellationToken ct = default)
-        {
-            var gate = provider.GetSandboxLock(AgentName, ThreadKey);
-            await gate.WaitAsync(ct).ConfigureAwait(false);
-            try
-            {
-                await DestroyUnderLockAsync(purgeWorkspace, ct).ConfigureAwait(false);
-            }
-            finally
-            {
-                gate.Release();
-            }
-        }
-
-        internal async Task DestroyUnderLockAsync(bool purgeWorkspace, CancellationToken ct)
+        internal override async Task DestroyUnderGateAsync(bool purgeWorkspace, CancellationToken ct)
         {
             string targetSandboxId;
             lock (_activityLock)
@@ -1581,47 +1131,20 @@ public sealed class E2BSandboxProvider : IAgentSandboxProvider
                 _reaped = true;
             }
 
-            var activeKey = Key(AgentName, ThreadKey);
-            if (provider._active.TryGetValue(activeKey, out var currentActive)
-                && !ReferenceEquals(currentActive, this))
-            {
+            // An obsolete handle must not delete the sandbox or lease that replaced it.
+            var stored = await Context.LeaseStore.LoadAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
+            if ((_provider.GetActive(AgentName, ThreadKey) is { } currentActive && !ReferenceEquals(currentActive, this))
+                || (stored is not null && !string.Equals(stored.SandboxId, targetSandboxId, StringComparison.Ordinal)))
                 RevokeHooks();
-                _accessToken = null;
-                return;
-            }
-
-            var stored = await ctx.LeaseStore.LoadAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
-            if (stored is not null && !string.Equals(stored.SandboxId, targetSandboxId, StringComparison.Ordinal))
-            {
-                RevokeHooks();
-                _accessToken = null;
-                return;
-            }
-
-            provider._active.TryRemove(new KeyValuePair<string, E2BSandbox>(activeKey, this));
-            RevokeHooks();
-            await provider.DeleteRemoteAsync(targetSandboxId, ct).ConfigureAwait(false);
-            _accessToken = null;
-            if (purgeWorkspace)
-                await ctx.LeaseStore.DeleteAsync(AgentName, ThreadKey, ct).ConfigureAwait(false);
             else
-            {
-                var meta = _lease.Metadata is null
-                    ? new Dictionary<string, string>(StringComparer.Ordinal)
-                    : new Dictionary<string, string>(_lease.Metadata, StringComparer.Ordinal);
-                meta["explicitlyDestroyed"] = "true";
-                _lease = _lease with { State = "terminated", LastActiveUtc = DateTimeOffset.UtcNow, Metadata = meta };
-                await ctx.LeaseStore.SaveAsync(_lease, ct).ConfigureAwait(false);
-            }
-            provider.RecordAudit("lifecycle", AgentName, ThreadKey,
-                $"Destroyed E2B sandbox '{targetSandboxId}' (purge={purgeWorkspace}).");
+                await base.DestroyUnderGateAsync(purgeWorkspace, ct).ConfigureAwait(false);
+            _accessToken = null;
         }
 
-        public ValueTask DisposeAsync()
+        public override ValueTask DisposeAsync()
         {
-            RevokeHooks();
             _accessToken = null;
-            return ValueTask.CompletedTask;
+            return base.DisposeAsync();
         }
     }
 }

@@ -9,7 +9,6 @@ from urllib.parse import urlparse
 import pytest
 
 from autoorg_core.sandbox import SandboxError, ThreadBackedSandboxLeaseStore, create_sandbox_provider
-from autoorg_core.sandbox_cloud import CloudSandboxProvider
 from autoorg_core.sandbox_e2b import E2BSandboxProvider
 from autoorg_core.thread_store import InMemoryThreadStore
 

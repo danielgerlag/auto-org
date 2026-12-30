@@ -369,6 +369,13 @@ public sealed class DirectSandboxApiTests
             Assert.Contains(acq.Lease.SandboxId, deletedContainers);
             Assert.Contains(acq.Lease.Metadata!["volume"], deletedVolumes);
 
+            // A failed seed leaves no container or volume behind, because the retry would treat them as already seeded.
+            var missingSeed = profile with { SeedFiles = [new SandboxSeedFileEntry(SourcePath: Path.Combine(tmp, "nope.txt"), DestinationPath: "/workspace/a.txt")] };
+            var failedId = SandboxConventions.ComputeSandboxId("docker", "ApiCoder", "failed-seed");
+            await Assert.ThrowsAsync<SandboxException>(() => mgr.AcquireAsync("ApiCoder", "failed-seed", missingSeed));
+            Assert.Contains(failedId, deletedContainers);
+            Assert.Contains($"aorg-ws-{failedId["aorg-sbx-".Length..]}", deletedVolumes);
+
             var migratedLease = acq.Lease with
             {
                 HostNode = "node-b",
@@ -1156,7 +1163,7 @@ public sealed class DirectSandboxApiTests
 
         app.MapDelete("/sandboxes/claims/{claimName}", (string claimName) =>
         {
-            claimPods.TryRemove(claimName, out _);
+            if (!claimPods.TryRemove(claimName, out _)) return Results.NotFound(new { message = "claim not found" });
             deletedClaims.Add(claimName);
             return Results.Json(new { status = "Success" });
         });
@@ -1242,7 +1249,7 @@ public sealed class DirectSandboxApiTests
             Assert.Equal("archived", (await r2.LeaseStore.LoadAsync("K8sCoder", "t-pod-replaced"))!.State);
 
             // 5. Export command creates temp archive and checks tar exit status before base64|tr (never pipes tar directly into tr)
-            var exportCmd = KubernetesAgentSandboxProvider.BuildExportTarGzCommand("/workspace");
+            var exportCmd = CloudSandboxHelpers.BuildExportTarGzCmd("/workspace");
             Assert.Contains("tar -czf \"$_tmp\"", exportCmd, StringComparison.Ordinal);
             Assert.Contains("&& base64 \"$_tmp\" | tr -d '\\n'", exportCmd, StringComparison.Ordinal);
             Assert.DoesNotContain("tar -czf -", exportCmd, StringComparison.Ordinal);
@@ -1323,6 +1330,12 @@ public sealed class DirectSandboxApiTests
             Assert.True(afterSnapExec.LastActiveUtc > oldTime);
             Assert.Equal(0, await r2.ReapIdleAsync());
             Assert.True(claimPods.ContainsKey(acqSnapExec.Lease.Metadata!["claimName"]));
+
+            // 12. Destroying without a purge deletes the claim and leaves a terminated lease, even if the claim is already gone
+            Assert.True(await r1.Provider.DestroyAsync("K8sCoder", "t-snap-then-exec"));
+            Assert.Contains(acqSnapExec.Lease.Metadata!["claimName"], deletedClaims);
+            Assert.Equal("terminated", (await r2.LeaseStore.LoadAsync("K8sCoder", "t-snap-then-exec"))!.State);
+            Assert.True(await r2.Provider.DestroyAsync("K8sCoder", "t-snap-then-exec"));
         }
         finally
         {
@@ -1352,6 +1365,100 @@ public sealed class DirectSandboxApiTests
         }
     }
 
+    private sealed class HostShellProvider(SandboxProviderContext ctx) : SandboxProviderBase(ctx)
+    {
+        public override string BackendName => "host_shell";
+        public override string BackendDescription => "host_shell";
+        private protected override async Task<SandboxAcquireResult> AcquireUnderGateAsync(
+            string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct)
+        {
+            var lease = BuildLease(agentName, threadKey, profile, "h", "host", null, 0, new Dictionary<string, string>());
+            await Context.LeaseStore.SaveAsync(lease, ct);
+            var sandbox = new HostShellSandbox(this, profile, lease);
+            Activate(sandbox);
+            return new SandboxAcquireResult(sandbox, lease, true, false);
+        }
+        internal override Task DestroyBackendAsync(SandboxLeaseRef lease, bool purgeWorkspace, CancellationToken ct) => Task.CompletedTask;
+        public override Task<int> ReapIdleAsync(TimeSpan idleTtl, bool snapshotOnIdle, CancellationToken ct = default) => Task.FromResult(0);
+    }
+
+    private sealed class HostShellSandbox(HostShellProvider provider, SandboxProfileEntry profile, SandboxLeaseRef lease)
+        : ShellSandbox(provider, profile, [], lease, null)
+    {
+        public override async Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
+        {
+            using var proc = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("/bin/sh", ["-c", request.Command])
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true
+            })!;
+            var stderr = proc.StandardError.ReadToEndAsync(ct);
+            var stdout = await proc.StandardOutput.ReadToEndAsync(ct);
+            await proc.WaitForExitAsync(ct);
+            return new SandboxExecResult(proc.ExitCode, stdout, await stderr, 0);
+        }
+        public override Task<SandboxLeaseRef> SnapshotAsync(CancellationToken ct = default) => Task.FromResult(CurrentLease);
+    }
+
+    [Fact]
+    public async Task ShellSandbox_FileCommands_RunOnRealPosixShell()
+    {
+        if (OperatingSystem.IsWindows()) return;
+
+        var root = Directory.CreateTempSubdirectory("aorg-sh ell'-").FullName;
+        var workdir = Path.Combine(root, "work");
+        Directory.CreateDirectory(workdir);
+        await File.WriteAllTextAsync(Path.Combine(root, "secret.txt"), "TOP_SECRET");
+        try
+        {
+            var profile = new SandboxProfileEntry("dev", Workdir: workdir);
+            var ctx = new SandboxProviderContext(new SandboxBindingEntry("host_shell"), null,
+                new ThreadBackedSandboxLeaseStore(new InMemoryAgentThreadStore()), null, "n1");
+            await using var provider = new HostShellProvider(ctx);
+            var sandbox = (await provider.AcquireAsync("Coder", "t-1", profile)).Sandbox;
+
+            byte[] mixed = [.. "a\r\n"u8, 0xFF, .. "b"u8];
+            await sandbox.WriteFileBytesAsync("sub dir/it's.bin", mixed);
+            Assert.True(await sandbox.EditFileAsync("sub dir/it's.bin", "b", "c"));
+            Assert.Equal([.. "a\r\n"u8, 0xFF, .. "c"u8], await sandbox.ReadFileBytesAsync("sub dir/it's.bin"));
+            Assert.Equal(["sub dir"], (await sandbox.ListFilesAsync()).Select(f => f.Path));
+            var listed = Assert.Single(await sandbox.ListFilesAsync("sub dir"));
+            Assert.Equal(("sub dir/it's.bin", 5L), (listed.Path, listed.SizeBytes));
+
+            var tooLarge = await Assert.ThrowsAsync<SandboxException>(() => sandbox.ReadFileBytesAsync("sub dir/it's.bin", maxBytes: 4));
+            Assert.Contains("exceeds max 4", tooLarge.Message, StringComparison.Ordinal);
+            await AssertCodeAsync(SandboxErrorCode.NotFound, () => sandbox.ReadFileBytesAsync("missing"));
+
+            File.CreateSymbolicLink(Path.Combine(workdir, "file-link"), Path.Combine(root, "secret.txt"));
+            File.CreateSymbolicLink(Path.Combine(workdir, "dir-link"), root);
+            await AssertCodeAsync(SandboxErrorCode.PathJailViolation, () => sandbox.ReadFileBytesAsync("file-link"));
+            await AssertCodeAsync(SandboxErrorCode.PathJailViolation, () => sandbox.WriteFileTextAsync("file-link", "x"));
+            await AssertCodeAsync(SandboxErrorCode.PathJailViolation, () => sandbox.ReadFileBytesAsync("dir-link/secret.txt"));
+            await AssertCodeAsync(SandboxErrorCode.PathJailViolation, () => sandbox.WriteFileTextAsync("dir-link/new.txt", "x"));
+            await AssertCodeAsync(SandboxErrorCode.PathJailViolation, () => sandbox.DeleteFileAsync("dir-link/secret.txt"));
+            await AssertCodeAsync(SandboxErrorCode.PathJailViolation, () => sandbox.ListFilesAsync("dir-link"));
+            Assert.True(await sandbox.DeleteFileAsync("file-link"));
+            Assert.True(await sandbox.DeleteFileAsync("dir-link"));
+            Assert.Equal("TOP_SECRET", await File.ReadAllTextAsync(Path.Combine(root, "secret.txt")));
+
+            var archive = await sandbox.ExportWorkspaceTarGzAsync();
+            Assert.True(await sandbox.DeleteFileAsync("sub dir"));
+            Assert.False(await sandbox.DeleteFileAsync("sub dir"));
+            await sandbox.ImportWorkspaceTarGzAsync(archive);
+            Assert.Equal(5, (await sandbox.ReadFileBytesAsync("sub dir/it's.bin")).Length);
+            await AssertCodeAsync(SandboxErrorCode.ProviderError, () => sandbox.ImportWorkspaceTarGzAsync("not a tar"u8.ToArray()));
+
+            Directory.Delete(workdir, recursive: true);
+            await AssertCodeAsync(SandboxErrorCode.ProviderError, () => sandbox.ExportWorkspaceTarGzAsync());
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+
+        static async Task AssertCodeAsync(SandboxErrorCode code, Func<Task> action)
+            => Assert.Equal(code, (await Assert.ThrowsAsync<SandboxException>(action)).Code);
+    }
     [Fact]
     public async Task KubernetesAgentSandboxProvider_ConfigResolution_Kubeconfig_YamlAndExplicitServer()
     {
@@ -2871,15 +2978,12 @@ public sealed class DirectSandboxApiTests
     }
 
     [Fact]
-    public async Task Daytona_And_RemoteApi_StaleLeaseRecovery_ReapIdle_And_TimedOut()
+    public async Task Daytona_StaleLeaseRecovery_ReapIdle_And_TimedOut()
     {
         int daytonaSeq = 0;
-        int remoteSeq = 0;
         var deletedDaytonaIds = new ConcurrentBag<string>();
         var snapshottedDaytonaIds = new ConcurrentBag<string>();
-        var deletedRemoteIds = new ConcurrentBag<string>();
-        var deadDaytonaIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
-        var deadRemoteIds = new ConcurrentDictionary<string, byte>(StringComparer.Ordinal);
+        var deadDaytonaIds = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
 
         var cts = new CancellationTokenSource();
         var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -2911,9 +3015,9 @@ public sealed class DirectSandboxApiTests
                         else if (method == "POST" && target.StartsWith("/toolbox/", StringComparison.Ordinal) && target.EndsWith("/process/execute", StringComparison.Ordinal))
                         {
                             var id = target.Split('/')[2];
-                            if (deadDaytonaIds.ContainsKey(id))
+                            if (deadDaytonaIds.TryGetValue(id, out var deadStatus))
                             {
-                                status = 404;
+                                status = deadStatus;
                                 respBody = """{"message":"The sandbox was not found"}""";
                             }
                             else
@@ -2952,39 +3056,6 @@ public sealed class DirectSandboxApiTests
                             deletedDaytonaIds.Add(id);
                             respBody = "{}";
                         }
-                        else if (method == "POST" && target == "/sandboxes")
-                        {
-                            var id = $"rem-{Interlocked.Increment(ref remoteSeq)}";
-                            respBody = $$"""{"id":"{{id}}"}""";
-                        }
-                        else if (method == "POST" && target.StartsWith("/sandboxes/", StringComparison.Ordinal) && target.EndsWith("/exec", StringComparison.Ordinal))
-                        {
-                            var id = target.Split('/')[2];
-                            if (deadRemoteIds.ContainsKey(id))
-                            {
-                                status = 502;
-                                respBody = """{"message":"Bad Gateway: sandbox gone"}""";
-                            }
-                            else
-                            {
-                                using var doc = JsonDocument.Parse(body);
-                                var cmd = doc.RootElement.GetProperty("command").GetString() ?? "";
-                                if (cmd.Contains("REMOTE_TIMEOUT", StringComparison.Ordinal))
-                                {
-                                    respBody = """{"exitCode":0,"stdout":"","stderr":"timed out","timed_out":true}""";
-                                }
-                                else
-                                {
-                                    respBody = $$"""{"exitCode":0,"stdout":"ok:{{id}}","stderr":""}""";
-                                }
-                            }
-                        }
-                        else if (method == "DELETE" && target.StartsWith("/sandboxes/", StringComparison.Ordinal))
-                        {
-                            var id = target.Split('/')[2];
-                            deletedRemoteIds.Add(id);
-                            respBody = "{}";
-                        }
 
                         var bytes = Encoding.UTF8.GetBytes(respBody);
                         var hdr = $"HTTP/1.1 {status} Status\r\nContent-Type: application/json\r\nContent-Length: {bytes.Length}\r\nConnection: close\r\n\r\n";
@@ -3016,7 +3087,7 @@ public sealed class DirectSandboxApiTests
                 Assert.Equal("ok:day-1", ok1.Stdout);
 
                 // Externally kill day-1 -> next ExecAsync hits 404, recovers to day-2, and succeeds
-                deadDaytonaIds["day-1"] = 1;
+                deadDaytonaIds["day-1"] = 404;
                 var ok2 = await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo recovered"));
                 Assert.Equal(0, ok2.ExitCode);
                 Assert.Equal("ok:day-2", ok2.Stdout);
@@ -3058,39 +3129,25 @@ public sealed class DirectSandboxApiTests
                 var archivedLease = await mgr.LeaseStore.LoadAsync("Worker", "th-idle");
                 Assert.Equal("archived", archivedLease?.State);
                 Assert.Equal("snap-day-3", archivedLease?.SnapshotId);
-            }
 
-            // 2. Generic RemoteApiSandboxProvider: stale-lease 502 recovery, timed_out, and ReapIdleAsync
-            var remThreads = new InMemoryAgentThreadStore();
-            var remLeaseStore = new ThreadBackedSandboxLeaseStore(remThreads, null);
-            var remBinding = new SandboxBindingEntry(
-                Backend: "remote_custom",
-                IdleTtlMinutes: 5,
-                SnapshotOnIdle: false,
-                Profiles: new Dictionary<string, SandboxProfileEntry> { ["p"] = profile },
-                Options: new Dictionary<string, string> { ["api_url"] = baseUrl });
-            var remCtx = new SandboxProviderContext(remBinding, null, remLeaseStore, null, "node-rem", null, null, null);
-            await using (var remProvider = new RemoteApiSandboxProvider("remote_custom", remCtx))
-            {
-                var rAcq = await remProvider.AcquireAsync("RemAgent", "t-1", profile);
-                Assert.Equal("rem-1", rAcq.Sandbox.SandboxId);
+                // A 502 from the toolbox proxy also means the sandbox is gone.
+                deadDaytonaIds["day-2"] = 502;
+                Assert.Equal("ok:day-4", (await acq.Sandbox.ExecAsync(new SandboxExecRequest("echo after-502"))).Stdout);
 
-                deadRemoteIds["rem-1"] = 1;
-                var rRec = await rAcq.Sandbox.ExecAsync(new SandboxExecRequest("echo after-502"));
-                Assert.Equal(0, rRec.ExitCode);
-                Assert.Equal("ok:rem-2", rRec.Stdout);
-                Assert.Equal("rem-2", rAcq.Sandbox.SandboxId);
+                // A handle kept after an explicit destroy must not bring the sandbox back.
+                Assert.True(await mgr.DestroyAsync("Worker", "th-rec"));
+                deadDaytonaIds["day-4"] = 404;
+                var destroyed = await Assert.ThrowsAsync<SandboxException>(() => acq.Sandbox.ExecAsync(new SandboxExecRequest("echo zombie")));
+                Assert.Contains("has been destroyed", destroyed.Message, StringComparison.Ordinal);
+                Assert.Equal(4, daytonaSeq);
 
-                var rTo = await rAcq.Sandbox.ExecAsync(new SandboxExecRequest("REMOTE_TIMEOUT", TimeoutSeconds: 2));
-                Assert.True(rTo.TimedOut);
-                Assert.NotEqual(0, rTo.ExitCode);
-
-                var rIdleAcq = await remProvider.AcquireAsync("RemAgent", "t-idle", profile);
-                var rIdleLease = (await remLeaseStore.LoadAsync("RemAgent", "t-idle"))! with { LastActiveUtc = DateTimeOffset.UtcNow.AddHours(-1) };
-                await remLeaseStore.SaveAsync(rIdleLease);
-                Assert.Equal(1, await remProvider.ReapIdleAsync(TimeSpan.FromMinutes(5), snapshotOnIdle: false));
-                Assert.Contains("rem-3", deletedRemoteIds);
-                Assert.Equal("terminated", (await remLeaseStore.LoadAsync("RemAgent", "t-idle"))?.State);
+                // Nor may it replace the sandbox that a later acquire created.
+                var acqNew = await mgr.AcquireAsync("Worker", "th-rec", profile);
+                Assert.Equal("day-5", acqNew.Sandbox.SandboxId);
+                var obsolete = await Assert.ThrowsAsync<SandboxException>(() => acq.Sandbox.ExecAsync(new SandboxExecRequest("echo zombie")));
+                Assert.Contains("obsolete", obsolete.Message, StringComparison.Ordinal);
+                Assert.Equal("ok:day-5", (await acqNew.Sandbox.ExecAsync(new SandboxExecRequest("echo hi"))).Stdout);
+                Assert.Equal("day-5", (await mgr.LeaseStore.LoadAsync("Worker", "th-rec"))!.SandboxId);
             }
         }
         finally

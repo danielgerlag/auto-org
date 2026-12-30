@@ -7,46 +7,44 @@ under `/bin/sh -c`.
 """
 from __future__ import annotations
 
-from collections import deque
-from contextlib import contextmanager
-from datetime import datetime, timezone
 import json
 import os
-from pathlib import Path
 import shlex
 import socket
-import threading
 import time
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from .file_store import FileStore
 from .sandbox import (
-    SandboxAuditEvent,
     SandboxError,
     SandboxExecResult,
-    SandboxFileEntry,
     SandboxLeaseRef,
     SandboxRuntimeHooks,
-    ThreadBackedSandboxLeaseStore,
-    archive_scope,
     compute_profile_hash,
     compute_sandbox_id,
-    resolve_jailed_posix_path,
     safe_token,
     utc_now_iso,
 )
-from .sandbox_cloud import (
-    _BaseRemoteSandbox,
-    _apply_seed_files_to_remote,
-    _build_merged_remote_env,
-    _validate_cloud_egress,
+from .sandbox_base import (
+    RecoverySuppression,
+    SandboxProviderBase,
+    ShellSandbox,
+    apply_seed_files,
+    enforce_readonly_seed_files,
+    ensure_egress_policy_unchanged,
+    error_detail,
+    load_readonly_paths,
+    prepare_seed_targets_writable,
+    provision_proxy_ca,
+    revoke_quietly,
+    seed_entries,
+    store_readonly_paths,
 )
+from .sandbox_cloud import _build_merged_remote_env, _validate_cloud_egress
 from .sandbox_proxy import (
     DAYTONA_MAX_NETWORK_ALLOW_LIST_ENTRIES,
-    build_provision_proxy_ca_cmd,
     compute_network_policy_hash,
     compute_runtime_policy_hash,
     extract_provider_error_message,
@@ -128,61 +126,19 @@ def _build_toolbox_exec_url(toolbox_proxy_url: str, sandbox_id: str) -> str:
     return f"{base_proxy}/{escaped_id}/process/execute"
 
 
-def _prepare_seed_targets_writable(
-    sandbox: Any,
-    base_dir: Path | None,
-    profile_cfg: dict[str, Any],
-) -> None:
-    """Temporarily make existing seed targets writable during trusted provisioning (e.g. snapshot restore)."""
-    workdir = str(profile_cfg.get("workdir") or "/workspace")
-    targets: set[str] = set()
-    from .sandbox import resolve_path
-
-    for sf in profile_cfg.get("seed_files") or []:
-        if not isinstance(sf, dict):
-            continue
-        _, dest_rel = resolve_jailed_posix_path(workdir, str(sf.get("dest", "/workspace")))
-        src = sf.get("src")
-        if src:
-            sp = resolve_path(str(src), base_dir)
-            if sp.is_dir():
-                for item in sp.rglob("*"):
-                    if not item.is_file():
-                        continue
-                    sub = item.relative_to(sp).as_posix()
-                    rel_out = sub if dest_rel == "." else f"{dest_rel}/{sub}"
-                    targets.add(resolve_jailed_posix_path(workdir, rel_out)[0])
-            elif sp.is_file():
-                rel_out = sp.name if dest_rel == "." else dest_rel
-                targets.add(resolve_jailed_posix_path(workdir, rel_out)[0])
-        elif sf.get("file_store_scope") and sf.get("file_id") and dest_rel != ".":
-            targets.add(resolve_jailed_posix_path(workdir, dest_rel)[0])
-    if not targets:
-        return
-    quoted = " ".join(shlex.quote(p) for p in sorted(targets))
-    sandbox.exec(f'for p in {quoted}; do [ -e "$p" ] && chmod u+w "$p" 2>/dev/null || true; done', timeout_sec=30)
+def _http_error_detail(err: HTTPError) -> str:
+    try:
+        return extract_provider_error_message(err.read().decode("utf-8", errors="replace"))
+    except Exception:
+        return ""
 
 
-def _enforce_readonly_seed_files(sandbox: Any, workdir: str, readonly_paths: set[str]) -> None:
-    """Best-effort chmod a-w on read-only seed files inside remote sandboxes to deter accidental writes.
-
-    Strict read-only enforcement for remote backends is guaranteed at the sandbox file-tools layer
-    (write_file_bytes, edit_file, delete_file); shell commands running as the file owner can still
-    change permissions or replace files in writable parent directories.
-    """
-    if not readonly_paths:
-        return
-    quoted = [
-        shlex.quote(resolve_jailed_posix_path(workdir, rel)[0])
-        for rel in sorted(readonly_paths)
-    ]
-    res = sandbox.exec(f"chmod a-w {' '.join(quoted)}", timeout_sec=30)
-    if res.exit_code != 0:
-        detail = res.stderr or res.stdout
-        raise SandboxError("PROVIDER_ERROR", f"Failed to apply read-only permissions on seed files: {detail}")
+def _http_failure(action: str, err: HTTPError, note: str = "") -> SandboxError:
+    detail = _http_error_detail(err)
+    return SandboxError("PROVIDER_ERROR", f"{action} (HTTP {err.code}){f': {detail}' if detail else ''}{note}.")
 
 
-class DaytonaSandbox(_BaseRemoteSandbox):
+class DaytonaSandbox(ShellSandbox):
     def __init__(
         self,
         provider: DaytonaSandboxProvider,
@@ -194,16 +150,7 @@ class DaytonaSandbox(_BaseRemoteSandbox):
     ) -> None:
         super().__init__(provider, profile_cfg, readonly_set, lease, hooks)
         self._toolbox_proxy_url = toolbox_proxy_url
-        self._last_exec_ts: float | None = None
-        self._suppress_recovery_depth = 0
-
-    @contextmanager
-    def _suppress_recovery(self):
-        self._suppress_recovery_depth += 1
-        try:
-            yield
-        finally:
-            self._suppress_recovery_depth -= 1
+        self._suppress_recovery = RecoverySuppression()
 
     def apply_recovered_state(
         self,
@@ -213,7 +160,6 @@ class DaytonaSandbox(_BaseRemoteSandbox):
         new_readonly_set: set[str],
     ) -> None:
         self.current_lease = new_lease
-        self.sandbox_id = new_lease.sandbox_id
         self._hooks = new_hooks
         self._hooks_attached_monotonic = time.monotonic()
         self._toolbox_proxy_url = new_toolbox_proxy_url
@@ -228,12 +174,20 @@ class DaytonaSandbox(_BaseRemoteSandbox):
         )
         res = self._exec_internal(cmd, working_directory=None, timeout_sec=30, extra_env=None, cwd_override="/", allow_recovery=False)
         if res.exit_code != 0:
-            detail = res.stderr or res.stdout
             raise SandboxError(
                 "PROVIDER_ERROR",
-                f"Could not create or write to Daytona workdir '{self.workdir}' in sandbox '{self.sandbox_id}': {detail}. "
+                f"Could not create or write to Daytona workdir '{self.workdir}' in sandbox '{self.sandbox_id}': {error_detail(res)}. "
                 "Configure profile 'image' (so Daytona builds with WORKDIR) or choose a writable 'workdir' (e.g. '/home/daytona/workspace').",
             )
+
+    def _provision_proxy_ca(self) -> None:
+        provision_proxy_ca(
+            self._hooks,
+            f"Daytona sandbox '{self.sandbox_id}'",
+            lambda cmd, timeout: self._exec_internal(
+                cmd, working_directory=None, timeout_sec=timeout, extra_env=None, cwd_override=None, allow_recovery=False
+            ),
+        )
 
     def exec(
         self,
@@ -248,7 +202,7 @@ class DaytonaSandbox(_BaseRemoteSandbox):
             timeout_sec=timeout_sec,
             extra_env=extra_env,
             cwd_override=None,
-            allow_recovery=(self._suppress_recovery_depth == 0),
+            allow_recovery=not self._suppress_recovery.is_active,
         )
 
     def _exec_internal(
@@ -265,12 +219,7 @@ class DaytonaSandbox(_BaseRemoteSandbox):
         clamped = max(1, min(int(timeout_sec), 600))
         effective_profile = {**self._profile, "workdir": self.workdir}
         merged_env = _build_merged_remote_env(effective_profile, self._provider._cfg, self._hooks, extra_env)
-        if cwd_override is not None:
-            exec_dir = cwd_override
-        elif working_directory:
-            exec_dir = resolve_jailed_posix_path(self.workdir, working_directory)[0]
-        else:
-            exec_dir = self.workdir
+        exec_dir = cwd_override if cwd_override is not None else self._exec_dir(working_directory)
 
         current_sandbox_id = self.sandbox_id
         proxy_url = self._toolbox_proxy_url
@@ -305,12 +254,7 @@ class DaytonaSandbox(_BaseRemoteSandbox):
                     cwd_override=cwd_override,
                     allow_recovery=False,
                 )
-            body_text = ""
-            try:
-                body_text = err.read().decode("utf-8", errors="replace")
-            except Exception:
-                pass
-            detail = extract_provider_error_message(body_text)
+            detail = _http_error_detail(err)
             if allow_recovery and _is_stopped_sandbox_exec_error(err.code, detail):
                 self._provider._recover_stopped_sandbox(self, self._profile, current_sandbox_id)
                 return self._exec_internal(
@@ -368,56 +312,15 @@ class DaytonaSandbox(_BaseRemoteSandbox):
             exit_code = -1
         return SandboxExecResult(exit_code, stdout, stderr, elapsed_ms, timed_out=timed_out)
 
-    def list_files(self, relative_path: str = ".") -> list[SandboxFileEntry]:
-        try:
-            return super().list_files(relative_path)
-        except SandboxError as exc:
-            if exc.code == "PROVIDER_ERROR" and not str(exc).strip():
-                raise SandboxError("PROVIDER_ERROR", f"Failed to list files at '{relative_path}'.") from exc
-            raise
-
     def snapshot(self) -> SandboxLeaseRef:
-        snap_id = self._provider._snapshot_remote_sandbox(self.sandbox_id)
-        self.current_lease.snapshot_id = snap_id
-        self.current_lease.state = "snapshotted"
-        self.current_lease.last_active_utc = utc_now_iso()
-        self._provider._lease_store.save(self.current_lease)
-        return self.current_lease
-
-    def destroy(self, purge_workspace: bool = False) -> None:
-        self.revoke_hooks()
-        self._provider._delete_remote_sandbox(self.sandbox_id)
-        if purge_workspace:
-            self._provider._lease_store.delete(self.agent_name, self.thread_key)
-        else:
-            self.current_lease.state = "terminated"
-            self.current_lease.last_active_utc = utc_now_iso()
-            self._provider._lease_store.save(self.current_lease)
+        return self._provider._snapshot_lease(self.current_lease)
 
 
-class DaytonaSandboxProvider:
-    def __init__(
-        self,
-        sandboxes_cfg: dict[str, Any],
-        *,
-        base_dir: Path | None,
-        lease_store: ThreadBackedSandboxLeaseStore,
-        file_store: FileStore | None = None,
-        host_node: str = "local",
-        on_audit_event: Callable[[SandboxAuditEvent], None] | None = None,
-        attach_runtime_hooks: Callable[[dict[str, Any], str, str], SandboxRuntimeHooks | None] | None = None,
-        org_scope: str | None = None,
-        opener: Callable[..., Any] | None = None,
-    ) -> None:
-        self.backend_name = "daytona"
-        self._cfg = sandboxes_cfg
-        self._base_dir = base_dir
-        self._lease_store = lease_store
-        self._file_store = file_store
-        self._host_node = host_node
-        self._on_audit_event = on_audit_event
-        self._attach_hooks = attach_runtime_hooks
-        self._org_scope = (org_scope or "").strip() or None
+class DaytonaSandboxProvider(SandboxProviderBase):
+    backend_name = "daytona"
+
+    def __init__(self, sandboxes_cfg: dict[str, Any], *, opener: Callable[..., Any] | None = None, **kwargs: Any) -> None:
+        super().__init__(sandboxes_cfg, **kwargs)
         self._opener = opener or urlopen
         self._endpoint = str(
             sandboxes_cfg.get("api_url")
@@ -436,32 +339,6 @@ class DaytonaSandboxProvider:
         except (TypeError, ValueError):
             self._wait_timeout_sec = _DEFAULT_WAIT_TIMEOUT_SEC
         self.backend_description = f"daytona ({self._endpoint})"
-        self._active: dict[tuple[str, str], DaytonaSandbox] = {}
-        self._locks_guard = threading.Lock()
-        self._sandbox_locks: dict[tuple[str, str], threading.Lock] = {}
-        self._audit: deque[SandboxAuditEvent] = deque(maxlen=1000)
-
-    def _get_sandbox_lock(self, agent_name: str, thread_key: str) -> threading.Lock:
-        key = (agent_name, thread_key)
-        with self._locks_guard:
-            lock = self._sandbox_locks.get(key)
-            if lock is None:
-                lock = threading.Lock()
-                self._sandbox_locks[key] = lock
-            return lock
-
-    def _record_audit(
-        self,
-        kind: str,
-        agent_name: str,
-        thread_key: str,
-        summary: str,
-        attrs: dict[str, str] | None = None,
-    ) -> None:
-        ev = SandboxAuditEvent(utc_now_iso(), kind, agent_name, thread_key, summary, attrs or {})
-        self._audit.append(ev)
-        if self._on_audit_event is not None:
-            self._on_audit_event(ev)
 
     def _headers(self) -> dict[str, str]:
         hdrs: dict[str, str] = {}
@@ -565,8 +442,7 @@ class DaytonaSandboxProvider:
 
         return payload, bound_daytona_lease_token
 
-    def _build_create_failure_error(self, status_code: int, body_text: str, egress: str) -> SandboxError:
-        detail = extract_provider_error_message(body_text)
+    def _build_create_failure_error(self, status_code: int, detail: str, egress: str) -> SandboxError:
         suffix = f": {detail}" if detail else ""
         if (
             egress.strip().lower() != "allow_all"
@@ -651,17 +527,7 @@ class DaytonaSandboxProvider:
             try:
                 resp = self._api_json("GET", f"/sandbox/{quote(sandbox_id, safe='')}")
             except HTTPError as err:
-                body_text = ""
-                try:
-                    body_text = err.read().decode("utf-8", errors="replace")
-                except Exception:
-                    pass
-                detail = extract_provider_error_message(body_text)
-                suffix = f": {detail}" if detail else ""
-                raise SandboxError(
-                    "PROVIDER_ERROR",
-                    f"Failed to poll stopping Daytona sandbox '{sandbox_id}' (HTTP {err.code}){suffix}.",
-                ) from err
+                raise _http_failure(f"Failed to poll stopping Daytona sandbox '{sandbox_id}'", err) from err
             state = resp.get("state")
             if isinstance(state, str) and state.strip() and state.strip().lower() != "stopping":
                 return state.strip(), _try_extract_toolbox_url(resp)
@@ -670,17 +536,7 @@ class DaytonaSandboxProvider:
         try:
             resp = self._api_json("POST", f"/sandbox/{quote(sandbox_id, safe='')}/start", payload={})
         except HTTPError as err:
-            body_text = ""
-            try:
-                body_text = err.read().decode("utf-8", errors="replace")
-            except Exception:
-                pass
-            detail = extract_provider_error_message(body_text)
-            suffix = f": {detail}" if detail else ""
-            raise SandboxError(
-                "PROVIDER_ERROR",
-                f"Failed to start Daytona sandbox '{sandbox_id}' (HTTP {err.code}){suffix}.",
-            ) from err
+            raise _http_failure(f"Failed to start Daytona sandbox '{sandbox_id}'", err) from err
         toolbox_proxy_url = _try_extract_toolbox_url(resp)
         state = resp.get("state")
         if isinstance(state, str) and state.strip().lower() == "started":
@@ -709,17 +565,7 @@ class DaytonaSandboxProvider:
             try:
                 resp = self._api_json("GET", f"/sandbox/{quote(sandbox_id, safe='')}")
             except HTTPError as err:
-                body_text = ""
-                try:
-                    body_text = err.read().decode("utf-8", errors="replace")
-                except Exception:
-                    pass
-                detail = extract_provider_error_message(body_text)
-                suffix = f": {detail}" if detail else ""
-                raise SandboxError(
-                    "PROVIDER_ERROR",
-                    f"Failed to poll Daytona sandbox '{sandbox_id}' (HTTP {err.code}){suffix}.",
-                ) from err
+                raise _http_failure(f"Failed to poll Daytona sandbox '{sandbox_id}'", err) from err
             state = resp.get("state")
             if isinstance(state, str) and state.strip():
                 last_state = state.strip()
@@ -738,17 +584,7 @@ class DaytonaSandboxProvider:
         try:
             resp = self._api_json("GET", f"/sandbox/{quote(sandbox_id, safe='')}/toolbox-proxy-url")
         except HTTPError as err:
-            body_text = ""
-            try:
-                body_text = err.read().decode("utf-8", errors="replace")
-            except Exception:
-                pass
-            detail = extract_provider_error_message(body_text)
-            suffix = f": {detail}" if detail else ""
-            raise SandboxError(
-                "PROVIDER_ERROR",
-                f"Failed to retrieve Daytona toolbox proxy URL for sandbox '{sandbox_id}' (HTTP {err.code}){suffix}.",
-            ) from err
+            raise _http_failure(f"Failed to retrieve Daytona toolbox proxy URL for sandbox '{sandbox_id}'", err) from err
         url = _try_extract_toolbox_url(resp)
         if not url:
             raise SandboxError(
@@ -763,33 +599,13 @@ class DaytonaSandboxProvider:
         except HTTPError as err:
             if err.code == 404:
                 return
-            body_text = ""
-            try:
-                body_text = err.read().decode("utf-8", errors="replace")
-            except Exception:
-                pass
-            detail = extract_provider_error_message(body_text)
-            suffix = f": {detail}" if detail else ""
-            raise SandboxError(
-                "PROVIDER_ERROR",
-                f"Failed to destroy Daytona sandbox '{sandbox_id}' (HTTP {err.code}){suffix}.",
-            ) from err
+            raise _http_failure(f"Failed to destroy Daytona sandbox '{sandbox_id}'", err) from err
 
     def _snapshot_remote_sandbox(self, sandbox_id: str) -> str:
         try:
             resp = self._api_json("POST", f"/sandbox/{quote(sandbox_id, safe='')}/snapshot", payload={})
         except HTTPError as err:
-            body_text = ""
-            try:
-                body_text = err.read().decode("utf-8", errors="replace")
-            except Exception:
-                pass
-            detail = extract_provider_error_message(body_text)
-            suffix = f": {detail}" if detail else ""
-            raise SandboxError(
-                "PROVIDER_ERROR",
-                f"Daytona snapshot failed for sandbox '{sandbox_id}' (HTTP {err.code}){suffix}; refusing to fabricate a snapshot ID.",
-            ) from err
+            raise _http_failure(f"Daytona snapshot failed for sandbox '{sandbox_id}'", err, "; refusing to fabricate a snapshot ID") from err
         snap_id = resp.get("snapshotId") or resp.get("id") or resp.get("name") or resp.get("snapshot")
         if not isinstance(snap_id, str) or not snap_id.strip():
             raise SandboxError(
@@ -798,36 +614,17 @@ class DaytonaSandboxProvider:
             )
         return snap_id.strip()
 
-    @staticmethod
-    def _is_live_lease_state(state: str | None) -> bool:
-        return str(state or "").lower() in ("running", "snapshotted")
-
-    def acquire(
-        self,
-        agent_name: str,
-        thread_key: str,
-        profile_name: str,
-        profile_cfg: dict[str, Any],
+    def _acquire_under_gate(
+        self, agent_name: str, thread_key: str, profile_name: str, profile_cfg: dict[str, Any]
     ) -> tuple[Any, SandboxLeaseRef, bool, bool]:
-        _validate_cloud_egress("daytona", self._cfg, profile_cfg)
-        lock = self._get_sandbox_lock(agent_name, thread_key)
-        with lock:
-            return self._acquire_under_lock(agent_name, thread_key, profile_name, profile_cfg)
-
-    def _acquire_under_lock(
-        self,
-        agent_name: str,
-        thread_key: str,
-        profile_name: str,
-        profile_cfg: dict[str, Any],
-    ) -> tuple[Any, SandboxLeaseRef, bool, bool]:
+        _validate_cloud_egress(self.backend_name, self._cfg, profile_cfg)
         existing = self._lease_store.load(agent_name, thread_key)
         profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
         runtime_policy_hash = compute_runtime_policy_hash(profile_cfg)
         requested_egress = str(profile_cfg.get("egress", "deny_all")).strip().lower()
         network_policy_hash, firewall_cidrs = self._compute_desired_network_policy(profile_cfg)
 
-        existing_is_live = existing is not None and self._is_live_lease_state(existing.state)
+        existing_is_live = existing is not None and self._is_live_state(existing.state)
         probed_state: str | None = None
         probed_toolbox_url: str | None = None
         restarted_on_acquire = False
@@ -835,7 +632,7 @@ class DaytonaSandboxProvider:
         if existing_is_live:
             exists, probed_state, probed_toolbox_url = self._probe_remote_sandbox(existing.sandbox_id)
             if not exists:
-                stale_sbx = self._active.pop((agent_name, thread_key), None)
+                stale_sbx = self._deactivate(agent_name, thread_key)
                 if stale_sbx is not None:
                     stale_sbx.revoke_hooks()
                 self._record_audit(
@@ -847,19 +644,8 @@ class DaytonaSandboxProvider:
                 existing_is_live = False
                 existing.state = "terminated"
 
-        if (
-            existing_is_live
-            and requested_egress in ("deny_all", "proxy_only")
-            and (
-                existing.profile_hash != profile_hash
-                or existing.metadata.get("networkPolicyHash") != network_policy_hash
-            )
-        ):
-            raise SandboxError(
-                "PROVIDER_ERROR",
-                f"Existing Daytona sandbox '{existing.sandbox_id}' does not match the requested profile/network policy under egress='{requested_egress}'. "
-                "Destroy the existing sandbox lease before re-acquiring with the updated egress policy.",
-            )
+        if existing_is_live:
+            ensure_egress_policy_unchanged(existing, profile_hash, network_policy_hash, requested_egress, "Daytona")
 
         is_daytona_token_bound = (
             existing_is_live
@@ -867,7 +653,7 @@ class DaytonaSandboxProvider:
         )
         reusable_token_bound_sbx: DaytonaSandbox | None = None
         if is_daytona_token_bound:
-            active_sbx = self._active.get((agent_name, thread_key))
+            active_sbx = self._get_active(agent_name, thread_key)
             if (
                 active_sbx is not None
                 and active_sbx._hooks is not None
@@ -908,7 +694,7 @@ class DaytonaSandboxProvider:
                     )
             else:
                 failed_start_sandbox_id = existing.sandbox_id
-                stale_sbx = self._active.pop((agent_name, thread_key), None)
+                stale_sbx = self._deactivate(agent_name, thread_key)
                 if stale_sbx is not None:
                     stale_sbx.revoke_hooks()
                 self._record_audit(
@@ -926,26 +712,8 @@ class DaytonaSandboxProvider:
             if probed_toolbox_url:
                 reusable_token_bound_sbx._toolbox_proxy_url = probed_toolbox_url
                 reusable_token_bound_sbx.current_lease.metadata["toolboxProxyUrl"] = probed_toolbox_url
-            if (
-                restarted_on_acquire
-                and reusable_token_bound_sbx._hooks is not None
-                and reusable_token_bound_sbx._hooks.proxy_ca_pem
-            ):
-                with reusable_token_bound_sbx._suppress_recovery():
-                    ca_res = reusable_token_bound_sbx._exec_internal(
-                        build_provision_proxy_ca_cmd(reusable_token_bound_sbx._hooks.proxy_ca_pem),
-                        working_directory=None,
-                        timeout_sec=30,
-                        extra_env=None,
-                        cwd_override=None,
-                        allow_recovery=False,
-                    )
-                    if ca_res.exit_code != 0:
-                        detail = ca_res.stderr or ca_res.stdout
-                        raise SandboxError(
-                            "PROVIDER_ERROR",
-                            f"Failed to provision proxy CA bundle in Daytona sandbox '{reusable_token_bound_sbx.sandbox_id}': {detail}",
-                        )
+            if restarted_on_acquire:
+                reusable_token_bound_sbx._provision_proxy_ca()
             reusable_token_bound_sbx.current_lease.state = "running"
             reusable_token_bound_sbx.current_lease.last_active_utc = utc_now_iso()
             self._lease_store.save(reusable_token_bound_sbx.current_lease)
@@ -971,15 +739,13 @@ class DaytonaSandboxProvider:
         return sbx, lease, needs_create, hydrated
 
     def _recover_stale_sandbox(self, sandbox: DaytonaSandbox, profile_cfg: dict[str, Any], failed_sandbox_id: str) -> None:
-        lock = self._get_sandbox_lock(sandbox.agent_name, sandbox.thread_key)
-        with lock:
+        with self._gate(sandbox.agent_name, sandbox.thread_key):
             if sandbox.sandbox_id != failed_sandbox_id:
                 return
             self._replace_stale_sandbox_under_lock(sandbox, profile_cfg, failed_sandbox_id)
 
     def _recover_stopped_sandbox(self, sandbox: DaytonaSandbox, profile_cfg: dict[str, Any], failed_sandbox_id: str) -> None:
-        lock = self._get_sandbox_lock(sandbox.agent_name, sandbox.thread_key)
-        with lock:
+        with self._gate(sandbox.agent_name, sandbox.thread_key):
             if sandbox.sandbox_id != failed_sandbox_id:
                 return
             should_delete_old = False
@@ -1000,22 +766,8 @@ class DaytonaSandboxProvider:
                     sandbox.current_lease.state = "running"
                     sandbox.current_lease.last_active_utc = utc_now_iso()
                     self._lease_store.save(sandbox.current_lease)
-                    if restarted and sandbox._hooks is not None and sandbox._hooks.proxy_ca_pem:
-                        with sandbox._suppress_recovery():
-                            ca_res = sandbox._exec_internal(
-                                build_provision_proxy_ca_cmd(sandbox._hooks.proxy_ca_pem),
-                                working_directory=None,
-                                timeout_sec=30,
-                                extra_env=None,
-                                cwd_override=None,
-                                allow_recovery=False,
-                            )
-                            if ca_res.exit_code != 0:
-                                detail = ca_res.stderr or ca_res.stdout
-                                raise SandboxError(
-                                    "PROVIDER_ERROR",
-                                    f"Failed to provision proxy CA bundle in Daytona sandbox '{failed_sandbox_id}': {detail}",
-                                )
+                    if restarted:
+                        sandbox._provision_proxy_ca()
                     self._record_audit(
                         "lifecycle",
                         sandbox.agent_name,
@@ -1046,10 +798,10 @@ class DaytonaSandboxProvider:
             )
 
     def _replace_stale_sandbox_under_lock(self, sandbox: DaytonaSandbox, profile_cfg: dict[str, Any], failed_sandbox_id: str) -> None:
-        self._active.pop((sandbox.agent_name, sandbox.thread_key), None)
+        stored = self._load_recoverable_lease(sandbox, failed_sandbox_id, "Daytona")
+        self._deactivate(sandbox.agent_name, sandbox.thread_key, only=sandbox)
         sandbox.revoke_hooks()
 
-        stored = self._lease_store.load(sandbox.agent_name, sandbox.thread_key) or sandbox.current_lease
         stored.state = "terminated"
         profile_hash = compute_profile_hash(profile_cfg, self._base_dir)
         runtime_policy_hash = compute_runtime_policy_hash(profile_cfg)
@@ -1091,18 +843,12 @@ class DaytonaSandboxProvider:
         override_toolbox_proxy_url: str | None,
         target_sandbox: DaytonaSandbox | None,
     ) -> tuple[DaytonaSandbox, SandboxLeaseRef, bool]:
-        now = utc_now_iso()
         sandbox_id = (
             existing.sandbox_id
             if (not needs_create and existing is not None)
             else compute_sandbox_id("daytona", agent_name, thread_key, self._org_scope)
         )
-        migrations = (
-            (existing.migration_count + 1)
-            if (existing and existing.host_node != self._host_node)
-            else (existing.migration_count if existing else 0)
-        )
-        hooks = self._attach_hooks(profile_cfg, agent_name, thread_key) if self._attach_hooks else None
+        hooks = self._mint_hooks(profile_cfg, agent_name, thread_key)
         created_remote_id: str | None = None
         try:
             merged_env = _build_merged_remote_env(profile_cfg, self._cfg, hooks, None)
@@ -1134,13 +880,8 @@ class DaytonaSandboxProvider:
                 try:
                     resp = self._api_json("POST", "/sandbox", payload=create_payload)
                 except HTTPError as err:
-                    body_text = ""
-                    try:
-                        body_text = err.read().decode("utf-8", errors="replace")
-                    except Exception:
-                        pass
                     raise self._build_create_failure_error(
-                        err.code, body_text, str(profile_cfg.get("egress", "deny_all"))
+                        err.code, _http_error_detail(err), str(profile_cfg.get("egress", "deny_all"))
                     ) from err
 
                 if isinstance(resp.get("id"), str) and resp["id"].strip():
@@ -1155,12 +896,7 @@ class DaytonaSandboxProvider:
             if not toolbox_proxy_url:
                 toolbox_proxy_url = self._fetch_toolbox_proxy_url(sandbox_id)
 
-            readonly_set: set[str] = set()
-            if not needs_create and existing and existing.metadata.get("readonlyPaths"):
-                try:
-                    readonly_set.update(json.loads(existing.metadata["readonlyPaths"]))
-                except Exception:
-                    pass
+            readonly_set = set() if needs_create else load_readonly_paths(existing)
 
             meta: dict[str, str] = dict(existing.metadata) if (not needs_create and existing and existing.metadata) else {}
             if network_policy_hash:
@@ -1175,22 +911,8 @@ class DaytonaSandboxProvider:
             if toolbox_proxy_url:
                 meta["toolboxProxyUrl"] = toolbox_proxy_url
 
-            lease = SandboxLeaseRef(
-                agent_name=agent_name,
-                thread_key=thread_key,
-                profile_name=profile_name,
-                profile_hash=profile_hash,
-                backend="daytona",
-                sandbox_id=sandbox_id,
-                host_node=self._host_node,
-                state="running",
-                snapshot_id=existing.snapshot_id if existing else None,
-                workspace_archive_file_id=existing.workspace_archive_file_id if existing else None,
-                workspace_archive_scope=existing.workspace_archive_scope if existing else None,
-                migration_count=migrations,
-                created_at_utc=existing.created_at_utc if existing else now,
-                last_active_utc=now,
-                metadata=meta,
+            lease = self._build_lease(
+                agent_name, thread_key, profile_name, profile_hash, sandbox_id, existing, self._count_migrations(existing), meta
             )
 
             if target_sandbox is not None:
@@ -1204,65 +926,28 @@ class DaytonaSandboxProvider:
                 if needs_create:
                     sbx._ensure_workdir()
 
-                if hooks is not None and hooks.proxy_ca_pem:
-                    ca_res = sbx._exec_internal(
-                        build_provision_proxy_ca_cmd(hooks.proxy_ca_pem),
-                        working_directory=None,
-                        timeout_sec=30,
-                        extra_env=None,
-                        cwd_override=None,
-                        allow_recovery=False,
-                    )
-                    if ca_res.exit_code != 0:
-                        detail = ca_res.stderr or ca_res.stdout
-                        raise SandboxError(
-                            "PROVIDER_ERROR",
-                            f"Failed to provision proxy CA bundle in Daytona sandbox '{sandbox_id}': {detail}",
-                        )
+                sbx._provision_proxy_ca()
 
-                if (
-                    needs_create
-                    and existing is not None
-                    and existing.workspace_archive_file_id
-                    and self._file_store is not None
-                ):
-                    scope = existing.workspace_archive_scope or archive_scope(agent_name, self._org_scope)
-                    loaded = self._file_store.read_bytes(scope, existing.workspace_archive_file_id)
-                    if loaded is not None:
-                        _, tar_bytes = loaded
-                        sbx.import_workspace_tar_gz(tar_bytes)
-                        hydrated = True
+                tar_gz = self._load_archive(existing) if needs_create else None
+                if tar_gz is not None:
+                    sbx.import_workspace_tar_gz(tar_gz)
+                    hydrated = True
 
-                if needs_create and profile_cfg.get("seed_files"):
-                    if hydrated:
-                        ro_seeds = [sf for sf in (profile_cfg.get("seed_files") or []) if isinstance(sf, dict) and sf.get("readonly")]
-                        seed_cfg = {**profile_cfg, "seed_files": ro_seeds} if ro_seeds else None
-                    else:
-                        seed_cfg = profile_cfg
-
-                    if seed_cfg is not None:
-                        _prepare_seed_targets_writable(sbx, self._base_dir, seed_cfg)
-                        readonly_set.clear()
-                        _apply_seed_files_to_remote(sbx, self._base_dir, self._file_store, seed_cfg, readonly_set)
-
-                    if readonly_set:
-                        _enforce_readonly_seed_files(sbx, sbx.workdir, readonly_set)
-                        meta["readonlyPaths"] = json.dumps(sorted(readonly_set))
-                        lease.metadata = meta
+                # A restored workspace keeps its own files, so only read-only seeds are written again.
+                seeds = seed_entries(profile_cfg, readonly_only=hydrated) if needs_create else []
+                if seeds:
+                    # A snapshot can restore seeds that a previous run already made read-only.
+                    prepare_seed_targets_writable(sbx, self._base_dir, seeds)
+                    apply_seed_files(sbx, self._base_dir, self._file_store, seeds, readonly_set)
+                    enforce_readonly_seed_files(sbx, readonly_set)
+                    store_readonly_paths(meta, readonly_set)
 
             sbx._last_exec_ts = None
             self._lease_store.save(lease)
-            prev = self._active.get((agent_name, thread_key))
-            if prev is not None and prev is not sbx:
-                prev.revoke_hooks()
-            self._active[(agent_name, thread_key)] = sbx
+            self._activate(sbx)
             return sbx, lease, hydrated
         except Exception:
-            if hooks is not None:
-                try:
-                    hooks.revoke()
-                except Exception:
-                    pass
+            revoke_quietly(hooks)
             if created_remote_id:
                 try:
                     self._delete_remote_sandbox(created_remote_id)
@@ -1271,37 +956,18 @@ class DaytonaSandboxProvider:
             raise
 
     def snapshot(self, agent_name: str, thread_key: str) -> SandboxLeaseRef | None:
-        sbx = self._active.get((agent_name, thread_key))
+        sbx = self._get_active(agent_name, thread_key)
         if sbx is not None:
             return sbx.snapshot()
         existing = self._lease_store.load(agent_name, thread_key)
-        if existing is None:
-            return None
-        snap_id = self._snapshot_remote_sandbox(existing.sandbox_id)
-        existing.snapshot_id = snap_id
-        existing.state = "snapshotted"
-        existing.last_active_utc = utc_now_iso()
-        self._lease_store.save(existing)
-        return existing
+        return self._snapshot_lease(existing) if existing is not None else None
 
-    def destroy(self, agent_name: str, thread_key: str, purge_workspace: bool = False) -> bool:
-        lock = self._get_sandbox_lock(agent_name, thread_key)
-        with lock:
-            sbx = self._active.pop((agent_name, thread_key), None)
-            if sbx is not None:
-                sbx.destroy(purge_workspace=purge_workspace)
-                return True
-            existing = self._lease_store.load(agent_name, thread_key)
-            if existing is None:
-                return False
-            self._delete_remote_sandbox(existing.sandbox_id)
-            if purge_workspace:
-                self._lease_store.delete(agent_name, thread_key)
-            else:
-                existing.state = "terminated"
-                existing.last_active_utc = utc_now_iso()
-                self._lease_store.save(existing)
-            return True
+    def _snapshot_lease(self, lease: SandboxLeaseRef) -> SandboxLeaseRef:
+        self._save_snapshotted(lease, self._snapshot_remote_sandbox(lease.sandbox_id))
+        return lease
+
+    def _destroy_backend(self, lease: SandboxLeaseRef, purge_workspace: bool) -> None:
+        self._delete_remote_sandbox(lease.sandbox_id)
 
     def reap_idle(
         self,
@@ -1309,115 +975,34 @@ class DaytonaSandboxProvider:
         snapshot_on_idle: bool,
         is_turn_active: Callable[[str, str], bool] | None = None,
     ) -> int:
-        cutoff = datetime.now(timezone.utc).timestamp() - idle_ttl_sec
-        reaped = 0
-        for candidate in self._lease_store.list_leases(None):
-            if candidate.backend != self.backend_name:
-                continue
-            if not self._is_live_lease_state(candidate.state):
-                continue
-            if is_turn_active is not None and is_turn_active(candidate.agent_name, candidate.thread_key):
-                continue
+        def reap(lease: SandboxLeaseRef, active: Any, _cutoff: float) -> bool:
+            if snapshot_on_idle:
+                try:
+                    lease = active.snapshot() if active is not None else self._snapshot_lease(lease)
+                except Exception as exc:
+                    self._record_audit(
+                        "lifecycle",
+                        lease.agent_name,
+                        lease.thread_key,
+                        f"Snapshot before idle reap failed for Daytona sandbox '{lease.sandbox_id}'; retaining sandbox: {exc}",
+                    )
+                    return False
 
-            lock = self._get_sandbox_lock(candidate.agent_name, candidate.thread_key)
-            if not lock.acquire(blocking=False):
-                continue
-            try:
-                if is_turn_active is not None and is_turn_active(candidate.agent_name, candidate.thread_key):
-                    continue
+            self._delete_remote_sandbox(lease.sandbox_id)
+            removed = self._deactivate(lease.agent_name, lease.thread_key)
+            if removed is not None:
+                removed.revoke_hooks()
+            lease.state = "archived" if snapshot_on_idle else "terminated"
+            lease.last_active_utc = utc_now_iso()
+            self._lease_store.save(lease)
+            self._record_audit(
+                "lifecycle",
+                lease.agent_name,
+                lease.thread_key,
+                f"Reaped idle Daytona sandbox '{lease.sandbox_id}' (idle_ttl_sec={idle_ttl_sec}, snapshotted={snapshot_on_idle}).",
+            )
+            return True
 
-                lease = self._lease_store.load(candidate.agent_name, candidate.thread_key)
-                if lease is None or lease.backend != self.backend_name or not self._is_live_lease_state(lease.state):
-                    continue
-
-                active_sbx = self._active.get((lease.agent_name, lease.thread_key))
-                stored_ts: float | None = None
-                last_iso = lease.last_active_utc or lease.created_at_utc
-                if last_iso:
-                    try:
-                        stored_ts = datetime.fromisoformat(last_iso.replace("Z", "+00:00")).timestamp()
-                    except ValueError:
-                        stored_ts = None
-                exec_ts = getattr(active_sbx, "_last_exec_ts", None) if active_sbx is not None else None
-                last_ts = exec_ts if (exec_ts is not None and (stored_ts is None or exec_ts > stored_ts)) else stored_ts
-                if last_ts is None or last_ts >= cutoff:
-                    continue
-
-                snapshotted = False
-                latest_lease = lease
-                if snapshot_on_idle:
-                    try:
-                        if active_sbx is not None:
-                            latest_lease = active_sbx.snapshot()
-                        else:
-                            snap_id = self._snapshot_remote_sandbox(lease.sandbox_id)
-                            lease.snapshot_id = snap_id
-                            lease.state = "snapshotted"
-                            lease.last_active_utc = utc_now_iso()
-                            self._lease_store.save(lease)
-                            latest_lease = lease
-                        snapshotted = bool(latest_lease.snapshot_id)
-                        if not snapshotted:
-                            continue
-                    except Exception as exc:
-                        self._record_audit(
-                            "lifecycle",
-                            lease.agent_name,
-                            lease.thread_key,
-                            f"Snapshot before idle reap failed for Daytona sandbox '{lease.sandbox_id}'; retaining sandbox: {exc}",
-                        )
-                        continue
-
-                self._delete_remote_sandbox(latest_lease.sandbox_id)
-                removed = self._active.pop((latest_lease.agent_name, latest_lease.thread_key), None)
-                if removed is not None:
-                    removed.revoke_hooks()
-
-                latest_lease.state = "archived" if snapshotted else "terminated"
-                latest_lease.last_active_utc = utc_now_iso()
-                self._lease_store.save(latest_lease)
-                self._record_audit(
-                    "lifecycle",
-                    latest_lease.agent_name,
-                    latest_lease.thread_key,
-                    f"Reaped idle Daytona sandbox '{latest_lease.sandbox_id}' (idle_ttl_sec={idle_ttl_sec}, snapshotted={snapshotted}).",
-                )
-                reaped += 1
-            finally:
-                lock.release()
-        return reaped
-
-    def list_leases(self, agent_name: str | None = None) -> list[SandboxLeaseRef]:
-        return self._lease_store.list_leases(agent_name)
-
-    def list_workspace_files(self, agent_name: str, thread_key: str, relative_path: str = ".") -> list[SandboxFileEntry] | None:
-        sbx = self._active.get((agent_name, thread_key))
-        return sbx.list_files(relative_path) if sbx is not None else None
-
-    def read_workspace_file(self, agent_name: str, thread_key: str, relative_path: str, max_bytes: int = 256 * 1024) -> tuple[bytes, str] | None:
-        sbx = self._active.get((agent_name, thread_key))
-        return (sbx.read_file_bytes(relative_path, max_bytes), Path(relative_path).name) if sbx is not None else None
-
-    def get_audit_events(self, agent_name: str | None = None, thread_key: str | None = None, limit: int = 200) -> list[SandboxAuditEvent]:
-        return [
-            e
-            for e in self._audit
-            if (not agent_name or e.agent_name == agent_name) and (not thread_key or e.thread_key == thread_key)
-        ][-limit:]
-
-    def revoke_active_identity(self, agent_name: str, thread_key: str) -> bool:
-        sbx = self._active.get((agent_name, thread_key))
-        if sbx is None:
-            return False
-        sbx.revoke_hooks()
-        self._record_audit("identity_revoke", agent_name, thread_key, "Revoked active Daytona sandbox identity hooks.")
-        return True
-
-    def close(self) -> None:
-        for sbx in self._active.values():
-            sbx.revoke_hooks()
-        self._active.clear()
-
-
-def create_daytona_sandbox_provider(sandboxes_cfg: dict[str, Any], **kwargs: Any) -> DaytonaSandboxProvider:
-    return DaytonaSandboxProvider(sandboxes_cfg, **kwargs)
+        return self._reap_idle_leases(
+            idle_ttl_sec, is_turn_active, lambda lease: self._is_live_state(lease.state), reap
+        )
