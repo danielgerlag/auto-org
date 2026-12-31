@@ -45,6 +45,8 @@ aorg deploy gcp --project my-project --platform compute --orleans-provider postg
 aorg undeploy gcp --project my-project --region us-central1
 ```
 
+Terraform keeps the keys you pass, and the ones it generates, in plain text in its state in the bucket `<project>-aorg-tfstate`, so limit who can read that bucket. While a deploy runs, they are also in a plan file in a temporary folder that only your user account can read. If a deploy is killed, the next one removes that folder.
+
 ## Terraform stack directly
 
 ```bash
