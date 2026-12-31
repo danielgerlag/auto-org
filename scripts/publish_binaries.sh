@@ -20,12 +20,10 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 IS_WIN=false
 EXT=""
-EXTRA_PROPS=()
 case "$RID" in
   win-*)
     IS_WIN=true
     EXT=".exe"
-    EXTRA_PROPS+=("-p:IncludeAllContentForSelfExtract=true")
     ;;
 esac
 
@@ -36,7 +34,9 @@ publish_tool() {
   local stage_dir="$WORK_DIR/stage-$name"
   local bin_file="${name}${EXT}"
 
-  local props=("${EXTRA_PROPS[@]}")
+  # Bash 3.2 on macOS treats expansion of an empty array as unbound under set -u.
+  local props=()
+  if [ "$IS_WIN" = true ]; then props+=("-p:IncludeAllContentForSelfExtract=true"); fi
   if [ "$name" = aorg ]; then
     local solver="${AORG_STAGED_Z3:-}"
     if [ -z "$solver" ]; then
