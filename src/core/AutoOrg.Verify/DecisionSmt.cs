@@ -16,6 +16,7 @@ internal sealed class DecisionSmt
     private readonly Dictionary<string, Term> _names = [];
     private readonly Dictionary<string, Term> _symbols = [];
     private readonly Dictionary<string, string> _inputs = [];
+    private readonly List<string> _floats = [];
     private readonly List<string> _overflow = [];
     private readonly StringBuilder _commands = new();
 
@@ -60,10 +61,9 @@ internal sealed class DecisionSmt
             case LiteralExpr { Value: double d }: return new(Real(d), Sort.Real);
             case LiteralExpr { Value: string s }: return Symbol(s);
             case IdentExpr ident when _names.TryGetValue(ident.Name, out var term): return term;
-            case MemberExpr { Target: IdentExpr target } m:
-                var name = $"{target.Name}.{m.Member}";
-                if (!_names.TryGetValue(name, out var member)) _names[name] = member = Declare(name, Sort.Real);
-                return member;
+            // A Judgment field may be absent or nonnumeric. A fresh Real
+            // would silently exclude those runtime inputs.
+            case MemberExpr: throw new Unsupported();
             case TunableExpr t when t.MinVal <= t.DefaultVal && t.DefaultVal <= t.MaxVal:
                 var x = Declare($"tunable#{_inputs.Count}", Sort.Real);
                 _commands.AppendLine($"(assert (<= {Real(t.MinVal)} {x.Text} {Real(t.MaxVal)}))");
@@ -125,6 +125,7 @@ internal sealed class DecisionSmt
                 {
                     var sort = p.TypeName == "Float" ? Sort.Real : p.TypeName == "Bool" ? Sort.Bool : Sort.Int;
                     var x = _names[p.Name] = Declare(p.Name, sort);
+                    if (sort == Sort.Real) _floats.Add(x.Text);
                     if (sort == Sort.Int) _commands.AppendLine($"(assert (<= (- 2147483648) {x.Text} 2147483647))");
                 }
             }
@@ -147,6 +148,19 @@ internal sealed class DecisionSmt
             if (result == SmtSat.Unknown) throw new SmtSolverException($"{decision.Name}: Z3 returned unknown.");
             if (result == SmtSat.Sat && property != null)
             {
+                // The Real relaxation may find a gap strictly between adjacent
+                // doubles. Replay with each Float rounded to binary64. Tunables
+                // deliberately remain continuous. A spurious witness is inconclusive.
+                if (_floats.Count != 0)
+                {
+                    var model = solver.GetValues(_floats);
+                    for (int i = 0; i < _floats.Count; i++)
+                    {
+                        var rounded = $"((_ to_fp 11 53) RNE {model[i]})";
+                        solver.Send($"(assert (and (not (fp.isInfinite {rounded})) (= {_floats[i]} (fp.to_real {rounded}))))");
+                    }
+                    if (solver.CheckSat() != SmtSat.Sat) throw new Unsupported();
+                }
                 var values = solver.GetValues(_inputs.Keys.ToArray());
                 var witness = _inputs.Values.Zip(values, (label, value) => $"{label}={value}");
                 throw new SmtSolverException($"{decision.Name}:{property}: {string.Join(", ", witness)}");

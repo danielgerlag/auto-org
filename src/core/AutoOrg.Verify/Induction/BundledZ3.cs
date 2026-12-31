@@ -1,5 +1,8 @@
 using System.Reflection;
 using System.Security.Cryptography;
+using System.Security.AccessControl;
+using System.Security.Principal;
+using System.Runtime.Versioning;
 
 namespace AutoOrg.Verify.Induction;
 
@@ -31,6 +34,51 @@ internal static class BundledZ3
         return Path.Combine(root, "AutoOrg", "solvers");
     }
 
+    // Trust the OS profile and temporary directory boundaries, but never
+    // traverse a redirected or shared writable component beneath them.
+    private static void EnsurePrivatePath(DirectoryInfo directory)
+    {
+        var parent = directory.Parent ?? throw new IOException("Use a private solver cache directory.");
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        if (parent.Parent != null &&
+            !parent.FullName.Equals(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), comparison) &&
+            !parent.FullName.Equals(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), comparison) &&
+            !parent.FullName.Equals(Path.TrimEndingDirectorySeparator(Path.GetTempPath()), comparison))
+            EnsurePrivatePath(parent);
+
+        if (directory.LinkTarget != null)
+            throw new IOException($"Redirected solver cache path: {directory}");
+        if (OperatingSystem.IsWindows())
+        {
+            directory.Create();
+            CheckWindowsAccess(directory.GetAccessControl(), directory.FullName);
+        }
+        else
+        {
+            Directory.CreateDirectory(directory.FullName, ReadExecute | UnixFileMode.UserWrite);
+            var mode = File.GetUnixFileMode(directory.FullName);
+            if ((mode & (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)) != 0)
+                throw new IOException($"Shared writable solver cache path: {directory}");
+        }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void CheckWindowsAccess(FileSystemSecurity acl, string path)
+    {
+        using var identity = WindowsIdentity.GetCurrent();
+        bool Trusted(SecurityIdentifier sid) => identity.User?.Equals(sid) == true ||
+            sid.IsWellKnown(WellKnownSidType.LocalSystemSid) || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid);
+
+        const FileSystemRights modify = FileSystemRights.Write | FileSystemRights.Delete |
+            FileSystemRights.DeleteSubdirectoriesAndFiles | FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership;
+        if (acl.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner || !Trusted(owner))
+            throw new IOException($"Unexpected owner for solver cache path: {path}");
+        foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier)))
+            if (rule.AccessControlType == AccessControlType.Allow && (rule.FileSystemRights & modify) != 0 &&
+                (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0 && !Trusted((SecurityIdentifier)rule.IdentityReference))
+                throw new IOException($"Shared writable solver cache path: {path}");
+    }
+
     // The resource contains the final, possibly signed bytes. Changes to either
     // the solver or its signature get their own directory, even during upgrades.
     internal static SmtSolverInfo Extract(Stream resource, string root)
@@ -40,20 +88,13 @@ internal static class BundledZ3
         var dir = Path.Combine(root, hash);
         var path = Path.Combine(dir, OperatingSystem.IsWindows() ? "z3.exe" : "z3");
         var info = new SmtSolverInfo("z3", path, $"bundled Z3 4.15.4 ({hash[..12]})");
-        if (OperatingSystem.IsWindows())
-            Directory.CreateDirectory(dir);
-        else
-            Directory.CreateDirectory(dir, ReadExecute | UnixFileMode.UserWrite);
-
-        if (new DirectoryInfo(dir).LinkTarget != null ||
-            (!OperatingSystem.IsWindows() && (File.GetUnixFileMode(dir) &
-                (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)) != 0))
-            throw new IOException($"Unsafe solver cache directory: {dir}");
+        EnsurePrivatePath(new DirectoryInfo(dir));
 
         bool Valid(string file)
         {
             if (!File.Exists(file) || new FileInfo(file).LinkTarget != null) return false;
-            if (!OperatingSystem.IsWindows() && File.GetUnixFileMode(file) != ReadExecute) return false;
+            if (OperatingSystem.IsWindows()) CheckWindowsAccess(new FileInfo(file).GetAccessControl(), file);
+            else if (File.GetUnixFileMode(file) != ReadExecute) return false;
             using var stream = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             return SHA256.HashData(stream).AsSpan().SequenceEqual(digest);
         }

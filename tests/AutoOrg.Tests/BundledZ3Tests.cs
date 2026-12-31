@@ -32,6 +32,24 @@ public sealed class BundledZ3Tests
         finally { root.Delete(true); }
     }
 
+    [Fact]
+    public void RejectsSharedOrRedirectedCacheParents()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        var root = Directory.CreateTempSubdirectory();
+        try
+        {
+            var shared = root.CreateSubdirectory("shared");
+            File.SetUnixFileMode(shared.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite |
+                UnixFileMode.UserExecute | UnixFileMode.OtherWrite);
+            var link = Path.Combine(root.FullName, "alias");
+            Directory.CreateSymbolicLink(link, root.FullName);
+            foreach (var parent in new[] { shared.FullName, link })
+                Assert.Throws<IOException>(() => BundledZ3.Extract(new MemoryStream([1]), Path.Combine(parent, "cache")));
+        }
+        finally { root.Delete(true); }
+    }
+
     [ExternalZ3Fact]
     public void DecisionsCheckContinuousCoverageExclusionAndOverflow()
     {
@@ -47,6 +65,8 @@ public sealed class BundledZ3Tests
             return new DecisionSmt().TryCheck(solver, spec.Decisions.Single(), spec.Enums);
         }
 
+        Assert.False(Check("Judgment", "x.missing < 0 => true  x.missing >= 0 => false"));
+        Assert.False(Check("Float", "x <= 1.0 => true  x >= 1.0000000000000002 => false"));
         Assert.True(Check("Float", "x < 0.1 => true  x >= 0.1 => false"));
         Assert.True(Check("Int", "x == 1 => true  x != 1 => false"));
         Assert.False(Check("Int", "x + 1 > 0 => true  x < 0 => false"));

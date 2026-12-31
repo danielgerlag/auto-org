@@ -25,7 +25,9 @@ public static class SmtSolverLocator
 {
     public const string EnvVar = "AORG_SMT_SOLVER";
 
-    public static SmtSolverInfo? Locate(out string reason)
+    public static SmtSolverInfo? Locate(out string reason) => Locate(out reason, z3Only: false);
+
+    internal static SmtSolverInfo? Locate(out string reason, bool z3Only)
     {
         var configured = Environment.GetEnvironmentVariable(EnvVar);
         if (!string.IsNullOrWhiteSpace(configured))
@@ -77,7 +79,7 @@ public static class SmtSolverLocator
             reason = "";
             return new SmtSolverInfo("z3", z3, $"z3 ({z3})");
         }
-        if (FindOnPath("cvc5") is { } cvc5)
+        if (!z3Only && FindOnPath("cvc5") is { } cvc5)
         {
             reason = "";
             return new SmtSolverInfo("cvc5", cvc5, $"cvc5 ({cvc5})");

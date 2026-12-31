@@ -242,7 +242,7 @@ public static class SymbolicBackends
         var decisions = spec.Decisions.Where(d => d.HitPolicy is "first" or "unique").ToList();
         if (decisions.Count == 0) return false;
 
-        var info = SmtSolverLocator.Locate(out note);
+        var info = SmtSolverLocator.Locate(out note, z3Only: true);
         if (info == null || info.Kind == "cvc5")
         {
             if (info != null) note = "Z3 required for this backend";
@@ -251,9 +251,10 @@ public static class SymbolicBackends
             return false;
         }
 
+        SmtSession? session = null;
         try
         {
-            using var solver = SmtSession.Start(info);
+            using var solver = session = SmtSession.Start(info);
             foreach (var decision in decisions)
             {
                 if (new DecisionSmt().TryCheck(solver, decision, spec.Enums)) checkedCount++;
@@ -268,7 +269,7 @@ public static class SymbolicBackends
         {
             failed = true;
             note = e.Message;
-            return checkedCount > 0;
+            return session?.QueryCount > 0;
         }
     }
 
