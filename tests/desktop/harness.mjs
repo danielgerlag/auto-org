@@ -51,20 +51,37 @@ export const call = (url, { method = 'GET', headers = {}, body } = {}) => new Pr
   sent.end(body);
 });
 
-/** A small program for Windows that runs the script of the same name. A .cmd file would cut its arguments at every `&`. */
-let runner;
-function windowsRunner() {
-  if (runner) return runner;
-  const folder = mkdtempSync(join(tmpdir(), 'aorg-runner-')), source = join(folder, 'runner.cs');
-  runner = join(folder, 'runner.exe');
-  writeFileSync(source, `using System; using System.Diagnostics; using System.IO; using System.Reflection;
+/** Compiles a small program for Windows, once. */
+const compiled = {};
+function windowsProgram(name, code) {
+  if (compiled[name]) return compiled[name];
+  const folder = mkdtempSync(join(tmpdir(), `aorg-${name}-`)), source = join(folder, `${name}.cs`), file = join(folder, `${name}.exe`);
+  writeFileSync(source, code);
+  execFileSync(join(process.env.WINDIR, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'), ['/nologo', `/out:${file}`, source]);
+  return compiled[name] = file;
+}
+
+/** Runs the script of the same name. A .cmd file would cut its arguments at every `&`. */
+const windowsRunner = () => windowsProgram('runner', `using System; using System.Diagnostics; using System.IO; using System.Reflection;
 class Runner { static int Main() {
   string self = Assembly.GetExecutingAssembly().Location, line = Environment.CommandLine;
   int end = line.StartsWith("\\"") ? line.IndexOf('"', 1) + 1 : (line + " ").IndexOf(' ');
   var start = new ProcessStartInfo(@"${process.execPath}", "\\"" + Path.ChangeExtension(self, ".mjs") + "\\" " + line.Substring(end)) { UseShellExecute = false };
   using (var node = Process.Start(start)) { node.WaitForExit(); return node.ExitCode; } } }`);
-  execFileSync(join(process.env.WINDIR, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe'), ['/nologo', `/out:${runner}`, source]);
-  return runner;
+
+/**
+ * Kills a process and waits until it is gone, with everything it had open. On Windows a process already counts as gone for
+ * process.kill(pid, 0) while the system is still closing its files, and until then nobody else can write them.
+ */
+async function killAndWait(pid) {
+  if (windows) return execFileSync(windowsProgram('kill', `using System; using System.Diagnostics;
+class Kill { static int Main(string[] args) {
+  try { using (var process = Process.GetProcessById(int.Parse(args[0]))) {
+    try { process.Kill(); } catch (Exception) { /* it is ending already */ }
+    return process.WaitForExit(40000) ? 0 : 1; } }
+  catch (ArgumentException) { return 0; } } }`), [String(pid)]);
+  try { process.kill(pid, 'SIGKILL'); } catch { return; }
+  await until('the host to die', () => { try { process.kill(pid, 0); return false; } catch { return true; } });
 }
 
 /** Writes a command that runs `source` with node, for the environment variables that replace a system program. */
@@ -131,9 +148,7 @@ appendFileSync(${JSON.stringify(notified)}, JSON.stringify({ title, body, url, e
     },
     async kill() {
       const at = endpoint();
-      if (!at) return;
-      try { process.kill(at.processId, 'SIGKILL'); } catch { return; }
-      await until('the host to die', () => { try { process.kill(at.processId, 0); return false; } catch { return true; } });
+      if (at) await killAndWait(at.processId);
     },
     async restart() { await self.kill(); return self.start(); },
     /** A raw HTTP call, as an agent with a shell could make. `token: null` sends no credential. */
