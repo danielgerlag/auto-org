@@ -355,12 +355,13 @@ public static class CounterfactualComparer
         public readonly bool IsBaseline;
         public readonly OrgStepKernel Kernel;
         public readonly Dictionary<string, ActorDecl> Actors;
-        public readonly HashSet<string> Opaque;
         public readonly HashSet<string> AgentNames;
         public readonly Dictionary<string, MsgDecl> Messages;
         public readonly Dictionary<string, ToolDecl> Tools;
         public readonly Dictionary<(string Actor, string Key), ActorInstanceState> States = [];
         public readonly HashSet<(string Actor, string Key)> Tainted = [];
+        /// <summary>Correlations with a turn whose result is unknown. Whether anything after it happens is unknown too.</summary>
+        public readonly HashSet<string> Unknown = new(StringComparer.Ordinal);
         public readonly Dictionary<string, int> EmitCredits = new(StringComparer.Ordinal);
         public readonly Dictionary<(string Correlation, string Role, string Task, string Actor, string Key, string Hash), Queue<string>> Tasks = [];
         public readonly Dictionary<(string Correlation, string Target), List<string>> OpaqueInputs = [];
@@ -380,9 +381,8 @@ public static class CounterfactualComparer
         {
             IsBaseline = isBaseline;
             Kernel = new OrgStepKernel(spec, tunables.Count > 0 ? tunables : null);
-            Actors = spec.Actors.Where(a => !a.IsStateless).ToDictionary(a => a.Name, StringComparer.Ordinal);
+            Actors = spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
             AgentNames = spec.Agents.Select(a => a.Name).ToHashSet(StringComparer.Ordinal);
-            Opaque = spec.Agents.Select(a => a.Name).Concat(spec.Actors.Where(a => a.IsStateless).Select(a => a.Name)).ToHashSet(StringComparer.Ordinal);
             Messages = spec.Messages.GroupBy(m => m.Name).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
             Tools = spec.Tools.GroupBy(t => t.Name).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal);
             TaskDefinitions = spec.RoleTaskDecls.ToDictionary(t => t.Name, t => Fingerprint(t), StringComparer.Ordinal);
@@ -399,14 +399,14 @@ public static class CounterfactualComparer
                 Decisions = DecisionInputs(a.Decisions),
                 Skills = spec.SkillDecls.Where(s => a.SkillNames.Contains(s.Name))
             }), StringComparer.Ordinal);
-            foreach (var actor in spec.Actors.Where(a => a.IsStateless))
-                OpaqueDefinitions[actor.Name] = Fingerprint(new
-                {
-                    Actor = actor,
-                    Decisions = DecisionInputs(OrgModelChecker.ActorDecisionNames(actor))
-                });
 
             static string Fingerprint<T>(T value) => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(value));
+        }
+
+        /// <summary>Marks an instance's state as unknown. A stateless actor has none.</summary>
+        public void Taint(ActorDecl actor, string key)
+        {
+            if (!actor.IsStateless) Tainted.Add((actor.Name, key));
         }
 
         public CorrAcc Acc(string corr)
@@ -436,8 +436,7 @@ public static class CounterfactualComparer
         private readonly HashSet<string> _roleTasks;
         private readonly List<string> _corrOrder = [];
         private readonly HashSet<string> _corrSeen = new(StringComparer.Ordinal);
-        private readonly HashSet<string> _stateless;
-        private readonly List<string> _statelessCorrelations = [];
+        private readonly Dictionary<(string Actor, string Envelope), string> _statelessResults = [];
         private readonly List<CounterfactualStep> _steps = [];
         private readonly List<string> _incompatibilities = [];
         private bool _stepsTruncated;
@@ -461,7 +460,6 @@ public static class CounterfactualComparer
             _cand = new Side(false, candidate, candTunables);
             _roles = baseline.Roles.Select(r => r.Name).ToHashSet(StringComparer.Ordinal);
             _roleTasks = baseline.RoleTaskDecls.Select(t => t.Name).ToHashSet(StringComparer.Ordinal);
-            _stateless = baseline.Actors.Where(a => a.IsStateless).Select(a => a.Name).ToHashSet(StringComparer.Ordinal);
             _origins = new Origin[records.Count];
             _sigs = new string?[records.Count];
             Classify();
@@ -475,14 +473,13 @@ public static class CounterfactualComparer
             for (int i = 0; i < _records.Count; i++)
             {
                 var r = _records[i];
-                if (_stateless.Contains(r.Target)) continue;
                 Origin o;
                 if (!seen.Add(r.EnvelopeId)) o = Origin.Redelivery;
                 else if (r.Sender is OrgStepKernel.TimerSender or OrgStepKernel.ReminderSender) o = Origin.Timer;
                 else if (r.Sender == OrgStepKernel.RoleTaskTimeoutSender) o = Origin.ApprovalTimeout;
                 else if (_roles.Contains(r.Sender) && _roleTasks.Contains(r.MsgType)) o = Origin.Approval;
                 else if (_base.Actors.ContainsKey(r.Sender)) o = Origin.ActorEmit;
-                else if (_base.Opaque.Contains(r.Sender)) o = Origin.Opaque;
+                else if (_base.AgentNames.Contains(r.Sender)) o = Origin.Opaque;
                 else o = Origin.Ingress;
                 _origins[i] = o;
                 if (o == Origin.ActorEmit)
@@ -508,19 +505,17 @@ public static class CounterfactualComparer
             {
                 _ct.ThrowIfCancellationRequested();
                 var r = _records[i];
-                // Stateless actors are opaque: their recorded turns are neither replayed nor used as evidence.
-                if (_stateless.Contains(r.Target))
-                {
-                    _statelessCorrelations.Add(r.CorrelationId);
-                    continue;
-                }
                 var origin = _origins[i];
                 if (_sigs[i] is { } s) _futureEmits[s]--;
                 if (origin == Origin.Redelivery) _futureRedeliveries[r.EnvelopeId]--;
                 if (_corrSeen.Add(r.CorrelationId)) _corrOrder.Add(r.CorrelationId);
 
+                if (_base.Actors.GetValueOrDefault(r.Target) is { IsStateless: true } && IsRetry(r)) continue;
+
                 var env = new OrgEnvelope(r.EnvelopeId, r.CorrelationId, r.Sender, r.Target, r.MsgType, ToPayload(r.Payload));
                 var (deliverBase, baseNote, deliverCand, candNote, candUncertain) = Route(i, r, origin);
+                if (!deliverCand && !candUncertain && _cand.Unknown.Contains(r.CorrelationId))
+                    (candNote, candUncertain) = ($"An earlier turn of this request could not be replayed, so it is unknown whether {r.Target} gets {r.MsgType}.", true);
 
                 var pool = new EffectPool();
                 var recorded = r.EffectResults ?? [];
@@ -549,12 +544,13 @@ public static class CounterfactualComparer
                     if (candUncertain)
                     {
                         CorrAcc.Note(_cand.Acc(r.CorrelationId).Uncertain, candNote ?? "Recorded input does not apply to the candidate.");
+                        _cand.Unknown.Add(r.CorrelationId);
                         // A skipped reply could have changed the receiver's state across correlations.
                         if (_cand.Actors.TryGetValue(env.Target, out var receiver))
                         {
                             var payload = TryCoerce(_cand, env.MsgType, env.Payload) ?? env.Payload;
                             candTurn.Key = OrgStepKernel.ResolveEntityKey(receiver, payload);
-                            _cand.Tainted.Add((receiver.Name, candTurn.Key));
+                            _cand.Taint(receiver, candTurn.Key);
                         }
                     }
                 }
@@ -573,6 +569,19 @@ public static class CounterfactualComparer
                 else if (!Contains(bIn, cIn))
                     CorrAcc.Note(_cand.Acc(k.Correlation).Uncertain, $"{k.Target} receives input the recording never saw; its reply is unknown.");
             }
+        }
+
+        /// <summary>
+        /// Whether a stateless turn is recorded again because its delivery was retried. Its first record stands for all of them, unless
+        /// they got different effect results: then the recording doesn't show which one took effect.
+        /// </summary>
+        private bool IsRetry(ReplayTraceRecord r)
+        {
+            var results = Canon(r.EffectResults ?? []);
+            if (_statelessResults.TryAdd((r.Target, r.EnvelopeId), results)) return false;
+            if (_statelessResults[(r.Target, r.EnvelopeId)] != results)
+                CorrAcc.Note(_base.Acc(r.CorrelationId).TraceGaps, $"{r.Target} handled the same {r.MsgType} again with different effect results.");
+            return true;
         }
 
         private (bool Base, string? BaseNote, bool Cand, string? CandNote, bool CandUncertain) Route(int index, ReplayTraceRecord r, Origin origin)
@@ -634,19 +643,18 @@ public static class CounterfactualComparer
                     var key = (corr, r.Sender);
                     var bIn = _base.OpaqueInputs.GetValueOrDefault(key) ?? [];
                     var cIn = _cand.OpaqueInputs.GetValueOrDefault(key) ?? [];
-                    var kind = _base.AgentNames.Contains(r.Sender) ? "agent" : "stateless actor";
                     if (bIn.Count == 0)
                     {
-                        var note = $"The recording does not contain the input to {kind} {r.Sender}.";
+                        var note = $"The recording does not contain the input to agent {r.Sender}.";
                         CorrAcc.Note(_base.Acc(corr).TraceGaps, note);
                         return (true, note, false, note, true);
                     }
                     if (cIn.Count == 0)
-                        return (true, null, false, $"The candidate never invokes {kind} {r.Sender}, so its recorded output would not exist.", false);
+                        return (true, null, false, $"The candidate never invokes agent {r.Sender}, so its recorded output would not exist.", false);
                     if (_base.OpaqueDefinitions[r.Sender] != _cand.OpaqueDefinitions.GetValueOrDefault(r.Sender))
-                        return (true, null, false, $"The candidate changes {kind} {r.Sender}; its reply is unknown.", true);
+                        return (true, null, false, $"The candidate changes agent {r.Sender}; its reply is unknown.", true);
                     if (cIn.SequenceEqual(bIn)) return (true, null, true, null, false);
-                    return (true, null, false, $"The candidate gives {kind} {r.Sender} different input; its recorded output does not apply.", true);
+                    return (true, null, false, $"The candidate gives agent {r.Sender} different input; its recorded output does not apply.", true);
                 }
 
                 case Origin.Timer:
@@ -771,8 +779,8 @@ public static class CounterfactualComparer
             if (!side.Actors.TryGetValue(rawEnv.Target, out var actor))
             {
                 result.Outcome = "incompatible";
-                result.Detail = side.Opaque.Contains(rawEnv.Target)
-                    ? $"{rawEnv.Target} is not a stateful actor in this law."
+                result.Detail = side.AgentNames.Contains(rawEnv.Target)
+                    ? $"{rawEnv.Target} is an agent in this law, not an actor."
                     : $"Actor {rawEnv.Target} does not exist in this law.";
                 if (side.IsBaseline)
                 {
@@ -807,7 +815,10 @@ public static class CounterfactualComparer
             var skey = (actor.Name, key);
             var state = side.States.TryGetValue(skey, out var st) ? st : ActorInstanceState.CreateInitial(actor);
             if (side.Tainted.Contains(skey))
+            {
+                side.Unknown.Add(corr);
                 CorrAcc.Note(acc.Uncertain, $"{actor.Name}[{key}] state depends on an earlier turn that could not be replayed.");
+            }
 
             OrgStepKernel.TurnSession session;
             try
@@ -842,7 +853,7 @@ public static class CounterfactualComparer
                         {
                             side.MissingEffects++;
                             pool.BaselineKnown = false;
-                            return Unknown(side, acc, skey, result,
+                            return Unknown(side, corr, acc, skey, result,
                                 $"The recording has no result for {display} (incomplete trace).", baselineGap: true);
                         }
                         value = recorded[idx++];
@@ -850,12 +861,12 @@ public static class CounterfactualComparer
                     }
                     else if (!pool.BaselineKnown)
                     {
-                        return Unknown(side, acc, skey, result,
+                        return Unknown(side, corr, acc, skey, result,
                             $"Needs {display}, but no recorded baseline request is available to reuse.");
                     }
                     else if (!pool.TryTake(sig, out value))
                     {
-                        return Unknown(side, acc, skey, result, pool.HasKindName(kindName)
+                        return Unknown(side, corr, acc, skey, result, pool.HasKindName(kindName)
                             ? $"Requests {display} with different arguments than recorded; its result is unknown."
                             : $"Requests {display}, which the recording never made; its result is unknown.");
                     }
@@ -873,7 +884,8 @@ public static class CounterfactualComparer
                 result.Outcome = "error";
                 result.Detail = ex.Message;
                 CorrAcc.Note(acc.Uncertain, $"Kernel error on {actor.Name}[{key}]: {ex.Message}");
-                side.Tainted.Add(skey);
+                side.Unknown.Add(corr);
+                side.Taint(actor, key);
                 return result;
             }
 
@@ -899,7 +911,7 @@ public static class CounterfactualComparer
                     break;
                 case Committed c:
                     result.Outcome = "committed";
-                    side.States[skey] = c.NewState;
+                    if (!actor.IsStateless) side.States[skey] = c.NewState;
                     acc.LearnVerdict = LearnLoopEngine.SelectVerdict(c, acc.LearnVerdict);
                     foreach (var d in c.DecisionsEvaluated)
                     {
@@ -915,11 +927,12 @@ public static class CounterfactualComparer
             return result;
         }
 
-        private static TurnResult Unknown(Side side, CorrAcc acc, (string Actor, string Key) skey, TurnResult result, string reason, bool baselineGap = false)
+        private static TurnResult Unknown(Side side, string corr, CorrAcc acc, (string Actor, string Key) skey, TurnResult result, string reason, bool baselineGap = false)
         {
             result.Outcome = "unknown";
             result.Detail = reason;
-            side.Tainted.Add(skey);
+            side.Unknown.Add(corr);
+            side.Taint(side.Actors[skey.Actor], skey.Key);
             CorrAcc.Note(acc.Uncertain, reason);
             if (baselineGap) CorrAcc.Note(acc.TraceGaps, reason);
             return result;
@@ -957,17 +970,14 @@ public static class CounterfactualComparer
                         acc.OutputValue = em.Payload.GetValueOrDefault("status")?.ToString() ?? em.MsgType;
                         break;
                     }
-                    case EmitMessageOutbox em when side.Opaque.Contains(em.Target):
+                    case EmitMessageOutbox em when side.AgentNames.Contains(em.Target):
                     {
                         var sig = EmitSig(corr, actor.Name, em.Target, em.MsgType, em.Payload);
                         var k = (corr, em.Target);
                         if (!side.OpaqueInputs.TryGetValue(k, out var list)) side.OpaqueInputs[k] = list = [];
                         list.Add(sig);
-                        if (side.AgentNames.Contains(em.Target))
-                        {
-                            Usage.Bump(side.Usage.Agents, em.Target);
-                            AddIntent(result, acc, $"dispatch {em.Target} ({em.MsgType})", $"agent|{em.Target}|{em.MsgType}|{Hash(Canon(em.Payload))}");
-                        }
+                        Usage.Bump(side.Usage.Agents, em.Target);
+                        AddIntent(result, acc, $"dispatch {em.Target} ({em.MsgType})", $"agent|{em.Target}|{em.MsgType}|{Hash(Canon(em.Payload))}");
                         break;
                     }
                     case EmitMessageOutbox em when side.Actors.ContainsKey(em.Target):
@@ -1109,12 +1119,6 @@ public static class CounterfactualComparer
             if (_novelLimitHit)
                 limits.Add($"Candidate-only follow-up turns were capped at {_options.MaxNovelTurns} (depth {_options.MaxNovelDepth}).");
 
-            foreach (var corr in _statelessCorrelations.Where(_corrSeen.Add))
-            {
-                _corrOrder.Add(corr);
-                CorrAcc.Note(_base.Acc(corr).TraceGaps, "Only turns of stateless actors were recorded, and those are not compared.");
-            }
-
             var diffs = new List<CounterfactualCorrelationDiff>();
             foreach (var corr in _corrOrder)
                 diffs.Add(BuildDiff(corr));
@@ -1179,7 +1183,6 @@ public static class CounterfactualComparer
 
             var traceNotes = new List<string>();
             if (truncated) traceNotes.Add("The recording was truncated: earlier turns are missing, so actor state at the start of the window is reconstructed from defaults.");
-            if (_statelessCorrelations.Count > 0) traceNotes.Add($"{_statelessCorrelations.Count} recorded turn(s) of stateless actors were not compared.");
             if (_base.MissingEffects > 0) traceNotes.Add($"{_base.MissingEffects} baseline turn(s) needed effect results the recording does not hold.");
             if (_unreproducedDeliveries > 0) traceNotes.Add($"{_unreproducedDeliveries} recorded delivery(ies) were not reproduced by the baseline replay and were treated as recorded inputs.");
             if (_base.UnrecordedEmits > 0) traceNotes.Add($"{_base.UnrecordedEmits} baseline emit(s) have no matching recorded delivery.");
