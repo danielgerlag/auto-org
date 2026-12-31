@@ -37,6 +37,8 @@
       ],
       "replay_envelopes": [],
       "attempts": 5,
+      "limited_attempts": 4,
+      "first_failed_at_utc": "2026-01-02T03:04:06.123456Z",
       "last_error": "Emit target 'RemovedReceiver' does not exist (from 'Worker', msg 'Ready').",
       "dead": true
     }

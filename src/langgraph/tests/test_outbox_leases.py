@@ -2,6 +2,7 @@
 from asyncio import CancelledError
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import threading
 import time
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from autoorg import outbox_leases
 from autoorg_core import actor_store
 from autoorg_core.actor_store import InMemoryActorStateStore, SqliteActorStateStore, materialize_batch
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
+from autoorg_core.outbox_retry import BatchFailure
 
 
 def _commit(store, key):
@@ -219,7 +221,7 @@ def test_expired_lease_cannot_displace_or_reclaim_after_successor(delivery, monk
         assert store.acknowledge(*ids, owner="replacement")
     else:
         assert not leases.checkpoint(*ids, 1)
-        assert leases.record_failure(*ids, "late", 1, True) is None
+        assert leases.record_failure(*ids, BatchFailure("late", datetime.now(timezone.utc), None)) is None
     assert not leases._renew(snapshot)
     assert not leases.acknowledge(*ids)
     leases.release_thread("parked")
@@ -251,7 +253,7 @@ def test_dead_letter_retires_snapshot_with_its_store_claim(delivery):
     store, leases, batch, ids = delivery
     assert leases.try_acquire("Worker", "key", batch, "t")
     snapshot = leases._lookup(*ids)
-    assert leases.record_failure(*ids, "permanent", 2, True)["dead"]
+    assert leases.record_failure(*ids, BatchFailure("permanent", datetime.now(timezone.utc), None))["dead"]
     assert not leases._renew(snapshot)
     assert not store._is_batch_claimed_by(*ids, leases.owner)
     assert store.load_one("Worker", "key").pending_batches[0]["dead"]

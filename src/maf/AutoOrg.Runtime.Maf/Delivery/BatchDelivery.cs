@@ -70,7 +70,13 @@ internal sealed class BatchDelivery(
         var (actor, key, batch) = committed;
         var below = context.ForBatch() with { Internal = false, Retry = false };
         enclosing.Enter(below);
-        await dispatcher.DispatchAsync(actor, key, batch, hostFor(below), ct: ct).ConfigureAwait(false);
+        // The receiver may have waited for its turn, or for a role, since the stored batch was checked.
+        void CheckWindow(int next)
+        {
+            if (MayRepeatToolCall(batch with { DeliveredThrough = next })) below.CheckWindow?.Invoke();
+        }
+        CheckWindow(0);
+        await dispatcher.DispatchAsync(actor, key, batch, hostFor(below), onDelivered: CheckWindow, ct: ct).ConfigureAwait(false);
         await ReplayAsync(batch, below, start: 0, onDelivered: null, ct).ConfigureAwait(false);
         AddToBacklog(context, below);
     }
@@ -104,15 +110,24 @@ internal sealed class BatchDelivery(
 
         var batch = lease.Batch;
         var cursor = batch.DeliveredThrough;
+        // Runs before each effect up to the one that failed: repeating the earlier ones can outlast the window.
+        void AdvanceTo(int next)
+        {
+            cursor = next;
+            if (cursor <= Math.Max(batch.DeliveredThrough, batch.FailedEffect)
+                && retryPolicy().IsWindowOver(batch.FirstFailedAtUtc, clock.GetUtcNow())
+                && MayRepeatToolCall(batch with { DeliveredThrough = cursor }))
+                throw new OutboxRetryWindowException(batch.FirstFailedAtUtc!.Value, batch.LastError);
+        }
+        context = context with { CheckWindow = () => AdvanceTo(cursor) };
         try
         {
             // Never wait for another batch while holding a lease, turn lock or pool slot. The retry checks the head again.
             if (lease.Deferred) throw new DeliveryDeferredException("earlier_tool_batch");
-            if (retryPolicy().IsWindowOver(batch.FirstFailedAtUtc, clock.GetUtcNow()) && MayRepeatToolCall(batch))
-                throw new OutboxRetryWindowException(batch.FirstFailedAtUtc!.Value, batch.LastError);
+            AdvanceTo(cursor);
             // Losing the lease cancels its token: the new holder owns the remaining effects and the acknowledgement.
-            await dispatcher.DispatchAsync(actor, key, batch, hostFor(context), cursor, next => cursor = next, lease.Token).ConfigureAwait(false);
-            await ReplayAsync(batch, context, cursor - batch.Effects.Count, next => cursor = next, lease.Token).ConfigureAwait(false);
+            await dispatcher.DispatchAsync(actor, key, batch, hostFor(context), cursor, AdvanceTo, lease.Token).ConfigureAwait(false);
+            await ReplayAsync(batch, context, cursor - batch.Effects.Count, AdvanceTo, lease.Token).ConfigureAwait(false);
             if (!await lease.TryAcknowledgeAsync().ConfigureAwait(false)) return null;
             flow.MarkAcknowledged(RetryKey(actor, key, batch));
             return (batch, false);
@@ -132,19 +147,19 @@ internal sealed class BatchDelivery(
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             // Stored progress starts a new count for the effect that failed now. If it can't be stored, the old count goes on.
-            var progressed = false;
+            var counted = batch;
             if (cursor > batch.DeliveredThrough)
             {
-                try { progressed = await lease.TryCheckpointAsync(cursor).ConfigureAwait(false); } catch { }
+                try { if (await lease.TryCheckpointAsync(cursor).ConfigureAwait(false)) counted = batch.Advanced(cursor); } catch { }
             }
             var failedEffect = cursor < batch.Effects.Count ? batch.Effects[cursor].Effect : null;
             var kind = KindOf(ex, failedEffect);
             var (limited, now) = (kind == DeliveryFailureKind.Limited, clock.GetUtcNow());
             var next = retryPolicy().NextAttempt(kind,
-                (progressed ? 0 : batch.Attempts) + 1, (progressed ? 0 : batch.LimitedAttempts) + (limited ? 1 : 0),
-                progressed ? null : batch.FirstFailedAtUtc, now);
-            if (await lease.RecordFailureAsync(new BatchFailure(ex.Message, now, next, limited)).ConfigureAwait(false) is { } failed)
-                RecordFailure(actor, key, failed, ex.GetType().Name, ModelFailure.Summarize(ex), kind == DeliveryFailureKind.Permanent);
+                counted.Attempts + 1, counted.LimitedAttempts + (limited ? 1 : 0), counted.FirstFailedAtUtc, now);
+            if (await lease.RecordFailureAsync(new BatchFailure(ex.Message, now, next, limited, cursor)).ConfigureAwait(false) is { } failed)
+                // Nothing was tried after the window, so the effect that failed is the stored one.
+                RecordFailure(actor, key, failed, ex is OutboxRetryWindowException ? failed.CurrentEffect : failedEffect, ex.GetType().Name, ModelFailure.Summarize(ex), kind == DeliveryFailureKind.Permanent);
             throw;
         }
     }
@@ -206,9 +221,9 @@ internal sealed class BatchDelivery(
 
     /// <summary>Records that an operator stopped a batch, which is dead now.</summary>
     public void RecordStopped(ActorDecl actor, string key, ActorDeliveryBatch stopped)
-        => RecordFailure(actor, key, stopped, "StoppedByOperator", stopped.LastError!, permanent: false);
+        => RecordFailure(actor, key, stopped, stopped.CurrentEffect, "StoppedByOperator", stopped.LastError!, permanent: false);
 
-    private void RecordFailure(ActorDecl actor, string key, ActorDeliveryBatch batch, string errorType, string error, bool permanent)
+    private void RecordFailure(ActorDecl actor, string key, ActorDeliveryBatch batch, OutboxEffect? failedEffect, string errorType, string error, bool permanent)
     {
         var principal = $"{actor.Name}[{key}]";
         if (!batch.Dead)
@@ -235,7 +250,7 @@ internal sealed class BatchDelivery(
             new KeyValuePair<string, object?>("org.permanent", permanent));
         events.WriteError($"[autoorg.outbox] batch '{batch.BatchId}' for {principal} dead-lettered after {batch.Attempts} attempts: {error}");
         // The agent's turn threw this failure instead of escalating it, so that the batch could retry. Now nothing will.
-        if (batch.CurrentEffect is EmitMessageOutbox emit && instances.Current.Agents.TryGetValue(emit.Target, out var binding))
+        if (failedEffect is EmitMessageOutbox emit && instances.Current.Agents.TryGetValue(emit.Target, out var binding))
             events.RecordHarnessEscalation(batch.CorrelationId, binding.Agent, "AGENT_ERROR_ESCALATE", $"ModelError:{errorType}");
     }
 
@@ -257,9 +272,9 @@ internal sealed class LocalOutboxHost(EnvelopeRouter router, IRoleTaskHandler ro
 
     /// <summary>A role's answer comes from outside the organization, so it starts a new count of hops, as a parked answer does.</summary>
     public Task SendRoleResponseAsync(OrgEnvelope response, CancellationToken ct)
-        => router.SendAsync(response, context with { HopCount = 0 }, ct);
+        => router.SendAsync(response, context with { HopCount = 0, CheckWindow = null }, ct);
 
     /// <summary>A new count of hops too. The timeout turn's batch is delivered right away, before the effects that follow the role task.</summary>
     public Task SendRoleTimeoutAsync(OrgEnvelope timeout, CancellationToken ct)
-        => router.RouteAsync(timeout, context with { Committed = null, HopCount = 0 }, ct);
+        => router.RouteAsync(timeout, context with { Committed = null, HopCount = 0, CheckWindow = null }, ct);
 }

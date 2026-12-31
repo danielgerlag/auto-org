@@ -17,6 +17,7 @@ from pathlib import Path
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Iterable
 from typing import Any, Callable
 
@@ -43,6 +44,9 @@ from autoorg_core.schedulers import (
     ScheduledTimerFire,
     create_reminder_store,
     dispatch_reminder_tick,
+)
+from autoorg_core.outbox_retry import (
+    BatchChange, BatchFailure, BatchResult, OutboxRetryPolicy, OutboxRetryWindowError, batch_version, failed_effect, format_utc, is_failed,
 )
 from autoorg_core.migration import find_migration, migrate_actor_state
 from autoorg_core.telemetry import JsonlReplayRecorder, OrgTelemetry, delivery_metrics
@@ -76,6 +80,28 @@ _log = logging.getLogger(__name__)
 
 class RoleTaskNotFoundError(LookupError):
     """No parked `interrupt()` role task matches the requested correlation/response."""
+
+
+_RECOVERY_CONCURRENCY = 8
+
+
+def _describe_effect(batch: dict[str, Any]) -> str:
+    """What failed, or what the batch delivers next, for people."""
+    effects, index = batch["effects"], failed_effect(batch)
+    if index >= len(effects):
+        return "replay"
+    effect = effects[index]
+    match effect["kind"]:
+        case "invoke_tool":
+            return f"{effect['tool_name']}.{effect['op_name']}"
+        case "emit":
+            return f"emit {effect['envelope']['msg_type']} -> {effect['envelope']['target']}"
+        case "assign_role_task":
+            return f"assign {effect['task_name']} -> {effect['role_name']}"
+        case "append_memory" | "curate_memory" as kind:
+            return f"{kind.removesuffix('_memory')} {effect['memory_name']}"
+        case kind:
+            return kind
 
 
 class AutoOrgLangGraphEngine:
@@ -198,12 +224,15 @@ class AutoOrgLangGraphEngine:
                 for effect in batch["effects"][:cursor]:
                     if effect["kind"] == "invoke_tool":
                         self.budgets.restore_tool_charge(batch["correlation_id"], effect["tool_name"], effect["idempotency_key"])
-        self.outbox_max_attempts = 8
+        # When failed outbox batches are tried again and when they are parked as dead. From `[delivery] failure_*`.
+        self.outbox_retry = OutboxRetryPolicy.from_binding(self.bindings.delivery)
         self._leases = OutboxDeliveryLeases(
             self.actor_store, self.internal_delivery, self.org_name,
             is_stateless=lambda name: bool(self.kernel.actors.get(name, {}).get("isStateless")),
-            record_flight=self._record_flight, retry=lambda *batch: self._deliveries.retry(*batch),
+            record_flight=self._record_flight, retry=lambda *batch: self._deliveries.retry(*batch), now=self._utc_now,
         )
+        self._recovery_slots = threading.BoundedSemaphore(_RECOVERY_CONCURRENCY)
+        self._recovery_wait_seconds = 10.0
         self._owner_cascade = threading.BoundedSemaphore(self.bindings.ingress.cascade_concurrency)
 
         self.files: FileStore = file_store or create_file_store(self.bindings.files, base_dir)
@@ -305,13 +334,14 @@ class AutoOrgLangGraphEngine:
             record_flight=self._record_flight,
             record_escalation=self._record_escalation,
         )
-        batches = BatchDelivery(
+        self._batches = batches = BatchDelivery(
             instances=self._instances,
             store=self.actor_store,
             leases=self._leases,
             dispatcher=dispatcher,
             flow=self.internal_delivery,
-            max_attempts=lambda: self.outbox_max_attempts,
+            retry_policy=lambda: self.outbox_retry,
+            now=self._utc_now,
             retry=lambda *batch: self._deliveries.retry(*batch),
             record_flight=self._record_flight,
             record_escalation=self._record_escalation,
@@ -654,48 +684,109 @@ class AutoOrgLangGraphEngine:
         """Replay materialized batches at least once, without holding source turn locks."""
         return self._recover_entries(self.actor_store.load_all(), reason="startup")
 
+    def _utc_now(self) -> datetime:
+        return datetime.fromtimestamp(self._clock(), timezone.utc)
+
     def list_dead_outbox_batches(self) -> list[dict[str, Any]]:
-        dead: list[dict[str, Any]] = []
-        for entry in self.actor_store.load_all():
-            for batch in entry.pending_batches:
-                if batch.get("dead"):
-                    dead.append({
-                        "actorName": entry.actor_name,
-                        "key": entry.key,
-                        "batchId": batch["batch_id"],
-                        "inputEnvelopeId": batch["input_envelope_id"],
-                        "correlationId": batch["correlation_id"],
-                        "createdAtUtc": batch["created_at_utc"],
-                        "attempts": batch.get("attempts", 0),
-                        "lastError": batch.get("last_error"),
-                        "effectCount": len(batch["effects"]),
-                        "replayCount": len(batch["replay_envelopes"]),
-                    })
-        return dead
+        """Batches that need a person."""
+        return self._list_failed(dead=True)
 
-    def requeue_dead_outbox_batch(self, batch_id: str) -> tuple[bool, bool, str | None, str | None]:
-        for entry in self.actor_store.load_all():
-            match = next((b for b in entry.pending_batches if b["batch_id"] == batch_id), None)
-            if match is None:
-                continue
-            changed = self.actor_store.requeue_dead_batch(entry.actor_name, entry.key, batch_id)
-            if changed:
-                self._record_flight(match["correlation_id"], f"{entry.actor_name}[{entry.key}]",
-                                    "OUTBOX_BATCH_REQUEUED", f"batch={batch_id}")
-            return changed, True, entry.actor_name, entry.key
-        return False, False, None, None
+    def list_retrying_outbox_batches(self) -> list[dict[str, Any]]:
+        """Batches that failed and will be tried again without anyone's help."""
+        return self._list_failed(dead=False)
 
-    def discard_dead_outbox_batch(self, batch_id: str) -> tuple[bool, bool, str | None, str | None]:
-        for entry in self.actor_store.load_all():
-            match = next((b for b in entry.pending_batches if b["batch_id"] == batch_id), None)
-            if match is None:
-                continue
-            changed = self.actor_store.discard_dead_batch(entry.actor_name, entry.key, batch_id)
-            if changed:
-                self._record_flight(match["correlation_id"], f"{entry.actor_name}[{entry.key}]",
-                                    "OUTBOX_BATCH_DISCARDED", f"batch={batch_id}")
-            return changed, True, entry.actor_name, entry.key
-        return False, False, None, None
+    def _list_failed(self, dead: bool) -> list[dict[str, Any]]:
+        now = self._utc_now()
+        return [{
+            "actorName": entry.actor_name,
+            "key": entry.key,
+            "batchId": batch["batch_id"],
+            "version": batch_version(batch),
+            "inputEnvelopeId": batch["input_envelope_id"],
+            "correlationId": batch["correlation_id"],
+            "createdAtUtc": batch["created_at_utc"],
+            "effect": _describe_effect(batch),
+            "attempts": batch.get("attempts", 0),
+            "lastError": batch.get("last_error"),
+            "firstFailedAtUtc": batch.get("first_failed_at_utc"),
+            "nextAttemptAtUtc": batch.get("next_attempt_at_utc"),
+            "givesUpAtUtc": None if dead else format_utc(self.outbox_retry.window_end(batch, now)),
+            "needsConfirmation": self._needs_confirmation(batch),
+            "effectCount": len(batch["effects"]),
+            "replayCount": len(batch["replay_envelopes"]),
+        } for entry in self.actor_store.load_all() for batch in entry.pending_batches if is_failed(batch, dead)]
+
+    def _needs_confirmation(self, batch: dict[str, Any]) -> bool:
+        return self.outbox_retry.is_window_over(batch, self._utc_now()) and self._batches.may_repeat_tool_call(batch)
+
+    def requeue_dead_outbox_batch(self, batch_id: str, confirmed: bool = False, version: str | None = None) -> BatchResult:
+        """Delivers a dead batch again, at the next recovery. `confirmed` means that someone checked that repeating its tool call
+        is safe. The retry window starts again then. With `version`, only while the batch still has that `batch_version`."""
+        return self._requeue(batch_id, dead=True, confirmed=confirmed, version=version)
+
+    def retry_outbox_batch_now(self, batch_id: str, version: str | None = None) -> BatchResult:
+        """Tries a retrying batch at the next recovery instead of at its next attempt."""
+        return self._requeue(batch_id, dead=False, confirmed=False, version=version)
+
+    def _requeue(self, batch_id: str, dead: bool, confirmed: bool, version: str | None) -> BatchResult:
+        def change(actor: str, key: str, batch: dict[str, Any], owner: str) -> BatchChange:
+            if not confirmed and self._needs_confirmation(batch):
+                return BatchChange.NEEDS_CONFIRMATION
+            if not self.actor_store.requeue_batch(actor, key, batch_id, owner, dead=dead, restart_window=confirmed):
+                return BatchChange.DELIVERING
+            self._record_flight(batch["correlation_id"], f"{actor}[{key}]", "OUTBOX_BATCH_REQUEUED",
+                                f"batch={batch_id}{' confirmed=true' if confirmed else ''}")
+            return BatchChange.DONE
+
+        return self._change_failed(batch_id, dead, version, change)
+
+    def stop_retrying_outbox_batch(self, batch_id: str, version: str | None = None) -> BatchResult:
+        """Stops retrying a batch and parks it as dead, so it can be requeued or discarded."""
+        def change(actor: str, key: str, batch: dict[str, Any], owner: str) -> BatchChange:
+            stopped = self.actor_store.record_batch_failure(actor, key, batch_id, BatchFailure(
+                f"Stopped by an operator. Last error: {batch.get('last_error')}", self._utc_now(), None), owner=owner)
+            if stopped is None:
+                return BatchChange.DELIVERING
+            self._batches.record_stopped(actor, key, stopped)
+            return BatchChange.DONE
+
+        return self._change_failed(batch_id, False, version, change)
+
+    def _change_failed(
+        self, batch_id: str, dead: bool, version: str | None, change: Callable[[str, str, dict[str, Any], str], BatchChange],
+    ) -> BatchResult:
+        """Runs `change` on a failed batch under a lease, so no attempt runs meanwhile and the batch it gets is current."""
+        found = self._find_batch(batch_id)
+        if found is None:
+            return BatchResult(BatchChange.NOT_FOUND)
+        actor, key, batch = found
+        if not is_failed(batch, dead):
+            return BatchResult(BatchChange.WRONG_STATUS, actor, key)
+
+        def under_lease(current: dict[str, Any] | None, owner: str) -> BatchChange:
+            if current is None:
+                return BatchChange.NOT_FOUND
+            if not is_failed(current, dead):
+                return BatchChange.WRONG_STATUS
+            if version is not None and version != batch_version(current):
+                return BatchChange.CHANGED
+            return change(actor, key, current, owner)
+
+        return BatchResult(self._leases.change_for_operator(actor, key, batch_id, under_lease), actor, key)
+
+    def _find_batch(self, batch_id: str) -> tuple[str, str, dict[str, Any]] | None:
+        return next(((entry.actor_name, entry.key, batch) for entry in self.actor_store.load_all()
+                     for batch in entry.pending_batches if batch["batch_id"] == batch_id), None)
+
+    def discard_dead_outbox_batch(self, batch_id: str) -> BatchResult:
+        found = self._find_batch(batch_id)
+        if found is None:
+            return BatchResult(BatchChange.NOT_FOUND)
+        actor, key, batch = found
+        if not self.actor_store.discard_dead_batch(actor, key, batch_id):
+            return BatchResult(BatchChange.WRONG_STATUS, actor, key)
+        self._record_flight(batch["correlation_id"], f"{actor}[{key}]", "OUTBOX_BATCH_DISCARDED", f"batch={batch_id}")
+        return BatchResult(BatchChange.DONE, actor, key)
 
     def _recover_entries(self, entries: list[Any], reason: str = "reaper", catch_per_batch: bool = False) -> int:
         recovered = 0
@@ -711,7 +802,8 @@ class AutoOrgLangGraphEngine:
                         delivery_metrics().add_outbox_recovered(self.org_name, reason)
                         recovered += len(batch["effects"]) + len(batch["replay_envelopes"])
                 except Exception as exc:
-                    if not catch_per_batch and not isinstance(exc, (*TOOL_BUDGET_ERRORS, MemoryAccessDeniedError)):
+                    if not catch_per_batch and not isinstance(
+                            exc, (*TOOL_BUDGET_ERRORS, MemoryAccessDeniedError, OutboxRetryWindowError)):
                         raise
         return recovered
 
@@ -946,6 +1038,36 @@ class AutoOrgLangGraphEngine:
         return IngressInbox(self, store, ingress or self.bindings.ingress, pod_id=pod_id,
                             clock=self._clock, owns_store=owns, recover_outboxes=recover_outboxes)
 
-    def recover_stale_distributed_outboxes(self, min_age_seconds: float = 3.0) -> int:
-        """Recover batches by their original age, including non-actor destinations and approvals."""
-        return self._recover_entries(self.actor_store.load_stale_pending_outboxes(min_age_seconds), reason="reaper", catch_per_batch=True)
+    def recover_stale_distributed_outboxes(self, min_age_seconds: float = 3.0, *, reason: str = "reaper") -> int:
+        """Recover batches by their original age, including non-actor destinations and approvals. `reason` labels the metric."""
+        # Several actors at once, those that never failed first: a tool that is down can hold each of its calls until they time out.
+        waiting = deque(sorted(self.actor_store.load_stale_pending_outboxes(min_age_seconds),
+                               key=lambda entry: any(b.get("first_failed_at_utc") for b in entry.pending_batches)))
+        recovered: list[int] = []
+
+        def work() -> None:
+            try:
+                while True:
+                    try:
+                        entry = waiting.popleft()
+                    except IndexError:
+                        return
+                    try:
+                        recovered.append(self._recover_entries([entry], reason=reason, catch_per_batch=True))
+                    except Exception:
+                        _log.exception("Recovery of %s[%s] failed", entry.actor_name, entry.key)
+            finally:
+                self._recovery_slots.release()
+
+        # Not a ThreadPoolExecutor: the interpreter waits for its threads on exit, so a tool that hangs would keep the process alive.
+        workers: list[threading.Thread] = []
+        count = min(len(waiting), _RECOVERY_CONCURRENCY)
+        while len(workers) < count and self._recovery_slots.acquire(blocking=False):
+            workers.append(threading.Thread(target=work, name="aorg-outbox-recovery", daemon=True))
+            workers[-1].start()
+        # A call that hangs keeps its slot, but the next sweep must still find what the other actors have to retry.
+        deadline = time.monotonic() + self._recovery_wait_seconds
+        for worker in workers:
+            worker.join(max(0.0, deadline - time.monotonic()))
+        waiting.clear()
+        return sum(recovered)

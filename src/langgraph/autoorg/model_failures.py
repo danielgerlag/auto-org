@@ -40,6 +40,10 @@ def is_transient_model_failure(exc: BaseException) -> bool:
     return False
 
 
+def is_transient_bedrock_error(exc: BaseException) -> bool:
+    return any(bedrock is not None and bedrock.is_transient for bedrock in map(_bedrock_error, _causes(exc)))
+
+
 def call_with_retry(call: Callable[[], _T], policy: RetryPolicy, on_retry: Callable[[str, float, int], None]) -> _T:
     """Repeats a model call that failed for a reason `policy` covers, waiting `Retry-After` or 2, 4, 8... seconds.
 

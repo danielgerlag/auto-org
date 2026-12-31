@@ -11,7 +11,9 @@ import openai
 import pytest
 
 from autoorg import AutoOrgLangGraphEngine, ProofPolicy
+from autoorg.delivery.context import BatchRef, CommittedBatch, DeliveryContext, PendingApproval, SourceEffect
 from autoorg_core.bundle import compute_law_sha256
+from autoorg_core.outbox_retry import OutboxRetryPolicy
 
 SPEC = """
 org RuntimeEventsOrg version "1.0.0"
@@ -164,7 +166,7 @@ def test_permanent_model_failure_escalates_and_acknowledges_the_batch(tmp_path, 
 
 def test_transient_model_failure_retries_the_batch_then_dead_letters_with_an_escalation(tmp_path, bundle):
     with engine_for(tmp_path, bundle, unreachable(), unreachable(), reply(ANSWER), reply()) as engine:
-        engine.outbox_max_attempts = 2
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0, max_attempts=2)
         with pytest.raises(openai.APIConnectionError):
             ask(engine)
         batch, = pending(engine)
@@ -186,6 +188,37 @@ def test_transient_model_failure_retries_the_batch_then_dead_letters_with_an_esc
         assert len(events(engine, "OUTBOX_IRREVERSIBLE_CALL")) == 1
 
 
+def test_a_batch_that_is_too_old_escalates_for_the_agent_that_failed(tmp_path, bundle, monkeypatch):
+    """Also when the progress before the agent was lost, so that the stored cursor still points at the tool."""
+    def lost(*_):
+        raise OSError("store down")
+
+    with engine_for(tmp_path, bundle, unreachable()) as engine:
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0)
+        monkeypatch.setattr(engine.actor_store, "try_checkpoint_batch", lost)
+        with pytest.raises(openai.APIConnectionError):
+            ask(engine)
+        assert not pending(engine)[0].get("delivered_through")
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0, window_seconds=0.0)
+        engine.recover_pending_outboxes()
+        assert pending(engine)[0]["dead"]
+        assert engine.escalations == ["Lead:run:ModelError:OutboxRetryWindowError"]
+
+
+def test_an_approval_that_fails_for_good_below_an_agent_escalates(tmp_path, bundle):
+    """The agent's message is given up with the batch, as when the agent itself fails."""
+    with engine_for(tmp_path, bundle, unreachable()) as engine:
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0)
+        with pytest.raises(openai.APIConnectionError):
+            ask(engine)
+        batch, = pending(engine)
+        source = SourceEffect(BatchRef.of(CommittedBatch("Desk", "A", batch)), 1)
+        lease = engine._leases.acquire_durable("Desk", "A", batch, "thread")
+        engine._batches.fail_leased(lease, status_error(400), PendingApproval({"task_id": "t"}, DeliveryContext(source=source)))
+        assert pending(engine)[0]["dead"]
+        assert engine.escalations == ["Lead:run:ModelError:APIStatusError"]
+
+
 def test_transient_failure_after_a_tool_call_escalates_instead_of_repeating_it(tmp_path, bundle):
     with engine_for(tmp_path, bundle, reply(("Lookup_find", {"id": "A"})), unreachable()) as engine:
         ask(engine)
@@ -204,6 +237,7 @@ def test_failure_after_an_emit_delivers_the_message_without_escalating(tmp_path,
         assert not engine.escalations and not pending(engine)
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_redelivery_after_a_failed_turn_replays_its_messages_instead_of_running_again(tmp_path, bundle):
     with engine_for(tmp_path, bundle, reply(("Lookup_find", {"id": "A"}), ANSWER), unreachable()) as engine:
         delivered, model = [], engine.model_drivers["foundry"].turn_client

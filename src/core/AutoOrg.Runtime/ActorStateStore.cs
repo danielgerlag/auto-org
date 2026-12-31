@@ -28,7 +28,7 @@ public sealed record ActorDeliveryBatch(
     int DeliveredThrough = 0, int HopCount = 0)
 {
     /// <summary>
-    /// When the effect at <see cref="DeliveredThrough"/> first failed. A requeue keeps it, because that is how old the tool's
+    /// When the current effect first failed. A requeue keeps it, because that is how old the tool's
     /// idempotency key is.
     /// </summary>
     public DateTimeOffset? FirstFailedAtUtc { get; init; }
@@ -36,13 +36,20 @@ public sealed record ActorDeliveryBatch(
     public DateTimeOffset? NextAttemptAtUtc { get; init; }
     /// <summary>How many of <see cref="Attempts"/> were <see cref="DeliveryFailureKind.Limited"/>.</summary>
     public int LimitedAttempts { get; init; }
+    /// <summary>
+    /// The last effect that failed. It is behind <see cref="DeliveredThrough"/> when the progress before it couldn't be stored.
+    /// Storing that progress later must not make a call look new that was already tried.
+    /// </summary>
+    public int FailedEffect { get; init; }
 
     public bool ContainsToolCall() => Effects.Any(e => e.Effect is InvokeIrreversibleToolOutbox);
 
     public bool IsDue(DateTimeOffset now) => !Dead && (NextAttemptAtUtc is not { } next || next <= now);
 
-    /// <summary>The effect to deliver next. Null when only replays are left.</summary>
-    public OutboxEffect? CurrentEffect => DeliveredThrough < Effects.Count ? Effects[DeliveredThrough].Effect : null;
+    /// <summary>The effect that failed, or else the one to deliver next. Null when it is a replay.</summary>
+    public OutboxEffect? CurrentEffect => Effects.ElementAtOrDefault(CurrentIndex)?.Effect;
+
+    private int CurrentIndex => Math.Max(DeliveredThrough, FailedEffect);
 
     /// <summary>
     /// Changes when the batch isn't what somebody looked at any more: another of its effects is failing now, it was given up,
@@ -50,7 +57,7 @@ public sealed record ActorDeliveryBatch(
     /// version includes its last failure, so one that was sent again and died in another way is different.
     /// </summary>
     public string Version => string.Create(CultureInfo.InvariantCulture,
-        $"{DeliveredThrough}.{FirstFailedAtUtc?.ToUnixTimeMilliseconds()}.{(Dead ? $"dead.{Attempts}.{ActorStateCodec.Digest(LastError ?? "")[..16]}" : "retrying")}");
+        $"{CurrentIndex}.{FirstFailedAtUtc?.ToUnixTimeMilliseconds()}.{(Dead ? $"dead.{Attempts}.{ActorStateCodec.Digest(LastError ?? "")[..16]}" : "retrying")}");
 
     /// <summary>Whether the batch is dead, or for false, whether it failed and is tried again by itself.</summary>
     public bool IsFailed(bool dead) => Dead == dead && (dead || FirstFailedAtUtc is not null);
@@ -62,21 +69,26 @@ public sealed record ActorDeliveryBatch(
         LastError = failure.Error.Length > 1024 ? failure.Error[..1024] : failure.Error,
         Dead = Dead || failure.NextAttemptAtUtc is null,
         FirstFailedAtUtc = FirstFailedAtUtc ?? failure.FailedAtUtc,
+        FailedEffect = Math.Max(FailedEffect, failure.Effect),
         NextAttemptAtUtc = failure.NextAttemptAtUtc
     };
 
     internal ActorDeliveryBatch Requeued(bool restartWindow) => this with
     {
         Attempts = 0, LimitedAttempts = 0, LastError = null, Dead = false, NextAttemptAtUtc = null,
-        FirstFailedAtUtc = restartWindow ? null : FirstFailedAtUtc
+        FirstFailedAtUtc = restartWindow ? null : FirstFailedAtUtc,
+        FailedEffect = restartWindow ? 0 : FailedEffect
     };
 
-    /// <summary>The failures belong to the effect that now got through, so the next one starts without any.</summary>
-    internal ActorDeliveryBatch Advanced(int deliveredThrough) => deliveredThrough <= DeliveredThrough ? this : this with
-    {
-        DeliveredThrough = deliveredThrough,
-        Attempts = 0, LimitedAttempts = 0, LastError = null, FirstFailedAtUtc = null, NextAttemptAtUtc = null
-    };
+    /// <summary>Once every effect that failed got through, the next one starts without any failures.</summary>
+    public ActorDeliveryBatch Advanced(int deliveredThrough)
+        => deliveredThrough <= DeliveredThrough ? this
+            : deliveredThrough <= FailedEffect ? this with { DeliveredThrough = deliveredThrough }
+            : this with
+            {
+                DeliveredThrough = deliveredThrough, FailedEffect = 0,
+                Attempts = 0, LimitedAttempts = 0, LastError = null, FirstFailedAtUtc = null, NextAttemptAtUtc = null
+            };
 
     /// <summary>
     /// Which of an actor's batches recovery should try now: old enough, due, and not behind a tool batch that is dead or
@@ -101,7 +113,9 @@ public sealed record ActorDeliveryBatch(
 /// <summary>A failed delivery attempt, as its deliverer judged it.</summary>
 /// <param name="NextAttemptAtUtc">When to try again. Null parks the batch as dead.</param>
 /// <param name="Limited">Counts towards <see cref="OutboxRetryPolicy.MaxAttempts"/>.</param>
-public sealed record BatchFailure(string Error, DateTimeOffset FailedAtUtc, DateTimeOffset? NextAttemptAtUtc, bool Limited = false);
+/// <param name="Effect">The index of the effect that failed, counting the replays after the effects.</param>
+public sealed record BatchFailure(
+    string Error, DateTimeOffset FailedAtUtc, DateTimeOffset? NextAttemptAtUtc, bool Limited = false, int Effect = 0);
 public sealed record ActorPersistedEntry(
     string ActorName, string Key, ActorInstanceState State, IReadOnlyList<ActorDeliveryBatch> PendingBatches);
 
@@ -1261,6 +1275,7 @@ public static class ActorStateCodec
         if (b.DeliveredThrough > 0) w.WriteNumber("delivered_through", b.DeliveredThrough);
         if (b.HopCount > 0) w.WriteNumber("hop_count", b.HopCount);
         if (b.LimitedAttempts > 0) w.WriteNumber("limited_attempts", b.LimitedAttempts);
+        if (b.FailedEffect > b.DeliveredThrough) w.WriteNumber("failed_effect", b.FailedEffect);
         if (b.FirstFailedAtUtc is { } first) w.WriteString("first_failed_at_utc", Utc(first));
         if (b.NextAttemptAtUtc is { } nextAttempt) w.WriteString("next_attempt_at_utc", Utc(nextAttempt));
         w.WriteEndObject();
@@ -1419,6 +1434,7 @@ public static class ActorStateCodec
         OptionalNonNegativeInt(b, "delivered_through"), OptionalNonNegativeInt(b, "hop_count"))
     {
         LimitedAttempts = OptionalNonNegativeInt(b, "limited_attempts"),
+        FailedEffect = OptionalNonNegativeInt(b, "failed_effect"),
         FirstFailedAtUtc = OptionalTime(b, "first_failed_at_utc"),
         NextAttemptAtUtc = OptionalTime(b, "next_attempt_at_utc")
     };

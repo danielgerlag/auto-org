@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import logging
 import os
 import socket
@@ -12,6 +13,7 @@ import uuid
 
 from autoorg_core.actor_store import ActorStateStore
 from autoorg_core.internal_delivery import InternalDeliveryController
+from autoorg_core.outbox_retry import FAILURE_FIELDS, BatchChange, BatchFailure, is_due
 from autoorg_core.telemetry import delivery_metrics
 
 _log = logging.getLogger(__name__)
@@ -32,6 +34,9 @@ class _Lease:
     closed: threading.Event = field(default_factory=threading.Event)
     acquired_at: float | None = None
     expires_at: float = 0.0
+    stored: dict[str, Any] = field(default_factory=dict)
+    """The batch's cursor and `FAILURE_FIELDS` as they were in the store when the lease was taken. A parked delivery that takes
+    its batch back still has the ones from before it was parked."""
 
 
 class OutboxDeliveryLeases:
@@ -45,6 +50,7 @@ class OutboxDeliveryLeases:
         self, store: ActorStateStore, delivery: InternalDeliveryController, org_name: str,
         *, is_stateless: Callable[[str], bool], record_flight: Callable[[str, str, str, str], None],
         retry: Callable[[str, str, str, str, str | None], None],
+        now: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
         self.actor_store = store
         self.internal_delivery = delivery
@@ -52,6 +58,7 @@ class OutboxDeliveryLeases:
         self._is_stateless = is_stateless
         self._record_flight = record_flight
         self._retry = retry
+        self._now = now
         self.duration = 30.0
         self.owner = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex}"
         # The guard protects membership and phase. Never wait for a lease's operation
@@ -94,7 +101,7 @@ class OutboxDeliveryLeases:
             )
 
     def record_failure(
-        self, actor: str, key: str, batch_id: str, error: str, max_attempts: int, permanent: bool, *, expected: _Lease | None = None,
+        self, actor: str, key: str, batch_id: str, failure: BatchFailure, *, expected: _Lease | None = None,
     ) -> dict[str, Any] | None:
         lease = self._lookup(actor, key, batch_id, expected)
         if lease is None:
@@ -103,12 +110,28 @@ class OutboxDeliveryLeases:
             if not self._active(lease):
                 return None
             updated = self.actor_store.record_batch_failure(
-                actor, key, batch_id, error, max_attempts, permanent=permanent, owner=lease.owner,
+                actor, key, batch_id, failure, owner=lease.owner,
             )
             if updated is not None and updated.get("dead"):
                 # Parking a dead batch drops the store claim, just like acknowledgement.
                 self._retire(lease, release=False)
             return updated
+
+    def change_for_operator(
+        self, actor: str, key: str, batch_id: str, change: Callable[[dict[str, Any] | None, str], BatchChange],
+    ) -> BatchChange:
+        """Changes a batch while nobody delivers it. `change` gets the stored batch, or None when it is gone, and the owner to
+        write as. A running attempt would record its result over the change, and may still succeed."""
+        # Not the engine's own identity: that would take over the lease of a delivery in this process.
+        owner = f"operator:{uuid.uuid4().hex}"
+        if not self.actor_store.try_claim_batch(actor, key, batch_id, owner, self.duration):
+            return BatchChange.DELIVERING
+        try:
+            entry = self.actor_store.load_one(actor, key)
+            pending = entry.pending_batches if entry is not None else []
+            return change(next((b for b in pending if b["batch_id"] == batch_id), None), owner)
+        finally:
+            self.actor_store.release_batch_claim(actor, key, batch_id, owner)
 
     @staticmethod
     def local_id(actor_name: str, key: str, batch_id: str) -> str:
@@ -139,11 +162,12 @@ class OutboxDeliveryLeases:
 
     def acquire_durable(
         self, actor_name: str, key: str, batch: dict[str, Any], thread_id: str,
-        *, defer_if_blocked: bool = False, inbox_root_id: str | None = None,
+        *, defer_if_blocked: bool = False, inbox_root_id: str | None = None, resumes: bool = False,
     ) -> _Lease | None:
         """Takes exclusive delivery of a persisted batch: skips it when this engine is already flushing it
         or another deliverer holds a live lease, and re-reads the store after claiming so a batch
-        acknowledged since it was loaded is never flushed again."""
+        acknowledged since it was loaded is never flushed again. A thread that `resumes` with a role's answer doesn't wait
+        for the batch's next attempt."""
         batch_id = batch["batch_id"]
         local_id = self.local_id(actor_name, key, batch_id)
         lease = _Lease(actor_name, key, batch_id, batch["correlation_id"], thread_id, self.owner)
@@ -160,16 +184,19 @@ class OutboxDeliveryLeases:
                     return None
                 lease.acquired_at = time.monotonic()
                 pending, fresh = self._pending(lease)
-                if fresh is None:
+                if fresh is None or fresh.get("dead") or not (resumes or is_due(fresh, self._now())):
                     return None
                 earlier = self._earlier_tool_batch(pending, fresh)
                 if earlier is None:
-                    for name in ("delivered_through", "hop_count"):
+                    for name in ("delivered_through", "hop_count", *FAILURE_FIELDS):
                         if name in fresh:
                             batch[name] = fresh[name]
+                        elif name in FAILURE_FIELDS:
+                            batch.pop(name, None)
                     with self._held_leases_guard:
                         if lease.phase != "acquiring" or self._lease_stop.is_set():
                             return None
+                        lease.stored = {name: fresh[name] for name in ("delivered_through", *FAILURE_FIELDS) if name in fresh}
                         self._ensure_lease_renewer()
                         lease.phase = "active"
                         activated = True
@@ -178,7 +205,8 @@ class OutboxDeliveryLeases:
                 if not activated:
                     # A cancelled claim may have reached the store before it raised.
                     self._retire(lease, release=claimed is not False)
-        if defer_if_blocked and not earlier.get("dead"):
+        # Behind a batch that is dead or waits for its next attempt, a retry could only be refused again. Recovery finds it.
+        if defer_if_blocked and is_due(earlier, self._now()):
             # Release both claims before scheduling. Never wait under the turn lock or hold up callbacks.
             corr = batch["correlation_id"]
             self.internal_delivery.record_deferred()
@@ -186,6 +214,10 @@ class OutboxDeliveryLeases:
                 local_id, lambda: self._retry(actor_name, key, batch_id, corr, inbox_root_id)
             )
         return None
+
+    def pending_batch(self, lease: _Lease) -> dict[str, Any] | None:
+        """The leased batch as it is stored now."""
+        return self._pending(lease)[1]
 
     def _pending(self, lease: _Lease) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         current = self.actor_store.load_one(lease.actor, lease.key)
@@ -284,7 +316,8 @@ class OutboxDeliveryLeases:
         lease against the store before irreversible steps (resuming an approval, acknowledging)."""
         lease = self._lookup(actor_name, key, batch_id)
         if lease is None:
-            return self.acquire_durable(actor_name, key, {"batch_id": batch_id, "correlation_id": correlation_id}, thread_id)
+            return self.acquire_durable(actor_name, key, {"batch_id": batch_id, "correlation_id": correlation_id}, thread_id,
+                                        resumes=True)
         if lease.thread_id != thread_id or not self._active(lease):
             return None
         if verify and not self._renew(lease, verify=True):

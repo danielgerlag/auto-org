@@ -53,6 +53,12 @@ internal interface IAgentTurnDelivery
     bool RetriesFailedTurn { get; }
 
     /// <summary>
+    /// Throws when the message is too old to run the turn again, because an earlier run may have called tools. Call it once
+    /// all locks are held: waiting for them can outlast the retry window.
+    /// </summary>
+    void CheckRetryWindow();
+
+    /// <summary>
     /// Accepts an emit and attributes it to the root being processed. It is delivered after the turn. False when it exceeded
     /// <c>[delivery] max_hops</c> and was dropped.
     /// </summary>

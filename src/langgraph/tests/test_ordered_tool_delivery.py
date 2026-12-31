@@ -1,5 +1,6 @@
 """Order irreversible calls across separate committed batches of a stateful instance."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from threading import Event
 
 import pytest
@@ -7,6 +8,7 @@ import pytest
 from autoorg import AutoOrgLangGraphEngine, compute_contract_sha256
 from autoorg_core.actor_store import InMemoryActorStateStore
 from autoorg_core.kernel import OrgEnvelope, SINGLETON_KEY
+from autoorg_core.outbox_retry import BatchChange, BatchFailure
 from test_actor_persistence import _make_minimal_bundle
 
 
@@ -81,6 +83,7 @@ def test_slow_write_does_not_block_turns_or_other_keys(tmp_path, kind):
 
 @pytest.mark.parametrize("kind", ["keyed", "singleton"])
 @pytest.mark.parametrize("lost_response", [False, True])
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_restart_after_failure_retries_head_before_next_write(tmp_path, kind, lost_response):
     attempts, applied, seen = [], [], set()
 
@@ -128,13 +131,13 @@ def test_reaper_cannot_skip_a_leased_or_dead_head(tmp_path, discard):
         head = store.load_one("OrderActor", "A").pending_batches[0]["batch_id"]
         assert store.try_claim_batch("OrderActor", "A", head, "another", 60)
         assert engine.recover_pending_outboxes() == 0
-        store.record_batch_failure("OrderActor", "A", head, "poison", 1)
+        store.record_batch_failure("OrderActor", "A", head, BatchFailure("poison", datetime.now(timezone.utc), None))
         assert engine.recover_stale_distributed_outboxes(0) == 0
         assert applied == []
         if discard:
             assert store.discard_dead_batch("OrderActor", "A", head)
         else:
-            assert store.requeue_dead_batch("OrderActor", "A", head)
+            assert engine.requeue_dead_outbox_batch(head).change is BatchChange.DONE
         engine.recover_pending_outboxes()
         assert applied == ([2] if discard else [1, 2])
 

@@ -20,7 +20,7 @@ from .actor_instances import ActorInstances
 from .approval_gates import ApprovalGates
 from .batch_delivery import BatchDelivery
 from .context import (
-    AcknowledgeBatch, Cascade, CommittedBatch, ContinueBatch, DeliverBatch, DeliverEnvelope, DeliveryContext, Handoff,
+    AcknowledgeBatch, BatchRef, Cascade, CommittedBatch, ContinueBatch, DeliverBatch, DeliverEnvelope, DeliveryContext, Handoff,
     PendingApproval,
 )
 from .envelope_router import EnvelopeRouter
@@ -114,6 +114,13 @@ class DeliveryGraph:
         actor_name, key, batch = committed
         corr_id, batch_id = batch["correlation_id"], batch["batch_id"]
         parked = self.gates.find_for_batch(corr_id, batch_id)
+        approval = PendingApproval.from_state(parked[1].values["pending_role_tasks"][0]) if parked else None
+        if approval is not None and approval.owner.batch_id != batch_id and self._is_stored(approval):
+            # The thread waits for the answer to another batch's question. Only that batch may continue it, or two recoveries
+            # could ask at the same time. Once it is gone, nobody will.
+            if self._is_waiting(approval.owner):
+                return False
+            parked = approval = None
         # A new thread id, so that a late cleanup of this recovery can't release its successor.
         thread_id = parked[0] if parked else f"{corr_id}#batch:{batch_id}:{uuid.uuid4().hex}"
         lease = self._leases.acquire_durable(actor_name, key, batch, thread_id)
@@ -134,7 +141,7 @@ class DeliveryGraph:
             else:
                 graph_input = self._dispatch_recovered(committed, thread_id, lease)
         except BaseException as exc:
-            self._abort(exc, held, lease)
+            self._abort(exc, held, lease, approval)
             raise
         self._run(corr_id, thread_id, graph_input, recovery_lease=lease)
         return True
@@ -182,7 +189,7 @@ class DeliveryGraph:
         self, correlation_id: str, thread_id: str, graph_input: Any, *, recovery_lease: _Lease | None = None,
     ) -> dict[str, Any]:
         config = self.gates.thread_config(thread_id, correlation_id)
-        held = None
+        held = approval = lease = None
         try:
             result = self._graph.invoke(graph_input, config=config)
             while "__interrupt__" in result and self.role_task_handler is not None:
@@ -201,10 +208,12 @@ class DeliveryGraph:
                 answer = self.role_task_handler(result["__interrupt__"][0].value)
                 if lease is not None and not self._leases.verify_acquisition(lease):
                     break
-                held = None  # The next graph step may acquire additional batches.
+                held = approval = None  # The next graph step may acquire additional batches.
                 result = self._graph.invoke(Command(resume=answer), config=config)
         except BaseException as exc:
-            self._abort(exc, self._leases.thread_leases(thread_id) if held is None else held, recovery_lease)
+            # A failed handler belongs to the batch that asked. The graph's steps record their own failures.
+            self._abort(exc, self._leases.thread_leases(thread_id) if held is None else held,
+                        lease if approval is not None and lease is not None else recovery_lease, approval)
             raise
         is_parked = "__interrupt__" in result
         self.gates.track(correlation_id, thread_id, is_parked)
@@ -217,14 +226,21 @@ class DeliveryGraph:
                                 f"actor={request['actor']}[{request['key']}] task={request['task']} hash={request['bound_hash']}")
         return result
 
+    def _is_waiting(self, ref: BatchRef) -> bool:
+        entry = self._store.load_one(ref.actor, ref.key)
+        return any(b["batch_id"] == ref.batch_id and not b.get("dead") for b in entry.pending_batches) if entry is not None else False
+
     def _is_stored(self, approval: PendingApproval) -> bool:
         return not self._instances.current.actors[approval.owner.actor].get("isStateless")
 
-    def _abort(self, exc: BaseException, held: tuple[_Lease, ...], recovery_lease: _Lease | None) -> None:
+    def _abort(
+        self, exc: BaseException, held: tuple[_Lease, ...], failed: _Lease | None,
+        approval: PendingApproval | None = None,
+    ) -> None:
         try:
-            if recovery_lease is not None:
+            if failed is not None:
                 # The attempt has to be recorded under the live lease, before it is released.
-                self._batches.fail_leased(recovery_lease, exc)
+                self._batches.fail_leased(failed, exc, approval)
         finally:
             self._leases.release_acquisitions(held)
 
@@ -258,7 +274,8 @@ class DeliveryGraph:
             if isinstance(item, AcknowledgeBatch):
                 self._batches.acknowledge(item, cascade)
             elif isinstance(item, DeliverEnvelope):
-                if item.context.source is None or self._batches.hold(item.context.source, cascade):
+                if item.context.source is None or self._batches.hold(
+                        item.context.source, cascade, item.context.after_answer):
                     self._router.route(item, cascade)
             else:
                 dispatched = (self._batches.resume(item, cascade) if isinstance(item, ContinueBatch)

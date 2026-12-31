@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 from threading import Event
+import time
 
 import pytest
 
@@ -15,6 +16,7 @@ from autoorg_core.ingress_inbox import IngressSubmission
 from autoorg_core.kernel import OrgEnvelope
 from model_fakes import AgentTurns, activation, foundry_drivers
 from autoorg_core.bindings import IngressBindingEntry
+from autoorg_core.outbox_retry import BatchChange, OutboxRetryPolicy, OutboxRetryWindowError
 
 
 @pytest.fixture(scope="module")
@@ -111,6 +113,7 @@ def test_concurrent_keys_share_the_balance_but_correlations_are_independent(tmp_
         assert engine.budgets.get_snapshot("other").total_usd == 0.60
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_lost_response_cannot_free_or_double_charge_an_effect(tmp_path, bundles):
     keys = []
 
@@ -184,18 +187,19 @@ def test_completed_lane_preserves_forwarded_tool_budget_refusal(tmp_path, bundle
 
 
 @pytest.mark.parametrize("dead", [False, True])
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_finalize_tool_history_requires_drained_outboxes_including_dead_letters(tmp_path, bundles, dead):
     calls = []
 
     def tool(op, ctx, args):
         calls.append((ctx["correlation_id"], ctx["idempotency_key"]))
         if len(calls) == 1:
-            raise OSError("lost response")
+            raise RuntimeError("lost response")
         return "ok"
 
     with engine_for(tmp_path, bundles, tool) as engine:
-        engine.outbox_max_attempts = 1 if dead else 2
-        with pytest.raises(OSError, match="lost response"):
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0, max_attempts=1 if dead else 2)
+        with pytest.raises(RuntimeError, match="lost response"):
             submit(engine, "Once")
         batch, = engine.actor_store.load_one("Desk", "A").pending_batches
         assert bool(batch.get("dead")) is dead
@@ -212,7 +216,7 @@ def test_finalize_tool_history_requires_drained_outboxes_including_dead_letters(
         assert engine.budgets.get_snapshot("done").total_usd == 0.60
 
         if dead:
-            assert engine.actor_store.requeue_dead_batch("Desk", "A", batch["batch_id"])
+            assert engine.requeue_dead_outbox_batch(batch["batch_id"]).change is BatchChange.DONE
             assert not engine.try_finalize_tool_history("run")
         assert engine.recover_pending_outboxes() == 1
         assert len(calls) == 3 and calls[0] == calls[2]
@@ -409,6 +413,7 @@ def test_restart_remembers_paid_prefix_before_pending_approval_or_failed_emit(
 
 
 @pytest.mark.parametrize("mode", ["fresh", "recovery", "deferred", "restart"])
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_retry_keeps_the_successful_prefix_after_an_ambiguous_second_call(tmp_path, bundles, mode):
     """Same fixture, failure point and trace as ToolBudgetTests.CompletedPrefixSurvivesAdapterFailure."""
     calls = []
@@ -648,6 +653,7 @@ def test_late_handler_cannot_release_follow_up_batch_on_same_thread(tmp_path, mi
         assert store.load_one("Desk", "A").state.fields["started"]
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_restart_replays_transient_approval_before_failed_tool(tmp_path, mixed_effects):
     calls = []
 
@@ -674,7 +680,111 @@ def test_restart_replays_transient_approval_before_failed_tool(tmp_path, mixed_e
         assert calls == [1, 2, 2]
 
 
+def test_an_answer_is_accepted_while_the_batch_waits_for_its_next_attempt(tmp_path, mixed_effects):
+    def refuse(_):
+        raise OSError("approvals down")
+
+    calls = []
+    with engine_for(tmp_path, mixed_effects, lambda op, ctx, args: calls.append(args["index"]) or "ok", "0.25") as engine:
+        engine.role_task_handler = refuse
+        with pytest.raises(OSError, match="approvals down"):
+            submit(engine, "ViaWorker")
+        engine.outbox_retry = OutboxRetryPolicy(3600.0, 3600.0)
+        with pytest.raises(OSError, match="approvals down"):
+            time.sleep(1.1)
+            engine.recover_pending_outboxes()
+        assert engine.recover_pending_outboxes() == 0
+        engine.role_task_handler = None
+        engine.resume_role_task("run", {"response": {"approved": True}, "principal": "lead"})
+        assert not engine.actor_store.load_one("Desk", "A").pending_batches
+        assert 2 in calls
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.usefixtures("retries_without_waiting")
+def test_a_failed_approval_handler_is_recorded_for_the_effect_that_asked(tmp_path, mixed_effects, restarted):
+    """Otherwise storing the progress before it would make the failure look like that of an effect that got through."""
+    def refuse(_):
+        raise OSError("approvals down")
+
+    def start():
+        engine = engine_for(tmp_path, mixed_effects, lambda *_: "ok", "0.25")
+        engine.role_task_handler = refuse
+        return engine
+
+    engine = start()
+    try:
+        with pytest.raises(OSError, match="approvals down"):
+            submit(engine, "ViaWorker")
+        batch, = engine.actor_store.load_one("Desk", "A").pending_batches
+        assert (batch["attempts"], batch["failed_effect"]) == (1, 1)
+        if restarted:  # The graph thread that is parked on the question is gone.
+            engine.close()
+            engine = start()
+        with pytest.raises(OSError, match="approvals down"):
+            engine.recover_pending_outboxes()
+        batch, = engine.actor_store.load_one("Desk", "A").pending_batches
+        assert batch["effects"][1]["kind"] == "emit"
+        assert (batch["attempts"], batch["failed_effect"]) == (2, 1)
+    finally:
+        engine.close()
+
+
+@pytest.mark.usefixtures("retries_without_waiting")
+def test_a_role_that_answers_after_the_retry_window_still_finishes_the_batch(tmp_path, mixed_effects):
+    calls = []
+
+    def tool(op, ctx, args):
+        calls.append(args["index"])
+        if len(calls) == 2:
+            raise OSError("lost reply")
+        return "ok"
+
+    with engine_for(tmp_path, mixed_effects, tool, "0.25") as engine:
+        with pytest.raises(OSError, match="lost reply"):
+            submit(engine, "ViaWorker")
+        engine.recover_pending_outboxes()
+        assert calls == [1, 2, 2]
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0, window_seconds=0.0)
+        engine.resume_role_task("run", {"response": {"approved": True}, "principal": "lead"})
+        assert not engine.actor_store.load_one("Desk", "A").pending_batches
+
+
+@pytest.mark.usefixtures("retries_without_waiting")
+def test_a_message_that_waited_for_an_answer_is_not_repeated_after_the_retry_window(tmp_path, mixed_effects, monkeypatch):
+    """Its receiver is stateless, so nothing shows whether its tools were called before."""
+    calls, turns = [], []
+
+    def tool(op, ctx, args):
+        calls.append(args["index"])
+        if args["index"] == 2:
+            raise OSError("lost reply")
+        return "ok"
+
+    def lost(*_):
+        raise OSError("store down")
+
+    answer = {"response": {"approved": True}, "principal": "lead"}
+    with engine_for(tmp_path, mixed_effects, tool, "0.25") as engine:
+        engine.on_actor_turn_executed = lambda corr, actor, key, msg, outcome: turns.append(msg)
+        monkeypatch.setattr(engine.actor_store, "try_checkpoint_batch", lost)
+        submit(engine, "ViaReview")
+        engine.resume_role_task("run", answer)
+        with pytest.raises(OSError, match="lost reply"):
+            engine.resume_role_task("run", answer)
+        assert (calls, turns.count("Proceed")) == ([1, 2], 1)
+
+        engine.recover_pending_outboxes()
+        engine.resume_role_task("run", answer)
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0, window_seconds=0.0)
+        with pytest.raises(OutboxRetryWindowError):
+            engine.resume_role_task("run", answer)
+        assert (calls, turns.count("Proceed")) == ([1, 2, 1], 1)
+        assert engine.list_dead_outbox_batches()[0]["needsConfirmation"]
+
+
 @pytest.mark.parametrize("timed_out", [False, True])
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_a_failed_tool_does_not_repeat_the_answered_questions_of_a_stateless_actor(tmp_path, mixed_effects, timed_out):
     calls = []
 

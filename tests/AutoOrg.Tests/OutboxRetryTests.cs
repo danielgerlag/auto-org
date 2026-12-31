@@ -20,6 +20,8 @@ public sealed class OutboxRetryTests
         msg Split(id: Id, n: Int)
         msg Announce(id: Id, n: Int)
         msg Announced(id: Id)
+        msg Forward(id: Id, n: Int)
+        msg Forwarded(id: Id, n: Int)
         irreversible tool Bank {
           transfer(n: Int) -> Str
         }
@@ -39,6 +41,13 @@ public sealed class OutboxRetryTests
             call Bank.transfer(1)
             call Bank.transfer(2)
           }
+          on f: Forward from Client {
+            last = f.n
+            emit Forwarded(f.id, f.n) -> Payer
+          }
+        }
+        stateless actor Payer {
+          on f: Forwarded from Desk { call Bank.transfer(f.n) }
         }
         """;
 
@@ -236,6 +245,53 @@ public sealed class OutboxRetryTests
         Assert.Single(desk.Bank.Calls);
         var dead = Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync());
         Assert.Equal((0, true), (dead.Batch.DeliveredThrough, dead.NeedsConfirmation));
+    }
+
+    /// <summary>Otherwise the window would start again, and the bank could have forgotten the transfer's key by its end.</summary>
+    [Fact]
+    public async Task ProgressStoredLateDoesNotRestartTheWindowOfTheCallThatFailed()
+    {
+        await using var desk = new Desk();
+        desk.Store.LosesCheckpoints = true;
+        desk.Bank.Answer = () => new TimeoutException("no answer");
+        await desk.PayAsync(1, "Announce");
+        await desk.RunUntilAsync(TimeSpan.FromHours(20), TimeSpan.FromHours(1));
+        desk.Store.LosesCheckpoints = false;
+        await desk.RunUntilAsync(TimeSpan.FromHours(22), TimeSpan.FromHours(1));
+        Assert.Equal(1, Assert.Single(await desk.Engine.ListRetryingOutboxBatchesAsync()).Batch.DeliveredThrough);
+        await desk.RunUntilAsync(TimeSpan.FromHours(24), TimeSpan.FromHours(1));
+        Assert.True(Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).NeedsConfirmation);
+    }
+
+    [Fact]
+    public async Task TheWindowCanEndWhileEarlierEffectsAreRepeated()
+    {
+        await using var desk = new Desk();
+        desk.Store.LosesCheckpoints = true;
+        desk.Bank.Answer = () => desk.Bank.Calls[^1].Transfer == 1 ? null : new TimeoutException("no answer");
+        await desk.PayAsync(1, "Split");
+
+        desk.Clock.Elapsed = TimeSpan.FromHours(22);
+        desk.Bank.Answer = () => { desk.Clock.Elapsed += TimeSpan.FromHours(2); return null; };
+        await desk.Engine.RecoverPendingOutboxesAsync(isolateFailures: true);
+        Assert.Equal([1, 2, 1], desk.Bank.Calls.Select(c => c.Transfer));
+        Assert.True(Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).NeedsConfirmation);
+    }
+
+    /// <summary>A stateless receiver keeps nothing that shows whether it already paid.</summary>
+    [Fact]
+    public async Task TheWindowCanEndWhileAMessageWaitsForItsReceiver()
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => new TimeoutException("no answer");
+        await desk.PayAsync(1, "Forward");
+        Assert.Single(desk.Bank.Calls);
+
+        desk.Clock.Elapsed = TimeSpan.FromHours(22);
+        desk.Engine.OnActorTurnExecuted = (_, _, _, _, _) => desk.Clock.Elapsed = TimeSpan.FromHours(30);
+        await desk.Engine.RecoverPendingOutboxesAsync(isolateFailures: true);
+        Assert.Single(desk.Bank.Calls);
+        Assert.True(Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).NeedsConfirmation);
     }
 
     /// <summary>A requeue inside the window needs no check, but it can't stretch the automatic retries past the end of the window.</summary>

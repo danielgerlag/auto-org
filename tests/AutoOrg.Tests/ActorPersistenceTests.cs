@@ -195,13 +195,15 @@ public sealed class ActorPersistenceTests
         var deadRaw = File.ReadAllText(Path.Combine(root.FullName, "tests/fixtures/persistence/actor-v1-dead-batch.json"));
         var deadEntry = ActorStateCodec.DeserializeEntry(deadRaw);
         var deadBatch = Assert.Single(deadEntry.PendingBatches);
-        Assert.Equal(5, deadBatch.Attempts);
+        Assert.Equal((5, 4), (deadBatch.Attempts, deadBatch.LimitedAttempts));
+        Assert.Equal(deadBatch.CreatedAtUtc.AddSeconds(1), deadBatch.FirstFailedAtUtc);
         Assert.Contains("RemovedReceiver", deadBatch.LastError);
         Assert.True(deadBatch.Dead);
         var deadEncoded = ActorStateCodec.SerializeEntry(deadEntry);
         var deadExpected = System.Text.Json.Nodes.JsonNode.Parse(deadRaw)!;
         var deadActual = System.Text.Json.Nodes.JsonNode.Parse(deadEncoded)!;
-        deadExpected["pending_batches"]![0]!["created_at_utc"] = deadActual["pending_batches"]![0]!["created_at_utc"]!.DeepClone();
+        foreach (var time in new[] { "created_at_utc", "first_failed_at_utc" })
+            deadExpected["pending_batches"]![0]![time] = deadActual["pending_batches"]![0]![time]!.DeepClone();
         Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(deadExpected, deadActual));
     }
 

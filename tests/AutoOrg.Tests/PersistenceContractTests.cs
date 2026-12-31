@@ -144,6 +144,15 @@ public sealed class PersistenceContractTests : IDisposable
         Assert.False(await RequeueAsync(head.BatchId, dead: false, restartWindow: true));
         Assert.True(await RequeueAsync(head.BatchId, dead: true, restartWindow: true));
         Assert.Null((await StoredAsync(head.BatchId)).FirstFailedAtUtc);
+
+        // The second effect failed, but the progress before it was lost. Storing that later doesn't make the failed call new.
+        await store.RecordBatchFailureAsync(actorName, "retry", behind.BatchId, new BatchFailure("no answer", firstFailed, next, Effect: 1));
+        Assert.True(await store.TryClaimBatchAsync(actorName, "retry", behind.BatchId, "owner", TimeSpan.FromMinutes(1)));
+        Assert.True(await store.TryCheckpointBatchAsync(actorName, "retry", behind.BatchId, "owner", 1));
+        Assert.Equal(firstFailed, (await StoredAsync(behind.BatchId)).FirstFailedAtUtc);
+        Assert.True(await store.TryCheckpointBatchAsync(actorName, "retry", behind.BatchId, "owner", 2));
+        Assert.Null((await StoredAsync(behind.BatchId)).FirstFailedAtUtc);
+        await store.ReleaseBatchClaimAsync(actorName, "retry", behind.BatchId, "owner");
         await store.AcknowledgeAsync(actorName, "retry", head.BatchId);
         await store.AcknowledgeAsync(actorName, "retry", behind.BatchId);
     }

@@ -11,6 +11,7 @@ from autoorg import AutoOrgLangGraphEngine
 from autoorg.model_drivers import ModelDriver, ModelTurn
 from autoorg_core.actor_store import InMemoryActorStateStore
 from autoorg_core.backends import _THREAD_REGISTRY, register_thread_store
+from autoorg_core.outbox_retry import OutboxRetryPolicy
 from autoorg_core.thread_store import InMemoryThreadStore, JsonDirThreadStore
 
 SOURCE = """
@@ -115,6 +116,7 @@ def _pending(engine):
     return [batch for entry in engine.actor_store.load_all() for batch in entry.pending_batches]
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_saved_messages_are_sent_although_their_turn_used_up_the_budget(start, build):
     model, deliveries = Model(), Deliveries()
     engine = start(model, law=build(SOURCE.replace("msg Ask(", BUDGET, 1)))
@@ -157,6 +159,7 @@ def threads(request, tmp_path):
     _THREAD_REGISTRY.pop("crashing-test", None)
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_a_crash_between_the_conversation_and_the_processed_list_keeps_the_turn(start, threads):
     CrashingThreads(threads, 1)
     model, binding = Model(), '[threads]\nbackend = "crashing-test"'
@@ -182,6 +185,7 @@ def test_a_crash_between_the_conversation_and_the_processed_list_keeps_the_turn(
     assert len(model.requests) == calls
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_two_crashes_in_a_row_keep_both_turns(start, threads):
     # The second write lists the first turn again, before the second turn replaces the conversation.
     CrashingThreads(threads, 1, 3)
@@ -194,6 +198,35 @@ def test_two_crashes_in_a_row_keep_both_turns(start, threads):
     assert len(model.requests) == 4
     assert engine.get_actor_state("Inbox", "A")["answers"] == 2
     assert not _pending(engine)
+
+
+@pytest.mark.usefixtures("retries_without_waiting")
+def test_a_turn_that_waited_for_its_conversation_is_not_repeated_after_the_retry_window(start):
+    """Its first run may have called tools, although nothing about it could be saved."""
+    store = InMemoryThreadStore()
+    save, lock = store.save, store.acquire_distributed_lock
+    register_thread_store("crashing-test", lambda *_: store)
+
+    def crash(*_):
+        raise OSError("process stopped")
+
+    def wait(*args):
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0, window_seconds=0.0)
+        return lock(*args)
+
+    try:
+        store.save = crash
+        model = Model()
+        engine = start(model, threads='[threads]\nbackend = "crashing-test"')
+        with pytest.raises(OSError, match="process stopped"):
+            _ask(engine)
+        calls = len(model.requests)
+        store.save, store.acquire_distributed_lock = save, wait
+        engine.recover_pending_outboxes()
+        assert len(model.requests) == calls
+        assert engine.list_dead_outbox_batches()[0]["needsConfirmation"]
+    finally:
+        _THREAD_REGISTRY.pop("crashing-test", None)
 
 
 @pytest.fixture
@@ -214,6 +247,7 @@ def postgres():
             admin.execute(f"DROP SCHEMA {schema} CASCADE")
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_postgres_redelivery_sends_the_saved_messages_from_a_new_process(start, postgres):
     model, deliveries = Model(), Deliveries()
     stores = {name: f'[{name}]\nbackend = "postgres"\nconnection_string = {json.dumps(postgres)}' for name in ("threads", "actors")}

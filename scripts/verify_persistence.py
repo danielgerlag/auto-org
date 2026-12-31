@@ -94,7 +94,9 @@ def wait_for_cosmos(port: int) -> None:
         except urllib.error.HTTPError as error:
             if error.code in (400, 401, 403, 404):
                 return
-            raise
+            if error.code < 500:
+                raise
+            time.sleep(0.5)  # It answers 503 while it starts.
         except (urllib.error.URLError, ConnectionError, TimeoutError):
             time.sleep(0.5)
     raise RuntimeError(f"The Cosmos DB emulator did not become responsive at {url}")

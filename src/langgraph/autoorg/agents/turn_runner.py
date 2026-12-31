@@ -20,6 +20,7 @@ from autoorg_core.kernel import OrgAclDeniedError, OrgContractViolationError
 from autoorg_core.sandbox import ActiveCallerSandbox
 from autoorg_core.telemetry import OrgTelemetry
 from autoorg_core.thread_store import ThreadStore
+from autoorg_core.outbox_retry import mark_agent_turn
 
 from .._provider_utils import TokenUsage
 from ..budget_gate import BudgetGate
@@ -107,10 +108,11 @@ class AgentTurnRunner:
 
     def run(
         self, activation: AgentActivation, *, retries_failed_turn: bool = False, ingress_wait: Any = None,
+        before_turn: Callable[[], None] | None = None,
     ) -> AgentTurnResult:
         """`retries_failed_turn` says the caller redelivers the message after a failure: a transient model failure that
         had no side effects is then raised instead of escalated. `ingress_wait` is given up once the conversation lock
-        is held."""
+        is held. `before_turn` runs once all locks are held. If it raises, the model doesn't run."""
         corr_id = activation.correlation_id
         with self._telemetry.start_span("org.agent", {
             "org.name": self._org_name,
@@ -133,6 +135,8 @@ class AgentTurnRunner:
                     return AgentTurnResult(outcome=InboxOutcome.BUDGET_EXCEEDED)
                 turn = self._prepare(activation)
                 with self._sandbox(turn, thread):
+                    if before_turn is not None:
+                        before_turn()
                     self._run_and_save(turn, thread)
             self._record_run(turn, int((time.monotonic() - started) * 1000))
             escalation = self._settle(turn, span, retries_failed_turn)
@@ -281,10 +285,14 @@ class AgentTurnRunner:
 
     def _save(self, turn: _Turn, thread: AgentThread, history: list[dict[str, Any]] | None) -> None:
         bound = turn.use.caller_sandbox
-        # With filestore workspace archiving, the checkpoint must succeed before the turn is marked processed.
-        if bound is not None and self._sandboxes.binding.workspace_archive == "filestore":
-            bound.sandbox.snapshot()
-        thread.save(history, turn.use.emitted)
+        try:
+            # With filestore workspace archiving, the checkpoint must succeed before the turn is marked processed.
+            if bound is not None and self._sandboxes.binding.workspace_archive == "filestore":
+                bound.sandbox.snapshot()
+            thread.save(history, turn.use.emitted)
+        except Exception as exc:
+            mark_agent_turn(exc)  # Nothing records that the model ran, so a redelivery runs it again.
+            raise
 
     def _record_run(self, turn: _Turn, elapsed_ms: int) -> None:
         activation, usage = turn.activation, turn.usage
@@ -314,6 +322,7 @@ class AgentTurnRunner:
                    activation.msg_type, activation.correlation_id, summarize_error(turn.error))
         if (retries_failed_turn and not turn.use.emitted and not turn.use.calls
                 and is_transient_model_failure(turn.error)):
+            mark_agent_turn(turn.error)
             raise turn.error
         self._telemetry.record_error(span, turn.error)
         if turn.use.emitted:
