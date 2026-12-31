@@ -17,18 +17,26 @@ internal sealed class AgentToolUse
     /// <summary>Set when a tool was denied by a budget, so the turn does not record the same breach again.</summary>
     public bool BudgetBreachRecorded { get; set; }
     public ActiveCallerSandbox? CallerSandbox { get; set; }
+    /// <summary>
+    /// Tells the sandbox manager which locks the turn holds. Each tool call needs it, because a driver can make the call from a
+    /// flow of its own.
+    /// </summary>
+    public Func<IDisposable>? MarkLocksHeld { get; set; }
 
     public void CountCall() => Interlocked.Increment(ref _calls);
     public void RecordEmit(OrgEnvelope envelope) { lock (_emits) _emits.Add(envelope); }
 }
 
-/// <summary>Counts a tool's calls. After the first one, a failed turn is never run again.</summary>
+/// <summary>
+/// Counts a tool's calls. After the first one, a failed turn is never run again. Runs each with the turn's locks marked as held.
+/// </summary>
 internal sealed class CountedTool(AIFunction inner, AgentToolUse use) : DelegatingAIFunction(inner)
 {
-    protected override ValueTask<object?> InvokeCoreAsync(AIFunctionArguments arguments, CancellationToken cancellationToken)
+    protected override async ValueTask<object?> InvokeCoreAsync(AIFunctionArguments arguments, CancellationToken cancellationToken)
     {
         use.CountCall();
-        return base.InvokeCoreAsync(arguments, cancellationToken);
+        using var heldLocks = use.MarkLocksHeld?.Invoke();
+        return await base.InvokeCoreAsync(arguments, cancellationToken).ConfigureAwait(false);
     }
 }
 

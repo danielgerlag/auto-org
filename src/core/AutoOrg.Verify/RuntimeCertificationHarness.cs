@@ -2255,6 +2255,9 @@ public static partial class RuntimeCertificationHarness
             checks.Add(new("14.7", "sandbox_destroy(purge=true) cleans up workspace and lease", destroyed, $"destroyed={destroyed}"));
 
             checks.Add(await CheckWorkspaceLockAsync(adapter, sbxDir, ct).ConfigureAwait(false));
+            checks.Add(await CheckWorkspaceInOneProcessAsync(adapter, sbxDir, ct).ConfigureAwait(false));
+            checks.Add(await CheckWorkspaceBindingsAsync(adapter, sbxDir, ct).ConfigureAwait(false));
+            checks.Add(await CheckWorkspaceUpgradeAsync(adapter, sbxDir, ct).ConfigureAwait(false));
         }
         finally
         {

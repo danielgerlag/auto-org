@@ -180,6 +180,7 @@ def verify(report_dir: Path, only: str, with_cosmos: bool = False) -> None:
                 "--filter", "FullyQualifiedName~PersistenceProviderContractTests"
                 "|FullyQualifiedName~PersistenceOutputFeedTests"
                 "|FullyQualifiedName~PersistenceAgentReplayTests"
+                "|FullyQualifiedName~PersistenceSharedWorkspaceTests"
                 "|FullyQualifiedName~PostgresBackpressureAndHttpErrorTests.PostgresAcceptedCascade"
                 + ("|FullyQualifiedName~CosmosProviderContractTests" if with_cosmos else ""),
                 "--logger", "trx;LogFileName=dotnet-persistence.trx",

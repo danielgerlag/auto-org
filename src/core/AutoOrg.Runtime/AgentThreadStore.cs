@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -143,12 +144,68 @@ public interface IAgentThreadStore
     Task SaveAsync(string agentName, string threadKey, JsonElement serializedSession, CancellationToken ct = default);
     IReadOnlyList<string> ListThreadKeys(string agentName);
     Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default);
+    /// <summary>
+    /// Holds a conversation or a sandbox workspace. Not reentrant. A store without a lock of its own only excludes other users of
+    /// the same store object.
+    /// </summary>
     Task<IAsyncDisposable> AcquireDistributedLockAsync(string agentName, string threadKey, CancellationToken ct = default)
-        => Task.FromResult<IAsyncDisposable>(NoopAsyncDisposable.Instance);
+        => ProcessLocks.Of(this).AcquireAsync(agentName, threadKey, ct);
     async Task<IThreadTurn> OpenTurnAsync(string agentName, string threadKey, CancellationToken ct = default)
     {
         var handle = await AcquireDistributedLockAsync(agentName, threadKey, ct).ConfigureAwait(false);
         return handle as IThreadTurn ?? new ThreadTurn(this, threadKey, handle);
+    }
+}
+
+/// <summary>The locks of a store that has none of its own. Each exists only while someone holds it or waits for it.</summary>
+internal sealed class ProcessLocks
+{
+    private static readonly ConditionalWeakTable<IAgentThreadStore, ProcessLocks> Stores = new();
+    private readonly Dictionary<(string Name, string Key), Entry> _entries = [];
+
+    public static ProcessLocks Of(IAgentThreadStore store) => Stores.GetValue(store, _ => new ProcessLocks());
+
+    public async Task<IAsyncDisposable> AcquireAsync(string name, string key, CancellationToken ct)
+    {
+        Entry? entry;
+        lock (_entries)
+        {
+            if (!_entries.TryGetValue((name, key), out entry)) _entries[(name, key)] = entry = new Entry();
+            entry.Users++;
+        }
+        try { await entry.Gate.WaitAsync(ct).ConfigureAwait(false); }
+        catch
+        {
+            Leave(name, key, entry);
+            throw;
+        }
+        return new Handle(() =>
+        {
+            entry.Gate.Release();
+            Leave(name, key, entry);
+        });
+    }
+
+    private void Leave(string name, string key, Entry entry)
+    {
+        lock (_entries)
+            if (--entry.Users == 0) _entries.Remove((name, key));
+    }
+
+    private sealed class Entry
+    {
+        public SemaphoreSlim Gate { get; } = new(1, 1);
+        public int Users;
+    }
+
+    private sealed class Handle(Action release) : IAsyncDisposable
+    {
+        private Action? _release = release;
+        public ValueTask DisposeAsync()
+        {
+            Interlocked.Exchange(ref _release, null)?.Invoke();
+            return ValueTask.CompletedTask;
+        }
     }
 }
 

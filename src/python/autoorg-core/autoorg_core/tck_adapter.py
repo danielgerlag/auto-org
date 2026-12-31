@@ -664,6 +664,9 @@ def handle_tck_request(
     if op == "workspace_lock_test":
         return _handle_workspace_lock_test(p, engine_factory)
 
+    if op == "workspace_binding_test":
+        return _handle_workspace_binding_test(p, engine_factory)
+
     if op == "internal_delivery_test":
         return _handle_internal_delivery_test(p, engine_factory)
 
@@ -733,7 +736,8 @@ def _handle_workspace_lock_test(p: dict[str, Any], engine_factory: Callable[...,
                 acquired.append(f"{agent_name}/{thread_key}")
                 yield
 
-    threads = LockingThreadStore()
+    # The in-memory store has only the locks that every store without its own gets.
+    threads = InMemoryThreadStore() if p.get("store") == "in_memory" else LockingThreadStore()
     register_thread_store("tck_locking", lambda *_: threads)
     source = Path(p["bindingsPath"])
     bindings = source.with_name(f"{source.stem}-py.toml")
@@ -823,6 +827,26 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
         return {"steps": steps, "distinctKeys": len(set(keys)), "warnings": warnings + count_warnings()}
     finally:
         engine.close()
+
+
+def _handle_workspace_binding_test(p: dict[str, Any], engine_factory: Callable[..., Any] | None) -> dict[str, Any]:
+    """Starts an engine with these bindings, and upgrades it when there is a next bundle. Reports which step refused them."""
+    from .bindings import OrgBindingsValidationError
+
+    if engine_factory is None:
+        raise RuntimeError("workspace_binding_test requires an engine_factory")
+    try:
+        engine = engine_factory(p["bundle"], Path(p["bindingsPath"]))
+    except OrgBindingsValidationError as exc:
+        return {"refusedAt": "start", "message": str(exc), "lawSha256": None}
+    with engine as eng:
+        refused_at, message = None, None
+        try:
+            if p.get("nextBundle"):
+                eng.hot_swap_bundle(p["nextBundle"])
+        except OrgBindingsValidationError as exc:
+            refused_at, message = "upgrade", str(exc)
+        return {"refusedAt": refused_at, "message": message, "lawSha256": eng.bundle["lawSha256"]}
 
 
 def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[..., Any] | None) -> dict[str, Any]:
