@@ -341,6 +341,32 @@ def test_a_call_that_hangs_does_not_stop_the_retries_of_other_actors(desk):
         released.set()
 
 
+def test_a_host_recovers_other_actors_at_startup_while_one_call_hangs(desk):
+    desk.answer = lambda: _raise(HttpError(503))
+    for key in ("A", "B"):
+        with pytest.raises(HttpError):
+            desk.engine.submit_external("c", "Client", "OrderActor", "PayOrder", {"order_id": key, "amount_usd": 3}, f"e-{key}")
+    desk.elapsed = 60
+    desk.restart()
+    released, delivered = threading.Event(), threading.Event()
+
+    def answer():
+        if ":A:" in desk.calls[-1][1]:
+            released.wait(30)
+        else:
+            delivered.set()
+        return "ok"
+
+    desk.answer = answer
+    server = OrgHttpIngressServer(desk.engine, port=0)
+    server.start()
+    try:
+        assert delivered.wait(10)
+    finally:
+        released.set()
+        server.stop()
+
+
 class StorageError(Exception):
     __module__ = "azure.core.exceptions"
     __qualname__ = "AzureError"
