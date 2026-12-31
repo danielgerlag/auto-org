@@ -1,0 +1,58 @@
+name: Bug report
+description: Report a bug in the compiler, verifier, runtime, server, or docs.
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Compiler / Language (.aorg)
+        - Verifier / Model Checker (aorg verify / aorg prove)
+        - aorg-server / Mission Control UI
+        - .NET SDK (MAF / Orleans)
+        - Python SDK (LangGraph)
+        - VS Code Extension
+        - CLI / Installers
+        - Documentation
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: A clear description of the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Include the smallest `.aorg` snippet, command, or binding config that reproduces the issue.
+      placeholder: |
+        ```aorg
+        org Example version "0.1.0"
+        ...
+        ```
+        Command run: `aorg verify example.aorg`
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / counterexample / logs
+      description: Paste any compiler diagnostics, verifier output, or stack trace.
+      render: text
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: |
+        - `aorg --version`:
+        - OS: (macOS / Linux / Windows)
+        - Runtime: (.NET 10 / Python 3.12 / aorg-server)

@@ -63,6 +63,10 @@ RULES = (
       "src/langgraph/tests/test_agent_replay.py",
       "src/python/autoorg-core/tests/conftest.py", "src/langgraph/tests/conftest.py"),
      {"python", "persistence"}),
+    # desktop-apps also runs the tests of files that another program has open, which only Windows refuses to replace.
+    (("src/python/autoorg-core/tests/test_files_in_use.py",), {"python", "desktop"}),
+    (("src/python/autoorg-core/autoorg_core/atomic_files.py",), {"python", "persistence", "dotnet", "snippets", "desktop"}),
+    (("tests/AutoOrg.Tests/FileInUseTests.cs",), {"dotnet", "desktop"}),
     (("src/python/autoorg-core/tests/*", "src/langgraph/tests/*"), {"python"}),
     (("src/python/autoorg-core/*",), {"python", "persistence", "dotnet", "snippets"}),
     (("src/langgraph/*",), {"python", "persistence", "snippets"}),
