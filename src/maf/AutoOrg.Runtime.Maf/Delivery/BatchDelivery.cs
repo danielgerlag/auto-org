@@ -143,7 +143,8 @@ internal sealed class BatchDelivery(
             var next = retryPolicy().NextAttempt(kind,
                 counted.Attempts + 1, counted.LimitedAttempts + (limited ? 1 : 0), counted.FirstFailedAtUtc, now);
             if (await lease.RecordFailureAsync(new BatchFailure(ex.Message, now, next, limited, cursor)).ConfigureAwait(false) is { } failed)
-                RecordFailure(actor, key, failed, ex.GetType().Name, ModelFailure.Summarize(ex), kind == DeliveryFailureKind.Permanent);
+                // Nothing was tried after the window, so the effect that failed is the stored one.
+                RecordFailure(actor, key, failed, ex is OutboxRetryWindowException ? failed.CurrentEffect : failedEffect, ex.GetType().Name, ModelFailure.Summarize(ex), kind == DeliveryFailureKind.Permanent);
             throw;
         }
     }
@@ -205,9 +206,9 @@ internal sealed class BatchDelivery(
 
     /// <summary>Records that an operator stopped a batch, which is dead now.</summary>
     public void RecordStopped(ActorDecl actor, string key, ActorDeliveryBatch stopped)
-        => RecordFailure(actor, key, stopped, "StoppedByOperator", stopped.LastError!, permanent: false);
+        => RecordFailure(actor, key, stopped, stopped.CurrentEffect, "StoppedByOperator", stopped.LastError!, permanent: false);
 
-    private void RecordFailure(ActorDecl actor, string key, ActorDeliveryBatch batch, string errorType, string error, bool permanent)
+    private void RecordFailure(ActorDecl actor, string key, ActorDeliveryBatch batch, OutboxEffect? failedEffect, string errorType, string error, bool permanent)
     {
         var principal = $"{actor.Name}[{key}]";
         if (!batch.Dead)
@@ -234,7 +235,7 @@ internal sealed class BatchDelivery(
             new KeyValuePair<string, object?>("org.permanent", permanent));
         events.WriteError($"[autoorg.outbox] batch '{batch.BatchId}' for {principal} dead-lettered after {batch.Attempts} attempts: {error}");
         // The agent's turn threw this failure instead of escalating it, so that the batch could retry. Now nothing will.
-        if (batch.CurrentEffect is EmitMessageOutbox emit && instances.Current.Agents.TryGetValue(emit.Target, out var binding))
+        if (failedEffect is EmitMessageOutbox emit && instances.Current.Agents.TryGetValue(emit.Target, out var binding))
             events.RecordHarnessEscalation(batch.CorrelationId, binding.Agent, "AGENT_ERROR_ESCALATE", $"ModelError:{errorType}");
     }
 
