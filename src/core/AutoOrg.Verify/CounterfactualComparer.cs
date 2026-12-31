@@ -436,7 +436,8 @@ public static class CounterfactualComparer
         private readonly HashSet<string> _roleTasks;
         private readonly List<string> _corrOrder = [];
         private readonly HashSet<string> _corrSeen = new(StringComparer.Ordinal);
-        private readonly Dictionary<(string Actor, string Envelope), string> _statelessResults = [];
+        private readonly HashSet<(string Actor, string Envelope)> _statelessTurns = [];
+        private readonly HashSet<string> _ambiguous = new(StringComparer.Ordinal);
         private readonly List<CounterfactualStep> _steps = [];
         private readonly List<string> _incompatibilities = [];
         private bool _stepsTruncated;
@@ -463,6 +464,7 @@ public static class CounterfactualComparer
             _origins = new Origin[records.Count];
             _sigs = new string?[records.Count];
             Classify();
+            FindAmbiguousRetries();
         }
 
         private bool Focus(string corr) => _options.FocusCorrelationId is { } f && string.Equals(f, corr, StringComparison.Ordinal);
@@ -510,7 +512,8 @@ public static class CounterfactualComparer
                 if (origin == Origin.Redelivery) _futureRedeliveries[r.EnvelopeId]--;
                 if (_corrSeen.Add(r.CorrelationId)) _corrOrder.Add(r.CorrelationId);
 
-                if (_base.Actors.GetValueOrDefault(r.Target) is { IsStateless: true } && IsRetry(r)) continue;
+                // A stateless turn is recorded again when its delivery is retried. The first record stands for all of them.
+                if (IsStateless(r) && !_statelessTurns.Add((r.Target, r.EnvelopeId))) continue;
 
                 var env = new OrgEnvelope(r.EnvelopeId, r.CorrelationId, r.Sender, r.Target, r.MsgType, ToPayload(r.Payload));
                 var (deliverBase, baseNote, deliverCand, candNote, candUncertain) = Route(i, r, origin);
@@ -555,6 +558,10 @@ public static class CounterfactualComparer
                     }
                 }
 
+                if (_ambiguous.Contains(r.CorrelationId))
+                    foreach (var (side, turn) in new[] { (_base, baseTurn), (_cand, candTurn) })
+                        if (turn.Key is { } reached) side.Taint(side.Actors[r.Target], reached);
+
                 if (Focus(r.CorrelationId)) AddStep(i, origin, env, baseTurn, candTurn);
                 DrainNovel(pending);
             }
@@ -571,17 +578,23 @@ public static class CounterfactualComparer
             }
         }
 
+        private bool IsStateless(ReplayTraceRecord r) => _base.Actors.GetValueOrDefault(r.Target) is { IsStateless: true };
+
         /// <summary>
-        /// Whether a stateless turn is recorded again because its delivery was retried. Its first record stands for all of them, unless
-        /// they got different effect results: then the recording doesn't show which one took effect.
+        /// Finds requests with a retried stateless turn whose records differ. The recording doesn't show which attempt took effect, so
+        /// neither do the states that the request reached.
         /// </summary>
-        private bool IsRetry(ReplayTraceRecord r)
+        private void FindAmbiguousRetries()
         {
-            var results = Canon(r.EffectResults ?? []);
-            if (_statelessResults.TryAdd((r.Target, r.EnvelopeId), results)) return false;
-            if (_statelessResults[(r.Target, r.EnvelopeId)] != results)
-                CorrAcc.Note(_base.Acc(r.CorrelationId).TraceGaps, $"{r.Target} handled the same {r.MsgType} again with different effect results.");
-            return true;
+            foreach (var turn in _records.Where(IsStateless).GroupBy(r => (r.Target, r.EnvelopeId)))
+            {
+                if (turn.Select(r => Canon(new object?[] { r.CorrelationId, r.Sender, r.MsgType, r.Payload, r.EffectResults ?? [] })).Distinct().Count() < 2) continue;
+                foreach (var corr in turn.Select(r => r.CorrelationId))
+                {
+                    _ambiguous.Add(corr);
+                    CorrAcc.Note(_base.Acc(corr).TraceGaps, $"{turn.Key.Target} handled the same message more than once, with a different input or different effect results.");
+                }
+            }
         }
 
         private (bool Base, string? BaseNote, bool Cand, string? CandNote, bool CandUncertain) Route(int index, ReplayTraceRecord r, Origin origin)
@@ -602,7 +615,9 @@ public static class CounterfactualComparer
                         _unreproducedDeliveries++;
                         const string note = "The baseline replay did not produce this delivery (its cause is outside the recording window or the law changed); treated as a recorded input.";
                         CorrAcc.Note(_base.Acc(corr).TraceGaps, note);
-                        return (true, note, true, note, false);
+                        return candHad
+                            ? (true, note, true, null, false)
+                            : (true, note, false, "The recording does not show what caused this delivery, so it is unknown whether the candidate has it.", true);
                     }
                     return candHad
                         ? (true, null, true, null, false)
@@ -669,7 +684,9 @@ public static class CounterfactualComparer
                     {
                         const string note = "Timer was scheduled before the recording window; treated as a recorded input.";
                         CorrAcc.Note(_base.Acc(corr).TraceGaps, note);
-                        return (true, note, true, note, false);
+                        return candActive || !_cand.Unknown.Contains(corr)
+                            ? (true, note, true, note, false)
+                            : (true, note, false, "An earlier turn of this request could not be replayed, so it is unknown whether this timer runs.", true);
                     }
                     return candActive
                         ? (true, null, true, null, false)
@@ -1196,6 +1213,7 @@ public static class CounterfactualComparer
                 "Recorded envelopes are replayed in recording (turn-completion) order with fresh, isolated actor state; no live state, tool, judge, agent, outbox or timer is touched.",
                 "A recorded effect result is reused only for a byte-identical request (same kind, name and canonical arguments) on the same envelope.",
                 "Deliveries caused by the baseline (emits, approval responses, agent outputs, timer fires, unstash redeliveries) reach the candidate only if the candidate produces the same cause.",
+                "An emit whose cause the recording does not show leaves its receiver's state uncertain under the candidate.",
                 "Candidate-only follow-up turns run immediately after their cause and may not request effects; recorded human decisions are never re-applied to changed approval requests.",
                 "Costs are estimates from replayed call counts and the unit prices listed; calls without a known price are counted, not priced."
             };

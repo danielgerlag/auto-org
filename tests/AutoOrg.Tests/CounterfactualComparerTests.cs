@@ -363,6 +363,8 @@ public sealed class CounterfactualComparerTests
         { "no turn", StatelessTrace.Replace(StatelessTurn, "") },
         { "a missing effect result", StatelessTrace.Replace(StatelessTurn, StatelessTurn.Replace(",1,\"ok\"]", "]")) },
         { "a retry with other results", StatelessTrace.Replace(StatelessTurn, StatelessTurn + "\n" + StatelessTurn.Replace("\"prob\":0.5", "\"prob\":0.9")) },
+        { "a retry with other input", StatelessTrace.Replace(StatelessTurn, StatelessTurn + "\n" + StatelessTurn.Replace("0.5}", "0.7}")) },
+        { "a late retry with other results", StatelessTrace.Replace("\n{\"envelopeId\":\"d\"", "\n" + StatelessTurn.Replace("\"prob\":0.5", "\"prob\":0.9") + "\n{\"envelopeId\":\"d\"") },
         { "an agent's turn", StatelessTrace.Replace(StatelessTurn, StatelessTurn + "\n" + StatelessTurn.Replace("Front", "Helper").Replace("\"b\"", "\"h\"")) }
     };
 
@@ -375,6 +377,9 @@ public sealed class CounterfactualComparerTests
             agent Helper { model "m" turns 1 receives Ask escalates Owner "Help." }
             """;
         Assert.True(CompareRequest(source, source, trace).Status == CounterfactualStatuses.IncompleteTrace, what);
+        // The agent's turn is no cause of anything that follows. In the other cases, the reply's effect on later requests is unknown.
+        var later = CompareRequest(source, source, trace, "y").Status;
+        Assert.True(what == "an agent's turn" ? later == CounterfactualStatuses.Replayed : later == CounterfactualStatuses.Uncertain, $"{what}: {later}");
     }
 
     [Fact]
