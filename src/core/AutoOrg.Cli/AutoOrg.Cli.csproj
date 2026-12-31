@@ -1,5 +1,10 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
+  <ItemGroup Condition="'$(BundledZ3Path)' != ''">
+    <EmbeddedResource Include="$(BundledZ3Path)" LogicalName="AutoOrg.Bundled.Z3" />
+    <EmbeddedResource Include="../../../packaging/z3/LICENSE.txt" LogicalName="AutoOrg.Bundled.Z3.LICENSE.txt" />
+  </ItemGroup>
+
   <ItemGroup>
     <ProjectReference Include="..\AutoOrg.Core\AutoOrg.Core.csproj" />
     <ProjectReference Include="..\AutoOrg.Verify\AutoOrg.Verify.csproj" />

@@ -19,7 +19,7 @@ public sealed class ExternalZ3FactAttribute : FactAttribute
     public ExternalZ3FactAttribute()
     {
         if (Environment.GetEnvironmentVariable("AUTOORG_RUN_Z3") != "1")
-            Skip = "External Z3 checks require AUTOORG_RUN_Z3=1 and a python on PATH with autoorg-core[z3] installed.";
+            Skip = "External Z3 checks require AUTOORG_RUN_Z3=1 and Z3 on PATH or Python with z3-solver.";
     }
 }
 
