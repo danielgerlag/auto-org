@@ -110,6 +110,9 @@ public sealed class OrgAclDeniedException(string message) : Exception(message);
 /// </summary>
 public sealed class OrgStepKernel
 {
+    /// <summary>One part of a tool call's idempotency key, whose parts are separated by colons.</summary>
+    public static string EscapeKeyPart(string part) => part.Replace("%", "%25").Replace(":", "%3A");
+
     public const string TimerSender = "__timer__";
     public const string ReminderSender = "__reminder__";
     public const string RoleTaskTimeoutSender = "__role_task_timeout__";
@@ -549,8 +552,7 @@ public sealed class OrgStepKernel
                                 return _terminalOutcome = new ContractViolation("AORG012",
                                     $"ExternalIrreversible call '{lc.ToolName}.{lc.OpName}' cannot bind pre-commit return variable '{lc.VarName}'.");
 
-                            static string EscapeIdem(string s) => s.Replace("%", "%25").Replace(":", "%3A");
-                            var idemKey = $"{EscapeIdem(_kernel._spec.Name)}:{EscapeIdem(_actor.Name)}:{EscapeIdem(_entityKey)}:{EscapeIdem(_env.EnvelopeId)}:{++_outboxOpSeq}";
+                            var idemKey = $"{EscapeKeyPart(_kernel._spec.Name)}:{EscapeKeyPart(_actor.Name)}:{EscapeKeyPart(_entityKey)}:{EscapeKeyPart(_env.EnvelopeId)}:{++_outboxOpSeq}";
                             _outbox.Add(new InvokeIrreversibleToolOutbox(idemKey, lc.ToolName, lc.OpName, namedArgs));
                             break;
                         }

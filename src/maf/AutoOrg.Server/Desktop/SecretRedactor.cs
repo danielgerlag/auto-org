@@ -70,7 +70,7 @@ internal sealed class SecretRedactor
     private static IEnumerable<string> Forms(string value) =>
     [
         value, JsonEncodedText.Encode(value).ToString(), JsonEncodedText.Encode(value, JavaScriptEncoder.UnsafeRelaxedJsonEscaping).ToString(),
-        Uri.EscapeDataString(value), Convert.ToBase64String(Encoding.UTF8.GetBytes(value))
+        Uri.EscapeDataString(value), OrgStepKernel.EscapeKeyPart(value), Convert.ToBase64String(Encoding.UTF8.GetBytes(value))
     ];
 
     public string Redact(string text)

@@ -303,6 +303,35 @@ describe('phase 3', { skip }, () => {
     assert.match((await other.call('show_org', { org_id: org })).text, /ExpensePaid|completed/i);
   });
 
+  test('P3-04 a person decides about their own delayed work, and nobody else sees it', async () => {
+    await serve();
+    bank.refusal = { status: 503, text: 'closed for now' };
+    const { ai, ana } = await liveDesk();
+    await ai.call('send_work', { ...claim('C1', 20), wait_sec: 1 });
+    const [item] = (await until('the delayed work', async () => { const reply = await ana.http('GET', '/owner/api/delayed'); return reply.json.items.length && reply; })).json.items;
+    assert.equal(item.orgId, org);
+    const choice = { delivery: { orgId: org, batchId: item.batchId, version: item.version, do: 'stop' } };
+
+    const ben = await signIn(on, 'ben'), token = on.provider.issue('ana');
+    assert.deepEqual((await on.http('GET', '/owner/api/delayed', undefined, { cookie: ben })).json.items, []);
+    for (const path of ['retrying/{}/retry', 'retrying/{}/stop', 'dead/{}/requeue'])
+      for (const who of [{ token }, { cookie: ben, origin: on.origin }, { cookie: await ana.cookie(), origin: on.origin }])
+        assert.equal((await on.http('POST', `/v1/orgs/${org}/outbox/${path.replace('{}', item.batchId)}`, {}, who)).status, 403, path);
+    assert.equal((await on.http('GET', '/owner/api/delayed', undefined, { token })).status, 403);
+
+    await ana.page.goto(`${on.origin}/owner/delayed`);
+    await ana.page.getByRole('button', { name: 'Stop', exact: true }).click();
+    await ana.page.getByText('Stopped. It isn’t tried again').waitFor();
+    assert.equal((await ana.http('POST', '/owner/api/challenge', choice)).status, 409, 'what was already stopped');
+    bank.refusal = undefined;
+    const before = bank.requests.length;
+    await ana.page.getByRole('button', { name: 'Send it again' }).click();
+    await until('the payment', () => bank.requests.length > before);
+    await until('an empty page', async () => (await ana.http('GET', '/owner/api/delayed')).json.items.length === 0);
+    assert.equal(new Set(bank.requests.map(r => r.headers['idempotency-key'])).size, 1, 'the service can recognize the repeat');
+    assert.deepEqual(ana.problems, []);
+  });
+
   test('P3-04 both replicas know the same history and state', async () => {
     await serve({ replicas: 2 });
     on.pinned = 0;

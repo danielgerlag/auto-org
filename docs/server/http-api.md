@@ -48,7 +48,9 @@ A [failed delivery](/persistence#failed-deliveries) is repeated by itself for up
 
 While an attempt is running, `retry` and `stop` answer `409` with `code: "delivering"`, because it can still succeed.
 
-Both lists contain `actorName`, `key`, `batchId`, `correlationId`, `effect` (what failed, such as `Bank.transfer`), `attempts`, `lastError`, `firstFailedAtUtc`, `nextAttemptAtUtc`, `givesUpAtUtc` and `needsConfirmation`. A failure that doesn't look temporary can end the attempts before `givesUpAtUtc`.
+To act only on what you saw, add `?version=` with the `version` from the list to `retry`, `stop` or `requeue`. If another effect of the batch is failing by then, or it was given up or sent again, the answer is `409` with `code: "changed"`.
+
+Both lists contain `actorName`, `key`, `batchId`, `version`, `correlationId`, `effect` (what failed, such as `Bank.transfer`), `attempts`, `lastError`, `firstFailedAtUtc`, `nextAttemptAtUtc`, `givesUpAtUtc` and `needsConfirmation`. A failure that doesn't look temporary can end the attempts before `givesUpAtUtc`.
 
 ## Ingress responses
 

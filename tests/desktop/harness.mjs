@@ -187,7 +187,7 @@ export function filesWith(on, value, attempts = 20) {
   return found;
 }
 
-/** A real outside service that remembers every request. `hold` keeps requests unanswered. */
+/** A real outside service that remembers every request. `hold` keeps requests unanswered, and `refusal` answers with an error. */
 export async function sink() {
   const requests = [];
   const self = { requests, hold: false };
@@ -199,7 +199,8 @@ export async function sink() {
       self.onRequest?.(JSON.parse(body));
       if (self.hold) return;
       response.setHeader('Content-Type', 'application/json');
-      response.end('"ok"');
+      response.statusCode = self.refusal?.status ?? 200;
+      response.end(JSON.stringify(self.refusal?.text ?? 'ok'));
     });
   });
   await new Promise(done => http.listen(0, '127.0.0.1', done));

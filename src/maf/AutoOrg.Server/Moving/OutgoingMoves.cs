@@ -99,7 +99,7 @@ internal sealed class OutgoingMoves(DesktopProfile profile, IOrgRegistryStore re
             var failing = (await running.Engine.ListRetryingOutboxBatchesAsync(CancellationToken.None).ConfigureAwait(false)).FirstOrDefault();
             throw new InvalidOperationException(failing is null
                 ? $"{org.OrgName} still has work in progress, so it wasn't moved. Try again when it is finished."
-                : $"{org.OrgName} wasn't moved, because {FailingWork.Describe(failing.Batch.CurrentEffect)} keeps failing and is still being retried. Try again when it works or was given up.");
+                : $"{org.OrgName} wasn't moved, because {FailingWork.Describe(failing.Batch.CurrentEffect)} keeps failing and is still being retried. Try again when it works, or stop it on the page for delayed work.");
         }
         var move = new OutgoingMove($"m_{Guid.NewGuid():N}", org.OrgId, server.TrimEnd('/'), name, Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N"), OutgoingMove.Stopped, org.Status);
         _owner.Store.Delete(ParcelName(org.OrgId));
@@ -115,14 +115,39 @@ internal sealed class OutgoingMoves(DesktopProfile profile, IOrgRegistryStore re
     {
         for (var waited = System.Diagnostics.Stopwatch.StartNew(); waited.Elapsed < Quiet; await Task.Delay(200, ct).ConfigureAwait(false))
         {
-            var open = 0;
-            if (org.Inbox is { } inbox)
-                foreach (var status in new[] { InboxStatus.Queued, InboxStatus.Leased, InboxStatus.HandedOff })
-                    open += (await inbox.Store.ListAsync(inbox.Scope, status, null, 1, ct).ConfigureAwait(false)).Entries.Count;
-            if (open == 0 && (await org.Engine.RefreshOutboxStatsAsync(ct).ConfigureAwait(false)).PendingBatches == 0) return true;
+            // What was given up stays behind, so it isn't waited for. Nothing works on it any more, nor on the message that led
+            // to it, which counts as handed off until a sweep minutes later.
+            var pending = (await org.Engine.RefreshOutboxStatsAsync(ct).ConfigureAwait(false)).PendingBatches;
+            var dead = pending == 0 ? [] : (await org.Engine.ListDeadOutboxBatchesAsync(ct).ConfigureAwait(false)).Select(d => d.Batch.InputEnvelopeId).ToList();
+            if (pending <= dead.Count && !await HasOpenMessagesAsync(org.Inbox, dead, ct).ConfigureAwait(false)) return true;
         }
         return false;
     }
+
+    private static async Task<bool> HasOpenMessagesAsync(IngressInbox? inbox, IReadOnlyCollection<string> givenUp, CancellationToken ct)
+    {
+        if (inbox is null) return false;
+        foreach (var status in new[] { InboxStatus.Queued, InboxStatus.Leased, InboxStatus.HandedOff })
+        {
+            string? cursor = null;
+            do
+            {
+                var page = await inbox.Store.ListAsync(inbox.Scope, status, cursor, 100, ct).ConfigureAwait(false);
+                if (page.Entries.Any(e => IsOpen(e, givenUp, inbox.Options.Lease, DateTimeOffset.UtcNow))) return true;
+                cursor = page.NextCursor;
+            }
+            while (cursor is not null);
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Whether anything can still work on a message, when every delivery that is left was given up. A handed-off one is worked
+    /// on until its own delivery was given up, or its worker stopped renewing its claim. That can be a delivery further on.
+    /// </summary>
+    internal static bool IsOpen(InboxEntry entry, IReadOnlyCollection<string> givenUp, TimeSpan lease, DateTimeOffset now)
+        => entry.Status != InboxStatus.HandedOff
+            || (!givenUp.Contains(entry.EnvelopeId) && !((entry.NextAttemptAtUtc ?? entry.HandedOffAtUtc + lease) <= now));
 
     /// <summary>Lets the organization run here again. Only possible while this host still has it. Call under its lock.</summary>
     public async Task CancelAsync(OrgDeploymentRecord org, CancellationToken ct)
