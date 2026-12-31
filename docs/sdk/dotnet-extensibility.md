@@ -73,10 +73,11 @@ In `IActorStateStore`, a member that affects delivery or reporting has no defaul
 | `TryClaimBatchAsync`, `ReleaseBatchClaimAsync` | Lease a batch to one deliverer. Use `BatchLeaseTable` for a single process, or `ConditionalBatchLeases` for a store with ETags. |
 | `TryCheckpointBatchAsync`, `TryAcknowledgeBatchAsync`, `RecordClaimedBatchFailureAsync` | Change the batch only while the caller holds a live lease, in one atomic step. Otherwise change nothing and return `false` or `null`. |
 | `AcknowledgeAsync`, `RecordBatchFailureAsync` | Make the same changes whoever holds the lease. |
-| `RequeueDeadBatchAsync`, `DiscardDeadBatchAsync` | Retry or drop a dead batch for an operator. Return whether the batch was found dead. |
+| `RequeueBatchAsync` | Make a dead or retrying batch due now, for an operator. Return whether it was one of these. |
+| `DiscardDeadBatchAsync` | Drop a dead batch for an operator. Return whether the batch was found dead. |
 | `GetPendingOutboxStatsAsync` | Count the batches in the outbox, including dead ones, and report the age of the oldest. |
 
-`LoadPendingBatchAsync`, `LoadToolBatchHeadAsync`, `LoadStalePendingOutboxesAsync` and `OpenTurnAsync` have defaults built from the required members. They are correct for every store, but the three load methods read whole actors, so override them if your store can read less. A wrapper should forward all four. Otherwise it bypasses the inner store's overrides.
+`LoadPendingBatchAsync`, `LoadToolBatchHeadAsync`, `LoadStalePendingOutboxesAsync` and `OpenTurnAsync` have defaults built from the required members. They are correct for every store. An override of `LoadStalePendingOutboxesAsync` must return only what `ActorDeliveryBatch.Recoverable` would, so that nothing is tried before its next attempt. The three load methods read whole actors, so override them if your store can read less. A wrapper should forward all four. Otherwise it bypasses the inner store's overrides.
 
 ## Full API Reference
 

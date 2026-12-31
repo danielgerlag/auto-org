@@ -178,7 +178,7 @@ public sealed class RedirectCredentialTests
             [new InvokeIrreversibleToolOutbox("idem-1", "PayoutApi", "pay", Args)], []) with { CreatedAtUtc = DateTimeOffset.UtcNow.AddMinutes(-5) });
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs,
             new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()),
-            [tool], new AutoRespondRoleTaskHandler(), actorStateStore: store);
+            [tool], new AutoRespondRoleTaskHandler(), actorStateStore: store) { OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 8) };
 
         Assert.Equal(0, await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(1)));
         var pending = Assert.Single((await store.LoadOneAsync("OrderActor", "O1", actor))!.PendingBatches);

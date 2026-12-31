@@ -1,0 +1,301 @@
+using System.Net;
+using System.Net.Sockets;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+
+namespace AutoOrg.Tests;
+
+/// <summary>How long a failed outbox delivery is repeated, and what an operator can do meanwhile. `[delivery] failure_*`.</summary>
+public sealed class OutboxRetryTests
+{
+    private const string Source = """
+        org Payments version "1.0"
+        msg Pay(id: Id, n: Int)
+        irreversible tool Bank {
+          transfer(n: Int) -> Str
+        }
+        actor Desk[id: Id] {
+          state { last = 0 }
+          on p: Pay from Client {
+            last = p.n
+            call Bank.transfer(p.n)
+          }
+        }
+        """;
+
+    /// <summary>For tests that count attempts and don't measure waits.</summary>
+    internal static OutboxRetryPolicy WithoutWaiting(int maxAttempts)
+        => new() { MaxAttempts = maxAttempts, BackoffMin = TimeSpan.Zero, BackoffMax = TimeSpan.Zero };
+
+    private sealed class Clock : TimeProvider
+    {
+        private readonly DateTimeOffset _start = DateTimeOffset.UtcNow;
+        public TimeSpan Elapsed { get; set; }
+        public override DateTimeOffset GetUtcNow() => _start + Elapsed;
+    }
+
+    private sealed class Bank : IOrgToolAdapter
+    {
+        public string ToolName => "Bank";
+        public Func<Exception?> Answer { get; set; } = () => null;
+        public List<(int Transfer, string Key)> Calls { get; } = [];
+        public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+        {
+            Calls.Add((Convert.ToInt32(args["n"]), ctx.IdempotencyKey!));
+            return Answer() is { } error ? Task.FromException<object?>(error) : Task.FromResult<object?>("ok");
+        }
+    }
+
+    private sealed class Desk : IAsyncDisposable
+    {
+        private readonly OrgBundle _bundle = OrgBundle.Build(AorgParser.Parse(Source), Source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        private readonly InMemoryActorStateStore _store = new();
+        private OrgFabricEngine? _engine;
+        public Clock Clock { get; } = new();
+        public Bank Bank { get; } = new();
+        public List<string> Log { get; } = [];
+        public OrgFabricEngine Engine => _engine ??= new OrgFabricEngine(_bundle, ProofPolicy.DevBfs,
+            new(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()), [Bank],
+            new AutoRespondRoleTaskHandler(), actorStateStore: _store, timeProvider: Clock) { OnErrorLog = Log.Add };
+
+        public async Task PayAsync(int n)
+        {
+            try
+            {
+                await Engine.SubmitExternalAsync($"c{n}", "Client", "Desk", "Pay", new() { ["id"] = "A", ["n"] = n }, $"e{n}");
+            }
+            catch (Exception ex) when (ex is not Xunit.Sdk.XunitException) { }
+        }
+
+        /// <summary>Recovers every second until <paramref name="until"/>, as a server does.</summary>
+        public async Task RunUntilAsync(TimeSpan until, TimeSpan? step = null)
+        {
+            while (Clock.Elapsed < until)
+            {
+                Clock.Elapsed += step ?? TimeSpan.FromSeconds(1);
+                await Engine.RecoverPendingOutboxesAsync(isolateFailures: true);
+            }
+        }
+
+        public async Task RestartAsync()
+        {
+            await Engine.DisposeAsync();
+            _engine = null;
+        }
+
+        public ValueTask DisposeAsync() => Engine.DisposeAsync();
+    }
+
+    private static HttpRequestException Http(HttpStatusCode status) => new($"returned {(int)status}", null, status);
+
+    [Fact]
+    public async Task ACallSurvivesATenHourOutageAndARestart()
+    {
+        await using var desk = new Desk();
+        var attempts = new List<TimeSpan>();
+        desk.Bank.Answer = () =>
+        {
+            attempts.Add(desk.Clock.Elapsed);
+            return desk.Clock.Elapsed < TimeSpan.FromHours(10) ? Http(HttpStatusCode.ServiceUnavailable) : null;
+        };
+        await desk.PayAsync(1);
+        await desk.PayAsync(2);
+        await desk.RunUntilAsync(TimeSpan.FromHours(1));
+
+        // It used to give up after about 15 seconds.
+        var waits = attempts.Zip(attempts.Skip(1), (a, b) => b - a).ToList();
+        Assert.InRange(waits[0].TotalSeconds, 0.8, 2);
+        Assert.All(waits.Zip(waits.Skip(1)).Take(8), pair => Assert.True(pair.Second > pair.First, string.Join(", ", waits)));
+        Assert.All(waits.Skip(9), wait => Assert.InRange(wait.TotalMinutes, 4, 5.1));
+        var retrying = Assert.Single(await desk.Engine.ListRetryingOutboxBatchesAsync());
+        Assert.Equal("c1", retrying.Batch.CorrelationId);
+        Assert.Equal(desk.Engine.OutboxRetry.Window, retrying.GivesUpAtUtc - retrying.Batch.FirstFailedAtUtc);
+
+        // A restart recovers everything at once, except what waits for its next attempt.
+        await desk.RestartAsync();
+        var before = attempts.Count;
+        await desk.Engine.RecoverPendingOutboxesAsync();
+        Assert.Equal(before, attempts.Count);
+
+        await desk.RunUntilAsync(TimeSpan.FromHours(10) + TimeSpan.FromMinutes(6));
+        Assert.Equal(1, desk.Bank.Calls.Select(call => call.Key).Distinct().Count(key => key == desk.Bank.Calls[0].Key));
+        Assert.Equal([1, 2], desk.Bank.Calls.Select(call => call.Transfer).Distinct());
+        Assert.Equal(2, attempts.Count(at => at >= TimeSpan.FromHours(10)));
+        Assert.Empty(await desk.Engine.ListRetryingOutboxBatchesAsync());
+        Assert.Empty(await desk.Engine.ListDeadOutboxBatchesAsync());
+    }
+
+    [Fact]
+    public async Task AWarningComesEarlyAndThenAboutEveryHour()
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => new SocketException((int)SocketError.ConnectionRefused);
+        await desk.PayAsync(1);
+        await desk.RunUntilAsync(TimeSpan.FromSeconds(10));
+        Assert.Empty(desk.Log);
+        await desk.RunUntilAsync(TimeSpan.FromSeconds(20));
+        Assert.Contains("is not delivered yet: failing since", Assert.Single(desk.Log));
+        await desk.RunUntilAsync(TimeSpan.FromHours(3));
+        Assert.InRange(desk.Log.Count, 3, 5);
+        Assert.Equal(desk.Log.Count, desk.Engine.FlightLog.Count(f => f.EventKind == "OUTBOX_BATCH_RETRYING"));
+    }
+
+    [Theory]
+    [InlineData(400, 1)]
+    [InlineData(404, 8)]
+    public async Task ACallThatIsRefusedStopsEarly(int status, int attempts)
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => Http((HttpStatusCode)status);
+        await desk.PayAsync(1);
+        await desk.RunUntilAsync(TimeSpan.FromMinutes(5));
+        Assert.Equal(attempts, desk.Bank.Calls.Count);
+        Assert.Equal(attempts, Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).Batch.Attempts);
+    }
+
+    /// <summary>A gateway that is restarting may answer 404 for a moment. After an outage, one such answer must not end the retries.</summary>
+    [Fact]
+    public async Task TemporaryFailuresDoNotUseUpTheLimit()
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => desk.Bank.Calls.Count switch { < 20 => Http(HttpStatusCode.BadGateway), < 23 => Http(HttpStatusCode.NotFound), _ => null };
+        await desk.PayAsync(1);
+        await desk.RunUntilAsync(TimeSpan.FromHours(3));
+        Assert.Equal(23, desk.Bank.Calls.Count);
+        Assert.Empty(await desk.Engine.ListDeadOutboxBatchesAsync());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AfterTheWindowOnlyAPersonCanSendTheCallAgain(bool hostWasDown)
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => new TimeoutException("no answer");
+        await desk.PayAsync(1);
+        if (hostWasDown)
+        {
+            await desk.RestartAsync();
+            desk.Clock.Elapsed = TimeSpan.FromDays(3);
+            await desk.Engine.RecoverPendingOutboxesAsync();
+            Assert.Single(desk.Bank.Calls);
+        }
+        else
+        {
+            await desk.RunUntilAsync(TimeSpan.FromHours(24), TimeSpan.FromSeconds(30));
+            Assert.InRange(desk.Bank.Calls.Count, 270, 360);
+        }
+
+        var dead = Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync());
+        Assert.True(dead.NeedsConfirmation);
+        if (hostWasDown) Assert.Contains("may have forgotten its idempotency key", dead.Batch.LastError);
+
+        desk.Bank.Answer = () => null;
+        var calls = desk.Bank.Calls.Count;
+        var id = dead.Batch.BatchId;
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.NeedsConfirmation, (await desk.Engine.RequeueDeadOutboxBatchAsync(id)).Change);
+        await desk.Engine.RecoverPendingOutboxesAsync();
+        Assert.Equal(calls, desk.Bank.Calls.Count);
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await desk.Engine.RequeueDeadOutboxBatchAsync(id, confirmed: true)).Change);
+        await desk.Engine.RecoverPendingOutboxesAsync();
+        Assert.Equal(calls + 1, desk.Bank.Calls.Count);
+        Assert.Empty(await desk.Engine.ListDeadOutboxBatchesAsync());
+    }
+
+    /// <summary>A requeue inside the window needs no check, but it can't stretch the automatic retries past the end of the window.</summary>
+    [Fact]
+    public async Task ARequeueKeepsTheAgeOfTheCall()
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => Http(HttpStatusCode.BadRequest);
+        await desk.PayAsync(1);
+        desk.Clock.Elapsed = TimeSpan.FromHours(20);
+        desk.Bank.Answer = () => Http(HttpStatusCode.ServiceUnavailable);
+        var id = Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).Batch.BatchId;
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await desk.Engine.RequeueDeadOutboxBatchAsync(id)).Change);
+        await desk.RunUntilAsync(TimeSpan.FromHours(22), TimeSpan.FromSeconds(30));
+        Assert.Single(await desk.Engine.ListRetryingOutboxBatchesAsync());
+        await desk.RunUntilAsync(TimeSpan.FromHours(23), TimeSpan.FromSeconds(30));
+        Assert.True(Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).NeedsConfirmation);
+    }
+
+    [Fact]
+    public async Task AnOperatorCanRetryNowOrStop()
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => Http(HttpStatusCode.ServiceUnavailable);
+        await desk.PayAsync(1);
+        await desk.PayAsync(2);
+        await desk.RunUntilAsync(TimeSpan.FromMinutes(30));
+        var id = Assert.Single(await desk.Engine.ListRetryingOutboxBatchesAsync()).Batch.BatchId;
+
+        var calls = desk.Bank.Calls.Count;
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await desk.Engine.RetryOutboxBatchNowAsync(id)).Change);
+        await desk.Engine.RecoverPendingOutboxesAsync(isolateFailures: true);
+        Assert.Equal(calls + 1, desk.Bank.Calls.Count);
+
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await desk.Engine.StopRetryingOutboxBatchAsync(id)).Change);
+        Assert.StartsWith("Stopped by an operator. Last error: returned 503", Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).Batch.LastError);
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.WrongStatus, (await desk.Engine.StopRetryingOutboxBatchAsync(id)).Change);
+        desk.Bank.Answer = () => null;
+        await desk.Engine.DiscardDeadOutboxBatchAsync(id);
+        await desk.Engine.RecoverPendingOutboxesAsync();
+        Assert.Equal(2, desk.Bank.Calls[^1].Transfer);
+    }
+
+    [Fact]
+    public async Task ARunningAttemptIsNotStopped()
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => Http(HttpStatusCode.ServiceUnavailable);
+        await desk.PayAsync(1);
+        var id = Assert.Single(await desk.Engine.ListRetryingOutboxBatchesAsync()).Batch.BatchId;
+        OrgFabricEngine.OutboxBatchResult? stopped = null;
+        desk.Bank.Answer = () =>
+        {
+            stopped = desk.Engine.StopRetryingOutboxBatchAsync(id).GetAwaiter().GetResult();
+            return null;
+        };
+        await desk.RunUntilAsync(TimeSpan.FromSeconds(2));
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Delivering, stopped?.Change);
+        Assert.Empty(await desk.Engine.ListDeadOutboxBatchesAsync());
+    }
+
+    public static TheoryData<Exception, DeliveryFailureKind> Failures => new()
+    {
+        { new HttpRequestException(HttpRequestError.NameResolutionError), DeliveryFailureKind.Temporary },
+        { new InvalidOperationException("wrapped", new IOException("reset")), DeliveryFailureKind.Temporary },
+        { new TaskCanceledException("HttpClient.Timeout"), DeliveryFailureKind.Temporary },
+        { Http(HttpStatusCode.TooManyRequests), DeliveryFailureKind.Temporary },
+        { Http(HttpStatusCode.InternalServerError), DeliveryFailureKind.Temporary },
+        // A repeated call can meet its own first attempt.
+        { Http(HttpStatusCode.Conflict), DeliveryFailureKind.Limited },
+        { Http(HttpStatusCode.Redirect), DeliveryFailureKind.Limited },
+        { Http(HttpStatusCode.NotImplemented), DeliveryFailureKind.Permanent },
+        { Http(HttpStatusCode.UnprocessableEntity), DeliveryFailureKind.Permanent },
+        { new HttpRequestException("no status and no cause"), DeliveryFailureKind.Limited },
+        { new FileNotFoundException(), DeliveryFailureKind.Limited },
+        { new InvalidOperationException("bug"), DeliveryFailureKind.Limited }
+    };
+
+    [Theory]
+    [MemberData(nameof(Failures))]
+    public void FailuresAreSortedByWhetherTheyCanPass(Exception error, DeliveryFailureKind expected)
+        => Assert.Equal(expected, DeliveryFailures.KindOf(error));
+
+    [Fact]
+    public async Task AnHttpToolReportsItsStatus()
+    {
+        using var http = new HttpClient(new Refusal());
+        using var tool = new HttpToolAdapter("Bank", new ToolBindingEntry("http", Url: "http://bank.test"), http);
+        var error = await Assert.ThrowsAsync<HttpRequestException>(() => tool.InvokeAsync("transfer", new OrgCallContext("c", "Desk"), new Dictionary<string, object?>()));
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, error.StatusCode);
+    }
+
+    private sealed class Refusal : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.UnprocessableEntity));
+    }
+}

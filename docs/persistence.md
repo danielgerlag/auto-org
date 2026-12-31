@@ -88,12 +88,45 @@ For [committed effect contracts](/verification/model-checking#committed-effect-c
 In standalone MAF and LangGraph, each **stateful actor instance** delivers batches containing irreversible tool calls in commit order. The same rule applies during startup recovery, background retries and lease takeover. A worker claims a batch and checks the current persisted queue, since a scan may have omitted a leased or dead predecessor. Another turn can commit while the tool is running. Batches with no irreversible calls, including independent callbacks, do not wait behind a slow tool.
 
 - A keyed actor orders calls separately for each key. A singleton orders all its calls under its own `__singleton__` key. Other actors and keys can proceed.
-- A dead tool batch holds its position. Requeue it to retry with the original operation IDs or explicitly discard it to permit later writes. Discard cannot undo a call already applied. An inbox skip alone leaves the committed batch intact. With automatic recovery disabled, run outbox recovery after operator intervention.
+- A tool batch that is dead or waits for its next attempt holds its position. See [Failed deliveries](#failed-deliveries). Requeue a dead one to retry with the original operation IDs or explicitly discard it to permit later writes. Discard cannot undo a call already applied. An inbox skip alone leaves the committed batch intact. With automatic recovery disabled, run outbox recovery after operator intervention.
 - Stateless workers can run in parallel even with `lane_release = "completed"`. They use transient batches. After a crash, a durable input may be retried from the beginning. Use a stateful actor and a persistent store for restartable tool delivery.
 
 A Python store implementing `acknowledge(..., owner=...)` must return `True` only when it removes the pending batch under the owner's live lease. If ownership changes, return `False` and keep the successor's claim intact. LangGraph reports incomplete output when this check fails. During recovery, failed approval handlers count toward the retry limit while the worker still owns the batch.
 
 A tool acknowledgement must mean that the destination applied the write or durably sequenced it. A service that queues requests for asynchronous processing can still reorder them. Use idempotency keys for ambiguous responses and versions for replaceable values. During a rolling upgrade, drain old workers before relying on this guarantee. Orleans delivers each grain's effects in order too, but a dead-lettered turn doesn't hold back the tool calls of later turns. If you requeue it, its calls follow the ones already queued.
+
+### Failed deliveries
+
+> These settings and rules apply to standalone MAF. Python and Orleans still give up after 8 attempts in a few seconds.
+
+When a delivery fails, the actor's state already says that the work was done. So a call that can still succeed is repeated for a long time before it needs a person:
+
+```toml
+[delivery]
+failure_backoff_sec = [1, 300]  # the first and the longest wait between attempts; the wait doubles
+failure_window_hours = 23       # how long after its first failure a delivery is repeated
+failure_max_attempts = 8        # the limit for failures that don't look temporary
+```
+
+| Failure | What happens |
+| :--- | :--- |
+| Lost or refused connection, timeout, HTTP `408`, `425`, `429` or `5xx`, a transient database error, a saturated connection pool | Repeated until `failure_window_hours` is over |
+| HTTP `401`, `403`, `404`, `409` or a redirect, a CLI tool's exit code, an error that an MCP server returns, any other exception | At most `failure_max_attempts`, about 2 minutes with the default waits. Temporary failures in between don't count |
+| An agent's turn whose model call failed | The same, because every attempt can cost tokens. Then the agent escalates. A turn that already had a side effect is never repeated |
+| HTTP `400`, `422` and other answers that reject the request itself, `501`, `505`, a target that doesn't exist, a denied memory write, an exceeded tool budget | Not repeated |
+
+After the last attempt the batch is **dead-lettered**. A tool adapter of your own decides by what it throws: an `HttpRequestException` with a status code, a `TimeoutException`, or any exception that implements `ITemporaryFailure`.
+
+The count and the window belong to one effect. When it gets through and a later effect of the batch fails, they start again. The time of the next attempt is stored with the batch, so a restart or another replica doesn't try earlier. The recovery sweep makes the attempts, so on a server they can start about 2 seconds late. A host without the sweep must call `RecoverStaleDistributedOutboxesAsync` regularly. A busy receiver isn't a failure: it uses `retry_backoff_ms` and no attempts.
+
+Meanwhile, later tool calls of the same actor instance wait. To see what is waiting, and to retry now or stop, use the [outbox endpoints](/server/http-api#failed-outbox-deliveries). The server also logs a warning after the 5th failed attempt, about 15 seconds in, and then about every hour, with an `OUTBOX_BATCH_RETRYING` flight event.
+
+**Idempotency keys expire.** Many services remember a key for 24 hours. If the first attempt took effect but its answer was lost, a repeat after that can pay twice. This is why the default window is 23 hours.
+
+- If one of your tools forgets keys sooner, make the window shorter than that. The window applies to all tools of the organization.
+- If the host was down when the window ended, the call isn't sent again. The batch is dead-lettered with that reason.
+- A requeue keeps the time of the first failure. Within the window it works at once. After it, requeueing a call that can have taken effect needs `?confirm=true`. Check with the service first. Confirming starts a new window.
+- If the process crashed during the very first attempt, no failure was recorded, so recovery sends the call again whatever its age.
 
 #### Maintaining delivery leases
 

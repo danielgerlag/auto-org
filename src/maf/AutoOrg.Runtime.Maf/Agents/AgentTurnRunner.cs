@@ -108,7 +108,10 @@ internal sealed class AgentTurnRunner(
         // so the batch is retried or dead-lettered instead of acknowledged with the turn silently dropped.
         if (turn.Error is { } error && turn.Delivery.RetriesFailedTurn && !turn.Use.Emitted && turn.ToolCalls == 0
             && ModelFailure.Of(error).IsTransient)
+        {
+            DeliveryFailures.MarkAgentTurn(error);
             ExceptionDispatchInfo.Capture(error).Throw();
+        }
         EscalateIfUnfinished(turn);
     }
 

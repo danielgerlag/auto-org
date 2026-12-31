@@ -747,15 +747,15 @@ public sealed class NamespacedActorStateStore(string orgId, IActorStateStore inn
         => inner.TryAcknowledgeBatchAsync(Prefix(actorName), key, batchId, owner, ct);
 
     public Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(
-        string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
-        => inner.RecordClaimedBatchFailureAsync(Prefix(actorName), key, batchId, owner, error, maxAttempts, permanent, ct);
+        string actorName, string key, string batchId, string owner, BatchFailure failure, CancellationToken ct = default)
+        => inner.RecordClaimedBatchFailureAsync(Prefix(actorName), key, batchId, owner, failure, ct);
 
     public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
-        string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
-        => inner.RecordBatchFailureAsync(Prefix(actorName), key, batchId, error, maxAttempts, permanent, ct);
+        string actorName, string key, string batchId, BatchFailure failure, CancellationToken ct = default)
+        => inner.RecordBatchFailureAsync(Prefix(actorName), key, batchId, failure, ct);
 
-    public Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
-        => inner.RequeueDeadBatchAsync(Prefix(actorName), key, batchId, ct);
+    public Task<bool> RequeueBatchAsync(string actorName, string key, string batchId, bool restartWindow, CancellationToken ct = default)
+        => inner.RequeueBatchAsync(Prefix(actorName), key, batchId, restartWindow, ct);
 
     public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
         => inner.DiscardDeadBatchAsync(Prefix(actorName), key, batchId, ct);

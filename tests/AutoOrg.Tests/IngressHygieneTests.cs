@@ -336,7 +336,7 @@ public sealed class IngressHygieneTests
         var cfg = new OrgRuntimeConfig(
             new Dictionary<string, ModelTierBinding> { ["m"] = new("fake") },
             new Dictionary<string, DecisionTierBinding>());
-        var engine = new OrgFabricEngine(Bundle(AgentChainSource), ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler(), actorStateStore: store);
+        var engine = new OrgFabricEngine(Bundle(AgentChainSource), ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler(), actorStateStore: store) { OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 8) };
         engine.RegisterExternalAgent("Worker", shell =>
             new ChatClientAgent(new EmitResultChatClient(), instructions: shell.CompiledInstructions, name: shell.AgentName, tools: shell.BoundTools));
         return engine;

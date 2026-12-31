@@ -824,6 +824,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
                 SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') batch
                 WHERE COALESCE((batch->>'dead')::boolean, false) = false
                   AND (batch->>'created_at_utc')::timestamptz <= NOW() - (@sec * INTERVAL '1 second')
+                  AND COALESCE((batch->>'next_attempt_at_utc')::timestamptz, '-infinity') <= NOW()
                   AND NOT EXISTS (
                       SELECT 1 FROM autoorg_outbox_claims c
                       WHERE c.actor_name = autoorg_actors.actor_name AND c.actor_key = autoorg_actors.actor_key
@@ -834,8 +835,9 @@ public sealed class PostgresActorStateStore : IActorStateStore
         while (await r.ReadAsync(ct).ConfigureAwait(false))
         {
             var entry = ActorStateCodec.DeserializeEntry(r.GetString(0), actors);
-            if (entry is not null)
-                list.Add(entry with { PendingBatches = entry.PendingBatches.Where(b => !b.Dead && b.CreatedAtUtc <= DateTimeOffset.UtcNow - minAge).ToArray() });
+            var now = DateTimeOffset.UtcNow;
+            if (entry is not null && ActorDeliveryBatch.Recoverable(entry.PendingBatches, now - minAge, now) is { Count: > 0 } batches)
+                list.Add(entry with { PendingBatches = batches });
         }
         return list;
     }
@@ -940,15 +942,15 @@ public sealed class PostgresActorStateStore : IActorStateStore
     }
 
     public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
-        string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
-        => RecordFailureAsync(actorName, key, batchId, null, error, maxAttempts, permanent, ct);
+        string actorName, string key, string batchId, BatchFailure failure, CancellationToken ct = default)
+        => RecordFailureAsync(actorName, key, batchId, null, failure, ct);
 
     public Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(
-        string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
-        => RecordFailureAsync(actorName, key, batchId, owner, error, maxAttempts, permanent, ct);
+        string actorName, string key, string batchId, string owner, BatchFailure failure, CancellationToken ct = default)
+        => RecordFailureAsync(actorName, key, batchId, owner, failure, ct);
 
     private async Task<ActorDeliveryBatch?> RecordFailureAsync(
-        string actorName, string key, string batchId, string? owner, string error, int maxAttempts, bool permanent, CancellationToken ct)
+        string actorName, string key, string batchId, string? owner, BatchFailure failure, CancellationToken ct)
     {
         ActorDeliveryBatch? updated = null;
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
@@ -964,7 +966,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         }
         if (raw is not null)
         {
-            var next = ActorStateCodec.RecordBatchFailure(raw, batchId, error, maxAttempts, permanent, out updated);
+            var next = ActorStateCodec.RecordBatchFailure(raw, batchId, failure, out updated);
             if (updated is not null)
             {
                 await using var upd = new NpgsqlCommand("UPDATE autoorg_actors SET payload_json = @p::jsonb, updated_at = NOW() WHERE actor_name = @a AND actor_key = @k", conn, tx);
@@ -986,7 +988,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         return updated;
     }
 
-    public async Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+    public async Task<bool> RequeueBatchAsync(string actorName, string key, string batchId, bool restartWindow, CancellationToken ct = default)
     {
         bool requeued = false;
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
@@ -1000,7 +1002,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         }
         if (raw is not null)
         {
-            var next = ActorStateCodec.RequeueDeadBatch(raw, batchId, out requeued);
+            var next = ActorStateCodec.RequeueBatch(raw, batchId, restartWindow, out requeued);
             if (requeued)
             {
                 await using var upd = new NpgsqlCommand("UPDATE autoorg_actors SET payload_json = @p::jsonb, updated_at = NOW() WHERE actor_name = @a AND actor_key = @k", conn, tx);
@@ -1133,8 +1135,9 @@ public sealed class PostgresActorStateStore : IActorStateStore
             UPDATE autoorg_actors
             SET payload_json = jsonb_set(payload_json, '{pending_batches}',
                 COALESCE((SELECT jsonb_agg(
-                    CASE WHEN b->>'batch_id' = @id
-                         THEN jsonb_set(b, '{delivered_through}', to_jsonb(GREATEST(COALESCE((b->>'delivered_through')::int, 0), @cur)))
+                    CASE WHEN b->>'batch_id' = @id AND COALESCE((b->>'delivered_through')::int, 0) < @cur
+                         THEN jsonb_set(b - '{attempts,limited_attempts,last_error,first_failed_at_utc,next_attempt_at_utc}'::text[],
+                                        '{delivered_through}', to_jsonb(@cur))
                          ELSE b END ORDER BY pos
                 ) FROM jsonb_array_elements(payload_json->'pending_batches') WITH ORDINALITY AS pending(b, pos)), '[]'::jsonb))
             WHERE actor_name = @a AND actor_key = @k

@@ -119,7 +119,7 @@ public sealed class PersistenceLifecycleTests
         state.Fields["count"] = 2;
         await store.CommitAsync("Counter", "k", state);
         var approval = new CapturingApproval();
-        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], approval, actorStateStore: store);
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, Config, [], approval, actorStateStore: store) { OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 8) };
         approval.Suspend = true;
         await Assert.ThrowsAsync<IOException>(() => engine.RecoverPendingOutboxesAsync());
         Assert.Equal(batch.BatchId, Assert.Single((await store.LoadOneAsync("Counter", "k", actor))!.PendingBatches).BatchId);
@@ -335,7 +335,7 @@ public sealed class PersistenceLifecycleTests
         var store = new InMemoryActorStateStore();
         var batch = PersistenceContractTests.Batch("webhook");
         await store.CommitAsync("Counter", "k", PersistenceContractTests.State(1), batch);
-        await using var engine = new OrgFabricEngine(Bundle(), ProofPolicy.DevBfs, Config, [], new AutoRespondRoleTaskHandler(), actorStateStore: store);
+        await using var engine = new OrgFabricEngine(Bundle(), ProofPolicy.DevBfs, Config, [], new AutoRespondRoleTaskHandler(), actorStateStore: store) { OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 8) };
         using var webhook = new WebhookEgressDispatcher(engine, url, maxRetries: 1);
         await Assert.ThrowsAsync<HttpRequestException>(() => engine.RecoverPendingOutboxesAsync(timeout.Token));
         Assert.Single((await store.LoadOneAsync("Counter", "k", PersistenceContractTests.Actor))!.PendingBatches);

@@ -74,8 +74,8 @@ public sealed class PersistenceContractTests : IDisposable
         Assert.Equal(first.BatchId, (await store.LoadToolBatchHeadAsync(actorName, "k", Actor, second.BatchId))!.BatchId);
         Assert.True(await store.TryClaimBatchAsync(actorName, "k", first.BatchId, "owner", TimeSpan.FromMinutes(1)));
         Assert.False(await store.TryAcknowledgeBatchAsync(actorName, "k", first.BatchId, "stale"));
-        Assert.Null(await store.RecordClaimedBatchFailureAsync(actorName, "k", first.BatchId, "stale", "stale", 1, true));
-        var failed = await store.RecordClaimedBatchFailureAsync(actorName, "k", first.BatchId, "owner", "retry", 3, false);
+        Assert.Null(await store.RecordClaimedBatchFailureAsync(actorName, "k", first.BatchId, "stale", new BatchFailure("stale", DateTimeOffset.UtcNow, null)));
+        var failed = await store.RecordClaimedBatchFailureAsync(actorName, "k", first.BatchId, "owner", new BatchFailure("retry", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow));
         Assert.Equal(1, failed!.Attempts);
         Assert.True(await store.TryCheckpointBatchAsync(actorName, "k", first.BatchId, "owner", 1));
         Assert.Equal(first.BatchId, (await store.LoadToolBatchHeadAsync(actorName, "k", Actor, second.BatchId))!.BatchId);
@@ -83,6 +83,59 @@ public sealed class PersistenceContractTests : IDisposable
         Assert.Null(await store.LoadToolBatchHeadAsync(actorName, "k", Actor, first.BatchId));
         Assert.Equal(second.BatchId, (await store.LoadToolBatchHeadAsync(actorName, "k", Actor, second.BatchId))!.BatchId);
         await store.AcknowledgeAsync(actorName, "k", second.BatchId);
+        await AssertRetryTimes(store, actorName);
+    }
+
+    /// <summary>The next attempt's time is stored with the batch, so recovery on any replica waits for it.</summary>
+    private static async Task AssertRetryTimes(IActorStateStore store, string actorName)
+    {
+        var actors = new Dictionary<string, ActorDecl> { [actorName] = Actor };
+        ActorDeliveryBatch Write(string id) => Batch(id) with
+        {
+            CreatedAtUtc = DateTimeOffset.UtcNow - TimeSpan.FromHours(2),
+            Effects = [.. new[] { "1", "2" }.Select(n => new ActorDeliveryEffect(id + n, new InvokeIrreversibleToolOutbox(id + n, "Log", "write", new Dictionary<string, object?>())))]
+        };
+        async Task<string[]> RecoverableAsync() => [.. (await store.LoadStalePendingOutboxesAsync(actors, TimeSpan.FromHours(1)))
+            .Where(e => e.Key == "retry").SelectMany(e => e.PendingBatches).Select(b => b.BatchId)];
+        async Task<ActorDeliveryBatch> StoredAsync(string id)
+            => (await store.LoadOneAsync(actorName, "retry", Actor))!.PendingBatches.Single(b => b.BatchId == id);
+
+        var (head, behind) = (Write("retry-head"), Write("retry-behind"));
+        await store.CommitAsync(actorName, "retry", State(1), head);
+        await store.CommitAsync(actorName, "retry", State(1), behind);
+        Assert.Equal([head.BatchId, behind.BatchId], await RecoverableAsync());
+
+        var firstFailed = DateTimeOffset.UtcNow - TimeSpan.FromMinutes(10);
+        var next = DateTimeOffset.UtcNow + TimeSpan.FromHours(1);
+        await store.RecordBatchFailureAsync(actorName, "retry", head.BatchId, new BatchFailure("down", firstFailed, next, Limited: true));
+        await store.RecordBatchFailureAsync(actorName, "retry", head.BatchId, new BatchFailure("still down", DateTimeOffset.UtcNow, next));
+        var waiting = await StoredAsync(head.BatchId);
+        Assert.Equal((2, 1, "still down", false), (waiting.Attempts, waiting.LimitedAttempts, waiting.LastError, waiting.Dead));
+        Assert.Equal((firstFailed, next), (waiting.FirstFailedAtUtc, waiting.NextAttemptAtUtc));
+        Assert.Empty(await RecoverableAsync());
+
+        Assert.False(await store.RequeueBatchAsync(actorName, "retry", behind.BatchId, restartWindow: false));
+        Assert.True(await store.RequeueBatchAsync(actorName, "retry", head.BatchId, restartWindow: false));
+        var retried = await StoredAsync(head.BatchId);
+        Assert.Equal((0, 0, (DateTimeOffset?)null, firstFailed), (retried.Attempts, retried.LimitedAttempts, retried.NextAttemptAtUtc, retried.FirstFailedAtUtc));
+        Assert.Equal([head.BatchId, behind.BatchId], await RecoverableAsync());
+
+        // The failures were the first effect's. Once it is delivered, the second starts without any.
+        await store.RecordBatchFailureAsync(actorName, "retry", head.BatchId, new BatchFailure("down", DateTimeOffset.UtcNow, next, Limited: true));
+        Assert.True(await store.TryClaimBatchAsync(actorName, "retry", head.BatchId, "owner", TimeSpan.FromMinutes(1)));
+        Assert.True(await store.TryCheckpointBatchAsync(actorName, "retry", head.BatchId, "owner", 1));
+        await store.ReleaseBatchClaimAsync(actorName, "retry", head.BatchId, "owner");
+        var advanced = await StoredAsync(head.BatchId);
+        Assert.Equal((1, 0, 0, (string?)null), (advanced.DeliveredThrough, advanced.Attempts, advanced.LimitedAttempts, advanced.LastError));
+        Assert.Null(advanced.FirstFailedAtUtc ?? advanced.NextAttemptAtUtc);
+
+        await store.RecordBatchFailureAsync(actorName, "retry", head.BatchId, new BatchFailure("refused", DateTimeOffset.UtcNow, NextAttemptAtUtc: null));
+        Assert.True((await StoredAsync(head.BatchId)).Dead);
+        Assert.Empty(await RecoverableAsync());
+        Assert.True(await store.RequeueBatchAsync(actorName, "retry", head.BatchId, restartWindow: true));
+        Assert.Null((await StoredAsync(head.BatchId)).FirstFailedAtUtc);
+        await store.AcknowledgeAsync(actorName, "retry", head.BatchId);
+        await store.AcknowledgeAsync(actorName, "retry", behind.BatchId);
     }
 
     /// <summary>
@@ -113,12 +166,12 @@ public sealed class PersistenceContractTests : IDisposable
         Assert.False(await second.TryClaimBatchAsync(actorName, "k", id, "pod-b", lease));
 
         Assert.False(await second.TryAcknowledgeBatchAsync(actorName, "k", id, "pod-b"));
-        Assert.Null(await second.RecordClaimedBatchFailureAsync(actorName, "k", id, "pod-b", "lost owner", 1, true));
+        Assert.Null(await second.RecordClaimedBatchFailureAsync(actorName, "k", id, "pod-b", new BatchFailure("lost owner", DateTimeOffset.UtcNow, null)));
         Assert.True(await first.TryAcknowledgeBatchAsync(actorName, "k", id, "pod-a"));
         Assert.Empty((await second.LoadOneAsync(actorName, "k", Actor))!.PendingBatches);
         Assert.True(await second.TryClaimBatchAsync(actorName, "k", id, "pod-b", lease));
         await second.ReleaseBatchClaimAsync(actorName, "k", id, "pod-b");
-        Assert.Single(await first.LoadAllAsync(actors));
+        Assert.Single(await first.LoadAllAsync(actors), entry => entry.Key == "k");
     }
 
     [Theory]

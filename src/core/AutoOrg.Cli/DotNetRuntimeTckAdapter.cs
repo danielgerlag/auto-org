@@ -518,7 +518,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             // The failures are the point of this test, so keep them out of the certification output.
             OnErrorLog = _ => { }
         };
-        if (p["outboxMaxAttempts"] is { } maxAttempts) engine.OutboxMaxAttempts = maxAttempts.GetValue<int>();
+        if (p["outboxMaxAttempts"] is { } maxAttempts) engine.OutboxRetry = new() { MaxAttempts = maxAttempts.GetValue<int>(), BackoffMin = TimeSpan.Zero, BackoffMax = TimeSpan.Zero };
 
         int thrown = 0;
         async Task SubmitAsync(JsonNode? envelopes)
@@ -1197,20 +1197,20 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             WrittenActors.Add(actorName);
             return inner.TryAcknowledgeBatchAsync(actorName, key, batchId, owner, ct);
         }
-        public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
+        public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(string actorName, string key, string batchId, BatchFailure failure, CancellationToken ct = default)
         {
             WrittenActors.Add(actorName);
-            return inner.RecordBatchFailureAsync(actorName, key, batchId, error, maxAttempts, permanent, ct);
+            return inner.RecordBatchFailureAsync(actorName, key, batchId, failure, ct);
         }
-        public Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
+        public Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(string actorName, string key, string batchId, string owner, BatchFailure failure, CancellationToken ct = default)
         {
             WrittenActors.Add(actorName);
-            return inner.RecordClaimedBatchFailureAsync(actorName, key, batchId, owner, error, maxAttempts, permanent, ct);
+            return inner.RecordClaimedBatchFailureAsync(actorName, key, batchId, owner, failure, ct);
         }
-        public Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+        public Task<bool> RequeueBatchAsync(string actorName, string key, string batchId, bool restartWindow, CancellationToken ct = default)
         {
             WrittenActors.Add(actorName);
-            return inner.RequeueDeadBatchAsync(actorName, key, batchId, ct);
+            return inner.RequeueBatchAsync(actorName, key, batchId, restartWindow, ct);
         }
         public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
         {

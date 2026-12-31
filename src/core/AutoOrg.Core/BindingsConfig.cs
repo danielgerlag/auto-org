@@ -170,7 +170,8 @@ public sealed record IngressTargetEntry(int MaxConcurrency = 0, int LaneConcurre
 /// <summary>
 /// `[delivery]`: non-blocking, checkpointed flow control for internal outbox delivery.
 /// `ReceiverWaitMs` defaults to null (unbounded, zero extra cost when uncontended).
-/// The retry backoff defaults to null: each host has its own default.
+/// The retry backoff defaults to null: each host has its own default. It applies to busy receivers. The `Failure*` settings
+/// apply to deliveries that failed.
 /// </summary>
 public sealed record DeliveryBindingEntry(
     int? ReceiverWaitMs = null,
@@ -180,7 +181,11 @@ public sealed record DeliveryBindingEntry(
     int RetryConcurrency = 32,
     double? RetryBackoffMinMs = null,
     double? RetryBackoffMaxMs = null,
-    IReadOnlyDictionary<string, DeliveryTargetEntry>? Targets = null)
+    IReadOnlyDictionary<string, DeliveryTargetEntry>? Targets = null,
+    double FailureBackoffMinSeconds = 1,
+    double FailureBackoffMaxSeconds = 300,
+    double FailureWindowHours = 23,
+    int FailureMaxAttempts = 8)
 {
     public static readonly DeliveryBindingEntry Default = new();
 
@@ -1232,7 +1237,8 @@ public static class OrgBindingsLoader
     private static readonly string[] DeliveryKeys =
     [
         "receiver_wait_ms", "max_waiters_per_key", "max_hops",
-        "internal_concurrency", "retry_concurrency", "retry_backoff_ms"
+        "internal_concurrency", "retry_concurrency", "retry_backoff_ms",
+        "failure_backoff_sec", "failure_window_hours", "failure_max_attempts"
     ];
 
     private static DeliveryBindingEntry ParseDeliverySection(Dictionary<string, string> raw)
@@ -1256,17 +1262,26 @@ public static class OrgBindingsLoader
             return n;
         }
 
-        double? configuredMin = null, configuredMax = null;
-        if (raw.TryGetValue("retry_backoff_ms", out var rawBackoff))
+        (double Min, double Max)? Range(string key, string unit, double limit)
         {
-            var parts = rawBackoff.Trim().TrimStart('[').TrimEnd(']').Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-            if (!rawBackoff.TrimStart().StartsWith('[') || parts.Length != 2
-                || !double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var backoffMin)
-                || !double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var backoffMax)
-                || !double.IsFinite(backoffMin) || !double.IsFinite(backoffMax) || backoffMin < 0 || backoffMax < backoffMin)
-                throw new OrgBindingsValidationException($"[delivery].retry_backoff_ms must be [min, max] milliseconds with 0 <= min <= max (got '{rawBackoff}').");
-            (configuredMin, configuredMax) = (backoffMin, backoffMax);
+            if (!raw.TryGetValue(key, out var v)) return null;
+            var parts = v.Trim().TrimStart('[').TrimEnd(']').Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            if (!v.TrimStart().StartsWith('[') || parts.Length != 2
+                || !double.TryParse(parts[0], NumberStyles.Float, CultureInfo.InvariantCulture, out var min)
+                || !double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out var max)
+                || !double.IsFinite(min) || !double.IsFinite(max) || min < 0 || max < min || max > limit)
+                throw new OrgBindingsValidationException(limit < double.MaxValue
+                    ? $"[delivery].{key} must be [min, max] {unit} with 0 <= min <= max <= {limit} (got '{v}')."
+                    : $"[delivery].{key} must be [min, max] {unit} with 0 <= min <= max (got '{v}').");
+            return (min, max);
         }
+
+        var busyBackoff = Range("retry_backoff_ms", "milliseconds", double.MaxValue);
+        var failureBackoff = Range("failure_backoff_sec", "seconds", 86_400) ?? (1, 300);
+        double window = 23;
+        if (raw.TryGetValue("failure_window_hours", out var rawWindow)
+            && (!double.TryParse(rawWindow, NumberStyles.Float, CultureInfo.InvariantCulture, out window) || !(window is >= 0 and <= 8760)))
+            throw new OrgBindingsValidationException($"[delivery].failure_window_hours must be a number from 0 to 8760 (got '{rawWindow}').");
 
         return new DeliveryBindingEntry(
             ReceiverWaitMs: OptionalInt("receiver_wait_ms", 0),
@@ -1274,8 +1289,12 @@ public static class OrgBindingsLoader
             MaxHops: Int("max_hops", 0, 0),
             InternalConcurrency: Int("internal_concurrency", 64, 1),
             RetryConcurrency: Int("retry_concurrency", 32, 1),
-            RetryBackoffMinMs: configuredMin,
-            RetryBackoffMaxMs: configuredMax);
+            RetryBackoffMinMs: busyBackoff?.Min,
+            RetryBackoffMaxMs: busyBackoff?.Max,
+            FailureBackoffMinSeconds: failureBackoff.Min,
+            FailureBackoffMaxSeconds: failureBackoff.Max,
+            FailureWindowHours: window,
+            FailureMaxAttempts: Int("failure_max_attempts", 8, 1));
     }
 
     private static DeliveryTargetEntry ParseDeliveryTargetSection(string target, Dictionary<string, string> raw)

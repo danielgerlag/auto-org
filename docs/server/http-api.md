@@ -19,6 +19,7 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | `POST /internal/deliver` | Internal Rendezvous peer forwarding endpoint (mounted only when `--cluster rendezvous`; authenticated via `X-AutoOrg-Cluster-Secret`). `--cluster rendezvous` refuses to start without `--cluster-secret` / `AORG_CLUSTER_SECRET` unless the server is bound to `127.0.0.1`, `::1`, or `localhost` |
 | `GET /v1/state` / `GET /v1/state/{actor}/{key}` | Inspect persisted actor state (loads fresh state on distributed stores or Orleans grains). Orleans per-actor responses include `pendingOutbox` and `deadOutbox` metadata. Items are dead-lettered after eight failed delivery attempts, or at once when they can't succeed. The undelivered effects from the same turn are dead-lettered with them. |
 | `POST /v1/state/{actor}/{key}/outbox/dead/{itemId}/requeue` | Orleans only. Queue a dead outbox item again, with the rest of its turn. `itemId` is any `deadOutbox` item of that turn. Returns the number of items in `requeued`. Requires the admin credential |
+| `GET /v1/outbox/retrying`, `GET /v1/outbox/dead` and their operations | Failed outbox deliveries of all actors, except on Orleans (admin credential). See [Failed outbox deliveries](#failed-outbox-deliveries) |
 | `GET /v1/memories/{storeName}` | Inspect canonical and quarantined staged entries |
 | `POST /v1/memories/{storeName}/curate` | Promote or discard quarantined staged entries (`{ "action": "promote" \| "discard", "index": 0 }`). Requires the admin credential (see the [Endpoint security matrix](/server/clustering-and-security#endpoint-security-matrix)) |
 | `GET /v1/role-tasks/pending` | List parked `interactive`, `webhook`, or `deferred` role tasks (including typed `schema`, `contextArgs`, and SLA metadata) |
@@ -31,6 +32,21 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | `GET /ui` | Embedded live SVG Visualizer UI (when `--ui` is enabled) |
 
 ---
+
+## Failed outbox deliveries
+
+A [failed delivery](/persistence#failed-deliveries) is repeated by itself for up to 23 hours, and then needs a person. These endpoints need the admin credential. They aren't available on Orleans.
+
+| Route | Effect |
+| :--- | :--- |
+| `GET /v1/outbox/retrying` | Batches that failed and will be tried again |
+| `POST /v1/outbox/retrying/{batchId}/retry` | Try it now, within about 2 seconds, and start the waits again from the shortest |
+| `POST /v1/outbox/retrying/{batchId}/stop` | Stop trying. The batch becomes dead. `409` with `code: "delivering"` while an attempt is running, because it can still succeed |
+| `GET /v1/outbox/dead` | Batches that need a person |
+| `POST /v1/outbox/dead/{batchId}/requeue` | Try it again. `409` with `code: "confirmation_required"` when the receiver may have forgotten the idempotency key. Check whether the call took effect, then add `?confirm=true` |
+| `DELETE /v1/outbox/dead/{batchId}` | Discard it. Later tool calls of the same actor instance can then go on |
+
+Both lists contain `actorName`, `key`, `batchId`, `correlationId`, `effect` (what failed, such as `Bank.transfer`), `attempts`, `lastError`, `firstFailedAtUtc`, `nextAttemptAtUtc`, `givesUpAtUtc` and `needsConfirmation`. A failure that doesn't look temporary can end the attempts before `givesUpAtUtc`.
 
 ## Ingress responses
 

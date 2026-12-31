@@ -40,7 +40,7 @@ public sealed class OrderedToolDeliveryTests
 
     private static OrgFabricEngine Engine(OrgBundle bundle, Log log, IActorStateStore? store = null)
         => new(bundle, ProofPolicy.DevBfs, new(new Dictionary<string, ModelTierBinding>(),
-            new Dictionary<string, DecisionTierBinding>()), [log], new AutoRespondRoleTaskHandler(), actorStateStore: store);
+            new Dictionary<string, DecisionTierBinding>()), [log], new AutoRespondRoleTaskHandler(), actorStateStore: store) { OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 8) };
 
     private static OrgEnvelope Changed(int n, string key = "A")
         => new($"e{n}", $"c{n}", "Client", "Desk", "Changed", new Dictionary<string, object?> { ["id"] = key, ["n"] = n });
@@ -267,13 +267,13 @@ public sealed class OrderedToolDeliveryTests
         }), store);
         var first = await engine.SubmitExternalWithHandoffAsync(Changed(1));
         var id = Assert.Single(first.Pending).Batch.BatchId;
-        await store.RecordBatchFailureAsync("Desk", "A", id, "park", 1);
+        await store.RecordBatchFailureAsync("Desk", "A", id, new BatchFailure("park", DateTimeOffset.UtcNow, NextAttemptAtUtc: null));
         var next = await engine.SubmitExternalWithHandoffAsync(Changed(2));
         Assert.False(await engine.DeliverPendingAsync(next));
         Assert.Equal(0, await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero));
         Assert.Empty(applied);
-        if (requeue) Assert.True((await engine.RequeueDeadOutboxBatchAsync(id)).Changed);
-        else Assert.True((await engine.DiscardDeadOutboxBatchAsync(id)).Changed);
+        if (requeue) Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await engine.RequeueDeadOutboxBatchAsync(id)).Change);
+        else Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await engine.DiscardDeadOutboxBatchAsync(id)).Change);
         await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero);
         Assert.Equal(requeue ? new[] { 1, 2 } : [2], applied.ToArray());
     }
