@@ -125,9 +125,16 @@ internal static class BundledZ3
         if (acl.GetOwner(typeof(SecurityIdentifier)) is not SecurityIdentifier owner || !Trusted(owner))
             throw new IOException($"Unexpected owner for solver cache path: {path}");
         foreach (FileSystemAccessRule rule in acl.GetAccessRules(true, true, typeof(SecurityIdentifier)))
-            if (rule.AccessControlType == AccessControlType.Allow && (rule.FileSystemRights & modify) != 0 &&
-                (rule.PropagationFlags & PropagationFlags.InheritOnly) == 0 && !Trusted((SecurityIdentifier)rule.IdentityReference))
-                throw new IOException($"Shared writable solver cache path: {path}");
+        {
+            if (rule.AccessControlType != AccessControlType.Allow || (rule.FileSystemRights & modify) == 0 ||
+                (rule.PropagationFlags & PropagationFlags.InheritOnly) != 0) continue;
+
+            var trustee = (SecurityIdentifier)rule.IdentityReference;
+            // OWNER RIGHTS (S-1-3-4) refers to the object's owner, already checked
+            // above. Python's private temporary directories use this inheritable ACE.
+            if (!Trusted(trustee) && !trustee.IsWellKnown(WellKnownSidType.WinCreatorOwnerRightsSid))
+                throw new IOException($"Shared writable solver cache path: {path} ({trustee})");
+        }
     }
 
     // The resource contains the final, possibly signed bytes. Changes to either
