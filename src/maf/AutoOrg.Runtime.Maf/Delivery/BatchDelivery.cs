@@ -131,13 +131,13 @@ internal sealed class BatchDelivery(
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            // Stored progress starts a new count for the effect that failed now. If it can't be stored, the old count goes on.
+            var progressed = false;
             if (cursor > batch.DeliveredThrough)
             {
-                try { await lease.TryCheckpointAsync(cursor).ConfigureAwait(false); } catch { }
+                try { progressed = await lease.TryCheckpointAsync(cursor).ConfigureAwait(false); } catch { }
             }
             var failedEffect = cursor < batch.Effects.Count ? batch.Effects[cursor].Effect : null;
-            // Progress starts a new count, in the store and here.
-            var progressed = cursor > batch.DeliveredThrough;
             var kind = KindOf(ex, failedEffect);
             var (limited, now) = (kind == DeliveryFailureKind.Limited, clock.GetUtcNow());
             var next = retryPolicy().NextAttempt(kind,

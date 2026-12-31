@@ -91,6 +91,14 @@ internal static class ClusterHttp
             NamePod();
             return StoreErrorHttp.UnavailableResult(ctx, retryAfter, envelope.CorrelationId, org.OrgId);
         }
+        // The sender's outbox repeats a 503 for its whole retry window, and other failures only a few times.
+        catch (Exception ex) when (!ctx.RequestAborted.IsCancellationRequested && DeliveryFailures.KindOf(ex) == DeliveryFailureKind.Temporary)
+        {
+            app.Logger.LogWarning(ex, "Temporary failure on internal delivery for scope={Scope} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",
+                org.OrgId ?? org.Spec.Name, envelope.CorrelationId, envelope.EnvelopeId, envelope.Target, envelope.MsgType);
+            NamePod();
+            return StoreErrorHttp.UnavailableResult(ctx, 1, envelope.CorrelationId, org.OrgId, "The receiver is temporarily unavailable.");
+        }
         catch (Exception ex) when (ex is not OperationCanceledException || !ctx.RequestAborted.IsCancellationRequested)
         {
             app.Logger.LogError(ex, "Unhandled internal delivery error for scope={Scope} correlationId={CorrelationId} envelopeId={EnvelopeId} target={Target} msgType={MsgType}",

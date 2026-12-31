@@ -1,9 +1,13 @@
 using System.Net;
+using System.Net.Http.Json;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
+using AutoOrg.Server;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
 
 namespace AutoOrg.Tests;
 
@@ -13,6 +17,7 @@ public sealed class OutboxRetryTests
     private const string Source = """
         org Payments version "1.0"
         msg Pay(id: Id, n: Int)
+        msg Split(id: Id, n: Int)
         irreversible tool Bank {
           transfer(n: Int) -> Str
         }
@@ -21,6 +26,11 @@ public sealed class OutboxRetryTests
           on p: Pay from Client {
             last = p.n
             call Bank.transfer(p.n)
+          }
+          on s: Split from Client {
+            last = s.n
+            call Bank.transfer(1)
+            call Bank.transfer(2)
           }
         }
         """;
@@ -60,11 +70,11 @@ public sealed class OutboxRetryTests
             new(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()), [Bank],
             new AutoRespondRoleTaskHandler(), actorStateStore: Store, timeProvider: Clock) { OnErrorLog = Log.Add };
 
-        public async Task PayAsync(int n)
+        public async Task PayAsync(int n, string msg = "Pay")
         {
             try
             {
-                await Engine.SubmitExternalAsync($"c{n}", "Client", "Desk", "Pay", new() { ["id"] = "A", ["n"] = n }, $"e{n}");
+                await Engine.SubmitExternalAsync($"c{n}", "Client", "Desk", msg, new() { ["id"] = "A", ["n"] = n }, $"e{n}");
             }
             catch (Exception ex) when (ex is not Xunit.Sdk.XunitException) { }
         }
@@ -122,7 +132,7 @@ public sealed class OutboxRetryTests
         Assert.Equal(before, attempts.Count);
 
         await desk.RunUntilAsync(TimeSpan.FromHours(10) + TimeSpan.FromMinutes(6));
-        Assert.Equal(1, desk.Bank.Calls.Select(call => call.Key).Distinct().Count(key => key == desk.Bank.Calls[0].Key));
+        Assert.Single(desk.Bank.Calls.Where(call => call.Transfer == 1).Select(call => call.Key).Distinct());
         Assert.Equal([1, 2], desk.Bank.Calls.Select(call => call.Transfer).Distinct());
         Assert.Equal(2, attempts.Count(at => at >= TimeSpan.FromHours(10)));
         Assert.Empty(await desk.Engine.ListRetryingOutboxBatchesAsync());
@@ -223,6 +233,26 @@ public sealed class OutboxRetryTests
         Assert.True(Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).NeedsConfirmation);
     }
 
+    /// <summary>The next effect gets a new count once the store knows that the first one is done. Until then the waits keep growing.</summary>
+    [Theory]
+    [InlineData(false, 1)]
+    [InlineData(true, 4)]
+    public async Task ProgressStartsANewCountOnlyWhenItIsStored(bool lost, int attempts)
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => Http(HttpStatusCode.ServiceUnavailable);
+        await desk.PayAsync(1, "Split");
+        await desk.RunUntilAsync(TimeSpan.FromSeconds(4));
+        Assert.Equal(3, desk.Bank.Calls.Count);
+
+        desk.Store.LosesCheckpoints = lost;
+        desk.Bank.Answer = () => desk.Bank.Calls[^1].Transfer == 1 ? null : Http(HttpStatusCode.ServiceUnavailable);
+        while (desk.Bank.Calls[^1].Transfer == 1) await desk.RunUntilAsync(desk.Clock.Elapsed + TimeSpan.FromSeconds(1));
+        var batch = Assert.Single(await desk.Engine.ListRetryingOutboxBatchesAsync()).Batch;
+        Assert.Equal(attempts, batch.Attempts);
+        Assert.InRange((batch.NextAttemptAtUtc!.Value - desk.Clock.GetUtcNow()).TotalSeconds, attempts == 1 ? 0.8 : 6.4, attempts == 1 ? 1 : 8);
+    }
+
     [Fact]
     public async Task AnOperatorCanRetryNowOrStop()
     {
@@ -285,6 +315,9 @@ public sealed class OutboxRetryTests
     private sealed class Store() : ForwardingActorStateStore(new InMemoryActorStateStore())
     {
         public Func<Task>? BeforeOperatorClaim { get; set; }
+        public bool LosesCheckpoints { get; set; }
+        public override Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+            => LosesCheckpoints ? throw new IOException("store down") : base.TryCheckpointBatchAsync(actorName, key, batchId, owner, deliveredThrough, ct);
         public override async Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
         {
             if (owner.StartsWith("operator:", StringComparison.Ordinal) && BeforeOperatorClaim is { } before) await before();
@@ -346,6 +379,46 @@ public sealed class OutboxRetryTests
         var error = await Assert.ThrowsAsync<InvalidOperationException>(() => router.RouteOrForwardAsync("Desk", key,
             new OrgEnvelope("e", "c", "Client", "Desk", "Pay", new Dictionary<string, object?>()), "self"));
         Assert.Equal(expected, DeliveryFailures.KindOf(error));
+    }
+
+    [Theory]
+    [InlineData(502, HttpStatusCode.ServiceUnavailable)]
+    [InlineData(422, HttpStatusCode.InternalServerError)]
+    public async Task APeerTellsTheSenderWhetherItsFailureCanPass(int toolStatus, HttpStatusCode expected)
+    {
+        var bankPort = GetFreePort();
+        await using var bank = WebApplication.CreateSlimBuilder().Build();
+        bank.Run(ctx => { ctx.Response.StatusCode = toolStatus; return Task.CompletedTask; });
+        bank.Urls.Add($"http://127.0.0.1:{bankPort}");
+        await bank.StartAsync();
+        var dir = Directory.CreateTempSubdirectory("aorg-peer-").FullName;
+        try
+        {
+            var (spec, bindings, port) = (Path.Combine(dir, "org.aorg"), Path.Combine(dir, "aorg.toml"), GetFreePort());
+            await File.WriteAllTextAsync(spec, """
+                org Payments version "1.0"
+                  msg Pay(id: Id, n: Int)
+                  irreversible tool Bank { transfer(n: Int) -> Str }
+                  stateless actor Desk {
+                    on p: Pay from Client { call Bank.transfer(p.n) }
+                  }
+                """);
+            await File.WriteAllTextAsync(bindings, $"[tools.Bank]\nbackend = \"http\"\nurl = \"http://127.0.0.1:{bankPort}\"\n");
+            await using var peer = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+            {
+                SpecPath = spec, BindingsPath = bindings, ClusterMode = "rendezvous", ClusterSecret = "secret", BindHost = "127.0.0.1", Port = port,
+                PodIp = "127.0.0.1", StaticPeers = [new ClusterPeer("127.0.0.1", $"http://127.0.0.1:{port}")]
+            });
+            await peer.App.StartAsync();
+            using var http = new HttpClient();
+            http.DefaultRequestHeaders.Add("X-AutoOrg-Cluster-Secret", "secret");
+            using var answer = await http.PostAsJsonAsync($"http://127.0.0.1:{port}/internal/deliver", new
+            {
+                envelopeId = "e1", correlationId = "c1", sender = "Client", target = "Desk", msgType = "Pay", payload = new { id = "A", n = 1 }
+            });
+            Assert.Equal(expected, answer.StatusCode);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
     }
 
     private sealed class Refusal(HttpStatusCode status) : HttpMessageHandler
