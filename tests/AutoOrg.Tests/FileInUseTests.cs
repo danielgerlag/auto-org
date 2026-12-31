@@ -186,6 +186,25 @@ public sealed class FileInUseTests : IDisposable
     }
 
     [Fact]
+    public async Task ACancelledThreadSaveOrDeleteChangesNothing()
+    {
+        var threads = new JsonDirAgentThreadStore(_dir);
+        await threads.SaveAsync("Agent", "k", JsonSerializer.SerializeToElement(1));
+        var path = Assert.Single(Directory.EnumerateFiles(_dir, "*.json", SearchOption.AllDirectories));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => AtomicFileIO.WriteAllTextAsync(path, "2", new CancellationToken(canceled: true)));
+        if (OperatingSystem.IsWindows())
+        {
+            using var held = Hold(path, FileShare.Read);
+            using var cancel = new CancellationTokenSource(100);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => threads.SaveAsync("Agent", "k", JsonSerializer.SerializeToElement(2), cancel.Token));
+            using var cancelDelete = new CancellationTokenSource(100);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => threads.DeleteAsync("Agent", "k", cancelDelete.Token));
+        }
+        Assert.Equal(1, (await threads.LoadAsync("Agent", "k"))!.Value.GetInt32());
+        AssertNoPartialFiles();
+    }
+
+    [Fact]
     public async Task AnAttachmentInUseIsNotReportedAsMissing()
     {
         if (!OperatingSystem.IsWindows()) return;

@@ -19,6 +19,8 @@ _LIMIT_SEC = 1.0
 _PAUSE_SEC = 0.01
 # How long to try again after an "access denied" that nothing explains: the other program may have just let go.
 _UNEXPLAINED_LIMIT_SEC = 0.1
+_SHARING_VIOLATION, _LOCK_VIOLATION = 32, 33
+_IN_USE_ERRORS = (_SHARING_VIOLATION, _LOCK_VIOLATION)
 
 
 class FileInUseError(OSError):
@@ -77,7 +79,7 @@ def while_in_use(action: Callable[[], T], path: Path, source: Path | None = None
             if started is None:
                 started = last_in_use = now
             # Python and Windows also say "access denied" for an open file, so ask whether someone has it.
-            if _is_open(path) or (source is not None and _is_open(source)):
+            if exc.winerror in _IN_USE_ERRORS or _is_open(path) or (source is not None and _is_open(source)):
                 if now - started >= _LIMIT_SEC:
                     raise FileInUseError(path) from exc
                 last_in_use = now
@@ -92,9 +94,9 @@ def _is_open(path: Path) -> bool:
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel32.CreateFileW.restype = ctypes.c_void_p
-    generic_read, open_existing, sharing_violation = 0x80000000, 3, 32
+    generic_read, open_existing = 0x80000000, 3
     handle = kernel32.CreateFileW(str(path), generic_read, 0, None, open_existing, 0, None)
     if handle == ctypes.c_void_p(-1).value:
-        return ctypes.get_last_error() == sharing_violation
+        return ctypes.get_last_error() == _SHARING_VIOLATION
     kernel32.CloseHandle(ctypes.c_void_p(handle))
     return False

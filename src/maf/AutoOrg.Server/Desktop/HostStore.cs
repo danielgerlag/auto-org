@@ -140,7 +140,7 @@ internal sealed class FileHostStore(string directory) : IHostStore
 
     public IReadOnlyList<string> ReadLog(string log, int limit)
     {
-        lock (_gate) return File.Exists(LogPath(log)) ? AtomicFileIO.ReadAllText(LogPath(log)).Split('\n', StringSplitOptions.RemoveEmptyEntries).TakeLast(limit).ToList() : [];
+        lock (_gate) return File.Exists(LogPath(log)) ? AtomicFileIO.ReadLastLines(LogPath(log), limit) : [];
     }
 
     public void Keep(string id, string value, TimeSpan lifetime)

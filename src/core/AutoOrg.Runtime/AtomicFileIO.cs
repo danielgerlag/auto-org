@@ -28,17 +28,10 @@ internal static class AtomicFileIO
     /// <param name="flush">Also survive a power cut, which costs a disk flush.</param>
     public static void WriteAllText(string path, string content, bool flush = true)
     {
-        var full = Path.GetFullPath(path);
-        var dir = Path.GetDirectoryName(full)!;
-        Directory.CreateDirectory(dir);
-        var tmp = Path.Combine(dir, $".{Path.GetFileName(full)}.{Guid.NewGuid():N}.tmp");
+        var (full, tmp) = Prepare(path);
         try
         {
-            using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                stream.Write(new UTF8Encoding(false).GetBytes(content));
-                stream.Flush(flushToDisk: flush);
-            }
+            WriteNew(tmp, content, flush);
             Replace(tmp, full);
         }
         catch
@@ -46,6 +39,37 @@ internal static class AtomicFileIO
             TryDelete(tmp);
             throw;
         }
+    }
+
+    /// <summary>Writes the whole file, or nothing when it fails or is cancelled.</summary>
+    public static async Task WriteAllTextAsync(string path, string content, CancellationToken ct)
+    {
+        var (full, tmp) = Prepare(path);
+        try
+        {
+            WriteNew(tmp, content, flush: true);
+            await ReplaceAsync(tmp, full, ct).ConfigureAwait(false);
+        }
+        catch
+        {
+            TryDelete(tmp);
+            throw;
+        }
+    }
+
+    private static (string Full, string Partial) Prepare(string path)
+    {
+        var full = Path.GetFullPath(path);
+        var dir = Path.GetDirectoryName(full)!;
+        Directory.CreateDirectory(dir);
+        return (full, Path.Combine(dir, $".{Path.GetFileName(full)}.{Guid.NewGuid():N}.tmp"));
+    }
+
+    private static void WriteNew(string path, string content, bool flush)
+    {
+        using var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        stream.Write(new UTF8Encoding(false).GetBytes(content));
+        stream.Flush(flushToDisk: flush);
     }
 
     /// <summary>Moves the finished file <paramref name="source"/> over <paramref name="path"/>. The caller deletes it on failure.</summary>
@@ -61,6 +85,20 @@ internal static class AtomicFileIO
         return reader.ReadToEnd();
     }, path);
 
+    /// <summary>The last lines that aren't empty, without keeping the rest in memory.</summary>
+    public static List<string> ReadLastLines(string path, int count) => WhileInUse(() =>
+    {
+        using var reader = new StreamReader(OpenRead(path, FileOptions.None));
+        var last = new Queue<string>();
+        while (count > 0 && reader.ReadLine() is { } line)
+        {
+            if (line.Length == 0) continue;
+            if (last.Count == count) last.Dequeue();
+            last.Enqueue(line);
+        }
+        return last.ToList();
+    }, path);
+
     public static Task<string> ReadAllTextAsync(string path, CancellationToken ct) => WhileInUseAsync(async () =>
     {
         using var reader = new StreamReader(OpenRead(path, FileOptions.Asynchronous));
@@ -74,6 +112,10 @@ internal static class AtomicFileIO
 
     /// <summary>Deletes the file, if there is one.</summary>
     public static void Delete(string path) => WhileInUse(() => { File.Delete(path); return true; }, path);
+
+    /// <inheritdoc cref="Delete"/>
+    public static Task DeleteAsync(string path, CancellationToken ct)
+        => WhileInUseAsync(() => { File.Delete(path); return Task.FromResult(true); }, path, null, ct);
 
     /// <summary>Deletes a file that is only in the way. Never hides the error that made it so.</summary>
     public static void TryDelete(string path)
@@ -102,6 +144,7 @@ internal static class AtomicFileIO
         Wait? wait = null;
         while (true)
         {
+            ct.ThrowIfCancellationRequested();
             try { return await action().ConfigureAwait(false); }
             catch (Exception ex) when (MayBeInUse(ex)) { (wait ??= new(path, source)).ThrowIfOver(ex); }
             await Task.Delay(Pause, ct).ConfigureAwait(false);

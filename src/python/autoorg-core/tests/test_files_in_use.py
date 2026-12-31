@@ -6,6 +6,7 @@ import time
 
 import pytest
 
+from autoorg_core import atomic_files
 from autoorg_core.actor_store import JsonDirActorStateStore
 from autoorg_core.file_store import LocalFileStore
 from autoorg_core.kernel import ActorInstanceState
@@ -82,6 +83,17 @@ def test_a_file_that_stays_in_use_is_named_and_unchanged(tmp_path):
     assert str(path) in str(error.value)
     assert store.load_one("Worker", "k").state.fields == {"n": 1}
     assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_a_sharing_violation_needs_no_other_proof(tmp_path, monkeypatch):
+    # The file can be deleted but not read, so opening it can't show that it is in use.
+    monkeypatch.setattr(atomic_files, "_is_open", lambda _: False)
+
+    def refuse():
+        raise PermissionError(13, "in use", str(tmp_path), 32)
+
+    with pytest.raises(atomic_files.FileInUseError):
+        atomic_files.while_in_use(refuse, tmp_path)
 
 
 def test_missing_permission_fails_quickly(tmp_path):

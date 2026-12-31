@@ -366,7 +366,7 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
                 if (current.Current.Generation != expected.Generation || current.Current.Incarnation != expected.Incarnation)
                     throw new DeploymentConflictException();
             }
-            AtomicFileIO.Delete(path);
+            await AtomicFileIO.DeleteAsync(path, ct).ConfigureAwait(false);
             return true;
         }
         finally { _gate.Release(); }

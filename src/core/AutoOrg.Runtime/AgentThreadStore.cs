@@ -246,7 +246,7 @@ public sealed class JsonDirAgentThreadStore : IAgentThreadStore
                         : new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero);
                     if (DateTimeOffset.UtcNow - savedAt > ttl)
                     {
-                        AtomicFileIO.Delete(path);
+                        await AtomicFileIO.DeleteAsync(path, ct).ConfigureAwait(false);
                         return null;
                     }
                 }
@@ -266,7 +266,7 @@ public sealed class JsonDirAgentThreadStore : IAgentThreadStore
         try
         {
             var formatted = JsonSerializer.Serialize(new PersistedThread(threadKey, serializedSession, DateTimeOffset.UtcNow), new JsonSerializerOptions { WriteIndented = true });
-            AtomicFileIO.WriteAllText(path, formatted);
+            await AtomicFileIO.WriteAllTextAsync(path, formatted, ct).ConfigureAwait(false);
         }
         finally { sem.Release(); }
     }
@@ -315,7 +315,7 @@ public sealed class JsonDirAgentThreadStore : IAgentThreadStore
         await sem.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (File.Exists(path)) AtomicFileIO.Delete(path);
+            if (File.Exists(path)) await AtomicFileIO.DeleteAsync(path, ct).ConfigureAwait(false);
         }
         finally { sem.Release(); }
     }
