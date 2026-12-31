@@ -403,7 +403,9 @@ public static class CounterfactualComparer
                 OpaqueDefinitions[actor.Name] = Fingerprint(new
                 {
                     Actor = actor,
-                    Decisions = DecisionInputs(OrgModelChecker.ActorDecisionNames(actor))
+                    Decisions = DecisionInputs(OrgModelChecker.ActorDecisionNames(actor)),
+                    Judges = actor.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).OfType<LetJudgeStmt>()
+                        .Select(j => j.JudgeName).Distinct().Select(name => JudgeDefinitions.GetValueOrDefault(name))
                 });
 
             static string Fingerprint<T>(T value) => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(value));
@@ -576,12 +578,16 @@ public static class CounterfactualComparer
         /// </summary>
         private void NoteOpaqueTurn(int index, ReplayTraceRecord r, Origin origin)
         {
-            // An actor's emit was counted when the emitting turn was replayed, and a repeated turn has the same input.
-            if (origin is Origin.ActorEmit or Origin.Redelivery) return;
-            var input = EmitSig(r.CorrelationId, r.Sender, r.Target, r.MsgType,
-                TryCoerce(_base, r.MsgType, ToPayload(r.Payload)) ?? ToPayload(r.Payload));
+            // A repeated turn has the same input.
+            if (origin == Origin.Redelivery) return;
+            var recorded = ToPayload(r.Payload);
+            var payload = TryCoerce(_base, r.MsgType, recorded);
+            var input = EmitSig(r.CorrelationId, r.Sender, r.Target, r.MsgType, payload ?? recorded);
             var (deliver, note, uncertain) = (true, (string?)null, false);
-            if (origin == Origin.Opaque) (_, _, deliver, note, uncertain) = Route(index, r, origin);
+            if (payload is not null && (TryCoerce(_cand, r.MsgType, recorded) is not { } accepted || Canon(accepted) != Canon(payload)))
+                (deliver, note, uncertain) = (false, $"The candidate changes {r.MsgType}, so {r.Target} gets different input or none.", true);
+            else if (origin == Origin.ActorEmit) return;
+            else if (origin == Origin.Opaque) (_, _, deliver, note, uncertain) = Route(index, r, origin);
             else if (origin is Origin.Approval or Origin.ApprovalTimeout)
             {
                 // The actor asked for it in an earlier turn, so it depends on the same things as the actor's messages.
@@ -591,7 +597,8 @@ public static class CounterfactualComparer
                     (deliver, note, uncertain) = (false, $"The candidate changes {task}; its recorded response may not apply.", true);
             }
             // Only now: an actor that sends to itself must not be compared with the input it is about to get.
-            AddOpaqueInput(_base, r.CorrelationId, r.Target, input);
+            // An actor's emit was added when the emitting turn was replayed.
+            if (origin != Origin.ActorEmit) AddOpaqueInput(_base, r.CorrelationId, r.Target, input);
             if (deliver) AddOpaqueInput(_cand, r.CorrelationId, r.Target, input);
             else if (uncertain)
             {

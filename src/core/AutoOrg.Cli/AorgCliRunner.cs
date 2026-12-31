@@ -1342,7 +1342,8 @@ public static class AorgCliRunner
 
             if (step is Committed c)
             {
-                states[skey] = c.NewState;
+                // A stateless turn that was retried is recorded again and has to run again.
+                if (!actor.IsStateless) states[skey] = c.NewState;
                 stdout.WriteLine($"  [{idx}] COMMIT {skey} on {env.MsgType} -> outbox={c.Outbox.Count}");
                 foreach (var unstashed in c.UnstashedToReplay)
                     queue.Enqueue((unstashed, null));

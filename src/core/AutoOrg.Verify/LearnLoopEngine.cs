@@ -257,7 +257,8 @@ public static class LearnLoopEngine
 
             if (step is Committed c)
             {
-                states[skey] = c.NewState;
+                // A stateless turn that was retried is recorded again and has to run again.
+                if (!actor.IsStateless) states[skey] = c.NewState;
                 if (SelectVerdict(c, outcomes.GetValueOrDefault(env.CorrelationId)) is { } verdict)
                     outcomes[env.CorrelationId] = verdict;
                 foreach (var unstashed in c.UnstashedToReplay)

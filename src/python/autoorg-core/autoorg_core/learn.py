@@ -83,7 +83,9 @@ def _evaluate_profile(
             step = sess.resume(step["continuation_id"], val)
 
         if step["outcome"] == "committed":
-            states[skey] = step["state"]
+            # A stateless turn that was retried is recorded again and has to run again.
+            if not actor.get("isStateless"):
+                states[skey] = step["state"]
             decs = step.get("decisions_evaluated") or []
             if decs:
                 outcomes[env.correlation_id] = str(decs[-1]["result"])

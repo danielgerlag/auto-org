@@ -366,6 +366,83 @@ public sealed class CounterfactualComparerTests
         Assert.Equal(status == "replayed" ? 1 : 0, report.Focus.Diff.Candidate.Intents.Count);
     }
 
+    [Theory]
+    [InlineData("Is it urgent?", "Is it urgent?", "replayed")]
+    [InlineData("Is it urgent?", "Is it harmless?", "uncertain")]
+    [InlineData("msg Ask(id: Id, score: Float)", "msg Ask(id: Id, score: Int)", "uncertain")]
+    [InlineData("msg Pass(id: Id, score: Float)", "msg Pass(id: Id, score: Int)", "uncertain")]
+    public void A_stateless_reply_depends_on_the_judges_and_message_types_of_its_actor(string before, string after, string status)
+    {
+        const string source = """
+            org Triage
+            msg Ask(id: Id, score: Float)
+            msg Start(id: Id, score: Float)
+            msg Pass(id: Id, score: Float)
+            msg Count(id: Id)
+            judge Urgent(body: Str) {
+              model: decision_tier("m")
+              questions { prob: noul("Is it urgent?") }
+            }
+            stateless actor Front {
+              on q: Ask from Client { let seen = judge Urgent(q.id) emit Count(q.id) -> Total }
+              on p: Pass from Source { emit Count(p.id) -> Total }
+            }
+            actor Source[id: Id] { on p: Start from Client { emit Pass(id, p.score) -> Front } }
+            actor Total[id: Id] {
+              state { n = 0 }
+              on c: Count from Front { n = n + 1 emit Count(id) -> External }
+            }
+            """;
+        var records = CounterfactualComparer.ParseTrace(before.Contains("Pass") ? """
+            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Source","msgType":"Start","payload":{"id":"k","score":0.5}}
+            {"envelopeId":"b","correlationId":"x","sender":"Source","target":"Front","msgType":"Pass","payload":{"id":"k","score":0.5}}
+            {"envelopeId":"c","correlationId":"x","sender":"Front","target":"Total","msgType":"Count","payload":{"id":"k"}}
+            """ : """
+            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Front","msgType":"Ask","payload":{"id":"k","score":0.5},"effectResults":[{"status":"Ok","prob":0.5}]}
+            {"envelopeId":"c","correlationId":"x","sender":"Front","target":"Total","msgType":"Count","payload":{"id":"k"}}
+            """).Records;
+        var candidate = source.Replace(before, after);
+        var report = CounterfactualComparer.Compare(AorgParser.Parse(source), AorgParser.Parse(candidate), records, new() { FocusCorrelationId = "x" });
+
+        var diff = report.Focus!.Diff!;
+        Assert.Equal(status, diff.Status);
+        Assert.Equal(status == "replayed" ? 1 : 0, diff.Candidate.Intents.Count(i => i.Contains("Count")));
+    }
+
+    [Fact]
+    public async Task A_retried_stateless_turn_is_replayed_again_not_ignored_as_a_duplicate()
+    {
+        const string source = """
+            org Retried version "1.0.0"
+              msg Ask(id: Id)
+              msg Answer(id: Id, route: Str)
+              extern score(id: Id) -> Float
+              decision Route(risk: Float) -> Str first { risk >= tunable(0.80, 0.50..0.90) => "Review" else => "Auto" }
+              stateless actor Relay {
+                on a: Ask from Client {
+                  let risk = extern score(a.id)
+                  emit Answer(a.id, Route(risk)) -> External
+                }
+              }
+            """;
+        var spec = AorgParser.Parse(source);
+        var bundle = OrgBundle.Build(spec, source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        var dir = Directory.CreateTempSubdirectory("aorg-retried-");
+        try
+        {
+            string bundlePath = Path.Combine(dir.FullName, "b.orgir.json"), tracePath = Path.Combine(dir.FullName, "t.jsonl");
+            await File.WriteAllTextAsync(bundlePath, bundle.ToManifestJson());
+            await File.WriteAllLinesAsync(tracePath, new[] { "0.2", "0.85" }.Select(risk =>
+                $$"""{"envelopeId":"a","correlationId":"x","sender":"Client","target":"Relay","msgType":"Ask","payload":{"id":"k"},"effectResults":[{{risk}}]}"""));
+
+            Assert.Equal(1, LearnLoopEngine.Optimize(spec, LearnLoopEngine.LoadTraces(tracePath), [new("x", "Review")]).BaselineMatches);
+            var output = new StringWriter();
+            Assert.Equal(0, await AutoOrg.Cli.AorgCliRunner.RunAsync(["replay", bundlePath, tracePath], output, new StringWriter()));
+            Assert.Equal(2, output.ToString().Split("COMMIT").Length - 1);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
     [Fact]
     public void Later_contract_violation_overrides_an_earlier_external_output()
     {
