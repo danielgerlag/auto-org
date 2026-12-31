@@ -129,9 +129,9 @@ internal static class AtomicFileIO
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
     }
 
-    // Lets others keep the file open in every way, so that reading it here is never what stands in their way.
+    // Not while someone writes to it: an editor that saves in place would leave half a file to read.
     private static FileStream OpenRead(string path, FileOptions options)
-        => new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 4096, options);
+        => new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 4096, options);
 
     private static T WhileInUse<T>(Func<T> action, string path, string? source = null)
     {

@@ -224,6 +224,27 @@ public sealed class FileInUseTests : IDisposable
     }
 
     [Fact]
+    public async Task AReadWaitsForAnEditorThatIsSavingTheRecord()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        using var registry = new JsonDirOrgRegistryStore(_dir);
+        await registry.SaveAsync(Record("1.0.0"), "deploy");
+        var path = Path.Combine(_dir, "expenses.org.json");
+        var saved = File.ReadAllBytes(path);
+
+        Task<IReadOnlyList<OrgDeploymentRecord>> listing;
+        using (var editor = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
+        {
+            editor.Write(saved, 0, 20);
+            editor.Flush();
+            listing = Task.Run(() => registry.ListAsync());
+            await Task.Delay(200);
+            editor.Write(saved, 20, saved.Length - 20);
+        }
+        Assert.Equal("1.0.0", Assert.Single(await listing).OrgVersion);
+    }
+
+    [Fact]
     public async Task AnAttachmentInUseIsNotReportedAsMissing()
     {
         if (!OperatingSystem.IsWindows()) return;
