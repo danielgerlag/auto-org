@@ -1376,6 +1376,35 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             });
         }
 
+        if (scenario == "busy_stateless_actor")
+        {
+            var delivery = new DeliveryBindingEntry(
+                ReceiverWaitMs: 20,
+                RetryBackoffMinMs: 20,
+                RetryBackoffMaxMs: 100,
+                Targets: new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal) { ["Relayer"] = new(MaxConcurrency: 1) });
+            var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
+            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+
+            int appendsWhileBusy;
+            using (await engine.InternalDelivery.AcquireTargetPermitOrDeferAsync("Relayer", isInternal: false, isRetry: false, ct).ConfigureAwait(false))
+            {
+                await engine.SubmitExternalAsync("c-busy", "Client", "Front", "Relay", new Dictionary<string, object?> { ["id"] = "A" }, "env-busy-1", ct)
+                    .WaitAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+                appendsWhileBusy = engine.Memory.PeekCanonical("AuditLog").Count;
+            }
+            await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
+            return new TckResponse(true, new JsonObject
+            {
+                ["deferredCount"] = engine.InternalDelivery.DeferredCount,
+                ["memoryAppendsWhileBusy"] = appendsWhileBusy,
+                ["memoryAppends"] = engine.Memory.PeekCanonical("AuditLog").Count,
+                ["receiverHits"] = Convert.ToInt32(engine.GetActorState("Receiver", "A")?["hits"] ?? 0),
+                ["remainingPendingBatches"] = remaining,
+            });
+        }
+
         if (scenario == "hops_after_role_answer")
         {
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: new DeliveryBindingEntry(MaxHops: 2));

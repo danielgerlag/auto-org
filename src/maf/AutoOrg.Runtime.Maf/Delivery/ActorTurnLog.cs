@@ -10,8 +10,8 @@ internal sealed class ActorTurnLog(OrgEventLog events, JsonlReplayRecorder? reco
     public bool Shadows => shadow is not null;
 
     /// <summary>
-    /// Writes a stateful turn to the replay log and compares it with the shadow candidate. Call it while the turn still holds
-    /// the actor, before it commits, so the replay log keeps the order of the actor's turns.
+    /// Writes a turn to the replay log and compares it with the shadow candidate. Call it before the turn commits or its effects
+    /// go out, and while a stateful turn still holds the actor, so the replay log keeps the order of the turns.
     /// </summary>
     public void Decided(
         OrgEnvelope env, string actorName, string key, string lawSha256, ActorInstanceState? before, IReadOnlyList<object?> effectResults,

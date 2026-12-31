@@ -136,7 +136,7 @@ sample_rate = 1.0
 
 ### Zero duplicate calls and zero shadow side effects
 
-On every sampled actor turn in both `.NET` (`OrgFabricEngine` and Orleans grains; stateful actors only) and `Python` (`AutoOrgLangGraphEngine`):
+On every sampled actor turn in both `.NET` (`OrgFabricEngine` and Orleans grains) and `Python` (`AutoOrgLangGraphEngine`):
 
 1. The engine clones the actor's pre-turn state before executing the primary turn.
 2. After the primary turn completes, `ShadowEvaluationRunner` feeds that pre-turn snapshot, the incoming envelope, and the already-recorded pre-commit `effectResults` into the candidate `OrgStepKernel`.

@@ -292,6 +292,100 @@ public sealed class CounterfactualComparerTests
         }
     }
 
+    [Theory]
+    [InlineData("n + 1", "n + 1", 1, 0, 0)]
+    [InlineData("n + 1", "n + 2", 0, 1, 0)]
+    [InlineData("\"relayed\"", "\"changed\"", 0, 0, 1)]
+    public void Recorded_stateless_turns_do_not_change_a_comparison(string before, string after, int unchanged, int changed, int uncertain)
+    {
+        const string source = """
+            org Relays
+            msg Ask(id: Id)
+            msg Count(id: Id, by: Str)
+            msg Counted(id: Id, n: Int)
+            actor Source[id: Id] { on q: Ask from Client { emit Ask(id) -> Relay } }
+            stateless actor Relay { on q: Ask from Client | Source { emit Count(q.id, "relayed") -> Total } }
+            actor Total[id: Id] {
+              state { n = 0 }
+              on c: Count from Relay { n = n + 1 emit Counted(id, n) -> External }
+            }
+            """;
+        const string relayTurn = """{"envelopeId":"b","correlationId":"x","sender":"Source","target":"Relay","msgType":"Ask","payload":{"id":"k"},"effectResults":[]}""";
+        var trace = $$$"""
+            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Source","msgType":"Ask","payload":{"id":"k"}}
+            {{{relayTurn}}}
+            {{{relayTurn}}}
+            {"envelopeId":"c","correlationId":"x","sender":"Relay","target":"Total","msgType":"Count","payload":{"id":"k","by":"relayed"}}
+            """;
+        CounterfactualReport Run(string text) => CounterfactualComparer.Compare(AorgParser.Parse(source), AorgParser.Parse(source.Replace(before, after)),
+            CounterfactualComparer.ParseTrace(text).Records, new() { FocusCorrelationId = "x" });
+        CounterfactualReport with = Run(trace), without = Run(trace.Replace(relayTurn, ""));
+
+        Assert.Equal((unchanged, changed, uncertain), (with.Population.Unchanged, with.Population.Changed, with.Population.Uncertain));
+        static string Results(CounterfactualReport report) => System.Text.Json.JsonSerializer.Serialize(new
+        {
+            report.Population, report.Focus!.Diff, report.Costs, report.Compatibility, Steps = report.Focus.Steps.Select(s => s with { RecordIndex = null })
+        });
+        Assert.Equal(Results(without), Results(with));
+        Assert.Contains("2 recorded turn(s) of stateless actors were not compared.", with.Trace.Notes);
+    }
+
+    [Fact]
+    public void A_request_with_only_stateless_turns_is_reported_as_incomplete()
+    {
+        var spec = AorgParser.Parse("""
+            org Relays
+            msg Ask(id: Id)
+            stateless actor Relay { on q: Ask from Client { emit Ask(q.id) -> External } }
+            actor Other[id: Id] { on q: Ask from Client { emit Ask(id) -> External } }
+            """);
+        var records = CounterfactualComparer.ParseTrace("""
+            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Relay","msgType":"Ask","payload":{"id":"k"}}
+            {"envelopeId":"b","correlationId":"y","sender":"Client","target":"Other","msgType":"Ask","payload":{"id":"k"}}
+            """).Records;
+
+        var report = CounterfactualComparer.Compare(spec, spec, records, new() { FocusCorrelationId = "x" });
+        Assert.Equal(CounterfactualStatuses.IncompleteTrace, report.Focus!.Diff!.Status);
+        Assert.Equal((2, 1, 1), (report.Population.Correlations, report.Population.Unchanged, report.Population.IncompleteTrace));
+        // It must not block a redesign that is scored on other requests.
+        Assert.Empty(CounterfactualComparer.ReplayStructural(spec, spec, records, [new("y", "Ask")], null).Inconclusive);
+        Assert.Contains("x", CounterfactualComparer.ReplayStructural(spec, spec, records, [new("x", "Ask")], null).Inconclusive.Keys);
+    }
+
+    [Fact]
+    public async Task A_retried_stateless_turn_is_replayed_again_not_ignored_as_a_duplicate()
+    {
+        const string source = """
+            org Retried version "1.0.0"
+              msg Ask(id: Id)
+              msg Answer(id: Id, route: Str)
+              extern score(id: Id) -> Float
+              decision Route(risk: Float) -> Str first { risk >= tunable(0.80, 0.50..0.90) => "Review" else => "Auto" }
+              stateless actor Relay {
+                on a: Ask from Client {
+                  let risk = extern score(a.id)
+                  emit Answer(a.id, Route(risk)) -> External
+                }
+              }
+            """;
+        var spec = AorgParser.Parse(source);
+        var bundle = OrgBundle.Build(spec, source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+        var dir = Directory.CreateTempSubdirectory("aorg-retried-");
+        try
+        {
+            string bundlePath = Path.Combine(dir.FullName, "b.orgir.json"), tracePath = Path.Combine(dir.FullName, "t.jsonl");
+            await File.WriteAllTextAsync(bundlePath, bundle.ToManifestJson());
+            await File.WriteAllLinesAsync(tracePath, new[] { "0.2", "0.85" }.Select(risk =>
+                $$"""{"envelopeId":"a","correlationId":"x","sender":"Client","target":"Relay","msgType":"Ask","payload":{"id":"k"},"effectResults":[{{risk}}]}"""));
+
+            Assert.Equal(1, LearnLoopEngine.Optimize(spec, LearnLoopEngine.LoadTraces(tracePath), [new("x", "Review")]).BaselineMatches);
+            var output = new StringWriter();
+            Assert.Equal(0, await AutoOrg.Cli.AorgCliRunner.RunAsync(["replay", bundlePath, tracePath], output, new StringWriter()));
+            Assert.Equal(2, output.ToString().Split("COMMIT").Length - 1);
+        }
+        finally { dir.Delete(recursive: true); }
+    }
+
     [Fact]
     public void Later_contract_violation_overrides_an_earlier_external_output()
     {

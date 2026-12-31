@@ -436,6 +436,8 @@ public static class CounterfactualComparer
         private readonly HashSet<string> _roleTasks;
         private readonly List<string> _corrOrder = [];
         private readonly HashSet<string> _corrSeen = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _stateless;
+        private readonly List<string> _statelessCorrelations = [];
         private readonly List<CounterfactualStep> _steps = [];
         private readonly List<string> _incompatibilities = [];
         private bool _stepsTruncated;
@@ -459,6 +461,7 @@ public static class CounterfactualComparer
             _cand = new Side(false, candidate, candTunables);
             _roles = baseline.Roles.Select(r => r.Name).ToHashSet(StringComparer.Ordinal);
             _roleTasks = baseline.RoleTaskDecls.Select(t => t.Name).ToHashSet(StringComparer.Ordinal);
+            _stateless = baseline.Actors.Where(a => a.IsStateless).Select(a => a.Name).ToHashSet(StringComparer.Ordinal);
             _origins = new Origin[records.Count];
             _sigs = new string?[records.Count];
             Classify();
@@ -472,6 +475,7 @@ public static class CounterfactualComparer
             for (int i = 0; i < _records.Count; i++)
             {
                 var r = _records[i];
+                if (_stateless.Contains(r.Target)) continue;
                 Origin o;
                 if (!seen.Add(r.EnvelopeId)) o = Origin.Redelivery;
                 else if (r.Sender is OrgStepKernel.TimerSender or OrgStepKernel.ReminderSender) o = Origin.Timer;
@@ -504,6 +508,12 @@ public static class CounterfactualComparer
             {
                 _ct.ThrowIfCancellationRequested();
                 var r = _records[i];
+                // Stateless actors are opaque: their recorded turns are neither replayed nor used as evidence.
+                if (_stateless.Contains(r.Target))
+                {
+                    _statelessCorrelations.Add(r.CorrelationId);
+                    continue;
+                }
                 var origin = _origins[i];
                 if (_sigs[i] is { } s) _futureEmits[s]--;
                 if (origin == Origin.Redelivery) _futureRedeliveries[r.EnvelopeId]--;
@@ -1099,6 +1109,12 @@ public static class CounterfactualComparer
             if (_novelLimitHit)
                 limits.Add($"Candidate-only follow-up turns were capped at {_options.MaxNovelTurns} (depth {_options.MaxNovelDepth}).");
 
+            foreach (var corr in _statelessCorrelations.Where(_corrSeen.Add))
+            {
+                _corrOrder.Add(corr);
+                CorrAcc.Note(_base.Acc(corr).TraceGaps, "Only turns of stateless actors were recorded, and those are not compared.");
+            }
+
             var diffs = new List<CounterfactualCorrelationDiff>();
             foreach (var corr in _corrOrder)
                 diffs.Add(BuildDiff(corr));
@@ -1163,6 +1179,7 @@ public static class CounterfactualComparer
 
             var traceNotes = new List<string>();
             if (truncated) traceNotes.Add("The recording was truncated: earlier turns are missing, so actor state at the start of the window is reconstructed from defaults.");
+            if (_statelessCorrelations.Count > 0) traceNotes.Add($"{_statelessCorrelations.Count} recorded turn(s) of stateless actors were not compared.");
             if (_base.MissingEffects > 0) traceNotes.Add($"{_base.MissingEffects} baseline turn(s) needed effect results the recording does not hold.");
             if (_unreproducedDeliveries > 0) traceNotes.Add($"{_unreproducedDeliveries} recorded delivery(ies) were not reproduced by the baseline replay and were treated as recorded inputs.");
             if (_base.UnrecordedEmits > 0) traceNotes.Add($"{_base.UnrecordedEmits} baseline emit(s) have no matching recorded delivery.");

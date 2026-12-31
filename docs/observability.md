@@ -134,7 +134,7 @@ with AutoOrgLangGraphEngine.from_files("company.orgir.json", "bindings/aorg.prod
 
 ## 3. Deterministic offline time-travel replay (`aorg replay`)
 
-When `[telemetry].replay_log` is configured, every actor turn appends one JSON line containing the inbound envelope and the exact ordered pre-commit `effectResults` returned by System-1 judges, `readonly` tools, and `extern` helpers. In .NET, turns of stateless actors are not recorded. With several replicas or silos, each one records the turns it ran. Replay runs whole turns one after another, in the order they committed. A `reentrant` turn that read state before another turn changed it can therefore replay differently.
+When `[telemetry].replay_log` is configured, every actor turn appends one JSON line containing the inbound envelope and the exact ordered pre-commit `effectResults` returned by System-1 judges, `readonly` tools, and `extern` helpers. Turns of stateless actors are recorded too. With several replicas or silos, each one records the turns it ran. Replay runs whole turns one after another, in the order they committed. A `reentrant` turn that read state before another turn changed it can therefore replay differently.
 
 Replay any production or test trace offline through the verified Sans-I/O `OrgStepKernel` without touching LLMs, databases, or external APIs:
 
@@ -196,7 +196,7 @@ Use `candidateSource` instead of, or in addition to, the tunables. Pass `trace` 
 **Limitations.**
 
 - The replay log does not record which law produced it, so the active law is assumed to be the baseline.
-- Stateless actors and agents are opaque: reusing a reply requires matching inputs, declarations, decisions (including delegated approver decisions) and tunable overrides. When a reply or approval cannot be replayed, later requests using that receiver's state at the same key are uncertain too.
+- Stateless actors and agents are opaque. Recorded turns of stateless actors are not compared: each report says how many there were, and a request with no other turns is `incomplete_trace`. Reusing a reply requires matching inputs, declarations, decisions (including delegated approver decisions) and tunable overrides. When a reply or approval cannot be replayed, later requests using that receiver's state at the same key are uncertain too.
 - Ordering follows turn-completion order in the log.
 - Turns that exist only under the candidate are executed (at most 2,000 per comparison) but have no recorded effect results. Any effect they need makes the request uncertain.
 

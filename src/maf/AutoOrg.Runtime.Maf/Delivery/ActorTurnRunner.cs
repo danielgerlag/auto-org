@@ -103,35 +103,59 @@ internal sealed class ActorTurnRunner(
 
     /// <summary>
     /// Runs a stateless turn, then <paramref name="deliver"/> for its batch. The batch is stored nowhere, so the turn
-    /// counts as done only once it is delivered, and a failed delivery fails the turn.
+    /// counts as done only once it is delivered, and a failed delivery fails the turn. Returns false, without a turn, when a
+    /// bundle upgrade removed the actor or made it stateful in the meantime.
     /// </summary>
-    public async Task RunStatelessAsync(
+    public async Task<bool> RunStatelessAsync(
         ActorDecl actor, OrgEnvelope env, DeliveryContext context, Func<CommittedBatch, Task> deliver, CancellationToken ct)
     {
-        const string key = OrgStepKernel.StatelessKey;
-        var version = instances.Current;
-        var clock = Stopwatch.StartNew();
-
-        OrgStepKernel.TurnSession session;
-        try { session = version.Kernel.BeginTurn(actor, key, ActorInstanceState.CreateInitial(actor), env); }
-        catch (OrgAclDeniedException ex) { throw new OrgSecurityViolationException(ex.Message); }
-
-        var step = session.Advance();
-        while (step is NeedPreCommitEffect need)
-            step = session.Resume(need.ContinuationId,
-                await effects.ExecuteAsync(version, env.CorrelationId, actor.Name, null, need.Effect, ct).ConfigureAwait(false));
-        clock.Stop();
-
-        OnExecuted?.Invoke(env.CorrelationId, actor.Name, key, env.MsgType, step.GetType().Name);
-        if (step is Committed done)
+        if (await DecideStatelessAsync(actor.Name, env, context, ct).ConfigureAwait(false) is not var (step, batch, elapsedMs)) return false;
+        OnExecuted?.Invoke(env.CorrelationId, actor.Name, OrgStepKernel.StatelessKey, env.MsgType, step.GetType().Name);
+        if (batch is { } committed)
         {
-            await deliver((actor, key, Materialize(version, actor, key, env, done, context))).ConfigureAwait(false);
+            await deliver(committed).ConfigureAwait(false);
             context.Handoff?.Report(env.EnvelopeId, InboxOutcome.StatelessCompleted);
         }
         else if (step is GuardBlocked)
             context.Handoff?.Report(env.EnvelopeId, InboxOutcome.GuardBlocked);
-        log.FinishedStateless(env, actor.Name, step, clock.ElapsedMilliseconds);
+        log.FinishedStateless(env, actor.Name, step, elapsedMs);
         ThrowIfViolated(step);
+        return true;
+    }
+
+    /// <summary>
+    /// The part of a stateless turn that counts against the actor's limit. Its batch is delivered after that, because a
+    /// receiver can lead back to this actor.
+    /// </summary>
+    private async Task<(StepOutcome Step, CommittedBatch? Batch, long ElapsedMs)?> DecideStatelessAsync(
+        string actorName, OrgEnvelope env, DeliveryContext context, CancellationToken ct)
+    {
+        const string key = OrgStepKernel.StatelessKey;
+        using var targetPermit = await flow.AcquireTargetPermitOrDeferAsync(
+            actorName, context.DefersWhenBusy, context.Retry, ct).ConfigureAwait(false);
+        // A bundle upgrade doesn't wait for stateless turns, so it can finish while this one waits for its permit.
+        var version = instances.Current;
+        if (version.Actors.GetValueOrDefault(actorName) is not { IsStateless: true } actor) return null;
+        var initial = ActorInstanceState.CreateInitial(actor);
+        var clock = Stopwatch.StartNew();
+
+        OrgStepKernel.TurnSession session;
+        try { session = version.Kernel.BeginTurn(actor, key, initial, env); }
+        catch (OrgAclDeniedException ex) { throw new OrgSecurityViolationException(ex.Message); }
+
+        var results = new List<object?>();
+        var step = session.Advance();
+        while (step is NeedPreCommitEffect need)
+        {
+            var result = await effects.ExecuteAsync(version, env.CorrelationId, actor.Name, null, need.Effect, ct).ConfigureAwait(false);
+            results.Add(result);
+            step = session.Resume(need.ContinuationId, result);
+        }
+        clock.Stop();
+
+        log.Decided(env, actor.Name, key, version.Bundle.LawSha256, initial, results, [], step);
+        CommittedBatch? batch = step is Committed done ? (actor, key, Materialize(version, actor, key, env, done, context)) : null;
+        return (step, batch, clock.ElapsedMilliseconds);
     }
 
     private static ActorDeliveryBatch Materialize(

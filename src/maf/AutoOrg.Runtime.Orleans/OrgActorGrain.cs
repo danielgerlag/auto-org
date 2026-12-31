@@ -189,7 +189,7 @@ public static class OrleansOrgRouter
         => !actor.IsReentrant && actor.Handlers.Any(h => h.IsReentrant);
 }
 
-/// <summary>What a stateful grain's turn decided.</summary>
+/// <summary>What a grain's turn decided.</summary>
 /// <param name="LawSha256">The bundle it ran under, which can differ from the silo's after a migration.</param>
 /// <param name="StateBefore">The actor's state when the turn began. Don't change it.</param>
 /// <param name="EffectResults">The results of its pre-commit effects, in order.</param>
@@ -209,7 +209,7 @@ public interface IOrleansEffectHost
 
     /// <summary>
     /// A stateful grain's turn has its outcome and is about to commit. No other turn of the grain can commit in between, so calls
-    /// have the order of the grain's turns. An exception fails the turn.
+    /// have the order of the grain's turns. For a stateless grain, its effects have not been dispatched yet. An exception fails the turn.
     /// </summary>
     void OnTurnDecided(OrleansTurn turn) { }
 
@@ -1408,13 +1408,17 @@ public sealed class OrgStatelessWorkerGrain(
         {
             var started = Stopwatch.GetTimestamp();
             var session = _kernel.BeginTurn(decl, OrgStepKernel.StatelessKey, emptyState, env);
+            var effectResults = new List<object?>();
             step = session.Advance();
             while (step is NeedPreCommitEffect need)
             {
                 var val = await effectHost.ExecutePreCommitAsync(dto.CorrelationId, actorName, OrgStepKernel.StatelessKey, need.Effect);
+                effectResults.Add(val);
                 step = session.Resume(need.ContinuationId, val);
             }
             elapsed = Stopwatch.GetElapsedTime(started);
+            effectHost.OnTurnDecided(new OrleansTurn(
+                env, actorName, OrgStepKernel.StatelessKey, settings.Bundle.LawSha256, emptyState, effectResults, [], step));
         }
 
         if (step is Committed turn)

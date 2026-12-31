@@ -48,6 +48,15 @@ org PyPlasticityOrg version "1.2.0"
     }
   }
 
+  extern score_of(req_id: Id) -> Float
+
+  stateless actor Scorer {
+    on c: CurateReq from Client {
+      let score = extern score_of(c.req_id)
+      emit VerdictOut(c.req_id, RiskGate(score)) -> External
+    }
+  }
+
   learn TuneRiskGate {
     targets: [RiskGate#0]
     evaluator: frozen("eval/golden.jsonl")
@@ -134,6 +143,17 @@ def test_python_bounded_learn_loop_within_proven_intervals(tmp_path: Path) -> No
     assert result.candidate_score == 1.0
     assert 0.40 <= result.candidate_tunables["RiskGate#0"] <= 0.55
     assert len(result.diffs) == 2
+
+
+def test_learn_runs_a_retried_stateless_turn_again(tmp_path: Path) -> None:
+    _, bundle = _build_bundle(tmp_path)
+    trace_path, labels_path = tmp_path / "flight.jsonl", tmp_path / "golden.jsonl"
+    trace_path.write_text("".join(json.dumps({
+        "envelopeId": "e1", "correlationId": "r1", "sender": "Client", "target": "Scorer", "msgType": "CurateReq",
+        "payload": {"req_id": "r1", "note": ""}, "effectResults": [score]}) + "\n" for score in (0.2, 0.95)), encoding="utf-8")
+    labels_path.write_text(json.dumps({"correlationId": "r1", "expectedVerdict": "Escalate"}) + "\n", encoding="utf-8")
+
+    assert optimize_tunables(bundle, trace_path, labels_path).baseline_score == 1.0
 
 
 def test_python_shadow_mode_zero_side_effects_and_cross_runtime_report(tmp_path: Path) -> None:

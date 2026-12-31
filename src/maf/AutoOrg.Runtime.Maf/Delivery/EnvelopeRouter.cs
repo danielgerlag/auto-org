@@ -107,7 +107,8 @@ internal sealed class EnvelopeRouter(
         // Stateless actors run on the pod that received the message, unless the host places them itself.
         if (actor.IsStateless && !(ForwardStatelessActors && Forwarder is not null))
         {
-            await actorTurns.RunStatelessAsync(actor, env, context, batch => batches.DeliverAsync(batch, context, ct), ct).ConfigureAwait(false);
+            if (!await actorTurns.RunStatelessAsync(actor, env, context, batch => batches.DeliverAsync(batch, context, ct), ct).ConfigureAwait(false))
+                await RouteAsync(env, context with { HopDepth = context.HopDepth - 1 }, ct).ConfigureAwait(false);
             return;
         }
 
