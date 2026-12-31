@@ -47,6 +47,8 @@ public static class GcpDeployRunner
                 var options = ApplyEnvironment(ok.Options);
                 try
                 {
+                    // Before anything that can fail or has nothing to do.
+                    GcpDeployFolder.RemoveAbandoned(stderr);
                     var credential = await GoogleCredential.GetApplicationDefaultAsync(ct).ConfigureAwait(false);
                     var project = GcpDeploy.ResolveProject(
                         options.Project,
@@ -137,10 +139,9 @@ public static class GcpDeployRunner
             stdout.WriteLine($"Created state bucket gs://{bucket}");
         }
 
-        var workDir = Path.Combine(Path.GetTempPath(), $"aorg-gcp-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(workDir);
-        try
+        using (var folder = GcpDeployFolder.Create(stderr))
         {
+            var workDir = folder.Path;
             var moduleLabel = WriteModule(options.ModuleDir, workDir);
             if (useBackend)
                 await File.WriteAllTextAsync(Path.Combine(workDir, "aorg_backend.tf"), "terraform {\n  backend \"gcs\" {}\n}\n", ct).ConfigureAwait(false);
@@ -224,7 +225,7 @@ public static class GcpDeployRunner
 
             // Plan first: Terraform validates the proposed variables, and a rejected change must not replace
             // the saved settings of a working stack.
-            const string planFile = "aorg.tfplan";
+            const string planFile = GcpDeployFolder.PlanFile;
             code = await terraform.RunAsync(workDir, ["plan", "-input=false", "-no-color", $"-out={planFile}"], env, stdout, stderr, ct).ConfigureAwait(false);
             if (code != 0)
                 return code;
@@ -255,10 +256,6 @@ public static class GcpDeployRunner
             stdout.WriteLine($"Mission Control URL: {missionUrl}");
             stdout.WriteLine($"Admin API key: Secret Manager {secret} (gcloud secrets versions access latest --secret {secret} --project {project})");
             return 0;
-        }
-        finally
-        {
-            try { Directory.Delete(workDir, recursive: true); } catch { /* temp module copy */ }
         }
     }
 
@@ -447,7 +444,7 @@ public sealed class ProcessTerraform : ITerraform
             info.Environment[key] = value;
         try
         {
-            return Process.Start(info) ?? throw new InvalidOperationException($"Could not start {_executable}.");
+            return GcpDeployFolder.StartTerraform(workDir, () => Process.Start(info) ?? throw new InvalidOperationException($"Could not start {_executable}."));
         }
         catch (System.ComponentModel.Win32Exception)
         {
