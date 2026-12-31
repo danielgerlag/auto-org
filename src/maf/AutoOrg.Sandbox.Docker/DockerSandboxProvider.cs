@@ -1442,7 +1442,7 @@ public sealed class DockerSandboxProvider : SandboxProviderBase
             if (!string.Equals(containerName, sandboxId, StringComparison.Ordinal))
                 continue;
 
-            if (IsTurnActive(agentName, threadKey)) continue;
+            if (IsTurnActive(agentName, threadKey) || IsGateHeld(agentName, threadKey)) continue;
             await using var ownership = await LockOwnershipAsync(agentName, threadKey, ct).ConfigureAwait(false);
             using var gate = TryEnterGate(agentName, threadKey);
             if (gate is null || IsTurnActive(agentName, threadKey)) continue;

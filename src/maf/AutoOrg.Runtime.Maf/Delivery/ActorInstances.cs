@@ -17,11 +17,16 @@ internal sealed record BundleVersion(
 {
     private const int DefaultMaxMailboxes = 4;
 
-    /// <exception cref="OrgBindingsValidationException">A <c>[tunables]</c> override doesn't fit the bundle.</exception>
-    public static BundleVersion Load(OrgBundle bundle, OrgRuntimeConfig config)
+    /// <param name="running">The version that <paramref name="bundle"/> will replace, in an upgrade.</param>
+    /// <exception cref="OrgBindingsValidationException">
+    /// A <c>[tunables]</c> override doesn't fit the bundle, or agents that share workspaces could deadlock.
+    /// </exception>
+    public static BundleVersion Load(OrgBundle bundle, OrgRuntimeConfig config, BundleVersion? running = null)
     {
         var spec = bundle.Spec;
         OrgBindingsLoader.ValidateTunables(config.TunableOverrides, spec);
+        OrgBindingsLoader.ValidateWorkspaceLocks(
+            config.AgentSandboxBindings, config.ToolBindings, running is null ? [spec] : [running.Spec, spec]);
         var messages = spec.Messages.ToDictionary(m => m.Name, StringComparer.Ordinal);
         return new BundleVersion(
             bundle,

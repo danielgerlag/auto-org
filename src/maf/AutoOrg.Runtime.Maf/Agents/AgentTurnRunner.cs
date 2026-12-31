@@ -154,6 +154,8 @@ internal sealed class AgentTurnRunner(
     private async Task RunLockedAsync(Turn turn, AgentThread thread, CancellationToken ct)
     {
         IAsyncDisposable? workspaceLock = null;
+        // Which locks are held is async-local. Mark them here, not in a helper that is awaited, so the model run below sees it.
+        using var turnLock = sandboxes?.MarkLocksHeld([thread.Lock]);
         IDisposable? workspaceOwnership = null;
         SandboxClaim? activeSandbox = null;
         try
@@ -164,14 +166,18 @@ internal sealed class AgentTurnRunner(
 
             if (sandboxes is not null && FindSandbox(turn.Activation) is { } claim)
             {
-                if (claim.NeedsWorkspaceLock)
-                    workspaceLock = await sandboxes.AcquireDistributedLockAsync(claim.Owner, claim.Key, ct).ConfigureAwait(false);
-                // Ownership is async-local: mark it here, not in a helper that is awaited, so the model run below sees it.
+                // Always after the conversation's lock, so turns that share both can't deadlock. Nothing to wait for when they are one.
+                workspaceLock = await sandboxes.AcquireDistributedLockAsync(claim.Owner, claim.Key, ct).ConfigureAwait(false);
                 workspaceOwnership = sandboxes.MarkOwnershipLockHeld(claim.Owner, claim.Key);
                 activeSandbox = claim;
                 sandboxes.BeginTurn(claim.Owner, claim.Key);
                 var acquired = await sandboxes.AcquireAsync(claim.Owner, claim.Key, claim.Profile, ct).ConfigureAwait(false);
                 BindSandbox(turn, new ActiveCallerSandbox(acquired.Sandbox, claim.Owner, claim.Key, claim.Profile));
+            }
+            if (sandboxes is not null)
+            {
+                var held = sandboxes.HeldLocks;
+                turn.Use.MarkLocksHeld = () => sandboxes.MarkLocksHeld(held);
             }
 
             await PrepareModelAsync(turn, ct).ConfigureAwait(false);
@@ -222,13 +228,10 @@ internal sealed class AgentTurnRunner(
             // Stateless agents get a sandbox per envelope, so concurrent envelopes in one correlation never race.
             var key = activation.ThreadKey
                 ?? (string.IsNullOrEmpty(activation.EnvelopeId) ? activation.CorrelationId : activation.EnvelopeId);
-            return new SandboxClaim(agentName, key, profile, NeedsWorkspaceLock: false);
+            return new SandboxClaim(agentName, key, profile);
         }
-        // A named workspace is keyed by thread or correlation, so actors and sibling agents resolve the same lease. The
-        // thread lock already covers it only when the agent's own name is the workspace.
-        var owner = workspace.Trim();
-        return new SandboxClaim(owner, activation.ThreadKey ?? activation.CorrelationId, profile,
-            NeedsWorkspaceLock: activation.ThreadKey is null || !string.Equals(owner, agentName, StringComparison.Ordinal));
+        // A named workspace is keyed by thread or correlation, so actors and sibling agents resolve the same lease.
+        return new SandboxClaim(workspace.Trim(), activation.ThreadKey ?? activation.CorrelationId, profile);
     }
 
     private void BindSandbox(Turn turn, ActiveCallerSandbox bound)
@@ -423,7 +426,7 @@ internal sealed class AgentTurnRunner(
     private static bool IsModelFailure(Exception ex, CancellationToken ct)
         => ex is not OrgSecurityViolationException && !(ex is OperationCanceledException && ct.IsCancellationRequested);
 
-    private sealed record SandboxClaim(string Owner, string Key, SandboxProfileEntry Profile, bool NeedsWorkspaceLock);
+    private sealed record SandboxClaim(string Owner, string Key, SandboxProfileEntry Profile);
 
     /// <summary>One turn's inputs, and what running it produced.</summary>
     private sealed class Turn
