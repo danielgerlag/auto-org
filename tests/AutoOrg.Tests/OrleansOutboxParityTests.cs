@@ -525,7 +525,7 @@ public sealed partial class OrleansOutboxParityTests
           actor Left[id: Id] {
             state { open: Bool = false n: Int = 0 }
             on o: Open from Client { open = true }
-            on p: Ping from Client | Helper {
+            on p: Ping from Client | Partner {
               stash_until open
               n = n + 1
               emit Pong(p.id) -> Right
@@ -542,6 +542,13 @@ public sealed partial class OrleansOutboxParityTests
           agent Helper {
             model "m" turns 2
             receives Ask
+            emits Ask -> Partner
+            escalates Owner
+            "Ask."
+          }
+          agent Partner {
+            model "m" turns 2
+            receives Ask
             emits Ping -> Left
             escalates Owner
             "Ping."
@@ -550,11 +557,11 @@ public sealed partial class OrleansOutboxParityTests
 
     private static readonly OrgBundle CycleBundle = OrgBundle.Build(AorgParser.Parse(CycleSource), CycleSource);
 
-    private sealed class PingBack(AgentCapabilityShell shell) : IChatClient
+    private sealed class EmitOnce(AgentCapabilityShell shell, string tool) : IChatClient
     {
         public async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
-            await shell.BoundTools.OfType<AIFunction>().Single(t => t.Name == "emit_Ping_to_Left")
+            await shell.BoundTools.OfType<AIFunction>().Single(t => t.Name == tool)
                 .InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?> { ["id"] = "K-7" }), cancellationToken);
             return new ChatResponse(new ChatMessage(ChatRole.Assistant, "done"));
         }
@@ -565,16 +572,17 @@ public sealed partial class OrleansOutboxParityTests
     }
 
     /// <summary>
-    /// Runs a cycle through two actors and an agent, started by a message that was stashed first. Returns what stopped it, how
+    /// Runs a cycle through two actors and two agents, started by a message that was stashed first. Returns what stopped it, how
     /// often each receiver ran, and the inbox entry its outputs belong to.
     /// </summary>
-    private static async Task<(string Stopped, int Left, int Right, string?[] Roots)> RunCycleAsync(bool orleans)
+    private static async Task<(string Stopped, int Left, int Right, string?[] Roots)> RunCycleAsync(int maxHops, bool orleans)
     {
         var config = new OrgRuntimeConfig(
             new Dictionary<string, ModelTierBinding> { ["m"] = new("stub", "chat_completions") }, new Dictionary<string, DecisionTierBinding>(),
-            DeliveryBinding: new DeliveryBindingEntry(MaxHops: 4));
+            DeliveryBinding: new DeliveryBindingEntry(MaxHops: maxHops));
         await using var engine = new OrgFabricEngine(CycleBundle, ProofPolicy.UnsafeUnverified, config, [], new AutoRespondRoleTaskHandler())
-            .RegisterExternalAgent("Helper", shell => new ChatClientAgent(new PingBack(shell), name: shell.AgentName));
+            .RegisterExternalAgent("Helper", shell => new ChatClientAgent(new EmitOnce(shell, "emit_Ask_to_Partner"), name: shell.AgentName))
+            .RegisterExternalAgent("Partner", shell => new ChatClientAgent(new EmitOnce(shell, "emit_Ping_to_Left"), name: shell.AgentName));
         var stopped = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         engine.OnSignal += signal =>
         {
@@ -625,16 +633,19 @@ public sealed partial class OrleansOutboxParityTests
             [.. engine.GetExternalOutputs().Select(o => o.RootEnvelopeId)]);
     }
 
-    [Fact]
-    public async Task MaxHopsStopsACycleAtTheSameHopAsTheFabricEngine()
+    [Theory]
+    [InlineData(2, "Agent:Helper dropped emit Ask -> Partner at hop 3 (max_hops=2)")]
+    [InlineData(3, "Left[K-7] dropped emit Pong -> Right at hop 4 (max_hops=3)")]
+    [InlineData(4, "Right[K-7] dropped emit Ask -> Helper at hop 5 (max_hops=4)")]
+    public async Task MaxHopsStopsACycleAtTheSameHopAsTheFabricEngine(int maxHops, string stopped)
     {
-        var fabric = await RunCycleAsync(orleans: false);
-        var orleans = await RunCycleAsync(orleans: true);
+        var fabric = await RunCycleAsync(maxHops, orleans: false);
+        var orleans = await RunCycleAsync(maxHops, orleans: true);
 
-        Assert.Equal("Left[K-7] dropped emit Pong -> Right at hop 5 (max_hops=4)", fabric.Stopped);
+        Assert.Equal(stopped, fabric.Stopped);
         Assert.Equal((fabric.Stopped, fabric.Left, fabric.Right), (orleans.Stopped, orleans.Left, orleans.Right));
         // The agent's emits stay with the message that started the cycle, not the one that released it.
-        Assert.Equal(["root-Ping", "root-Ping"], fabric.Roots);
+        Assert.Equal(["root-Ping"], fabric.Roots);
         Assert.Equal(fabric.Roots, orleans.Roots);
     }
 }

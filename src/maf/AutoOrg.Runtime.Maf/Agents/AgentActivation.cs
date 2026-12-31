@@ -52,8 +52,11 @@ internal interface IAgentTurnDelivery
     /// <summary>True when the caller retries a failed turn, so a transient model failure must be thrown to it.</summary>
     bool RetriesFailedTurn { get; }
 
-    /// <summary>Accepts an emit and attributes it to the root being processed. It is delivered after the turn.</summary>
-    void Emit(OrgEnvelope envelope);
+    /// <summary>
+    /// Accepts an emit and attributes it to the root being processed. It is delivered after the turn. False when it exceeded
+    /// <c>[delivery] max_hops</c> and was dropped.
+    /// </summary>
+    bool Emit(OrgEnvelope envelope);
 
     /// <summary>
     /// Releases the agent's target-concurrency permit, then delivers the held emits in order. The permit goes first so

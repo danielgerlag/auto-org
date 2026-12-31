@@ -407,7 +407,7 @@ class AutoOrgVisualizerServer:
         self._pending_role_tasks: dict[str, dict[str, Any]] = {}
         self._topology = build_topology(engine.bundle, engine.bindings)
         self._default_entry = _derive_default_entry(engine.bundle)
-        self._ui_html = (Path(__file__).parent / "viz_ui.html").read_text(encoding="utf-8")
+        self._ui_html = (Path(__file__).parent / "viz_ui.html").read_bytes()
         # UI dispatches go through the durable inbox (lanes, dedup, visible queue depth) unless `[ingress] inbox = "off"`.
         # Without `inbox`, it shares the engine's inbox with an `OrgHttpIngressServer` on the same engine.
         self._owns_inbox = inbox is None
@@ -698,7 +698,7 @@ class AutoOrgVisualizerServer:
                     self._unauthorized()
                     return
                 if path == "/":
-                    self._send(200, "text/html; charset=utf-8", parent._ui_html.encode("utf-8"))
+                    self._send(200, "text/html; charset=utf-8", parent._ui_html)
                     return
 
                 if path == "/mission/discovery":

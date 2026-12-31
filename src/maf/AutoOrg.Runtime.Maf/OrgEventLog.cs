@@ -77,6 +77,10 @@ internal sealed class OrgEventLog
             new KeyValuePair<string, object?>("org.msg_type", msgType));
     }
 
+    /// <summary>Records an emit that was dropped because <paramref name="hop"/> exceeds <c>[delivery] max_hops</c>.</summary>
+    public void RecordHopLimitExceeded(string corrId, string principal, string msgType, string target, int hop, int maxHops)
+        => RecordFlight(corrId, principal, "DELIVERY_MAX_HOPS_EXCEEDED", $"dropped emit {msgType} -> {target} at hop {hop} (max_hops={maxHops})");
+
     public void RecordEscalation(string escalation)
     {
         lock (_escalations) _escalations.Add(escalation);
