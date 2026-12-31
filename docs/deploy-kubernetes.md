@@ -90,6 +90,7 @@ Then set `[sandboxes] backend = "k8s_agent_sandbox"` in your bindings (with opti
 ## Secrets and models
 
 - The chart generates `admin-api-key` and `cluster-secret` into Secret `<release>` (or pass `secrets.existingSecret`). Passwords never appear in ConfigMaps or pod specs.
+- `aorg deploy kubernetes` passes `--vertex-api-key`, `--bedrock-api-key` and `--azure-client-secret` to Helm on its standard input, never in a file or in Helm's arguments. For that reason `--values -` isn't available. `--set` does become a Helm argument, which other users of the computer may be able to see, so don't put secrets in it.
 - Inject model provider keys via `secrets.envFromSecrets` and pass custom bindings with `--set-file bindings.content=aorg.prod.toml`:
 
 ```bash

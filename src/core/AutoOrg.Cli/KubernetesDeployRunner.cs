@@ -12,8 +12,11 @@ public sealed record KubeProcessResult(int ExitCode, string Stdout, string Stder
 
 public interface IKubeProcess
 {
-    /// <summary>Runs helm or kubectl. Output is captured, and also streamed to the writers when they are given.</summary>
-    Task<KubeProcessResult> RunAsync(string executable, IReadOnlyList<string> args, TextWriter? stdout, TextWriter? stderr, CancellationToken ct);
+    /// <summary>
+    /// Runs helm or kubectl. Output is captured, and also streamed to the writers when they are given. <paramref name="input"/>
+    /// is what the program reads from its standard input; without it, the program shares ours.
+    /// </summary>
+    Task<KubeProcessResult> RunAsync(string executable, IReadOnlyList<string> args, TextWriter? stdout, TextWriter? stderr, CancellationToken ct, string? input = null);
 }
 
 /// <summary>
@@ -151,10 +154,8 @@ public static partial class KubernetesDeployRunner
             if (plan.Defaults.Count > 0)
             {
                 defaultsFile = Path.Combine(workDir, "defaults.values.json");
-                WritePrivate(defaultsFile, plan.Defaults.ToJsonString());
+                File.WriteAllText(defaultsFile, plan.Defaults.ToJsonString());
             }
-            var flagsFile = Path.Combine(workDir, "flags.values.json");
-            WritePrivate(flagsFile, plan.Flags.ToJsonString());
 
             if (!options.DryRun && !namespaceExists)
             {
@@ -167,8 +168,8 @@ public static partial class KubernetesDeployRunner
                     return labeled.ExitCode;
             }
 
-            var upgrade = KubernetesDeployPlanner.UpgradeArgs(options, chartDir, defaultsFile, flagsFile, releaseExists, namespaceExists);
-            var result = await process.RunAsync(helm, upgrade, stdout, stderr, ct).ConfigureAwait(false);
+            var upgrade = KubernetesDeployPlanner.UpgradeArgs(options, chartDir, defaultsFile, releaseExists, namespaceExists);
+            var result = await process.RunAsync(helm, upgrade, stdout, stderr, ct, input: plan.Flags.ToJsonString()).ConfigureAwait(false);
             if (result.ExitCode != 0)
                 return result.ExitCode;
             if (options.DryRun)
@@ -225,7 +226,7 @@ public static partial class KubernetesDeployRunner
         }
         finally
         {
-            try { Directory.Delete(workDir, recursive: true); } catch { /* temp chart and values */ }
+            try { Directory.Delete(workDir, recursive: true); } catch { /* temp chart and defaults */ }
         }
     }
 
@@ -326,15 +327,6 @@ public static partial class KubernetesDeployRunner
         return KubernetesDeploy.CapFullName(release.Contains(name, StringComparison.Ordinal) ? release : $"{release}-{name}");
     }
 
-    private static void WritePrivate(string path, string content)
-    {
-        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
-        if (!OperatingSystem.IsWindows())
-            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-        using var stream = new FileStream(path, options);
-        using var writer = new StreamWriter(stream, new UTF8Encoding(false));
-        writer.Write(content);
-    }
 
     /// <summary>Copies the chart into the target directory and returns a label for the plan output.</summary>
     public static string WriteChart(string? chartDir, string target)
@@ -386,7 +378,7 @@ public static partial class KubernetesDeployRunner
 
 public sealed class SystemKubeProcess : IKubeProcess
 {
-    public async Task<KubeProcessResult> RunAsync(string executable, IReadOnlyList<string> args, TextWriter? stdout, TextWriter? stderr, CancellationToken ct)
+    public async Task<KubeProcessResult> RunAsync(string executable, IReadOnlyList<string> args, TextWriter? stdout, TextWriter? stderr, CancellationToken ct, string? input = null)
     {
         var info = new ProcessStartInfo(executable)
         {
@@ -394,6 +386,11 @@ public sealed class SystemKubeProcess : IKubeProcess
             RedirectStandardError = true,
             UseShellExecute = false
         };
+        if (input is not null)
+        {
+            info.RedirectStandardInput = true;
+            info.StandardInputEncoding = new UTF8Encoding(false);
+        }
         foreach (var arg in args)
             info.ArgumentList.Add(arg);
         Process process;
@@ -409,6 +406,16 @@ public sealed class SystemKubeProcess : IKubeProcess
         {
             var outTask = PumpAsync(process.StandardOutput, stdout, ct);
             var errTask = PumpAsync(process.StandardError, stderr, ct);
+            if (input is not null)
+            {
+                // A program that stops before it reads everything explains why in its own output.
+                try
+                {
+                    await process.StandardInput.WriteAsync(input.AsMemory(), ct).ConfigureAwait(false);
+                    process.StandardInput.Close();
+                }
+                catch (IOException) { }
+            }
             await process.WaitForExitAsync(ct).ConfigureAwait(false);
             return new KubeProcessResult(process.ExitCode, await outTask.ConfigureAwait(false), await errTask.ConfigureAwait(false));
         }
