@@ -18,14 +18,14 @@ mkdir -p "$OUT_DIR"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
+PYTHON=python3
 IS_WIN=false
 EXT=""
-EXTRA_PROPS=()
 case "$RID" in
   win-*)
+    PYTHON=python
     IS_WIN=true
     EXT=".exe"
-    EXTRA_PROPS+=("-p:IncludeAllContentForSelfExtract=true")
     ;;
 esac
 
@@ -35,6 +35,19 @@ publish_tool() {
   local pub_dir="$WORK_DIR/pub-$name"
   local stage_dir="$WORK_DIR/stage-$name"
   local bin_file="${name}${EXT}"
+
+  # Bash 3.2 on macOS treats expansion of an empty array as unbound under set -u.
+  local props=()
+  if [ "$IS_WIN" = true ]; then props+=("-p:IncludeAllContentForSelfExtract=true"); fi
+  if [ "$name" = aorg ]; then
+    local solver="${AORG_STAGED_Z3:-}"
+    if [ -z "$solver" ]; then
+      "$PYTHON" scripts/prepare_z3.py "$RID" "$WORK_DIR/solver"
+      solver="$WORK_DIR/solver/z3$EXT"
+    fi
+    if [ "$IS_WIN" = true ]; then solver="$(cygpath -w "$solver")"; fi
+    props+=("-p:BundledZ3Path=$solver")
+  fi
 
   echo "==> Publishing ${name} (${RID}, v${VERSION})"
   dotnet publish "$csproj" \
@@ -47,7 +60,7 @@ publish_tool() {
     -p:DebugType=None \
     -p:DebugSymbols=false \
     -p:Version="$VERSION" \
-    ${EXTRA_PROPS[@]+"${EXTRA_PROPS[@]}"} \
+    ${props[@]+"${props[@]}"} \
     -o "$pub_dir" \
     --nologo \
     -v minimal
@@ -74,6 +87,9 @@ publish_tool() {
     local out
     out="$("$stage_dir/$bin_file" --version)"
     echo "    $out"
+    if [ "$name" = aorg ]; then
+      "$PYTHON" packaging/z3/test_cli.py "$archive"
+    fi
     case "$out" in
       *"$VERSION"*) ;;
       *)

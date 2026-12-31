@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json.Nodes;
 using AutoOrg.Cli;
 
@@ -791,6 +792,132 @@ public class GcpDeployCommandTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => GcpDeployRunner.ExecuteAsync(
             Options() with { AllowedCidr = "203.0.113.4/32" }, "p1", null, new FakeCloud(), terraform, new StringWriter(), new StringWriter(), cts.Token));
         Assert.False(Directory.Exists(workDir));
+    }
+
+    /// <summary>A folder as a killed deploy leaves it: the plan holds keys in plain text.</summary>
+    private static string KilledDeploy(string? name = null, string? terraform = null, bool lockFile = true, TimeSpan? age = null)
+    {
+        var dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), name ?? $"aorg-gcp-{Guid.NewGuid():N}")).FullName;
+        File.WriteAllText(Path.Combine(dir, "aorg.tfplan"), "a key");
+        if (lockFile) File.WriteAllText(Path.Combine(dir, ".aorg-lock"), "");
+        if (terraform is not null) File.WriteAllText(Path.Combine(dir, ".aorg-terraform"), terraform);
+        if (age is { } old) Directory.SetLastWriteTimeUtc(dir, DateTime.UtcNow - old);
+        return dir;
+    }
+
+    private static bool HasPlan(string dir) => File.Exists(Path.Combine(dir, "aorg.tfplan"));
+
+    [Fact]
+    public async Task Run_FirstRemovesWhatKilledDeploysLeftAndNothingInUse()
+    {
+        using var self = Process.GetCurrentProcess();
+        var day = TimeSpan.FromHours(25);
+        string Since(TimeSpan offset) => $"{self.Id} {(self.StartTime.ToUniversalTime() + offset).Ticks}";
+        string[] gone =
+        [
+            KilledDeploy(), KilledDeploy(terraform: $"{int.MaxValue} 1"), KilledDeploy(terraform: Since(-day), age: day),
+            KilledDeploy(terraform: "starting", age: day), KilledDeploy(lockFile: false, age: day)
+        ];
+        var running = KilledDeploy();
+        var unsaved = KilledDeploy();
+        File.WriteAllText(Path.Combine(unsaved, "errored.tfstate"), "{}");
+        string[] kept =
+        [
+            running,
+            // aorg was killed and Terraform still runs, or was about to.
+            KilledDeploy(terraform: Since(default)), KilledDeploy(terraform: Since(default), age: day), KilledDeploy(terraform: "starting"),
+            // The number went to another program, or the clock was set.
+            KilledDeploy(terraform: Since(-day)),
+            // From a version without a lock, which can still be running, or only just created.
+            KilledDeploy(lockFile: false),
+            // Somebody else's.
+            KilledDeploy("aorg-gcp-notes", age: day), KilledDeploy($"aorg-gcp-{Guid.NewGuid():N}-mine", age: day), KilledDeploy($"my-aorg-gcp-{Guid.NewGuid():N}", age: day)
+        ];
+        try
+        {
+            var stderr = new StringWriter();
+            using (new FileStream(Path.Combine(running, ".aorg-lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+                // Stops at the first request, whether or not there are credentials here.
+                await Record.ExceptionAsync(() => GcpDeployRunner.RunAsync(["gcp", "--project", "p1", "--dry-run"], false, new StringWriter(), stderr, new CancellationToken(canceled: true)));
+            Assert.DoesNotContain(gone, Directory.Exists);
+            Assert.All(kept, dir => Assert.True(HasPlan(dir), dir));
+            // What Terraform created and could not record is only written down here.
+            Assert.False(HasPlan(unsaved));
+            Assert.True(File.Exists(Path.Combine(unsaved, "errored.tfstate")));
+            Assert.Contains(unsaved, stderr.ToString());
+        }
+        finally
+        {
+            foreach (var dir in gone.Concat(kept).Append(unsaved).Where(Directory.Exists)) Directory.Delete(dir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task Execute_KeepsTheFolderPrivateAndLockedWhileItRuns()
+    {
+        var checkedAt = new List<string>();
+        var terraform = new FakeTerraform();
+        terraform.Before = args =>
+        {
+            checkedAt.Add(args[0]);
+            var dir = terraform.LastWorkDir!;
+            if (!OperatingSystem.IsWindows())
+                Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(dir));
+            Assert.True(File.Exists(Path.Combine(dir, ".aorg-lock")));
+            Assert.ThrowsAny<IOException>(() => new FileStream(Path.Combine(dir, ".aorg-lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None).Dispose());
+        };
+        Assert.Equal(0, await GcpDeployRunner.ExecuteAsync(Options() with { AllowedCidr = "203.0.113.4/32" }, "p1", null, new FakeCloud(), terraform,
+            new StringWriter(), new StringWriter(), CancellationToken.None));
+        Assert.Equal(["init", "plan", "apply"], checkedAt);
+        Assert.False(Directory.Exists(terraform.LastWorkDir));
+    }
+
+    [Fact]
+    public async Task ProcessTerraform_RecordsWhichProcessUsesTheFolder()
+    {
+        var dir = Directory.CreateTempSubdirectory("aorg-tf-").FullName;
+        try
+        {
+            var record = Path.Combine(dir, ".aorg-terraform");
+            string? during = null;
+            var stdout = new CallbackWriter(() => during = File.ReadAllText(record));
+            var (shell, args) = OperatingSystem.IsWindows() ? ("cmd", new[] { "/c", "ping -n 2 127.0.0.1 >nul & echo x & ping -n 2 127.0.0.1 >nul" }) : ("/bin/sh", ["-c", "sleep 1; echo x; sleep 1"]);
+            Assert.Equal(0, await new ProcessTerraform(shell).RunAsync(dir, args, new Dictionary<string, string>(), stdout, new StringWriter(), CancellationToken.None));
+            Assert.Matches(@"^\d+ \d+$", during);
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public async Task ATerraformStartedByAScriptKeepsItsFolder()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // exec exists only on Unix
+        var dir = KilledDeploy();
+        try
+        {
+            using var process = GcpDeployFolder.StartTerraform(dir, () => Process.Start(new ProcessStartInfo("/bin/sh", ["-c", "sleep 1; exec sleep 60"]))!);
+            try
+            {
+                for (var i = 0; i < 100 && Process.GetProcessById(process.Id).ProcessName != "sleep"; i++) await Task.Delay(100);
+                Assert.Equal("sleep", Process.GetProcessById(process.Id).ProcessName);
+                GcpDeployFolder.RemoveAbandoned(new StringWriter());
+                Assert.True(HasPlan(dir));
+            }
+            finally
+            {
+                process.Kill();
+                await process.WaitForExitAsync();
+            }
+            GcpDeployFolder.RemoveAbandoned(new StringWriter());
+            Assert.False(Directory.Exists(dir));
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); }
+    }
+
+    private sealed class CallbackWriter(Action onLine) : StringWriter
+    {
+        public override void WriteLine(string? value) => onLine();
     }
 
     [Fact]

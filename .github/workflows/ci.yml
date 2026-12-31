@@ -417,20 +417,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(
-          github.event_name == 'pull_request' &&
-          '[
-            {"rid":"linux-x64","os":"ubuntu-latest","smoke":"true"}
-          ]' ||
-          '[
-            {"rid":"linux-x64","os":"ubuntu-latest","smoke":"true"},
-            {"rid":"linux-arm64","os":"ubuntu-latest","smoke":"false"},
-            {"rid":"osx-arm64","os":"macos-latest","smoke":"true"},
-            {"rid":"win-x64","os":"windows-latest","smoke":"true"}
-          ]') }}
+        include:
+          - {rid: linux-x64, os: ubuntu-latest, smoke: "true"}
+          - {rid: linux-arm64, os: ubuntu-24.04-arm, smoke: "true"}
+          - {rid: osx-arm64, os: macos-latest, smoke: "true"}
+          - {rid: win-x64, os: windows-latest, smoke: "true"}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
@@ -575,6 +572,10 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          architecture: x64
+          python-version: "3.12"
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"

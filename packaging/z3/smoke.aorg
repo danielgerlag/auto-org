@@ -1,0 +1,16 @@
+org Latch version "1.0.0"
+
+msg Close(id: Id, locked: Bool)
+actor Gate[id: Id] {
+  state { closed: Bool = true }
+  on m: Close from Client { require m.locked closed = m.locked }
+}
+verify V {
+  input Client: Close -> Gate
+  invariant Safe: forall g in Gate: g.closed
+}
+
+decision Closed(locked: Bool) -> Bool unique {
+  locked => true
+  !locked => false
+}

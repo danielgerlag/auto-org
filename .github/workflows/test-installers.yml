@@ -3,6 +3,11 @@ name: Test installers
 on:
   workflow_dispatch:
     inputs:
+      pr_run_id:
+        description: "Optional CI run ID from a trusted same-repository PR. Install its archives locally instead of published packages. Overrides release_tag and chocolatey_source."
+        required: false
+        default: ""
+        type: string
       release_tag:
         description: "GitHub release tag for local Chocolatey pack-and-install (for example v0.1.0-preview.11). Leave empty to use the latest release, including prereleases."
         required: false
@@ -24,6 +29,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 jobs:
   homebrew-macos:
@@ -32,7 +38,22 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: ./.github/actions/install-pr-artifacts
+        if: ${{ inputs.pr_run_id != '' }}
+        with:
+          run-id: ${{ inputs.pr_run_id }}
+          manager: homebrew
+
       - name: Install aorg and aorg-server from the Homebrew tap
+        if: ${{ inputs.pr_run_id == '' }}
         run: |
           set -euo pipefail
           brew tap autonomous-organization/tap
@@ -52,6 +73,9 @@ jobs:
           aorg-server --help >/dev/null
           aorg-server --version
 
+      - name: Verify bundled SMT with the installed Homebrew CLI
+        run: python3 packaging/z3/test_cli.py --installed
+
       - name: Uninstall Homebrew packages
         if: always()
         run: |
@@ -69,6 +93,14 @@ jobs:
       HOMEBREW_NO_INSTALL_CLEANUP: 1
       HOMEBREW_NO_SANDBOX_LINUX: 1
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Ensure Homebrew is available
         run: |
           set -euo pipefail
@@ -89,7 +121,14 @@ jobs:
           echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix)/sbin" >> "$GITHUB_PATH"
 
+      - uses: ./.github/actions/install-pr-artifacts
+        if: ${{ inputs.pr_run_id != '' }}
+        with:
+          run-id: ${{ inputs.pr_run_id }}
+          manager: homebrew
+
       - name: Install aorg and aorg-server from the Homebrew tap
+        if: ${{ inputs.pr_run_id == '' }}
         run: |
           set -euo pipefail
           brew tap autonomous-organization/tap
@@ -108,6 +147,9 @@ jobs:
           aorg --help >/dev/null
           aorg-server --help >/dev/null
           aorg-server --version
+
+      - name: Verify bundled SMT with the installed Homebrew CLI
+        run: python3 packaging/z3/test_cli.py --installed
 
       - name: Uninstall Homebrew packages
         if: always()
@@ -129,12 +171,21 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      - uses: ./.github/actions/install-pr-artifacts
+        if: ${{ inputs.pr_run_id != '' }}
+        with:
+          run-id: ${{ inputs.pr_run_id }}
+          manager: chocolatey
+
       - name: Resolve GitHub release tag
+        if: ${{ inputs.pr_run_id == '' }}
         id: release
         shell: bash
         env:
@@ -165,7 +216,7 @@ jobs:
           echo "Testing GitHub release $TAG"
 
       - name: Download release checksums and Windows archives
-        if: ${{ inputs.chocolatey_source == 'local' }}
+        if: ${{ inputs.pr_run_id == '' && inputs.chocolatey_source == 'local' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -201,7 +252,7 @@ jobs:
           cat dist-release/SHA256SUMS.txt
 
       - name: Render Chocolatey packages
-        if: ${{ inputs.chocolatey_source == 'local' }}
+        if: ${{ inputs.pr_run_id == '' && inputs.chocolatey_source == 'local' }}
         shell: bash
         env:
           VERSION: ${{ steps.release.outputs.version }}
@@ -214,7 +265,7 @@ jobs:
             --out-dir dist-choco
 
       - name: Pack Chocolatey packages
-        if: ${{ inputs.chocolatey_source == 'local' }}
+        if: ${{ inputs.pr_run_id == '' && inputs.chocolatey_source == 'local' }}
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path dist-nupkg | Out-Null
@@ -227,6 +278,7 @@ jobs:
           Get-ChildItem dist-nupkg
 
       - name: Install aorg and aorg-server
+        if: ${{ inputs.pr_run_id == '' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $source = '${{ inputs.chocolatey_source }}'
@@ -271,6 +323,11 @@ jobs:
           aorg-server --version
           if ($LASTEXITCODE -ne 0) { throw "aorg-server --version failed" }
 
+      - name: Verify bundled SMT through the Chocolatey shim
+        run: |
+          $env:Path = "$env:ChocolateyInstall\bin;$env:Path"
+          python packaging/z3/test_cli.py --installed
+
       - name: Uninstall Chocolatey packages
         if: always()
         run: |
@@ -296,6 +353,14 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install Scoop
         run: |
           $ErrorActionPreference = 'Stop'
@@ -306,7 +371,14 @@ jobs:
           $env:Path = "$env:USERPROFILE\scoop\shims;$env:Path"
           scoop --version
 
+      - uses: ./.github/actions/install-pr-artifacts
+        if: ${{ inputs.pr_run_id != '' }}
+        with:
+          run-id: ${{ inputs.pr_run_id }}
+          manager: scoop
+
       - name: Install aorg and aorg-server from the Scoop bucket
+        if: ${{ inputs.pr_run_id == '' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $env:Path = "$env:USERPROFILE\scoop\shims;$env:Path"
@@ -332,6 +404,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "aorg-server --help failed" }
           aorg-server --version
           if ($LASTEXITCODE -ne 0) { throw "aorg-server --version failed" }
+
+      - name: Verify bundled SMT through the Scoop shim
+        run: |
+          $env:Path = "$env:USERPROFILE\scoop\shims;$env:Path"
+          python packaging/z3/test_cli.py --installed
 
       - name: Uninstall Scoop packages
         if: always()
