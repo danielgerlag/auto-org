@@ -15,6 +15,7 @@ public sealed class SmtSolverException(string message) : Exception(message);
 /// Finds an SMT-LIB2 solver without adding any native dependency to the .NET verifier:
 /// <list type="number">
 /// <item><c>AORG_SMT_SOLVER</c> — path to a <c>z3</c>/<c>cvc5</c>/<c>python</c> executable (<c>none</c> disables solving).</item>
+/// <item>Bundled Z3 in standalone aorg releases.</item>
 /// <item><c>z3</c> on PATH (driven with <c>-in -smt2</c>).</item>
 /// <item><c>cvc5</c> on PATH.</item>
 /// <item>A Python on PATH with the <c>z3-solver</c> package (<c>pip install z3-solver</c> / <c>autoorg-core[z3]</c>).</item>
@@ -54,6 +55,21 @@ public static class SmtSolverLocator
                 return new SmtSolverInfo("python-z3", resolved, $"z3 {v} via Python z3-solver ({resolved})");
             }
             return new SmtSolverInfo("z3", resolved, $"z3 ({resolved})");
+        }
+
+        try
+        {
+            using var resource = BundledZ3.Open();
+            if (resource != null)
+            {
+                reason = "";
+                return BundledZ3.Extract(resource, BundledZ3.CacheRoot());
+            }
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            reason = $"Cannot prepare bundled Z3: {e.Message} Set AORG_SOLVER_CACHE to a private writable directory.";
+            return null;
         }
 
         if (FindOnPath("z3") is { } z3)

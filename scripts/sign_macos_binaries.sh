@@ -42,8 +42,10 @@ for archive in "$DIST"/*.tar.gz; do
   mkdir "$WORK/signed/$name"
   tar -xzf "$archive" -C "$WORK/signed/$name"
   for binary in "$WORK/signed/$name"/*; do
+    options=()
+    if [ "$(basename "$binary")" != z3 ]; then options=(--entitlements "$ENTITLEMENTS"); fi
     codesign --force --sign "$IDENTITY" --keychain "$KEYCHAIN" --timestamp --options runtime \
-      --identifier "io.auto-org.$(basename "$binary")" --entitlements "$ENTITLEMENTS" "$binary"
+      --identifier "io.auto-org.$(basename "$binary")" ${options[@]+"${options[@]}"} "$binary"
     codesign --verify --strict --verbose=2 "$binary"
   done
 done

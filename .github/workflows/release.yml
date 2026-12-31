@@ -205,8 +205,8 @@ jobs:
             os: ubuntu-latest
             smoke: "true"
           - rid: linux-arm64
-            os: ubuntu-latest
-            smoke: "false"
+            os: ubuntu-24.04-arm
+            smoke: "true"
           - rid: osx-arm64
             os: macos-latest
             smoke: "true"
@@ -242,27 +242,6 @@ jobs:
             exit 1
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
-
-      - name: Build standalone aorg & aorg-server binaries (${{ matrix.rid }})
-        shell: bash
-        env:
-          RID: ${{ matrix.rid }}
-          SMOKE: ${{ matrix.smoke }}
-          VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          SMOKE_ARG=""
-          if [ "$SMOKE" = "true" ]; then SMOKE_ARG="--smoke-test"; fi
-          bash scripts/publish_binaries.sh "$RID" "$VERSION" dist-binaries $SMOKE_ARG
-
-      - name: Build Windows plugin launcher
-        if: ${{ matrix.rid == 'win-x64' }}
-        shell: bash
-        env:
-          VERSION: ${{ steps.ver.outputs.version }}
-        run: |
-          dotnet build packaging/agents/launcher/windows/aorg-mcp.csproj -c Release -f net472 -p:Version="$VERSION" --nologo
-          mkdir -p dist-launcher
-          cp packaging/agents/launcher/windows/bin/Release/net472/aorg-mcp.exe dist-launcher/
 
       # Signing is optional: secrets are listed in packaging/agents/README.md, and without them the
       # unsigned archives built above are released.
@@ -304,6 +283,72 @@ jobs:
             fi
           fi
 
+      - name: Prepare pinned Z3 executable
+        run: python3 scripts/prepare_z3.py ${{ matrix.rid }} staged-z3
+        shell: bash
+
+      - name: Sign and notarize the macOS solver before embedding
+        if: ${{ runner.os == 'macOS' && steps.signing.outputs.configured == 'true' }}
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
+        run: |
+          tar -C staged-z3 -czf staged-z3/z3-osx-arm64.tar.gz z3
+          bash scripts/sign_macos_binaries.sh staged-z3
+          tar -C staged-z3 -xzf staged-z3/z3-osx-arm64.tar.gz
+
+      - name: Sign in to Azure
+        if: ${{ runner.os == 'Windows' && steps.signing.outputs.configured == 'true' }}
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Sign the Windows solver before embedding
+        if: ${{ runner.os == 'Windows' && steps.signing.outputs.configured == 'true' }}
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ secrets.AZURE_TRUSTED_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ secrets.AZURE_TRUSTED_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ secrets.AZURE_TRUSTED_SIGNING_CERT_PROFILE }}
+          # Only the sign-in of the step before.
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          files-folder: ${{ github.workspace }}\staged-z3
+          files-folder-filter: exe
+          files-folder-recurse: true
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+
+      - name: Build standalone aorg & aorg-server binaries (${{ matrix.rid }})
+        shell: bash
+        env:
+          RID: ${{ matrix.rid }}
+          AORG_STAGED_Z3: ${{ github.workspace }}/staged-z3/z3${{ runner.os == 'Windows' && '.exe' || '' }}
+          SMOKE: ${{ matrix.smoke }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          SMOKE_ARG=""
+          if [ "$SMOKE" = "true" ]; then SMOKE_ARG="--smoke-test"; fi
+          bash scripts/publish_binaries.sh "$RID" "$VERSION" dist-binaries $SMOKE_ARG
+
+      - name: Build Windows plugin launcher
+        if: ${{ matrix.rid == 'win-x64' }}
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          dotnet build packaging/agents/launcher/windows/aorg-mcp.csproj -c Release -f net472 -p:Version="$VERSION" --nologo
+          mkdir -p dist-launcher
+          cp packaging/agents/launcher/windows/bin/Release/net472/aorg-mcp.exe dist-launcher/
+
       - name: Sign and notarize macOS binaries
         if: ${{ runner.os == 'macOS' && steps.signing.outputs.configured == 'true' }}
         shell: bash
@@ -324,14 +369,6 @@ jobs:
             Expand-Archive $archive.FullName -DestinationPath "signing/$($archive.BaseName)"
           }
           Copy-Item dist-launcher/aorg-mcp.exe signing/
-
-      - name: Sign in to Azure
-        if: ${{ runner.os == 'Windows' && steps.signing.outputs.configured == 'true' }}
-        uses: azure/login@v2
-        with:
-          client-id: ${{ secrets.AZURE_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
-          allow-no-subscriptions: true
 
       - name: Sign Windows binaries
         if: ${{ runner.os == 'Windows' && steps.signing.outputs.configured == 'true' }}

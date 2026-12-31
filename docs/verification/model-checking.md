@@ -29,7 +29,7 @@ Every run, including one that finds a counterexample, ends with the [assurance m
 | `bfs` (default) | Nothing else. |
 | `tlc` | TLA+ TLC on the emitted module, an exhaustive cross-check (see [External TLA+ and TLC verification](/verification/external-and-assurance#external-tla-and-tlc-verification-backend-tlc)). |
 | `apalache` | Snowcat-typed TLA+ emission + bounded symbolic check via `apalache-mc check` when installed on `PATH` (see [Apalache](/verification/external-and-assurance#apalache-backend-apalache)). |
-| `z3` | Decision interval proofs, the compositional domain check, and an external Z3 check of decision tables when Python `z3-solver` is installed. |
+| `z3` | Decision interval proofs, the compositional domain check, and a decision-table SMT check with [bundled Z3](/verification/unbounded-proofs#solver). |
 | `induction` | `aorg prove` (see [Unbounded proofs](/verification/unbounded-proofs)). |
 
 ### How the BFS checker explores

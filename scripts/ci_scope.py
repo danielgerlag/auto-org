@@ -99,7 +99,7 @@ RULES = (
       "scripts/test_server_dockerfiles.py", ".dockerignore"), {"desktop"}),
     (("scripts/*check_spec_and_skill_drift.py", "libs/*", "skills/*", "evals/skills/*"), {"snippets"}),
     (("scripts/*build_verification_playground.py",), {"dotnet_examples"}),
-    (("scripts/publish_binaries.sh",), {"binaries", "windows_arm"}),
+    (("scripts/publish_binaries.sh", "scripts/prepare_z3.py", "packaging/z3/*"), {"binaries", "windows_arm"}),
 )
 
 

@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Text;
 using AutoOrg.Core;
+using AutoOrg.Verify.Induction;
 
 namespace AutoOrg.Verify;
 
@@ -158,8 +159,8 @@ public static class SymbolicBackends
 
     /// <summary>
     /// Symbolic interval + compositional check (`--backend z3`):
-    /// runs `DecisionIntervalProver` + `CompositionalVerifier` and also invokes external Z3 (`z3-solver` via Python)
-    /// when available on PATH; sets `UsedExternalSolver` honestly so `strict_formal` is ONLY minted when a real SMT solver runs.
+    /// runs `DecisionIntervalProver` + `CompositionalVerifier` and also invokes Z3 via SMT-LIB
+    /// when available; sets `UsedExternalSolver` honestly so `strict_formal` is ONLY minted when a real SMT solver runs.
     /// </summary>
     public static SymbolicBackendResult RunZ3Symbolic(OrgSpec spec, VerifyDecl verify)
     {
@@ -213,7 +214,7 @@ public static class SymbolicBackends
                 Available: true,
                 Summary: $"External Z3 SMT check failed: {z3Note}",
                 ElapsedMs: sw.ElapsedMilliseconds,
-                UsedExternalSolver: true,
+                UsedExternalSolver: usedRealZ3,
                 DecisionsChecked: z3Checked,
                 DecisionsSkipped: z3Skipped);
         }
@@ -226,7 +227,7 @@ public static class SymbolicBackends
             Available: true,
             Summary: usedRealZ3 ? $"External Z3 SMT ({z3Note}) + {summary}"
                 : z3Skipped > 0 ? $"{summary}; external Z3 skipped {z3Skipped} unsupported decision(s)"
-                : $"{summary} (built-in prover; install Python `z3-solver` for external SMT attestation)",
+                : $"{summary} (built-in prover; {z3Note})",
             ElapsedMs: sw.ElapsedMilliseconds,
             UsedExternalSolver: usedRealZ3,
             DecisionsChecked: z3Checked,
@@ -235,96 +236,39 @@ public static class SymbolicBackends
 
     private static bool TryVerifyWithExternalZ3(OrgSpec spec, out string note, out bool failed, out int checkedCount, out int skippedCount)
     {
-        note = "";
+        note = "no first/unique decisions";
         failed = false;
-        checkedCount = 0;
-        skippedCount = 0;
-        var pyExe = FindOnPath("python3") ?? FindOnPath("python");
-        if (pyExe is null || spec.Decisions.Count == 0) return false;
+        checkedCount = skippedCount = 0;
+        var decisions = spec.Decisions.Where(d => d.HitPolicy is "first" or "unique").ToList();
+        if (decisions.Count == 0) return false;
 
-        var tmpBundle = Path.Combine(Path.GetTempPath(), $"aorg_z3_{Guid.NewGuid():N}.json");
-        try
+        var info = SmtSolverLocator.Locate(out note);
+        if (info == null || info.Kind == "cvc5")
         {
-            var b = OrgBundle.Build(spec, "", new ProofAttestation("dev_bfs", true, 1, 1, [], "z3-check"));
-            File.WriteAllText(tmpBundle, b.ToManifestJson());
-            var script =
-                "import json, sys\n" +
-                "try:\n" +
-                "  import z3\n" +
-                "  from autoorg_core.z3_verifier import verify_decision_table_z3\n" +
-                "except Exception:\n" +
-                "  sys.exit(42)\n" +
-                "b = json.load(open(sys.argv[1], encoding='utf-8'))\n" +
-                "ir = b['ir']\n" +
-                "enums = {e['name']: [str(v) for v in (e.get('values') or [])] for e in ir.get('enums') or []}\n" +
-                "checked = 0\n" +
-                "skipped = 0\n" +
-                "for d in ir.get('decisions') or []:\n" +
-                "  if d.get('hitPolicy') not in ('unique', 'first'):\n" +
-                "    continue\n" +
-                "  try:\n" +
-                "    results = verify_decision_table_z3(d, enums)\n" +
-                "  except (KeyError, ValueError, z3.Z3Exception):\n" +
-                "    skipped += 1\n" +
-                "    continue\n" +
-                "  checked += 1\n" +
-                "  for r in results:\n" +
-                "    if not r.proved:\n" +
-                "      print(f'{r.property_name}: {r.counterexample}')\n" +
-                "      sys.exit(2)\n" +
-                "print(json.dumps({'checked': checked, 'skipped': skipped}))\n" +
-                "if checked == 0:\n" +
-                "  sys.exit(43)\n" +
-                "print(f'{checked} decision(s) proved' + (f', {skipped} skipped (unsupported SMT encoding)' if skipped else ''))\n";
-
-            var psi = new ProcessStartInfo(pyExe)
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false
-            };
-            psi.ArgumentList.Add("-c");
-            psi.ArgumentList.Add(script);
-            psi.ArgumentList.Add(tmpBundle);
-
-            using var proc = Process.Start(psi);
-            if (proc is null) return false;
-            var outTask = Task.Run(() => proc.StandardOutput.ReadToEnd());
-            var errTask = Task.Run(() => proc.StandardError.ReadToEnd());
-            if (!proc.WaitForExit(30_000))
-            {
-                try { proc.Kill(entireProcessTree: true); } catch { }
-                return false;
-            }
-            var outTxt = outTask.GetAwaiter().GetResult().Trim();
-            var errTxt = errTask.GetAwaiter().GetResult().Trim();
-            var lines = outTxt.Split('\n').Select(l => l.Trim()).ToList();
-            var countsLine = lines.FirstOrDefault(l => l.StartsWith("{\"checked\"", StringComparison.Ordinal));
-            if (countsLine is not null)
-            {
-                using var counts = System.Text.Json.JsonDocument.Parse(countsLine);
-                checkedCount = counts.RootElement.GetProperty("checked").GetInt32();
-                skippedCount = counts.RootElement.GetProperty("skipped").GetInt32();
-                outTxt = string.Join('\n', lines.Where(l => l != countsLine)).Trim();
-            }
-            if (proc.ExitCode == 42) return false; // z3 / autoorg_core not installed in system python
-            if (proc.ExitCode == 43) return false; // no decision table expressible in the SMT encoding
-            if (proc.ExitCode != 0)
-            {
-                failed = true;
-                note = string.IsNullOrEmpty(outTxt) ? errTxt : outTxt;
-                return true;
-            }
-            note = string.IsNullOrEmpty(outTxt) ? "z3 proved" : outTxt;
-            return true;
-        }
-        catch
-        {
+            if (info != null) note = "Z3 required for this backend";
+            using var bundle = BundledZ3.Open();
+            failed = bundle != null || !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(SmtSolverLocator.EnvVar));
             return false;
         }
-        finally
+
+        try
         {
-            try { if (File.Exists(tmpBundle)) File.Delete(tmpBundle); } catch { }
+            using var solver = SmtSession.Start(info);
+            foreach (var decision in decisions)
+            {
+                if (new DecisionSmt().TryCheck(solver, decision, spec.Enums)) checkedCount++;
+                else skippedCount++;
+            }
+            note = $"{checkedCount} decision(s) proved" +
+                (skippedCount > 0 ? $", {skippedCount} skipped (unsupported SMT encoding)" : "") +
+                $" via {info.Description}";
+            return checkedCount > 0;
+        }
+        catch (Exception e) when (e is SmtSolverException or IOException or System.ComponentModel.Win32Exception)
+        {
+            failed = true;
+            note = e.Message;
+            return checkedCount > 0;
         }
     }
 

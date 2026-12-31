@@ -36,6 +36,17 @@ publish_tool() {
   local stage_dir="$WORK_DIR/stage-$name"
   local bin_file="${name}${EXT}"
 
+  local props=("${EXTRA_PROPS[@]}")
+  if [ "$name" = aorg ]; then
+    local solver="${AORG_STAGED_Z3:-}"
+    if [ -z "$solver" ]; then
+      python3 scripts/prepare_z3.py "$RID" "$WORK_DIR/solver"
+      solver="$WORK_DIR/solver/z3$EXT"
+    fi
+    if [ "$IS_WIN" = true ]; then solver="$(cygpath -w "$solver")"; fi
+    props+=("-p:BundledZ3Path=$solver")
+  fi
+
   echo "==> Publishing ${name} (${RID}, v${VERSION})"
   dotnet publish "$csproj" \
     -c Release \
@@ -47,7 +58,7 @@ publish_tool() {
     -p:DebugType=None \
     -p:DebugSymbols=false \
     -p:Version="$VERSION" \
-    ${EXTRA_PROPS[@]+"${EXTRA_PROPS[@]}"} \
+    ${props[@]+"${props[@]}"} \
     -o "$pub_dir" \
     --nologo \
     -v minimal
@@ -74,6 +85,20 @@ publish_tool() {
     local out
     out="$("$stage_dir/$bin_file" --version)"
     echo "    $out"
+    if [ "$name" = aorg ]; then
+      local cache="$WORK_DIR/solver-cache"
+      if [ "$IS_WIN" = true ]; then cache="$(cygpath -w "$cache")"; fi
+      (
+        unset AORG_SMT_SOLVER
+        export AORG_SOLVER_CACHE="$cache"
+        "$stage_dir/$bin_file" prove packaging/z3/smoke.aorg | grep -F 'bundled Z3'
+        "$stage_dir/$bin_file" verify packaging/z3/smoke.aorg --backend z3 | grep -F '1 decision(s) proved'
+        if AORG_SMT_SOLVER=none "$stage_dir/$bin_file" prove packaging/z3/smoke.aorg; then
+          echo "error: solver disable override ignored" >&2
+          exit 1
+        fi
+      )
+    fi
     case "$out" in
       *"$VERSION"*) ;;
       *)
