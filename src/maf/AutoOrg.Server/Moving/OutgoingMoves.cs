@@ -99,7 +99,7 @@ internal sealed class OutgoingMoves(DesktopProfile profile, IOrgRegistryStore re
             var failing = (await running.Engine.ListRetryingOutboxBatchesAsync(CancellationToken.None).ConfigureAwait(false)).FirstOrDefault();
             throw new InvalidOperationException(failing is null
                 ? $"{org.OrgName} still has work in progress, so it wasn't moved. Try again when it is finished."
-                : $"{org.OrgName} wasn't moved, because {FailingWork.Describe(failing.Batch.CurrentEffect)} keeps failing and is still being retried. Try again when it works, or stop it on the page for delayed work.");
+                : $"{org.OrgName} wasn't moved, because {ActorDeliveryBatch.NameOf(failing.Batch.CurrentEffect)} keeps failing and is still being retried. Try again when it works, or stop it on the page for delayed work.");
         }
         var move = new OutgoingMove($"m_{Guid.NewGuid():N}", org.OrgId, server.TrimEnd('/'), name, Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N"), OutgoingMove.Stopped, org.Status);
         _owner.Store.Delete(ParcelName(org.OrgId));

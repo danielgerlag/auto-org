@@ -314,7 +314,7 @@ describe('phase 3', { skip }, () => {
 
     const ben = await signIn(on, 'ben'), token = on.provider.issue('ana');
     assert.deepEqual((await on.http('GET', '/owner/api/delayed', undefined, { cookie: ben })).json.items, []);
-    for (const path of ['retrying/{}/retry', 'retrying/{}/stop', 'dead/{}/requeue'])
+    for (const path of ['retrying/{}/retry', 'retrying/{}/stop', 'dead/{}/requeue', 'dead/{}/confirm-call'])
       for (const who of [{ token }, { cookie: ben, origin: on.origin }, { cookie: await ana.cookie(), origin: on.origin }])
         assert.equal((await on.http('POST', `/v1/orgs/${org}/outbox/${path.replace('{}', item.batchId)}`, {}, who)).status, 403, path);
     assert.equal((await on.http('GET', '/owner/api/delayed', undefined, { token })).status, 403);
@@ -329,6 +329,15 @@ describe('phase 3', { skip }, () => {
     await until('the payment', () => bank.requests.length > before);
     await until('an empty page', async () => (await ana.http('GET', '/owner/api/delayed')).json.items.length === 0);
     assert.equal(new Set(bank.requests.map(r => r.headers['idempotency-key'])).size, 1, 'the service can recognize the repeat');
+
+    bank.refusal = { status: 400, text: 'no such account' };
+    await ai.call('send_work', { ...claim('C2', 20), wait_sec: 1 });
+    await until('the stopped work', async () => (await ana.http('GET', '/owner/api/delayed')).json.items[0]?.stopped);
+    const paid = bank.requests.length;
+    await ana.page.goto(`${on.origin}/owner/delayed`);
+    await ana.page.getByRole('button', { name: 'It already went through' }).click();
+    await until('its result', async () => (await ai.call('show_org', { org_id: org })).data.sent.filter(s => s.message === 'ExpensePaid').length === 2);
+    assert.equal(bank.requests.length, paid, 'it is not paid again');
     assert.deepEqual(ana.problems, []);
   });
 

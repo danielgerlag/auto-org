@@ -336,6 +336,59 @@ public sealed class OutboxRetryTests
         Assert.Equal(OrgFabricEngine.OutboxBatchChange.Changed, (await desk.Engine.RequeueDeadOutboxBatchAsync(seen.BatchId, version: seen.Version)).Change);
     }
 
+    /// <summary>Discarding the batch instead would lose the second transfer without a word.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ACallThatWentThroughCountsAsDoneAndTheRestGoesOn(bool interrupted)
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => Http(HttpStatusCode.ServiceUnavailable);
+        await desk.PayAsync(1, "Split");
+        await desk.PayAsync(3);
+        var retrying = Assert.Single(await desk.Engine.ListRetryingOutboxBatchesAsync()).Batch;
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.WrongStatus, (await desk.Engine.ConfirmDeadOutboxCallAsync(retrying.BatchId)).Change);
+        await desk.Engine.StopRetryingOutboxBatchAsync(retrying.BatchId);
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Changed, (await desk.Engine.ConfirmDeadOutboxCallAsync(retrying.BatchId, retrying.Version)).Change);
+
+        var dead = Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).Batch;
+        desk.Bank.Answer = () => null;
+        var calls = desk.Bank.Calls.Count;
+        if (interrupted)
+        {
+            desk.Store.LosesRequeues = true;
+            await Assert.ThrowsAsync<IOException>(() => desk.Engine.ConfirmDeadOutboxCallAsync(dead.BatchId, dead.Version));
+            desk.Store.LosesRequeues = false;
+            var rest = Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync());
+            Assert.Equal((1, false), (rest.Batch.DeliveredThrough, rest.NeedsConfirmation));
+            // The second transfer was never tried, so nobody can have found that it went through.
+            Assert.Equal(OrgFabricEngine.OutboxBatchChange.NoFailedCall, (await desk.Engine.ConfirmDeadOutboxCallAsync(dead.BatchId)).Change);
+            Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await desk.Engine.RequeueDeadOutboxBatchAsync(dead.BatchId)).Change);
+        }
+        else Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await desk.Engine.ConfirmDeadOutboxCallAsync(dead.BatchId, dead.Version, "owner")).Change);
+
+        await desk.RunUntilAsync(desk.Clock.Elapsed + TimeSpan.FromSeconds(3));
+        Assert.Equal([2, 3], desk.Bank.Calls.Skip(calls).Select(c => c.Transfer));
+        Assert.Empty(await desk.Engine.ListFailedOutboxBatchesAsync());
+        var decision = Assert.Single(desk.Engine.FlightLog, f => f.EventKind == "OUTBOX_CALL_CONFIRMED").Detail;
+        Assert.Contains($"by={(interrupted ? "operator" : "owner")} call=Bank.transfer idem={dead.FailedCall!.IdempotencyKey}", decision);
+    }
+
+    [Fact]
+    public async Task DroppingABatchSaysWhatIsLost()
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => Http(HttpStatusCode.BadRequest);
+        await desk.PayAsync(1, "Split");
+        var dead = Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).Batch;
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Changed, (await desk.Engine.DiscardDeadOutboxBatchAsync(dead.BatchId, "0..dead")).Change);
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await desk.Engine.DiscardDeadOutboxBatchAsync(dead.BatchId, dead.Version, "owner")).Change);
+        desk.Bank.Answer = () => null;
+        await desk.RunUntilAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(1, Assert.Single(desk.Bank.Calls).Transfer);
+        Assert.EndsWith("by=owner dropped=Bank.transfer, Bank.transfer", Assert.Single(desk.Engine.FlightLog, f => f.EventKind == "OUTBOX_BATCH_DISCARDED").Detail);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -375,6 +428,9 @@ public sealed class OutboxRetryTests
     {
         public Func<Task>? BeforeOperatorClaim { get; set; }
         public bool LosesCheckpoints { get; set; }
+        public bool LosesRequeues { get; set; }
+        public override Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default)
+            => LosesRequeues ? throw new IOException("store down") : base.RequeueClaimedBatchAsync(actorName, key, batchId, owner, dead, restartWindow, ct);
         public override Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
             => LosesCheckpoints ? throw new IOException("store down") : base.TryCheckpointBatchAsync(actorName, key, batchId, owner, deliveredThrough, ct);
         public override async Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)

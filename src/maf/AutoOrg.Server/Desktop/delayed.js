@@ -5,6 +5,7 @@ export async function delayed({ el, show, action, api, approve, when, sentence, 
     delivering: 'It is being tried right now, and that can still work. Nothing was changed. Look again in a moment.',
     confirmation_required: 'It may already have happened, so nothing was sent. Check that first.',
     changed: 'This changed in the meantime. Nothing was done. Look at it again.',
+    no_failed_call: 'This changed in the meantime. Nothing was done. Look at it again.',
     invalid_status: 'This changed in the meantime. Nothing was done. Look at it again.',
     stale: 'The organization, or something it connects to, changed in the meantime. Nothing was done. Look at it again.',
   };
@@ -26,7 +27,7 @@ export async function delayed({ el, show, action, api, approve, when, sentence, 
     return [
       el('ul', { class: 'points' }, el('li', { class: 'danger' }, el('strong', {}, 'This may already have happened.'),
         el('p', {}, `It first failed ${when(item.firstFailedAt)}. The first try can have worked although the answer was an error or got lost. By now the service may not recognize a repeat, so sending it again could do it twice. A payment would be paid twice.`),
-        el('p', {}, 'Look in the service itself first, for example in your bank’s list of payments. If it did happen, don’t send it again.'))),
+        el('p', {}, 'Look in the service itself first, for example in your bank’s list of payments. ' + (item.isCall ? 'If it did happen, choose “It already went through” below.' : 'If it did happen, don’t send it again.')))),
       el('label', { class: 'check' }, checked, 'I checked, and it did not happen.'),
       el('div', { class: 'actions' }, choose(item, 'resend', 'Send it again', 'It is sent again within a few seconds.', { before: () => {
         if (!checked.reportValidity()) throw new Error('Check first whether it already happened, then tick the box.');
@@ -34,6 +35,21 @@ export async function delayed({ el, show, action, api, approve, when, sentence, 
       } })),
     ];
   }
+
+  const step = ({ text, details }) => el('li', {}, [text, ...Object.entries(details).map(([name, detail]) => `${sentence(name)}: ${detail}`)].join(' · '));
+
+  // What the owner can do about work that stopped, besides sending it again.
+  const settle = item => [
+    item.isCall ? [
+      el('p', { class: 'answer' }, `Did you find that it went through? Then it counts as done and isn’t sent again. ${item.after.length ? 'What comes after it goes on.' : 'Nothing comes after it.'}`),
+      el('div', { class: 'actions' }, choose(item, 'went-through', 'It already went through', item.after.length
+        ? 'It counts as done. What comes after it goes on within a few seconds.' : 'It counts as done. Nothing was left to do after it.')),
+    ] : [],
+    el('details', {}, el('summary', {}, 'Give it up instead'),
+      el('ul', { class: 'points' }, el('li', { class: 'danger' }, el('strong', {}, 'None of this will happen, and it can’t be brought back:'),
+        el('ul', {}, el('li', {}, `${item.effect}, unless it already went through`), item.after.map(step)))),
+      el('div', { class: 'actions' }, choose(item, 'drop', 'Drop it', 'It was dropped, with everything after it.'))),
+  ].flat();
 
   const card = item => el('div', { class: 'card' },
     el('strong', {}, item.effect), el('p', { class: 'muted' }, `${words(item.orgName)}${item.draft ? ' (draft)' : ''}`),
@@ -47,11 +63,12 @@ export async function delayed({ el, show, action, api, approve, when, sentence, 
       ]),
     ].flatMap(([name, text]) => [el('dt', {}, name), el('dd', {}, text)])),
     item.lastError ? el('div', { class: 'points' }, el('p', { class: 'muted' }, 'Last error:'), el('pre', {}, item.lastError)) : null,
+    item.stopped && item.after.length ? el('div', { class: 'points' }, el('p', { class: 'muted' }, 'Comes after it:'), el('ul', {}, item.after.map(step))) : null,
     !item.stopped ? el('div', { class: 'actions' },
       choose(item, 'retry', 'Retry now', 'It is tried again within a few seconds.', { className: 'primary' }),
       choose(item, 'stop', 'Stop', 'Stopped. It isn’t tried again unless you send it again.'))
-      : item.needsConfirmation ? mayRepeat(item)
-        : el('div', { class: 'actions' }, choose(item, 'resend', 'Send it again', 'It is sent again within a few seconds.', { className: 'primary' })));
+      : [...(item.needsConfirmation ? mayRepeat(item)
+        : [el('div', { class: 'actions' }, choose(item, 'resend', 'Send it again', 'It is sent again within a few seconds.', { className: 'primary' }))]), ...settle(item)]);
 
   let from = 0;
   const turn = (label, to) => action(label, () => { from = to; return render(); });

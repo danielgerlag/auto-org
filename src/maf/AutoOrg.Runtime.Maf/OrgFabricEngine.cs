@@ -930,7 +930,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         Changed,
         NeedsConfirmation,
         /// <summary>A delivery attempt is running, and may still succeed.</summary>
-        Delivering
+        Delivering,
+        /// <summary>The batch didn't stop at a tool call that failed.</summary>
+        NoFailedCall
     }
 
     /// <summary>What an operator's request did. The actor is null when no batch has that id.</summary>
@@ -1016,13 +1018,36 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         return new(result ?? OutboxBatchChange.Delivering, actor.Name, key);
     }
 
-    public async Task<OutboxBatchResult> DiscardDeadOutboxBatchAsync(string batchId, CancellationToken ct = default)
-    {
-        if (await FindBatchAsync(batchId, ct).ConfigureAwait(false) is not var (actor, key, batch)) return new(OutboxBatchChange.NotFound);
-        if (!await ActorStore.DiscardDeadBatchAsync(actor.Name, key, batchId, ct).ConfigureAwait(false)) return new(OutboxBatchChange.WrongStatus, actor.Name, key);
-        RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_BATCH_DISCARDED", $"batch={batchId}");
-        return new(OutboxBatchChange.Done, actor.Name, key);
-    }
+    /// <summary>
+    /// Counts the tool call that a dead batch stopped at as done, because someone found that it took effect, and delivers the
+    /// rest of the batch at the next recovery. The call isn't made again.
+    /// </summary>
+    /// <param name="version">Only while it is still in this <see cref="ActorDeliveryBatch.Version"/>. Null for any.</param>
+    /// <param name="decidedBy">Who found it, for the flight log.</param>
+    public Task<OutboxBatchResult> ConfirmDeadOutboxCallAsync(string batchId, string? version = null, string decidedBy = "operator", CancellationToken ct = default)
+        => ChangeFailedAsync(batchId, dead: true, version, async (actor, key, batch, owner) =>
+        {
+            if (batch.FailedCall is not { } call) return OutboxBatchChange.NoFailedCall;
+            if (!await ActorStore.TryCheckpointBatchAsync(actor.Name, key, batchId, owner, batch.DeliveredThrough + 1, ct).ConfigureAwait(false)) return null;
+            RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_CALL_CONFIRMED",
+                $"batch={batchId} by={decidedBy} call={ActorDeliveryBatch.NameOf(call)} idem={call.IdempotencyKey}");
+            // The call is done from here on. If this is interrupted, the rest is a dead batch that can be requeued.
+            await ActorStore.RequeueClaimedBatchAsync(actor.Name, key, batchId, owner, dead: true, restartWindow: false, CancellationToken.None).ConfigureAwait(false);
+            return OutboxBatchChange.Done;
+        }, ct);
+
+    /// <summary>Gives up a dead batch: what it stopped at, and everything after that.</summary>
+    /// <param name="version">Only while it is still in this <see cref="ActorDeliveryBatch.Version"/>. Null for any.</param>
+    /// <param name="decidedBy">Who gave it up, for the flight log.</param>
+    public Task<OutboxBatchResult> DiscardDeadOutboxBatchAsync(string batchId, string? version = null, string decidedBy = "operator", CancellationToken ct = default)
+        => ChangeFailedAsync(batchId, dead: true, version, async (actor, key, batch, _) =>
+        {
+            if (!await ActorStore.DiscardDeadBatchAsync(actor.Name, key, batchId, ct).ConfigureAwait(false)) return OutboxBatchChange.WrongStatus;
+            var dropped = batch.EffectsAfterCurrent.Select(ActorDeliveryBatch.NameOf).Concat(batch.ReplaysAfterCurrent.Select(r => $"replay {r.MsgType}"))
+                .Prepend(ActorDeliveryBatch.NameOf(batch.CurrentEffect));
+            RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_BATCH_DISCARDED", $"batch={batchId} by={decidedBy} dropped={string.Join(", ", dropped)}");
+            return OutboxBatchChange.Done;
+        }, ct);
 
     /// <summary>Signals that a host outside this engine (such as an Orleans grain) starts a turn of a stateful actor.</summary>
     public void RecordActorTurnStarted(OrgEnvelope envelope, string actorName) => _turnLog.Started(envelope, actorName);

@@ -144,6 +144,15 @@ public sealed class PersistenceContractTests : IDisposable
         Assert.False(await RequeueAsync(head.BatchId, dead: false, restartWindow: true));
         Assert.True(await RequeueAsync(head.BatchId, dead: true, restartWindow: true));
         Assert.Null((await StoredAsync(head.BatchId)).FirstFailedAtUtc);
+
+        // Someone found that the call a dead batch stopped at went through. It stays dead until it is requeued.
+        await store.RecordBatchFailureAsync(actorName, "retry", head.BatchId, new BatchFailure("refused", DateTimeOffset.UtcNow, NextAttemptAtUtc: null));
+        Assert.True(await store.TryClaimBatchAsync(actorName, "retry", head.BatchId, "operator", TimeSpan.FromMinutes(1)));
+        Assert.True(await store.TryCheckpointBatchAsync(actorName, "retry", head.BatchId, "operator", 2));
+        var confirmed = await StoredAsync(head.BatchId);
+        Assert.Equal((2, true, (string?)null), (confirmed.DeliveredThrough, confirmed.Dead, confirmed.LastError));
+        Assert.True(await store.RequeueClaimedBatchAsync(actorName, "retry", head.BatchId, "operator", dead: true, restartWindow: false));
+        Assert.False((await StoredAsync(head.BatchId)).Dead);
         await store.AcknowledgeAsync(actorName, "retry", head.BatchId);
         await store.AcknowledgeAsync(actorName, "retry", behind.BatchId);
     }

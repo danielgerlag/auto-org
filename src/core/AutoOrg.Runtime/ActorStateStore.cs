@@ -45,6 +45,28 @@ public sealed record ActorDeliveryBatch(
     public OutboxEffect? CurrentEffect => DeliveredThrough < Effects.Count ? Effects[DeliveredThrough].Effect : null;
 
     /// <summary>
+    /// The tool call that a dead batch stopped at. Null when it stopped at something else, or when what is current was never
+    /// tried. Nothing after it needs its result: an irreversible call can't bind one (AORG012).
+    /// </summary>
+    public InvokeIrreversibleToolOutbox? FailedCall => Dead && FirstFailedAtUtc is not null ? CurrentEffect as InvokeIrreversibleToolOutbox : null;
+
+    /// <summary>What is delivered after the current effect: the other effects, then the messages that the turn released.</summary>
+    public IEnumerable<OutboxEffect> EffectsAfterCurrent => Effects.Skip(DeliveredThrough + 1).Select(e => e.Effect);
+    public IEnumerable<OrgEnvelope> ReplaysAfterCurrent => ReplayEnvelopes.Skip(Math.Max(0, DeliveredThrough + 1 - Effects.Count));
+
+    /// <summary>A short name for people and logs. Null stands for a released message.</summary>
+    public static string NameOf(OutboxEffect? effect) => effect switch
+    {
+        InvokeIrreversibleToolOutbox tool => $"{tool.ToolName}.{tool.OpName}",
+        EmitMessageOutbox emit => $"emit {emit.MsgType} -> {emit.Target}",
+        RoleTaskOutbox task => $"assign {task.TaskName} -> {task.RoleName}",
+        AppendMemoryOutbox append => $"append {append.MemoryName}",
+        CurateMemoryOutbox curate => $"curate {curate.MemoryName}",
+        null => "replay",
+        _ => effect.GetType().Name
+    };
+
+    /// <summary>
     /// Changes when the batch isn't what somebody looked at any more: another of its effects is failing now, it was given up,
     /// or its retry window started again. Another failed attempt doesn't change it while it is still retried. A dead batch's
     /// version includes its last failure, so one that was sent again and died in another way is different.

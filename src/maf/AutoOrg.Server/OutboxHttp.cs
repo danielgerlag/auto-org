@@ -1,4 +1,5 @@
 using System.Globalization;
+using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -7,7 +8,7 @@ namespace AutoOrg.Server;
 
 /// <summary>
 /// Admin-only endpoints for outbox batches that failed. A retrying batch (`/v1/outbox/retrying`) is tried again by itself: try
-/// it now, or stop it. A dead one (`/v1/outbox/dead`) needs a person: requeue it, or discard it.
+/// it now, or stop it. A dead one (`/v1/outbox/dead`) needs a person: requeue it, confirm that its call took effect, or discard it.
 /// </summary>
 internal static class OutboxHttp
 {
@@ -38,16 +39,25 @@ internal static class OutboxHttp
                 await org.Engine.RequeueDeadOutboxBatchAsync(batchId, confirmed, VersionIn(ctx), ctx.RequestAborted).ConfigureAwait(false));
         });
 
+        routes.MapAdmin("POST", "/outbox/dead/{batchId}/confirm-call", async (ctx, org) =>
+        {
+            var batchId = ctx.RouteValue("batchId");
+            return Answer(batchId, "pending", "Only a call in a dead batch can be confirmed.",
+                await org.Engine.ConfirmDeadOutboxCallAsync(batchId, VersionIn(ctx), DecidedBy(ctx), ctx.RequestAborted).ConfigureAwait(false));
+        });
+
         routes.MapAdmin("DELETE", "/outbox/dead/{batchId}", async (ctx, org) =>
         {
             var batchId = ctx.RouteValue("batchId");
             return Answer(batchId, "discarded", "Only dead batches can be discarded.",
-                await org.Engine.DiscardDeadOutboxBatchAsync(batchId, ctx.RequestAborted).ConfigureAwait(false));
+                await org.Engine.DiscardDeadOutboxBatchAsync(batchId, VersionIn(ctx), DecidedBy(ctx), ctx.RequestAborted).ConfigureAwait(false));
         });
     }
 
     /// <summary>`?version=`, for a caller that decided by what a list said.</summary>
     private static string? VersionIn(HttpContext ctx) => ctx.Request.Query["version"].FirstOrDefault();
+
+    private static string DecidedBy(HttpContext ctx) => OwnerGate.IsForOwner(ctx) ? "owner" : "operator";
 
     private static IResult List(IReadOnlyList<OrgFabricEngine.FailedOutboxBatchInfo> batches) => Results.Json(new
     {
@@ -60,7 +70,7 @@ internal static class OutboxHttp
             inputEnvelopeId = info.Batch.InputEnvelopeId,
             correlationId = info.Batch.CorrelationId,
             createdAtUtc = Time(info.Batch.CreatedAtUtc),
-            effect = FailingWork.Describe(info.Batch.CurrentEffect),
+            effect = ActorDeliveryBatch.NameOf(info.Batch.CurrentEffect),
             attempts = info.Batch.Attempts,
             lastError = info.Batch.LastError,
             firstFailedAtUtc = Time(info.Batch.FirstFailedAtUtc),
@@ -85,6 +95,10 @@ internal static class OutboxHttp
         OrgFabricEngine.OutboxBatchChange.Changed => Results.Json(new
         {
             ok = false, code = "changed", error = "The batch isn't in that version any more. Look at it again."
+        }, statusCode: 409),
+        OrgFabricEngine.OutboxBatchChange.NoFailedCall => Results.Json(new
+        {
+            ok = false, code = "no_failed_call", error = "The batch didn't stop at a tool call that failed, so there is none to confirm. Requeue it, or discard it."
         }, statusCode: 409),
         OrgFabricEngine.OutboxBatchChange.Delivering => Results.Json(new
         {
