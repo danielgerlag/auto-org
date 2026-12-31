@@ -94,8 +94,9 @@ public static class AssuranceAdvice
         ("enum", Rx("^enums$"),
             "Model the value as Str constrained by `require x in {...}`, or accept bounded assurance for this spec."),
         ("effect-contract", Rx("^irreversible effect contracts$"),
-            "An effect contract on an actor this proof depends on keeps it out of the fragment; keep effect contracts off the proof's cone of influence (or in a separate spec)."),
-        ("effect-hash", Rx("^effect_hash$"), "Avoid effect_hash() in the actors, decisions and externs this proof depends on, or accept bounded assurance."),
+            "Rebuild with the current verifier (non-approved_by effect contracts are in the fragment), or accept bounded assurance."),
+        ("effect-hash", Rx("^effect_hash$"),
+            "Rebuild with the current verifier (effect_hash is in the fragment), or accept bounded assurance."),
         ("decision-policy", Rx(@"^decision \S+ uses "), "Use a first, unique, utility, collect or protocol hit policy."),
         ("message-field-type", Rx(@"^message field \S+ has type "),
             "Use a scalar field type (Id, Int, Float, Double, Decimal, Int64, Bool, Str or Hash), for example a Str reference instead of a file or list."),
@@ -388,9 +389,6 @@ public static class AssuranceMatrix
         if (proof.Kind == "key_invariant")
             return ("same-key relations have no bounded evidence and hold under reliable logical delivery", "conditional",
                 "Same-key relations never count toward strict_formal; they hold under their stated delivery assumptions.", 0);
-        if (proof.Kind == "effect")
-            return ("effect obligations are outside the fuzz-validated fragment", "effect-contract",
-                "Effect proofs never count toward strict_formal; the bounded effect check is the counted evidence.", 0);
         if (proof.FuzzValidated is null)
             return ("fuzz-fragment coverage not recorded", "fragment-unknown", "Rebuild the evidence with the current verifier.", 0);
         if (outside.Count == 0)

@@ -4,13 +4,13 @@ namespace AutoOrg.Core;
 /// The fragment of `.aorg` that the differential soundness fuzzer for the induction prover
 /// (tests/AutoOrg.Tests/Fuzz/InductionFuzzer.cs) exercises, as an allow-list mirroring its generator: keyed or
 /// singleton actors (optionally reentrant), optional agents as senders, enums, any number of `verify` blocks and
-/// domains (including multi-domain assume/guarantee contracts and inferred actor-to-actor sender contracts), message
-/// handlers with non-overlapping explicit senders (world senders, roles, actors, or agents) plus `timer` and
-/// `reminder` handlers, state of type Int/Float/Double/Bool/Str/Hash/Set&lt;Str&gt;/Set&lt;Role&gt; or an enum,
-/// scalar or enum message fields (including Double/Decimal/Int64/Hash), first/unique/utility/collect/protocol
-/// decisions, and only these statements: `require`, assignment (and `+=`), `if`, decision calls, `judge`, `extern`, `call`,
-/// `emit`, `stash_until`, `assign`, `timer`, `cancel timer`, `reminder`, `cancel reminder`,
-/// `append`, `curate` and `escalate`.
+/// domains (including multi-domain assume/guarantee contracts, inferred actor-to-actor sender contracts, and
+/// non-`approved_by` irreversible `effect` contracts), message handlers with non-overlapping explicit senders (world
+/// senders, roles, actors, or agents) plus `timer` and `reminder` handlers, state of type
+/// Int/Float/Double/Bool/Str/Hash/Set&lt;Str&gt;/Set&lt;Role&gt; or an enum, scalar or enum message fields (including
+/// Double/Decimal/Int64/Hash), `effect_hash(...)` expressions, first/unique/utility/collect/protocol decisions, and
+/// only these statements: `require`, assignment (and `+=`), `if`, decision calls, `judge`, `extern`, `call`, `emit`,
+/// `stash_until`, `assign`, `timer`, `cancel timer`, `reminder`, `cancel reminder`, `append`, `curate` and `escalate`.
 /// <para>
 /// Membership is decided per obligation over its <see cref="Cone">cone of influence</see>: the actors whose encoding
 /// the proof reads (the obligation's own actors, then, transitively, every actor that emits a message one of them
@@ -47,15 +47,6 @@ public static class InductionFragment
         var enums = spec.Enums.Select(e => e.Name).ToHashSet(StringComparer.Ordinal);
         var decisions = ReachedDecisions(spec, actors);
 
-        if (spec.Verifications.Any(v => v.EffectList.Any(e => cone.Contains(e.ActorName))))
-            reasons.Add("irreversible effect contracts");
-        var externs = actors.SelectMany(a => a.Handlers).SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body))
-            .OfType<LetExternStmt>().Select(e => e.ExternName).ToHashSet(StringComparer.Ordinal);
-        var expressions = actors.SelectMany(AorgSyntax.ActorExpressions)
-            .Concat(decisions.SelectMany(AorgSyntax.DecisionExpressions))
-            .Concat(spec.ExternFunctions.Where(f => externs.Contains(f.Name) && f.Ensures is not null).Select(f => f.Ensures!));
-        if (expressions.Any(e => CallsFunction(e, "effect_hash")))
-            reasons.Add("effect_hash");
         foreach (var d in decisions.Where(d => !HitPolicies.Contains(d.HitPolicy)))
             reasons.Add($"decision {d.Name} uses `{d.HitPolicy}`");
 
@@ -118,9 +109,9 @@ public static class InductionFragment
     }
 
     /// <summary>
-    /// The actors an unbounded obligation's proof starts from: the target actor of an invariant, the member actors of
-    /// the domain that emit a guaranteed message, or every actor that emits an assumed message. Null when the subject
-    /// does not name a declaration of <paramref name="spec"/>.
+    /// The actors an unbounded obligation's proof starts from: the target actor of an invariant or non-`approved_by`
+    /// effect contract, the member actors of the domain that emit a guaranteed message, or every actor that emits an
+    /// assumed message. Null when the subject does not name a fuzz-validated declaration of <paramref name="spec"/>.
     /// </summary>
     public static IReadOnlyList<string>? Roots(OrgSpec spec, string kind, string verify, string name)
     {
@@ -129,6 +120,9 @@ public static class InductionFragment
             case "invariant" or "inductive_invariant":
                 var invariant = spec.Verifications.Where(v => v.Name == verify).SelectMany(v => v.Invariants).FirstOrDefault(i => i.Name == name);
                 return invariant is null || invariant.TargetCollection == "__global__" ? null : [invariant.TargetCollection];
+            case "effect":
+                var effect = spec.Verifications.Where(v => v.Name == verify).SelectMany(v => v.EffectList).FirstOrDefault(e => e.Name == name);
+                return effect is null || AorgSyntax.ContainsApproval(effect.Predicate) ? null : [effect.ActorName];
             case "guarantee":
                 foreach (var d in spec.Domains)
                     if (d.ContractList.FirstOrDefault(c => c.Kind == DomainContract.GuaranteeKind && $"{d.Name}.{c.Name}" == name) is { } g)
@@ -170,13 +164,6 @@ public static class InductionFragment
             if (d.Protocol?.ApproversDecisionName is { } inner) queue.Enqueue(inner);
         }
         return spec.Decisions.Where(d => reached.Contains(d.Name)).ToList();
-    }
-
-    private static bool CallsFunction(Expr expression, string name)
-    {
-        bool found = false;
-        AorgSyntax.Walk(expression, e => found |= e is CallExpr call && call.FuncName == name);
-        return found;
     }
 
     private static IEnumerable<string> UnsupportedStatements(IReadOnlyList<ActorStmt> stmts)

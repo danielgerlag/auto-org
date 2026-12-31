@@ -123,6 +123,45 @@ public sealed class AssuranceMatrixTests
         Assert.Equal(("decision D uses `any`", "decision-policy", 0), (rows["V.Positive"].Reason, rows["V.Positive"].ReasonKind, rows["V.Positive"].OtherReasons));
     }
 
+    [Fact]
+    public void Matrix_classifies_fuzz_validated_effects_and_reports_cone_reasons_when_unvalidated()
+    {
+        var spec = AorgParser.Parse("""
+            org EffectMatrix version "1.0"
+              msg Pay(id: Id, amount: Int)
+              irreversible tool Bank { pay(id: Id, amount: Int) -> Str }
+              actor Gate[id: Id] {
+                state { paid: Bool = false total: Int = 0 }
+                on p: Pay from Client {
+                  require !paid && p.amount > 0
+                  total = p.amount
+                  paid = true
+                  call Bank.pay(id, p.amount)
+                }
+              }
+              verify V {
+                input Client: Pay -> Gate
+                effect Bank.pay from Gate {
+                  invariant Matches: state.paid && amount == state.total
+                  at_most_once Once by id
+                }
+              }
+            """);
+        var rows = AssuranceMatrix.Build(spec,
+        [
+            new("V", "Matches", "effect", ProofPropertyResults.Proved, "bfs", ProofScopes.Bounded),
+            new("V", "Matches", "effect", ProofPropertyResults.Proved, "induction", ProofScopes.Unbounded, FuzzValidated: true) { InductionStatus = "Proved" },
+            new("V", "Once", "effect", ProofPropertyResults.Proved, "bfs", ProofScopes.Bounded),
+            new("V", "Once", "effect", ProofPropertyResults.Proved, "induction", ProofScopes.Unbounded, FuzzValidated: false) { InductionStatus = "Proved" },
+        ], new AssuranceRun(Bounded: true, Induction: true, ["state field Gate.seen has type Set<Int>"])).ToDictionary(r => r.Property);
+
+        Assert.Equal(AssuranceLevels.UnboundedValidated, rows["V.Matches"].Level);
+        Assert.Null(rows["V.Matches"].ReasonKind);
+        Assert.Equal((AssuranceLevels.UnboundedNotCounted, "state-field-type"), (rows["V.Once"].Level, rows["V.Once"].ReasonKind));
+        Assert.Equal("effect-contract", AssuranceAdvice.ForFragmentReason("irreversible effect contracts").Kind);
+        Assert.Equal("effect-hash", AssuranceAdvice.ForFragmentReason("effect_hash").Kind);
+    }
+
     public static TheoryData<string> FixtureCases() =>
         [.. JsonNode.Parse(File.ReadAllText(Path.Combine(RepoRoot(), "tests", "fixtures", "assurance-matrix", "cases.json")))!
             .AsArray().Select(c => c!["name"]!.GetValue<string>())];

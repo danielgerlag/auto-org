@@ -15,21 +15,21 @@ aorg verify examples/EnterpriseOrderFlow/order-flow.aorg --backend induction   #
 
 ```text
 [PROVE]  SimpleSupportDesk — unbounded proofs (solver: z3 (/usr/local/bin/z3))
-[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) ...
+[INDUCT] RefundGateActor.HighRefundRequiresManager: PROVED (fuzz-validated fragment) ...
   Declarations: SupportGuarantees.HighRefundRequiresManager
 [EFFECT] SupportGuarantees.RefundRequiresApproval: UNSUPPORTED approved_by requires the committed approval ledger; use bounded model checking.
-[EFFECT] SupportGuarantees.RefundMatchesRecord: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) ...
-[EFFECT] SupportGuarantees.OneRefundPerTicket: PROVED (outside the fuzz-validated fragment; does not count toward strict_formal) ...
-FAIL: 3/4 obligation(s) proven unboundedly; 0 fuzz-validated; 1 property(ies) bounded-only ...
+[EFFECT] SupportGuarantees.RefundMatchesRecord: PROVED (fuzz-validated fragment) ...
+[EFFECT] SupportGuarantees.OneRefundPerTicket: PROVED (fuzz-validated fragment) ...
+FAIL: 3/4 obligation(s) proven unboundedly; 3 fuzz-validated; 1 property(ies) bounded-only ...
 ```
 
-This example exits nonzero: the approval rule has a bounded proof, not an unbounded one. The symbolic checker retains each call's path and argument values through handler completion. For `at_most_once` it requires a non-reentrant writer, checks the actual key and same-turn exclusion, and proves a Boolean field permanently marks a spent instance across every handler. Unsupported or inconclusive obligations do not count as proof. Effect induction is outside the differential fuzzer's allow-list and cannot rescue a vacuous bounded certificate.
+This example exits nonzero: the approval rule has a bounded proof, not an unbounded one. The symbolic checker retains each call's path and argument values through handler completion. For `at_most_once` it requires a non-reentrant writer, checks the actual key and same-turn exclusion, and proves a Boolean field permanently marks a spent instance across every handler. Unsupported or inconclusive obligations do not count as proof. Non-`approved_by` effect contracts (`invariant` and `at_most_once`) and `effect_hash(...)` expressions are inside the differential fuzzer's allow-list (`InductionFuzzFragment`), while `approved_by` remains bounded-only. Unbounded effect proofs never rescue a vacuous bounded effect certificate.
 
 Options: `--depth N` (real-bug search depth, default 3), `--no-strengthen`, `--learn-clauses`, `--propose-cmd "<cmd>"`, `--timeout-ms N` (default 30000), `--validate-samples N` (default 24; 0 skips [translation validation](#translation-validation)), `--validate-seed S` and `--json`.
 
 `prove --json` retains the obligation status, details and `Covers` declarations. `FuzzValidated` is true or false for proved obligations and null otherwise. `OutsideFragmentReasons` lists structural exclusions when the solver ran, `InferredContracts` lists the [sender contracts](#inferred-sender-contracts) the proofs could assume, and `AssuranceMatrix` holds the [assurance matrix](#assurance-matrix) rows. Fragment membership describes the independent differential tests of the prover, not a score or a claim that this particular spec was fuzzed. `Validation` carries the per-spec [translation validation](#translation-validation) evidence for that obligation.
 
-Membership is decided **per obligation**, over its cone of influence: the actors the proof reads (the invariant's actor, or the actors emitting a guaranteed or assumed message), transitively every actor that emits a message one of them handles, the messages they handle or emit, and the decisions and externs they reach. An `Int64` state field or an effect contract on an unrelated actor no longer excludes the obligation. Conservation claims still exclude every obligation in the spec.
+Membership is decided **per obligation**, over its cone of influence: the actors the proof reads (the invariant's actor, a non-`approved_by` effect contract's actor, or the actors emitting a guaranteed or assumed message), transitively every actor that emits a message one of them handles, the messages they handle or emit, and the decisions and externs they reach. An `Int64` state field on an unrelated actor does not exclude the obligation. Conservation claims still exclude every obligation in the spec.
 
 ### Translation validation
 
@@ -314,7 +314,7 @@ For non-vacuity the verifier additionally runs a real kernel turn from defaults 
 | Level | Meaning |
 | :--- | :--- |
 | `unbounded (validated)` | Unbounded proof inside the fuzz-validated fragment. Counts toward `strict_formal`. |
-| `unbounded (not counted)` | Unbounded proof outside the fragment, or one that holds only under extra assumptions (ranked responses, conservation, effects). |
+| `unbounded (not counted)` | Unbounded proof outside the fragment, or one that holds only under extra assumptions (ranked responses, conservation, same-key relations). |
 | `bounded-exhaustive` | Holds in every state of the declared finite model. |
 | `vacuous` | The complete BFS never triggered the property. |
 | `inconclusive` | Bounded exploration stopped before a verdict. |

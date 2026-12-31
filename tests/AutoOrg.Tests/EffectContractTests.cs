@@ -336,7 +336,7 @@ public sealed class EffectContractTests
         {
             var results = certificate.Properties.Where(p => p.Name == rule.Name && p.Kind == "effect").ToList();
             Assert.Contains(results, p => p.Scope == "bounded" && p.Result == "proved");
-            Assert.Contains(results, p => p.Scope == "unbounded" && p.Result == "proved" && p.FuzzValidated == false);
+            Assert.Contains(results, p => p.Scope == "unbounded" && p.Result == "proved" && p.FuzzValidated == true);
         }
     }
 

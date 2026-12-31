@@ -387,7 +387,8 @@ public static partial class InductiveInvariantProver
 
         sw.Stop();
         // Fragment membership is per obligation (its cone of influence); the report lists the union for display.
-        var fragmentObligations = obligations.Where(o => o.Kind is "invariant" or "guarantee" or "assumption").ToList();
+        var fragmentObligations = obligations.Where(o => o.Kind is "invariant" or "guarantee" or "assumption"
+            || (o.Kind == "effect" && InductionFuzzFragment.OutsideReasons(spec, o) is not null)).ToList();
         var outside = fragmentObligations.Count == 0
             ? InductionFuzzFragment.OutsideReasons(spec)
             : fragmentObligations.SelectMany(o => InductionFuzzFragment.OutsideReasons(spec, o) ?? [$"{o.Subject}: unknown declaration"])

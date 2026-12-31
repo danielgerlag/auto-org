@@ -118,7 +118,7 @@ public sealed class RankedResponseTests
         Assert.Equal(2, Assert.Single(cert.Properties, p => p.Kind == "response").TriggerCount);
         Assert.True(cert.Bounds.Single().EffectTriggers!["Recorded"] > 0);
         Assert.Contains(cert.Properties, p => p is { Kind: "effect", Scope: "bounded", Result: "proved" });
-        Assert.Contains(cert.Properties, p => p is { Kind: "effect", Scope: "unbounded", Result: "proved", FuzzValidated: false });
+        Assert.Contains(cert.Properties, p => p is { Kind: "effect", Scope: "unbounded", Result: "proved", FuzzValidated: true });
         var rank = Assert.Single(cert.Properties, p => p.Kind == "ranked_response");
         Assert.Equal(("skipped", "Unsupported"), (rank.Result, rank.InductionStatus));
         Assert.Contains("LetCallStmt", rank.Detail);
