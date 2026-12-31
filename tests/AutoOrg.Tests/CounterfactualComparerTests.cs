@@ -371,6 +371,7 @@ public sealed class CounterfactualComparerTests
     [InlineData("Is it urgent?", "Is it harmless?", "uncertain")]
     [InlineData("ensures result >= 0", "ensures result >= 5", "uncertain")]
     [InlineData("peek(id: Id) -> Str", "peek(id: Id) -> Int", "uncertain")]
+    [InlineData("invariant Fine: true", "invariant Fine: false", "uncertain")]
     [InlineData("msg Count(id: Id, by: Id)", "msg Count(by: Id, id: Id)", "uncertain")]
     [InlineData("msg Ask(id: Id, score: Float)", "msg Ask(id: Id, score: Int)", "uncertain")]
     [InlineData("msg Pass(id: Id, score: Float)", "msg Pass(id: Id, score: Int)", "uncertain")]
@@ -397,6 +398,7 @@ public sealed class CounterfactualComparerTests
               state { n = 0 }
               on c: Count from Front { n = n + 1 emit Count(id, c.by) -> External }
             }
+            verify Rules { for Front { invariant Fine: true } }
             """;
         var records = CounterfactualComparer.ParseTrace(before.Contains("Pass") ? """
             {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Source","msgType":"Start","payload":{"id":"k","score":0.5}}
@@ -412,6 +414,25 @@ public sealed class CounterfactualComparerTests
         var diff = report.Focus!.Diff!;
         Assert.Equal(status, diff.Status);
         Assert.Equal(status == "replayed" ? 1 : 0, diff.Candidate.Intents.Count(i => i.Contains("Count")));
+    }
+
+    [Fact]
+    public void A_stateless_turn_that_does_not_fit_the_baseline_makes_the_trace_incomplete()
+    {
+        var spec = AorgParser.Parse("""
+            org Old
+            msg Ask(id: Id, score: Int)
+            msg Count(id: Id)
+            stateless actor Front { on q: Ask from Client { emit Count(q.id) -> Total } }
+            actor Total[id: Id] { on c: Count from Front { emit Count(id) -> External } }
+            """);
+        var records = CounterfactualComparer.ParseTrace("""
+            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Front","msgType":"Ask","payload":{"id":"k","score":0.5}}
+            {"envelopeId":"b","correlationId":"x","sender":"Front","target":"Total","msgType":"Count","payload":{"id":"k"}}
+            """).Records;
+        var diff = CounterfactualComparer.Compare(spec, spec, records, new() { FocusCorrelationId = "x" }).Focus!.Diff!;
+        Assert.Equal(CounterfactualStatuses.IncompleteTrace, diff.Status);
+        Assert.Empty(diff.Candidate.Intents);
     }
 
     [Fact]

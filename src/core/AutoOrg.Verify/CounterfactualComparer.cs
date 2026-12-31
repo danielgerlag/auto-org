@@ -404,7 +404,11 @@ public static class CounterfactualComparer
                 {
                     Actor = actor,
                     Decisions = DecisionInputs(OrgModelChecker.ActorDecisionNames(actor)),
-                    Uses = actor.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).Select(UsedDeclaration)
+                    Uses = actor.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).Select(UsedDeclaration),
+                    // The kernel rolls a turn back when it breaks one of these.
+                    Invariants = spec.Verifications.SelectMany(v => v.Invariants)
+                        .Where(i => i.TargetCollection == actor.Name && !OrgStepKernel.ReadsBuiltInEscalated(i, actor)),
+                    EffectContracts = spec.Verifications.SelectMany(v => v.EffectList)
                 });
 
             // What the kernel reads besides the actor. A tool's price doesn't change its result.
@@ -594,7 +598,12 @@ public static class CounterfactualComparer
             var payload = TryCoerce(_base, r.MsgType, recorded);
             var input = EmitSig(r.CorrelationId, r.Sender, r.Target, r.MsgType, payload ?? recorded);
             var (deliver, note, uncertain) = (true, (string?)null, false);
-            if (payload is not null && (TryCoerce(_cand, r.MsgType, recorded) is not { } accepted || Canon(accepted) != Canon(payload)))
+            if (payload is null && _base.Messages.ContainsKey(r.MsgType))
+            {
+                (deliver, note, uncertain) = (false, $"The recorded {r.MsgType} for {r.Target} does not fit the baseline's declaration.", true);
+                CorrAcc.Note(_base.Acc(r.CorrelationId).TraceGaps, note);
+            }
+            else if (payload is not null && (TryCoerce(_cand, r.MsgType, recorded) is not { } accepted || Canon(accepted) != Canon(payload)))
                 (deliver, note, uncertain) = (false, $"The candidate changes {r.MsgType}, so {r.Target} gets different input or none.", true);
             else if (origin == Origin.ActorEmit) return;
             else if (origin == Origin.Opaque) (_, _, deliver, note, uncertain) = Route(index, r, origin);
