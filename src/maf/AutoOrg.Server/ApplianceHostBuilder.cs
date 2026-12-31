@@ -756,7 +756,8 @@ internal sealed class DeclarativeOrleansEffectHost(
                         k => JsonSerializer.Serialize(k.Value is IEnumerable<string> set ? set.ToArray() : k.Value),
                         StringComparer.Ordinal),
                     InboxRootEnvelopeId = env.RootEnvelopeId,
-                    HopCount = hop.HopCount
+                    HopCount = hop.HopCount,
+                    FirstFailedAtUtc = hop.FirstFailedAtUtc
                 }).ConfigureAwait(false);
             }
             catch (OrgAclDeniedException ex)

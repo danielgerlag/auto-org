@@ -5,6 +5,7 @@ using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Orleans;
+using AutoOrg.Server;
 using Microsoft.Extensions.DependencyInjection;
 using Orleans;
 using Orleans.Runtime;
@@ -295,6 +296,43 @@ public sealed partial class OrleansOutboxParityTests
         Assert.Equal(["K first", "K first", "K second", "K first", "K second"], rig.Silo.Ledger.Calls);
     }
 
+    /// <summary>The first turn's own call is through, but the turn isn't.</summary>
+    [Fact]
+    public async Task ALaterCallWaitsForAllOfAnEarlierTurnWithOne()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        rig.Silo.Lookup.During = _ => throw Http(HttpStatusCode.ServiceUnavailable);
+        await rig.TellAsync("Settle");
+        await rig.FlushAsync();
+        await rig.TellAsync("Work");
+        await rig.FlushAsync();
+        Assert.Equal(["K settle"], rig.Silo.Ledger.Calls);
+        rig.Silo.Lookup.During = _ => Task.CompletedTask;
+        rig.Clock.Elapsed += TimeSpan.FromSeconds(1);
+        await rig.DrainAsync();
+        Assert.Equal(["K settle", "K first", "K second"], rig.Silo.Ledger.Calls);
+    }
+
+    /// <summary>An agent's emit reaches a stateless actor through the engine, which doesn't run its turn.</summary>
+    [Fact]
+    public async Task AForwardedMessageKeepsTheAgeOfItsDelivery()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        var engine = rig.Silo.Engine;
+        engine.ClusterActorForwarder = DeclarativeOrleansEffectHost.ForwardTo(rig.Silo.Host.Services.GetRequiredService<IGrainFactory>(), engine.ActiveBundle.Spec);
+        engine.ForwardStatelessActors = true;
+        var failedAt = rig.Clock.GetUtcNow();
+        rig.Clock.Elapsed = TimeSpan.FromHours(22);
+        rig.Silo.Ledger.During = _ =>
+        {
+            rig.Clock.Elapsed = TimeSpan.FromHours(24);
+            return Task.CompletedTask;
+        };
+        await Assert.ThrowsAsync<OutboxRetryWindowException>(() => engine.DispatchInternalOutboxEmitAsync(
+            "K", "Desk", "Relay", "Ask", new Dictionary<string, object?> { ["id"] = "K" }, "ask", firstFailedAtUtc: failedAt));
+        Assert.Equal(["K relay"], rig.Silo.Ledger.Calls);
+    }
+
     [Fact]
     public async Task AWarningComesEarlyAndThenAboutEveryHour()
     {
@@ -410,6 +448,24 @@ public sealed partial class OrleansOutboxParityTests
         rig.Clock.Elapsed += TimeSpan.FromSeconds(1);
         await rig.DrainAsync();
         Assert.Equal(["K first", "K first", "K second"], rig.Silo.Ledger.Calls);
+    }
+
+    [Fact]
+    public async Task ACallThatWasGivenUpIsNotRepeatedWhenThatCannotBeStored()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        rig.Silo.Ledger.During = _ =>
+        {
+            rig.Storage.WriteError = new IOException("storage is down");
+            throw Http(HttpStatusCode.BadRequest);
+        };
+        await rig.TellAsync("Work");
+        for (var i = 0; i < 5; i++) await rig.FlushAsync();
+        Assert.Single((await rig.Desk.InspectStateAsync()).PendingOutbox, item => item.Attempts == 1);
+        rig.Storage.WriteError = null;
+        await rig.FlushAsync();
+        Assert.Single(rig.Silo.Ledger.Calls);
+        Assert.Equal(4, (await rig.Desk.InspectStateAsync()).DeadOutbox.Count);
     }
 
     public static TheoryData<Exception, DeliveryFailureKind> ErrorsFromOtherSilos => new()

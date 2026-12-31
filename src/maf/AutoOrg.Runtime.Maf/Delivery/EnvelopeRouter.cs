@@ -11,6 +11,10 @@ namespace AutoOrg.Runtime.Maf;
 /// <param name="InboxRootEnvelopeId">The inbox entry whose cascade this hop belongs to, for output attribution.</param>
 /// <param name="AwaitCascade">The owner must answer only after its whole cascade drained, including hops it forwards.</param>
 /// <param name="HopCount">Hops so far, for <c>[delivery] max_hops</c>.</param>
+/// <param name="FirstFailedAtUtc">
+/// When the stored delivery above this one first failed. Once its retry window is over, a stateless actor must not call tools
+/// for it. Null when it hasn't failed.
+/// </param>
 public sealed record ActorForwardRequest(
     string ActorName,
     string Key,
@@ -20,7 +24,8 @@ public sealed record ActorForwardRequest(
     bool InboxRoot,
     string? InboxRootEnvelopeId,
     bool AwaitCascade,
-    int HopCount);
+    int HopCount,
+    DateTimeOffset? FirstFailedAtUtc = null);
 
 /// <summary>What the owner reported for a forwarded delivery.</summary>
 /// <param name="Outcome">Its <see cref="InboxOutcome"/>, or null when it only reported success.</param>
@@ -122,13 +127,13 @@ internal sealed class EnvelopeRouter(
     private async Task<bool> TryForwardAsync(ActorDecl actor, string key, OrgEnvelope env, DeliveryContext context, CancellationToken ct)
     {
         if (Forwarder is not { } forward) return false;
-        // The other side doesn't know the batch this came from. A stateful actor would ignore a message it already handled.
+        // A stateful actor would ignore a message it already handled.
         if (actor.IsStateless) context.CheckWindow?.Invoke();
         var commitOnly = context.Committed is not null && !context.AwaitForwardedCascade;
         var inboxRoot = commitOnly && context.Handoff?.IsRoot(env.EnvelopeId) == true;
         var result = await forward(new ActorForwardRequest(
             actor.Name, key, env, commitOnly, context.IngressRoot, inboxRoot, context.InboxRoot,
-            context.AwaitForwardedCascade, context.HopCount), ct).ConfigureAwait(false);
+            context.AwaitForwardedCascade, context.HopCount, context.FailingSince?.Invoke()), ct).ConfigureAwait(false);
         if (result is null) return false;
 
         context.Handoff?.Report(env.EnvelopeId,

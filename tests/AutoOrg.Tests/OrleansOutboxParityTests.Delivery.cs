@@ -48,6 +48,7 @@ public sealed partial class OrleansOutboxParityTests
           msg Send(id: Id)
           msg Ask(id: Id)
           msg Pass(id: Id)
+          msg Settle(id: Id)
           msg Done(id: Id)
           msg Review(id: Id)
           task Approve(id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
@@ -69,6 +70,10 @@ public sealed partial class OrleansOutboxParityTests
               emit Work(s.id) -> Busy
             }
             on a: Ask from Client { emit Ask(a.id) -> Helper }
+            on t: Settle from Client {
+              call Ledger.charge(t.id, "settle")
+              emit Work(t.id) -> Busy
+            }
             on p: Pass from Client { emit Ask(p.id) -> Relay }
             on d: Done from Client { emit Done(d.id) -> External }
             on r: Review from Client {

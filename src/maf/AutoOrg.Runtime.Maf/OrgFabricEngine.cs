@@ -405,6 +405,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         // Deliveries that a sweep left running still use what is disposed below. One that hangs is left behind.
         for (var (slot, limit) = (0, DateTime.UtcNow.AddSeconds(5)); slot < RecoveryConcurrency; slot++)
             if (!await _recoverySlots.WaitAsync(limit > DateTime.UtcNow ? limit - DateTime.UtcNow : TimeSpan.Zero).ConfigureAwait(false)) break;
+        _outboxLeases.Close();
         await InternalDelivery.DisposeAsync().ConfigureAwait(false);
         await Timers.DisposeAsync().ConfigureAwait(false);
         ReminderScheduler? remDisp;
@@ -772,7 +773,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                 throw new OutboxRetryWindowException(firstFailedAtUtc!.Value, lastError: null);
         }
 
-        var context = _enclosing.Begin() with { CheckWindow = firstFailedAtUtc is null ? null : CheckWindow };
+        var context = _enclosing.Begin() with { CheckWindow = firstFailedAtUtc is null ? null : CheckWindow, FailingSince = () => firstFailedAtUtc };
         var root = inboxRootEnvelopeId ?? context.InboxRoot ?? envelopeId;
         return RouteAsync(
             new OrgEnvelope(envelopeId, correlationId, sender, target, msgType, payload, root),

@@ -63,6 +63,8 @@ public sealed class PendingOutboxItemDto
     [Id(16)] public DateTimeOffset? FirstFailedAtUtc { get; set; }
     /// <summary>The grain doesn't try the item before this time, on any silo.</summary>
     [Id(17)] public DateTimeOffset? NextAttemptAtUtc { get; set; }
+    /// <summary>Whether its turn has a tool call, also when that was delivered already. Later tool calls wait for the whole turn.</summary>
+    [Id(18)] public bool TurnCallsTool { get; set; }
 
     /// <summary>Whether this item was sent before, and not delivered.</summary>
     public bool IsRetry => Attempts > 0 || Deferrals > 0;
@@ -292,6 +294,10 @@ public abstract class OrgActorGrainBase(
     private int _outboxConsecutiveStops;
     /// <summary>The item whose delivery is running.</summary>
     private PendingOutboxItemDto? _delivering;
+    /// <summary>
+    /// Items that were given up, but whose move to the dead ones couldn't be stored. Only the move is repeated, not the delivery.
+    /// </summary>
+    private readonly Dictionary<Guid, (PendingOutboxItemDto Failed, string ErrorType, bool Permanent)> _unparked = [];
 
     public override Task OnDeactivateAsync(DeactivationReason reason, CancellationToken cancellationToken)
     {
@@ -459,7 +465,8 @@ public abstract class OrgActorGrainBase(
         Deferrals = item.Deferrals,
         LimitedAttempts = item.LimitedAttempts,
         FirstFailedAtUtc = item.FirstFailedAtUtc,
-        NextAttemptAtUtc = item.NextAttemptAtUtc
+        NextAttemptAtUtc = item.NextAttemptAtUtc,
+        TurnCallsTool = item.TurnCallsTool
     };
 
     public async Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
@@ -602,6 +609,8 @@ public abstract class OrgActorGrainBase(
                                 .Where(x => x.effect is not (ScheduleTimerOutbox or CancelTimerOutbox))
                                 .Select(x => WithRoot(ToOutboxDto(x.effect, _activeBundle.Spec.Name, actorName, entityKey, dto, x.ordinal, committed.NewState), dto))
                                 .ToList();
+                            var callsTool = newOutboxItems.Exists(item => item.Kind == "irreversible_tool");
+                            foreach (var item in newOutboxItems) item.TurnCallsTool = callsTool;
                             unstashed = committed.UnstashedToReplay.Select(ToEnvelopeDto).ToList();
                             foreach (var envelope in unstashed) envelope.HopCount = dto.HopCount;
 
@@ -629,7 +638,8 @@ public abstract class OrgActorGrainBase(
                                     TurnEnvelopeId = dto.EnvelopeId,
                                     InboxRootEnvelopeId = envelope.InboxRootEnvelopeId,
                                     CorrelationId = envelope.CorrelationId,
-                                    ReplayEnvelope = envelope
+                                    ReplayEnvelope = envelope,
+                                    TurnCallsTool = callsTool
                                 });
                             if (roleTaskGateId is not null)
                                 storage.State.ResolvedRoleTaskGates[roleTaskGateId] = "RESPONDED";
@@ -903,14 +913,13 @@ public abstract class OrgActorGrainBase(
     private PendingOutboxItemDto? FindDeliverable(DateTimeOffset now, HashSet<Guid> tried)
     {
         var pending = storage.State.PendingOutbox;
-        HashSet<string> TurnsWith(Func<PendingOutboxItemDto, bool> has) => pending.Where(has).Select(TurnOf).ToHashSet(StringComparer.Ordinal);
-        var (tools, reminders) = (TurnsWith(i => i.Kind == "irreversible_tool"), TurnsWith(i => i.Kind is "schedule_reminder" or "cancel_reminder"));
+        var reminders = pending.Where(i => i.Kind is "schedule_reminder" or "cancel_reminder").Select(TurnOf).ToHashSet(StringComparer.Ordinal);
         var held = new HashSet<string>(StringComparer.Ordinal);
         var (toolsHeld, remindersHeld) = (false, false);
         foreach (var item in pending)
         {
             var turn = TurnOf(item);
-            var (hasTool, hasReminder) = (tools.Contains(turn), reminders.Contains(turn));
+            var (hasTool, hasReminder) = (item.TurnCallsTool, reminders.Contains(turn));
             if (!held.Contains(turn) && !(hasTool && toolsHeld) && !(hasReminder && remindersHeld)
                 && !(item.NextAttemptAtUtc > now) && !tried.Contains(item.ItemId))
                 return item;
@@ -950,6 +959,11 @@ public abstract class OrgActorGrainBase(
                     $"{actorName}[{entityKey}] has {storage.State.PendingOutbox.Count} effects that wait until {Time(waiting?.NextAttemptAtUtc)}: {waiting?.LastError}");
             }
 
+            if (_unparked.ContainsKey(next.ItemId))
+            {
+                await ParkAgainAsync(next.ItemId);
+                continue;
+            }
             // Overrides that don't fit the bundle must not use up a released message's attempts.
             if (next.Kind == "stash_replay") _ = ActiveKernel;
             try
@@ -1078,12 +1092,27 @@ public abstract class OrgActorGrainBase(
             storage.State.PendingOutbox[index] = failed;
             if (failed.NextAttemptAtUtc is null)
             {
+                _unparked[failed.ItemId] = (failed, error.GetType().Name, kind == DeliveryFailureKind.Permanent);
                 await ParkAsync(index, failed, error.GetType().Name, kind == DeliveryFailureKind.Permanent);
                 return true;
             }
             await storage.WriteStateAsync();
             ReportWaiting(actorName, entityKey, failed, error.GetType().Name);
             return false;
+        }
+        finally { _stateLock.Release(); }
+    }
+
+    private async Task ParkAgainAsync(Guid itemId)
+    {
+        await _stateLock.WaitAsync();
+        try
+        {
+            // An operator may have changed the item meanwhile.
+            if (!_unparked.TryGetValue(itemId, out var given)) return;
+            var index = storage.State.PendingOutbox.FindIndex(item => item.ItemId == itemId);
+            if (index < 0) _unparked.Remove(itemId);
+            else await ParkAsync(index, given.Failed, given.ErrorType, given.Permanent);
         }
         finally { _stateLock.Release(); }
     }
@@ -1124,6 +1153,7 @@ public abstract class OrgActorGrainBase(
             storage.State.DeadOutbox.Add(stopped);
         }
         await PersistStateOrRestoreAsync(before);
+        _unparked.Remove(failed.ItemId);
 
         var (actorName, entityKey) = ParseKey();
         OrgTelemetry.DeliveryBatchDeadLettered.Add(1,
@@ -1189,6 +1219,7 @@ public abstract class OrgActorGrainBase(
             var before = CloneRecord(storage.State);
             storage.State.PendingOutbox[index] = Requeued(item, confirmed: false);
             await PersistStateOrRestoreAsync(before);
+            _unparked.Remove(itemId);
         }
         finally { _stateLock.Release(); }
         ReportRequeued(item, 1, confirmed: false);

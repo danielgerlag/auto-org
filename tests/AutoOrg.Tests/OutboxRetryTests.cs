@@ -166,6 +166,7 @@ public sealed class OutboxRetryTests
         await using var desk = new Desk();
         desk.Engine.RecoveryWait = TimeSpan.FromMilliseconds(200);
         desk.Engine.OutboxRetry = WithoutWaiting(100);
+        desk.Engine.OutboxLeaseDuration = TimeSpan.FromSeconds(1);
         desk.Bank.Answer = () => new TimeoutException("no answer");
         await desk.PayAsync(1);
         await desk.PayAsync(2, id: "B");
@@ -180,6 +181,16 @@ public sealed class OutboxRetryTests
         }
         // Nor does it keep the host from stopping.
         await desk.RestartAsync().WaitAsync(TimeSpan.FromSeconds(15));
+        // And the next host gets the batch, although the call still hangs in this process.
+        desk.Bank.Hangs = null;
+        desk.Bank.Answer = () => null;
+        for (var deadline = DateTime.UtcNow.AddSeconds(15); (await desk.Store.LoadStalePendingOutboxesAsync(new Dictionary<string, ActorDecl> { ["Desk"] = desk.Engine.ActiveBundle.Spec.Actors[0] }, TimeSpan.Zero)).Count > 0;)
+        {
+            Assert.True(DateTime.UtcNow < deadline, "The lease of the hung call was never given up.");
+            await Task.Delay(100);
+            await desk.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero);
+        }
+        lock (desk.Bank.Calls) Assert.Equal(3, desk.Bank.Calls.Count(call => call.Transfer == 1));
     }
 
     [Fact]
