@@ -103,6 +103,14 @@ public static partial class KubernetesDeploy
     public static bool IsTarget(string value) =>
         value.Equals("kubernetes", StringComparison.OrdinalIgnoreCase) || value.Equals("k8s", StringComparison.OrdinalIgnoreCase);
 
+    private static bool IsStandardInput(string valuesFile)
+    {
+        var path = valuesFile.Trim().Trim('"').Trim();
+        if (path is "" or "-") return path == "-";
+        if (!OperatingSystem.IsWindows()) path = Path.GetFullPath(path);
+        return path is "/dev/stdin" or "/dev/fd/0" or "/proc/self/fd/0";
+    }
+
     public static KubernetesDeployParseResult Parse(IReadOnlyList<string> args, bool forceDestroy)
     {
         if (args.Count == 0 || args[0] is "-h" or "--help" or "help")
@@ -201,7 +209,7 @@ public static partial class KubernetesDeploy
         }
 
         // Helm reads it once. The second values file from it would be empty, without an error. One argument can list several files, also quoted.
-        if (valuesFiles.SelectMany(f => f.Split(',')).Any(f => f.Trim().Trim('"').Trim() is "-" or "/dev/stdin" or "/dev/fd/0" or "/proc/self/fd/0"))
+        if (valuesFiles.SelectMany(f => f.Split(',')).Any(IsStandardInput))
             return new KubernetesDeployParseResult.Error("--values can't read standard input, because the deploy passes its own values to helm there. Pass a file.");
         if (!IsDnsLabel(release, MaxReleaseLength))
             return new KubernetesDeployParseResult.Error($"Release name '{release}' must be a DNS label of at most {MaxReleaseLength} characters: lowercase letters, digits, and hyphens. The chart derives other resource names from it.");

@@ -373,10 +373,13 @@ public class KubernetesDeployCommandTests
     [InlineData("prod.yaml, -")]
     [InlineData("prod.yaml,\"-\"")]
     [InlineData("/dev/stdin")]
+    [InlineData("/dev/./stdin")]
+    [InlineData("/dev//fd/../fd/0")]
     [InlineData("/dev/fd/0")]
     [InlineData("/proc/self/fd/0")]
     public void Parse_RefusesValuesFromStdin(string file)
     {
+        if (OperatingSystem.IsWindows() && (file.Contains("/./") || file.Contains("//"))) return; // only Unix has these files
         var error = Assert.IsType<KubernetesDeployParseResult.Error>(KubernetesDeploy.Parse(["kubernetes", "--values", file], forceDestroy: false));
         Assert.Contains("standard input", error.Message);
         Assert.Equal(["a-b.yaml,./-"], Parse("kubernetes", "--values", "a-b.yaml,./-").ValuesFiles);
