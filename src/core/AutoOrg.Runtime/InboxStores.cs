@@ -757,29 +757,29 @@ public sealed class JsonDirInboxStore : LocalInboxStore
             Directory.CreateDirectory(Path.Combine(_root, sub));
 
         var entries = Directory.EnumerateFiles(Path.Combine(_root, "entries"), "*.json")
-            .Select(f => InboxEntryCodec.Parse(File.ReadAllText(f))).ToList();
+            .Select(f => InboxEntryCodec.Parse(AtomicFileIO.ReadAllText(f))).ToList();
         var lanes = Directory.EnumerateFiles(Path.Combine(_root, "lanes"), "*.json").Select(f =>
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(f));
+            using var doc = JsonDocument.Parse(AtomicFileIO.ReadAllText(f));
             var r = doc.RootElement;
             return (r.GetProperty("scope").GetString()!, r.GetProperty("laneKey").GetString()!, r.GetProperty("head").GetInt64(),
                 r.GetProperty("tail").GetInt64(), r.GetProperty("epoch").GetInt64(), r.GetProperty("blocked").GetBoolean());
         }).ToList();
         var outputs = Directory.EnumerateFiles(Path.Combine(_root, "outputs"), "*.json").Select(f =>
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(f));
+            using var doc = JsonDocument.Parse(AtomicFileIO.ReadAllText(f));
             return (Scope: doc.RootElement.GetProperty("scope").GetString()!, Output: InboxEntryCodec.ParseOutput(doc.RootElement.GetProperty("output").GetRawText()),
                 Seq: doc.RootElement.TryGetProperty("seq", out var seq) ? seq.GetInt64() : (long?)null);
         }).ToList();
         var feeds = Directory.EnumerateFiles(Path.Combine(_root, "feeds"), "*.json").Select(f =>
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(f));
+            using var doc = JsonDocument.Parse(AtomicFileIO.ReadAllText(f));
             return (doc.RootElement.GetProperty("scope").GetString()!, doc.RootElement.GetProperty("last").GetInt64(),
                 doc.RootElement.GetProperty("purged").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetInt64(), StringComparer.Ordinal));
         }).ToList();
         var secrets = Directory.EnumerateFiles(Path.Combine(_root, "secrets"), "*.json").Select(f =>
         {
-            using var doc = JsonDocument.Parse(File.ReadAllText(f));
+            using var doc = JsonDocument.Parse(AtomicFileIO.ReadAllText(f));
             return (doc.RootElement.GetProperty("scope").GetString()!, Convert.FromBase64String(doc.RootElement.GetProperty("secret").GetString()!));
         }).ToList();
         Restore(entries, lanes, outputs.Select(o => (o.Scope, o.Output)), secrets);
@@ -792,26 +792,21 @@ public sealed class JsonDirInboxStore : LocalInboxStore
     protected override void DeleteScopeFiles(string scope, IEnumerable<string> entries, IEnumerable<string> lanes,
         IEnumerable<string> outputs)
     {
-        foreach (var id in entries) File.Delete(FileFor("entries", scope, id));
-        foreach (var key in lanes) File.Delete(FileFor("lanes", scope, key));
-        foreach (var id in outputs) File.Delete(FileFor("outputs", scope, id));
-        File.Delete(FileFor("feeds", scope));
-        File.Delete(FileFor("secrets", scope));
+        foreach (var id in entries) AtomicFileIO.Delete(FileFor("entries", scope, id));
+        foreach (var key in lanes) AtomicFileIO.Delete(FileFor("lanes", scope, key));
+        foreach (var id in outputs) AtomicFileIO.Delete(FileFor("outputs", scope, id));
+        AtomicFileIO.Delete(FileFor("feeds", scope));
+        AtomicFileIO.Delete(FileFor("secrets", scope));
     }
 
-    private static void WriteAtomic(string path, string json)
-    {
-        var tmp = path + $".{Guid.NewGuid():N}.tmp";
-        File.WriteAllText(tmp, json);
-        File.Move(tmp, path, overwrite: true);
-    }
+    private static void WriteAtomic(string path, string json) => AtomicFileIO.WriteAllText(path, json, flush: false);
 
     protected override void PersistEntry(InboxEntry entry)
         => WriteAtomic(FileFor("entries", entry.Scope, entry.EnvelopeId), InboxEntryCodec.Serialize(entry));
 
     protected override void DeleteEntryFile(string scope, string envelopeId)
     {
-        try { File.Delete(FileFor("entries", scope, envelopeId)); } catch (IOException) { }
+        try { AtomicFileIO.Delete(FileFor("entries", scope, envelopeId)); } catch (IOException) { }
     }
 
     protected override void PersistLane(string scope, string laneKey, long head, long tail, long epoch, bool blocked)
@@ -822,7 +817,7 @@ public sealed class JsonDirInboxStore : LocalInboxStore
 
     protected override void DeleteLaneFile(string scope, string laneKey)
     {
-        try { File.Delete(FileFor("lanes", scope, laneKey)); } catch (IOException) { }
+        try { AtomicFileIO.Delete(FileFor("lanes", scope, laneKey)); } catch (IOException) { }
     }
 
     protected override void PersistOutput(string scope, InboxOutput output, long seq)
@@ -836,7 +831,7 @@ public sealed class JsonDirInboxStore : LocalInboxStore
 
     protected override void DeleteOutputFile(string scope, string envelopeId)
     {
-        try { File.Delete(FileFor("outputs", scope, envelopeId)); } catch (IOException) { }
+        try { AtomicFileIO.Delete(FileFor("outputs", scope, envelopeId)); } catch (IOException) { }
     }
 
     protected override void PersistSecret(string scope, byte[] secret)
@@ -847,6 +842,6 @@ public sealed class JsonDirInboxStore : LocalInboxStore
 
     protected override void DeleteSecretFile(string scope)
     {
-        try { File.Delete(FileFor("secrets", scope)); } catch (IOException) { }
+        try { AtomicFileIO.Delete(FileFor("secrets", scope)); } catch (IOException) { }
     }
 }

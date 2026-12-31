@@ -10,7 +10,7 @@ import sys
 import pytest
 
 from autoorg_core.actor_store import (
-    InMemoryActorStateStore, JsonDirActorStateStore, SqliteActorStateStore,
+    BatchLeaseTable, InMemoryActorStateStore, JsonDirActorStateStore, SqliteActorStateStore,
     _deserialize_entry, materialize_batch, serialize_actor_entry,
 )
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
@@ -265,6 +265,21 @@ def test_artifact_files_hold_the_exact_content_their_name_is_the_hash_of(tmp_pat
     assert blob.read_bytes() == content.encode("utf-8")
     assert blob.stem == hashlib.sha256(blob.read_bytes()).hexdigest()
     assert ContentAddressedArtifactBackend("Store", tmp_path).read_all() == [f"[doc@{blob.stem[:8]}] {content}"]
+
+
+def test_a_batch_cannot_be_taken_over_while_its_holder_changes_it():
+    leases = BatchLeaseTable()
+    assert leases.try_claim("A", "k", "b", "one", 1, 0)
+
+    def change():
+        # The lease runs out, or is given up, before the change is done.
+        assert not leases.try_claim("A", "k", "b", "two", 1, 5)
+        leases.release("A", "k", "b", "one")
+        assert not leases.try_claim("A", "k", "b", "two", 1, 0)
+        return True
+
+    assert leases.run_if_held_by("A", "k", "b", "one", 0, change)
+    assert leases.try_claim("A", "k", "b", "two", 1, 0)
 
 
 def test_curation_filter_failure_retains_failed_and_unprocessed(memory_store):

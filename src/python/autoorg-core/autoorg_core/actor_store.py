@@ -18,6 +18,7 @@ import uuid
 import warnings
 from typing import Any, Callable
 
+from . import atomic_files
 from .bindings import ActorStoreBindingEntry, resolve_path
 from .effects import decode_effect_ledger
 from .kernel import ActorInstanceState, OrgEnvelope
@@ -400,11 +401,15 @@ class BatchLeaseTable:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._leases: dict[tuple[str, str, str], tuple[str, float]] = {}
+        # Batches that their holder is changing, and in how many calls. Nobody else can claim them meanwhile.
+        self._changing: dict[tuple[str, str, str], int] = {}
 
     def try_claim(self, actor_name: str, key: str, batch_id: str, owner: str, lease_sec: float, now: float) -> bool:
         with self._lock:
             held = self._leases.get((actor_name, key, batch_id))
             if held is not None and held[0] != owner and held[1] > now:
+                return False
+            if (actor_name, key, batch_id) in self._changing and (held is None or held[0] != owner):
                 return False
             self._leases[(actor_name, key, batch_id)] = (owner, now + lease_sec)
             return True
@@ -417,11 +422,21 @@ class BatchLeaseTable:
     def run_if_held_by(
         self, actor_name: str, key: str, batch_id: str, owner: str, now: float, fn: Callable[[], bool]
     ) -> bool:
+        """Runs `fn` if the owner's lease is live, and keeps others from taking the batch until it returns. Other batches
+        aren't blocked, because `fn` can have to wait for a file."""
+        batch = (actor_name, key, batch_id)
         with self._lock:
-            held = self._leases.get((actor_name, key, batch_id))
+            held = self._leases.get(batch)
             if held is None or held[0] != owner or held[1] <= now:
                 return False
+            self._changing[batch] = self._changing.get(batch, 0) + 1
+        try:
             return fn()
+        finally:
+            with self._lock:
+                self._changing[batch] -= 1
+                if not self._changing[batch]:
+                    del self._changing[batch]
 
     def release(self, actor_name: str, key: str, batch_id: str, owner: str | None = None) -> None:
         with self._lock:
@@ -775,7 +790,6 @@ class JsonDirActorStateStore(ActorStateStore):
     def __init__(self, root_dir: str | Path) -> None:
         self.root_dir = Path(root_dir).resolve()
         self.root_dir.mkdir(parents=True, exist_ok=True)
-        self._lock = file_gate(self.root_dir)
 
     def _path(self, actor_name: str, key: str) -> Path:
         return self.root_dir / identity_digest(actor_name) / f"{identity_digest(actor_name, key)}.actor.json"
@@ -784,22 +798,27 @@ class JsonDirActorStateStore(ActorStateStore):
         return f"json_dir:{self.root_dir}"
 
     def load_all(self) -> list[PersistedActorEntry]:
-        with self._lock:
-            return [_deserialize_entry(json.loads(p.read_text(encoding="utf-8")))
-                    for p in sorted(self.root_dir.glob("*/*.actor.json"))]
+        return [_deserialize_entry(row) for row in self._read_all()]
+
+    def _read_all(self) -> list[dict[str, Any]]:
+        rows = []
+        for path in sorted(self.root_dir.glob("*/*.actor.json")):
+            with file_gate(path):
+                rows.append(json.loads(atomic_files.read_text(path)))
+        return rows
 
     def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
-        with self._lock:
-            path = self._path(actor_name, key)
-            return _deserialize_entry(json.loads(path.read_text(encoding="utf-8"))) if path.exists() else None
+        path = self._path(actor_name, key)
+        with file_gate(path):
+            return _deserialize_entry(json.loads(atomic_files.read_text(path))) if path.exists() else None
 
     def _mutate(self, actor_name: str, key: str, mutation: Callable) -> None:
-        with self._lock:
+        target = self._path(actor_name, key)
+        with file_gate(target):
             entry = mutation(self.load_one(actor_name, key))
             if entry is None:
                 return
             data = json.dumps(serialize_actor_entry(entry), allow_nan=False)
-            target = self._path(actor_name, key)
             target.parent.mkdir(parents=True, exist_ok=True)
             temporary = target.with_name(f".{uuid.uuid4().hex}.tmp")
             try:
@@ -807,15 +826,13 @@ class JsonDirActorStateStore(ActorStateStore):
                     handle.write(data)
                     handle.flush()
                     os.fsync(handle.fileno())
-                os.replace(temporary, target)
+                atomic_files.replace(temporary, target)
                 fsync_dir(target.parent)
             finally:
-                temporary.unlink(missing_ok=True)
+                atomic_files.discard(temporary)
 
     def get_pending_outbox_stats(self) -> tuple[int, float]:
-        with self._lock:
-            rows = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(self.root_dir.glob("*/*.actor.json"))]
-        return _accumulate_pending_batch_stats(rows)
+        return _accumulate_pending_batch_stats(self._read_all())
 
 
 class SqliteActorStateStore(ActorStateStore):

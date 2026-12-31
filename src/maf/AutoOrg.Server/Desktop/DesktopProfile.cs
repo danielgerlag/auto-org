@@ -267,7 +267,7 @@ public sealed partial class DesktopProfile
 
     private static string LoadOrCreateToken(string path)
     {
-        if (File.Exists(path) && File.ReadAllText(path).Trim() is { Length: >= 32 } existing) return existing;
+        if (File.Exists(path) && AtomicFileIO.ReadAllText(path).Trim() is { Length: >= 32 } existing) return existing;
         var token = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
         DesktopFiles.WritePrivate(path, token);
         return token;

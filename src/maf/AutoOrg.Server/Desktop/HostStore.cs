@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using AutoOrg.Runtime;
 
 namespace AutoOrg.Server;
 
@@ -97,7 +98,7 @@ internal sealed class FileHostStore(string directory) : IHostStore
     {
         try
         {
-            var json = File.ReadAllText(path);
+            var json = AtomicFileIO.ReadAllText(path);
             return new(name, json, json, path);
         }
         catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return null; }
@@ -118,7 +119,7 @@ internal sealed class FileHostStore(string directory) : IHostStore
     public void Delete(string name)
     {
         lock (_gate)
-            if (File.Exists(PathFor(name))) File.Delete(PathFor(name));
+            if (File.Exists(PathFor(name))) AtomicFileIO.Delete(PathFor(name));
     }
 
     public IReadOnlyList<StoredDocument> List(string prefix)
@@ -134,12 +135,12 @@ internal sealed class FileHostStore(string directory) : IHostStore
 
     public void Append(string log, string line)
     {
-        lock (_gate) File.AppendAllText(LogPath(log), line + "\n");
+        lock (_gate) AtomicFileIO.AppendAllText(LogPath(log), line + "\n");
     }
 
     public IReadOnlyList<string> ReadLog(string log, int limit)
     {
-        lock (_gate) return File.Exists(LogPath(log)) ? File.ReadLines(LogPath(log)).TakeLast(limit).ToList() : [];
+        lock (_gate) return File.Exists(LogPath(log)) ? AtomicFileIO.ReadLastLines(LogPath(log), limit) : [];
     }
 
     public void Keep(string id, string value, TimeSpan lifetime)

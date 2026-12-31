@@ -49,7 +49,7 @@ internal static class ConservationStores
             }
             finally { File.Delete(temporary); }
         }
-        if (!File.Exists(marker) || !Guid.TryParseExact(File.ReadAllText(marker), "N", out var id))
+        if (!File.Exists(marker) || !Guid.TryParseExact(AtomicFileIO.ReadAllText(marker), "N", out var id))
             throw new ConservationUnavailable();
         return id.ToString("N");
     }

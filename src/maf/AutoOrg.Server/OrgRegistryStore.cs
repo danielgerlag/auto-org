@@ -233,7 +233,7 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
 
     private static async Task<PersistedEnvelope?> ReadAsync(string path, CancellationToken ct)
     {
-        try { return JsonSerializer.Deserialize<PersistedEnvelope>(await File.ReadAllTextAsync(path, ct).ConfigureAwait(false)); }
+        try { return JsonSerializer.Deserialize<PersistedEnvelope>(await AtomicFileIO.ReadAllTextAsync(path, ct).ConfigureAwait(false)); }
         catch (JsonException ex) { throw new InvalidDataException($"{path} is damaged and can't be read. Restore it from a backup.", ex); }
     }
 
@@ -324,13 +324,21 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
             var hist = existing?.History ?? [];
             hist.Add(new OrgDeploymentHistoryEntry(saved.Generation, saved.OrgVersion, saved.ContractSha256, saved.LawSha256, action, saved.UpdatedAt));
             var tmp = $"{path}.{Guid.NewGuid():N}.tmp";
-            await using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write))
+            try
             {
-                await JsonSerializer.SerializeAsync(stream, new PersistedEnvelope(saved, hist), cancellationToken: ct).ConfigureAwait(false);
-                // Otherwise a power cut can keep the new name and lose what is in it.
-                stream.Flush(flushToDisk: true);
+                await using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write))
+                {
+                    await JsonSerializer.SerializeAsync(stream, new PersistedEnvelope(saved, hist), cancellationToken: ct).ConfigureAwait(false);
+                    // Otherwise a power cut can keep the new name and lose what is in it.
+                    stream.Flush(flushToDisk: true);
+                }
+                await AtomicFileIO.ReplaceAsync(tmp, path, ct).ConfigureAwait(false);
             }
-            File.Move(tmp, path, overwrite: true);
+            catch
+            {
+                AtomicFileIO.TryDelete(tmp);
+                throw;
+            }
             return saved;
         }
         finally { _gate.Release(); }
@@ -358,7 +366,7 @@ public sealed class JsonDirOrgRegistryStore : IOrgRegistryStore
                 if (current.Current.Generation != expected.Generation || current.Current.Incarnation != expected.Incarnation)
                     throw new DeploymentConflictException();
             }
-            File.Delete(path);
+            await AtomicFileIO.DeleteAsync(path, ct).ConfigureAwait(false);
             return true;
         }
         finally { _gate.Release(); }

@@ -998,33 +998,12 @@ public sealed class JsonFileDeferredRoleTaskStore : IDeferredRoleTaskStore
     private List<DeferredRoleTaskRecord> Read()
     {
         if (!File.Exists(_path)) return [];
-        var json = File.ReadAllText(_path);
+        var json = AtomicFileIO.ReadAllText(_path);
         if (string.IsNullOrWhiteSpace(json)) return [];
         return JsonSerializer.Deserialize<List<DeferredRoleTaskRecord>>(json, JsonOpts) ?? [];
     }
 
-    private void Write(List<DeferredRoleTaskRecord> rows)
-    {
-        var full = _path;
-        var dir = Path.GetDirectoryName(full)!;
-        Directory.CreateDirectory(dir);
-        var tmp = Path.Combine(dir, $".{Path.GetFileName(full)}.{Guid.NewGuid():N}.tmp");
-        var json = JsonSerializer.Serialize(rows, JsonOpts);
-        try
-        {
-            using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                var bytes = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(json);
-                stream.Write(bytes);
-                stream.Flush(flushToDisk: true);
-            }
-            File.Move(tmp, full, overwrite: true);
-        }
-        finally
-        {
-            if (File.Exists(tmp)) File.Delete(tmp);
-        }
-    }
+    private void Write(List<DeferredRoleTaskRecord> rows) => AtomicFileIO.WriteAllText(_path, JsonSerializer.Serialize(rows, JsonOpts));
 
     private static readonly JsonSerializerOptions JsonOpts = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 }

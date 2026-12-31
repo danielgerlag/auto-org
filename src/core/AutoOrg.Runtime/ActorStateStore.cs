@@ -260,14 +260,17 @@ public interface IActorStateStore
 public sealed class BatchLeaseTable
 {
     private readonly Dictionary<(string Actor, string Key, string Batch), (string Owner, DateTimeOffset Until)> _leases = new();
+    /// <summary>Batches that their holder is changing, and in how many calls. Nobody else can claim them meanwhile.</summary>
+    private readonly Dictionary<(string Actor, string Key, string Batch), int> _changing = new();
 
     public bool TryClaim(string actorName, string key, string batchId, string owner, TimeSpan lease, DateTimeOffset now)
     {
         lock (_leases)
         {
             var id = (actorName, key, batchId);
-            if (_leases.TryGetValue(id, out var held) && held.Owner != owner && held.Until > now)
-                return false;
+            var isHeld = _leases.TryGetValue(id, out var held);
+            if (isHeld && held.Owner != owner && held.Until > now) return false;
+            if (_changing.ContainsKey(id) && !(isHeld && held.Owner == owner)) return false;
             _leases[id] = (owner, now + lease);
             return true;
         }
@@ -280,14 +283,23 @@ public sealed class BatchLeaseTable
                    && held.Owner == owner && held.Until > now;
     }
 
+    /// <summary>
+    /// Runs <paramref name="action"/> if the owner's lease is live, and keeps others from taking the batch until it returns.
+    /// Other batches aren't blocked, because the action can have to wait for a file.
+    /// </summary>
     public bool RunIfHeldBy(string actorName, string key, string batchId, string owner, DateTimeOffset now, Func<bool> action)
     {
+        var id = (actorName, key, batchId);
         lock (_leases)
         {
-            if (!_leases.TryGetValue((actorName, key, batchId), out var held)
-                || held.Owner != owner || held.Until <= now)
-                return false;
-            return action();
+            if (!_leases.TryGetValue(id, out var held) || held.Owner != owner || held.Until <= now) return false;
+            _changing[id] = _changing.GetValueOrDefault(id) + 1;
+        }
+        try { return action(); }
+        finally
+        {
+            lock (_leases)
+                if (--_changing[id] == 0) _changing.Remove(id);
         }
     }
 
@@ -671,7 +683,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
             ct.ThrowIfCancellationRequested();
             lock (Gates.GetOrAdd(file, _ => new()))
             {
-                if (ActorStateCodec.DeserializeEntry(File.ReadAllText(file), actors) is { } entry) entries.Add(entry);
+                if (ActorStateCodec.DeserializeEntry(AtomicFileIO.ReadAllText(file), actors) is { } entry) entries.Add(entry);
             }
         }
         return Task.FromResult<IReadOnlyList<ActorPersistedEntry>>(entries);
@@ -680,15 +692,15 @@ public sealed class JsonDirActorStateStore : IActorStateStore
     {
         var path = FilePath(actorName, key);
         lock (Gates.GetOrAdd(path, _ => new()))
-            return Task.FromResult(File.Exists(path) ? ActorStateCodec.DeserializeEntry(File.ReadAllText(path), actor) : null);
+            return Task.FromResult(File.Exists(path) ? ActorStateCodec.DeserializeEntry(AtomicFileIO.ReadAllText(path), actor) : null);
     }
     public Task CommitAsync(string actorName, string key, ActorInstanceState state, ActorDeliveryBatch? batch = null, CancellationToken ct = default)
     {
         var path = FilePath(actorName, key);
         lock (Gates.GetOrAdd(path, _ => new()))
         {
-            var raw = File.Exists(path) ? File.ReadAllText(path) : null;
-            AtomicFileIO.WriteAllTextAtomic(path, ActorStateCodec.Merge(raw, actorName, key, state, batch));
+            var raw = File.Exists(path) ? AtomicFileIO.ReadAllText(path) : null;
+            AtomicFileIO.WriteAllText(path, ActorStateCodec.Merge(raw, actorName, key, state, batch));
         }
         return Task.CompletedTask;
     }
@@ -709,7 +721,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
     {
         var path = FilePath(actorName, key);
         lock (Gates.GetOrAdd(path, _ => new()))
-            if (File.Exists(path)) AtomicFileIO.WriteAllTextAtomic(path, ActorStateCodec.RemoveBatch(File.ReadAllText(path), batchId));
+            if (File.Exists(path)) AtomicFileIO.WriteAllText(path, ActorStateCodec.RemoveBatch(AtomicFileIO.ReadAllText(path), batchId));
         LeaseTable.Release(actorName, key, batchId);
     }
     public Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
@@ -736,8 +748,8 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         {
             if (File.Exists(path))
             {
-                var next = ActorStateCodec.RecordBatchFailure(File.ReadAllText(path), batchId, failure, out updated);
-                if (updated is not null) AtomicFileIO.WriteAllTextAtomic(path, next);
+                var next = ActorStateCodec.RecordBatchFailure(AtomicFileIO.ReadAllText(path), batchId, failure, out updated);
+                if (updated is not null) AtomicFileIO.WriteAllText(path, next);
             }
         }
         if (updated?.Dead == true) LeaseTable.Release(actorName, key, batchId);
@@ -752,8 +764,8 @@ public sealed class JsonDirActorStateStore : IActorStateStore
             {
                 if (File.Exists(path))
                 {
-                    var next = ActorStateCodec.RequeueBatch(File.ReadAllText(path), batchId, dead, restartWindow, out requeued);
-                    if (requeued) AtomicFileIO.WriteAllTextAtomic(path, next);
+                    var next = ActorStateCodec.RequeueBatch(AtomicFileIO.ReadAllText(path), batchId, dead, restartWindow, out requeued);
+                    if (requeued) AtomicFileIO.WriteAllText(path, next);
                 }
             }
             return requeued;
@@ -766,8 +778,8 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         {
             if (File.Exists(path))
             {
-                var next = ActorStateCodec.DiscardDeadBatch(File.ReadAllText(path), batchId, out discarded);
-                if (discarded) AtomicFileIO.WriteAllTextAtomic(path, next);
+                var next = ActorStateCodec.DiscardDeadBatch(AtomicFileIO.ReadAllText(path), batchId, out discarded);
+                if (discarded) AtomicFileIO.WriteAllText(path, next);
             }
         }
         if (discarded) LeaseTable.Release(actorName, key, batchId);
@@ -789,9 +801,9 @@ public sealed class JsonDirActorStateStore : IActorStateStore
             lock (Gates.GetOrAdd(path, _ => new()))
             {
                 if (!File.Exists(path)) return false;
-                var updated = ActorStateCodec.AdvanceBatchCursor(File.ReadAllText(path), batchId, deliveredThrough);
+                var updated = ActorStateCodec.AdvanceBatchCursor(AtomicFileIO.ReadAllText(path), batchId, deliveredThrough);
                 if (updated is null) return false;
-                AtomicFileIO.WriteAllTextAtomic(path, updated);
+                AtomicFileIO.WriteAllText(path, updated);
                 return true;
             }
         }));
@@ -804,7 +816,7 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         {
             ct.ThrowIfCancellationRequested();
             string raw;
-            lock (Gates.GetOrAdd(file, _ => new())) raw = File.ReadAllText(file);
+            lock (Gates.GetOrAdd(file, _ => new())) raw = AtomicFileIO.ReadAllText(file);
             ActorStateCodec.AccumulatePendingBatchStats(raw, actorPrefix, ref count, ref oldest);
         }
         double age = oldest is { } o ? Math.Max(0, (DateTimeOffset.UtcNow - o).TotalSeconds) : 0;
