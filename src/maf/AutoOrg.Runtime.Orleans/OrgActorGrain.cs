@@ -333,6 +333,7 @@ public abstract class OrgActorGrainBase(
                 $"{actorName}[{entityKey}] can't be migrated, because its stored bundle can't be read. Restore its stored record from a backup. {_rejected.Refusal}");
         if (!nextBundle.KeepsContractOf(current, out var reason))
             throw new OrgBundleIntegrityException(reason);
+        _settings.CheckWorkspaceLocks(nextBundle.Spec);
         var nextKernel = _settings.CreateKernel(nextBundle.Spec);
 
         var oldDecl = current.Spec.Actors.FirstOrDefault(a => a.Name == actorName)
