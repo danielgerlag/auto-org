@@ -25,6 +25,7 @@ msg Reply(id: Id)
 msg Slow(id: Id)
 msg Fast(id: Id)
 msg Done(id: Id)
+msg Pass(id: Id)
 readonly tool Lookup { peek(id: Id) -> Str }
 irreversible tool Ledger { charge(id: Id) -> Str }
 role Owner sla 1h timeout expire
@@ -92,6 +93,26 @@ agent Echo {
   escalates Owner
   "Echo."
 }
+actor Entry[id: Id] {
+  state { n: Int = 0 }
+  on s: Start from Client { n = n + 1 emit Pass(s.id) -> Relay }
+}
+agent Relay {
+  model "m" turns 2
+  receives Pass
+  emits Pass -> Mirror
+  emits Done -> External
+  escalates Owner
+  "Pass it on."
+}
+agent Mirror {
+  model "m" turns 2
+  receives Pass
+  emits Pass -> Relay
+  emits Done -> External
+  escalates Owner
+  "Pass it back."
+}
 """
 
 
@@ -106,14 +127,15 @@ def bundle(tmp_path_factory):
     return json.loads(output.read_bytes())
 
 
-_ANSWERS = {"Helper": ("Reply", "Sink"), "Reporter": ("Done", "External"), "Echo": ("Reply", "Ping")}
+_ANSWERS = {"Helper": [("Reply", "Sink")], "Reporter": [("Done", "External")], "Echo": [("Reply", "Ping")],
+            "Relay": [("Pass", "Mirror"), ("Done", "External")], "Mirror": [("Pass", "Relay"), ("Done", "External")]}
 
 
 def _answer(activation, **_):
-    msg_type, target = _ANSWERS[activation.agent_name]
     return AgentTurnResult([{
-        "envelope_id": f"agt-{activation.envelope_id}", "sender": activation.agent_name, "target": target,
-        "msg_type": msg_type, "payload": dict(activation.payload)}])
+        "envelope_id": f"agt-{index}-{activation.envelope_id}", "sender": activation.agent_name, "target": target,
+        "msg_type": msg_type, "payload": dict(activation.payload)}
+        for index, (msg_type, target) in enumerate(_ANSWERS[activation.agent_name])])
 
 
 @pytest.fixture
@@ -445,7 +467,7 @@ def test_the_forwarder_receives_the_delivery_it_continues(start):
     engine.cluster_actor_forwarder = forward
     handoff = engine.submit_external_with_handoff(_envelope(), hop_count=3)
     engine.deliver_pending(handoff)
-    # `Reply` comes from an agent, and only an actor's emit counts as a hop.
+    # `Reply` is an agent's message to an actor, which doesn't count as a hop.
     assert hops == [("Start", 3, "inbox-root", True, True), ("First", 4, "inbox-root", True, False),
                     ("Reply", 4, "inbox-root", True, False), ("Second", 4, "inbox-root", True, False)]
 
@@ -468,6 +490,49 @@ def test_max_hops_counts_the_actors_emits_in_an_actor_agent_cycle(start):
     assert engine.get_actor_state("Ping", "k")["n"] == 4
     dropped, = [e for e in engine.flight_log if e["eventKind"] == "DELIVERY_MAX_HOPS_EXCEEDED"]
     assert (dropped["principal"], dropped["detail"]) == ("Ping[k]", "dropped emit Ask -> Echo at hop 4 (max_hops=3)")
+    assert not _pending(engine)
+
+
+def _record_agent_turns(engine, limit=10):
+    turns = []
+
+    def run(activation, **_):
+        # A turn past the limit means that nothing stopped the agents.
+        assert len(turns) < limit
+        turns.append(activation.agent_name)
+        return _answer(activation)
+
+    engine.agent_runner.run = run
+    return turns
+
+
+def _dropped(engine):
+    return [f"{e['principal']} {e['detail']}" for e in engine.flight_log if e["eventKind"] == "DELIVERY_MAX_HOPS_EXCEEDED"]
+
+
+def test_max_hops_stops_agents_that_only_message_each_other(start):
+    engine = start("[delivery]\nmax_hops = 2\n")
+    turns = _record_agent_turns(engine)
+    _submit(engine, "Relay", "Pass")
+    assert turns == ["Relay", "Mirror", "Relay"]
+    assert _dropped(engine) == ["Agent:Relay dropped emit Pass -> Mirror at hop 3 (max_hops=2)"]
+    assert engine.internal_delivery.max_hops_exceeded_count == 1
+    # The last turn's other message is still delivered.
+    assert sorted(o["sender"] for o in engine.external_outputs) == ["Mirror", "Relay", "Relay"]
+
+
+def test_a_deferred_delivery_to_an_agent_counts_its_hop_once(start):
+    engine = start("[delivery]\nmax_hops = 3\nreceiver_wait_ms = 1\nretry_backoff_ms = [1, 5]\n"
+                   "[delivery.targets.Relay]\nmax_concurrency = 1\n")
+    turns = _record_agent_turns(engine)
+    permit = engine.internal_delivery.acquire_target_permit_or_defer("Relay", False, False)
+    _submit(engine, "Entry")
+    assert "OUTBOX_DEFERRED" in _kinds(engine)
+    permit.release()
+    assert engine.internal_delivery.wait_for_deferred_deliveries(timeout_sec=10)
+    # The actor's emit is hop 1, and the agents' messages are hops 2 and 3.
+    assert turns == ["Relay", "Mirror", "Relay"]
+    assert _dropped(engine) == ["Agent:Relay dropped emit Pass -> Mirror at hop 4 (max_hops=3)"]
     assert not _pending(engine)
 
 

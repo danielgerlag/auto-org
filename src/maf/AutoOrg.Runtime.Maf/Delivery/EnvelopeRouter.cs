@@ -10,7 +10,7 @@ namespace AutoOrg.Runtime.Maf;
 /// <param name="InboxRoot">The envelope is the root of an inbox handoff at receiver-commit: the owner also completes the inbox entry.</param>
 /// <param name="InboxRootEnvelopeId">The inbox entry whose cascade this hop belongs to, for output attribution.</param>
 /// <param name="AwaitCascade">The owner must answer only after its whole cascade drained, including hops it forwards.</param>
-/// <param name="HopCount">Actor emits so far, for <c>[delivery] max_hops</c>.</param>
+/// <param name="HopCount">Hops so far, for <c>[delivery] max_hops</c>.</param>
 public sealed record ActorForwardRequest(
     string ActorName,
     string Key,
@@ -149,6 +149,20 @@ internal sealed class EnvelopeRouter(
         context.Handoff?.Report(env.EnvelopeId, outcome);
     }
 
+    /// <summary>
+    /// The hop count of an agent's message, or null when it exceeds <c>[delivery] max_hops</c> and is dropped. Only a message to
+    /// another agent adds a hop. In a cycle through an actor, the actor's emits are counted.
+    /// </summary>
+    public int? FindAgentHop(OrgEnvelope env, DeliveryContext context)
+    {
+        var version = instances.Current;
+        if (version.Actors.ContainsKey(env.Target) || !version.Agents.ContainsKey(env.Target)) return context.HopCount;
+        var hop = context.HopCount + 1;
+        if (!flow.IsHopLimitExceeded(hop)) return hop;
+        events.RecordHopLimitExceeded(env.CorrelationId, $"Agent:{env.Sender}", env.MsgType, env.Target, hop, flow.Binding.MaxHops);
+        return null;
+    }
+
     private void RecordDepth(OrgEnvelope env, ActorDecl? actor, DeliveryContext context)
     {
         context.Cascade.Record(context.HopDepth);
@@ -180,21 +194,23 @@ internal sealed class EnvelopeRouter(
 internal sealed class AgentTurnDelivery(
     EnvelopeRouter router, DeliveryContext context, string rootEnvelopeId, IDisposable? targetPermit = null) : IAgentTurnDelivery
 {
-    private readonly List<OrgEnvelope> _held = [];
+    private readonly List<(OrgEnvelope Envelope, int HopCount)> _held = [];
 
     public bool RetriesFailedTurn => context.Internal;
 
-    public void Emit(OrgEnvelope envelope)
+    public bool Emit(OrgEnvelope envelope)
     {
         envelope = envelope with { RootEnvelopeId = rootEnvelopeId };
-        if (!router.TrySchedule(envelope, context.HopCount)) _held.Add(envelope);
+        if (router.FindAgentHop(envelope, context) is not { } hop) return false;
+        if (!router.TrySchedule(envelope, hop)) _held.Add((envelope, hop));
+        return true;
     }
 
     public async Task ReleaseTargetAndDeliverEmitsAsync(CancellationToken ct)
     {
         targetPermit?.Dispose();
         var below = context.ForAgentEmits();
-        foreach (var envelope in _held)
-            await router.SendAsync(envelope, below, ct).ConfigureAwait(false);
+        foreach (var (envelope, hop) in _held)
+            await router.SendAsync(envelope, below with { HopCount = hop }, ct).ConfigureAwait(false);
     }
 }
