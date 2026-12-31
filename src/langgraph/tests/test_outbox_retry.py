@@ -297,9 +297,16 @@ def test_recovery_does_not_let_one_slow_call_hold_up_the_others(desk):
             desk.engine.submit_external("c", "Client", "OrderActor", "PayOrder", {"order_id": key, "amount_usd": 3}, f"e-{key}")
     for retrying in desk.engine.list_retrying_outbox_batches():
         assert desk.engine.retry_outbox_batch_now(retrying["batchId"]).change is BatchChange.DONE
-    both = threading.Barrier(2, timeout=10)
-    desk.answer = lambda: both.wait() and "ok" or "ok"
+    both, daemons = threading.Barrier(2, timeout=10), []
+
+    def answer():
+        daemons.append(threading.current_thread().daemon)
+        both.wait()
+        return "ok"
+
+    desk.answer = answer
     assert desk.engine.recover_stale_distributed_outboxes(0) > 0
+    assert daemons == [True, True], "a call that hangs must not keep the process from exiting"
     assert desk.engine.list_retrying_outbox_batches() == []
 
 

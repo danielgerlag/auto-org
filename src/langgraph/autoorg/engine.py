@@ -17,8 +17,8 @@ from pathlib import Path
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Iterable
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 from autoorg_core.actor_store import ActorStateStore, create_actor_state_store
@@ -1038,5 +1038,28 @@ class AutoOrgLangGraphEngine:
                        key=lambda entry: any(b.get("first_failed_at_utc") for b in entry.pending_batches))
         if len(stale) < 2:
             return self._recover_entries(stale, reason="reaper", catch_per_batch=True)
-        with ThreadPoolExecutor(min(len(stale), _RECOVERY_CONCURRENCY), thread_name_prefix="aorg-outbox-recovery") as pool:
-            return sum(pool.map(lambda entry: self._recover_entries([entry], reason="reaper", catch_per_batch=True), stale))
+        waiting = deque(stale)
+        recovered: list[int] = []
+        errors: list[BaseException] = []
+
+        def work() -> None:
+            while not errors:
+                try:
+                    entry = waiting.popleft()
+                except IndexError:
+                    return
+                try:
+                    recovered.append(self._recover_entries([entry], reason="reaper", catch_per_batch=True))
+                except BaseException as exc:
+                    errors.append(exc)
+
+        # Not a ThreadPoolExecutor: the interpreter waits for its threads on exit, so a tool that hangs would keep the process alive.
+        workers = [threading.Thread(target=work, name=f"aorg-outbox-recovery-{n}", daemon=True)
+                   for n in range(min(len(stale), _RECOVERY_CONCURRENCY))]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+        if errors:
+            raise errors[0]
+        return sum(recovered)
