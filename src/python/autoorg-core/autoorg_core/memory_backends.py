@@ -19,6 +19,7 @@ import threading
 import uuid
 from collections.abc import Iterable, Iterator, Mapping
 from typing import Any, Callable, ContextManager
+from . import atomic_files
 from .bindings import MemoryBindingEntry, SectionReader, resolve_path
 from .actor_store import file_gate, fsync_dir
 
@@ -34,10 +35,10 @@ def _atomic_write_text(path: Path, text: str) -> None:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(tmp, path)
+        atomic_files.replace(tmp, path)
         fsync_dir(path.parent)
     finally:
-        tmp.unlink(missing_ok=True)
+        atomic_files.discard(tmp)
 
 
 class OrgSecurityViolationError(PermissionError):
@@ -224,14 +225,14 @@ class _Proposal(tuple):
 def _load_staged_sidecar(sidecar_path: Path) -> list[tuple[str, str]]:
     if not sidecar_path.exists():
         return []
-    raw = json.loads(sidecar_path.read_text(encoding="utf-8-sig"))
+    raw = json.loads(atomic_files.read_text(sidecar_path, "utf-8-sig"))
     return [_Proposal(str(item["ProposedBy"]), str(item["Entry"]), item["Id"], item["CreatedAtUtc"]) for item in raw]
 
 
 def _save_staged_sidecar(sidecar_path: Path, staged: list[tuple[str, str]]) -> None:
     if not staged:
         if sidecar_path.exists():
-            sidecar_path.unlink()
+            atomic_files.unlink(sidecar_path)
         return
     _atomic_write_text(sidecar_path, json.dumps([
         {"Id": item.proposal_id, "CreatedAtUtc": item.created_at, "ProposedBy": item[0], "Entry": item[1]}
@@ -266,7 +267,7 @@ def _parse_store_envelope(
 ) -> tuple[Any, list[dict[str, str]]]:
     canonical_shape = "{...}" if expected_canonical_type is dict else "[...]"
     try:
-        raw = json.loads(file_path.read_text(encoding="utf-8-sig"))
+        raw = json.loads(atomic_files.read_text(file_path, "utf-8-sig"))
     except json.JSONDecodeError as ex:
         raise ValueError(f"Invalid JSON in memory store '{store_name}' at '{file_path}': {ex}") from ex
     if (
@@ -381,14 +382,14 @@ class HashChainedJsonlLogBackend(MemoryBackendBase):
         self._last_hash = "GENESIS"
         file_path.parent.mkdir(parents=True, exist_ok=True)
         if file_path.exists():
-            for line in file_path.read_text(encoding="utf-8").splitlines():
+            for line in atomic_files.read_text(file_path).splitlines():
                 if line.strip():
                     row = json.loads(line)
                     self._rows.append(row)
                     self._last_hash = row["EntrySha256"]
 
     def _refresh(self) -> None:
-        self._rows = [json.loads(line) for line in self.file_path.read_text(encoding="utf-8").splitlines() if line.strip()] if self.file_path.exists() else []
+        self._rows = [json.loads(line) for line in atomic_files.read_text(self.file_path).splitlines() if line.strip()] if self.file_path.exists() else []
         self._last_hash = self._rows[-1]["EntrySha256"] if self._rows else "GENESIS"
 
     @staticmethod
@@ -416,7 +417,7 @@ class HashChainedJsonlLogBackend(MemoryBackendBase):
                 "PrevSha256": self._last_hash,
                 "EntrySha256": h,
             }
-            with open(self.file_path, "a", encoding="utf-8") as f:
+            with atomic_files.while_in_use(lambda: open(self.file_path, "a", encoding="utf-8"), self.file_path) as f:
                 f.write(json.dumps(row) + "\n")
                 f.flush()
                 os.fsync(f.fileno())
@@ -428,7 +429,7 @@ class HashChainedJsonlLogBackend(MemoryBackendBase):
             if not self.file_path.exists():
                 return True
             prev = "GENESIS"
-            for line in self.file_path.read_text(encoding="utf-8").splitlines():
+            for line in atomic_files.read_text(self.file_path).splitlines():
                 if not line.strip():
                     continue
                 r = json.loads(line)
@@ -480,7 +481,7 @@ class ContentAddressedArtifactBackend(MemoryBackendBase):
             for m in self._index:
                 blob = self.dir_path / f"{m['Sha256']}.txt"
                 # Not `read_text`, which would turn "\r\n" into "\n".
-                txt = blob.read_bytes().decode("utf-8") if blob.exists() else ""
+                txt = atomic_files.read_bytes(blob).decode("utf-8") if blob.exists() else ""
                 out.append(f"[{m['Name']}@{m['Sha256'][:8]}] {txt}")
             return out
 
@@ -677,7 +678,7 @@ class FoundrySemanticMemoryBackend(MemoryBackendBase):
         try:
             _atomic_write_text(self.file_path, json.dumps({"Canonical": self._canonical, "Staged": self._staged}, indent=2, allow_nan=False))
         except BaseException:
-            raw = json.loads(self.file_path.read_text(encoding="utf-8")) if self.file_path.exists() else {}
+            raw = json.loads(atomic_files.read_text(self.file_path)) if self.file_path.exists() else {}
             self._canonical = raw.get("Canonical", [])
             self._staged = raw.get("Staged", [])
             raise

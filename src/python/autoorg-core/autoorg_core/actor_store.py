@@ -18,6 +18,7 @@ import uuid
 import warnings
 from typing import Any, Callable
 
+from . import atomic_files
 from .bindings import ActorStoreBindingEntry, resolve_path
 from .effects import decode_effect_ledger
 from .kernel import ActorInstanceState, OrgEnvelope
@@ -785,13 +786,13 @@ class JsonDirActorStateStore(ActorStateStore):
 
     def load_all(self) -> list[PersistedActorEntry]:
         with self._lock:
-            return [_deserialize_entry(json.loads(p.read_text(encoding="utf-8")))
+            return [_deserialize_entry(json.loads(atomic_files.read_text(p)))
                     for p in sorted(self.root_dir.glob("*/*.actor.json"))]
 
     def load_one(self, actor_name: str, key: str) -> PersistedActorEntry | None:
         with self._lock:
             path = self._path(actor_name, key)
-            return _deserialize_entry(json.loads(path.read_text(encoding="utf-8"))) if path.exists() else None
+            return _deserialize_entry(json.loads(atomic_files.read_text(path))) if path.exists() else None
 
     def _mutate(self, actor_name: str, key: str, mutation: Callable) -> None:
         with self._lock:
@@ -807,14 +808,14 @@ class JsonDirActorStateStore(ActorStateStore):
                     handle.write(data)
                     handle.flush()
                     os.fsync(handle.fileno())
-                os.replace(temporary, target)
+                atomic_files.replace(temporary, target)
                 fsync_dir(target.parent)
             finally:
-                temporary.unlink(missing_ok=True)
+                atomic_files.discard(temporary)
 
     def get_pending_outbox_stats(self) -> tuple[int, float]:
         with self._lock:
-            rows = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(self.root_dir.glob("*/*.actor.json"))]
+            rows = [json.loads(atomic_files.read_text(p)) for p in sorted(self.root_dir.glob("*/*.actor.json"))]
         return _accumulate_pending_batch_stats(rows)
 
 

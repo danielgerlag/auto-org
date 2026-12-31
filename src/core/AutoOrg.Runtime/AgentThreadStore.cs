@@ -234,7 +234,7 @@ public sealed class JsonDirAgentThreadStore : IAgentThreadStore
         try
         {
             if (!File.Exists(path)) return null;
-            var json = await File.ReadAllTextAsync(path, ct).ConfigureAwait(false);
+            var json = await AtomicFileIO.ReadAllTextAsync(path, ct).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
             if (doc.RootElement.ValueKind == JsonValueKind.Object)
             {
@@ -246,7 +246,7 @@ public sealed class JsonDirAgentThreadStore : IAgentThreadStore
                         : new DateTimeOffset(File.GetLastWriteTimeUtc(path), TimeSpan.Zero);
                     if (DateTimeOffset.UtcNow - savedAt > ttl)
                     {
-                        File.Delete(path);
+                        AtomicFileIO.Delete(path);
                         return null;
                     }
                 }
@@ -266,7 +266,7 @@ public sealed class JsonDirAgentThreadStore : IAgentThreadStore
         try
         {
             var formatted = JsonSerializer.Serialize(new PersistedThread(threadKey, serializedSession, DateTimeOffset.UtcNow), new JsonSerializerOptions { WriteIndented = true });
-            AtomicFileIO.WriteAllTextAtomic(path, formatted);
+            AtomicFileIO.WriteAllText(path, formatted);
         }
         finally { sem.Release(); }
     }
@@ -281,7 +281,7 @@ public sealed class JsonDirAgentThreadStore : IAgentThreadStore
         {
             try
             {
-                using var doc = JsonDocument.Parse(File.ReadAllText(file));
+                using var doc = JsonDocument.Parse(AtomicFileIO.ReadAllText(file));
                 if (doc.RootElement.ValueKind == JsonValueKind.Object)
                 {
                     if (_ttl is { } ttl)
@@ -315,7 +315,7 @@ public sealed class JsonDirAgentThreadStore : IAgentThreadStore
         await sem.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (File.Exists(path)) File.Delete(path);
+            if (File.Exists(path)) AtomicFileIO.Delete(path);
         }
         finally { sem.Release(); }
     }

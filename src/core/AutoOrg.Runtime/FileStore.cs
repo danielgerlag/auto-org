@@ -287,14 +287,15 @@ public sealed class LocalFileStore : IFileStore
             var descriptor = new OrgFile(fileId, sha, mt, total, OrgFile.SanitizeFilename(filename));
             var metaJson = JsonSerializer.Serialize(new StoredMeta(descriptor, DateTimeOffset.UtcNow));
             await File.WriteAllTextAsync(tmpMeta, metaJson, Encoding.UTF8, ct).ConfigureAwait(false);
-            File.Move(tmpData, dataPath, overwrite: true);
-            File.Move(tmpMeta, metaPath, overwrite: true);
+            await AtomicFileIO.ReplaceAsync(tmpData, dataPath, ct).ConfigureAwait(false);
+            await AtomicFileIO.ReplaceAsync(tmpMeta, metaPath, ct).ConfigureAwait(false);
             return descriptor;
         }
         catch
         {
             TryDeleteQuietly(tmpData);
             TryDeleteQuietly(tmpMeta);
+            TryDeleteQuietly(dataPath);
             throw;
         }
     }
@@ -323,7 +324,7 @@ public sealed class LocalFileStore : IFileStore
         var (dataPath, metaPath) = PathsFor(sc, id);
         var meta = await ReadMetaIfValidAsync(dataPath, metaPath, ct).ConfigureAwait(false);
         if (meta is null || !File.Exists(dataPath)) return null;
-        return (meta.Descriptor, new FileStream(dataPath, FileMode.Open, FileAccess.Read, FileShare.Read, 16 * 1024, useAsync: true));
+        return (meta.Descriptor, await AtomicFileIO.OpenReadAsync(dataPath, ct).ConfigureAwait(false));
     }
 
     public async Task<(OrgFile Descriptor, byte[] Bytes)?> ReadBytesAsync(string scope, string fileId, long? maxReadBytes = null, CancellationToken ct = default)
@@ -354,7 +355,7 @@ public sealed class LocalFileStore : IFileStore
         if (!File.Exists(metaPath) || !File.Exists(dataPath)) return null;
         try
         {
-            var json = await File.ReadAllTextAsync(metaPath, Encoding.UTF8, ct).ConfigureAwait(false);
+            var json = await AtomicFileIO.ReadAllTextAsync(metaPath, ct).ConfigureAwait(false);
             var meta = JsonSerializer.Deserialize<StoredMeta>(json);
             if (meta is null) return null;
             if (_ttl is { } t && DateTimeOffset.UtcNow - meta.StoredAtUtc > t)
@@ -365,7 +366,8 @@ public sealed class LocalFileStore : IFileStore
             }
             return meta;
         }
-        catch (IOException)
+        // Deleted since the check above. A file that is only in use isn't missing.
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
         {
             return null;
         }

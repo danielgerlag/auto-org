@@ -3,6 +3,7 @@ using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
+using AutoOrg.Runtime;
 
 namespace AutoOrg.Server;
 
@@ -209,7 +210,7 @@ internal static class ClientConnect
             }
             if (!OperatingSystem.IsWindows() && File.Exists(like)) File.SetUnixFileMode(partial, File.GetUnixFileMode(like));
             // Not File.Replace: killed halfway, Windows leaves the old settings under a name of its own, and possibly none at all.
-            File.Move(partial, path, overwrite: true);
+            AtomicFileIO.Replace(partial, path);
         }
         finally { File.Delete(partial); }
     }

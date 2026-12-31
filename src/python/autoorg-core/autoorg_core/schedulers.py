@@ -15,13 +15,13 @@ import hashlib
 import heapq
 import json
 import logging
-import os
 from pathlib import Path
 import threading
 import time
 from typing import Any, Callable
 import uuid
 
+from . import atomic_files
 from .bindings import ActorStoreBindingEntry, resolve_path
 
 _log = logging.getLogger(__name__)
@@ -402,9 +402,7 @@ class JsonDirReminderStore(ReminderStore):
 
     def _atomic_write(self, target: Path, data: dict[str, Any]) -> None:
         self._dir.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
-        tmp.write_text(json.dumps(data), encoding="utf-8")
-        os.replace(tmp, target)
+        atomic_files.write_text(target, json.dumps(data))
 
     @staticmethod
     def _parse_doc(d: dict[str, Any]) -> dict[str, Any]:
@@ -476,7 +474,7 @@ class JsonDirReminderStore(ReminderStore):
         with self._lock:
             p = self._path(actor_name, key, reminder_name)
             if p.exists():
-                p.unlink()
+                atomic_files.unlink(p)
 
     def peek_next_due(self, actor_prefix: str | None = None) -> float | None:
         with self._lock:
@@ -484,7 +482,7 @@ class JsonDirReminderStore(ReminderStore):
             if not self._dir.exists():
                 return None
             for p in self._dir.glob("*.reminder.json"):
-                rec = self._parse_doc(json.loads(p.read_text(encoding="utf-8")))
+                rec = self._parse_doc(json.loads(atomic_files.read_text(p)))
                 if actor_prefix is not None and not rec["actor_name"].startswith(actor_prefix):
                     continue
                 due = rec["next_due_sec"]
@@ -499,7 +497,7 @@ class JsonDirReminderStore(ReminderStore):
             if not self._dir.exists():
                 return claimed
             for p in list(self._dir.glob("*.reminder.json")):
-                rec = self._parse_doc(json.loads(p.read_text(encoding="utf-8")))
+                rec = self._parse_doc(json.loads(atomic_files.read_text(p)))
                 if actor_prefix is not None and not rec["actor_name"].startswith(actor_prefix):
                     continue
                 if rec["next_due_sec"] > now:
@@ -520,7 +518,7 @@ class JsonDirReminderStore(ReminderStore):
             p = self._path(tick.actor_name, tick.key, tick.reminder_name)
             if not p.exists():
                 return
-            rec = self._parse_doc(json.loads(p.read_text(encoding="utf-8")))
+            rec = self._parse_doc(json.loads(atomic_files.read_text(p)))
             if rec["schedule_id"] != tick.schedule_id or rec["tick_seq"] != tick.tick_seq - 1:
                 return
             period = rec["period_sec"]
@@ -530,14 +528,14 @@ class JsonDirReminderStore(ReminderStore):
                     rec["schedule_id"], tick.claimed_at + period, period, tick.tick_seq,
                 ))
             else:
-                p.unlink(missing_ok=True)
+                atomic_files.unlink(p)
 
     def list_active(self, actor_prefix: str | None = None) -> list[ScheduledReminderInfo]:
         out: list[ScheduledReminderInfo] = []
         with self._lock:
             if self._dir.exists():
                 for p in self._dir.glob("*.reminder.json"):
-                    rec = self._parse_doc(json.loads(p.read_text(encoding="utf-8")))
+                    rec = self._parse_doc(json.loads(atomic_files.read_text(p)))
                     if actor_prefix is not None and not rec["actor_name"].startswith(actor_prefix):
                         continue
                     out.append(ScheduledReminderInfo(

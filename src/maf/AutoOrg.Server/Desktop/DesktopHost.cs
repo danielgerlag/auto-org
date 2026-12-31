@@ -308,7 +308,7 @@ internal static class DesktopHost
 
     internal static void Detach(string logPath)
     {
-        if (File.Exists(logPath) && new FileInfo(logPath).Length > 10 * 1024 * 1024) File.Move(logPath, logPath + ".1", overwrite: true);
+        if (File.Exists(logPath) && new FileInfo(logPath).Length > 10 * 1024 * 1024) AtomicFileIO.Replace(logPath, logPath + ".1");
         var options = new FileStreamOptions { Mode = FileMode.Append, Access = FileAccess.Write, Share = FileShare.ReadWrite | FileShare.Delete };
         if (!OperatingSystem.IsWindows())
         {
