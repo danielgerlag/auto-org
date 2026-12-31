@@ -192,16 +192,17 @@ internal sealed class BatchDelivery(
             || IsTransientProviderError(ex.InnerException));
 
     /// <summary>
-    /// Whether the next effect can repeat an irreversible call. A stateless actor or an agent keeps nothing that shows
-    /// whether its tools were called. A stateful actor commits its own batch.
+    /// Whether delivering the rest of the batch can repeat an irreversible call. A stateless actor or an agent keeps nothing that
+    /// shows whether its tools were called. A stateful actor commits its own batch. This looks at every effect that isn't stored
+    /// as delivered: when a checkpoint fails, the call that was tried can be behind the stored cursor.
     /// </summary>
-    public bool MayRepeatToolCall(ActorDeliveryBatch batch) => batch.CurrentEffect switch
+    public bool MayRepeatToolCall(ActorDeliveryBatch batch) => batch.Effects.Skip(batch.DeliveredThrough).Any(e => e.Effect switch
     {
         InvokeIrreversibleToolOutbox => true,
         EmitMessageOutbox emit => instances.Current.Agents.ContainsKey(emit.Target)
             || (instances.Current.Actors.TryGetValue(emit.Target, out var receiver) && receiver.IsStateless),
         _ => false
-    };
+    });
 
     /// <summary>Records that an operator stopped a batch, which is dead now.</summary>
     public void RecordStopped(ActorDecl actor, string key, ActorDeliveryBatch stopped)

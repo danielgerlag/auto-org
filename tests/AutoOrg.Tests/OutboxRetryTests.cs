@@ -18,6 +18,8 @@ public sealed class OutboxRetryTests
         org Payments version "1.0"
         msg Pay(id: Id, n: Int)
         msg Split(id: Id, n: Int)
+        msg Announce(id: Id, n: Int)
+        msg Announced(id: Id)
         irreversible tool Bank {
           transfer(n: Int) -> Str
         }
@@ -26,6 +28,11 @@ public sealed class OutboxRetryTests
           on p: Pay from Client {
             last = p.n
             call Bank.transfer(p.n)
+          }
+          on a: Announce from Client {
+            last = a.n
+            emit Announced(a.id) -> External
+            call Bank.transfer(a.n)
           }
           on s: Split from Client {
             last = s.n
@@ -214,6 +221,21 @@ public sealed class OutboxRetryTests
         await desk.Engine.RecoverPendingOutboxesAsync();
         Assert.Equal(calls + 1, desk.Bank.Calls.Count);
         Assert.Empty(await desk.Engine.ListDeadOutboxBatchesAsync());
+    }
+
+    /// <summary>The stored cursor then still points at the emit, although it was the transfer that got no answer.</summary>
+    [Fact]
+    public async Task ALostCheckpointDoesNotHideACallThatMayHaveHappened()
+    {
+        await using var desk = new Desk();
+        desk.Store.LosesCheckpoints = true;
+        desk.Bank.Answer = () => new TimeoutException("no answer");
+        await desk.PayAsync(1, "Announce");
+        desk.Clock.Elapsed = TimeSpan.FromDays(3);
+        await desk.Engine.RecoverPendingOutboxesAsync();
+        Assert.Single(desk.Bank.Calls);
+        var dead = Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync());
+        Assert.Equal((0, true), (dead.Batch.DeliveredThrough, dead.NeedsConfirmation));
     }
 
     /// <summary>A requeue inside the window needs no check, but it can't stretch the automatic retries past the end of the window.</summary>
