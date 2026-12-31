@@ -28,6 +28,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private readonly ActorTurnLog _turnLog;
     private readonly EnvelopeRouter _router;
     private readonly BatchDelivery _batches;
+    private readonly OutboxDeliveryLeases _outboxLeases;
     private readonly EnclosingDelivery _enclosing = new();
     private readonly List<ExternalOutputEvent> _externalOutputs = [];
     private volatile bool _disposed;
@@ -311,10 +312,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
             new PromptBuilder(config, Memory, _files, _events), _budgetGate, _receiverWaits, TimeProvider, _events);
         OutboxRetry = OutboxRetryPolicy.From(config.DeliveryBinding);
         // The router and batch delivery call each other: a batch's emits are routed, and a routed turn commits a batch.
-        var leases = new OutboxDeliveryLeases(ActorStore, OutboxLeaseOwner, spec.Name, TimeProvider,
+        _outboxLeases = new OutboxDeliveryLeases(ActorStore, OutboxLeaseOwner, spec.Name, TimeProvider,
             () => OutboxLeaseDuration, (corr, principal, kind, detail) => RecordFlight(corr, principal, kind, detail));
         _batches = new BatchDelivery(
-            _instances, ActorStore, leases, Outbox, InternalDelivery, _enclosing, _events, () => OutboxRetry, TimeProvider,
+            _instances, _outboxLeases, Outbox, InternalDelivery, _enclosing, _events, () => OutboxRetry, TimeProvider,
             context => new LocalOutboxHost(_router!, roleTaskHandler, context));
         _router = new EnvelopeRouter(
             _instances, _actorTurns, _agentTurns, _batches, InternalDelivery, IngressAdmission, _files, _enclosing, _events, DeliverOutputAsync);
@@ -956,26 +957,44 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     public Task<OutboxBatchResult> RetryOutboxBatchNowAsync(string batchId, CancellationToken ct = default)
         => RequeueAsync(batchId, dead: false, confirmed: false, ct);
 
-    private async Task<OutboxBatchResult> RequeueAsync(string batchId, bool dead, bool confirmed, CancellationToken ct)
-    {
-        if (await FindBatchAsync(batchId, ct).ConfigureAwait(false) is not var (actor, key, batch)) return new(OutboxBatchChange.NotFound);
-        if (batch.Dead != dead) return new(OutboxBatchChange.WrongStatus, actor.Name, key);
-        if (!confirmed && NeedsConfirmation(batch)) return new(OutboxBatchChange.NeedsConfirmation, actor.Name, key);
-        if (await _batches.TryRequeueAsync(actor, key, batch, restartWindow: confirmed, ct).ConfigureAwait(false) is not { } requeued)
-            return new(OutboxBatchChange.Delivering, actor.Name, key);
-        if (!requeued) return new(OutboxBatchChange.WrongStatus, actor.Name, key);
-        RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_BATCH_REQUEUED",
-            $"batch={batchId}{(confirmed ? " confirmed=true" : "")}");
-        return new(OutboxBatchChange.Done, actor.Name, key);
-    }
+    private Task<OutboxBatchResult> RequeueAsync(string batchId, bool dead, bool confirmed, CancellationToken ct)
+        => ChangeFailedAsync(batchId, dead, async (actor, key, batch, owner) =>
+        {
+            if (!confirmed && NeedsConfirmation(batch)) return OutboxBatchChange.NeedsConfirmation;
+            if (!await ActorStore.RequeueClaimedBatchAsync(actor.Name, key, batchId, owner, dead, restartWindow: confirmed, ct).ConfigureAwait(false))
+                return null;
+            RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_BATCH_REQUEUED",
+                $"batch={batchId}{(confirmed ? " confirmed=true" : "")}");
+            return OutboxBatchChange.Done;
+        }, ct);
 
     /// <summary>Stops retrying a batch and parks it as dead, so it can be requeued or discarded.</summary>
-    public async Task<OutboxBatchResult> StopRetryingOutboxBatchAsync(string batchId, CancellationToken ct = default)
+    public Task<OutboxBatchResult> StopRetryingOutboxBatchAsync(string batchId, CancellationToken ct = default)
+        => ChangeFailedAsync(batchId, dead: false, async (actor, key, batch, owner) =>
+        {
+            var failure = new BatchFailure($"Stopped by an operator. Last error: {batch.LastError}", TimeProvider.GetUtcNow(), NextAttemptAtUtc: null);
+            if (await ActorStore.RecordClaimedBatchFailureAsync(actor.Name, key, batchId, owner, failure, ct).ConfigureAwait(false) is not { } stopped)
+                return null;
+            _batches.RecordStopped(actor, key, stopped);
+            return OutboxBatchChange.Done;
+        }, ct);
+
+    /// <summary>
+    /// Runs <paramref name="change"/> on a failed batch under a lease, so no attempt runs meanwhile and the batch it gets is
+    /// current. It returns null when that lease is gone.
+    /// </summary>
+    private async Task<OutboxBatchResult> ChangeFailedAsync(
+        string batchId, bool dead, Func<ActorDecl, string, ActorDeliveryBatch, string, Task<OutboxBatchChange?>> change, CancellationToken ct)
     {
-        if (await FindBatchAsync(batchId, ct).ConfigureAwait(false) is not var (actor, key, batch)) return new(OutboxBatchChange.NotFound);
-        if (batch.Dead || batch.FirstFailedAtUtc is null) return new(OutboxBatchChange.WrongStatus, actor.Name, key);
-        var stopped = await _batches.TryStopAsync(actor, key, batch, ct).ConfigureAwait(false);
-        return new(stopped ? OutboxBatchChange.Done : OutboxBatchChange.Delivering, actor.Name, key);
+        if (await FindBatchAsync(batchId, ct).ConfigureAwait(false) is not var (actor, key, found)) return new(OutboxBatchChange.NotFound);
+        if (!found.IsFailed(dead)) return new(OutboxBatchChange.WrongStatus, actor.Name, key);
+        var result = await _outboxLeases.TryChangeAsync(actor, key, batchId, async (current, owner) => current switch
+        {
+            null => OutboxBatchChange.NotFound,
+            _ when !current.IsFailed(dead) => OutboxBatchChange.WrongStatus,
+            _ => await change(actor, key, current, owner).ConfigureAwait(false)
+        }, ct).ConfigureAwait(false);
+        return new(result ?? OutboxBatchChange.Delivering, actor.Name, key);
     }
 
     public async Task<OutboxBatchResult> DiscardDeadOutboxBatchAsync(string batchId, CancellationToken ct = default)

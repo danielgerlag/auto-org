@@ -1207,10 +1207,10 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             WrittenActors.Add(actorName);
             return inner.RecordClaimedBatchFailureAsync(actorName, key, batchId, owner, failure, ct);
         }
-        public Task<bool> RequeueBatchAsync(string actorName, string key, string batchId, bool dead, bool restartWindow, CancellationToken ct = default)
+        public Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default)
         {
             WrittenActors.Add(actorName);
-            return inner.RequeueBatchAsync(actorName, key, batchId, dead, restartWindow, ct);
+            return inner.RequeueClaimedBatchAsync(actorName, key, batchId, owner, dead, restartWindow, ct);
         }
         public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
         {

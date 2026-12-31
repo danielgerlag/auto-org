@@ -988,11 +988,12 @@ public sealed class PostgresActorStateStore : IActorStateStore
         return updated;
     }
 
-    public async Task<bool> RequeueBatchAsync(string actorName, string key, string batchId, bool dead, bool restartWindow, CancellationToken ct = default)
+    public async Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default)
     {
         bool requeued = false;
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
         await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
+        if (!await LockClaimAsync(conn, tx, actorName, key, batchId, owner, ct).ConfigureAwait(false)) return false;
         string? raw;
         await using (var select = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors WHERE actor_name = @a AND actor_key = @k FOR UPDATE", conn, tx))
         {

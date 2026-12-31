@@ -114,13 +114,17 @@ public sealed class PersistenceContractTests : IDisposable
         Assert.Equal((firstFailed, next), (waiting.FirstFailedAtUtc, waiting.NextAttemptAtUtc));
         Assert.Empty(await RecoverableAsync());
 
-        Assert.False(await store.RequeueBatchAsync(actorName, "retry", behind.BatchId, dead: false, restartWindow: false));
-        Assert.False(await store.RequeueBatchAsync(actorName, "retry", head.BatchId, dead: true, restartWindow: false));
-        // An attempt may be running. Losing its lease would let another replica make the same call.
-        Assert.True(await store.TryClaimBatchAsync(actorName, "retry", head.BatchId, "delivering", TimeSpan.FromMinutes(1)));
-        Assert.True(await store.RequeueBatchAsync(actorName, "retry", head.BatchId, dead: false, restartWindow: false));
-        Assert.False(await store.TryClaimBatchAsync(actorName, "retry", head.BatchId, "other", TimeSpan.FromMinutes(1)));
-        await store.ReleaseBatchClaimAsync(actorName, "retry", head.BatchId, "delivering");
+        // Only the holder of a lease can requeue: a running attempt would record its result over the change.
+        async Task<bool> RequeueAsync(string id, bool dead, bool restartWindow, string owner = "operator")
+        {
+            Assert.True(await store.TryClaimBatchAsync(actorName, "retry", id, "operator", TimeSpan.FromMinutes(1)));
+            try { return await store.RequeueClaimedBatchAsync(actorName, "retry", id, owner, dead, restartWindow); }
+            finally { await store.ReleaseBatchClaimAsync(actorName, "retry", id, "operator"); }
+        }
+        Assert.False(await RequeueAsync(behind.BatchId, dead: false, restartWindow: false));
+        Assert.False(await RequeueAsync(head.BatchId, dead: true, restartWindow: false));
+        Assert.False(await RequeueAsync(head.BatchId, dead: false, restartWindow: false, owner: "other"));
+        Assert.True(await RequeueAsync(head.BatchId, dead: false, restartWindow: false));
         var retried = await StoredAsync(head.BatchId);
         Assert.Equal((0, 0, (DateTimeOffset?)null, firstFailed), (retried.Attempts, retried.LimitedAttempts, retried.NextAttemptAtUtc, retried.FirstFailedAtUtc));
         Assert.Equal([head.BatchId, behind.BatchId], await RecoverableAsync());
@@ -137,8 +141,8 @@ public sealed class PersistenceContractTests : IDisposable
         await store.RecordBatchFailureAsync(actorName, "retry", head.BatchId, new BatchFailure("refused", DateTimeOffset.UtcNow, NextAttemptAtUtc: null));
         Assert.True((await StoredAsync(head.BatchId)).Dead);
         Assert.Empty(await RecoverableAsync());
-        Assert.False(await store.RequeueBatchAsync(actorName, "retry", head.BatchId, dead: false, restartWindow: true));
-        Assert.True(await store.RequeueBatchAsync(actorName, "retry", head.BatchId, dead: true, restartWindow: true));
+        Assert.False(await RequeueAsync(head.BatchId, dead: false, restartWindow: true));
+        Assert.True(await RequeueAsync(head.BatchId, dead: true, restartWindow: true));
         Assert.Null((await StoredAsync(head.BatchId)).FirstFailedAtUtc);
         await store.AcknowledgeAsync(actorName, "retry", head.BatchId);
         await store.AcknowledgeAsync(actorName, "retry", behind.BatchId);

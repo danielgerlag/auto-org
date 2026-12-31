@@ -71,9 +71,8 @@ In `IActorStateStore`, a member that affects delivery or reporting has no defaul
 | `LoadAllAsync`, `LoadOneAsync`, `CommitAsync` | Read actors. Write state and a new batch atomically, and keep older batches. |
 | `AcquireDistributedLockAsync` | Exclude other writers for one turn. With a single writer process, return `NoopAsyncDisposable.Instance`. If commits must use the session that owns the lock, return an `IActorTurn`. |
 | `TryClaimBatchAsync`, `ReleaseBatchClaimAsync` | Lease a batch to one deliverer. Use `BatchLeaseTable` for a single process, or `ConditionalBatchLeases` for a store with ETags. |
-| `TryCheckpointBatchAsync`, `TryAcknowledgeBatchAsync`, `RecordClaimedBatchFailureAsync` | Change the batch only while the caller holds a live lease, in one atomic step. Otherwise change nothing and return `false` or `null`. |
+| `TryCheckpointBatchAsync`, `TryAcknowledgeBatchAsync`, `RecordClaimedBatchFailureAsync`, `RequeueClaimedBatchAsync` | Change the batch only while the caller holds a live lease, in one atomic step. Otherwise change nothing and return `false` or `null`. |
 | `AcknowledgeAsync`, `RecordBatchFailureAsync` | Make the same changes whoever holds the lease. |
-| `RequeueBatchAsync` | Make a dead or retrying batch due now, for an operator. Return whether it was one of these. |
 | `DiscardDeadBatchAsync` | Drop a dead batch for an operator. Return whether the batch was found dead. |
 | `GetPendingOutboxStatsAsync` | Count the batches in the outbox, including dead ones, and report the age of the oldest. |
 

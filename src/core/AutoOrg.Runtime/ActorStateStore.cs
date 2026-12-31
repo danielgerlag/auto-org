@@ -44,7 +44,8 @@ public sealed record ActorDeliveryBatch(
     /// <summary>The effect to deliver next. Null when only replays are left.</summary>
     public OutboxEffect? CurrentEffect => DeliveredThrough < Effects.Count ? Effects[DeliveredThrough].Effect : null;
 
-    internal bool IsFailed(bool dead) => Dead == dead && (dead || FirstFailedAtUtc is not null);
+    /// <summary>Whether the batch is dead, or for false, whether it failed and is tried again by itself.</summary>
+    public bool IsFailed(bool dead) => Dead == dead && (dead || FirstFailedAtUtc is not null);
 
     internal ActorDeliveryBatch Failed(BatchFailure failure) => this with
     {
@@ -215,11 +216,12 @@ public interface IActorStateStore
         string actorName, string key, string batchId, string owner, BatchFailure failure, CancellationToken ct = default);
     /// <summary>
     /// Makes a batch due now, with a new count of attempts. False when it isn't in the state that <paramref name="dead"/>
-    /// expects, checked in the same atomic step. An attempt that is running keeps its lease.
+    /// expects,
+    /// or when <paramref name="owner"/> no longer holds a live lease on it. Both are checked in the same atomic step.
     /// </summary>
     /// <param name="dead">True for a dead batch, false for one that failed and is tried again by itself.</param>
     /// <param name="restartWindow">Also forget when it first failed, because someone checked that repeating it is safe.</param>
-    Task<bool> RequeueBatchAsync(string actorName, string key, string batchId, bool dead, bool restartWindow, CancellationToken ct = default);
+    Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default);
     /// <summary>Explicitly discards a dead batch (admin action).</summary>
     Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default);
     /// <summary>
@@ -529,27 +531,28 @@ public sealed class InMemoryActorStateStore : IActorStateStore
         return updated is null ? null : ActorStateCodec.CloneBatch(updated);
     }
 
-    public Task<bool> RequeueBatchAsync(string actorName, string key, string batchId, bool dead, bool restartWindow, CancellationToken ct = default)
-    {
-        bool requeued = false;
-        lock (_gate)
+    public Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default)
+        => Task.FromResult(_leases.RunIfHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow, () =>
         {
-            if (_store.TryGetValue((actorName, key), out var rec))
+            bool requeued = false;
+            lock (_gate)
             {
-                for (int i = 0; i < rec.PendingBatches.Count; i++)
+                if (_store.TryGetValue((actorName, key), out var rec))
                 {
-                    var b = rec.PendingBatches[i];
-                    if (b.BatchId == batchId && b.IsFailed(dead))
+                    for (int i = 0; i < rec.PendingBatches.Count; i++)
                     {
-                        rec.PendingBatches[i] = b.Requeued(restartWindow);
-                        requeued = true;
-                        break;
+                        var b = rec.PendingBatches[i];
+                        if (b.BatchId == batchId && b.IsFailed(dead))
+                        {
+                            rec.PendingBatches[i] = b.Requeued(restartWindow);
+                            requeued = true;
+                            break;
+                        }
                     }
                 }
             }
-        }
-        return Task.FromResult(requeued);
-    }
+            return requeued;
+        }));
 
     public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
     {
@@ -732,20 +735,21 @@ public sealed class JsonDirActorStateStore : IActorStateStore
         if (updated?.Dead == true) LeaseTable.Release(actorName, key, batchId);
         return updated;
     }
-    public Task<bool> RequeueBatchAsync(string actorName, string key, string batchId, bool dead, bool restartWindow, CancellationToken ct = default)
-    {
-        bool requeued = false;
-        var path = FilePath(actorName, key);
-        lock (Gates.GetOrAdd(path, _ => new()))
+    public Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default)
+        => Task.FromResult(LeaseTable.RunIfHeldBy(actorName, key, batchId, owner, DateTimeOffset.UtcNow, () =>
         {
-            if (File.Exists(path))
+            bool requeued = false;
+            var path = FilePath(actorName, key);
+            lock (Gates.GetOrAdd(path, _ => new()))
             {
-                var next = ActorStateCodec.RequeueBatch(File.ReadAllText(path), batchId, dead, restartWindow, out requeued);
-                if (requeued) AtomicFileIO.WriteAllTextAtomic(path, next);
+                if (File.Exists(path))
+                {
+                    var next = ActorStateCodec.RequeueBatch(File.ReadAllText(path), batchId, dead, restartWindow, out requeued);
+                    if (requeued) AtomicFileIO.WriteAllTextAtomic(path, next);
+                }
             }
-        }
-        return Task.FromResult(requeued);
-    }
+            return requeued;
+        }));
     public Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
     {
         bool discarded = false;

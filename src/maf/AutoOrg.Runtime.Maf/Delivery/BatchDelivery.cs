@@ -11,7 +11,6 @@ namespace AutoOrg.Runtime.Maf;
 /// </summary>
 internal sealed class BatchDelivery(
     ActorInstances instances,
-    IActorStateStore store,
     OutboxDeliveryLeases leases,
     OutboxDispatcher dispatcher,
     InternalDeliveryController flow,
@@ -204,26 +203,9 @@ internal sealed class BatchDelivery(
         _ => false
     };
 
-    /// <summary>Parks a retrying batch as dead. False when it is being delivered right now.</summary>
-    public async Task<bool> TryStopAsync(ActorDecl actor, string key, ActorDeliveryBatch batch, CancellationToken ct)
-    {
-        ActorDeliveryBatch? stopped = null;
-        if (!await leases.TryChangeAsync(actor.Name, key, batch.BatchId, async caller => stopped = await store.RecordClaimedBatchFailureAsync(
-                actor.Name, key, batch.BatchId, caller, new BatchFailure($"Stopped by an operator. Last error: {batch.LastError}",
-                    clock.GetUtcNow(), NextAttemptAtUtc: null), ct).ConfigureAwait(false), ct).ConfigureAwait(false))
-            return false;
-        if (stopped is not null) RecordFailure(actor, key, stopped, "StoppedByOperator", stopped.LastError!, permanent: false);
-        return true;
-    }
-
-    /// <summary>Makes a batch due now. Null when it is being delivered right now, false when its state changed.</summary>
-    public async Task<bool?> TryRequeueAsync(
-        ActorDecl actor, string key, ActorDeliveryBatch batch, bool restartWindow, CancellationToken ct)
-    {
-        var requeued = false;
-        return await leases.TryChangeAsync(actor.Name, key, batch.BatchId, async _ => requeued = await store.RequeueBatchAsync(
-            actor.Name, key, batch.BatchId, batch.Dead, restartWindow, ct).ConfigureAwait(false), ct).ConfigureAwait(false) ? requeued : null;
-    }
+    /// <summary>Records that an operator stopped a batch, which is dead now.</summary>
+    public void RecordStopped(ActorDecl actor, string key, ActorDeliveryBatch stopped)
+        => RecordFailure(actor, key, stopped, "StoppedByOperator", stopped.LastError!, permanent: false);
 
     private void RecordFailure(ActorDecl actor, string key, ActorDeliveryBatch batch, string errorType, string error, bool permanent)
     {

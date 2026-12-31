@@ -66,17 +66,22 @@ internal sealed class OutboxDeliveryLeases(
     }
 
     /// <summary>
-    /// Changes a batch for an operator while nobody delivers it. False when an attempt is running: it would record its result
-    /// over the change, and may still succeed.
+    /// Changes a batch for an operator while nobody delivers it. <paramref name="change"/> gets the stored batch, or null when it
+    /// is gone, and the owner to write as. Returns null when an attempt is running: it would record its result over the change,
+    /// and may still succeed.
     /// </summary>
-    public async Task<bool> TryChangeAsync(string actorName, string key, string batchId, Func<string, Task> change, CancellationToken ct)
+    public async Task<T?> TryChangeAsync<T>(
+        ActorDecl actor, string key, string batchId, Func<ActorDeliveryBatch?, string, Task<T?>> change, CancellationToken ct) where T : struct
     {
         // Not the engine's own identity: that would take over the lease of a delivery in this process.
         var caller = $"operator:{Guid.NewGuid():N}";
-        if (!await _store.TryClaimBatchAsync(actorName, key, batchId, caller, _duration(), ct).ConfigureAwait(false)) return false;
-        try { await change(caller).ConfigureAwait(false); }
-        finally { await _store.ReleaseBatchClaimAsync(actorName, key, batchId, caller, CancellationToken.None).ConfigureAwait(false); }
-        return true;
+        if (!await _store.TryClaimBatchAsync(actor.Name, key, batchId, caller, _duration(), ct).ConfigureAwait(false)) return null;
+        try
+        {
+            var stored = await _store.LoadOneAsync(actor.Name, key, actor, ct).ConfigureAwait(false);
+            return await change(stored?.PendingBatches.FirstOrDefault(b => b.BatchId == batchId), caller).ConfigureAwait(false);
+        }
+        finally { await _store.ReleaseBatchClaimAsync(actor.Name, key, batchId, caller, CancellationToken.None).ConfigureAwait(false); }
     }
 
     internal sealed class Lease : IAsyncDisposable

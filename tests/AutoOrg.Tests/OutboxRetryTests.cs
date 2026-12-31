@@ -51,14 +51,14 @@ public sealed class OutboxRetryTests
     private sealed class Desk : IAsyncDisposable
     {
         private readonly OrgBundle _bundle = OrgBundle.Build(AorgParser.Parse(Source), Source, new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
-        private readonly InMemoryActorStateStore _store = new();
+        public Store Store { get; } = new();
         private OrgFabricEngine? _engine;
         public Clock Clock { get; } = new();
         public Bank Bank { get; } = new();
         public List<string> Log { get; } = [];
         public OrgFabricEngine Engine => _engine ??= new OrgFabricEngine(_bundle, ProofPolicy.DevBfs,
             new(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()), [Bank],
-            new AutoRespondRoleTaskHandler(), actorStateStore: _store, timeProvider: Clock) { OnErrorLog = Log.Add };
+            new AutoRespondRoleTaskHandler(), actorStateStore: Store, timeProvider: Clock) { OnErrorLog = Log.Add };
 
         public async Task PayAsync(int n)
         {
@@ -265,6 +265,31 @@ public sealed class OutboxRetryTests
         await desk.RunUntilAsync(TimeSpan.FromSeconds(2));
         Assert.Equal(OrgFabricEngine.OutboxBatchChange.Delivering, changed?.Change);
         Assert.Empty(await desk.Engine.ListDeadOutboxBatchesAsync());
+    }
+
+    /// <summary>The batch can be delivered after the operator's request found it and before the request gets its lease.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ABatchDeliveredMeanwhileIsNotReportedAsChanged(bool stop)
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => Http(HttpStatusCode.ServiceUnavailable);
+        await desk.PayAsync(1);
+        var id = Assert.Single(await desk.Engine.ListRetryingOutboxBatchesAsync()).Batch.BatchId;
+        desk.Store.BeforeOperatorClaim = () => desk.Store.AcknowledgeAsync("Desk", "A", id);
+        var result = await (stop ? desk.Engine.StopRetryingOutboxBatchAsync(id) : desk.Engine.RetryOutboxBatchNowAsync(id));
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.NotFound, result.Change);
+    }
+
+    private sealed class Store() : ForwardingActorStateStore(new InMemoryActorStateStore())
+    {
+        public Func<Task>? BeforeOperatorClaim { get; set; }
+        public override async Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
+        {
+            if (owner.StartsWith("operator:", StringComparison.Ordinal) && BeforeOperatorClaim is { } before) await before();
+            return await base.TryClaimBatchAsync(actorName, key, batchId, owner, lease, ct);
+        }
     }
 
     public static TheoryData<Exception, DeliveryFailureKind> Failures => new()
