@@ -110,12 +110,12 @@ failure_max_attempts = 8        # the limit for failures that don't look tempora
 
 | Failure | What happens |
 | :--- | :--- |
-| Lost or refused connection, timeout, HTTP `408`, `425`, `429` or `5xx`, a transient database error, a saturated connection pool | Repeated until `failure_window_hours` is over |
-| HTTP `401`, `403`, `404`, `409` or a redirect, a CLI tool's exit code, an error that an MCP server returns, any other exception | At most `failure_max_attempts`, about 2 minutes with the default waits. Temporary failures in between don't count |
+| Lost or refused connection, timeout, HTTP `408`, `425`, `429` or `5xx`, a transient database or storage error, a saturated connection pool | Repeated until `failure_window_hours` is over |
+| HTTP `401`, `403`, `404`, `407`, `409`, `423` or a redirect, a CLI tool's exit code, an error that an MCP server returns, any other exception | At most `failure_max_attempts`, about 2 minutes with the default waits. Temporary failures in between don't count |
 | An agent's turn whose model call failed | The same, because every attempt can cost tokens. Then the agent escalates. A turn that already had a side effect is never repeated |
-| HTTP `400`, `422` and other answers that reject the request itself, `501`, `505`, a target that doesn't exist, a denied memory write, an exceeded tool budget | Not repeated |
+| Any other HTTP `4xx`, such as `400` or `422`, `501`, `505`, a target that doesn't exist, a denied memory write, an exceeded tool budget | Not repeated |
 
-After the last attempt the batch is **dead-lettered**. A tool adapter of your own decides by what it throws: an `HttpRequestException` with a status code, a `TimeoutException`, or any exception that implements `ITemporaryFailure`.
+After the last attempt the batch is **dead-lettered**. A tool adapter of your own decides by what it throws: an `HttpRequestException` with a status code, a `TimeoutException`, or any exception that implements `ITemporaryFailure`. For an SDK's own exceptions, register a check with `DeliveryFailures.RecognizeTemporary`.
 
 The count and the window belong to one effect. When it gets through and a later effect of the batch fails, they start again. The time of the next attempt is stored with the batch, so a restart or another replica doesn't try earlier. The recovery sweep makes the attempts, so on a server they can start about 2 seconds late. A host without the sweep must call `RecoverStaleDistributedOutboxesAsync` regularly. A busy receiver isn't a failure: it uses `retry_backoff_ms` and no attempts.
 

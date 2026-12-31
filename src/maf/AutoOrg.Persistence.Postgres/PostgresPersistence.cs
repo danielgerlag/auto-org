@@ -988,7 +988,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         return updated;
     }
 
-    public async Task<bool> RequeueBatchAsync(string actorName, string key, string batchId, bool restartWindow, CancellationToken ct = default)
+    public async Task<bool> RequeueBatchAsync(string actorName, string key, string batchId, bool dead, bool restartWindow, CancellationToken ct = default)
     {
         bool requeued = false;
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
@@ -1002,7 +1002,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         }
         if (raw is not null)
         {
-            var next = ActorStateCodec.RequeueBatch(raw, batchId, restartWindow, out requeued);
+            var next = ActorStateCodec.RequeueBatch(raw, batchId, dead, restartWindow, out requeued);
             if (requeued)
             {
                 await using var upd = new NpgsqlCommand("UPDATE autoorg_actors SET payload_json = @p::jsonb, updated_at = NOW() WHERE actor_name = @a AND actor_key = @k", conn, tx);
@@ -1010,11 +1010,6 @@ public sealed class PostgresActorStateStore : IActorStateStore
                 upd.Parameters.AddWithValue("a", actorName);
                 upd.Parameters.AddWithValue("k", key);
                 await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-                await using var del = new NpgsqlCommand("DELETE FROM autoorg_outbox_claims WHERE actor_name = @a AND actor_key = @k AND batch_id = @id", conn, tx);
-                del.Parameters.AddWithValue("a", actorName);
-                del.Parameters.AddWithValue("k", key);
-                del.Parameters.AddWithValue("id", batchId);
-                await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
             }
         }
         await tx.CommitAsync(ct).ConfigureAwait(false);

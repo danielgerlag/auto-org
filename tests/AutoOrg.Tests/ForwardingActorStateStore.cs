@@ -35,8 +35,8 @@ internal abstract class ForwardingActorStateStore(IActorStateStore inner) : IAct
         => inner.RecordBatchFailureAsync(actorName, key, batchId, failure, ct);
     public virtual Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(string actorName, string key, string batchId, string owner, BatchFailure failure, CancellationToken ct = default)
         => inner.RecordClaimedBatchFailureAsync(actorName, key, batchId, owner, failure, ct);
-    public virtual Task<bool> RequeueBatchAsync(string actorName, string key, string batchId, bool restartWindow, CancellationToken ct = default)
-        => inner.RequeueBatchAsync(actorName, key, batchId, restartWindow, ct);
+    public virtual Task<bool> RequeueBatchAsync(string actorName, string key, string batchId, bool dead, bool restartWindow, CancellationToken ct = default)
+        => inner.RequeueBatchAsync(actorName, key, batchId, dead, restartWindow, ct);
     public virtual Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
         => inner.DiscardDeadBatchAsync(actorName, key, batchId, ct);
     public virtual Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)

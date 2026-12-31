@@ -425,10 +425,10 @@ public sealed class CosmosActorStateStore : IActorStateStore
         return updated;
     }
 
-    public async Task<bool> RequeueBatchAsync(string actorName, string key, string batchId, bool restartWindow, CancellationToken ct = default)
+    public async Task<bool> RequeueBatchAsync(string actorName, string key, string batchId, bool dead, bool restartWindow, CancellationToken ct = default)
     {
         bool requeued = false;
-        await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RequeueBatch(raw, batchId, restartWindow, out requeued), ct).ConfigureAwait(false);
+        await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RequeueBatch(raw, batchId, dead, restartWindow, out requeued), ct).ConfigureAwait(false);
         return requeued;
     }
 

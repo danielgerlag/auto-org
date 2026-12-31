@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Data.Common;
 using System.Net.Sockets;
 using AutoOrg.Core;
@@ -77,7 +78,8 @@ public sealed class OutboxRetryWindowException(DateTimeOffset firstFailedAt, str
 
 /// <summary>
 /// An exception with this says that the same call can succeed later, so it is repeated for the whole
-/// <see cref="OutboxRetryPolicy.Window"/>. For adapters whose errors <see cref="DeliveryFailures"/> doesn't know.
+/// <see cref="OutboxRetryPolicy.Window"/>. For adapters whose errors <see cref="DeliveryFailures"/> doesn't know. For an
+/// exception type that isn't yours, use <see cref="DeliveryFailures.RecognizeTemporary"/>.
 /// </summary>
 public interface ITemporaryFailure;
 
@@ -85,6 +87,11 @@ public interface ITemporaryFailure;
 public static class DeliveryFailures
 {
     private const string AgentTurnKey = "autoorg.agent_turn";
+    private static ImmutableArray<Func<Exception, bool>> _recognizers = [];
+
+    /// <summary>Adds a check for the temporary failures of an SDK that this assembly doesn't reference.</summary>
+    public static void RecognizeTemporary(Func<Exception, bool> isTemporary)
+        => ImmutableInterlocked.Update(ref _recognizers, (all, added) => all.Add(added), isTemporary);
 
     /// <summary>Marks the failure of an agent's turn, which costs model tokens each time it is repeated.</summary>
     public static void MarkAgentTurn(Exception error) => error.Data[AgentTurnKey] = true;
@@ -97,6 +104,7 @@ public static class DeliveryFailures
         if (IsAgentTurn(error)) return DeliveryFailureKind.Limited;
         for (var cause = error; cause is not null; cause = cause.InnerException)
         {
+            if (_recognizers.Any(isTemporary => isTemporary(cause))) return DeliveryFailureKind.Temporary;
             switch (cause)
             {
                 case OutboxRetryWindowException:
@@ -115,13 +123,14 @@ public static class DeliveryFailures
     }
 
     /// <summary>
-    /// A status that a deployment, a credential or a concurrent request can cause (401, 403, 404, 409, a redirect) is
-    /// <see cref="DeliveryFailureKind.Limited"/>. One that rejects this request as it is written is permanent.
+    /// A status that a deployment, a credential or a concurrent request can cause (a redirect, 401, 403, 404, 407, 409, 423)
+    /// is <see cref="DeliveryFailureKind.Limited"/>. The other 4xx reject the request as it is written.
     /// </summary>
     public static DeliveryFailureKind KindOfStatus(int status) => status switch
     {
         408 or 425 or 429 => DeliveryFailureKind.Temporary,
-        400 or 402 or 405 or 406 or 410 or 411 or 413 or 414 or 415 or 416 or 417 or 422 or 431 or 451 or 501 or 505 => DeliveryFailureKind.Permanent,
+        401 or 403 or 404 or 407 or 409 or 423 => DeliveryFailureKind.Limited,
+        >= 400 and < 500 or 501 or 505 => DeliveryFailureKind.Permanent,
         >= 500 => DeliveryFailureKind.Temporary,
         _ => DeliveryFailureKind.Limited
     };

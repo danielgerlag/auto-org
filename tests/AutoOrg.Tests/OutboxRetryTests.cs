@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
@@ -86,6 +87,8 @@ public sealed class OutboxRetryTests
 
         public ValueTask DisposeAsync() => Engine.DisposeAsync();
     }
+
+    private static Exception Cosmos(HttpStatusCode status) => new Microsoft.Azure.Cosmos.CosmosException("cosmos", status, 0, "", 0);
 
     private static HttpRequestException Http(HttpStatusCode status) => new($"returned {(int)status}", null, status);
 
@@ -274,6 +277,11 @@ public sealed class OutboxRetryTests
         { Http(HttpStatusCode.Redirect), DeliveryFailureKind.Limited },
         { Http(HttpStatusCode.NotImplemented), DeliveryFailureKind.Permanent },
         { Http(HttpStatusCode.UnprocessableEntity), DeliveryFailureKind.Permanent },
+        { Http(HttpStatusCode.PreconditionFailed), DeliveryFailureKind.Permanent },
+        { new Azure.RequestFailedException(503, "busy"), DeliveryFailureKind.Temporary },
+        { new Azure.RequestFailedException(404, "no table"), DeliveryFailureKind.Limited },
+        { Cosmos(HttpStatusCode.TooManyRequests), DeliveryFailureKind.Temporary },
+        { Cosmos(HttpStatusCode.Forbidden), DeliveryFailureKind.Limited },
         { new HttpRequestException("no status and no cause"), DeliveryFailureKind.Limited },
         { new FileNotFoundException(), DeliveryFailureKind.Limited },
         { new InvalidOperationException("bug"), DeliveryFailureKind.Limited }
@@ -282,7 +290,12 @@ public sealed class OutboxRetryTests
     [Theory]
     [MemberData(nameof(Failures))]
     public void FailuresAreSortedByWhetherTheyCanPass(Exception error, DeliveryFailureKind expected)
-        => Assert.Equal(expected, DeliveryFailures.KindOf(error));
+    {
+        // Using a store loads its package, which tells the runtime about its SDK's errors.
+        RuntimeHelpers.RunModuleConstructor(typeof(AutoOrg.Persistence.AzureStorage.AzureStoragePersistence).Module.ModuleHandle);
+        RuntimeHelpers.RunModuleConstructor(typeof(AutoOrg.Persistence.Cosmos.CosmosPersistence).Module.ModuleHandle);
+        Assert.Equal(expected, DeliveryFailures.KindOf(error));
+    }
 
     [Fact]
     public async Task AnHttpToolReportsItsStatus()

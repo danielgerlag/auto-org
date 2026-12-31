@@ -101,8 +101,8 @@ Every stateful, non-reentrant actor turn must be serialized by a per-`(actorName
 
 A failed delivery is one of three kinds:
 
-- **Temporary.** A lost or refused connection, a timeout, HTTP `408`, `425`, `429` or `5xx` except `501` and `505`, or a transient database error. Repeat it for `failure_window_hours` after the first failure.
-- **Limited.** Everything unknown, HTTP `401`, `403`, `404`, `409` and `3xx`, and a failed agent turn. Repeat it until `failure_max_attempts` failures of this kind.
+- **Temporary.** A lost or refused connection, a timeout, HTTP `408`, `425`, `429` or `5xx` except `501` and `505`, or a transient error of a database or storage service. Repeat it for `failure_window_hours` after the first failure.
+- **Limited.** Everything unknown, HTTP `401`, `403`, `404`, `407`, `409`, `423` and `3xx`, and a failed agent turn. Repeat it until `failure_max_attempts` failures of this kind.
 - **Permanent.** Other `4xx`, `501`, `505`, an unknown emit target, a denied memory effect of the batch itself, and an exceeded tool budget. Don't repeat it.
 
 Rules that every runtime and store must keep:
@@ -111,7 +111,7 @@ Rules that every runtime and store must keep:
 2. **Persist.** Store `first_failed_at_utc` and `next_attempt_at_utc` in the same write as the failure. No recovery, restart or replica delivers the batch before `next_attempt_at_utc`. A waiting tool batch also holds back the later tool batches of its actor instance.
 3. **Reset.** When `delivered_through` advances, clear the failure fields in the same write. They belong to the effect that failed.
 4. **Old calls.** When the window is over, don't deliver an effect that can repeat an irreversible call. Dead-letter it. This covers a host that was down. Such an effect is a tool call, or an emit to an agent or a stateless actor.
-5. **Requeue.** Clear the failure fields except `first_failed_at_utc`. After the window, refuse to requeue an effect that rule 4 covers until the caller confirms it, and then clear that field too.
+5. **Requeue.** Clear the failure fields except `first_failed_at_utc`. After the window, refuse to requeue an effect that rule 4 covers until the caller confirms it, and then clear that field too. A requeue checks the batch's state in the same write, and leaves the lease of a running attempt alone.
 6. **Warn.** After failed attempt 5 and every 12th one after it, log a warning and record `OUTBOX_BATCH_RETRYING` with the first failure, the next attempt and the end of the window.
 7. **No attempts for a busy receiver.** A deferral uses `retry_backoff_ms` and changes none of these fields.
 
