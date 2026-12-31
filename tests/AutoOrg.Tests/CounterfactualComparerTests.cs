@@ -377,17 +377,16 @@ public sealed class CounterfactualComparerTests
             agent Helper { model "m" turns 1 receives Ask escalates Owner "Help." }
             """;
         Assert.True(CompareRequest(source, source, trace).Status == CounterfactualStatuses.IncompleteTrace, what);
-        // The agent's turn is no cause of anything that follows. In the other cases, the reply's effect on later requests is unknown.
-        var later = CompareRequest(source, source, trace, "y").Status;
-        Assert.True(what == "an agent's turn" ? later == CounterfactualStatuses.Replayed : later == CounterfactualStatuses.Uncertain, $"{what}: {later}");
+        Assert.True(CompareRequest(source, source, trace, "y").Status == CounterfactualStatuses.Uncertain, $"{what}, seen by a later request");
     }
 
     [Fact]
     public void A_turn_that_only_the_candidate_has_is_unknown_after_an_ambiguous_retry()
     {
-        var trace = StatelessTrace.Replace(StatelessTurn, StatelessTurn + "\n" + StatelessTurn.Replace("\"prob\":0.5", "\"prob\":0.9"));
-        // The candidate's message differs from the recorded one, so it runs as a turn of its own.
-        var candidate = StatelessSource.Replace("\"front\"", "\"other\"");
+        var trace = StatelessTrace.Replace(StatelessTurn, StatelessTurn + "\n" + StatelessTurn.Replace("\"prob\":0.5", "\"prob\":0.9"))
+            .Replace("\"msgType\":\"Read\",\"payload\":{\"id\":\"k\"}", "\"msgType\":\"Read\",\"payload\":{\"id\":\"other\"}");
+        // Only the candidate sends to this instance, so the recording has no turn for it.
+        var candidate = StatelessSource.Replace("Count(q.id, \"front\")", "Count(\"other\", \"front\")");
         Assert.Equal(CounterfactualStatuses.Uncertain, CompareRequest(StatelessSource, candidate, trace, "y").Status);
     }
 
