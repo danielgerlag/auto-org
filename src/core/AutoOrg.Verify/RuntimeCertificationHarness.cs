@@ -1213,8 +1213,63 @@ public static partial class RuntimeCertificationHarness
         checks.Add(new("8.1", "Shadow mode executes zero shadow irreversible tool calls (even when shadow intends Auto)", r.Ok && primaryTools == 1, $"primaryToolCalls={primaryTools}"));
         checks.Add(new("8.2", "Detects primary vs shadow decision/outbox divergence", r.Ok && divergedCount >= 1, $"divergedCount={divergedCount}"));
         checks.Add(new("8.3", "Writes structured cross-runtime shadow-diff.jsonl readable by aorg shadow-report", logValid, $"logValid={logValid}"));
+        checks.Add(await CheckStatelessRecordsAsync(adapter, tmpDir, ct));
 
         return new(8, "shadow-mode", "Zero-Side-Effect Shadow Mode & Cross-Runtime JSONL", checks.All(c => c.Passed), checks);
+    }
+
+    private const string TckStatelessRecordsSpec = """
+        org TckStatelessRecords version "1.0.0"
+          msg Quote(id: Id, risk: Float)
+          msg Quoted(id: Id, route: Str)
+          readonly tool LookupApi { peek(id: Id) -> Str }
+          irreversible tool LedgerApi { commit_work(id: Id) -> Str }
+          decision Route(risk: Float) -> Str first { risk >= tunable(0.80, 0.50..0.90) => "Review" else => "Auto" }
+          stateless actor Quoter {
+            on q: Quote from Client {
+              let seen = call LookupApi.peek(q.id)
+              call LedgerApi.commit_work(q.id)
+              emit Quoted(q.id, Route(q.risk)) -> External
+            }
+          }
+        """;
+
+    /// <summary>A stateless turn leaves no state behind, but the replay log and the shadow candidate must see it like any other.</summary>
+    private static async Task<CertificationCheckResult> CheckStatelessRecordsAsync(IRuntimeTckAdapter adapter, string tmpDir, CancellationToken ct)
+    {
+        var bundle = OrgBundle.Build(AorgParser.Parse(TckStatelessRecordsSpec), TckStatelessRecordsSpec, new ProofAttestation("dev_bfs", true, 10, 10, [], "TCK"));
+        string PathOf(string name) => Path.Combine(tmpDir, name).Replace("\\", "/");
+        var bindingsPath = PathOf("stateless_primary.toml");
+        File.WriteAllText(PathOf("stateless_cand.toml"), "[tunables]\n\"Route#0\" = 0.60\n");
+        File.WriteAllText(bindingsPath, $"""
+            [telemetry]
+            replay_log = "{PathOf("stateless_replay.jsonl")}"
+
+            [shadow]
+            tunables_file = "{PathOf("stateless_cand.toml")}"
+            divergence_log = "{PathOf("stateless_diff.jsonl")}"
+            """);
+        var r = await adapter.InvokeAsync("shadow_turn", new JsonObject
+        {
+            ["bundle"] = ParseBundleObj(bundle),
+            ["bindingsPath"] = bindingsPath,
+            ["divergenceLogPath"] = PathOf("stateless_diff.jsonl"),
+            ["envelopes"] = new JsonArray(new JsonObject
+            {
+                ["envelopeId"] = "sl-1", ["correlationId"] = "SL-1", ["sender"] = "Client", ["target"] = "Quoter", ["msgType"] = "Quote",
+                ["payload"] = new JsonObject { ["id"] = "SL-1", ["risk"] = 0.7 }
+            })
+        }, ct);
+
+        JsonObject[] Lines(string name) => File.Exists(PathOf(name))
+            ? File.ReadAllLines(PathOf(name)).Where(line => line.Length > 0).Select(line => JsonNode.Parse(line)!.AsObject()).ToArray()
+            : [];
+        JsonObject[] recorded = Lines("stateless_replay.jsonl"), shadowed = Lines("stateless_diff.jsonl");
+        bool isRecorded = recorded is [var turn] && (string?)turn["target"] == "Quoter" && turn["effectResults"] is JsonArray { Count: 1 };
+        bool isShadowed = shadowed is [var diff] && (string?)diff["Key"] == OrgStepKernel.StatelessKey && (bool?)diff["Diverged"] == true;
+        return new("8.4", "A stateless actor's turn is written to the replay log and compared with the shadow candidate",
+            r.Ok && isRecorded && isShadowed && r.Result?["primaryToolCalls"]?.GetValue<int>() == 1,
+            r.Ok ? $"recorded={isRecorded}, shadowed={isShadowed}, {r.Result?.ToJsonString()}" : r.ErrorMessage ?? "error");
     }
 
     private static async Task<CertificationSuiteResult> RunSuite9TopologyAsync(

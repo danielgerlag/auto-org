@@ -947,8 +947,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     public void RecordActorTurnStarted(OrgEnvelope envelope, string actorName) => _turnLog.Started(envelope, actorName);
 
     /// <summary>
-    /// Writes a stateful actor's turn that a host outside this engine ran to the <c>[telemetry] replay_log</c>, and compares it with
-    /// the <c>[shadow]</c> candidate. Call it before the turn commits, while nothing else can change the actor.
+    /// Writes an actor's turn that a host outside this engine ran to the <c>[telemetry] replay_log</c>, and compares it with the
+    /// <c>[shadow]</c> candidate. Call it before the turn commits, while nothing else can change the actor. For a stateless actor,
+    /// call it before the turn's effects go out.
     /// </summary>
     /// <param name="lawSha256">The bundle the turn ran under.</param>
     /// <param name="before">The actor's state when the turn began.</param>

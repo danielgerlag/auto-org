@@ -270,8 +270,13 @@ public sealed class CounterfactualComparerTests
             }
             """);
         var baseline = AorgParser.Parse(law);
-        var records = CounterfactualComparer.ParseTrace("""
+        // Only actors' turns are recorded, not agents'.
+        var workerTurn = stateless
+            ? """{"envelopeId":"w","correlationId":"first","sender":"DeskActor","target":"Worker","msgType":"Ask","payload":{"id":"k","score":0.6}}"""
+            : "";
+        var records = CounterfactualComparer.ParseTrace($$$"""
             {"envelopeId":"a","correlationId":"first","sender":"Client","target":"DeskActor","msgType":"Ask","payload":{"id":"k","score":0.6}}
+            {{{workerTurn}}}
             {"envelopeId":"b","correlationId":"first","sender":"Worker","target":"DeskActor","msgType":"Answer","payload":{"id":"k","flagged":true}}
             {"envelopeId":"c","correlationId":"later","sender":"Client","target":"DeskActor","msgType":"Inspect","payload":{"id":"k"}}
             """).Records;
@@ -290,6 +295,37 @@ public sealed class CounterfactualComparerTests
             Assert.Equal(2, report.Population.Uncertain);
             Assert.Equal(0, report.Population.Changed + report.Population.Unchanged);
         }
+    }
+
+    [Theory]
+    [InlineData("", "", "replayed", 1)]
+    [InlineData("emit Ask(q.id) -> Second", "emit Ask(q.id) -> Second, Second", "uncertain", 0)]
+    [InlineData("stateless actor Second {", "actor Second[id: Id] {", "uncertain", 0)]
+    public void Recorded_stateless_turns_are_inputs_to_their_replies(string before, string after, string status, int counted)
+    {
+        const string source = """
+            org Relays
+            msg Ask(id: Id)
+            msg Count(id: Id)
+            stateless actor First { on q: Ask from Client { emit Ask(q.id) -> Second } }
+            stateless actor Second { on q: Ask from First { emit Count(q.id) -> Total } }
+            actor Total[id: Id] {
+              state { n = 0 }
+              on c: Count from Second { n = n + 1 emit Count(id) -> External }
+            }
+            """;
+        var records = CounterfactualComparer.ParseTrace("""
+            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"First","msgType":"Ask","payload":{"id":"k"}}
+            {"envelopeId":"b","correlationId":"x","sender":"First","target":"Second","msgType":"Ask","payload":{"id":"k"}}
+            {"envelopeId":"b","correlationId":"x","sender":"First","target":"Second","msgType":"Ask","payload":{"id":"k"}}
+            {"envelopeId":"c","correlationId":"x","sender":"Second","target":"Total","msgType":"Count","payload":{"id":"k"}}
+            """).Records;
+        var candidate = before == "" ? source : source.Replace(before, after);
+        var report = CounterfactualComparer.Compare(AorgParser.Parse(source), AorgParser.Parse(candidate), records, new() { FocusCorrelationId = "x" });
+
+        Assert.Equal(status, report.Focus!.Diff!.Status);
+        Assert.Equal(counted, report.Focus.Diff.Candidate.Intents.Count);
+        Assert.Equal(0, report.Trace.BaselineUnreproducedDeliveries);
     }
 
     [Fact]

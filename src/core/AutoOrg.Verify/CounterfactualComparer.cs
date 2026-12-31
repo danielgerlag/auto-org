@@ -481,7 +481,7 @@ public static class CounterfactualComparer
                 else if (_base.Opaque.Contains(r.Sender)) o = Origin.Opaque;
                 else o = Origin.Ingress;
                 _origins[i] = o;
-                if (o == Origin.ActorEmit)
+                if (o == Origin.ActorEmit && !_base.Opaque.Contains(r.Target))
                 {
                     var payload = TryCoerce(_base, r.MsgType, ToPayload(r.Payload)) ?? ToPayload(r.Payload);
                     var sig = EmitSig(r.CorrelationId, r.Sender, r.Target, r.MsgType, payload);
@@ -508,6 +508,12 @@ public static class CounterfactualComparer
                 if (_sigs[i] is { } s) _futureEmits[s]--;
                 if (origin == Origin.Redelivery) _futureRedeliveries[r.EnvelopeId]--;
                 if (_corrSeen.Add(r.CorrelationId)) _corrOrder.Add(r.CorrelationId);
+
+                if (_base.Opaque.Contains(r.Target))
+                {
+                    NoteOpaqueTurn(i, r, origin);
+                    continue;
+                }
 
                 var env = new OrgEnvelope(r.EnvelopeId, r.CorrelationId, r.Sender, r.Target, r.MsgType, ToPayload(r.Payload));
                 var (deliverBase, baseNote, deliverCand, candNote, candUncertain) = Route(i, r, origin);
@@ -558,11 +564,37 @@ public static class CounterfactualComparer
             foreach (var (k, cIn) in _cand.OpaqueInputs)
             {
                 var bIn = _base.OpaqueInputs.GetValueOrDefault(k) ?? [];
-                if (_base.OpaqueDefinitions.GetValueOrDefault(k.Target) != _cand.OpaqueDefinitions[k.Target])
+                if (_base.OpaqueDefinitions.GetValueOrDefault(k.Target) != _cand.OpaqueDefinitions.GetValueOrDefault(k.Target))
                     CorrAcc.Note(_cand.Acc(k.Correlation).Uncertain, $"{k.Target} changed; its reply is unknown.");
                 else if (!Contains(bIn, cIn))
                     CorrAcc.Note(_cand.Acc(k.Correlation).Uncertain, $"{k.Target} receives input the recording never saw; its reply is unknown.");
             }
+        }
+
+        /// <summary>
+        /// A recorded turn of a stateless actor. It is not replayed, but it is an input that the actor's recorded output depends on.
+        /// </summary>
+        private void NoteOpaqueTurn(int index, ReplayTraceRecord r, Origin origin)
+        {
+            // An actor's emit was counted when the emitting turn was replayed, and a repeated turn has the same input.
+            if (origin is Origin.ActorEmit or Origin.Redelivery) return;
+            var input = EmitSig(r.CorrelationId, r.Sender, r.Target, r.MsgType,
+                TryCoerce(_base, r.MsgType, ToPayload(r.Payload)) ?? ToPayload(r.Payload));
+            AddOpaqueInput(_base, r.CorrelationId, r.Target, input);
+            var (deliver, note, uncertain) = (true, (string?)null, false);
+            if (origin == Origin.Opaque) (_, _, deliver, note, uncertain) = Route(index, r, origin);
+            if (deliver) AddOpaqueInput(_cand, r.CorrelationId, r.Target, input);
+            else if (uncertain)
+            {
+                CorrAcc.Note(_cand.Acc(r.CorrelationId).Uncertain, note ?? "Recorded input does not apply to the candidate.");
+                AddOpaqueInput(_cand, r.CorrelationId, r.Target, $"unknown:{input}");
+            }
+        }
+
+        private static void AddOpaqueInput(Side side, string correlation, string target, string input)
+        {
+            if (!side.OpaqueInputs.TryGetValue((correlation, target), out var inputs)) side.OpaqueInputs[(correlation, target)] = inputs = [];
+            inputs.Add(input);
         }
 
         private (bool Base, string? BaseNote, bool Cand, string? CandNote, bool CandUncertain) Route(int index, ReplayTraceRecord r, Origin origin)
@@ -949,10 +981,7 @@ public static class CounterfactualComparer
                     }
                     case EmitMessageOutbox em when side.Opaque.Contains(em.Target):
                     {
-                        var sig = EmitSig(corr, actor.Name, em.Target, em.MsgType, em.Payload);
-                        var k = (corr, em.Target);
-                        if (!side.OpaqueInputs.TryGetValue(k, out var list)) side.OpaqueInputs[k] = list = [];
-                        list.Add(sig);
+                        AddOpaqueInput(side, corr, em.Target, EmitSig(corr, actor.Name, em.Target, em.MsgType, em.Payload));
                         if (side.AgentNames.Contains(em.Target))
                         {
                             Usage.Bump(side.Usage.Agents, em.Target);

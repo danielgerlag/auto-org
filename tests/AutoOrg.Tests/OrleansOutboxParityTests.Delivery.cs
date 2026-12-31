@@ -5,6 +5,7 @@ using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Runtime.Orleans;
 using AutoOrg.Server;
+using AutoOrg.Verify;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -342,6 +343,62 @@ public sealed partial class OrleansOutboxParityTests
         Assert.Equal([false, false], engine.ShadowRunner!.Records.Select(record => record.Diverged));
         if (silo is not null) await silo.StopAsync();
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StatelessTurnsAreRecordedAndShadowed(bool orleans)
+    {
+        const string source = """
+            org StatelessRecords version "1.0.0"
+              msg Ask(id: Id, risk: Float)
+              msg Answer(id: Id, route: Str)
+              readonly tool Lookup { peek(id: Id) -> Str }
+              decision Route(risk: Float) -> Str first { risk >= tunable(0.80, 0.50..0.90) => "Review" else => "Auto" }
+              stateless actor Relay {
+                on a: Ask from Client {
+                  require a.risk > 0.0
+                  let hit = call Lookup.peek(a.id)
+                  emit Answer(a.id, Route(a.risk)) -> External
+                }
+              }
+            """;
+        var bundle = OrgBundle.Build(AorgParser.Parse(source), source);
+        using var files = new TempFolder();
+        await File.WriteAllTextAsync(files["candidate.toml"], "[tunables]\n\"Route#0\" = 0.6\n");
+        var config = TunableConfig() with
+        {
+            ShadowBinding = new ShadowBindingEntry(TunablesFile: files["candidate.toml"]),
+            TelemetryBinding = new TelemetryBindingEntry(ReplayLogPath: files["replay.jsonl"])
+        };
+        var lookup = new GatedTool("Lookup");
+        await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [lookup], new AutoRespondRoleTaskHandler());
+        using var silo = orleans ? TunableSilo(engine, config) : null;
+        if (silo is not null) await silo.StartAsync();
+        Task TellAsync(string id, string risk) => silo is null
+            ? engine.SubmitExternalAsync(id, "Client", "Relay", "Ask", new Dictionary<string, object?> { ["id"] = "K", ["risk"] = double.Parse(risk, System.Globalization.CultureInfo.InvariantCulture) }, id)
+            : OrleansOrgRouter.DeliverAsync(silo.Services.GetRequiredService<IGrainFactory>(), bundle.Spec.Actors[0], "K", new OrleansEnvelopeDto
+            {
+                EnvelopeId = id, CorrelationId = id, Sender = "Client", Target = "Relay", MsgType = "Ask", PayloadJson = new() { ["id"] = "\"K\"", ["risk"] = risk }
+            });
+
+        await TellAsync("diverges", "0.7");
+        await TellAsync("agrees", "0.2");
+        await TellAsync("blocked", "0.0");
+
+        Assert.Equal(["Auto", "Auto"], engine.GetExternalOutputs().Select(o => o.Payload["route"]));
+        Assert.Multiple(
+            () => Assert.Equal([("diverges", "Relay", 1), ("agrees", "Relay", 1), ("blocked", "Relay", 0)],
+                CounterfactualComparer.ParseTrace(string.Join('\n', files.Lines("replay.jsonl"))).Records
+                    .Select(r => (r.EnvelopeId, r.Target, r.EffectResults!.Count))),
+            () => Assert.Equal([("diverges", "Committed", true), ("agrees", "Committed", false), ("blocked", "GuardBlocked", false)],
+                engine.ShadowRunner!.Records.Select(r => (r.EnvelopeId, r.PrimaryOutcome, r.Diverged))),
+            () => Assert.Equal("Shadow:Relay[__stateless__]", Assert.Single(engine.FlightLog, f => f.EventKind == "SHADOW_DIVERGED").Principal));
+        // The candidate reuses the recorded result instead of calling the tool.
+        Assert.Equal(2, lookup.Calls.Count);
+        if (silo is not null) await silo.StopAsync();
+    }
+
     [Fact]
     public async Task ATargetLimitCapsTheTurnsOfAnActorAndABusyReceiverUsesUpNoAttempts()
     {

@@ -66,7 +66,7 @@ Limits count per silo.
 | `internal_concurrency` | How many outbox effects the silo delivers at once, for the first time. Default 64. An emit to an agent holds its place until the agent's turn ends |
 | `retry_concurrency` | The same for effects that were tried before, counted separately. Default 32 |
 | `retry_backoff_ms` | The wait before an actor's outbox tries again, after a failure or a busy receiver. Default `[100, 5000]` |
-| `[delivery.targets.<Target>] max_concurrency` | How many turns of that actor, over all its keys, or of that agent run at once. It also limits stateless actors, which the other modes don't |
+| `[delivery.targets.<Target>] max_concurrency` | How many turns of that actor, over all its keys, or of that agent run at once. |
 | `receiver_wait_ms` | How long an emit waits for a receiver at its `max_concurrency`. The sender then tries again later, which doesn't count as a failed attempt. Default 5000 for actors and no limit for agents. Keep it below the Orleans response timeout. Refused at startup when no target has a `max_concurrency` |
 | `max_waiters_per_key` | Refused at startup |
 
