@@ -915,6 +915,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         NotFound,
         /// <summary>The batch isn't dead, or isn't retrying, as the operation expects.</summary>
         WrongStatus,
+        /// <summary>It isn't in the <see cref="ActorDeliveryBatch.Version"/> that the request was made for.</summary>
+        Changed,
         NeedsConfirmation,
         /// <summary>A delivery attempt is running, and may still succeed.</summary>
         Delivering
@@ -954,15 +956,16 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
     /// <summary>Delivers a dead batch again, at the next recovery.</summary>
     /// <param name="confirmed">Someone checked that repeating its tool call is safe. The retry window starts again then.</param>
-    public Task<OutboxBatchResult> RequeueDeadOutboxBatchAsync(string batchId, bool confirmed = false, CancellationToken ct = default)
-        => RequeueAsync(batchId, dead: true, confirmed, ct);
+    /// <param name="version">Only while it is still in this <see cref="ActorDeliveryBatch.Version"/>. Null for any.</param>
+    public Task<OutboxBatchResult> RequeueDeadOutboxBatchAsync(string batchId, bool confirmed = false, string? version = null, CancellationToken ct = default)
+        => RequeueAsync(batchId, dead: true, confirmed, version, ct);
 
     /// <summary>Tries a retrying batch at the next recovery instead of at its next attempt.</summary>
-    public Task<OutboxBatchResult> RetryOutboxBatchNowAsync(string batchId, CancellationToken ct = default)
-        => RequeueAsync(batchId, dead: false, confirmed: false, ct);
+    public Task<OutboxBatchResult> RetryOutboxBatchNowAsync(string batchId, string? version = null, CancellationToken ct = default)
+        => RequeueAsync(batchId, dead: false, confirmed: false, version, ct);
 
-    private Task<OutboxBatchResult> RequeueAsync(string batchId, bool dead, bool confirmed, CancellationToken ct)
-        => ChangeFailedAsync(batchId, dead, async (actor, key, batch, owner) =>
+    private Task<OutboxBatchResult> RequeueAsync(string batchId, bool dead, bool confirmed, string? version, CancellationToken ct)
+        => ChangeFailedAsync(batchId, dead, version, async (actor, key, batch, owner) =>
         {
             if (!confirmed && NeedsConfirmation(batch)) return OutboxBatchChange.NeedsConfirmation;
             if (!await ActorStore.RequeueClaimedBatchAsync(actor.Name, key, batchId, owner, dead, restartWindow: confirmed, ct).ConfigureAwait(false))
@@ -973,8 +976,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         }, ct);
 
     /// <summary>Stops retrying a batch and parks it as dead, so it can be requeued or discarded.</summary>
-    public Task<OutboxBatchResult> StopRetryingOutboxBatchAsync(string batchId, CancellationToken ct = default)
-        => ChangeFailedAsync(batchId, dead: false, async (actor, key, batch, owner) =>
+    public Task<OutboxBatchResult> StopRetryingOutboxBatchAsync(string batchId, string? version = null, CancellationToken ct = default)
+        => ChangeFailedAsync(batchId, dead: false, version, async (actor, key, batch, owner) =>
         {
             var failure = new BatchFailure($"Stopped by an operator. Last error: {batch.LastError}", TimeProvider.GetUtcNow(), NextAttemptAtUtc: null);
             if (await ActorStore.RecordClaimedBatchFailureAsync(actor.Name, key, batchId, owner, failure, ct).ConfigureAwait(false) is not { } stopped)
@@ -988,7 +991,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     /// current. It returns null when that lease is gone.
     /// </summary>
     private async Task<OutboxBatchResult> ChangeFailedAsync(
-        string batchId, bool dead, Func<ActorDecl, string, ActorDeliveryBatch, string, Task<OutboxBatchChange?>> change, CancellationToken ct)
+        string batchId, bool dead, string? version, Func<ActorDecl, string, ActorDeliveryBatch, string, Task<OutboxBatchChange?>> change, CancellationToken ct)
     {
         if (await FindBatchAsync(batchId, ct).ConfigureAwait(false) is not var (actor, key, found)) return new(OutboxBatchChange.NotFound);
         if (!found.IsFailed(dead)) return new(OutboxBatchChange.WrongStatus, actor.Name, key);
@@ -996,6 +999,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             null => OutboxBatchChange.NotFound,
             _ when !current.IsFailed(dead) => OutboxBatchChange.WrongStatus,
+            _ when version is not null && version != current.Version => OutboxBatchChange.Changed,
             _ => await change(actor, key, current, owner).ConfigureAwait(false)
         }, ct).ConfigureAwait(false);
         return new(result ?? OutboxBatchChange.Delivering, actor.Name, key);

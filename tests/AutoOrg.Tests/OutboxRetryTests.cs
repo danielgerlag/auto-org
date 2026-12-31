@@ -299,6 +299,27 @@ public sealed class OutboxRetryTests
         Assert.Equal(2, desk.Bank.Calls[^1].Transfer);
     }
 
+    /// <summary>The first call of the batch gets through between the operator's look at it and the lease, and the second fails.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARequestForOneEffectDoesNotChangeTheNext(bool stop)
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => Http(HttpStatusCode.ServiceUnavailable);
+        await desk.PayAsync(1, "Split");
+        var seen = Assert.Single(await desk.Engine.ListRetryingOutboxBatchesAsync()).Batch;
+        await desk.RunUntilAsync(TimeSpan.FromSeconds(4));
+        Assert.Equal(seen.Version, Assert.Single(await desk.Engine.ListRetryingOutboxBatchesAsync()).Batch.Version);
+
+        desk.Bank.Answer = () => desk.Bank.Calls[^1].Transfer == 1 ? null : Http(HttpStatusCode.ServiceUnavailable);
+        while (desk.Bank.Calls[^1].Transfer == 1) await desk.RunUntilAsync(desk.Clock.Elapsed + TimeSpan.FromSeconds(1));
+        var result = await (stop ? desk.Engine.StopRetryingOutboxBatchAsync(seen.BatchId, seen.Version) : desk.Engine.RetryOutboxBatchNowAsync(seen.BatchId, seen.Version));
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Changed, result.Change);
+        var now = Assert.Single(await desk.Engine.ListRetryingOutboxBatchesAsync()).Batch;
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await desk.Engine.StopRetryingOutboxBatchAsync(seen.BatchId, now.Version)).Change);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

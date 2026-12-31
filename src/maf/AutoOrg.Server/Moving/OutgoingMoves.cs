@@ -115,14 +115,23 @@ internal sealed class OutgoingMoves(DesktopProfile profile, IOrgRegistryStore re
     {
         for (var waited = System.Diagnostics.Stopwatch.StartNew(); waited.Elapsed < Quiet; await Task.Delay(200, ct).ConfigureAwait(false))
         {
-            var open = 0;
-            if (org.Inbox is { } inbox)
-                foreach (var status in new[] { InboxStatus.Queued, InboxStatus.Leased, InboxStatus.HandedOff })
-                    open += (await inbox.Store.ListAsync(inbox.Scope, status, null, 1, ct).ConfigureAwait(false)).Entries.Count;
-            if (open > 0) continue;
-            // What was given up is counted too, but nothing works on it any more. It stays behind.
+            // What was given up stays behind, so it isn't waited for. Nothing works on it any more, nor on the message that led
+            // to it, which counts as handed off until a sweep minutes later.
             var pending = (await org.Engine.RefreshOutboxStatsAsync(ct).ConfigureAwait(false)).PendingBatches;
-            if (pending == 0 || pending <= (await org.Engine.ListDeadOutboxBatchesAsync(ct).ConfigureAwait(false)).Count) return true;
+            var dead = pending == 0 ? [] : (await org.Engine.ListDeadOutboxBatchesAsync(ct).ConfigureAwait(false)).Select(d => d.Batch.InputEnvelopeId).ToList();
+            if (pending <= dead.Count && !await HasOpenMessagesAsync(org.Inbox, dead, ct).ConfigureAwait(false)) return true;
+        }
+        return false;
+    }
+
+    private static async Task<bool> HasOpenMessagesAsync(IngressInbox? inbox, IReadOnlyCollection<string> givenUp, CancellationToken ct)
+    {
+        if (inbox is null) return false;
+        foreach (var status in new[] { InboxStatus.Queued, InboxStatus.Leased, InboxStatus.HandedOff })
+        {
+            // One more than can be given up, so that any other message is among them.
+            var entries = (await inbox.Store.ListAsync(inbox.Scope, status, null, givenUp.Count + 1, ct).ConfigureAwait(false)).Entries;
+            if (entries.Any(e => status != InboxStatus.HandedOff || !givenUp.Contains(e.EnvelopeId))) return true;
         }
         return false;
     }

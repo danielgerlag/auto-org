@@ -304,12 +304,16 @@ public class DesktopServiceTests
         Assert.Equal(["Work is delayed"], Check(TimeSpan.FromHours(32), Batch("g", 5)));
 
         // The owner knows what they stopped, also after a restart. When they sent it again, giving it up is news.
-        choices["o/g"] = new(Stopped: true, SentAgain: 0);
+        choices["o/g"] = new("o/g", Stopped: true, SentAgain: 0);
         Assert.Empty(Check(TimeSpan.FromHours(33), Batch("g", 6, dead: true)));
         choices.Clear();
         Assert.Empty(Check(TimeSpan.FromHours(34), Batch("g", 6, dead: true)));
-        choices["o/g"] = new(Stopped: false, SentAgain: 1);
+        choices["o/g"] = new("o/g", Stopped: false, SentAgain: 1);
         Assert.Equal(["Work stopped"], Check(TimeSpan.FromHours(35), Batch("g", 6, dead: true)));
+        // Even right after that, when the rest of an outage would be silent.
+        choices["o/g"] = new("o/g", Stopped: false, SentAgain: 2);
+        Assert.Equal(["Work stopped"], Check(TimeSpan.FromHours(35.1), Batch("g", 6, dead: true), Batch("h", 6, dead: true)));
+        Assert.Empty(Check(TimeSpan.FromHours(35.2), Batch("g", 6, dead: true), Batch("h", 6, dead: true)));
     }
 
     // ---------------------------------------------------------------- app settings

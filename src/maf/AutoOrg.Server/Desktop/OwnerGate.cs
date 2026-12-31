@@ -49,8 +49,6 @@ internal sealed class OwnerGate
     private readonly HostedAccess? _hosted;
     // In memory although a server can have several replicas: a grant is used right away, by the process that made it.
     private readonly ConcurrentDictionary<string, Grant> _grants = new(StringComparer.Ordinal);
-    /// <summary>By organization and batch. In memory, because it only decides what the owner is told about.</summary>
-    private readonly ConcurrentDictionary<string, OwnerChoice> _deliveryChoices = new(StringComparer.Ordinal);
     private readonly HttpClient _self;
     private OutgoingMoves? _outgoing;
     private string? _setupCode;
@@ -330,7 +328,7 @@ internal sealed class OwnerGate
                 await OwnerOf(ctx).Connections.WhileUnchangedAsync(async () =>
                 {
                     if (await ConsumeGrantAsync(ctx, body, record) is { } refusal) await refusal.ExecuteAsync(ctx);
-                    else if (segs is [_, _, _, "outbox", _, var batch, "stop" or "requeue"]) await ChooseAsync($"{orgId}/{batch}", segs[6] == "stop", ctx, next);
+                    else if (segs is [_, _, _, "outbox", _, var batch, "stop" or "requeue"]) await ChooseAsync(OwnerChoices.NameOf(orgId, batch), segs[6] == "stop", ctx, next);
                     else await next(ctx);
                 }, ctx.RequestAborted);
                 return;
@@ -372,13 +370,14 @@ internal sealed class OwnerGate
     }
 
     /// <summary>Call under the organization's lock.</summary>
-    private async Task ChooseAsync(string delivery, bool stop, HttpContext ctx, RequestDelegate next)
+    private static async Task ChooseAsync(string delivery, bool stop, HttpContext ctx, RequestDelegate next)
     {
-        var before = _deliveryChoices.GetValueOrDefault(delivery) ?? new OwnerChoice(Stopped: false, SentAgain: 0);
+        var store = OwnerOf(ctx).Store;
+        var before = OwnerChoices.In(store).Find(delivery) ?? new OwnerChoice(delivery, Stopped: false, SentAgain: 0);
         // Written down first, because the notifier can look at any moment.
-        _deliveryChoices[delivery] = stop ? before with { Stopped = true } : new(Stopped: false, before.SentAgain + 1);
+        OwnerChoices.Write(store, stop ? before with { Stopped = true } : before with { Stopped = false, SentAgain = before.SentAgain + 1 });
         await next(ctx);
-        if (ctx.Response.StatusCode >= 300) _deliveryChoices[delivery] = before;
+        if (ctx.Response.StatusCode >= 300) OwnerChoices.Write(store, before);
     }
 
     /// <summary>One that arrived live was never taken live here, but going back to draft is written down too.</summary>
@@ -631,7 +630,7 @@ internal sealed class OwnerGate
         _app.Lifetime.ApplicationStopped.Register(_profile.Events.Finish);
         DesktopApi.Map(_app, _profile, resolve, Link, org => _outgoing?.Describe(org) ?? $"{org.OrgName} waits here because it can't work yet. Connect what it needs, then resume it.");
         if (_hosted is null) HostIdentity.Map(_app, _profile);
-        if (_hosted is null) DesktopNotifier.Start(_profile.DataDirectory, _registry, _profile.Owner.Proposals, _profile.Events, resolve, Link, delivery => _deliveryChoices.GetValueOrDefault(delivery), _app.Lifetime.ApplicationStopping);
+        if (_hosted is null) DesktopNotifier.Start(_profile.DataDirectory, _registry, _profile.Owner.Proposals, _profile.Events, resolve, Link, () => OwnerChoices.In(_profile.Owner.Store), _app.Lifetime.ApplicationStopping);
         else MapHostedEndpoints(_hosted);
         if (_hosted is null)
         {
@@ -696,7 +695,8 @@ internal sealed class OwnerGate
             }, Json);
         });
 
-        _app.MapGet("/owner/api/delayed", (HttpContext ctx, CancellationToken ct) => DelayedWork.ListAsync(OwnerOf(ctx), _resolve, ct));
+        _app.MapGet("/owner/api/delayed", (HttpContext ctx, CancellationToken ct) =>
+            DelayedWork.ListAsync(OwnerOf(ctx), _resolve, int.TryParse(ctx.Request.Query["from"], out var from) ? Math.Max(0, from) : 0, ct));
 
         _app.MapGet("/owner/api/proposals/{id}", (string id, HttpContext ctx) => OwnerOf(ctx).Proposals.Find(id) is { } p
             ? Results.Json(DescribeProposal(p), Json)
@@ -764,12 +764,13 @@ internal sealed class OwnerGate
             }
             return Results.Json(new { ok = true });
         }
-        _app.MapPost("/v1/orgs/{orgId}/move", (HttpContext ctx) => TryAsync(ctx, async record =>
+        // With a second parameter, because a handler that takes only the context has its result thrown away.
+        _app.MapPost("/v1/orgs/{orgId}/move", (HttpContext ctx, CancellationToken _) => TryAsync(ctx, async record =>
         {
             var (server, name) = MoveTarget(record, (await ReadObjectAsync(ctx, CancellationToken.None)).ToJsonString());
             await moves.StartAsync(record, server, name, CancellationToken.None);
         }));
-        _app.MapDelete("/v1/orgs/{orgId}/move", (HttpContext ctx) => TryAsync(ctx, record => moves.CancelAsync(record, CancellationToken.None)));
+        _app.MapDelete("/v1/orgs/{orgId}/move", (HttpContext ctx, CancellationToken _) => TryAsync(ctx, record => moves.CancelAsync(record, CancellationToken.None)));
     }
 
     private void MapHostedEndpoints(HostedAccess hosted)

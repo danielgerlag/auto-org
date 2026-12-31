@@ -53,15 +53,19 @@ test('D1-01 delayed work is retried, stopped and sent again by the owner only', 
   }
   assert.equal((await on.http('GET', '/owner/api/items')).json.proposals.length, 0, 'it is not even a proposal');
   assert.equal((await items())[0].stopped, false);
+  const later = (await on.http('GET', '/owner/api/delayed?from=1')).json;
+  assert.deepEqual([later.items.length, later.total], [0, 1]);
 
   await user.page.goto(on.notified().find(n => n.title === 'Work is delayed').url);
   for (const text of ['PayoutApi.transfer', '20', /closed for now/, 'Gives up']) await says(text);
   await press('Stop');
   await says('Stopped. It isn’t tried again');
-  // Whoever stopped it knows. The host looks every 10 seconds.
+  // Whoever stopped it knows, also when the host restarts before it looks, which is every 10 seconds.
+  await on.restart();
   await sleep(12_000);
   assert.deepEqual(on.notified().filter(n => n.title === 'Work stopped'), []);
 
+  await openPage();
   await press('Send it again');
   await says('It is sent again within a few seconds.');
   await until('another failure', async () => (await items())[0]?.lastError);

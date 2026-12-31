@@ -28,15 +28,15 @@ internal sealed class DesktopNotifier
     private readonly EventListener _events;
     private readonly Func<string, CancellationToken, Task<DesktopOrg?>> _resolve;
     private readonly Func<string, string> _link;
-    private readonly Func<string, OwnerChoice?> _choiceOf;
+    private readonly Func<OwnerChoices> _choices;
     private readonly List<string> _notified;
     private readonly HashSet<string> _known;
     private readonly Dictionary<string, (DateTimeOffset Shown, DateTimeOffset Last)> _stops = new(StringComparer.Ordinal);
 
     private DesktopNotifier(string home, IOrgRegistryStore registry, ChangeProposalStore proposals, EventListener events,
-        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, Func<string, OwnerChoice?> choiceOf)
+        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, Func<OwnerChoices> choices)
     {
-        (_home, _registry, _proposals, _events, _resolve, _link, _choiceOf) = (home, registry, proposals, events, resolve, link, choiceOf);
+        (_home, _registry, _proposals, _events, _resolve, _link, _choices) = (home, registry, proposals, events, resolve, link, choices);
         _notified = [.. ReadOr(NotifiedPath(home), new Notified([])).Ids];
         _known = new HashSet<string>(_notified, StringComparer.Ordinal);
     }
@@ -53,10 +53,10 @@ internal sealed class DesktopNotifier
     }
 
     public static void Start(string home, IOrgRegistryStore registry, ChangeProposalStore proposals, EventListener events,
-        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, Func<string, OwnerChoice?> choiceOf, CancellationToken stopping)
+        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, Func<OwnerChoices> choices, CancellationToken stopping)
         => _ = Task.Run(async () =>
         {
-            var notifier = new DesktopNotifier(home, registry, proposals, events, resolve, link, choiceOf);
+            var notifier = new DesktopNotifier(home, registry, proposals, events, resolve, link, choices);
             for (var round = 0; !stopping.IsCancellationRequested; round++)
             {
                 try
@@ -150,7 +150,7 @@ internal sealed class DesktopNotifier
 
     private async Task AddFailingWorkAsync(List<DesktopNotice> notices, List<string> alsoCovered, DesktopOrg org, CancellationToken ct)
     {
-        AddFailingWork(notices, alsoCovered, org.Record, await FailingWork.FindAsync(org.Engine, ct), _known.Contains, _choiceOf, _stops, DateTimeOffset.UtcNow);
+        AddFailingWork(notices, alsoCovered, org.Record, await FailingWork.FindAsync(org.Engine, ct), _known.Contains, _choices().Find, _stops, DateTimeOffset.UtcNow);
         if (org.Inbox is { } inbox)
             foreach (var entry in (await inbox.Store.ListAsync(inbox.Scope, InboxStatus.Dead, null, 100, ct)).Entries)
                 notices.Add(Stopped(org.Record, $"stopped/{org.Record.OrgId}/{entry.EnvelopeId}/{entry.CompletedAtUtc?.ToUnixTimeMilliseconds()}", MapPage(org.Record)));
@@ -169,7 +169,7 @@ internal sealed class DesktopNotifier
     {
         foreach (var work in failing)
         {
-            var choices = work.Batches.Select(b => choiceOf($"{org.OrgId}/{b.BatchId}")).ToList();
+            var choices = work.Batches.Select(b => choiceOf(OwnerChoices.NameOf(org.OrgId, b.BatchId))).ToList();
             // What the owner sent again is news when it is given up again.
             var ids = work.Batches.Select((b, i) => work.Stopped ? $"stopped/{org.OrgId}/{b.BatchId}{(choices[i] is { SentAgain: > 0 and var times } ? $"/{times}" : "")}"
                 : $"failing/{org.OrgId}/{b.BatchId}/{b.FirstFailedAtUtc?.ToUnixTimeMilliseconds()}").ToList();
@@ -180,8 +180,11 @@ internal sealed class DesktopNotifier
             if (work.Stopped)
             {
                 var key = $"{org.OrgId}/{work.Effect}";
-                announce = !stops.TryGetValue(key, out var stop) || now - stop.Last > TimeSpan.FromHours(1) || now - stop.Shown > TimeSpan.FromDays(1);
-                stops[key] = (announce ? now : stop.Shown, now);
+                // The owner tried to get this one through, so they hear about it whatever else stopped lately.
+                var resent = ids.Where((id, i) => choices[i] is { SentAgain: > 0 } && fresh.Contains(id)).FirstOrDefault();
+                if (resent is not null) fresh = [resent, .. fresh.Where(id => id != resent)];
+                announce = resent is not null || !stops.TryGetValue(key, out var stop) || now - stop.Last > TimeSpan.FromHours(1) || now - stop.Shown > TimeSpan.FromDays(1);
+                stops[key] = (announce ? now : stops[key].Shown, now);
             }
             // While a batch that was announced still waits, it is the same outage.
             else announce = fresh.Count == ids.Count;

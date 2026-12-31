@@ -4,6 +4,7 @@ export async function delayed({ el, show, action, api, approve, when, sentence, 
   const reasons = {
     delivering: 'It is being tried right now, and that can still work. Nothing was changed. Look again in a moment.',
     confirmation_required: 'It may already have happened, so nothing was sent. Check that first.',
+    changed: 'This changed in the meantime. Nothing was done. Look at it again.',
     invalid_status: 'This changed in the meantime. Nothing was done. Look at it again.',
     stale: 'The organization, or something it connects to, changed in the meantime. Nothing was done. Look at it again.',
   };
@@ -52,17 +53,23 @@ export async function delayed({ el, show, action, api, approve, when, sentence, 
       : item.needsConfirmation ? mayRepeat(item)
         : el('div', { class: 'actions' }, choose(item, 'resend', 'Send it again', 'It is sent again within a few seconds.', { className: 'primary' })));
 
+  let from = 0;
+  const turn = (label, to) => action(label, () => { from = to; return render(); });
+
   async function render(message) {
-    const { enrolled, items, total } = await api('delayed');
+    const { enrolled, items, total } = await api(`delayed?from=${from}`);
+    // The last ones on this page got through.
+    if (!items.length && from > 0) { from = 0; return render(message); }
     if (items.length && !enrolled) return needsSetup();
     const [retried, stopped] = [items.filter(item => !item.stopped), items.filter(item => item.stopped)];
     show(items.length ? 'Delayed and stopped work' : 'No work is delayed',
       message ? el('p', { class: 'notice', role: 'status' }, message) : null,
       el('p', { class: 'muted' }, items.length ? 'Only you can decide about these, with your passkey. Your AI app can’t.' : 'When something an organization does keeps failing, it appears here.'),
-      total > items.length ? el('p', {}, `These are the ${items.length} oldest of ${total}.`) : null,
+      total > items.length ? el('p', {}, `${from + 1} to ${from + items.length} of ${total}, the oldest first.`) : null,
       retried.length ? [el('h2', {}, 'Delayed'), el('p', { class: 'muted' }, 'It isn’t lost: it is tried again by itself. If you stop it, that ends. A try that was already made may still have worked.'), ...retried.map(card)] : null,
       stopped.length ? [el('h2', {}, 'Stopped'), el('p', { class: 'muted' }, 'It isn’t tried again by itself. Later calls for the same item can be waiting behind it.'), ...stopped.map(card)] : null,
-      el('div', { class: 'actions' }, action('Look again', () => render())), back());
+      el('div', { class: 'actions' }, action('Look again', () => render()), from > 0 ? turn('Earlier ones', 0) : null,
+        from + items.length < total ? turn('Later ones', from + items.length) : null), back());
   }
 
   await render();
