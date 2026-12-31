@@ -16,7 +16,7 @@ public static class NoRedirectHttp
     /// <param name="timeout">The client's <see cref="HttpClient.Timeout"/>, or null for the .NET default.</param>
     public static HttpClient CreateClient(TimeSpan? timeout = null)
     {
-        var client = new HttpClient(new HideRedirectTarget { InnerHandler = new SocketsHttpHandler { AllowAutoRedirect = false } });
+        var client = new HttpClient(new HideRedirectTarget { InnerHandler = new PersistentConnectionsHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false }) });
         if (timeout is { } value) client.Timeout = value;
         return client;
     }

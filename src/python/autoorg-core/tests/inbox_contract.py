@@ -101,8 +101,10 @@ def single_claimer_under_race(a, b, scope):
 
 def fenced_after_takeover(a, b, scope):
     a.try_admit(entry(scope, "f1", "F"), limits())
-    stale = a.try_claim_lane(scope, "F", "owner-1", 0.3)
+    stale = a.try_claim_lane(scope, "F", "owner-1", LEASE)
     assert b.try_claim_lane(scope, "F", "owner-2", LEASE) is None
+    # Shortened only now, so that a slow store can't let it expire before the refusal.
+    assert a.renew(stale, 0.3)
     time.sleep(0.7)
     fresh = b.try_claim_lane(scope, "F", "owner-2", LEASE)
     assert (fresh.epoch, fresh.entry.attempts) == (stale.epoch + 1, 2)
@@ -116,13 +118,19 @@ def fenced_after_takeover(a, b, scope):
 
 
 def retry_and_dead_letter(s, scope):
+    # A waiting head also holds back the entry behind it. Its retry is far off, so that a slow store can't reach it first.
+    for i in ("w1", "w2"):
+        s.try_admit(entry(scope, i, "W"), limits())
+    waiting = s.try_claim_lane(scope, "W", "o", LEASE)
+    assert s.transition(waiting, InboxTransition.Retry(now_ms() + 3_600_000, "later"))
+    assert s.try_claim_lane(scope, "W", "o", LEASE) is None
+
     for i in ("s1", "s2"):
         s.try_admit(entry(scope, i, "S"), limits())
     c1 = s.try_claim_lane(scope, "S", "o", LEASE)
     assert s.transition(c1, InboxTransition.Retry(now_ms() + 400, "transient"))
     retried = s.get(scope, "s1")
     assert (retried.status, retried.last_error) == (InboxStatus.QUEUED, "transient")
-    assert s.try_claim_lane(scope, "S", "o", LEASE) is None
     time.sleep(1.2)
     c2 = s.try_claim_lane(scope, "S", "o", LEASE)
     assert (c2.entry.envelope_id, c2.entry.attempts) == ("s1", 2)
