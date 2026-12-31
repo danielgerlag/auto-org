@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import partial
 import json
@@ -131,7 +131,7 @@ class AgentTurnRunner:
                 if replayed is not None:
                     return AgentTurnResult(replayed, outcome=InboxOutcome.DUPLICATE_IGNORED)
                 turn = self._prepare(activation)
-                with self._sandbox(turn):
+                with self._sandbox(turn, thread):
                     self._run_and_save(turn, thread)
             self._record_run(turn, int((time.monotonic() - started) * 1000))
             escalation = self._settle(turn, span, retries_failed_turn)
@@ -166,12 +166,24 @@ class AgentTurnRunner:
         )
 
     @contextmanager
-    def _sandbox(self, turn: _Turn) -> Iterator[None]:
-        """Binds the agent's sandbox to the turn, if the bindings give it one."""
-        claim = self._find_sandbox(turn.activation)
-        if claim is None:
+    def _sandbox(self, turn: _Turn, thread: AgentThread) -> Iterator[None]:
+        """Binds the agent's sandbox to the turn, if the bindings give it one, and holds its workspace until the turn ends.
+        The lock always comes after the conversation's, so turns that share both can't deadlock."""
+        if self._sandboxes is None:
             yield
             return
+        claim = self._find_sandbox(turn.activation)
+        with ExitStack() as held:
+            held.enter_context(self._sandboxes.holding_locks(thread.locks))
+            if claim is not None:
+                held.enter_context(self._sandboxes.lock_workspace(claim.owner, claim.key))
+            turn.use.holding_locks = partial(self._sandboxes.holding_locks, self._sandboxes.held_locks)
+            if claim is not None:
+                held.enter_context(self._bind_sandbox(turn, claim))
+            yield
+
+    @contextmanager
+    def _bind_sandbox(self, turn: _Turn, claim: _SandboxClaim) -> Iterator[None]:
         self._sandboxes.begin_turn(claim.owner, claim.key)
         try:
             sandbox, *_ = self._sandboxes.acquire(claim.owner, claim.key, claim.profile.name, claim.profile)

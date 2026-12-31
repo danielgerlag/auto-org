@@ -1,7 +1,8 @@
 """Framework-agnostic agent conversation thread stores with TTL expiration and atomic persistence."""
 from __future__ import annotations
 
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 import json
 import os
@@ -13,13 +14,44 @@ import uuid
 from .actor_store import file_gate, hashed_name
 
 
+class _ProcessLocks:
+    """One lock per key, kept only while someone holds it or waits for it."""
+
+    def __init__(self) -> None:
+        self._guard = threading.Lock()
+        self._locks: dict[tuple[str, str], tuple[threading.Lock, int]] = {}
+
+    @contextmanager
+    def hold(self, key: tuple[str, str]) -> Iterator[None]:
+        with self._guard:
+            lock, users = self._locks.get(key) or (threading.Lock(), 0)
+            self._locks[key] = lock, users + 1
+        try:
+            with lock:
+                yield
+        finally:
+            with self._guard:
+                users = self._locks[key][1] - 1
+                if users:
+                    self._locks[key] = lock, users
+                else:
+                    del self._locks[key]
+
+
+_CREATE_LOCKS = threading.Lock()
+
+
 class ThreadStore:
     backend_description: str
     capabilities = {"durability": "backend-defined", "turn_coordination": "single-writer",
                     "session_format": "python-messages"}
 
-    def acquire_distributed_lock(self, agent_name: str, thread_key: str):
-        return nullcontext()
+    def acquire_distributed_lock(self, agent_name: str, thread_key: str) -> AbstractContextManager[None]:
+        """Holds a conversation or a sandbox workspace. Not reentrant. A store without a lock of its own only excludes
+        other users of the same store object."""
+        with _CREATE_LOCKS:
+            locks = self.__dict__.setdefault("_process_locks", _ProcessLocks())
+        return locks.hold((agent_name, thread_key))
 
     def load(self, agent_name: str, thread_key: str) -> list[dict[str, Any]] | None:
         raise NotImplementedError

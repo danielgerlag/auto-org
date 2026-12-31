@@ -327,6 +327,17 @@ public sealed class DeliveryInvariantTests
         Assert.All(engine.GetExternalOutputs(), output => Assert.Equal("inbox-root", output.RootEnvelopeId));
     }
 
+    [Fact]
+    public async Task ARoleTimeoutStartsANewCountOfHops()
+    {
+        await using var engine = Engine(new DeliveryBindingEntry(MaxHops: 2), roleTasks: new NeverAnswers());
+        // The message arrives with the limit used up, so only the timeout's own cascade may still emit.
+        await engine.SubmitExternalAsync("corr", "Client", "Approval", "Start", new() { ["id"] = "k" }, "start", default,
+            receiverCommitOnly: false, ingressRoot: false, hopCount: 2);
+        Assert.Equal(["Approval"], engine.GetExternalOutputs().Select(o => o.Sender));
+        Assert.Equal(1, engine.InternalDelivery.MaxHopsExceededCount);
+    }
+
     /// <summary>Starts an engine whose turns and tool calls go to <paramref name="log"/>, next to the store's batch operations.</summary>
     private static OrgFabricEngine LoggedEngine(ConcurrentQueue<string> log, IActorStateStore store, Func<CancellationToken, Task<object?>>? charge = null)
     {

@@ -4,6 +4,7 @@ Mirrors AutoOrg.Runtime.Foundry's `McpToolAdapter` and `CliToolAdapter` with str
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import shlex
 import subprocess
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from urllib.error import HTTPError
 from urllib.request import Request
 
@@ -21,13 +22,16 @@ from .outbound_http import open_no_redirect
 from .sandbox import get_caller_sandbox
 
 
-def _acquire_tool_sandbox(
+@contextmanager
+def _tool_sandbox(
     tool_name: str,
     tool: ToolBindingEntry,
     ctx: dict[str, Any],
     sandboxes: Any,
     bindings: OrgBindingsConfig | None,
-) -> tuple[Any, str, str, bool]:
+) -> Iterator[tuple[Any, str, str]]:
+    """The sandbox one tool call runs in, with its owner and key. A call outside the caller's own sandbox holds the
+    workspace, so agents and other replicas that share it wait."""
     scope = tool.effective_sandbox_scope or "shared"
     if scope == "caller":
         active = get_caller_sandbox()
@@ -36,7 +40,8 @@ def _acquire_tool_sandbox(
                 f"Tool '{tool_name}' is configured with sandbox_scope='caller' and requires an active calling agent sandbox "
                 f"(caller='{ctx.get('caller_principal', '')}')."
             )
-        return active.sandbox, active.owner_name, active.lease_key, False
+        yield active.sandbox, active.owner_name, active.lease_key
+        return
 
     if sandboxes is None:
         raise RuntimeError(
@@ -60,13 +65,15 @@ def _acquire_tool_sandbox(
     else:
         raise RuntimeError(f"Unsupported sandbox_scope '{scope}' on tool '{tool_name}'.")
 
-    sandboxes.begin_turn(owner, key)
-    try:
-        sbx, _lease, _created, _hydrated = sandboxes.acquire(owner, key, profile.name, profile)
-        return sbx, owner, key, True
-    except Exception:
-        sandboxes.end_turn(owner, key)
-        raise
+    with sandboxes.lock_workspace(owner, key):
+        sandboxes.begin_turn(owner, key)
+        acquired = False
+        try:
+            sandbox, *_ = sandboxes.acquire(owner, key, profile.name, profile)
+            acquired = True
+            yield sandbox, owner, key
+        finally:
+            sandboxes.end_turn(owner, key, touch_lease=acquired)
 
 
 def _expand_tokens(s: str, base_dir: Path | None) -> str:
@@ -161,10 +168,7 @@ class McpToolDriver:
             return self._invoke_stdio(remote_name, clean_args)
 
     def _invoke_sandboxed_stdio(self, remote_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
-        sbx, owner, key, entered_turn = _acquire_tool_sandbox(
-            self.tool_name, self.binding, ctx, self._sandboxes, self._bindings
-        )
-        try:
+        with _tool_sandbox(self.tool_name, self.binding, ctx, self._sandboxes, self._bindings) as (sbx, owner, key):
             start_fn = getattr(sbx, "start_process", None)
             if not callable(start_fn):
                 raise RuntimeError(
@@ -217,9 +221,6 @@ class McpToolDriver:
                     session.reset()
                     raise
                 return self._extract_result(resp, remote_name)
-        finally:
-            if entered_turn and self._sandboxes is not None:
-                self._sandboxes.end_turn(owner, key, touch_lease=True)
 
     def _ensure_sandbox_session(self, session: _SandboxMcpSession, sbx: Any, timeout: int) -> None:
         if session.initialized and session.proc is not None and not session.proc.has_exited:
@@ -488,10 +489,7 @@ class CliToolDriver:
                 argv.extend([f"--{k.replace('_', '-')}", str(v)])
 
         if self.binding.uses_sandbox:
-            sbx, owner, key, entered_turn = _acquire_tool_sandbox(
-                self.tool_name, self.binding, ctx, self._sandboxes, self._bindings
-            )
-            try:
+            with _tool_sandbox(self.tool_name, self.binding, ctx, self._sandboxes, self._bindings) as (sbx, _, _):
                 is_local_dir = str(getattr(sbx, "backend", "")).lower() == "local_dir"
                 quoted_cmd = " ".join(shlex.quote(a) for a in argv)
                 extra_env = dict(self.binding.env) or None
@@ -518,9 +516,6 @@ class CliToolDriver:
                         f"Sandboxed CLI tool '{self.tool_name}.{op_name}' exited {res.exit_code}: {str(getattr(res, 'stderr', '')).strip()}"
                     )
                 return str(getattr(res, "stdout", "")).strip()
-            finally:
-                if entered_turn and self._sandboxes is not None:
-                    self._sandboxes.end_turn(owner, key)
 
         env = {**os.environ, **self.binding.env}
 

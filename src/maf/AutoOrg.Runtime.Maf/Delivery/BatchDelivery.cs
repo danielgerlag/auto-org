@@ -201,9 +201,11 @@ internal sealed class LocalOutboxHost(EnvelopeRouter router, IRoleTaskHandler ro
     public Task<RoleTaskResponse> AssignRoleTaskAsync(RoleTaskRequest request, CancellationToken ct)
         => roleTasks.AssignRoleTaskAsync(request.RootEnvelopeId is null ? request with { RootEnvelopeId = context.InboxRoot } : request, ct);
 
-    public Task SendRoleResponseAsync(OrgEnvelope response, CancellationToken ct) => router.SendAsync(response, context, ct);
+    /// <summary>A role's answer comes from outside the organization, so it starts a new count of hops, as a parked answer does.</summary>
+    public Task SendRoleResponseAsync(OrgEnvelope response, CancellationToken ct)
+        => router.SendAsync(response, context with { HopCount = 0 }, ct);
 
-    /// <summary>The timeout turn's batch is delivered right away, before the effects that follow the role task.</summary>
+    /// <summary>A new count of hops too. The timeout turn's batch is delivered right away, before the effects that follow the role task.</summary>
     public Task SendRoleTimeoutAsync(OrgEnvelope timeout, CancellationToken ct)
-        => router.RouteAsync(timeout, context with { Committed = null }, ct);
+        => router.RouteAsync(timeout, context with { Committed = null, HopCount = 0 }, ct);
 }

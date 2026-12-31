@@ -21,7 +21,7 @@ from collections.abc import Iterable
 from typing import Any, Callable
 
 from autoorg_core.actor_store import ActorStateStore, create_actor_state_store
-from autoorg_core.bindings import IngressBindingEntry, load_bindings, resolve_path, validate_against_bundle, validate_tunables
+from autoorg_core.bindings import IngressBindingEntry, load_bindings, resolve_path, validate_against_bundle
 from autoorg_core.budget import CorrelationBudgetTracker
 from autoorg_core.bundle import OrgBundleIntegrityError, ProofPolicy, can_hot_swap, verify_bundle_integrity
 from autoorg_core.file_store import FileStore, create_file_store
@@ -227,11 +227,10 @@ class AutoOrgLangGraphEngine:
                 except Exception:
                     pass
 
-        _agents_by_name = {a["name"]: a for a in (self.ir.get("agents") or []) if isinstance(a, dict) and a.get("name")}
-
         def _resolve_turn_lock_agent(agent_name: str) -> str:
-            ag = _agents_by_name.get(agent_name)
-            if ag is not None and not str(ag.get("threadByField") or "").strip():
+            # Read the current bundle: after an upgrade, this replica has to name the lock like one that just started.
+            binding = self._instances.current.agents.get(agent_name)
+            if binding is not None and not str(binding.agent.get("threadByField") or "").strip():
                 return f"__agent_processed__:{agent_name}"
             return agent_name
 
@@ -455,7 +454,7 @@ class AutoOrgLangGraphEngine:
             # Everything that can refuse the bundle comes first, so a failure leaves the current one fully active.
             if policy not in ("migrate_in_place", "drain_in_flight"):
                 raise ValueError(f"Unknown upgrade policy '{policy}'. Expected 'migrate_in_place' or 'drain_in_flight'.")
-            upgraded = BundleVersion.load(next_bundle, validate_tunables(self.bindings, next_bundle))
+            upgraded = BundleVersion.load(next_bundle, validate_against_bundle(self.bindings, next_bundle, running=self.bundle))
             with self.memory.prepare_upgrade(next_bundle) as memory:
                 return self._upgrade_to(upgraded, policy, memory)
 

@@ -64,16 +64,17 @@ class DeliveryContext:
     """The envelope is the root of a public ingress request, so `[ingress] max_waiters_per_key` applies."""
 
     internal: bool = False
-    """A stored batch retries this delivery, so a busy receiver defers it instead of making it wait."""
+    """This comes straight from a stored batch, which can retry it: a busy receiver defers it instead of making it wait.
+
+    False below a stateless turn. `source` is then the effect that reached the stateless actor, so a retry would run that
+    turn and its side effects again. Waiting can't deadlock: no turn waits for a delivery, so the receiver comes free. The
+    exception is host code that submits a message from inside a turn, which must not lead back to that turn's actor."""
 
     retry: bool = False
     """The batch was deferred before, so it goes ahead of fresh work at the receiver."""
 
     source: SourceEffect | None = None
     """The stored effect that is delivered again if this delivery fails."""
-
-    via_stateless: bool = False
-    """A stateless turn sent this. It stores no batch, so `source` is the effect that reached the stateless actor."""
 
     commit_only: bool = False
     """The owner of a forwarded actor may answer at its commit. It then delivers the committed batch itself."""
@@ -104,23 +105,22 @@ class DeliveryContext:
 
     def for_message(self, stored: SourceEffect | None, hop_count: int) -> DeliveryContext:
         """The context for a message a batch sends. `stored` is None when a stateless turn made the batch."""
-        source = stored or self.source
         return replace(
-            self, hop_count=hop_count, hop_depth=self.hop_depth + 1, internal=source is not None, source=source,
-            via_stateless=stored is None, commit_only=True)
+            self, hop_count=hop_count, hop_depth=self.hop_depth + 1, internal=stored is not None,
+            source=stored or self.source, commit_only=True)
 
     def for_agent_emits(self) -> DeliveryContext:
         """The context for what an agent emitted. The agent has finished, so receivers may be waited for.
 
         Only a stored batch would deliver these again, so without one a remote owner has to finish them before it answers."""
         return replace(
-            self, hop_depth=self.hop_depth + 1, ingress_root=False, internal=False, retry=False, via_stateless=False,
+            self, hop_depth=self.hop_depth + 1, ingress_root=False, internal=False, retry=False,
             commit_only=self.source is not None)
 
     def for_role_answer(self) -> DeliveryContext:
-        """The context for a role's answer or timeout, which starts a new count of hops."""
-        return DeliveryContext(
-            inbox_root=self.inbox_root, source=self.source, internal=self.source is not None, cascade=self.cascade)
+        """The context for a role's answer or timeout. It comes from outside the organization, so it starts a new count of
+        hops. Deferring it would ask the role again."""
+        return DeliveryContext(inbox_root=self.inbox_root, source=self.source, cascade=self.cascade)
 
     def to_state(self) -> dict[str, Any]:
         state = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "cascade"}
@@ -308,6 +308,15 @@ class Cascade:
         """Removes everything the batch queues again when it is redelivered."""
         self.queue[:] = [item for item in self.queue if item.owner != batch]
         self.approvals[:] = [approval for approval in self.approvals if approval.owner != batch]
+
+    def has_open_question(self, item: WorkItem) -> bool:
+        """Whether a role still has to answer something the item's batch asked before the item. Only the running cascade
+        knows that the question was asked, so deferring the item now would ask it again."""
+        source = item.context.source if isinstance(item, DeliverEnvelope) else None
+        return source is not None and any(
+            approval.owner == source.batch
+            and (approval.context.source is None or approval.context.source.index < source.index)
+            for approval in self.approvals)
 
     def record_left_batch(self) -> None:
         if self.handoff is not None:

@@ -675,7 +675,7 @@ def test_restart_replays_transient_approval_before_failed_tool(tmp_path, mixed_e
 
 
 @pytest.mark.parametrize("timed_out", [False, True])
-def test_restart_keeps_followup_approval_from_a_transient_response(tmp_path, mixed_effects, timed_out):
+def test_a_failed_tool_does_not_repeat_the_answered_questions_of_a_stateless_actor(tmp_path, mixed_effects, timed_out):
     calls = []
 
     def tool(op, ctx, args):
@@ -690,16 +690,18 @@ def test_restart_keeps_followup_approval_from_a_transient_response(tmp_path, mix
         submit(engine, "ViaReview")
         gate, = engine.pending_role_task_requests("run")
         assert gate["task"] == "First"
+        engine.resume_role_task("run", first)
+        # The batch's later effects wait for the follow-up too, so their failure can't lose the open question.
+        gate, = engine.pending_role_task_requests("run")
+        assert gate["task"] == "Approve" and not any(key.startswith("__") for key in gate)
+        assert calls == [1]
         with pytest.raises(OSError, match="lost reply after follow-up"):
-            engine.resume_role_task("run", first)
+            engine.resume_role_task("run", answer)
         batch, = engine.actor_store.load_one("Desk", "A").pending_batches
-        assert batch["delivered_through"] == 1
+        assert batch["delivered_through"] == 3
 
     with engine_for(tmp_path, mixed_effects, tool, "0.25") as restarted:
-        assert restarted.recover_pending_outboxes() == 0
-        restarted.resume_role_task("run", first)
-        gate, = restarted.pending_role_task_requests("run")
-        assert gate["task"] == "Approve" and not any(key.startswith("__") for key in gate)
-        restarted.resume_role_task("run", answer)
+        restarted.recover_pending_outboxes()
+        assert restarted.pending_role_task_requests("run") == []
         assert restarted.actor_store.load_one("Desk", "A").pending_batches == []
         assert calls == [1, 2, 2]
