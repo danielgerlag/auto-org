@@ -99,6 +99,8 @@ internal sealed class FileSecretStore(
         }
     }
 
+    internal void DeletePartials() { lock (_gate) DesktopFiles.DeletePartialsOf(path); }
+
     internal bool IsEmpty { get { lock (_gate) return Read().Count == 0; } }
 
     private Dictionary<string, string> Read() => DesktopFiles.ReadJson<Dictionary<string, string>>(path) ?? new(StringComparer.Ordinal);
@@ -183,6 +185,8 @@ internal sealed class KeyringSecretStore(string service, FileSecretStore file, S
 
     public void Set(string name, string value)
     {
+        // Before the keyring changes: failing after that would report a value as not stored that is.
+        file.DeletePartials();
         if (TryRun(["store", $"--label=aorg: {name}", "service", service, "account", name], value) is (0, _)
             && TryRun(["lookup", "service", service, "account", name], null) is (0, var stored) && stored == value)
         {

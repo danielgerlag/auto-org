@@ -191,7 +191,7 @@ internal static class DesktopService
             if (Directory.Exists(path) && new DirectoryInfo(path).LinkTarget is null) Directory.Delete(path, recursive: true);
             else File.Delete(path);
         }
-        DesktopFiles.TryDeletePartials(home, OwnedEntries.Contains);
+        DesktopFiles.DeletePartials(home, OwnedEntries.Contains);
         var left = Directory.EnumerateFileSystemEntries(home).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToList();
         if (left.Count == 0) Directory.Delete(home);
         Console.WriteLine(left.Count == 0 ? $"Deleted {home}." : $"Deleted your aorg data. {home} also holds files aorg didn't create, which are still there: {string.Join(", ", left)}.");

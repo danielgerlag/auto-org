@@ -93,6 +93,31 @@ public class DesktopServiceTests
     }
 
     [Fact]
+    public void One_unfinished_save_that_cannot_be_removed_does_not_keep_the_others()
+    {
+        if (!OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess) return; // root can delete anything
+        var home = Directory.CreateTempSubdirectory("aorg-partials-").FullName;
+        var closed = Path.Combine(home, "owner", "closed");
+        try
+        {
+            var stuck = Unfinished(Path.Combine(closed, "a.json"));
+            string[] others = [Unfinished(Path.Combine(home, "owner", SecretStores.FileName)), Unfinished(Path.Combine(home, "owner", "open", "b.json"))];
+            using (var open = OperatingSystem.IsWindows() ? new FileStream(stuck, FileMode.Open, FileAccess.Read, FileShare.None) : null)
+            {
+                if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(closed, UnixFileMode.None);
+                using var host = DesktopHost.TryOwn(home);
+                Assert.NotNull(host);
+                Assert.DoesNotContain(others, File.Exists);
+            }
+        }
+        finally
+        {
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(closed, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Directory.Delete(home, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task Launchd_definition_restarts_only_after_a_crash_and_keeps_odd_paths_intact()
     {
         var command = "/Users/a b/<x>&\"y\"/aorg-server";

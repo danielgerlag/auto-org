@@ -59,34 +59,39 @@ internal static partial class DesktopFiles
     [GeneratedRegex(@"^(.+)\.[0-9a-f]{32}\.tmp\z", RegexOptions.Singleline)]
     private static partial Regex PartialName();
 
-    private static IEnumerable<string> Partials(string directory, Func<string, bool> ofFile, bool below = false)
+    // Links aren't followed: what they point to isn't ours.
+    private static readonly EnumerationOptions OwnEntries = new() { IgnoreInaccessible = false, AttributesToSkip = FileAttributes.ReparsePoint };
+
+    private static List<string> Partials(string directory, Func<string, bool> ofFile)
         => !Directory.Exists(directory) ? []
-            : Directory.EnumerateFiles(directory, "*.tmp", new EnumerationOptions { RecurseSubdirectories = below, IgnoreInaccessible = false, AttributesToSkip = FileAttributes.ReparsePoint })
+            : Directory.EnumerateFiles(directory, "*.tmp", OwnEntries)
                 .Where(path => PartialName().Match(Path.GetFileName(path)) is { Success: true } name && ofFile(name.Groups[1].Value)).ToList();
 
     private static void DeletePartial(string partial) => WhileInUse(() => { File.Delete(partial); return true; });
 
-    /// <summary>Deletes what unfinished saves of this file left. The caller must be the only one that can be saving it, or it breaks a save under way.</summary>
-    public static void DeletePartialsOf(string path)
-    {
-        foreach (var partial in Partials(Path.GetDirectoryName(path)!, name => name == Path.GetFileName(path))) DeletePartial(partial);
-    }
+    /// <summary>
+    /// Deletes what unfinished saves of these files left in one directory. The caller must be the only one that can be saving
+    /// them, or it breaks a save under way.
+    /// </summary>
+    public static void DeletePartials(string directory, Func<string, bool> ofFile) => Partials(directory, ofFile).ForEach(DeletePartial);
 
-    /// <summary>The same for several files in one directory, or also below it. One that can't be deleted is reported and stays: it is no reason not to start.</summary>
+    public static void DeletePartialsOf(string path) => DeletePartials(Path.GetDirectoryName(path)!, name => name == Path.GetFileName(path));
+
+    /// <summary>The same when starting, optionally also in the directories below. What can't be deleted is reported and stays, and the rest still goes.</summary>
     public static void TryDeletePartials(string directory, Func<string, bool> ofFile, bool below = false)
     {
-        try
+        Try(directory, () => Partials(directory, ofFile).ForEach(partial => Try(partial, () => DeletePartial(partial))));
+        if (below && Directory.Exists(directory))
+            Try(directory, () => Directory.GetDirectories(directory, "*", OwnEntries).ToList().ForEach(inner => TryDeletePartials(inner, ofFile, below)));
+
+        static void Try(string path, Action action)
         {
-            foreach (var partial in Partials(directory, ofFile, below))
+            try { action(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                try { DeletePartial(partial); }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Report(partial, ex); }
+                Console.Error.WriteLine($"[aorg-server] could not remove what an unfinished save may have left in {path}, which can hold a secret: {ex.Message}");
             }
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Report(directory, ex); }
-
-        static void Report(string path, Exception ex)
-            => Console.Error.WriteLine($"[aorg-server] could not remove what an unfinished save left in {path}, which can hold a secret: {ex.Message}");
     }
 
     public static void WritePrivateJson<T>(string path, T value) => WritePrivate(path, JsonSerializer.Serialize(value, Json));

@@ -115,6 +115,31 @@ public sealed class DesktopConnectionsTests : IDisposable
     }
 
     [Fact]
+    public void A_keyring_is_not_changed_when_an_unfinished_save_cannot_be_removed()
+    {
+        if (!OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess) return; // root can delete anything
+        var path = Path.Combine(_dir, "values.json");
+        var partial = $"{path}.{Guid.NewGuid():N}.tmp";
+        File.WriteAllText(partial, "first-long-value");
+        var calls = new List<string>();
+        var store = new KeyringSecretStore("aorg", new FileSecretStore(path), (_, args, _) => { calls.Add(args[0]); return (0, "second-long-value", ""); });
+        using (var open = OperatingSystem.IsWindows() ? new FileStream(partial, FileMode.Open, FileAccess.Read, FileShare.None) : null)
+        {
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(_dir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            try
+            {
+                var refused = Record.Exception(() => store.Set("key", "second-long-value"));
+                Assert.True(refused is IOException or UnauthorizedAccessException, $"{refused}");
+            }
+            finally { if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(_dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+        }
+        Assert.Empty(calls);
+        store.Set("key", "second-long-value");
+        Assert.Contains("store", calls);
+        Assert.False(File.Exists(partial));
+    }
+
+    [Fact]
     public void Vault_lists_names_only_and_hides_the_hosts_own()
     {
         var redactor = new SecretRedactor();
