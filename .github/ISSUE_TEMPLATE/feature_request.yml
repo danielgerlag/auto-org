@@ -1,0 +1,30 @@
+name: Feature or language proposal
+description: Suggest a new .aorg language construct, verifier capability, runtime adapter, or tool integration.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For open-ended design brainstorming, consider starting a thread in [GitHub Discussions](https://github.com/danielgerlag/auto-org/discussions) or on [Discord](https://discord.gg/5Qbu98WUcS) first.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What are you trying to model, verify, or run that is hard or impossible today?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the feature, `.aorg` syntax, CLI command, or SDK API you have in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or workarounds considered
+      description: Have you tried modeling this with existing `.aorg` constructs or bindings?
