@@ -96,15 +96,14 @@ class BatchDelivery:
         """Dispatches what follows an emit that has arrived. False when the batch's lease was lost meanwhile."""
         stored = item.owner if item.is_stored else None
         source = SourceEffect(stored, item.start) if stored is not None else item.context.source
-        if source is not None and not self.hold(source, cascade):
+        if source is not None and not self.hold(source, cascade, item.context.after_answer):
             return False
         lease = cascade.attempt.lease if stored is not None else None
         cascade.queue[:0] = self._dispatch(item.committed, item.context, cascade, item.start, stored, lease)
         return True
 
-    def hold(self, source: SourceEffect, cascade: Cascade, checks_window: bool = True) -> bool:
-        """Makes `source` the effect to deliver again if the current item fails. False when its batch's lease was lost. A role
-        may answer after the retry window: usually nothing was tried with its answer before."""
+    def hold(self, source: SourceEffect, cascade: Cascade, after_answer: bool) -> bool:
+        """Makes `source` the effect to deliver again if the current item fails. False when its batch's lease was lost."""
         batch = source.batch
         lease = self._leases.delivery_lease(
             batch.actor, batch.key, batch.batch_id, batch.correlation_id, cascade.thread_id)
@@ -112,7 +111,7 @@ class BatchDelivery:
             cascade.record_left_batch()
             return False
         cascade.attempt = Attempt(source, lease)
-        if checks_window:
+        if not after_answer:
             self._check_window(lease, source.index)
         return True
 
@@ -138,6 +137,9 @@ class BatchDelivery:
             if stored is not None:
                 cascade.attempt = Attempt(SourceEffect(stored, index), lease)
                 self._check_window(lease, index)
+            elif (cascade.attempt is not None and not context.after_answer
+                    and self.may_repeat_tool_call({**committed.batch, "delivered_through": index})):
+                self._check_window(cascade.attempt.lease, cascade.attempt.source.index)
 
         advance(start)
         batch = committed.batch
@@ -158,8 +160,8 @@ class BatchDelivery:
         ]
 
     def _check_window(self, lease: _Lease, index: int) -> None:
-        """Runs before each effect up to the one that failed: repeating the earlier ones, or waiting for a role's answer to
-        them, can outlast the window."""
+        """Runs before each effect up to the one that failed: repeating the earlier ones, or waiting for a role or a busy
+        receiver, can outlast the window."""
         stored = lease.stored
         if index > failed_effect(stored) or not self._retry_policy().is_window_over(stored, self._now()):
             return

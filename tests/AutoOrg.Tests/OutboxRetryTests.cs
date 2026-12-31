@@ -20,6 +20,8 @@ public sealed class OutboxRetryTests
         msg Split(id: Id, n: Int)
         msg Announce(id: Id, n: Int)
         msg Announced(id: Id)
+        msg Forward(id: Id, n: Int)
+        msg Forwarded(id: Id, n: Int)
         irreversible tool Bank {
           transfer(n: Int) -> Str
         }
@@ -39,6 +41,13 @@ public sealed class OutboxRetryTests
             call Bank.transfer(1)
             call Bank.transfer(2)
           }
+          on f: Forward from Client {
+            last = f.n
+            emit Forwarded(f.id, f.n) -> Payer
+          }
+        }
+        stateless actor Payer {
+          on f: Forwarded from Desk { call Bank.transfer(f.n) }
         }
         """;
 
@@ -266,6 +275,22 @@ public sealed class OutboxRetryTests
         desk.Bank.Answer = () => { desk.Clock.Elapsed += TimeSpan.FromHours(2); return null; };
         await desk.Engine.RecoverPendingOutboxesAsync(isolateFailures: true);
         Assert.Equal([1, 2, 1], desk.Bank.Calls.Select(c => c.Transfer));
+        Assert.True(Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).NeedsConfirmation);
+    }
+
+    /// <summary>A stateless receiver keeps nothing that shows whether it already paid.</summary>
+    [Fact]
+    public async Task TheWindowCanEndWhileAMessageWaitsForItsReceiver()
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => new TimeoutException("no answer");
+        await desk.PayAsync(1, "Forward");
+        Assert.Single(desk.Bank.Calls);
+
+        desk.Clock.Elapsed = TimeSpan.FromHours(22);
+        desk.Engine.OnActorTurnExecuted = (_, _, _, _, _) => desk.Clock.Elapsed = TimeSpan.FromHours(30);
+        await desk.Engine.RecoverPendingOutboxesAsync(isolateFailures: true);
+        Assert.Single(desk.Bank.Calls);
         Assert.True(Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).NeedsConfirmation);
     }
 

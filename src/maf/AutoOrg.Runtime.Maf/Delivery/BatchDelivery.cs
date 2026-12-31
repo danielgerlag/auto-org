@@ -70,7 +70,13 @@ internal sealed class BatchDelivery(
         var (actor, key, batch) = committed;
         var below = context.ForBatch() with { Internal = false, Retry = false };
         enclosing.Enter(below);
-        await dispatcher.DispatchAsync(actor, key, batch, hostFor(below), ct: ct).ConfigureAwait(false);
+        // The receiver may have waited for its turn, or for a role, since the stored batch was checked.
+        void CheckWindow(int next)
+        {
+            if (MayRepeatToolCall(batch with { DeliveredThrough = next })) below.CheckWindow?.Invoke();
+        }
+        CheckWindow(0);
+        await dispatcher.DispatchAsync(actor, key, batch, hostFor(below), onDelivered: CheckWindow, ct: ct).ConfigureAwait(false);
         await ReplayAsync(batch, below, start: 0, onDelivered: null, ct).ConfigureAwait(false);
         AddToBacklog(context, below);
     }
@@ -113,6 +119,7 @@ internal sealed class BatchDelivery(
                 && MayRepeatToolCall(batch with { DeliveredThrough = cursor }))
                 throw new OutboxRetryWindowException(batch.FirstFailedAtUtc!.Value, batch.LastError);
         }
+        context = context with { CheckWindow = () => AdvanceTo(cursor) };
         try
         {
             // Never wait for another batch while holding a lease, turn lock or pool slot. The retry checks the head again.
@@ -265,9 +272,9 @@ internal sealed class LocalOutboxHost(EnvelopeRouter router, IRoleTaskHandler ro
 
     /// <summary>A role's answer comes from outside the organization, so it starts a new count of hops, as a parked answer does.</summary>
     public Task SendRoleResponseAsync(OrgEnvelope response, CancellationToken ct)
-        => router.SendAsync(response, context with { HopCount = 0 }, ct);
+        => router.SendAsync(response, context with { HopCount = 0, CheckWindow = null }, ct);
 
     /// <summary>A new count of hops too. The timeout turn's batch is delivered right away, before the effects that follow the role task.</summary>
     public Task SendRoleTimeoutAsync(OrgEnvelope timeout, CancellationToken ct)
-        => router.RouteAsync(timeout, context with { Committed = null, HopCount = 0 }, ct);
+        => router.RouteAsync(timeout, context with { Committed = null, HopCount = 0, CheckWindow = null }, ct);
 }

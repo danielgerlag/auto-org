@@ -77,6 +77,10 @@ class DeliveryContext:
     source: SourceEffect | None = None
     """The stored effect that is delivered again if this delivery fails."""
 
+    after_answer: bool = False
+    """This follows from a role's answer to `source`, which may come after the retry window. Usually nothing was tried with an
+    answer before, so the window doesn't apply."""
+
     commit_only: bool = False
     """The owner of a forwarded actor may answer at its commit. It then delivers the committed batch itself."""
 
@@ -121,7 +125,7 @@ class DeliveryContext:
     def for_role_answer(self) -> DeliveryContext:
         """The context for a role's answer or timeout. It comes from outside the organization, so it starts a new count of
         hops. Deferring it would ask the role again."""
-        return DeliveryContext(inbox_root=self.inbox_root, source=self.source, cascade=self.cascade)
+        return DeliveryContext(inbox_root=self.inbox_root, source=self.source, after_answer=True, cascade=self.cascade)
 
     def to_state(self) -> dict[str, Any]:
         state = {f.name: getattr(self, f.name) for f in fields(self) if f.name != "cascade"}

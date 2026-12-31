@@ -291,6 +291,31 @@ def test_a_parked_delivery_that_resumes_uses_the_failures_stored_meanwhile(desk,
     assert len(desk.calls) == (2 if confirmed else 1)
 
 
+def test_the_window_can_end_while_a_message_waits_for_its_receiver(desk):
+    """A stateless receiver keeps nothing that shows whether it already paid."""
+    actor = desk.bundle["ir"]["actors"][0]
+    body = actor["handlers"][0]["body"]
+    call = body.pop(1)
+    call["args"] = [{"$type": "lit", "value": value} for value in ("A", 3)]  # The receiver has no fields.
+    body[1]["targets"] = ["Payer"]
+    desk.bundle["ir"]["actors"].append({
+        "name": "Payer", "isStateless": True, "stateFields": [], "memoryGroups": [],
+        "handlers": [{"paramName": "p", "msgType": "Paid", "allowedSources": [actor["name"]], "body": [call]}]})
+    desk.bundle["contractSha256"] = compute_contract_sha256(desk.bundle["ir"])
+    desk.restart()
+    desk.answer = lambda: _raise(TimeoutError("no answer"))
+    desk.pay()
+    assert len(desk.calls) == 1
+
+    def wait(corr, actor, key, msg, outcome):
+        desk.elapsed = 30 * HOUR
+
+    desk.elapsed, desk.engine.on_actor_turn_executed = 22 * HOUR, wait
+    desk.recover()
+    assert len(desk.calls) == 1
+    assert desk.engine.list_dead_outbox_batches()[0]["needsConfirmation"]
+
+
 def test_an_operator_can_retry_now_or_stop(desk):
     desk.answer = lambda: _raise(HttpError(503))
     desk.pay()
