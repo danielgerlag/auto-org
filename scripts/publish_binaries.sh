@@ -86,18 +86,7 @@ publish_tool() {
     out="$("$stage_dir/$bin_file" --version)"
     echo "    $out"
     if [ "$name" = aorg ]; then
-      local cache="$WORK_DIR/solver-cache"
-      if [ "$IS_WIN" = true ]; then cache="$(cygpath -w "$cache")"; fi
-      (
-        unset AORG_SMT_SOLVER
-        export AORG_SOLVER_CACHE="$cache"
-        "$stage_dir/$bin_file" prove packaging/z3/smoke.aorg | grep -F 'bundled Z3'
-        "$stage_dir/$bin_file" verify packaging/z3/smoke.aorg --backend z3 | grep -F '1 decision(s) proved'
-        if AORG_SMT_SOLVER=none "$stage_dir/$bin_file" prove packaging/z3/smoke.aorg; then
-          echo "error: solver disable override ignored" >&2
-          exit 1
-        fi
-      )
+      python3 packaging/z3/test_cli.py "$archive"
     fi
     case "$out" in
       *"$VERSION"*) ;;
