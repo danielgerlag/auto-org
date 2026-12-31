@@ -18,6 +18,8 @@ public sealed class OrleansActorSettings
     private const int MaxRememberedBundles = 64;
 
     private readonly IReadOnlyDictionary<string, double>? _tunables;
+    private readonly IReadOnlyDictionary<string, AgentSandboxBindingEntry>? _agentSandboxes;
+    private readonly IReadOnlyDictionary<string, ToolBindingEntry>? _tools;
     private readonly ProofPolicy _proofPolicy;
     private readonly ProofTrustOptions _proofTrust;
     private readonly ConcurrentDictionary<string, Lazy<Task<BundleAdmission>>> _admissions = new(StringComparer.Ordinal);
@@ -27,7 +29,7 @@ public sealed class OrleansActorSettings
     /// <exception cref="OrgBundleIntegrityException"><paramref name="bundle"/> doesn't meet <paramref name="proofPolicy"/>.</exception>
     /// <exception cref="OrgBindingsValidationException">
     /// A <c>[tunables]</c> override isn't declared by <paramref name="bundle"/>, or is outside the range it was proven for. Or a
-    /// <c>[delivery]</c> setting can't have any effect on grains.
+    /// <c>[delivery]</c> setting can't have any effect on grains, or agents that share workspaces could deadlock.
     /// </exception>
     public OrleansActorSettings(OrgBundle bundle, OrgRuntimeConfig config, ProofPolicy proofPolicy, ProofTrustOptions proofTrust)
     {
@@ -36,6 +38,9 @@ public sealed class OrleansActorSettings
         _proofPolicy = proofPolicy;
         _proofTrust = proofTrust;
         _tunables = config.TunableOverrides;
+        _agentSandboxes = config.AgentSandboxBindings;
+        _tools = config.ToolBindings;
+        OrgBindingsLoader.ValidateWorkspaceLocks(_agentSandboxes, _tools, bundle.Spec);
         Delivery = CreateDelivery(bundle.Spec.Name, config.DeliveryBinding ?? DeliveryBindingEntry.Default);
         Bundle = bundle;
         Kernel = CreateKernel(bundle.Spec);
@@ -88,6 +93,13 @@ public sealed class OrleansActorSettings
         OrgBindingsLoader.ValidateTunables(_tunables, spec);
         return new OrgStepKernel(spec, _tunables);
     }
+
+    /// <summary>
+    /// Refuses a migration to a bundle whose agents, together with those of <see cref="Bundle"/>, could wait for each other's
+    /// workspaces forever. Silos of both run side by side while the grains migrate.
+    /// </summary>
+    internal void CheckWorkspaceLocks(OrgSpec next)
+        => OrgBindingsLoader.ValidateWorkspaceLocks(_agentSandboxes, _tools, Bundle.Spec, next);
 
     /// <summary>
     /// Checks a stored or offered bundle against the host's policy. All grains of the silo share the answer, and the check runs off

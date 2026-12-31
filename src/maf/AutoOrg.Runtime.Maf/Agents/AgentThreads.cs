@@ -56,7 +56,7 @@ internal sealed class AgentThreads(IAgentThreadStore store, ReceiverWaitMeter wa
         return (name, _locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1)));
     }
 
-    private static (string Owner, string Key) AddressOf(AgentActivation activation)
+    public static (string Owner, string Key) AddressOf(AgentActivation activation)
         => activation.ThreadKey is { } key
             ? (activation.Agent.Name, key)
             : (AgentThread.ProcessedName(activation.Agent.Name), activation.EnvelopeId);
@@ -70,6 +70,9 @@ internal sealed class AgentThread(AgentActivation activation, IThreadTurn turn, 
     private readonly SortedDictionary<string, JsonElement> _processed = new(StringComparer.Ordinal);
 
     public static string ProcessedName(string agentName) => $"__agent_processed__:{agentName}";
+
+    /// <summary>The store lock this turn holds.</summary>
+    public (string Name, string Key) Lock { get; } = AgentThreads.AddressOf(activation);
 
     /// <summary>The saved conversation. <see cref="FindReplayAsync"/> loads it, unless the envelope was already processed.</summary>
     public JsonElement? Session { get; private set; }

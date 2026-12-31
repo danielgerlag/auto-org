@@ -29,7 +29,7 @@ public sealed class AgentSandboxManager : IAsyncDisposable
     private readonly Action<SandboxAuditEvent>? _externalOnAudit;
     private readonly ConcurrentQueue<SandboxAuditEvent> _auditEvents = new();
     private readonly ConcurrentDictionary<string, int> _activeTurns = new(StringComparer.Ordinal);
-    private readonly AsyncLocal<ImmutableHashSet<string>?> _heldOwnershipLocks = new();
+    private readonly AsyncLocal<ImmutableHashSet<(string Name, string Key)>?> _heldLocks = new();
     private readonly Func<string, string>? _resolveTurnLockAgent;
     private readonly CancellationTokenSource _reaperCts = new();
     private readonly Task _reaperTask;
@@ -148,19 +148,28 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         => _activeTurns.TryGetValue(TurnKey(agentName, threadKey), out var c) && c > 0;
 
     public bool IsOwnershipLockHeld(string agentName, string threadKey)
-        => _heldOwnershipLocks.Value?.Contains(TurnKey(agentName, threadKey)) == true;
+        => _heldLocks.Value?.Contains((LockNameOf(agentName), threadKey)) == true;
+
+    /// <summary>The thread store's lock for a workspace. One named after an agent has the lock of that agent's turns.</summary>
+    private string LockNameOf(string owner) => _resolveTurnLockAgent?.Invoke(owner) ?? owner;
 
     /// <summary>
     /// Marks that the current async flow already holds the distributed lock for <c>(owner, key)</c>
     /// (for example, an <see cref="AutoOrg.Runtime.Maf.OrgFabricEngine"/> turn holding its per-thread lock).
     /// </summary>
     public IDisposable MarkOwnershipLockHeld(string owner, string key)
+        => MarkLocksHeld([(LockNameOf(owner), key)]);
+
+    /// <summary>Marks that the current async flow already holds these locks of the thread store.</summary>
+    public IDisposable MarkLocksHeld(IEnumerable<(string Name, string Key)> locks)
     {
-        var token = TurnKey(owner, key);
-        var prev = _heldOwnershipLocks.Value;
-        _heldOwnershipLocks.Value = (prev ?? ImmutableHashSet<string>.Empty).Add(token);
+        var prev = _heldLocks.Value;
+        _heldLocks.Value = (prev ?? []).Union(locks);
         return new LockScope(this, prev);
     }
+
+    /// <summary>The thread store locks that the current async flow holds.</summary>
+    public IReadOnlyCollection<(string Name, string Key)> HeldLocks => _heldLocks.Value ?? [];
 
     /// <summary>
     /// Acquires the raw distributed workspace ownership lock for <c>(owner, key)</c> when backed by a
@@ -173,8 +182,7 @@ public sealed class AgentSandboxManager : IAsyncDisposable
             return NoopWorkspaceLock.Instance;
         if (LeaseStore is ThreadBackedSandboxLeaseStore threads)
         {
-            var lockAgent = _resolveTurnLockAgent?.Invoke(owner) ?? owner;
-            return await threads.LockSandboxAsync(lockAgent, key, ct).ConfigureAwait(false);
+            return await threads.LockSandboxAsync(LockNameOf(owner), key, ct).ConfigureAwait(false);
         }
         return NoopWorkspaceLock.Instance;
     }
@@ -193,13 +201,13 @@ public sealed class AgentSandboxManager : IAsyncDisposable
         return await action().ConfigureAwait(false);
     }
 
-    private sealed class LockScope(AgentSandboxManager mgr, ImmutableHashSet<string>? prev) : IDisposable
+    private sealed class LockScope(AgentSandboxManager mgr, ImmutableHashSet<(string Name, string Key)>? prev) : IDisposable
     {
         private int _disposed;
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                mgr._heldOwnershipLocks.Value = prev;
+                mgr._heldLocks.Value = prev;
         }
     }
 

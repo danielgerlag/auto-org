@@ -91,6 +91,12 @@ public abstract class SandboxProviderBase : IAgentSandboxProvider
         }
     }
 
+    /// <summary>
+    /// True while this process changes or acquires the sandbox. A reaper asks this before it waits for the ownership lock, which
+    /// the same operation holds.
+    /// </summary>
+    internal bool IsGateHeld(string agentName, string threadKey) => GetGate(agentName, threadKey).CurrentCount == 0;
+
     internal IDisposable? TryEnterGate(string agentName, string threadKey)
     {
         var gate = GetGate(agentName, threadKey);
@@ -333,7 +339,7 @@ public abstract class SandboxProviderBase : IAgentSandboxProvider
         foreach (var candidate in await Context.LeaseStore.ListAsync(null, ct).ConfigureAwait(false))
         {
             ct.ThrowIfCancellationRequested();
-            if (!CanReap(candidate)) continue;
+            if (!CanReap(candidate) || IsGateHeld(candidate.AgentName, candidate.ThreadKey)) continue;
 
             await using var ownership = await LockOwnershipAsync(candidate.AgentName, candidate.ThreadKey, ct).ConfigureAwait(false);
             using var gate = TryEnterGate(candidate.AgentName, candidate.ThreadKey);
