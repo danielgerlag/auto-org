@@ -615,6 +615,8 @@ public sealed partial class OrleansOutboxParityTests
                         PayloadJson = new() { ["id"] = "\"K-7\"" }, InboxRootEnvelopeId = $"root-{message}"
                     });
                 await stopped.Task.WaitAsync(TimeSpan.FromSeconds(20));
+                // Left can stop the cycle while Right is still sending the rest of its effects.
+                await UntilAsync(() => Task.FromResult(engine.GetExternalOutputs().Count > 0), "the output");
             }
             finally { await host.StopAsync(); }
         }
