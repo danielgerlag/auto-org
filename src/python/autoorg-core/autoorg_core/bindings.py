@@ -1377,7 +1377,8 @@ def _validate_workspace_lock_order(bindings: OrgBindingsConfig, versions: list[d
         if cycle:
             raise OrgBindingsValidationError(
                 f"sandbox_workspace bindings can deadlock: agents lock {' -> '.join(cycle)} in a circle. "
-                "Give the agents and tools that work together the same sandbox_workspace, with a name that is not an agent's.")
+                "Give the agents and tools that work together the same sandbox_workspace, with a name that is not an agent's, "
+                "and the tools sandbox_scope = \"entity\".")
 
 
 def _validate_tool_sandboxes(bindings: OrgBindingsConfig, ir: dict[str, Any]) -> None:

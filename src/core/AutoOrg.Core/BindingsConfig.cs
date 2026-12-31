@@ -1892,7 +1892,7 @@ public static class OrgBindingsLoader
             if (FindCycle([start]) is { } cycle)
                 throw new OrgBindingsValidationException(
                     $"sandbox_workspace bindings can deadlock: agents lock {string.Join(" -> ", cycle)} in a circle. " +
-                    "Give the agents and tools that work together the same sandbox_workspace, with a name that is not an agent's.");
+                    "Give the agents and tools that work together the same sandbox_workspace, with a name that is not an agent's, and the tools sandbox_scope = \"entity\".");
 
         List<string>? FindCycle(List<string> path)
         {

@@ -218,8 +218,11 @@ def test_one_replica_needs_no_shared_database_to_take_turns(replicas, threads, t
     ({"Scout": "Scout"}, {}, "Scout -> Scout"),
 ], ids=["conversations", "tool", "shared tool", "agent without a conversation", "crossed keys", "crossed envelope id"])
 def test_bindings_whose_locks_form_a_circle_are_rejected(replicas, agents, tool, cycle):
-    with pytest.raises(OrgBindingsValidationError, match=cycle):
+    with pytest.raises(OrgBindingsValidationError, match=cycle) as refused:
         replicas(agents=agents, **tool)
+    # What the message advises is accepted.
+    assert 'sandbox_scope = "entity"' in str(refused.value)
+    replicas(agents=dict.fromkeys(agents, "repo"), tool_workspace="repo", scope="entity")
 
 
 @pytest.mark.parametrize("workspace", ["__tool__", "__agent_processed__:Scout", "Builder:part"])

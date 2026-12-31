@@ -105,6 +105,10 @@ public sealed class SharedWorkspaceLockTests : IDisposable
 
         var refused = Assert.Throws<OrgBindingsValidationException>(() => Config(Bindings(agents, tool, scope)));
         Assert.Contains(cycle, refused.Message);
+
+        // What the message advises is accepted.
+        Assert.Contains("sandbox_scope = \"entity\"", refused.Message);
+        Config(Bindings(agents.ToDictionary(a => a.Key, _ => "repo"), "repo", "entity"));
     }
 
     [Theory]
