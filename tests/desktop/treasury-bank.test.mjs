@@ -56,11 +56,14 @@ async function openBank(aorg = 'http://127.0.0.1:9') {
   return {
     url, page, problems, state,
     balance: async id => (await state()).accounts.find(account => account.Id === id).BalanceUsd,
-    /** Waits until the page itself shows a transfer with all of these texts. */
-    async shows(id, ...texts) {
+    /** Waits until the page itself shows a transfer with exactly this status, and with all of these texts. While it is still SETTLING, its details already say "Auto-settled". */
+    async shows(id, status, ...texts) {
       const row = page.locator('#transfers tr', { hasText: id });
-      try { for (const text of texts) await row.getByText(text).first().waitFor({ timeout: 30_000 }); }
-      catch { throw new Error(`The page doesn't show ${texts.join(', ')} for ${id}: ${await page.locator('#transfers').innerText()}`); }
+      try {
+        await row.getByText(status, { exact: true }).waitFor({ timeout: 30_000 });
+        for (const text of texts) await row.getByText(text).first().waitFor({ timeout: 30_000 });
+      }
+      catch { throw new Error(`The page doesn't show ${[status, ...texts].join(', ')} for ${id}: ${await page.locator('#transfers').innerText()}`); }
     },
   };
 }
@@ -87,12 +90,12 @@ test('an AI app can run the treasury bank, and only its owner approves', async (
   await user.decide(proposal.data.consentUrl);
 
   assert.match((await send('TX-SMALL', 2500, 'June invoice')).text, /"status":"SETTLED"/);
-  await bank.shows('TX-SMALL', 'Operating → VendorEscrow', 'June invoice', '$2,500', 'SETTLED', 'risk_score=20');
+  await bank.shows('TX-SMALL', 'SETTLED', 'Operating → VendorEscrow', 'June invoice', '$2,500', 'risk_score=20');
   assert.equal(await bank.balance('Operating'), 47_500);
 
   // Waiting for a person is when the page has to say what for.
   assert.equal((await send('TX-LARGE', 15_000, 'Quarterly escrow')).data.status, 'awaiting_role_task');
-  await bank.shows('TX-LARGE', 'Operating → VendorEscrow', '$15,000', 'AWAITING_APPROVAL', 'risk_score=20');
+  await bank.shows('TX-LARGE', 'AWAITING_APPROVAL', 'Operating → VendorEscrow', '$15,000', 'risk_score=20');
   assert.equal(await bank.balance('Operating'), 47_500);
   assert.match((await ai.call('simulate_decision', { org_id: org, response: { approved: true } }, { fails: true })).text, /Only the owner/);
   const decide = async approved => {
@@ -120,7 +123,7 @@ test('an AI app can run the treasury bank, and only its owner approves', async (
   const second = await send('TX-SWAP', 500, 'urgent wire', 'Reserve');
   assert.doesNotMatch(second.text, /SETTLED/);
   assert.match((await first).text, /"status":"SETTLED"/);
-  await bank.shows('TX-SWAP', 'Operating → Payroll', 'SETTLED');
+  await bank.shows('TX-SWAP', 'SETTLED', 'Operating → Payroll');
   assert.deepEqual([await bank.balance('Payroll'), await bank.balance('Reserve'), analyst.reviews - reviews], [25_500, 100_000, 1]);
   assert.deepEqual([...bank.problems, ...user.problems], []);
 });
@@ -137,7 +140,7 @@ test('the bank speaks MCP well enough for connect_tool', async () => {
   assert.match(text, /execute_transfer\(transfer_id: Str, from_account: Str, to_account: Str, amount_usd: Int, memo: Str\)/);
 });
 
-test('a standard aorg-server runs the treasury bank from its own page', async () => {
+test('a standard aorg-server runs the treasury bank from its own page', async t => {
   const port = await freePort(), aorg = `http://127.0.0.1:${port}`;
   bank = await openBank(aorg);
   const on = machine();
@@ -162,18 +165,26 @@ test('a standard aorg-server runs the treasury bank from its own page', async ()
     await page.locator('#transferForm button[type=submit]').click();
     return (await until('the transfer', async () => { const { transfers } = await bank.state(); return transfers.length > known && transfers[0]; })).Id;
   };
-  await bank.shows(await submit(/2,500/), '$2,500', 'SETTLED', 'risk_score=20');
-  assert.equal((await bank.state()).transfers.length, 1, 'the board has it once');
+  try {
+    await bank.shows(await submit(/2,500/), 'SETTLED', '$2,500', 'risk_score=20');
+    assert.equal(await bank.balance('Operating'), 47_500);
+    assert.equal((await bank.state()).transfers.length, 1, 'the board has it once');
 
-  const large = await submit(/15,000/);
-  await bank.shows(large, 'AWAITING_APPROVAL');
-  await page.locator('#approvals').getByRole('button', { name: 'Approve' }).click();
-  await bank.shows(large, 'SETTLED');
+    const large = await submit(/15,000/);
+    await bank.shows(large, 'AWAITING_APPROVAL');
+    assert.equal(await bank.balance('Operating'), 47_500);
+    await page.locator('#approvals').getByRole('button', { name: 'Approve' }).click();
+    await bank.shows(large, 'SETTLED');
+    assert.equal(await bank.balance('Operating'), 32_500);
 
-  const risky = await submit(/2,500/, 'urgent wire');
-  await bank.shows(risky, 'AWAITING_APPROVAL', 'risk_score=90');
-  await page.locator('#approvals').getByRole('button', { name: 'Reject' }).click();
-  await bank.shows(risky, 'REJECTED');
-  assert.equal(await bank.balance('Operating'), 32_500);
-  assert.deepEqual(bank.problems, []);
+    const risky = await submit(/2,500/, 'urgent wire');
+    await bank.shows(risky, 'AWAITING_APPROVAL', 'risk_score=90');
+    await page.locator('#approvals').getByRole('button', { name: 'Reject' }).click();
+    await bank.shows(risky, 'REJECTED');
+    assert.equal(await bank.balance('Operating'), 32_500);
+    assert.deepEqual(bank.problems, []);
+  } catch (error) {
+    t.diagnostic(`aorg-server said:\n${log.slice(-4000)}`);
+    throw error;
+  }
 });

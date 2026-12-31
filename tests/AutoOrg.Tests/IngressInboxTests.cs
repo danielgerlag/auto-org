@@ -270,8 +270,10 @@ internal static class InboxStoreContract
     private static async Task FencedAfterTakeover(IInboxStore a, IInboxStore b, string scope)
     {
         await a.TryAdmitAsync(Entry(scope, "f1", "F"), Limits());
-        var stale = (await a.TryClaimLaneAsync(scope, "F", "owner-1", TimeSpan.FromMilliseconds(300)))!;
+        var stale = (await a.TryClaimLaneAsync(scope, "F", "owner-1", Lease))!;
         Assert.Null(await b.TryClaimLaneAsync(scope, "F", "owner-2", Lease));
+        // Shortened only now, so that a slow store can't let it expire before the refusal.
+        Assert.True(await a.RenewAsync(stale, TimeSpan.FromMilliseconds(300)));
         await Task.Delay(700);
         var fresh = (await b.TryClaimLaneAsync(scope, "F", "owner-2", Lease))!;
         Assert.Equal(stale.Epoch + 1, fresh.Epoch);
@@ -288,12 +290,17 @@ internal static class InboxStoreContract
 
     private static async Task RetryAndDeadLetter(IInboxStore s, string scope)
     {
+        // Refused on a lane of its own with a retry that is far off, so that a slow store can't reach it first.
+        await s.TryAdmitAsync(Entry(scope, "w1", "W"), Limits());
+        var waiting = (await s.TryClaimLaneAsync(scope, "W", "o", Lease))!;
+        Assert.True(await s.TransitionAsync(waiting, new InboxTransition.Retry(DateTimeOffset.UtcNow.AddHours(1), "later")));
+        Assert.Null(await s.TryClaimLaneAsync(scope, "W", "o", Lease));
+
         foreach (var id in new[] { "s1", "s2" }) await s.TryAdmitAsync(Entry(scope, id, "S"), Limits());
         var c1 = (await s.TryClaimLaneAsync(scope, "S", "o", Lease))!;
         Assert.True(await s.TransitionAsync(c1, new InboxTransition.Retry(DateTimeOffset.UtcNow.AddMilliseconds(400), "transient")));
         var retried = (await s.GetAsync(scope, "s1"))!;
         Assert.Equal((InboxStatus.Queued, "transient"), (retried.Status, retried.LastError));
-        Assert.Null(await s.TryClaimLaneAsync(scope, "S", "o", Lease));
         await Task.Delay(1200);
         var c2 = (await s.TryClaimLaneAsync(scope, "S", "o", Lease))!;
         Assert.Equal(("s1", 2), (c2.Entry.EnvelopeId, c2.Entry.Attempts));
