@@ -177,6 +177,7 @@ def verify(report_dir: Path, only: str, with_cosmos: bool = False) -> None:
                 "dotnet", "test", "tests/AutoOrg.Tests/AutoOrg.Tests.csproj",
                 "--filter", "FullyQualifiedName~PersistenceProviderContractTests"
                 "|FullyQualifiedName~PersistenceOutputFeedTests"
+                "|FullyQualifiedName~PersistenceAgentReplayTests"
                 "|FullyQualifiedName~PostgresBackpressureAndHttpErrorTests.PostgresAcceptedCascade"
                 + ("|FullyQualifiedName~CosmosProviderContractTests" if with_cosmos else ""),
                 "--logger", "trx;LogFileName=dotnet-persistence.trx",
@@ -186,11 +187,14 @@ def verify(report_dir: Path, only: str, with_cosmos: bool = False) -> None:
             print(f".NET provider contracts: {count} executed and passed.", flush=True)
         if only in ("all", "python"):
             report = report_dir / "python-persistence.xml"
+            # The agent replay test compiles its organization with the CLI.
+            run(["dotnet", "build", "src/core/AutoOrg.Cli", "--verbosity", "quiet", "--nologo"], timeout=600)
             run([
                 sys.executable, "-m", "pytest", "-q",
                 "src/python/autoorg-core/tests/test_persistence_provider_contracts.py",
                 *(["src/python/autoorg-core/tests/test_cosmos_provider_contracts.py"] if with_cosmos else []),
                 "infra/scale-test/python-host/test_server.py",
+                "src/langgraph/tests/test_agent_replay.py",
                 f"--junitxml={report}",
             ], env=env, timeout=1200)
             count = require_executed_report(report, "python")

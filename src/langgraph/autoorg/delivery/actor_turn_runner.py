@@ -104,7 +104,7 @@ class ActorTurnRunner:
             self._files.register_envelope(env.correlation_id, env.msg_type, env.payload, version.kernel.messages)
 
             started = time.monotonic()
-            step, results = self._advance(version, key, env, state, locks)
+            step, results, rebased_states = self._advance(version, key, env, state, locks)
             latency_ms = elapsed_ms(started)
             span.set_attribute("org.outcome", step["outcome"])
 
@@ -112,7 +112,7 @@ class ActorTurnRunner:
                 self._recorder.record_actor_turn(
                     env.envelope_id, env.correlation_id, env.sender, actor_name, env.msg_type, wire_payload, results)
             if before_turn is not None:
-                self._evaluate_shadow(version, key, env, before_turn, results, step)
+                self._evaluate_shadow(version, key, env, before_turn, results, rebased_states, step)
             batch = self._commit(version, key, env, context, step, is_stateless=locks is None)
             self._log.finished(env, f"{actor_name}[{'stateless' if locks is None else key}]", step, latency_ms)
             if step["outcome"] == "contract_violation":
@@ -121,12 +121,14 @@ class ActorTurnRunner:
 
     def _advance(
         self, version: BundleVersion, key: str, env: OrgEnvelope, state: ActorInstanceState, locks: _TurnLocks | None,
-    ) -> tuple[dict[str, Any], list[Any]]:
-        """Runs the kernel to the end of the turn, resolving each effect it waits for."""
+    ) -> tuple[dict[str, Any], list[Any], list[ActorInstanceState]]:
+        """Runs the kernel to the end of the turn, resolving each effect it waits for. Returns the last step, the effects'
+        results and, for the shadow, the state a reentrant turn continued from after each one."""
         caller_key = key if version.actors[env.target].get("keyBy") else None
         session = version.kernel.begin_turn(env.target, key, state, env)
         step = session.advance()
         results: list[Any] = []
+        rebased_states: list[ActorInstanceState] = []
         while step["outcome"] == "need_effect":
             # A reentrant turn gives up the actor while it waits outside, so other messages can interleave.
             yields = locks is not None and session.is_reentrant
@@ -136,10 +138,13 @@ class ActorTurnRunner:
             if yields:
                 locks.reacquire()
                 # Rebase onto what interleaved turns committed, so their field writes, processed ids and stashes survive.
-                session.rebase_state(self._instances.load_committed(version, env.target, key))
+                latest = self._instances.load_committed(version, env.target, key)
+                if self._shadow is not None:
+                    rebased_states.append(latest.clone())
+                session.rebase_state(latest)
             results.append(result)
             step = session.resume(step["continuation_id"], result)
-        return step, results
+        return step, results, rebased_states
 
     def _commit(
         self, version: BundleVersion, key: str, env: OrgEnvelope, context: DeliveryContext, step: dict[str, Any],
@@ -165,10 +170,10 @@ class ActorTurnRunner:
 
     def _evaluate_shadow(
         self, version: BundleVersion, key: str, env: OrgEnvelope, before_turn: ActorInstanceState, results: list[Any],
-        step: dict[str, Any],
+        rebased_states: list[ActorInstanceState], step: dict[str, Any],
     ) -> None:
         record = self._shadow.evaluate_turn(
-            str(version.bundle.get("lawSha256", "")), env.target, key, before_turn, env, results, step)
+            str(version.bundle.get("lawSha256", "")), env.target, key, before_turn, env, results, step, rebased_states)
         if record is not None and record["Diverged"]:
             self._log.shadow_diverged(env.correlation_id, env.target, key, record)
 

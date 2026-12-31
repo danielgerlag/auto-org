@@ -7,6 +7,7 @@ and logs divergence diffs to JSONL.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime, timezone
 import json
 from pathlib import Path
@@ -82,7 +83,10 @@ class ShadowEvaluationRunner:
         env: OrgEnvelope,
         recorded_effects: list[Any],
         primary_step: dict[str, Any],
+        rebased_states: Sequence[ActorInstanceState] = (),
     ) -> dict[str, Any] | None:
+        """`rebased_states` holds the state a reentrant turn continued from after each effect. Turns that interleaved may
+        have changed it, and the candidate has to see the same."""
         if self._sample_rate <= 0.0:
             return None
         if self._sample_rate < 1.0 and random.random() > self._sample_rate:
@@ -109,6 +113,8 @@ class ShadowEvaluationRunner:
                             "detail": f"Candidate requested extra pre-commit effect #{ei + 1} ({step['effect'].get('kind')}) not recorded on primary turn.",
                         }
                         break
+                    if ei < len(rebased_states):
+                        sess.rebase_state(rebased_states[ei].clone())
                     val = recorded_effects[ei]
                     ei += 1
                     step = sess.resume(step["continuation_id"], val)

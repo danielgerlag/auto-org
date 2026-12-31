@@ -587,6 +587,25 @@ class AzureTableActorStateStore(ConditionalBatchClaims, ActorStateStore):
             pass
 
 
+_LONG_STRING_CHUNK = 30_000
+
+
+def _write_long_string(entity: dict[str, Any], field: str, text: str) -> None:
+    """Stores a string of any length up to the 1 MiB entity limit, although one property holds only 64 KiB (.NET
+    `LongTableString`): every 30,000 UTF-16 code units it continues in `{field}__1`, `{field}__2`, ... and never splits a
+    surrogate pair. Replace the entity, don't merge it, or a shorter text keeps the end of a longer one."""
+    from ..inbox_documents import split_utf16
+    for n, part in enumerate(split_utf16(text, _LONG_STRING_CHUNK) or [""]):
+        entity[f"{field}__{n}" if n else field] = part
+
+
+def _read_long_string(entity: Any, field: str) -> str:
+    parts = [str(entity[field])]
+    while (part := entity.get(f"{field}__{len(parts)}")) is not None:
+        parts.append(str(part))
+    return "".join(parts)
+
+
 class AzureTableThreadStore(ThreadStore):
     capabilities = {**ThreadStore.capabilities, "durability": "entity"}
     def __init__(
@@ -613,16 +632,18 @@ class AzureTableThreadStore(ThreadStore):
             if datetime.now(timezone.utc) - saved_at > self._ttl:
                 self._table.delete_entity(e["PartitionKey"], e["RowKey"])
                 return None
-        return json.loads(str(e["SessionJson"]))
+        return json.loads(_read_long_string(e, "SessionJson"))
 
     def save(self, agent_name: str, thread_key: str, history: list[dict[str, Any]]) -> None:
-        self._table.upsert_entity({
+        from azure.data.tables import UpdateMode
+        entity = {
             "PartitionKey": encode_azure_key(agent_name),
             "RowKey": encode_azure_key(thread_key),
             "ThreadKey": thread_key,
-            "SessionJson": json.dumps(history),
             "SavedAtUtc": datetime.now(timezone.utc).isoformat(),
-        })
+        }
+        _write_long_string(entity, "SessionJson", json.dumps(history))
+        self._table.upsert_entity(entity, mode=UpdateMode.REPLACE)
 
     def delete(self, agent_name: str, thread_key: str) -> None:
         from azure.core.exceptions import ResourceNotFoundError
@@ -831,8 +852,6 @@ class AzureTableInboxDocumentStore:
     `{field}__1`, `{field}__2`, ... properties.
     Batches are entity group transactions."""
 
-    _CHUNK = 30_000
-
     def __init__(
         self,
         connection: str | AzureStorageOptions,
@@ -849,7 +868,6 @@ class AzureTableInboxDocumentStore:
 
     def _entity(self, pk: str, doc_id: str, fields: dict[str, Any]) -> dict[str, Any]:
         from azure.data.tables import EdmType, EntityProperty
-        from ..inbox_documents import split_utf16, utf16_len
         e: dict[str, Any] = {"PartitionKey": pk, "RowKey": doc_id}
         for k, v in fields.items():
             if v is None:
@@ -858,9 +876,8 @@ class AzureTableInboxDocumentStore:
                 e[k] = v
             elif isinstance(v, int):
                 e[k] = EntityProperty(v, EdmType.INT64)
-            elif isinstance(v, str) and utf16_len(v) > self._CHUNK:
-                for n, part in enumerate(split_utf16(v, self._CHUNK)):
-                    e[k if n == 0 else f"{k}__{n}"] = part
+            elif isinstance(v, str):
+                _write_long_string(e, k, v)
             else:
                 e[k] = v
         return e
@@ -874,12 +891,8 @@ class AzureTableInboxDocumentStore:
                 continue
             if isinstance(v, tuple) and hasattr(v, "value"):
                 v = v.value
-            if isinstance(v, str) and f"{k}__1" in entity:
-                n, parts = 1, [v]
-                while f"{k}__{n}" in entity:
-                    parts.append(entity[f"{k}__{n}"])
-                    n += 1
-                v = "".join(parts)
+            if isinstance(v, str):
+                v = _read_long_string(entity, k)
             fields[k] = v
         etag = (getattr(entity, "metadata", None) or {}).get("etag")
         return InboxDocument(entity["PartitionKey"], entity["RowKey"], fields, etag)

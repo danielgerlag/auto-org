@@ -818,3 +818,29 @@ def test_cosmos_commit_is_fenced_by_the_actor_lease():
     finally:
         stale.__exit__(None, None, None)
     assert store.load_one("Worker", "k").state.fields == {"count": 2}
+
+
+def test_table_threads_continue_long_documents_in_the_properties_dotnet_uses():
+    pytest.importorskip("azure.data.tables")
+    from azure.data.tables import UpdateMode
+    from autoorg_core.backends.azure_storage import AzureTableThreadStore
+
+    class Table:
+        entity = {}
+
+        def upsert_entity(self, entity, mode=UpdateMode.MERGE):
+            self.entity = entity if mode == UpdateMode.REPLACE else {**self.entity, **entity}
+
+        def get_entity(self, *_):
+            return self.entity
+
+    store = AzureTableThreadStore.__new__(AzureTableThreadStore)
+    store._table, store._ttl = Table(), None
+    long = [{"content": "a" * 70_000}]
+    store.save("Agent", "k", long)
+    parts = [store._table.entity[name] for name in ("SessionJson", "SessionJson__1", "SessionJson__2")]
+    assert [len(part) for part in parts[:2]] == [30_000, 30_000] and json.loads("".join(parts)) == long
+    assert store.load("Agent", "k") == long
+    # A shorter document leaves nothing of the longer one behind.
+    store.save("Agent", "k", [])
+    assert store.load("Agent", "k") == [] and "SessionJson__1" not in store._table.entity
