@@ -13,7 +13,8 @@ from autoorg_core.cluster import ForwardedToolBudgetExceededError
 from autoorg_core.internal_delivery import InternalDeliveryController
 from autoorg_core.memory_backends import MemoryAccessDeniedError
 from autoorg_core.outbox_retry import (
-    BatchFailure, FailureKind, OutboxRetryPolicy, OutboxRetryWindowError, format_utc, is_agent_turn, is_late, kind_of, warns_after,
+    BatchFailure, FailureKind, OutboxRetryPolicy, OutboxRetryWindowError, failed_effect, format_utc, is_agent_turn, is_late,
+    kind_of, warns_after,
 )
 from autoorg_core.telemetry import delivery_metrics
 
@@ -237,7 +238,7 @@ class BatchDelivery:
         now = self._now()
         failed = self._leases.record_failure(lease.actor, lease.key, lease.batch_id, BatchFailure(
             str(exc) or type(exc).__name__, now, self._retry_policy().next_attempt(kind, batch, now),
-            limited=kind is FailureKind.LIMITED), expected=lease)
+            limited=kind is FailureKind.LIMITED, effect=failed_index or 0), expected=lease)
         if failed is not None:
             self._report(lease.actor, lease.key, failed, summarize_error(exc), kind is FailureKind.PERMANENT)
         return failed
@@ -290,7 +291,7 @@ class BatchDelivery:
     def record_stopped(self, actor: str, key: str, batch: dict[str, Any]) -> None:
         """Records that an operator stopped a batch, which is dead now."""
         self._report(actor, key, batch, batch["last_error"], permanent=False)
-        self._escalate_dead_agent_emit(batch, int(batch.get("delivered_through") or 0), StoppedByOperator())
+        self._escalate_dead_agent_emit(batch, failed_effect(batch), StoppedByOperator())
 
     def _is_memory_effect(self, lease: _Lease, index: int | None) -> bool:
         """Only a batch's own memory effect stays denied. A receiver that was denied runs again under the active bundle."""

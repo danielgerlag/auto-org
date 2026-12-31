@@ -250,6 +250,16 @@ def assert_retry_times(store):
     assert recoverable() == []
     assert _requeue(store, "retry", head, dead=True, restart_window=True)
     assert "first_failed_at_utc" not in stored(head)
+
+    # The second effect failed, but the progress before it was lost. Storing that later doesn't make the failed call new.
+    store.record_batch_failure("Worker", "retry", behind, BatchFailure("no answer", first, following, effect=1))
+    assert store.try_claim_batch("Worker", "retry", behind, "owner", 60)
+    for progress, failed_at in ((1, first), (2, None)):
+        assert store.try_checkpoint_batch("Worker", "retry", behind, "owner", progress)
+        kept = stored(behind).get("first_failed_at_utc")
+        assert (kept and parse_utc(kept)) == failed_at
+    assert not set(FAILURE_FIELDS) & stored(behind).keys()
+    store.release_batch_claim("Worker", "retry", behind, "owner")
     store.acknowledge("Worker", "retry", head)
     store.acknowledge("Worker", "retry", behind)
 

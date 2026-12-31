@@ -21,7 +21,7 @@ from typing import Any, Callable
 from .bindings import ActorStoreBindingEntry, resolve_path
 from .effects import decode_effect_ledger
 from .kernel import ActorInstanceState, OrgEnvelope
-from .outbox_retry import BatchFailure, apply_failure, clear_failure, is_failed, parse_utc, recoverable
+from .outbox_retry import BatchFailure, advance, apply_failure, clear_failure, is_failed, parse_utc, recoverable
 from .value_types import to_json_value
 
 
@@ -156,6 +156,8 @@ def _normalize_batch(batch: dict[str, Any]) -> dict[str, Any]:
         out.pop("dead", None)
     if out.get("limited_attempts", 0) == 0:
         out.pop("limited_attempts", None)
+    if (out.get("failed_effect") or 0) <= (out.get("delivered_through") or 0):
+        out.pop("failed_effect", None)
     for name in ("first_failed_at_utc", "next_attempt_at_utc"):
         if out.get(name) is None:
             out.pop(name, None)
@@ -188,7 +190,7 @@ def _validate_batch(batch: dict[str, Any]) -> None:
     for name in ("first_failed_at_utc", "next_attempt_at_utc"):
         if batch.get(name) is not None and parse_utc(batch[name]).utcoffset() != timedelta(0):
             raise ValueError(f"Batch {name} must be a UTC timestamp")
-    for opt in ("delivered_through", "hop_count", "limited_attempts"):
+    for opt in ("delivered_through", "hop_count", "limited_attempts", "failed_effect"):
         if opt in batch and batch[opt] is not None:
             if type(batch[opt]) is not int or batch[opt] < 0:
                 raise ValueError(f"Batch {opt} must be a non-negative integer")
@@ -454,9 +456,7 @@ def _update_batch(entry: PersistedActorEntry, batch_id: str, delivered_through: 
             if delivered_through is None:
                 del entry.pending_batches[index]
             elif delivered_through > int(batch.get("delivered_through", 0) or 0):
-                batch["delivered_through"] = delivered_through
-                # The failures belong to the effect that now got through, so the next one starts without any.
-                clear_failure(batch)
+                advance(batch, delivered_through)
             return True
     return False
 

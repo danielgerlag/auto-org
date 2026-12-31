@@ -132,18 +132,17 @@ internal sealed class BatchDelivery(
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
             // Stored progress starts a new count for the effect that failed now. If it can't be stored, the old count goes on.
-            var progressed = false;
+            var counted = batch;
             if (cursor > batch.DeliveredThrough)
             {
-                try { progressed = await lease.TryCheckpointAsync(cursor).ConfigureAwait(false); } catch { }
+                try { if (await lease.TryCheckpointAsync(cursor).ConfigureAwait(false)) counted = batch.Advanced(cursor); } catch { }
             }
             var failedEffect = cursor < batch.Effects.Count ? batch.Effects[cursor].Effect : null;
             var kind = KindOf(ex, failedEffect);
             var (limited, now) = (kind == DeliveryFailureKind.Limited, clock.GetUtcNow());
             var next = retryPolicy().NextAttempt(kind,
-                (progressed ? 0 : batch.Attempts) + 1, (progressed ? 0 : batch.LimitedAttempts) + (limited ? 1 : 0),
-                progressed ? null : batch.FirstFailedAtUtc, now);
-            if (await lease.RecordFailureAsync(new BatchFailure(ex.Message, now, next, limited)).ConfigureAwait(false) is { } failed)
+                counted.Attempts + 1, counted.LimitedAttempts + (limited ? 1 : 0), counted.FirstFailedAtUtc, now);
+            if (await lease.RecordFailureAsync(new BatchFailure(ex.Message, now, next, limited, cursor)).ConfigureAwait(false) is { } failed)
                 RecordFailure(actor, key, failed, ex.GetType().Name, ModelFailure.Summarize(ex), kind == DeliveryFailureKind.Permanent);
             throw;
         }

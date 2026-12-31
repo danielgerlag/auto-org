@@ -1,5 +1,7 @@
 """How long a failed outbox delivery is repeated, and what an operator can do meanwhile. `[delivery] failure_*`."""
 from datetime import datetime, timedelta, timezone
+import http.client
+from http import HTTPStatus
 import json
 import logging
 import threading
@@ -208,12 +210,33 @@ def test_a_requeue_keeps_the_age_of_the_call(desk):
     assert desk.engine.list_dead_outbox_batches()[0]["needsConfirmation"]
 
 
-def test_a_lost_checkpoint_does_not_hide_a_call_that_may_have_happened(tmp_path):
-    desk = Desk(tmp_path)
+@pytest.fixture
+def announcing_desk(desk):
+    """Emits before it pays."""
     body = desk.bundle["ir"]["actors"][0]["handlers"][0]["body"]
-    body[1], body[2] = body[2], body[1]  # The emit goes first.
+    body[1], body[2] = body[2], body[1]
     desk.bundle["contractSha256"] = compute_contract_sha256(desk.bundle["ir"])
     desk.restart()
+    return desk
+
+
+def test_progress_stored_late_does_not_restart_the_window_of_the_call_that_failed(announcing_desk):
+    """Otherwise the tool could have forgotten the call's key by the end of the new window."""
+    desk = announcing_desk
+    desk.store.loses_checkpoints = True
+    desk.answer = lambda: _raise(TimeoutError("no answer"))
+    desk.pay()
+    desk.run_until(20 * HOUR, step=HOUR)
+    assert desk.engine.list_retrying_outbox_batches()[0]["effect"] == "PayoutApi.pay"
+    desk.store.loses_checkpoints = False
+    desk.run_until(22 * HOUR, step=HOUR)
+    assert desk.batch["delivered_through"] == 1 and not desk.batch.get("dead")
+    desk.run_until(24 * HOUR, step=HOUR)
+    assert desk.engine.list_dead_outbox_batches()[0]["needsConfirmation"]
+
+
+def test_a_lost_checkpoint_does_not_hide_a_call_that_may_have_happened(announcing_desk):
+    desk = announcing_desk
     desk.store.loses_checkpoints = True
     desk.answer = lambda: _raise(TimeoutError("no answer"))
     desk.pay()
@@ -222,7 +245,6 @@ def test_a_lost_checkpoint_does_not_hide_a_call_that_may_have_happened(tmp_path)
     desk.recover()
     assert len(desk.calls) == 1
     assert desk.engine.list_dead_outbox_batches()[0]["needsConfirmation"]
-    desk.engine.close()
 
 
 def test_an_operator_can_retry_now_or_stop(desk):
@@ -299,6 +321,7 @@ def _caused_by(error, cause):
     (urllib.error.HTTPError("u", 503, "down", {}, None), FailureKind.TEMPORARY),
     (_caused_by(RuntimeError("wrapped"), ConnectionResetError()), FailureKind.TEMPORARY),
     (TimeoutError(), FailureKind.TEMPORARY),
+    (http.client.IncompleteRead(b""), FailureKind.TEMPORARY),
     (TemporaryFailure("busy"), FailureKind.TEMPORARY),
     (HttpError(429), FailureKind.TEMPORARY),
     # A repeated call can meet its own first attempt.
@@ -306,6 +329,7 @@ def _caused_by(error, cause):
     (urllib.error.HTTPError("u", 307, "moved", {}, None), FailureKind.LIMITED),
     (HttpError(422), FailureKind.PERMANENT),
     (HttpError(412), FailureKind.PERMANENT),
+    (urllib.error.HTTPError("u", HTTPStatus.BAD_REQUEST, "no", {}, None), FailureKind.PERMANENT),
     (HttpError(501), FailureKind.PERMANENT),
     (StorageError(449), FailureKind.TEMPORARY),
     (StorageError(412), FailureKind.LIMITED),

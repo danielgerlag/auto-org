@@ -238,6 +238,22 @@ public sealed class OutboxRetryTests
         Assert.Equal((0, true), (dead.Batch.DeliveredThrough, dead.NeedsConfirmation));
     }
 
+    /// <summary>Otherwise the window would start again, and the bank could have forgotten the transfer's key by its end.</summary>
+    [Fact]
+    public async Task ProgressStoredLateDoesNotRestartTheWindowOfTheCallThatFailed()
+    {
+        await using var desk = new Desk();
+        desk.Store.LosesCheckpoints = true;
+        desk.Bank.Answer = () => new TimeoutException("no answer");
+        await desk.PayAsync(1, "Announce");
+        await desk.RunUntilAsync(TimeSpan.FromHours(20), TimeSpan.FromHours(1));
+        desk.Store.LosesCheckpoints = false;
+        await desk.RunUntilAsync(TimeSpan.FromHours(22), TimeSpan.FromHours(1));
+        Assert.Equal(1, Assert.Single(await desk.Engine.ListRetryingOutboxBatchesAsync()).Batch.DeliveredThrough);
+        await desk.RunUntilAsync(TimeSpan.FromHours(24), TimeSpan.FromHours(1));
+        Assert.True(Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).NeedsConfirmation);
+    }
+
     /// <summary>A requeue inside the window needs no check, but it can't stretch the automatic retries past the end of the window.</summary>
     [Fact]
     public async Task ARequeueKeepsTheAgeOfTheCall()

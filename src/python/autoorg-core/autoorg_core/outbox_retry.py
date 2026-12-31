@@ -14,7 +14,8 @@ _FIRST_WARNING = 5
 _WARNING_INTERVAL = 12
 _MAX_ERROR_LENGTH = 1024
 
-FAILURE_FIELDS = ("attempts", "limited_attempts", "last_error", "first_failed_at_utc", "next_attempt_at_utc")
+FAILURE_FIELDS = ("attempts", "limited_attempts", "last_error", "first_failed_at_utc", "next_attempt_at_utc",
+                  "failed_effect")
 
 
 class FailureKind(Enum):
@@ -68,6 +69,8 @@ class BatchFailure:
     failed_at: datetime
     next_attempt_at: datetime | None
     limited: bool = False
+    effect: int = 0
+    """The index of the effect that failed, counting the replays after the effects."""
 
 
 @dataclass(frozen=True)
@@ -145,6 +148,8 @@ def apply_failure(batch: dict[str, Any], failure: BatchFailure) -> None:
         batch["limited_attempts"] = int(batch.get("limited_attempts", 0)) + 1
     batch["last_error"] = failure.error[:_MAX_ERROR_LENGTH]
     batch.setdefault("first_failed_at_utc", format_utc(failure.failed_at))
+    if failure.effect > failed_effect(batch):
+        batch["failed_effect"] = failure.effect
     if failure.next_attempt_at is None:
         batch.pop("next_attempt_at_utc", None)
         batch["dead"] = True
@@ -154,8 +159,22 @@ def apply_failure(batch: dict[str, Any], failure: BatchFailure) -> None:
 
 def clear_failure(batch: dict[str, Any], keep_first: bool = False) -> None:
     for name in FAILURE_FIELDS:
-        if not (keep_first and name == "first_failed_at_utc"):
+        if not (keep_first and name in ("first_failed_at_utc", "failed_effect")):
             batch.pop(name, None)
+
+
+def failed_effect(batch: dict[str, Any]) -> int:
+    """The index of the effect that failed, or else of the one to deliver next. The failed one is behind `delivered_through`
+    when the progress before it couldn't be stored."""
+    return max(int(batch.get("delivered_through") or 0), int(batch.get("failed_effect") or 0))
+
+
+def advance(batch: dict[str, Any], delivered_through: int) -> None:
+    """Stores progress. Once every effect that failed got through, the next one starts without any failures. Until then they
+    stay: a call that was already tried must not look new."""
+    if delivered_through > failed_effect(batch):
+        clear_failure(batch)
+    batch["delivered_through"] = delivered_through
 
 
 def recoverable(pending: Iterable[dict[str, Any]], created_before: datetime, now: datetime) -> list[dict[str, Any]]:
@@ -174,7 +193,7 @@ def recoverable(pending: Iterable[dict[str, Any]], created_before: datetime, now
 
 # Matched by name so that an optional SDK need not be installed.
 _TEMPORARY_TYPES = {
-    "httpx.TransportError", "httpx2.TransportError", "openai.APIConnectionError",
+    "http.client.IncompleteRead", "http.client.BadStatusLine", "httpx.TransportError", "httpx2.TransportError", "openai.APIConnectionError",
     "botocore.exceptions.ConnectionError", "botocore.exceptions.HTTPClientError",
     "psycopg.OperationalError", "psycopg.errors.SerializationFailure", "psycopg.errors.DeadlockDetected",
     "azure.core.exceptions.ServiceRequestError", "azure.core.exceptions.ServiceResponseError",
@@ -238,7 +257,7 @@ def _http_status(error: BaseException) -> int | None:
     # `urllib.error.HTTPError` has `code`. `requests` and `httpx` keep the status on `response`.
     for status in (getattr(error, "status_code", None), getattr(getattr(error, "response", None), "status_code", None),
                    getattr(error, "code", None)):
-        if type(status) is int and 300 <= status < 600:
+        if isinstance(status, int) and 300 <= status < 600:
             return status
     return None
 

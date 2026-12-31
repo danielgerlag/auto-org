@@ -46,7 +46,7 @@ from autoorg_core.schedulers import (
     dispatch_reminder_tick,
 )
 from autoorg_core.outbox_retry import (
-    BatchChange, BatchFailure, BatchResult, OutboxRetryPolicy, OutboxRetryWindowError, format_utc, is_failed,
+    BatchChange, BatchFailure, BatchResult, OutboxRetryPolicy, OutboxRetryWindowError, failed_effect, format_utc, is_failed,
 )
 from autoorg_core.migration import find_migration, migrate_actor_state
 from autoorg_core.telemetry import JsonlReplayRecorder, OrgTelemetry, delivery_metrics
@@ -86,11 +86,11 @@ _RECOVERY_CONCURRENCY = 8
 
 
 def _describe_effect(batch: dict[str, Any]) -> str:
-    """What the batch delivers next, for people."""
-    effects, cursor = batch["effects"], int(batch.get("delivered_through") or 0)
-    if cursor >= len(effects):
+    """What failed, or what the batch delivers next, for people."""
+    effects, index = batch["effects"], failed_effect(batch)
+    if index >= len(effects):
         return "replay"
-    effect = effects[cursor]
+    effect = effects[index]
     match effect["kind"]:
         case "invoke_tool":
             return f"{effect['tool_name']}.{effect['op_name']}"
