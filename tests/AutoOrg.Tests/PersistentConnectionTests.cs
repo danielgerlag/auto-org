@@ -40,6 +40,16 @@ public sealed class PersistentConnectionTests
         }
     }
 
+    [Fact]
+    public async Task CookiesOfTheFirstResponse_AreSentOnReusedConnections()
+    {
+        await using var server = new RawServer("HTTP/1.1", keepsOpen: true);
+        using var http = NoRedirectHttp.CreateClient();
+        for (var i = 0; i < 3; i++) (await http.GetAsync(server.Url)).Dispose();
+        Assert.Equal([1, 2], server.RequestsPerConnection);
+        Assert.Equal(["session=1", "session=1"], server.Cookies);
+    }
+
     /// <summary>
     /// Speaks HTTP over a socket. One that doesn't keep connections open leaves them open until the client sends more, and then
     /// closes them without an answer, which is what a client meets that was a moment too early.
@@ -51,11 +61,12 @@ public sealed class PersistentConnectionTests
         private readonly string _head;
         private readonly bool _keepsOpen;
         private readonly List<int> _requests = [];
+        private readonly List<string> _cookies = [];
         private readonly Task _loop;
 
         public RawServer(string version, bool keepsOpen)
         {
-            _head = $"{version} 200 OK\r\nContent-Type: application/json\r\nContent-Length: {Body.Length}\r\n"
+            _head = $"{version} 200 OK\r\nContent-Type: application/json\r\nContent-Length: {Body.Length}\r\nSet-Cookie: session=1\r\n"
                 + (keepsOpen && version == "HTTP/1.0" ? "Connection: keep-alive\r\n\r\n" : "\r\n");
             _keepsOpen = keepsOpen;
             _listener.Start();
@@ -65,6 +76,7 @@ public sealed class PersistentConnectionTests
 
         public string Url { get; }
         public int[] RequestsPerConnection { get { lock (_requests) return [.. _requests]; } }
+        public string[] Cookies { get { lock (_requests) return [.. _cookies]; } }
 
         private async Task AcceptAsync()
         {
@@ -86,7 +98,10 @@ public sealed class PersistentConnectionTests
                     if (!_keepsOpen && _requests[index] > 1) return;
                     var length = 0;
                     while (await reader.ReadLineAsync() is { Length: > 0 } header)
+                    {
                         if (header.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)) length = int.Parse(header["Content-Length:".Length..]);
+                        if (header.StartsWith("Cookie:", StringComparison.OrdinalIgnoreCase)) lock (_requests) _cookies.Add(header["Cookie:".Length..].Trim());
+                    }
                     if (length > 0) await reader.ReadBlockAsync(new char[length]);
                     await client.GetStream().WriteAsync(Encoding.ASCII.GetBytes(_head + Body));
                 }

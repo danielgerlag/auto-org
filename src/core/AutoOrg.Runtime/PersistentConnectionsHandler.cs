@@ -20,9 +20,11 @@ public sealed class PersistentConnectionsHandler : HttpMessageHandler
     /// <param name="create">Creates a handler with the wanted settings. It is called twice, for the two ways to connect.</param>
     public PersistentConnectionsHandler(Func<SocketsHttpHandler> create)
     {
-        _reused = new HttpMessageInvoker(create());
-        var single = create();
+        SocketsHttpHandler reused = create(), single = create();
         single.PooledConnectionLifetime = TimeSpan.Zero;
+        // A cookie from the first response, such as a session, has to be there for the requests after it.
+        single.CookieContainer = reused.CookieContainer;
+        _reused = new HttpMessageInvoker(reused);
         _single = new HttpMessageInvoker(single);
     }
 
