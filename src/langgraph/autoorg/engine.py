@@ -46,7 +46,7 @@ from autoorg_core.schedulers import (
     dispatch_reminder_tick,
 )
 from autoorg_core.outbox_retry import (
-    BatchChange, BatchFailure, BatchResult, OutboxRetryPolicy, OutboxRetryWindowError, failed_effect, format_utc, is_failed,
+    BatchChange, BatchFailure, BatchResult, OutboxRetryPolicy, OutboxRetryWindowError, batch_version, failed_effect, format_utc, is_failed,
 )
 from autoorg_core.migration import find_migration, migrate_actor_state
 from autoorg_core.telemetry import JsonlReplayRecorder, OrgTelemetry, delivery_metrics
@@ -701,6 +701,7 @@ class AutoOrgLangGraphEngine:
             "actorName": entry.actor_name,
             "key": entry.key,
             "batchId": batch["batch_id"],
+            "version": batch_version(batch),
             "inputEnvelopeId": batch["input_envelope_id"],
             "correlationId": batch["correlation_id"],
             "createdAtUtc": batch["created_at_utc"],
@@ -718,16 +719,16 @@ class AutoOrgLangGraphEngine:
     def _needs_confirmation(self, batch: dict[str, Any]) -> bool:
         return self.outbox_retry.is_window_over(batch, self._utc_now()) and self._batches.may_repeat_tool_call(batch)
 
-    def requeue_dead_outbox_batch(self, batch_id: str, confirmed: bool = False) -> BatchResult:
+    def requeue_dead_outbox_batch(self, batch_id: str, confirmed: bool = False, version: str | None = None) -> BatchResult:
         """Delivers a dead batch again, at the next recovery. `confirmed` means that someone checked that repeating its tool call
-        is safe. The retry window starts again then."""
-        return self._requeue(batch_id, dead=True, confirmed=confirmed)
+        is safe. The retry window starts again then. With `version`, only while the batch still has that `batch_version`."""
+        return self._requeue(batch_id, dead=True, confirmed=confirmed, version=version)
 
-    def retry_outbox_batch_now(self, batch_id: str) -> BatchResult:
+    def retry_outbox_batch_now(self, batch_id: str, version: str | None = None) -> BatchResult:
         """Tries a retrying batch at the next recovery instead of at its next attempt."""
-        return self._requeue(batch_id, dead=False, confirmed=False)
+        return self._requeue(batch_id, dead=False, confirmed=False, version=version)
 
-    def _requeue(self, batch_id: str, dead: bool, confirmed: bool) -> BatchResult:
+    def _requeue(self, batch_id: str, dead: bool, confirmed: bool, version: str | None) -> BatchResult:
         def change(actor: str, key: str, batch: dict[str, Any], owner: str) -> BatchChange:
             if not confirmed and self._needs_confirmation(batch):
                 return BatchChange.NEEDS_CONFIRMATION
@@ -737,9 +738,9 @@ class AutoOrgLangGraphEngine:
                                 f"batch={batch_id}{' confirmed=true' if confirmed else ''}")
             return BatchChange.DONE
 
-        return self._change_failed(batch_id, dead, change)
+        return self._change_failed(batch_id, dead, version, change)
 
-    def stop_retrying_outbox_batch(self, batch_id: str) -> BatchResult:
+    def stop_retrying_outbox_batch(self, batch_id: str, version: str | None = None) -> BatchResult:
         """Stops retrying a batch and parks it as dead, so it can be requeued or discarded."""
         def change(actor: str, key: str, batch: dict[str, Any], owner: str) -> BatchChange:
             stopped = self.actor_store.record_batch_failure(actor, key, batch_id, BatchFailure(
@@ -749,10 +750,10 @@ class AutoOrgLangGraphEngine:
             self._batches.record_stopped(actor, key, stopped)
             return BatchChange.DONE
 
-        return self._change_failed(batch_id, False, change)
+        return self._change_failed(batch_id, False, version, change)
 
     def _change_failed(
-        self, batch_id: str, dead: bool, change: Callable[[str, str, dict[str, Any], str], BatchChange],
+        self, batch_id: str, dead: bool, version: str | None, change: Callable[[str, str, dict[str, Any], str], BatchChange],
     ) -> BatchResult:
         """Runs `change` on a failed batch under a lease, so no attempt runs meanwhile and the batch it gets is current."""
         found = self._find_batch(batch_id)
@@ -765,7 +766,11 @@ class AutoOrgLangGraphEngine:
         def under_lease(current: dict[str, Any] | None, owner: str) -> BatchChange:
             if current is None:
                 return BatchChange.NOT_FOUND
-            return change(actor, key, current, owner) if is_failed(current, dead) else BatchChange.WRONG_STATUS
+            if not is_failed(current, dead):
+                return BatchChange.WRONG_STATUS
+            if version is not None and version != batch_version(current):
+                return BatchChange.CHANGED
+            return change(actor, key, current, owner)
 
         return BatchResult(self._leases.change_for_operator(actor, key, batch_id, under_lease), actor, key)
 

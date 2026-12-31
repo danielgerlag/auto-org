@@ -277,11 +277,12 @@ public class DesktopServiceTests
         ActorDeliveryBatch Batch(string id, int attempts, string tool = "Bank", bool dead = false) => new(id, id, id, start, "law", [],
             new Dictionary<string, object?>(), [new(id, new InvokeIrreversibleToolOutbox(id, tool, "pay", new Dictionary<string, object?> { ["amount"] = "SECRET" }))], [],
             attempts, "SECRET", dead) { FirstFailedAtUtc = start };
+        var choices = new Dictionary<string, OwnerChoice>(StringComparer.Ordinal);
         string[] Check(TimeSpan after, params ActorDeliveryBatch[] batches)
         {
             List<DesktopNotice> notices = [];
             List<string> covered = [];
-            DesktopNotifier.AddFailingWork(notices, covered, org, FailingWork.Group(batches), known.Contains, stops, start + after);
+            DesktopNotifier.AddFailingWork(notices, covered, org, FailingWork.Group(batches), known.Contains, choices.GetValueOrDefault, stops, start + after);
             Assert.DoesNotContain("SECRET", string.Concat(notices));
             var shown = notices.Where(n => known.Add(n.Id)).Select(n => n.Title).ToArray();
             known.UnionWith(covered);
@@ -301,6 +302,34 @@ public class DesktopServiceTests
         Assert.Equal(["Work stopped"], Check(TimeSpan.FromHours(30), Batch("c", 290, dead: true), Batch("f", 1, dead: true)));
         Assert.Empty(Check(TimeSpan.FromHours(31)));
         Assert.Equal(["Work is delayed"], Check(TimeSpan.FromHours(32), Batch("g", 5)));
+
+        // The owner knows what they stopped, also after a restart. When they sent it again, giving it up is news.
+        choices["o/g"] = new("o/g", Stopped: true, SentAgain: 0);
+        Assert.Empty(Check(TimeSpan.FromHours(33), Batch("g", 6, dead: true)));
+        choices.Clear();
+        Assert.Empty(Check(TimeSpan.FromHours(34), Batch("g", 6, dead: true)));
+        choices["o/g"] = new("o/g", Stopped: false, SentAgain: 1);
+        Assert.Equal(["Work stopped"], Check(TimeSpan.FromHours(35), Batch("g", 6, dead: true)));
+        // Even right after that, when the rest of an outage would be silent.
+        choices["o/g"] = new("o/g", Stopped: false, SentAgain: 2);
+        Assert.Equal(["Work stopped"], Check(TimeSpan.FromHours(35.1), Batch("g", 6, dead: true), Batch("h", 6, dead: true)));
+        Assert.Empty(Check(TimeSpan.FromHours(35.2), Batch("g", 6, dead: true), Batch("h", 6, dead: true)));
+    }
+
+    /// <summary>In a chain of actors, what was given up can be further on than the message that started it.</summary>
+    [Theory]
+    [InlineData(InboxStatus.Queued, "m", 600, null, true)]
+    [InlineData(InboxStatus.HandedOff, "m", 1, null, false)]
+    [InlineData(InboxStatus.HandedOff, "emit_x", 1, null, true)]
+    [InlineData(InboxStatus.HandedOff, "emit_x", 600, 10, true)]
+    [InlineData(InboxStatus.HandedOff, "emit_x", 600, -1, false)]
+    [InlineData(InboxStatus.HandedOff, "emit_x", 60, null, false)]
+    public void A_move_waits_for_a_message_only_while_something_can_work_on_it(string status, string givenUp, int handedOffSecondsAgo, int? claimedForSeconds, bool open)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var entry = new InboxEntry("o", new OrgEnvelope("m", "c", "Employee", "A", "Claim", new Dictionary<string, object?>()), "lane", 1, new InboxAdmissionInfo(now, "pod", "sha"), "receipt",
+            status, HandedOffAtUtc: now.AddSeconds(-handedOffSecondsAgo), NextAttemptAtUtc: claimedForSeconds is { } s ? now.AddSeconds(s) : null);
+        Assert.Equal(open, OutgoingMoves.IsOpen(entry, [givenUp], TimeSpan.FromSeconds(30), now));
     }
 
     // ---------------------------------------------------------------- app settings

@@ -1096,14 +1096,16 @@ class OrgHttpIngressServer:
                 operation = (method, parts[1], *parts[3:])
                 batch_id = parts[2] if len(parts) > 2 else None
                 lists = {("GET", "retrying"): engine.list_retrying_outbox_batches, ("GET", "dead"): engine.list_dead_outbox_batches}
-                confirmed = (parse_qs(query).get("confirm") or [""])[-1].lower() == "true"
+                options = parse_qs(query)
+                confirmed = (options.get("confirm") or [""])[-1].lower() == "true"
+                version = (options.get("version") or [None])[0]  # For a caller that decided by what a list said.
                 changes = {
                     ("POST", "retrying", "retry"): (
-                        engine.retry_outbox_batch_now, "pending", "Only retrying batches can be retried now."),
+                        lambda batch: engine.retry_outbox_batch_now(batch, version=version), "pending", "Only retrying batches can be retried now."),
                     ("POST", "retrying", "stop"): (
-                        engine.stop_retrying_outbox_batch, "dead", "Only retrying batches can be stopped."),
+                        lambda batch: engine.stop_retrying_outbox_batch(batch, version=version), "dead", "Only retrying batches can be stopped."),
                     ("POST", "dead", "requeue"): (
-                        lambda batch: engine.requeue_dead_outbox_batch(batch, confirmed=confirmed), "pending",
+                        lambda batch: engine.requeue_dead_outbox_batch(batch, confirmed=confirmed, version=version), "pending",
                         "Only dead batches can be requeued."),
                     ("DELETE", "dead"): (engine.discard_dead_outbox_batch, "discarded", "Only dead batches can be discarded."),
                 }
@@ -1126,6 +1128,7 @@ class OrgHttpIngressServer:
                         BatchChange.NEEDS_CONFIRMATION: ("confirmation_required", (
                             "The retry window is over, so the receiver may have forgotten the idempotency key and could repeat the call. "
                             "Check whether it took effect. Then requeue the batch with '?confirm=true', or discard it.")),
+                        BatchChange.CHANGED: ("changed", "The batch isn't in that version any more. Look at it again."),
                         BatchChange.DELIVERING: (
                             "delivering", "The batch is being delivered right now. Try again when this attempt is over."),
                     }.get(result.change, ("invalid_status", wrong_status))

@@ -6,6 +6,7 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
+import hashlib
 import random
 import subprocess
 from typing import Any, NamedTuple
@@ -50,6 +51,8 @@ class BatchChange(Enum):
     NOT_FOUND = "not_found"
     WRONG_STATUS = "wrong_status"
     """It isn't dead, or isn't retrying, as the operation expects."""
+    CHANGED = "changed"
+    """It isn't in the `batch_version` that the request was made for."""
     NEEDS_CONFIRMATION = "needs_confirmation"
     """The window is over and delivering it could repeat a tool call, so someone has to check first."""
     DELIVERING = "delivering"
@@ -167,6 +170,17 @@ def failed_effect(batch: dict[str, Any]) -> int:
     """The index of the effect that failed, or else of the one to deliver next. The failed one is behind `delivered_through`
     when the progress before it couldn't be stored."""
     return max(int(batch.get("delivered_through") or 0), int(batch.get("failed_effect") or 0))
+
+
+def batch_version(batch: dict[str, Any]) -> str:
+    """Changes when the batch isn't what somebody looked at any more: another of its effects is failing now, it was given up, or
+    its retry window started again. Another failed attempt doesn't change it while it is still retried. A dead batch's version
+    includes its last failure, so one that was sent again and died in another way is different."""
+    first = batch.get("first_failed_at_utc")
+    since = (parse_utc(first) - datetime.fromtimestamp(0, timezone.utc)) // timedelta(milliseconds=1) if first else ""
+    error = hashlib.sha256(str(batch.get("last_error") or "").encode()).hexdigest()[:16]
+    status = f"dead.{batch.get('attempts', 0)}.{error}" if batch.get("dead") else "retrying"
+    return f"{failed_effect(batch)}.{since}.{status}"
 
 
 def advance(batch: dict[str, Any], delivered_through: int) -> None:

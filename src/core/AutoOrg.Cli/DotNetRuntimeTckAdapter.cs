@@ -1510,10 +1510,10 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                         var id = (await store.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).SelectMany(e => e.PendingBatches).Single().BatchId;
                         var result = operation switch
                         {
-                            "retry" => await engine.RetryOutboxBatchNowAsync(id, ct).ConfigureAwait(false),
-                            "stop" => await engine.StopRetryingOutboxBatchAsync(id, ct).ConfigureAwait(false),
-                            "requeue" => await engine.RequeueDeadOutboxBatchAsync(id, confirmed: false, ct).ConfigureAwait(false),
-                            "requeue_confirmed" => await engine.RequeueDeadOutboxBatchAsync(id, confirmed: true, ct).ConfigureAwait(false),
+                            "retry" => await engine.RetryOutboxBatchNowAsync(id, ct: ct).ConfigureAwait(false),
+                            "stop" => await engine.StopRetryingOutboxBatchAsync(id, ct: ct).ConfigureAwait(false),
+                            "requeue" => await engine.RequeueDeadOutboxBatchAsync(id, confirmed: false, ct: ct).ConfigureAwait(false),
+                            "requeue_confirmed" => await engine.RequeueDeadOutboxBatchAsync(id, confirmed: true, ct: ct).ConfigureAwait(false),
                             _ => throw new ArgumentException($"Unknown operation '{operation}'.")
                         };
                         change = JsonNamingPolicy.SnakeCaseLower.ConvertName(result.Change.ToString());

@@ -17,7 +17,7 @@ internal sealed class DesktopNotifier
     private const int MaxSeparate = 3;
     private const int FailingWorkEvery = 5;
     private const int MaxNameLength = 80;
-    private static readonly TimeSpan Interval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan Interval = TimeSpan.FromSeconds(2), LongestWait = TimeSpan.FromSeconds(1);
 
     private sealed record Setting(bool Enabled);
     private sealed record Notified(IReadOnlyList<string> Ids);
@@ -28,14 +28,16 @@ internal sealed class DesktopNotifier
     private readonly EventListener _events;
     private readonly Func<string, CancellationToken, Task<DesktopOrg?>> _resolve;
     private readonly Func<string, string> _link;
+    private readonly Func<OwnerChoices> _choices;
+    private readonly Func<string, CancellationToken, Task<IAsyncDisposable>> _lock;
     private readonly List<string> _notified;
     private readonly HashSet<string> _known;
     private readonly Dictionary<string, (DateTimeOffset Shown, DateTimeOffset Last)> _stops = new(StringComparer.Ordinal);
 
     private DesktopNotifier(string home, IOrgRegistryStore registry, ChangeProposalStore proposals, EventListener events,
-        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link)
+        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, Func<OwnerChoices> choices, Func<string, CancellationToken, Task<IAsyncDisposable>> lockOrg)
     {
-        (_home, _registry, _proposals, _events, _resolve, _link) = (home, registry, proposals, events, resolve, link);
+        (_home, _registry, _proposals, _events, _resolve, _link, _choices, _lock) = (home, registry, proposals, events, resolve, link, choices, lockOrg);
         _notified = [.. ReadOr(NotifiedPath(home), new Notified([])).Ids];
         _known = new HashSet<string>(_notified, StringComparer.Ordinal);
     }
@@ -52,10 +54,10 @@ internal sealed class DesktopNotifier
     }
 
     public static void Start(string home, IOrgRegistryStore registry, ChangeProposalStore proposals, EventListener events,
-        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, CancellationToken stopping)
+        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, Func<OwnerChoices> choices, Func<string, CancellationToken, Task<IAsyncDisposable>> lockOrg, CancellationToken stopping)
         => _ = Task.Run(async () =>
         {
-            var notifier = new DesktopNotifier(home, registry, proposals, events, resolve, link);
+            var notifier = new DesktopNotifier(home, registry, proposals, events, resolve, link, choices, lockOrg);
             for (var round = 0; !stopping.IsCancellationRequested; round++)
             {
                 try
@@ -149,47 +151,66 @@ internal sealed class DesktopNotifier
 
     private async Task AddFailingWorkAsync(List<DesktopNotice> notices, List<string> alsoCovered, DesktopOrg org, CancellationToken ct)
     {
-        AddFailingWork(notices, alsoCovered, org.Record, await FailingWork.FindAsync(org.Engine, ct), _known.Contains, _stops, DateTimeOffset.UtcNow);
+        if ((await FailingWork.FindAsync(org.Engine, ct)).Count > 0) await AddFailingDeliveriesAsync(notices, alsoCovered, org, ct);
         if (org.Inbox is { } inbox)
             foreach (var entry in (await inbox.Store.ListAsync(inbox.Scope, InboxStatus.Dead, null, 100, ct)).Entries)
-                notices.Add(Stopped(org.Record, $"stopped/{org.Record.OrgId}/{entry.EnvelopeId}/{entry.CompletedAtUtc?.ToUnixTimeMilliseconds()}"));
+                notices.Add(Stopped(org.Record, $"stopped/{org.Record.OrgId}/{entry.EnvelopeId}/{entry.CompletedAtUtc?.ToUnixTimeMilliseconds()}", MapPage(org.Record)));
+    }
+
+    /// <summary>Looks under the lock that the owner's choices are carried out under, so a delivery and what they chose about it belong together.</summary>
+    private async Task AddFailingDeliveriesAsync(List<DesktopNotice> notices, List<string> alsoCovered, DesktopOrg org, CancellationToken ct)
+    {
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        wait.CancelAfter(LongestWait);
+        IAsyncDisposable turn;
+        try { turn = await _lock(org.Record.OrgId, wait.Token); }
+        // Something slow holds it, and the other organizations shouldn't wait for that. The next round looks again.
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return; }
+        await using (turn)
+            AddFailingWork(notices, alsoCovered, org.Record, await FailingWork.FindAsync(org.Engine, ct), _known.Contains, _choices().Find, _stops, DateTimeOffset.UtcNow);
     }
 
     /// <summary>
     /// One notice when something keeps failing, and one when it is given up, however many batches wait for it.
     /// </summary>
+    /// <param name="choiceOf">What the owner did about a delivery. They know what they stopped.</param>
     /// <param name="stops">
     /// When each thing last stopped. The batches of one outage are given up one after another, so later ones are silent until an
     /// hour passes without any, or a day since the last notice.
     /// </param>
     internal static void AddFailingWork(List<DesktopNotice> notices, List<string> alsoCovered, OrgDeploymentRecord org, IEnumerable<FailingWork> failing,
-        Func<string, bool> known, Dictionary<string, (DateTimeOffset Shown, DateTimeOffset Last)> stops, DateTimeOffset now)
+        Func<string, bool> known, Func<string, OwnerChoice?> choiceOf, Dictionary<string, (DateTimeOffset Shown, DateTimeOffset Last)> stops, DateTimeOffset now)
     {
         foreach (var work in failing)
         {
-            var ids = work.Batches.Select(b => work.Stopped ? $"stopped/{org.OrgId}/{b.BatchId}"
+            var choices = work.Batches.Select(b => choiceOf(OwnerChoices.NameOf(org.OrgId, b.BatchId))).ToList();
+            // What the owner sent again is news when it is given up again.
+            var ids = work.Batches.Select((b, i) => work.Stopped ? $"stopped/{org.OrgId}/{b.BatchId}{(choices[i] is { SentAgain: > 0 and var times } ? $"/{times}" : "")}"
                 : $"failing/{org.OrgId}/{b.BatchId}/{b.FirstFailedAtUtc?.ToUnixTimeMilliseconds()}").ToList();
-            var fresh = ids.Where(id => !known(id)).ToList();
+            var fresh = ids.Where((id, i) => !known(id) && !(work.Stopped && choices[i] is { Stopped: true })).ToList();
             alsoCovered.AddRange(ids.Except(fresh));
             if (fresh.Count == 0) continue;
             bool announce;
             if (work.Stopped)
             {
                 var key = $"{org.OrgId}/{work.Effect}";
-                announce = !stops.TryGetValue(key, out var stop) || now - stop.Last > TimeSpan.FromHours(1) || now - stop.Shown > TimeSpan.FromDays(1);
-                stops[key] = (announce ? now : stop.Shown, now);
+                // The owner tried to get this one through, so they hear about it whatever else stopped lately.
+                var resent = ids.Where((id, i) => choices[i] is { SentAgain: > 0 } && fresh.Contains(id)).FirstOrDefault();
+                if (resent is not null) fresh = [resent, .. fresh.Where(id => id != resent)];
+                announce = resent is not null || !stops.TryGetValue(key, out var stop) || now - stop.Last > TimeSpan.FromHours(1) || now - stop.Shown > TimeSpan.FromDays(1);
+                stops[key] = (announce ? now : stops[key].Shown, now);
             }
             // While a batch that was announced still waits, it is the same outage.
             else announce = fresh.Count == ids.Count;
             if (announce)
-                notices.Add(work.Stopped ? Stopped(org, fresh[0]) : new DesktopNotice(fresh[0], "Work is delayed",
-                    $"{Plain(work.Effect)} in {Plain(org.OrgName)} keeps failing. The work isn't lost: it is still being retried.", MapPage(org)));
+                notices.Add(work.Stopped ? Stopped(org, fresh[0], DelayedWork.Page) : new DesktopNotice(fresh[0], "Work is delayed",
+                    $"{Plain(work.Effect)} in {Plain(org.OrgName)} keeps failing. The work isn't lost: it is still being retried.", DelayedWork.Page));
             alsoCovered.AddRange(announce ? fresh.Skip(1) : fresh);
         }
     }
 
-    private static DesktopNotice Stopped(OrgDeploymentRecord org, string id)
-        => new(id, "Work stopped", $"Something in {Plain(org.OrgName)} failed every time it was tried, so it stopped.", MapPage(org));
+    private static DesktopNotice Stopped(OrgDeploymentRecord org, string id, string page)
+        => new(id, "Work stopped", $"Something in {Plain(org.OrgName)} failed every time it was tried, so it stopped.", page);
 
     private static string MapPage(OrgDeploymentRecord org) => $"/mission/#map?org={Uri.EscapeDataString(org.OrgId)}";
 

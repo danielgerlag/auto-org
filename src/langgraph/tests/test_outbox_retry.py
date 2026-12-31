@@ -308,6 +308,34 @@ def test_an_operator_can_retry_now_or_stop(desk):
     assert desk.engine.retry_outbox_batch_now(batch_id).change is BatchChange.NOT_FOUND
 
 
+def test_a_request_applies_only_to_the_failure_that_was_seen(desk):
+    desk.answer = lambda: _raise(HttpError(503))
+    desk.pay()
+    batch_id = desk.batch["batch_id"]
+    seen = desk.engine.list_retrying_outbox_batches()[0]["version"]
+    desk.run_until(4)
+    assert desk.engine.list_retrying_outbox_batches()[0]["version"] == seen, "another attempt isn't news"
+
+    assert desk.engine.stop_retrying_outbox_batch(batch_id, version=seen).change is BatchChange.DONE
+    dead = desk.engine.list_dead_outbox_batches()[0]["version"]
+    assert desk.engine.requeue_dead_outbox_batch(batch_id, version=seen).change is BatchChange.CHANGED
+    assert desk.engine.requeue_dead_outbox_batch(batch_id, version=dead).change is BatchChange.DONE
+    desk.answer = lambda: _raise(HttpError(422))
+    desk.recover()
+    assert desk.engine.requeue_dead_outbox_batch(batch_id, version=dead).change is BatchChange.CHANGED
+
+    server = OrgHttpIngressServer(desk.engine, port=0, admin_token="secret", inbox_binding=IngressBindingEntry(inbox="off"))
+    server.start()
+    try:
+        request = urllib.request.Request(f"{server.base_url}/outbox/dead/{batch_id}/requeue?version={dead}", method="POST",
+                                         headers={"Authorization": "Bearer secret"})
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(request)
+        assert (refused.value.code, json.load(refused.value)["code"]) == (409, "changed")
+    finally:
+        server.stop()
+
+
 @pytest.mark.parametrize("operation", ["stop_retrying_outbox_batch", "retry_outbox_batch_now"])
 def test_a_running_attempt_is_left_alone(desk, operation):
     desk.answer = lambda: _raise(HttpError(503))

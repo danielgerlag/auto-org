@@ -245,6 +245,14 @@ public sealed class DesktopConnectionsTests : IDisposable
     }
 
     [Fact]
+    public void A_secret_in_the_key_of_a_tool_call_is_masked()
+    {
+        var redactor = new SecretRedactor();
+        redactor.Add("bank:private/key%77");
+        Assert.Equal("Desk:Gate:[secret]:m1:1", redactor.Redact($"Desk:Gate:{OrgStepKernel.EscapeKeyPart("bank:private/key%77")}:m1:1"));
+    }
+
+    [Fact]
     public async Task Answers_hide_a_secret_split_over_writes_and_keep_their_length()
     {
         const string secret = "sk-secret-value";

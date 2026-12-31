@@ -20,14 +20,14 @@ internal static class OutboxHttp
         {
             var batchId = ctx.RouteValue("batchId");
             return Answer(batchId, "pending", "Only retrying batches can be retried now.",
-                await org.Engine.RetryOutboxBatchNowAsync(batchId, ctx.RequestAborted).ConfigureAwait(false));
+                await org.Engine.RetryOutboxBatchNowAsync(batchId, VersionIn(ctx), ctx.RequestAborted).ConfigureAwait(false));
         });
 
         routes.MapAdmin("POST", "/outbox/retrying/{batchId}/stop", async (ctx, org) =>
         {
             var batchId = ctx.RouteValue("batchId");
             return Answer(batchId, "dead", "Only retrying batches can be stopped.",
-                await org.Engine.StopRetryingOutboxBatchAsync(batchId, ctx.RequestAborted).ConfigureAwait(false));
+                await org.Engine.StopRetryingOutboxBatchAsync(batchId, VersionIn(ctx), ctx.RequestAborted).ConfigureAwait(false));
         });
 
         routes.MapAdmin("POST", "/outbox/dead/{batchId}/requeue", async (ctx, org) =>
@@ -35,7 +35,7 @@ internal static class OutboxHttp
             var batchId = ctx.RouteValue("batchId");
             var confirmed = string.Equals(ctx.Request.Query["confirm"], "true", StringComparison.OrdinalIgnoreCase);
             return Answer(batchId, "pending", "Only dead batches can be requeued.",
-                await org.Engine.RequeueDeadOutboxBatchAsync(batchId, confirmed, ctx.RequestAborted).ConfigureAwait(false));
+                await org.Engine.RequeueDeadOutboxBatchAsync(batchId, confirmed, VersionIn(ctx), ctx.RequestAborted).ConfigureAwait(false));
         });
 
         routes.MapAdmin("DELETE", "/outbox/dead/{batchId}", async (ctx, org) =>
@@ -46,6 +46,9 @@ internal static class OutboxHttp
         });
     }
 
+    /// <summary>`?version=`, for a caller that decided by what a list said.</summary>
+    private static string? VersionIn(HttpContext ctx) => ctx.Request.Query["version"].FirstOrDefault();
+
     private static IResult List(IReadOnlyList<OrgFabricEngine.FailedOutboxBatchInfo> batches) => Results.Json(new
     {
         batches = batches.Select(info => new
@@ -53,6 +56,7 @@ internal static class OutboxHttp
             actorName = info.ActorName,
             key = info.Key,
             batchId = info.Batch.BatchId,
+            version = info.Batch.Version,
             inputEnvelopeId = info.Batch.InputEnvelopeId,
             correlationId = info.Batch.CorrelationId,
             createdAtUtc = Time(info.Batch.CreatedAtUtc),
@@ -77,6 +81,10 @@ internal static class OutboxHttp
             ok = false, code = "confirmation_required",
             error = "The retry window is over, so the receiver may have forgotten the idempotency key and could repeat the call. "
                 + "Check whether it took effect. Then requeue the batch with '?confirm=true', or discard it."
+        }, statusCode: 409),
+        OrgFabricEngine.OutboxBatchChange.Changed => Results.Json(new
+        {
+            ok = false, code = "changed", error = "The batch isn't in that version any more. Look at it again."
         }, statusCode: 409),
         OrgFabricEngine.OutboxBatchChange.Delivering => Results.Json(new
         {

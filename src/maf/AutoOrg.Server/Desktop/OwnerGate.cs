@@ -25,7 +25,7 @@ internal sealed record DesktopOrg(OrgDeploymentRecord Record, OrgFabricEngine En
 /// </summary>
 internal sealed class OwnerGate
 {
-    private enum Access { Open, Agent, NewOrChanged, OwnerUnlessDraft, Owner, RoleTask, Connection, Refused }
+    private enum Access { Open, Agent, NewOrChanged, OwnerUnlessDraft, Owner, RoleTask, Delivery, Connection, Refused }
 
     private sealed record Grant(Caller Caller, string Method, string PathAndQuery, string BodySha256, long? Generation, string? Incarnation, string? Connections);
     private sealed record Ceremony(string Method, string PathAndQuery, string Body, long? Generation, string? Incarnation, string? Connections,
@@ -92,7 +92,7 @@ internal sealed class OwnerGate
             // Pages carry no data. Setup is authorized by its own single-use code, a sign-in's return by its state.
             var open = segs switch
             {
-                [_, "approvals" or "connections" or "setup" or "history" or "open" or "app.js" or "app.css" or "connections.js"] => read,
+                [_, "approvals" or "connections" or "delayed" or "setup" or "history" or "open" or "app.js" or "app.css" or "connections.js" or "delayed.js"] => read,
                 [_, "proposals", _] or [_, "tasks", _, _] or [_, "model" or "tools", "callback"] => read,
                 [_, "logout"] => !read,
                 [_, "api", "setup", not ("start" or "change")] => !read,
@@ -138,9 +138,10 @@ internal sealed class OwnerGate
             if (segs.Length == 6 && Is(3, "role-tasks") && Is(5, "respond")) return Access.RoleTask;
             if (segs.Length == 6 && Is(3, "memories") && Is(5, "curate")) return Access.Owner;
             if (segs.Length == 6 && Is(3, "inbox") && (Is(5, "requeue") || Is(5, "cancel"))) return Access.Owner;
-            if (segs.Length == 6 && Is(3, "outbox") && Is(5, "requeue")) return Access.Owner;
+            if (segs.Length == 7 && Is(3, "outbox") && (Is(4, "retrying") && (Is(6, "retry") || Is(6, "stop")) || Is(4, "dead") && Is(6, "requeue")))
+                return Access.Delivery;
         }
-        if (HttpMethods.IsDelete(method) && segs.Length == 5 && (Is(3, "inbox") || Is(3, "outbox"))) return Access.Owner;
+        if (HttpMethods.IsDelete(method) && segs.Length == 5 && Is(3, "inbox")) return Access.Owner;
         return Access.Refused;
     }
 
@@ -299,6 +300,17 @@ internal sealed class OwnerGate
             return;
         }
 
+        // Never a proposal: the owner has to see what failed, and that sending it again can repeat it.
+        if (access == Access.Delivery && !ctx.Request.Headers.ContainsKey(GrantHeader))
+        {
+            await Results.Json(new
+            {
+                ok = false, code = "owner_required", error = "Only the owner can retry, stop or send this again. Ask them to open the page for delayed work.",
+                consentUrl = Link(DelayedWork.Page)
+            }, statusCode: 403).ExecuteAsync(ctx);
+            return;
+        }
+
         await WithOrgLock(orgId, ctx, async () =>
         {
             var record = await _registry.GetAsync(orgId, ctx.RequestAborted);
@@ -316,6 +328,7 @@ internal sealed class OwnerGate
                 await OwnerOf(ctx).Connections.WhileUnchangedAsync(async () =>
                 {
                     if (await ConsumeGrantAsync(ctx, body, record) is { } refusal) await refusal.ExecuteAsync(ctx);
+                    else if (segs is [_, _, _, "outbox", _, var batch, "stop" or "requeue"]) await ChooseAsync(OwnerChoices.NameOf(orgId, batch), segs[6] == "stop", ctx, next);
                     else await next(ctx);
                 }, ctx.RequestAborted);
                 return;
@@ -354,6 +367,17 @@ internal sealed class OwnerGate
             }
             if (passes) await next(ctx);
         });
+    }
+
+    /// <summary>Call under the organization's lock.</summary>
+    private static async Task ChooseAsync(string delivery, bool stop, HttpContext ctx, RequestDelegate next)
+    {
+        var store = OwnerOf(ctx).Store;
+        var before = OwnerChoices.In(store).Find(delivery) ?? new OwnerChoice(delivery, Stopped: false, SentAgain: 0);
+        // Written down first: if the host stops in between, saying too little is better than calling the owner's own stop a failure.
+        OwnerChoices.Write(store, stop ? before with { Stopped = true } : before with { Stopped = false, SentAgain = before.SentAgain + 1 });
+        await next(ctx);
+        if (ctx.Response.StatusCode >= 300) OwnerChoices.Write(store, before);
     }
 
     /// <summary>One that arrived live was never taken live here, but going back to draft is written down too.</summary>
@@ -606,7 +630,8 @@ internal sealed class OwnerGate
         _app.Lifetime.ApplicationStopped.Register(_profile.Events.Finish);
         DesktopApi.Map(_app, _profile, resolve, Link, org => _outgoing?.Describe(org) ?? $"{org.OrgName} waits here because it can't work yet. Connect what it needs, then resume it.");
         if (_hosted is null) HostIdentity.Map(_app, _profile);
-        if (_hosted is null) DesktopNotifier.Start(_profile.DataDirectory, _registry, _profile.Owner.Proposals, _profile.Events, resolve, Link, _app.Lifetime.ApplicationStopping);
+        if (_hosted is null) DesktopNotifier.Start(_profile.DataDirectory, _registry, _profile.Owner.Proposals, _profile.Events, resolve, Link, () => OwnerChoices.In(_profile.Owner.Store),
+            (orgId, token) => _profile.Owner.Store.LockAsync($"org/{orgId}", token), _app.Lifetime.ApplicationStopping);
         else MapHostedEndpoints(_hosted);
         if (_hosted is null)
         {
@@ -634,10 +659,11 @@ internal sealed class OwnerGate
             return Results.Json(new { ok = true });
         });
 
-        foreach (var page in new[] { "/owner/approvals", DesktopConnections.Page, "/owner/proposals/{id}", "/owner/tasks/{orgId}/{taskId}", "/owner/setup", "/owner/history" })
+        foreach (var page in new[] { "/owner/approvals", DesktopConnections.Page, DelayedWork.Page, "/owner/proposals/{id}", "/owner/tasks/{orgId}/{taskId}", "/owner/setup", "/owner/history" })
             _app.MapGet(page, (HttpContext ctx) => Asset(ctx, "owner.html", "text/html"));
         _app.MapGet("/owner/app.js", (HttpContext ctx) => Asset(ctx, "owner.js", "text/javascript"));
         _app.MapGet("/owner/connections.js", (HttpContext ctx) => Asset(ctx, "connections.js", "text/javascript"));
+        _app.MapGet("/owner/delayed.js", (HttpContext ctx) => Asset(ctx, "delayed.js", "text/javascript"));
         _app.MapGet("/owner/app.css", (HttpContext ctx) => Asset(ctx, "owner.css", "text/css"));
 
         if (_hosted is null)
@@ -669,6 +695,9 @@ internal sealed class OwnerGate
                 tasks
             }, Json);
         });
+
+        _app.MapGet("/owner/api/delayed", (HttpContext ctx, CancellationToken ct) =>
+            DelayedWork.ListAsync(OwnerOf(ctx), _resolve, int.TryParse(ctx.Request.Query["from"], out var from) ? Math.Max(0, from) : 0, ct));
 
         _app.MapGet("/owner/api/proposals/{id}", (string id, HttpContext ctx) => OwnerOf(ctx).Proposals.Find(id) is { } p
             ? Results.Json(DescribeProposal(p), Json)
@@ -736,12 +765,13 @@ internal sealed class OwnerGate
             }
             return Results.Json(new { ok = true });
         }
-        _app.MapPost("/v1/orgs/{orgId}/move", (HttpContext ctx) => TryAsync(ctx, async record =>
+        // With a second parameter, because a handler that takes only the context has its result thrown away.
+        _app.MapPost("/v1/orgs/{orgId}/move", (HttpContext ctx, CancellationToken _) => TryAsync(ctx, async record =>
         {
             var (server, name) = MoveTarget(record, (await ReadObjectAsync(ctx, CancellationToken.None)).ToJsonString());
             await moves.StartAsync(record, server, name, CancellationToken.None);
         }));
-        _app.MapDelete("/v1/orgs/{orgId}/move", (HttpContext ctx) => TryAsync(ctx, record => moves.CancelAsync(record, CancellationToken.None)));
+        _app.MapDelete("/v1/orgs/{orgId}/move", (HttpContext ctx, CancellationToken _) => TryAsync(ctx, record => moves.CancelAsync(record, CancellationToken.None)));
     }
 
     private void MapHostedEndpoints(HostedAccess hosted)
@@ -795,6 +825,15 @@ internal sealed class OwnerGate
             if (Classify(method, path.Split('/', StringSplitOptions.RemoveEmptyEntries)) != Access.Connection || path.EndsWith("/inspect", StringComparison.OrdinalIgnoreCase))
                 return Results.Json(new { ok = false, error = "That can't be approved here." }, statusCode: 400);
             ceremony = new(method, path, action["body"]?.ToJsonString() ?? "", null, null, null, null, "");
+        }
+        else if (obj["delivery"] is JsonObject choice)
+        {
+            var orgId = owner.Inside(choice.Text("orgId") ?? "");
+            if (!OrgIdValidator.IsValid(orgId) || await _resolve(orgId, ct) is not { } org) return Results.NotFound(new { ok = false, code = "gone", error = "This organization isn't running here any more." });
+            var (request, refusal) = await DelayedWork.RequestForAsync(org, choice, ct);
+            if (request is null) return refusal!;
+            // Tied to the organization as it is, because a new version could send the same work somewhere else.
+            ceremony = new("POST", request, "", org.Record.Generation, org.Record.Incarnation, ConnectionsAfter(org.Record, ""), null, "");
         }
         else
         {
@@ -881,7 +920,7 @@ internal sealed class OwnerGate
         if (_hosted is not null) Audit(ctx, "carried_out", new { what = proposal?.Title, ceremony.ProposalId, digest = ceremony.Digest, result = ok ? "done" : $"failed ({status})" });
         JsonNode? result = null;
         try { result = JsonNode.Parse(answer); } catch (JsonException) { }
-        return Results.Json(new { ok, result, error = ok ? null : (result as JsonObject)?.Text("error") ?? $"The action failed (HTTP {status})." },
+        return Results.Json(new { ok, result, code = ok ? null : (result as JsonObject)?.Text("code"), error = ok ? null : (result as JsonObject)?.Text("error") ?? $"The action failed (HTTP {status})." },
             Json, statusCode: ok ? 200 : status);
     }
 

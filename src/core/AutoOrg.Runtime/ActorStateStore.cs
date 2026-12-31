@@ -47,7 +47,17 @@ public sealed record ActorDeliveryBatch(
     public bool IsDue(DateTimeOffset now) => !Dead && (NextAttemptAtUtc is not { } next || next <= now);
 
     /// <summary>The effect that failed, or else the one to deliver next. Null when it is a replay.</summary>
-    public OutboxEffect? CurrentEffect => Effects.ElementAtOrDefault(Math.Max(DeliveredThrough, FailedEffect))?.Effect;
+    public OutboxEffect? CurrentEffect => Effects.ElementAtOrDefault(CurrentIndex)?.Effect;
+
+    private int CurrentIndex => Math.Max(DeliveredThrough, FailedEffect);
+
+    /// <summary>
+    /// Changes when the batch isn't what somebody looked at any more: another of its effects is failing now, it was given up,
+    /// or its retry window started again. Another failed attempt doesn't change it while it is still retried. A dead batch's
+    /// version includes its last failure, so one that was sent again and died in another way is different.
+    /// </summary>
+    public string Version => string.Create(CultureInfo.InvariantCulture,
+        $"{CurrentIndex}.{FirstFailedAtUtc?.ToUnixTimeMilliseconds()}.{(Dead ? $"dead.{Attempts}.{ActorStateCodec.Digest(LastError ?? "")[..16]}" : "retrying")}");
 
     /// <summary>Whether the batch is dead, or for false, whether it failed and is tried again by itself.</summary>
     public bool IsFailed(bool dead) => Dead == dead && (dead || FirstFailedAtUtc is not null);
