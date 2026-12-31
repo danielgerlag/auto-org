@@ -499,6 +499,13 @@ jobs:
         run: |
           dotnet build src/maf/AutoOrg.Server --nologo -v:q
           dotnet build src/core/AutoOrg.Cli --nologo -v:q
+      # Only Windows refuses to replace or read a file that another program has open, so these tests do nothing elsewhere.
+      - name: Test files that another program has open
+        if: runner.os == 'Windows'
+        run: |
+          dotnet test tests/AutoOrg.Tests --nologo -v:q --filter "FullyQualifiedName~FileInUseTests" -- RunConfiguration.TreatNoTestsAsError=true
+          python -m pip install -q -e "src/python/autoorg-core[dev]"
+          python -m pytest -q src/python/autoorg-core/tests/test_files_in_use.py
       - name: Install test tools
         run: |
           (cd tests/desktop && npm ci --no-audit --no-fund)
