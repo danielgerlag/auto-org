@@ -386,6 +386,26 @@ describe('phase 2: connecting AI apps', () => {
     }
   });
 
+  test('P2-12f runs at the same time take turns, and remove what a killed one left', async () => {
+    for (const id of Object.keys(apps)) install(id, apps[id].with);
+    const partials = Object.keys(apps).map(id => `${file(id)}.aorg.${'a'.repeat(32)}.tmp`);
+    for (const partial of partials) writeFileSync(partial, 'another server’s key');
+    const results = await Promise.all(Array.from({ length: 6 }, () => new Promise(done => {
+      const child = spawn(server, ['connect'], { env: on.env, stdio: ['ignore', 'pipe', 'pipe'] });
+      let text = '';
+      for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => text += chunk);
+      child.on('close', code => done({ code, text }));
+    })));
+    for (const { code, text } of results) assert.equal(code, 0, text);
+    assert.equal(results.filter(r => /VS Code: connected/.test(r.text)).length, 1, 'one run makes the change');
+    for (const partial of partials) assert.equal(existsSync(partial), false, 'an unfinished save is removed');
+    assert.equal(run('connect', '--undo').code, 0);
+    for (const id of Object.keys(apps)) {
+      assert.equal(read(id), apps[id].with, id);
+      assert.equal(readdirSync(dirname(file(id))).length, 1);
+    }
+  });
+
   test('P2-12b undo keeps what was added since, and removes only our entry', () => {
     for (const id of Object.keys(apps)) install(id, apps[id].with);
     run('connect');

@@ -226,11 +226,11 @@ public class KubernetesDeployCommandTests
     {
         var options = Parse("kubernetes", "--context", "kind-dev", "--values", "a.yaml", "--values", "b.yaml", "--set", "x=1", "--timeout", "5m");
 
-        var args = KubernetesDeployPlanner.UpgradeArgs(options, "/chart", "/d.json", "/f.json", releaseExists: true, namespaceExists: true);
+        var args = KubernetesDeployPlanner.UpgradeArgs(options, "/chart", "/d.json", releaseExists: true, namespaceExists: true);
 
         Assert.Equal(
             ["upgrade", "--install", "auto-org", "/chart", "--namespace", "auto-org", "--kube-context", "kind-dev",
-             "--values", "/d.json", "--values", "a.yaml", "--values", "b.yaml", "--values", "/f.json", "--set", "x=1",
+             "--values", "/d.json", "--values", "a.yaml", "--values", "b.yaml", "--values", "-", "--set", "x=1",
              "--reset-then-reuse-values", "--wait", "--timeout", "5m"],
             args);
     }
@@ -238,8 +238,8 @@ public class KubernetesDeployCommandTests
     [Fact]
     public void UpgradeArgs_DryRunHidesSecrets()
     {
-        var server = KubernetesDeployPlanner.UpgradeArgs(Parse("kubernetes", "--dry-run"), "/chart", null, "/f.json", releaseExists: false, namespaceExists: true);
-        var client = KubernetesDeployPlanner.UpgradeArgs(Parse("kubernetes", "--dry-run"), "/chart", null, "/f.json", releaseExists: false, namespaceExists: false);
+        var server = KubernetesDeployPlanner.UpgradeArgs(Parse("kubernetes", "--dry-run"), "/chart", null, releaseExists: false, namespaceExists: true);
+        var client = KubernetesDeployPlanner.UpgradeArgs(Parse("kubernetes", "--dry-run"), "/chart", null, releaseExists: false, namespaceExists: false);
 
         Assert.Contains("--dry-run=server", server);
         Assert.Contains("--dry-run=client", client);
@@ -304,6 +304,78 @@ public class KubernetesDeployCommandTests
         Assert.DoesNotContain("the-admin-key", stdout.ToString());
         Assert.Contains("kubectl get secret auto-org -n auto-org", stdout.ToString());
         Assert.Contains("redis.bundled=true", stdout.ToString());
+    }
+
+    [Fact]
+    public async Task Execute_KeepsKeysOffTheDiskAndOutOfTheArguments()
+    {
+        string[] keys = ["vertex-key-1", "bedrock-key-1", "client-secret-1"];
+        var process = new FakeKube();
+        process.On("helm get values", 0, "{}");
+        var stdout = new StringWriter();
+        var onDisk = new List<string>();
+        process.OnUpgrade = args =>
+        {
+            // The chart, and everything else the deploy wrote for helm.
+            var workDir = Path.GetDirectoryName(args[3])!;
+            Assert.StartsWith("aorg-k8s-", Path.GetFileName(workDir));
+            onDisk.AddRange(Directory.EnumerateFiles(workDir, "*", SearchOption.AllDirectories).Where(f => keys.Any(File.ReadAllText(f).Contains)));
+        };
+
+        var code = await KubernetesDeployRunner.ExecuteAsync(
+            Parse("kubernetes", "--vertex-api-key", keys[0], "--bedrock-api-key", keys[1], "--azure-client-secret", keys[2], "--no-verify"),
+            process, new FakeVerifier(true), stdout, new StringWriter(), CancellationToken.None);
+
+        Assert.Equal(0, code);
+        Assert.Empty(onDisk);
+        Assert.DoesNotContain(process.Calls.Append(stdout.ToString()), text => keys.Any(text.Contains));
+        Assert.All(keys, key => Assert.Contains(key, process.UpgradeInput));
+    }
+
+    [Fact]
+    public async Task Process_ReadsItsInputUnchangedAndMayStopBeforeTheEnd()
+    {
+        var run = new SystemKubeProcess();
+        var large = $"käy {new string('x', 200_000)}";
+        var (reader, args) = OperatingSystem.IsWindows() ? ("powershell", new[] { "-NoProfile", "-Command", "$s=[Console]::OpenStandardInput();$b=New-Object IO.MemoryStream;$s.CopyTo($b);$h=[Security.Cryptography.SHA256]::Create().ComputeHash($b.ToArray());[BitConverter]::ToString($h).Replace('-','').ToLower()" })
+            : ("/bin/sh", ["-c", "if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi"]);
+        var read = await run.RunAsync(reader, args, null, null, CancellationToken.None, large);
+        Assert.StartsWith(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(large))), read.Stdout);
+
+        var (quitter, quit) = OperatingSystem.IsWindows() ? ("cmd", new[] { "/c", "echo bad flag 1>&2 & exit 3" }) : ("/bin/sh", ["-c", "echo bad flag >&2; exit 3"]);
+        var stopped = await run.RunAsync(quitter, quit, null, null, CancellationToken.None, new string('x', 2_000_000));
+        Assert.Equal(3, stopped.ExitCode);
+        Assert.Contains("bad flag", stopped.Stderr);
+    }
+
+    [Fact]
+    public async Task Helm_ReadsTheFlagsFromStandardInputAfterEveryFile()
+    {
+        if (!HelmAvailable())
+            return;
+        var file = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(file, """{"secrets":{"env":{"FROM_FILE":"file-value","BOTH":"file-value"}}}""");
+            var rendered = await new SystemKubeProcess().RunAsync("helm", ["template", "t", ChartDir, "--values", file, "--values", "-"], null, null, CancellationToken.None,
+                """{"secrets":{"env":{"BOTH":"flag-value"}}}""");
+            Assert.True(rendered.ExitCode == 0, rendered.Stderr);
+            Assert.Contains($"env-FROM_FILE: \"{Convert.ToBase64String("file-value"u8)}\"", rendered.Stdout);
+            Assert.Contains($"env-BOTH: \"{Convert.ToBase64String("flag-value"u8)}\"", rendered.Stdout);
+        }
+        finally { File.Delete(file); }
+    }
+
+    [Theory]
+    [InlineData("-")]
+    [InlineData(" - ")]
+    [InlineData("/dev/stdin")]
+    [InlineData("/dev/fd/0")]
+    [InlineData("/proc/self/fd/0")]
+    public void Parse_RefusesValuesFromStdin(string file)
+    {
+        var error = Assert.IsType<KubernetesDeployParseResult.Error>(KubernetesDeploy.Parse(["kubernetes", "--values", file], forceDestroy: false));
+        Assert.Contains("standard input", error.Message);
     }
 
     [Fact]
@@ -927,13 +999,17 @@ public class KubernetesDeployCommandTests
     {
         private readonly List<(string Prefix, KubeProcessResult Result)> _responses = [];
         public List<string> Calls { get; } = [];
+        public Action<IReadOnlyList<string>>? OnUpgrade { get; set; }
+        public string? UpgradeInput { get; private set; }
 
         public void On(string prefix, int code, string stdout = "", string stderr = "") => _responses.Add((prefix, new KubeProcessResult(code, stdout, stderr)));
 
-        public Task<KubeProcessResult> RunAsync(string executable, IReadOnlyList<string> args, TextWriter? stdout, TextWriter? stderr, CancellationToken ct)
+        public Task<KubeProcessResult> RunAsync(string executable, IReadOnlyList<string> args, TextWriter? stdout, TextWriter? stderr, CancellationToken ct, string? input = null)
         {
+            if (args[0] == "upgrade") UpgradeInput = input;
             var line = $"{executable} {string.Join(' ', args)}";
             Calls.Add(line);
+            if (args[0] == "upgrade") OnUpgrade?.Invoke(args);
             foreach (var (prefix, result) in _responses)
             {
                 if (line.StartsWith(prefix, StringComparison.Ordinal))

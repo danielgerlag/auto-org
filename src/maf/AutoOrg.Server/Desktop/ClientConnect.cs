@@ -1,3 +1,5 @@
+using System.Runtime.Versioning;
+using System.Security.AccessControl;
 using System.Text;
 using System.Text.Json.Nodes;
 
@@ -9,6 +11,8 @@ internal sealed record AiClient(string Id, string Name, string ConfigPath, bool 
 internal static class ClientConnect
 {
     private const string BackupSuffix = ".aorg-backup";
+    /// <summary>Marks our unfinished saves: the folder is another app's, which can save its settings under a similar temporary name.</summary>
+    private const string PartialSuffix = ".aorg";
     private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     /// <summary>
@@ -68,6 +72,7 @@ internal static class ClientConnect
         var (command, prefix) = DesktopHost.StableSelfCommand();
         var server = new ServerCommand(command, [.. prefix, "mcp"]);
         var failed = false;
+        using var turn = dryRun ? null : TakeTurn(TimeSpan.FromSeconds(30));
         foreach (var client in chosen)
         {
             try { Console.WriteLine($"{client.Name}: {(undo ? Disconnect(client, dryRun) : Connect(client, server, dryRun))}"); }
@@ -80,8 +85,42 @@ internal static class ClientConnect
         return failed ? 1 : 0;
     }
 
+    /// <summary>
+    /// One run at a time changes these files, so that what another run is saving isn't taken for what a killed one left.
+    /// Not a lock in the data directory: undoing works after that is deleted, and mustn't bring it back.
+    /// </summary>
+    internal static IDisposable TakeTurn(TimeSpan limit)
+    {
+        var mutex = new Mutex(false, "aorg-connect", new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false });
+        try
+        {
+            if (mutex.WaitOne(limit)) return new Turn(mutex);
+        }
+        // The run that had it was killed.
+        catch (AbandonedMutexException) { return new Turn(mutex); }
+        mutex.Dispose();
+        throw new InvalidOperationException("Another `aorg-server connect` hasn't finished. Try again.");
+    }
+
+    private sealed class Turn(Mutex mutex) : IDisposable
+    {
+        public void Dispose()
+        {
+            mutex.ReleaseMutex();
+            mutex.Dispose();
+        }
+    }
+
+    /// <summary>Deletes what killed runs left next to this app's settings, which holds a copy of them. The caller has the turn.</summary>
+    private static void DeletePartials(AiClient client)
+    {
+        foreach (var path in new[] { Target(client.ConfigPath), client.ConfigPath + BackupSuffix })
+            DesktopFiles.TryDeletePartials(Path.GetDirectoryName(path)!, name => name == Path.GetFileName(path) + PartialSuffix);
+    }
+
     internal static string Connect(AiClient client, ServerCommand server, bool dryRun)
     {
+        if (!dryRun) DeletePartials(client);
         var original = Read(client.ConfigPath);
         var updated = client.Entries.Set(original?.Text ?? "", server);
         if (updated == original?.Text) return "already connected.";
@@ -99,6 +138,7 @@ internal static class ClientConnect
 
     internal static string Disconnect(AiClient client, bool dryRun)
     {
+        if (!dryRun) DeletePartials(client);
         if (Read(client.ConfigPath) is not { } current || client.Entries.Find(current.Text) is not { } server) return "not connected.";
         if (!server.IsAorg) return $"has a different server named \"{ServerEntries.Name}\", which was left alone.";
         var backupPath = client.ConfigPath + BackupSuffix;
@@ -152,22 +192,31 @@ internal static class ClientConnect
     private static void Write(string path, byte[] bytes, string like)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        var partial = $"{path}.{Guid.NewGuid():N}.tmp";
+        var partial = $"{path}{PartialSuffix}.{Guid.NewGuid():N}.tmp";
         var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
         if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
         try
         {
             using (var stream = new FileStream(partial, options))
             {
+                if (OperatingSystem.IsWindows() && File.Exists(like)) CopyAccess(like, partial);
                 stream.Write(bytes);
                 stream.Flush(flushToDisk: true);
             }
             if (!OperatingSystem.IsWindows() && File.Exists(like)) File.SetUnixFileMode(partial, File.GetUnixFileMode(like));
-            // On Windows this keeps the replaced file's permissions.
-            if (OperatingSystem.IsWindows() && File.Exists(path)) File.Replace(partial, path, null);
-            else File.Move(partial, path, overwrite: true);
+            // Not File.Replace: killed halfway, Windows leaves the old settings under a name of its own, and possibly none at all.
+            File.Move(partial, path, overwrite: true);
         }
         finally { File.Delete(partial); }
+    }
+
+    [SupportedOSPlatform("windows")]
+    private static void CopyAccess(string from, string to)
+    {
+        // What was read from a file counts as unchanged, and setting it on another one would do nothing.
+        var access = new FileSecurity();
+        access.SetSecurityDescriptorBinaryForm(new FileInfo(from).GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorBinaryForm(), AccessControlSections.Access);
+        new FileInfo(to).SetAccessControl(access);
     }
 
     /// <summary>The lines that differ. An edit is one block, or two when a comma is added above it.</summary>
