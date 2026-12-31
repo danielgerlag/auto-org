@@ -41,6 +41,8 @@ public sealed record ActorDeliveryBatch(
     /// Storing that progress later must not make a call look new that was already tried.
     /// </summary>
     public int FailedEffect { get; init; }
+    /// <summary>Every failure of the current effect came before its tool was reached, such as a budget that refused the call.</summary>
+    public bool NeverSent { get; init; }
 
     public bool ContainsToolCall() => Effects.Any(e => e.Effect is InvokeIrreversibleToolOutbox);
 
@@ -53,24 +55,27 @@ public sealed record ActorDeliveryBatch(
     public int CurrentIndex => Math.Max(DeliveredThrough, FailedEffect);
 
     /// <summary>
-    /// The tool call that a dead batch stopped at. Null when it stopped at something else, or when what is current was never
-    /// tried. Nothing after it needs its result: an irreversible call can't bind one (AORG012).
+    /// The tool call that a dead batch stopped at. Null when it stopped at something else, or when the call was never
+    /// sent. Nothing after it needs its result: an irreversible call can't bind one (AORG012).
     /// </summary>
-    public InvokeIrreversibleToolOutbox? FailedCall => Dead && FirstFailedAtUtc is not null ? CurrentEffect as InvokeIrreversibleToolOutbox : null;
+    public InvokeIrreversibleToolOutbox? FailedCall => Dead && FirstFailedAtUtc is not null && !NeverSent ? CurrentEffect as InvokeIrreversibleToolOutbox : null;
 
     /// <summary>What is delivered after the current effect: the other effects, then the messages that the turn released.</summary>
     public IEnumerable<OutboxEffect> EffectsAfterCurrent => Effects.Skip(CurrentIndex + 1).Select(e => e.Effect);
+    /// <summary>The released message that is delivered next or that failed. Null when that is an effect.</summary>
+    public OrgEnvelope? CurrentReplay => CurrentIndex < Effects.Count ? null : ReplayEnvelopes.ElementAtOrDefault(CurrentIndex - Effects.Count);
     public IEnumerable<OrgEnvelope> ReplaysAfterCurrent => ReplayEnvelopes.Skip(Math.Max(0, CurrentIndex + 1 - Effects.Count));
 
-    /// <summary>A short name for people and logs. Null stands for a released message.</summary>
-    public static string NameOf(OutboxEffect? effect) => effect switch
+    /// <summary>A short name of what is delivered next or failed, for people and logs.</summary>
+    public string CurrentName => CurrentEffect is { } effect ? NameOf(effect) : CurrentReplay is { } replay ? NameOf(replay) : "replay";
+    public static string NameOf(OrgEnvelope replay) => $"replay {replay.MsgType}";
+    public static string NameOf(OutboxEffect effect) => effect switch
     {
         InvokeIrreversibleToolOutbox tool => $"{tool.ToolName}.{tool.OpName}",
         EmitMessageOutbox emit => $"emit {emit.MsgType} -> {emit.Target}",
         RoleTaskOutbox task => $"assign {task.TaskName} -> {task.RoleName}",
         AppendMemoryOutbox append => $"append {append.MemoryName}",
         CurateMemoryOutbox curate => $"curate {curate.MemoryName}",
-        null => "replay",
         _ => effect.GetType().Name
     };
 
@@ -93,6 +98,9 @@ public sealed record ActorDeliveryBatch(
         Dead = Dead || failure.NextAttemptAtUtc is null,
         FirstFailedAtUtc = FirstFailedAtUtc ?? failure.FailedAtUtc,
         FailedEffect = Math.Max(FailedEffect, failure.Effect),
+        // A failure of an earlier effect, which is repeated after a lost checkpoint, says nothing about this one.
+        NeverSent = failure.Effect < CurrentIndex ? NeverSent
+            : failure.NotSent && (NeverSent || FirstFailedAtUtc is null || failure.Effect > CurrentIndex),
         NextAttemptAtUtc = failure.NextAttemptAtUtc
     };
 
@@ -100,7 +108,8 @@ public sealed record ActorDeliveryBatch(
     {
         Attempts = 0, LimitedAttempts = 0, LastError = null, Dead = false, NextAttemptAtUtc = null,
         FirstFailedAtUtc = restartWindow ? null : FirstFailedAtUtc,
-        FailedEffect = restartWindow ? 0 : FailedEffect
+        FailedEffect = restartWindow ? 0 : FailedEffect,
+        NeverSent = !restartWindow && NeverSent
     };
 
     /// <summary>Once every effect that failed got through, the next one starts without any failures.</summary>
@@ -109,7 +118,7 @@ public sealed record ActorDeliveryBatch(
             : deliveredThrough <= FailedEffect ? this with { DeliveredThrough = deliveredThrough }
             : this with
             {
-                DeliveredThrough = deliveredThrough, FailedEffect = 0,
+                DeliveredThrough = deliveredThrough, FailedEffect = 0, NeverSent = false,
                 Attempts = 0, LimitedAttempts = 0, LastError = null, FirstFailedAtUtc = null, NextAttemptAtUtc = null
             };
 
@@ -137,8 +146,9 @@ public sealed record ActorDeliveryBatch(
 /// <param name="NextAttemptAtUtc">When to try again. Null parks the batch as dead.</param>
 /// <param name="Limited">Counts towards <see cref="OutboxRetryPolicy.MaxAttempts"/>.</param>
 /// <param name="Effect">The index of the effect that failed, counting the replays after the effects.</param>
+/// <param name="NotSent">It failed before its tool was reached.</param>
 public sealed record BatchFailure(
-    string Error, DateTimeOffset FailedAtUtc, DateTimeOffset? NextAttemptAtUtc, bool Limited = false, int Effect = 0);
+    string Error, DateTimeOffset FailedAtUtc, DateTimeOffset? NextAttemptAtUtc, bool Limited = false, int Effect = 0, bool NotSent = false);
 public sealed record ActorPersistedEntry(
     string ActorName, string Key, ActorInstanceState State, IReadOnlyList<ActorDeliveryBatch> PendingBatches);
 
@@ -1254,6 +1264,7 @@ public static class ActorStateCodec
         if (b.HopCount > 0) w.WriteNumber("hop_count", b.HopCount);
         if (b.LimitedAttempts > 0) w.WriteNumber("limited_attempts", b.LimitedAttempts);
         if (b.FailedEffect > b.DeliveredThrough) w.WriteNumber("failed_effect", b.FailedEffect);
+        if (b.NeverSent) w.WriteBoolean("never_sent", true);
         if (b.FirstFailedAtUtc is { } first) w.WriteString("first_failed_at_utc", Utc(first));
         if (b.NextAttemptAtUtc is { } nextAttempt) w.WriteString("next_attempt_at_utc", Utc(nextAttempt));
         w.WriteEndObject();
@@ -1413,6 +1424,7 @@ public static class ActorStateCodec
     {
         LimitedAttempts = OptionalNonNegativeInt(b, "limited_attempts"),
         FailedEffect = OptionalNonNegativeInt(b, "failed_effect"),
+        NeverSent = b.TryGetProperty("never_sent", out var neverSent) && neverSent.ValueKind == JsonValueKind.True,
         FirstFailedAtUtc = OptionalTime(b, "first_failed_at_utc"),
         NextAttemptAtUtc = OptionalTime(b, "next_attempt_at_utc")
     };

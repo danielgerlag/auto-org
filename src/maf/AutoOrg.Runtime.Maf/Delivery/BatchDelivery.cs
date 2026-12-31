@@ -154,10 +154,11 @@ internal sealed class BatchDelivery(
             }
             var failedEffect = cursor < batch.Effects.Count ? batch.Effects[cursor].Effect : null;
             var kind = KindOf(ex, failedEffect);
+            var notSent = ex is OutboxRetryWindowException || (failedEffect is InvokeIrreversibleToolOutbox && DeliveryFailures.WasNotSent(ex));
             var (limited, now) = (kind == DeliveryFailureKind.Limited, clock.GetUtcNow());
             var next = retryPolicy().NextAttempt(kind,
                 counted.Attempts + 1, counted.LimitedAttempts + (limited ? 1 : 0), counted.FirstFailedAtUtc, now);
-            if (await lease.RecordFailureAsync(new BatchFailure(ex.Message, now, next, limited, cursor)).ConfigureAwait(false) is { } failed)
+            if (await lease.RecordFailureAsync(new BatchFailure(ex.Message, now, next, limited, cursor, notSent)).ConfigureAwait(false) is { } failed)
                 // Nothing was tried after the window, so the effect that failed is the stored one.
                 RecordFailure(actor, key, failed, ex is OutboxRetryWindowException ? failed.CurrentEffect : failedEffect, ex.GetType().Name, ModelFailure.Summarize(ex), kind == DeliveryFailureKind.Permanent);
             throw;

@@ -57,18 +57,20 @@ internal static class DelayedWork
         {
             orgId = org.OrgId, orgName = org.OrgName, draft = org.ToolMode != OrgDeploymentRecord.LiveMode,
             batchId = batch.BatchId, version = batch.Version, stopped = batch.Dead, needsConfirmation = item.NeedsConfirmation,
-            effect = ActorDeliveryBatch.NameOf(effect),
-            details = Details(effect).ToDictionary(d => d.Key, d => redactor.Redact(Show(d.Value))),
+            effect = batch.CurrentReplay is { } replay ? Sentence(replay) : batch.CurrentName,
+            details = (batch.CurrentReplay?.Payload ?? Details(effect)).ToDictionary(d => d.Key, d => redactor.Redact(Show(d.Value))),
             // The owner's pages are exempt from the redaction of answers, so this is the only one here. The key contains what the caller sent.
             reference = effect is InvokeIrreversibleToolOutbox tool ? redactor.Redact(tool.IdempotencyKey) : null,
             lastError = batch.LastError is { } error ? redactor.Redact(error) : null,
             isCall = batch.FailedCall is not null,
             after = batch.EffectsAfterCurrent.Select(e => (Text: Sentence(e), Details: Details(e)))
-                .Concat(batch.ReplaysAfterCurrent.Select(r => (Text: $"Handles {r.MsgType} from {r.Sender}, which was waiting", Details: r.Payload.AsEnumerable())))
+                .Concat(batch.ReplaysAfterCurrent.Select(r => (Text: Sentence(r), Details: r.Payload.AsEnumerable())))
                 .Select(a => new { text = redactor.Redact(a.Text), details = a.Details.ToDictionary(d => d.Key, d => redactor.Redact(Show(d.Value))) }),
             firstFailedAt = batch.FirstFailedAtUtc, nextAttemptAt = batch.NextAttemptAtUtc, givesUpAt = batch.Dead ? null : item.GivesUpAtUtc
         };
     }
+
+    private static string Sentence(OrgEnvelope replay) => $"Handles {replay.MsgType} from {replay.Sender}, which was waiting";
 
     private static string Sentence(OutboxEffect effect) => effect switch
     {

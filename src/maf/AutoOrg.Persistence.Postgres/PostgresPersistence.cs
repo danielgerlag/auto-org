@@ -1101,7 +1101,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
                     CASE WHEN b->>'batch_id' = @id AND COALESCE((b->>'delivered_through')::int, 0) < @cur
                          -- `ActorDeliveryBatch.Advanced` in SQL: the failures go once every effect that failed got through.
                          THEN jsonb_set(b - CASE WHEN COALESCE((b->>'failed_effect')::int, 0) < @cur
-                              THEN '{attempts,limited_attempts,last_error,first_failed_at_utc,next_attempt_at_utc,failed_effect}'::text[]
+                              THEN '{attempts,limited_attempts,last_error,first_failed_at_utc,next_attempt_at_utc,failed_effect,never_sent}'::text[]
                               ELSE '{}'::text[] END,
                                         '{delivered_through}', to_jsonb(@cur))
                          ELSE b END ORDER BY pos

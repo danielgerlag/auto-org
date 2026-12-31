@@ -443,6 +443,27 @@ public sealed class OutboxRetryTests
             Assert.Single(desk.Engine.FlightLog, f => f.EventKind == "OUTBOX_CALL_CONFIRMED").Detail);
     }
 
+    /// <summary>A call can be sent, and be refused before it goes out on the next try.</summary>
+    [Fact]
+    public void OneTryThatWasSentIsEnough()
+    {
+        var now = DateTimeOffset.UtcNow;
+        ActorDeliveryEffect Call(int n) => new($"{n}", new InvokeIrreversibleToolOutbox($"k{n}", "Bank", "transfer", new Dictionary<string, object?>()));
+        var batch = new ActorDeliveryBatch("b", "e", "c", now, "law", [], new Dictionary<string, object?>(), [Call(1), Call(2)],
+            [new OrgEnvelope("r", "c", "Client", "Desk", "Pay", new Dictionary<string, object?>())]);
+        BatchFailure Failure(bool sent, int effect = 0) => new("no", now, NextAttemptAtUtc: null, Effect: effect, NotSent: !sent);
+
+        Assert.Null(batch.Failed(Failure(sent: false)).FailedCall);
+        Assert.Null(batch.Failed(Failure(sent: false)).Failed(Failure(sent: false)).FailedCall);
+        Assert.Equal("k1", batch.Failed(Failure(sent: true)).Failed(Failure(sent: false)).FailedCall?.IdempotencyKey);
+        Assert.Equal("k1", batch.Failed(Failure(sent: false)).Failed(Failure(sent: true)).FailedCall?.IdempotencyKey);
+        // After a lost checkpoint, the first call is repeated. What happens to it says nothing about the second.
+        Assert.Null(batch.Failed(Failure(sent: true)).Failed(Failure(sent: false, effect: 1)).FailedCall);
+        Assert.Null(batch.Failed(Failure(sent: false, effect: 1)).Failed(Failure(sent: true)).FailedCall);
+        Assert.Equal("k2", batch.Failed(Failure(sent: true, effect: 1)).Failed(Failure(sent: false)).FailedCall?.IdempotencyKey);
+        Assert.Equal(("replay Pay", 0), (batch.Advanced(2).CurrentName, batch.Advanced(2).ReplaysAfterCurrent.Count()));
+    }
+
     [Fact]
     public async Task OnlyAToolCallCanBeConfirmed()
     {

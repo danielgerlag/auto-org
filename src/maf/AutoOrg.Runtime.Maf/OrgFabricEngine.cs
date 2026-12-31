@@ -931,7 +931,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         NeedsConfirmation,
         /// <summary>A delivery attempt is running, and may still succeed.</summary>
         Delivering,
-        /// <summary>The batch didn't stop at a tool call that failed.</summary>
+        /// <summary>The batch didn't stop at a tool call that was sent and failed.</summary>
         NoFailedCall
     }
 
@@ -992,7 +992,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     public Task<OutboxBatchResult> StopRetryingOutboxBatchAsync(string batchId, string? version = null, CancellationToken ct = default)
         => ChangeFailedAsync(batchId, dead: false, version, async (actor, key, batch, owner) =>
         {
-            var failure = new BatchFailure($"Stopped by an operator. Last error: {batch.LastError}", TimeProvider.GetUtcNow(), NextAttemptAtUtc: null);
+            var failure = new BatchFailure($"Stopped by an operator. Last error: {batch.LastError}", TimeProvider.GetUtcNow(), NextAttemptAtUtc: null, NotSent: true);
             if (await ActorStore.RecordClaimedBatchFailureAsync(actor.Name, key, batchId, owner, failure, ct).ConfigureAwait(false) is not { } stopped)
                 return null;
             _batches.RecordStopped(actor, key, stopped);
@@ -1043,8 +1043,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         => ChangeFailedAsync(batchId, dead: true, version, async (actor, key, batch, owner) =>
         {
             if (!await ActorStore.TryAcknowledgeBatchAsync(actor.Name, key, batchId, owner, ct).ConfigureAwait(false)) return null;
-            var dropped = batch.EffectsAfterCurrent.Select(ActorDeliveryBatch.NameOf).Concat(batch.ReplaysAfterCurrent.Select(r => $"replay {r.MsgType}"))
-                .Prepend(ActorDeliveryBatch.NameOf(batch.CurrentEffect));
+            var dropped = batch.EffectsAfterCurrent.Select(ActorDeliveryBatch.NameOf).Concat(batch.ReplaysAfterCurrent.Select(ActorDeliveryBatch.NameOf))
+                .Prepend(batch.CurrentName);
             RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_BATCH_DISCARDED", $"batch={batchId} by={decidedBy} dropped={string.Join(", ", dropped)}");
             return OutboxBatchChange.Done;
         }, ct);

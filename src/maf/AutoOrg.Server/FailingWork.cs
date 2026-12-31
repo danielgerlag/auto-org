@@ -16,7 +16,7 @@ internal sealed record FailingWork(string Effect, bool Stopped, DateTimeOffset? 
 
     internal static IReadOnlyList<FailingWork> Group(IEnumerable<ActorDeliveryBatch> batches)
         => batches.Where(b => b.Dead || OutboxRetryPolicy.IsLate(b.Attempts))
-            .GroupBy(b => (Effect: ActorDeliveryBatch.NameOf(b.CurrentEffect), b.Dead))
+            .GroupBy(b => (Effect: b.CurrentName, b.Dead))
             .Select(g => new FailingWork(g.Key.Effect, g.Key.Dead, g.Min(b => b.FirstFailedAtUtc), g.ToList()))
             .ToList();
 }

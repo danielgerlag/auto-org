@@ -161,6 +161,14 @@ public sealed class PersistenceContractTests : IDisposable
         var confirmed = await StoredAsync(head.BatchId);
         Assert.Equal((2, 0, false, (DateTimeOffset?)null), (confirmed.DeliveredThrough, confirmed.FailedEffect, confirmed.Dead, confirmed.FirstFailedAtUtc));
 
+        // Whether a call was ever sent is kept with its failures, and goes with them.
+        await store.RecordBatchFailureAsync(actorName, "retry", behind.BatchId, new BatchFailure("over budget", firstFailed, next, Effect: 2, NotSent: true));
+        Assert.True((await StoredAsync(behind.BatchId)).NeverSent);
+        Assert.True(await store.TryClaimBatchAsync(actorName, "retry", behind.BatchId, "owner", TimeSpan.FromMinutes(1)));
+        Assert.True(await store.TryCheckpointBatchAsync(actorName, "retry", behind.BatchId, "owner", 3));
+        Assert.False((await StoredAsync(behind.BatchId)).NeverSent);
+        await store.ReleaseBatchClaimAsync(actorName, "retry", behind.BatchId, "owner");
+
         // Giving up a dead batch takes the lease too.
         await store.RecordBatchFailureAsync(actorName, "retry", head.BatchId, new BatchFailure("refused", firstFailed, NextAttemptAtUtc: null, Effect: 2));
         Assert.True(await store.TryClaimBatchAsync(actorName, "retry", head.BatchId, "operator", TimeSpan.FromMinutes(1)));

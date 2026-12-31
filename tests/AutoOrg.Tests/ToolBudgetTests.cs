@@ -221,6 +221,8 @@ public sealed class ToolBudgetTests
         var dead = Assert.Single(await engine.ListDeadOutboxBatchesAsync());
         Assert.False(await engine.TryFinalizeToolHistoryAsync("run"));
         Assert.Equal(1, engine.Budgets.GetToolHistoryStats().ReplayKeys);
+        // The refused call was never sent, so nobody can have found that it went through.
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.NoFailedCall, (await engine.ConfirmDeadOutboxCallAsync(dead.Batch.BatchId)).Change);
         await engine.DiscardDeadOutboxBatchAsync(dead.Batch.BatchId);
         Assert.True(await engine.TryFinalizeToolHistoryAsync("run"));
         Assert.True(engine.Budgets.GetSnapshot("run").Breached);

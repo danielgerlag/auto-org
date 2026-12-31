@@ -70,7 +70,7 @@ internal static class OutboxHttp
             inputEnvelopeId = info.Batch.InputEnvelopeId,
             correlationId = info.Batch.CorrelationId,
             createdAtUtc = Time(info.Batch.CreatedAtUtc),
-            effect = ActorDeliveryBatch.NameOf(info.Batch.CurrentEffect),
+            effect = info.Batch.CurrentName,
             attempts = info.Batch.Attempts,
             lastError = info.Batch.LastError,
             firstFailedAtUtc = Time(info.Batch.FirstFailedAtUtc),
@@ -98,7 +98,7 @@ internal static class OutboxHttp
         }, statusCode: 409),
         OrgFabricEngine.OutboxBatchChange.NoFailedCall => Results.Json(new
         {
-            ok = false, code = "no_failed_call", error = "The batch didn't stop at a tool call that failed, so there is none to confirm. Requeue it, or discard it."
+            ok = false, code = "no_failed_call", error = "The batch didn't stop at a tool call that was sent, so there is none to confirm. Requeue it, or discard it."
         }, statusCode: 409),
         OrgFabricEngine.OutboxBatchChange.Delivering => Results.Json(new
         {
