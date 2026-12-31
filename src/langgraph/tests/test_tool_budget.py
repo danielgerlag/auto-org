@@ -695,6 +695,8 @@ def test_a_failed_approval_handler_is_recorded_for_the_effect_that_asked(tmp_pat
     try:
         with pytest.raises(OSError, match="approvals down"):
             submit(engine, "ViaWorker")
+        batch, = engine.actor_store.load_one("Desk", "A").pending_batches
+        assert (batch["attempts"], batch["failed_effect"]) == (1, 1)
         if restarted:  # The graph thread that is parked on the question is gone.
             engine.close()
             engine = start()
@@ -702,7 +704,7 @@ def test_a_failed_approval_handler_is_recorded_for_the_effect_that_asked(tmp_pat
             engine.recover_pending_outboxes()
         batch, = engine.actor_store.load_one("Desk", "A").pending_batches
         assert batch["effects"][1]["kind"] == "emit"
-        assert (batch["attempts"], batch.get("failed_effect")) == (1, 1)
+        assert (batch["attempts"], batch["failed_effect"]) == (2, 1)
     finally:
         engine.close()
 

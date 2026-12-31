@@ -184,7 +184,7 @@ class DeliveryGraph:
         self, correlation_id: str, thread_id: str, graph_input: Any, *, recovery_lease: _Lease | None = None,
     ) -> dict[str, Any]:
         config = self.gates.thread_config(thread_id, correlation_id)
-        held = approval = None
+        held = approval = lease = None
         try:
             result = self._graph.invoke(graph_input, config=config)
             while "__interrupt__" in result and self.role_task_handler is not None:
@@ -206,7 +206,9 @@ class DeliveryGraph:
                 held = approval = None  # The next graph step may acquire additional batches.
                 result = self._graph.invoke(Command(resume=answer), config=config)
         except BaseException as exc:
-            self._abort(exc, self._leases.thread_leases(thread_id) if held is None else held, recovery_lease, approval)
+            # A failed handler belongs to the batch that asked. The graph's steps record their own failures.
+            self._abort(exc, self._leases.thread_leases(thread_id) if held is None else held,
+                        lease if approval is not None and lease is not None else recovery_lease, approval)
             raise
         is_parked = "__interrupt__" in result
         self.gates.track(correlation_id, thread_id, is_parked)
@@ -223,13 +225,13 @@ class DeliveryGraph:
         return not self._instances.current.actors[approval.owner.actor].get("isStateless")
 
     def _abort(
-        self, exc: BaseException, held: tuple[_Lease, ...], recovery_lease: _Lease | None,
+        self, exc: BaseException, held: tuple[_Lease, ...], failed: _Lease | None,
         approval: PendingApproval | None = None,
     ) -> None:
         try:
-            if recovery_lease is not None:
+            if failed is not None:
                 # The attempt has to be recorded under the live lease, before it is released.
-                self._batches.fail_leased(recovery_lease, exc, approval)
+                self._batches.fail_leased(failed, exc, approval)
         finally:
             self._leases.release_acquisitions(held)
 
