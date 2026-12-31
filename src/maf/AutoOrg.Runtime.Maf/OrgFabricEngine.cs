@@ -314,7 +314,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         var leases = new OutboxDeliveryLeases(ActorStore, OutboxLeaseOwner, spec.Name, TimeProvider,
             () => OutboxLeaseDuration, (corr, principal, kind, detail) => RecordFlight(corr, principal, kind, detail));
         _batches = new BatchDelivery(
-            _instances, leases, Outbox, InternalDelivery, _enclosing, _events, () => OutboxRetry, TimeProvider,
+            _instances, ActorStore, leases, Outbox, InternalDelivery, _enclosing, _events, () => OutboxRetry, TimeProvider,
             context => new LocalOutboxHost(_router!, roleTaskHandler, context));
         _router = new EnvelopeRouter(
             _instances, _actorTurns, _agentTurns, _batches, InternalDelivery, IngressAdmission, _files, _enclosing, _events, DeliverOutputAsync);
@@ -961,8 +961,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         if (await FindBatchAsync(batchId, ct).ConfigureAwait(false) is not var (actor, key, batch)) return new(OutboxBatchChange.NotFound);
         if (batch.Dead != dead) return new(OutboxBatchChange.WrongStatus, actor.Name, key);
         if (!confirmed && NeedsConfirmation(batch)) return new(OutboxBatchChange.NeedsConfirmation, actor.Name, key);
-        if (!await ActorStore.RequeueBatchAsync(actor.Name, key, batchId, dead, restartWindow: confirmed, ct).ConfigureAwait(false))
-            return new(OutboxBatchChange.WrongStatus, actor.Name, key);
+        if (await _batches.TryRequeueAsync(actor, key, batch, restartWindow: confirmed, ct).ConfigureAwait(false) is not { } requeued)
+            return new(OutboxBatchChange.Delivering, actor.Name, key);
+        if (!requeued) return new(OutboxBatchChange.WrongStatus, actor.Name, key);
         RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_BATCH_REQUEUED",
             $"batch={batchId}{(confirmed ? " confirmed=true" : "")}");
         return new(OutboxBatchChange.Done, actor.Name, key);

@@ -41,10 +41,12 @@ A [failed delivery](/persistence#failed-deliveries) is repeated by itself for up
 | :--- | :--- |
 | `GET /v1/outbox/retrying` | Batches that failed and will be tried again |
 | `POST /v1/outbox/retrying/{batchId}/retry` | Try it now, within about 2 seconds, and start the waits again from the shortest |
-| `POST /v1/outbox/retrying/{batchId}/stop` | Stop trying. The batch becomes dead. `409` with `code: "delivering"` while an attempt is running, because it can still succeed |
+| `POST /v1/outbox/retrying/{batchId}/stop` | Stop trying. The batch becomes dead |
 | `GET /v1/outbox/dead` | Batches that need a person |
 | `POST /v1/outbox/dead/{batchId}/requeue` | Try it again. `409` with `code: "confirmation_required"` when the receiver may have forgotten the idempotency key. Check whether the call took effect, then add `?confirm=true` |
 | `DELETE /v1/outbox/dead/{batchId}` | Discard it. Later tool calls of the same actor instance can then go on |
+
+While an attempt is running, `retry` and `stop` answer `409` with `code: "delivering"`, because it can still succeed.
 
 Both lists contain `actorName`, `key`, `batchId`, `correlationId`, `effect` (what failed, such as `Bank.transfer`), `attempts`, `lastError`, `firstFailedAtUtc`, `nextAttemptAtUtc`, `givesUpAtUtc` and `needsConfirmation`. A failure that doesn't look temporary can end the attempts before `givesUpAtUtc`.
 

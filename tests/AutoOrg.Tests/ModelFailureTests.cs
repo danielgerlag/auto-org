@@ -244,6 +244,8 @@ public sealed class ModelFailureTests : IDisposable
 
         await Assert.ThrowsAsync<IOException>(() => AskAsync(engine));
         Assert.Null(engine.GetActorState("Inbox", "A"));
+        // The error looks temporary, but repeating the turn can cost tokens, so it doesn't get the long retry window.
+        Assert.Equal(1, Assert.Single(await PendingAsync(engine)).LimitedAttempts);
         await engine.RecoverPendingOutboxesAsync();
 
         Assert.Equal(2, model.Calls);

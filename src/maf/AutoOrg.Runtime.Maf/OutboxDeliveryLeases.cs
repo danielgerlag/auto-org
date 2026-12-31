@@ -66,20 +66,17 @@ internal sealed class OutboxDeliveryLeases(
     }
 
     /// <summary>
-    /// Parks a retrying batch as dead for an operator. Null when it is being delivered right now, because that attempt may
-    /// still succeed.
+    /// Changes a batch for an operator while nobody delivers it. False when an attempt is running: it would record its result
+    /// over the change, and may still succeed.
     /// </summary>
-    public async Task<ActorDeliveryBatch?> TryStopAsync(string actorName, string key, ActorDeliveryBatch batch, CancellationToken ct)
+    public async Task<bool> TryChangeAsync(string actorName, string key, string batchId, Func<string, Task> change, CancellationToken ct)
     {
         // Not the engine's own identity: that would take over the lease of a delivery in this process.
         var caller = $"operator:{Guid.NewGuid():N}";
-        if (!await _store.TryClaimBatchAsync(actorName, key, batch.BatchId, caller, _duration(), ct).ConfigureAwait(false)) return null;
-        try
-        {
-            return await _store.RecordClaimedBatchFailureAsync(actorName, key, batch.BatchId, caller,
-                new BatchFailure($"Stopped by an operator. Last error: {batch.LastError}", _clock.GetUtcNow(), NextAttemptAtUtc: null), ct).ConfigureAwait(false);
-        }
-        finally { await _store.ReleaseBatchClaimAsync(actorName, key, batch.BatchId, caller, CancellationToken.None).ConfigureAwait(false); }
+        if (!await _store.TryClaimBatchAsync(actorName, key, batchId, caller, _duration(), ct).ConfigureAwait(false)) return false;
+        try { await change(caller).ConfigureAwait(false); }
+        finally { await _store.ReleaseBatchClaimAsync(actorName, key, batchId, caller, CancellationToken.None).ConfigureAwait(false); }
+        return true;
     }
 
     internal sealed class Lease : IAsyncDisposable

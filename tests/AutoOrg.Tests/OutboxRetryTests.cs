@@ -247,21 +247,23 @@ public sealed class OutboxRetryTests
         Assert.Equal(2, desk.Bank.Calls[^1].Transfer);
     }
 
-    [Fact]
-    public async Task ARunningAttemptIsNotStopped()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ARunningAttemptIsLeftAlone(bool stop)
     {
         await using var desk = new Desk();
         desk.Bank.Answer = () => Http(HttpStatusCode.ServiceUnavailable);
         await desk.PayAsync(1);
         var id = Assert.Single(await desk.Engine.ListRetryingOutboxBatchesAsync()).Batch.BatchId;
-        OrgFabricEngine.OutboxBatchResult? stopped = null;
+        OrgFabricEngine.OutboxBatchResult? changed = null;
         desk.Bank.Answer = () =>
         {
-            stopped = desk.Engine.StopRetryingOutboxBatchAsync(id).GetAwaiter().GetResult();
+            changed = (stop ? desk.Engine.StopRetryingOutboxBatchAsync(id) : desk.Engine.RetryOutboxBatchNowAsync(id)).GetAwaiter().GetResult();
             return null;
         };
         await desk.RunUntilAsync(TimeSpan.FromSeconds(2));
-        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Delivering, stopped?.Change);
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Delivering, changed?.Change);
         Assert.Empty(await desk.Engine.ListDeadOutboxBatchesAsync());
     }
 
@@ -300,15 +302,30 @@ public sealed class OutboxRetryTests
     [Fact]
     public async Task AnHttpToolReportsItsStatus()
     {
-        using var http = new HttpClient(new Refusal());
+        using var http = new HttpClient(new Refusal(HttpStatusCode.UnprocessableEntity));
         using var tool = new HttpToolAdapter("Bank", new ToolBindingEntry("http", Url: "http://bank.test"), http);
         var error = await Assert.ThrowsAsync<HttpRequestException>(() => tool.InvokeAsync("transfer", new OrgCallContext("c", "Desk"), new Dictionary<string, object?>()));
         Assert.Equal(HttpStatusCode.UnprocessableEntity, error.StatusCode);
     }
 
-    private sealed class Refusal : HttpMessageHandler
+    /// <summary>A peer answers 503 when its failure can pass, and 500 when it can't tell.</summary>
+    [Theory]
+    [InlineData(HttpStatusCode.ServiceUnavailable, DeliveryFailureKind.Temporary)]
+    [InlineData(HttpStatusCode.InternalServerError, DeliveryFailureKind.Limited)]
+    public async Task AForwardedDeliveryKeepsThePeersAnswer(HttpStatusCode answer, DeliveryFailureKind expected)
+    {
+        using var http = new HttpClient(new Refusal(answer));
+        var router = new OrgClusterRouter("self", "http://self.test",
+            staticPeers: [new ClusterPeer("self", "http://self.test"), new ClusterPeer("peer", "http://peer.test")], httpClient: http);
+        var key = Enumerable.Range(0, 100).Select(n => $"k{n}").First(k => !router.ResolveOwnerAsync("Desk", k).GetAwaiter().GetResult().IsLocal);
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => router.RouteOrForwardAsync("Desk", key,
+            new OrgEnvelope("e", "c", "Client", "Desk", "Pay", new Dictionary<string, object?>()), "self"));
+        Assert.Equal(expected, DeliveryFailures.KindOf(error));
+    }
+
+    private sealed class Refusal(HttpStatusCode status) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
-            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.UnprocessableEntity));
+            => Task.FromResult(new HttpResponseMessage(status));
     }
 }

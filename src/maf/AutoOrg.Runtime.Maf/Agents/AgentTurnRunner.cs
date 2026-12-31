@@ -180,7 +180,16 @@ internal sealed class AgentTurnRunner(
                 var session = await RunModelAsync(turn, model, thread, ct).ConfigureAwait(false);
                 // After a failure the conversation is dropped. Messages already emitted are kept, so a redelivery sends them
                 // instead of repeating the turn. Without any, the same message can be submitted again.
-                if (turn.Error is null || turn.Use.Emitted) await SaveAsync(turn, model, session, thread, ct).ConfigureAwait(false);
+                try
+                {
+                    if (turn.Error is null || turn.Use.Emitted) await SaveAsync(turn, model, session, thread, ct).ConfigureAwait(false);
+                }
+                catch (Exception ex)
+                {
+                    // Nothing records that the model ran, so a redelivery runs it again.
+                    DeliveryFailures.MarkAgentTurn(ex);
+                    throw;
+                }
             }
         }
         finally

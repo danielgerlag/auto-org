@@ -471,9 +471,9 @@ public sealed class DeliveryInvariantTests
         var dead = await PendingSourceBatchAsync(store);
         Assert.Equal((true, 1), (dead.Dead, dead.DeliveredThrough));
 
-        log.Clear();
         down = false;
         Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await engine.RequeueDeadOutboxBatchAsync(dead.BatchId)).Change);
+        log.Clear();
         Assert.Equal(1, await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero));
         Assert.Equal(["claim", "charge", "Sink:Reply", "Sink:Second", "ack"], log);
         Assert.Equal(3, engine.GetActorState("Sink", "k")!["n"]);
