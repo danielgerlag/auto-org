@@ -108,7 +108,12 @@ internal static class AtomicFileIO
     public static Task<FileStream> OpenReadAsync(string path, CancellationToken ct)
         => WhileInUseAsync(() => Task.FromResult(OpenRead(path, FileOptions.Asynchronous)), path, null, ct);
 
-    public static void AppendAllText(string path, string content) => WhileInUse(() => { File.AppendAllText(path, content); return true; }, path);
+    public static void AppendAllText(string path, string content)
+    {
+        // Only opening is tried again: a write that failed can have written a part, which a second one would repeat.
+        using var stream = WhileInUse(() => new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read, bufferSize: 0), path);
+        stream.Write(new UTF8Encoding(false).GetBytes(content));
+    }
 
     /// <summary>Deletes the file, if there is one.</summary>
     public static void Delete(string path) => WhileInUse(() => { File.Delete(path); return true; }, path);

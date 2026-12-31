@@ -205,6 +205,25 @@ public sealed class FileInUseTests : IDisposable
     }
 
     [Fact]
+    public async Task AnAppendWaitsToOpenTheFileButNeverRepeatsAWrite()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var path = Path.Combine(_dir, "log.jsonl");
+        AtomicFileIO.AppendAllText(path, "one\n");
+        await WhileHeldBrieflyAsync(path, FileShare.None, () => { AtomicFileIO.AppendAllText(path, "two\n"); return Task.CompletedTask; });
+        Assert.Equal("one\ntwo\n", File.ReadAllText(path));
+
+        using (var other = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            // The append can be opened, and its first bytes fit before the locked part.
+            other.Lock(100_000, 10);
+            Assert.IsNotType<FileInUseException>(Assert.ThrowsAny<IOException>(() => AtomicFileIO.AppendAllText(path, new string('x', 200_000))));
+            other.Unlock(100_000, 10);
+        }
+        Assert.Equal("one\ntwo\n", File.ReadAllText(path));
+    }
+
+    [Fact]
     public async Task AnAttachmentInUseIsNotReportedAsMissing()
     {
         if (!OperatingSystem.IsWindows()) return;
