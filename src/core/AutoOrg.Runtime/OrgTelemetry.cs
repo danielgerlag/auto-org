@@ -59,6 +59,8 @@ public static class OrgTelemetry
         Meter.CreateCounter<long>("aorg.delivery.max_hops_exceeded", description: "Outbox: internal emits stopped by [delivery].max_hops.");
     public static readonly Counter<long> DeliveryDroppedUnknownTarget =
         Meter.CreateCounter<long>("aorg.delivery.dropped_unknown_target", description: "Internal emits dropped because the target does not exist.");
+    public static readonly Counter<long> DeliveryBatchLate =
+        Meter.CreateCounter<long>("aorg.delivery.batch_late", description: "How often an outbox delivery became late: it kept failing until the first warning, and is still retried.");
     public static readonly Counter<long> DeliveryBatchDeadLettered =
         Meter.CreateCounter<long>("aorg.delivery.batch_dead_lettered", description: "Outbox batches parked as dead after permanent failure or max attempts.");
 

@@ -129,7 +129,7 @@ public sealed class ActorPersistenceTests
 
             // Engine 1 crashes during Phase 2B after Phase 2A already durably persisted state + pending outbox
             var flaky = new FlakyPayoutTool(failFirst: true);
-            await using (var engine1 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [flaky], new AutoRespondRoleTaskHandler()))
+            await using (var engine1 = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [flaky], new AutoRespondRoleTaskHandler()) { OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 8) })
             {
                 await Assert.ThrowsAsync<IOException>(() =>
                     engine1.SubmitExternalAsync("O-2", "Client", "OrderActor", "PayOrder",

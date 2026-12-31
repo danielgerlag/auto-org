@@ -41,7 +41,7 @@ public sealed class ToolBudgetTests
             (price is null ? "" : $"cost_usd_per_call = {price}\n"));
         var config = OrgRuntimeConfig.FromParsed(bindings, spec, null);
         return new OrgFabricEngine(OrgBundle.Build(spec, source), ProofPolicy.UnsafeUnverified, config,
-            [tool], new AutoRespondRoleTaskHandler(), actorStateStore: store);
+            [tool], new AutoRespondRoleTaskHandler(), actorStateStore: store) { OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 8) };
     }
 
     private static Task Submit(OrgFabricEngine engine, string msg = "Start", string key = "A", string corr = "run") =>

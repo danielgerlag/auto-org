@@ -150,7 +150,7 @@ public sealed class OutboxPoisonAndUnknownTargetTests
 
         var emptyCfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, emptyCfg, [tool], new AutoRespondRoleTaskHandler(), actorStateStore: store);
-        engine.OutboxMaxAttempts = 3;
+        engine.OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 3);
 
         // Commit two pending batches directly (simulating two stale batches after a crash).
         var actor = bundle.Spec.Actors[0];
@@ -176,7 +176,7 @@ public sealed class OutboxPoisonAndUnknownTargetTests
         Assert.Equal(["good-1"], tool.SucceededKeys);
         Assert.Equal(1, tool.Attempts["poison-1"]);
 
-        // Ticks 2 & 3: poison reaches OutboxMaxAttempts (3) and is parked as dead.
+        // Ticks 2 & 3: poison reaches the limit (3) and is parked as dead.
         Assert.Equal(0, await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(1)));
         Assert.Equal(0, await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(1)));
         Assert.Equal(3, tool.Attempts["poison-1"]);
@@ -194,8 +194,8 @@ public sealed class OutboxPoisonAndUnknownTargetTests
 
         // Fix the underlying issue, requeue the dead batch, and verify delivery succeeds!
         tool.FailingKeys.Remove("poison-1");
-        var (changed, found, _, _) = await engine.RequeueDeadOutboxBatchAsync(poisonBatch.BatchId);
-        Assert.True(found && changed);
+        var requeued = await engine.RequeueDeadOutboxBatchAsync(poisonBatch.BatchId);
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, requeued.Change);
 
         Assert.Equal(1, await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.FromSeconds(1)));
         Assert.Contains("poison-1", tool.SucceededKeys);
@@ -323,6 +323,12 @@ public sealed class OutboxPoisonAndUnknownTargetTests
                 with { CreatedAtUtc = DateTimeOffset.UtcNow.AddMinutes(-5), Attempts = 8, LastError = "boom", Dead = true };
             await seedStore.CommitAsync("SenderActor", "I-99", new ActorInstanceState(new() { ["sent"] = true }), deadBatch);
 
+            var retryingBatch = deadBatch with
+            {
+                BatchId = "retrying-1", Dead = false, FirstFailedAtUtc = DateTimeOffset.UtcNow.AddMinutes(-4), NextAttemptAtUtc = DateTimeOffset.UtcNow.AddHours(1)
+            };
+            await seedStore.CommitAsync("SenderActor", "I-98", new ActorInstanceState(new() { ["sent"] = true }), retryingBatch);
+
             var port = GetFreePort();
             await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
@@ -352,6 +358,22 @@ public sealed class OutboxPoisonAndUnknownTargetTests
                 Assert.Equal(deadBatch.BatchId, batches[0].GetProperty("batchId").GetString());
                 Assert.Equal(8, batches[0].GetProperty("attempts").GetInt32());
             }
+
+            // The retrying batch waits, although the host has recovered everything else since it started.
+            using (var doc = JsonDocument.Parse(await http.GetStringAsync("/v1/outbox/retrying")))
+            {
+                var batch = Assert.Single(doc.RootElement.GetProperty("batches").EnumerateArray());
+                Assert.Equal(("retrying-1", "emit Done -> External"), (batch.GetProperty("batchId").GetString(), batch.GetProperty("effect").GetString()));
+                Assert.Equal(retryingBatch.NextAttemptAtUtc, batch.GetProperty("nextAttemptAtUtc").GetDateTimeOffset());
+                Assert.Equal(retryingBatch.FirstFailedAtUtc, batch.GetProperty("firstFailedAtUtc").GetDateTimeOffset());
+            }
+            Assert.Equal(HttpStatusCode.Conflict, (await http.PostAsync($"/v1/outbox/retrying/{deadBatch.BatchId}/retry", null)).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await http.PostAsync("/v1/outbox/retrying/none/stop", null)).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await http.PostAsync("/v1/outbox/retrying/retrying-1/stop", null)).StatusCode);
+            Assert.Equal(HttpStatusCode.OK, (await http.PostAsync("/v1/outbox/dead/retrying-1/requeue", null)).StatusCode);
+            for (var tries = 0; tries < 200 && (await seedStore.LoadOneAsync("SenderActor", "I-98", sender))!.PendingBatches.Count > 0; tries++)
+                await Task.Delay(50);
+            Assert.Empty((await seedStore.LoadOneAsync("SenderActor", "I-98", sender))!.PendingBatches);
 
             // Discard the dead batch.
             var delResp = await http.DeleteAsync($"/v1/outbox/dead/{deadBatch.BatchId}");
@@ -448,7 +470,7 @@ public sealed class OutboxPoisonAndUnknownTargetTests
         var innerStore = new InMemoryActorStateStore();
         var faultyStore = new FaultyTargetActorStore(innerStore, "ResolutionGate") { RemainingFailures = 1 };
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [], new AutoRespondRoleTaskHandler(),
-            actorStateStore: faultyStore, modelDrivers: [new BedrockChatDriver(config, fake)]) { OutboxMaxAttempts = 3 };
+            actorStateStore: faultyStore, modelDrivers: [new BedrockChatDriver(config, fake)]) { OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 3) };
 
         var env = new OrgEnvelope($"e-{runId}", runId, "Client", "TriageDesk", "Ticket",
             new Dictionary<string, object?> { ["run_id"] = runId });
@@ -513,7 +535,7 @@ public sealed class OutboxPoisonAndUnknownTargetTests
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [], new AutoRespondRoleTaskHandler(),
             actorStateStore: faultyStore, modelDrivers: [new BedrockChatDriver(config, fake)])
         {
-            OutboxMaxAttempts = 2,
+            OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 2),
             OnErrorLog = line => errorLogs.Add(line)
         };
 

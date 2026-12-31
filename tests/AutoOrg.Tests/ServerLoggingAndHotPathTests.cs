@@ -344,7 +344,7 @@ public sealed class ServerLoggingAndHotPathTests
         Assert.Equal(1, pending!.Effects[0].Envelope!.Payload["count"]);
         ((Dictionary<string, object?>)pending.Effects[0].Envelope!.Payload)["count"] = 777;
 
-        var failed = await store.RecordBatchFailureAsync(actor.Name, "k1", batch.BatchId, "boom", maxAttempts: 3);
+        var failed = await store.RecordBatchFailureAsync(actor.Name, "k1", batch.BatchId, new BatchFailure("boom", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow));
         Assert.NotNull(failed);
         Assert.Equal(1, failed!.Effects[0].Envelope!.Payload["count"]);
         ((Dictionary<string, object?>)failed.Effects[0].Envelope!.Payload)["count"] = 666;

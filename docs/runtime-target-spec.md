@@ -97,9 +97,27 @@ Every stateful, non-reentrant actor turn must be serialized by a per-`(actorName
 3. **Phase 2C (Batch acknowledgement).** Atomically acknowledge only `batchId` from `pendingBatches` without rewriting newer actor state or dropping sibling batches.
 4. **Startup & distributed stale-batch recovery (`recover_pending_outboxes` / `recover_stale_distributed_outboxes`).** On boot (or on a periodic cluster reaper), load persisted entries with unacknowledged `pendingBatches`, flush them idempotently, and acknowledge each completed batch.
 
+### Failed deliveries
+
+A failed delivery is one of three kinds:
+
+- **Temporary.** A lost or refused connection, a timeout, HTTP `408`, `425`, `429` or `5xx` except `501` and `505`, or a transient error of a database or storage service. Repeat it for `failure_window_hours` after the first failure.
+- **Limited.** Everything unknown, HTTP `401`, `403`, `404`, `407`, `409`, `423` and `3xx`, and a failed agent turn. Repeat it until `failure_max_attempts` failures of this kind.
+- **Permanent.** Other `4xx`, `501`, `505`, an unknown emit target, a denied memory effect of the batch itself, and an exceeded tool budget. Don't repeat it.
+
+Rules that every runtime and store must keep:
+
+1. **Wait.** The first wait is the minimum of `failure_backoff_sec`. It doubles up to the maximum. Jitter shortens it by at most a fifth. Don't schedule an attempt at or after the end of the window. Dead-letter the batch instead.
+2. **Persist.** Store `first_failed_at_utc` and `next_attempt_at_utc` in the same write as the failure. No recovery, restart or replica delivers the batch before `next_attempt_at_utc`. A waiting tool batch also holds back the later tool batches of its actor instance.
+3. **Reset.** When `delivered_through` advances, clear the failure fields in the same write. They belong to the effect that failed.
+4. **Old calls.** When the window is over, don't deliver a batch that can repeat an irreversible call. Dead-letter it. This covers a host that was down. Such a batch has a tool call, or an emit to an agent or a stateless actor, at or after `delivered_through`. Look at all of them, because a lost checkpoint can hide which one was tried.
+5. **Requeue.** Clear the failure fields except `first_failed_at_utc`. After the window, refuse to requeue a batch that rule 4 covers until the caller confirms it, and then clear that field too. A requeue checks the batch's state in the same write. Refuse it while an attempt is running.
+6. **Warn.** After failed attempt 5 and every 12th one after it, log a warning and record `OUTBOX_BATCH_RETRYING` with the first failure, the next attempt and the end of the window.
+7. **No attempts for a busy receiver.** A deferral uses `retry_backoff_ms` and changes none of these fields.
+
 ### Cross-runtime actor and reminder schemas
 
-- **Actor records.** `.NET` and `Python` share the same versioned actor document schema (`fields` with explicit set metadata, `processed_envelope_ids`, `stashed_envelopes`, `effect_ledger`, `pending_batches`). Each pending batch may also carry a lease-fenced `delivered_through` cursor (omitted when `0`, advanced only under an active delivery lease) and `hop_count` for internal cycle breaking. Readers accept both `snake_case` and `PascalCase` keys, normalize outbox kind aliases (`emit` / `emit_message`), preserve `effect_ledger` in the same atomic write as state and outbox, and never clear `effect_ledger` when acknowledging a batch.
+- **Actor records.** `.NET` and `Python` share the same versioned actor document schema (`fields` with explicit set metadata, `processed_envelope_ids`, `stashed_envelopes`, `effect_ledger`, `pending_batches`). Each pending batch may also carry a lease-fenced `delivered_through` cursor (omitted when `0`, advanced only under an active delivery lease), `hop_count` for internal cycle breaking, and the failure fields `attempts`, `limited_attempts`, `last_error`, `first_failed_at_utc`, `next_attempt_at_utc` and `dead`. Readers accept both `snake_case` and `PascalCase` keys, normalize outbox kind aliases (`emit` / `emit_message`), preserve `effect_ledger` in the same atomic write as state and outbox, and never clear `effect_ledger` when acknowledging a batch.
 - **Hop counts.** `[delivery] max_hops` limits how many hops can follow one external message (`0` means no limit). An external message has hop count `0`. An actor's emit has one more than the message its turn handled, and so has a message from one agent to another. An agent's message to an actor or to `External` keeps the count of the message that reached the agent, so an actor-agent cycle is counted by the actor's emits. A replayed stashed message keeps the count of the turn that released it. A role's answer or timeout comes from outside the organization, so it starts again at `0`, whether the task was answered at once or parked. The count is stored with the batch and sent along when a message is forwarded to another pod. An emit above the limit is dropped and recorded as `DELIVERY_MAX_HOPS_EXCEEDED`, with the actor instance or `Agent:<name>` as its principal. The rest of the actor's batch, or of the agent's messages, is still delivered. The sender isn't told: an agent's tool call answers as usual, and the turn counts as one that emitted. A message that is delivered again keeps its count, so a redelivery ends at the same message. `max_hops` doesn't stop a cycle that passes through an approval, because each round waits for a new answer. It does limit the emits between two answers.
 - **Reminder records.** Cross-runtime cloud reminder stores (`azure_table`, `cosmos`) store due timestamps as integer Unix epoch milliseconds (`NextDueEpochMs` / `nextDueEpochMs`), avoiding IEEE-754 precision loss on 64-bit ticks in JSON/Cosmos, and claim due rows atomically with ETag optimistic concurrency (`HTTP 412` on Azure Table, `_etag` on Cosmos) or `FOR UPDATE SKIP LOCKED` on Postgres.
 
@@ -173,7 +191,7 @@ Runtimes must expand `${ENV_VAR}` references in TOML string values and validate 
 | `[memories.*]` | Support local backends (`in_memory`, `json_kv`, `jsonl_hash_log`, `artifact_dir`, `foundry_embeddings`) and pluggable cloud registries. |
 | `[files]` | `backend` non-empty (`in_memory`, `local`, or cloud store); `max_bytes > 0`; `max_model_bytes > 0`. |
 | `[ingress]` & `[ingress.targets.<Target>]` | Reject unknown keys in `[ingress]`; `[ingress.targets.<Target>].lane_concurrency > 1` is allowed only on `reentrant` actors (or actors with a `reentrant on` handler). |
-| `[delivery]` & `[delivery.targets.<Target>]` | Reject unknown keys; `receiver_wait_ms >= 0`, `max_waiters_per_key >= 0`, `max_hops >= 0`, `internal_concurrency >= 1`, `retry_concurrency >= 1`, `retry_backoff_ms = [min, max]` with `0 <= min <= max`; `[delivery.targets.<Target>]` allows only `max_concurrency >= 0`. |
+| `[delivery]` & `[delivery.targets.<Target>]` | Reject unknown keys; `receiver_wait_ms >= 0`, `max_waiters_per_key >= 0`, `max_hops >= 0`, `internal_concurrency >= 1`, `retry_concurrency >= 1`, `retry_backoff_ms = [min, max]` with `0 <= min <= max`; `failure_backoff_sec = [min, max]` with `0 <= min <= max <= 86400` (default `[1, 300]`), `failure_window_hours` from `0` to `8760` (default `23`), `failure_max_attempts >= 1` (default `8`); `[delivery.targets.<Target>]` allows only `max_concurrency >= 0`. |
 | `[mcp_server]` & `[mcp_server.tools.<Name>]` | Reject unknown keys; `wait_sec` in `[0, 300]`; non-empty `token`/`jwt_role` when declared; tool name 1 to 64 chars of `A-Z`, `a-z`, `0-9`, `_`, `-` with required `target`, `message`, `sender`. |
 | `[bedrock]` | `region` (or `AWS_REGION` / `AWS_DEFAULT_REGION` / `BEDROCK_REGION`), optional `profile`, optional `endpoint_url`, `retry_mode` in `adaptive`, `standard` (or `AWS_RETRY_MODE`, default `adaptive`), `max_retries >= 0` (or `AWS_MAX_ATTEMPTS` minus one, default `5`). Required when any model or judge tier sets `provider = "bedrock"`. |
 | `[models.tiers.*]` | `provider = "bedrock"` allows only `protocol = "converse"`; `provider = "vertex"` allows only `protocol = "generate_content"`; `provider = "copilot"` supports optional `backend_provider` (BYOK); `provider = "openrouter"` uses `[openrouter]`; every tier requires `deployment`. |
@@ -218,7 +236,7 @@ Every runtime records the same event names and JSON fields, so Mission Control a
 | :--- | :--- |
 | Actor turns | `ACTOR_TURN`, `ACTOR_STASHED`, `ACTOR_DEDUP`, `ACTOR_GUARD_BLOCK`, `CONTRACT_VIOLATION`, `DECISION_EVAL` (stateful actors), `JUDGE_EVAL`, `ACTOR_TOOL_CALL`, `EXTERN_FN_CALL` |
 | Agents | `AGENT_RUN`, `AGENT_ERROR`, `AGENT_ERROR_ESCALATE`, `MAX_TURNS_ESCALATE`, `AGENT_DUPLICATE_IGNORED`, `AGENT_EMIT`, `AGENT_EMIT_REJECTED`, `AGENT_TOOL_CALL`, `AGENT_TOOL_ERROR`, `MODEL_RATE_LIMIT_RETRY` |
-| Delivery | `EXTERNAL_IN`, `EXTERNAL_OUT`, `OUTBOX_IRREVERSIBLE_CALL`, `OUTBOX_DEFERRED`, `OUTBOX_BATCH_RETRY_FAILED`, `OUTBOX_BATCH_DEAD`, `OUTBOX_LEASE_LOST` |
+| Delivery | `EXTERNAL_IN`, `EXTERNAL_OUT`, `OUTBOX_IRREVERSIBLE_CALL`, `OUTBOX_DEFERRED`, `OUTBOX_BATCH_RETRY_FAILED`, `OUTBOX_BATCH_RETRYING`, `OUTBOX_BATCH_DEAD`, `OUTBOX_LEASE_LOST` |
 | Role tasks | `ROLE_TASK_REQUESTED`, `ROLE_TASK_PARKED`, `ROLE_TASK_RESPONDED`, `ROLE_TASK_EXPIRED` |
 | Bundles | `BUNDLE_HOT_SWAPPED` |
 

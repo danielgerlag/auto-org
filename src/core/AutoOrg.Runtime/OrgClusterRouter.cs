@@ -220,7 +220,10 @@ public sealed class OrgClusterRouter
                     var errText = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
                     throw new InvalidOperationException($"Peer '{owner.PeerId}' rejected envelope ({(int)resp.StatusCode}): {errText}");
                 }
-                lastErr = new HttpRequestException($"Peer '{owner.PeerId}' returned HTTP {(int)resp.StatusCode}");
+                // A peer answers 503 when its failure can pass and 500 for every other one. Without a status, the sender's
+                // outbox limits its attempts, as it would for the same failure in this process.
+                lastErr = new HttpRequestException($"Peer '{owner.PeerId}' returned HTTP {(int)resp.StatusCode}", null,
+                    resp.StatusCode == HttpStatusCode.InternalServerError ? null : resp.StatusCode);
             }
             catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
             {

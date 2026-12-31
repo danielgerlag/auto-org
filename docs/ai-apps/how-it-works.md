@@ -92,7 +92,7 @@ For the other direction, an organization can [listen to another app](/ai-apps/co
 
 ## Notifications
 
-You get a desktop notification when something needs your decision, or when an organization stopped listening to another app. On macOS, clicking it doesn't open the page. Run `aorg-server open`, or use the link in your app. To turn notifications off, run `aorg-server notifications off`.
+You get a desktop notification when something needs your decision, when an organization stopped listening to another app, or when its work keeps failing. The last one comes after about 15 seconds. The work isn't lost then: it is [retried for up to 23 hours](/persistence#failed-deliveries). You hear about it once more if it is given up. Many items that fail for the same reason count as one. On macOS, clicking it doesn't open the page. Run `aorg-server open`, or use the link in your app. To turn notifications off, run `aorg-server notifications off`.
 
 ## What your app can call
 

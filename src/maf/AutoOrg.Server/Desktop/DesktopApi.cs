@@ -51,6 +51,7 @@ internal static class DesktopApi
                 roles = spec.Roles.Select(r => r.Name),
                 agents = spec.Agents.Select(a => new { a.Name, a.ModelTier }),
                 waitingForOwner = waiting.Where(t => !t.Resolving).Select(t => new { t.RoleName, t.TaskName, t.Schema?.Prompt, t.ContextArgs, t.RequestedAt, t.ExpiresAt }),
+                failing = (await FailingWork.FindAsync(org.Engine, ct)).Select(w => new { w.Effect, w.Stopped, w.Since, count = w.Batches.Count }),
                 activity = org.Engine.FlightLog.TakeLast(12).Select(f => new { f.Timestamp, f.Principal, f.EventKind, f.Detail }),
                 sent = await OutputFeed.LatelyAsync(org, ct),
                 missionUrl = link($"/mission/#map?org={Uri.EscapeDataString(record.OrgId)}"),

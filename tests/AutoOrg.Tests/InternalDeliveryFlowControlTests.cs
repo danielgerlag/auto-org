@@ -87,6 +87,9 @@ public sealed class InternalDeliveryFlowControlTests
             internal_concurrency = 32
             retry_concurrency = 16
             retry_backoff_ms = [10, 500]
+            failure_backoff_sec = [2, 60]
+            failure_window_hours = 1.5
+            failure_max_attempts = 3
 
             [delivery.targets.Sink]
             max_concurrency = 2
@@ -101,6 +104,10 @@ public sealed class InternalDeliveryFlowControlTests
         Assert.Equal(16, parsed.Delivery.RetryConcurrency);
         Assert.Equal(10, parsed.Delivery.RetryBackoffMinMs);
         Assert.Equal(500, parsed.Delivery.RetryBackoffMaxMs);
+        Assert.Equal((2, 60, 1.5, 3), (parsed.Delivery.FailureBackoffMinSeconds, parsed.Delivery.FailureBackoffMaxSeconds,
+            parsed.Delivery.FailureWindowHours, parsed.Delivery.FailureMaxAttempts));
+        foreach (var bad in new[] { "failure_backoff_sec = [9, 1]", "failure_window_hours = -1", "failure_window_hours = NaN", "failure_max_attempts = 0" })
+            Assert.Throws<OrgBindingsValidationException>(() => OrgBindingsLoader.Parse($"[delivery]\n{bad}\n"));
         Assert.Equal(2, parsed.Delivery.TargetMaxConcurrency("Sink"));
         Assert.Equal(0, parsed.Delivery.TargetMaxConcurrency("Other"));
 

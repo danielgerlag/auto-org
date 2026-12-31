@@ -42,7 +42,8 @@ internal sealed class OutboxDeliveryLeases(
                 var head = batch.ContainsToolCall()
                     ? await _store.LoadToolBatchHeadAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false)
                     : await _store.LoadPendingBatchAsync(actor.Name, key, actor, batch.BatchId, ct).ConfigureAwait(false);
-                if (head is { Dead: false })
+                // A head that waits for its next attempt fences the tool batches behind it too. Recovery finds them again.
+                if (head is not null && head.IsDue(_clock.GetUtcNow()))
                 {
                     var deferred = head.BatchId != batch.BatchId;
                     var fresh = deferred ? batch : head;
@@ -62,6 +63,25 @@ internal sealed class OutboxDeliveryLeases(
             _deliveringBatches.TryRemove(localId, out _);
             throw;
         }
+    }
+
+    /// <summary>
+    /// Changes a batch for an operator while nobody delivers it. <paramref name="change"/> gets the stored batch, or null when it
+    /// is gone, and the owner to write as. Returns null when an attempt is running: it would record its result over the change,
+    /// and may still succeed.
+    /// </summary>
+    public async Task<T?> TryChangeAsync<T>(
+        ActorDecl actor, string key, string batchId, Func<ActorDeliveryBatch?, string, Task<T?>> change, CancellationToken ct) where T : struct
+    {
+        // Not the engine's own identity: that would take over the lease of a delivery in this process.
+        var caller = $"operator:{Guid.NewGuid():N}";
+        if (!await _store.TryClaimBatchAsync(actor.Name, key, batchId, caller, _duration(), ct).ConfigureAwait(false)) return null;
+        try
+        {
+            var stored = await _store.LoadOneAsync(actor.Name, key, actor, ct).ConfigureAwait(false);
+            return await change(stored?.PendingBatches.FirstOrDefault(b => b.BatchId == batchId), caller).ConfigureAwait(false);
+        }
+        finally { await _store.ReleaseBatchClaimAsync(actor.Name, key, batchId, caller, CancellationToken.None).ConfigureAwait(false); }
     }
 
     internal sealed class Lease : IAsyncDisposable
@@ -95,9 +115,9 @@ internal sealed class OutboxDeliveryLeases(
         public Task<bool> TryCheckpointAsync(int cursor)
             => _leases._store.TryCheckpointBatchAsync(_actorName, _key, Batch.BatchId, _leases._owner, cursor, Token);
 
-        public Task<ActorDeliveryBatch?> RecordFailureAsync(string error, int maxAttempts, bool permanent)
+        public Task<ActorDeliveryBatch?> RecordFailureAsync(BatchFailure failure)
             => _leases._store.RecordClaimedBatchFailureAsync(
-                _actorName, _key, Batch.BatchId, _leases._owner, error, maxAttempts, permanent, CancellationToken.None);
+                _actorName, _key, Batch.BatchId, _leases._owner, failure, CancellationToken.None);
 
         public async Task<bool> TryAcknowledgeAsync()
         {

@@ -1146,7 +1146,7 @@ public class BedrockProviderTests
             bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler(),
             modelDrivers: [new BedrockChatDriver(cfg, fake)])
         {
-            OutboxMaxAttempts = 2,
+            OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 2),
             OnErrorLog = line => { lock (logs) logs.Add(line); }
         };
 
@@ -1163,7 +1163,7 @@ public class BedrockProviderTests
         Assert.Contains(engine.FlightLog, f => f.CorrelationId == "C-THROTTLE-1" && f.EventKind == "OUTBOX_BATCH_RETRY_FAILED");
         Assert.Empty(await engine.ListDeadOutboxBatchesAsync());
 
-        // Attempt 2 via outbox recovery: reaches OutboxMaxAttempts -> dead-lettered AND escalated to SupportLead.
+        // Attempt 2 via outbox recovery: reaches the limit -> dead-lettered AND escalated to SupportLead.
         await engine.RecoverPendingOutboxesAsync(isolateFailures: true);
 
         var dead = await engine.ListDeadOutboxBatchesAsync();
@@ -1177,8 +1177,8 @@ public class BedrockProviderTests
 
         // Requeue once throttling clears -> agent completes and emits Draft.
         throttled = false;
-        var (changed, found, _, _) = await engine.RequeueDeadOutboxBatchAsync(deadBatch.Batch.BatchId);
-        Assert.True(changed && found);
+        var requeued = await engine.RequeueDeadOutboxBatchAsync(deadBatch.Batch.BatchId);
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, requeued.Change);
         await engine.RecoverPendingOutboxesAsync();
 
         Assert.Empty(await engine.ListDeadOutboxBatchesAsync());

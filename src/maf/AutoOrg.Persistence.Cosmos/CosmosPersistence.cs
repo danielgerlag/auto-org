@@ -416,20 +416,21 @@ public sealed class CosmosActorStateStore : IActorStateStore
     }
 
     public async Task<ActorDeliveryBatch?> RecordBatchFailureAsync(
-        string actorName, string key, string batchId, string error, int maxAttempts, bool permanent = false, CancellationToken ct = default)
+        string actorName, string key, string batchId, BatchFailure failure, CancellationToken ct = default)
     {
         ActorDeliveryBatch? updated = null;
-        await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RecordBatchFailure(raw, batchId, error, maxAttempts, permanent, out updated), ct).ConfigureAwait(false);
+        await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RecordBatchFailure(raw, batchId, failure, out updated), ct).ConfigureAwait(false);
         if (updated?.Dead == true)
             await _leases.ForgetAsync(actorName, key, batchId, ct).ConfigureAwait(false);
         return updated;
     }
 
-    public async Task<bool> RequeueDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
+    public async Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default)
     {
         bool requeued = false;
-        await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.RequeueDeadBatch(raw, batchId, out requeued), ct).ConfigureAwait(false);
-        return requeued;
+        var written = await MutateClaimedAsync(actorName, key, batchId, owner,
+            raw => ActorStateCodec.RequeueBatch(raw, batchId, dead, restartWindow, out requeued), false, ct).ConfigureAwait(false);
+        return written && requeued;
     }
 
     public async Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
@@ -455,11 +456,11 @@ public sealed class CosmosActorStateStore : IActorStateStore
         => MutateClaimedAsync(actorName, key, batchId, owner, raw => ActorStateCodec.RemoveBatch(raw, batchId), true, ct);
 
     public async Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(
-        string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
+        string actorName, string key, string batchId, string owner, BatchFailure failure, CancellationToken ct = default)
     {
         ActorDeliveryBatch? updated = null;
         var committed = await MutateClaimedAsync(actorName, key, batchId, owner,
-            raw => ActorStateCodec.RecordBatchFailure(raw, batchId, error, maxAttempts, permanent, out updated), false, ct).ConfigureAwait(false);
+            raw => ActorStateCodec.RecordBatchFailure(raw, batchId, failure, out updated), false, ct).ConfigureAwait(false);
         return committed ? updated : null;
     }
 

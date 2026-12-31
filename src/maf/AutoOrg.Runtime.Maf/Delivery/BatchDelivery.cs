@@ -1,3 +1,5 @@
+using System.ClientModel;
+using System.Globalization;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 
@@ -14,7 +16,8 @@ internal sealed class BatchDelivery(
     InternalDeliveryController flow,
     EnclosingDelivery enclosing,
     OrgEventLog events,
-    Func<int> maxAttempts,
+    Func<OutboxRetryPolicy> retryPolicy,
+    TimeProvider clock,
     Func<DeliveryContext, LocalOutboxHost> hostFor)
 {
     /// <summary>
@@ -105,6 +108,8 @@ internal sealed class BatchDelivery(
         {
             // Never wait for another batch while holding a lease, turn lock or pool slot. The retry checks the head again.
             if (lease.Deferred) throw new DeliveryDeferredException("earlier_tool_batch");
+            if (retryPolicy().IsWindowOver(batch.FirstFailedAtUtc, clock.GetUtcNow()) && MayRepeatToolCall(batch))
+                throw new OutboxRetryWindowException(batch.FirstFailedAtUtc!.Value, batch.LastError);
             // Losing the lease cancels its token: the new holder owns the remaining effects and the acknowledgement.
             await dispatcher.DispatchAsync(actor, key, batch, hostFor(context), cursor, next => cursor = next, lease.Token).ConfigureAwait(false);
             await ReplayAsync(batch, context, cursor - batch.Effects.Count, next => cursor = next, lease.Token).ConfigureAwait(false);
@@ -126,16 +131,20 @@ internal sealed class BatchDelivery(
         }
         catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
         {
+            // Stored progress starts a new count for the effect that failed now. If it can't be stored, the old count goes on.
+            var progressed = false;
             if (cursor > batch.DeliveredThrough)
             {
-                try { await lease.TryCheckpointAsync(cursor).ConfigureAwait(false); } catch { }
+                try { progressed = await lease.TryCheckpointAsync(cursor).ConfigureAwait(false); } catch { }
             }
             var failedEffect = cursor < batch.Effects.Count ? batch.Effects[cursor].Effect : null;
-            // Only a batch's own memory effect stays denied. A receiver that was denied runs again under the active bundle.
-            var permanent = ex is UnknownEmitTargetException or ToolBudgetExceededException
-                || (ex is MemoryAccessDeniedException && failedEffect is AppendMemoryOutbox or CurateMemoryOutbox);
-            if (await lease.RecordFailureAsync(ex.Message, maxAttempts(), permanent).ConfigureAwait(false) is { } failed)
-                RecordFailure(actor, key, failed, ex, permanent, failedEffect);
+            var kind = KindOf(ex, failedEffect);
+            var (limited, now) = (kind == DeliveryFailureKind.Limited, clock.GetUtcNow());
+            var next = retryPolicy().NextAttempt(kind,
+                (progressed ? 0 : batch.Attempts) + 1, (progressed ? 0 : batch.LimitedAttempts) + (limited ? 1 : 0),
+                progressed ? null : batch.FirstFailedAtUtc, now);
+            if (await lease.RecordFailureAsync(new BatchFailure(ex.Message, now, next, limited)).ConfigureAwait(false) is { } failed)
+                RecordFailure(actor, key, failed, ex.GetType().Name, ModelFailure.Summarize(ex), kind == DeliveryFailureKind.Permanent);
             throw;
         }
     }
@@ -165,14 +174,57 @@ internal sealed class BatchDelivery(
             return RunCascadeAsync(context, () => DeliverStoredAsync(committed, context, isRetry: true, ct), ct);
         });
 
-    private void RecordFailure(
-        ActorDecl actor, string key, ActorDeliveryBatch batch, Exception ex, bool permanent, OutboxEffect? failedEffect)
+    /// <summary>Only a batch's own memory effect stays denied. A receiver that was denied runs again under the active bundle.</summary>
+    private static DeliveryFailureKind KindOf(Exception ex, OutboxEffect? failedEffect)
+    {
+        if (ex is UnknownEmitTargetException or ToolBudgetExceededException
+            || (ex is MemoryAccessDeniedException && failedEffect is AppendMemoryOutbox or CurateMemoryOutbox))
+            return DeliveryFailureKind.Permanent;
+        var kind = DeliveryFailures.KindOf(ex);
+        return kind == DeliveryFailureKind.Limited && !DeliveryFailures.IsAgentTurn(ex) && IsTransientProviderError(ex)
+            ? DeliveryFailureKind.Temporary : kind;
+    }
+
+    /// <summary>A judge's provider, whose errors the shared rules don't know.</summary>
+    private static bool IsTransientProviderError(Exception? ex)
+        => ex is not null && (ex is ITransientModelError { IsTransient: true }
+            || (ex is ClientResultException result && ModelFailure.IsTransientStatus(result.Status))
+            || IsTransientProviderError(ex.InnerException));
+
+    /// <summary>
+    /// Whether delivering the rest of the batch can repeat an irreversible call. A stateless actor or an agent keeps nothing that
+    /// shows whether its tools were called. A stateful actor commits its own batch. This looks at every effect that isn't stored
+    /// as delivered: when a checkpoint fails, the call that was tried can be behind the stored cursor.
+    /// </summary>
+    public bool MayRepeatToolCall(ActorDeliveryBatch batch) => batch.Effects.Skip(batch.DeliveredThrough).Any(e => e.Effect switch
+    {
+        InvokeIrreversibleToolOutbox => true,
+        EmitMessageOutbox emit => instances.Current.Agents.ContainsKey(emit.Target)
+            || (instances.Current.Actors.TryGetValue(emit.Target, out var receiver) && receiver.IsStateless),
+        _ => false
+    });
+
+    /// <summary>Records that an operator stopped a batch, which is dead now.</summary>
+    public void RecordStopped(ActorDecl actor, string key, ActorDeliveryBatch stopped)
+        => RecordFailure(actor, key, stopped, "StoppedByOperator", stopped.LastError!, permanent: false);
+
+    private void RecordFailure(ActorDecl actor, string key, ActorDeliveryBatch batch, string errorType, string error, bool permanent)
     {
         var principal = $"{actor.Name}[{key}]";
         if (!batch.Dead)
         {
             events.RecordFlight(batch.CorrelationId, principal, "OUTBOX_BATCH_RETRY_FAILED",
-                $"batch={batch.BatchId} attempts={batch.Attempts}/{maxAttempts()} error={batch.LastError}");
+                $"batch={batch.BatchId} attempts={batch.Attempts} next={Time(batch.NextAttemptAtUtc)} error={batch.LastError}");
+            if (OutboxRetryPolicy.WarnsAfter(batch.Attempts))
+            {
+                if (!OutboxRetryPolicy.IsLate(batch.Attempts - 1))
+                    OrgTelemetry.DeliveryBatchLate.Add(1,
+                        new KeyValuePair<string, object?>("org.name", instances.Current.Spec.Name),
+                        new KeyValuePair<string, object?>("org.actor", actor.Name));
+                var status = $"failing since {Time(batch.FirstFailedAtUtc)}, attempts={batch.Attempts}, next={Time(batch.NextAttemptAtUtc)}, gives up by {Time(batch.FirstFailedAtUtc + retryPolicy().Window)}";
+                events.RecordFlight(batch.CorrelationId, principal, "OUTBOX_BATCH_RETRYING", $"batch={batch.BatchId} {status} error={batch.LastError}");
+                events.WriteError($"[autoorg.outbox] batch '{batch.BatchId}' for {principal} is not delivered yet: {status}: {error}");
+            }
             return;
         }
         events.RecordFlight(batch.CorrelationId, principal, "OUTBOX_BATCH_DEAD",
@@ -181,11 +233,13 @@ internal sealed class BatchDelivery(
             new KeyValuePair<string, object?>("org.name", instances.Current.Spec.Name),
             new KeyValuePair<string, object?>("org.actor", actor.Name),
             new KeyValuePair<string, object?>("org.permanent", permanent));
-        events.WriteError($"[autoorg.outbox] batch '{batch.BatchId}' for {principal} dead-lettered after {batch.Attempts} attempts: {ModelFailure.Summarize(ex)}");
+        events.WriteError($"[autoorg.outbox] batch '{batch.BatchId}' for {principal} dead-lettered after {batch.Attempts} attempts: {error}");
         // The agent's turn threw this failure instead of escalating it, so that the batch could retry. Now nothing will.
-        if (failedEffect is EmitMessageOutbox emit && instances.Current.Agents.TryGetValue(emit.Target, out var binding))
-            events.RecordHarnessEscalation(batch.CorrelationId, binding.Agent, "AGENT_ERROR_ESCALATE", $"ModelError:{ex.GetType().Name}");
+        if (batch.CurrentEffect is EmitMessageOutbox emit && instances.Current.Agents.TryGetValue(emit.Target, out var binding))
+            events.RecordHarnessEscalation(batch.CorrelationId, binding.Agent, "AGENT_ERROR_ESCALATE", $"ModelError:{errorType}");
     }
+
+    private static string Time(DateTimeOffset? time) => time?.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture) ?? "never";
 
     private static string RetryKey(ActorDecl actor, string key, ActorDeliveryBatch batch) => $"{actor.Name}\n{key}\n{batch.BatchId}";
 }

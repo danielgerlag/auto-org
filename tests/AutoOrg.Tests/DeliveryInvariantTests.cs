@@ -173,9 +173,9 @@ public sealed class DeliveryInvariantTests
             Add(actorName, acknowledged ? "ack" : "ack refused");
             return acknowledged;
         }
-        public override async Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(string actorName, string key, string batchId, string owner, string error, int maxAttempts, bool permanent, CancellationToken ct = default)
+        public override async Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(string actorName, string key, string batchId, string owner, BatchFailure failure, CancellationToken ct = default)
         {
-            var failed = await base.RecordClaimedBatchFailureAsync(actorName, key, batchId, owner, error, maxAttempts, permanent, ct);
+            var failed = await base.RecordClaimedBatchFailureAsync(actorName, key, batchId, owner, failure, ct);
             Add(actorName, failed is null ? "failure refused" : failed.Dead ? "dead" : $"failed {failed.Attempts}");
             return failed;
         }
@@ -459,10 +459,10 @@ public sealed class DeliveryInvariantTests
         var log = new ConcurrentQueue<string>();
         var store = new BatchLog(log);
         var down = true;
-        await using var engine = LoggedEngine(log, store, _ => down ? throw new IOException("ledger down") : Task.FromResult<object?>("ok"));
-        engine.OutboxMaxAttempts = 2;
+        await using var engine = LoggedEngine(log, store, _ => down ? throw new InvalidOperationException("ledger down") : Task.FromResult<object?>("ok"));
+        engine.OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 2);
 
-        await Assert.ThrowsAsync<IOException>(() => engine.SubmitExternalAsync("corr", "Client", "Source", "Start", new() { ["id"] = "k" }, "start"));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.SubmitExternalAsync("corr", "Client", "Source", "Start", new() { ["id"] = "k" }, "start"));
         Assert.Equal(["Source:Start", "claim", "Sink:First", "charge", "checkpoint 1", "failed 1", "release"], log);
 
         log.Clear();
@@ -471,9 +471,9 @@ public sealed class DeliveryInvariantTests
         var dead = await PendingSourceBatchAsync(store);
         Assert.Equal((true, 1), (dead.Dead, dead.DeliveredThrough));
 
-        log.Clear();
         down = false;
-        Assert.True((await engine.RequeueDeadOutboxBatchAsync(dead.BatchId)).Changed);
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await engine.RequeueDeadOutboxBatchAsync(dead.BatchId)).Change);
+        log.Clear();
         Assert.Equal(1, await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero));
         Assert.Equal(["claim", "charge", "Sink:Reply", "Sink:Second", "ack"], log);
         Assert.Equal(3, engine.GetActorState("Sink", "k")!["n"]);
