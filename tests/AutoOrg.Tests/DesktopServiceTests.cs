@@ -44,6 +44,79 @@ public class DesktopServiceTests
         finally { Directory.Delete(folder, recursive: true); }
     }
 
+    /// <summary>What a save leaves when its process is killed before the rename.</summary>
+    private static string Unfinished(string path)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        var partial = $"{path}.{Guid.NewGuid():N}.tmp";
+        File.WriteAllText(partial, "a secret");
+        return partial;
+    }
+
+    [Fact]
+    public async Task Each_lock_removes_what_unfinished_saves_under_it_left_and_nothing_else()
+    {
+        var home = Directory.CreateTempSubdirectory("aorg-partials-").FullName;
+        try
+        {
+            string In(params string[] path) => Path.Combine([home, .. path]);
+            string[] byHost =
+            [
+                Unfinished(In("agent-token")), Unfinished(In("endpoint.json")), Unfinished(In("notified.json")),
+                Unfinished(In("owner", SecretStores.FileName)), Unfinished(In("owner", "secrets.json")), Unfinished(In("owner", "proposals", "p1.json"))
+            ];
+            string[] byTurn = [Unfinished(In("service.json")), Unfinished(In("notifications.json"))];
+            var id = Guid.NewGuid().ToString("N");
+            string[] others =
+            [
+                Unfinished(In("notes.json")), Unfinished(In("files", "report.json")), In("agent-token.tmp"), In($"agent-token.{id}.tmp.bak"), In($"agent-token.{id[1..]}.tmp"),
+                In($"agent-token.{new string('A', 32)}.tmp"), In($"my-agent-token.{id}.tmp"), In("owner", "secret-values.json"), In("owner", "secret-values.json.copy.tmp"), In("owner", $"letter.txt.{id}.tmp")
+            ];
+            foreach (var file in others) File.WriteAllText(file, "mine");
+
+            using (var host = DesktopHost.TryOwn(home))
+            {
+                Assert.NotNull(host);
+                Assert.DoesNotContain(byHost, File.Exists);
+                // The installer writes these while the host it installed is starting.
+                Assert.All(byTurn, file => Assert.True(File.Exists(file), file));
+
+                var saving = Unfinished(In("owner", SecretStores.FileName));
+                Assert.Null(DesktopHost.TryOwn(home));
+                (await DesktopHost.TakeTurnAsync(home, CancellationToken.None)).Dispose();
+                Assert.True(File.Exists(saving), "a running host's save was interrupted");
+                Assert.DoesNotContain(byTurn, File.Exists);
+            }
+            Assert.All(others, file => Assert.True(File.Exists(file), file));
+        }
+        finally { Directory.Delete(home, recursive: true); }
+    }
+
+    [Fact]
+    public void One_unfinished_save_that_cannot_be_removed_does_not_keep_the_others()
+    {
+        if (!OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess) return; // root can delete anything
+        var home = Directory.CreateTempSubdirectory("aorg-partials-").FullName;
+        var closed = Path.Combine(home, "owner", "closed");
+        try
+        {
+            var stuck = Unfinished(Path.Combine(closed, "a.json"));
+            string[] others = [Unfinished(Path.Combine(home, "owner", SecretStores.FileName)), Unfinished(Path.Combine(home, "owner", "open", "b.json"))];
+            using (var open = OperatingSystem.IsWindows() ? new FileStream(stuck, FileMode.Open, FileAccess.Read, FileShare.None) : null)
+            {
+                if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(closed, UnixFileMode.None);
+                using var host = DesktopHost.TryOwn(home);
+                Assert.NotNull(host);
+                Assert.DoesNotContain(others, File.Exists);
+            }
+        }
+        finally
+        {
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(closed, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Directory.Delete(home, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task Launchd_definition_restarts_only_after_a_crash_and_keeps_odd_paths_intact()
     {
@@ -108,17 +181,22 @@ public class DesktopServiceTests
             }, _ => started++);
             var spec = Spec("aorg-server", home);
 
+            var definition = supervisor.DefinitionOf("aorg");
+            var partials = new List<string>();
+            if (os != "Windows") partials.Add(Unfinished(definition));
             await supervisor.InstallAsync(spec);
+            Assert.DoesNotContain(partials, File.Exists);
             await supervisor.InstallAsync(spec);
             Assert.Contains(calls, c => c.StartsWith(install, StringComparison.Ordinal));
             Assert.Equal(os == "Windows" ? 2 : 0, started);
-            var definition = supervisor.DefinitionOf("aorg");
             Assert.Equal(os != "Windows", File.Exists(definition));
 
+            if (os != "Windows") partials.Add(Unfinished(definition));
             await supervisor.RemoveAsync("aorg");
             await supervisor.RemoveAsync("aorg");
             Assert.Contains(calls, c => c.StartsWith(remove, StringComparison.Ordinal));
             Assert.False(File.Exists(definition));
+            Assert.DoesNotContain(partials, File.Exists);
         }
         finally { Directory.Delete(home, recursive: true); }
     }

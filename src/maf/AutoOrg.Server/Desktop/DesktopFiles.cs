@@ -1,11 +1,12 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace AutoOrg.Server;
 
 /// <summary>Per-user data directory and private (owner-only) files of the desktop host.</summary>
-internal static class DesktopFiles
+internal static partial class DesktopFiles
 {
     public const string HomeVariable = "AORG_DESKTOP_HOME";
 
@@ -52,6 +53,45 @@ internal static class DesktopFiles
             WhileInUse(() => { File.Move(tmp, path, overwrite: true); return true; });
         }
         finally { File.Delete(tmp); }
+    }
+
+    /// <summary>What <see cref="WritePrivate"/> calls a file until it is complete. Being killed or losing power leaves it behind, with everything in it.</summary>
+    [GeneratedRegex(@"^(.+)\.[0-9a-f]{32}\.tmp\z", RegexOptions.Singleline)]
+    private static partial Regex PartialName();
+
+    // Links aren't followed: what they point to isn't ours.
+    private static readonly EnumerationOptions OwnEntries = new() { IgnoreInaccessible = false, AttributesToSkip = FileAttributes.ReparsePoint };
+
+    private static List<string> Partials(string directory, Func<string, bool> ofFile)
+        => !Directory.Exists(directory) ? []
+            : Directory.EnumerateFiles(directory, "*.tmp", OwnEntries)
+                .Where(path => PartialName().Match(Path.GetFileName(path)) is { Success: true } name && ofFile(name.Groups[1].Value)).ToList();
+
+    private static void DeletePartial(string partial) => WhileInUse(() => { File.Delete(partial); return true; });
+
+    /// <summary>
+    /// Deletes what unfinished saves of these files left in one directory. The caller must be the only one that can be saving
+    /// them, or it breaks a save under way.
+    /// </summary>
+    public static void DeletePartials(string directory, Func<string, bool> ofFile) => Partials(directory, ofFile).ForEach(DeletePartial);
+
+    public static void DeletePartialsOf(string path) => DeletePartials(Path.GetDirectoryName(path)!, name => name == Path.GetFileName(path));
+
+    /// <summary>The same when starting, optionally also in the directories below. What can't be deleted is reported and stays, and the rest still goes.</summary>
+    public static void TryDeletePartials(string directory, Func<string, bool> ofFile, bool below = false)
+    {
+        Try(directory, () => Partials(directory, ofFile).ForEach(partial => Try(partial, () => DeletePartial(partial))));
+        if (below && Directory.Exists(directory))
+            Try(directory, () => Directory.GetDirectories(directory, "*", OwnEntries).ToList().ForEach(inner => TryDeletePartials(inner, ofFile, below)));
+
+        static void Try(string path, Action action)
+        {
+            try { action(); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Console.Error.WriteLine($"[aorg-server] could not remove what an unfinished save may have left in {path}, which can hold a secret: {ex.Message}");
+            }
+        }
     }
 
     public static void WritePrivateJson<T>(string path, T value) => WritePrivate(path, JsonSerializer.Serialize(value, Json));
