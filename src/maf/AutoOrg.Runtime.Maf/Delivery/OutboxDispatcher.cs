@@ -134,8 +134,7 @@ public sealed class OutboxDispatcher
                 var hop = batch.HopCount + 1;
                 if (_flow.IsHopLimitExceeded(hop))
                 {
-                    _events.RecordFlight(corrId, principal, "DELIVERY_MAX_HOPS_EXCEEDED",
-                        $"dropped emit {emit.MsgType} -> {emit.Target} at hop {hop} (max_hops={_flow.Binding.MaxHops})");
+                    _events.RecordHopLimitExceeded(corrId, principal, emit.MsgType, emit.Target, hop, _flow.Binding.MaxHops);
                     break;
                 }
                 _events.EmitPacket(corrId, actor.Name, emit.Target, emit.MsgType);

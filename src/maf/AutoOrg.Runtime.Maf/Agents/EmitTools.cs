@@ -92,10 +92,9 @@ internal sealed class EmitTools(OrgRuntimeConfig config, BudgetGate budget, Corr
                             Target: target,
                             MsgType: route.MsgType,
                             Payload: outMap);
-                        delivery.Emit(emittedEnv);
                         use.RecordEmit(emittedEnv);
-                        events.EmitPacket(corrId, agent.Name, target, route.MsgType, "message");
                         events.RecordFlight(corrId, $"Agent:{agent.Name}", "AGENT_EMIT", $"{route.MsgType}({OrgEventLog.FormatPayload(outMap)}) -> {target}");
+                        if (delivery.Emit(emittedEnv)) events.EmitPacket(corrId, agent.Name, target, route.MsgType, "message");
                         return ValueTask.FromResult<object?>($"Queued {route.MsgType} -> {target}");
                     }));
             }

@@ -52,7 +52,8 @@ class DeliveryContext:
     """Immutable: a step that changes something passes a changed copy down."""
 
     hop_count: int = 0
-    """Actor emits between the external message and this delivery, for `[delivery] max_hops`."""
+    """Hops between the external message and this delivery, for `[delivery] max_hops`: an actor's emits, and messages from
+    one agent to another."""
 
     hop_depth: int = 1
     """Turns between the external message and this delivery, for the cascade-depth metric and the verified mailbox bound."""
@@ -109,12 +110,12 @@ class DeliveryContext:
             self, hop_count=hop_count, hop_depth=self.hop_depth + 1, internal=stored is not None,
             source=stored or self.source, commit_only=True)
 
-    def for_agent_emits(self) -> DeliveryContext:
-        """The context for what an agent emitted. The agent has finished, so receivers may be waited for.
+    def for_agent_emits(self, hop_count: int) -> DeliveryContext:
+        """The context for a message an agent emitted. The agent has finished, so receivers may be waited for.
 
         Only a stored batch would deliver these again, so without one a remote owner has to finish them before it answers."""
         return replace(
-            self, hop_depth=self.hop_depth + 1, ingress_root=False, internal=False, retry=False,
+            self, hop_count=hop_count, hop_depth=self.hop_depth + 1, ingress_root=False, internal=False, retry=False,
             commit_only=self.source is not None)
 
     def for_role_answer(self) -> DeliveryContext:
