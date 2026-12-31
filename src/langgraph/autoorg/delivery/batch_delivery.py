@@ -220,7 +220,9 @@ class BatchDelivery:
         try:
             failed = self._record_failure(attempt.lease, exc, attempt.source.index)
             if failed is not None and failed.get("dead"):
-                self._escalate_dead_agent_emit(failed, attempt.source.index, exc)
+                # Nothing was tried after the window, so the agent that failed is the stored one.
+                index = failed_effect(failed) if isinstance(exc, OutboxRetryWindowError) else attempt.source.index
+                self._escalate_dead_agent_emit(failed, index, exc)
         except Exception:
             _log.exception("Recording failure of %s batch %s failed", batch.principal, batch.batch_id)
 

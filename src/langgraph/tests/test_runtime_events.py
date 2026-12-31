@@ -187,6 +187,23 @@ def test_transient_model_failure_retries_the_batch_then_dead_letters_with_an_esc
         assert len(events(engine, "OUTBOX_IRREVERSIBLE_CALL")) == 1
 
 
+def test_a_batch_that_is_too_old_escalates_for_the_agent_that_failed(tmp_path, bundle, monkeypatch):
+    """Also when the progress before the agent was lost, so that the stored cursor still points at the tool."""
+    def lost(*_):
+        raise OSError("store down")
+
+    with engine_for(tmp_path, bundle, unreachable()) as engine:
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0)
+        monkeypatch.setattr(engine.actor_store, "try_checkpoint_batch", lost)
+        with pytest.raises(openai.APIConnectionError):
+            ask(engine)
+        assert not pending(engine)[0].get("delivered_through")
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0, window_seconds=0.0)
+        engine.recover_pending_outboxes()
+        assert pending(engine)[0]["dead"]
+        assert engine.escalations == ["Lead:run:ModelError:OutboxRetryWindowError"]
+
+
 def test_transient_failure_after_a_tool_call_escalates_instead_of_repeating_it(tmp_path, bundle):
     with engine_for(tmp_path, bundle, reply(("Lookup_find", {"id": "A"})), unreachable()) as engine:
         ask(engine)
