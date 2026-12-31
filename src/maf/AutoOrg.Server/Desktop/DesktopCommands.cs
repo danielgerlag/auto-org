@@ -60,7 +60,7 @@ internal static class DesktopCommands
                 case ["connect", .. var rest] when rest is not ["--help" or "-h"]:
                     return ClientConnect.Run(rest);
                 case ["notifications", "on" or "off"]:
-                    return DesktopNotifier.Switch(home, args[1] == "on");
+                    return await DesktopNotifier.SwitchAsync(home, args[1] == "on");
                 case ["mcp" or "open" or "owner" or "notifications" or "service" or "connect" or "hosted", .. var other]:
                     if (other is ["--help" or "-h"])
                     {

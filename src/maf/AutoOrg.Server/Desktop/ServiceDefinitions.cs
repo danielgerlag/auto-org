@@ -50,6 +50,15 @@ internal abstract class ServiceSupervisor(CommandRunner run)
     protected static void DeleteDefinition(string path)
     {
         if (File.Exists(path)) File.Delete(path);
+        DesktopFiles.DeletePartialsOf(path);
+    }
+
+    /// <summary>The caller has the turn (<see cref="DesktopHost.TakeTurnAsync"/>), so nobody else is writing it.</summary>
+    protected static void WriteDefinition(string path, string content)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        DesktopFiles.DeletePartialsOf(path);
+        DesktopFiles.WritePrivate(path, content);
     }
 
     protected static string OneLine(string value)
@@ -101,8 +110,7 @@ internal sealed class LaunchdSupervisor(UserFolders folders, CommandRunner run, 
     public override async Task InstallAsync(ServiceSpec spec)
     {
         var path = DefinitionOf(spec.Name);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        DesktopFiles.WritePrivate(path, Plist(spec));
+        WriteDefinition(path, Plist(spec));
         await TryAsync("launchctl", "bootout", Target(spec.Name));
         await TryAsync("launchctl", "enable", Target(spec.Name));
         // bootout returns before launchd has finished removing the old job.
@@ -159,8 +167,7 @@ internal sealed class SystemdSupervisor(UserFolders folders, CommandRunner run) 
     public override async Task InstallAsync(ServiceSpec spec)
     {
         var path = DefinitionOf(spec.Name);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-        DesktopFiles.WritePrivate(path, UnitFile(spec));
+        WriteDefinition(path, UnitFile(spec));
         await RunAsync("systemctl", "--user", "daemon-reload");
         await RunAsync("systemctl", "--user", "enable", Unit(spec.Name));
         await RunAsync("systemctl", "--user", "restart", Unit(spec.Name));

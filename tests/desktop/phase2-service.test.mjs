@@ -201,10 +201,14 @@ describe('phase 2: background service', () => {
     assert.equal(run('service', 'install').code, 0);
     assert.equal((await on.http('GET', '/v1/orgs/kept')).status, 200, 'the kept data is picked up again');
 
+    // Saves that were cut off, at the top and below it, and two files of the user's with similar names.
+    const partial = `.${'a'.repeat(32)}.tmp`, mine = [`orgs.notes.tmp`, `mine.json${partial}`];
+    for (const name of ['endpoint.json', 'notifications.json', 'owner/secret-values.json', 'registry/kept.org.json']) writeFileSync(join(on.home, name + partial), 'secret');
+    for (const name of mine) writeFileSync(join(on.home, name), 'mine');
     const gone = run('service', 'uninstall', '--delete-data');
     assert.equal(gone.code, 0, gone.text);
     assert.equal(await on.alive(), false);
-    assert.deepEqual(readdirSync(on.home).filter(name => !name.startsWith('browser') && name !== 'opened.txt'), [], 'everything aorg created is gone');
+    assert.deepEqual(readdirSync(on.home).filter(name => !name.startsWith('browser') && name !== 'opened.txt').sort(), mine.sort(), 'everything aorg created is gone, and nothing else');
     assert.match(gone.out, /browser\.(sh|cmd)/, 'and what it did not create is named');
     assert.equal(run('service', 'uninstall', '--delete-data').code, 1, 'the directory is no longer an aorg one');
   });

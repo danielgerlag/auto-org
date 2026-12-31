@@ -89,6 +89,56 @@ public sealed class DesktopConnectionsTests : IDisposable
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(Path.Combine(_dir, "values.json")));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_replaced_or_removed_secret_is_not_left_in_an_unfinished_save(bool remove)
+    {
+        var path = Path.Combine(_dir, "values.json");
+        var store = new FileSecretStore(path);
+        store.Set("key", "first-long-value");
+        var partial = $"{path}.{Guid.NewGuid():N}.tmp";
+        File.Copy(path, partial);
+        var other = Path.Combine(_dir, $"other.json.{Guid.NewGuid():N}.tmp");
+        File.WriteAllText(other, "being saved");
+
+        if (remove) store.Delete("key");
+        else store.Set("key", "second-long-value");
+        Assert.False(File.Exists(partial));
+        Assert.True(File.Exists(other));
+        Assert.Equal(remove ? null : "second-long-value", store.Get("key"));
+
+        // A keyring that took over the value leaves none in the file, but an earlier save can still hold it.
+        File.WriteAllText(partial, "first-long-value");
+        store.Delete("missing");
+        Assert.False(File.Exists(partial));
+    }
+
+    [Fact]
+    public void A_keyring_is_not_changed_when_an_unfinished_save_cannot_be_removed()
+    {
+        if (!OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess) return; // root can delete anything
+        var path = Path.Combine(_dir, "values.json");
+        var partial = $"{path}.{Guid.NewGuid():N}.tmp";
+        File.WriteAllText(partial, "first-long-value");
+        var calls = new List<string>();
+        var store = new KeyringSecretStore("aorg", new FileSecretStore(path), (_, args, _) => { calls.Add(args[0]); return (0, "second-long-value", ""); });
+        using (var open = OperatingSystem.IsWindows() ? new FileStream(partial, FileMode.Open, FileAccess.Read, FileShare.None) : null)
+        {
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(_dir, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            try
+            {
+                var refused = Record.Exception(() => store.Set("key", "second-long-value"));
+                Assert.True(refused is IOException or UnauthorizedAccessException, $"{refused}");
+            }
+            finally { if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(_dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+        }
+        Assert.Empty(calls);
+        store.Set("key", "second-long-value");
+        Assert.Contains("store", calls);
+        Assert.False(File.Exists(partial));
+    }
+
     [Fact]
     public void Vault_lists_names_only_and_hides_the_hosts_own()
     {
