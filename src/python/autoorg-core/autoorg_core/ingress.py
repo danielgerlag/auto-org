@@ -21,6 +21,7 @@ from urllib.parse import parse_qs, quote, unquote
 from urllib.request import Request
 import uuid
 
+from .outbox_retry import BatchChange, FailureKind, kind_of
 from .actor_store import identity_digest
 from .bindings import IngressBindingEntry, OrgBindingsConfig
 from .budget import ToolBudgetExceededError
@@ -816,11 +817,17 @@ class OrgHttpIngressServer:
                     self._json(422, {"ok": False, "error": str(exc)},
                                {"X-AutoOrg-Outcome": InboxOutcome.BUDGET_EXCEEDED})
                     return
-                except (OrgAclDeniedError, PermissionError, RuntimeError) as exc:
-                    self._json(422, {"ok": False, "error": str(exc)})
-                    return
-                except OrgValueTypeError as exc:
-                    self._json(400, {"ok": False, "error": str(exc)})
+                except Exception as exc:
+                    # The sender's outbox repeats a 503 for its whole retry window, and other failures only a few times.
+                    if kind_of(exc) is FailureKind.TEMPORARY:
+                        _log.warning("Temporary failure on internal delivery of %s", fwd["envelope_id"], exc_info=True)
+                        self._json(503, {"ok": False, "error": "The receiver is temporarily unavailable."}, {"Retry-After": "1"})
+                    elif isinstance(exc, (OrgAclDeniedError, PermissionError, RuntimeError)):
+                        self._json(422, {"ok": False, "error": str(exc)})
+                    elif isinstance(exc, OrgValueTypeError):
+                        self._json(400, {"ok": False, "error": str(exc)})
+                    else:
+                        raise
                     return
                 headers = {"X-AutoOrg-Executed-Pod": parent.pod_id}
                 if outcome is not None:
@@ -1079,42 +1086,50 @@ class OrgHttpIngressServer:
                 self.end_headers()
                 self.wfile.write(data)
 
-            def _outbox_admin(self, method: str, path: str) -> bool:
-                if path != "/outbox/dead" and not path.startswith("/outbox/dead/"):
+            def _outbox_admin(self, method: str, path: str, query: str = "") -> bool:
+                """Failed outbox batches. A retrying one is tried again by itself: try it now, or stop it. A dead one needs a
+                person: requeue it, or discard it."""
+                parts = [unquote(p) for p in path.strip("/").split("/")]
+                if parts[0] != "outbox" or len(parts) < 2:
                     return False
-                tail = path[len("/outbox/dead"):].strip("/")
-                parts = [unquote(p) for p in tail.split("/")] if tail else []
-                if method == "GET" and not parts:
-                    pass
-                elif method == "POST" and len(parts) == 2 and parts[1] == "requeue":
-                    pass
-                elif method == "DELETE" and len(parts) == 1:
-                    pass
-                else:
+                engine = parent.engine
+                operation = (method, parts[1], *parts[3:])
+                batch_id = parts[2] if len(parts) > 2 else None
+                lists = {("GET", "retrying"): engine.list_retrying_outbox_batches, ("GET", "dead"): engine.list_dead_outbox_batches}
+                confirmed = (parse_qs(query).get("confirm") or [""])[-1].lower() == "true"
+                changes = {
+                    ("POST", "retrying", "retry"): (
+                        engine.retry_outbox_batch_now, "pending", "Only retrying batches can be retried now."),
+                    ("POST", "retrying", "stop"): (
+                        engine.stop_retrying_outbox_batch, "dead", "Only retrying batches can be stopped."),
+                    ("POST", "dead", "requeue"): (
+                        lambda batch: engine.requeue_dead_outbox_batch(batch, confirmed=confirmed), "pending",
+                        "Only dead batches can be requeued."),
+                    ("DELETE", "dead"): (engine.discard_dead_outbox_batch, "discarded", "Only dead batches can be discarded."),
+                }
+                if operation not in (lists if batch_id is None else changes):
                     return False
                 if not self._admin_ok():
                     self._json(401, {"ok": False, "error": parent.ADMIN_UNAUTHORIZED})
                     return True
-                if method == "GET":
-                    self._json(200, {"batches": parent.engine.list_dead_outbox_batches()})
+                if batch_id is None:
+                    self._json(200, {"batches": lists[operation]()})
                     return True
-                batch_id = parts[0]
-                if method == "POST":
-                    changed, found, actor_name, key = parent.engine.requeue_dead_outbox_batch(batch_id)
-                    if not found:
-                        self._json(404, {"ok": False, "error": f"Unknown outbox batch '{batch_id}'."})
-                    elif not changed:
-                        self._json(409, {"ok": False, "code": "invalid_status", "error": "Only dead batches can be requeued."})
-                    else:
-                        self._json(200, {"ok": True, "actorName": actor_name, "key": key, "batchId": batch_id, "status": "pending"})
-                    return True
-                changed, found, actor_name, key = parent.engine.discard_dead_outbox_batch(batch_id)
-                if not found:
+                change, status, wrong_status = changes[operation]
+                result = change(batch_id)
+                if result.change is BatchChange.DONE:
+                    self._json(200, {"ok": True, "actorName": result.actor_name, "key": result.key, "batchId": batch_id, "status": status})
+                elif result.change is BatchChange.NOT_FOUND:
                     self._json(404, {"ok": False, "error": f"Unknown outbox batch '{batch_id}'."})
-                elif not changed:
-                    self._json(409, {"ok": False, "code": "invalid_status", "error": "Only dead batches can be discarded."})
                 else:
-                    self._json(200, {"ok": True, "actorName": actor_name, "key": key, "batchId": batch_id, "discarded": True})
+                    code, error = {
+                        BatchChange.NEEDS_CONFIRMATION: ("confirmation_required", (
+                            "The retry window is over, so the receiver may have forgotten the idempotency key and could repeat the call. "
+                            "Check whether it took effect. Then requeue the batch with '?confirm=true', or discard it.")),
+                        BatchChange.DELIVERING: (
+                            "delivering", "The batch is being delivered right now. Try again when this attempt is over."),
+                    }.get(result.change, ("invalid_status", wrong_status))
+                    self._json(409, {"ok": False, "code": code, "error": error})
                 return True
 
             def do_GET(self) -> None:
@@ -1183,7 +1198,7 @@ class OrgHttpIngressServer:
                         self._handle_internal_deliver(raw)
                         return
 
-                    if self._outbox_admin("POST", path):
+                    if self._outbox_admin("POST", path, query):
                         return
                     if parent.inbox is not None and path.startswith("/inbox/") and self._inbox_admin(parent.inbox, "POST", path, {}):
                         return

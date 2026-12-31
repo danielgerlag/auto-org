@@ -35,7 +35,7 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 
 ## Failed outbox deliveries
 
-A [failed delivery](/persistence#failed-deliveries) is repeated by itself for up to 23 hours, and then needs a person. These endpoints need the admin credential. They aren't available on Orleans.
+A [failed delivery](/persistence#failed-deliveries) is repeated by itself for up to 23 hours, and then needs a person. These endpoints need the admin credential. They aren't available on Orleans. A Python `OrgHttpIngressServer` serves the same routes without the `/v1` prefix.
 
 | Route | Effect |
 | :--- | :--- |

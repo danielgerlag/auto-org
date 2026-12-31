@@ -279,7 +279,7 @@ class McpToolDriver:
                 raise TimeoutError(f"Sandboxed MCP server for '{self.tool_name}' timed out after {timeout}s.")
             line = session.proc.read_line(timeout_sec=remaining)
             if line is None:
-                raise RuntimeError(f"Sandboxed MCP server for '{self.tool_name}' closed stdout unexpectedly.")
+                raise ConnectionError(f"Sandboxed MCP server for '{self.tool_name}' closed stdout unexpectedly.")
             s = line.strip()
             if not s.startswith("{"):
                 continue
@@ -333,7 +333,7 @@ class McpToolDriver:
         while True:
             line = self._proc.stdout.readline()
             if not line:
-                raise RuntimeError(f"MCP server for '{self.tool_name}' closed stdout unexpectedly.")
+                raise ConnectionError(f"MCP server for '{self.tool_name}' closed stdout unexpectedly.")
             s = line.strip()
             if not s.startswith("{"):
                 continue

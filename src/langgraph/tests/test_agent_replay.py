@@ -115,6 +115,7 @@ def _pending(engine):
     return [batch for entry in engine.actor_store.load_all() for batch in entry.pending_batches]
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_saved_messages_are_sent_although_their_turn_used_up_the_budget(start, build):
     model, deliveries = Model(), Deliveries()
     engine = start(model, law=build(SOURCE.replace("msg Ask(", BUDGET, 1)))
@@ -157,6 +158,7 @@ def threads(request, tmp_path):
     _THREAD_REGISTRY.pop("crashing-test", None)
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_a_crash_between_the_conversation_and_the_processed_list_keeps_the_turn(start, threads):
     CrashingThreads(threads, 1)
     model, binding = Model(), '[threads]\nbackend = "crashing-test"'
@@ -182,6 +184,7 @@ def test_a_crash_between_the_conversation_and_the_processed_list_keeps_the_turn(
     assert len(model.requests) == calls
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_two_crashes_in_a_row_keep_both_turns(start, threads):
     # The second write lists the first turn again, before the second turn replaces the conversation.
     CrashingThreads(threads, 1, 3)
@@ -214,6 +217,7 @@ def postgres():
             admin.execute(f"DROP SCHEMA {schema} CASCADE")
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_postgres_redelivery_sends_the_saved_messages_from_a_new_process(start, postgres):
     model, deliveries = Model(), Deliveries()
     stores = {name: f'[{name}]\nbackend = "postgres"\nconnection_string = {json.dumps(postgres)}' for name in ("threads", "actors")}

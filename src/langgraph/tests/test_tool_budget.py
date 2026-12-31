@@ -15,6 +15,7 @@ from autoorg_core.ingress_inbox import IngressSubmission
 from autoorg_core.kernel import OrgEnvelope
 from model_fakes import AgentTurns, activation, foundry_drivers
 from autoorg_core.bindings import IngressBindingEntry
+from autoorg_core.outbox_retry import BatchChange, OutboxRetryPolicy
 
 
 @pytest.fixture(scope="module")
@@ -111,6 +112,7 @@ def test_concurrent_keys_share_the_balance_but_correlations_are_independent(tmp_
         assert engine.budgets.get_snapshot("other").total_usd == 0.60
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_lost_response_cannot_free_or_double_charge_an_effect(tmp_path, bundles):
     keys = []
 
@@ -184,18 +186,19 @@ def test_completed_lane_preserves_forwarded_tool_budget_refusal(tmp_path, bundle
 
 
 @pytest.mark.parametrize("dead", [False, True])
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_finalize_tool_history_requires_drained_outboxes_including_dead_letters(tmp_path, bundles, dead):
     calls = []
 
     def tool(op, ctx, args):
         calls.append((ctx["correlation_id"], ctx["idempotency_key"]))
         if len(calls) == 1:
-            raise OSError("lost response")
+            raise RuntimeError("lost response")
         return "ok"
 
     with engine_for(tmp_path, bundles, tool) as engine:
-        engine.outbox_max_attempts = 1 if dead else 2
-        with pytest.raises(OSError, match="lost response"):
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0, max_attempts=1 if dead else 2)
+        with pytest.raises(RuntimeError, match="lost response"):
             submit(engine, "Once")
         batch, = engine.actor_store.load_one("Desk", "A").pending_batches
         assert bool(batch.get("dead")) is dead
@@ -212,7 +215,7 @@ def test_finalize_tool_history_requires_drained_outboxes_including_dead_letters(
         assert engine.budgets.get_snapshot("done").total_usd == 0.60
 
         if dead:
-            assert engine.actor_store.requeue_dead_batch("Desk", "A", batch["batch_id"])
+            assert engine.requeue_dead_outbox_batch(batch["batch_id"]).change is BatchChange.DONE
             assert not engine.try_finalize_tool_history("run")
         assert engine.recover_pending_outboxes() == 1
         assert len(calls) == 3 and calls[0] == calls[2]
@@ -409,6 +412,7 @@ def test_restart_remembers_paid_prefix_before_pending_approval_or_failed_emit(
 
 
 @pytest.mark.parametrize("mode", ["fresh", "recovery", "deferred", "restart"])
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_retry_keeps_the_successful_prefix_after_an_ambiguous_second_call(tmp_path, bundles, mode):
     """Same fixture, failure point and trace as ToolBudgetTests.CompletedPrefixSurvivesAdapterFailure."""
     calls = []
@@ -648,6 +652,7 @@ def test_late_handler_cannot_release_follow_up_batch_on_same_thread(tmp_path, mi
         assert store.load_one("Desk", "A").state.fields["started"]
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_restart_replays_transient_approval_before_failed_tool(tmp_path, mixed_effects):
     calls = []
 
@@ -675,6 +680,7 @@ def test_restart_replays_transient_approval_before_failed_tool(tmp_path, mixed_e
 
 
 @pytest.mark.parametrize("timed_out", [False, True])
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_a_failed_tool_does_not_repeat_the_answered_questions_of_a_stateless_actor(tmp_path, mixed_effects, timed_out):
     calls = []
 

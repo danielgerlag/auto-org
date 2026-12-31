@@ -83,6 +83,7 @@ def _make_minimal_bundle() -> dict:
 
 
 @pytest.mark.parametrize("backend,rel_path", [("json_dir", "actors"), ("sqlite", "actors.db")])
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_actor_store_persists_state_and_recovers_outbox(tmp_path: Path, backend: str, rel_path: str) -> None:
     bindings_path = tmp_path / "aorg.dev.toml"
     bindings_path.write_text(f'[actors]\nbackend = "{backend}"\npath = "{rel_path}"\n', encoding="utf-8")

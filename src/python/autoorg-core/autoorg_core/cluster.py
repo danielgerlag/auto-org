@@ -20,6 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from .ingress_admission import KEY_SATURATED, MAX_RETRY_AFTER_SEC, MIN_RETRY_AFTER_SEC, IngressBackpressureError
+from .outbox_retry import PeerRejectedError
 from .outbound_http import open_no_redirect
 from .telemetry import delivery_metrics
 
@@ -190,7 +191,7 @@ class OrgClusterRouter:
                     error = f"Peer '{owner.peer_id}' rejected envelope ({exc.code}): {exc.read().decode('utf-8', 'replace')}"
                     if exc.code == 422 and exc.headers.get("X-AutoOrg-Outcome") == "budget_exceeded":
                         raise ForwardedToolBudgetExceededError(error) from exc
-                    raise RuntimeError(error) from exc
+                    raise PeerRejectedError(error) from exc
                 last_err = exc
             except (URLError, OSError, TimeoutError) as exc:
                 is_timeout = isinstance(exc, (TimeoutError, socket.timeout)) or (
@@ -202,4 +203,9 @@ class OrgClusterRouter:
                 last_err = exc
             time.sleep(0.15 * (attempt + 1))
 
-        raise RuntimeError(f"Failed to forward envelope for {actor_name}::{entity_key} after retries: {last_err}")
+        message = f"Failed to forward envelope for {actor_name}::{entity_key} after retries: {last_err}"
+        if isinstance(last_err, HTTPError) and last_err.code == 500:
+            # A peer answers 503 when its failure can pass and 500 for every other one. As PeerRejectedError, the sender's
+            # outbox limits its attempts, as it would for the same failure in this process.
+            raise PeerRejectedError(message) from last_err
+        raise RuntimeError(message) from last_err

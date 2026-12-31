@@ -1228,6 +1228,31 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         }
     }
 
+    private sealed class AdjustableTime : TimeProvider
+    {
+        private DateTimeOffset _now = DateTimeOffset.UtcNow;
+        public void Advance(double seconds) => _now += TimeSpan.FromSeconds(seconds);
+        public override DateTimeOffset GetUtcNow() => _now;
+    }
+
+    /// <summary>Answers call n with the nth HTTP status, and the last one from then on. 200 succeeds, 0 is a refused connection and -1 an unknown error.</summary>
+    private sealed class FailingLedger(int[] answers) : IOrgToolAdapter
+    {
+        public string ToolName => "Ledger";
+        public List<string> Keys { get; } = [];
+        public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+        {
+            Keys.Add(ctx.IdempotencyKey ?? "");
+            return answers[Math.Min(Keys.Count, answers.Length) - 1] switch
+            {
+                200 => Task.FromResult<object?>("ok"),
+                0 => throw new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused),
+                -1 => throw new InvalidOperationException("unknown"),
+                var status => throw new HttpRequestException($"returned {status}", null, (System.Net.HttpStatusCode)status)
+            };
+        }
+    }
+
     private static async Task<TckResponse> HandleInternalDeliveryTestAsync(JsonObject p, CancellationToken ct)
     {
         var scenario = p["scenario"]!.GetValue<string>();
@@ -1403,6 +1428,85 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 ["receiverHits"] = Convert.ToInt32(engine.GetActorState("Receiver", "A")?["hits"] ?? 0),
                 ["remainingPendingBatches"] = remaining,
             });
+        }
+
+        if (scenario == "failed_deliveries")
+        {
+            var time = new AdjustableTime();
+            var store = new InMemoryActorStateStore();
+            var answers = p["answers"]!.AsArray().Select(a => a!.GetValue<int>()).ToArray();
+            var ledger = new FailingLedger(answers);
+            var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
+            OrgFabricEngine Start() => new(bundle, ProofPolicy.UnsafeUnverified, cfg, [ledger], new AutoRespondRoleTaskHandler(),
+                actorStateStore: store, timeProvider: time) { OnErrorLog = _ => { } };
+            var engine = Start();
+            var warnings = 0;
+            void CountWarnings() => warnings += engine.FlightLog.Count(e => e.EventKind == "OUTBOX_BATCH_RETRYING");
+            try
+            {
+                try
+                {
+                    await engine.SubmitExternalAsync("c-fail", "Client", "Payer", "Start",
+                        new Dictionary<string, object?> { ["id"] = "A", ["n"] = 1 }, "env-fail-1", ct).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested) { }
+
+                var steps = new JsonArray();
+                async Task ReportAsync(string? change = null)
+                {
+                    var batch = (await store.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).SelectMany(e => e.PendingBatches).FirstOrDefault();
+                    steps.Add(new JsonObject
+                    {
+                        ["calls"] = ledger.Keys.Count,
+                        ["pending"] = batch is not null,
+                        ["dead"] = batch?.Dead ?? false,
+                        ["attempts"] = batch?.Attempts ?? 0,
+                        ["deliveredThrough"] = batch?.DeliveredThrough ?? 0,
+                        ["nextInSec"] = batch?.NextAttemptAtUtc is { } next ? (next - time.GetUtcNow()).TotalSeconds : null,
+                        ["change"] = change
+                    });
+                }
+
+                await ReportAsync().ConfigureAwait(false);
+                foreach (var step in p["steps"]!.AsArray())
+                {
+                    string? change = null;
+                    time.Advance(step!["advanceSec"]?.GetValue<double>() ?? 0);
+                    if (step["restart"]?.GetValue<bool>() == true)
+                    {
+                        CountWarnings();
+                        await engine.DisposeAsync().ConfigureAwait(false);
+                        engine = Start();
+                    }
+                    if (step["operator"]?.GetValue<string>() is { } operation)
+                    {
+                        var id = (await store.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).SelectMany(e => e.PendingBatches).Single().BatchId;
+                        var result = operation switch
+                        {
+                            "retry" => await engine.RetryOutboxBatchNowAsync(id, ct).ConfigureAwait(false),
+                            "stop" => await engine.StopRetryingOutboxBatchAsync(id, ct).ConfigureAwait(false),
+                            "requeue" => await engine.RequeueDeadOutboxBatchAsync(id, confirmed: false, ct).ConfigureAwait(false),
+                            "requeue_confirmed" => await engine.RequeueDeadOutboxBatchAsync(id, confirmed: true, ct).ConfigureAwait(false),
+                            _ => throw new ArgumentException($"Unknown operation '{operation}'.")
+                        };
+                        change = JsonNamingPolicy.SnakeCaseLower.ConvertName(result.Change.ToString());
+                    }
+                    for (var i = 0; i < (step["recoveries"]?.GetValue<int>() ?? 1); i++)
+                    {
+                        if (i > 0) time.Advance(step["everySec"]!.GetValue<double>());
+                        await engine.RecoverPendingOutboxesAsync(ct, isolateFailures: true).ConfigureAwait(false);
+                    }
+                    await ReportAsync(change).ConfigureAwait(false);
+                }
+                CountWarnings();
+                return new TckResponse(true, new JsonObject
+                {
+                    ["steps"] = steps,
+                    ["distinctKeys"] = ledger.Keys.Distinct(StringComparer.Ordinal).Count(),
+                    ["warnings"] = warnings
+                });
+            }
+            finally { await engine.DisposeAsync().ConfigureAwait(false); }
         }
 
         if (scenario == "hops_after_role_answer")

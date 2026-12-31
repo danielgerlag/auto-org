@@ -189,15 +189,18 @@ class SectionReader:
             expected = f" {'>' if positive else '>='} {minimum:g}"
         raise self.error(key, f"must be a finite number{expected} (got '{raw}').")
 
-    def interval(self, key: str, default: tuple[float, float], unit: str) -> tuple[float, float]:
+    def interval(
+        self, key: str, default: tuple[float, float], unit: str, *, maximum: float = math.inf,
+    ) -> tuple[float, float]:
         raw = self._take(key)
         if raw is None:
             return default
         if (isinstance(raw, (list, tuple)) and len(raw) == 2
                 and all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in raw)
-                and 0 <= raw[0] <= raw[1] < math.inf):
+                and 0 <= raw[0] <= raw[1] < math.inf and raw[1] <= maximum):
             return float(raw[0]), float(raw[1])
-        raise self.error(key, f"must be [min, max] {unit} with 0 <= min <= max (got '{raw}').")
+        limit = f" <= {maximum:.0f}" if maximum < math.inf else ""
+        raise self.error(key, f"must be [min, max] {unit} with 0 <= min <= max{limit} (got '{raw}').")
 
     def boolean(self, key: str, default: bool, *, zero_one: bool = False) -> bool:
         value = self.optional_boolean(key, zero_one=zero_one)
@@ -548,7 +551,8 @@ class DeliveryTargetEntry(_Frozen):
 
 @dataclass(frozen=True)
 class DeliveryBindingEntry(_Frozen):
-    """`[delivery]`: flow control for internal delivery. Without `receiver_wait_ms`, a delivery waits indefinitely."""
+    """`[delivery]`: flow control for internal delivery. Without `receiver_wait_ms`, a delivery waits indefinitely.
+    `retry_backoff_ms` applies to busy receivers, and the `failure_*` settings to deliveries that failed."""
     receiver_wait_ms: int | None = None
     max_waiters_per_key: int = 0
     max_hops: int = 0
@@ -557,6 +561,10 @@ class DeliveryBindingEntry(_Frozen):
     retry_backoff_min_ms: float = 25.0
     retry_backoff_max_ms: float = 2000.0
     targets: Mapping[str, DeliveryTargetEntry] = _mapping()
+    failure_backoff_min_seconds: float = 1.0
+    failure_backoff_max_seconds: float = 300.0
+    failure_window_hours: float = 23.0
+    failure_max_attempts: int = 8
 
     def target_max_concurrency(self, target: str) -> int:
         entry = self.targets.get(target)
@@ -954,8 +962,9 @@ def _parse_ingress(s: SectionReader) -> IngressBindingEntry:
 
 def _parse_delivery(s: SectionReader) -> DeliveryBindingEntry:
     s.allow_only("receiver_wait_ms", "max_waiters_per_key", "max_hops", "internal_concurrency", "retry_concurrency",
-                 "retry_backoff_ms", "targets")
+                 "retry_backoff_ms", "failure_backoff_sec", "failure_window_hours", "failure_max_attempts", "targets")
     backoff = s.interval("retry_backoff_ms", (25.0, 2000.0), "milliseconds")
+    failure_backoff = s.interval("failure_backoff_sec", (1.0, 300.0), "seconds", maximum=86_400)
 
     def target(_: str, t: SectionReader) -> DeliveryTargetEntry:
         t.allow_only("max_concurrency")
@@ -970,6 +979,10 @@ def _parse_delivery(s: SectionReader) -> DeliveryBindingEntry:
         retry_backoff_min_ms=backoff[0],
         retry_backoff_max_ms=backoff[1],
         targets=s.named("targets", target),
+        failure_backoff_min_seconds=failure_backoff[0],
+        failure_backoff_max_seconds=failure_backoff[1],
+        failure_window_hours=s.number("failure_window_hours", 23.0, maximum=8760.0),
+        failure_max_attempts=s.integer("failure_max_attempts", 8, minimum=1),
     )
 
 

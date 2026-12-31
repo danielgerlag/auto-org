@@ -12,6 +12,7 @@ import pytest
 
 from autoorg import AutoOrgLangGraphEngine, ProofPolicy
 from autoorg_core.bundle import compute_law_sha256
+from autoorg_core.outbox_retry import OutboxRetryPolicy
 
 SPEC = """
 org RuntimeEventsOrg version "1.0.0"
@@ -164,7 +165,7 @@ def test_permanent_model_failure_escalates_and_acknowledges_the_batch(tmp_path, 
 
 def test_transient_model_failure_retries_the_batch_then_dead_letters_with_an_escalation(tmp_path, bundle):
     with engine_for(tmp_path, bundle, unreachable(), unreachable(), reply(ANSWER), reply()) as engine:
-        engine.outbox_max_attempts = 2
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0, max_attempts=2)
         with pytest.raises(openai.APIConnectionError):
             ask(engine)
         batch, = pending(engine)
@@ -204,6 +205,7 @@ def test_failure_after_an_emit_delivers_the_message_without_escalating(tmp_path,
         assert not engine.escalations and not pending(engine)
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_redelivery_after_a_failed_turn_replays_its_messages_instead_of_running_again(tmp_path, bundle):
     with engine_for(tmp_path, bundle, reply(("Lookup_find", {"id": "A"}), ANSWER), unreachable()) as engine:
         delivered, model = [], engine.model_drivers["foundry"].turn_client

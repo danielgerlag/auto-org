@@ -199,6 +199,7 @@ class DeliveryMetrics:
     def __init__(self) -> None:
         self._outbox_sources: weakref.WeakSet[Any] = weakref.WeakSet()
         self._dropped_unknown_target: Any = None
+        self._batch_late: Any = None
         self._batch_dead_lettered: Any = None
         self._receiver_wait: Any = None
         self._lease_hold: Any = None
@@ -222,6 +223,10 @@ class DeliveryMetrics:
         self._dropped_unknown_target = meter.create_counter(
             "aorg.delivery.dropped_unknown_target",
             description="Internal emits dropped because the target does not exist.",
+        )
+        self._batch_late = meter.create_counter(
+            "aorg.delivery.batch_late",
+            description="How often an outbox delivery became late: it kept failing until the first warning, and is still retried.",
         )
         self._batch_dead_lettered = meter.create_counter(
             "aorg.delivery.batch_dead_lettered",
@@ -268,6 +273,10 @@ class DeliveryMetrics:
     def dropped_unknown_target(self, attrs: dict[str, Any]) -> None:
         if self._dropped_unknown_target is not None:
             self._dropped_unknown_target.add(1, attrs)
+
+    def batch_late(self, attrs: dict[str, Any]) -> None:
+        if self._batch_late is not None:
+            self._batch_late.add(1, attrs)
 
     def batch_dead_lettered(self, attrs: dict[str, Any]) -> None:
         if self._batch_dead_lettered is not None:

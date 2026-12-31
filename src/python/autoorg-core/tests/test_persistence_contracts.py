@@ -20,6 +20,7 @@ from autoorg_core.memory_backends import (
 )
 from autoorg_core.thread_store import InMemoryThreadStore, JsonDirThreadStore
 from autoorg_core.backends.postgres import _deterministic_local_vector
+from autoorg_core.outbox_retry import FAILURE_FIELDS, BatchFailure, format_utc, parse_utc
 
 
 def batch_for(actor="Worker", key="key", input_id="input", correlation="original"):
@@ -152,6 +153,8 @@ def test_shared_actor_codec_fixture_and_strict_unknown_work():
     dead_raw = json.loads(dead_fixture.read_text())
     dead_entry = _deserialize_entry(dead_raw)
     assert dead_entry.pending_batches[0]["attempts"] == 5
+    assert dead_entry.pending_batches[0]["limited_attempts"] == 4
+    assert dead_entry.pending_batches[0]["first_failed_at_utc"] == "2026-01-02T03:04:06.123456Z"
     assert "RemovedReceiver" in dead_entry.pending_batches[0]["last_error"]
     assert dead_entry.pending_batches[0]["dead"] is True
     assert serialize_actor_entry(dead_entry) == dead_raw
@@ -162,25 +165,93 @@ def test_shared_actor_codec_fixture_and_strict_unknown_work():
 
 
 def test_actor_dead_batch_lifecycle_and_stale_skip(actor_store):
+    now = datetime.now(timezone.utc)
     batch = batch_for(input_id="poison-1")
-    batch["created_at_utc"] = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+    batch["created_at_utc"] = format_utc(now - timedelta(minutes=2))
+    batch_id = batch["batch_id"]
     actor_store.commit("Worker", "k1", ActorInstanceState({"count": 1}), batch)
 
-    u1 = actor_store.record_batch_failure("Worker", "k1", batch["batch_id"], "boom-1", max_attempts=2)
+    u1 = actor_store.record_batch_failure("Worker", "k1", batch_id, BatchFailure("boom-1", now, now))
     assert u1 is not None and u1["attempts"] == 1 and not u1.get("dead")
     assert len(actor_store.load_stale_pending_outboxes(30)) == 1
 
-    u2 = actor_store.record_batch_failure("Worker", "k1", batch["batch_id"], "boom-2", max_attempts=2)
+    u2 = actor_store.record_batch_failure("Worker", "k1", batch_id, BatchFailure("boom-2", now, None))
     assert u2 is not None and u2["attempts"] == 2 and u2.get("dead") is True
     assert actor_store.load_stale_pending_outboxes(30) == []
 
-    assert actor_store.requeue_dead_batch("Worker", "k1", batch["batch_id"]) is True
+    assert _requeue(actor_store, "k1", batch_id, dead=True)
     assert len(actor_store.load_stale_pending_outboxes(30)) == 1
-    assert actor_store.requeue_dead_batch("Worker", "k1", batch["batch_id"]) is False
 
-    actor_store.record_batch_failure("Worker", "k1", batch["batch_id"], "perm", max_attempts=5, permanent=True)
-    assert actor_store.discard_dead_batch("Worker", "k1", batch["batch_id"]) is True
+    actor_store.record_batch_failure("Worker", "k1", batch_id, BatchFailure("perm", now, None))
+    assert actor_store.discard_dead_batch("Worker", "k1", batch_id) is True
     assert actor_store.load_one("Worker", "k1").pending_batches == []
+
+
+def _requeue(store, key, batch_id, *, dead, restart_window=False, owner="operator"):
+    assert store.try_claim_batch("Worker", key, batch_id, "operator", 60)
+    try:
+        return store.requeue_batch("Worker", key, batch_id, owner, dead=dead, restart_window=restart_window)
+    finally:
+        store.release_batch_claim("Worker", key, batch_id, "operator")
+
+
+def test_the_next_attempt_is_stored_with_the_batch(actor_store):
+    assert_retry_times(actor_store)
+
+
+def assert_retry_times(store):
+    """Recovery on any replica waits for the stored time of the next attempt."""
+    now = datetime.now(timezone.utc)
+    state = ActorInstanceState({"count": 1})
+
+    def write(name):
+        batch = batch_for(input_id=name)
+        batch["created_at_utc"] = format_utc(now - timedelta(hours=2))
+        batch["effects"] = [{"effect_id": f"{name}{n}", "kind": "invoke_tool", "idempotency_key": f"{name}{n}",
+                             "tool_name": "Log", "op_name": "write", "args": {}} for n in (1, 2)]
+        store.commit("Worker", "retry", state, batch)
+        return batch["batch_id"]
+
+    def recoverable():
+        return [b["batch_id"] for e in store.load_stale_pending_outboxes(3600) if e.key == "retry" for b in e.pending_batches]
+
+    def stored(batch_id):
+        return next(b for b in store.load_one("Worker", "retry").pending_batches if b["batch_id"] == batch_id)
+
+    head, behind = write("retry-head"), write("retry-behind")
+    assert recoverable() == [head, behind]
+
+    first, following = now - timedelta(minutes=10), now + timedelta(hours=1)
+    store.record_batch_failure("Worker", "retry", head, BatchFailure("down", first, following, limited=True))
+    store.record_batch_failure("Worker", "retry", head, BatchFailure("still down", now, following))
+    waiting = stored(head)
+    assert (waiting["attempts"], waiting["limited_attempts"], waiting["last_error"]) == (2, 1, "still down")
+    assert (parse_utc(waiting["first_failed_at_utc"]), parse_utc(waiting["next_attempt_at_utc"])) == (first, following)
+    assert recoverable() == []
+
+    assert not _requeue(store, "retry", behind, dead=False)
+    assert not _requeue(store, "retry", head, dead=True)
+    assert not _requeue(store, "retry", head, dead=False, owner="other")
+    assert _requeue(store, "retry", head, dead=False)
+    assert parse_utc(stored(head)["first_failed_at_utc"]) == first
+    assert not {"attempts", "limited_attempts", "next_attempt_at_utc"} & stored(head).keys()
+    assert recoverable() == [head, behind]
+
+    # The failures were the first effect's. Once it is delivered, the second starts without any.
+    store.record_batch_failure("Worker", "retry", head, BatchFailure("down", now, following, limited=True))
+    assert store.try_claim_batch("Worker", "retry", head, "owner", 60)
+    assert store.try_checkpoint_batch("Worker", "retry", head, "owner", 1)
+    store.release_batch_claim("Worker", "retry", head, "owner")
+    assert stored(head)["delivered_through"] == 1
+    assert not set(FAILURE_FIELDS) & stored(head).keys()
+
+    store.record_batch_failure("Worker", "retry", head, BatchFailure("refused", now, None))
+    assert stored(head)["dead"]
+    assert recoverable() == []
+    assert _requeue(store, "retry", head, dead=True, restart_window=True)
+    assert "first_failed_at_utc" not in stored(head)
+    store.acknowledge("Worker", "retry", head)
+    store.acknowledge("Worker", "retry", behind)
 
 
 def test_materialized_identity_ordinals_and_replay_context():

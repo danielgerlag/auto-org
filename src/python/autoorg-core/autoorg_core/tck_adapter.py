@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from .outbox_retry import OutboxRetryPolicy, parse_utc
 from .bindings import OrgBindingsConfig, load_bindings, resolve_path, validate_against_bundle
 from .bundle import ProofPolicy, verify_bundle_integrity
 from .effects import decode_effect_ledger
@@ -684,7 +685,7 @@ def _handle_runtime_events_test(p: dict[str, Any], engine_factory: Callable[...,
         externs={"clamp_bonus": lambda args: max(0, int(args["amount"]))},
     ) as eng:
         if p.get("outboxMaxAttempts") is not None:
-            eng.outbox_max_attempts = int(p["outboxMaxAttempts"])
+            eng.outbox_retry = OutboxRetryPolicy(0.0, 0.0, max_attempts=int(p["outboxMaxAttempts"]))
 
         def submit(envelopes: list[dict[str, Any]]) -> int:
             thrown = 0
@@ -746,6 +747,82 @@ def _handle_workspace_lock_test(p: dict[str, Any], engine_factory: Callable[...,
             finished = bool(wait([submitted], timeout=1.0).done)
         submitted.result(timeout=30.0)
     return {"finishedWhileHeld": finished, "locks": acquired}
+
+
+class _ToolError(Exception):
+    def __init__(self, status: int) -> None:
+        super().__init__(f"returned {status}")
+        self.status_code = status
+
+
+def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bindings: Path) -> dict[str, Any]:
+    """Call n of the tool gets the nth HTTP status, and the last one from then on. 200 succeeds, 0 is a refused connection and
+    -1 an unknown error."""
+    from .actor_store import InMemoryActorStateStore
+
+    bindings.write_text("", encoding="utf-8")
+    store, answers, keys = InMemoryActorStateStore(), list(p["answers"]), []
+    now = [time.time()]
+    warnings = 0
+
+    def charge(op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
+        keys.append(ctx["idempotency_key"])
+        status = answers[min(len(keys), len(answers)) - 1]
+        if status == 200:
+            return "ok"
+        raise ConnectionRefusedError("refused") if status == 0 else ValueError("unknown") if status == -1 else _ToolError(status)
+
+    def start() -> Any:
+        return engine_factory(p["bundle"], bindings, actor_store=store, tools={"Ledger": charge}, clock=lambda: now[0])
+
+    def pending() -> dict[str, Any] | None:
+        return next((b for entry in store.load_all() for b in entry.pending_batches), None)
+
+    def report(change: str | None = None) -> dict[str, Any]:
+        batch = pending() or {}
+        following = batch.get("next_attempt_at_utc")
+        return {
+            "calls": len(keys), "pending": bool(batch), "dead": bool(batch.get("dead")), "attempts": batch.get("attempts", 0),
+            "deliveredThrough": batch.get("delivered_through", 0),
+            "nextInSec": parse_utc(following).timestamp() - now[0] if following else None, "change": change,
+        }
+
+    def attempt(deliver: Callable[[], Any]) -> None:
+        try:
+            deliver()
+        except Exception:
+            pass  # The attempt was recorded on the batch.
+
+    def count_warnings() -> int:
+        return sum(e["eventKind"] == "OUTBOX_BATCH_RETRYING" for e in engine.flight_log)
+
+    engine = start()
+    try:
+        attempt(lambda: engine.submit_external("c-fail", "Client", "Payer", "Start", {"id": "A", "n": 1}, envelope_id="env-fail-1"))
+        steps = [report()]
+        for step in p["steps"]:
+            change = None
+            now[0] += float(step.get("advanceSec") or 0)
+            if step.get("restart"):
+                warnings += count_warnings()
+                engine.close()
+                engine = start()
+            if step.get("operator"):
+                batch_id = pending()["batch_id"]  # type: ignore[index]
+                change = {
+                    "retry": lambda: engine.retry_outbox_batch_now(batch_id),
+                    "stop": lambda: engine.stop_retrying_outbox_batch(batch_id),
+                    "requeue": lambda: engine.requeue_dead_outbox_batch(batch_id),
+                    "requeue_confirmed": lambda: engine.requeue_dead_outbox_batch(batch_id, confirmed=True),
+                }[step["operator"]]().change.value
+            for index in range(int(step.get("recoveries", 1))):
+                if index:
+                    now[0] += float(step["everySec"])
+                attempt(engine.recover_pending_outboxes)
+            steps.append(report(change))
+        return {"steps": steps, "distinctKeys": len(set(keys)), "warnings": warnings + count_warnings()}
+    finally:
+        engine.close()
 
 
 def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[..., Any] | None) -> dict[str, Any]:
@@ -895,6 +972,9 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
                     "receiverHits": int((eng.get_actor_state("Receiver", "A") or {}).get("hits", 0)),
                     "remainingPendingBatches": sum(len(e.pending_batches) for e in eng.actor_store.load_all()),
                 }
+
+        if scenario == "failed_deliveries":
+            return _failed_deliveries(p, engine_factory, bpath)
 
         if scenario == "hops_after_role_answer":
             bpath.write_text("[delivery]\nmax_hops = 2\n", encoding="utf-8")

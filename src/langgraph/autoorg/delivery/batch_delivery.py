@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
 from functools import partial
 import logging
 from typing import Any
@@ -11,9 +12,12 @@ from autoorg_core.budget import ToolBudgetExceededError
 from autoorg_core.cluster import ForwardedToolBudgetExceededError
 from autoorg_core.internal_delivery import InternalDeliveryController
 from autoorg_core.memory_backends import MemoryAccessDeniedError
+from autoorg_core.outbox_retry import (
+    BatchFailure, FailureKind, OutboxRetryPolicy, OutboxRetryWindowError, format_utc, is_agent_turn, is_late, kind_of, warns_after,
+)
 from autoorg_core.telemetry import delivery_metrics
 
-from ..model_failures import record_error_escalation
+from ..model_failures import is_transient_bedrock_error, record_error_escalation, summarize_error
 from ..outbox_leases import OutboxDeliveryLeases, _Lease
 from .actor_instances import ActorInstances
 from .context import (
@@ -21,6 +25,11 @@ from .context import (
     DeliveryContext, PendingApproval, SourceEffect, WorkItem,
 )
 from .outbox_dispatcher import OutboxDispatcher
+
+
+class StoppedByOperator(Exception):
+    """Names the reason when stopping a batch escalates for an agent."""
+
 
 TOOL_BUDGET_ERRORS = (ToolBudgetExceededError, ForwardedToolBudgetExceededError)
 
@@ -41,7 +50,8 @@ class BatchDelivery:
         leases: OutboxDeliveryLeases,
         dispatcher: OutboxDispatcher,
         flow: InternalDeliveryController,
-        max_attempts: Callable[[], int],
+        retry_policy: Callable[[], OutboxRetryPolicy],
+        now: Callable[[], datetime],
         retry: Callable[[str, str, str, str, str | None], None],
         record_flight: Callable[..., None],
         record_escalation: Callable[[str], None],
@@ -51,7 +61,8 @@ class BatchDelivery:
         self._leases = leases
         self._dispatcher = dispatcher
         self._flow = flow
-        self._max_attempts = max_attempts
+        self._retry_policy = retry_policy
+        self._now = now
         self._retry = retry
         self._record_flight = record_flight
         self._record_escalation = record_escalation
@@ -73,6 +84,9 @@ class BatchDelivery:
         self, committed: CommittedBatch, context: DeliveryContext, cascade: Cascade, lease: _Lease,
     ) -> None:
         batch = BatchRef.of(committed)
+        if self._retry_policy().is_window_over(committed.batch, self._now()) and self.may_repeat_tool_call(committed.batch):
+            cascade.attempt = Attempt(SourceEffect(batch, batch.delivered_through), lease)
+            raise OutboxRetryWindowError(committed.batch["first_failed_at_utc"], committed.batch.get("last_error"))
         work = self._dispatch(committed, context, cascade, batch.delivered_through, batch, lease)
         cascade.queue += [*work, AcknowledgeBatch(batch)]
 
@@ -215,22 +229,68 @@ class BatchDelivery:
             self._record_failure(lease, exc)
 
     def _record_failure(self, lease: _Lease, exc: Exception, failed_index: int | None = None) -> dict[str, Any] | None:
-        permanent = (isinstance(exc, (UnknownEmitTargetError, *TOOL_BUDGET_ERRORS))
-                     or (isinstance(exc, MemoryAccessDeniedError) and self._is_memory_effect(lease, failed_index)))
-        failed = self._leases.record_failure(
-            lease.actor, lease.key, lease.batch_id, str(exc), self._max_attempts(), permanent=permanent, expected=lease)
-        if failed is None:
+        kind = self._kind_of(lease, exc, failed_index)
+        # Read after the checkpoint: stored progress starts a new count for the effect that failed now.
+        batch = self._leases.pending_batch(lease)
+        if batch is None:
             return None
-        principal, attempts, error = f"{lease.actor}[{lease.key}]", failed.get("attempts", 0), failed.get("last_error", "")
-        if not failed.get("dead"):
-            self._record_flight(lease.correlation_id, principal, "OUTBOX_BATCH_RETRY_FAILED",
-                                f"batch={lease.batch_id} attempts={attempts}/{self._max_attempts()} error={error}")
-            return failed
-        self._record_flight(lease.correlation_id, principal, "OUTBOX_BATCH_DEAD",
-                            f"batch={lease.batch_id} attempts={attempts} error={error}")
-        delivery_metrics().batch_dead_lettered({
-            "org.name": self._instances.current.org_name, "org.actor": lease.actor, "org.permanent": permanent})
+        now = self._now()
+        failed = self._leases.record_failure(lease.actor, lease.key, lease.batch_id, BatchFailure(
+            str(exc) or type(exc).__name__, now, self._retry_policy().next_attempt(kind, batch, now),
+            limited=kind is FailureKind.LIMITED), expected=lease)
+        if failed is not None:
+            self._report(lease.actor, lease.key, failed, summarize_error(exc), kind is FailureKind.PERMANENT)
         return failed
+
+    def _kind_of(self, lease: _Lease, exc: Exception, failed_index: int | None) -> FailureKind:
+        if (isinstance(exc, (UnknownEmitTargetError, *TOOL_BUDGET_ERRORS))
+                or (isinstance(exc, MemoryAccessDeniedError) and self._is_memory_effect(lease, failed_index))):
+            return FailureKind.PERMANENT
+        kind = kind_of(exc)
+        if kind is FailureKind.LIMITED and not is_agent_turn(exc) and is_transient_bedrock_error(exc):
+            return FailureKind.TEMPORARY  # A judge's provider, whose errors the shared rules don't know.
+        return kind
+
+    def _report(self, actor: str, key: str, batch: dict[str, Any], error: str, permanent: bool) -> None:
+        principal, attempts = f"{actor}[{key}]", batch["attempts"]
+        correlation_id, about = batch["correlation_id"], f"batch={batch['batch_id']}"
+        attributes = {"org.name": self._instances.current.org_name, "org.actor": actor}
+        if batch.get("dead"):
+            self._record_flight(correlation_id, principal, "OUTBOX_BATCH_DEAD",
+                                f"{about} attempts={attempts} error={batch['last_error']}")
+            _log.error("Outbox batch %s for %s dead-lettered after %s attempts: %s", batch["batch_id"], principal, attempts, error)
+            delivery_metrics().batch_dead_lettered({**attributes, "org.permanent": permanent})
+            return
+        following = batch["next_attempt_at_utc"]
+        self._record_flight(correlation_id, principal, "OUTBOX_BATCH_RETRY_FAILED",
+                            f"{about} attempts={attempts} next={following} error={batch['last_error']}")
+        if not warns_after(attempts):
+            return
+        if not is_late(attempts - 1):
+            delivery_metrics().batch_late(attributes)
+        status = (f"failing since {batch['first_failed_at_utc']}, attempts={attempts}, next={following}, "
+                  f"gives up by {format_utc(self._retry_policy().window_end(batch, self._now()))}")
+        self._record_flight(correlation_id, principal, "OUTBOX_BATCH_RETRYING", f"{about} {status} error={batch['last_error']}")
+        _log.warning("Outbox batch %s for %s is not delivered yet: %s: %s", batch["batch_id"], principal, status, error)
+
+    def may_repeat_tool_call(self, batch: dict[str, Any]) -> bool:
+        """Whether delivering the rest of the batch can repeat an irreversible call. A stateless actor or an agent keeps nothing
+        that shows whether its tools were called. A stateful actor commits its own batch. This looks at every effect that isn't
+        stored as delivered: when a checkpoint fails, the call that was tried can be behind the stored cursor."""
+        kernel = self._instances.current.kernel
+
+        def may_repeat(effect: dict[str, Any]) -> bool:
+            if effect["kind"] != "emit":
+                return effect["kind"] == "invoke_tool"
+            target = effect["envelope"]["target"]
+            return target in kernel.agents or bool(kernel.actors.get(target, {}).get("isStateless"))
+
+        return any(may_repeat(effect) for effect in batch["effects"][int(batch.get("delivered_through") or 0):])
+
+    def record_stopped(self, actor: str, key: str, batch: dict[str, Any]) -> None:
+        """Records that an operator stopped a batch, which is dead now."""
+        self._report(actor, key, batch, batch["last_error"], permanent=False)
+        self._escalate_dead_agent_emit(batch, int(batch.get("delivered_through") or 0), StoppedByOperator())
 
     def _is_memory_effect(self, lease: _Lease, index: int | None) -> bool:
         """Only a batch's own memory effect stays denied. A receiver that was denied runs again under the active bundle."""

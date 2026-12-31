@@ -1807,6 +1807,30 @@ public static partial class RuntimeCertificationHarness
         }
         """;
 
+    /// <summary>One turn that pays twice, in one batch.</summary>
+    private const string TckFailedDeliverySpec = """
+        org TckFailedDelivery version "1.0.0"
+        msg Start(id: Id, n: Int)
+        irreversible tool Ledger { charge(id: Id, n: Int) -> Str }
+        actor Payer[id: Id] {
+          state { paid: Int = 0 }
+          on s: Start from Client {
+            paid = paid + 1
+            call Ledger.charge(s.id, 1)
+            call Ledger.charge(s.id, 2)
+          }
+        }
+        verify V {
+          bounds { Id: {"A"} max_mailboxes: 4 max_agent_steps: 0 }
+          input Client : Start -> Payer
+          invariant NonNeg: forall p in Payer: p.paid >= 0
+        }
+        """;
+
+    private sealed record FailedDeliveries(FailedDeliveryStep[] Steps, int DistinctKeys, int Warnings);
+    private sealed record FailedDeliveryStep(
+        int Calls, bool Pending, bool Dead, int Attempts, int DeliveredThrough, double? NextInSec, string? Change);
+
     private static async Task<CertificationSuiteResult> RunSuite13InternalDeliveryAsync(
         IRuntimeTckAdapter adapter, IReadOnlySet<string> capabilities, string tmpDir, CancellationToken ct)
     {
@@ -1832,6 +1856,9 @@ public static partial class RuntimeCertificationHarness
             internal_concurrency = 16
             retry_concurrency = 8
             retry_backoff_ms = [10, 200]
+            failure_backoff_sec = [1, 60]
+            failure_window_hours = 12
+            failure_max_attempts = 4
 
             [delivery.targets.Receiver]
             max_concurrency = 2
@@ -1849,11 +1876,20 @@ public static partial class RuntimeCertificationHarness
         var rValid = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = bundleObj.DeepClone(), ["bindingsPath"] = validToml }, ct).ConfigureAwait(false);
         var rBad = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = bundleObj.DeepClone(), ["bindingsPath"] = badToml }, ct).ConfigureAwait(false);
         var rUnk = await adapter.InvokeAsync("validate_bindings", new JsonObject { ["bundle"] = bundleObj.DeepClone(), ["bindingsPath"] = unknownKeyToml }, ct).ConfigureAwait(false);
-        var bindingsOk = rValid.Ok && rValid.Result?["valid"]?.GetValue<bool>() == true
+        var acceptedFailureKeys = new List<string>();
+        foreach (var line in new[] { "failure_backoff_sec = [60, 1]", "failure_window_hours = -1", "failure_max_attempts = 0" })
+        {
+            var failureToml = Path.Combine(tmpDir, "delivery-failure.toml");
+            File.WriteAllText(failureToml, $"[delivery]\n{line}\n");
+            var response = await adapter.InvokeAsync("validate_bindings",
+                new JsonObject { ["bundle"] = bundleObj.DeepClone(), ["bindingsPath"] = failureToml }, ct).ConfigureAwait(false);
+            if (response.Ok && response.Result?["valid"]?.GetValue<bool>() != false) acceptedFailureKeys.Add(line);
+        }
+        var bindingsOk = acceptedFailureKeys.Count == 0 && rValid.Ok && rValid.Result?["valid"]?.GetValue<bool>() == true
             && (!rBad.Ok || rBad.Result?["valid"]?.GetValue<bool>() == false)
             && (!rUnk.Ok || rUnk.Result?["valid"]?.GetValue<bool>() == false);
         checks.Add(new("13.1", "[delivery] and [delivery.targets.<Target>] bindings parse and reject invalid values", bindingsOk,
-            $"valid={rValid.Ok}/{rValid.Result?["valid"]} negRejected={!rBad.Ok || rBad.Result?["valid"]?.GetValue<bool>() == false} unkRejected={!rUnk.Ok || rUnk.Result?["valid"]?.GetValue<bool>() == false}"));
+            $"valid={rValid.Ok}/{rValid.Result?["valid"]} negRejected={!rBad.Ok || rBad.Result?["valid"]?.GetValue<bool>() == false} unkRejected={!rUnk.Ok || rUnk.Result?["valid"]?.GetValue<bool>() == false} wronglyAccepted=[{string.Join("; ", acceptedFailureKeys)}]"));
 
         // 13.2 Lease-fenced delivered_through cursor persistence.
         var rCursor = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
@@ -1950,6 +1986,68 @@ public static partial class RuntimeCertificationHarness
             && rLimit.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
         checks.Add(new("13.8", "A stateless actor at its max_concurrency defers a stored message before its turn starts", limitOk,
             rLimit.Ok ? rLimit.Result?.ToJsonString() ?? "" : rLimit.ErrorMessage ?? "error"));
+
+        // 13.9 to 13.14 Failed deliveries. The tool answers with these statuses: 0 refuses the connection, -1 is an unknown error.
+        // The turn pays twice, so a call that succeeds is followed by the second one with its own key.
+        const double hour = 3600;
+        var payerBundle = ParseBundleObj(OrgBundle.Build(AorgParser.Parse(TckFailedDeliverySpec), TckFailedDeliverySpec,
+            new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK")));
+        async Task<(FailedDeliveries? Run, string Detail)> FailAsync(int[] answers, params JsonObject[] steps)
+        {
+            var response = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
+            {
+                ["scenario"] = "failed_deliveries",
+                ["bundle"] = payerBundle.DeepClone(),
+                ["answers"] = new JsonArray([.. answers.Select(a => (JsonNode)a)]),
+                ["steps"] = new JsonArray([.. steps])
+            }, ct).ConfigureAwait(false);
+            if (!response.Ok || response.Result is null) return (null, response.ErrorMessage ?? "error");
+            return (response.Result.Deserialize<FailedDeliveries>(JsonSerializerOptions.Web), response.Result.ToJsonString());
+        }
+        static JsonObject After(double seconds, bool restart = false, string? operation = null, int recoveries = 1, double every = 0)
+            => new() { ["advanceSec"] = seconds, ["restart"] = restart, ["operator"] = operation, ["recoveries"] = recoveries, ["everySec"] = every };
+        static bool Waits(FailedDeliveryStep step, int calls, double longest)
+            => step.Calls == calls && step is { Pending: true, Dead: false } && step.NextInSec is { } next && next <= longest + 0.01 && next >= longest * 0.8 - 0.01;
+
+        var (waiting, waitingDetail) = await FailAsync([503, 0, 429, 200],
+            After(0.5), After(0.6), After(0.5, restart: true), After(1.6), After(4.1)).ConfigureAwait(false);
+        checks.Add(new("13.9", "A failed delivery waits for its stored next attempt, also after a restart, and the waits double",
+            waiting is { DistinctKeys: 2, Steps: [var w0, { Calls: 1 }, var w2, { Calls: 2 }, var w4, { Calls: 5, Pending: false }] }
+                && Waits(w0, 1, 1) && Waits(w2, 2, 2) && Waits(w4, 3, 4), waitingDetail));
+
+        var (refused, refusedDetail) = await FailAsync([422, 200], After(hour)).ConfigureAwait(false);
+        var (unknown, unknownDetail) = await FailAsync([-1], After(0, recoveries: 10, every: 301)).ConfigureAwait(false);
+        var (denied, deniedDetail) = await FailAsync([403], After(0, recoveries: 10, every: 301)).ConfigureAwait(false);
+        checks.Add(new("13.10", "A refused request is not repeated, and an unknown error or a refused credential 8 times at most",
+            refused is { Steps: [_, { Calls: 1, Dead: true }] } && unknown is { Steps: [_, { Calls: 8, Dead: true }] }
+                && denied is { Steps: [_, { Calls: 8, Dead: true }] }, $"{refusedDetail} {unknownDetail} {deniedDetail}"));
+
+        var (outage, outageDetail) = await FailAsync([.. Enumerable.Repeat(503, 60), 404, 200],
+            After(0, recoveries: 5, every: 9), After(301, recoveries: 60, every: 301)).ConfigureAwait(false);
+        checks.Add(new("13.11", "An outage of hours ends in one delivery with the same idempotency key, after an early warning",
+            outage is { DistinctKeys: 2, Warnings: >= 4 and <= 6, Steps: [_, { Pending: true }, { Calls: 63, Pending: false }] }, outageDetail));
+
+        var (window, windowDetail) = await FailAsync([.. Enumerable.Repeat(503, 400)],
+            After(301, recoveries: 300, every: 301), After(0, operation: "requeue"), After(0, operation: "requeue_confirmed")).ConfigureAwait(false);
+        var (down, downDetail) = await FailAsync([0, 200],
+            After(30 * hour, restart: true), After(0, operation: "requeue"), After(0, operation: "requeue_confirmed")).ConfigureAwait(false);
+        checks.Add(new("13.12", "After the retry window, also when the host was down, only a confirmed requeue sends the call again",
+            window is { Steps: [_, { Dead: true, Calls: >= 200 and <= 330 } given, { Change: "needs_confirmation", Dead: true } kept, { Change: "done", Dead: false } sent] }
+                && kept.Calls == given.Calls && sent.Calls == given.Calls + 1
+                && down is { Steps: [_, { Calls: 1, Dead: true }, { Calls: 1, Change: "needs_confirmation" }, { Calls: 3, Change: "done", Pending: false }] },
+            $"{windowDetail} {downDetail}"));
+
+        var (progress, progressDetail) = await FailAsync([503, 503, 503, 200, 503],
+            After(0, recoveries: 3, every: 9), After(9)).ConfigureAwait(false);
+        checks.Add(new("13.13", "The attempts and the retry window belong to one effect and start again for the next",
+            progress is { DistinctKeys: 2, Steps: [_, { Calls: 3, Attempts: 3, DeliveredThrough: 0 }, { Attempts: 1, DeliveredThrough: 1 } next2] }
+                && Waits(next2, 5, 1), progressDetail));
+
+        var (operated, operatedDetail) = await FailAsync([503, 503, 503, 200],
+            After(0, operation: "retry"), After(0, operation: "stop"), After(hour), After(0, operation: "requeue"), After(9)).ConfigureAwait(false);
+        checks.Add(new("13.14", "An operator can try a waiting delivery at once, stop it, and requeue it",
+            operated is { Steps: [_, { Calls: 2, Change: "done" }, { Calls: 2, Change: "done", Dead: true }, { Calls: 2, Dead: true },
+                { Calls: 3, Change: "done", Dead: false }, _] }, operatedDetail));
 
         return new(number, id, title, checks.All(c => c.Passed), checks);
     }
