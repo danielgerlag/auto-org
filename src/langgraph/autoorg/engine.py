@@ -231,6 +231,8 @@ class AutoOrgLangGraphEngine:
             is_stateless=lambda name: bool(self.kernel.actors.get(name, {}).get("isStateless")),
             record_flight=self._record_flight, retry=lambda *batch: self._deliveries.retry(*batch), now=self._utc_now,
         )
+        self._recovery_slots = threading.BoundedSemaphore(_RECOVERY_CONCURRENCY)
+        self._recovery_wait_seconds = 10.0
         self._owner_cascade = threading.BoundedSemaphore(self.bindings.ingress.cascade_concurrency)
 
         self.files: FileStore = file_store or create_file_store(self.bindings.files, base_dir)
@@ -1034,32 +1036,33 @@ class AutoOrgLangGraphEngine:
     def recover_stale_distributed_outboxes(self, min_age_seconds: float = 3.0) -> int:
         """Recover batches by their original age, including non-actor destinations and approvals."""
         # Several actors at once, those that never failed first: a tool that is down can hold each of its calls until they time out.
-        stale = sorted(self.actor_store.load_stale_pending_outboxes(min_age_seconds),
-                       key=lambda entry: any(b.get("first_failed_at_utc") for b in entry.pending_batches))
-        if len(stale) < 2:
-            return self._recover_entries(stale, reason="reaper", catch_per_batch=True)
-        waiting = deque(stale)
+        waiting = deque(sorted(self.actor_store.load_stale_pending_outboxes(min_age_seconds),
+                               key=lambda entry: any(b.get("first_failed_at_utc") for b in entry.pending_batches)))
         recovered: list[int] = []
-        errors: list[BaseException] = []
 
         def work() -> None:
-            while not errors:
-                try:
-                    entry = waiting.popleft()
-                except IndexError:
-                    return
-                try:
-                    recovered.append(self._recover_entries([entry], reason="reaper", catch_per_batch=True))
-                except BaseException as exc:
-                    errors.append(exc)
+            try:
+                while True:
+                    try:
+                        entry = waiting.popleft()
+                    except IndexError:
+                        return
+                    try:
+                        recovered.append(self._recover_entries([entry], reason="reaper", catch_per_batch=True))
+                    except Exception:
+                        _log.exception("Recovery of %s[%s] failed", entry.actor_name, entry.key)
+            finally:
+                self._recovery_slots.release()
 
         # Not a ThreadPoolExecutor: the interpreter waits for its threads on exit, so a tool that hangs would keep the process alive.
-        workers = [threading.Thread(target=work, name=f"aorg-outbox-recovery-{n}", daemon=True)
-                   for n in range(min(len(stale), _RECOVERY_CONCURRENCY))]
+        workers: list[threading.Thread] = []
+        count = len(waiting)
+        while len(workers) < count and self._recovery_slots.acquire(blocking=False):
+            workers.append(threading.Thread(target=work, name="aorg-outbox-recovery", daemon=True))
+            workers[-1].start()
+        # A call that hangs keeps its slot, but the next sweep must still find what the other actors have to retry.
+        deadline = time.monotonic() + self._recovery_wait_seconds
         for worker in workers:
-            worker.start()
-        for worker in workers:
-            worker.join()
-        if errors:
-            raise errors[0]
+            worker.join(max(0.0, deadline - time.monotonic()))
+        waiting.clear()
         return sum(recovered)

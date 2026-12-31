@@ -310,6 +310,37 @@ def test_recovery_does_not_let_one_slow_call_hold_up_the_others(desk):
     assert desk.engine.list_retrying_outbox_batches() == []
 
 
+def test_a_call_that_hangs_does_not_stop_the_retries_of_other_actors(desk):
+    desk.engine._recovery_wait_seconds = 0.5
+    desk.answer = lambda: _raise(HttpError(503))
+    for key in ("A", "B"):
+        with pytest.raises(HttpError):
+            desk.engine.submit_external("c", "Client", "OrderActor", "PayOrder", {"order_id": key, "amount_usd": 3}, f"e-{key}")
+    released = threading.Event()
+
+    def answer():
+        if ":A:" in desk.calls[-1][1]:
+            released.wait(30)
+            return "ok"
+        raise HttpError(503)
+
+    def retry(key):
+        batch, = desk.store.load_one("OrderActor", key).pending_batches
+        assert desk.engine.retry_outbox_batch_now(batch["batch_id"]).change is BatchChange.DONE
+
+    desk.answer = answer
+    retry("A")
+    desk.engine.recover_stale_distributed_outboxes(0)
+    try:
+        for _ in range(2):
+            calls = len(desk.calls)
+            retry("B")
+            desk.engine.recover_stale_distributed_outboxes(0)
+            assert len(desk.calls) == calls + 1
+    finally:
+        released.set()
+
+
 class StorageError(Exception):
     __module__ = "azure.core.exceptions"
     __qualname__ = "AzureError"
