@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Http.Json;
-using System.Net.Sockets;
 using System.Text.Json;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
@@ -31,13 +30,6 @@ public sealed class VisualizerCounterexampleTests
             invariant ManagerOver100: forall p in PayActor: (p.paid && p.amount > 100) implies (Manager in p.approvals)
           }
         """;
-
-    private static int GetFreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
 
     private static string FindRepoRoot()
     {

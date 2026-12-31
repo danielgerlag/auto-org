@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Http.Json;
-using System.Net.Sockets;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
@@ -28,13 +27,6 @@ public sealed class VisualizerAccessTests
         "/", "/api/bootstrap", "/api/role-tasks/pending", "/api/telemetry", "/api/correlations", "/api/flights",
         "/api/state/PayActor/keys", "/api/stream", "/api/counterfactual", "/v1/sandboxes", "/mission/discovery", "/mission/index.html"
     ];
-
-    private static int GetFreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
 
     private static async Task<(WebApplication App, OrgFabricEngine Engine, HttpClient Http)> StartAsync(bool? allowAnonymousLoopback)
     {

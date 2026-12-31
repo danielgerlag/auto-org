@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
@@ -180,7 +179,7 @@ public class PostgresBackpressureAndHttpErrorTests
     [Fact]
     public async Task StructuredErrorMiddleware_Returns503WithRetryAfter_OnTransientStoreError_AndStructured500Otherwise()
     {
-        var port = FreePort();
+        var port = GetFreePort();
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
         var app = builder.Build();
@@ -260,7 +259,7 @@ public class PostgresBackpressureAndHttpErrorTests
         await using var inbox = new IngressInbox(engine, faultyStore, new IngressBindingEntry(Inbox: "on", Mode: "sync", SyncWaitSeconds: 5));
         inbox.Start();
 
-        var port = FreePort();
+        var port = GetFreePort();
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
         var app = builder.Build();
@@ -378,7 +377,7 @@ public class PostgresBackpressureAndHttpErrorTests
             new IngressBindingEntry(Inbox: "on", Mode: "sync", SyncWaitSeconds: 5), scope: run);
         inbox.Start();
 
-        var port = FreePort();
+        var port = GetFreePort();
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
         await using var app = builder.Build();
@@ -469,7 +468,7 @@ public class PostgresBackpressureAndHttpErrorTests
             new Dictionary<string, object?>(), DateTimeOffset.UtcNow);
         await inner.UpsertAsync(gate, CancellationToken.None);
 
-        var port = FreePort();
+        var port = GetFreePort();
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
         var app = builder.Build();
@@ -592,7 +591,7 @@ public class PostgresBackpressureAndHttpErrorTests
         Assert.True(afterCancel.CanClaim(JsonSerializer.Serialize(rejectBody), "op@local"));
 
         // 2. Post-commit cascade failure still reports applied=true and removes the pending row.
-        var port = FreePort();
+        var port = GetFreePort();
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls($"http://127.0.0.1:{port}");
         var app = builder.Build();
@@ -686,13 +685,6 @@ public class PostgresBackpressureAndHttpErrorTests
             => FailRemove
                 ? Task.FromException<DeferredRoleTaskRecord?>(new PostgresException("sorry, too many clients already", "FATAL", "FATAL", "53300"))
                 : inner.TryRemoveAsync(scope, taskId, ct);
-    }
-
-    private static int FreePort()
-    {
-        using var l = new TcpListener(IPAddress.Loopback, 0);
-        l.Start();
-        return ((IPEndPoint)l.LocalEndpoint).Port;
     }
 
     private static string FindRepoRoot()

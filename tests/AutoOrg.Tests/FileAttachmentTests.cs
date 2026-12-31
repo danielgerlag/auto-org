@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Http.Headers;
-using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -66,13 +65,6 @@ public sealed class FileAttachmentTests
             invariant ValidCount: forall a in IntakeActor: a.attachment_count >= 0
           }
         """;
-
-    private static int GetFreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
 
     [Fact]
     public void Parse_StaticAnalysis_Contracts_And_Verifier_Support_File_Types()

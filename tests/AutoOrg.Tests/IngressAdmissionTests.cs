@@ -1,7 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics.Metrics;
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
@@ -59,13 +58,6 @@ public sealed class IngressAdmissionTests
         new Dictionary<string, ModelTierBinding> { ["m"] = new("fake") },
         new Dictionary<string, DecisionTierBinding>(),
         IngressBinding: ingress);
-
-    private static int GetFreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
 
     private static async Task Eventually(Func<bool> condition, string what)
     {

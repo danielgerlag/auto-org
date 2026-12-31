@@ -604,12 +604,7 @@ public sealed class PortableSandboxTests
                 secret_env = "GITHUB_TOKEN"
                 """);
 
-            int freePort;
-            using (var l = new TcpListener(IPAddress.Loopback, 0))
-            {
-                l.Start();
-                freePort = ((IPEndPoint)l.LocalEndpoint).Port;
-            }
+            var freePort = GetFreePort();
             await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
                 Mode = "appliance",
@@ -1468,12 +1463,7 @@ public sealed class PortableSandboxTests
     [Fact]
     public async Task AgentSandboxManager_EagerlyStartsEgressProxy_WhenProxyPortConfigured()
     {
-        int freePort;
-        using (var probe = new TcpListener(IPAddress.Loopback, 0))
-        {
-            probe.Start();
-            freePort = ((IPEndPoint)probe.LocalEndpoint).Port;
-        }
+        var freePort = GetFreePort();
 
         var tmp = Path.Combine(Path.GetTempPath(), $"aorg-eager-proxy-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tmp);

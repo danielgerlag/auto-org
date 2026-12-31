@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Http.Json;
-using System.Net.Sockets;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using AutoOrg.Core;
@@ -62,13 +61,6 @@ public sealed class OrleansProviderTests
     public void ProviderCanBeSelectedOnCommandLine()
         => Assert.Equal("postgres", AutoOrgServerOptions.ParseArgs(["--orleans-provider", "postgres"]).OrleansProvider);
 
-    private static int FreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
-
     [OrleansProviderTheory]
     [InlineData("postgres", "AUTOORG_ORLEANS_POSTGRES")]
     [InlineData("redis", "AUTOORG_ORLEANS_REDIS")]
@@ -99,8 +91,8 @@ public sealed class OrleansProviderTests
                 SpecPath = specPath, ClusterMode = "orleans", OrleansProvider = provider,
                 OrleansStorageConn = connection, OrleansTableUri = null,
                 ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
-                Port = FreePort(), BindHost = "127.0.0.1", PodIp = "127.0.0.1",
-                OrleansSiloPort = FreePort(), OrleansGatewayPort = FreePort()
+                Port = GetFreePort(), BindHost = "127.0.0.1", PodIp = "127.0.0.1",
+                OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort()
             });
 
         using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
@@ -218,11 +210,11 @@ public sealed class OrleansProviderTests
                 RoleTaskModeOverride = "deferred",
                 ClusterMode = "orleans",
                 OrleansUseLocalhost = true,
-                Port = FreePort(),
+                Port = GetFreePort(),
                 BindHost = "127.0.0.1",
                 PodIp = "127.0.0.1",
-                OrleansSiloPort = FreePort(),
-                OrleansGatewayPort = FreePort()
+                OrleansSiloPort = GetFreePort(),
+                OrleansGatewayPort = GetFreePort()
             });
 
             server.Engine!.RegisterExternalAgent("ReceiptAnalystAgent", shell =>
@@ -427,11 +419,11 @@ public sealed class OrleansProviderTests
                 ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
                 ClusterMode = "orleans",
                 OrleansUseLocalhost = true,
-                Port = FreePort(),
+                Port = GetFreePort(),
                 BindHost = "127.0.0.1",
                 PodIp = "127.0.0.1",
-                OrleansSiloPort = FreePort(),
-                OrleansGatewayPort = FreePort()
+                OrleansSiloPort = GetFreePort(),
+                OrleansGatewayPort = GetFreePort()
             });
 
             server.Engine!.RegisterExternalAgent("TriageAgent", shell =>
@@ -535,11 +527,11 @@ public sealed class OrleansProviderTests
                 ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
                 ClusterMode = "orleans",
                 OrleansUseLocalhost = true,
-                Port = FreePort(),
+                Port = GetFreePort(),
                 BindHost = "127.0.0.1",
                 PodIp = "127.0.0.1",
-                OrleansSiloPort = FreePort(),
-                OrleansGatewayPort = FreePort()
+                OrleansSiloPort = GetFreePort(),
+                OrleansGatewayPort = GetFreePort()
             });
 
             server.Engine!.RegisterExternalAgent("AnalystAgent", shell =>
@@ -642,11 +634,11 @@ public sealed class OrleansProviderTests
                 ProofPolicyOverride = ProofPolicy.UnsafeUnverified,
                 ClusterMode = "orleans",
                 OrleansUseLocalhost = true,
-                Port = FreePort(),
+                Port = GetFreePort(),
                 BindHost = "127.0.0.1",
                 PodIp = "127.0.0.1",
-                OrleansSiloPort = FreePort(),
-                OrleansGatewayPort = FreePort()
+                OrleansSiloPort = GetFreePort(),
+                OrleansGatewayPort = GetFreePort()
             });
 
             server.Engine!.RegisterExternalAgent("IntakeAgent", shell =>

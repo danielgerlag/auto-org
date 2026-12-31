@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -407,13 +406,6 @@ public sealed partial class IngressInboxTests
         BaseDirectory: baseDir,
         ActorBinding: actors,
         IngressBinding: ingress);
-
-    private static int GetFreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
 
     private static async Task Eventually(Func<bool> condition, string what, int timeoutMs = 10_000)
     {

@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
@@ -220,11 +219,7 @@ public sealed class RedirectCredentialTests
 
         public Server()
         {
-            using (var probe = new TcpListener(IPAddress.Loopback, 0))
-            {
-                probe.Start();
-                Url = $"http://127.0.0.1:{((IPEndPoint)probe.LocalEndpoint).Port}";
-            }
+            Url = $"http://127.0.0.1:{GetFreePort()}";
             _listener.Prefixes.Add(Url + "/");
             _listener.Start();
             _loop = Task.Run(ServeAsync);

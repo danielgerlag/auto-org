@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Net;
-using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -89,7 +88,7 @@ public sealed class OrleansProofPolicyTests : IDisposable
     private async Task WithSiloAsync(OrleansActorSettings settings, Func<IGrainFactory, Task> run)
     {
         using var host = Host.CreateDefaultBuilder()
-            .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: FreePort(), gatewayPort: FreePort()).UseInMemoryReminderService())
+            .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort()).UseInMemoryReminderService())
             .ConfigureServices(services =>
             {
                 services.AddKeyedSingleton<IGrainStorage>("AutoOrgStore", _storage);
@@ -251,11 +250,11 @@ public sealed class OrleansProofPolicyTests : IDisposable
             await File.WriteAllTextAsync(bundlePath, Signed("1.0.0", 1).ToManifestJson());
             await File.WriteAllTextAsync(keyPath, _key.ExportSubjectPublicKeyInfoPem());
             await File.WriteAllTextAsync(bindingsPath, "[ingress]\ninbox = \"off\"\n");
-            var port = FreePort();
+            var port = GetFreePort();
             await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
                 BundlePath = bundlePath, BindingsPath = bindingsPath, ProofTrustedKeyPaths = [keyPath], ProofReverify = false, MockTools = true,
-                ClusterMode = "orleans", OrleansUseLocalhost = true, OrleansSiloPort = FreePort(), OrleansGatewayPort = FreePort(),
+                ClusterMode = "orleans", OrleansUseLocalhost = true, OrleansSiloPort = GetFreePort(), OrleansGatewayPort = GetFreePort(),
                 Port = port, BindHost = "127.0.0.1", PodIp = "127.0.0.1"
             });
             await server.App.StartAsync();
@@ -287,13 +286,6 @@ public sealed class OrleansProofPolicyTests : IDisposable
             await server.App.StopAsync();
         }
         finally { Directory.Delete(dir, true); }
-    }
-
-    private static int FreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
     private sealed class RecordingEffectHost(ConcurrentQueue<string> delivered, Func<Exception?> lookupError) : IOrleansEffectHost

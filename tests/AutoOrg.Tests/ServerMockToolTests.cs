@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
@@ -45,10 +44,7 @@ public sealed class ServerMockToolTests
             var specPath = Path.Combine(tmpDir, "typed.aorg");
             await File.WriteAllTextAsync(specPath, TypedToolSpec);
 
-            using var l = new TcpListener(IPAddress.Loopback, 0);
-            l.Start();
-            int port = ((IPEndPoint)l.LocalEndpoint).Port;
-            l.Stop();
+            var port = GetFreePort();
 
             await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
@@ -110,10 +106,7 @@ public sealed class ServerMockToolTests
             var specPath = Path.Combine(tmpDir, "extern.aorg");
             await File.WriteAllTextAsync(specPath, ExternSpec);
 
-            using var l = new TcpListener(IPAddress.Loopback, 0);
-            l.Start();
-            int port = ((IPEndPoint)l.LocalEndpoint).Port;
-            l.Stop();
+            var port = GetFreePort();
 
             await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
@@ -195,10 +188,7 @@ public sealed class ServerMockToolTests
             var specPath = Path.Combine(tmpDir, "extern.aorg");
             await File.WriteAllTextAsync(specPath, ExternSpec);
 
-            using var l = new TcpListener(IPAddress.Loopback, 0);
-            l.Start();
-            int port = ((IPEndPoint)l.LocalEndpoint).Port;
-            l.Stop();
+            var port = GetFreePort();
 
             await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {
@@ -230,10 +220,7 @@ public sealed class ServerMockToolTests
         Directory.CreateDirectory(tmpDir);
         try
         {
-            using var l = new TcpListener(IPAddress.Loopback, 0);
-            l.Start();
-            int port = ((IPEndPoint)l.LocalEndpoint).Port;
-            l.Stop();
+            var port = GetFreePort();
 
             await using var srv = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
             {

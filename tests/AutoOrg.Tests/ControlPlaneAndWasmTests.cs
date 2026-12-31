@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Http.Headers;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Core;
@@ -18,13 +17,6 @@ namespace AutoOrg.Tests;
 
 public sealed class ControlPlaneAndWasmTests
 {
-    private static int GetFreePort()
-    {
-        using var listener = new TcpListener(IPAddress.Loopback, 0);
-        listener.Start();
-        return ((IPEndPoint)listener.LocalEndpoint).Port;
-    }
-
     private const string WasmOrderSpec = """
         org WasmPricingOrg version "1.0.0"
           msg PlaceOrder(order_id: Id, amount_usd: Int)

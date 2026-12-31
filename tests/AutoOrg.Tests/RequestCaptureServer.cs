@@ -1,6 +1,5 @@
 using System.Collections.Specialized;
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 
 namespace AutoOrg.Tests;
@@ -12,7 +11,7 @@ internal sealed class RequestCaptureServer : IDisposable
 
     public RequestCaptureServer(int status, string body, IReadOnlyDictionary<string, string>? headers = null)
     {
-        Url = $"http://127.0.0.1:{FreePort()}/";
+        Url = $"http://127.0.0.1:{GetFreePort()}/";
         _listener.Prefixes.Add(Url);
         _listener.Start();
         _ = Task.Run(async () =>
@@ -42,13 +41,6 @@ internal sealed class RequestCaptureServer : IDisposable
     {
         _listener.Stop();
         _listener.Close();
-    }
-
-    private static int FreePort()
-    {
-        using var probe = new TcpListener(IPAddress.Loopback, 0);
-        probe.Start();
-        return ((IPEndPoint)probe.LocalEndpoint).Port;
     }
 }
 

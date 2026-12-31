@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Net;
-using System.Net.Sockets;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
@@ -326,7 +325,7 @@ public sealed class MemoryGrantUpgradeTests
     {
         await using var desk = new Desk();
         using var host = Host.CreateDefaultBuilder()
-            .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: FreePort(), gatewayPort: FreePort())
+            .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
                 .AddMemoryGrainStorage("AutoOrgStore").UseInMemoryReminderService())
             .ConfigureServices(services => services.AddSingleton(OrleansTestSettings.For(Bundle(Source))).AddSingleton<IOrleansEffectHost>(
                 sp => new DeclarativeOrleansEffectHost(desk.Engine, sp.GetRequiredService<IGrainFactory>())))
@@ -359,13 +358,6 @@ public sealed class MemoryGrantUpgradeTests
         await NoteAsync("regrouped");
         Assert.Equal(["before", "regrouped"], desk.Engine.Memory.PeekCanonical("Trail"));
         await host.StopAsync();
-
-        static int FreePort()
-        {
-            using var listener = new TcpListener(IPAddress.Loopback, 0);
-            listener.Start();
-            return ((IPEndPoint)listener.LocalEndpoint).Port;
-        }
     }
 
     private static async Task<string> Write(AgentTurn turn, string tool, string key, string value)

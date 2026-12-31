@@ -1,5 +1,4 @@
 using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using AutoOrg.Cli;
@@ -449,12 +448,7 @@ public class McpImportCommandTests
 
         public static Task<TestHttpMcpServer> StartAsync(string? expectedAuthHeader, bool useSse = false, bool failInitialize = false)
         {
-            using var sock = new TcpListener(IPAddress.Loopback, 0);
-            sock.Start();
-            var port = ((IPEndPoint)sock.LocalEndpoint).Port;
-            sock.Stop();
-
-            var prefix = $"http://127.0.0.1:{port}/";
+            var prefix = $"http://127.0.0.1:{GetFreePort()}/";
             var listener = new HttpListener();
             listener.Prefixes.Add(prefix);
             listener.Start();

@@ -314,12 +314,9 @@ public sealed class PersistenceLifecycleTests
     [Fact]
     public async Task WebhookFailureKeepsSourceBatchAndRetryUsesSameEnvelopeId()
     {
-        var reservation = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
-        reservation.Start();
-        var port = ((System.Net.IPEndPoint)reservation.LocalEndpoint).Port;
-        reservation.Stop();
         using var listener = new System.Net.HttpListener();
-        listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+        var url = $"http://127.0.0.1:{GetFreePort()}/";
+        listener.Prefixes.Add(url);
         listener.Start();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var received = new List<string>();
@@ -339,7 +336,7 @@ public sealed class PersistenceLifecycleTests
         var batch = PersistenceContractTests.Batch("webhook");
         await store.CommitAsync("Counter", "k", PersistenceContractTests.State(1), batch);
         await using var engine = new OrgFabricEngine(Bundle(), ProofPolicy.DevBfs, Config, [], new AutoRespondRoleTaskHandler(), actorStateStore: store);
-        using var webhook = new WebhookEgressDispatcher(engine, $"http://127.0.0.1:{port}/", maxRetries: 1);
+        using var webhook = new WebhookEgressDispatcher(engine, url, maxRetries: 1);
         await Assert.ThrowsAsync<HttpRequestException>(() => engine.RecoverPendingOutboxesAsync(timeout.Token));
         Assert.Single((await store.LoadOneAsync("Counter", "k", PersistenceContractTests.Actor))!.PendingBatches);
         Assert.Empty(engine.GetExternalOutputs(batch.CorrelationId));
