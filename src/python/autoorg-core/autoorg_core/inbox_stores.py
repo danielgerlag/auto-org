@@ -7,15 +7,14 @@ import base64
 from contextlib import contextmanager
 from dataclasses import replace
 import json
-import os
 from pathlib import Path
 import secrets
 import threading
 import time
 from typing import Any, Callable, Iterator
 import logging
-import uuid
 
+from . import atomic_files
 from .bindings import ActorStoreBindingEntry, resolve_path
 from .ingress_inbox import (
     InboxAdmitDecision, InboxAdmitResult, InboxClaim, InboxEntry, InboxLimits, InboxOutcome, InboxOutput, InboxPage,
@@ -662,7 +661,7 @@ class JsonDirInboxStore(LocalInboxStore):
             (self._root / sub).mkdir(parents=True, exist_ok=True)
 
         def docs(kind: str) -> list[dict[str, Any]]:
-            return [json.loads(p.read_text(encoding="utf-8")) for p in sorted((self._root / kind).glob("*.json"))]
+            return [json.loads(atomic_files.read_text(p)) for p in sorted((self._root / kind).glob("*.json"))]
 
         self._restore(
             [parse_entry(d) for d in docs("entries")],
@@ -676,16 +675,11 @@ class JsonDirInboxStore(LocalInboxStore):
 
     @staticmethod
     def _write(path: Path, text: str) -> None:
-        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
-        tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
+        atomic_files.write_text(path, text)
 
     @staticmethod
     def _unlink(path: Path) -> None:
-        try:
-            path.unlink()
-        except FileNotFoundError:
-            pass
+        atomic_files.unlink(path)
 
     def _persist_entry(self, entry: InboxEntry) -> None:
         self._write(self._file("entries", entry.scope, entry.envelope_id), serialize_entry(entry))

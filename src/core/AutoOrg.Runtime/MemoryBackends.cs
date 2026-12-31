@@ -158,7 +158,7 @@ public sealed class JsonFileKvMemoryBackend : IMemoryStoreBackend
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(filePath))!);
         if (File.Exists(filePath))
         {
-            Restore(File.ReadAllText(filePath));
+            Restore(AtomicFileIO.ReadAllText(filePath));
         }
         _committed = Serialize();
     }
@@ -271,7 +271,7 @@ public sealed class JsonFileKvMemoryBackend : IMemoryStoreBackend
     private void PersistLocked()
     {
         var next = Serialize();
-        try { AtomicFileIO.WriteAllTextAtomic(_filePath, next); }
+        try { AtomicFileIO.WriteAllText(_filePath, next); }
         catch { Restore(_committed); throw; }
         _committed = next;
     }
@@ -312,29 +312,6 @@ internal static class MemoryStoreJson
     }
 }
 
-internal static class AtomicFileIO
-{
-    public static void WriteAllTextAtomic(string path, string content)
-    {
-        var full = Path.GetFullPath(path);
-        var dir = Path.GetDirectoryName(full)!;
-        Directory.CreateDirectory(dir);
-        var tmp = Path.Combine(dir, $".{Path.GetFileName(full)}.{Guid.NewGuid():N}.tmp");
-        try
-        {
-            using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                var bytes = new UTF8Encoding(false).GetBytes(content);
-                stream.Write(bytes);
-                stream.Flush(flushToDisk: true);
-            }
-            File.Move(tmp, full, overwrite: true);
-        }
-        finally { if (File.Exists(tmp)) File.Delete(tmp); }
-    }
-
-}
-
 /// <summary>Concrete `log` backend: append-only SHA-256 hash-chained JSONL audit log.</summary>
 public sealed class HashChainedJsonlLogBackend : IMemoryStoreBackend
 {
@@ -357,7 +334,7 @@ public sealed class HashChainedJsonlLogBackend : IMemoryStoreBackend
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(filePath))!);
         if (File.Exists(filePath))
         {
-            foreach (var line in File.ReadAllLines(filePath))
+            foreach (var line in AtomicFileIO.ReadAllText(filePath).Split('\n'))
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
                 var row = JsonSerializer.Deserialize<LogRow>(line);
@@ -377,7 +354,7 @@ public sealed class HashChainedJsonlLogBackend : IMemoryStoreBackend
             var ts = DateTimeOffset.UtcNow;
             var hash = ComputeRowHash(seq, author, content, _lastHash);
             var row = new LogRow(seq, ts, author, content, _lastHash, hash);
-            File.AppendAllText(_filePath, JsonSerializer.Serialize(row) + Environment.NewLine);
+            AtomicFileIO.AppendAllText(_filePath, JsonSerializer.Serialize(row) + Environment.NewLine);
             _rows.Add(row);
             _lastHash = hash;
         }
@@ -389,7 +366,7 @@ public sealed class HashChainedJsonlLogBackend : IMemoryStoreBackend
         {
             if (!File.Exists(_filePath)) return _rows.Count == 0;
             string prev = "GENESIS";
-            foreach (var line in File.ReadAllLines(_filePath))
+            foreach (var line in AtomicFileIO.ReadAllText(_filePath).Split('\n'))
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
                 var r = JsonSerializer.Deserialize<LogRow>(line);
@@ -438,7 +415,7 @@ public sealed class ContentAddressedArtifactBackend : IMemoryStoreBackend
         Directory.CreateDirectory(dirPath);
         if (File.Exists(_indexPath))
         {
-            Restore(File.ReadAllText(_indexPath));
+            Restore(AtomicFileIO.ReadAllText(_indexPath));
         }
         _committed = Serialize();
     }
@@ -450,7 +427,7 @@ public sealed class ContentAddressedArtifactBackend : IMemoryStoreBackend
             return _index.Select(m =>
             {
                 var blobPath = Path.Combine(_dirPath, $"{m.Sha256}.txt");
-                var text = File.Exists(blobPath) ? File.ReadAllText(blobPath) : "";
+                var text = File.Exists(blobPath) ? AtomicFileIO.ReadAllText(blobPath) : "";
                 return $"[{m.Name}@{m.Sha256[..8]}] {text}";
             }).ToList();
         }
@@ -471,7 +448,7 @@ public sealed class ContentAddressedArtifactBackend : IMemoryStoreBackend
     {
         var sha = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(content))).ToLowerInvariant();
         var blobPath = Path.Combine(_dirPath, $"{sha}.txt");
-        if (!File.Exists(blobPath)) AtomicFileIO.WriteAllTextAtomic(blobPath, content);
+        if (!File.Exists(blobPath)) AtomicFileIO.WriteAllText(blobPath, content);
         var name = string.IsNullOrWhiteSpace(key) ? $"doc_{Guid.NewGuid():N}" : key;
         if (!_index.Any(m => m.Sha256 == sha && m.Name == name))
             _index.Add(new ArtifactMeta(name, sha, author, DateTimeOffset.UtcNow));
@@ -544,7 +521,7 @@ public sealed class ContentAddressedArtifactBackend : IMemoryStoreBackend
     private void PersistLocked()
     {
         var next = Serialize();
-        try { AtomicFileIO.WriteAllTextAtomic(_indexPath, next); }
+        try { AtomicFileIO.WriteAllText(_indexPath, next); }
         catch { Restore(_committed); throw; }
         _committed = next;
     }
@@ -585,7 +562,7 @@ public sealed class FoundrySemanticMemoryBackend : IMemoryStoreBackend
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(filePath))!);
         if (File.Exists(filePath))
         {
-            var loaded = MemoryStoreJson.ParseEnvelope<PersistedStore>(StoreName, _filePath, File.ReadAllText(filePath), JsonValueKind.Array);
+            var loaded = MemoryStoreJson.ParseEnvelope<PersistedStore>(StoreName, _filePath, AtomicFileIO.ReadAllText(filePath), JsonValueKind.Array);
             _canonical.AddRange(loaded.Canonical);
             _staged.AddRange(loaded.Staged);
         }
@@ -716,7 +693,7 @@ public sealed class FoundrySemanticMemoryBackend : IMemoryStoreBackend
     private void PersistLocked()
     {
         var next = JsonSerializer.Serialize(new PersistedStore(_canonical, _staged));
-        try { AtomicFileIO.WriteAllTextAtomic(_filePath, next); }
+        try { AtomicFileIO.WriteAllText(_filePath, next); }
         catch
         {
             var old = JsonSerializer.Deserialize<PersistedStore>(_committed)!;

@@ -309,9 +309,7 @@ public sealed class JsonDirReminderStore : IReminderStore
         {
             Directory.CreateDirectory(_rootDir);
             var target = PathFor(actorName, key, reminderName);
-            var tmp = $"{target}.{Guid.NewGuid():N}.tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(dto));
-            File.Move(tmp, target, overwrite: true);
+            AtomicFileIO.WriteAllText(target, JsonSerializer.Serialize(dto), flush: false);
             listeners = _wakeupListeners.ToList();
         }
         foreach (var cb in listeners)
@@ -326,7 +324,7 @@ public sealed class JsonDirReminderStore : IReminderStore
         lock (_lock)
         {
             var target = PathFor(actorName, key, reminderName);
-            if (File.Exists(target)) File.Delete(target);
+            if (File.Exists(target)) AtomicFileIO.Delete(target);
         }
         return Task.CompletedTask;
     }
@@ -374,7 +372,7 @@ public sealed class JsonDirReminderStore : IReminderStore
             if (!Directory.Exists(_rootDir)) return Task.FromResult<DateTimeOffset?>(null);
             foreach (var file in Directory.EnumerateFiles(_rootDir, "*.reminder.json"))
             {
-                var dto = ParseReminderFile(File.ReadAllText(file));
+                var dto = ParseReminderFile(AtomicFileIO.ReadAllText(file));
                 if (dto is null) continue;
                 if (actorPrefix is not null && !dto.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
                 if (earliest is null || dto.NextDueAt < earliest.Value)
@@ -393,7 +391,7 @@ public sealed class JsonDirReminderStore : IReminderStore
             if (!Directory.Exists(_rootDir)) return Task.FromResult<IReadOnlyList<DueReminderTick>>(due);
             foreach (var file in Directory.GetFiles(_rootDir, "*.reminder.json"))
             {
-                var dto = ParseReminderFile(File.ReadAllText(file));
+                var dto = ParseReminderFile(AtomicFileIO.ReadAllText(file));
                 if (dto is null) continue;
                 if (actorPrefix is not null && !dto.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
                 if (dto.NextDueAt > now) continue;
@@ -401,9 +399,7 @@ public sealed class JsonDirReminderStore : IReminderStore
                 var period = dto.PeriodMs is { } pms and > 0 ? TimeSpan.FromMilliseconds(pms) : (TimeSpan?)null;
                 due.Add(new DueReminderTick(dto.ActorName, dto.Key, dto.ReminderName, dto.CorrelationId, dto.TickSeq + 1, dto.ScheduleId, now, period));
                 var leased = dto with { NextDueAt = now + LeaseDuration };
-                var tmp = $"{file}.{Guid.NewGuid():N}.tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(leased));
-                File.Move(tmp, file, overwrite: true);
+                AtomicFileIO.WriteAllText(file, JsonSerializer.Serialize(leased), flush: false);
             }
         }
         return Task.FromResult<IReadOnlyList<DueReminderTick>>(due);
@@ -422,7 +418,7 @@ public sealed class JsonDirReminderStore : IReminderStore
         var canonical = PathFor(tick.ActorName, tick.Key, tick.ReminderName);
         if (File.Exists(canonical))
         {
-            var dto = ParseReminderFile(File.ReadAllText(canonical));
+            var dto = ParseReminderFile(AtomicFileIO.ReadAllText(canonical));
             if (Matches(dto, tick)) return (canonical, dto!);
         }
 
@@ -430,7 +426,7 @@ public sealed class JsonDirReminderStore : IReminderStore
         foreach (var file in Directory.EnumerateFiles(_rootDir, "*.reminder.json"))
         {
             if (string.Equals(file, canonical, StringComparison.OrdinalIgnoreCase)) continue;
-            var dto = ParseReminderFile(File.ReadAllText(file));
+            var dto = ParseReminderFile(AtomicFileIO.ReadAllText(file));
             if (Matches(dto, tick)) return (file, dto!);
         }
         return null;
@@ -446,13 +442,11 @@ public sealed class JsonDirReminderStore : IReminderStore
             {
                 var baseTime = tick.ClaimedAt == default ? _time.GetUtcNow() : tick.ClaimedAt;
                 var updated = dto with { TickSeq = tick.TickSeq, NextDueAt = baseTime + TimeSpan.FromMilliseconds(pms) };
-                var tmp = $"{file}.{Guid.NewGuid():N}.tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(updated));
-                File.Move(tmp, file, overwrite: true);
+                AtomicFileIO.WriteAllText(file, JsonSerializer.Serialize(updated), flush: false);
             }
             else
             {
-                File.Delete(file);
+                AtomicFileIO.Delete(file);
             }
         }
         return Task.CompletedTask;
@@ -466,7 +460,7 @@ public sealed class JsonDirReminderStore : IReminderStore
             if (!Directory.Exists(_rootDir)) return Task.FromResult<IReadOnlyList<ScheduledReminderInfo>>(list);
             foreach (var file in Directory.EnumerateFiles(_rootDir, "*.reminder.json"))
             {
-                var dto = ParseReminderFile(File.ReadAllText(file));
+                var dto = ParseReminderFile(AtomicFileIO.ReadAllText(file));
                 if (dto is null) continue;
                 if (actorPrefix is not null && !dto.ActorName.StartsWith(actorPrefix, StringComparison.Ordinal)) continue;
                 list.Add(new ScheduledReminderInfo(

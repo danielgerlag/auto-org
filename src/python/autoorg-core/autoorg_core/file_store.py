@@ -4,13 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
-import os
 from pathlib import Path
 import threading
 import time
 from typing import Any, Callable, Iterable, Mapping
 import uuid
 
+from . import atomic_files
 from .bindings import FileStoreBindingEntry, SectionReader, resolve_path
 
 DEFAULT_MAX_BYTES = FileStoreBindingEntry.max_bytes
@@ -387,11 +387,11 @@ class LocalFileStore(FileStore):
         try:
             tmp_data.write_bytes(content)
             tmp_meta.write_text(json.dumps({"descriptor": desc.to_dict(), "stored_at": time.time()}), encoding="utf-8")
-            os.replace(tmp_data, data_path)
-            os.replace(tmp_meta, meta_path)
+            atomic_files.replace(tmp_data, data_path)
+            atomic_files.replace(tmp_meta, meta_path)
             return desc
         except Exception:
-            for p in (tmp_data, tmp_meta):
+            for p in (tmp_data, tmp_meta, data_path):
                 try:
                     p.unlink(missing_ok=True)
                 except OSError:
@@ -402,8 +402,8 @@ class LocalFileStore(FileStore):
         if not data_path.is_file() or not meta_path.is_file():
             return None
         try:
-            raw = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+            raw = json.loads(atomic_files.read_text(meta_path))
+        except (FileNotFoundError, json.JSONDecodeError):  # A file that is only in use isn't missing.
             return None
         stored_at = float(raw.get("stored_at") or 0.0)
         if self._ttl_sec is not None and (time.time() - stored_at) > self._ttl_sec:
@@ -425,13 +425,13 @@ class LocalFileStore(FileStore):
         cap = self.max_bytes if max_bytes is None else int(max_bytes)
         if desc.size_bytes > cap:
             raise FileStoreError("too_large", f"File '{file_id}' ({desc.size_bytes} bytes) exceeds read limit of {cap} bytes.")
-        return desc, data_path.read_bytes()
+        return desc, atomic_files.read_bytes(data_path)
 
     def delete(self, scope: str, file_id: str) -> bool:
         data_path, meta_path = self._paths(_normalize_scope(scope), _validate_file_id(file_id))
         existed = data_path.exists() or meta_path.exists()
-        data_path.unlink(missing_ok=True)
-        meta_path.unlink(missing_ok=True)
+        atomic_files.unlink(data_path)
+        atomic_files.unlink(meta_path)
         return existed
 
 

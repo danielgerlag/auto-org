@@ -5,12 +5,11 @@ from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager
 from copy import deepcopy
 import json
-import os
 from pathlib import Path
 import threading
 import time
 from typing import Any
-import uuid
+from . import atomic_files
 from .actor_store import file_gate, hashed_name
 
 
@@ -132,13 +131,13 @@ class JsonDirThreadStore(ThreadStore):
         with self._lock_for(str(p)):
             if not p.exists():
                 return None
-            raw = json.loads(p.read_text(encoding="utf-8"))
+            raw = json.loads(atomic_files.read_text(p))
             if self._ttl_sec is not None:
                 saved_ts = raw.get("saved_at_epoch") if isinstance(raw, dict) else None
                 if saved_ts is None:
                     saved_ts = p.stat().st_mtime
                 if (time.time() - float(saved_ts)) > self._ttl_sec:
-                    p.unlink(missing_ok=True)
+                    atomic_files.unlink(p)
                     return None
             if isinstance(raw, dict) and "history" in raw:
                 return raw["history"]
@@ -148,16 +147,13 @@ class JsonDirThreadStore(ThreadStore):
         p = self._path(agent_name, thread_key)
         with self._lock_for(str(p)):
             p.parent.mkdir(parents=True, exist_ok=True)
-            # Keep the staging path shorter than the hashed thread path on Windows.
-            tmp = p.parent / f".{uuid.uuid4().hex}.tmp"
             payload = {"thread_key": thread_key, "saved_at_epoch": time.time(), "history": history}
-            tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            os.replace(tmp, p)
+            atomic_files.write_text(p, json.dumps(payload, indent=2))
 
     def delete(self, agent_name: str, thread_key: str) -> None:
         p = self._path(agent_name, thread_key)
         with self._lock_for(str(p)):
-            p.unlink(missing_ok=True)
+            atomic_files.unlink(p)
 
     def list_keys(self, agent_name: str) -> list[str]:
         d = self.root_dir / hashed_name(agent_name)
@@ -167,7 +163,7 @@ class JsonDirThreadStore(ThreadStore):
         keys: list[str] = []
         for f in d.glob("*.thread.json"):
             try:
-                raw = json.loads(f.read_text(encoding="utf-8"))
+                raw = json.loads(atomic_files.read_text(f))
                 if self._ttl_sec is not None:
                     saved_ts = raw.get("saved_at_epoch") if isinstance(raw, dict) else None
                     if saved_ts is None:

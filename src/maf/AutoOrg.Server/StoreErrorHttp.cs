@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net.Sockets;
 using AutoOrg.Persistence.Postgres;
+using AutoOrg.Runtime;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.Logging;
@@ -30,6 +31,8 @@ public static class StoreErrorHttp
             {
                 case PostgresPoolSaturatedException sat:
                     retryAfterSeconds = sat.RetryAfterSeconds;
+                    return true;
+                case FileInUseException:
                     return true;
                 case PostgresException pg:
                     // 08xxx connection exceptions, 53xxx insufficient resources (incl. 53300 too_many_connections),
@@ -101,7 +104,7 @@ public static class StoreErrorHttp
                     {
                         ok = false,
                         code = StoreUnavailableCode,
-                        error = StoreUnavailableMessage
+                        error = ex is FileInUseException file ? $"{file.FileName} is in use by another program. Try again." : StoreUnavailableMessage
                     }).ConfigureAwait(false);
                     return;
                 }

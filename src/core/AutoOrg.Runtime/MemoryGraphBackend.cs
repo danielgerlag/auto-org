@@ -121,7 +121,7 @@ public sealed class GitMemoryGraphBackend : IMemoryStoreBackend, IGraphTraversal
         _nodeKind = string.IsNullOrWhiteSpace(nodeKind) ? "claim" : nodeKind.Trim();
         _autoInit = autoInit;
         if (File.Exists(_stagedPath))
-            _staged.AddRange(JsonSerializer.Deserialize<List<Proposal>>(File.ReadAllText(_stagedPath))!);
+            _staged.AddRange(JsonSerializer.Deserialize<List<Proposal>>(AtomicFileIO.ReadAllText(_stagedPath))!);
         _committedStaged = JsonSerializer.Serialize(_staged);
     }
 
@@ -669,7 +669,7 @@ public sealed class GitMemoryGraphBackend : IMemoryStoreBackend, IGraphTraversal
     private void SaveStaged()
     {
         var next = JsonSerializer.Serialize(_staged);
-        try { AtomicFileIO.WriteAllTextAtomic(_stagedPath, next); }
+        try { AtomicFileIO.WriteAllText(_stagedPath, next); }
         catch
         {
             _staged.Clear();
