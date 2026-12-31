@@ -103,6 +103,14 @@ public static partial class KubernetesDeploy
     public static bool IsTarget(string value) =>
         value.Equals("kubernetes", StringComparison.OrdinalIgnoreCase) || value.Equals("k8s", StringComparison.OrdinalIgnoreCase);
 
+    private static bool IsStandardInput(string valuesFile)
+    {
+        var path = valuesFile.Trim().Trim('"').Trim();
+        if (path is "" or "-") return path == "-";
+        if (!OperatingSystem.IsWindows()) path = Path.GetFullPath(path);
+        return path is "/dev/stdin" or "/dev/fd/0" or "/proc/self/fd/0";
+    }
+
     public static KubernetesDeployParseResult Parse(IReadOnlyList<string> args, bool forceDestroy)
     {
         if (args.Count == 0 || args[0] is "-h" or "--help" or "help")
@@ -200,6 +208,9 @@ public static partial class KubernetesDeploy
             return new KubernetesDeployParseResult.Error(ex.Message);
         }
 
+        // Helm reads it once. The second values file from it would be empty, without an error. One argument can list several files, also quoted.
+        if (valuesFiles.SelectMany(f => f.Split(',')).Any(IsStandardInput))
+            return new KubernetesDeployParseResult.Error("--values can't read standard input, because the deploy passes its own values to helm there. Pass a file.");
         if (!IsDnsLabel(release, MaxReleaseLength))
             return new KubernetesDeployParseResult.Error($"Release name '{release}' must be a DNS label of at most {MaxReleaseLength} characters: lowercase letters, digits, and hyphens. The chart derives other resource names from it.");
         if (image is not null && !IsImageReference(image))
@@ -344,7 +355,7 @@ public sealed record KubernetesDeployOptions(
     }
 }
 
-/// <summary>Values the CLI passes to the chart, in two files: install-time defaults and the flags of this run.</summary>
+/// <summary>Values the CLI passes to the chart: install-time defaults in a file, and the flags of this run, which can hold keys, on helm's standard input.</summary>
 public sealed record KubernetesValuesPlan(JsonObject Defaults, JsonObject Flags);
 
 public static class KubernetesDeployPlanner
@@ -462,12 +473,11 @@ public static class KubernetesDeployPlanner
         return new KubernetesValuesPlan(defaults, flags);
     }
 
-    /// <summary>The helm upgrade --install arguments. Secret values stay in the values files.</summary>
+    /// <summary>The helm upgrade --install arguments. The flags of this run, with any keys in them, are read from standard input.</summary>
     public static List<string> UpgradeArgs(
         KubernetesDeployOptions options,
         string chartDir,
         string? defaultsFile,
-        string flagsFile,
         bool releaseExists,
         bool namespaceExists)
     {
@@ -477,7 +487,7 @@ public static class KubernetesDeployPlanner
             args.AddRange(["--values", defaultsFile]);
         foreach (var file in options.ValuesFiles)
             args.AddRange(["--values", file]);
-        args.AddRange(["--values", flagsFile]);
+        args.AddRange(["--values", "-"]);
         foreach (var set in options.Sets)
             args.AddRange(["--set", set]);
         if (releaseExists)

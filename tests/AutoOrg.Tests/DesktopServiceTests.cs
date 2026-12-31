@@ -1,4 +1,6 @@
 using ModelContextProtocol;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Net.Sockets;
@@ -300,6 +302,93 @@ public class DesktopServiceTests
         left["mcpServers"] ??= new JsonObject();
         Assert.True(JsonNode.DeepEquals(expected, left), removed);
         foreach (var comment in new[] { "// note", "// none yet", "/* , } */", "/* , */", "// , }" }.Where(original.Contains)) Assert.Contains(comment, removed);
+    }
+
+    [Fact]
+    public void Settings_on_Windows_keep_who_may_read_them()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        var home = Directory.CreateTempSubdirectory("aorg-connect-").FullName;
+        try
+        {
+            var client = ClientConnect.Clients(new UserFolders(DesktopOs.Linux, home, home, home, Path.Combine(home, ".config"))).Single(c => c.Id == "vscode");
+            Directory.CreateDirectory(Path.GetDirectoryName(client.ConfigPath)!);
+            File.WriteAllText(client.ConfigPath, "{}");
+            var file = new FileInfo(client.ConfigPath);
+            string Rules(FileInfo of) => of.GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorSddlForm(AccessControlSections.Access);
+            var inherited = Rules(file);
+            ClientConnect.Connect(client, Server, dryRun: false);
+            Assert.Equal(inherited, Rules(file));
+            ClientConnect.Disconnect(client, dryRun: false);
+
+            var mine = new FileSecurity();
+            mine.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+            mine.AddAccessRule(new FileSystemAccessRule(WindowsIdentity.GetCurrent().User!, FileSystemRights.FullControl, AccessControlType.Allow));
+            file.SetAccessControl(mine);
+            var restricted = Rules(file);
+            Assert.NotEqual(inherited, restricted);
+            ClientConnect.Connect(client, Server, dryRun: false);
+            Assert.Equal(restricted, Rules(file));
+            Assert.Equal(restricted, Rules(new FileInfo(client.ConfigPath + ".aorg-backup")));
+            ClientConnect.Disconnect(client, dryRun: false);
+
+            try { File.Encrypt(client.ConfigPath); }
+            catch (Exception ex) when (ex is IOException or NotSupportedException or UnauthorizedAccessException) { return; } // not every edition and disk can
+            ClientConnect.Connect(client, Server, dryRun: false);
+            foreach (var path in new[] { client.ConfigPath, client.ConfigPath + ".aorg-backup" })
+                Assert.True(File.GetAttributes(path).HasFlag(FileAttributes.Encrypted), $"{path} is no longer encrypted");
+        }
+        finally { Directory.Delete(home, recursive: true); }
+    }
+
+    [Fact]
+    public async Task Connecting_waits_for_another_run_but_not_for_a_dead_one()
+    {
+        var account = $"test/{Guid.NewGuid():N}";
+        // A thread of its own: the one that has the turn may take it again.
+        Task Elsewhere(Action action) => Task.Factory.StartNew(action, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        using (ClientConnect.TakeTurn(account, TimeSpan.Zero))
+        {
+            Assert.Throws<InvalidOperationException>(() => Elsewhere(() => ClientConnect.TakeTurn(account, TimeSpan.Zero)).GetAwaiter().GetResult());
+            Elsewhere(() => ClientConnect.TakeTurn(account + "-2", TimeSpan.Zero).Dispose()).GetAwaiter().GetResult();
+        }
+        var died = new Thread(() => ClientConnect.TakeTurn(account, TimeSpan.Zero));
+        died.Start();
+        await Task.Run(died.Join);
+        ClientConnect.TakeTurn(account, TimeSpan.Zero).Dispose();
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Connecting_and_undoing_remove_only_our_unfinished_saves(bool undo)
+    {
+        var home = Directory.CreateTempSubdirectory("aorg-connect-").FullName;
+        try
+        {
+            var client = ClientConnect.Clients(new UserFolders(DesktopOs.Linux, home, home, home, Path.Combine(home, ".config"))).Single(c => c.Id == "vscode");
+            Directory.CreateDirectory(Path.GetDirectoryName(client.ConfigPath)!);
+            File.WriteAllText(client.ConfigPath, """{"mcpServers":{"notes":{"command":"notes","env":{"KEY":"k"}}}}""");
+            if (undo) ClientConnect.Connect(client, Server, dryRun: false);
+
+            string[] ours = [Unfinished(client.ConfigPath + ".aorg"), Unfinished(client.ConfigPath + ".aorg-backup.aorg")];
+            // The app itself can be saving its settings under a name like the first one.
+            string[] theirs = [Unfinished(client.ConfigPath), Unfinished(Path.Combine(Path.GetDirectoryName(client.ConfigPath)!, "other.json.aorg")), client.ConfigPath + ".aorg.tmp"];
+            File.WriteAllText(theirs[2], "theirs");
+
+            string Run(bool dryRun) => undo ? ClientConnect.Disconnect(client, dryRun) : ClientConnect.Connect(client, Server, dryRun);
+            Run(dryRun: true);
+            Assert.All(ours, file => Assert.True(File.Exists(file), "a dry run deletes nothing"));
+            Assert.StartsWith(undo ? "disconnected" : "connected", Run(dryRun: false));
+            Assert.DoesNotContain(ours, File.Exists);
+            Assert.All(theirs, file => Assert.True(File.Exists(file), file));
+
+            // Also when there is nothing else to do.
+            var again = Unfinished(client.ConfigPath + ".aorg");
+            Assert.StartsWith(undo ? "not connected" : "already connected", Run(dryRun: false));
+            Assert.False(File.Exists(again));
+        }
+        finally { Directory.Delete(home, recursive: true); }
     }
 
     [Theory]
