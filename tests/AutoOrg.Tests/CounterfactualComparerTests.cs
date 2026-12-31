@@ -383,6 +383,50 @@ public sealed class CounterfactualComparerTests
     }
 
     [Fact]
+    public void A_turn_that_only_the_candidate_has_is_unknown_after_an_ambiguous_retry()
+    {
+        var trace = StatelessTrace.Replace(StatelessTurn, StatelessTurn + "\n" + StatelessTurn.Replace("\"prob\":0.5", "\"prob\":0.9"));
+        // The candidate's message differs from the recorded one, so it runs as a turn of its own.
+        var candidate = StatelessSource.Replace("\"front\"", "\"other\"");
+        Assert.Equal(CounterfactualStatuses.Uncertain, CompareRequest(StatelessSource, candidate, trace, "y").Status);
+    }
+
+    [Fact]
+    public void Uncertainty_spreads_through_messages_that_match_the_recording()
+    {
+        const string source = """
+            org Spread
+            msg Ask(id: Id)
+            msg Tell(id: Id)
+            msg Read(id: Id)
+            extern rate(id: Id) -> Int
+            actor Gate[id: Id] {
+              state { open = 0 }
+              on q: Ask from Client { let rated = extern rate(q.id) open = rated }
+              on t: Tell from Client { if open < 5 { emit Tell(id) -> Total } }
+            }
+            actor Total[id: Id] {
+              state { n = 0 }
+              on t: Tell from Gate { n = n + 1 }
+              on r: Read from Client { if n > 0 { emit Read(id) -> External } }
+            }
+            """;
+        const string trace = """
+            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Gate","msgType":"Ask","payload":{"id":"k"},"effectResults":[1]}
+            {"envelopeId":"b","correlationId":"y","sender":"Client","target":"Gate","msgType":"Tell","payload":{"id":"k"}}
+            {"envelopeId":"c","correlationId":"y","sender":"Gate","target":"Total","msgType":"Tell","payload":{"id":"k"}}
+            {"envelopeId":"d","correlationId":"z","sender":"Client","target":"Total","msgType":"Read","payload":{"id":"k"}}
+            """;
+        // Gate's state is unknown under the candidate. Its default still sends the recorded message, but its real state might not.
+        var candidate = source.Replace("rate(q.id)", "rate(\"other\")");
+        foreach (var request in new[] { "x", "y", "z" })
+        {
+            Assert.Equal(CounterfactualStatuses.Replayed, CompareRequest(source, source, trace, request).Status);
+            Assert.Equal(CounterfactualStatuses.Uncertain, CompareRequest(source, candidate, trace, request).Status);
+        }
+    }
+
+    [Fact]
     public async Task A_real_recording_with_stateless_turns_is_reproduced()
     {
         const string source = """

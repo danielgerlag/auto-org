@@ -360,7 +360,10 @@ public static class CounterfactualComparer
         public readonly Dictionary<string, ToolDecl> Tools;
         public readonly Dictionary<(string Actor, string Key), ActorInstanceState> States = [];
         public readonly HashSet<(string Actor, string Key)> Tainted = [];
-        /// <summary>Correlations with a turn whose result is unknown. Whether anything after it happens is unknown too.</summary>
+        /// <summary>
+        /// Correlations with a turn whose result is unknown. Whether anything after it happens is unknown too, so every state they
+        /// reach from then on is tainted, even by a turn that matches the recording.
+        /// </summary>
         public readonly HashSet<string> Unknown = new(StringComparer.Ordinal);
         public readonly Dictionary<string, int> EmitCredits = new(StringComparer.Ordinal);
         public readonly Dictionary<(string Correlation, string Role, string Task, string Actor, string Key, string Hash), Queue<string>> Tasks = [];
@@ -437,7 +440,6 @@ public static class CounterfactualComparer
         private readonly List<string> _corrOrder = [];
         private readonly HashSet<string> _corrSeen = new(StringComparer.Ordinal);
         private readonly HashSet<(string Actor, string Envelope)> _statelessTurns = [];
-        private readonly HashSet<string> _ambiguous = new(StringComparer.Ordinal);
         private readonly List<CounterfactualStep> _steps = [];
         private readonly List<string> _incompatibilities = [];
         private bool _stepsTruncated;
@@ -558,10 +560,6 @@ public static class CounterfactualComparer
                     }
                 }
 
-                if (_ambiguous.Contains(r.CorrelationId))
-                    foreach (var (side, turn) in new[] { (_base, baseTurn), (_cand, candTurn) })
-                        if (turn.Key is { } reached) side.Taint(side.Actors[r.Target], reached);
-
                 if (Focus(r.CorrelationId)) AddStep(i, origin, env, baseTurn, candTurn);
                 DrainNovel(pending);
             }
@@ -582,7 +580,7 @@ public static class CounterfactualComparer
 
         /// <summary>
         /// Finds requests with a retried stateless turn whose records differ. The recording doesn't show which attempt took effect, so
-        /// neither do the states that the request reached.
+        /// the whole request is unknown on both sides.
         /// </summary>
         private void FindAmbiguousRetries()
         {
@@ -591,7 +589,8 @@ public static class CounterfactualComparer
                 if (turn.Select(r => Canon(new object?[] { r.CorrelationId, r.Sender, r.MsgType, r.Payload, r.EffectResults ?? [] })).Distinct().Count() < 2) continue;
                 foreach (var corr in turn.Select(r => r.CorrelationId))
                 {
-                    _ambiguous.Add(corr);
+                    _base.Unknown.Add(corr);
+                    _cand.Unknown.Add(corr);
                     CorrAcc.Note(_base.Acc(corr).TraceGaps, $"{turn.Key.Target} handled the same message more than once, with a different input or different effect results.");
                 }
             }
@@ -836,6 +835,7 @@ public static class CounterfactualComparer
                 side.Unknown.Add(corr);
                 CorrAcc.Note(acc.Uncertain, $"{actor.Name}[{key}] state depends on an earlier turn that could not be replayed.");
             }
+            if (side.Unknown.Contains(corr)) side.Taint(actor, key);
 
             OrgStepKernel.TurnSession session;
             try

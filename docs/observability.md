@@ -197,7 +197,7 @@ Use `candidateSource` instead of, or in addition to, the tunables. Pass `trace` 
 
 - The replay log does not record which law produced it, so the active law is assumed to be the baseline.
 - Agents are opaque, because their turns are not in the log: reusing a reply requires matching inputs, declarations, decisions (including delegated approver decisions) and tunable overrides.
-- When the result of a turn, reply or approval is unknown, or the log doesn't show what caused a message, so is everything that could follow from it. The rest of that request is uncertain, and so are later requests that use the state of an actor it could have reached with a recorded message.
+- When the result of a turn, reply or approval is unknown, or the log doesn't show what caused a message, so is everything that could follow from it. The rest of that request is uncertain, and so are later requests that use the state of an actor it reaches after that. An actor that only an unrecorded message could reach isn't marked.
 - Turns of stateless actors are replayed like those of other actors. A turn that was retried counts once. If its records differ, the request is `incomplete_trace`, because the log doesn't show which attempt took effect. A log from a version that didn't record these turns is `incomplete_trace` for the requests that used them.
 - Ordering follows turn-completion order in the log.
 - Turns that exist only under the candidate are executed (at most 2,000 per comparison) but have no recorded effect results. Any effect they need makes the request uncertain.
