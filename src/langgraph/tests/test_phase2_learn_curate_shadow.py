@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+import threading
 
 from autoorg import AutoOrgLangGraphEngine, optimize_tunables
 
@@ -201,3 +202,46 @@ def test_python_review_regressions_topology_curate_edge_and_shadow_sample_rate_v
         parse_bindings({"shadow": {"sample_rate": float("nan")}})
     with pytest.raises(OrgBindingsValidationError):
         parse_bindings({"shadow": {"sample_rate": 1.5}})
+
+
+def test_the_shadow_sees_what_interleaved_turns_changed(tmp_path: Path) -> None:
+    source, same, bindings = tmp_path / "rebase.aorg", tmp_path / "same.orgir.json", tmp_path / "rebase.toml"
+    source.write_text("""
+org ShadowRebase version "1.0.0"
+msg Ask(id: Id)
+msg Open(id: Id)
+msg Yes(id: Id)
+msg No(id: Id)
+readonly tool Lookup { peek(id: Id) -> Str }
+reentrant actor Gate[id: Id] {
+  state { open: Bool = false }
+  on a: Ask from Client {
+    let hit = call Lookup.peek(a.id)
+    if open { emit Yes(a.id) -> External } else { emit No(a.id) -> External }
+  }
+  on o: Open from Client { open = true }
+}
+""", encoding="utf-8")
+    subprocess.run(["dotnet", "run", "--no-build", "--project", str(REPO_ROOT / "src/core/AutoOrg.Cli"), "--",
+                    "build", str(source), "-o", str(same)], check=True, timeout=90)
+    bindings.write_text(f'[shadow]\nbundle = "{same.as_posix()}"\n', encoding="utf-8")
+    entered, release = threading.Event(), threading.Event()
+
+    def lookup(*_):
+        entered.set()
+        assert release.wait(10)
+        return "hit"
+
+    def tell(kind):
+        engine.submit_external("K", "Client", "Gate", kind, {"id": "K"}, kind)
+
+    with AutoOrgLangGraphEngine(json.loads(same.read_bytes()), bindings, proof_policy="unsafe_unverified",
+                                tools={"Lookup": lookup}) as engine:
+        asking = threading.Thread(target=tell, args=("Ask",))
+        asking.start()
+        assert entered.wait(10)
+        tell("Open")
+        release.set()
+        asking.join(10)
+        assert [output["msg_type"] for output in engine.external_outputs] == ["Yes"]
+        assert [record["Diverged"] for record in engine.shadow_runner.records] == [False, False]

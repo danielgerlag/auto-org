@@ -112,24 +112,25 @@ class AgentTurnRunner:
         had no side effects is then raised instead of escalated. `ingress_wait` is given up once the conversation lock
         is held."""
         corr_id = activation.correlation_id
-        allowed, spent = self._budget.authorize(corr_id)
-        if not allowed:
-            return AgentTurnResult(outcome=InboxOutcome.BUDGET_EXCEEDED)
         with self._telemetry.start_span("org.agent", {
             "org.name": self._org_name,
             "org.law_sha256": activation.binding.law_sha256,
             "org.correlation_id": corr_id,
             "org.agent": activation.agent_name,
             "org.msg_type": activation.msg_type,
-            "org.budget.usd": spent.total_usd,
-            "org.budget.tokens": spent.total_tokens,
         }) as span:
             started = time.monotonic()
             with self._threads.enter(activation, ingress_wait) as thread:
-                # A replay comes first: it must work even if the agent's current tools or bindings no longer do.
+                # A replay comes first: it costs nothing, and must work even if the agent's budget is used up or its current
+                # tools and bindings no longer work.
                 replayed = self._find_replay(activation, thread)
                 if replayed is not None:
                     return AgentTurnResult(replayed, outcome=InboxOutcome.DUPLICATE_IGNORED)
+                allowed, spent = self._budget.authorize(corr_id)
+                span.set_attribute("org.budget.usd", spent.total_usd)
+                span.set_attribute("org.budget.tokens", spent.total_tokens)
+                if not allowed:
+                    return AgentTurnResult(outcome=InboxOutcome.BUDGET_EXCEEDED)
                 turn = self._prepare(activation)
                 with self._sandbox(turn, thread):
                     self._run_and_save(turn, thread)
@@ -141,7 +142,7 @@ class AgentTurnRunner:
 
     def _find_replay(self, activation: AgentActivation, thread: AgentThread) -> list[dict[str, Any]] | None:
         """The messages of an earlier turn for the same envelope, or None when there was none."""
-        replayed = thread.load_processed()
+        replayed = thread.find_replay()
         if replayed is not None:
             self._record_flight(
                 activation.correlation_id, f"Agent:{activation.agent_name}", "AGENT_DUPLICATE_IGNORED",
@@ -209,7 +210,7 @@ class AgentTurnRunner:
         return _SandboxClaim(workspace or activation.agent_name, key, profile)
 
     def _run_and_save(self, turn: _Turn, thread: AgentThread) -> None:
-        saved = thread.load_history()
+        saved = thread.history
         try:
             history = turn.compaction.compact(list(saved)) if saved is not None else []
             run = self._run_model(turn, history)

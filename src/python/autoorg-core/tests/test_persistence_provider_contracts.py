@@ -483,3 +483,16 @@ def test_azure_table_batch_claims_lock_ids_and_lease_fenced_commit(azure):
         assert one.load_one("Worker", "k").state.fields == {"count": 2}
     finally:
         TableServiceClient.from_connection_string(azure).delete_table(table_name)
+
+
+def test_azure_table_threads_keep_documents_larger_than_one_property(azure):
+    from azure.data.tables import TableServiceClient
+    from autoorg_core.backends.azure_storage import AzureTableThreadStore
+    table_name = "Threads" + uuid.uuid4().hex
+    store = AzureTableThreadStore(azure, table_name)
+    try:
+        for history in ([{"content": "a\U0001F600" * 40_000}], [{"content": "short"}]):
+            store.save("Agent", "k", history)
+            assert AzureTableThreadStore(azure, table_name).load("Agent", "k") == history
+    finally:
+        TableServiceClient.from_connection_string(azure).delete_table(table_name)
