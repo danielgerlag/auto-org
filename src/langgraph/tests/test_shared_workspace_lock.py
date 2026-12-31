@@ -253,7 +253,7 @@ def test_an_upgrade_names_the_locks_like_a_fresh_replica(replicas, bundle):
     next(agent for agent in old["ir"]["agents"] if agent["name"] == "Reviewer")["threadByField"] = None
     old["lawSha256"] = compute_law_sha256(old["ir"])
     # The actor's tool joins a workspace named after an agent that gets a conversation in the new bundle.
-    bindings = {"agents": {"Reviewer": "Reviewer"}, "tool_workspace": "Reviewer"}
+    bindings = {"agents": {}, "tool_workspace": "Reviewer"}
     upgraded = replicas(**bindings, law=old)
     upgraded.hot_swap_bundle(bundle)
     for engine in (upgraded, replicas(**bindings)):
