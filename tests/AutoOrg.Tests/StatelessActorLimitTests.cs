@@ -48,9 +48,10 @@ public sealed class StatelessActorLimitTests
 
     private static readonly OrgBundle Bundle = OrgBundle.Build(AorgParser.Parse(Source), Source);
 
-    private static OrgBundle NextBundle()
+    private static OrgBundle NextBundle(Func<string, string>? change = null)
     {
         var source = Source.Replace("version \"1.0.0\"", "version \"2.0.0\"").Replace("\"old\"", "\"new\"");
+        if (change is not null) source = change(source);
         return OrgBundle.Build(AorgParser.Parse(source), source);
     }
 
@@ -156,6 +157,35 @@ public sealed class StatelessActorLimitTests
         await submitted.WaitAsync(TimeSpan.FromSeconds(10));
 
         Assert.Equal("new", Assert.Single(engine.GetExternalOutputs()).Payload["law"]);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AMessageThatWaitedWhileItsActorChangedKindIsRoutedAgain(bool becomesStateful)
+    {
+        await using var engine = Engine(new DeliveryBindingEntry(Targets: OneAtATime("Relay")));
+        var next = NextBundle(source => becomesStateful
+            ? source.Replace("stateless actor Relay {", "actor Relay[id: Id] {")
+            : source.Replace("stateless actor Relay {", "stateless actor Renamed {").Replace("-> Relay", "-> Renamed").Replace("| Relay", "| Renamed").Replace("from Relay", "from Renamed"));
+        Task submitted;
+        using (await engine.InternalDelivery.AcquireTargetPermitOrDeferAsync("Relay", isInternal: false, isRetry: false, default))
+        {
+            submitted = SubmitAsync(engine, "Relay", "Work", "e");
+            await engine.UpgradeBundleAsync(next).WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        if (becomesStateful)
+        {
+            await submitted.WaitAsync(TimeSpan.FromSeconds(10));
+            Assert.Equal("new", Assert.Single(engine.GetExternalOutputs()).Payload["law"]);
+            Assert.NotNull(engine.GetActorState("Relay", "k"));
+        }
+        else
+        {
+            await Assert.ThrowsAsync<UnknownEmitTargetException>(() => submitted.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Equal((0, 0), (_lookup.Calls, _ledger.Calls));
+        }
     }
 
     [Fact]

@@ -580,9 +580,18 @@ public static class CounterfactualComparer
             if (origin is Origin.ActorEmit or Origin.Redelivery) return;
             var input = EmitSig(r.CorrelationId, r.Sender, r.Target, r.MsgType,
                 TryCoerce(_base, r.MsgType, ToPayload(r.Payload)) ?? ToPayload(r.Payload));
-            AddOpaqueInput(_base, r.CorrelationId, r.Target, input);
             var (deliver, note, uncertain) = (true, (string?)null, false);
             if (origin == Origin.Opaque) (_, _, deliver, note, uncertain) = Route(index, r, origin);
+            else if (origin is Origin.Approval or Origin.ApprovalTimeout)
+            {
+                // The actor asked for it in an earlier turn, so it depends on the same things as the actor's messages.
+                (_, _, deliver, note, uncertain) = RouteOpaqueOutput(r.CorrelationId, r.Target);
+                var task = TaskOf(r, origin);
+                if (deliver && _base.TaskDefinitions.GetValueOrDefault(task) != _cand.TaskDefinitions.GetValueOrDefault(task))
+                    (deliver, note, uncertain) = (false, $"The candidate changes {task}; its recorded response may not apply.", true);
+            }
+            // Only now: an actor that sends to itself must not be compared with the input it is about to get.
+            AddOpaqueInput(_base, r.CorrelationId, r.Target, input);
             if (deliver) AddOpaqueInput(_cand, r.CorrelationId, r.Target, input);
             else if (uncertain)
             {
@@ -625,10 +634,7 @@ public static class CounterfactualComparer
                 case Origin.Approval:
                 case Origin.ApprovalTimeout:
                 {
-                    var timeoutPrefix = OrgStepKernel.RoleTaskTimeoutSender + ":";
-                    var task = origin == Origin.Approval || !r.MsgType.StartsWith(timeoutPrefix, StringComparison.Ordinal)
-                        ? r.MsgType
-                        : r.MsgType[timeoutPrefix.Length..];
+                    var task = TaskOf(r, origin);
                     var role = origin == Origin.Approval ? r.Sender : r.Payload.GetValueOrDefault("role")?.ToString();
                     var bArg = TakeTask(_base, r, role, task);
                     var what = origin == Origin.Approval ? $"{r.Sender}'s recorded {task} response" : $"the recorded {task} timeout";
@@ -652,24 +658,7 @@ public static class CounterfactualComparer
                 }
 
                 case Origin.Opaque:
-                {
-                    var key = (corr, r.Sender);
-                    var bIn = _base.OpaqueInputs.GetValueOrDefault(key) ?? [];
-                    var cIn = _cand.OpaqueInputs.GetValueOrDefault(key) ?? [];
-                    var kind = _base.AgentNames.Contains(r.Sender) ? "agent" : "stateless actor";
-                    if (bIn.Count == 0)
-                    {
-                        var note = $"The recording does not contain the input to {kind} {r.Sender}.";
-                        CorrAcc.Note(_base.Acc(corr).TraceGaps, note);
-                        return (true, note, false, note, true);
-                    }
-                    if (cIn.Count == 0)
-                        return (true, null, false, $"The candidate never invokes {kind} {r.Sender}, so its recorded output would not exist.", false);
-                    if (_base.OpaqueDefinitions[r.Sender] != _cand.OpaqueDefinitions.GetValueOrDefault(r.Sender))
-                        return (true, null, false, $"The candidate changes {kind} {r.Sender}; its reply is unknown.", true);
-                    if (cIn.SequenceEqual(bIn)) return (true, null, true, null, false);
-                    return (true, null, false, $"The candidate gives {kind} {r.Sender} different input; its recorded output does not apply.", true);
-                }
+                    return RouteOpaqueOutput(corr, r.Sender);
 
                 case Origin.Timer:
                 {
@@ -698,6 +687,34 @@ public static class CounterfactualComparer
                 }
             }
             return (true, null, true, null, false);
+        }
+
+        /// <summary>Whether what an agent or stateless actor sent, or asked a role, would be the same under the candidate.</summary>
+        private (bool Base, string? BaseNote, bool Cand, string? CandNote, bool CandUncertain) RouteOpaqueOutput(string corr, string name)
+        {
+            var bIn = _base.OpaqueInputs.GetValueOrDefault((corr, name)) ?? [];
+            var cIn = _cand.OpaqueInputs.GetValueOrDefault((corr, name)) ?? [];
+            var kind = _base.AgentNames.Contains(name) ? "agent" : "stateless actor";
+            if (bIn.Count == 0)
+            {
+                var note = $"The recording does not contain the input to {kind} {name}.";
+                CorrAcc.Note(_base.Acc(corr).TraceGaps, note);
+                return (true, note, false, note, true);
+            }
+            if (cIn.Count == 0)
+                return (true, null, false, $"The candidate never invokes {kind} {name}, so its recorded output would not exist.", false);
+            if (_base.OpaqueDefinitions[name] != _cand.OpaqueDefinitions.GetValueOrDefault(name))
+                return (true, null, false, $"The candidate changes {kind} {name}; its reply is unknown.", true);
+            if (cIn.SequenceEqual(bIn)) return (true, null, true, null, false);
+            return (true, null, false, $"The candidate gives {kind} {name} different input; its recorded output does not apply.", true);
+        }
+
+        private static string TaskOf(ReplayTraceRecord r, Origin origin)
+        {
+            const string timeoutPrefix = OrgStepKernel.RoleTaskTimeoutSender + ":";
+            return origin == Origin.ApprovalTimeout && r.MsgType.StartsWith(timeoutPrefix, StringComparison.Ordinal)
+                ? r.MsgType[timeoutPrefix.Length..]
+                : r.MsgType;
         }
 
         private static (bool Deliver, string? Note) RouteRedelivery(Side side, ReplayTraceRecord r)

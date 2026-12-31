@@ -103,12 +103,13 @@ internal sealed class ActorTurnRunner(
 
     /// <summary>
     /// Runs a stateless turn, then <paramref name="deliver"/> for its batch. The batch is stored nowhere, so the turn
-    /// counts as done only once it is delivered, and a failed delivery fails the turn.
+    /// counts as done only once it is delivered, and a failed delivery fails the turn. Returns false, without a turn, when a
+    /// bundle upgrade removed the actor or made it stateful in the meantime.
     /// </summary>
-    public async Task RunStatelessAsync(
+    public async Task<bool> RunStatelessAsync(
         ActorDecl actor, OrgEnvelope env, DeliveryContext context, Func<CommittedBatch, Task> deliver, CancellationToken ct)
     {
-        var (step, batch, elapsedMs) = await DecideStatelessAsync(actor, env, context, ct).ConfigureAwait(false);
+        if (await DecideStatelessAsync(actor.Name, env, context, ct).ConfigureAwait(false) is not var (step, batch, elapsedMs)) return false;
         OnExecuted?.Invoke(env.CorrelationId, actor.Name, OrgStepKernel.StatelessKey, env.MsgType, step.GetType().Name);
         if (batch is { } committed)
         {
@@ -119,21 +120,22 @@ internal sealed class ActorTurnRunner(
             context.Handoff?.Report(env.EnvelopeId, InboxOutcome.GuardBlocked);
         log.FinishedStateless(env, actor.Name, step, elapsedMs);
         ThrowIfViolated(step);
+        return true;
     }
 
     /// <summary>
     /// The part of a stateless turn that counts against the actor's limit. Its batch is delivered after that, because a
     /// receiver can lead back to this actor.
     /// </summary>
-    private async Task<(StepOutcome Step, CommittedBatch? Batch, long ElapsedMs)> DecideStatelessAsync(
-        ActorDecl target, OrgEnvelope env, DeliveryContext context, CancellationToken ct)
+    private async Task<(StepOutcome Step, CommittedBatch? Batch, long ElapsedMs)?> DecideStatelessAsync(
+        string actorName, OrgEnvelope env, DeliveryContext context, CancellationToken ct)
     {
         const string key = OrgStepKernel.StatelessKey;
         using var targetPermit = await flow.AcquireTargetPermitOrDeferAsync(
-            target.Name, context.DefersWhenBusy, context.Retry, ct).ConfigureAwait(false);
+            actorName, context.DefersWhenBusy, context.Retry, ct).ConfigureAwait(false);
         // A bundle upgrade doesn't wait for stateless turns, so it can finish while this one waits for its permit.
         var version = instances.Current;
-        var actor = version.Actors.GetValueOrDefault(target.Name) is { IsStateless: true } current ? current : target;
+        if (version.Actors.GetValueOrDefault(actorName) is not { IsStateless: true } actor) return null;
         var initial = ActorInstanceState.CreateInitial(actor);
         var clock = Stopwatch.StartNew();
 

@@ -328,6 +328,44 @@ public sealed class CounterfactualComparerTests
         Assert.Equal(0, report.Trace.BaselineUnreproducedDeliveries);
     }
 
+    [Theory]
+    [InlineData("Owner", "Approve", "Go?", "replayed")]
+    [InlineData("Owner", "Approve", "Stop?", "uncertain")]
+    [InlineData("__role_task_timeout__", "__role_task_timeout__:Approve", "Go?", "replayed")]
+    [InlineData("__role_task_timeout__", "__role_task_timeout__:Approve", "Stop?", "uncertain")]
+    public void A_stateless_actors_self_sends_and_approvals_depend_on_their_cause(string sender, string msgType, string prompt, string status)
+    {
+        const string source = """
+            org Gate
+            msg Ask(id: Id)
+            msg Again(id: Id)
+            msg Count(id: Id)
+            role Owner sla 1h timeout expire
+            task Approve() { prompt "Go?" response { approved: Bool } authorizes when approved }
+            stateless actor Relay {
+              on q: Ask from Client { emit Again(q.id) -> Relay }
+              on q: Again from Relay { assign Approve() -> {Owner} on_hash q.id }
+              on a: Approve from Owner { emit Count("k") -> Total }
+              on timeout Approve { emit Count("k") -> Total }
+            }
+            actor Total[id: Id] {
+              state { n = 0 }
+              on c: Count from Relay { n = n + 1 emit Count(id) -> External }
+            }
+            """;
+        Assert.Equal("__role_task_timeout__", OrgStepKernel.RoleTaskTimeoutSender);
+        var records = CounterfactualComparer.ParseTrace($$$"""
+            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Relay","msgType":"Ask","payload":{"id":"k"}}
+            {"envelopeId":"b","correlationId":"x","sender":"Relay","target":"Relay","msgType":"Again","payload":{"id":"k"}}
+            {"envelopeId":"c","correlationId":"x","sender":"{{{sender}}}","target":"Relay","msgType":"{{{msgType}}}","payload":{"approved":true,"hash":"k","role":"Owner"}}
+            {"envelopeId":"d","correlationId":"x","sender":"Relay","target":"Total","msgType":"Count","payload":{"id":"k"}}
+            """).Records;
+        var report = CounterfactualComparer.Compare(AorgParser.Parse(source), AorgParser.Parse(source.Replace("Go?", prompt)), records, new() { FocusCorrelationId = "x" });
+
+        Assert.Equal(status, report.Focus!.Diff!.Status);
+        Assert.Equal(status == "replayed" ? 1 : 0, report.Focus.Diff.Candidate.Intents.Count);
+    }
+
     [Fact]
     public void Later_contract_violation_overrides_an_earlier_external_output()
     {
