@@ -1357,9 +1357,9 @@ def _validate_workspace_lock_order(bindings: OrgBindingsConfig, versions: list[d
         for index, (lock, kind) in enumerate(held):
             following = taken_while_held.setdefault(lock, set())
             for other, other_kind in [*held[index + 1:], *called]:
-                # Two turns can hold each other's key of one name only if they lock a thread key and a correlation. The
-                # single key "default" can't form a circle on its own, and envelope ids are unique to a message.
-                if other != lock or {kind, other_kind} == {"thread", "correlation"}:
+                # Two turns can hold each other's key of one name only if one of the keys is a correlation: it can equal
+                # another turn's thread key or envelope id. The single key "default" can't form a circle on its own.
+                if other != lock or {kind, other_kind} in ({"thread", "correlation"}, {"envelope", "correlation"}):
                     following.add(other)
 
     def find_cycle(path: list[str]) -> list[str] | None:
@@ -1413,4 +1413,5 @@ def _validate_tool_sandboxes(bindings: OrgBindingsConfig, ir: dict[str, Any]) ->
                 f"[tools.{name}] targets agent '{workspace}' via sandbox_workspace = \"{workspace}\", "
                 f"but agent '{workspace}' has no thread key and no explicit [agents.{workspace}].sandbox_workspace "
                 "(stateless agents key their sandbox by inboundEnvelopeId, which cannot be addressed by workspace name). "
-                f"Declare agent {workspace}[field] or set sandbox_workspace = \"{workspace}\" on [agents.{workspace}].")
+                f"Declare agent {workspace}[field] or give the tool and [agents.{workspace}] one sandbox_workspace that is not "
+                "an agent's name.")

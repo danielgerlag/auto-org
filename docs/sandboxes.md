@@ -264,7 +264,7 @@ sandbox_scope = "caller"            # rejected at startup if bound by an actor o
 - **Backend support:**
   - `backend = "mcp"` (`transport = "stdio"`): keeps a persistent bidirectional JSON-RPC 2.0 stream inside **`docker`**, **`k8s_agent_sandbox`** (direct Kubernetes API), and **`local_dir`** sandboxes (scrubbing `credentials[].secret_env` and auto-reconnecting if an idle sandbox is stopped or migrated). Backends without persistent bidirectional stdio (`aca_sandbox`, `daytona`, `e2b`, or `k8s_agent_sandbox` HTTP `api_endpoint`) fail closed with an actionable error—use `transport = "http"` for those.
   - `backend = "cli"`: runs one-shot via `ExecAsync` and works on **all** sandbox backends.
-- **Startup validation (`ValidateAgainstSpec`):** Rejects `sandbox_scope = "caller"` when any actor calls the tool or a bound agent has no `sandbox_profile`, rejects conflicting `sandbox_profile`s on the same `sandbox_workspace`, rejects targeting a stateless agent without an explicit `sandbox_workspace` from an actor, and rejects `sandbox_workspace` names and combinations whose locks could collide or deadlock.
+- **Startup validation (`ValidateAgainstSpec`):** Rejects `sandbox_scope = "caller"` when any actor calls the tool or a bound agent has no `sandbox_profile`, rejects conflicting `sandbox_profile`s on the same `sandbox_workspace`, rejects a tool that joins the sandbox of an agent without a thread key by the agent's name, and rejects `sandbox_workspace` names and combinations whose locks could collide or deadlock.
 
 ### Suspension & Cleanup
 

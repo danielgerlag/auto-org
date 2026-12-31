@@ -107,12 +107,15 @@ public sealed class SharedWorkspaceLockTests : IDisposable
         Assert.Contains(cycle, refused.Message);
     }
 
-    [Fact]
-    public void AnAgentWithoutAConversationCanBePartOfACircle()
+    [Theory]
+    [InlineData("Scout", "Builder", "Builder -> Scout -> Builder")]
+    // One turn's correlation can be another's envelope id.
+    [InlineData("repo", "Scout", "Scout -> Scout")]
+    public void AnAgentWithoutAConversationCanBePartOfACircle(string builder, string scout, string cycle)
     {
         var refused = Assert.Throws<OrgBindingsValidationException>(
-            () => Config(Bindings(new() { ["Builder"] = "Scout", ["Scout"] = "Builder" })));
-        Assert.Contains("Builder -> Scout -> Builder", refused.Message);
+            () => Config(Bindings(new() { ["Builder"] = builder, ["Scout"] = scout })));
+        Assert.Contains(cycle, refused.Message);
     }
 
     [Theory]
@@ -218,24 +221,54 @@ public sealed class SharedWorkspaceLockTests : IDisposable
     }
 
     [Fact]
-    public async Task AWorkspaceLockThatEqualsTheTurnsOwnLockIsTakenOnce()
+    public async Task ASandboxToolDoesNotWaitForALockItsTurnHolds()
     {
+        AgentSandboxFactory.Register("locks_each_command", context => new LocksEachCommandProvider(context));
         var outputs = new List<string?>();
-        await using var engine = Engine(Bindings(new() { ["Scout"] = "Scout" }, "Scout", "correlation"), CallShell(outputs));
+        await using var engine = Engine(
+            Bindings(Shared).Replace("\"local_dir\"", "\"locks_each_command\""), CallTool(outputs, "sandbox_exec", "command", "ls"));
 
-        await Submit(engine, "Scout", "Review", "same", "same").WaitAsync(Limit);
+        await Submit(engine, "Builder", "Build").WaitAsync(Limit);
 
-        Assert.Contains("git version", Assert.Single(outputs));
-        Assert.Equal("+__agent_processed__:Scout/same -__agent_processed__:Scout/same", string.Join(' ', _threads.Log));
+        Assert.Contains("ran ls", Assert.Single(outputs));
+        Assert.Equal("+Builder/k +repo/k -repo/k -Builder/k", string.Join(' ', _threads.Log));
     }
 
+    /// <summary>Takes the workspace lock for each command, as Kubernetes sandboxes do to record their activity.</summary>
+    private sealed class LocksEachCommandProvider(SandboxProviderContext context) : SandboxProviderBase(context)
+    {
+        public override string BackendName => "locks_each_command";
+        public override string BackendDescription => BackendName;
+        private protected override Task<SandboxAcquireResult> AcquireUnderGateAsync(
+            string agentName, string threadKey, SandboxProfileEntry profile, CancellationToken ct)
+        {
+            var lease = BuildLease(agentName, threadKey, profile, "h", "s", null, 0, new Dictionary<string, string>());
+            return Task.FromResult(new SandboxAcquireResult(new Sandbox(this, profile, lease), lease, true, false));
+        }
+        internal override Task DestroyBackendAsync(SandboxLeaseRef lease, bool purgeWorkspace, CancellationToken ct) => Task.CompletedTask;
+        public override Task<int> ReapIdleAsync(TimeSpan idleTtl, bool snapshotOnIdle, CancellationToken ct = default) => Task.FromResult(0);
+
+        private sealed class Sandbox(LocksEachCommandProvider provider, SandboxProfileEntry profile, SandboxLeaseRef lease)
+            : ShellSandbox(provider, profile, [], lease, null)
+        {
+            public override async Task<SandboxExecResult> ExecAsync(SandboxExecRequest request, CancellationToken ct = default)
+            {
+                await using var ownership = await provider.LockOwnershipAsync(AgentName, ThreadKey, ct);
+                return new SandboxExecResult(0, $"ran {request.Command}", "", 0);
+            }
+            public override Task<SandboxLeaseRef> SnapshotAsync(CancellationToken ct = default) => Task.FromResult(CurrentLease);
+        }
+    }
+
+    internal static Func<AgentCapabilityShell, Task> CallShell(List<string?> outputs) => CallTool(outputs, "Shell_run", "id", "k");
+
     /// <summary>Calls the tool from a thread with none of the turn's context, as a driver with its own callback loop does.</summary>
-    internal static Func<AgentCapabilityShell, Task> CallShell(List<string?> outputs) => async shell =>
+    private static Func<AgentCapabilityShell, Task> CallTool(List<string?> outputs, string name, string argument, string value) => async shell =>
     {
         Task<object?> call;
         using (ExecutionContext.SuppressFlow())
-            call = Task.Run(async () => await shell.BoundTools.OfType<AIFunction>().Single(t => t.Name == "Shell_run")
-                .InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?> { ["id"] = "k" })));
+            call = Task.Run(async () => await shell.BoundTools.OfType<AIFunction>().Single(t => t.Name == name)
+                .InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?> { [argument] = value })));
         outputs.Add((await call)?.ToString());
     };
 

@@ -27,13 +27,16 @@ internal sealed class AgentToolUse
     public void RecordEmit(OrgEnvelope envelope) { lock (_emits) _emits.Add(envelope); }
 }
 
-/// <summary>Counts a tool's calls. After the first one, a failed turn is never run again.</summary>
+/// <summary>
+/// Counts a tool's calls. After the first one, a failed turn is never run again. Runs each with the turn's locks marked as held.
+/// </summary>
 internal sealed class CountedTool(AIFunction inner, AgentToolUse use) : DelegatingAIFunction(inner)
 {
-    protected override ValueTask<object?> InvokeCoreAsync(AIFunctionArguments arguments, CancellationToken cancellationToken)
+    protected override async ValueTask<object?> InvokeCoreAsync(AIFunctionArguments arguments, CancellationToken cancellationToken)
     {
         use.CountCall();
-        return base.InvokeCoreAsync(arguments, cancellationToken);
+        using var heldLocks = use.MarkLocksHeld?.Invoke();
+        return await base.InvokeCoreAsync(arguments, cancellationToken).ConfigureAwait(false);
     }
 }
 

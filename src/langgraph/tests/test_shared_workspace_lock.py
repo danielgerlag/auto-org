@@ -214,7 +214,9 @@ def test_one_replica_needs_no_shared_database_to_take_turns(replicas, threads, t
     ({"Builder": "Scout", "Scout": "Builder"}, {}, "Builder -> Scout -> Builder"),
     # Two turns can have each other's thread key as their correlation.
     ({"Builder": "repo"}, {"scope": "correlation"}, "repo -> repo"),
-], ids=["conversations", "tool", "shared tool", "agent without a conversation", "crossed keys"])
+    # One turn's correlation can be another's envelope id.
+    ({"Scout": "Scout"}, {}, "Scout -> Scout"),
+], ids=["conversations", "tool", "shared tool", "agent without a conversation", "crossed keys", "crossed envelope id"])
 def test_bindings_whose_locks_form_a_circle_are_rejected(replicas, agents, tool, cycle):
     with pytest.raises(OrgBindingsValidationError, match=cycle):
         replicas(agents=agents, **tool)
@@ -306,14 +308,6 @@ def test_an_agents_tool_does_not_wait_for_a_lock_its_turn_holds(replicas, agents
     _submit(replicas(_call_shell(outputs), agents=agents, tool_workspace=tool_workspace), "Builder", "Build")
     assert outputs == ["1"]
     assert replicas.threads.log == locks
-
-
-def test_a_workspace_lock_that_equals_the_turns_own_lock_is_taken_once(replicas):
-    outputs = []
-    engine = replicas(_call_shell(outputs), agents={"Scout": "Scout"}, tool_workspace="Scout", scope="correlation")
-    _submit(engine, "Scout", "Review", envelope_id="same", corr="same")
-    assert outputs == ["1"]
-    assert replicas.threads.log == ["+__agent_processed__:Scout/same", "-__agent_processed__:Scout/same"]
 
 
 def test_a_failed_turn_gives_the_workspace_back(replicas):

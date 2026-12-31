@@ -1879,9 +1879,10 @@ public static class OrgBindingsLoader
                     takenWhileHeld[name] = following = new SortedSet<string>(StringComparer.Ordinal);
                 foreach (var (other, otherKind) in held.Skip(i + 1).Concat(called))
                 {
-                    // Two turns can hold each other's key of one name only if they lock a thread key and a correlation. The single
-                    // key "default" can't form a circle on its own, and envelope ids are unique to a message.
-                    if (other != name || (kind, otherKind) is (Thread, Correlation) or (Correlation, Thread)) following.Add(other);
+                    // Two turns can hold each other's key of one name only if one of the keys is a correlation: it can equal
+                    // another turn's thread key or envelope id. The single key "default" can't form a circle on its own.
+                    if (other != name || (kind, otherKind) is (Correlation, Thread or Envelope) or (Thread or Envelope, Correlation))
+                        following.Add(other);
                 }
             }
         }
@@ -2004,7 +2005,7 @@ public static class OrgBindingsLoader
                     throw new OrgBindingsValidationException(
                         $"[tools.{toolName}] targets agent '{targetAgent.Name}' via sandbox_workspace = \"{ws}\", " +
                         $"but agent '{targetAgent.Name}' has no thread key and no explicit [agents.{targetAgent.Name}].sandbox_workspace (stateless agents key their sandbox by inboundEnvelopeId, which cannot be addressed by workspace name). " +
-                        $"Declare agent {targetAgent.Name}[field] or set sandbox_workspace = \"{ws}\" on [agents.{targetAgent.Name}].");
+                        $"Declare agent {targetAgent.Name}[field] or give the tool and [agents.{targetAgent.Name}] one sandbox_workspace that is not an agent's name.");
                 }
             }
         }

@@ -166,6 +166,7 @@ public static partial class RuntimeCertificationHarness
             ("circle", "Scout", "Builder", "repo", "entity", "Builder -> Scout -> Builder"),
             ("circle through a tool", "repo", "Builder", "Scout", "entity", "Builder -> Scout -> Builder"),
             ("crossed keys", "repo", "repo", "repo", "correlation", "repo -> repo"),
+            ("crossed envelope id", "repo", "Scout", "repo", "entity", "Scout -> Scout"),
             ("colon", "a:b", "repo", "repo", "entity", "\"a:b\" is not allowed"),
             ("reserved", "__a", "repo", "repo", "entity", "\"__a\" is not allowed"),
         })
