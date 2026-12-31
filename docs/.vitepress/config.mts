@@ -110,7 +110,8 @@ export default defineConfig({
     },
 
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/danielgerlag/auto-org' }
+      { icon: 'github', link: 'https://github.com/danielgerlag/auto-org' },
+      { icon: 'youtube', link: 'https://www.youtube.com/@auto-org', ariaLabel: 'YouTube' }
     ],
 
     footer: {
