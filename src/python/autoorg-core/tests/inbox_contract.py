@@ -118,8 +118,9 @@ def fenced_after_takeover(a, b, scope):
 
 
 def retry_and_dead_letter(s, scope):
-    # Refused on a lane of its own with a retry that is far off, so that a slow store can't reach it first.
-    s.try_admit(entry(scope, "w1", "W"), limits())
+    # A waiting head also holds back the entry behind it. Its retry is far off, so that a slow store can't reach it first.
+    for i in ("w1", "w2"):
+        s.try_admit(entry(scope, i, "W"), limits())
     waiting = s.try_claim_lane(scope, "W", "o", LEASE)
     assert s.transition(waiting, InboxTransition.Retry(now_ms() + 3_600_000, "later"))
     assert s.try_claim_lane(scope, "W", "o", LEASE) is None

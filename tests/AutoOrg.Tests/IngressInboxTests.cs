@@ -290,8 +290,8 @@ internal static class InboxStoreContract
 
     private static async Task RetryAndDeadLetter(IInboxStore s, string scope)
     {
-        // Refused on a lane of its own with a retry that is far off, so that a slow store can't reach it first.
-        await s.TryAdmitAsync(Entry(scope, "w1", "W"), Limits());
+        // A waiting head also holds back the entry behind it. Its retry is far off, so that a slow store can't reach it first.
+        foreach (var id in new[] { "w1", "w2" }) await s.TryAdmitAsync(Entry(scope, id, "W"), Limits());
         var waiting = (await s.TryClaimLaneAsync(scope, "W", "o", Lease))!;
         Assert.True(await s.TransitionAsync(waiting, new InboxTransition.Retry(DateTimeOffset.UtcNow.AddHours(1), "later")));
         Assert.Null(await s.TryClaimLaneAsync(scope, "W", "o", Lease));

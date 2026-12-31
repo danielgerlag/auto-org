@@ -40,6 +40,18 @@ public sealed class PersistentConnectionTests
         }
     }
 
+    [Theory]
+    [InlineData("HTTP/1.0", false, new[] { 1, 1, 1 })]
+    [InlineData("HTTP/1.1", true, new[] { 1, 2 })]
+    public async Task SynchronousRequests_FollowTheSameRule(string version, bool keepsOpen, int[] expected)
+    {
+        await using var server = new RawServer(version, keepsOpen);
+        using var http = NoRedirectHttp.CreateClient();
+        for (var i = 0; i < 3; i++)
+            http.Send(new HttpRequestMessage(HttpMethod.Post, server.Url) { Content = new StringContent("{}") }).Dispose();
+        Assert.Equal(expected, server.RequestsPerConnection);
+    }
+
     [Fact]
     public async Task CookiesOfTheFirstResponse_AreSentOnReusedConnections()
     {

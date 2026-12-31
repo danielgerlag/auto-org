@@ -30,8 +30,22 @@ public sealed class PersistentConnectionsHandler : HttpMessageHandler
 
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
     {
-        var server = request.RequestUri!.GetLeftPart(UriPartial.Authority);
-        var response = await (_keepsOpen.GetValueOrDefault(server) ? _reused : _single).SendAsync(request, cancellationToken).ConfigureAwait(false);
+        var server = ServerOf(request);
+        return Learn(server, await InvokerFor(server).SendAsync(request, cancellationToken).ConfigureAwait(false));
+    }
+
+    protected override HttpResponseMessage Send(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        var server = ServerOf(request);
+        return Learn(server, InvokerFor(server).Send(request, cancellationToken));
+    }
+
+    private static string ServerOf(HttpRequestMessage request) => request.RequestUri!.GetLeftPart(UriPartial.Authority);
+
+    private HttpMessageInvoker InvokerFor(string server) => _keepsOpen.GetValueOrDefault(server) ? _reused : _single;
+
+    private HttpResponseMessage Learn(string server, HttpResponseMessage response)
+    {
         _keepsOpen[server] = response.Version >= HttpVersion.Version11
             || response.Headers.Connection.Contains("keep-alive", StringComparer.OrdinalIgnoreCase);
         return response;
