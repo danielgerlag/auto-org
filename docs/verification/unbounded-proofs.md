@@ -372,7 +372,9 @@ The rule assumes reliable logical transport (one delivery per committed envelope
 
 ### Solver
 
-The .NET verifier has no native dependency. It emits SMT-LIB2 and drives an external solver process, checking in order: `AORG_SMT_SOLVER` (path to `z3`, `cvc5`, or a Python with `z3-solver`; `none` disables), `z3` on `PATH`, `cvc5` on `PATH`, then a Python on `PATH` with `pip install z3-solver`. Without a solver, `aorg prove` fails with `UNAVAILABLE` and never reports a pass.
+Standalone `aorg` releases for Windows x64, macOS Apple Silicon and glibc Linux x64/ARM64 include [Z3 4.15.4](https://github.com/Z3Prover/z3/releases/tag/z3-4.15.4). Run `aorg prove` or `aorg verify --backend z3` offline without installing Python or a solver. The first SMT check extracts the executable into a private, content-addressed cache under `AutoOrg/solvers` in the user's cache directory (LocalAppData on Windows, ~/Library/Caches on macOS, XDG_CACHE_HOME or ~/.cache on Linux). You can delete the cache between runs. The CLI verifies the executable before reuse. Set `AORG_SOLVER_CACHE` to an absolute, private directory if your default cache is read-only or forbids execution.
+
+`AORG_SMT_SOLVER` takes precedence over the bundle. Use `none` to disable solving, or specify a path to Z3, cvc5 (induction and replay only), or Python with `z3-solver`. Source builds without a bundle still search PATH for Z3, cvc5, then Python with `z3-solver`. Without a solver, `aorg prove` fails with `UNAVAILABLE`. The verifier communicates with the child process using SMT-LIB2.
 
 ### Checking SMT artifacts
 

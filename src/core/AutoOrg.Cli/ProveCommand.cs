@@ -19,7 +19,7 @@ internal static class ProveCommand
         "  by Carcara (cvc5 also required on PATH for export). --sat-witness independently checks SAT\n" +
         "  premises over Booleans and AStr equality. Both flags are optional and additional to replay.\n" +
         "  Unbounded proofs: per-actor invariants, conservation, ranked responses under fair_delivery, irreversible effect contracts\n" +
-        "  and assume/guarantee messages via Z3, cvc5, Python z3-solver or AORG_SMT_SOLVER. Use BFS for approved_by.\n" +
+        "  and assume/guarantee messages via bundled Z3 or AORG_SMT_SOLVER. Use BFS for approved_by.\n" +
         "  --learn-clauses enables Boolean predecessor blocking after template search (256 queries per actor).\n" +
         "  CTIs come with solver-checked strengthening lemmas; --propose-cmd pipes CTIs (JSON on stdin) to an external\n" +
         "  proposer (e.g. an LLM script) whose one-expression-per-line output is solver-checked, never trusted.\n" +
