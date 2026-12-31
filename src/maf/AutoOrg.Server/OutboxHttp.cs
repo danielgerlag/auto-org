@@ -1,58 +1,89 @@
 using System.Globalization;
+using AutoOrg.Runtime.Maf;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 
 namespace AutoOrg.Server;
 
 /// <summary>
-/// Admin-only endpoints for dead outbox batches: list (`GET /v1/outbox/dead`),
-/// requeue (`POST /v1/outbox/dead/{batchId}/requeue`), and discard (`DELETE /v1/outbox/dead/{batchId}`).
+/// Admin-only endpoints for outbox batches that failed. A retrying batch (`/v1/outbox/retrying`) is tried again by itself: try
+/// it now, or stop it. A dead one (`/v1/outbox/dead`) needs a person: requeue it, or discard it.
 /// </summary>
 internal static class OutboxHttp
 {
     public static void MapEndpoints(OrgRoutes routes)
     {
-        routes.MapAdmin("GET", "/outbox/dead", async (ctx, org) =>
+        routes.MapAdmin("GET", "/outbox/retrying", async (ctx, org) => List(await org.Engine.ListRetryingOutboxBatchesAsync(ctx.RequestAborted).ConfigureAwait(false)));
+        routes.MapAdmin("GET", "/outbox/dead", async (ctx, org) => List(await org.Engine.ListDeadOutboxBatchesAsync(ctx.RequestAborted).ConfigureAwait(false)));
+
+        routes.MapAdmin("POST", "/outbox/retrying/{batchId}/retry", async (ctx, org) =>
         {
-            var dead = await org.Engine.ListDeadOutboxBatchesAsync(ctx.RequestAborted).ConfigureAwait(false);
-            return Results.Json(new
-            {
-                batches = dead.Select(d => new
-                {
-                    actorName = d.ActorName,
-                    key = d.Key,
-                    batchId = d.Batch.BatchId,
-                    inputEnvelopeId = d.Batch.InputEnvelopeId,
-                    correlationId = d.Batch.CorrelationId,
-                    createdAtUtc = d.Batch.CreatedAtUtc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture),
-                    attempts = d.Batch.Attempts,
-                    lastError = d.Batch.LastError,
-                    effectCount = d.Batch.Effects.Count,
-                    replayCount = d.Batch.ReplayEnvelopes.Count,
-                })
-            });
+            var batchId = ctx.RouteValue("batchId");
+            return Answer(batchId, "pending", "Only retrying batches can be retried now.",
+                await org.Engine.RetryOutboxBatchNowAsync(batchId, ctx.RequestAborted).ConfigureAwait(false));
+        });
+
+        routes.MapAdmin("POST", "/outbox/retrying/{batchId}/stop", async (ctx, org) =>
+        {
+            var batchId = ctx.RouteValue("batchId");
+            return Answer(batchId, "dead", "Only retrying batches can be stopped.",
+                await org.Engine.StopRetryingOutboxBatchAsync(batchId, ctx.RequestAborted).ConfigureAwait(false));
         });
 
         routes.MapAdmin("POST", "/outbox/dead/{batchId}/requeue", async (ctx, org) =>
         {
             var batchId = ctx.RouteValue("batchId");
-            var (changed, found, actorName, key) = await org.Engine.RequeueDeadOutboxBatchAsync(batchId, ctx.RequestAborted).ConfigureAwait(false);
-            if (!found)
-                return Results.Json(new { ok = false, error = $"Unknown outbox batch '{batchId}'." }, statusCode: 404);
-            if (!changed)
-                return Results.Json(new { ok = false, code = "invalid_status", error = "Only dead batches can be requeued." }, statusCode: 409);
-            return Results.Json(new { ok = true, actorName, key, batchId, status = "pending" });
+            var confirmed = string.Equals(ctx.Request.Query["confirm"], "true", StringComparison.OrdinalIgnoreCase);
+            return Answer(batchId, "pending", "Only dead batches can be requeued.",
+                await org.Engine.RequeueDeadOutboxBatchAsync(batchId, confirmed, ctx.RequestAborted).ConfigureAwait(false));
         });
 
         routes.MapAdmin("DELETE", "/outbox/dead/{batchId}", async (ctx, org) =>
         {
             var batchId = ctx.RouteValue("batchId");
-            var (changed, found, actorName, key) = await org.Engine.DiscardDeadOutboxBatchAsync(batchId, ctx.RequestAborted).ConfigureAwait(false);
-            if (!found)
-                return Results.Json(new { ok = false, error = $"Unknown outbox batch '{batchId}'." }, statusCode: 404);
-            if (!changed)
-                return Results.Json(new { ok = false, code = "invalid_status", error = "Only dead batches can be discarded." }, statusCode: 409);
-            return Results.Json(new { ok = true, actorName, key, batchId, discarded = true });
+            return Answer(batchId, "discarded", "Only dead batches can be discarded.",
+                await org.Engine.DiscardDeadOutboxBatchAsync(batchId, ctx.RequestAborted).ConfigureAwait(false));
         });
     }
+
+    private static IResult List(IReadOnlyList<OrgFabricEngine.FailedOutboxBatchInfo> batches) => Results.Json(new
+    {
+        batches = batches.Select(info => new
+        {
+            actorName = info.ActorName,
+            key = info.Key,
+            batchId = info.Batch.BatchId,
+            inputEnvelopeId = info.Batch.InputEnvelopeId,
+            correlationId = info.Batch.CorrelationId,
+            createdAtUtc = Time(info.Batch.CreatedAtUtc),
+            effect = FailingWork.Describe(info.Batch.CurrentEffect),
+            attempts = info.Batch.Attempts,
+            lastError = info.Batch.LastError,
+            firstFailedAtUtc = Time(info.Batch.FirstFailedAtUtc),
+            nextAttemptAtUtc = Time(info.Batch.NextAttemptAtUtc),
+            givesUpAtUtc = info.Batch.Dead ? null : Time(info.GivesUpAtUtc),
+            needsConfirmation = info.NeedsConfirmation,
+            effectCount = info.Batch.Effects.Count,
+            replayCount = info.Batch.ReplayEnvelopes.Count,
+        })
+    });
+
+    private static IResult Answer(string batchId, string status, string wrongStatus, OrgFabricEngine.OutboxBatchResult result) => result.Change switch
+    {
+        OrgFabricEngine.OutboxBatchChange.Done => Results.Json(new { ok = true, actorName = result.ActorName, key = result.Key, batchId, status }),
+        OrgFabricEngine.OutboxBatchChange.NotFound => Results.Json(new { ok = false, error = $"Unknown outbox batch '{batchId}'." }, statusCode: 404),
+        OrgFabricEngine.OutboxBatchChange.NeedsConfirmation => Results.Json(new
+        {
+            ok = false, code = "confirmation_required",
+            error = "The retry window is over, so the receiver may have forgotten the idempotency key and could repeat the call. "
+                + "Check whether it took effect. Then requeue the batch with '?confirm=true', or discard it."
+        }, statusCode: 409),
+        OrgFabricEngine.OutboxBatchChange.Delivering => Results.Json(new
+        {
+            ok = false, code = "delivering", error = "The batch is being delivered right now. Try again when this attempt is over."
+        }, statusCode: 409),
+        _ => Results.Json(new { ok = false, code = "invalid_status", error = wrongStatus }, statusCode: 409)
+    };
+
+    private static string? Time(DateTimeOffset? time) => time?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
 }

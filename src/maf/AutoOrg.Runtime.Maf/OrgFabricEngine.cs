@@ -28,6 +28,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     private readonly ActorTurnLog _turnLog;
     private readonly EnvelopeRouter _router;
     private readonly BatchDelivery _batches;
+    private readonly OutboxDeliveryLeases _outboxLeases;
     private readonly EnclosingDelivery _enclosing = new();
     private readonly List<ExternalOutputEvent> _externalOutputs = [];
     private volatile bool _disposed;
@@ -86,8 +87,8 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     /// The holder renews it at a third of this interval while flushing, so long agent runs and approval waits keep it.
     /// </summary>
     public TimeSpan OutboxLeaseDuration { get; set; } = TimeSpan.FromSeconds(30);
-    /// <summary>Maximum failed delivery attempts before a pending outbox batch is parked as <c>dead</c>.</summary>
-    public int OutboxMaxAttempts { get; set; } = 8;
+    /// <summary>When failed outbox batches are tried again and when they are parked as <c>dead</c>. From <c>[delivery] failure_*</c>.</summary>
+    public OutboxRetryPolicy OutboxRetry { get; set; }
     /// <summary>Lease owner identity for this engine instance.</summary>
     public string OutboxLeaseOwner { get; } = $"{Environment.MachineName}:{Environment.ProcessId}:{Guid.NewGuid():N}";
     public TimeSpan DistributedBudgetLeaseDuration
@@ -309,11 +310,12 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         _agentTurns = new AgentTurnRunner(
             spec.Name, config, _drivers, Threads, Sandboxes, _toolbox,
             new PromptBuilder(config, Memory, _files, _events), _budgetGate, _receiverWaits, TimeProvider, _events);
+        OutboxRetry = OutboxRetryPolicy.From(config.DeliveryBinding);
         // The router and batch delivery call each other: a batch's emits are routed, and a routed turn commits a batch.
-        var leases = new OutboxDeliveryLeases(ActorStore, OutboxLeaseOwner, spec.Name, TimeProvider,
+        _outboxLeases = new OutboxDeliveryLeases(ActorStore, OutboxLeaseOwner, spec.Name, TimeProvider,
             () => OutboxLeaseDuration, (corr, principal, kind, detail) => RecordFlight(corr, principal, kind, detail));
         _batches = new BatchDelivery(
-            _instances, leases, Outbox, InternalDelivery, _enclosing, _events, () => OutboxMaxAttempts,
+            _instances, _outboxLeases, Outbox, InternalDelivery, _enclosing, _events, () => OutboxRetry, TimeProvider,
             context => new LocalOutboxHost(_router!, roleTaskHandler, context));
         _router = new EnvelopeRouter(
             _instances, _actorTurns, _agentTurns, _batches, InternalDelivery, IngressAdmission, _files, _enclosing, _events, DeliverOutputAsync);
@@ -383,7 +385,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
                     recovered += batch.Effects.Count + batch.ReplayEnvelopes.Count;
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                catch (Exception ex) when (ex is UnknownEmitTargetException or ToolBudgetExceededException or MemoryAccessDeniedException)
+                catch (Exception ex) when (ex is UnknownEmitTargetException or ToolBudgetExceededException or MemoryAccessDeniedException or OutboxRetryWindowException)
                 {
                     // Permanently dead-lettered by its delivery; continue recovering healthy batches.
                 }
@@ -874,73 +876,137 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     {
         var stale = await ActorStore.LoadStalePendingOutboxesAsync(Current.Actors, minAge, ct).ConfigureAwait(false);
         int recovered = 0;
-        foreach (var candidate in stale)
-        {
-            if (!Current.Actors.TryGetValue(candidate.ActorName, out var actorDecl)) continue;
-            foreach (var batch in candidate.PendingBatches)
+        // Several actors at once, those that never failed first: a tool that is down can hold each of its calls until they time out.
+        await Parallel.ForEachAsync(stale.OrderBy(entry => entry.PendingBatches.Any(b => b.FirstFailedAtUtc is not null)),
+            new ParallelOptions { MaxDegreeOfParallelism = RecoveryConcurrency, CancellationToken = ct },
+            async (candidate, stop) =>
             {
-                if (batch.Dead) continue;
-                try
+                if (!Current.Actors.TryGetValue(candidate.ActorName, out var actor)) return;
+                foreach (var batch in candidate.PendingBatches)
                 {
-                    if (!await DeliverStoredAsync((actorDecl, candidate.Key, batch), _enclosing.Begin(), ct).ConfigureAwait(false)) continue;
-                    OrgTelemetry.OutboxRecovered.Add(1,
-                        new KeyValuePair<string, object?>("org.name", Current.Spec.Name),
-                        new KeyValuePair<string, object?>("reason", "reaper"));
-                    recovered++;
+                    try
+                    {
+                        if (!await DeliverStoredAsync((actor, candidate.Key, batch), _enclosing.Begin(), stop).ConfigureAwait(false)) continue;
+                        OrgTelemetry.OutboxRecovered.Add(1,
+                            new KeyValuePair<string, object?>("org.name", Current.Spec.Name),
+                            new KeyValuePair<string, object?>("reason", "reaper"));
+                        Interlocked.Increment(ref recovered);
+                    }
+                    catch (OperationCanceledException) when (stop.IsCancellationRequested) { throw; }
+                    catch (Exception)
+                    {
+                        // Failure and dead-letter transition were already recorded on the batch.
+                    }
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
-                catch (Exception)
-                {
-                    // Failure and dead-letter transition were already recorded on the batch.
-                }
-            }
-        }
+            }).ConfigureAwait(false);
         return recovered;
     }
 
-    public sealed record DeadOutboxBatchInfo(string ActorName, string Key, ActorDeliveryBatch Batch);
+    private const int RecoveryConcurrency = 8;
 
-    public async Task<IReadOnlyList<DeadOutboxBatchInfo>> ListDeadOutboxBatchesAsync(CancellationToken ct = default)
+    /// <param name="GivesUpAtUtc">When its retry window ends. A failure that isn't temporary can end the retries earlier.</param>
+    /// <param name="NeedsConfirmation">The window is over and delivering it could repeat a tool call, so someone has to check first.</param>
+    public sealed record FailedOutboxBatchInfo(
+        string ActorName, string Key, ActorDeliveryBatch Batch, DateTimeOffset? GivesUpAtUtc, bool NeedsConfirmation);
+
+    public enum OutboxBatchChange
     {
-        var entries = await ActorStore.LoadAllAsync(Current.Actors, ct).ConfigureAwait(false);
-        var list = new List<DeadOutboxBatchInfo>();
-        foreach (var entry in entries)
-            foreach (var batch in entry.PendingBatches)
-                if (batch.Dead)
-                    list.Add(new DeadOutboxBatchInfo(entry.ActorName, entry.Key, batch));
-        return list;
+        Done,
+        NotFound,
+        /// <summary>The batch isn't dead, or isn't retrying, as the operation expects.</summary>
+        WrongStatus,
+        NeedsConfirmation,
+        /// <summary>A delivery attempt is running, and may still succeed.</summary>
+        Delivering
     }
 
-    public async Task<(bool Changed, bool Found, string? ActorName, string? Key)> RequeueDeadOutboxBatchAsync(
-        string batchId, CancellationToken ct = default)
+    /// <summary>What an operator's request did. The actor is null when no batch has that id.</summary>
+    public readonly record struct OutboxBatchResult(OutboxBatchChange Change, string? ActorName = null, string? Key = null);
+
+    public Task<IReadOnlyList<FailedOutboxBatchInfo>> ListDeadOutboxBatchesAsync(CancellationToken ct = default)
+        => ListFailedAsync(batch => batch.Dead, ct);
+
+    /// <summary>Batches that failed and will be tried again without anyone's help.</summary>
+    public Task<IReadOnlyList<FailedOutboxBatchInfo>> ListRetryingOutboxBatchesAsync(CancellationToken ct = default)
+        => ListFailedAsync(batch => !batch.Dead && batch.FirstFailedAtUtc is not null, ct);
+
+    /// <summary>Both kinds, read once: dead batches and those that are still retried.</summary>
+    public Task<IReadOnlyList<FailedOutboxBatchInfo>> ListFailedOutboxBatchesAsync(CancellationToken ct = default)
+        => ListFailedAsync(batch => batch.Dead || batch.FirstFailedAtUtc is not null, ct);
+
+    private async Task<IReadOnlyList<FailedOutboxBatchInfo>> ListFailedAsync(Func<ActorDeliveryBatch, bool> include, CancellationToken ct)
+        => (await ActorStore.LoadAllAsync(Current.Actors, ct).ConfigureAwait(false))
+            .SelectMany(entry => entry.PendingBatches.Where(include).Select(batch => new FailedOutboxBatchInfo(
+                entry.ActorName, entry.Key, batch, batch.FirstFailedAtUtc + OutboxRetry.Window, NeedsConfirmation(batch))))
+            .ToList();
+
+    private bool NeedsConfirmation(ActorDeliveryBatch batch)
+        => OutboxRetry.IsWindowOver(batch.FirstFailedAtUtc, TimeProvider.GetUtcNow()) && _batches.MayRepeatToolCall(batch);
+
+    private async Task<(ActorDecl Actor, string Key, ActorDeliveryBatch Batch)?> FindBatchAsync(string batchId, CancellationToken ct)
     {
-        var entries = await ActorStore.LoadAllAsync(Current.Actors, ct).ConfigureAwait(false);
-        foreach (var entry in entries)
-        {
-            var match = entry.PendingBatches.FirstOrDefault(b => b.BatchId == batchId);
-            if (match is null) continue;
-            var changed = await ActorStore.RequeueDeadBatchAsync(entry.ActorName, entry.Key, batchId, ct).ConfigureAwait(false);
-            if (changed)
-                RecordFlight(match.CorrelationId, $"{entry.ActorName}[{entry.Key}]", "OUTBOX_BATCH_REQUEUED", $"batch={batchId}");
-            return (changed, true, entry.ActorName, entry.Key);
-        }
-        return (false, false, null, null);
+        var actors = Current.Actors;
+        foreach (var entry in await ActorStore.LoadAllAsync(actors, ct).ConfigureAwait(false))
+            if (entry.PendingBatches.FirstOrDefault(b => b.BatchId == batchId) is { } batch)
+                return (actors[entry.ActorName], entry.Key, batch);
+        return null;
     }
 
-    public async Task<(bool Changed, bool Found, string? ActorName, string? Key)> DiscardDeadOutboxBatchAsync(
-        string batchId, CancellationToken ct = default)
-    {
-        var entries = await ActorStore.LoadAllAsync(Current.Actors, ct).ConfigureAwait(false);
-        foreach (var entry in entries)
+    /// <summary>Delivers a dead batch again, at the next recovery.</summary>
+    /// <param name="confirmed">Someone checked that repeating its tool call is safe. The retry window starts again then.</param>
+    public Task<OutboxBatchResult> RequeueDeadOutboxBatchAsync(string batchId, bool confirmed = false, CancellationToken ct = default)
+        => RequeueAsync(batchId, dead: true, confirmed, ct);
+
+    /// <summary>Tries a retrying batch at the next recovery instead of at its next attempt.</summary>
+    public Task<OutboxBatchResult> RetryOutboxBatchNowAsync(string batchId, CancellationToken ct = default)
+        => RequeueAsync(batchId, dead: false, confirmed: false, ct);
+
+    private Task<OutboxBatchResult> RequeueAsync(string batchId, bool dead, bool confirmed, CancellationToken ct)
+        => ChangeFailedAsync(batchId, dead, async (actor, key, batch, owner) =>
         {
-            var match = entry.PendingBatches.FirstOrDefault(b => b.BatchId == batchId);
-            if (match is null) continue;
-            var changed = await ActorStore.DiscardDeadBatchAsync(entry.ActorName, entry.Key, batchId, ct).ConfigureAwait(false);
-            if (changed)
-                RecordFlight(match.CorrelationId, $"{entry.ActorName}[{entry.Key}]", "OUTBOX_BATCH_DISCARDED", $"batch={batchId}");
-            return (changed, true, entry.ActorName, entry.Key);
-        }
-        return (false, false, null, null);
+            if (!confirmed && NeedsConfirmation(batch)) return OutboxBatchChange.NeedsConfirmation;
+            if (!await ActorStore.RequeueClaimedBatchAsync(actor.Name, key, batchId, owner, dead, restartWindow: confirmed, ct).ConfigureAwait(false))
+                return null;
+            RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_BATCH_REQUEUED",
+                $"batch={batchId}{(confirmed ? " confirmed=true" : "")}");
+            return OutboxBatchChange.Done;
+        }, ct);
+
+    /// <summary>Stops retrying a batch and parks it as dead, so it can be requeued or discarded.</summary>
+    public Task<OutboxBatchResult> StopRetryingOutboxBatchAsync(string batchId, CancellationToken ct = default)
+        => ChangeFailedAsync(batchId, dead: false, async (actor, key, batch, owner) =>
+        {
+            var failure = new BatchFailure($"Stopped by an operator. Last error: {batch.LastError}", TimeProvider.GetUtcNow(), NextAttemptAtUtc: null);
+            if (await ActorStore.RecordClaimedBatchFailureAsync(actor.Name, key, batchId, owner, failure, ct).ConfigureAwait(false) is not { } stopped)
+                return null;
+            _batches.RecordStopped(actor, key, stopped);
+            return OutboxBatchChange.Done;
+        }, ct);
+
+    /// <summary>
+    /// Runs <paramref name="change"/> on a failed batch under a lease, so no attempt runs meanwhile and the batch it gets is
+    /// current. It returns null when that lease is gone.
+    /// </summary>
+    private async Task<OutboxBatchResult> ChangeFailedAsync(
+        string batchId, bool dead, Func<ActorDecl, string, ActorDeliveryBatch, string, Task<OutboxBatchChange?>> change, CancellationToken ct)
+    {
+        if (await FindBatchAsync(batchId, ct).ConfigureAwait(false) is not var (actor, key, found)) return new(OutboxBatchChange.NotFound);
+        if (!found.IsFailed(dead)) return new(OutboxBatchChange.WrongStatus, actor.Name, key);
+        var result = await _outboxLeases.TryChangeAsync(actor, key, batchId, async (current, owner) => current switch
+        {
+            null => OutboxBatchChange.NotFound,
+            _ when !current.IsFailed(dead) => OutboxBatchChange.WrongStatus,
+            _ => await change(actor, key, current, owner).ConfigureAwait(false)
+        }, ct).ConfigureAwait(false);
+        return new(result ?? OutboxBatchChange.Delivering, actor.Name, key);
+    }
+
+    public async Task<OutboxBatchResult> DiscardDeadOutboxBatchAsync(string batchId, CancellationToken ct = default)
+    {
+        if (await FindBatchAsync(batchId, ct).ConfigureAwait(false) is not var (actor, key, batch)) return new(OutboxBatchChange.NotFound);
+        if (!await ActorStore.DiscardDeadBatchAsync(actor.Name, key, batchId, ct).ConfigureAwait(false)) return new(OutboxBatchChange.WrongStatus, actor.Name, key);
+        RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_BATCH_DISCARDED", $"batch={batchId}");
+        return new(OutboxBatchChange.Done, actor.Name, key);
     }
 
     /// <summary>Signals that a host outside this engine (such as an Orleans grain) starts a turn of a stateful actor.</summary>

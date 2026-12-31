@@ -12,7 +12,7 @@ namespace AutoOrg.Persistence.Postgres;
 /// advisory-lock slots exhausted), so HTTP callers can shed early with 503 + Retry-After instead
 /// of piling up behind a 15-second pool timeout.
 /// </summary>
-public sealed class PostgresPoolSaturatedException(string message, int retryAfterSeconds = 1) : Exception(message)
+public sealed class PostgresPoolSaturatedException(string message, int retryAfterSeconds = 1) : Exception(message), ITemporaryFailure
 {
     public int RetryAfterSeconds { get; } = Math.Max(1, retryAfterSeconds);
 }

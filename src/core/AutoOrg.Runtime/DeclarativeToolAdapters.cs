@@ -527,7 +527,7 @@ public sealed class McpToolAdapter(
         while (true)
         {
             var respLine = await proc.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false)
-                ?? throw new InvalidOperationException($"Sandboxed MCP server for '{toolName}' closed stdout unexpectedly.");
+                ?? throw new IOException($"Sandboxed MCP server for '{toolName}' closed stdout unexpectedly.");
             if (string.IsNullOrWhiteSpace(respLine)) continue;
             if (!respLine.TrimStart().StartsWith('{')) continue;
 
@@ -636,7 +636,7 @@ public sealed class McpToolAdapter(
         while (true)
         {
             var respLine = await _stdout!.ReadLineAsync(timeoutCts.Token).ConfigureAwait(false)
-                ?? throw new InvalidOperationException($"MCP server for '{toolName}' closed stdout unexpectedly.");
+                ?? throw new IOException($"MCP server for '{toolName}' closed stdout unexpectedly.");
             if (string.IsNullOrWhiteSpace(respLine)) continue;
             if (!respLine.TrimStart().StartsWith('{')) continue; // skip non-JSON startup banners
 
@@ -1080,7 +1080,7 @@ public sealed class HttpToolAdapter(string toolName, ToolBindingEntry binding, H
         NoRedirectHttp.ThrowIfRedirect(resp, $"HTTP tool '{toolName}.{opName}'");
         var text = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
-            throw new HttpRequestException($"HTTP tool '{toolName}.{opName}' returned {(int)resp.StatusCode}: {text}");
+            throw new HttpRequestException($"HTTP tool '{toolName}.{opName}' returned {(int)resp.StatusCode}: {text}", null, resp.StatusCode);
 
         return DeclarativeJsonHelpers.ExtractScalarResult(text);
     }
@@ -1140,7 +1140,7 @@ public sealed class HttpExternDispatcher(
         NoRedirectHttp.ThrowIfRedirect(resp, $"HTTP extern '{externName}'");
         var text = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
         if (!resp.IsSuccessStatusCode)
-            throw new HttpRequestException($"HTTP extern '{externName}' returned {(int)resp.StatusCode}: {text}");
+            throw new HttpRequestException($"HTTP extern '{externName}' returned {(int)resp.StatusCode}: {text}", null, resp.StatusCode);
 
         return DeclarativeJsonHelpers.ExtractScalarResult(text);
     }

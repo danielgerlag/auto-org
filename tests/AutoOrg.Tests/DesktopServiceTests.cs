@@ -9,6 +9,7 @@ using System.Diagnostics;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using AutoOrg.Core;
+using AutoOrg.Runtime;
 using AutoOrg.Server;
 using Xunit;
 
@@ -264,6 +265,42 @@ public class DesktopServiceTests
         DesktopNotifier.AddTask(notices, [], org, task, asked.AddHours(share));
         Assert.Equal(title, notices.SingleOrDefault()?.Title);
         Assert.DoesNotContain("SECRET", string.Concat(notices));
+    }
+
+    [Fact]
+    public void An_outage_is_announced_once_when_it_is_late_and_once_when_it_is_given_up()
+    {
+        var start = DateTimeOffset.UtcNow;
+        var org = new OrgDeploymentRecord("o", 1, "active", "Desk", "1", "", "", "", "", null, start);
+        var known = new HashSet<string>(StringComparer.Ordinal);
+        var stops = new Dictionary<string, (DateTimeOffset, DateTimeOffset)>(StringComparer.Ordinal);
+        ActorDeliveryBatch Batch(string id, int attempts, string tool = "Bank", bool dead = false) => new(id, id, id, start, "law", [],
+            new Dictionary<string, object?>(), [new(id, new InvokeIrreversibleToolOutbox(id, tool, "pay", new Dictionary<string, object?> { ["amount"] = "SECRET" }))], [],
+            attempts, "SECRET", dead) { FirstFailedAtUtc = start };
+        string[] Check(TimeSpan after, params ActorDeliveryBatch[] batches)
+        {
+            List<DesktopNotice> notices = [];
+            List<string> covered = [];
+            DesktopNotifier.AddFailingWork(notices, covered, org, FailingWork.Group(batches), known.Contains, stops, start + after);
+            Assert.DoesNotContain("SECRET", string.Concat(notices));
+            var shown = notices.Where(n => known.Add(n.Id)).Select(n => n.Title).ToArray();
+            known.UnionWith(covered);
+            return shown;
+        }
+
+        Assert.Empty(Check(TimeSpan.FromSeconds(7), Batch("a", 4)));
+        Assert.Equal(["Work is delayed"], Check(TimeSpan.FromSeconds(15), Batch("a", 5), Batch("b", 5)));
+        // The hourly warnings, and more work for the same tool, even after the first item got through.
+        Assert.Empty(Check(TimeSpan.FromHours(1), Batch("a", 17), Batch("b", 17), Batch("c", 5)));
+        Assert.Empty(Check(TimeSpan.FromHours(2), Batch("c", 17), Batch("d", 5)));
+        Assert.Equal(["Work is delayed"], Check(TimeSpan.FromHours(2), Batch("c", 17), Batch("d", 5), Batch("e", 5, "Mail")));
+
+        Assert.Equal(["Work stopped"], Check(TimeSpan.FromHours(23), Batch("c", 290, dead: true), Batch("d", 280)));
+        Assert.Empty(Check(TimeSpan.FromHours(23.9), Batch("c", 290, dead: true), Batch("d", 290, dead: true)));
+        // Later, and after an outage that ended, it is news again.
+        Assert.Equal(["Work stopped"], Check(TimeSpan.FromHours(30), Batch("c", 290, dead: true), Batch("f", 1, dead: true)));
+        Assert.Empty(Check(TimeSpan.FromHours(31)));
+        Assert.Equal(["Work is delayed"], Check(TimeSpan.FromHours(32), Batch("g", 5)));
     }
 
     // ---------------------------------------------------------------- app settings

@@ -80,7 +80,7 @@ public sealed class PersistenceAgentReplayTests
         var config = new OrgRuntimeConfig(
             new Dictionary<string, ModelTierBinding> { ["m"] = new("stub", "chat_completions") }, new Dictionary<string, DecisionTierBinding>());
         var engine = new OrgFabricEngine(Bundle, ProofPolicy.UnsafeUnverified, config, [], new AutoRespondRoleTaskHandler(),
-            actorStateStore: new PostgresActorStateStore(connection), threadStore: new PostgresAgentThreadStore(connection));
+            actorStateStore: new PostgresActorStateStore(connection), threadStore: new PostgresAgentThreadStore(connection)) { OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 8) };
         engine.RegisterExternalAgent("Helper", shell => new ChatClientAgent(model.For(shell), name: shell.AgentName));
         engine.ClusterActorForwarder = (request, _) =>
         {

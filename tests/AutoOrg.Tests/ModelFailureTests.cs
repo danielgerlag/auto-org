@@ -244,6 +244,8 @@ public sealed class ModelFailureTests : IDisposable
 
         await Assert.ThrowsAsync<IOException>(() => AskAsync(engine));
         Assert.Null(engine.GetActorState("Inbox", "A"));
+        // The error looks temporary, but repeating the turn can cost tokens, so it doesn't get the long retry window.
+        Assert.Equal(1, Assert.Single(await PendingAsync(engine)).LimitedAttempts);
         await engine.RecoverPendingOutboxesAsync();
 
         Assert.Equal(2, model.Calls);
@@ -352,7 +354,7 @@ public sealed class ModelFailureTests : IDisposable
 
     private static OrgFabricEngine Engine(OrgRuntimeConfig config, IOrgModelDriver driver, IActorStateStore? actors = null, IAgentThreadStore? threads = null)
         => new(Bundle(Source), ProofPolicy.UnsafeUnverified, config, [new LookupTool()], new AutoRespondRoleTaskHandler(),
-            actorStateStore: actors, timeProvider: new FastTime(), modelDrivers: [driver], threadStore: threads) { OnErrorLog = _ => { } };
+            actorStateStore: actors, timeProvider: new FastTime(), modelDrivers: [driver], threadStore: threads) { OnErrorLog = _ => { }, OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 8) };
 
     private OrgRuntimeConfig Config(string toml)
     {

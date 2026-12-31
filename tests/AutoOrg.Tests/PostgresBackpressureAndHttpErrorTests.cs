@@ -369,7 +369,7 @@ public class PostgresBackpressureAndHttpErrorTests
         };
         var actors = new PostgresActorStateStore(connection);
         await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [], new AutoRespondRoleTaskHandler(),
-            actorStateStore: actors, modelDrivers: [new BedrockChatDriver(config, fake)]) { OutboxMaxAttempts = 2 };
+            actorStateStore: actors, modelDrivers: [new BedrockChatDriver(config, fake)]) { OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 2) };
         using IDisposable saturation = threadSource.Budget.AcquireOpenSlot();
         using var store = new PostgresInboxStore(connection);
         var faultyStore = new FaultyGetInboxStore(store) { FailGet = true };
@@ -418,28 +418,31 @@ public class PostgresBackpressureAndHttpErrorTests
         if (recover) saturation.Dispose();
         // Run the appliance's stale-batch recovery without waiting for its production timer.
         await engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero, deadline.Token);
-        using var deadRequest = new HttpRequestMessage(HttpMethod.Get, "/v1/outbox/dead");
-        deadRequest.Headers.Add("X-AutoOrg-Api-Key", adminKey);
-        using var deadResponse = await http.SendAsync(deadRequest, deadline.Token);
-        deadResponse.EnsureSuccessStatusCode();
-        using var deadBody = JsonDocument.Parse(await deadResponse.Content.ReadAsStringAsync(deadline.Token));
-        var dead = deadBody.RootElement.GetProperty("batches").EnumerateArray()
+        using var listRequest = new HttpRequestMessage(HttpMethod.Get, "/v1/outbox/retrying");
+        listRequest.Headers.Add("X-AutoOrg-Api-Key", adminKey);
+        using var listResponse = await http.SendAsync(listRequest, deadline.Token);
+        listResponse.EnsureSuccessStatusCode();
+        using var listBody = JsonDocument.Parse(await listResponse.Content.ReadAsStringAsync(deadline.Token));
+        var retrying = listBody.RootElement.GetProperty("batches").EnumerateArray()
             .Where(b => b.GetProperty("inputEnvelopeId").GetString() == run);
         var downstream = await actors.LoadOneAsync(gate.Name, run, gate);
         if (recover)
         {
             Assert.NotNull(downstream);
             Assert.True(Assert.IsType<bool>(downstream.State.Fields["drafted"]));
-            Assert.Empty(dead);
+            Assert.Empty(retrying);
             Assert.Empty((await actors.LoadOneAsync(triage.Name, run, triage))!.PendingBatches);
         }
         else
         {
             Assert.Null(downstream);
-            var batch = Assert.Single(dead);
+            var batch = Assert.Single(retrying);
             Assert.Equal(run, batch.GetProperty("correlationId").GetString());
             Assert.Equal(2, batch.GetProperty("attempts").GetInt32());
             Assert.Contains("PostgreSQL connection pool is saturated", batch.GetProperty("lastError").GetString());
+            // The other case shares the database, and its recovery would deliver this batch too.
+            Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await engine.StopRetryingOutboxBatchAsync(failed.BatchId)).Change);
+            Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await engine.DiscardDeadOutboxBatchAsync(failed.BatchId)).Change);
         }
     }
 
