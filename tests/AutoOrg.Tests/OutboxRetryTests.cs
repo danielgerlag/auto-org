@@ -254,6 +254,21 @@ public sealed class OutboxRetryTests
         Assert.True(Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).NeedsConfirmation);
     }
 
+    [Fact]
+    public async Task TheWindowCanEndWhileEarlierEffectsAreRepeated()
+    {
+        await using var desk = new Desk();
+        desk.Store.LosesCheckpoints = true;
+        desk.Bank.Answer = () => desk.Bank.Calls[^1].Transfer == 1 ? null : new TimeoutException("no answer");
+        await desk.PayAsync(1, "Split");
+
+        desk.Clock.Elapsed = TimeSpan.FromHours(22);
+        desk.Bank.Answer = () => { desk.Clock.Elapsed += TimeSpan.FromHours(2); return null; };
+        await desk.Engine.RecoverPendingOutboxesAsync(isolateFailures: true);
+        Assert.Equal([1, 2, 1], desk.Bank.Calls.Select(c => c.Transfer));
+        Assert.True(Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).NeedsConfirmation);
+    }
+
     /// <summary>A requeue inside the window needs no check, but it can't stretch the automatic retries past the end of the window.</summary>
     [Fact]
     public async Task ARequeueKeepsTheAgeOfTheCall()

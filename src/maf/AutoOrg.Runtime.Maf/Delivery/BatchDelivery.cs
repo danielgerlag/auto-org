@@ -104,15 +104,23 @@ internal sealed class BatchDelivery(
 
         var batch = lease.Batch;
         var cursor = batch.DeliveredThrough;
+        // Runs before each effect up to the one that failed: repeating the earlier ones can outlast the window.
+        void AdvanceTo(int next)
+        {
+            cursor = next;
+            if (cursor <= Math.Max(batch.DeliveredThrough, batch.FailedEffect)
+                && retryPolicy().IsWindowOver(batch.FirstFailedAtUtc, clock.GetUtcNow())
+                && MayRepeatToolCall(batch with { DeliveredThrough = cursor }))
+                throw new OutboxRetryWindowException(batch.FirstFailedAtUtc!.Value, batch.LastError);
+        }
         try
         {
             // Never wait for another batch while holding a lease, turn lock or pool slot. The retry checks the head again.
             if (lease.Deferred) throw new DeliveryDeferredException("earlier_tool_batch");
-            if (retryPolicy().IsWindowOver(batch.FirstFailedAtUtc, clock.GetUtcNow()) && MayRepeatToolCall(batch))
-                throw new OutboxRetryWindowException(batch.FirstFailedAtUtc!.Value, batch.LastError);
+            AdvanceTo(cursor);
             // Losing the lease cancels its token: the new holder owns the remaining effects and the acknowledgement.
-            await dispatcher.DispatchAsync(actor, key, batch, hostFor(context), cursor, next => cursor = next, lease.Token).ConfigureAwait(false);
-            await ReplayAsync(batch, context, cursor - batch.Effects.Count, next => cursor = next, lease.Token).ConfigureAwait(false);
+            await dispatcher.DispatchAsync(actor, key, batch, hostFor(context), cursor, AdvanceTo, lease.Token).ConfigureAwait(false);
+            await ReplayAsync(batch, context, cursor - batch.Effects.Count, AdvanceTo, lease.Token).ConfigureAwait(false);
             if (!await lease.TryAcknowledgeAsync().ConfigureAwait(false)) return null;
             flow.MarkAcknowledged(RetryKey(actor, key, batch));
             return (batch, false);

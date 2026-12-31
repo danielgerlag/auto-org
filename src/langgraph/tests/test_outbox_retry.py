@@ -247,6 +247,26 @@ def test_a_lost_checkpoint_does_not_hide_a_call_that_may_have_happened(announcin
     assert desk.engine.list_dead_outbox_batches()[0]["needsConfirmation"]
 
 
+def test_the_window_can_end_while_earlier_effects_are_repeated(desk):
+    body = desk.bundle["ir"]["actors"][0]["handlers"][0]["body"]
+    body[2] = body[1]  # Two calls.
+    desk.bundle["contractSha256"] = compute_contract_sha256(desk.bundle["ir"])
+    desk.restart()
+    desk.store.loses_checkpoints = True
+    desk.answer = lambda: "ok" if len(desk.calls) == 1 else _raise(TimeoutError("no answer"))
+    desk.pay()
+    assert len(desk.calls) == 2
+
+    def slow():
+        desk.elapsed += 2 * HOUR
+        return "ok"
+
+    desk.answer, desk.elapsed = slow, 22 * HOUR
+    desk.recover()
+    assert len(desk.calls) == 3 and desk.calls[2][1] == desk.calls[0][1]
+    assert desk.engine.list_dead_outbox_batches()[0]["needsConfirmation"]
+
+
 def test_an_operator_can_retry_now_or_stop(desk):
     desk.answer = lambda: _raise(HttpError(503))
     desk.pay()
