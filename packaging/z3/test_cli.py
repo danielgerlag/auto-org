@@ -1,11 +1,11 @@
-"""Exercise the distributed aorg archive on its target OS. Only the test driver needs Python."""
+"""Exercise an aorg archive or installed command. Only the test driver needs Python."""
+import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import time
 import tarfile
 import tempfile
@@ -17,7 +17,7 @@ def check(condition, message):
         raise AssertionError(message)
 
 
-def exercise(archive, work):
+def unpack(archive, work):
     exe = work / ("aorg.exe" if os.name == "nt" else "aorg")
     if os.name == "nt":
         with zipfile.ZipFile(archive) as package:
@@ -31,6 +31,11 @@ def exercise(archive, work):
             exe.write_bytes(package.extractfile(member).read())
             exe.chmod(member.mode)
 
+    return exe
+
+
+def exercise(exe, work):
+    print(f"Testing bundled SMT via {exe}", flush=True)
     spec = work / "smoke.aorg"
     shutil.copyfile(Path(__file__).with_name(spec.name), spec)
     cache = work / "solver cache"
@@ -112,11 +117,24 @@ def remove(path):
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("archive", nargs="?", type=Path)
+    source.add_argument("--installed", action="store_true", help="Test aorg from PATH, including installer shims")
+    args = parser.parse_args()
+
     # A hosted Windows runner's Temp can inherit a shared write ACL.
     # Use a unique directory in the same private tree as a normal install.
     base = os.environ["LOCALAPPDATA"] if os.name == "nt" else None
     directory = Path(tempfile.mkdtemp(prefix="aorg usage ", dir=base))
     try:
-        exercise(Path(sys.argv[1]), directory)
+        if args.installed:
+            # Locate the package manager's entry point before clearing PATH for each child.
+            command = shutil.which("aorg.exe" if os.name == "nt" else "aorg")
+            check(command, "Installed aorg command not found on PATH")
+            exe = Path(command).absolute()
+        else:
+            exe = unpack(args.archive, directory)
+        exercise(exe, directory)
     finally:
         remove(directory)

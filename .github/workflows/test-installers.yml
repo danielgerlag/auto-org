@@ -32,6 +32,15 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging/z3
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install aorg and aorg-server from the Homebrew tap
         run: |
           set -euo pipefail
@@ -52,6 +61,9 @@ jobs:
           aorg-server --help >/dev/null
           aorg-server --version
 
+      - name: Verify bundled SMT with the installed Homebrew CLI
+        run: python3 packaging/z3/test_cli.py --installed
+
       - name: Uninstall Homebrew packages
         if: always()
         run: |
@@ -69,6 +81,15 @@ jobs:
       HOMEBREW_NO_INSTALL_CLEANUP: 1
       HOMEBREW_NO_SANDBOX_LINUX: 1
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging/z3
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Ensure Homebrew is available
         run: |
           set -euo pipefail
@@ -108,6 +129,9 @@ jobs:
           aorg --help >/dev/null
           aorg-server --help >/dev/null
           aorg-server --version
+
+      - name: Verify bundled SMT with the installed Homebrew CLI
+        run: python3 packaging/z3/test_cli.py --installed
 
       - name: Uninstall Homebrew packages
         if: always()
@@ -271,6 +295,11 @@ jobs:
           aorg-server --version
           if ($LASTEXITCODE -ne 0) { throw "aorg-server --version failed" }
 
+      - name: Verify bundled SMT through the Chocolatey shim
+        run: |
+          $env:Path = "$env:ChocolateyInstall\bin;$env:Path"
+          python packaging/z3/test_cli.py --installed
+
       - name: Uninstall Chocolatey packages
         if: always()
         run: |
@@ -296,6 +325,15 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging/z3
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install Scoop
         run: |
           $ErrorActionPreference = 'Stop'
@@ -332,6 +370,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "aorg-server --help failed" }
           aorg-server --version
           if ($LASTEXITCODE -ne 0) { throw "aorg-server --version failed" }
+
+      - name: Verify bundled SMT through the Scoop shim
+        run: |
+          $env:Path = "$env:USERPROFILE\scoop\shims;$env:Path"
+          python packaging/z3/test_cli.py --installed
 
       - name: Uninstall Scoop packages
         if: always()
