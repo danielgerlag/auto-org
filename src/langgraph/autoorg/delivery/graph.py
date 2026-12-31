@@ -251,9 +251,10 @@ class DeliveryGraph:
         """Works through the queue until it is empty or has to wait for a role."""
         while cascade.queue:
             cascade.attempt = None
-            if cascade.approvals and isinstance(cascade.queue[0], AcknowledgeBatch):
+            item = cascade.queue[0]
+            if (cascade.approvals and isinstance(item, AcknowledgeBatch)) or cascade.has_open_question(item):
                 return
-            item = cascade.queue.pop(0)
+            cascade.queue.pop(0)
             if isinstance(item, AcknowledgeBatch):
                 self._batches.acknowledge(item, cascade)
             elif isinstance(item, DeliverEnvelope):

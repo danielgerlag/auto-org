@@ -1742,6 +1742,29 @@ public static partial class RuntimeCertificationHarness
         msg Start(id: Id, n: Int)
         msg Hop(id: Id, n: Int)
         msg Done(id: Id, count: Int)
+        msg Relay(id: Id)
+        msg Review(id: Id)
+        msg Again(id: Id)
+        role Owner sla 1h timeout expire
+        task Approve() { prompt "Again?" response { approved: Bool } authorizes when approved }
+        actor Front[id: Id] {
+          state { rounds: Int = 0 }
+          on r: Relay from Client { emit Relay(r.id) -> Relayer }
+          on r: Review from Client { emit Review(r.id) -> Relayer }
+          on a: Again from Relayer {
+            rounds = rounds + 1
+            if rounds < 4 { emit Review(id) -> Relayer }
+          }
+        }
+        stateless actor Relayer {
+          memory Ops
+          on r: Relay from Front {
+            append AuditLog("relayed")
+            emit Relay(r.id) -> Receiver
+          }
+          on r: Review from Front { assign Approve() -> {Owner} on_hash r.id }
+          on a: Approve from Owner { emit Again("A") -> Front }
+        }
         actor Sender[id: Id] {
           memory Ops
           state { sent: Int = 0 }
@@ -1757,6 +1780,7 @@ public static partial class RuntimeCertificationHarness
             hits = hits + 1
             emit Done(h.id, hits) -> External
           }
+          on r: Relay from Relayer { hits = hits + 1 }
         }
         actor Ping[id: Id] {
           state { hits: Int = 0 }
@@ -1884,6 +1908,33 @@ public static partial class RuntimeCertificationHarness
             && rCycle.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
         checks.Add(new("13.5", "Bounded per-target max_concurrency + receiver_wait_ms drains contended 2-cycle without deadlock", cycleOk,
             rCycle.Ok ? rCycle.Result?.ToJsonString() ?? "" : rCycle.ErrorMessage ?? "error"));
+
+        // 13.6 A stateless turn has no stored cursor, so deferring its emit would run the turn's side effects again.
+        var rStateless = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
+        {
+            ["scenario"] = "stateless_busy_receiver",
+            ["bundle"] = bundleObj.DeepClone(),
+        }, ct).ConfigureAwait(false);
+        var statelessOk = rStateless.Ok
+            && rStateless.Result?["deferredCount"]?.GetValue<long>() == 0
+            && rStateless.Result?["memoryAppends"]?.GetValue<int>() == 1
+            && rStateless.Result?["receiverHits"]?.GetValue<int>() == 1
+            && rStateless.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
+        checks.Add(new("13.6", "A stateless actor's emit waits for a busy receiver instead of running the stateless turn again", statelessOk,
+            rStateless.Ok ? rStateless.Result?.ToJsonString() ?? "" : rStateless.ErrorMessage ?? "error"));
+
+        // 13.7 Each of the four rounds takes two hops, so all of them fit in max_hops = 2 only if every answer starts at 0.
+        var rAnswer = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
+        {
+            ["scenario"] = "hops_after_role_answer",
+            ["bundle"] = bundleObj.DeepClone(),
+        }, ct).ConfigureAwait(false);
+        var answerOk = rAnswer.Ok
+            && rAnswer.Result?["maxHopsExceeded"]?.GetValue<long>() == 0
+            && rAnswer.Result?["rounds"]?.GetValue<int>() == 4
+            && rAnswer.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
+        checks.Add(new("13.7", "A role's answer starts a new count of hops for [delivery].max_hops", answerOk,
+            rAnswer.Ok ? rAnswer.Result?.ToJsonString() ?? "" : rAnswer.ErrorMessage ?? "error"));
 
         return new(number, id, title, checks.All(c => c.Passed), checks);
     }
@@ -2089,6 +2140,8 @@ public static partial class RuntimeCertificationHarness
             var dest = await adapter.InvokeAsync("sandbox_destroy", new JsonObject { ["bindingsPath"] = bindingsB, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["purge"] = true }, ct).ConfigureAwait(false);
             bool destroyed = dest.Ok && dest.Result?["destroyed"]?.GetValue<bool>() == true;
             checks.Add(new("14.7", "sandbox_destroy(purge=true) cleans up workspace and lease", destroyed, $"destroyed={destroyed}"));
+
+            checks.Add(await CheckWorkspaceLockAsync(adapter, sbxDir, ct).ConfigureAwait(false));
         }
         finally
         {

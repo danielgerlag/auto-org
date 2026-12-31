@@ -44,7 +44,7 @@ class AgentThreads:
                     if ingress_wait is not None:
                         ingress_wait.release()
                     held.enter_context(self._store.acquire_distributed_lock(owner, key))
-            yield AgentThread(self._store, activation)
+            yield AgentThread(self._store, activation, [(owner, key)] if key is not None else [])
 
     def _lock(self, name: str) -> threading.Lock:
         with self._locks_guard:
@@ -54,7 +54,9 @@ class AgentThreads:
 class AgentThread:
     """A held agent thread: its saved conversation, and what it emitted for each envelope it processed."""
 
-    def __init__(self, store: ThreadStore, activation: AgentActivation):
+    def __init__(self, store: ThreadStore, activation: AgentActivation, locks: list[tuple[str, str]]):
+        self.locks = locks
+        """The store locks this turn holds, as (name, key)."""
         self._store = store
         self._agent_name = activation.agent_name
         self._thread_key = activation.thread_key

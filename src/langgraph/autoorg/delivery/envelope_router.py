@@ -159,11 +159,7 @@ class EnvelopeRouter:
             with (self._admission.enter_key_wait(*conversation) if conversation else None) or nullcontext() as ingress_wait:
                 self._files.register_envelope(
                     envelope.correlation_id, activation.msg_type, activation.payload, agent.messages)
-                return self.agent_turns.run(
-                    activation,
-                    # A stateless hop has no durable record of its own progress, so it escalates like .NET.
-                    retries_failed_turn=context.internal and not context.via_stateless,
-                    ingress_wait=ingress_wait)
+                return self.agent_turns.run(activation, retries_failed_turn=context.internal, ingress_wait=ingress_wait)
 
     def _reject_unknown_target(self, version: BundleVersion, envelope: OrgEnvelope) -> None:
         self._record_flight(envelope.correlation_id, envelope.sender, "EMIT_TARGET_REMOVED",

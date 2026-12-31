@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Runtime.CompilerServices;
@@ -80,6 +81,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 "inbox_status" => await HandleInboxStatusAsync(p, ct).ConfigureAwait(false),
                 "internal_delivery_test" => await HandleInternalDeliveryTestAsync(p, ct).ConfigureAwait(false),
                 "runtime_events_test" => await HandleRuntimeEventsTestAsync(p, ct).ConfigureAwait(false),
+                "workspace_lock_test" => await HandleWorkspaceLockTestAsync(p, ct).ConfigureAwait(false),
                 "sandbox_acquire" => await HandleSandboxAcquireAsync(p, ct).ConfigureAwait(false),
                 "sandbox_op" => await HandleSandboxOpAsync(p, ct).ConfigureAwait(false),
                 "sandbox_snapshot" => await HandleSandboxSnapshotAsync(p, ct).ConfigureAwait(false),
@@ -550,6 +552,64 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             ["deadBatches"] = batches.Count(b => b.Dead),
             ["thrown"] = thrown
         });
+    }
+
+    /// <summary>Runs one envelope while "another replica" holds a workspace, and reports whether it waited and what it locked.</summary>
+    private static async Task<TckResponse> HandleWorkspaceLockTestAsync(JsonObject p, CancellationToken ct)
+    {
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        var cfg = OrgRuntimeConfig.FromBindingsFile(p["bindingsPath"]!.GetValue<string>(), bundle.Spec);
+        var threads = new LockingThreadStore();
+        await using var engine = new OrgFabricEngine(
+            bundle, ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler(), threadStore: threads);
+        var e = p["envelope"]!.AsObject();
+        Task submitted;
+        bool finishedWhileHeld;
+        await using (await threads.AcquireDistributedLockAsync(p["lock"]!["owner"]!.GetValue<string>(), p["lock"]!["key"]!.GetValue<string>(), ct).ConfigureAwait(false))
+        {
+            threads.Acquired.Clear();
+            submitted = engine.SubmitExternalAsync(
+                e["correlationId"]!.GetValue<string>(), e["sender"]!.GetValue<string>(), e["target"]!.GetValue<string>(),
+                e["msgType"]!.GetValue<string>(), DeserializeMap(e["payload"]?.AsObject()), e["envelopeId"]!.GetValue<string>(), ct);
+            finishedWhileHeld = await Task.WhenAny(submitted, Task.Delay(1000, ct)).ConfigureAwait(false) == submitted;
+        }
+        await submitted.WaitAsync(TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+        return new TckResponse(true, new JsonObject
+        {
+            ["finishedWhileHeld"] = finishedWhileHeld,
+            ["locks"] = new JsonArray(threads.Acquired.Select(name => (JsonNode)name).ToArray())
+        });
+    }
+
+    /// <summary>An in-memory store with real locks. They are not reentrant, as when each replica opens its own database session.</summary>
+    private sealed class LockingThreadStore : IAgentThreadStore
+    {
+        private readonly InMemoryAgentThreadStore _inner = new();
+        private readonly ConcurrentDictionary<string, SemaphoreSlim> _locks = new(StringComparer.Ordinal);
+        public ConcurrentQueue<string> Acquired { get; } = new();
+        public string BackendDescription => _inner.BackendDescription;
+        public Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default) => _inner.LoadAsync(agentName, threadKey, ct);
+        public Task SaveAsync(string agentName, string threadKey, JsonElement session, CancellationToken ct = default) => _inner.SaveAsync(agentName, threadKey, session, ct);
+        public IReadOnlyList<string> ListThreadKeys(string agentName) => _inner.ListThreadKeys(agentName);
+        public Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default) => _inner.DeleteAsync(agentName, threadKey, ct);
+
+        public async Task<IAsyncDisposable> AcquireDistributedLockAsync(string agentName, string threadKey, CancellationToken ct = default)
+        {
+            var name = $"{agentName}/{threadKey}";
+            var gate = _locks.GetOrAdd(name, _ => new SemaphoreSlim(1, 1));
+            await gate.WaitAsync(ct).ConfigureAwait(false);
+            Acquired.Enqueue(name);
+            return new Releaser(gate);
+        }
+
+        private sealed class Releaser(SemaphoreSlim gate) : IAsyncDisposable
+        {
+            public ValueTask DisposeAsync()
+            {
+                gate.Release();
+                return ValueTask.CompletedTask;
+            }
+        }
     }
 
     private static async Task<TckResponse> HandleRecoverOutboxAsync(JsonObject p, CancellationToken ct)
@@ -1279,6 +1339,54 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             return new TckResponse(true, new JsonObject
             {
                 ["completed"] = true,
+                ["remainingPendingBatches"] = remaining,
+            });
+        }
+
+        if (scenario == "stateless_busy_receiver")
+        {
+            var delivery = new DeliveryBindingEntry(
+                ReceiverWaitMs: 20,
+                RetryBackoffMinMs: 20,
+                RetryBackoffMaxMs: 100,
+                Targets: new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal) { ["Receiver"] = new(MaxConcurrency: 1) });
+            var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
+            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+
+            var heldPermit = await engine.InternalDelivery.AcquireTargetPermitOrDeferAsync("Receiver", isInternal: false, isRetry: false, ct).ConfigureAwait(false);
+            Task submitted;
+            try
+            {
+                submitted = engine.SubmitExternalAsync("c-relay", "Client", "Front", "Relay", new Dictionary<string, object?> { ["id"] = "A" }, "env-relay-1", ct);
+                await Task.Delay(300, ct).ConfigureAwait(false);
+            }
+            finally
+            {
+                heldPermit?.Dispose();
+            }
+            await submitted.WaitAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
+            await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
+            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
+            return new TckResponse(true, new JsonObject
+            {
+                ["deferredCount"] = engine.InternalDelivery.DeferredCount,
+                ["memoryAppends"] = engine.Memory.PeekCanonical("AuditLog").Count,
+                ["receiverHits"] = Convert.ToInt32(engine.GetActorState("Receiver", "A")?["hits"] ?? 0),
+                ["remainingPendingBatches"] = remaining,
+            });
+        }
+
+        if (scenario == "hops_after_role_answer")
+        {
+            var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: new DeliveryBindingEntry(MaxHops: 2));
+            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+
+            await engine.SubmitExternalAsync("c-answer", "Client", "Front", "Review", new Dictionary<string, object?> { ["id"] = "A" }, "env-answer-1", ct).ConfigureAwait(false);
+            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
+            return new TckResponse(true, new JsonObject
+            {
+                ["maxHopsExceeded"] = engine.InternalDelivery.MaxHopsExceededCount,
+                ["rounds"] = Convert.ToInt32(engine.GetActorState("Front", "A")?["rounds"] ?? 0),
                 ["remainingPendingBatches"] = remaining,
             });
         }

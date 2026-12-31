@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import threading
 from types import SimpleNamespace
 
@@ -192,7 +192,7 @@ def test_a_sandbox_that_cannot_be_acquired_does_not_stay_in_use():
         raise RuntimeError("no capacity")
 
     sandboxes = SimpleNamespace(
-        acquire=acquire, begin_turn=lambda *claim: active.append(claim), end_turn=lambda *claim, **_: active.remove(claim))
+        held_locks=frozenset(), holding_locks=lambda _: nullcontext(), lock_workspace=lambda *_: nullcontext(), acquire=acquire, begin_turn=lambda *claim: active.append(claim), end_turn=lambda *claim, **_: active.remove(claim))
     agent = {"name": "Agent", "modelTier": "tier", "maxTurns": 1, "directive": "test", "emits": [], "escalatesToRole": "Reviewer"}
     turns = AgentTurns({"ir": {}}, foundry_drivers(None), sandboxes=sandboxes, bindings={
         "agents": {"Agent": {"sandbox_profile": "small"}}, "sandboxes": {"profiles": {"small": {}}}})
