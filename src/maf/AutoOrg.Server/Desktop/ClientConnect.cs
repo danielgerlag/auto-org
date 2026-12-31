@@ -195,6 +195,7 @@ internal static class ClientConnect
         var partial = $"{path}{PartialSuffix}.{Guid.NewGuid():N}.tmp";
         var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write };
         if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        else if (File.Exists(like) && File.GetAttributes(like).HasFlag(FileAttributes.Encrypted)) options.Options = FileOptions.Encrypted;
         try
         {
             using (var stream = new FileStream(partial, options))

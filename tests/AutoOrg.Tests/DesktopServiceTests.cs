@@ -330,6 +330,13 @@ public class DesktopServiceTests
             ClientConnect.Connect(client, Server, dryRun: false);
             Assert.Equal(restricted, Rules(file));
             Assert.Equal(restricted, Rules(new FileInfo(client.ConfigPath + ".aorg-backup")));
+            ClientConnect.Disconnect(client, dryRun: false);
+
+            try { File.Encrypt(client.ConfigPath); }
+            catch (Exception ex) when (ex is IOException or NotSupportedException or UnauthorizedAccessException) { return; } // not every edition and disk can
+            ClientConnect.Connect(client, Server, dryRun: false);
+            foreach (var path in new[] { client.ConfigPath, client.ConfigPath + ".aorg-backup" })
+                Assert.True(File.GetAttributes(path).HasFlag(FileAttributes.Encrypted), $"{path} is no longer encrypted");
         }
         finally { Directory.Delete(home, recursive: true); }
     }
