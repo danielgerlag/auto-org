@@ -225,7 +225,12 @@ internal sealed class OrgLifecycleHttp(
     /// <summary>The bindings a deployment would run with: its own when it has some, otherwise the server's.</summary>
     private OrgBindingsConfig? CheckBindings(string? toml, OrgSpec spec)
     {
-        if (string.IsNullOrWhiteSpace(toml)) return baseBindings;
+        if (string.IsNullOrWhiteSpace(toml))
+        {
+            // The desktop app gives each organization its own bindings instead.
+            if (baseBindings is not null && options.Desktop is null) OrgBindingsLoader.ValidateAgainstSpec(baseBindings, spec);
+            return baseBindings;
+        }
         var bindings = options.Desktop?.CheckDeployedBindings(toml, spec) ?? DeploymentRequests.ParseBindings(toml);
         DeploymentRequests.ValidateBindings(bindings, baseBindingsDir);
         FoundryModelDriver.ValidateAuthentication(OrgRuntimeConfig.FromParsed(bindings, spec, baseBindingsDir));

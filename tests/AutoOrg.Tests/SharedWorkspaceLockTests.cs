@@ -175,33 +175,71 @@ public sealed class SharedWorkspaceLockTests : IDisposable
     [Fact]
     public async Task AServerRefusesTheUpgradeBeforeItRegistersTheBundle()
     {
+        await using var server = await StartServerAsync(
+            Bindings(new() { ["Builder"] = "left", ["Reviewer"] = "right" }, "right", otherWorkspace: "left"));
+
+        var deployed = await PostAsync(server, "deploy", WithTools(("Builder", "Shell")));
+        Assert.True(deployed.Status == HttpStatusCode.OK, deployed.Body);
+        var before = await server.Http.GetStringAsync(OrgPath);
+        var refused = await PostAsync(server, "upgrade", WithTools(("Reviewer", "Other")));
+
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.Status);
+        Assert.Contains("in a circle", refused.Body);
+        Assert.Equal(before, await server.Http.GetStringAsync(OrgPath));
+    }
+
+    [Fact]
+    public async Task AServerChecksItsOwnBindingsBeforeItRegistersAnOrganizationThatUsesThem()
+    {
+        // The defaults form a circle for this organization. Its own bindings don't.
+        await using var server = await StartServerAsync(Bindings(new() { ["Builder"] = "Reviewer", ["Reviewer"] = "Builder" }));
+
+        var refused = await PostAsync(server, "deploy", Bundle);
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.Status);
+        Assert.Contains("in a circle", refused.Body);
+        Assert.Equal(HttpStatusCode.NotFound, (await server.Http.GetAsync(OrgPath)).StatusCode);
+
+        var deployed = await PostAsync(server, "deploy", Bundle, Bindings(Shared));
+        Assert.True(deployed.Status == HttpStatusCode.OK, deployed.Body);
+        var before = await server.Http.GetStringAsync(OrgPath);
+        refused = await PostAsync(server, "upgrade", WithTools(("Builder", "Shell")), bindingsToml: "");
+        Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.Status);
+        Assert.Contains("in a circle", refused.Body);
+        Assert.Equal(before, await server.Http.GetStringAsync(OrgPath));
+    }
+
+    private const string OrgPath = "/v1/orgs/shared";
+
+    private sealed record Server(BuiltApplianceServer Built, HttpClient Http) : IAsyncDisposable
+    {
+        public async ValueTask DisposeAsync()
+        {
+            Http.Dispose();
+            await Built.App.StopAsync();
+            await Built.DisposeAsync();
+        }
+    }
+
+    private async Task<Server> StartServerAsync(string bindingsToml)
+    {
         var bindings = Path.Combine(_root, "bindings.toml");
-        await File.WriteAllTextAsync(bindings, Bindings(new() { ["Builder"] = "left", ["Reviewer"] = "right" }, "right", otherWorkspace: "left"));
+        await File.WriteAllTextAsync(bindings, bindingsToml);
         using var probe = new TcpListener(IPAddress.Loopback, 0);
         probe.Start();
         var port = ((IPEndPoint)probe.LocalEndpoint).Port;
         probe.Stop();
-        await using var server = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
+        var built = await ApplianceHostBuilder.BuildAsync(new AutoOrgServerOptions
         {
             Mode = "api", RegistryDir = Path.Combine(_root, "registry"), BindingsPath = bindings, BindHost = "127.0.0.1", Port = port
         });
-        await server.App.StartAsync();
-        using var http = new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") };
-        async Task<(HttpStatusCode Status, string Body)> PostAsync(string action, OrgBundle bundle)
-        {
-            using var response = await http.PostAsJsonAsync($"/v1/orgs/shared/{action}", new { bundleJson = bundle.ToManifestJson() });
-            return (response.StatusCode, await response.Content.ReadAsStringAsync());
-        }
+        await built.App.StartAsync();
+        return new Server(built, new HttpClient { BaseAddress = new Uri($"http://127.0.0.1:{port}") });
+    }
 
-        var deployed = await PostAsync("deploy", WithTools(("Builder", "Shell")));
-        Assert.True(deployed.Status == HttpStatusCode.OK, deployed.Body);
-        var before = await http.GetStringAsync("/v1/orgs/shared");
-        var refused = await PostAsync("upgrade", WithTools(("Reviewer", "Other")));
-
-        Assert.Equal(HttpStatusCode.UnprocessableEntity, refused.Status);
-        Assert.Contains("in a circle", refused.Body);
-        Assert.Equal(before, await http.GetStringAsync("/v1/orgs/shared"));
-        await server.App.StopAsync();
+    private static async Task<(HttpStatusCode Status, string Body)> PostAsync(Server server, string action, OrgBundle bundle, string? bindingsToml = null)
+    {
+        using var response = await server.Http.PostAsJsonAsync($"{OrgPath}/{action}", new { bundleJson = bundle.ToManifestJson(), bindingsToml });
+        return (response.StatusCode, await response.Content.ReadAsStringAsync());
     }
 
     [Theory]
