@@ -167,6 +167,66 @@ To opt in, enable `--ui`, configure administrator authentication, set `AORG_KUBE
 
 ---
 
+## Distributing trusted messaging plugins
+
+Treat a provider as **trusted native-capable server code**, not sandboxed organization data.
+The `plugin` commands manage files offline. They do not load code, resolve NuGet packages,
+download URLs, or accept installation instructions from bindings. Runtime activation requires
+a server with the corresponding messaging loader and contract. Use a dedicated administrator-owned
+directory, read-only to the running server. Stop the server and run one administrator operation at a time.
+
+For each provider, run this from a trusted checkout with Python 3.9+ and the .NET 10 SDK:
+
+```sh
+python3 scripts/package_server_plugin.py "$PROJECT" --id "$PROVIDER_ID" --version "${TAG#v}" --output dist-release
+```
+
+`PROJECT` is the provider `.csproj`; use a lowercase alphanumeric id with optional hyphens
+(1-64 characters), and a release tag such as `v1.2.3`. The command archives a fresh portable
+`dotnet publish`, including the entry DLL, matching `.deps.json`, managed dependencies and
+`runtimes/<rid>/native/` assets. Verify that the provider supports each deployment RID.
+The archive root contains `plugin.json`, for example:
+
+```json
+{"schemaVersion":1,"contractVersion":1,"id":"example","version":"1.2.3","entryAssembly":"Example.dll"}
+```
+
+Only package schema 1, messaging contract 1 and portable .NET 10 metadata are accepted.
+The ZIP must contain regular files only (up to 4096 files, 512 MiB compressed and expanded).
+For a GitHub Release, stage `aorg-plugin-<id>-<version>.zip` alongside the binaries **before**
+generating `SHA256SUMS.txt` (`sha256sum aorg-* | sort -k2 > SHA256SUMS.txt` in `dist-release`).
+Attach both to the matching release. Packaging alone does not publish anything.
+
+Download the selected asset separately. Pin its expected SHA-256 from independently authenticated
+release metadata or a trusted deployment configuration, not a checksum computed from the download.
+
+```sh
+export AORG_PLUGIN_DIR=/opt/auto-org/plugins
+aorg-server plugin install ./aorg-plugin-example-1.2.3.zip --sha256 "$TRUSTED_SHA256"
+aorg-server plugin list
+aorg-server plugin remove example
+```
+
+Alternatively append `--plugin-dir <root>` to each command. Install stages and validates the package
+before moving it into `<root>/<id>/`. Only one version per id is allowed. For upgrades or rollback,
+prepare a new root or remove the old version and install the pinned replacement. Retain the trusted
+archive and checksum: listing checks metadata, not the integrity of files after installation.
+
+For immutable deployments, build a derived image with the same digest-pinned server in both stages.
+Pass `SERVER_IMAGE=ghcr.io/danielgerlag/aorg-server@sha256:<digest>` as a build argument.
+The chiseled image has no shell; use exec form and a literal checksum supplied
+by your trusted build configuration in place of `<trusted-sha256>`:
+
+```dockerfile
+ARG SERVER_IMAGE
+FROM ${SERVER_IMAGE} AS install
+COPY aorg-plugin-example-1.2.3.zip /tmp/provider.zip
+RUN ["dotnet","aorg-server.dll","plugin","install","/tmp/provider.zip","--sha256","<trusted-sha256>","--plugin-dir","/tmp/plugins"]
+FROM ${SERVER_IMAGE}
+COPY --from=install --chown=0:0 /tmp/plugins /opt/auto-org/plugins
+ENV AORG_PLUGIN_DIR=/opt/auto-org/plugins
+```
+
 ## Production appliance mode (`--bundle`)
 
 In production, deploy a sealed proof-carrying `.orgir.json` bundle built by `aorg build` in CI, signed with a key whose public half the server trusts:

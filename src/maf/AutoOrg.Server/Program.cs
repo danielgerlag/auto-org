@@ -3,6 +3,9 @@ using AutoOrg.Server;
 
 AutoOrgSelfUpdater.CleanupStaleBackup();
 
+if (args is ["plugin", .. var pluginArgs])
+    return PluginCommands.Run(pluginArgs, Console.Out, Console.Error);
+
 if (args.Length > 0 && args[0] is "upgrade" or "update" or "--upgrade")
 {
     var rest = args[1..];

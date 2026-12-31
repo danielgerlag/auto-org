@@ -33,7 +33,16 @@ internal static class PluginPackages
     {
         if (!Regex.IsMatch(sha256, @"\A[0-9a-fA-F]{64}\z"))
             throw new InvalidDataException("Expected a 64-digit SHA-256 checksum.");
-        using var input = File.OpenRead(archive);
+        // Extract the verified snapshot even if another process rewrites the source ZIP.
+        using var input = new FileStream(Path.Combine(Path.GetTempPath(), Path.GetRandomFileName()),
+            FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 81920, FileOptions.DeleteOnClose);
+        using (var source = File.OpenRead(archive))
+        {
+            if (source.Length > 512 * 1024 * 1024)
+                throw new InvalidDataException("Plugin archive exceeds size limit.");
+            source.CopyTo(input);
+        }
+        input.Position = 0;
         if (!Convert.ToHexString(SHA256.HashData(input)).Equals(sha256, StringComparison.OrdinalIgnoreCase))
             throw new InvalidDataException("Plugin archive SHA-256 mismatch.");
         input.Position = 0;
