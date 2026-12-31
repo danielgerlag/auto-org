@@ -405,7 +405,11 @@ public sealed class Phase2LearnCurateShadowTests
             {
                 ShouldListenTo = src => src.Name == OrgTelemetry.ActivitySourceName,
                 Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
-                ActivityStopped = act => { if (act.DisplayName == "org.shadow") shadowSpans.Add(act); }
+                // Other tests run shadows at the same time.
+                ActivityStopped = act =>
+                {
+                    if (act.DisplayName == "org.shadow" && Equals(act.GetTagItem("org.shadow.primary_law"), bundle.LawSha256)) shadowSpans.Add(act);
+                }
             };
             ActivitySource.AddActivityListener(listener);
 

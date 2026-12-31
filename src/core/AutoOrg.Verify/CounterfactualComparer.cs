@@ -404,9 +404,19 @@ public static class CounterfactualComparer
                 {
                     Actor = actor,
                     Decisions = DecisionInputs(OrgModelChecker.ActorDecisionNames(actor)),
-                    Judges = actor.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).OfType<LetJudgeStmt>()
-                        .Select(j => j.JudgeName).Distinct().Select(name => JudgeDefinitions.GetValueOrDefault(name))
+                    Uses = actor.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).Select(UsedDeclaration)
                 });
+
+            // What the kernel reads besides the actor. A tool's price doesn't change its result.
+            object? UsedDeclaration(ActorStmt stmt) => stmt switch
+            {
+                LetJudgeStmt judge => JudgeDefinitions.GetValueOrDefault(judge.JudgeName),
+                LetExternStmt ext => spec.ExternFunctions.FirstOrDefault(e => e.Name == ext.ExternName),
+                LetCallStmt call when Tools.GetValueOrDefault(call.ToolName) is { } tool
+                    => new { tool.Effect, Operation = tool.OpDecls.FirstOrDefault(o => o.Name == call.OpName) },
+                EmitStmt emit => Messages.GetValueOrDefault(emit.MsgType),
+                _ => null
+            };
 
             static string Fingerprint<T>(T value) => CanonicalJson.Sha256(JsonSerializer.SerializeToElement(value));
         }

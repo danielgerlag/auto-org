@@ -369,37 +369,42 @@ public sealed class CounterfactualComparerTests
     [Theory]
     [InlineData("Is it urgent?", "Is it urgent?", "replayed")]
     [InlineData("Is it urgent?", "Is it harmless?", "uncertain")]
+    [InlineData("ensures result >= 0", "ensures result >= 5", "uncertain")]
+    [InlineData("peek(id: Id) -> Str", "peek(id: Id) -> Int", "uncertain")]
+    [InlineData("msg Count(id: Id, by: Id)", "msg Count(by: Id, id: Id)", "uncertain")]
     [InlineData("msg Ask(id: Id, score: Float)", "msg Ask(id: Id, score: Int)", "uncertain")]
     [InlineData("msg Pass(id: Id, score: Float)", "msg Pass(id: Id, score: Int)", "uncertain")]
-    public void A_stateless_reply_depends_on_the_judges_and_message_types_of_its_actor(string before, string after, string status)
+    public void A_stateless_reply_depends_on_the_declarations_its_actor_uses(string before, string after, string status)
     {
         const string source = """
             org Triage
             msg Ask(id: Id, score: Float)
             msg Start(id: Id, score: Float)
             msg Pass(id: Id, score: Float)
-            msg Count(id: Id)
+            msg Count(id: Id, by: Id)
             judge Urgent(body: Str) {
               model: decision_tier("m")
               questions { prob: noul("Is it urgent?") }
             }
+            extern rate(id: Id) -> Int ensures result >= 0
+            readonly tool Lookup { peek(id: Id) -> Str }
             stateless actor Front {
-              on q: Ask from Client { let seen = judge Urgent(q.id) emit Count(q.id) -> Total }
-              on p: Pass from Source { emit Count(p.id) -> Total }
+              on q: Ask from Client { let seen = judge Urgent(q.id) let rated = extern rate(q.id) let hit = call Lookup.peek(q.id) emit Count(q.id, "front") -> Total }
+              on p: Pass from Source { emit Count(p.id, "front") -> Total }
             }
             actor Source[id: Id] { on p: Start from Client { emit Pass(id, p.score) -> Front } }
             actor Total[id: Id] {
               state { n = 0 }
-              on c: Count from Front { n = n + 1 emit Count(id) -> External }
+              on c: Count from Front { n = n + 1 emit Count(id, c.by) -> External }
             }
             """;
         var records = CounterfactualComparer.ParseTrace(before.Contains("Pass") ? """
             {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Source","msgType":"Start","payload":{"id":"k","score":0.5}}
             {"envelopeId":"b","correlationId":"x","sender":"Source","target":"Front","msgType":"Pass","payload":{"id":"k","score":0.5}}
-            {"envelopeId":"c","correlationId":"x","sender":"Front","target":"Total","msgType":"Count","payload":{"id":"k"}}
+            {"envelopeId":"c","correlationId":"x","sender":"Front","target":"Total","msgType":"Count","payload":{"id":"k","by":"front"}}
             """ : """
-            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Front","msgType":"Ask","payload":{"id":"k","score":0.5},"effectResults":[{"status":"Ok","prob":0.5}]}
-            {"envelopeId":"c","correlationId":"x","sender":"Front","target":"Total","msgType":"Count","payload":{"id":"k"}}
+            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Front","msgType":"Ask","payload":{"id":"k","score":0.5},"effectResults":[{"status":"Ok","prob":0.5},1,"ok"]}
+            {"envelopeId":"c","correlationId":"x","sender":"Front","target":"Total","msgType":"Count","payload":{"id":"k","by":"front"}}
             """).Records;
         var candidate = source.Replace(before, after);
         var report = CounterfactualComparer.Compare(AorgParser.Parse(source), AorgParser.Parse(candidate), records, new() { FocusCorrelationId = "x" });
