@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import time
 import tarfile
 import tempfile
 import zipfile
@@ -48,11 +49,21 @@ def exercise(archive, work):
     check("UNAVAILABLE" in disabled.stderr, disabled.stderr)
     check(not cache.exists(), "Unused or disabled solver was extracted")
 
+    if os.name != "nt":
+        shared = work / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        unsafe = run("prove", spec.name, expected=1, TMPDIR=str(shared),
+                     AORG_SOLVER_CACHE=str(shared / "cache"))
+        check("Shared writable solver cache path" in unsafe.stderr, unsafe.stderr)
+
     # Check the same default cache a user gets before isolating destructive cache tests.
     default = run("prove", spec.name, "--json", AORG_SOLVER_CACHE="")
     check("bundled Z3" in json.loads(default.stdout)["Solver"], default.stdout)
 
-    proof = json.loads(run("prove", spec.name, "--emit-smt", "evidence", "--json").stdout)
+    aliased = work / "unused" / ".." / cache.name
+    export = run("prove", spec.name, "--emit-smt", "evidence", "--json", AORG_SOLVER_CACHE=str(aliased))
+    proof = json.loads(export.stdout)
     check(proof["SolverAvailable"] and "bundled Z3" in proof["Solver"], proof)
     check(proof["SolverQueries"] > 0 and proof["Obligations"][0]["Status"] == "Proved", proof)
     print(f'{proof["Solver"]} proved Gate.Safe with {proof["SolverQueries"]} queries')
@@ -75,7 +86,8 @@ def exercise(archive, work):
     # Remove the guard, then require a concrete failing trace after cache repair.
     broken = work / "broken.aorg"
     broken.write_text(spec.read_text().replace("require m.locked ", ""))
-    solver.unlink()
+    # Windows on Arm can keep the translated image open briefly after exit.
+    remove(solver)
     solver.write_bytes(b"damaged cache entry")
     result = json.loads(run("prove", broken.name, "--json", expected=1).stdout)
     check(hashlib.sha256(solver.read_bytes()).hexdigest() == digest, "Cache repair failed")
@@ -85,6 +97,26 @@ def exercise(archive, work):
     print("Verified replay, strict decision certificate, cache reuse and repair, and a real counterexample")
 
 
+def remove(path):
+    for attempt in range(21):
+        try:
+            if path.is_dir():
+                shutil.rmtree(path)
+            else:
+                path.unlink()
+            return
+        except PermissionError:
+            if os.name != "nt" or attempt == 20:
+                raise
+            time.sleep(0.25)
+
+
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="aorg usage ") as directory:
-        exercise(Path(sys.argv[1]), Path(directory))
+    # A hosted Windows runner's Temp can inherit a shared write ACL.
+    # Use a unique directory in the same private tree as a normal install.
+    base = os.environ["LOCALAPPDATA"] if os.name == "nt" else None
+    directory = Path(tempfile.mkdtemp(prefix="aorg usage ", dir=base))
+    try:
+        exercise(Path(sys.argv[1]), directory)
+    finally:
+        remove(directory)

@@ -221,6 +221,9 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
@@ -284,7 +287,7 @@ jobs:
           fi
 
       - name: Prepare pinned Z3 executable
-        run: python3 scripts/prepare_z3.py ${{ matrix.rid }} staged-z3
+        run: python scripts/prepare_z3.py ${{ matrix.rid }} staged-z3
         shell: bash
 
       - name: Sign and notarize the macOS solver before embedding

@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using System.Runtime.Versioning;
+using System.Runtime.InteropServices;
 
 namespace AutoOrg.Verify.Induction;
 
@@ -34,16 +35,68 @@ internal static class BundledZ3
         return Path.Combine(root, "AutoOrg", "solvers");
     }
 
-    // Trust the OS profile and temporary directory boundaries, but never
-    // traverse a redirected or shared writable component beneath them.
+    // Read ownership and type without following links. Linux statx has one
+    // fixed ABI on x64 and arm64. Darwin arm64 uses the 64-bit stat layout.
+    [StructLayout(LayoutKind.Explicit, Size = 256)]
+    private struct LinuxStatx
+    {
+        [FieldOffset(0)] public uint Mask;
+        [FieldOffset(20)] public uint Uid;
+        [FieldOffset(28)] public ushort Mode;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 144)]
+    private struct DarwinStat
+    {
+        [FieldOffset(4)] public ushort Mode;
+        [FieldOffset(16)] public uint Uid;
+    }
+
+    [DllImport("libc")]
+    private static extern uint geteuid();
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int statx(int fd, string path, int flags, uint mask, out LinuxStatx status);
+
+    [DllImport("libc", SetLastError = true)]
+    private static extern int lstat(string path, out DarwinStat status);
+
+    private static void CheckUnixAccess(string path, bool directory)
+    {
+        uint owner;
+        ushort mode;
+        if (OperatingSystem.IsMacOS())
+        {
+            if (lstat(path, out var status) != 0) throw new IOException($"Cannot inspect {path}");
+            (owner, mode) = (status.Uid, status.Mode);
+        }
+        else
+        {
+            const int AtFdcwd = -100, AtSymlinkNofollow = 0x100;
+            const uint required = 0x1 | 0x2 | 0x8; // STATX_TYPE, STATX_MODE, STATX_UID
+            if (statx(AtFdcwd, path, AtSymlinkNofollow, required, out var status) != 0 ||
+                (status.Mask & required) != required) throw new IOException($"Cannot inspect {path}");
+            (owner, mode) = (status.Uid, status.Mode);
+        }
+
+        const int typeMask = 0xf000, regular = 0x8000, folder = 0x4000;
+        if ((mode & typeMask) != (directory ? folder : regular) || (owner != 0 && owner != geteuid()))
+            throw new IOException($"Untrusted solver cache entry: {path}");
+        var permissions = (UnixFileMode)mode;
+        // A root-owned sticky system temp directory prevents other users from
+        // replacing the current user's children. TMPDIR alone implies no trust.
+        if (directory && owner == 0 && (path is "/tmp" or "/private/tmp" or "/var/tmp" or "/private/var/tmp") &&
+            permissions.HasFlag(UnixFileMode.StickyBit)) return;
+        if ((permissions & (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)) != 0)
+            throw new IOException($"Shared writable solver cache path: {path}");
+    }
+
     private static void EnsurePrivatePath(DirectoryInfo directory)
     {
         var parent = directory.Parent ?? throw new IOException("Use a private solver cache directory.");
-        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        if (parent.Parent != null &&
-            !parent.FullName.Equals(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), comparison) &&
-            !parent.FullName.Equals(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), comparison) &&
-            !parent.FullName.Equals(Path.TrimEndingDirectorySeparator(Path.GetTempPath()), comparison))
+        // Stop at the OS user profile on Windows, where the parent is shared.
+        if (parent.Parent != null && !(OperatingSystem.IsWindows() && parent.FullName.Equals(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), StringComparison.OrdinalIgnoreCase)))
             EnsurePrivatePath(parent);
 
         if (directory.LinkTarget != null)
@@ -56,9 +109,7 @@ internal static class BundledZ3
         else
         {
             Directory.CreateDirectory(directory.FullName, ReadExecute | UnixFileMode.UserWrite);
-            var mode = File.GetUnixFileMode(directory.FullName);
-            if ((mode & (UnixFileMode.GroupWrite | UnixFileMode.OtherWrite)) != 0)
-                throw new IOException($"Shared writable solver cache path: {directory}");
+            CheckUnixAccess(directory.FullName, directory: true);
         }
     }
 
@@ -85,6 +136,10 @@ internal static class BundledZ3
     {
         var digest = SHA256.HashData(resource);
         var hash = Convert.ToHexStringLower(digest);
+        root = Path.GetFullPath(root);
+        // macOS exposes these two system directories through root-level symlinks.
+        if (OperatingSystem.IsMacOS() && (root.StartsWith("/var/", StringComparison.Ordinal) ||
+            root.StartsWith("/tmp/", StringComparison.Ordinal))) root = "/private" + root;
         var dir = Path.Combine(root, hash);
         var path = Path.Combine(dir, OperatingSystem.IsWindows() ? "z3.exe" : "z3");
         var info = new SmtSolverInfo("z3", path, $"bundled Z3 4.15.4 ({hash[..12]})");
@@ -94,7 +149,11 @@ internal static class BundledZ3
         {
             if (!File.Exists(file) || new FileInfo(file).LinkTarget != null) return false;
             if (OperatingSystem.IsWindows()) CheckWindowsAccess(new FileInfo(file).GetAccessControl(), file);
-            else if (File.GetUnixFileMode(file) != ReadExecute) return false;
+            else
+            {
+                CheckUnixAccess(file, directory: false);
+                if (File.GetUnixFileMode(file) != ReadExecute) return false;
+            }
             using var stream = File.Open(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
             return SHA256.HashData(stream).AsSpan().SequenceEqual(digest);
         }

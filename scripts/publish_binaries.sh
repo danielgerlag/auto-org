@@ -18,10 +18,12 @@ mkdir -p "$OUT_DIR"
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
+PYTHON=python3
 IS_WIN=false
 EXT=""
 case "$RID" in
   win-*)
+    PYTHON=python
     IS_WIN=true
     EXT=".exe"
     ;;
@@ -40,7 +42,7 @@ publish_tool() {
   if [ "$name" = aorg ]; then
     local solver="${AORG_STAGED_Z3:-}"
     if [ -z "$solver" ]; then
-      python3 scripts/prepare_z3.py "$RID" "$WORK_DIR/solver"
+      "$PYTHON" scripts/prepare_z3.py "$RID" "$WORK_DIR/solver"
       solver="$WORK_DIR/solver/z3$EXT"
     fi
     if [ "$IS_WIN" = true ]; then solver="$(cygpath -w "$solver")"; fi
@@ -86,7 +88,7 @@ publish_tool() {
     out="$("$stage_dir/$bin_file" --version)"
     echo "    $out"
     if [ "$name" = aorg ]; then
-      python3 packaging/z3/test_cli.py "$archive"
+      "$PYTHON" packaging/z3/test_cli.py "$archive"
     fi
     case "$out" in
       *"$VERSION"*) ;;

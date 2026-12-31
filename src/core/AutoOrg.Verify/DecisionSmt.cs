@@ -16,6 +16,9 @@ internal sealed class DecisionSmt
     private readonly Dictionary<string, Term> _names = [];
     private readonly Dictionary<string, Term> _symbols = [];
     private readonly Dictionary<string, string> _inputs = [];
+    private readonly HashSet<string> _enumInputs = [];
+    private int _tunableIndex;
+    private string _decisionName = "";
     private readonly List<string> _floats = [];
     private readonly List<string> _overflow = [];
     private readonly StringBuilder _commands = new();
@@ -24,6 +27,7 @@ internal sealed class DecisionSmt
     {
         var id = $"v{_inputs.Count}";
         _inputs.Add(id, label);
+        if (sort == Sort.Symbol) _enumInputs.Add(id);
         _commands.AppendLine($"(declare-const {id} {(sort == Sort.Symbol ? Sort.Int : sort)})");
         return new(id, sort);
     }
@@ -65,7 +69,7 @@ internal sealed class DecisionSmt
             // would silently exclude those runtime inputs.
             case MemberExpr: throw new Unsupported();
             case TunableExpr t when t.MinVal <= t.DefaultVal && t.DefaultVal <= t.MaxVal:
-                var x = Declare($"tunable#{_inputs.Count}", Sort.Real);
+                var x = Declare($"{_decisionName}#{_tunableIndex++}", Sort.Real);
                 _commands.AppendLine($"(assert (<= {Real(t.MinVal)} {x.Text} {Real(t.MaxVal)}))");
                 return x;
             case UnaryExpr { Op: "!" } u: return new($"(not {Boolean(Compile(u.Operand))})", Sort.Bool);
@@ -129,21 +133,35 @@ internal sealed class DecisionSmt
                     if (sort == Sort.Int) _commands.AppendLine($"(assert (<= (- 2147483648) {x.Text} 2147483647))");
                 }
             }
-            var rows = decision.Rows.Select(row => Boolean(Compile(row.Condition))).ToArray();
+            _decisionName = decision.Name;
+            var rows = new List<string>();
+            foreach (var row in decision.Rows)
+            {
+                rows.Add(Boolean(Compile(row.Condition)));
+                ExprEvaluator.SkipTunables(row.Result, () => _tunableIndex++);
+            }
             solver.Reset(false);
             solver.Send(_commands.ToString());
             if (_overflow.Count > 0 && Satisfiable($"(or {string.Join(" ", _overflow)})", null)) return false;
             var matches = string.Join(" ", rows.Select(row => $"(ite {row} 1 0)"));
             solver.Send($"(define-fun hits () Int (+ 0 0 {matches}))");
-            Satisfiable("(= hits 0)", "UniversalCompleteness");
-            if (decision.HitPolicy == "unique") Satisfiable("(> hits 1)", "UniversalMutualExclusion");
-            return true;
+            // An inconclusive coverage check must not mask a real overlap.
+            bool inconclusive = Satisfiable("(= hits 0)", "UniversalCompleteness");
+            if (decision.HitPolicy == "unique")
+                inconclusive |= Satisfiable("(> hits 1)", "UniversalMutualExclusion");
+            return !inconclusive;
         }
         catch (Unsupported) { return false; }
 
         bool Satisfiable(string constraint, string? property)
         {
             solver.Send($"(push 1)\n(assert {constraint})");
+            try { return Query(property); }
+            finally { solver.Send("(pop 1)"); }
+        }
+
+        bool Query(string? property)
+        {
             var result = solver.CheckSat();
             if (result == SmtSat.Unknown) throw new SmtSolverException($"{decision.Name}: Z3 returned unknown.");
             if (result == SmtSat.Sat && property != null)
@@ -159,13 +177,18 @@ internal sealed class DecisionSmt
                         var rounded = $"((_ to_fp 11 53) RNE {model[i]})";
                         solver.Send($"(assert (and (not (fp.isInfinite {rounded})) (= {_floats[i]} (fp.to_real {rounded}))))");
                     }
-                    if (solver.CheckSat() != SmtSat.Sat) throw new Unsupported();
+                    if (solver.CheckSat() != SmtSat.Sat) return true;
                 }
                 var values = solver.GetValues(_inputs.Keys.ToArray());
-                var witness = _inputs.Values.Zip(values, (label, value) => $"{label}={value}");
+                var witness = _inputs.Zip(values, (input, value) =>
+                {
+                    var display = _enumInputs.Contains(input.Key)
+                        ? _symbols.Single(pair => pair.Value.Text == value.Atom).Key
+                        : value.ToString();
+                    return $"{input.Value}={display}";
+                });
                 throw new SmtSolverException($"{decision.Name}:{property}: {string.Join(", ", witness)}");
             }
-            solver.Send("(pop 1)");
             return result == SmtSat.Sat;
         }
     }
