@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using AutoOrg.Runtime;
 
 namespace AutoOrg.Server;
 
@@ -20,7 +21,7 @@ internal sealed class OutboundHttp(bool publicOnly, IReadOnlySet<string>? except
 
     public HttpClient Create(TimeSpan timeout, DelegatingHandler? outer = null)
     {
-        HttpMessageHandler handler = new Checked(this, new SocketsHttpHandler { UseProxy = !publicOnly, AllowAutoRedirect = false, UseCookies = false, ConnectCallback = ConnectAsync });
+        HttpMessageHandler handler = new Checked(this, new PersistentConnectionsHandler(() => new SocketsHttpHandler { UseProxy = !publicOnly, AllowAutoRedirect = false, UseCookies = false, ConnectCallback = ConnectAsync }));
         if (outer is not null)
         {
             outer.InnerHandler = handler;
