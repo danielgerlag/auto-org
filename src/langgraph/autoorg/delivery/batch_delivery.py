@@ -102,8 +102,9 @@ class BatchDelivery:
         cascade.queue[:0] = self._dispatch(item.committed, item.context, cascade, item.start, stored, lease)
         return True
 
-    def hold(self, source: SourceEffect, cascade: Cascade) -> bool:
-        """Makes `source` the effect to deliver again if the current item fails. False when its batch's lease was lost."""
+    def hold(self, source: SourceEffect, cascade: Cascade, checks_window: bool = True) -> bool:
+        """Makes `source` the effect to deliver again if the current item fails. False when its batch's lease was lost. A role
+        may answer after the retry window: usually nothing was tried with its answer before."""
         batch = source.batch
         lease = self._leases.delivery_lease(
             batch.actor, batch.key, batch.batch_id, batch.correlation_id, cascade.thread_id)
@@ -111,6 +112,8 @@ class BatchDelivery:
             cascade.record_left_batch()
             return False
         cascade.attempt = Attempt(source, lease)
+        if checks_window:
+            self._check_window(lease, source.index)
         return True
 
     def acknowledge(self, item: AcknowledgeBatch, cascade: Cascade) -> None:
@@ -134,7 +137,7 @@ class BatchDelivery:
         def advance(index: int) -> None:
             if stored is not None:
                 cascade.attempt = Attempt(SourceEffect(stored, index), lease)
-                self._check_window({**committed.batch, "delivered_through": index}, lease)
+                self._check_window(lease, index)
 
         advance(start)
         batch = committed.batch
@@ -154,11 +157,14 @@ class BatchDelivery:
             for index in range(max(0, start - effect_count), len(replays))
         ]
 
-    def _check_window(self, batch: dict[str, Any], lease: _Lease) -> None:
-        """Runs before each effect up to the one that failed: repeating the earlier ones can outlast the window."""
+    def _check_window(self, lease: _Lease, index: int) -> None:
+        """Runs before each effect up to the one that failed: repeating the earlier ones, or waiting for a role's answer to
+        them, can outlast the window."""
         stored = lease.stored
-        if (batch["delivered_through"] <= failed_effect(stored) and self._retry_policy().is_window_over(stored, self._now())
-                and self.may_repeat_tool_call(batch)):
+        if index > failed_effect(stored) or not self._retry_policy().is_window_over(stored, self._now()):
+            return
+        batch = self._leases.pending_batch(lease)
+        if batch is not None and self.may_repeat_tool_call({**batch, "delivered_through": index}):
             raise OutboxRetryWindowError(stored["first_failed_at_utc"], stored.get("last_error"))
 
     def defer(self, cascade: Cascade, inbox_root: str | None, reason: str) -> None:

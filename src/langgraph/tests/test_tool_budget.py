@@ -15,7 +15,7 @@ from autoorg_core.ingress_inbox import IngressSubmission
 from autoorg_core.kernel import OrgEnvelope
 from model_fakes import AgentTurns, activation, foundry_drivers
 from autoorg_core.bindings import IngressBindingEntry
-from autoorg_core.outbox_retry import BatchChange, OutboxRetryPolicy
+from autoorg_core.outbox_retry import BatchChange, OutboxRetryPolicy, OutboxRetryWindowError
 
 
 @pytest.fixture(scope="module")
@@ -677,6 +677,59 @@ def test_restart_replays_transient_approval_before_failed_tool(tmp_path, mixed_e
         restarted.resume_role_task("run", {"response": {"approved": True}, "principal": "lead"})
         assert restarted.actor_store.load_one("Desk", "A").pending_batches == []
         assert calls == [1, 2, 2]
+
+
+@pytest.mark.usefixtures("retries_without_waiting")
+def test_a_role_that_answers_after_the_retry_window_still_finishes_the_batch(tmp_path, mixed_effects):
+    calls = []
+
+    def tool(op, ctx, args):
+        calls.append(args["index"])
+        if len(calls) == 2:
+            raise OSError("lost reply")
+        return "ok"
+
+    with engine_for(tmp_path, mixed_effects, tool, "0.25") as engine:
+        with pytest.raises(OSError, match="lost reply"):
+            submit(engine, "ViaWorker")
+        engine.recover_pending_outboxes()
+        assert calls == [1, 2, 2]
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0, window_seconds=0.0)
+        engine.resume_role_task("run", {"response": {"approved": True}, "principal": "lead"})
+        assert not engine.actor_store.load_one("Desk", "A").pending_batches
+
+
+@pytest.mark.usefixtures("retries_without_waiting")
+def test_a_message_that_waited_for_an_answer_is_not_repeated_after_the_retry_window(tmp_path, mixed_effects, monkeypatch):
+    """Its receiver is stateless, so nothing shows whether its tools were called before."""
+    calls, turns = [], []
+
+    def tool(op, ctx, args):
+        calls.append(args["index"])
+        if args["index"] == 2:
+            raise OSError("lost reply")
+        return "ok"
+
+    def lost(*_):
+        raise OSError("store down")
+
+    answer = {"response": {"approved": True}, "principal": "lead"}
+    with engine_for(tmp_path, mixed_effects, tool, "0.25") as engine:
+        engine.on_actor_turn_executed = lambda corr, actor, key, msg, outcome: turns.append(msg)
+        monkeypatch.setattr(engine.actor_store, "try_checkpoint_batch", lost)
+        submit(engine, "ViaReview")
+        engine.resume_role_task("run", answer)
+        with pytest.raises(OSError, match="lost reply"):
+            engine.resume_role_task("run", answer)
+        assert (calls, turns.count("Proceed")) == ([1, 2], 1)
+
+        engine.recover_pending_outboxes()
+        engine.resume_role_task("run", answer)
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0, window_seconds=0.0)
+        with pytest.raises(OutboxRetryWindowError):
+            engine.resume_role_task("run", answer)
+        assert (calls, turns.count("Proceed")) == ([1, 2, 1], 1)
+        assert engine.list_dead_outbox_batches()[0]["needsConfirmation"]
 
 
 @pytest.mark.parametrize("timed_out", [False, True])

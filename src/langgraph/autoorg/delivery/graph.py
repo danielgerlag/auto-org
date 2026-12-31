@@ -258,7 +258,8 @@ class DeliveryGraph:
             if isinstance(item, AcknowledgeBatch):
                 self._batches.acknowledge(item, cascade)
             elif isinstance(item, DeliverEnvelope):
-                if item.context.source is None or self._batches.hold(item.context.source, cascade):
+                if item.context.source is None or self._batches.hold(
+                        item.context.source, cascade, checks_window=item.is_emit):
                     self._router.route(item, cascade)
             else:
                 dispatched = (self._batches.resume(item, cascade) if isinstance(item, ContinueBatch)
