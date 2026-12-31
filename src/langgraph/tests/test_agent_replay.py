@@ -3,7 +3,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-from urllib.parse import quote
 import uuid
 
 import pytest
@@ -210,14 +209,14 @@ def postgres():
     with psycopg.connect(server, autocommit=True) as admin:
         admin.execute(f"CREATE SCHEMA {schema}")
         try:
-            yield f"{server}?options={quote(f'-csearch_path={schema}', safe='')}"
+            yield psycopg.conninfo.make_conninfo(server, options=f"-csearch_path={schema}")
         finally:
             admin.execute(f"DROP SCHEMA {schema} CASCADE")
 
 
 def test_postgres_redelivery_sends_the_saved_messages_from_a_new_process(start, postgres):
     model, deliveries = Model(), Deliveries()
-    stores = {name: f'[{name}]\nbackend = "postgres"\nconnection_string = "{postgres}"' for name in ("threads", "actors")}
+    stores = {name: f'[{name}]\nbackend = "postgres"\nconnection_string = {json.dumps(postgres)}' for name in ("threads", "actors")}
     first = start(model, **stores)
     first.cluster_actor_forwarder = deliveries
     with pytest.raises(OSError, match="receiver down"):
