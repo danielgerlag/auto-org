@@ -148,7 +148,7 @@ A failed model call must not disappear or escape as a host error. Record `AGENT_
 
 Sandbox tools and tools a model harness brings itself count as tool calls.
 
-**Redelivery.** After a turn, save what it emitted together with its processed marker and its conversation, and only then deliver those messages. Do this for a failed turn too if it emitted anything, but without its conversation. When the same envelope arrives again, record `AGENT_DUPLICATE_IGNORED` and deliver the saved messages again under the same envelope IDs, without running the model. Look for a saved turn right after taking the conversation lock, before anything that can fail for other reasons, such as building tools or finding a model.
+**Redelivery.** After a turn, save what it emitted together with its processed marker and its conversation, and only then deliver those messages. Do this for a failed turn too if it emitted anything, but without its conversation. When the same envelope arrives again, record `AGENT_DUPLICATE_IGNORED` and deliver the saved messages again under the same envelope IDs, without running the model. Look for a saved turn right after taking the conversation lock, before anything that can fail for other reasons, such as checking the budget, building tools or finding a model.
 
 Transient means HTTP `408`, `429`, `500`, `502`, `503` or `504`, a timeout, or a lost or refused connection. For Bedrock, it means only throttling and unavailability. Refusals by the org's own rules (routing, contracts, policy) are not model failures and must propagate.
 

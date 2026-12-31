@@ -59,6 +59,7 @@ class ScopeTests(unittest.TestCase):
                 {"python", "persistence"},
             "src/langgraph/tests/test_persistence_provider_contracts.py":
                 {"python", "persistence"},
+            "src/langgraph/tests/test_agent_replay.py": {"python", "persistence"},
             "src/langgraph/tests/conftest.py": {"python", "persistence"},
             "infra/kubernetes/helm/auto-org/templates/service.yaml":
                 {"helm", "dotnet", "binaries"},
