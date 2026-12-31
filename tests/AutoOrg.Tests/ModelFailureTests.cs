@@ -337,6 +337,22 @@ public sealed class ModelFailureTests : IDisposable
         Assert.Equal(paymentIsRefused ? [] : ["Lead:c1:ModelError:OutboxRetryWindowException"], engine.Escalations);
     }
 
+    /// <summary>Its first run may have called tools, although nothing about it could be saved.</summary>
+    [Fact]
+    public async Task ATurnThatWaitedForItsConversation_IsNotRepeatedAfterTheRetryWindow()
+    {
+        var model = new ScriptedModel(Limit(), Limit(), Limit(), Limit(), Answer("late"), Say("done"));
+        var threads = new CrashingThreadStore();
+        await using var engine = ScriptedEngine(model, threads: threads);
+        await Assert.ThrowsAnyAsync<Exception>(() => AskAsync(engine));
+        var calls = model.Calls;
+
+        threads.OnLock = () => engine.OutboxRetry = engine.OutboxRetry with { Window = TimeSpan.Zero };
+        await engine.RecoverPendingOutboxesAsync(isolateFailures: true);
+        Assert.Equal(calls, model.Calls);
+        Assert.True(Assert.Single(await engine.ListDeadOutboxBatchesAsync()).NeedsConfirmation);
+    }
+
     private sealed class StoreWithoutCheckpoints() : ForwardingActorStateStore(new InMemoryActorStateStore())
     {
         public override Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
@@ -500,7 +516,13 @@ public sealed class ModelFailureTests : IDisposable
         private readonly InMemoryAgentThreadStore _inner = new();
         private int _writes;
 
+        public Action? OnLock { get; set; }
         public string BackendDescription => "crashing";
+        public Task<IAsyncDisposable> AcquireDistributedLockAsync(string agentName, string threadKey, CancellationToken ct = default)
+        {
+            OnLock?.Invoke();
+            return ((IAgentThreadStore)_inner).AcquireDistributedLockAsync(agentName, threadKey, ct);
+        }
         public Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default) => _inner.LoadAsync(agentName, threadKey, ct);
         public IReadOnlyList<string> ListThreadKeys(string agentName) => _inner.ListThreadKeys(agentName);
         public Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default) => _inner.DeleteAsync(agentName, threadKey, ct);

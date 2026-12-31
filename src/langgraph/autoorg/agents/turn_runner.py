@@ -108,10 +108,11 @@ class AgentTurnRunner:
 
     def run(
         self, activation: AgentActivation, *, retries_failed_turn: bool = False, ingress_wait: Any = None,
+        before_turn: Callable[[], None] | None = None,
     ) -> AgentTurnResult:
         """`retries_failed_turn` says the caller redelivers the message after a failure: a transient model failure that
         had no side effects is then raised instead of escalated. `ingress_wait` is given up once the conversation lock
-        is held."""
+        is held. `before_turn` runs once all locks are held. If it raises, the model doesn't run."""
         corr_id = activation.correlation_id
         with self._telemetry.start_span("org.agent", {
             "org.name": self._org_name,
@@ -134,6 +135,8 @@ class AgentTurnRunner:
                     return AgentTurnResult(outcome=InboxOutcome.BUDGET_EXCEEDED)
                 turn = self._prepare(activation)
                 with self._sandbox(turn, thread):
+                    if before_turn is not None:
+                        before_turn()
                     self._run_and_save(turn, thread)
             self._record_run(turn, int((time.monotonic() - started) * 1000))
             escalation = self._settle(turn, span, retries_failed_turn)

@@ -128,7 +128,7 @@ class EnvelopeRouter:
     def _route_to_agent(
         self, agent: AgentBinding, version: BundleVersion, envelope: OrgEnvelope, context: DeliveryContext, cascade: Cascade,
     ) -> None:
-        result = self._run_agent(agent, version, envelope, context)
+        result = self._run_agent(agent, version, envelope, context, cascade)
         context.report_outcome(envelope, result.outcome)
         emitted = []
         for message in result.emitted:
@@ -158,7 +158,7 @@ class EnvelopeRouter:
         return None
 
     def _run_agent(
-        self, agent: AgentBinding, version: BundleVersion, envelope: OrgEnvelope, context: DeliveryContext,
+        self, agent: AgentBinding, version: BundleVersion, envelope: OrgEnvelope, context: DeliveryContext, cascade: Cascade,
     ) -> AgentTurnResult:
         """Runs the turn within the agent's concurrency limit, which its messages no longer count against."""
         with self._flow.acquire_target_permit_or_defer(envelope.target, context.internal, context.retry) or nullcontext():
@@ -173,7 +173,9 @@ class EnvelopeRouter:
             with (self._admission.enter_key_wait(*conversation) if conversation else None) or nullcontext() as ingress_wait:
                 self._files.register_envelope(
                     envelope.correlation_id, activation.msg_type, activation.payload, agent.messages)
-                return self.agent_turns.run(activation, retries_failed_turn=context.internal, ingress_wait=ingress_wait)
+                return self.agent_turns.run(
+                    activation, retries_failed_turn=context.internal, ingress_wait=ingress_wait,
+                    before_turn=lambda: self._batches.check_window_above(context, cascade))
 
     def _reject_unknown_target(self, version: BundleVersion, envelope: OrgEnvelope) -> None:
         self._record_flight(envelope.correlation_id, envelope.sender, "EMIT_TARGET_REMOVED",

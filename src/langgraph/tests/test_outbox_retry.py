@@ -64,6 +64,8 @@ class Desk:
         self.store = Store()
         self.calls = []
         self.answer = lambda: "ok"
+        self.current = threading.local()
+        """`key` is the idempotency key of the call that runs `answer` on this thread."""
         self._open()
 
     def _open(self):
@@ -73,6 +75,7 @@ class Desk:
 
     def _pay(self, op, ctx, args):
         self.calls.append((self.elapsed, ctx["idempotency_key"]))
+        self.current.key = ctx["idempotency_key"]
         return self.answer()
 
     def restart(self):
@@ -416,7 +419,7 @@ def test_a_call_that_hangs_does_not_stop_the_retries_of_other_actors(desk):
     released = threading.Event()
 
     def answer():
-        if ":A:" in desk.calls[-1][1]:
+        if ":A:" in desk.current.key:
             released.wait(30)
             return "ok"
         raise HttpError(503)
@@ -443,18 +446,17 @@ def test_a_host_recovers_other_actors_at_startup_while_one_call_hangs(desk):
     for key in ("A", "B"):
         with pytest.raises(HttpError):
             desk.engine.submit_external("c", "Client", "OrderActor", "PayOrder", {"order_id": key, "amount_usd": 3}, f"e-{key}")
-    desk.elapsed = 60
-    desk.restart()
     released, delivered = threading.Event(), threading.Event()
 
     def answer():
-        if ":A:" in desk.calls[-1][1]:
+        if ":A:" in desk.current.key:
             released.wait(30)
         else:
             delivered.set()
         return "ok"
 
-    desk.answer = answer
+    desk.answer, desk.elapsed = answer, 60
+    desk.restart()
     server = OrgHttpIngressServer(desk.engine, port=0)
     server.start()
     try:

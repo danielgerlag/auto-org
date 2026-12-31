@@ -180,6 +180,7 @@ internal sealed class AgentTurnRunner(
                 turn.Use.MarkLocksHeld = () => sandboxes.MarkLocksHeld(held);
             }
 
+            turn.Delivery.CheckRetryWindow();
             await PrepareModelAsync(turn, ct).ConfigureAwait(false);
             if (turn.Model is { } model)
             {

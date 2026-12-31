@@ -199,6 +199,8 @@ internal sealed class AgentTurnDelivery(
 
     public bool RetriesFailedTurn => context.Internal;
 
+    public void CheckRetryWindow() => context.CheckWindow?.Invoke();
+
     public bool Emit(OrgEnvelope envelope)
     {
         envelope = envelope with { RootEnvelopeId = rootEnvelopeId };

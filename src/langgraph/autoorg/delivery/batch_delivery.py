@@ -115,6 +115,11 @@ class BatchDelivery:
             self._check_window(lease, source.index)
         return True
 
+    def check_window_above(self, context: DeliveryContext, cascade: Cascade) -> None:
+        """Raises when the stored batch above a stateless actor's effects or an agent's turn is too old to repeat them."""
+        if cascade.attempt is not None and not context.after_answer:
+            self._check_window(cascade.attempt.lease, cascade.attempt.source.index)
+
     def acknowledge(self, item: AcknowledgeBatch, cascade: Cascade) -> None:
         batch = item.owner
         lease = self._leases.delivery_lease(
@@ -137,9 +142,8 @@ class BatchDelivery:
             if stored is not None:
                 cascade.attempt = Attempt(SourceEffect(stored, index), lease)
                 self._check_window(lease, index)
-            elif (cascade.attempt is not None and not context.after_answer
-                    and self.may_repeat_tool_call({**committed.batch, "delivered_through": index})):
-                self._check_window(cascade.attempt.lease, cascade.attempt.source.index)
+            elif self.may_repeat_tool_call({**committed.batch, "delivered_through": index}):
+                self.check_window_above(context, cascade)
 
         advance(start)
         batch = committed.batch
@@ -239,10 +243,20 @@ class BatchDelivery:
         except Exception:
             _log.exception("Recording failure of %s batch %s failed", batch.principal, batch.batch_id)
 
-    def fail_leased(self, lease: _Lease, exc: BaseException) -> None:
-        """Records a failure outside the batch's own effects, such as in an approval handler, unless `fail` already did."""
+    def fail_leased(self, lease: _Lease, exc: BaseException, approval: PendingApproval | None = None) -> None:
+        """Records a failure outside the graph's steps, such as in the handler of `approval`, unless `fail` already did."""
         if isinstance(exc, Exception) and not _is_recorded(exc):
-            self._record_failure(lease, exc)
+            self._record_failure(lease, exc, self._find_effect(lease, approval) if approval is not None else None)
+
+    def _find_effect(self, lease: _Lease, approval: PendingApproval) -> int | None:
+        """The index of the leased batch's effect that asked for this approval."""
+        if approval.owner.batch_id != lease.batch_id:
+            return None
+        if approval.context.source is not None:
+            return approval.context.source.index  # A stateless actor asked.
+        batch = self._leases.pending_batch(lease)
+        return next((index for index, effect in enumerate(batch["effects"] if batch is not None else [])
+                     if effect["effect_id"] == approval.request["task_id"]), None)
 
     def _record_failure(self, lease: _Lease, exc: Exception, failed_index: int | None = None) -> dict[str, Any] | None:
         kind = self._kind_of(lease, exc, failed_index)

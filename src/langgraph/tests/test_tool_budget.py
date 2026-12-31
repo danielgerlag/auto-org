@@ -679,6 +679,34 @@ def test_restart_replays_transient_approval_before_failed_tool(tmp_path, mixed_e
         assert calls == [1, 2, 2]
 
 
+@pytest.mark.parametrize("restarted", [False, True])
+@pytest.mark.usefixtures("retries_without_waiting")
+def test_a_failed_approval_handler_is_recorded_for_the_effect_that_asked(tmp_path, mixed_effects, restarted):
+    """Otherwise storing the progress before it would make the failure look like that of an effect that got through."""
+    def refuse(_):
+        raise OSError("approvals down")
+
+    def start():
+        engine = engine_for(tmp_path, mixed_effects, lambda *_: "ok", "0.25")
+        engine.role_task_handler = refuse
+        return engine
+
+    engine = start()
+    try:
+        with pytest.raises(OSError, match="approvals down"):
+            submit(engine, "ViaWorker")
+        if restarted:  # The graph thread that is parked on the question is gone.
+            engine.close()
+            engine = start()
+        with pytest.raises(OSError, match="approvals down"):
+            engine.recover_pending_outboxes()
+        batch, = engine.actor_store.load_one("Desk", "A").pending_batches
+        assert batch["effects"][1]["kind"] == "emit"
+        assert (batch["attempts"], batch.get("failed_effect")) == (1, 1)
+    finally:
+        engine.close()
+
+
 @pytest.mark.usefixtures("retries_without_waiting")
 def test_a_role_that_answers_after_the_retry_window_still_finishes_the_batch(tmp_path, mixed_effects):
     calls = []

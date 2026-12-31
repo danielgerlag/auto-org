@@ -120,6 +120,7 @@ class DeliveryGraph:
         if lease is None:
             return False
         held = self._leases.thread_leases(thread_id) if parked else (lease,)
+        approval = None
         try:
             if parked is not None:
                 self.gates.track(corr_id, thread_id, True)
@@ -127,6 +128,7 @@ class DeliveryGraph:
                     return True
                 if lease not in held:
                     return False
+                approval = PendingApproval.from_state(parked[1].values["pending_role_tasks"][0])
                 answer = self.role_task_handler(parked[1].interrupts[0].value)
                 if not self._leases.verify_acquisition(lease):
                     return False
@@ -134,7 +136,7 @@ class DeliveryGraph:
             else:
                 graph_input = self._dispatch_recovered(committed, thread_id, lease)
         except BaseException as exc:
-            self._abort(exc, held, lease)
+            self._abort(exc, held, lease, approval)
             raise
         self._run(corr_id, thread_id, graph_input, recovery_lease=lease)
         return True
@@ -182,7 +184,7 @@ class DeliveryGraph:
         self, correlation_id: str, thread_id: str, graph_input: Any, *, recovery_lease: _Lease | None = None,
     ) -> dict[str, Any]:
         config = self.gates.thread_config(thread_id, correlation_id)
-        held = None
+        held = approval = None
         try:
             result = self._graph.invoke(graph_input, config=config)
             while "__interrupt__" in result and self.role_task_handler is not None:
@@ -201,10 +203,10 @@ class DeliveryGraph:
                 answer = self.role_task_handler(result["__interrupt__"][0].value)
                 if lease is not None and not self._leases.verify_acquisition(lease):
                     break
-                held = None  # The next graph step may acquire additional batches.
+                held = approval = None  # The next graph step may acquire additional batches.
                 result = self._graph.invoke(Command(resume=answer), config=config)
         except BaseException as exc:
-            self._abort(exc, self._leases.thread_leases(thread_id) if held is None else held, recovery_lease)
+            self._abort(exc, self._leases.thread_leases(thread_id) if held is None else held, recovery_lease, approval)
             raise
         is_parked = "__interrupt__" in result
         self.gates.track(correlation_id, thread_id, is_parked)
@@ -220,11 +222,14 @@ class DeliveryGraph:
     def _is_stored(self, approval: PendingApproval) -> bool:
         return not self._instances.current.actors[approval.owner.actor].get("isStateless")
 
-    def _abort(self, exc: BaseException, held: tuple[_Lease, ...], recovery_lease: _Lease | None) -> None:
+    def _abort(
+        self, exc: BaseException, held: tuple[_Lease, ...], recovery_lease: _Lease | None,
+        approval: PendingApproval | None = None,
+    ) -> None:
         try:
             if recovery_lease is not None:
                 # The attempt has to be recorded under the live lease, before it is released.
-                self._batches.fail_leased(recovery_lease, exc)
+                self._batches.fail_leased(recovery_lease, exc, approval)
         finally:
             self._leases.release_acquisitions(held)
 
