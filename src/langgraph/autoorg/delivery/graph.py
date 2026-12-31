@@ -20,7 +20,7 @@ from .actor_instances import ActorInstances
 from .approval_gates import ApprovalGates
 from .batch_delivery import BatchDelivery
 from .context import (
-    AcknowledgeBatch, Cascade, CommittedBatch, ContinueBatch, DeliverBatch, DeliverEnvelope, DeliveryContext, Handoff,
+    AcknowledgeBatch, BatchRef, Cascade, CommittedBatch, ContinueBatch, DeliverBatch, DeliverEnvelope, DeliveryContext, Handoff,
     PendingApproval,
 )
 from .envelope_router import EnvelopeRouter
@@ -114,13 +114,19 @@ class DeliveryGraph:
         actor_name, key, batch = committed
         corr_id, batch_id = batch["correlation_id"], batch["batch_id"]
         parked = self.gates.find_for_batch(corr_id, batch_id)
+        approval = PendingApproval.from_state(parked[1].values["pending_role_tasks"][0]) if parked else None
+        if approval is not None and approval.owner.batch_id != batch_id and self._is_stored(approval):
+            # The thread waits for the answer to another batch's question. Only that batch may continue it, or two recoveries
+            # could ask at the same time. Once it is gone, nobody will.
+            if self._is_waiting(approval.owner):
+                return False
+            parked = approval = None
         # A new thread id, so that a late cleanup of this recovery can't release its successor.
         thread_id = parked[0] if parked else f"{corr_id}#batch:{batch_id}:{uuid.uuid4().hex}"
         lease = self._leases.acquire_durable(actor_name, key, batch, thread_id)
         if lease is None:
             return False
         held = self._leases.thread_leases(thread_id) if parked else (lease,)
-        approval = None
         try:
             if parked is not None:
                 self.gates.track(corr_id, thread_id, True)
@@ -128,7 +134,6 @@ class DeliveryGraph:
                     return True
                 if lease not in held:
                     return False
-                approval = PendingApproval.from_state(parked[1].values["pending_role_tasks"][0])
                 answer = self.role_task_handler(parked[1].interrupts[0].value)
                 if not self._leases.verify_acquisition(lease):
                     return False
@@ -220,6 +225,10 @@ class DeliveryGraph:
             self._record_flight(correlation_id, f"RoleTask:{request['role']}", "ROLE_TASK_PARKED",
                                 f"actor={request['actor']}[{request['key']}] task={request['task']} hash={request['bound_hash']}")
         return result
+
+    def _is_waiting(self, ref: BatchRef) -> bool:
+        entry = self._store.load_one(ref.actor, ref.key)
+        return any(b["batch_id"] == ref.batch_id and not b.get("dead") for b in entry.pending_batches) if entry is not None else False
 
     def _is_stored(self, approval: PendingApproval) -> bool:
         return not self._instances.current.actors[approval.owner.actor].get("isStateless")

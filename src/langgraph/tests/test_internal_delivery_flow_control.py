@@ -229,6 +229,51 @@ actor Sink[id: Id] {
         assert engine.actor_store.load_one("Sink", "A").state.fields["count"] == 1
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
+def test_one_recovery_at_a_time_answers_a_parked_thread_with_two_batches(tmp_path: Path) -> None:
+    """The first actor's batch is answered but not acknowledged yet when the second one's question fails."""
+    bundle = _compile_bundle(tmp_path, "two", """
+org TwoQuestions version "1.0.0"
+msg Start(id: Id)
+msg Go(id: Id)
+role Ops sla 1h timeout expire
+task Approve() { prompt "Proceed?" response { approved: Bool } authorizes when approved }
+actor Source[id: Id] {
+  state { started: Bool = false }
+  on s: Start from Client { started = true emit Go(id) -> Left emit Go(id) -> Right }
+}
+actor Left[id: Id] {
+  state { answers: Int = 0 }
+  on g: Go from Source { assign Approve() -> {Ops} on_hash g.id }
+  on r: Approve from Ops { require r.approved answers = answers + 1 }
+}
+actor Right[id: Id] {
+  state { answers: Int = 0 }
+  on g: Go from Source { assign Approve() -> {Ops} on_hash g.id }
+  on r: Approve from Ops { require r.approved answers = answers + 1 }
+}
+""")
+    config = tmp_path / "two.toml"
+    config.write_text("")
+    asked = []
+
+    def handler(request):
+        asked.append(request["actor"])
+        if len(asked) == 2:
+            raise OSError("approvals down")
+        time.sleep(0.3)
+        return {"response": {"approved": True}, "principal": "lead"}
+
+    with AutoOrgLangGraphEngine(bundle, config, proof_policy="unsafe_unverified", role_task_handler=handler) as engine:
+        with pytest.raises(OSError, match="approvals down"):
+            engine.submit_external("run", "Client", "Source", "Start", {"id": "A"}, "input")
+        assert [entry.actor_name for entry in engine.actor_store.load_all() if entry.pending_batches] == ["Left", "Right"]
+        engine.recover_stale_distributed_outboxes(0)
+        assert asked == ["Left", "Right", "Right"]
+        assert not any(entry.pending_batches for entry in engine.actor_store.load_all())
+        assert [engine.get_actor_state(actor, "A")["answers"] for actor in ("Left", "Right")] == [1, 1]
+
+
 def test_load_50_to_1_fan_in_to_one_key(tmp_path: Path) -> None:
     bundle = _compile_bundle(tmp_path, "fanin", FAN_IN_AORG)
     bpath = tmp_path / "fanin.toml"
