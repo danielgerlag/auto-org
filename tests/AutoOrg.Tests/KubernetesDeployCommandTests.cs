@@ -369,6 +369,9 @@ public class KubernetesDeployCommandTests
     [Theory]
     [InlineData("-")]
     [InlineData(" - ")]
+    [InlineData("-,prod.yaml")]
+    [InlineData("prod.yaml, -")]
+    [InlineData("prod.yaml,\"-\"")]
     [InlineData("/dev/stdin")]
     [InlineData("/dev/fd/0")]
     [InlineData("/proc/self/fd/0")]
@@ -376,6 +379,7 @@ public class KubernetesDeployCommandTests
     {
         var error = Assert.IsType<KubernetesDeployParseResult.Error>(KubernetesDeploy.Parse(["kubernetes", "--values", file], forceDestroy: false));
         Assert.Contains("standard input", error.Message);
+        Assert.Equal(["a-b.yaml,./-"], Parse("kubernetes", "--values", "a-b.yaml,./-").ValuesFiles);
     }
 
     [Fact]
