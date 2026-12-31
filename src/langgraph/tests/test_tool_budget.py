@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 from threading import Event
+import time
 
 import pytest
 
@@ -677,6 +678,26 @@ def test_restart_replays_transient_approval_before_failed_tool(tmp_path, mixed_e
         restarted.resume_role_task("run", {"response": {"approved": True}, "principal": "lead"})
         assert restarted.actor_store.load_one("Desk", "A").pending_batches == []
         assert calls == [1, 2, 2]
+
+
+def test_an_answer_is_accepted_while_the_batch_waits_for_its_next_attempt(tmp_path, mixed_effects):
+    def refuse(_):
+        raise OSError("approvals down")
+
+    calls = []
+    with engine_for(tmp_path, mixed_effects, lambda op, ctx, args: calls.append(args["index"]) or "ok", "0.25") as engine:
+        engine.role_task_handler = refuse
+        with pytest.raises(OSError, match="approvals down"):
+            submit(engine, "ViaWorker")
+        engine.outbox_retry = OutboxRetryPolicy(3600.0, 3600.0)
+        with pytest.raises(OSError, match="approvals down"):
+            time.sleep(1.1)
+            engine.recover_pending_outboxes()
+        assert engine.recover_pending_outboxes() == 0
+        engine.role_task_handler = None
+        engine.resume_role_task("run", {"response": {"approved": True}, "principal": "lead"})
+        assert not engine.actor_store.load_one("Desk", "A").pending_batches
+        assert 2 in calls
 
 
 @pytest.mark.parametrize("restarted", [False, True])

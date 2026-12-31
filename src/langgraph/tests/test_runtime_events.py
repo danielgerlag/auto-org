@@ -11,6 +11,7 @@ import openai
 import pytest
 
 from autoorg import AutoOrgLangGraphEngine, ProofPolicy
+from autoorg.delivery.context import BatchRef, CommittedBatch, DeliveryContext, PendingApproval, SourceEffect
 from autoorg_core.bundle import compute_law_sha256
 from autoorg_core.outbox_retry import OutboxRetryPolicy
 
@@ -202,6 +203,20 @@ def test_a_batch_that_is_too_old_escalates_for_the_agent_that_failed(tmp_path, b
         engine.recover_pending_outboxes()
         assert pending(engine)[0]["dead"]
         assert engine.escalations == ["Lead:run:ModelError:OutboxRetryWindowError"]
+
+
+def test_an_approval_that_fails_for_good_below_an_agent_escalates(tmp_path, bundle):
+    """The agent's message is given up with the batch, as when the agent itself fails."""
+    with engine_for(tmp_path, bundle, unreachable()) as engine:
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0)
+        with pytest.raises(openai.APIConnectionError):
+            ask(engine)
+        batch, = pending(engine)
+        source = SourceEffect(BatchRef.of(CommittedBatch("Desk", "A", batch)), 1)
+        lease = engine._leases.acquire_durable("Desk", "A", batch, "thread")
+        engine._batches.fail_leased(lease, status_error(400), PendingApproval({"task_id": "t"}, DeliveryContext(source=source)))
+        assert pending(engine)[0]["dead"]
+        assert engine.escalations == ["Lead:run:ModelError:APIStatusError"]
 
 
 def test_transient_failure_after_a_tool_call_escalates_instead_of_repeating_it(tmp_path, bundle):

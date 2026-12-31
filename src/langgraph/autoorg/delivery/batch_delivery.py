@@ -235,11 +235,7 @@ class BatchDelivery:
             # The stored cursor is still safe, and the failure below has its own lease check.
             _log.exception("Checkpoint of %s batch %s failed", batch.principal, batch.batch_id)
         try:
-            failed = self._record_failure(attempt.lease, exc, attempt.source.index)
-            if failed is not None and failed.get("dead"):
-                # Nothing was tried after the window, so the agent that failed is the stored one.
-                index = failed_effect(failed) if isinstance(exc, OutboxRetryWindowError) else attempt.source.index
-                self._escalate_dead_agent_emit(failed, index, exc)
+            self._record_failure(attempt.lease, exc, attempt.source.index)
         except Exception:
             _log.exception("Recording failure of %s batch %s failed", batch.principal, batch.batch_id)
 
@@ -258,19 +254,23 @@ class BatchDelivery:
         return next((index for index, effect in enumerate(batch["effects"] if batch is not None else [])
                      if effect["effect_id"] == approval.request["task_id"]), None)
 
-    def _record_failure(self, lease: _Lease, exc: Exception, failed_index: int | None = None) -> dict[str, Any] | None:
+    def _record_failure(self, lease: _Lease, exc: Exception, failed_index: int | None) -> None:
         kind = self._kind_of(lease, exc, failed_index)
         # Read after the checkpoint: stored progress starts a new count for the effect that failed now.
         batch = self._leases.pending_batch(lease)
         if batch is None:
-            return None
+            return
         now = self._now()
         failed = self._leases.record_failure(lease.actor, lease.key, lease.batch_id, BatchFailure(
             str(exc) or type(exc).__name__, now, self._retry_policy().next_attempt(kind, batch, now),
             limited=kind is FailureKind.LIMITED, effect=failed_index or 0), expected=lease)
-        if failed is not None:
-            self._report(lease.actor, lease.key, failed, summarize_error(exc), kind is FailureKind.PERMANENT)
-        return failed
+        if failed is None:
+            return
+        self._report(lease.actor, lease.key, failed, summarize_error(exc), kind is FailureKind.PERMANENT)
+        if failed.get("dead"):
+            # Nothing was tried after the window, so the agent that failed is the stored one.
+            index = failed_effect(failed) if failed_index is None or isinstance(exc, OutboxRetryWindowError) else failed_index
+            self._escalate_dead_agent_emit(failed, index, exc)
 
     def _kind_of(self, lease: _Lease, exc: Exception, failed_index: int | None) -> FailureKind:
         if (isinstance(exc, (UnknownEmitTargetError, *TOOL_BUDGET_ERRORS))

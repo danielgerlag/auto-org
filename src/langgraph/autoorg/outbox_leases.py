@@ -162,11 +162,12 @@ class OutboxDeliveryLeases:
 
     def acquire_durable(
         self, actor_name: str, key: str, batch: dict[str, Any], thread_id: str,
-        *, defer_if_blocked: bool = False, inbox_root_id: str | None = None,
+        *, defer_if_blocked: bool = False, inbox_root_id: str | None = None, resumes: bool = False,
     ) -> _Lease | None:
         """Takes exclusive delivery of a persisted batch: skips it when this engine is already flushing it
         or another deliverer holds a live lease, and re-reads the store after claiming so a batch
-        acknowledged since it was loaded is never flushed again."""
+        acknowledged since it was loaded is never flushed again. A thread that `resumes` with a role's answer doesn't wait
+        for the batch's next attempt."""
         batch_id = batch["batch_id"]
         local_id = self.local_id(actor_name, key, batch_id)
         lease = _Lease(actor_name, key, batch_id, batch["correlation_id"], thread_id, self.owner)
@@ -183,7 +184,7 @@ class OutboxDeliveryLeases:
                     return None
                 lease.acquired_at = time.monotonic()
                 pending, fresh = self._pending(lease)
-                if fresh is None or not is_due(fresh, self._now()):
+                if fresh is None or fresh.get("dead") or not (resumes or is_due(fresh, self._now())):
                     return None
                 earlier = self._earlier_tool_batch(pending, fresh)
                 if earlier is None:
@@ -315,7 +316,8 @@ class OutboxDeliveryLeases:
         lease against the store before irreversible steps (resuming an approval, acknowledging)."""
         lease = self._lookup(actor_name, key, batch_id)
         if lease is None:
-            return self.acquire_durable(actor_name, key, {"batch_id": batch_id, "correlation_id": correlation_id}, thread_id)
+            return self.acquire_durable(actor_name, key, {"batch_id": batch_id, "correlation_id": correlation_id}, thread_id,
+                                        resumes=True)
         if lease.thread_id != thread_id or not self._active(lease):
             return None
         if verify and not self._renew(lease, verify=True):
