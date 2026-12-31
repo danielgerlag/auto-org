@@ -82,6 +82,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 "internal_delivery_test" => await HandleInternalDeliveryTestAsync(p, ct).ConfigureAwait(false),
                 "runtime_events_test" => await HandleRuntimeEventsTestAsync(p, ct).ConfigureAwait(false),
                 "workspace_lock_test" => await HandleWorkspaceLockTestAsync(p, ct).ConfigureAwait(false),
+                "workspace_binding_test" => await HandleWorkspaceBindingTestAsync(p).ConfigureAwait(false),
                 "sandbox_acquire" => await HandleSandboxAcquireAsync(p, ct).ConfigureAwait(false),
                 "sandbox_op" => await HandleSandboxOpAsync(p, ct).ConfigureAwait(false),
                 "sandbox_snapshot" => await HandleSandboxSnapshotAsync(p, ct).ConfigureAwait(false),
@@ -559,7 +560,9 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     {
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
         var cfg = OrgRuntimeConfig.FromBindingsFile(p["bindingsPath"]!.GetValue<string>(), bundle.Spec);
-        var threads = new LockingThreadStore();
+        var recorder = new LockingThreadStore();
+        // The in-memory store has only the locks that every store without its own gets.
+        IAgentThreadStore threads = p["store"]?.GetValue<string>() == "in_memory" ? new InMemoryAgentThreadStore() : recorder;
         await using var engine = new OrgFabricEngine(
             bundle, ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler(), threadStore: threads);
         var e = p["envelope"]!.AsObject();
@@ -567,7 +570,7 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         bool finishedWhileHeld;
         await using (await threads.AcquireDistributedLockAsync(p["lock"]!["owner"]!.GetValue<string>(), p["lock"]!["key"]!.GetValue<string>(), ct).ConfigureAwait(false))
         {
-            threads.Acquired.Clear();
+            recorder.Acquired.Clear();
             submitted = engine.SubmitExternalAsync(
                 e["correlationId"]!.GetValue<string>(), e["sender"]!.GetValue<string>(), e["target"]!.GetValue<string>(),
                 e["msgType"]!.GetValue<string>(), DeserializeMap(e["payload"]?.AsObject()), e["envelopeId"]!.GetValue<string>(), ct);
@@ -577,8 +580,32 @@ public sealed class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         return new TckResponse(true, new JsonObject
         {
             ["finishedWhileHeld"] = finishedWhileHeld,
-            ["locks"] = new JsonArray(threads.Acquired.Select(name => (JsonNode)name).ToArray())
+            ["locks"] = new JsonArray(recorder.Acquired.Select(name => (JsonNode)name).ToArray())
         });
+    }
+
+    /// <summary>Starts an engine with these bindings, and upgrades it when there is a next bundle. Reports which step refused them.</summary>
+    private static async Task<TckResponse> HandleWorkspaceBindingTestAsync(JsonObject p)
+    {
+        var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
+        TckResponse Report(string? refusedAt, string? message, string? law)
+            => new(true, new JsonObject { ["refusedAt"] = refusedAt, ["message"] = message, ["lawSha256"] = law });
+        OrgFabricEngine engine;
+        try
+        {
+            var cfg = OrgRuntimeConfig.FromBindingsFile(p["bindingsPath"]!.GetValue<string>(), bundle.Spec);
+            engine = new OrgFabricEngine(bundle, ProofPolicy.DevBfs, cfg, [], new AutoRespondRoleTaskHandler());
+        }
+        catch (OrgBindingsValidationException ex) { return Report("start", ex.Message, null); }
+        await using (engine)
+        {
+            try
+            {
+                if (p["nextBundle"] is { } next) engine.HotSwapBundle(OrgBundle.FromManifestJson(next.ToJsonString(), ProofPolicy.DevBfs));
+            }
+            catch (OrgBindingsValidationException ex) { return Report("upgrade", ex.Message, engine.ActiveBundle.LawSha256); }
+            return Report(null, null, engine.ActiveBundle.LawSha256);
+        }
     }
 
     /// <summary>An in-memory store with real locks. They are not reentrant, as when each replica opens its own database session.</summary>

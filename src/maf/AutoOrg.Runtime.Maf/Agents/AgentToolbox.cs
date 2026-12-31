@@ -17,6 +17,11 @@ internal sealed class AgentToolUse
     /// <summary>Set when a tool was denied by a budget, so the turn does not record the same breach again.</summary>
     public bool BudgetBreachRecorded { get; set; }
     public ActiveCallerSandbox? CallerSandbox { get; set; }
+    /// <summary>
+    /// Tells the sandbox manager which locks the turn holds. Each tool call needs it, because a driver can make the call from a
+    /// flow of its own.
+    /// </summary>
+    public Func<IDisposable>? MarkLocksHeld { get; set; }
 
     public void CountCall() => Interlocked.Increment(ref _calls);
     public void RecordEmit(OrgEnvelope envelope) { lock (_emits) _emits.Add(envelope); }

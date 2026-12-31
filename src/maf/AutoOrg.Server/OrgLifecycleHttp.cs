@@ -180,6 +180,8 @@ internal sealed class OrgLifecycleHttp(
             var previous = org.Record;
             var bindingsToml = request["bindingsToml"]?.GetValue<string>() ?? previous.BindingsToml;
             var bindings = CheckBindings(bindingsToml, bundle.Spec);
+            // With the same bindings the running engine is upgraded. It must not refuse a bundle that is already registered.
+            if ((bindingsToml ?? "") == (previous.BindingsToml ?? "")) org.Engine.CheckUpgrade(bundle);
 
             var candidate = previous with
             {

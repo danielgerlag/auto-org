@@ -1824,6 +1824,89 @@ public static class OrgBindingsLoader
         ValidateTunables(config.Tunables, spec);
         ValidateIngressTargets(config.Ingress, spec);
         ValidateToolSandboxSpecCompatibility(config, spec);
+        ValidateWorkspaceLocks(config.AgentSandboxBindings, config.ToolBindings, spec);
+    }
+
+    /// <summary>
+    /// Refuses workspace names that could equal another lock, and bindings under which agents of these organization versions could
+    /// wait for each other's locks forever. For an upgrade, pass the running version too: its turns can still be in progress, here
+    /// or in another replica. The Python runtime has the same rules (<c>_validate_workspace_lock_order</c>).
+    /// </summary>
+    /// <remarks>
+    /// A turn locks its conversation, then its workspace, then the workspace of each tool it calls. A workspace named after an
+    /// agent shares the lock of that agent's conversation. Different turns can have equal keys of different kinds, such as one
+    /// turn's thread key and another's correlation, so locks with one name count as the same lock here.
+    /// </remarks>
+    public static void ValidateWorkspaceLocks(
+        IReadOnlyDictionary<string, AgentSandboxBindingEntry>? agentSandboxes,
+        IReadOnlyDictionary<string, ToolBindingEntry>? toolBindings,
+        params OrgSpec[] versions)
+    {
+        var sandboxes = agentSandboxes ?? new Dictionary<string, AgentSandboxBindingEntry>();
+        var tools = toolBindings ?? new Dictionary<string, ToolBindingEntry>();
+        foreach (var workspace in sandboxes.Values.Select(a => WorkspaceName(a.SandboxWorkspace))
+                     .Concat(tools.Values.Select(t => WorkspaceName(t.SandboxWorkspace))).OfType<string>())
+        {
+            // The database lock is "<name>:<key>", so a colon in the name could make it equal to another name's lock.
+            if (workspace.StartsWith("__", StringComparison.Ordinal) || workspace.Contains(':'))
+                throw new OrgBindingsValidationException(
+                    $"sandbox_workspace = \"{workspace}\" is not allowed: a name can't contain \":\", and names that start with \"__\" are reserved for the runtime's own locks.");
+        }
+
+        const string Thread = "thread", Correlation = "correlation", Envelope = "envelope";
+        var takenWhileHeld = new SortedDictionary<string, SortedSet<string>>(StringComparer.Ordinal);
+        foreach (var agent in versions.SelectMany(spec => spec.Agents))
+        {
+            var threaded = !string.IsNullOrWhiteSpace(agent.ThreadByField);
+            var turnKey = threaded ? Thread : Correlation;
+            var held = new List<(string Name, string KeyKind)> { (agent.Name, threaded ? Thread : Envelope) };
+            if (sandboxes.TryGetValue(agent.Name, out var sandbox))
+                held.Add(WorkspaceName(sandbox.SandboxWorkspace) is { } own ? (own, turnKey) : held[0]);
+
+            var called = new List<(string Name, string KeyKind)>();
+            foreach (var use in agent.Tools)
+            {
+                if (!tools.TryGetValue(use.ToolName, out var tool) || WorkspaceName(tool.SandboxWorkspace) is not { } workspace) continue;
+                var kind = tool.EffectiveSandboxScope switch { "entity" => turnKey, "correlation" => Correlation, "shared" => "default", _ => null };
+                // A turn never waits for a lock it holds.
+                if (kind is not null && !held.Contains((workspace, kind))) called.Add((workspace, kind));
+            }
+
+            for (int i = 0; i < held.Count; i++)
+            {
+                var (name, kind) = held[i];
+                if (!takenWhileHeld.TryGetValue(name, out var following))
+                    takenWhileHeld[name] = following = new SortedSet<string>(StringComparer.Ordinal);
+                foreach (var (other, otherKind) in held.Skip(i + 1).Concat(called))
+                {
+                    // Two turns can hold each other's key of one name only if they lock a thread key and a correlation. The single
+                    // key "default" can't form a circle on its own, and envelope ids are unique to a message.
+                    if (other != name || (kind, otherKind) is (Thread, Correlation) or (Correlation, Thread)) following.Add(other);
+                }
+            }
+        }
+
+        var cleared = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var start in takenWhileHeld.Keys)
+            if (FindCycle([start]) is { } cycle)
+                throw new OrgBindingsValidationException(
+                    $"sandbox_workspace bindings can deadlock: agents lock {string.Join(" -> ", cycle)} in a circle. " +
+                    "Give the agents and tools that work together the same sandbox_workspace, with a name that is not an agent's.");
+
+        List<string>? FindCycle(List<string> path)
+        {
+            if (cleared.Contains(path[^1])) return null;
+            foreach (var next in takenWhileHeld.GetValueOrDefault(path[^1]) ?? [])
+            {
+                var index = path.IndexOf(next);
+                if (index >= 0) return [.. path.Skip(index), next];
+                if (FindCycle([.. path, next]) is { } cycle) return cycle;
+            }
+            cleared.Add(path[^1]);
+            return null;
+        }
+
+        static string? WorkspaceName(string? workspace) => string.IsNullOrWhiteSpace(workspace) ? null : workspace.Trim();
     }
 
     /// <summary>

@@ -439,6 +439,17 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     public void HotSwapBundle(OrgBundle nextBundle)
         => UpgradeBundleAsync(nextBundle, UpgradePolicy.MigrateInPlace).GetAwaiter().GetResult();
 
+    /// <summary>Throws what an upgrade to <paramref name="nextBundle"/> would refuse it for, without changing anything.</summary>
+    /// <exception cref="OrgBundleIntegrityException">The bundle's proof or contract doesn't allow it.</exception>
+    /// <exception cref="OrgBindingsValidationException">The bindings don't fit the bundle.</exception>
+    public void CheckUpgrade(OrgBundle nextBundle)
+    {
+        var current = Current;
+        if (!nextBundle.CanHotSwapFrom(current.Bundle, _proofPolicy, _proofTrust, out var reason))
+            throw new OrgBundleIntegrityException(reason);
+        BundleVersion.Load(nextBundle, _config, current);
+    }
+
     /// <summary>
     /// Zero-downtime bundle upgrade supporting both declarative in-place actor state migration (`MigrateInPlace`)
     /// and pinned in-flight draining (`DrainInFlight`) for active actor instances.
@@ -462,7 +473,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
 
         // Everything that can refuse the bundle comes first, so a failure leaves the current one fully active.
         var previous = Current;
-        var upgraded = BundleVersion.Load(nextBundle, _config);
+        var upgraded = BundleVersion.Load(nextBundle, _config, previous);
         using var memory = Memory.PrepareUpgrade(nextBundle.Spec);
 
         int affected = 0;

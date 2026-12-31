@@ -80,6 +80,7 @@ internal sealed class ExternalTools(
                         using var callerSbxScope = callerSandbox is not null
                             ? SandboxToolExecutionContext.Push(callerSandbox)
                             : null;
+                        using var heldLocks = use.MarkLocksHeld?.Invoke();
                         object? res;
                         double? cost;
                         try
