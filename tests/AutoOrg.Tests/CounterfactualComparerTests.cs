@@ -270,13 +270,8 @@ public sealed class CounterfactualComparerTests
             }
             """);
         var baseline = AorgParser.Parse(law);
-        // Only actors' turns are recorded, not agents'.
-        var workerTurn = stateless
-            ? """{"envelopeId":"w","correlationId":"first","sender":"DeskActor","target":"Worker","msgType":"Ask","payload":{"id":"k","score":0.6}}"""
-            : "";
-        var records = CounterfactualComparer.ParseTrace($$$"""
+        var records = CounterfactualComparer.ParseTrace("""
             {"envelopeId":"a","correlationId":"first","sender":"Client","target":"DeskActor","msgType":"Ask","payload":{"id":"k","score":0.6}}
-            {{{workerTurn}}}
             {"envelopeId":"b","correlationId":"first","sender":"Worker","target":"DeskActor","msgType":"Answer","payload":{"id":"k","flagged":true}}
             {"envelopeId":"c","correlationId":"later","sender":"Client","target":"DeskActor","msgType":"Inspect","payload":{"id":"k"}}
             """).Records;
@@ -298,151 +293,63 @@ public sealed class CounterfactualComparerTests
     }
 
     [Theory]
-    [InlineData("", "", "replayed", 1)]
-    [InlineData("emit Ask(q.id) -> Second", "emit Ask(q.id) -> Second, Second", "uncertain", 0)]
-    [InlineData("stateless actor Second {", "actor Second[id: Id] {", "uncertain", 0)]
-    public void Recorded_stateless_turns_are_inputs_to_their_replies(string before, string after, string status, int counted)
+    [InlineData("n + 1", "n + 1", 1, 0, 0)]
+    [InlineData("n + 1", "n + 2", 0, 1, 0)]
+    [InlineData("\"relayed\"", "\"changed\"", 0, 0, 1)]
+    public void Recorded_stateless_turns_do_not_change_a_comparison(string before, string after, int unchanged, int changed, int uncertain)
     {
         const string source = """
             org Relays
             msg Ask(id: Id)
-            msg Count(id: Id)
-            stateless actor First { on q: Ask from Client { emit Ask(q.id) -> Second } }
-            stateless actor Second { on q: Ask from First { emit Count(q.id) -> Total } }
+            msg Count(id: Id, by: Str)
+            msg Counted(id: Id, n: Int)
+            actor Source[id: Id] { on q: Ask from Client { emit Ask(id) -> Relay } }
+            stateless actor Relay { on q: Ask from Client | Source { emit Count(q.id, "relayed") -> Total } }
             actor Total[id: Id] {
               state { n = 0 }
-              on c: Count from Second { n = n + 1 emit Count(id) -> External }
+              on c: Count from Relay { n = n + 1 emit Counted(id, n) -> External }
             }
             """;
-        var records = CounterfactualComparer.ParseTrace("""
-            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"First","msgType":"Ask","payload":{"id":"k"}}
-            {"envelopeId":"b","correlationId":"x","sender":"First","target":"Second","msgType":"Ask","payload":{"id":"k"}}
-            {"envelopeId":"b","correlationId":"x","sender":"First","target":"Second","msgType":"Ask","payload":{"id":"k"}}
-            {"envelopeId":"c","correlationId":"x","sender":"Second","target":"Total","msgType":"Count","payload":{"id":"k"}}
-            """).Records;
-        var candidate = before == "" ? source : source.Replace(before, after);
-        var report = CounterfactualComparer.Compare(AorgParser.Parse(source), AorgParser.Parse(candidate), records, new() { FocusCorrelationId = "x" });
-
-        Assert.Equal(status, report.Focus!.Diff!.Status);
-        Assert.Equal(counted, report.Focus.Diff.Candidate.Intents.Count);
-        Assert.Equal(0, report.Trace.BaselineUnreproducedDeliveries);
-    }
-
-    [Theory]
-    [InlineData("Owner", "Approve", "Go?", "replayed")]
-    [InlineData("Owner", "Approve", "Stop?", "uncertain")]
-    [InlineData("__role_task_timeout__", "__role_task_timeout__:Approve", "Go?", "replayed")]
-    [InlineData("__role_task_timeout__", "__role_task_timeout__:Approve", "Stop?", "uncertain")]
-    public void A_stateless_actors_self_sends_and_approvals_depend_on_their_cause(string sender, string msgType, string prompt, string status)
-    {
-        const string source = """
-            org Gate
-            msg Ask(id: Id)
-            msg Again(id: Id)
-            msg Count(id: Id)
-            role Owner sla 1h timeout expire
-            task Approve() { prompt "Go?" response { approved: Bool } authorizes when approved }
-            stateless actor Relay {
-              on q: Ask from Client { emit Again(q.id) -> Relay }
-              on q: Again from Relay { assign Approve() -> {Owner} on_hash q.id }
-              on a: Approve from Owner { emit Count("k") -> Total }
-              on timeout Approve { emit Count("k") -> Total }
-            }
-            actor Total[id: Id] {
-              state { n = 0 }
-              on c: Count from Relay { n = n + 1 emit Count(id) -> External }
-            }
+        const string relayTurn = """{"envelopeId":"b","correlationId":"x","sender":"Source","target":"Relay","msgType":"Ask","payload":{"id":"k"},"effectResults":[]}""";
+        var trace = $$$"""
+            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Source","msgType":"Ask","payload":{"id":"k"}}
+            {{{relayTurn}}}
+            {{{relayTurn}}}
+            {"envelopeId":"c","correlationId":"x","sender":"Relay","target":"Total","msgType":"Count","payload":{"id":"k","by":"relayed"}}
             """;
-        Assert.Equal("__role_task_timeout__", OrgStepKernel.RoleTaskTimeoutSender);
-        var records = CounterfactualComparer.ParseTrace($$$"""
-            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Relay","msgType":"Ask","payload":{"id":"k"}}
-            {"envelopeId":"b","correlationId":"x","sender":"Relay","target":"Relay","msgType":"Again","payload":{"id":"k"}}
-            {"envelopeId":"c","correlationId":"x","sender":"{{{sender}}}","target":"Relay","msgType":"{{{msgType}}}","payload":{"approved":true,"hash":"k","role":"Owner"}}
-            {"envelopeId":"d","correlationId":"x","sender":"Relay","target":"Total","msgType":"Count","payload":{"id":"k"}}
-            """).Records;
-        var report = CounterfactualComparer.Compare(AorgParser.Parse(source), AorgParser.Parse(source.Replace("Go?", prompt)), records, new() { FocusCorrelationId = "x" });
+        CounterfactualReport Run(string text) => CounterfactualComparer.Compare(AorgParser.Parse(source), AorgParser.Parse(source.Replace(before, after)),
+            CounterfactualComparer.ParseTrace(text).Records, new() { FocusCorrelationId = "x" });
+        CounterfactualReport with = Run(trace), without = Run(trace.Replace(relayTurn, ""));
 
-        Assert.Equal(status, report.Focus!.Diff!.Status);
-        Assert.Equal(status == "replayed" ? 1 : 0, report.Focus.Diff.Candidate.Intents.Count);
+        Assert.Equal((unchanged, changed, uncertain), (with.Population.Unchanged, with.Population.Changed, with.Population.Uncertain));
+        static string Results(CounterfactualReport report) => System.Text.Json.JsonSerializer.Serialize(new
+        {
+            report.Population, report.Focus!.Diff, report.Costs, report.Compatibility, Steps = report.Focus.Steps.Select(s => s with { RecordIndex = null })
+        });
+        Assert.Equal(Results(without), Results(with));
+        Assert.Contains("2 recorded turn(s) of stateless actors were not compared.", with.Trace.Notes);
     }
 
-    [Theory]
-    [InlineData("Is it urgent?", "Is it urgent?", "replayed")]
-    [InlineData("Is it urgent?", "Is it harmless?", "uncertain")]
-    [InlineData("ensures result >= 0", "ensures result >= 5", "uncertain")]
-    [InlineData("peek(id: Id) -> Str", "peek(id: Id) -> Int", "uncertain")]
-    [InlineData("invariant Fine: true", "invariant Fine: false", "uncertain")]
-    [InlineData("msg Count(id: Id, by: Id)", "msg Count(by: Id, id: Id)", "uncertain")]
-    [InlineData("msg Ask(id: Id, score: Float)", "msg Ask(id: Id, score: Int)", "uncertain")]
-    [InlineData("msg Pass(id: Id, score: Float)", "msg Pass(id: Id, score: Int)", "uncertain")]
-    public void A_stateless_reply_depends_on_the_declarations_its_actor_uses(string before, string after, string status)
-    {
-        const string source = """
-            org Triage
-            msg Ask(id: Id, score: Float)
-            msg Start(id: Id, score: Float)
-            msg Pass(id: Id, score: Float)
-            msg Count(id: Id, by: Id)
-            judge Urgent(body: Str) {
-              model: decision_tier("m")
-              questions { prob: noul("Is it urgent?") }
-            }
-            extern rate(id: Id) -> Int ensures result >= 0
-            readonly tool Lookup { peek(id: Id) -> Str }
-            stateless actor Front {
-              on q: Ask from Client { let seen = judge Urgent(q.id) let rated = extern rate(q.id) let hit = call Lookup.peek(q.id) emit Count(q.id, "front") -> Total }
-              on p: Pass from Source { emit Count(p.id, "front") -> Total }
-            }
-            actor Source[id: Id] { on p: Start from Client { emit Pass(id, p.score) -> Front } }
-            actor Total[id: Id] {
-              state { n = 0 }
-              on c: Count from Front { n = n + 1 emit Count(id, c.by) -> External }
-            }
-            verify Rules { for Front { invariant Fine: true } }
-            """;
-        var records = CounterfactualComparer.ParseTrace(before.Contains("Pass") ? """
-            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Source","msgType":"Start","payload":{"id":"k","score":0.5}}
-            {"envelopeId":"b","correlationId":"x","sender":"Source","target":"Front","msgType":"Pass","payload":{"id":"k","score":0.5}}
-            {"envelopeId":"c","correlationId":"x","sender":"Front","target":"Total","msgType":"Count","payload":{"id":"k","by":"front"}}
-            """ : """
-            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Front","msgType":"Ask","payload":{"id":"k","score":2147483647},"effectResults":[{"status":"Ok","prob":0.5},1,"ok"]}
-            {"envelopeId":"c","correlationId":"x","sender":"Front","target":"Total","msgType":"Count","payload":{"id":"k","by":"front"}}
-            """).Records;
-        var candidate = source.Replace(before, after);
-        var report = CounterfactualComparer.Compare(AorgParser.Parse(source), AorgParser.Parse(candidate), records, new() { FocusCorrelationId = "x" });
-
-        var diff = report.Focus!.Diff!;
-        Assert.Equal(status, diff.Status);
-        Assert.Equal(status == "replayed" ? 1 : 0, diff.Candidate.Intents.Count(i => i.Contains("Count")));
-    }
-
-    [Theory]
-    [InlineData("Client", "0.5", "[]")]
-    [InlineData("Stranger", "1", "[]")]
-    [InlineData("Client", "7", "[]")]
-    [InlineData("Client", "1", "[3]")]
-    public void A_stateless_turn_that_does_not_run_under_the_baseline_makes_the_trace_incomplete(string sender, string score, string effects)
+    [Fact]
+    public void A_request_with_only_stateless_turns_is_reported_as_incomplete()
     {
         var spec = AorgParser.Parse("""
-            org Old
-            msg Ask(id: Id, score: Int)
-            msg Count(id: Id)
-            extern rate(id: Id) -> Int
-            stateless actor Front {
-              on q: Ask from Client {
-                if q.score > 5 { let rated = extern rate(q.id) }
-                emit Count(q.id) -> Total
-              }
-            }
-            actor Total[id: Id] { on c: Count from Front { emit Count(id) -> External } }
+            org Relays
+            msg Ask(id: Id)
+            stateless actor Relay { on q: Ask from Client { emit Ask(q.id) -> External } }
+            actor Other[id: Id] { on q: Ask from Client { emit Ask(id) -> External } }
             """);
-        var records = CounterfactualComparer.ParseTrace($$$"""
-            {"envelopeId":"a","correlationId":"x","sender":"{{{sender}}}","target":"Front","msgType":"Ask","payload":{"id":"k","score":{{{score}}}},"effectResults":{{{effects}}}}
-            {"envelopeId":"b","correlationId":"x","sender":"Front","target":"Total","msgType":"Count","payload":{"id":"k"}}
+        var records = CounterfactualComparer.ParseTrace("""
+            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Relay","msgType":"Ask","payload":{"id":"k"}}
+            {"envelopeId":"b","correlationId":"y","sender":"Client","target":"Other","msgType":"Ask","payload":{"id":"k"}}
             """).Records;
-        var diff = CounterfactualComparer.Compare(spec, spec, records, new() { FocusCorrelationId = "x" }).Focus!.Diff!;
-        Assert.Equal(CounterfactualStatuses.IncompleteTrace, diff.Status);
-        Assert.Empty(diff.Candidate.Intents);
+
+        var report = CounterfactualComparer.Compare(spec, spec, records, new() { FocusCorrelationId = "x" });
+        Assert.Equal(CounterfactualStatuses.IncompleteTrace, report.Focus!.Diff!.Status);
+        Assert.Equal((2, 1, 1), (report.Population.Correlations, report.Population.Unchanged, report.Population.IncompleteTrace));
+        // It must not block a redesign that is scored on other requests.
+        Assert.Empty(CounterfactualComparer.ReplayStructural(spec, spec, records, [new("y", "Ask")], null).Inconclusive);
+        Assert.Contains("x", CounterfactualComparer.ReplayStructural(spec, spec, records, [new("x", "Ask")], null).Inconclusive.Keys);
     }
 
     [Fact]
