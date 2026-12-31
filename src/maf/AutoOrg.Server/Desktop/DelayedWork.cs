@@ -58,8 +58,8 @@ internal static class DelayedWork
             batchId = batch.BatchId, version = batch.Version, stopped = batch.Dead, needsConfirmation = item.NeedsConfirmation,
             effect = FailingWork.Describe(effect),
             details = Details(effect).ToDictionary(d => d.Key, d => redactor.Redact(Show(d.Value))),
-            reference = (effect as InvokeIrreversibleToolOutbox)?.IdempotencyKey,
-            // The owner's pages are exempt from the redaction of answers, so this is the only one here.
+            // The owner's pages are exempt from the redaction of answers, so this is the only one here. The key contains what the caller sent.
+            reference = effect is InvokeIrreversibleToolOutbox tool ? redactor.Redact(tool.IdempotencyKey) : null,
             lastError = batch.LastError is { } error ? redactor.Redact(error) : null,
             firstFailedAt = batch.FirstFailedAtUtc, nextAttemptAt = batch.NextAttemptAtUtc, givesUpAt = batch.Dead ? null : item.GivesUpAtUtc
         };

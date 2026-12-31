@@ -374,7 +374,7 @@ internal sealed class OwnerGate
     {
         var store = OwnerOf(ctx).Store;
         var before = OwnerChoices.In(store).Find(delivery) ?? new OwnerChoice(delivery, Stopped: false, SentAgain: 0);
-        // Written down first, because the notifier can look at any moment.
+        // Written down first: if the host stops in between, saying too little is better than calling the owner's own stop a failure.
         OwnerChoices.Write(store, stop ? before with { Stopped = true } : before with { Stopped = false, SentAgain = before.SentAgain + 1 });
         await next(ctx);
         if (ctx.Response.StatusCode >= 300) OwnerChoices.Write(store, before);
@@ -630,7 +630,8 @@ internal sealed class OwnerGate
         _app.Lifetime.ApplicationStopped.Register(_profile.Events.Finish);
         DesktopApi.Map(_app, _profile, resolve, Link, org => _outgoing?.Describe(org) ?? $"{org.OrgName} waits here because it can't work yet. Connect what it needs, then resume it.");
         if (_hosted is null) HostIdentity.Map(_app, _profile);
-        if (_hosted is null) DesktopNotifier.Start(_profile.DataDirectory, _registry, _profile.Owner.Proposals, _profile.Events, resolve, Link, () => OwnerChoices.In(_profile.Owner.Store), _app.Lifetime.ApplicationStopping);
+        if (_hosted is null) DesktopNotifier.Start(_profile.DataDirectory, _registry, _profile.Owner.Proposals, _profile.Events, resolve, Link, () => OwnerChoices.In(_profile.Owner.Store),
+            (orgId, token) => _profile.Owner.Store.LockAsync($"org/{orgId}", token), _app.Lifetime.ApplicationStopping);
         else MapHostedEndpoints(_hosted);
         if (_hosted is null)
         {

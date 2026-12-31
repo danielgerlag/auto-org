@@ -17,7 +17,7 @@ internal sealed class DesktopNotifier
     private const int MaxSeparate = 3;
     private const int FailingWorkEvery = 5;
     private const int MaxNameLength = 80;
-    private static readonly TimeSpan Interval = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan Interval = TimeSpan.FromSeconds(2), LongestWait = TimeSpan.FromSeconds(1);
 
     private sealed record Setting(bool Enabled);
     private sealed record Notified(IReadOnlyList<string> Ids);
@@ -29,14 +29,15 @@ internal sealed class DesktopNotifier
     private readonly Func<string, CancellationToken, Task<DesktopOrg?>> _resolve;
     private readonly Func<string, string> _link;
     private readonly Func<OwnerChoices> _choices;
+    private readonly Func<string, CancellationToken, Task<IAsyncDisposable>> _lock;
     private readonly List<string> _notified;
     private readonly HashSet<string> _known;
     private readonly Dictionary<string, (DateTimeOffset Shown, DateTimeOffset Last)> _stops = new(StringComparer.Ordinal);
 
     private DesktopNotifier(string home, IOrgRegistryStore registry, ChangeProposalStore proposals, EventListener events,
-        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, Func<OwnerChoices> choices)
+        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, Func<OwnerChoices> choices, Func<string, CancellationToken, Task<IAsyncDisposable>> lockOrg)
     {
-        (_home, _registry, _proposals, _events, _resolve, _link, _choices) = (home, registry, proposals, events, resolve, link, choices);
+        (_home, _registry, _proposals, _events, _resolve, _link, _choices, _lock) = (home, registry, proposals, events, resolve, link, choices, lockOrg);
         _notified = [.. ReadOr(NotifiedPath(home), new Notified([])).Ids];
         _known = new HashSet<string>(_notified, StringComparer.Ordinal);
     }
@@ -53,10 +54,10 @@ internal sealed class DesktopNotifier
     }
 
     public static void Start(string home, IOrgRegistryStore registry, ChangeProposalStore proposals, EventListener events,
-        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, Func<OwnerChoices> choices, CancellationToken stopping)
+        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, Func<OwnerChoices> choices, Func<string, CancellationToken, Task<IAsyncDisposable>> lockOrg, CancellationToken stopping)
         => _ = Task.Run(async () =>
         {
-            var notifier = new DesktopNotifier(home, registry, proposals, events, resolve, link, choices);
+            var notifier = new DesktopNotifier(home, registry, proposals, events, resolve, link, choices, lockOrg);
             for (var round = 0; !stopping.IsCancellationRequested; round++)
             {
                 try
@@ -150,10 +151,23 @@ internal sealed class DesktopNotifier
 
     private async Task AddFailingWorkAsync(List<DesktopNotice> notices, List<string> alsoCovered, DesktopOrg org, CancellationToken ct)
     {
-        AddFailingWork(notices, alsoCovered, org.Record, await FailingWork.FindAsync(org.Engine, ct), _known.Contains, _choices().Find, _stops, DateTimeOffset.UtcNow);
+        if ((await FailingWork.FindAsync(org.Engine, ct)).Count > 0) await AddFailingDeliveriesAsync(notices, alsoCovered, org, ct);
         if (org.Inbox is { } inbox)
             foreach (var entry in (await inbox.Store.ListAsync(inbox.Scope, InboxStatus.Dead, null, 100, ct)).Entries)
                 notices.Add(Stopped(org.Record, $"stopped/{org.Record.OrgId}/{entry.EnvelopeId}/{entry.CompletedAtUtc?.ToUnixTimeMilliseconds()}", MapPage(org.Record)));
+    }
+
+    /// <summary>Looks under the lock that the owner's choices are carried out under, so a delivery and what they chose about it belong together.</summary>
+    private async Task AddFailingDeliveriesAsync(List<DesktopNotice> notices, List<string> alsoCovered, DesktopOrg org, CancellationToken ct)
+    {
+        using var wait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        wait.CancelAfter(LongestWait);
+        IAsyncDisposable turn;
+        try { turn = await _lock(org.Record.OrgId, wait.Token); }
+        // Something slow holds it, and the other organizations shouldn't wait for that. The next round looks again.
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return; }
+        await using (turn)
+            AddFailingWork(notices, alsoCovered, org.Record, await FailingWork.FindAsync(org.Engine, ct), _known.Contains, _choices().Find, _stops, DateTimeOffset.UtcNow);
     }
 
     /// <summary>

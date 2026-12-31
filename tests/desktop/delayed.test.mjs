@@ -27,13 +27,13 @@ const items = async () => (await on.http('GET', '/owner/api/delayed')).json.item
 const openPage = async () => user.page.goto(await link('/owner/delayed'));
 
 /** A live desk whose payment of $20 the bank refuses. */
-async function refused(refusal, bindings = '') {
+async function refused(refusal, bindings = '', claim = 'C1') {
   bank.refusal = refusal;
   await ai.call('create_org', { org_id: org, source, bindings: `[tools.PayoutApi]\nbackend = "http"\nurl = "${bank.url}"\n${bindings}` });
   const { data } = await ai.call('propose_change', { org_id: org, go_live: true });
   await user.enroll(data.consentUrl);
   await user.decide(data.consentUrl);
-  await ai.call('send_work', { org_id: org, message: 'ExpenseClaim', payload: { claim_id: 'C1', amount_usd: 20 }, wait_sec: 1 });
+  await ai.call('send_work', { org_id: org, message: 'ExpenseClaim', payload: { claim_id: claim, amount_usd: 20 }, wait_sec: 1 });
   return until('the failed work', async () => (await items())[0]);
 }
 
@@ -112,7 +112,7 @@ test('D1-03 an error on the page can’t show a secret', async () => {
   await on.start();
   assert.equal((await on.http('PUT', '/desktop/secrets/bank_key', { value: 'the-key-of-today-77' })).status, 200);
   // Not a secret yet when it arrives, so it is stored as it is.
-  await refused({ status: 400, text: `use ${next}` }, 'header.X-Key = "${secret:bank_key}"\n');
+  await refused({ status: 400, text: `use ${next}` }, 'header.X-Key = "${secret:bank_key}"\n', `claim-${next}`);
   await until('the end of the retries', async () => (await items())[0]?.stopped);
   await user.page.goto(await link('/owner/connections'));
   await user.page.locator('summary', { hasText: /^bank_key/ }).click();

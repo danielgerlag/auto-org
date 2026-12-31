@@ -320,6 +320,22 @@ public sealed class OutboxRetryTests
         Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await desk.Engine.StopRetryingOutboxBatchAsync(seen.BatchId, now.Version)).Change);
     }
 
+    [Fact]
+    public async Task ARequestForOneFailureDoesNotSendTheNextAgain()
+    {
+        await using var desk = new Desk();
+        desk.Bank.Answer = () => Http(HttpStatusCode.BadRequest);
+        await desk.PayAsync(1);
+        var seen = Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).Batch;
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Done, (await desk.Engine.RequeueDeadOutboxBatchAsync(seen.BatchId, version: seen.Version)).Change);
+        desk.Bank.Answer = () => Http(HttpStatusCode.UnprocessableEntity);
+        await desk.Engine.RecoverPendingOutboxesAsync(isolateFailures: true);
+
+        var now = Assert.Single(await desk.Engine.ListDeadOutboxBatchesAsync()).Batch;
+        Assert.Equal((seen.Attempts, seen.FirstFailedAtUtc), (now.Attempts, now.FirstFailedAtUtc));
+        Assert.Equal(OrgFabricEngine.OutboxBatchChange.Changed, (await desk.Engine.RequeueDeadOutboxBatchAsync(seen.BatchId, version: seen.Version)).Change);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

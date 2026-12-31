@@ -129,12 +129,25 @@ internal sealed class OutgoingMoves(DesktopProfile profile, IOrgRegistryStore re
         if (inbox is null) return false;
         foreach (var status in new[] { InboxStatus.Queued, InboxStatus.Leased, InboxStatus.HandedOff })
         {
-            // One more than can be given up, so that any other message is among them.
-            var entries = (await inbox.Store.ListAsync(inbox.Scope, status, null, givenUp.Count + 1, ct).ConfigureAwait(false)).Entries;
-            if (entries.Any(e => status != InboxStatus.HandedOff || !givenUp.Contains(e.EnvelopeId))) return true;
+            string? cursor = null;
+            do
+            {
+                var page = await inbox.Store.ListAsync(inbox.Scope, status, cursor, 100, ct).ConfigureAwait(false);
+                if (page.Entries.Any(e => IsOpen(e, givenUp, inbox.Options.Lease, DateTimeOffset.UtcNow))) return true;
+                cursor = page.NextCursor;
+            }
+            while (cursor is not null);
         }
         return false;
     }
+
+    /// <summary>
+    /// Whether anything can still work on a message, when every delivery that is left was given up. A handed-off one is worked
+    /// on until its own delivery was given up, or its worker stopped renewing its claim. That can be a delivery further on.
+    /// </summary>
+    internal static bool IsOpen(InboxEntry entry, IReadOnlyCollection<string> givenUp, TimeSpan lease, DateTimeOffset now)
+        => entry.Status != InboxStatus.HandedOff
+            || (!givenUp.Contains(entry.EnvelopeId) && !((entry.NextAttemptAtUtc ?? entry.HandedOffAtUtc + lease) <= now));
 
     /// <summary>Lets the organization run here again. Only possible while this host still has it. Call under its lock.</summary>
     public async Task CancelAsync(OrgDeploymentRecord org, CancellationToken ct)

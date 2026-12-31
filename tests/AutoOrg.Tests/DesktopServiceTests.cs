@@ -316,6 +316,22 @@ public class DesktopServiceTests
         Assert.Empty(Check(TimeSpan.FromHours(35.2), Batch("g", 6, dead: true), Batch("h", 6, dead: true)));
     }
 
+    /// <summary>In a chain of actors, what was given up can be further on than the message that started it.</summary>
+    [Theory]
+    [InlineData(InboxStatus.Queued, "m", 600, null, true)]
+    [InlineData(InboxStatus.HandedOff, "m", 1, null, false)]
+    [InlineData(InboxStatus.HandedOff, "emit_x", 1, null, true)]
+    [InlineData(InboxStatus.HandedOff, "emit_x", 600, 10, true)]
+    [InlineData(InboxStatus.HandedOff, "emit_x", 600, -1, false)]
+    [InlineData(InboxStatus.HandedOff, "emit_x", 60, null, false)]
+    public void A_move_waits_for_a_message_only_while_something_can_work_on_it(string status, string givenUp, int handedOffSecondsAgo, int? claimedForSeconds, bool open)
+    {
+        var now = DateTimeOffset.UtcNow;
+        var entry = new InboxEntry("o", new OrgEnvelope("m", "c", "Employee", "A", "Claim", new Dictionary<string, object?>()), "lane", 1, new InboxAdmissionInfo(now, "pod", "sha"), "receipt",
+            status, HandedOffAtUtc: now.AddSeconds(-handedOffSecondsAgo), NextAttemptAtUtc: claimedForSeconds is { } s ? now.AddSeconds(s) : null);
+        Assert.Equal(open, OutgoingMoves.IsOpen(entry, [givenUp], TimeSpan.FromSeconds(30), now));
+    }
+
     // ---------------------------------------------------------------- app settings
 
     private static readonly ServerCommand Server = new(@"C:\Program Files\aorg\aorg-server.exe", ["mcp"]);
