@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.Text.RegularExpressions;
@@ -31,9 +32,7 @@ internal sealed partial class GcpDeployFolder : IDisposable
 
     public static GcpDeployFolder Create(TextWriter stderr)
     {
-        var root = System.IO.Path.GetTempPath();
-        RemoveAbandoned(root, stderr);
-        var path = System.IO.Path.Combine(root, $"aorg-gcp-{Guid.NewGuid():N}");
+        var path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"aorg-gcp-{Guid.NewGuid():N}");
         // Windows keeps each user's temporary folder private already.
         if (OperatingSystem.IsWindows()) Directory.CreateDirectory(path);
         else Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -49,15 +48,16 @@ internal sealed partial class GcpDeployFolder : IDisposable
         var record = System.IO.Path.Combine(path, TerraformFile);
         File.WriteAllText(record, Starting);
         var process = start();
-        try { File.WriteAllText(record, string.Create(CultureInfo.InvariantCulture, $"{process.Id} {process.ProcessName}")); }
+        try { File.WriteAllText(record, string.Create(CultureInfo.InvariantCulture, $"{process.Id} {process.StartTime.ToUniversalTime().Ticks}")); }
         catch (InvalidOperationException) { File.Delete(record); } // it has ended already
-        catch (IOException) { } // then the folder counts as possibly in use
+        catch (Exception ex) when (ex is IOException or Win32Exception) { } // then the folder counts as possibly in use
         return process;
     }
 
-    private static void RemoveAbandoned(string root, TextWriter stderr)
+    /// <summary>Deletes what killed deploys left.</summary>
+    public static void RemoveAbandoned(TextWriter stderr)
     {
-        foreach (var path in Directory.EnumerateDirectories(root, "aorg-gcp-*").Where(p => Name().IsMatch(System.IO.Path.GetFileName(p))).ToList())
+        foreach (var path in Directory.EnumerateDirectories(System.IO.Path.GetTempPath(), "aorg-gcp-*").Where(p => Name().IsMatch(System.IO.Path.GetFileName(p))).ToList())
         {
             try
             {
@@ -75,19 +75,26 @@ internal sealed partial class GcpDeployFolder : IDisposable
         using var unused = Lock(path, FileMode.Open);
         var record = System.IO.Path.Combine(path, TerraformFile);
         if (!File.Exists(record)) return true;
-        return File.ReadAllText(record).Split(' ', 2) is [var id, var name] && int.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var processId)
-            ? !IsRunning(processId, name) : old;
+        if (File.ReadAllText(record).Split(' ') is not [var id, var start]
+            || !int.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var processId)
+            || !long.TryParse(start, NumberStyles.None, CultureInfo.InvariantCulture, out var startedAt)) return old;
+        // Another start time means the number went to another program since, but also that the clock was set. A day settles it.
+        return StartOf(processId) is not { } ticks || (Math.Abs(ticks - startedAt) > TimeSpan.FromSeconds(10).Ticks && old);
     }
 
-    /// <summary>A number that was given to another program since doesn't count. One given to another Terraform only delays the cleanup.</summary>
-    private static bool IsRunning(int processId, string name)
+    /// <summary>
+    /// Null when no process has this number. Not compared by name: a version manager's script becomes Terraform under the same
+    /// number.
+    /// </summary>
+    private static long? StartOf(int processId)
     {
         try
         {
             using var process = Process.GetProcessById(processId);
-            return process.ProcessName == name;
+            return process.StartTime.ToUniversalTime().Ticks;
         }
-        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return false; }
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException) { return null; }
+        catch (Win32Exception) { return 0; } // it exists, but isn't ours to look at
     }
 
     private static void Remove(string path, TextWriter stderr)

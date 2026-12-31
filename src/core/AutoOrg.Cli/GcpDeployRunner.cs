@@ -47,6 +47,8 @@ public static class GcpDeployRunner
                 var options = ApplyEnvironment(ok.Options);
                 try
                 {
+                    // Before anything that can fail or has nothing to do.
+                    GcpDeployFolder.RemoveAbandoned(stderr);
                     var credential = await GoogleCredential.GetApplicationDefaultAsync(ct).ConfigureAwait(false);
                     var project = GcpDeploy.ResolveProject(
                         options.Project,

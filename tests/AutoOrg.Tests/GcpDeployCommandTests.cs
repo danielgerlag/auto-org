@@ -808,13 +808,14 @@ public class GcpDeployCommandTests
     private static bool HasPlan(string dir) => File.Exists(Path.Combine(dir, "aorg.tfplan"));
 
     [Fact]
-    public async Task Execute_RemovesWhatKilledDeploysLeftAndNothingInUse()
+    public async Task Run_FirstRemovesWhatKilledDeploysLeftAndNothingInUse()
     {
         using var self = Process.GetCurrentProcess();
         var day = TimeSpan.FromHours(25);
+        string Since(TimeSpan offset) => $"{self.Id} {(self.StartTime.ToUniversalTime() + offset).Ticks}";
         string[] gone =
         [
-            KilledDeploy(), KilledDeploy(terraform: $"{int.MaxValue} terraform"), KilledDeploy(terraform: $"{self.Id} not-{self.ProcessName}"),
+            KilledDeploy(), KilledDeploy(terraform: $"{int.MaxValue} 1"), KilledDeploy(terraform: Since(-day), age: day),
             KilledDeploy(terraform: "starting", age: day), KilledDeploy(lockFile: false, age: day)
         ];
         var running = KilledDeploy();
@@ -824,7 +825,9 @@ public class GcpDeployCommandTests
         [
             running,
             // aorg was killed and Terraform still runs, or was about to.
-            KilledDeploy(terraform: $"{self.Id} {self.ProcessName}"), KilledDeploy(terraform: "starting"),
+            KilledDeploy(terraform: Since(default)), KilledDeploy(terraform: Since(default), age: day), KilledDeploy(terraform: "starting"),
+            // The number went to another program, or the clock was set.
+            KilledDeploy(terraform: Since(-day)),
             // From a version without a lock, which can still be running, or only just created.
             KilledDeploy(lockFile: false),
             // Somebody else's.
@@ -834,8 +837,8 @@ public class GcpDeployCommandTests
         {
             var stderr = new StringWriter();
             using (new FileStream(Path.Combine(running, ".aorg-lock"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
-                Assert.Equal(0, await GcpDeployRunner.ExecuteAsync(Options() with { AllowedCidr = "203.0.113.4/32", DryRun = true }, "p1", null, new FakeCloud(), new FakeTerraform(),
-                    new StringWriter(), stderr, CancellationToken.None));
+                // Stops at the first request, whether or not there are credentials here.
+                await Record.ExceptionAsync(() => GcpDeployRunner.RunAsync(["gcp", "--project", "p1", "--dry-run"], false, new StringWriter(), stderr, new CancellationToken(canceled: true)));
             Assert.DoesNotContain(gone, Directory.Exists);
             Assert.All(kept, dir => Assert.True(HasPlan(dir), dir));
             // What Terraform created and could not record is only written down here.
@@ -880,9 +883,36 @@ public class GcpDeployCommandTests
             var stdout = new CallbackWriter(() => during = File.ReadAllText(record));
             var (shell, args) = OperatingSystem.IsWindows() ? ("cmd", new[] { "/c", "ping -n 2 127.0.0.1 >nul & echo x & ping -n 2 127.0.0.1 >nul" }) : ("/bin/sh", ["-c", "sleep 1; echo x; sleep 1"]);
             Assert.Equal(0, await new ProcessTerraform(shell).RunAsync(dir, args, new Dictionary<string, string>(), stdout, new StringWriter(), CancellationToken.None));
-            Assert.Matches(@"^\d+ \S+$", during);
+            Assert.Matches(@"^\d+ \d+$", during);
         }
         finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [Fact]
+    public async Task ATerraformStartedByAScriptKeepsItsFolder()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // exec exists only on Unix
+        var dir = KilledDeploy();
+        try
+        {
+            using var process = GcpDeployFolder.StartTerraform(dir, () => Process.Start(new ProcessStartInfo("/bin/sh", ["-c", "sleep 1; exec sleep 60"]))!);
+            try
+            {
+                for (var i = 0; i < 100 && Process.GetProcessById(process.Id).ProcessName != "sleep"; i++) await Task.Delay(100);
+                Assert.Equal("sleep", Process.GetProcessById(process.Id).ProcessName);
+                GcpDeployFolder.RemoveAbandoned(new StringWriter());
+                Assert.True(HasPlan(dir));
+            }
+            finally
+            {
+                process.Kill();
+                await process.WaitForExitAsync();
+            }
+            GcpDeployFolder.RemoveAbandoned(new StringWriter());
+            Assert.False(Directory.Exists(dir));
+        }
+        finally { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); }
     }
 
     private sealed class CallbackWriter(Action onLine) : StringWriter
