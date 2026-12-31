@@ -20,7 +20,7 @@ public sealed class OrleansEnvelopeDto
     [Id(5)] public Dictionary<string, string> PayloadJson { get; set; } = new(StringComparer.Ordinal);
     /// <summary>The durable inbox entry whose cascade this envelope belongs to (output attribution), when known.</summary>
     [Id(6)] public string? InboxRootEnvelopeId { get; set; }
-    /// <summary>Actor emits between the external message and this envelope, for `[delivery] max_hops`.</summary>
+    /// <summary>Hops between the external message and this envelope, for `[delivery] max_hops`.</summary>
     [Id(7)] public int HopCount { get; set; }
     /// <summary>
     /// The sender keeps this message in a stored outbox and sends it again when the call fails. A receiver at its

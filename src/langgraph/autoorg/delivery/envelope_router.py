@@ -130,18 +130,32 @@ class EnvelopeRouter:
     ) -> None:
         result = self._run_agent(agent, version, envelope, context)
         context.report_outcome(envelope, result.outcome)
-        below = context.for_agent_emits()
-        emitted = [
-            DeliverEnvelope(OrgEnvelope(
-                message["envelope_id"], envelope.correlation_id, message["sender"], message["target"], message["msg_type"],
-                message["payload"], envelope.root_envelope_id), below)
-            for message in result.emitted
-        ]
+        emitted = []
+        for message in result.emitted:
+            hop_count = self._find_hop(message, envelope.correlation_id, context)
+            if hop_count is not None:
+                emitted.append(DeliverEnvelope(OrgEnvelope(
+                    message["envelope_id"], envelope.correlation_id, message["sender"], message["target"], message["msg_type"],
+                    message["payload"], envelope.root_envelope_id), context.for_agent_emits(hop_count)))
         if context.source is None:
             cascade.queue += emitted
         else:
             # Only this queue holds these messages, so they go ahead of the source batch's later effects.
             cascade.queue[:0] = emitted
+
+    def _find_hop(self, message: dict[str, Any], correlation_id: str, context: DeliveryContext) -> int | None:
+        """The hop count of an agent's message, or None when it exceeds `[delivery] max_hops` and is dropped.
+
+        Only a message to another agent adds a hop. In a cycle through an actor, the actor's emits are counted."""
+        if message["target"] not in self._instances.current.agents:
+            return context.hop_count
+        hop = context.hop_count + 1
+        if not self._flow.is_hop_limit_exceeded(hop):
+            return hop
+        self._record_flight(
+            correlation_id, f"Agent:{message['sender']}", "DELIVERY_MAX_HOPS_EXCEEDED",
+            f"dropped emit {message['msg_type']} -> {message['target']} at hop {hop} (max_hops={self._flow.binding.max_hops})")
+        return None
 
     def _run_agent(
         self, agent: AgentBinding, version: BundleVersion, envelope: OrgEnvelope, context: DeliveryContext,

@@ -691,7 +691,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         bool ingressRoot = false)
         => SubmitExternalAsync(correlationId, externalSender, target, msgType, payload, envelopeId, ct, receiverCommitOnly, ingressRoot, hopCount: 0);
 
-    /// <param name="hopCount">Actor emits before this one, when it was forwarded from another pod.</param>
+    /// <param name="hopCount">Its hops so far, for <c>[delivery] max_hops</c>, when it was forwarded from another pod.</param>
     /// <param name="rootEnvelopeId">The inbox entry this cascade belongs to, when it was forwarded from another pod.</param>
     public Task SubmitExternalAsync(
         string correlationId,

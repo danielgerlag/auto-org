@@ -17,6 +17,7 @@ public static partial class RuntimeCertificationHarness
         msg Answer(id: Id, text: Str)
         msg Ping(id: Id)
         msg Pong(id: Id)
+        msg Pass(id: Id)
 
         readonly tool LookupApi { find(id: Id) -> Str cost_usd: 0.5 }
         irreversible tool AuditApi { note(id: Id) -> Str cost_usd: 0.25 }
@@ -70,6 +71,24 @@ public static partial class RuntimeCertificationHarness
           emits Pong -> Loop
           escalates Lead
           "Answer the ping."
+        }
+
+        agent Relay {
+          model "worker" turns 3
+          receives Pass
+          emits Pass -> Mirror
+          emits Answer -> External
+          escalates Lead
+          "Pass it on."
+        }
+
+        agent Mirror {
+          model "worker" turns 3
+          receives Pass
+          emits Pass -> Relay
+          emits Answer -> External
+          escalates Lead
+          "Pass it back."
         }
         """;
 
@@ -193,7 +212,7 @@ public static partial class RuntimeCertificationHarness
             wrong.Count == 0 ? "tokens and costs match" : $"wrong usage: {string.Join(", ", wrong)}; {answered.Usage} {usedTool.Usage}"));
 
         var cycle = await RunAsync(TckModelServer.Echo, ["Open"], target: "Loop", maxHops: 2).ConfigureAwait(false);
-        checks.Add(new("15.8", "[delivery].max_hops counts an actor's emits, not an agent's, and stops an actor-agent cycle",
+        checks.Add(new("15.8", "[delivery].max_hops counts an actor's emits, not an agent's messages to an actor, and stops an actor-agent cycle",
             cycle is { Pending: 0, Dead: 0, Thrown: 0 } && cycle.Count("ACTOR_TURN") == 3 && cycle.Count("AGENT_RUN") == 2
             && cycle.Count("DELIVERY_MAX_HOPS_EXCEEDED") == 1, cycle.Summary));
 
@@ -229,6 +248,12 @@ public static partial class RuntimeCertificationHarness
         checks.Add(new("15.12", "A message the agent already handled is a duplicate even when a hot swap left the agent unable to run",
             swapped.Thrown == 1 && swapped.Count("AGENT_RUN") == 1 && swapped.Count("BUNDLE_HOT_SWAPPED") == 1
             && swapped.Count("AGENT_DUPLICATE_IGNORED") == 1, swapped.Summary));
+
+        // Each turn passes the message on and also answers outside. The redelivery replays all three turns.
+        var relayed = await RunAsync(TckModelServer.Pass, ["Pass", "Pass"], target: "Relay", maxHops: 2).ConfigureAwait(false);
+        checks.Add(new("15.13", "[delivery].max_hops stops agents that only message each other, at the same message again after a redelivery",
+            relayed is { Thrown: 0, Escalations.Count: 0 } && relayed.Count("AGENT_RUN") == 3 && relayed.Count("AGENT_DUPLICATE_IGNORED") == 3
+            && relayed.Count("DELIVERY_MAX_HOPS_EXCEEDED") == 2 && relayed.Count("EXTERNAL_OUT") == 6, relayed.Summary));
 
         return new(number, id, title, checks.All(c => c.Passed), checks);
     }
@@ -279,7 +304,7 @@ public static partial class RuntimeCertificationHarness
     private sealed class TckModelServer : IAsyncDisposable
     {
         public const string Answer = "tck-answer", Reject = "tck-reject", Drop = "tck-drop", ToolThenDrop = "tck-tool-then-drop", Judge = "tck-judge", Echo = "tck-echo",
-            RateLimit = "tck-rate-limit", SandboxThenDrop = "tck-sandbox-then-drop", AnswerThenDrop = "tck-answer-then-drop";
+            RateLimit = "tck-rate-limit", SandboxThenDrop = "tck-sandbox-then-drop", AnswerThenDrop = "tck-answer-then-drop", Pass = "tck-pass";
 
         private readonly TcpListener _listener = new(IPAddress.Loopback, 0);
         private readonly CancellationTokenSource _stop = new();
@@ -315,8 +340,8 @@ public static partial class RuntimeCertificationHarness
                 {
                     var stream = client.GetStream();
                     var request = await ReadBodyAsync(stream, _stop.Token).ConfigureAwait(false);
-                    if (request?["model"]?.ToString() is { } behavior) _calls.AddOrUpdate(behavior, 1, (_, count) => count + 1);
-                    if (request is null || Respond(request) is not { } response) return;
+                    var call = request?["model"]?.ToString() is { } behavior ? _calls.AddOrUpdate(behavior, 1, (_, count) => count + 1) : 0;
+                    if (request is null || Respond(request, call) is not { } response) return;
                     // Keeps the retries short. A runtime waits at least half a second whatever the header says.
                     var retryAfter = response.Status.StartsWith("429", StringComparison.Ordinal) ? "retry-after-ms: 1\r\n" : "";
                     var body = Encoding.UTF8.GetBytes(response.Body.ToJsonString());
@@ -333,7 +358,7 @@ public static partial class RuntimeCertificationHarness
         }
 
         /// <summary>The reply, or null to close the connection without one.</summary>
-        private static (string Status, JsonObject Body)? Respond(JsonObject request)
+        private static (string Status, JsonObject Body)? Respond(JsonObject request, int call)
         {
             bool afterTool = request["messages"]?.AsArray().LastOrDefault()?["role"]?.ToString() == "tool";
             return request["model"]?.ToString() switch
@@ -343,6 +368,9 @@ public static partial class RuntimeCertificationHarness
                     : Completion("", 100, 10, "emit_Answer_to_External", new JsonObject { ["id"] = "A", ["text"] = "ok" })),
                 Echo => ("200 OK", afterTool ? Completion("done", 100, 10)
                     : Completion("", 100, 10, "emit_Pong_to_Loop", new JsonObject { ["id"] = "A" })),
+                // A runtime that never stops the agents must fail the check, not hang it.
+                Pass when call > 50 => ("400 Bad Request", Error("tck: the agents were not stopped")),
+                Pass => ("200 OK", PassOn(request)),
                 ToolThenDrop when !afterTool => ("200 OK", Completion("", 100, 10, "decide_Tier", new JsonObject { ["score"] = 1 })),
                 SandboxThenDrop when !afterTool => ("200 OK", Completion("", 100, 10, "sandbox_list_files", [])),
                 RateLimit => ("429 Too Many Requests", Error("tck rate limit")),
@@ -350,6 +378,19 @@ public static partial class RuntimeCertificationHarness
                 Reject => ("400 Bad Request", Error("tck rejection")),
                 null => ("411 Length Required", Error("The TCK model endpoint needs a JSON body with a Content-Length header.")),
                 _ => null
+            };
+        }
+
+        /// <summary>Passes the message to the other agent, answers outside, and then ends the turn.</summary>
+        private static JsonObject PassOn(JsonObject request)
+        {
+            var next = request["tools"]!.AsArray().Select(t => t!["function"]!["name"]!.ToString())
+                .Single(name => name.StartsWith("emit_Pass_to_", StringComparison.Ordinal));
+            return request["messages"]!.AsArray().Count(m => m?["role"]?.ToString() == "tool") switch
+            {
+                0 => Completion("", 100, 10, next, new JsonObject { ["id"] = "A" }),
+                1 => Completion("", 100, 10, "emit_Answer_to_External", new JsonObject { ["id"] = "A", ["text"] = "ok" }),
+                _ => Completion("done", 100, 10)
             };
         }
 

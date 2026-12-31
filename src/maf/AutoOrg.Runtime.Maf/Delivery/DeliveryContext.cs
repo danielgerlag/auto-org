@@ -26,7 +26,10 @@ internal sealed record DeliveryContext
     /// <summary>The durable inbox entry this cascade belongs to. Its External outputs are attributed to it.</summary>
     public string? InboxRoot { get; init; }
 
-    /// <summary>Actor emits between the external message and this delivery, for <c>[delivery] max_hops</c>.</summary>
+    /// <summary>
+    /// Hops between the external message and this delivery, for <c>[delivery] max_hops</c>: an actor's emits, and messages
+    /// from one agent to another.
+    /// </summary>
     public int HopCount { get; init; }
 
     /// <summary>Nested dispatches in this process, for the cascade-depth metric and the verified mailbox bound.</summary>

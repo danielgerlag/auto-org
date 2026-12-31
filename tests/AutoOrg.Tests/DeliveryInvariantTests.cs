@@ -22,6 +22,7 @@ public sealed class DeliveryInvariantTests
           msg Slow(id: Id)
           msg Fast(id: Id)
           msg Done(id: Id)
+          msg Pass(id: Id)
           readonly tool Lookup { peek(id: Id) -> Str }
           irreversible tool Ledger { charge(id: Id) -> Str }
           role Owner sla 1h timeout expire
@@ -71,6 +72,26 @@ public sealed class DeliveryInvariantTests
             }
             on f: Fast from Client { n = n + 10 tags += "fast" }
           }
+          actor Entry[id: Id] {
+            state { n: Int = 0 }
+            on s: Start from Client { n = n + 1 emit Pass(s.id) -> Relay }
+          }
+          agent Relay {
+            model "m" turns 2
+            receives Pass
+            emits Pass -> Mirror
+            emits Done -> External
+            escalates Owner
+            "Pass it on."
+          }
+          agent Mirror {
+            model "m" turns 2
+            receives Pass
+            emits Pass -> Relay
+            emits Done -> External
+            escalates Owner
+            "Pass it back."
+          }
         """;
 
     private static readonly OrgBundle Bundle = OrgBundle.Build(AorgParser.Parse(Source), Source);
@@ -81,12 +102,13 @@ public sealed class DeliveryInvariantTests
         public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default) => run(ct);
     }
 
-    private sealed class EmitOnce(AgentCapabilityShell shell, string tool) : IChatClient
+    private sealed class EmitOnce(AgentCapabilityShell shell, params string[] tools) : IChatClient
     {
         public async Task<ChatResponse> GetResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
         {
-            await shell.BoundTools.OfType<AIFunction>().Single(t => t.Name == tool)
-                .InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?> { ["id"] = "k" }), cancellationToken);
+            foreach (var tool in tools)
+                await shell.BoundTools.OfType<AIFunction>().Single(t => t.Name == tool)
+                    .InvokeAsync(new AIFunctionArguments(new Dictionary<string, object?> { ["id"] = "k" }), cancellationToken);
             return new ChatResponse(new ChatMessage(ChatRole.Assistant, "done"));
         }
         public IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<ChatMessage> messages, ChatOptions? options = null, CancellationToken cancellationToken = default)
@@ -171,11 +193,19 @@ public sealed class DeliveryInvariantTests
         var config = new OrgRuntimeConfig(
             new Dictionary<string, ModelTierBinding> { ["m"] = new("stub", "chat_completions") },
             new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
+        var passes = 0;
         return new OrgFabricEngine(Bundle, ProofPolicy.UnsafeUnverified, config,
                 [new Tool("Lookup", lookup ?? (_ => Task.FromResult<object?>("ok"))), new Tool("Ledger", charge ?? (_ => Task.FromResult<object?>("ok")))],
                 roleTasks ?? new AutoRespondRoleTaskHandler(), actorStateStore: store)
             .RegisterExternalAgent("Helper", shell => new ChatClientAgent(new EmitOnce(shell, "emit_Reply_to_Sink"), name: shell.AgentName))
-            .RegisterExternalAgent("Reporter", shell => new ChatClientAgent(new EmitOnce(shell, "emit_Done_to_External"), name: shell.AgentName));
+            .RegisterExternalAgent("Reporter", shell => new ChatClientAgent(new EmitOnce(shell, "emit_Done_to_External"), name: shell.AgentName))
+            .RegisterExternalAgent("Relay", shell => PassOn(shell, "emit_Pass_to_Mirror"))
+            .RegisterExternalAgent("Mirror", shell => PassOn(shell, "emit_Pass_to_Relay"));
+
+        // Agents that nothing stops would overflow the stack and end the test process, so they fail after ten turns instead.
+        AIAgent PassOn(AgentCapabilityShell shell, string tool) => Interlocked.Increment(ref passes) > 10
+            ? throw new InvalidOperationException("Nothing stopped the agents.")
+            : new ChatClientAgent(new EmitOnce(shell, tool, "emit_Done_to_External"), name: shell.AgentName);
     }
 
     private static OrgEnvelope Envelope(string msgType, string id, string? root = null, string target = "Source")
@@ -336,6 +366,54 @@ public sealed class DeliveryInvariantTests
             receiverCommitOnly: false, ingressRoot: false, hopCount: 2);
         Assert.Equal(["Approval"], engine.GetExternalOutputs().Select(o => o.Sender));
         Assert.Equal(1, engine.InternalDelivery.MaxHopsExceededCount);
+    }
+
+    private static string[] Dropped(OrgFabricEngine engine)
+        => [.. engine.FlightLog.Where(f => f.EventKind == "DELIVERY_MAX_HOPS_EXCEEDED").Select(f => $"{f.Principal} {f.Detail}")];
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MaxHopsStopsAgentsThatOnlyMessageEachOther(bool scheduled)
+    {
+        await using var engine = Engine(new DeliveryBindingEntry(MaxHops: 2));
+        var pending = new Queue<Func<CancellationToken, Task>>();
+        if (scheduled) engine.OnEnvelopeScheduled = (_, dispatch) => pending.Enqueue(dispatch);
+        async Task SubmitAsync()
+        {
+            await engine.SubmitExternalAsync("corr", "Client", "Relay", "Pass", new() { ["id"] = "k" }, "pass");
+            while (pending.TryDequeue(out var dispatch)) await dispatch(default);
+        }
+
+        await SubmitAsync();
+        const string dropped = "Agent:Relay dropped emit Pass -> Mirror at hop 3 (max_hops=2)";
+        Assert.Equal([dropped], Dropped(engine));
+        Assert.Equal(3, engine.FlightLog.Count(f => f.EventKind == "AGENT_RUN"));
+        // The last turn's other message is still delivered.
+        Assert.Equal(["Mirror", "Relay", "Relay"], engine.GetExternalOutputs().Select(o => o.Sender).Order());
+
+        // A redelivery sends the saved messages again. They keep their hops, so it ends at the same message.
+        await SubmitAsync();
+        Assert.Equal([dropped, dropped], Dropped(engine));
+        Assert.Equal(3, engine.FlightLog.Count(f => f.EventKind == "AGENT_RUN"));
+        Assert.Equal(3, engine.FlightLog.Count(f => f.EventKind == "AGENT_DUPLICATE_IGNORED"));
+    }
+
+    [Fact]
+    public async Task ADeferredDeliveryToAnAgentCountsItsHopOnce()
+    {
+        await using var engine = Engine(new DeliveryBindingEntry(ReceiverWaitMs: 1, MaxHops: 3, RetryBackoffMinMs: 1, RetryBackoffMaxMs: 5,
+            Targets: new Dictionary<string, DeliveryTargetEntry> { ["Relay"] = new(MaxConcurrency: 1) }));
+        var relayPermit = await engine.InternalDelivery.AcquireTargetPermitOrDeferAsync("Relay", isInternal: false, isRetry: false, default);
+        await engine.SubmitExternalAsync("corr", "Client", "Entry", "Start", new() { ["id"] = "k" }, "start");
+        Assert.Contains(engine.FlightLog, f => f.EventKind == "OUTBOX_DEFERRED");
+        relayPermit!.Dispose();
+        await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(10));
+
+        // The actor's emit is hop 1, and the agents' messages are hops 2 and 3.
+        Assert.Equal(["Agent:Relay dropped emit Pass -> Mirror at hop 4 (max_hops=3)"], Dropped(engine));
+        Assert.Equal(3, engine.FlightLog.Count(f => f.EventKind == "AGENT_RUN"));
+        await AssertDrainedAsync(engine);
     }
 
     /// <summary>Starts an engine whose turns and tool calls go to <paramref name="log"/>, next to the store's batch operations.</summary>

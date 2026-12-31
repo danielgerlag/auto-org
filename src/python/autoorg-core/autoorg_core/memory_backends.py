@@ -29,7 +29,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     try:
-        with tmp.open("w", encoding="utf-8") as handle:
+        # .NET reads these files too, so line endings must not change on Windows.
+        with tmp.open("w", encoding="utf-8", newline="") as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
@@ -478,7 +479,8 @@ class ContentAddressedArtifactBackend(MemoryBackendBase):
             out = []
             for m in self._index:
                 blob = self.dir_path / f"{m['Sha256']}.txt"
-                txt = blob.read_text(encoding="utf-8") if blob.exists() else ""
+                # Not `read_text`, which would turn "\r\n" into "\n".
+                txt = blob.read_bytes().decode("utf-8") if blob.exists() else ""
                 out.append(f"[{m['Name']}@{m['Sha256'][:8]}] {txt}")
             return out
 

@@ -256,6 +256,17 @@ def test_local_memory_shared_wire_format_retains_quarantine(tmp_path, kind):
     assert open_store().peek_staged() == [("writer", "new")]
 
 
+def test_artifact_files_hold_the_exact_content_their_name_is_the_hash_of(tmp_path):
+    # Text mode would change line endings: "\n" when Windows writes, and "\r\n" when any system reads.
+    content = "one\ntwo\r\nthree\rfour \u6771"
+    store = ContentAddressedArtifactBackend("Store", tmp_path)
+    store.write_or_append("doc", content, "author")
+    blob, = tmp_path.glob("*.txt")
+    assert blob.read_bytes() == content.encode("utf-8")
+    assert blob.stem == hashlib.sha256(blob.read_bytes()).hexdigest()
+    assert ContentAddressedArtifactBackend("Store", tmp_path).read_all() == [f"[doc@{blob.stem[:8]}] {content}"]
+
+
 def test_curation_filter_failure_retains_failed_and_unprocessed(memory_store):
     for entry in ["one", "failed", "later"]:
         memory_store.propose(entry, "author")
