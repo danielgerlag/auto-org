@@ -17,8 +17,8 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 | `GET /ring` | Live Rendezvous or Orleans silo membership ring |
 | `POST /v1/ingress/{target}/{msgType}` (alias: `/ingress/{target}/{msgType}`) | Submit an external message envelope (`correlationId`, `sender`, `envelopeId`, `payload`). Accepts `X-Sender`, `X-Correlation-Id`, and `X-Idempotency-Key`/`Idempotency-Key` header fallbacks. Enforces 1 MiB body cap (`413`), `X-AutoOrg-Signature` HMAC (`401`), anti-spoofing (`403`), target must be a declared actor or agent and not `External` (`404`), `[ingress]` admission control (`429`), and contract/ACL/`ensures` (`422`) |
 | `POST /internal/deliver` | Internal Rendezvous peer forwarding endpoint (mounted only when `--cluster rendezvous`; authenticated via `X-AutoOrg-Cluster-Secret`). `--cluster rendezvous` refuses to start without `--cluster-secret` / `AORG_CLUSTER_SECRET` unless the server is bound to `127.0.0.1`, `::1`, or `localhost` |
-| `GET /v1/state` / `GET /v1/state/{actor}/{key}` | Inspect persisted actor state (loads fresh state on distributed stores or Orleans grains). Orleans per-actor responses include `pendingOutbox` and `deadOutbox` metadata. Items are dead-lettered after eight failed delivery attempts, or at once when they can't succeed. The undelivered effects from the same turn are dead-lettered with them. |
-| `POST /v1/state/{actor}/{key}/outbox/dead/{itemId}/requeue` | Orleans only. Queue a dead outbox item again, with the rest of its turn. `itemId` is any `deadOutbox` item of that turn. Returns the number of items in `requeued`. Requires the admin credential |
+| `GET /v1/state` / `GET /v1/state/{actor}/{key}` | Inspect persisted actor state (loads fresh state on distributed stores or Orleans grains). Orleans per-actor responses include `pendingOutbox` and `deadOutbox` metadata. See [Failed deliveries on Orleans](#failed-deliveries-on-orleans). |
+| `POST /v1/state/{actor}/{key}/outbox/...` | Orleans only (admin credential). Operations on the failed deliveries of one actor. See [Failed deliveries on Orleans](#failed-deliveries-on-orleans) |
 | `GET /v1/outbox/retrying`, `GET /v1/outbox/dead` and their operations | Failed outbox deliveries of all actors, except on Orleans (admin credential). See [Failed outbox deliveries](#failed-outbox-deliveries) |
 | `GET /v1/memories/{storeName}` | Inspect canonical and quarantined staged entries |
 | `POST /v1/memories/{storeName}/curate` | Promote or discard quarantined staged entries (`{ "action": "promote" \| "discard", "index": 0 }`). Requires the admin credential (see the [Endpoint security matrix](/server/clustering-and-security#endpoint-security-matrix)) |
@@ -35,7 +35,7 @@ Every `aorg-server` instance serves a live, **spec-aware OpenAPI 3.1.0** documen
 
 ## Failed outbox deliveries
 
-A [failed delivery](/persistence#failed-deliveries) is repeated by itself for up to 23 hours, and then needs a person. These endpoints need the admin credential. They aren't available on Orleans. A Python `OrgHttpIngressServer` serves the same routes without the `/v1` prefix.
+A [failed delivery](/persistence#failed-deliveries) is repeated by itself for up to 23 hours, and then needs a person. These endpoints need the admin credential. Orleans has [its own](#failed-deliveries-on-orleans). A Python `OrgHttpIngressServer` serves the same routes without the `/v1` prefix.
 
 | Route | Effect |
 | :--- | :--- |
@@ -51,6 +51,18 @@ While an attempt is running, `retry` and `stop` answer `409` with `code: "delive
 To act only on what you saw, add `?version=` with the `version` from the list to `retry`, `stop` or `requeue`. If another effect of the batch is failing by then, or it was given up or sent again, the answer is `409` with `code: "changed"`.
 
 Both lists contain `actorName`, `key`, `batchId`, `version`, `correlationId`, `effect` (what failed, such as `Bank.transfer`), `attempts`, `lastError`, `firstFailedAtUtc`, `nextAttemptAtUtc`, `givesUpAtUtc` and `needsConfirmation`. A failure that doesn't look temporary can end the attempts before `givesUpAtUtc`.
+
+### Failed deliveries on Orleans
+
+Each grain keeps its own outbox, so you need the actor and its key. `GET /v1/state/{actor}/{key}` lists the items in `pendingOutbox` and `deadOutbox`. An item that failed has `attempts`, `lastError` and `firstFailedAtUtc`. One that will be tried again also has `nextAttemptAtUtc` and `givesUpAtUtc`.
+
+| Endpoint | Description |
+| :--- | :--- |
+| `POST /v1/state/{actor}/{key}/outbox/retrying/{itemId}/retry` | Try it now, and start the waits again from the shortest |
+| `POST /v1/state/{actor}/{key}/outbox/retrying/{itemId}/stop` | Stop trying. The item and the rest of its turn become dead |
+| `POST /v1/state/{actor}/{key}/outbox/dead/{itemId}/requeue` | Queue it again, with the rest of its turn. `itemId` is any dead item of that turn. When one of them has `needsConfirmation`, first check that the call didn't take effect. Then add `?confirm=true` |
+
+Each answers `200` with the number of changed `items`, `404` for an unknown item, or `409` with the same `code` as the routes above.
 
 ## Ingress responses
 

@@ -443,7 +443,7 @@ internal sealed class OrgMounts(
 
     private async Task RecoverInBackgroundAsync(MountedOrg m)
     {
-        try { await m.Engine.RecoverPendingOutboxesAsync(app.Lifetime.ApplicationStopping, isolateFailures: true).ConfigureAwait(false); }
+        try { await m.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero, app.Lifetime.ApplicationStopping).ConfigureAwait(false); }
         catch (Exception ex) when (!app.Lifetime.ApplicationStopping.IsCancellationRequested)
         {
             app.Logger.LogWarning(ex, "Could not finish earlier deliveries of org {OrgId}; they are retried", m.OrgId);
@@ -458,7 +458,7 @@ internal sealed class OrgMounts(
         {
             if (previous?.RoleTasks.Deferred is { } oldInbox && previous.Record.ToolMode == record.ToolMode && m.RoleTasks.Deferred is { } inbox)
                 await inbox.ApplyChangesFromAsync(oldInbox, startCt).ConfigureAwait(false);
-            if (_desktop is null) await m.Engine.RecoverPendingOutboxesAsync(startCt, isolateFailures: true).ConfigureAwait(false);
+            if (_desktop is null) await m.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero, startCt).ConfigureAwait(false);
             // One outside service that doesn't answer must not keep a person's whole host from starting.
             else _ = RecoverInBackgroundAsync(m);
             m.Inbox?.Start();

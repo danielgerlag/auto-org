@@ -93,11 +93,9 @@ In standalone MAF and LangGraph, each **stateful actor instance** delivers batch
 
 A Python store implementing `acknowledge(..., owner=...)` must return `True` only when it removes the pending batch under the owner's live lease. If ownership changes, return `False` and keep the successor's claim intact. LangGraph reports incomplete output when this check fails. During recovery, failed approval handlers count toward the retry limit while the worker still owns the batch.
 
-A tool acknowledgement must mean that the destination applied the write or durably sequenced it. A service that queues requests for asynchronous processing can still reorder them. Use idempotency keys for ambiguous responses and versions for replaceable values. During a rolling upgrade, drain old workers before relying on this guarantee. Orleans delivers each grain's effects in order too, but a dead-lettered turn doesn't hold back the tool calls of later turns. If you requeue it, its calls follow the ones already queued.
+A tool acknowledgement must mean that the destination applied the write or durably sequenced it. A service that queues requests for asynchronous processing can still reorder them. Use idempotency keys for ambiguous responses and versions for replaceable values. During a rolling upgrade, drain old workers before relying on this guarantee. On Orleans, a turn that waits for its next attempt also holds back the tool calls of the grain's later turns, but a dead-lettered one doesn't. If you requeue it, its calls follow the ones already queued.
 
 ### Failed deliveries
-
-> These settings and rules apply to standalone MAF and Python. Orleans still gives up after 8 attempts in a few seconds.
 
 When a delivery fails, the actor's state already says that the work was done. So a call that can still succeed is repeated for a long time before it needs a person:
 
@@ -120,7 +118,7 @@ After the last attempt the batch is **dead-lettered**. A tool adapter of your ow
 - **.NET:** an `HttpRequestException` with a status code, a `TimeoutException`, or any exception that implements `ITemporaryFailure`. For an SDK's own exceptions, register a check with `DeliveryFailures.RecognizeTemporary`.
 - **Python:** a `ConnectionError`, a `TimeoutError`, an exception with an HTTP status (`status_code`, `code` or `response.status_code`), or `autoorg_core.outbox_retry.TemporaryFailure`. The connection errors of `httpx`, `openai`, `botocore`, `psycopg` and the Azure SDK are recognized too.
 
-The count and the window belong to one effect. When it gets through and a later effect of the batch fails, they start again. The time of the next attempt is stored with the batch, so a restart or another replica doesn't try earlier. The recovery sweep makes the attempts, so on a server they can start about 2 seconds late. `aorg-server` always runs the sweep. `OrgHttpIngressHost` in .NET and `OrgHttpIngressServer` in Python run it with their durable inbox, which is on by default. **If you set `[ingress] inbox = "off"`, your `[actors]` store is a plugin without an inbox store, or you host the engine yourself, nothing is tried again until you call `RecoverStaleDistributedOutboxesAsync` (`recover_stale_distributed_outboxes` in Python)**, for example every 2 seconds. A busy receiver isn't a failure: it uses `retry_backoff_ms` and no attempts.
+The count and the window belong to one effect. When it gets through and a later effect of the batch fails, they start again. The time of the next attempt is stored with the batch, so a restart or another replica doesn't try earlier. The recovery sweep makes the attempts, so on a server they can start about 2 seconds late. `aorg-server` always runs the sweep. `OrgHttpIngressHost` in .NET and `OrgHttpIngressServer` in Python run it with their durable inbox, which is on by default. **If you set `[ingress] inbox = "off"`, your `[actors]` store is a plugin without an inbox store, or you host the engine yourself, nothing is tried again until you call `RecoverStaleDistributedOutboxesAsync` (`recover_stale_distributed_outboxes` in Python)**, for example every 2 seconds. [Orleans grains](#failed-deliveries-on-orleans) need no sweep. A busy receiver isn't a failure: it uses `retry_backoff_ms` and no attempts.
 
 Meanwhile, later tool calls of the same actor instance wait. To see what is waiting, and to retry now or stop, use the [outbox endpoints](/server/http-api#failed-outbox-deliveries). The server also logs a warning after the 5th failed attempt, about 15 seconds in, and then about every hour, with an `OUTBOX_BATCH_RETRYING` flight event. The first warning also counts in the `aorg.delivery.batch_late` metric, and the desktop app notifies the owner, who can [retry or stop it](/ai-apps/approvals#when-work-keeps-failing) there.
 
@@ -130,6 +128,17 @@ Meanwhile, later tool calls of the same actor instance wait. To see what is wait
 - If the host was down when the window ended, the call isn't sent again. The batch is dead-lettered with that reason.
 - A requeue keeps the time of the first failure. Within the window it works at once. After it, requeueing a call that can have taken effect needs `?confirm=true`. Check with the service first. Confirming starts a new window.
 - If the process crashed during the very first attempt, no failure was recorded, so recovery sends the call again whatever its age. After a host was down for longer than a tool remembers its keys, check that tool's last calls before you start the host.
+
+In .NET, give the calls of a custom tool a timeout. A sweep doesn't wait for a call that hangs, so other actors are still retried. But the call blocks its own actor instance until it returns or the host restarts, and one engine retries at most 8 actor instances at once.
+
+#### Failed deliveries on Orleans
+
+Grains use the same settings, kinds of failures, window and warnings. These things differ:
+
+- Each effect is an outbox item of its own, with its own count and window. If it can't be delivered, the rest of its turn is dead-lettered with it.
+- While an item waits, the rest of its turn waits, and so do later turns with a tool call if its turn has one. Other turns are delivered, so their effects can overtake it.
+- A grain wakes itself with a timer for its next attempt. If it was deactivated or its silo stopped, the durable `aorg-outbox` reminder activates it again, on any silo, within about a minute. The time of the next attempt is stored, so moving doesn't make it earlier.
+- There is no list of all failed items. Alert on `aorg.delivery.batch_late` and `aorg.delivery.batch_dead_lettered`. The warning in the log and the `OUTBOX_BATCH_RETRYING` flight event name the actor and the key. Then use the [routes of that actor](/server/http-api#failed-deliveries-on-orleans).
 
 #### Maintaining delivery leases
 
@@ -168,7 +177,7 @@ siloBuilder
     .UseAzureTableReminderService(opts => { /* durable SLA timeouts */ });
 ```
 
-`WriteStateAsync()` moves released stashed envelopes into `PendingOutbox` in the same write that removes them from the stash. The grain replays them after the releasing turn's effects. If an effect exhausts its retries or can't succeed, such as an `append` that the bundle no longer allows, the remaining effects and replays from that turn go to `DeadOutbox` with it. Effects of other turns are still delivered. `RequeueDeadOutboxAsync(itemId)` queues the failed effect and the rest of its turn again, in order and with their idempotency keys. Effects delivered before the failure don't run twice. Each replay retains its original input and correlation. If a condition is still false, the grain restores the envelope to the stash and removes its pending replay in one write.
+`WriteStateAsync()` moves released stashed envelopes into `PendingOutbox` in the same write that removes them from the stash. The grain replays them after the releasing turn's effects. If an effect exhausts its retries or can't succeed, such as an `append` that the bundle no longer allows, the remaining effects and replays from that turn go to `DeadOutbox` with it. Effects of other turns are still delivered. `RequeueDeadOutboxAsync(itemId)` queues the failed effect and the rest of its turn again, in order and with their idempotency keys. After the retry window it needs `confirmed: true` if a tool call can have taken effect. Effects delivered before the failure don't run twice. Each replay retains its original input and correlation. If a condition is still false, the grain restores the envelope to the stash and removes its pending replay in one write.
 
 Ingress handoffs, reminders, and recovery share one outbox drain per grain. A slow delivery does not prevent another turn from committing. Explicit `escalate` actions produce the same `ESCALATED` event as standalone MAF, and the grain persists the escalation with its outbox acknowledgement.
 

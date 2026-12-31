@@ -1,0 +1,489 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
+using System.Text.Json;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Orleans;
+using Microsoft.Extensions.DependencyInjection;
+using Orleans;
+using Orleans.Runtime;
+using Orleans.Runtime.Placement;
+using Orleans.Serialization;
+using Orleans.Storage;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+/// <summary>`[delivery] failure_*` on grains. <see cref="OutboxRetryTests"/> has the same rules for the other hosts.</summary>
+public sealed partial class OrleansOutboxParityTests
+{
+    private sealed class Clock : TimeProvider
+    {
+        private readonly DateTimeOffset _start = DateTimeOffset.UtcNow;
+        private long _elapsed;
+        public TimeSpan Elapsed { get => TimeSpan.FromTicks(Interlocked.Read(ref _elapsed)); set => Interlocked.Exchange(ref _elapsed, value.Ticks); }
+        public override DateTimeOffset GetUtcNow() => _start + Elapsed;
+        public void MoveTo(DateTimeOffset time) => Elapsed = time - _start;
+    }
+
+    /// <summary>Copies the state as real storage does, so that a new activation can't see what was never written.</summary>
+    private sealed class CopyingStorage : IGrainStorage
+    {
+        private readonly ConcurrentDictionary<string, string> _states = new();
+        public Exception? WriteError { get; set; }
+
+        public Task ReadStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
+        {
+            if (_states.TryGetValue($"{stateName}/{grainId}", out var stored)) (grainState.State, grainState.RecordExists) = (JsonSerializer.Deserialize<T>(stored)!, true);
+            return Task.CompletedTask;
+        }
+
+        public Task WriteStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
+        {
+            if (WriteError is { } error) return Task.FromException(error);
+            _states[$"{stateName}/{grainId}"] = JsonSerializer.Serialize(grainState.State);
+            grainState.RecordExists = true;
+            return Task.CompletedTask;
+        }
+
+        public Task ClearStateAsync<T>(string stateName, GrainId grainId, IGrainState<T> grainState)
+        {
+            _states.TryRemove($"{stateName}/{grainId}", out _);
+            return Task.CompletedTask;
+        }
+    }
+
+    /// <summary>
+    /// A silo that can be replaced while its grains' state and the time go on. The grains read the time from
+    /// <see cref="Clock"/>, but their timers don't, so the tests flush after they move it.
+    /// </summary>
+    private sealed class RetryRig : IAsyncDisposable
+    {
+        public Clock Clock { get; } = new();
+        public CopyingStorage Storage { get; } = new();
+        public FlowSilo Silo { get; private set; } = null!;
+        public IOrgActorGrain Desk => Silo.Grain("Desk", "K");
+
+        public static async Task<RetryRig> StartAsync()
+        {
+            var rig = new RetryRig();
+            rig.Silo = await FlowSilo.StartAsync(null, rig.Storage, rig.Clock);
+            return rig;
+        }
+
+        public async Task RestartAsync()
+        {
+            await Silo.DisposeAsync();
+            Silo = await FlowSilo.StartAsync(null, Storage, Clock);
+        }
+
+        public Task TellAsync(string type, string? id = null) => Silo.TellAsync("Desk", "K", type, id);
+
+        /// <summary>Delivers what is due. Failures are visible in the grain's state.</summary>
+        public async Task FlushAsync()
+        {
+            try { await Desk.FlushPendingOutboxAsync(); }
+            catch { }
+        }
+
+        public async Task<PendingOutboxItemDto?> FindWaitingAsync() => (await Desk.InspectStateAsync()).PendingOutbox.Find(item => item.NextAttemptAtUtc is not null);
+
+        public async Task DrainAsync()
+        {
+            await FlushAsync();
+            var state = await Desk.InspectStateAsync();
+            Assert.Empty(state.PendingOutbox);
+            Assert.Empty(state.DeadOutbox);
+        }
+
+        /// <summary>Goes from one attempt to the next, and checks that there is none in between.</summary>
+        public async Task RunUntilAsync(TimeSpan until, Func<int> attempts)
+        {
+            while (await FindWaitingAsync() is { NextAttemptAtUtc: { } next })
+            {
+                var before = attempts();
+                Clock.MoveTo(next - TimeSpan.FromMilliseconds(1));
+                if (Clock.Elapsed >= until) return;
+                await FlushAsync();
+                Assert.Equal(before, attempts());
+                Clock.MoveTo(next);
+                await FlushAsync();
+                Assert.Equal(before + 1, attempts());
+            }
+        }
+
+        public ValueTask DisposeAsync() => Silo.DisposeAsync();
+    }
+
+    private static HttpRequestException Http(HttpStatusCode status) => new($"returned {(int)status}", null, status);
+
+    [Fact]
+    public async Task ACallSurvivesATenHourOutageAndALostSilo()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        var attempts = new List<TimeSpan>();
+        Task Bank(string call)
+        {
+            if (call != "K first") return Task.CompletedTask;
+            attempts.Add(rig.Clock.Elapsed);
+            return rig.Clock.Elapsed < TimeSpan.FromHours(10) ? throw Http(HttpStatusCode.ServiceUnavailable) : Task.CompletedTask;
+        }
+        rig.Silo.Ledger.During = Bank;
+        await rig.TellAsync("Work");
+        await rig.FlushAsync();
+        await rig.RunUntilAsync(TimeSpan.FromHours(1), () => attempts.Count);
+
+        var waits = attempts.Zip(attempts.Skip(1), (a, b) => b - a).ToList();
+        Assert.InRange(waits[0].TotalSeconds, 0.7, 1.1);
+        Assert.All(waits.Zip(waits.Skip(1)).Take(8), pair => Assert.True(pair.Second > pair.First, string.Join(", ", waits)));
+        Assert.All(waits.Skip(9), wait => Assert.InRange(wait.TotalMinutes, 4, 5));
+        var keys = rig.Silo.Ledger.Keys.ToHashSet();
+
+        // Another silo activates the grain. It keeps the wait, the age and the number of attempts.
+        var (count, before) = (attempts.Count, (await rig.FindWaitingAsync())!);
+        await rig.RestartAsync();
+        rig.Silo.Ledger.During = Bank;
+        var after = (await rig.FindWaitingAsync())!;
+        await rig.FlushAsync();
+        Assert.Equal(count, attempts.Count);
+        Assert.Equal((before.Attempts, before.FirstFailedAtUtc, before.NextAttemptAtUtc), (after.Attempts, after.FirstFailedAtUtc, after.NextAttemptAtUtc));
+
+        await rig.RunUntilAsync(TimeSpan.FromHours(11), () => attempts.Count);
+        await rig.DrainAsync();
+        Assert.Single(attempts, at => at >= TimeSpan.FromHours(10));
+        keys.UnionWith(rig.Silo.Ledger.Keys);
+        // One key for the first call of the turn, and one for the second.
+        Assert.Equal(2, keys.Count);
+        Assert.Equal("Done", Assert.Single(rig.Silo.Engine.GetExternalOutputs()).MsgType);
+    }
+
+    /// <summary>A grain's timer is lost when it is deactivated. Its reminder is not.</summary>
+    [Fact]
+    public async Task AWaitingGrainKeepsItsReminderUntilTheCallIsDelivered()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        rig.Silo.Ledger.During = _ => throw new TimeoutException("no answer");
+        await rig.TellAsync("Work");
+        await rig.FlushAsync();
+        async Task<bool> HasReminderAsync()
+            => await rig.Silo.Host.Services.GetRequiredService<IReminderTable>().ReadRow(rig.Desk.GetGrainId(), "aorg-outbox") is not null;
+        Assert.NotNull(await rig.FindWaitingAsync());
+        await rig.Desk.TriggerReminderForTestAsync("aorg-outbox");
+        await rig.FlushAsync();
+        Assert.True(await HasReminderAsync());
+
+        rig.Silo.Ledger.During = _ => Task.CompletedTask;
+        rig.Clock.Elapsed += TimeSpan.FromMinutes(1);
+        await rig.Desk.TriggerReminderForTestAsync("aorg-outbox");
+        await UntilAsync(async () => (await rig.Desk.InspectStateAsync()).PendingOutbox.Count == 0, "the reminder's delivery");
+        await UntilAsync(async () => !await HasReminderAsync(), "the reminder to go");
+    }
+
+    [Theory]
+    [InlineData(400, 1)]
+    [InlineData(404, 8)]
+    public async Task ACallThatIsRefusedStopsEarly(int status, int attempts)
+    {
+        await using var rig = await RetryRig.StartAsync();
+        rig.Silo.Ledger.During = _ => throw Http((HttpStatusCode)status);
+        await rig.TellAsync("Work");
+        await rig.FlushAsync();
+        await rig.RunUntilAsync(TimeSpan.FromHours(1), () => rig.Silo.Ledger.Calls.Count);
+        Assert.Equal(attempts, rig.Silo.Ledger.Calls.Count);
+        var state = await rig.Desk.InspectStateAsync();
+        Assert.Empty(state.PendingOutbox);
+        Assert.Equal([attempts, 0, 0, 0], state.DeadOutbox.Select(item => item.Attempts));
+        Assert.Single(rig.Silo.Engine.FlightLog, f => f.EventKind == "OUTBOX_BATCH_DEAD");
+    }
+
+    [Fact]
+    public async Task TemporaryFailuresDoNotUseUpTheLimit()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        var attempts = 0;
+        rig.Silo.Ledger.During = call => call != "K first" ? Task.CompletedTask : ++attempts switch
+        {
+            < 20 => throw Http(HttpStatusCode.BadGateway),
+            < 23 => throw Http(HttpStatusCode.NotFound),
+            _ => Task.CompletedTask
+        };
+        await rig.TellAsync("Work");
+        await rig.FlushAsync();
+        await rig.RunUntilAsync(TimeSpan.FromHours(3), () => attempts);
+        await rig.DrainAsync();
+        Assert.Equal(23, attempts);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AfterTheWindowOnlyAPersonCanSendTheCallAgain(bool siloWasDown)
+    {
+        await using var rig = await RetryRig.StartAsync();
+        rig.Silo.Ledger.During = _ => throw new TimeoutException("no answer");
+        await rig.TellAsync("Work");
+        await rig.FlushAsync();
+        if (siloWasDown)
+        {
+            await rig.RestartAsync();
+            rig.Clock.Elapsed = TimeSpan.FromDays(3);
+            await rig.FlushAsync();
+            Assert.Empty(rig.Silo.Ledger.Calls);
+        }
+        else
+        {
+            await rig.RunUntilAsync(TimeSpan.FromHours(24), () => rig.Silo.Ledger.Calls.Count);
+            Assert.InRange(rig.Silo.Ledger.Calls.Count, 270, 360);
+            rig.Clock.Elapsed = TimeSpan.FromHours(24);
+        }
+
+        var dead = (await rig.Desk.InspectStateAsync()).DeadOutbox;
+        Assert.Equal(4, dead.Count);
+        if (siloWasDown) Assert.Contains("may have forgotten its idempotency key", dead[0].LastError);
+
+        rig.Silo.Ledger.During = _ => Task.CompletedTask;
+        var calls = rig.Silo.Ledger.Calls.Count;
+        // Whichever effect of the turn is named, the call that may have happened needs the confirmation.
+        Assert.Equal(new OutboxItemResult(OutboxItemChange.NeedsConfirmation), await rig.Desk.RequeueDeadOutboxAsync(dead[3].ItemId));
+        await rig.FlushAsync();
+        Assert.Equal(calls, rig.Silo.Ledger.Calls.Count);
+        Assert.Equal(new OutboxItemResult(OutboxItemChange.Done, 4), await rig.Desk.RequeueDeadOutboxAsync(dead[3].ItemId, confirmed: true));
+        await rig.DrainAsync();
+        Assert.Equal(calls + 2, rig.Silo.Ledger.Calls.Count);
+    }
+
+    [Fact]
+    public async Task ARequeueKeepsTheAgeOfTheCall()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        rig.Silo.Ledger.During = _ => throw Http(HttpStatusCode.BadRequest);
+        await rig.TellAsync("Work");
+        await rig.FlushAsync();
+        var first = (await rig.Desk.InspectStateAsync()).DeadOutbox[0];
+        rig.Clock.Elapsed = TimeSpan.FromHours(22);
+        rig.Silo.Ledger.During = _ => throw new TimeoutException("no answer");
+        Assert.Equal(OutboxItemChange.Done, (await rig.Desk.RequeueDeadOutboxAsync(first.ItemId)).Change);
+        await rig.FlushAsync();
+        var again = (await rig.FindWaitingAsync())!;
+        Assert.Equal((1, first.FirstFailedAtUtc), (again.Attempts, again.FirstFailedAtUtc));
+        rig.Clock.Elapsed = TimeSpan.FromHours(23);
+        await rig.FlushAsync();
+        Assert.Equal(2, rig.Silo.Ledger.Calls.Count);
+        Assert.Equal(OutboxItemChange.NeedsConfirmation, (await rig.Desk.RequeueDeadOutboxAsync(first.ItemId)).Change);
+    }
+
+    [Fact]
+    public async Task AWaitingCallHoldsBackLaterCallsButNotOtherTurns()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        rig.Silo.Ledger.During = _ => throw new TimeoutException("no answer");
+        await rig.TellAsync("Work", "one");
+        await rig.FlushAsync();
+        await rig.TellAsync("Work", "two");
+        await rig.TellAsync("Done");
+        await rig.FlushAsync();
+        await rig.FlushAsync();
+        // Neither the memory write that follows the first call, nor the calls of the second turn.
+        Assert.Single(rig.Silo.Ledger.Calls);
+        Assert.Empty(rig.Silo.Engine.Memory.PeekCanonical("Trail"));
+        Assert.Equal(["Done"], rig.Silo.Engine.GetExternalOutputs().Select(o => o.MsgType));
+
+        rig.Silo.Ledger.During = _ => Task.CompletedTask;
+        rig.Clock.Elapsed += TimeSpan.FromSeconds(2);
+        await rig.DrainAsync();
+        Assert.Equal(["K first", "K first", "K second", "K first", "K second"], rig.Silo.Ledger.Calls);
+    }
+
+    [Fact]
+    public async Task AWarningComesEarlyAndThenAboutEveryHour()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        rig.Silo.Ledger.During = _ => throw new SocketException((int)SocketError.ConnectionRefused);
+        await rig.TellAsync("Work");
+        await rig.FlushAsync();
+        string[] Warnings() => rig.Silo.Engine.FlightLog.Where(f => f.EventKind == "OUTBOX_BATCH_RETRYING").Select(f => f.Detail).ToArray();
+        await rig.RunUntilAsync(TimeSpan.FromSeconds(7), () => rig.Silo.Ledger.Calls.Count);
+        Assert.Empty(Warnings());
+        await rig.RunUntilAsync(TimeSpan.FromSeconds(16), () => rig.Silo.Ledger.Calls.Count);
+        Assert.Contains("attempts=5", Assert.Single(Warnings()));
+        await rig.RunUntilAsync(TimeSpan.FromHours(3), () => rig.Silo.Ledger.Calls.Count);
+        Assert.InRange(Warnings().Length, 3, 5);
+    }
+
+    [Fact]
+    public async Task AnOperatorCanRetryNowOrStop()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        rig.Silo.Ledger.During = _ => throw new TimeoutException("no answer");
+        await rig.TellAsync("Work");
+        await rig.FlushAsync();
+        var pending = (await rig.Desk.InspectStateAsync()).PendingOutbox;
+        var id = pending[0].ItemId;
+        Assert.Equal(OutboxItemChange.WrongStatus, (await rig.Desk.RetryOutboxItemNowAsync(pending[1].ItemId)).Change);
+        Assert.Equal(OutboxItemChange.WrongStatus, (await rig.Desk.RequeueDeadOutboxAsync(id)).Change);
+        Assert.Equal(OutboxItemChange.NotFound, (await rig.Desk.StopRetryingOutboxItemAsync(Guid.NewGuid())).Change);
+
+        // It is tried without a flush from outside.
+        Assert.Equal(OutboxItemChange.Done, (await rig.Desk.RetryOutboxItemNowAsync(id)).Change);
+        await UntilAsync(async () => await rig.FindWaitingAsync() is { Attempts: 1 }, "the attempt");
+        Assert.Equal(2, rig.Silo.Ledger.Calls.Count);
+
+        // A running attempt may succeed, so it is left alone.
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        rig.Silo.Ledger.During = async _ => { await release.Task; throw new TimeoutException("still no answer"); };
+        rig.Clock.Elapsed += TimeSpan.FromSeconds(5);
+        var running = rig.FlushAsync();
+        await UntilAsync(() => Task.FromResult(rig.Silo.Ledger.Calls.Count == 3), "the running attempt");
+        Assert.Equal(OutboxItemChange.Delivering, (await rig.Desk.RetryOutboxItemNowAsync(id)).Change);
+        Assert.Equal(OutboxItemChange.Delivering, (await rig.Desk.StopRetryingOutboxItemAsync(id)).Change);
+        var joined = rig.Desk.FlushPendingOutboxAsync();
+        release.SetResult();
+        await running;
+        // Whoever waits for a delivery that somebody else started learns what failed, too.
+        Assert.Equal("still no answer", (await Assert.ThrowsAsync<TimeoutException>(() => joined)).Message);
+
+        Assert.Equal(new OutboxItemResult(OutboxItemChange.Done, 4), await rig.Desk.StopRetryingOutboxItemAsync(id));
+        Assert.Equal("Stopped by an operator. Last error: still no answer", (await rig.Desk.InspectStateAsync()).DeadOutbox[0].LastError);
+        rig.Clock.Elapsed += TimeSpan.FromHours(1);
+        await rig.FlushAsync();
+        Assert.Equal(3, rig.Silo.Ledger.Calls.Count);
+    }
+
+    [Theory]
+    [InlineData("Pass")]
+    [InlineData("Ask")]
+    public async Task AReceiverWithoutStateIsNotAskedAgainAfterTheWindow(string message)
+    {
+        await using var rig = await RetryRig.StartAsync();
+        rig.Silo.Ledger.During = _ => throw new TimeoutException("no answer");
+        rig.Silo.Model.Error = new TimeoutException("no answer");
+        int Attempts() => message == "Pass" ? rig.Silo.Ledger.Calls.Count : rig.Silo.Model.Calls;
+        await rig.TellAsync(message);
+        await rig.FlushAsync();
+        var before = Attempts();
+        Assert.True(before > 0);
+        rig.Clock.Elapsed = TimeSpan.FromHours(23);
+        await rig.FlushAsync();
+        Assert.Equal(before, Attempts());
+        var dead = Assert.Single((await rig.Desk.InspectStateAsync()).DeadOutbox);
+        Assert.Equal(OutboxItemChange.NeedsConfirmation, (await rig.Desk.RequeueDeadOutboxAsync(dead.ItemId)).Change);
+        if (message == "Ask") Assert.Contains(rig.Silo.Engine.FlightLog, f => f.EventKind == "AGENT_ERROR_ESCALATE");
+    }
+
+    /// <summary>The receiver repeats its whole turn. Its first call is still safe, but the agent's turn comes after the window.</summary>
+    [Fact]
+    public async Task TheWindowCanEndWhileAStatelessActorRepeatsItsTurn()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        rig.Silo.Ledger.During = call => call == "K relay end" ? throw new TimeoutException("no answer") : Task.CompletedTask;
+        await rig.TellAsync("Pass");
+        await rig.FlushAsync();
+        Assert.Equal(1, rig.Silo.Model.Calls);
+        rig.Clock.Elapsed = TimeSpan.FromHours(22);
+        rig.Silo.Ledger.During = _ =>
+        {
+            rig.Clock.Elapsed = TimeSpan.FromHours(24);
+            return Task.CompletedTask;
+        };
+        await rig.FlushAsync();
+        Assert.Equal(["K relay", "K relay end", "K relay"], rig.Silo.Ledger.Calls);
+        Assert.Equal(1, rig.Silo.Model.Calls);
+        Assert.Contains("may have forgotten", Assert.Single((await rig.Desk.InspectStateAsync()).DeadOutbox).LastError);
+    }
+
+    [Fact]
+    public async Task AFailureThatCannotBeStoredStillWaits()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        rig.Silo.Ledger.During = _ =>
+        {
+            rig.Storage.WriteError = new IOException("storage is down");
+            throw new TimeoutException("no answer");
+        };
+        await rig.TellAsync("Work");
+        for (var i = 0; i < 5; i++) await rig.FlushAsync();
+        await Task.Delay(300);
+        Assert.Single(rig.Silo.Ledger.Calls);
+        rig.Storage.WriteError = null;
+        rig.Silo.Ledger.During = _ => Task.CompletedTask;
+        rig.Clock.Elapsed += TimeSpan.FromSeconds(1);
+        await rig.DrainAsync();
+        Assert.Equal(["K first", "K first", "K second"], rig.Silo.Ledger.Calls);
+    }
+
+    public static TheoryData<Exception, DeliveryFailureKind> ErrorsFromOtherSilos => new()
+    {
+        { new OrgSecurityViolationException("no"), DeliveryFailureKind.Limited },
+        { Http(HttpStatusCode.BadRequest), DeliveryFailureKind.Permanent },
+        { new OrgConfigurationException("no adapter"), DeliveryFailureKind.Limited },
+        { Http(HttpStatusCode.ServiceUnavailable), DeliveryFailureKind.Temporary },
+        { new SiloUnavailableException("gone"), DeliveryFailureKind.Temporary },
+        { new StackExchange.Redis.RedisConnectionException(StackExchange.Redis.ConnectionFailureType.SocketFailure, "down"), DeliveryFailureKind.Temporary },
+        { new Azure.RequestFailedException(503, "busy"), DeliveryFailureKind.Temporary }
+    };
+
+    /// <summary>By default Orleans replaces the exceptions of other libraries with a serialization error.</summary>
+    [Theory]
+    [MemberData(nameof(ErrorsFromOtherSilos))]
+    public async Task AnErrorKeepsItsMeaningBetweenSilos(Exception error, DeliveryFailureKind kind)
+    {
+        // A server registers its stores, which tells the runtime about their SDK's errors.
+        AutoOrg.Persistence.AzureStorage.AzureStoragePersistence.Register();
+        await using var silo = await FlowSilo.StartAsync(null);
+        var host = silo.Host.Services.GetRequiredService<IOrleansEffectHost>();
+        DeliveryFailures.MarkKind(error, host.KindOf(error));
+        var serializer = silo.Host.Services.GetRequiredService<Serializer>();
+        var received = serializer.Deserialize<Exception>(serializer.SerializeToArray(error))!;
+        Assert.Equal((error.GetType(), error.Message, kind), (received.GetType(), received.Message, host.KindOf(received)));
+    }
+
+    [Fact]
+    public async Task AFailureOnAnotherSiloKeepsTheWholeWindow()
+    {
+        var (clock, storage, port) = (new Clock(), new CopyingStorage(), GetFreePort());
+        await using var one = await FlowSilo.StartAsync(null, storage, clock, new(port, null));
+        await using var two = await FlowSilo.StartAsync(null, storage, clock, new(GetFreePort(), new IPEndPoint(IPAddress.Loopback, port)));
+        FlowSilo[] silos = [one, two];
+        foreach (var silo in silos) silo.Lookup.During = _ => throw Http(HttpStatusCode.ServiceUnavailable);
+
+        var grains = one.Host.Services.GetRequiredService<IGrainFactory>();
+        async Task<bool> ActivateOnAsync(FlowSilo silo, IOrgActorGrain target)
+        {
+            var address = silo.Host.Services.GetRequiredService<ILocalSiloDetails>().SiloAddress;
+            RequestContext.Set(IPlacementDirector.PlacementHintKey, address);
+            try { await target.InspectStateAsync(); }
+            finally { RequestContext.Clear(); }
+            return address.Equals(await grains.GetGrain<IManagementGrain>(0).GetActivationAddress(target));
+        }
+        // The hint is ignored until the first silo knows that the second one has joined.
+        var (key, n) = ("", 0);
+        await UntilAsync(async () =>
+        {
+            key = $"K{n++}";
+            return await ActivateOnAsync(one, one.Grain("Desk", key)) & await ActivateOnAsync(two, one.Grain("Busy", key));
+        }, "a sender and its receiver on different silos");
+        await one.TellAsync("Desk", key, "Send");
+        var grain = one.Grain("Desk", key);
+        async Task FlushAsync()
+        {
+            try { await grain.FlushPendingOutboxAsync(); }
+            catch { }
+        }
+
+        await FlushAsync();
+        for (var attempt = 2; attempt <= 10; attempt++)
+        {
+            clock.Elapsed += TimeSpan.FromMinutes(5);
+            await FlushAsync();
+        }
+        Assert.Equal((0, 10), (one.Lookup.Calls.Count, two.Lookup.Calls.Count));
+        var waiting = Assert.Single((await grain.InspectStateAsync()).PendingOutbox);
+        Assert.Equal(("returned 503", 10, 0), (waiting.LastError, waiting.Attempts, waiting.LimitedAttempts));
+        foreach (var silo in silos) silo.Lookup.During = _ => Task.CompletedTask;
+        clock.Elapsed += TimeSpan.FromMinutes(5);
+        await FlushAsync();
+        Assert.Empty((await grain.InspectStateAsync()).PendingOutbox);
+        Assert.Equal("1", (await one.Grain("Busy", key).InspectStateAsync()).FieldsJson["hits"]);
+    }
+}

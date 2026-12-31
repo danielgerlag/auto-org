@@ -190,7 +190,7 @@ internal sealed class BatchDelivery(
         });
 
     /// <summary>Only a batch's own memory effect stays denied. A receiver that was denied runs again under the active bundle.</summary>
-    private static DeliveryFailureKind KindOf(Exception ex, OutboxEffect? failedEffect)
+    internal static DeliveryFailureKind KindOf(Exception ex, OutboxEffect? failedEffect)
     {
         if (ex is UnknownEmitTargetException or ToolBudgetExceededException
             || (ex is MemoryAccessDeniedException && failedEffect is AppendMemoryOutbox or CurateMemoryOutbox))

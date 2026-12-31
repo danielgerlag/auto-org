@@ -65,15 +65,17 @@ Limits count per silo.
 | `max_hops` | Same as in the other modes |
 | `internal_concurrency` | How many outbox effects the silo delivers at once, for the first time. Default 64. An emit to an agent holds its place until the agent's turn ends |
 | `retry_concurrency` | The same for effects that were tried before, counted separately. Default 32 |
-| `retry_backoff_ms` | The wait before an actor's outbox tries again, after a failure or a busy receiver. Default `[100, 5000]` |
+| `retry_backoff_ms` | The wait before an actor's outbox tries again after a busy receiver. Default `[100, 5000]` |
+| `failure_backoff_sec`, `failure_window_hours`, `failure_max_attempts` | Same as in the other modes. See [Failed deliveries](/persistence#failed-deliveries) |
 | `[delivery.targets.<Target>] max_concurrency` | How many turns of that actor, over all its keys, or of that agent run at once. |
 | `receiver_wait_ms` | How long an emit waits for a receiver at its `max_concurrency`. The sender then tries again later, which doesn't count as a failed attempt. Default 5000 for actors and no limit for agents. Keep it below the Orleans response timeout. Refused at startup when no target has a `max_concurrency` |
 | `max_waiters_per_key` | Refused at startup |
 
-The last two depend on a queue that the runtime can't see. A message for a busy grain waits in the queue that Orleans keeps for that grain. It can't be
+`receiver_wait_ms` and `max_waiters_per_key` depend on a queue that the runtime can't see. A message for a busy grain waits in the queue that Orleans keeps for that grain. It can't be
 counted there, and it can't be taken back. That is why `receiver_wait_ms` doesn't cover a receiver that is only busy with another message for the same key.
 
-A grain delivers its outbox in order, so its later effects wait while the first one is retried or its receiver is busy.
+A grain delivers its outbox in order. All of it waits for a busy receiver. An effect that failed holds back only the rest of its turn and later tool calls.
+
 #### Proof policy
 
 Grains also apply `--proof-policy` and the trusted keys, to every bundle they migrate to and to the one they stored earlier.

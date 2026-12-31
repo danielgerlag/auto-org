@@ -67,9 +67,13 @@ public sealed class OutboxRetryTests
         public string ToolName => "Bank";
         public Func<Exception?> Answer { get; set; } = () => null;
         public List<(int Transfer, string Key)> Calls { get; } = [];
+        /// <summary>A transfer whose call never returns, whatever its caller cancels.</summary>
+        public int? Hangs { get; set; }
         public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
         {
-            Calls.Add((Convert.ToInt32(args["n"]), ctx.IdempotencyKey!));
+            var transfer = Convert.ToInt32(args["n"]);
+            lock (Calls) Calls.Add((transfer, ctx.IdempotencyKey!));
+            if (transfer == Hangs) return new TaskCompletionSource<object?>().Task;
             return Answer() is { } error ? Task.FromException<object?>(error) : Task.FromResult<object?>("ok");
         }
     }
@@ -86,11 +90,11 @@ public sealed class OutboxRetryTests
             new(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>()), [Bank],
             new AutoRespondRoleTaskHandler(), actorStateStore: Store, timeProvider: Clock) { OnErrorLog = Log.Add };
 
-        public async Task PayAsync(int n, string msg = "Pay")
+        public async Task PayAsync(int n, string msg = "Pay", string id = "A")
         {
             try
             {
-                await Engine.SubmitExternalAsync($"c{n}", "Client", "Desk", msg, new() { ["id"] = "A", ["n"] = n }, $"e{n}");
+                await Engine.SubmitExternalAsync($"c{n}", "Client", "Desk", msg, new() { ["id"] = id, ["n"] = n }, $"e{n}");
             }
             catch (Exception ex) when (ex is not Xunit.Sdk.XunitException) { }
         }
@@ -153,6 +157,29 @@ public sealed class OutboxRetryTests
         Assert.Equal(2, attempts.Count(at => at >= TimeSpan.FromHours(10)));
         Assert.Empty(await desk.Engine.ListRetryingOutboxBatchesAsync());
         Assert.Empty(await desk.Engine.ListDeadOutboxBatchesAsync());
+    }
+
+    /// <summary>A custom tool can ignore its cancellation token. That must not stop the retries of every other actor.</summary>
+    [Fact]
+    public async Task ACallThatHangsDoesNotStopOtherRetries()
+    {
+        await using var desk = new Desk();
+        desk.Engine.RecoveryWait = TimeSpan.FromMilliseconds(200);
+        desk.Engine.OutboxRetry = WithoutWaiting(100);
+        desk.Bank.Answer = () => new TimeoutException("no answer");
+        await desk.PayAsync(1);
+        await desk.PayAsync(2, id: "B");
+        desk.Bank.Hangs = 1;
+        for (var sweep = 0; sweep < 3; sweep++)
+            await desk.Engine.RecoverStaleDistributedOutboxesAsync(TimeSpan.Zero).WaitAsync(TimeSpan.FromSeconds(10));
+        lock (desk.Bank.Calls)
+        {
+            // The hung call keeps the claim on its batch, so it isn't sent again next to itself.
+            Assert.Equal(2, desk.Bank.Calls.Count(call => call.Transfer == 1));
+            Assert.Equal(4, desk.Bank.Calls.Count(call => call.Transfer == 2));
+        }
+        // Nor does it keep the host from stopping.
+        await desk.RestartAsync().WaitAsync(TimeSpan.FromSeconds(15));
     }
 
     [Fact]

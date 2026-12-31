@@ -1,4 +1,6 @@
 using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.ExceptionServices;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
 using Microsoft.Extensions.Logging;
@@ -29,6 +31,8 @@ public sealed class OrleansEnvelopeDto
     [Id(8)] public bool FromOutbox { get; set; }
     /// <summary>The sender tried before. The message then goes ahead of others at a receiver with a limit.</summary>
     [Id(9)] public bool IsRetry { get; set; }
+    /// <summary>When the sender's stored effect first failed, so that a stateless actor doesn't repeat a tool call that is too old.</summary>
+    [Id(10)] public DateTimeOffset? FirstFailedAtUtc { get; set; }
 }
 
 [GenerateSerializer]
@@ -53,6 +57,12 @@ public sealed class PendingOutboxItemDto
     /// <summary>How often the receiver was at its `[delivery.targets]` limit. These don't count as <see cref="Attempts"/>.
     /// A deferral alone isn't written to storage, so a restarted grain can forget it. Its next try then queues like a first one.</summary>
     [Id(14)] public int Deferrals { get; set; }
+    /// <summary>How many of <see cref="Attempts"/> were <see cref="DeliveryFailureKind.Limited"/>.</summary>
+    [Id(15)] public int LimitedAttempts { get; set; }
+    /// <summary>A requeue keeps it unless somebody confirmed, because that is how old the tool's idempotency key is.</summary>
+    [Id(16)] public DateTimeOffset? FirstFailedAtUtc { get; set; }
+    /// <summary>The grain doesn't try the item before this time, on any silo.</summary>
+    [Id(17)] public DateTimeOffset? NextAttemptAtUtc { get; set; }
 
     /// <summary>Whether this item was sent before, and not delivered.</summary>
     public bool IsRetry => Attempts > 0 || Deferrals > 0;
@@ -83,6 +93,23 @@ public sealed class OrleansCommitResult
     [Id(3)] public List<PendingOutboxItemDto> CommittedOutbox { get; set; } = [];
 }
 
+/// <summary>What an operator's request did to a failed outbox item.</summary>
+public enum OutboxItemChange
+{
+    Done,
+    NotFound,
+    /// <summary>The item isn't dead, or isn't retrying, as the operation expects.</summary>
+    WrongStatus,
+    /// <summary>The retry window is over and delivering it could repeat a tool call, so someone has to check first.</summary>
+    NeedsConfirmation,
+    /// <summary>A delivery attempt is running, and may still succeed.</summary>
+    Delivering
+}
+
+/// <param name="Items">How many items changed: the rest of a turn follows the item that failed.</param>
+[GenerateSerializer]
+public readonly record struct OutboxItemResult(OutboxItemChange Change, int Items = 0);
+
 public interface IOrgActorGrain : IGrainWithStringKey
 {
     Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto envelope);
@@ -91,16 +118,20 @@ public interface IOrgActorGrain : IGrainWithStringKey
     [AlwaysInterleave] Task<OrleansCommitResult> CommitMixedAsync(OrleansEnvelopeDto envelope);
     Task FlushAndReplayAsync(List<OrleansEnvelopeDto> unstashedToReplay);
     Task AcknowledgeOutboxItemAsync(Guid itemId);
-    Task RecordOutboxDispatchFailureAsync(Guid itemId, string error, bool permanent);
     /// <summary>
     /// Queues a dead-lettered effect again, with the later effects of its turn that were not dispatched because of it. They keep
     /// their order and idempotency keys, and follow what the grain already has queued. Pass the item ID of any of them.
-    /// Returns how many were queued: 0 when there is no such dead item.
     /// </summary>
-    Task<int> RequeueDeadOutboxAsync(Guid itemId);
+    /// <param name="confirmed">Someone checked that repeating its tool call is safe. The retry window starts again then.</param>
+    Task<OutboxItemResult> RequeueDeadOutboxAsync(Guid itemId, bool confirmed = false);
+    /// <summary>Tries a failed item now instead of at its next attempt.</summary>
+    Task<OutboxItemResult> RetryOutboxItemNowAsync(Guid itemId);
+    /// <summary>Stops retrying an item and parks it with the rest of its turn, so it can be requeued.</summary>
+    Task<OutboxItemResult> StopRetryingOutboxItemAsync(Guid itemId);
     /// <summary>
-    /// Delivers the grain's outbox and returns how many items were delivered. Throws when a failure or a busy receiver stopped it
-    /// until its retry. A dead-lettered turn doesn't stop it: look for those in <see cref="OrleansActorRecord.DeadOutbox"/>.
+    /// Delivers what is due in the grain's outbox and returns how many items were delivered. Throws when something is left: an
+    /// effect failed, waits for its next attempt (<see cref="OutboxWaitingException"/>), or met a busy receiver. The grain tries
+    /// those again by itself. A dead-lettered turn doesn't count: look for those in <see cref="OrleansActorRecord.DeadOutbox"/>.
     /// </summary>
     [AlwaysInterleave] Task<int> FlushPendingOutboxAsync();
     Task<OrleansActorRecord> InspectStateAsync();
@@ -202,6 +233,15 @@ public interface IOrleansEffectHost
 {
     Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default);
     Task DispatchOutboxItemAsync(string correlationId, string actorName, string entityKey, PendingOutboxItemDto item, CancellationToken ct = default);
+    /// <summary>Whether a delivery that failed with this error can succeed later. Override it to know the errors of your adapters.</summary>
+    DeliveryFailureKind KindOf(Exception error) => DeliveryFailures.KindOf(error);
+
+    /// <summary>
+    /// An outbox item failed, is late, was given up or was changed by an operator. <paramref name="eventKind"/> is the flight
+    /// event of the spec, such as <c>OUTBOX_BATCH_DEAD</c>, and <paramref name="errorType"/> what a failure threw.
+    /// </summary>
+    void OnOutboxEvent(string actorName, string entityKey, PendingOutboxItemDto item, string eventKind, string detail, string? errorType) { }
+
     Task RecordSlaEscalationAsync(string correlationId, string actorName, string entityKey, string roleName, string outcome, CancellationToken ct = default);
 
     /// <summary>A stateful grain is about to run a turn.</summary>
@@ -235,7 +275,6 @@ public abstract class OrgActorGrainBase(
 {
     public const string OutboxPendingReminder = "aorg-outbox";
     private static readonly TimeSpan OutboxReminderPeriod = TimeSpan.FromMinutes(1);
-    private const int OutboxMaxAttempts = 8;
     /// <summary>The gate's response arrived while the grain was stopped and will be delivered again, so the gate can't time out yet.</summary>
     private const string ResponseHeld = "RESPONSE_HELD";
 
@@ -250,7 +289,9 @@ public abstract class OrgActorGrainBase(
     private IGrainTimer? _outboxFlushTimer;
     private Task<int>? _activeFlushTask;
     private bool _outboxReminderRegistered;
-    private int _outboxConsecutiveFailures;
+    private int _outboxConsecutiveStops;
+    /// <summary>The item whose delivery is running.</summary>
+    private PendingOutboxItemDto? _delivering;
 
     public override Task OnDeactivateAsync(DeactivationReason reason, CancellationToken cancellationToken)
     {
@@ -415,7 +456,10 @@ public abstract class OrgActorGrainBase(
         ReplayEnvelope = item.ReplayEnvelope,
         ActorStateJson = item.ActorStateJson,
         HopCount = item.HopCount,
-        Deferrals = item.Deferrals
+        Deferrals = item.Deferrals,
+        LimitedAttempts = item.LimitedAttempts,
+        FirstFailedAtUtc = item.FirstFailedAtUtc,
+        NextAttemptAtUtc = item.NextAttemptAtUtc
     };
 
     public async Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
@@ -434,10 +478,12 @@ public abstract class OrgActorGrainBase(
     {
         OrleansCommitResult result;
         try { result = await CommitEnvelopeCoreAsync(dto, replay: null); }
-        catch (Exception ex) when (ex is OrgSecurityViolationException or OrgAclDeniedException or OrgValueTypeException)
+        catch (Exception ex)
         {
             // Delivering the response again can't succeed. After any other failure it can, so the gate stays held.
-            await ReleaseHeldGateAsync(dto);
+            if (ex is OrgSecurityViolationException or OrgAclDeniedException or OrgValueTypeException) await ReleaseHeldGateAsync(dto);
+            // The sender can be on another silo, where the exception has lost some of what tells whether it can pass.
+            DeliveryFailures.MarkKind(ex, effectHost.KindOf(ex));
             throw;
         }
         // A commit has replaced the mark. Any other outcome means that the response changed nothing.
@@ -725,6 +771,8 @@ public abstract class OrgActorGrainBase(
             await PersistStateOrRestoreAsync(before);
             if (storage.State.PendingOutbox.Count == 0)
                 await StopOutboxReminderAsync();
+            else
+                ScheduleOutboxFlush(TimeSpan.Zero);  // Others may have waited for it.
         }
         finally { _stateLock.Release(); }
     }
@@ -754,7 +802,7 @@ public abstract class OrgActorGrainBase(
         {
             await FlushPendingOutboxAsync();
         }
-        catch (Exception ex) when (IsDeferral(ex))
+        catch (Exception ex) when (IsDeferral(ex) || ex is OutboxWaitingException)
         {
             _logger?.LogDebug("Outbox flush of grain {GrainId} is deferred: {Reason}", this.GetGrainId(), ex.Message);
         }
@@ -764,11 +812,31 @@ public abstract class OrgActorGrainBase(
         }
     }
 
-    private void ScheduleOutboxRetry()
+    /// <summary>
+    /// Wakes the grain for its next attempt. The timer is lost when the grain is deactivated or moves. The reminder then
+    /// activates it again within a minute.
+    /// </summary>
+    /// <param name="stopped">A busy receiver or the grain's storage stopped the whole outbox, rather than one effect that failed.</param>
+    private void ScheduleNextFlush(bool stopped)
     {
-        _outboxConsecutiveFailures = Math.Min(_outboxConsecutiveFailures + 1, 16);
-        ScheduleOutboxFlush(_settings.Delivery.RetryDelay(_outboxConsecutiveFailures));
+        _outboxConsecutiveStops = stopped ? Math.Min(_outboxConsecutiveStops + 1, 16) : 0;
+        if (storage.State.PendingOutbox.Count == 0) return;
+        if (stopped)
+        {
+            ScheduleOutboxFlush(_settings.Delivery.RetryDelay(_outboxConsecutiveStops));
+            return;
+        }
+        var now = _settings.Time.GetUtcNow();
+        if (FindDeliverable(now, []) is { NextAttemptAtUtc: null })
+        {
+            ScheduleOutboxFlush(TimeSpan.Zero);
+            return;
+        }
+        var wait = storage.State.PendingOutbox.Min(item => item.NextAttemptAtUtc) - now ?? TimeSpan.Zero;
+        ScheduleOutboxFlush(wait > MinRetryWait ? wait : MinRetryWait);
     }
+
+    private static readonly TimeSpan MinRetryWait = TimeSpan.FromMilliseconds(50);
 
     /// <summary>Whether a receiver was at its `[delivery.targets]` limit: another grain, or an agent that this silo's engine runs.</summary>
     private static bool IsDeferral(Exception ex) => ex is ActorBusyException or DeliveryDeferredException;
@@ -798,95 +866,102 @@ public abstract class OrgActorGrainBase(
         // On [Reentrant] grains or [AlwaysInterleave] flush calls, concurrent callers await the in-flight flush
         // rather than returning 0 early while their own committed outbox items are still queued.
         while (_activeFlushTask is { } running)
-            await running;
+        {
+            try { await running; }
+            catch (EffectFailedException ex) { ExceptionDispatchInfo.Throw(ex.InnerException!); }
+        }
 
         var task = DrainPendingOutboxCoreAsync();
         _activeFlushTask = task;
-        try
+        var stopped = false;
+        try { return await task; }
+        catch (Exception ex)
         {
-            var flushed = await task;
-            _outboxConsecutiveFailures = 0;
-            return flushed;
-        }
-        catch
-        {
-            if (storage.State.PendingOutbox.Count > 0)
-                ScheduleOutboxRetry();
+            stopped = ex is not (OutboxWaitingException or EffectFailedException);
+            if (ex is EffectFailedException failed) ExceptionDispatchInfo.Throw(failed.InnerException!);
             throw;
         }
         finally
         {
             if (ReferenceEquals(_activeFlushTask, task))
                 _activeFlushTask = null;
+            ScheduleNextFlush(stopped);
         }
+    }
+
+    /// <summary>Carries the first failure of a drain past the effects of other turns.</summary>
+    private sealed class EffectFailedException(Exception error) : Exception(error.Message, error);
+
+    private static string TurnOf(PendingOutboxItemDto item) => item.TurnEnvelopeId ?? item.ItemId.ToString();
+
+    /// <summary>
+    /// The first item that may be delivered now. An item that waits for its next attempt holds back the rest of its turn, and
+    /// later turns with a tool call if it has one too, so that calls keep their order. The same goes for reminders. Other turns
+    /// go on: a webhook that is down for hours must not stop everything else that the actor does.
+    /// </summary>
+    /// <param name="tried">Items that this drain tried already.</param>
+    private PendingOutboxItemDto? FindDeliverable(DateTimeOffset now, HashSet<Guid> tried)
+    {
+        var pending = storage.State.PendingOutbox;
+        HashSet<string> TurnsWith(Func<PendingOutboxItemDto, bool> has) => pending.Where(has).Select(TurnOf).ToHashSet(StringComparer.Ordinal);
+        var (tools, reminders) = (TurnsWith(i => i.Kind == "irreversible_tool"), TurnsWith(i => i.Kind is "schedule_reminder" or "cancel_reminder"));
+        var held = new HashSet<string>(StringComparer.Ordinal);
+        var (toolsHeld, remindersHeld) = (false, false);
+        foreach (var item in pending)
+        {
+            var turn = TurnOf(item);
+            var (hasTool, hasReminder) = (tools.Contains(turn), reminders.Contains(turn));
+            if (!held.Contains(turn) && !(hasTool && toolsHeld) && !(hasReminder && remindersHeld)
+                && !(item.NextAttemptAtUtc > now) && !tried.Contains(item.ItemId))
+                return item;
+            held.Add(turn);
+            toolsHeld |= hasTool;
+            remindersHeld |= hasReminder;
+        }
+        return null;
     }
 
     private async Task<int> DrainPendingOutboxCoreAsync()
     {
         var (actorName, entityKey, _) = ResolveIdentity();
-        int flushed = 0;
+        var flushed = 0;
+        var tried = new HashSet<Guid>();
+        Exception? failure = null;
         while (true)
         {
-            PendingOutboxItemDto next;
+            PendingOutboxItemDto? next;
             await _stateLock.WaitAsync();
             try
             {
                 if (storage.State.PendingOutbox.Count == 0)
                 {
                     await StopOutboxReminderAsync();
-                    return flushed;
+                    return failure is null ? flushed : throw new EffectFailedException(failure);
                 }
                 await EnsureOutboxReminderAsync();
-                next = storage.State.PendingOutbox[0];
+                next = FindDeliverable(_settings.Time.GetUtcNow(), tried);
             }
             finally { _stateLock.Release(); }
+            if (next is null)
+            {
+                if (failure is not null) throw new EffectFailedException(failure);
+                var waiting = storage.State.PendingOutbox.Find(item => item.NextAttemptAtUtc is not null);
+                throw new OutboxWaitingException(
+                    $"{actorName}[{entityKey}] has {storage.State.PendingOutbox.Count} effects that wait until {Time(waiting?.NextAttemptAtUtc)}: {waiting?.LastError}");
+            }
 
             // Overrides that don't fit the bundle must not use up a released message's attempts.
             if (next.Kind == "stash_replay") _ = ActiveKernel;
-            var corr = string.IsNullOrEmpty(next.CorrelationId) ? entityKey : next.CorrelationId;
             try
             {
                 using var slot = await _settings.Delivery.AcquireDeliverySlotAsync(next.IsRetry, CancellationToken.None);
-                // It may have been removed while it waited for the slot.
+                // It may have been removed or changed while it waited for the slot.
                 if (!storage.State.PendingOutbox.Any(item => ReferenceEquals(item, next))) continue;
-                if (next.Kind == "stash_replay")
-                {
-                    await CommitEnvelopeCoreAsync(next.ReplayEnvelope
-                        ?? throw new InvalidOperationException("Missing stashed envelope in Orleans outbox."), next);
-                }
-                else if (next.Kind == "schedule_reminder")
-                {
-                    var due = DurationParser.Parse(next.OpOrMsgType);
-                    var hasEvery = !string.IsNullOrWhiteSpace(next.IdempotencyKey);
-                    var period = hasEvery ? DurationParser.Parse(next.IdempotencyKey) : due;
-                    var remPrefix = hasEvery ? "aorgr" : "aorg1";
-                    var otherPfx = hasEvery ? "aorg1" : "aorgr";
-                    var staleOther = await reminderRegistry.GetReminder(this.GetGrainId(), $"{otherPfx}:{next.TargetOrTool}");
-                    if (staleOther is not null)
-                        await reminderRegistry.UnregisterReminder(this.GetGrainId(), staleOther);
-                    await reminderRegistry.RegisterOrUpdateReminder(
-                        this.GetGrainId(),
-                        reminderName: $"{remPrefix}:{next.TargetOrTool}",
-                        dueTime: due < TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : due,
-                        period: period < TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : period);
-                }
-                else if (next.Kind == "cancel_reminder")
-                {
-                    foreach (var pfx in new[] { "aorg1", "aorgr" })
-                    {
-                        var r = await reminderRegistry.GetReminder(this.GetGrainId(), $"{pfx}:{next.TargetOrTool}");
-                        if (r is not null)
-                            await reminderRegistry.UnregisterReminder(this.GetGrainId(), r);
-                    }
-                }
-                else
-                {
-                    if (IsRevoked(actorName, next))
-                        throw new MemoryAccessDeniedException(
-                            $"OrgFabric Memory ACL Deny: Principal '{actorName}' lacks access for '{next.Kind}' on memory '{next.TargetOrTool}'.");
-                    await effectHost.DispatchOutboxItemAsync(corr, actorName, entityKey, next);
-                    if (next.Kind == "assign_role_task") await StartRoleSlaAsync(next);
-                }
+                _delivering = next;
+                tried.Add(next.ItemId);
+                await DeliverItemAsync(actorName, entityKey, next);
+                await RemoveDeliveredAsync(entityKey, next);
+                flushed++;
             }
             catch (Exception ex) when (IsDeferral(ex))
             {
@@ -896,27 +971,73 @@ public abstract class OrgActorGrainBase(
             }
             catch (Exception ex)
             {
-                var permanent = ex is UnknownEmitTargetException or ToolBudgetExceededException || IsRevoked(actorName, next);
-                var dead = await RecordOutboxFailureAsync(next, next.ItemId, ex.Message, permanent);
-                if (!dead) throw;
-                continue;
+                var kind = ex is UnknownEmitTargetException or ToolBudgetExceededException || IsRevoked(actorName, next)
+                    ? DeliveryFailureKind.Permanent : effectHost.KindOf(ex);
+                if (!await RecordFailureAsync(next, ex, kind)) failure ??= ex;
             }
-
-            await _stateLock.WaitAsync();
-            try
-            {
-                if (storage.State.PendingOutbox.Count > 0 && ReferenceEquals(storage.State.PendingOutbox[0], next))
-                {
-                    var before = CloneRecord(storage.State);
-                    if (next.Kind == "escalate")
-                        storage.State.Escalations.Add($"{next.TargetOrTool}:{entityKey}:{next.OpOrMsgType}");
-                    storage.State.PendingOutbox.RemoveAt(0);
-                    await PersistStateOrRestoreAsync(before);
-                }
-            }
-            finally { _stateLock.Release(); }
-            flushed++;
+            finally { _delivering = null; }
         }
+    }
+
+    private async Task DeliverItemAsync(string actorName, string entityKey, PendingOutboxItemDto next)
+    {
+        _settings.CheckRetryWindow(next);
+        if (next.Kind == "stash_replay")
+        {
+            await CommitEnvelopeCoreAsync(next.ReplayEnvelope
+                ?? throw new InvalidOperationException("Missing stashed envelope in Orleans outbox."), next);
+        }
+        else if (next.Kind == "schedule_reminder")
+        {
+            var due = DurationParser.Parse(next.OpOrMsgType);
+            var hasEvery = !string.IsNullOrWhiteSpace(next.IdempotencyKey);
+            var period = hasEvery ? DurationParser.Parse(next.IdempotencyKey) : due;
+            var remPrefix = hasEvery ? "aorgr" : "aorg1";
+            var otherPfx = hasEvery ? "aorg1" : "aorgr";
+            var staleOther = await reminderRegistry.GetReminder(this.GetGrainId(), $"{otherPfx}:{next.TargetOrTool}");
+            if (staleOther is not null)
+                await reminderRegistry.UnregisterReminder(this.GetGrainId(), staleOther);
+            await reminderRegistry.RegisterOrUpdateReminder(
+                this.GetGrainId(),
+                reminderName: $"{remPrefix}:{next.TargetOrTool}",
+                dueTime: due < TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : due,
+                period: period < TimeSpan.FromMinutes(1) ? TimeSpan.FromMinutes(1) : period);
+        }
+        else if (next.Kind == "cancel_reminder")
+        {
+            foreach (var pfx in new[] { "aorg1", "aorgr" })
+            {
+                var r = await reminderRegistry.GetReminder(this.GetGrainId(), $"{pfx}:{next.TargetOrTool}");
+                if (r is not null)
+                    await reminderRegistry.UnregisterReminder(this.GetGrainId(), r);
+            }
+        }
+        else
+        {
+            if (IsRevoked(actorName, next))
+                throw new MemoryAccessDeniedException(
+                    $"OrgFabric Memory ACL Deny: Principal '{actorName}' lacks access for '{next.Kind}' on memory '{next.TargetOrTool}'.");
+            await effectHost.DispatchOutboxItemAsync(CorrelationOf(next, entityKey), actorName, entityKey, next);
+            if (next.Kind == "assign_role_task") await StartRoleSlaAsync(next);
+        }
+    }
+
+    private static string CorrelationOf(PendingOutboxItemDto item, string entityKey) => string.IsNullOrEmpty(item.CorrelationId) ? entityKey : item.CorrelationId;
+
+    private async Task RemoveDeliveredAsync(string entityKey, PendingOutboxItemDto item)
+    {
+        await _stateLock.WaitAsync();
+        try
+        {
+            // A replayed message leaves the outbox in the write of its own turn.
+            if (!storage.State.PendingOutbox.Any(candidate => ReferenceEquals(candidate, item))) return;
+            var before = CloneRecord(storage.State);
+            if (item.Kind == "escalate")
+                storage.State.Escalations.Add($"{item.TargetOrTool}:{entityKey}:{item.OpOrMsgType}");
+            storage.State.PendingOutbox.Remove(item);
+            await PersistStateOrRestoreAsync(before);
+        }
+        finally { _stateLock.Release(); }
     }
 
     /// <summary>
@@ -933,103 +1054,185 @@ public abstract class OrgActorGrainBase(
         return !new MemoryGrants(spec).Allow(actorName, groups, item.TargetOrTool, mode);
     }
 
-    public async Task RecordOutboxDispatchFailureAsync(Guid itemId, string error, bool permanent)
-    {
-        if (itemId == Guid.Empty) throw new ArgumentException("Outbox item ID is required.", nameof(itemId));
-        var dead = await RecordOutboxFailureAsync(null, itemId, error, permanent);
-        if (!dead && storage.State.PendingOutbox.Count > 0)
-            ScheduleOutboxRetry();
-    }
-
-    private async Task<bool> RecordOutboxFailureAsync(PendingOutboxItemDto? item, Guid itemId, string error, bool permanent)
+    /// <summary>Stores a failed attempt and the time of the next one. True when there is none, so the item is dead now.</summary>
+    private async Task<bool> RecordFailureAsync(PendingOutboxItemDto item, Exception error, DeliveryFailureKind kind)
     {
         await _stateLock.WaitAsync();
         try
         {
-            var index = storage.State.PendingOutbox.FindIndex(candidate =>
-                ReferenceEquals(candidate, item) || (itemId != Guid.Empty && candidate.ItemId == itemId));
+            var index = storage.State.PendingOutbox.FindIndex(candidate => ReferenceEquals(candidate, item));
             if (index < 0) return true;
-
-            var failed = CloneOutboxItem(storage.State.PendingOutbox[index]);
+            var now = _settings.Time.GetUtcNow();
+            var failed = CloneOutboxItem(item);
             failed.Attempts++;
-            failed.LastError = error;
-            var dead = permanent || failed.Attempts >= OutboxMaxAttempts;
-            var skipped = 0;
-            var before = CloneRecord(storage.State);
-            if (dead)
-            {
-                storage.State.PendingOutbox.RemoveAt(index);
-                storage.State.DeadOutbox.Add(failed);
-                // The rest of the turn may depend on the failed effect. Other turns go on.
-                foreach (var later in storage.State.PendingOutbox.Skip(index).Where(item => IsSameTurn(item, failed)).ToList())
-                {
-                    var stopped = CloneOutboxItem(later);
-                    stopped.LastError = $"Not dispatched because an earlier effect of turn '{failed.TurnEnvelopeId}' failed: {failed.Kind} {failed.TargetOrTool}.";
-                    storage.State.PendingOutbox.Remove(later);
-                    storage.State.DeadOutbox.Add(stopped);
-                    skipped++;
-                }
-            }
-            else
-            {
-                storage.State.PendingOutbox[index] = failed;
-            }
-            await PersistStateOrRestoreAsync(before);
+            if (kind == DeliveryFailureKind.Limited) failed.LimitedAttempts++;
+            failed.LastError = error.Message;
+            failed.NextAttemptAtUtc = _settings.OutboxRetry.NextAttempt(kind, failed.Attempts, failed.LimitedAttempts, item.FirstFailedAtUtc, now);
+            failed.FirstFailedAtUtc ??= now;
             var (actorName, entityKey) = ParseKey();
             OrgTelemetry.OrleansFlushFailures.Add(1,
                 new KeyValuePair<string, object?>("org.name", _activeBundle.Spec.Name),
                 new KeyValuePair<string, object?>("org.actor", actorName),
                 new KeyValuePair<string, object?>("effect.kind", failed.Kind));
-            if (dead)
+            // If the write fails, the memory of this activation still keeps the wait and the age of the call.
+            storage.State.PendingOutbox[index] = failed;
+            if (failed.NextAttemptAtUtc is null)
             {
-                OrgTelemetry.DeliveryBatchDeadLettered.Add(1,
-                    new KeyValuePair<string, object?>("org.actor", actorName),
-                    new KeyValuePair<string, object?>("org.permanent", permanent));
-                _logger?.LogError(
-                    "Dead-lettered Orleans outbox item {ItemId} for {Actor}[{EntityKey}] after {Attempts} attempts, with {Skipped} later effects of its turn (correlationId={CorrelationId}): {Error}",
-                    failed.ItemId, actorName, entityKey, failed.Attempts, skipped, failed.CorrelationId, error);
+                await ParkAsync(index, failed, error.GetType().Name, kind == DeliveryFailureKind.Permanent);
+                return true;
             }
-            else
-                _logger?.LogWarning(
-                    "Orleans outbox item {ItemId} for {Actor}[{EntityKey}] failed on attempt {Attempt} (correlationId={CorrelationId}); retrying: {Error}",
-                    failed.ItemId, actorName, entityKey, failed.Attempts, failed.CorrelationId, error);
-            if (dead && storage.State.PendingOutbox.Count == 0)
-                await StopOutboxReminderAsync();
-            return dead;
+            await storage.WriteStateAsync();
+            ReportWaiting(actorName, entityKey, failed, error.GetType().Name);
+            return false;
         }
         finally { _stateLock.Release(); }
+    }
+
+    private void ReportWaiting(string actorName, string entityKey, PendingOutboxItemDto failed, string errorType)
+    {
+        var (about, next) = ($"batch={failed.TurnEnvelopeId} item={failed.ItemId}", Time(failed.NextAttemptAtUtc));
+        effectHost.OnOutboxEvent(actorName, entityKey, failed, "OUTBOX_BATCH_RETRY_FAILED",
+            $"{about} attempts={failed.Attempts} next={next} error={failed.LastError}", errorType);
+        if (!OutboxRetryPolicy.WarnsAfter(failed.Attempts)) return;
+        if (!OutboxRetryPolicy.IsLate(failed.Attempts - 1))
+            OrgTelemetry.DeliveryBatchLate.Add(1,
+                new KeyValuePair<string, object?>("org.name", _activeBundle.Spec.Name),
+                new KeyValuePair<string, object?>("org.actor", actorName));
+        var (since, end) = (Time(failed.FirstFailedAtUtc), Time(failed.FirstFailedAtUtc + _settings.OutboxRetry.Window));
+        effectHost.OnOutboxEvent(actorName, entityKey, failed, "OUTBOX_BATCH_RETRYING",
+            $"{about} failing since {since}, attempts={failed.Attempts}, next={next}, gives up by {end} error={failed.LastError}", errorType);
+        _logger?.LogWarning(
+            "Outbox item {ItemId} ({Kind} {Target}) of {Actor}[{EntityKey}] is not delivered yet: failing since {Since}, {Attempts} attempts, next at {Next}, gives up by {End} (correlationId={CorrelationId}): {Error}",
+            failed.ItemId, failed.Kind, failed.TargetOrTool, actorName, entityKey, since, failed.Attempts, next, end, failed.CorrelationId, failed.LastError);
+    }
+
+    private static string Time(DateTimeOffset? time) => time?.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ", CultureInfo.InvariantCulture) ?? "never";
+
+    /// <summary>Moves an item and the rest of its turn to the dead ones. The caller holds the state lock. Returns how many moved.</summary>
+    private async Task<int> ParkAsync(int index, PendingOutboxItemDto failed, string errorType, bool permanent)
+    {
+        var before = CloneRecord(storage.State);
+        storage.State.PendingOutbox.RemoveAt(index);
+        storage.State.DeadOutbox.Add(failed);
+        // The rest of the turn may depend on the failed effect. Other turns go on.
+        var rest = storage.State.PendingOutbox.Skip(index).Where(item => IsSameTurn(item, failed)).ToList();
+        foreach (var later in rest)
+        {
+            var stopped = CloneOutboxItem(later);
+            stopped.LastError = $"Not dispatched because an earlier effect of turn '{failed.TurnEnvelopeId}' failed: {failed.Kind} {failed.TargetOrTool}.";
+            storage.State.PendingOutbox.Remove(later);
+            storage.State.DeadOutbox.Add(stopped);
+        }
+        await PersistStateOrRestoreAsync(before);
+
+        var (actorName, entityKey) = ParseKey();
+        OrgTelemetry.DeliveryBatchDeadLettered.Add(1,
+            new KeyValuePair<string, object?>("org.name", _activeBundle.Spec.Name),
+            new KeyValuePair<string, object?>("org.actor", actorName),
+            new KeyValuePair<string, object?>("org.permanent", permanent));
+        effectHost.OnOutboxEvent(actorName, entityKey, failed, "OUTBOX_BATCH_DEAD",
+            $"batch={failed.TurnEnvelopeId} item={failed.ItemId} attempts={failed.Attempts} error={failed.LastError}", errorType);
+        _logger?.LogError(
+            "Dead-lettered Orleans outbox item {ItemId} for {Actor}[{EntityKey}] after {Attempts} attempts, with {Skipped} later effects of its turn (correlationId={CorrelationId}): {Error}",
+            failed.ItemId, actorName, entityKey, failed.Attempts, rest.Count, failed.CorrelationId, failed.LastError);
+        if (storage.State.PendingOutbox.Count == 0)
+            await StopOutboxReminderAsync();
+        return rest.Count + 1;
     }
 
     private static bool IsSameTurn(PendingOutboxItemDto item, PendingOutboxItemDto other)
         => ReferenceEquals(item, other) || (item.TurnEnvelopeId is not null && item.TurnEnvelopeId == other.TurnEnvelopeId);
 
-    public async Task<int> RequeueDeadOutboxAsync(Guid itemId)
+    /// <summary>The item without its failures, except how old the call is, unless somebody confirmed that repeating it is safe.</summary>
+    private static PendingOutboxItemDto Requeued(PendingOutboxItemDto item, bool confirmed)
     {
-        if (itemId == Guid.Empty) throw new ArgumentException("Outbox item ID is required.", nameof(itemId));
+        var again = CloneOutboxItem(item);
+        (again.Attempts, again.LimitedAttempts, again.Deferrals, again.LastError, again.NextAttemptAtUtc) = (0, 0, 0, null, null);
+        if (confirmed) again.FirstFailedAtUtc = null;
+        return again;
+    }
+
+    public async Task<OutboxItemResult> RequeueDeadOutboxAsync(Guid itemId, bool confirmed = false)
+    {
         List<PendingOutboxItemDto> turn;
         await _stateLock.WaitAsync();
         try
         {
-            if (storage.State.DeadOutbox.Find(item => item.ItemId == itemId) is not { } requested) return 0;
+            if (storage.State.DeadOutbox.Find(item => item.ItemId == itemId) is not { } requested)
+                return new(storage.State.PendingOutbox.Any(item => item.ItemId == itemId) ? OutboxItemChange.WrongStatus : OutboxItemChange.NotFound);
             // Dead items keep the order of their turn, starting with the one that failed. Delivered effects are no longer stored.
             turn = storage.State.DeadOutbox.Where(item => IsSameTurn(item, requested)).ToList();
+            if (!confirmed && turn.Any(_settings.NeedsConfirmation)) return new(OutboxItemChange.NeedsConfirmation);
             await EnsureOutboxReminderAsync();
             var before = CloneRecord(storage.State);
             foreach (var item in turn)
             {
-                var again = CloneOutboxItem(item);
-                (again.Attempts, again.Deferrals, again.LastError) = (0, 0, null);
                 storage.State.DeadOutbox.Remove(item);
-                storage.State.PendingOutbox.Add(again);
+                storage.State.PendingOutbox.Add(Requeued(item, confirmed));
             }
             await PersistStateOrRestoreAsync(before);
         }
         finally { _stateLock.Release(); }
+        ReportRequeued(turn[0], turn.Count, confirmed);
+        return new(OutboxItemChange.Done, turn.Count);
+    }
+
+    public async Task<OutboxItemResult> RetryOutboxItemNowAsync(Guid itemId)
+    {
+        PendingOutboxItemDto item;
+        await _stateLock.WaitAsync();
+        try
+        {
+            if (FindRetrying(itemId, out var index) is { } refused) return refused;
+            item = storage.State.PendingOutbox[index];
+            if (_settings.NeedsConfirmation(item)) return new(OutboxItemChange.NeedsConfirmation);
+            var before = CloneRecord(storage.State);
+            storage.State.PendingOutbox[index] = Requeued(item, confirmed: false);
+            await PersistStateOrRestoreAsync(before);
+        }
+        finally { _stateLock.Release(); }
+        ReportRequeued(item, 1, confirmed: false);
+        return new(OutboxItemChange.Done, 1);
+    }
+
+    public async Task<OutboxItemResult> StopRetryingOutboxItemAsync(Guid itemId)
+    {
+        await _stateLock.WaitAsync();
+        try
+        {
+            if (FindRetrying(itemId, out var index) is { } refused) return refused;
+            var stopped = CloneOutboxItem(storage.State.PendingOutbox[index]);
+            stopped.LastError = $"Stopped by an operator. Last error: {stopped.LastError}";
+            stopped.NextAttemptAtUtc = null;
+            return new(OutboxItemChange.Done, await ParkAsync(index, stopped, "StoppedByOperator", permanent: false));
+        }
+        finally
+        {
+            _stateLock.Release();
+            // Other turns may have waited for it.
+            ScheduleOutboxFlush(TimeSpan.Zero);
+        }
+    }
+
+    /// <summary>The caller holds the state lock. Returns why the item can't be changed, or null and its index.</summary>
+    private OutboxItemResult? FindRetrying(Guid itemId, out int index)
+    {
+        index = storage.State.PendingOutbox.FindIndex(item => item.ItemId == itemId);
+        if (index < 0)
+            return new(storage.State.DeadOutbox.Any(item => item.ItemId == itemId) ? OutboxItemChange.WrongStatus : OutboxItemChange.NotFound);
+        var item = storage.State.PendingOutbox[index];
+        if (item.FirstFailedAtUtc is null) return new(OutboxItemChange.WrongStatus);
+        return ReferenceEquals(item, _delivering) ? new(OutboxItemChange.Delivering) : null;
+    }
+
+    private void ReportRequeued(PendingOutboxItemDto first, int count, bool confirmed)
+    {
         var (actorName, entityKey) = ParseKey();
-        _logger?.LogInformation("Requeued {Count} dead outbox items of turn {TurnEnvelopeId} for {Actor}[{EntityKey}]",
-            turn.Count, turn[0].TurnEnvelopeId, actorName, entityKey);
+        effectHost.OnOutboxEvent(actorName, entityKey, first, "OUTBOX_BATCH_REQUEUED",
+            $"batch={first.TurnEnvelopeId} item={first.ItemId}{(confirmed ? " confirmed=true" : "")}", errorType: null);
+        _logger?.LogInformation("Requeued {Count} outbox items of turn {TurnEnvelopeId} for {Actor}[{EntityKey}]",
+            count, first.TurnEnvelopeId, actorName, entityKey);
         ScheduleOutboxFlush(TimeSpan.Zero);
-        return turn.Count;
     }
 
     public Task<OrleansActorRecord> InspectStateAsync() => Task.FromResult(storage.State);
@@ -1395,6 +1598,17 @@ public sealed class OrgStatelessWorkerGrain(
 
     public async Task<string> ReceiveEnvelopeAsync(OrleansEnvelopeDto dto)
     {
+        try { return await RunAsync(dto); }
+        catch (Exception ex) when (ex is not (ActorBusyException or DeliveryDeferredException))
+        {
+            // The sender can be on another silo, where the exception has lost some of what tells whether it can pass.
+            DeliveryFailures.MarkKind(ex, effectHost.KindOf(ex));
+            throw;
+        }
+    }
+
+    private async Task<string> RunAsync(OrleansEnvelopeDto dto)
+    {
         var actorName = this.GetPrimaryKeyString();
         var decl = _spec.Actors.First(a => a.Name == actorName);
         var emptyState = ActorInstanceState.CreateInitial(decl);
@@ -1448,6 +1662,8 @@ public sealed class OrgStatelessWorkerGrain(
             var item = OrgActorGrainBase.ToOutboxDto(eff, _spec.Name, actorName, OrgStepKernel.StatelessKey, dto, ordinal++, turn.NewState);
             item.InboxRootEnvelopeId = dto.InboxRootEnvelopeId;
             item.HopCount = dto.HopCount;
+            item.FirstFailedAtUtc = dto.FirstFailedAtUtc;
+            settings.CheckRetryWindow(item);
             await effectHost.DispatchOutboxItemAsync(dto.CorrelationId, actorName, OrgStepKernel.StatelessKey, item);
         }
     }

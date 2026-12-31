@@ -47,6 +47,7 @@ public sealed partial class OrleansOutboxParityTests
           msg Work(id: Id)
           msg Send(id: Id)
           msg Ask(id: Id)
+          msg Pass(id: Id)
           msg Done(id: Id)
           msg Review(id: Id)
           task Approve(id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
@@ -68,6 +69,7 @@ public sealed partial class OrleansOutboxParityTests
               emit Work(s.id) -> Busy
             }
             on a: Ask from Client { emit Ask(a.id) -> Helper }
+            on p: Pass from Client { emit Ask(p.id) -> Relay }
             on d: Done from Client { emit Done(d.id) -> External }
             on r: Review from Client {
               append Trail(r.id)
@@ -83,9 +85,10 @@ public sealed partial class OrleansOutboxParityTests
             }
           }
           stateless actor Relay {
-            on a: Ask from Client {
+            on a: Ask from Client | Desk {
               call Ledger.charge(a.id, "relay")
               emit Ask(a.id) -> Helper
+              call Ledger.charge(a.id, "relay end")
             }
           }
           role Owner sla 1h timeout expire
@@ -109,6 +112,7 @@ public sealed partial class OrleansOutboxParityTests
         private int _running;
         public string ToolName => name;
         public ConcurrentQueue<string> Calls { get; } = new();
+        public ConcurrentQueue<string> Keys { get; } = new();
         public int MostAtOnce;
         public Func<string, Task> During { get; set; } = _ => Task.CompletedTask;
 
@@ -116,6 +120,7 @@ public sealed partial class OrleansOutboxParityTests
         {
             var call = string.Join(" ", args.Values);
             Calls.Enqueue(call);
+            Keys.Enqueue(ctx.IdempotencyKey ?? "");
             var now = Interlocked.Increment(ref _running);
             lock (Calls) MostAtOnce = Math.Max(MostAtOnce, now);
             try { await During(call); }
@@ -124,6 +129,8 @@ public sealed partial class OrleansOutboxParityTests
         }
     }
 
+    private sealed record SiloPorts(int Silo, System.Net.IPEndPoint? Primary);
+
     /// <summary>One silo whose grains use the given `[delivery]` settings.</summary>
     private sealed class FlowSilo : IAsyncDisposable
     {
@@ -131,22 +138,24 @@ public sealed partial class OrleansOutboxParityTests
         public required IHost Host { get; init; }
         public GatedTool Lookup { get; } = new("Lookup");
         public GatedTool Ledger { get; } = new("Ledger");
+        public SilentModel Model { get; } = new();
 
-        public static async Task<FlowSilo> StartAsync(DeliveryBindingEntry? delivery)
+        public static async Task<FlowSilo> StartAsync(DeliveryBindingEntry? delivery, Orleans.Storage.IGrainStorage? storage = null, TimeProvider? time = null, SiloPorts? ports = null)
         {
             var bundle = FlowBundle();
             var config = new OrgRuntimeConfig(
                 new Dictionary<string, ModelTierBinding> { ["m"] = new("stub", "chat_completions") }, new Dictionary<string, DecisionTierBinding>(),
                 DeliveryBinding: delivery);
             GatedTool lookup = new("Lookup"), ledger = new("Ledger");
-            var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [lookup, ledger], new AutoRespondRoleTaskHandler())
-                .RegisterExternalAgent("Helper", shell => new ChatClientAgent(new SilentModel(), name: shell.AgentName));
-            var silo = new FlowSilo(lookup, ledger) { Engine = engine, Host = TunableSilo(engine, config) };
+            var model = new SilentModel();
+            var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, config, [lookup, ledger], new AutoRespondRoleTaskHandler(), timeProvider: time)
+                .RegisterExternalAgent("Helper", shell => new ChatClientAgent(model, name: shell.AgentName));
+            var silo = new FlowSilo(lookup, ledger, model) { Engine = engine, Host = TunableSilo(engine, config, storage, time, ports) };
             await silo.Host.StartAsync();
             return silo;
         }
 
-        private FlowSilo(GatedTool lookup, GatedTool ledger) => (Lookup, Ledger) = (lookup, ledger);
+        private FlowSilo(GatedTool lookup, GatedTool ledger, SilentModel model) => (Lookup, Ledger, Model) = (lookup, ledger, model);
 
         public IOrgActorGrain Grain(string actor, string key) => Host.Services.GetRequiredService<IGrainFactory>().GetGrain<IOrgActorGrain>($"{actor}::{key}");
 
@@ -165,8 +174,11 @@ public sealed partial class OrleansOutboxParityTests
 
     private sealed class SilentModel : Microsoft.Extensions.AI.IChatClient
     {
+        public int Calls;
+        public Exception? Error { get; set; }
         public Task<Microsoft.Extensions.AI.ChatResponse> GetResponseAsync(IEnumerable<Microsoft.Extensions.AI.ChatMessage> messages, Microsoft.Extensions.AI.ChatOptions? options = null, CancellationToken cancellationToken = default)
-            => Task.FromResult(new Microsoft.Extensions.AI.ChatResponse(new Microsoft.Extensions.AI.ChatMessage(Microsoft.Extensions.AI.ChatRole.Assistant, "done")));
+            => Interlocked.Increment(ref Calls) > 0 && Error is { } error ? Task.FromException<Microsoft.Extensions.AI.ChatResponse>(error)
+                : Task.FromResult(new Microsoft.Extensions.AI.ChatResponse(new Microsoft.Extensions.AI.ChatMessage(Microsoft.Extensions.AI.ChatRole.Assistant, "done")));
         public IAsyncEnumerable<Microsoft.Extensions.AI.ChatResponseUpdate> GetStreamingResponseAsync(IEnumerable<Microsoft.Extensions.AI.ChatMessage> messages, Microsoft.Extensions.AI.ChatOptions? options = null, CancellationToken cancellationToken = default)
             => throw new NotSupportedException();
         public object? GetService(Type serviceType, object? serviceKey = null) => null;
@@ -208,11 +220,11 @@ public sealed partial class OrleansOutboxParityTests
         Assert.Equal([("append_memory", 1), ("irreversible_tool", 0), ("emit", 0)], dead.Select(item => (item.Kind, item.Attempts)));
 
         // Still denied: the same effects die again. Once granted, the turn goes on where it stopped, whichever of them is named.
-        Assert.Equal(0, await grain.RequeueDeadOutboxAsync(Guid.NewGuid()));
-        Assert.Equal(3, await grain.RequeueDeadOutboxAsync(dead[0].ItemId));
+        Assert.Equal(new OutboxItemResult(OutboxItemChange.NotFound), await grain.RequeueDeadOutboxAsync(Guid.NewGuid()));
+        Assert.Equal(new OutboxItemResult(OutboxItemChange.Done, 3), await grain.RequeueDeadOutboxAsync(dead[0].ItemId));
         await UntilAsync(async () => (await grain.InspectStateAsync()).DeadOutbox.Count == 3, "the second denial");
         Assert.True(await grain.MigrateStateAsync(FlowBundle("3.0.0").ToManifestJson()));
-        Assert.Equal(3, await grain.RequeueDeadOutboxAsync(dead[2].ItemId));
+        Assert.Equal(new OutboxItemResult(OutboxItemChange.Done, 3), await grain.RequeueDeadOutboxAsync(dead[2].ItemId));
         await UntilAsync(async () => await grain.InspectStateAsync() is { PendingOutbox.Count: 0, DeadOutbox.Count: 0 }, "the requeued turn");
         Assert.Equal(["K first", "K second"], silo.Ledger.Calls);
         Assert.Equal(["K"], silo.Engine.Memory.PeekCanonical("Trail"));
@@ -262,7 +274,7 @@ public sealed partial class OrleansOutboxParityTests
         silo.Ledger.During = _ => release.Task;
         await silo.TellAsync("Desk", "K", "Work");
         await UntilAsync(() => Task.FromResult(!silo.Ledger.Calls.IsEmpty), "the slow effect");
-        Assert.Equal(2, await grain.RequeueDeadOutboxAsync(dead.ItemId));
+        Assert.Equal(new OutboxItemResult(OutboxItemChange.Done, 2), await grain.RequeueDeadOutboxAsync(dead.ItemId));
         Assert.False(await HasDeadlineAsync());
         release.SetResult();
         await UntilAsync(HasDeadlineAsync, "the deadline");
@@ -292,7 +304,7 @@ public sealed partial class OrleansOutboxParityTests
             Assert.False(relay.IsCompleted);
         }
         Assert.Equal("Committed", await relay);
-        Assert.Single(silo.Ledger.Calls);
+        Assert.Equal(["K relay", "K relay end"], silo.Ledger.Calls);
     }
 
     [Theory]
@@ -454,7 +466,7 @@ public sealed partial class OrleansOutboxParityTests
     [Fact]
     public async Task RetriesFollowTheConfiguredBackoffAndHaveTheirOwnLimit()
     {
-        await using var silo = await FlowSilo.StartAsync(new DeliveryBindingEntry(InternalConcurrency: 1, RetryConcurrency: 1, RetryBackoffMinMs: 1000, RetryBackoffMaxMs: 1000));
+        await using var silo = await FlowSilo.StartAsync(new DeliveryBindingEntry(InternalConcurrency: 1, RetryConcurrency: 1, FailureBackoffMinSeconds: 1, FailureBackoffMaxSeconds: 1));
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var calls = 0;
         silo.Ledger.During = call => call != "A first" ? Task.CompletedTask

@@ -85,7 +85,7 @@ TableServiceClient CreateTableClient() => !string.IsNullOrWhiteSpace(storageConn
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls("http://0.0.0.0:8080");
 
-builder.Services.AddSingleton(new OrleansActorSettings(bundle, config, proofPolicy, proofTrust));
+builder.Services.AddOrgActorGrains(new OrleansActorSettings(bundle, config, proofPolicy, proofTrust));
 builder.Services.AddSingleton(auditLog);
 builder.Services.AddSingleton<SiloRingCache>(sp => new SiloRingCache(sp.GetRequiredService<IGrainFactory>(), podIp));
 builder.Services.AddSingleton<IOrleansEffectHost>(sp =>

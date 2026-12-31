@@ -3,9 +3,11 @@ using System.Security.Cryptography;
 using System.Text;
 using AutoOrg.Core;
 using AutoOrg.Runtime;
+using Microsoft.Extensions.DependencyInjection;
 using Orleans;
 using Orleans.Metadata;
 using Orleans.Runtime;
+using Orleans.Serialization;
 
 namespace AutoOrg.Runtime.Orleans;
 
@@ -42,11 +44,37 @@ public sealed class OrleansActorSettings
         _tools = config.ToolBindings;
         OrgBindingsLoader.ValidateWorkspaceLocks(_agentSandboxes, _tools, bundle.Spec);
         Delivery = CreateDelivery(bundle.Spec.Name, config.DeliveryBinding ?? DeliveryBindingEntry.Default);
+        OutboxRetry = OutboxRetryPolicy.From(config.DeliveryBinding);
         Bundle = bundle;
         Kernel = CreateKernel(bundle.Spec);
     }
 
     public OrgBundle Bundle { get; }
+
+    /// <summary>When a grain tries a failed effect again, and when it needs a person. From <c>[delivery] failure_*</c>.</summary>
+    public OutboxRetryPolicy OutboxRetry { get; }
+
+    /// <summary>The clock for <see cref="OutboxRetry"/>.</summary>
+    public TimeProvider Time { get; init; } = TimeProvider.System;
+
+    /// <summary>
+    /// Whether the retry window is over and delivering the effect could repeat an irreversible call. An agent or a stateless
+    /// actor keeps nothing that shows whether its tools were called. A stateful actor ignores a message it already handled.
+    /// </summary>
+    public bool NeedsConfirmation(PendingOutboxItemDto item)
+        => OutboxRetry.IsWindowOver(item.FirstFailedAtUtc, Time.GetUtcNow()) && item.Kind switch
+        {
+            "irreversible_tool" => true,
+            "emit" => Bundle.Spec.Agents.Any(a => a.Name == item.TargetOrTool)
+                || Bundle.Spec.Actors.Any(a => a.Name == item.TargetOrTool && a.IsStateless),
+            _ => false
+        };
+
+    /// <exception cref="OutboxRetryWindowException">The effect <see cref="NeedsConfirmation"/>.</exception>
+    internal void CheckRetryWindow(PendingOutboxItemDto item)
+    {
+        if (NeedsConfirmation(item)) throw new OutboxRetryWindowException(item.FirstFailedAtUtc!.Value, item.LastError);
+    }
 
     /// <summary>The kernel for <see cref="Bundle"/>, with the overrides.</summary>
     internal OrgStepKernel Kernel { get; }
@@ -145,6 +173,24 @@ public sealed class ActorBundleRejectedException(string message) : Exception(mes
 [GenerateSerializer]
 public sealed class ActorBusyException(string message) : Exception(message);
 
+/// <summary>
+/// The grain's outbox has effects that failed and wait for their next attempt, or for one that does. They are tried again by
+/// themselves.
+/// </summary>
+[GenerateSerializer]
+public sealed class OutboxWaitingException(string message) : Exception(message);
+
+public static class OrleansActorServices
+{
+    /// <summary>
+    /// Registers what the actor grains of a silo need, except its <see cref="IOrleansEffectHost"/>. Also lets every kind of
+    /// exception travel between silos. By default Orleans replaces those of other libraries with a serialization error, so a
+    /// grain on another silo could neither tell why an actor refused its message nor whether trying again can help.
+    /// </summary>
+    public static IServiceCollection AddOrgActorGrains(this IServiceCollection services, OrleansActorSettings settings)
+        => services.AddSingleton(settings).Configure<ExceptionSerializationOptions>(o => o.SupportedExceptionTypeFilter = _ => true);
+}
+
 /// <summary>Stops a silo from starting without <see cref="OrleansActorSettings"/>: Orleans reads grain properties at startup.</summary>
 [AttributeUsage(AttributeTargets.Class)]
 internal sealed class RequiresActorSettingsAttribute : Attribute, IGrainPropertiesProviderAttribute
@@ -153,6 +199,6 @@ internal sealed class RequiresActorSettingsAttribute : Attribute, IGrainProperti
     {
         if (services.GetService(typeof(OrleansActorSettings)) is null)
             throw new OrgConfigurationException(
-                $"{grainClass.Name} needs the bundle and its bindings. Register them with services.AddSingleton(new OrleansActorSettings(bundle, config, proofPolicy, proofTrust)).");
+                $"{grainClass.Name} needs the bundle and its bindings. Register them with services.AddOrgActorGrains(new OrleansActorSettings(bundle, config, proofPolicy, proofTrust)).");
     }
 }

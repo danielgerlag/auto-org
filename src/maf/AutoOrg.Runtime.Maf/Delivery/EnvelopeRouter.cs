@@ -122,6 +122,8 @@ internal sealed class EnvelopeRouter(
     private async Task<bool> TryForwardAsync(ActorDecl actor, string key, OrgEnvelope env, DeliveryContext context, CancellationToken ct)
     {
         if (Forwarder is not { } forward) return false;
+        // The other side doesn't know the batch this came from. A stateful actor would ignore a message it already handled.
+        if (actor.IsStateless) context.CheckWindow?.Invoke();
         var commitOnly = context.Committed is not null && !context.AwaitForwardedCascade;
         var inboxRoot = commitOnly && context.Handoff?.IsRoot(env.EnvelopeId) == true;
         var result = await forward(new ActorForwardRequest(

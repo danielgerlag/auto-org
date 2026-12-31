@@ -76,22 +76,26 @@ internal static class OutboxHttp
     {
         OrgFabricEngine.OutboxBatchChange.Done => Results.Json(new { ok = true, actorName = result.ActorName, key = result.Key, batchId, status }),
         OrgFabricEngine.OutboxBatchChange.NotFound => Results.Json(new { ok = false, error = $"Unknown outbox batch '{batchId}'." }, statusCode: 404),
-        OrgFabricEngine.OutboxBatchChange.NeedsConfirmation => Results.Json(new
-        {
-            ok = false, code = "confirmation_required",
-            error = "The retry window is over, so the receiver may have forgotten the idempotency key and could repeat the call. "
-                + "Check whether it took effect. Then requeue the batch with '?confirm=true', or discard it."
-        }, statusCode: 409),
+        OrgFabricEngine.OutboxBatchChange.NeedsConfirmation => NeedsConfirmation("batch"),
         OrgFabricEngine.OutboxBatchChange.Changed => Results.Json(new
         {
             ok = false, code = "changed", error = "The batch isn't in that version any more. Look at it again."
         }, statusCode: 409),
-        OrgFabricEngine.OutboxBatchChange.Delivering => Results.Json(new
-        {
-            ok = false, code = "delivering", error = "The batch is being delivered right now. Try again when this attempt is over."
-        }, statusCode: 409),
+        OrgFabricEngine.OutboxBatchChange.Delivering => Delivering("batch"),
         _ => Results.Json(new { ok = false, code = "invalid_status", error = wrongStatus }, statusCode: 409)
     };
+
+    internal static IResult NeedsConfirmation(string what) => Results.Json(new
+    {
+        ok = false, code = "confirmation_required",
+        error = "The retry window is over, so the receiver may have forgotten the idempotency key and could repeat the call. "
+            + $"Check whether it took effect. Then requeue the {what} with '?confirm=true', or leave it."
+    }, statusCode: 409);
+
+    internal static IResult Delivering(string what) => Results.Json(new
+    {
+        ok = false, code = "delivering", error = $"The {what} is being delivered right now. Try again when this attempt is over."
+    }, statusCode: 409);
 
     private static string? Time(DateTimeOffset? time) => time?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
 }

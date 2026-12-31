@@ -153,7 +153,7 @@ public sealed partial class OrleansOutboxParityTests
                     .UseInMemoryReminderService())
                 .ConfigureServices(services =>
                 {
-                    services.AddSingleton(OrleansTestSettings.For(Bundle, config));
+                    services.AddOrgActorGrains(OrleansTestSettings.For(Bundle, config));
                     services.AddSingleton(sp => new OrleansRoleTaskGateway(Bundle, sp.GetRequiredService<IGrainFactory>(), config, autoRespond: false));
                     services.AddSingleton<IOrleansRoleTaskDeliverer>(sp => sp.GetRequiredService<OrleansRoleTaskGateway>());
                     services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(
@@ -307,14 +307,14 @@ public sealed partial class OrleansOutboxParityTests
         return engine.GetExternalOutputs(id).Single().Payload["route"]?.ToString();
     }
 
-    private static IHost TunableSilo(OrgFabricEngine engine, OrgRuntimeConfig config, IGrainStorage? storage = null)
+    private static IHost TunableSilo(OrgFabricEngine engine, OrgRuntimeConfig config, IGrainStorage? storage = null, TimeProvider? time = null, SiloPorts? ports = null)
         => Host.CreateDefaultBuilder()
-            .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: GetFreePort(), gatewayPort: GetFreePort())
+            .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: ports?.Silo ?? GetFreePort(), gatewayPort: GetFreePort(), primarySiloEndpoint: ports?.Primary)
                 .UseInMemoryReminderService())
             .ConfigureServices(services =>
             {
                 services.AddKeyedSingleton("AutoOrgStore", storage ?? new SharedStorage());
-                services.AddSingleton(OrleansTestSettings.For(engine.ActiveBundle, config));
+                services.AddOrgActorGrains(OrleansTestSettings.For(engine.ActiveBundle, config, time));
                 services.AddSingleton(sp => new OrleansRoleTaskGateway(engine.ActiveBundle, sp.GetRequiredService<IGrainFactory>(), config, autoRespond: false));
                 services.AddSingleton<IOrleansRoleTaskDeliverer>(sp => sp.GetRequiredService<OrleansRoleTaskGateway>());
                 services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(
@@ -597,7 +597,7 @@ public sealed partial class OrleansOutboxParityTests
                     .UseInMemoryReminderService())
                 .ConfigureServices(services =>
                 {
-                    services.AddSingleton(OrleansTestSettings.For(CycleBundle, config));
+                    services.AddOrgActorGrains(OrleansTestSettings.For(CycleBundle, config));
                     services.AddSingleton<IOrleansEffectHost>(sp => new DeclarativeOrleansEffectHost(engine, sp.GetRequiredService<IGrainFactory>()));
                 })
                 .Build();
