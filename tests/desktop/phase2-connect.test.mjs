@@ -1,7 +1,7 @@
 // Phase 2 acceptance: the owner connects a model and outside tools; keys never leave the secret store and spending stays limited.
 import assert from 'node:assert/strict';
 import { expectCountedSpend, expectDenial } from './safeguard-assertions.mjs';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { after, afterEach, beforeEach, describe, test } from 'node:test';
@@ -223,7 +223,11 @@ describe('phase 2: connections', () => {
     await ai.call('list_approvals');
     await connections();
     const page = await user.page.content(), listed = (await on.http('GET', '/desktop/connections')).text;
-    await on.restart();
+    await on.kill();
+    const partial = `${secretsFile()}.${'a'.repeat(32)}.tmp`; // a save the kill cut off
+    writeFileSync(partial, plain);
+    await on.start();
+    assert.equal(existsSync(partial), false, 'the next start removes an unfinished save');
     await show('notes');
 
     const secrets = [...models.secrets, ...service.secrets, typed, plain];

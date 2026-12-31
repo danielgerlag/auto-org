@@ -83,7 +83,14 @@ internal static class DesktopHost
     internal static FileStream? TryOwn(string home)
     {
         DesktopFiles.CreatePrivateDirectory(home);
-        return TryLock(Path.Combine(home, "host.lock"));
+        var ownership = TryLock(Path.Combine(home, "host.lock"));
+        if (ownership is not null)
+        {
+            // Only what the owner alone writes: other files can be in the middle of a save. See TakeTurnAsync.
+            DesktopFiles.TryDeletePartials(home, name => name is "agent-token" or "endpoint.json" or "notified.json");
+            DesktopFiles.TryDeletePartials(Path.Combine(home, "owner"), name => name.EndsWith(".json", StringComparison.Ordinal), below: true);
+        }
+        return ownership;
     }
 
     internal static FileStream? TryLock(string path)
@@ -94,7 +101,8 @@ internal static class DesktopHost
 
     /// <summary>
     /// One process at a time starts, replaces or removes the host. Without this, an older client could start its own version
-    /// in the moment a newer client has stopped it, and the two would keep replacing each other.
+    /// in the moment a newer client has stopped it, and the two would keep replacing each other. The settings that commands
+    /// write while a host may be running are also saved only in turn.
     /// </summary>
     internal static async Task<FileStream> TakeTurnAsync(string home, CancellationToken ct)
     {
@@ -102,7 +110,11 @@ internal static class DesktopHost
         var waited = Stopwatch.StartNew();
         while (true)
         {
-            if (TryLock(Path.Combine(home, "start.lock")) is { } turn) return turn;
+            if (TryLock(Path.Combine(home, "start.lock")) is { } turn)
+            {
+                DesktopFiles.TryDeletePartials(home, name => name is "service.json" or "notifications.json");
+                return turn;
+            }
             if (waited.Elapsed > 3 * StartTimeout) throw new InvalidOperationException("Another aorg process is starting or stopping the host and hasn't finished. Try again.");
             await Task.Delay(100, ct).ConfigureAwait(false);
         }

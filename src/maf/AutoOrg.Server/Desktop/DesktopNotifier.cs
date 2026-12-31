@@ -42,9 +42,9 @@ internal sealed class DesktopNotifier
     private static string SettingPath(string home) => Path.Combine(home, "notifications.json");
     private static string NotifiedPath(string home) => Path.Combine(home, "notified.json");
 
-    public static int Switch(string home, bool on)
+    public static async Task<int> SwitchAsync(string home, bool on)
     {
-        DesktopFiles.CreatePrivateDirectory(home);
+        using var turn = await DesktopHost.TakeTurnAsync(home, CancellationToken.None);
         DesktopFiles.WritePrivateJson(SettingPath(home), new Setting(on));
         Console.WriteLine(on ? "Notifications are on." : "Notifications are off. Approvals still wait for you: run `aorg-server open` to see them.");
         return 0;
