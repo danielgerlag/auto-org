@@ -38,6 +38,8 @@ class ScopeTests(unittest.TestCase):
                 {"dotnet", "dotnet_examples", "python", "snippets", "binaries"},
             "src/python/autoorg-core/autoorg_core/kernel.py":
                 {"python", "persistence", "dotnet", "snippets"},
+            "src/python/autoorg-core/autoorg_core/atomic_files.py":
+                {"python", "persistence", "dotnet", "snippets", "desktop"},
             "src/python/autoorg-core/pyproject.toml":
                 {"python", "persistence", "dotnet", "snippets"},
             "src/langgraph/autoorg/engine.py": {"python", "persistence", "snippets"},
@@ -49,7 +51,9 @@ class ScopeTests(unittest.TestCase):
                 {"dotnet", "orleans", "persistence"},
             "tests/AutoOrg.Tests/InductiveProofTests.cs": {"dotnet"},
             "tests/fixtures/bundles/mixed-effects-progress.aorg": {"dotnet", "python"},
+            "tests/AutoOrg.Tests/FileInUseTests.cs": {"dotnet", "desktop"},
             "src/python/autoorg-core/tests/test_kernel.py": {"python"},
+            "src/python/autoorg-core/tests/test_files_in_use.py": {"python", "desktop"},
             "src/langgraph/tests/test_cross_runtime_parity_e2e.py": {"python"},
             "src/python/autoorg-core/tests/test_persistence_provider_contracts.py":
                 {"python", "persistence"},

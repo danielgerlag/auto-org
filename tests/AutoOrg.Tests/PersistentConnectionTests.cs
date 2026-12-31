@@ -74,6 +74,7 @@ public sealed class PersistentConnectionTests
         private readonly bool _keepsOpen;
         private readonly List<int> _requests = [];
         private readonly List<string> _cookies = [];
+        private readonly CancellationTokenSource _stop = new();
         private readonly Task _loop;
 
         public RawServer(string version, bool keepsOpen)
@@ -92,8 +93,8 @@ public sealed class PersistentConnectionTests
 
         private async Task AcceptAsync()
         {
-            try { while (true) _ = ServeAsync(await _listener.AcceptTcpClientAsync()); }
-            catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
+            try { while (true) _ = ServeAsync(await _listener.AcceptTcpClientAsync(_stop.Token)); }
+            catch (OperationCanceledException) { }
         }
 
         private async Task ServeAsync(TcpClient client)
@@ -123,8 +124,11 @@ public sealed class PersistentConnectionTests
 
         public async ValueTask DisposeAsync()
         {
-            _listener.Stop();
+            // The loop ends first: accepting on a stopped listener is an error.
+            _stop.Cancel();
             await _loop;
+            _listener.Stop();
+            _stop.Dispose();
         }
     }
 }
