@@ -874,6 +874,28 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
                     "remainingPendingBatches": sum(len(e.pending_batches) for e in eng.actor_store.load_all()),
                 }
 
+        if scenario == "busy_stateless_actor":
+            bpath.write_text(
+                "[delivery]\nreceiver_wait_ms = 20\nretry_backoff_ms = [20, 100]\n"
+                "[delivery.targets.Relayer]\nmax_concurrency = 1\n",
+                encoding="utf-8",
+            )
+            with engine_factory(bundle, bpath) as eng:
+                permit = eng.internal_delivery.acquire_target_permit_or_defer("Relayer", False, False)
+                try:
+                    eng.submit_external("c-busy", "Client", "Front", "Relay", {"id": "A"}, "env-busy-1")
+                    appends_while_busy = len(eng.memory.peek_canonical("AuditLog"))
+                finally:
+                    permit.release()
+                eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=5.0)
+                return {
+                    "deferredCount": eng.internal_delivery.deferred_count,
+                    "memoryAppendsWhileBusy": appends_while_busy,
+                    "memoryAppends": len(eng.memory.peek_canonical("AuditLog")),
+                    "receiverHits": int((eng.get_actor_state("Receiver", "A") or {}).get("hits", 0)),
+                    "remainingPendingBatches": sum(len(e.pending_batches) for e in eng.actor_store.load_all()),
+                }
+
         if scenario == "hops_after_role_answer":
             bpath.write_text("[delivery]\nmax_hops = 2\n", encoding="utf-8")
             with engine_factory(

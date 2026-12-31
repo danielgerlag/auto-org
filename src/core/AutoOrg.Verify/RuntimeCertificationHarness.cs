@@ -1936,6 +1936,21 @@ public static partial class RuntimeCertificationHarness
         checks.Add(new("13.7", "A role's answer starts a new count of hops for [delivery].max_hops", answerOk,
             rAnswer.Ok ? rAnswer.Result?.ToJsonString() ?? "" : rAnswer.ErrorMessage ?? "error"));
 
+        // 13.8 The limit applies before the stateless turn starts, so its sender can defer without repeating anything.
+        var rLimit = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
+        {
+            ["scenario"] = "busy_stateless_actor",
+            ["bundle"] = bundleObj.DeepClone(),
+        }, ct).ConfigureAwait(false);
+        var limitOk = rLimit.Ok
+            && rLimit.Result?["deferredCount"]?.GetValue<long>() >= 1
+            && rLimit.Result?["memoryAppendsWhileBusy"]?.GetValue<int>() == 0
+            && rLimit.Result?["memoryAppends"]?.GetValue<int>() == 1
+            && rLimit.Result?["receiverHits"]?.GetValue<int>() == 1
+            && rLimit.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
+        checks.Add(new("13.8", "A stateless actor at its max_concurrency defers a stored message before its turn starts", limitOk,
+            rLimit.Ok ? rLimit.Result?.ToJsonString() ?? "" : rLimit.ErrorMessage ?? "error"));
+
         return new(number, id, title, checks.All(c => c.Passed), checks);
     }
 
