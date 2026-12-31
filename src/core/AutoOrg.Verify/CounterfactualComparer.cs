@@ -404,6 +404,7 @@ public static class CounterfactualComparer
                 {
                     Actor = actor,
                     Decisions = DecisionInputs(OrgModelChecker.ActorDecisionNames(actor)),
+                    Receives = actor.Handlers.Select(h => Messages.GetValueOrDefault(h.MsgType)),
                     Uses = actor.Handlers.SelectMany(h => StaticAnalyzer.FlattenStmts(h.Body)).Select(UsedDeclaration),
                     // The kernel rolls a turn back when it breaks one of these.
                     Invariants = spec.Verifications.SelectMany(v => v.Invariants)
@@ -588,23 +589,22 @@ public static class CounterfactualComparer
         }
 
         /// <summary>
-        /// A recorded turn of a stateless actor. It is not replayed, but it is an input that the actor's recorded output depends on.
+        /// A recorded turn of a stateless actor, as an input that the actor's recorded output depends on. The turn must run under the
+        /// baseline. Under the candidate it gives the same result if the actor's <see cref="Side.OpaqueDefinitions"/> entry is the
+        /// same, because that covers everything the kernel reads.
         /// </summary>
         private void NoteOpaqueTurn(int index, ReplayTraceRecord r, Origin origin)
         {
             // A repeated turn has the same input.
             if (origin == Origin.Redelivery) return;
-            var recorded = ToPayload(r.Payload);
-            var payload = TryCoerce(_base, r.MsgType, recorded);
-            var input = EmitSig(r.CorrelationId, r.Sender, r.Target, r.MsgType, payload ?? recorded);
+            var payload = ToPayload(r.Payload);
+            var input = EmitSig(r.CorrelationId, r.Sender, r.Target, r.MsgType, TryCoerce(_base, r.MsgType, payload) ?? payload);
             var (deliver, note, uncertain) = (true, (string?)null, false);
-            if (payload is null && _base.Messages.ContainsKey(r.MsgType))
+            if (FindBaselineGap(r) is { } gap)
             {
-                (deliver, note, uncertain) = (false, $"The recorded {r.MsgType} for {r.Target} does not fit the baseline's declaration.", true);
+                (deliver, note, uncertain) = (false, $"The baseline cannot reproduce {r.Target}'s recorded turn on {r.MsgType}: {gap}", true);
                 CorrAcc.Note(_base.Acc(r.CorrelationId).TraceGaps, note);
             }
-            else if (payload is not null && (TryCoerce(_cand, r.MsgType, recorded) is not { } accepted || Canon(accepted) != Canon(payload)))
-                (deliver, note, uncertain) = (false, $"The candidate changes {r.MsgType}, so {r.Target} gets different input or none.", true);
             else if (origin == Origin.ActorEmit) return;
             else if (origin == Origin.Opaque) (_, _, deliver, note, uncertain) = Route(index, r, origin);
             else if (origin is Origin.Approval or Origin.ApprovalTimeout)
@@ -623,6 +623,32 @@ public static class CounterfactualComparer
             {
                 CorrAcc.Note(_cand.Acc(r.CorrelationId).Uncertain, note ?? "Recorded input does not apply to the candidate.");
                 AddOpaqueInput(_cand, r.CorrelationId, r.Target, $"unknown:{input}");
+            }
+        }
+
+        /// <summary>Runs a stateless actor's recorded turn under the baseline. Returns why that isn't possible, or null.</summary>
+        private string? FindBaselineGap(ReplayTraceRecord r)
+        {
+            var actor = _baselineSpec.Actors.Single(a => a.Name == r.Target);
+            var results = r.EffectResults ?? [];
+            try
+            {
+                var env = new OrgEnvelope(r.EnvelopeId, r.CorrelationId, r.Sender, r.Target, r.MsgType, ToPayload(r.Payload));
+                if (_base.Messages.ContainsKey(r.MsgType)) env = OrgValueTypes.CoerceEnvelope(env, _base.Messages);
+                var session = _base.Kernel.BeginTurn(actor, OrgStepKernel.StatelessKey, ActorInstanceState.CreateInitial(actor), env);
+                var step = session.Advance();
+                var used = 0;
+                while (step is NeedPreCommitEffect need)
+                {
+                    if (used >= results.Count) return "an effect result is missing.";
+                    step = session.Resume(need.ContinuationId, results[used++]);
+                }
+                return used == results.Count ? null : "it has effect results that the baseline never requests.";
+            }
+            catch (Exception ex) when (ex is OrgAclDeniedException or OrgValueTypeException or InvalidOperationException or KeyNotFoundException
+                or OverflowException or FormatException or ArgumentException or NotSupportedException or InvalidCastException)
+            {
+                return ex.Message;
             }
         }
 

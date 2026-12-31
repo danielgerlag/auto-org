@@ -405,7 +405,7 @@ public sealed class CounterfactualComparerTests
             {"envelopeId":"b","correlationId":"x","sender":"Source","target":"Front","msgType":"Pass","payload":{"id":"k","score":0.5}}
             {"envelopeId":"c","correlationId":"x","sender":"Front","target":"Total","msgType":"Count","payload":{"id":"k","by":"front"}}
             """ : """
-            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Front","msgType":"Ask","payload":{"id":"k","score":0.5},"effectResults":[{"status":"Ok","prob":0.5},1,"ok"]}
+            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Front","msgType":"Ask","payload":{"id":"k","score":2147483647},"effectResults":[{"status":"Ok","prob":0.5},1,"ok"]}
             {"envelopeId":"c","correlationId":"x","sender":"Front","target":"Total","msgType":"Count","payload":{"id":"k","by":"front"}}
             """).Records;
         var candidate = source.Replace(before, after);
@@ -416,18 +416,28 @@ public sealed class CounterfactualComparerTests
         Assert.Equal(status == "replayed" ? 1 : 0, diff.Candidate.Intents.Count(i => i.Contains("Count")));
     }
 
-    [Fact]
-    public void A_stateless_turn_that_does_not_fit_the_baseline_makes_the_trace_incomplete()
+    [Theory]
+    [InlineData("Client", "0.5", "[]")]
+    [InlineData("Stranger", "1", "[]")]
+    [InlineData("Client", "7", "[]")]
+    [InlineData("Client", "1", "[3]")]
+    public void A_stateless_turn_that_does_not_run_under_the_baseline_makes_the_trace_incomplete(string sender, string score, string effects)
     {
         var spec = AorgParser.Parse("""
             org Old
             msg Ask(id: Id, score: Int)
             msg Count(id: Id)
-            stateless actor Front { on q: Ask from Client { emit Count(q.id) -> Total } }
+            extern rate(id: Id) -> Int
+            stateless actor Front {
+              on q: Ask from Client {
+                if q.score > 5 { let rated = extern rate(q.id) }
+                emit Count(q.id) -> Total
+              }
+            }
             actor Total[id: Id] { on c: Count from Front { emit Count(id) -> External } }
             """);
-        var records = CounterfactualComparer.ParseTrace("""
-            {"envelopeId":"a","correlationId":"x","sender":"Client","target":"Front","msgType":"Ask","payload":{"id":"k","score":0.5}}
+        var records = CounterfactualComparer.ParseTrace($$$"""
+            {"envelopeId":"a","correlationId":"x","sender":"{{{sender}}}","target":"Front","msgType":"Ask","payload":{"id":"k","score":{{{score}}}},"effectResults":{{{effects}}}}
             {"envelopeId":"b","correlationId":"x","sender":"Front","target":"Total","msgType":"Count","payload":{"id":"k"}}
             """).Records;
         var diff = CounterfactualComparer.Compare(spec, spec, records, new() { FocusCorrelationId = "x" }).Focus!.Diff!;
