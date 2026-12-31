@@ -1,4 +1,5 @@
 """Backups, virus scanners and editors open a running host's files. Windows then refuses to replace or delete them."""
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import os
 import threading
@@ -7,9 +8,9 @@ import time
 import pytest
 
 from autoorg_core import atomic_files
-from autoorg_core.actor_store import JsonDirActorStateStore
+from autoorg_core.actor_store import JsonDirActorStateStore, materialize_batch
 from autoorg_core.file_store import LocalFileStore
-from autoorg_core.kernel import ActorInstanceState
+from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
 from autoorg_core.memory_backends import JsonFileKvMemoryBackend
 from autoorg_core.schedulers import JsonDirReminderStore
 from autoorg_core.thread_store import JsonDirThreadStore
@@ -52,6 +53,29 @@ def test_actor_state_waits_for_a_program_that_has_it_open(tmp_path, share):
     with held(path, share, release_after=0.2):
         assert store.load_one("Worker", "k").state.fields == {"n": 2}
     assert not list(tmp_path.rglob("*.tmp"))
+
+
+def test_waiting_for_one_actors_file_does_not_hold_up_another(tmp_path):
+    store = JsonDirActorStateStore(tmp_path)
+    state = ActorInstanceState({"n": 1})
+    batch = materialize_batch(
+        "Org", "Worker", "k", OrgEnvelope("e", "c", "Client", "Worker", "Go", {}), state,
+        [{"kind": "emit", "target": "External", "msg_type": "Done", "payload": {}}], [], "law", [], "id")
+    store.commit("Worker", "k", state, batch)
+    assert store.try_claim_batch("Worker", "k", batch["batch_id"], "one", 60)
+    path, = tmp_path.glob("*/*.actor.json")
+    with ThreadPoolExecutor(2) as pool:
+        with held(path, EVERYTHING):
+            acknowledging = pool.submit(store.acknowledge, "Worker", "k", batch["batch_id"], owner="one")
+            time.sleep(0.1)
+            started = time.monotonic()
+            store.commit("Worker", "other", state, None)
+            assert store.try_claim_batch("Worker", "other", "b", "two", 60)
+            assert store.load_one("Worker", "other") is not None
+            assert time.monotonic() - started < 0.5
+            assert not acknowledging.done()
+        assert acknowledging.result()
+    assert store.load_one("Worker", "k").pending_batches == []
 
 
 def test_the_other_file_stores_wait_too(tmp_path):
