@@ -1,5 +1,6 @@
 using System.Runtime.Versioning;
 using System.Security.AccessControl;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json.Nodes;
 
@@ -53,7 +54,8 @@ internal static class ClientConnect
 
     public static int Run(string[] args)
     {
-        var clients = Clients(UserFolders.Current());
+        var folders = UserFolders.Current();
+        var clients = Clients(folders);
         var names = args.Where(a => !a.StartsWith('-')).ToList();
         var unknown = args.FirstOrDefault(a => a.StartsWith('-') ? a is not ("--dry-run" or "--undo") : a != "all" && clients.All(c => c.Id != a));
         if (unknown is not null || names.Count > 1)
@@ -72,7 +74,7 @@ internal static class ClientConnect
         var (command, prefix) = DesktopHost.StableSelfCommand();
         var server = new ServerCommand(command, [.. prefix, "mcp"]);
         var failed = false;
-        using var turn = dryRun ? null : TakeTurn(TimeSpan.FromSeconds(30));
+        using var turn = dryRun ? null : TakeTurn(folders.Home, TimeSpan.FromSeconds(30));
         foreach (var client in chosen)
         {
             try { Console.WriteLine($"{client.Name}: {(undo ? Disconnect(client, dryRun) : Connect(client, server, dryRun))}"); }
@@ -89,9 +91,11 @@ internal static class ClientConnect
     /// One run at a time changes these files, so that what another run is saving isn't taken for what a killed one left.
     /// Not a lock in the data directory: undoing works after that is deleted, and mustn't bring it back.
     /// </summary>
-    internal static IDisposable TakeTurn(TimeSpan limit)
+    internal static IDisposable TakeTurn(string userHome, TimeSpan limit)
     {
-        var mutex = new Mutex(false, "aorg-connect", new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false });
+        // Windows shares the name between accounts, and refuses one account what another has.
+        var name = $"aorg-connect-{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(userHome)))[..16]}";
+        var mutex = new Mutex(false, name, new NamedWaitHandleOptions { CurrentUserOnly = true, CurrentSessionOnly = false });
         try
         {
             if (mutex.WaitOne(limit)) return new Turn(mutex);

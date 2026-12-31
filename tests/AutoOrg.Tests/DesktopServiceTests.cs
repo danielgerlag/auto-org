@@ -344,12 +344,18 @@ public class DesktopServiceTests
     [Fact]
     public async Task Connecting_waits_for_another_run_but_not_for_a_dead_one()
     {
-        using (ClientConnect.TakeTurn(TimeSpan.FromSeconds(30)))
-            Assert.Throws<InvalidOperationException>(() => Task.Factory.StartNew(() => ClientConnect.TakeTurn(TimeSpan.Zero), TaskCreationOptions.LongRunning).GetAwaiter().GetResult());
-        var died = new Thread(() => ClientConnect.TakeTurn(TimeSpan.FromSeconds(30)));
+        var home = $"/home/{Guid.NewGuid():N}";
+        // A thread of its own: the one that has the turn may take it again.
+        Task Elsewhere(Action action) => Task.Factory.StartNew(action, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+        using (ClientConnect.TakeTurn(home, TimeSpan.Zero))
+        {
+            Assert.Throws<InvalidOperationException>(() => Elsewhere(() => ClientConnect.TakeTurn(home, TimeSpan.Zero)).GetAwaiter().GetResult());
+            Elsewhere(() => ClientConnect.TakeTurn(home + "-of-someone-else", TimeSpan.Zero).Dispose()).GetAwaiter().GetResult();
+        }
+        var died = new Thread(() => ClientConnect.TakeTurn(home, TimeSpan.Zero));
         died.Start();
         await Task.Run(died.Join);
-        ClientConnect.TakeTurn(TimeSpan.FromSeconds(30)).Dispose();
+        ClientConnect.TakeTurn(home, TimeSpan.Zero).Dispose();
     }
 
     [Theory]
