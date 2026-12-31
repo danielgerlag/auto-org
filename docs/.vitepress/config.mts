@@ -258,7 +258,7 @@ export default defineConfig({
         items: [
           {
             text: '.NET SDK (MAF)',
-            collapsed: false,
+            collapsed: true,
             items: [
               { text: 'Quickstart & Wiring', link: '/maf-guide' },
               { text: 'Hosting, Orleans & Mission Control', link: '/sdk/dotnet-hosting' },
@@ -283,7 +283,7 @@ export default defineConfig({
           },
           {
             text: 'Python SDK (LangGraph)',
-            collapsed: false,
+            collapsed: true,
             items: [
               { text: 'Quickstart & Wiring', link: '/langgraph-guide' },
               { text: 'Deep Agents, Clustering & Mission Control', link: '/sdk/python-hosting' },
@@ -338,7 +338,7 @@ export default defineConfig({
         items: [
           {
             text: 'Language Reference',
-            collapsed: false,
+            collapsed: true,
             items: [
               { text: 'Index & Declaration Map', link: '/language' },
               { text: 'Lexical Grammar & Reserved Words', link: '/language/lexical-and-keywords' },
@@ -350,11 +350,11 @@ export default defineConfig({
           },
           {
             text: 'Deployment',
-            collapsed: false,
+            collapsed: true,
             items: [
               {
                 text: 'No-Code Server (aorg-server)',
-                collapsed: false,
+                collapsed: true,
                 items: [
                   { text: 'Overview & Appliance Mode', link: '/server' },
                   { text: 'Bindings & WebAssembly Externs', link: '/server/bindings' },
@@ -373,7 +373,7 @@ export default defineConfig({
           },
           {
             text: 'Model Providers',
-            collapsed: false,
+            collapsed: true,
             items: [
               { text: 'Microsoft Foundry', link: '/foundry' },
               { text: 'Amazon Bedrock', link: '/bedrock' },
