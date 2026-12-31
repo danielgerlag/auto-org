@@ -81,6 +81,7 @@ internal sealed class FileSecretStore(
     {
         lock (_gate)
         {
+            DesktopFiles.DeletePartialsOf(path);
             var all = Read();
             all[name] = protect is null ? value : protect(value);
             DesktopFiles.WritePrivateJson(path, all);
@@ -91,6 +92,8 @@ internal sealed class FileSecretStore(
     {
         lock (_gate)
         {
+            // First, so that a secret isn't reported as removed while an unfinished save still holds it.
+            DesktopFiles.DeletePartialsOf(path);
             var all = Read();
             if (all.Remove(name)) DesktopFiles.WritePrivateJson(path, all);
         }

@@ -1,11 +1,12 @@
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace AutoOrg.Server;
 
 /// <summary>Per-user data directory and private (owner-only) files of the desktop host.</summary>
-internal static class DesktopFiles
+internal static partial class DesktopFiles
 {
     public const string HomeVariable = "AORG_DESKTOP_HOME";
 
@@ -52,6 +53,40 @@ internal static class DesktopFiles
             WhileInUse(() => { File.Move(tmp, path, overwrite: true); return true; });
         }
         finally { File.Delete(tmp); }
+    }
+
+    /// <summary>What <see cref="WritePrivate"/> calls a file until it is complete. Being killed or losing power leaves it behind, with everything in it.</summary>
+    [GeneratedRegex(@"^(.+)\.[0-9a-f]{32}\.tmp\z", RegexOptions.Singleline)]
+    private static partial Regex PartialName();
+
+    private static IEnumerable<string> Partials(string directory, Func<string, bool> ofFile, bool below = false)
+        => !Directory.Exists(directory) ? []
+            : Directory.EnumerateFiles(directory, "*.tmp", new EnumerationOptions { RecurseSubdirectories = below, IgnoreInaccessible = false, AttributesToSkip = FileAttributes.ReparsePoint })
+                .Where(path => PartialName().Match(Path.GetFileName(path)) is { Success: true } name && ofFile(name.Groups[1].Value)).ToList();
+
+    private static void DeletePartial(string partial) => WhileInUse(() => { File.Delete(partial); return true; });
+
+    /// <summary>Deletes what unfinished saves of this file left. The caller must be the only one that can be saving it, or it breaks a save under way.</summary>
+    public static void DeletePartialsOf(string path)
+    {
+        foreach (var partial in Partials(Path.GetDirectoryName(path)!, name => name == Path.GetFileName(path))) DeletePartial(partial);
+    }
+
+    /// <summary>The same for several files in one directory, or also below it. One that can't be deleted is reported and stays: it is no reason not to start.</summary>
+    public static void TryDeletePartials(string directory, Func<string, bool> ofFile, bool below = false)
+    {
+        try
+        {
+            foreach (var partial in Partials(directory, ofFile, below))
+            {
+                try { DeletePartial(partial); }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Report(partial, ex); }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Report(directory, ex); }
+
+        static void Report(string path, Exception ex)
+            => Console.Error.WriteLine($"[aorg-server] could not remove what an unfinished save left in {path}, which can hold a secret: {ex.Message}");
     }
 
     public static void WritePrivateJson<T>(string path, T value) => WritePrivate(path, JsonSerializer.Serialize(value, Json));

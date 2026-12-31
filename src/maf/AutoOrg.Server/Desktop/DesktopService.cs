@@ -168,7 +168,7 @@ internal static class DesktopService
                 ended.Dispose();
                 break;
             }
-        if (deleteData == true && hasData) DeleteData(home);
+        if (deleteData == true && hasData) await DeleteDataAsync(home);
         else if (hasData) Console.WriteLine($"Your data is still in {home}.");
         Console.WriteLine("AI apps you connected still start aorg when they need it. To disconnect them, run `aorg-server connect --undo`.");
         return 0;
@@ -178,11 +178,12 @@ internal static class DesktopService
         => File.Exists(Path.Combine(home, "agent-token")) && File.Exists(Path.Combine(home, "host.lock")) && Directory.Exists(Path.Combine(home, "registry"));
 
     /// <summary>Deletes what the host created. Anything else someone keeps in the same directory stays.</summary>
-    private static void DeleteData(string home)
+    private static async Task DeleteDataAsync(string home)
     {
         // First, while their names are still known: the values are in the operating system's own store.
         var owner = Path.Combine(home, "owner");
-        new SecretVault(SecretStores.ForThisComputer(owner), new FileHostStore(owner), new SecretRedactor()).RemoveAll();
+        using (await DesktopHost.StopAndOwnAsync(home, CancellationToken.None))
+            new SecretVault(SecretStores.ForThisComputer(owner), new FileHostStore(owner), new SecretRedactor()).RemoveAll();
         foreach (var name in OwnedEntries)
         {
             var path = Path.Combine(home, name);
@@ -190,8 +191,7 @@ internal static class DesktopService
             if (Directory.Exists(path) && new DirectoryInfo(path).LinkTarget is null) Directory.Delete(path, recursive: true);
             else File.Delete(path);
         }
-        foreach (var partial in Directory.EnumerateFiles(home, "*.tmp").Where(f => OwnedEntries.Any(e => Path.GetFileName(f).StartsWith(e + ".", StringComparison.Ordinal))))
-            File.Delete(partial);
+        DesktopFiles.TryDeletePartials(home, OwnedEntries.Contains);
         var left = Directory.EnumerateFileSystemEntries(home).Select(Path.GetFileName).Order(StringComparer.Ordinal).ToList();
         if (left.Count == 0) Directory.Delete(home);
         Console.WriteLine(left.Count == 0 ? $"Deleted {home}." : $"Deleted your aorg data. {home} also holds files aorg didn't create, which are still there: {string.Join(", ", left)}.");
