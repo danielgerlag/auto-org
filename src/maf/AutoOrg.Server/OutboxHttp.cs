@@ -1,5 +1,4 @@
 using System.Globalization;
-using AutoOrg.Core;
 using AutoOrg.Runtime.Maf;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
@@ -57,7 +56,7 @@ internal static class OutboxHttp
             inputEnvelopeId = info.Batch.InputEnvelopeId,
             correlationId = info.Batch.CorrelationId,
             createdAtUtc = Time(info.Batch.CreatedAtUtc),
-            effect = Describe(info.Batch.CurrentEffect),
+            effect = FailingWork.Describe(info.Batch.CurrentEffect),
             attempts = info.Batch.Attempts,
             lastError = info.Batch.LastError,
             firstFailedAtUtc = Time(info.Batch.FirstFailedAtUtc),
@@ -84,17 +83,6 @@ internal static class OutboxHttp
             ok = false, code = "delivering", error = "The batch is being delivered right now. Try again when this attempt is over."
         }, statusCode: 409),
         _ => Results.Json(new { ok = false, code = "invalid_status", error = wrongStatus }, statusCode: 409)
-    };
-
-    private static string? Describe(OutboxEffect? effect) => effect switch
-    {
-        InvokeIrreversibleToolOutbox tool => $"{tool.ToolName}.{tool.OpName}",
-        EmitMessageOutbox emit => $"emit {emit.MsgType} -> {emit.Target}",
-        RoleTaskOutbox task => $"assign {task.TaskName} -> {task.RoleName}",
-        AppendMemoryOutbox append => $"append {append.MemoryName}",
-        CurateMemoryOutbox curate => $"curate {curate.MemoryName}",
-        null => "replay",
-        _ => effect.GetType().Name
     };
 
     private static string? Time(DateTimeOffset? time) => time?.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);

@@ -930,6 +930,10 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     public Task<IReadOnlyList<FailedOutboxBatchInfo>> ListRetryingOutboxBatchesAsync(CancellationToken ct = default)
         => ListFailedAsync(batch => !batch.Dead && batch.FirstFailedAtUtc is not null, ct);
 
+    /// <summary>Both kinds, read once: dead batches and those that are still retried.</summary>
+    public Task<IReadOnlyList<FailedOutboxBatchInfo>> ListFailedOutboxBatchesAsync(CancellationToken ct = default)
+        => ListFailedAsync(batch => batch.Dead || batch.FirstFailedAtUtc is not null, ct);
+
     private async Task<IReadOnlyList<FailedOutboxBatchInfo>> ListFailedAsync(Func<ActorDeliveryBatch, bool> include, CancellationToken ct)
         => (await ActorStore.LoadAllAsync(Current.Actors, ct).ConfigureAwait(false))
             .SelectMany(entry => entry.PendingBatches.Where(include).Select(batch => new FailedOutboxBatchInfo(

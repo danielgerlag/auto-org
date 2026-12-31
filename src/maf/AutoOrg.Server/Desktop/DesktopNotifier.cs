@@ -8,14 +8,14 @@ internal sealed record DesktopNotice(string Id, string Title, string Body, strin
 
 /// <summary>
 /// Tells the owner once about each thing that needs them: a decision, a proposed change, a deadline coming up, or work that
-/// stopped. It looks at what is stored rather than listening for events, so nothing is missed or repeated across restarts,
+/// keeps failing or stopped. It looks at what is stored rather than listening for events, so nothing is missed or repeated across restarts,
 /// upgrades and changed organizations.
 /// </summary>
 internal sealed class DesktopNotifier
 {
     private const int RememberedIds = 5_000;
     private const int MaxSeparate = 3;
-    private const int StoppedWorkEvery = 5;
+    private const int FailingWorkEvery = 5;
     private const int MaxNameLength = 80;
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(2);
 
@@ -30,6 +30,7 @@ internal sealed class DesktopNotifier
     private readonly Func<string, string> _link;
     private readonly List<string> _notified;
     private readonly HashSet<string> _known;
+    private readonly Dictionary<string, (DateTimeOffset Shown, DateTimeOffset Last)> _stops = new(StringComparer.Ordinal);
 
     private DesktopNotifier(string home, IOrgRegistryStore registry, ChangeProposalStore proposals, EventListener events,
         Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link)
@@ -60,14 +61,14 @@ internal sealed class DesktopNotifier
                 try
                 {
                     await Task.Delay(Interval, stopping);
-                    await notifier.CheckAsync(includeStoppedWork: round % StoppedWorkEvery == 0, stopping);
+                    await notifier.CheckAsync(includeFailingWork: round % FailingWorkEvery == 0, stopping);
                 }
                 catch (OperationCanceledException) when (stopping.IsCancellationRequested) { return; }
                 catch (Exception ex) { Console.Error.WriteLine($"[aorg-server] could not check for notifications: {ex.Message}"); }
             }
         }, CancellationToken.None);
 
-    private async Task CheckAsync(bool includeStoppedWork, CancellationToken ct)
+    private async Task CheckAsync(bool includeFailingWork, CancellationToken ct)
     {
         var current = new List<DesktopNotice>();
         var alsoCovered = new List<string>();
@@ -80,7 +81,7 @@ internal sealed class DesktopNotifier
                 if (await _resolve(record.OrgId, ct) is not { } org) continue;
                 foreach (var task in org.RoleTasks is null ? [] : await org.RoleTasks.ListAsync(ct))
                     if (!task.Resolving) AddTask(current, alsoCovered, org.Record, task, DateTimeOffset.UtcNow);
-                if (includeStoppedWork) await AddStoppedWorkAsync(current, org, ct);
+                if (includeFailingWork) await AddFailingWorkAsync(current, alsoCovered, org, ct);
                 current.AddRange(_events.Notices(org.Record));
             }
             // One organization that can't be read must not silence the others.
@@ -90,9 +91,9 @@ internal sealed class DesktopNotifier
             current.Add(ForProposal(p, names.GetValueOrDefault(p.OrgId, p.OrgId)));
 
         var fresh = current.Where(n => !_known.Contains(n.Id)).ToList();
-        if (fresh.Count == 0) return;
+        if (fresh.Count == 0 && alsoCovered.All(_known.Contains)) return;
         // Recorded before showing: after a crash in between, silence is better than the same message twice.
-        Remember(fresh.Select(n => n.Id).Concat(alsoCovered), current.Select(n => n.Id).ToHashSet(StringComparer.Ordinal));
+        Remember(fresh.Select(n => n.Id).Concat(alsoCovered), current.Select(n => n.Id).Concat(alsoCovered).ToHashSet(StringComparer.Ordinal));
         if (!ReadOr(SettingPath(_home), new Setting(true)).Enabled) return;
         if (fresh.Count > MaxSeparate)
             fresh = [new DesktopNotice("", "aorg needs your attention", $"{fresh.Count} things are waiting for you.", "/owner/approvals")];
@@ -146,15 +147,51 @@ internal sealed class DesktopNotifier
         _ => $"A request about {Plain(orgName)} is waiting for you."
     }, $"/owner/proposals/{p.Id}");
 
-    private static async Task AddStoppedWorkAsync(List<DesktopNotice> notices, DesktopOrg org, CancellationToken ct)
+    private async Task AddFailingWorkAsync(List<DesktopNotice> notices, List<string> alsoCovered, DesktopOrg org, CancellationToken ct)
     {
-        var ids = (await org.Engine.ListDeadOutboxBatchesAsync(ct)).Select(d => $"stopped/{org.Record.OrgId}/{d.Batch.BatchId}").ToList();
+        AddFailingWork(notices, alsoCovered, org.Record, await FailingWork.FindAsync(org.Engine, ct), _known.Contains, _stops, DateTimeOffset.UtcNow);
         if (org.Inbox is { } inbox)
             foreach (var entry in (await inbox.Store.ListAsync(inbox.Scope, InboxStatus.Dead, null, 100, ct)).Entries)
-                ids.Add($"stopped/{org.Record.OrgId}/{entry.EnvelopeId}/{entry.CompletedAtUtc?.ToUnixTimeMilliseconds()}");
-        notices.AddRange(ids.Select(id => new DesktopNotice(id, "Work stopped",
-            $"Something in {Plain(org.Record.OrgName)} failed every time it was tried, so it stopped.", $"/mission/#map?org={Uri.EscapeDataString(org.Record.OrgId)}")));
+                notices.Add(Stopped(org.Record, $"stopped/{org.Record.OrgId}/{entry.EnvelopeId}/{entry.CompletedAtUtc?.ToUnixTimeMilliseconds()}"));
     }
+
+    /// <summary>
+    /// One notice when something keeps failing, and one when it is given up, however many batches wait for it.
+    /// </summary>
+    /// <param name="stops">
+    /// When each thing last stopped. The batches of one outage are given up one after another, so later ones are silent until an
+    /// hour passes without any, or a day since the last notice.
+    /// </param>
+    internal static void AddFailingWork(List<DesktopNotice> notices, List<string> alsoCovered, OrgDeploymentRecord org, IEnumerable<FailingWork> failing,
+        Func<string, bool> known, Dictionary<string, (DateTimeOffset Shown, DateTimeOffset Last)> stops, DateTimeOffset now)
+    {
+        foreach (var work in failing)
+        {
+            var ids = work.Batches.Select(b => work.Stopped ? $"stopped/{org.OrgId}/{b.BatchId}"
+                : $"failing/{org.OrgId}/{b.BatchId}/{b.FirstFailedAtUtc?.ToUnixTimeMilliseconds()}").ToList();
+            var fresh = ids.Where(id => !known(id)).ToList();
+            alsoCovered.AddRange(ids.Except(fresh));
+            if (fresh.Count == 0) continue;
+            bool announce;
+            if (work.Stopped)
+            {
+                var key = $"{org.OrgId}/{work.Effect}";
+                announce = !stops.TryGetValue(key, out var stop) || now - stop.Last > TimeSpan.FromHours(1) || now - stop.Shown > TimeSpan.FromDays(1);
+                stops[key] = (announce ? now : stop.Shown, now);
+            }
+            // While a batch that was announced still waits, it is the same outage.
+            else announce = fresh.Count == ids.Count;
+            if (announce)
+                notices.Add(work.Stopped ? Stopped(org, fresh[0]) : new DesktopNotice(fresh[0], "Work is delayed",
+                    $"{Plain(work.Effect)} in {Plain(org.OrgName)} keeps failing. The work isn't lost: it is still being retried.", MapPage(org)));
+            alsoCovered.AddRange(announce ? fresh.Skip(1) : fresh);
+        }
+    }
+
+    private static DesktopNotice Stopped(OrgDeploymentRecord org, string id)
+        => new(id, "Work stopped", $"Something in {Plain(org.OrgName)} failed every time it was tried, so it stopped.", MapPage(org));
+
+    private static string MapPage(OrgDeploymentRecord org) => $"/mission/#map?org={Uri.EscapeDataString(org.OrgId)}";
 
     /// <summary>Names come from whoever wrote the organization: one line, of a reasonable length.</summary>
     internal static string Plain(string name)

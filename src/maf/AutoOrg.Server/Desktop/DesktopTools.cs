@@ -145,7 +145,7 @@ internal sealed partial class DesktopTools(IHostLink host)
         return Result(text, new { orgs = rows });
     }
 
-    [Description("Shows an organization: how it is wired, what it is doing now, what waits for the user and the results it sent out in the last day, whoever started the work. AI apps that support it display a live map. Omit org_id to choose from all of them.")]
+    [Description("Shows an organization: how it is wired, what it is doing now, what waits for the user, work that keeps failing, and the results it sent out in the last day, whoever started the work. AI apps that support it display a live map. Omit org_id to choose from all of them.")]
     private async Task<CallToolResult> ShowOrgAsync(
         [Description("The organization's id.")] string? org_id = null,
         CancellationToken ct = default)
@@ -164,6 +164,8 @@ internal sealed partial class DesktopTools(IHostLink host)
         var agents = org["agents"]!.AsArray();
         var summary = $"{Text(org, "orgName")} is {(mode == "draft" ? "a draft (tools are simulated)" : "live")} and {state}. "
             + (waiting.Count > 0 ? $"{Count(waiting.Count, "decision")} waiting for the user." : "Nothing waits for the user.");
+        var failing = org["failing"]!.AsArray();
+        if (failing.Count > 0) summary += $" {Count(failing.Count, "problem")} with its work.";
 
         var text = new StringBuilder(summary).AppendLine();
         text.AppendLine($"Accepts: {Join(org["inputs"]!.AsArray(), i => $"{Text(i, "message")} from {Text(i, "sender")} ({Fields(i)})", "nothing")}");
@@ -174,6 +176,10 @@ internal sealed partial class DesktopTools(IHostLink host)
         foreach (var task in waiting)
             text.AppendLine($"Waiting: {Text(task, "roleName")} to decide {Text(task, "taskName")} {task!["contextArgs"]?.ToJsonString()}");
         if (waiting.Count > 0) text.AppendLine($"The user decides here: {Text(org, "approvalsUrl")}");
+        foreach (var work in failing)
+            text.AppendLine(work!["stopped"]!.GetValue<bool>()
+                ? $"Stopped: {Text(work, "effect")} failed and isn't tried again ({Count(work["count"]!.GetValue<int>(), "item")}, first at {Text(work, "since")})."
+                : $"Delayed: {Text(work, "effect")} has kept failing since {Text(work, "since")} ({Count(work["count"]!.GetValue<int>(), "item")}). It is still being retried, so don't send the work again.");
         foreach (var line in EventLines(org).Concat(ConnectionLines(org))) text.AppendLine(line);
         var sent = org["sent"] as JsonArray;
         // Said even when there is nothing: that older results are gone doesn't mean there never were any.
@@ -185,7 +191,7 @@ internal sealed partial class DesktopTools(IHostLink host)
         text.Append($"Full view: {Text(org, "missionUrl")}");
         return Result(text.ToString(), new
         {
-            orgId = org_id, title = Text(org, "orgName"), mode, status = state, summary, waiting = waiting.Count,
+            orgId = org_id, title = Text(org, "orgName"), mode, status = state, summary, waiting = waiting.Count, failing,
             connections = org["connections"], events = org["events"], inputs = org["inputs"], sent, missionUrl = Text(org, "missionUrl"), approvalsUrl = Text(org, "approvalsUrl")
         });
     }
@@ -367,6 +373,7 @@ internal sealed partial class DesktopTools(IHostLink host)
             },
             "awaiting_role_task" => $"Waiting for {Join(body["pending_role_tasks"]!.AsArray(), t => $"{Text(t, "role")} to decide {Text(t, "task")}", "a decision")}. "
                 + $"Only the user can decide; call list_approvals for the link, then get_status with receipt_id {receipt}.{results}",
+            "incomplete" => $"{Text(body, "error")} It may still be retried: show_org says so. Don't send it again before you checked.",
             "pending" => $"Still working. Call get_status with receipt_id {receipt}.",
             _ => Text(body, "error") ?? $"The work ended as '{state}'."
         };

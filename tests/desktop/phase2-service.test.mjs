@@ -276,8 +276,9 @@ describe('phase 2: notifications', () => {
     assert.equal(on.notified().length, 2);
   });
 
-  test('P2-13c proposed changes and work that stopped are announced', async () => {
-    const broken = createServer((request, response) => { request.resume(); response.statusCode = 500; response.end('no'); });
+  test('P2-13c proposed changes, work that keeps failing and work that stopped are announced', async () => {
+    let status = 500;
+    const broken = createServer((request, response) => { request.resume(); response.statusCode = status; response.end('no'); });
     await new Promise(done => broken.listen(0, '127.0.0.1', done));
     closers.push(async () => { broken.closeAllConnections(); broken.close(); });
     const ai = await agent(), user = await owner(on);
@@ -287,8 +288,16 @@ describe('phase 2: notifications', () => {
     const shown = await until('the proposal', () => on.notified().find(n => n.title === 'Approval needed' && /change how ExpenseDesk works/.test(n.body)));
     assert.ok(shown.url.includes(encodeURIComponent(`/owner/proposals/${proposal.data.proposalId}`)));
     await ai.call('send_work', { ...claim('expenses', 'C1', 20), wait_sec: 1 });
-    await until('the stopped work', () => on.notified().some(n => n.title === 'Work stopped'), 70_000);
-    assert.equal(on.notified().filter(n => n.title === 'Work stopped').length, 1);
+    // An error that can pass is retried for a day, so the owner hears about it early and not only when it is given up.
+    const titled = title => on.notified().filter(n => n.title === title);
+    await until('the delayed work', () => titled('Work is delayed').length, 60_000);
+    assert.equal(titled('Work stopped').length, 0);
+    assert.match((await ai.call('show_org', { org_id: 'expenses' })).text, /Delayed: .* has kept failing since/);
+    // An answer that refuses the request ends the retries.
+    status = 400;
+    await until('the stopped work', () => titled('Work stopped').length, 60_000);
+    assert.match((await ai.call('show_org', { org_id: 'expenses' })).text, /Stopped: .* failed and isn't tried again/);
+    assert.deepEqual([titled('Work is delayed').length, titled('Work stopped').length], [1, 1]);
   });
 
   test('P2-13d notifications can be turned off, and turning them on again does not replay what was missed', async () => {

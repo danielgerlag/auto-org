@@ -119,7 +119,7 @@ After the last attempt the batch is **dead-lettered**. A tool adapter of your ow
 
 The count and the window belong to one effect. When it gets through and a later effect of the batch fails, they start again. The time of the next attempt is stored with the batch, so a restart or another replica doesn't try earlier. The recovery sweep makes the attempts, so on a server they can start about 2 seconds late. A host without the sweep must call `RecoverStaleDistributedOutboxesAsync` regularly. A busy receiver isn't a failure: it uses `retry_backoff_ms` and no attempts.
 
-Meanwhile, later tool calls of the same actor instance wait. To see what is waiting, and to retry now or stop, use the [outbox endpoints](/server/http-api#failed-outbox-deliveries). The server also logs a warning after the 5th failed attempt, about 15 seconds in, and then about every hour, with an `OUTBOX_BATCH_RETRYING` flight event.
+Meanwhile, later tool calls of the same actor instance wait. To see what is waiting, and to retry now or stop, use the [outbox endpoints](/server/http-api#failed-outbox-deliveries). The server also logs a warning after the 5th failed attempt, about 15 seconds in, and then about every hour, with an `OUTBOX_BATCH_RETRYING` flight event. The first warning also counts in the `aorg.delivery.batch_late` metric, and the desktop app notifies the owner.
 
 **Idempotency keys expire.** Many services remember a key for 24 hours. If the first attempt took effect but its answer was lost, a repeat after that can pay twice. This is why the default window is 23 hours.
 

@@ -217,6 +217,10 @@ internal sealed class BatchDelivery(
                 $"batch={batch.BatchId} attempts={batch.Attempts} next={Time(batch.NextAttemptAtUtc)} error={batch.LastError}");
             if (OutboxRetryPolicy.WarnsAfter(batch.Attempts))
             {
+                if (!OutboxRetryPolicy.IsLate(batch.Attempts - 1))
+                    OrgTelemetry.DeliveryBatchLate.Add(1,
+                        new KeyValuePair<string, object?>("org.name", instances.Current.Spec.Name),
+                        new KeyValuePair<string, object?>("org.actor", actor.Name));
                 var status = $"failing since {Time(batch.FirstFailedAtUtc)}, attempts={batch.Attempts}, next={Time(batch.NextAttemptAtUtc)}, gives up by {Time(batch.FirstFailedAtUtc + retryPolicy().Window)}";
                 events.RecordFlight(batch.CorrelationId, principal, "OUTBOX_BATCH_RETRYING", $"batch={batch.BatchId} {status} error={batch.LastError}");
                 events.WriteError($"[autoorg.outbox] batch '{batch.BatchId}' for {principal} is not delivered yet: {status}: {error}");

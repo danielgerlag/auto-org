@@ -68,7 +68,10 @@ public sealed record OutboxRetryPolicy
     /// Whether to warn after this many failed attempts: once early, about 15 seconds in with the default waits, and then
     /// about every hour. It depends only on the count, so replicas and restarts don't repeat a warning.
     /// </summary>
-    public static bool WarnsAfter(int attempts) => attempts >= FirstWarning && (attempts - FirstWarning) % WarningInterval == 0;
+    public static bool WarnsAfter(int attempts) => IsLate(attempts) && (attempts - FirstWarning) % WarningInterval == 0;
+
+    /// <summary>Whether the first warning has been given, so that people should hear about the delay.</summary>
+    public static bool IsLate(int attempts) => attempts >= FirstWarning;
 }
 
 /// <summary>A batch wasn't delivered again, because its tool may have forgotten the idempotency key.</summary>
