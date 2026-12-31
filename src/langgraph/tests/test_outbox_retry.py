@@ -1,4 +1,5 @@
 """How long a failed outbox delivery is repeated, and what an operator can do meanwhile. `[delivery] failure_*`."""
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import http.client
 from http import HTTPStatus
@@ -11,12 +12,14 @@ import urllib.request
 import pytest
 
 from autoorg import AutoOrgLangGraphEngine, compute_contract_sha256
+from autoorg.delivery.context import Cascade, CommittedBatch, ContinueBatch, DeliveryContext
 from autoorg_core.actor_store import InMemoryActorStateStore
 from autoorg_core.bindings import IngressBindingEntry, load_bindings
 from autoorg_core.cluster import ClusterPeer, OrgClusterRouter
 from autoorg_core.ingress import OrgHttpIngressServer
 from autoorg_core.outbox_retry import (
-    BatchChange, FailureKind, OutboxRetryPolicy, PeerRejectedError, TemporaryFailure, kind_of, mark_agent_turn, parse_utc,
+    FAILURE_FIELDS, BatchChange, FailureKind, OutboxRetryPolicy, OutboxRetryWindowError, PeerRejectedError, TemporaryFailure, kind_of,
+    mark_agent_turn, parse_utc,
 )
 from test_actor_persistence import _make_minimal_bundle
 
@@ -265,6 +268,27 @@ def test_the_window_can_end_while_earlier_effects_are_repeated(desk):
     desk.recover()
     assert len(desk.calls) == 3 and desk.calls[2][1] == desk.calls[0][1]
     assert desk.engine.list_dead_outbox_batches()[0]["needsConfirmation"]
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_a_parked_delivery_that_resumes_uses_the_failures_stored_meanwhile(desk, confirmed):
+    """Its own copy of the batch is as old as the approval that it waited for."""
+    desk.answer = lambda: _raise(TimeoutError("no answer"))
+    desk.pay()
+    failed = deepcopy(desk.batch)
+    unfailed = {name: value for name, value in failed.items() if name not in FAILURE_FIELDS}
+    desk.elapsed = 30 * HOUR
+    if confirmed:
+        desk.recover()
+        assert desk.engine.requeue_dead_outbox_batch(failed["batch_id"], confirmed=True).change is BatchChange.DONE
+    parked = ContinueBatch(CommittedBatch("OrderActor", "A", failed if confirmed else unfailed), DeliveryContext(), 0, True)
+    desk.answer = lambda: "ok"
+    if confirmed:
+        assert desk.engine._batches.resume(parked, Cascade("thread"))
+    else:
+        with pytest.raises(OutboxRetryWindowError):
+            desk.engine._batches.resume(parked, Cascade("thread"))
+    assert len(desk.calls) == (2 if confirmed else 1)
 
 
 def test_an_operator_can_retry_now_or_stop(desk):

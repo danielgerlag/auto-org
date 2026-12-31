@@ -134,7 +134,7 @@ class BatchDelivery:
         def advance(index: int) -> None:
             if stored is not None:
                 cascade.attempt = Attempt(SourceEffect(stored, index), lease)
-                self._check_window(committed.batch, index)
+                self._check_window({**committed.batch, "delivered_through": index}, lease)
 
         advance(start)
         batch = committed.batch
@@ -154,11 +154,12 @@ class BatchDelivery:
             for index in range(max(0, start - effect_count), len(replays))
         ]
 
-    def _check_window(self, batch: dict[str, Any], index: int) -> None:
+    def _check_window(self, batch: dict[str, Any], lease: _Lease) -> None:
         """Runs before each effect up to the one that failed: repeating the earlier ones can outlast the window."""
-        if (index <= failed_effect(batch) and self._retry_policy().is_window_over(batch, self._now())
-                and self.may_repeat_tool_call({**batch, "delivered_through": index})):
-            raise OutboxRetryWindowError(batch["first_failed_at_utc"], batch.get("last_error"))
+        stored = lease.stored
+        if (batch["delivered_through"] <= failed_effect(stored) and self._retry_policy().is_window_over(stored, self._now())
+                and self.may_repeat_tool_call(batch)):
+            raise OutboxRetryWindowError(stored["first_failed_at_utc"], stored.get("last_error"))
 
     def defer(self, cascade: Cascade, inbox_root: str | None, reason: str) -> None:
         """Gives up the current batch because its receiver is busy, and schedules a retry from the stored cursor."""

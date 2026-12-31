@@ -34,6 +34,9 @@ class _Lease:
     closed: threading.Event = field(default_factory=threading.Event)
     acquired_at: float | None = None
     expires_at: float = 0.0
+    stored: dict[str, Any] = field(default_factory=dict)
+    """The batch's cursor and `FAILURE_FIELDS` as they were in the store when the lease was taken. A parked delivery that takes
+    its batch back still has the ones from before it was parked."""
 
 
 class OutboxDeliveryLeases:
@@ -192,6 +195,7 @@ class OutboxDeliveryLeases:
                     with self._held_leases_guard:
                         if lease.phase != "acquiring" or self._lease_stop.is_set():
                             return None
+                        lease.stored = {name: fresh[name] for name in ("delivered_through", *FAILURE_FIELDS) if name in fresh}
                         self._ensure_lease_renewer()
                         lease.phase = "active"
                         activated = True
