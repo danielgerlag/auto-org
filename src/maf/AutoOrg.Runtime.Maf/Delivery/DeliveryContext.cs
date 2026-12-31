@@ -41,6 +41,12 @@ internal sealed record DeliveryContext
     /// <summary>A stored batch retries this delivery, so failures are thrown to it and receiver waits are bounded.</summary>
     public bool Internal { get; init; }
 
+    /// <summary>
+    /// Throws when the stored batch above this delivery is too old to repeat a tool call. Null when there is none, and below a
+    /// role's answer. That may come after the retry window, and usually nothing was tried with it before.
+    /// </summary>
+    public Action? CheckWindow { get; init; }
+
     /// <summary>The batch was deferred before, so it goes ahead of fresh work at the receiver.</summary>
     public bool Retry { get; init; }
 

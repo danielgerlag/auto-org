@@ -22,6 +22,7 @@ from . import atomic_files
 from .bindings import ActorStoreBindingEntry, resolve_path
 from .effects import decode_effect_ledger
 from .kernel import ActorInstanceState, OrgEnvelope
+from .outbox_retry import BatchFailure, advance, apply_failure, clear_failure, is_failed, parse_utc, recoverable
 from .value_types import to_json_value
 
 
@@ -154,6 +155,13 @@ def _normalize_batch(batch: dict[str, Any]) -> dict[str, Any]:
         out.pop("last_error", None)
     if not out.get("dead", False):
         out.pop("dead", None)
+    if out.get("limited_attempts", 0) == 0:
+        out.pop("limited_attempts", None)
+    if (out.get("failed_effect") or 0) <= (out.get("delivered_through") or 0):
+        out.pop("failed_effect", None)
+    for name in ("first_failed_at_utc", "next_attempt_at_utc"):
+        if out.get(name) is None:
+            out.pop(name, None)
     return out
 
 
@@ -180,7 +188,10 @@ def _validate_batch(batch: dict[str, Any]) -> None:
     for name in ("effects", "replay_envelopes"):
         if not isinstance(batch[name], list):
             raise ValueError(f"Batch {name} must be an array")
-    for opt in ("delivered_through", "hop_count"):
+    for name in ("first_failed_at_utc", "next_attempt_at_utc"):
+        if batch.get(name) is not None and parse_utc(batch[name]).utcoffset() != timedelta(0):
+            raise ValueError(f"Batch {name} must be a UTC timestamp")
+    for opt in ("delivered_through", "hop_count", "limited_attempts", "failed_effect"):
         if opt in batch and batch[opt] is not None:
             if type(batch[opt]) is not int or batch[opt] < 0:
                 raise ValueError(f"Batch {opt} must be a non-negative integer")
@@ -449,6 +460,10 @@ _LEASE_TABLES: dict[str, BatchLeaseTable] = {}
 _LEASE_TABLES_LOCK = threading.Lock()
 
 
+def _find_batch(entry: PersistedActorEntry | None, batch_id: str) -> dict[str, Any] | None:
+    return next((b for b in entry.pending_batches if b["batch_id"] == batch_id), None) if entry is not None else None
+
+
 def _update_batch(entry: PersistedActorEntry, batch_id: str, delivered_through: int | None) -> bool:
     """Mutate the current record inside the store's lease-fenced transaction."""
     for index, batch in enumerate(entry.pending_batches):
@@ -456,7 +471,7 @@ def _update_batch(entry: PersistedActorEntry, batch_id: str, delivered_through: 
             if delivered_through is None:
                 del entry.pending_batches[index]
             elif delivered_through > int(batch.get("delivered_through", 0) or 0):
-                batch["delivered_through"] = delivered_through
+                advance(batch, delivered_through)
             return True
     return False
 
@@ -518,34 +533,23 @@ class ActorStateStore:
         return removed
 
     def record_batch_failure(
-        self, actor_name: str, key: str, batch_id: str, error: str, max_attempts: int, permanent: bool = False, *, owner: str | None = None,
+        self, actor_name: str, key: str, batch_id: str, failure: BatchFailure, *, owner: str | None = None,
     ) -> dict[str, Any] | None:
-        """Increments attempts, records `last_error`, and parks the batch as `dead` when `permanent` or
-        `attempts >= max_attempts`. Returns the updated batch dict, or None if already acknowledged."""
+        """Counts a failed attempt, and stores its error and the time of the next one. Without a next one the batch is parked
+        as `dead`. Returns the updated batch, or None if it was already acknowledged or `owner` lost its lease."""
         updated: dict[str, Any] | None = None
-        limit = max(1, int(max_attempts))
-        trimmed = error[:1024]
 
         def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
             nonlocal updated
-            if current is None:
-                return None
-            for b in current.pending_batches:
-                if b["batch_id"] == batch_id:
-                    attempts = int(b.get("attempts", 0)) + 1
-                    dead = bool(permanent or b.get("dead", False) or attempts >= limit)
-                    b["attempts"] = attempts
-                    b["last_error"] = trimmed
-                    if dead:
-                        b["dead"] = True
-                    updated = deepcopy(b)
-                    break
+            updated = None
+            batch = _find_batch(current, batch_id)
+            if batch is not None:
+                apply_failure(batch, failure)
+                updated = deepcopy(batch)
             return current
 
         if owner is not None:
             def apply(current: PersistedActorEntry) -> bool:
-                nonlocal updated
-                updated = None
                 mutate(current)
                 return updated is not None
             if not self._write_claimed_batch(actor_name, key, batch_id, owner, apply):
@@ -556,25 +560,21 @@ class ActorStateStore:
             self._drop_batch_claim(actor_name, key, batch_id, owner)
         return updated
 
-    def requeue_dead_batch(self, actor_name: str, key: str, batch_id: str) -> bool:
-        """Resets a dead batch back to pending so the reaper delivers it again."""
-        requeued = False
+    def requeue_batch(
+        self, actor_name: str, key: str, batch_id: str, owner: str, *, dead: bool, restart_window: bool,
+    ) -> bool:
+        """Makes a batch due now, with a new count of attempts. `dead` is the state it must be in: dead, or failed and tried
+        again by itself. False when it isn't, or when `owner` no longer holds a live lease on it. `restart_window` also
+        forgets when it first failed, because someone checked that repeating it is safe."""
+        def apply(current: PersistedActorEntry) -> bool:
+            batch = _find_batch(current, batch_id)
+            if batch is None or not is_failed(batch, dead):
+                return False
+            clear_failure(batch, keep_first=not restart_window)
+            batch.pop("dead", None)
+            return True
 
-        def mutate(current: PersistedActorEntry | None) -> PersistedActorEntry | None:
-            nonlocal requeued
-            if current is None:
-                return None
-            for b in current.pending_batches:
-                if b["batch_id"] == batch_id and b.get("dead"):
-                    b.pop("dead", None)
-                    b.pop("attempts", None)
-                    b.pop("last_error", None)
-                    requeued = True
-                    break
-            return current
-
-        self._mutate(actor_name, key, mutate)
-        return requeued
+        return self._write_claimed_batch(actor_name, key, batch_id, owner, apply)
 
     def discard_dead_batch(self, actor_name: str, key: str, batch_id: str) -> bool:
         """Explicitly discards a dead batch (admin action)."""
@@ -648,15 +648,16 @@ class ActorStateStore:
         return self._batch_lease_table().run_if_held_by(actor_name, key, batch_id, owner, time.time(), apply)
 
     def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[PersistedActorEntry]:
-        cutoff = datetime.now(timezone.utc) - timedelta(seconds=max(0, min_age_seconds))
-        result = []
-        for entry in self.load_all():
-            entry.pending_batches = [b for b in entry.pending_batches
-                                     if not b.get("dead", False)
-                                     and datetime.fromisoformat(b["created_at_utc"].replace("Z", "+00:00")) <= cutoff]
-            if entry.pending_batches:
-                result.append(entry)
-        return result
+        """The `recoverable` batches older than this. Discovery only: another deliverer may have leased one."""
+        return self._recoverable(self.load_all(), min_age_seconds)
+
+    @staticmethod
+    def _recoverable(entries: list[PersistedActorEntry], min_age_seconds: float) -> list[PersistedActorEntry]:
+        now = datetime.now(timezone.utc)
+        created_before = now - timedelta(seconds=max(0, min_age_seconds))
+        for entry in entries:
+            entry.pending_batches = recoverable(entry.pending_batches, created_before, now)
+        return [entry for entry in entries if entry.pending_batches]
 
 
 class ConditionalBatchClaims:

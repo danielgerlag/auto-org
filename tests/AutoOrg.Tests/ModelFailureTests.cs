@@ -291,6 +291,82 @@ public sealed class ModelFailureTests : IDisposable
         Assert.Equal(1, Count(engine, "AGENT_DUPLICATE_IGNORED"));
     }
 
+    /// <summary>The progress before the agent is lost, so the next attempt starts at the payment again.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ABatchThatIsGivenUp_EscalatesOnlyIfTheAgentFailedLast(bool paymentIsRefused)
+    {
+        const string source = """
+            org PayingOrg version "1.0.0"
+              msg Ask(id: Id)
+              msg Question(id: Id)
+              irreversible tool Bank { pay(id: Id) -> Str }
+              role Lead sla 1h timeout expire
+              actor Desk[id: Id] {
+                state { asked: Int = 0 }
+                on a: Ask from Client {
+                  asked = asked + 1
+                  call Bank.pay(a.id)
+                  emit Question(a.id) -> Helper
+                }
+              }
+              agent Helper[id] {
+                model "worker" turns 4
+                receives Question
+                escalates Lead
+                "Answer the question."
+              }
+            """;
+        var bank = new BankTool();
+        var config = Config("""
+            [models.tiers.worker]
+            provider = "openrouter"
+            deployment = "scripted"
+            """);
+        await using var engine = new OrgFabricEngine(Bundle(source), ProofPolicy.UnsafeUnverified, config, [bank], new AutoRespondRoleTaskHandler(),
+            actorStateStore: new StoreWithoutCheckpoints(), modelDrivers: [new ScriptedDriver(new ScriptedModel(Fail()))])
+            { OnErrorLog = _ => { }, OutboxRetry = OutboxRetryTests.WithoutWaiting(maxAttempts: 8) };
+        await Assert.ThrowsAnyAsync<Exception>(() => engine.SubmitExternalAsync("c1", "Client", "Desk", "Ask", new() { ["id"] = "A" }, "ask"));
+
+        if (paymentIsRefused) bank.Refuses = true;
+        else engine.OutboxRetry = engine.OutboxRetry with { Window = TimeSpan.Zero };
+        await engine.RecoverPendingOutboxesAsync(isolateFailures: true);
+
+        Assert.Single(await engine.ListDeadOutboxBatchesAsync());
+        Assert.Equal(paymentIsRefused ? [] : ["Lead:c1:ModelError:OutboxRetryWindowException"], engine.Escalations);
+    }
+
+    /// <summary>Its first run may have called tools, although nothing about it could be saved.</summary>
+    [Fact]
+    public async Task ATurnThatWaitedForItsConversation_IsNotRepeatedAfterTheRetryWindow()
+    {
+        var model = new ScriptedModel(Limit(), Limit(), Limit(), Limit(), Answer("late"), Say("done"));
+        var threads = new CrashingThreadStore();
+        await using var engine = ScriptedEngine(model, threads: threads);
+        await Assert.ThrowsAnyAsync<Exception>(() => AskAsync(engine));
+        var calls = model.Calls;
+
+        threads.OnLock = () => engine.OutboxRetry = engine.OutboxRetry with { Window = TimeSpan.Zero };
+        await engine.RecoverPendingOutboxesAsync(isolateFailures: true);
+        Assert.Equal(calls, model.Calls);
+        Assert.True(Assert.Single(await engine.ListDeadOutboxBatchesAsync()).NeedsConfirmation);
+    }
+
+    private sealed class StoreWithoutCheckpoints() : ForwardingActorStateStore(new InMemoryActorStateStore())
+    {
+        public override Task<bool> TryCheckpointBatchAsync(string actorName, string key, string batchId, string owner, int deliveredThrough, CancellationToken ct = default)
+            => throw new IOException("store down");
+    }
+
+    private sealed class BankTool : IOrgToolAdapter
+    {
+        public string ToolName => "Bank";
+        public bool Refuses { get; set; }
+        public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+            => Refuses ? throw new HttpRequestException("refused", null, HttpStatusCode.BadRequest) : Task.FromResult<object?>("ok");
+    }
+
     [Fact]
     public async Task HotSwapToAModelWithoutABinding_DoesNotFailAMessageTheAgentAlreadyHandled()
     {
@@ -440,7 +516,13 @@ public sealed class ModelFailureTests : IDisposable
         private readonly InMemoryAgentThreadStore _inner = new();
         private int _writes;
 
+        public Action? OnLock { get; set; }
         public string BackendDescription => "crashing";
+        public Task<IAsyncDisposable> AcquireDistributedLockAsync(string agentName, string threadKey, CancellationToken ct = default)
+        {
+            OnLock?.Invoke();
+            return ((IAgentThreadStore)_inner).AcquireDistributedLockAsync(agentName, threadKey, ct);
+        }
         public Task<JsonElement?> LoadAsync(string agentName, string threadKey, CancellationToken ct = default) => _inner.LoadAsync(agentName, threadKey, ct);
         public IReadOnlyList<string> ListThreadKeys(string agentName) => _inner.ListThreadKeys(agentName);
         public Task DeleteAsync(string agentName, string threadKey, CancellationToken ct = default) => _inner.DeleteAsync(agentName, threadKey, ct);

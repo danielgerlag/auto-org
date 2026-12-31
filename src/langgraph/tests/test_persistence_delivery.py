@@ -1,5 +1,6 @@
 """End-to-end host contracts without a live model or telemetry service."""
 from copy import deepcopy
+from datetime import datetime, timezone
 from pathlib import Path
 import threading
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ from autoorg_core.bindings import CheckpointerBindingEntry
 from autoorg_core.actor_store import InMemoryActorStateStore, JsonDirActorStateStore, materialize_batch
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
 from autoorg_core.ingress import WebhookEgressDispatcher
+from autoorg_core.outbox_retry import BatchFailure, OutboxRetryPolicy
 from test_actor_persistence import _make_minimal_bundle
 
 
@@ -61,6 +63,7 @@ def _approval_bundle(count=1):
     return _seal(bundle)
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_source_ack_follows_receiver_commit_but_precedes_descendant_effect(tmp_path):
     store = InMemoryActorStateStore()
     def fail(*args):
@@ -79,6 +82,7 @@ def test_source_ack_follows_receiver_commit_but_precedes_descendant_effect(tmp_p
     assert recovered == [{"order_id": "key", "amount_usd": 3}]
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_stateless_bridge_finishes_handoff_before_source_ack(tmp_path, monkeypatch):
     bundle = _receiver_bundle()
     source, receiver = bundle["ir"]["actors"]
@@ -204,6 +208,7 @@ def test_recovery_replays_timer_and_reminder_batch_effects(tmp_path):
         assert restarted.recover_pending_outboxes() == 0
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_receiver_commit_failure_keeps_source_batch_for_restart(tmp_path, monkeypatch):
     store = JsonDirActorStateStore(tmp_path / "actors")
     bundle = _receiver_bundle()
@@ -306,6 +311,7 @@ def test_approval_batch_survives_until_every_decision_is_handled(tmp_path, recov
         engine.close()
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_unstash_survives_crash_with_original_envelope_and_correlation(tmp_path, monkeypatch):
     bundle = _make_minimal_bundle()
     actor = bundle["ir"]["actors"][0]
@@ -385,6 +391,7 @@ def test_remote_receiver_commit_only_returns_before_descendants_and_stale_scan_d
     assert len(calls) == 1
 
 
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_wired_webhook_must_complete_before_source_ack(tmp_path, monkeypatch):
     bundle = _make_minimal_bundle()
     body = bundle["ir"]["actors"][0]["handlers"][0]["body"]
@@ -611,7 +618,7 @@ def test_owner_fenced_acknowledgement_keeps_the_new_holders_lease():
     store.commit("Worker", "key", ActorInstanceState({}), batch)
     assert store.try_claim_batch("Worker", "key", batch["batch_id"], "new-holder", 60)
     assert store.record_batch_failure(
-        "Worker", "key", batch["batch_id"], "late", 1, owner="old-holder",
+        "Worker", "key", batch["batch_id"], BatchFailure("late", datetime.now(timezone.utc), None), owner="old-holder",
     ) is None
     assert not store.acknowledge("Worker", "key", batch["batch_id"], owner="old-holder")
     assert not store.try_claim_batch("Worker", "key", batch["batch_id"], "third", 60)
@@ -695,7 +702,7 @@ def test_recovered_role_handler_failure_counts_once_before_lease_release(tmp_pat
 
     with AutoOrgLangGraphEngine(_approval_bundle(), _config(tmp_path), actor_store=store,
                                 role_task_handler=fail) as engine:
-        engine.outbox_max_attempts = 2
+        engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0, max_attempts=2)
         engine.submit_external_with_handoff(OrgEnvelope(
             "in", "corr", "Client", "OrderActor", "PayOrder", {"order_id": "key", "amount_usd": 3},
         ))

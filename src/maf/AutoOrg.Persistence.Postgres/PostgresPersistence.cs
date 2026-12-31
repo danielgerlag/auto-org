@@ -988,7 +988,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         return updated;
     }
 
-    public async Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default)
+    public async Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, int deliveredThrough, CancellationToken ct = default)
     {
         bool requeued = false;
         await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
@@ -1003,7 +1003,7 @@ public sealed class PostgresActorStateStore : IActorStateStore
         }
         if (raw is not null)
         {
-            var next = ActorStateCodec.RequeueBatch(raw, batchId, dead, restartWindow, out requeued);
+            var next = ActorStateCodec.RequeueBatch(raw, batchId, dead, restartWindow, deliveredThrough, out requeued);
             if (requeued)
             {
                 await using var upd = new NpgsqlCommand("UPDATE autoorg_actors SET payload_json = @p::jsonb, updated_at = NOW() WHERE actor_name = @a AND actor_key = @k", conn, tx);
@@ -1015,39 +1015,6 @@ public sealed class PostgresActorStateStore : IActorStateStore
         }
         await tx.CommitAsync(ct).ConfigureAwait(false);
         return requeued;
-    }
-
-    public async Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
-    {
-        bool discarded = false;
-        await using var conn = await _db.OpenConnectionAsync(ct).ConfigureAwait(false);
-        await using var tx = await conn.BeginTransactionAsync(ct).ConfigureAwait(false);
-        string? raw;
-        await using (var select = new NpgsqlCommand("SELECT payload_json::text FROM autoorg_actors WHERE actor_name = @a AND actor_key = @k FOR UPDATE", conn, tx))
-        {
-            select.Parameters.AddWithValue("a", actorName);
-            select.Parameters.AddWithValue("k", key);
-            raw = await select.ExecuteScalarAsync(ct).ConfigureAwait(false) as string;
-        }
-        if (raw is not null)
-        {
-            var next = ActorStateCodec.DiscardDeadBatch(raw, batchId, out discarded);
-            if (discarded)
-            {
-                await using var upd = new NpgsqlCommand("UPDATE autoorg_actors SET payload_json = @p::jsonb, updated_at = NOW() WHERE actor_name = @a AND actor_key = @k", conn, tx);
-                upd.Parameters.AddWithValue("p", next);
-                upd.Parameters.AddWithValue("a", actorName);
-                upd.Parameters.AddWithValue("k", key);
-                await upd.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-                await using var del = new NpgsqlCommand("DELETE FROM autoorg_outbox_claims WHERE actor_name = @a AND actor_key = @k AND batch_id = @id", conn, tx);
-                del.Parameters.AddWithValue("a", actorName);
-                del.Parameters.AddWithValue("k", key);
-                del.Parameters.AddWithValue("id", batchId);
-                await del.ExecuteNonQueryAsync(ct).ConfigureAwait(false);
-            }
-        }
-        await tx.CommitAsync(ct).ConfigureAwait(false);
-        return discarded;
     }
 
     public async Task<bool> TryClaimBatchAsync(
@@ -1132,7 +1099,10 @@ public sealed class PostgresActorStateStore : IActorStateStore
             SET payload_json = jsonb_set(payload_json, '{pending_batches}',
                 COALESCE((SELECT jsonb_agg(
                     CASE WHEN b->>'batch_id' = @id AND COALESCE((b->>'delivered_through')::int, 0) < @cur
-                         THEN jsonb_set(b - '{attempts,limited_attempts,last_error,first_failed_at_utc,next_attempt_at_utc}'::text[],
+                         -- `ActorDeliveryBatch.Advanced` in SQL: the failures go once every effect that failed got through.
+                         THEN jsonb_set(b - CASE WHEN COALESCE((b->>'failed_effect')::int, 0) < @cur
+                              THEN '{attempts,limited_attempts,last_error,first_failed_at_utc,next_attempt_at_utc,failed_effect}'::text[]
+                              ELSE '{}'::text[] END,
                                         '{delivered_through}', to_jsonb(@cur))
                          ELSE b END ORDER BY pos
                 ) FROM jsonb_array_elements(payload_json->'pending_batches') WITH ORDINALITY AS pending(b, pos)), '[]'::jsonb))

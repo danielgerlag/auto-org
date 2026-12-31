@@ -150,8 +150,8 @@ org PyRestartRem version "1.0.0"
         deadline = time.time() + 4.0
         while time.time() < deadline:
             st = eng2.actor_states["Watch"].get("R1")
-            if st is not None and st.fields["rem_hits"] == 1:
-                break
+            if st is not None and st.fields["rem_hits"] == 1 and not eng2.reminders.list_active():
+                break  # A reminder is removed only after its turn is stored.
             time.sleep(0.03)
         assert eng2.actor_states["Watch"]["R1"].fields["rem_hits"] == 1
         assert len(eng2.reminders.list_active()) == 0

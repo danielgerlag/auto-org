@@ -13,6 +13,7 @@ from autoorg import AgentTurnResult, AutoOrgLangGraphEngine
 from autoorg_core.actor_store import InMemoryActorStateStore
 from autoorg_core.ingress_inbox import InboxOutcome
 from autoorg_core.kernel import OrgEnvelope
+from autoorg_core.outbox_retry import BatchChange, OutboxRetryPolicy
 
 SOURCE = """
 org DeliveryInvariants version "1.0.0"
@@ -355,11 +356,11 @@ def test_a_failed_effect_is_retried_from_its_cursor_then_dead_lettered_and_reque
 
     def charge(*_):
         if down:
-            raise OSError("ledger down")
+            raise RuntimeError("ledger down")
 
     engine = start_logged(store, charge)
-    engine.outbox_max_attempts = 2
-    with pytest.raises(OSError, match="ledger down"):
+    engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0, max_attempts=2)
+    with pytest.raises(RuntimeError, match="ledger down"):
         _submit(engine)
     assert store.log == ["Source:Start", "claim", "Sink:First", "charge", "checkpoint 1", "failed 1", "release"]
 
@@ -373,7 +374,8 @@ def test_a_failed_effect_is_retried_from_its_cursor_then_dead_lettered_and_reque
     down = False
     engine.recover_stale_distributed_outboxes(0)
     assert store.log == []
-    assert engine.requeue_dead_outbox_batch(dead["batch_id"])[0]
+    assert engine.requeue_dead_outbox_batch(dead["batch_id"]).change is BatchChange.DONE
+    store.log.clear()
     engine.recover_stale_distributed_outboxes(0)
     assert store.log == ["claim", "charge", "Sink:Reply", "Sink:Second", "claim", "ack"]
     assert engine.get_actor_state("Sink", "k")["n"] == 3

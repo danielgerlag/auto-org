@@ -111,6 +111,7 @@ export default defineConfig({
 
     socialLinks: [
       { icon: 'github', link: 'https://github.com/danielgerlag/auto-org' },
+      { icon: 'discord', link: 'https://discord.gg/5Qbu98WUcS', ariaLabel: 'Discord' },
       { icon: 'youtube', link: 'https://www.youtube.com/@auto-org', ariaLabel: 'YouTube' }
     ],
 
@@ -218,6 +219,16 @@ export default defineConfig({
           { text: 'SLA Reminder Desk', link: '/sla-reminder-desk' },
           { text: 'GitHub Software Factory', link: '/github-factory-tutorial' },
           { text: 'Self-Learning Loop', link: '/self-learning-tutorial' }
+        ]
+      },
+      {
+        text: 'Community',
+        items: [
+          { text: 'Discord', link: 'https://discord.gg/5Qbu98WUcS' },
+          { text: 'GitHub Discussions', link: 'https://github.com/danielgerlag/auto-org/discussions' },
+          { text: 'YouTube', link: 'https://www.youtube.com/@auto-org' },
+          { text: 'Report an Issue', link: 'https://github.com/danielgerlag/auto-org/issues' },
+          { text: 'Contributing', link: 'https://github.com/danielgerlag/auto-org/blob/main/CONTRIBUTING.md' }
         ]
       }
     ],

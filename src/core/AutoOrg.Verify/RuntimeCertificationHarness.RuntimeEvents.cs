@@ -446,9 +446,10 @@ public static partial class RuntimeCertificationHarness
 
         public async ValueTask DisposeAsync()
         {
+            // The loop ends first: accepting on a stopped listener is an error.
             _stop.Cancel();
-            _listener.Stop();
             await _accept.ConfigureAwait(false);
+            _listener.Stop();
             _stop.Dispose();
         }
     }

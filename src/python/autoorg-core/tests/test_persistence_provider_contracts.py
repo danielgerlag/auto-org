@@ -8,7 +8,7 @@ import uuid
 import pytest
 
 from inbox_contract import assert_inbox_contract, assert_large_payloads, entry as inbox_entry
-from test_persistence_contracts import assert_actor_contract, assert_memory_queries, batch_for
+from test_persistence_contracts import assert_actor_contract, assert_memory_queries, assert_retry_times, batch_for
 from autoorg_core.kernel import ActorInstanceState
 from autoorg_core.backends.postgres import (
     PostgresActorStateStore, PostgresThreadStore, PostgresKvMemoryBackend,
@@ -61,6 +61,7 @@ def test_postgres_actor_current_record_append_ack_and_per_batch_age(postgres):
     actor = "PersistenceContract_" + uuid.uuid4().hex
     try:
         assert_actor_contract(store, actor, "a/b")
+        assert_retry_times(store)
         batch = batch_for(actor, "a/b", "overlap")
         start = threading.Barrier(3)
         store.commit(actor, "a/b", ActorInstanceState({"count": 1}), batch)
@@ -271,6 +272,7 @@ def test_azure_table_actor_conditional_append_ack(azure):
     store = AzureTableActorStateStore(azure, table_name)
     try:
         assert_actor_contract(store)
+        assert_retry_times(store)
         old = batch_for(input_id="overlap")
         store.commit("Worker", "key", ActorInstanceState({"count": 1}), old)
         start = threading.Barrier(3)

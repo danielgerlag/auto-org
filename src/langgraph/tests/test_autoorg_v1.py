@@ -141,6 +141,7 @@ def test_langgraph_interrupt_and_quarantined_memory_end_to_end(monkeypatch):
 
 
 @pytest.mark.parametrize("new_input,request_approval", [(False, False), (True, False), (True, True)])
+@pytest.mark.usefixtures("retries_without_waiting")
 def test_engine_commits_before_adapter_and_recovers_pending_effects(tmp_path, new_input, request_approval):
     bundle = json.loads((BINDINGS_PATH.parents[1] / "langgraph/desk.orgir.json").read_text())
     proof_policy = ProofPolicy.DEV_BFS

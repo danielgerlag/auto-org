@@ -163,28 +163,23 @@ class PostgresActorStateStore(ActorStateStore):
         return self._turns.acquire(actor_name, key)
 
     def load_stale_pending_outboxes(self, min_age_seconds: float = 3.0) -> list[PersistedActorEntry]:
-        entries: list[PersistedActorEntry] = []
         with self._open_conn(autocommit=True) as conn:
             rows = conn.execute(
                 """
-                SELECT jsonb_set(payload_json, '{pending_batches}',
-                    (SELECT jsonb_agg(b) FROM jsonb_array_elements(payload_json->'pending_batches') b
-                     WHERE COALESCE((b->>'dead')::boolean, false) = false
-                       AND (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')))::text
+                SELECT payload_json::text
                 FROM autoorg_actors
                 WHERE EXISTS (SELECT 1 FROM jsonb_array_elements(payload_json->'pending_batches') b
                      WHERE COALESCE((b->>'dead')::boolean, false) = false
                        AND (b->>'created_at_utc')::timestamptz <= NOW() - (%s * INTERVAL '1 second')
+                       AND COALESCE((b->>'next_attempt_at_utc')::timestamptz, '-infinity') <= NOW()
                        AND NOT EXISTS (
                            SELECT 1 FROM autoorg_outbox_claims c
                            WHERE c.actor_name = autoorg_actors.actor_name AND c.actor_key = autoorg_actors.actor_key
                              AND c.batch_id = b->>'batch_id' AND c.claimed_until > NOW()))
                 """,
-                (max(0, float(min_age_seconds)), max(0, float(min_age_seconds))),
+                (max(0, float(min_age_seconds)),),
             ).fetchall()
-        for (raw,) in rows:
-            entries.append(_deserialize_entry(json.loads(raw)))
-        return entries
+        return self._recoverable([_deserialize_entry(json.loads(raw)) for (raw,) in rows], min_age_seconds)
 
     def _open_conn(self, autocommit: bool = False) -> Any:
         return _open_pg_conn(self._psycopg, self._conn_str, autocommit=autocommit)

@@ -1206,14 +1206,15 @@ class IngressDispatcher:
 
     def _recover_outboxes(self) -> None:
         """Startup recovery, then the stale-batch reaper (.NET `IngressDispatcher.RecoverOutboxesAsync`)."""
-        recover = getattr(self._engine, "recover_pending_outboxes", None)
         reap = getattr(self._engine, "recover_stale_distributed_outboxes", None)
-        if recover is not None:
-            try:
-                recover()
-            except Exception:
-                _log.exception("Startup outbox recovery failed")
-        while reap is not None and not self._stop_claiming.wait(OUTBOX_REAP_INTERVAL_SEC):
+        if reap is None:
+            return
+        try:
+            # Not `recover_pending_outboxes`, where one call that hangs or fails keeps the other actors waiting.
+            reap(0.0, reason="startup")
+        except Exception:
+            _log.exception("Startup outbox recovery failed")
+        while not self._stop_claiming.wait(OUTBOX_REAP_INTERVAL_SEC):
             try:
                 reap(OUTBOX_REAP_MIN_AGE_SEC)
             except Exception:

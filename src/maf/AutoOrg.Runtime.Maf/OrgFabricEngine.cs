@@ -981,7 +981,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         => ChangeFailedAsync(batchId, dead, version, async (actor, key, batch, owner) =>
         {
             if (!confirmed && NeedsConfirmation(batch)) return OutboxBatchChange.NeedsConfirmation;
-            if (!await ActorStore.RequeueClaimedBatchAsync(actor.Name, key, batchId, owner, dead, restartWindow: confirmed, ct).ConfigureAwait(false))
+            if (!await ActorStore.RequeueClaimedBatchAsync(actor.Name, key, batchId, owner, dead, restartWindow: confirmed, deliveredThrough: 0, ct).ConfigureAwait(false))
                 return null;
             RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_BATCH_REQUEUED",
                 $"batch={batchId}{(confirmed ? " confirmed=true" : "")}");
@@ -1028,11 +1028,11 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         => ChangeFailedAsync(batchId, dead: true, version, async (actor, key, batch, owner) =>
         {
             if (batch.FailedCall is not { } call) return OutboxBatchChange.NoFailedCall;
-            if (!await ActorStore.TryCheckpointBatchAsync(actor.Name, key, batchId, owner, batch.DeliveredThrough + 1, ct).ConfigureAwait(false)) return null;
+            if (!await ActorStore.RequeueClaimedBatchAsync(actor.Name, key, batchId, owner, dead: true, restartWindow: false,
+                    deliveredThrough: batch.CurrentIndex + 1, ct).ConfigureAwait(false))
+                return null;
             RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_CALL_CONFIRMED",
                 $"batch={batchId} by={decidedBy} call={ActorDeliveryBatch.NameOf(call)} idem={call.IdempotencyKey}");
-            // The call is done from here on. If this is interrupted, the rest is a dead batch that can be requeued.
-            await ActorStore.RequeueClaimedBatchAsync(actor.Name, key, batchId, owner, dead: true, restartWindow: false, CancellationToken.None).ConfigureAwait(false);
             return OutboxBatchChange.Done;
         }, ct);
 
@@ -1040,9 +1040,9 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
     /// <param name="version">Only while it is still in this <see cref="ActorDeliveryBatch.Version"/>. Null for any.</param>
     /// <param name="decidedBy">Who gave it up, for the flight log.</param>
     public Task<OutboxBatchResult> DiscardDeadOutboxBatchAsync(string batchId, string? version = null, string decidedBy = "operator", CancellationToken ct = default)
-        => ChangeFailedAsync(batchId, dead: true, version, async (actor, key, batch, _) =>
+        => ChangeFailedAsync(batchId, dead: true, version, async (actor, key, batch, owner) =>
         {
-            if (!await ActorStore.DiscardDeadBatchAsync(actor.Name, key, batchId, ct).ConfigureAwait(false)) return OutboxBatchChange.WrongStatus;
+            if (!await ActorStore.TryAcknowledgeBatchAsync(actor.Name, key, batchId, owner, ct).ConfigureAwait(false)) return null;
             var dropped = batch.EffectsAfterCurrent.Select(ActorDeliveryBatch.NameOf).Concat(batch.ReplaysAfterCurrent.Select(r => $"replay {r.MsgType}"))
                 .Prepend(ActorDeliveryBatch.NameOf(batch.CurrentEffect));
             RecordFlight(batch.CorrelationId, $"{actor.Name}[{key}]", "OUTBOX_BATCH_DISCARDED", $"batch={batchId} by={decidedBy} dropped={string.Join(", ", dropped)}");

@@ -97,7 +97,7 @@ A tool acknowledgement must mean that the destination applied the write or durab
 
 ### Failed deliveries
 
-> These settings and rules apply to standalone MAF. Python and Orleans still give up after 8 attempts in a few seconds.
+> These settings and rules apply to standalone MAF and Python. Orleans still gives up after 8 attempts in a few seconds.
 
 When a delivery fails, the actor's state already says that the work was done. So a call that can still succeed is repeated for a long time before it needs a person:
 
@@ -115,9 +115,12 @@ failure_max_attempts = 8        # the limit for failures that don't look tempora
 | An agent's turn whose model call failed | The same, because every attempt can cost tokens. Then the agent escalates. A turn that already had a side effect is never repeated |
 | Any other HTTP `4xx`, such as `400` or `422`, `501`, `505`, a target that doesn't exist, a denied memory write, an exceeded tool budget | Not repeated |
 
-After the last attempt the batch is **dead-lettered**. A tool adapter of your own decides by what it throws: an `HttpRequestException` with a status code, a `TimeoutException`, or any exception that implements `ITemporaryFailure`. For an SDK's own exceptions, register a check with `DeliveryFailures.RecognizeTemporary`.
+After the last attempt the batch is **dead-lettered**. A tool adapter of your own decides by what it throws:
 
-The count and the window belong to one effect. When it gets through and a later effect of the batch fails, they start again. The time of the next attempt is stored with the batch, so a restart or another replica doesn't try earlier. The recovery sweep makes the attempts, so on a server they can start about 2 seconds late. A host without the sweep must call `RecoverStaleDistributedOutboxesAsync` regularly. A busy receiver isn't a failure: it uses `retry_backoff_ms` and no attempts.
+- **.NET:** an `HttpRequestException` with a status code, a `TimeoutException`, or any exception that implements `ITemporaryFailure`. For an SDK's own exceptions, register a check with `DeliveryFailures.RecognizeTemporary`.
+- **Python:** a `ConnectionError`, a `TimeoutError`, an exception with an HTTP status (`status_code`, `code` or `response.status_code`), or `autoorg_core.outbox_retry.TemporaryFailure`. The connection errors of `httpx`, `openai`, `botocore`, `psycopg` and the Azure SDK are recognized too.
+
+The count and the window belong to one effect. When it gets through and a later effect of the batch fails, they start again. The time of the next attempt is stored with the batch, so a restart or another replica doesn't try earlier. The recovery sweep makes the attempts, so on a server they can start about 2 seconds late. `aorg-server` always runs the sweep. `OrgHttpIngressHost` in .NET and `OrgHttpIngressServer` in Python run it with their durable inbox, which is on by default. **If you set `[ingress] inbox = "off"`, your `[actors]` store is a plugin without an inbox store, or you host the engine yourself, nothing is tried again until you call `RecoverStaleDistributedOutboxesAsync` (`recover_stale_distributed_outboxes` in Python)**, for example every 2 seconds. A busy receiver isn't a failure: it uses `retry_backoff_ms` and no attempts.
 
 Meanwhile, later tool calls of the same actor instance wait. To see what is waiting, and to retry now or stop, use the [outbox endpoints](/server/http-api#failed-outbox-deliveries). The server also logs a warning after the 5th failed attempt, about 15 seconds in, and then about every hour, with an `OUTBOX_BATCH_RETRYING` flight event. The first warning also counts in the `aorg.delivery.batch_late` metric, and the desktop app notifies the owner, who can [retry or stop it](/ai-apps/approvals#when-work-keeps-failing) there.
 
@@ -126,13 +129,13 @@ Meanwhile, later tool calls of the same actor instance wait. To see what is wait
 - If one of your tools forgets keys sooner, make the window shorter than that. The window applies to all tools of the organization.
 - If the host was down when the window ended, the call isn't sent again. The batch is dead-lettered with that reason.
 - A requeue keeps the time of the first failure. Within the window it works at once. After it, requeueing a call that can have taken effect needs `?confirm=true`. Check with the service first. Confirming starts a new window.
-- If the process crashed during the very first attempt, no failure was recorded, so recovery sends the call again whatever its age.
+- If the process crashed during the very first attempt, no failure was recorded, so recovery sends the call again whatever its age. After a host was down for longer than a tool remembers its keys, check that tool's last calls before you start the host.
 
 #### Maintaining delivery leases
 
 MAF's `OutboxDeliveryLeases` and LangGraph's `autoorg.outbox_leases.OutboxDeliveryLeases` own the claim, queue recheck, renewal, cursor, failure, acknowledgement and release operations. In both runtimes `ActorTurnRunner` executes actor turns, `OutboxDispatcher` invokes adapters, and `BatchDelivery` decides when to checkpoint, defer, retry or acknowledge a batch. A parked approval keeps its operation identity across recovery. MAF waits on an asynchronous handler. LangGraph parks the graph thread at an interrupt and keeps the batch leased until resume, takeover or shutdown. The checkpoint of a parked thread holds its queued deliveries as plain data and never a lease, so a resumed thread must claim its batches again.
 
-A shared store must fence each mutation against the live owner in the same transaction or conditional write. In .NET, `IActorStateStore` requires every claim, checkpoint, acknowledgement and failure method, so a store that leaves one out does not compile. In Python, implement `_write_claimed_batch` for distributed claims. Its local fallback assumes one process controls delivery. Run the lease takeover, stale snapshot and duplicate approval tests before changing the lifecycle.
+A shared store must fence each mutation against the live owner in the same transaction or conditional write. In .NET, `IActorStateStore` requires every claim, checkpoint, acknowledgement and failure method, so a store that leaves one out does not compile. In Python, implement `_write_claimed_batch` for distributed claims. Its local fallback assumes one process controls delivery. `load_stale_pending_outboxes` must return only what `autoorg_core.outbox_retry.recoverable` would, so that nothing is tried before its next attempt. Run the lease takeover, stale snapshot and duplicate approval tests before changing the lifecycle.
 
 ### Standalone MAF (`.NET 10`)
 

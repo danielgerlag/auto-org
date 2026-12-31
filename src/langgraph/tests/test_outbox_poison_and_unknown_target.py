@@ -17,6 +17,7 @@ from autoorg_core.actor_store import (
 from autoorg_core.ingress import OrgHttpIngressServer
 from autoorg_core.kernel import ActorInstanceState, OrgEnvelope
 from autoorg_core.bindings import IngressBindingEntry
+from autoorg_core.outbox_retry import OutboxRetryPolicy
 
 
 def _config(tmp_path):
@@ -206,7 +207,7 @@ def test_poison_batch_reaches_dead_isolated_from_other_batches_and_requeue_deliv
         return "ok"
 
     engine = AutoOrgLangGraphEngine(bundle, _config(tmp_path), proof_policy="dev_bfs", actor_store=store, tools={"PayoutApi": pay_tool})
-    engine.outbox_max_attempts = 3
+    engine.outbox_retry = OutboxRetryPolicy(0.0, 0.0, max_attempts=3)
     try:
         poison = _stale_payout_batch(bundle, "poison-1", "env-p", "corr-p")
         healthy = _stale_payout_batch(bundle, "good-1", "env-g", "corr-g")
