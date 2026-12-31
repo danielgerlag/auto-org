@@ -28,14 +28,15 @@ internal sealed class DesktopNotifier
     private readonly EventListener _events;
     private readonly Func<string, CancellationToken, Task<DesktopOrg?>> _resolve;
     private readonly Func<string, string> _link;
+    private readonly Func<string, OwnerChoice?> _choiceOf;
     private readonly List<string> _notified;
     private readonly HashSet<string> _known;
     private readonly Dictionary<string, (DateTimeOffset Shown, DateTimeOffset Last)> _stops = new(StringComparer.Ordinal);
 
     private DesktopNotifier(string home, IOrgRegistryStore registry, ChangeProposalStore proposals, EventListener events,
-        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link)
+        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, Func<string, OwnerChoice?> choiceOf)
     {
-        (_home, _registry, _proposals, _events, _resolve, _link) = (home, registry, proposals, events, resolve, link);
+        (_home, _registry, _proposals, _events, _resolve, _link, _choiceOf) = (home, registry, proposals, events, resolve, link, choiceOf);
         _notified = [.. ReadOr(NotifiedPath(home), new Notified([])).Ids];
         _known = new HashSet<string>(_notified, StringComparer.Ordinal);
     }
@@ -52,10 +53,10 @@ internal sealed class DesktopNotifier
     }
 
     public static void Start(string home, IOrgRegistryStore registry, ChangeProposalStore proposals, EventListener events,
-        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, CancellationToken stopping)
+        Func<string, CancellationToken, Task<DesktopOrg?>> resolve, Func<string, string> link, Func<string, OwnerChoice?> choiceOf, CancellationToken stopping)
         => _ = Task.Run(async () =>
         {
-            var notifier = new DesktopNotifier(home, registry, proposals, events, resolve, link);
+            var notifier = new DesktopNotifier(home, registry, proposals, events, resolve, link, choiceOf);
             for (var round = 0; !stopping.IsCancellationRequested; round++)
             {
                 try
@@ -149,27 +150,30 @@ internal sealed class DesktopNotifier
 
     private async Task AddFailingWorkAsync(List<DesktopNotice> notices, List<string> alsoCovered, DesktopOrg org, CancellationToken ct)
     {
-        AddFailingWork(notices, alsoCovered, org.Record, await FailingWork.FindAsync(org.Engine, ct), _known.Contains, _stops, DateTimeOffset.UtcNow);
+        AddFailingWork(notices, alsoCovered, org.Record, await FailingWork.FindAsync(org.Engine, ct), _known.Contains, _choiceOf, _stops, DateTimeOffset.UtcNow);
         if (org.Inbox is { } inbox)
             foreach (var entry in (await inbox.Store.ListAsync(inbox.Scope, InboxStatus.Dead, null, 100, ct)).Entries)
-                notices.Add(Stopped(org.Record, $"stopped/{org.Record.OrgId}/{entry.EnvelopeId}/{entry.CompletedAtUtc?.ToUnixTimeMilliseconds()}"));
+                notices.Add(Stopped(org.Record, $"stopped/{org.Record.OrgId}/{entry.EnvelopeId}/{entry.CompletedAtUtc?.ToUnixTimeMilliseconds()}", MapPage(org.Record)));
     }
 
     /// <summary>
     /// One notice when something keeps failing, and one when it is given up, however many batches wait for it.
     /// </summary>
+    /// <param name="choiceOf">What the owner did about a delivery. They know what they stopped.</param>
     /// <param name="stops">
     /// When each thing last stopped. The batches of one outage are given up one after another, so later ones are silent until an
     /// hour passes without any, or a day since the last notice.
     /// </param>
     internal static void AddFailingWork(List<DesktopNotice> notices, List<string> alsoCovered, OrgDeploymentRecord org, IEnumerable<FailingWork> failing,
-        Func<string, bool> known, Dictionary<string, (DateTimeOffset Shown, DateTimeOffset Last)> stops, DateTimeOffset now)
+        Func<string, bool> known, Func<string, OwnerChoice?> choiceOf, Dictionary<string, (DateTimeOffset Shown, DateTimeOffset Last)> stops, DateTimeOffset now)
     {
         foreach (var work in failing)
         {
-            var ids = work.Batches.Select(b => work.Stopped ? $"stopped/{org.OrgId}/{b.BatchId}"
+            var choices = work.Batches.Select(b => choiceOf($"{org.OrgId}/{b.BatchId}")).ToList();
+            // What the owner sent again is news when it is given up again.
+            var ids = work.Batches.Select((b, i) => work.Stopped ? $"stopped/{org.OrgId}/{b.BatchId}{(choices[i] is { SentAgain: > 0 and var times } ? $"/{times}" : "")}"
                 : $"failing/{org.OrgId}/{b.BatchId}/{b.FirstFailedAtUtc?.ToUnixTimeMilliseconds()}").ToList();
-            var fresh = ids.Where(id => !known(id)).ToList();
+            var fresh = ids.Where((id, i) => !known(id) && !(work.Stopped && choices[i] is { Stopped: true })).ToList();
             alsoCovered.AddRange(ids.Except(fresh));
             if (fresh.Count == 0) continue;
             bool announce;
@@ -182,14 +186,14 @@ internal sealed class DesktopNotifier
             // While a batch that was announced still waits, it is the same outage.
             else announce = fresh.Count == ids.Count;
             if (announce)
-                notices.Add(work.Stopped ? Stopped(org, fresh[0]) : new DesktopNotice(fresh[0], "Work is delayed",
-                    $"{Plain(work.Effect)} in {Plain(org.OrgName)} keeps failing. The work isn't lost: it is still being retried.", MapPage(org)));
+                notices.Add(work.Stopped ? Stopped(org, fresh[0], DelayedWork.Page) : new DesktopNotice(fresh[0], "Work is delayed",
+                    $"{Plain(work.Effect)} in {Plain(org.OrgName)} keeps failing. The work isn't lost: it is still being retried.", DelayedWork.Page));
             alsoCovered.AddRange(announce ? fresh.Skip(1) : fresh);
         }
     }
 
-    private static DesktopNotice Stopped(OrgDeploymentRecord org, string id)
-        => new(id, "Work stopped", $"Something in {Plain(org.OrgName)} failed every time it was tried, so it stopped.", MapPage(org));
+    private static DesktopNotice Stopped(OrgDeploymentRecord org, string id, string page)
+        => new(id, "Work stopped", $"Something in {Plain(org.OrgName)} failed every time it was tried, so it stopped.", page);
 
     private static string MapPage(OrgDeploymentRecord org) => $"/mission/#map?org={Uri.EscapeDataString(org.OrgId)}";
 

@@ -98,6 +98,7 @@ async function approve(request) {
 
 const manage = owner => [el('p', {}, el('a', { href: '/mission/#map' }, 'Your organizations on the map')),
   el('p', {}, el('a', { href: '/owner/connections' }, 'AI model, tools and spending limits')),
+  el('p', {}, el('a', { href: '/owner/delayed' }, 'Delayed and stopped work')),
   owner.signedInAs ? el('p', { class: 'muted' }, `Signed in as ${owner.signedInAs}. `, el('a', { href: '/owner/history' }, 'What happened here'), ' · ',
     el('a', { href: '/owner/setup' }, 'Passkeys')) : null];
 const back = () => el('p', {}, el('a', { href: '/owner/approvals' }, 'See everything waiting for you'));
@@ -248,6 +249,7 @@ try {
   else if (page === 'proposals') await proposal(first);
   else if (page === 'tasks') await task(first, second);
   else if (page === 'connections') await (await import('/owner/connections.js')).connections({ el, show, action, api, approve, when, needsSetup });
+  else if (page === 'delayed') await (await import('/owner/delayed.js')).delayed({ el, show, action, api, approve, when, sentence, words, needsSetup, back });
   else await list();
 } catch (error) {
   show(error.status === 401 ? 'Open this from your AI app' : 'Something went wrong',

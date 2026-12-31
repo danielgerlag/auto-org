@@ -70,7 +70,7 @@ internal sealed class HostedAccess(HostedServer server)
     /// <summary>Needs nobody: health, how to sign in, and the owner pages' code.</summary>
     private static bool IsPublic(string method, string[] segs) => (HttpMethods.IsGet(method) || HttpMethods.IsHead(method))
         && (Is(segs, "healthz") || Is(segs, ".well-known", "oauth-protected-resource") || Is(segs, ".well-known", "oauth-protected-resource", "mcp")
-            || Is(segs, "owner", "login") || Is(segs, "owner", "callback") || Is(segs, "owner", "app.js") || Is(segs, "owner", "connections.js") || Is(segs, "owner", "app.css"));
+            || Is(segs, "owner", "login") || Is(segs, "owner", "callback") || Is(segs, "owner", "app.js") || Is(segs, "owner", "connections.js") || Is(segs, "owner", "delayed.js") || Is(segs, "owner", "app.css"));
 
     /// <summary>Reads that the map, the tools and the owner's pages need. Everything not listed here is refused.</summary>
     private static bool IsRead(string[] segs) => segs switch
@@ -99,7 +99,7 @@ internal sealed class HostedAccess(HostedServer server)
                 or ["desktop", "orgs", _, "events", _, "pause" or "resume" or "check"]
         : HttpMethods.IsPut(method) ? segs is ["desktop", "secrets", _] or ["desktop", "orgs", _, "spend"]
         : HttpMethods.IsDelete(method) ? segs is ["desktop", "model"] or ["desktop", "secrets" or "tools", _]
-        : IsRead(method) && segs is ["owner", "approvals" or "connections" or "setup" or "history"] or ["owner", "proposals", _] or ["owner", "tasks", _, _] or ["owner", "api", "history"]
+        : IsRead(method) && segs is ["owner", "approvals" or "connections" or "delayed" or "setup" or "history"] or ["owner", "proposals", _] or ["owner", "tasks", _, _] or ["owner", "api", "history" or "delayed"]
             or ["owner", "model" or "tools", "callback"];
 
     private static bool IsRead(string method) => HttpMethods.IsGet(method) || HttpMethods.IsHead(method);

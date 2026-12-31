@@ -180,6 +180,7 @@ internal sealed partial class DesktopTools(IHostLink host)
             text.AppendLine(work!["stopped"]!.GetValue<bool>()
                 ? $"Stopped: {Text(work, "effect")} failed and isn't tried again ({Count(work["count"]!.GetValue<int>(), "item")}, first at {Text(work, "since")})."
                 : $"Delayed: {Text(work, "effect")} has kept failing since {Text(work, "since")} ({Count(work["count"]!.GetValue<int>(), "item")}). It is still being retried, so don't send the work again.");
+        if (failing.Count > 0) text.AppendLine($"Only the user can retry it, stop it or send it again, here: {Text(org, "delayedUrl")}");
         foreach (var line in EventLines(org).Concat(ConnectionLines(org))) text.AppendLine(line);
         var sent = org["sent"] as JsonArray;
         // Said even when there is nothing: that older results are gone doesn't mean there never were any.
@@ -191,7 +192,7 @@ internal sealed partial class DesktopTools(IHostLink host)
         text.Append($"Full view: {Text(org, "missionUrl")}");
         return Result(text.ToString(), new
         {
-            orgId = org_id, title = Text(org, "orgName"), mode, status = state, summary, waiting = waiting.Count, failing,
+            orgId = org_id, title = Text(org, "orgName"), mode, status = state, summary, waiting = waiting.Count, failing, delayedUrl = failing.Count > 0 ? Text(org, "delayedUrl") : null,
             connections = org["connections"], events = org["events"], inputs = org["inputs"], sent, missionUrl = Text(org, "missionUrl"), approvalsUrl = Text(org, "approvalsUrl")
         });
     }

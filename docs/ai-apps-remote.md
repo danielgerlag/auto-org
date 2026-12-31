@@ -124,7 +124,7 @@ aorg-server owner reset --user <id>
 
 - **Tools are web services.** `http` and `mcp` tools need a public `https://` address. Programs, sandboxes, files, `[memories]`, `[skills]`, `[delivery]` and `[telemetry]` are refused. Addresses that lead to the server's own network are refused when connecting, so a DNS name can't get around it.
 - **Models:** OpenRouter, GitHub Copilot, or an OpenAI-compatible service, with each person's own key. The server's own keys are never used.
-- **No notifications.** Look at the approvals page, or ask the app what is waiting.
+- **No notifications.** Look at the approvals page, or ask the app what is waiting. The approvals page links to [work that keeps failing](/ai-apps/approvals#when-work-keeps-failing).
 - Up to 100 organizations per person. The $2 a day per organization and $5 for all drafts are per person too.
 - When a replica dies in the middle of something, another continues it after about 30 seconds. The work's receipt can stay `incomplete` although the work was done.
 

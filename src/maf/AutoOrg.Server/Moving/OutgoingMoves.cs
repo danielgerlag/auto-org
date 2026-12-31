@@ -99,7 +99,7 @@ internal sealed class OutgoingMoves(DesktopProfile profile, IOrgRegistryStore re
             var failing = (await running.Engine.ListRetryingOutboxBatchesAsync(CancellationToken.None).ConfigureAwait(false)).FirstOrDefault();
             throw new InvalidOperationException(failing is null
                 ? $"{org.OrgName} still has work in progress, so it wasn't moved. Try again when it is finished."
-                : $"{org.OrgName} wasn't moved, because {FailingWork.Describe(failing.Batch.CurrentEffect)} keeps failing and is still being retried. Try again when it works or was given up.");
+                : $"{org.OrgName} wasn't moved, because {FailingWork.Describe(failing.Batch.CurrentEffect)} keeps failing and is still being retried. Try again when it works, or stop it on the page for delayed work.");
         }
         var move = new OutgoingMove($"m_{Guid.NewGuid():N}", org.OrgId, server.TrimEnd('/'), name, Guid.NewGuid().ToString("N") + Guid.NewGuid().ToString("N"), OutgoingMove.Stopped, org.Status);
         _owner.Store.Delete(ParcelName(org.OrgId));
@@ -119,7 +119,10 @@ internal sealed class OutgoingMoves(DesktopProfile profile, IOrgRegistryStore re
             if (org.Inbox is { } inbox)
                 foreach (var status in new[] { InboxStatus.Queued, InboxStatus.Leased, InboxStatus.HandedOff })
                     open += (await inbox.Store.ListAsync(inbox.Scope, status, null, 1, ct).ConfigureAwait(false)).Entries.Count;
-            if (open == 0 && (await org.Engine.RefreshOutboxStatsAsync(ct).ConfigureAwait(false)).PendingBatches == 0) return true;
+            if (open > 0) continue;
+            // What was given up is counted too, but nothing works on it any more. It stays behind.
+            var pending = (await org.Engine.RefreshOutboxStatsAsync(ct).ConfigureAwait(false)).PendingBatches;
+            if (pending == 0 || pending <= (await org.Engine.ListDeadOutboxBatchesAsync(ct).ConfigureAwait(false)).Count) return true;
         }
         return false;
     }

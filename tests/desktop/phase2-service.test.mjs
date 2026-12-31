@@ -292,11 +292,13 @@ describe('phase 2: notifications', () => {
     const titled = title => on.notified().filter(n => n.title === title);
     await until('the delayed work', () => titled('Work is delayed').length, 60_000);
     assert.equal(titled('Work stopped').length, 0);
+    assert.ok(titled('Work is delayed')[0].url.endsWith(encodeURIComponent('/owner/delayed')));
     assert.match((await ai.call('show_org', { org_id: 'expenses' })).text, /Delayed: .* has kept failing since/);
     // An answer that refuses the request ends the retries.
     status = 400;
     await until('the stopped work', () => titled('Work stopped').length, 60_000);
     assert.match((await ai.call('show_org', { org_id: 'expenses' })).text, /Stopped: .* failed and isn't tried again/);
+    assert.ok(titled('Work stopped')[0].url.endsWith(encodeURIComponent('/owner/delayed')));
     assert.deepEqual([titled('Work is delayed').length, titled('Work stopped').length], [1, 1]);
   });
 

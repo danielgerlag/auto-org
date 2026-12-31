@@ -17,12 +17,21 @@ An AI app can build and run organizations for you. It can't make one real, or an
 | Pause an organization, or what it listens to | Change what a live organization connects or listens to |
 | | Start listening again after it stopped itself |
 | | Resume or delete a live organization, or delete one that was live before |
+| See that work keeps failing, and give you the link | [Retry, stop or resend](#when-work-keeps-failing) work that failed |
 
 ## What an approval covers
 
 The approval page shows what is asked for before you agree. Each approval is for one exact request and works once. If the organization changes first, the approval stops working.
 
 The computer stores only the public half of your passkey. Neither your app nor anything it can read is able to approve.
+
+## When work keeps failing
+
+A call that fails, such as a payment, is [tried again by itself for up to 23 hours](/persistence#failed-deliveries). The page **Delayed and stopped work** shows what failed, the last error, and when it tries next and gives up. The notification opens it, and the approvals page links to it. Each choice needs your passkey, in drafts too:
+
+- **Retry now** tries it again within a few seconds.
+- **Stop** ends the retries. An organization can't [move](/ai-apps-remote#move-an-organization-from-a-computer) while something is being retried, so this also frees it to move. What you stopped doesn't move with it.
+- **Send it again** is for work that stopped. After the 23 hours, check in the service itself whether it already happened, and confirm that on the page. The service may no longer recognize a repeat, so a payment could be paid twice.
 
 ## What this doesn't protect against
 

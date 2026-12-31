@@ -28,12 +28,18 @@ dd { margin: 0; overflow-wrap: anywhere; font-weight: 600; }
 .points li { border-left: 4px solid var(--line); padding: 8px 12px; margin: 0 0 8px; border-radius: 0 8px 8px 0; background: var(--card); }
 .points .danger { border-color: var(--danger); background: var(--danger-bg); }
 .points .warning { border-color: var(--warning); background: var(--warning-bg); }
+.points p { margin: 6px 0 0; }
 .points pre { margin: 6px 0 0; font: 13px/1.45 ui-monospace, monospace; white-space: pre-wrap; overflow-wrap: anywhere; color: var(--muted); }
 .points pre, dd { max-height: 45vh; overflow: auto; }
 summary { cursor: pointer; }
 .tag { display: inline-block; font-size: 13px; font-weight: 600; padding: 2px 9px; border-radius: 99px; border: 1px solid currentColor; color: var(--warning); margin: 0 0 12px; }
 label { display: block; margin: 0 0 14px; font-weight: 600; }
 input, select, textarea { display: block; width: 100%; margin-top: 5px; padding: 10px 12px; font: inherit; color: inherit; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+.check { display: flex; align-items: center; gap: 10px; margin: 14px 0 0; }
+.check input { width: 20px; height: 20px; margin: 0; flex: none; }
+.card dl { margin: 10px 0 0; }
+.card .points { margin-top: 14px; }
+.actions + p { margin-top: 24px; }
 .actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 24px; }
 button { font: inherit; font-weight: 600; padding: 11px 20px; border-radius: 9px; border: 1px solid var(--line); background: var(--card); color: var(--text); cursor: pointer; }
 button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }

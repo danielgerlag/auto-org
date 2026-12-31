@@ -92,6 +92,12 @@ SAFEGUARDS = [
      "string.Equals(provider, Current?.Driver, StringComparison.OrdinalIgnoreCase)", "a model connection of another kind"),
     ("live work survives a return to draft", DESKTOP + "OwnerGate.cs",
      '&& await WasLiveAsync(orgId, ctx.RequestAborted)) draft = false;', "&& false) draft = false;", "work stored while live"),
+    ("delayed work needs the owner", DESKTOP + "OwnerGate.cs",
+     "return Access.Delivery;", "return Access.Agent;", "D1-01"),
+    ("a late repeat needs a check", DESKTOP + "DelayedWork.cs",
+     "item.NeedsConfirmation && !checkedFirst)", "false)", "D1-02"),
+    ("errors of delayed work are redacted", DESKTOP + "DelayedWork.cs",
+     "batch.LastError is { } error ? redactor.Redact(error) : null", "batch.LastError", "D1-03"),
     ("double slashes are refused", DESKTOP + "OwnerGate.cs",
      """if (path.Contains("//", StringComparison.Ordinal) || path.Contains('\\\\'))""", "if (false)", "an approved request can only go"),
 

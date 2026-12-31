@@ -126,6 +126,25 @@ describe('phase 3: moving', { skip }, () => {
     watch.check();
   });
 
+  test('P3-06 delayed work keeps an organization here until its owner stops it', async () => {
+    const { ai, user } = await ready();
+    bank.refusal = { status: 503, text: 'closed for now' };
+    await ai.call('send_work', { ...claim('C2', 20), wait_sec: 1 });
+    await user.page.goto((await status(ai)).data.consentUrl);
+    await user.page.getByRole('button', { name: 'Approve', exact: true }).click();
+    await user.page.getByText(/wasn't moved, because PayoutApi\.transfer keeps failing.*stop it on the page for delayed work/).waitFor({ timeout: 40_000 });
+    assert.equal(here(), 'active');
+
+    await user.page.goto(`http://localhost:${home.endpoint().port}/owner/delayed`);
+    await user.page.getByRole('button', { name: 'Stop', exact: true }).click();
+    await user.page.getByText('Stopped. It isn’t tried again').waitFor();
+    await user.decide((await status(ai)).data.consentUrl);
+    assert.equal(here(), 'moving');
+    const offered = `/owner/api/proposals/${(await acceptUrl(ai)).split('/').at(-1)}`;
+    const { points } = (await on.http('GET', offered, undefined, { cookie: await signIn(on, 'ana') })).json;
+    assert.ok(points.some(p => /^1 deliveries that had failed for good are left behind/.test(p.text)));
+  });
+
   for (const [side, points] of [['computer', ['stopped', 'packed', 'sent', 'given-away', 'activated']], ['server', ['offer-stored', 'accepting', 'accepted', 'unpacking', 'started']]])
     for (const point of points)
       test(`P3-06 the ${side} dies at “${point}”`, async () => {
