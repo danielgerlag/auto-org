@@ -70,8 +70,9 @@ internal static class PluginPackages
     public static void Remove(string root, string id)
     {
         ValidateId(id);
-        RejectLink(root);
         var path = Path.Combine(root, id);
+        if (!Directory.Exists(path)) throw new InvalidDataException($"Plugin '{id}' is not installed.");
+        RejectLink(root);
         RejectLink(path);
         // Keep the package marker guard, but allow recovery from broken binaries or metadata.
         RejectLink(Path.Combine(path, "plugin.json"));

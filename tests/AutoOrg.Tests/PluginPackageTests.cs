@@ -33,6 +33,17 @@ public sealed class PluginPackageTests : IDisposable
         return Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(Archive)));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RemovingMissingPluginNamesThePlugin(bool existingRoot)
+    {
+        if (existingRoot) Directory.CreateDirectory(Root);
+        var error = new StringWriter();
+        Assert.Equal(1, PluginCommands.Run(["remove", "aws", "--plugin-dir", Root], TextWriter.Null, error));
+        Assert.Equal("error: Plugin 'aws' is not installed.", error.ToString().Trim());
+    }
+
     [Fact]
     public void LocalCommandsPreserveAssetsAndRefuseReplacement()
     {
