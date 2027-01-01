@@ -933,19 +933,26 @@ public abstract class OrgActorGrainBase(
     private PendingOutboxItemDto? FindDeliverable(DateTimeOffset now, HashSet<Guid> tried)
     {
         var pending = storage.State.PendingOutbox;
-        var reminders = pending.Where(i => i.Kind is "schedule_reminder" or "cancel_reminder").Select(TurnOf).ToHashSet(StringComparer.Ordinal);
+        // Block a whole turn if any of its reminder operations would overtake a pending change
+        // to the same name. A tool hold can last indefinitely, so unrelated reminders must still run.
+        static bool IsReminder(PendingOutboxItemDto item) => item.Kind is "schedule_reminder" or "cancel_reminder";
+        var reminders = pending.Where(IsReminder)
+            .ToLookup(TurnOf, i => i.TargetOrTool, StringComparer.Ordinal);
         var held = new HashSet<string>(StringComparer.Ordinal);
-        var (toolsHeld, remindersHeld) = (storage.State.HeldToolItemId is not null, false);
+        var remindersHeld = new HashSet<string>(StringComparer.Ordinal);
+        var toolsHeld = storage.State.HeldToolItemId is not null;
+        if (toolsHeld && storage.State.DeadOutbox.Find(i => i.ItemId == storage.State.HeldToolItemId) is { } head)
+            remindersHeld.UnionWith(storage.State.DeadOutbox.Where(i => IsReminder(i) && IsSameTurn(i, head)).Select(i => i.TargetOrTool));
         foreach (var item in pending)
         {
             var turn = TurnOf(item);
-            var (hasTool, hasReminder) = (item.TurnCallsTool, reminders.Contains(turn));
-            if (!held.Contains(turn) && !(hasTool && toolsHeld) && !(hasReminder && remindersHeld)
+            if (!held.Add(turn)) continue;
+            var names = reminders[turn];
+            if (!(item.TurnCallsTool && toolsHeld) && !remindersHeld.Overlaps(names)
                 && !(item.NextAttemptAtUtc > now) && !tried.Contains(item.ItemId))
                 return item;
-            held.Add(turn);
-            toolsHeld |= hasTool;
-            remindersHeld |= hasReminder;
+            toolsHeld |= item.TurnCallsTool;
+            remindersHeld.UnionWith(names);
         }
         return null;
     }
@@ -1225,8 +1232,8 @@ public abstract class OrgActorGrainBase(
             if (storage.State.HeldToolItemId == turn[0].ItemId)
             {
                 storage.State.HeldToolItemId = null;
-                var follower = storage.State.PendingOutbox.FindIndex(i => i.TurnCallsTool);
-                if (follower >= 0) index = follower;
+                // A pending non-tool turn may also be waiting on a reminder in this turn.
+                index = 0;
             }
             foreach (var item in turn) storage.State.DeadOutbox.Remove(item);
             storage.State.PendingOutbox.InsertRange(index, turn.Select(item => Requeued(item, confirmed)));

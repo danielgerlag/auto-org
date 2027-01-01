@@ -371,6 +371,34 @@ public sealed partial class OrleansOutboxParityTests
         Assert.Null((await rig.Desk.InspectStateAsync()).HeldToolItemId);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ADeadToolHoldOnlyBlocksConflictingReminderNames(bool alarmInDeadTurn)
+    {
+        await using var rig = await RetryRig.StartAsync(new DeliveryBindingEntry { OrleansHoldDeadTools = true });
+        rig.Silo.Ledger.During = _ => throw Http(HttpStatusCode.BadRequest);
+        await rig.TellAsync(alarmInDeadTurn ? "HoldAlarm" : "Work");
+        await rig.FlushAsync();
+        rig.Silo.Ledger.During = _ => Task.CompletedTask;
+        if (!alarmInDeadTurn) await rig.TellAsync("HoldAlarm");
+        await rig.TellAsync("CancelAlarm");
+        await rig.TellAsync("OtherAlarm");
+        await rig.FlushAsync();
+
+        var table = rig.Silo.Host.Services.GetRequiredService<IReminderTable>();
+        var state = await rig.Desk.InspectStateAsync();
+        Assert.NotNull(await table.ReadRow(rig.Desk.GetGrainId(), "aorg1:other"));
+        Assert.Null(await table.ReadRow(rig.Desk.GetGrainId(), "aorg1:alarm"));
+        string[] expected = alarmInDeadTurn ? ["cancel_reminder"] : ["irreversible_tool", "schedule_reminder", "cancel_reminder"];
+        Assert.Equal(expected, state.PendingOutbox.Select(i => i.Kind));
+
+        Assert.Equal(OutboxItemChange.Done, (await rig.Desk.RequeueDeadOutboxAsync(state.DeadOutbox.First().ItemId)).Change);
+        await rig.DrainAsync();
+        Assert.Null(await table.ReadRow(rig.Desk.GetGrainId(), "aorg1:alarm"));
+        Assert.NotNull(await table.ReadRow(rig.Desk.GetGrainId(), "aorg1:other"));
+    }
+
     [Fact]
     public async Task AWaitingCallHoldsBackLaterCallsButNotOtherTurns()
     {

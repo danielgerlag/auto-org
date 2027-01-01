@@ -49,6 +49,9 @@ public sealed partial class OrleansOutboxParityTests
           msg Ask(id: Id)
           msg Pass(id: Id)
           msg Settle(id: Id)
+          msg HoldAlarm(id: Id)
+          msg CancelAlarm(id: Id)
+          msg OtherAlarm(id: Id)
           msg Done(id: Id)
           msg Review(id: Id)
           task Approve(id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
@@ -70,6 +73,14 @@ public sealed partial class OrleansOutboxParityTests
               emit Work(s.id) -> Busy
             }
             on a: Ask from Client { emit Ask(a.id) -> Helper }
+            on h: HoldAlarm from Client {
+              call Ledger.charge(h.id, "alarm")
+              reminder alarm after 1h
+            }
+            on c: CancelAlarm from Client { cancel reminder alarm }
+            on o: OtherAlarm from Client { reminder other after 1h }
+            on reminder alarm { expired = true }
+            on reminder other { expired = true }
             on t: Settle from Client {
               call Ledger.charge(t.id, "settle")
               emit Work(t.id) -> Busy
