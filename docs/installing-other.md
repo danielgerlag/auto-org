@@ -56,34 +56,8 @@ Examples on `main` can be newer than these binaries. Check out the repository ta
 
 ### Install a messaging plugin
 
-For releases that include plugins, download the archive matching `aorg-server --version`.
-For example, use the GitHub CLI to download Kafka:
-
-```sh
-version=$(aorg-server --version | awk '{print $2}')
-gh release download "v$version" --repo danielgerlag/auto-org \
-  --pattern "aorg-plugin-kafka-$version.zip" --pattern SHA256SUMS.txt
-```
-
-Check the matching entry in `SHA256SUMS.txt` against trusted release metadata.
-Stop the server and set `TRUSTED_SHA256` to the expected digest before installing:
-
-```sh
-export AORG_PLUGIN_DIR="$HOME/.aorg/plugins"
-aorg-server plugin install "aorg-plugin-kafka-$version.zip" --sha256 "$TRUSTED_SHA256"
-aorg-server plugin list
-```
-
-See [plugin deployment](/server#distributing-trusted-messaging-plugins) for the trust
-model and [the Kafka walkthrough](/messaging/getting-started) for a source build.
-
-The **Test installers** workflow exercises the installed `aorg-server` on Homebrew,
-Chocolatey, and Scoop. It downloads all four plugins for the installed version,
-checks that a wrong digest fails, then installs, lists, and removes the plugins
-in a temporary directory. Releases through `0.1.0-preview.12` predate plugins.
-For a trusted same-repository PR, supply a `pr_run_id` with the `binaries-*`
-and `server-plugins` artifacts. The workflow uses that run's archives and checksums
-instead of a published release.
+Broker plugins are separate downloads. Follow the [server installation steps](/server#distributing-trusted-messaging-plugins)
+to install a release ZIP, or [run the Kafka example from source](/messaging/getting-started).
 
 ## Container image (`aorg-server`)
 

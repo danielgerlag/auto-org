@@ -64,6 +64,22 @@ version and a project named `Parcel.csproj`:
 python3 scripts/package_server_plugin.py Parcel/Parcel.csproj --id parcel --version 1.0.0 --output dist-release
 ```
 
+The script needs Python 3.9+ and the .NET 10 SDK. Choose an ID of 1 to 64
+lowercase letters, digits, or hyphens, starting with a letter or digit.
+It creates `dist-release/aorg-plugin-parcel-1.0.0.zip` with this `plugin.json`
+at the root:
+
+```json
+{"schemaVersion":1,"contractVersion":1,"id":"parcel","version":"1.0.0","entryAssembly":"Parcel.dll"}
+```
+
+The server accepts manifest schema 1 and messaging contract 1. It loads each
+plugin in a separate .NET load context but shares the host's `AutoOrg.Core`.
+Keep the portable .NET 10 publish output together, including the entry DLL,
+its `.deps.json`, dependencies, and any `runtimes/<rid>/native/` files.
+Check that native libraries support the target platform. The ZIP may contain
+up to 4,096 regular files and must fit within 512 MiB both compressed and expanded.
+
 Follow [trusted plugin installation](/server#distributing-trusted-messaging-plugins)
 to verify and install the archive. Start the appliance with `--plugin-dir` pointing
 at the installation root. A DLL alone is not an installed plugin.
