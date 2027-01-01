@@ -1,4 +1,3 @@
-using AutoOrg.Core;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Maf;
 
@@ -17,18 +16,7 @@ internal sealed record FailingWork(string Effect, bool Stopped, DateTimeOffset? 
 
     internal static IReadOnlyList<FailingWork> Group(IEnumerable<ActorDeliveryBatch> batches)
         => batches.Where(b => b.Dead || OutboxRetryPolicy.IsLate(b.Attempts))
-            .GroupBy(b => (Effect: Describe(b.CurrentEffect), b.Dead))
+            .GroupBy(b => (Effect: b.CurrentName, b.Dead))
             .Select(g => new FailingWork(g.Key.Effect, g.Key.Dead, g.Min(b => b.FirstFailedAtUtc), g.ToList()))
             .ToList();
-
-    public static string Describe(OutboxEffect? effect) => effect switch
-    {
-        InvokeIrreversibleToolOutbox tool => $"{tool.ToolName}.{tool.OpName}",
-        EmitMessageOutbox emit => $"emit {emit.MsgType} -> {emit.Target}",
-        RoleTaskOutbox task => $"assign {task.TaskName} -> {task.RoleName}",
-        AppendMemoryOutbox append => $"append {append.MemoryName}",
-        CurateMemoryOutbox curate => $"curate {curate.MemoryName}",
-        null => "replay",
-        _ => effect.GetType().Name
-    };
 }

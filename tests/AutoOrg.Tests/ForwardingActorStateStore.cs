@@ -35,10 +35,8 @@ internal abstract class ForwardingActorStateStore(IActorStateStore inner) : IAct
         => inner.RecordBatchFailureAsync(actorName, key, batchId, failure, ct);
     public virtual Task<ActorDeliveryBatch?> RecordClaimedBatchFailureAsync(string actorName, string key, string batchId, string owner, BatchFailure failure, CancellationToken ct = default)
         => inner.RecordClaimedBatchFailureAsync(actorName, key, batchId, owner, failure, ct);
-    public virtual Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default)
-        => inner.RequeueClaimedBatchAsync(actorName, key, batchId, owner, dead, restartWindow, ct);
-    public virtual Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
-        => inner.DiscardDeadBatchAsync(actorName, key, batchId, ct);
+    public virtual Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, int deliveredThrough, CancellationToken ct = default)
+        => inner.RequeueClaimedBatchAsync(actorName, key, batchId, owner, dead, restartWindow, deliveredThrough, ct);
     public virtual Task<bool> TryClaimBatchAsync(string actorName, string key, string batchId, string owner, TimeSpan lease, CancellationToken ct = default)
         => inner.TryClaimBatchAsync(actorName, key, batchId, owner, lease, ct);
     public virtual Task ReleaseBatchClaimAsync(string actorName, string key, string batchId, string owner, CancellationToken ct = default)

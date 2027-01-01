@@ -17,7 +17,7 @@ An AI app can build and run organizations for you. It can't make one real, or an
 | Pause an organization, or what it listens to | Change what a live organization connects or listens to |
 | | Start listening again after it stopped itself |
 | | Resume or delete a live organization, or delete one that was live before |
-| See that work keeps failing, and give you the link | [Retry, stop or resend](#when-work-keeps-failing) work that failed |
+| See that work keeps failing, and give you the link | [Decide what happens](#when-work-keeps-failing) with work that failed |
 
 ## What an approval covers
 
@@ -32,6 +32,10 @@ A call that fails, such as a payment, is [tried again by itself for up to 23 hou
 - **Retry now** tries it again within a few seconds.
 - **Stop** ends the retries. An organization can't [move](/ai-apps-remote#move-an-organization-from-a-computer) while something is being retried, so this also frees it to move. What you stopped doesn't move with it.
 - **Send it again** is for work that stopped. After the 23 hours, check in the service itself whether it already happened, and confirm that on the page. The service may no longer recognize a repeat, so a payment could be paid twice.
+- **It already went through** is for a stopped call that worked after all. It counts as done and isn't made again. What comes after it, such as telling you the result, goes on.
+- **Drop it** gives up the call and everything after it. The page lists what is lost. It can't be brought back.
+
+The organization's history says that you decided it. aorg can't check what really happened at the service, so look there first.
 
 ## What this doesn't protect against
 

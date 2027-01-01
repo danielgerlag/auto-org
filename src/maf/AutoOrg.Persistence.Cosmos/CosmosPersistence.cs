@@ -425,21 +425,12 @@ public sealed class CosmosActorStateStore : IActorStateStore
         return updated;
     }
 
-    public async Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, CancellationToken ct = default)
+    public async Task<bool> RequeueClaimedBatchAsync(string actorName, string key, string batchId, string owner, bool dead, bool restartWindow, int deliveredThrough, CancellationToken ct = default)
     {
         bool requeued = false;
         var written = await MutateClaimedAsync(actorName, key, batchId, owner,
-            raw => ActorStateCodec.RequeueBatch(raw, batchId, dead, restartWindow, out requeued), false, ct).ConfigureAwait(false);
+            raw => ActorStateCodec.RequeueBatch(raw, batchId, dead, restartWindow, deliveredThrough, out requeued), false, ct).ConfigureAwait(false);
         return written && requeued;
-    }
-
-    public async Task<bool> DiscardDeadBatchAsync(string actorName, string key, string batchId, CancellationToken ct = default)
-    {
-        bool discarded = false;
-        await MutateAsync(actorName, key, raw => raw is null ? null : ActorStateCodec.DiscardDeadBatch(raw, batchId, out discarded), ct).ConfigureAwait(false);
-        if (discarded)
-            await _leases.ForgetAsync(actorName, key, batchId, ct).ConfigureAwait(false);
-        return discarded;
     }
 
     public async Task<IReadOnlyList<ActorPersistedEntry>> LoadStalePendingOutboxesAsync(

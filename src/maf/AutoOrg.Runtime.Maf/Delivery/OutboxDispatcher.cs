@@ -151,8 +151,33 @@ public sealed class OutboxDispatcher
         }
     }
 
+    /// <summary>Notices when the call goes out, because it can fail before that.</summary>
+    private sealed class SentCall(IOrgToolAdapter tool) : IOrgToolAdapter
+    {
+        public bool Sent { get; private set; }
+        public string ToolName => tool.ToolName;
+        public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
+        {
+            Sent = true;
+            return tool.InvokeAsync(opName, ctx, args, ct);
+        }
+    }
+
     private async Task InvokeToolAsync(
         string corrId, ActorDecl actor, string key, InvokeIrreversibleToolOutbox call, string lawSha256, CancellationToken ct)
+    {
+        SentCall? sending = null;
+        try { await InvokeToolAsync(corrId, actor, key, call, lawSha256, tool => sending = new(tool), ct).ConfigureAwait(false); }
+        catch (Exception ex) when (sending is not { Sent: true })
+        {
+            DeliveryFailures.MarkNotSent(ex);
+            throw;
+        }
+    }
+
+    private async Task InvokeToolAsync(
+        string corrId, ActorDecl actor, string key, InvokeIrreversibleToolOutbox call, string lawSha256,
+        Func<IOrgToolAdapter, IOrgToolAdapter> watch, CancellationToken ct)
     {
         var spec = _instances.Current.Spec;
         using var activity = OrgTelemetry.Source.StartActivity("org.outbox");
@@ -170,7 +195,7 @@ public sealed class OutboxDispatcher
         var clock = Stopwatch.StartNew();
         var context = new OrgCallContext(
             corrId, actor.Name, IdempotencyKey: call.IdempotencyKey, CallerKey: actor.KeyBy is not null ? key : null);
-        var (result, costUsd) = await _budget.InvokeToolAsync(tool, call.OpName, context,
+        var (result, costUsd) = await _budget.InvokeToolAsync(watch(tool), call.OpName, context,
             OrgValueTypes.CoerceToolArgs(spec, call.ToolName, call.OpName, call.NamedArgs), ct).ConfigureAwait(false);
         var spent = _budget.Tracker.GetSnapshot(corrId);
         activity?.SetTag("org.budget.usd", spent.TotalUsd);
