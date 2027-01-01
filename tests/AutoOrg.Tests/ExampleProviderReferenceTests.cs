@@ -12,6 +12,19 @@ public sealed class ExampleProviderReferenceTests
         return dir?.FullName ?? throw new InvalidOperationException("Repository root not found.");
     }
 
+    [Theory]
+    [InlineData("Foundry", false)]
+    [InlineData("GitHubCopilot", false)]
+    [InlineData("CopilotSdk", true)]
+    public void OnlySdkHarnessRestoresCopilotCliDependencies(string provider, bool expected)
+    {
+        var path = Path.Combine(RepoRoot(), "src", "maf", $"AutoOrg.Runtime.{provider}", "obj", "project.assets.json");
+        using var assets = System.Text.Json.JsonDocument.Parse(File.ReadAllText(path));
+        var libraries = assets.RootElement.GetProperty("libraries").EnumerateObject().Select(p => p.Name).ToArray();
+        foreach (var dependency in new[] { "GitHub.Copilot.SDK", "Microsoft.Agents.AI.GitHub.Copilot" })
+            Assert.Equal(expected, libraries.Any(name => name.StartsWith(dependency + "/", StringComparison.OrdinalIgnoreCase)));
+    }
+
     [Fact]
     public void ExampleHosts_ReferenceEveryModelProviderPackage()
     {

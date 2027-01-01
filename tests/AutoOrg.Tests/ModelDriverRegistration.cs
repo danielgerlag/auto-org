@@ -3,6 +3,7 @@ using AutoOrg.Runtime.Bedrock;
 using AutoOrg.Runtime;
 using AutoOrg.Runtime.Foundry;
 using AutoOrg.Runtime.GitHubCopilot;
+using AutoOrg.Runtime.CopilotSdk;
 using AutoOrg.Runtime.OpenRouter;
 using AutoOrg.Runtime.Vertex;
 
@@ -18,5 +19,6 @@ internal static class ModelDriverRegistration
         OpenRouterModelDriver.Register();
         VertexModelDriver.Register();
         GitHubCopilotModelDriver.Register();
+        CopilotSdkModelDriver.Register();
     }
 }

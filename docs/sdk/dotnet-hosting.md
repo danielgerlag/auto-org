@@ -38,7 +38,19 @@ protocol = "chat_completions"
 To use Copilot models with MAF's agent loop, see [GitHub Copilot models](/copilot).
 The settings below select the Copilot SDK's agent loop instead.
 
-`AutoOrg.Runtime.Foundry` includes `Microsoft.Agents.AI.GitHub.Copilot` support, so any `.aorg` agent tier can run on the GitHub Copilot SDK without changing `.aorg` or C# code:
+The CLI and `aorg-server` include this harness. For a custom host, install the SDK package.
+The SDK may download the Copilot CLI during the build. Foundry and direct GitHub Copilot
+model packages can be installed independently without that download.
+
+```bash
+dotnet add package AutoOrg.Runtime.CopilotSdk --prerelease
+```
+
+If you previously used `AutoOrg.Runtime.Foundry` for `copilot_sdk`, add the new package
+and import `AutoOrg.Runtime.CopilotSdk` for SDK types. Hosts that register drivers
+explicitly must call `CopilotSdkModelDriver.Register()` before creating the engine.
+
+Select the harness for a tier in the bindings file.
 
 ```toml
 # Optional global Copilot SDK settings

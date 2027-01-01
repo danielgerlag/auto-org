@@ -7,7 +7,7 @@ using AutoOrg.Core;
 using AutoOrg.Persistence.AzureStorage;
 using AutoOrg.Persistence.Postgres;
 using AutoOrg.Runtime;
-using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime.CopilotSdk;
 using AutoOrg.Runtime.Maf;
 using AutoOrg.Sandbox.Docker;
 using AutoOrg.Sandbox.Kubernetes;

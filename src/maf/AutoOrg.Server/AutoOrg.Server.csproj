@@ -32,6 +32,7 @@
     <ProjectReference Include="..\AutoOrg.Runtime.OpenRouter\AutoOrg.Runtime.OpenRouter.csproj" />
     <ProjectReference Include="..\AutoOrg.Runtime.Vertex\AutoOrg.Runtime.Vertex.csproj" />
     <ProjectReference Include="..\AutoOrg.Runtime.GitHubCopilot\AutoOrg.Runtime.GitHubCopilot.csproj" />
+    <ProjectReference Include="..\AutoOrg.Runtime.CopilotSdk\AutoOrg.Runtime.CopilotSdk.csproj" />
     <ProjectReference Include="..\AutoOrg.Runtime.Orleans\AutoOrg.Runtime.Orleans.csproj" />
     <ProjectReference Include="..\AutoOrg.Persistence.Postgres\AutoOrg.Persistence.Postgres.csproj" />
     <ProjectReference Include="..\AutoOrg.Persistence.AzureStorage\AutoOrg.Persistence.AzureStorage.csproj" />

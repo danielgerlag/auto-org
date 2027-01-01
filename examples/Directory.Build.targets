@@ -5,5 +5,6 @@
     <ProjectReference Include="$(MSBuildThisFileDirectory)../src/maf/AutoOrg.Runtime.OpenRouter/AutoOrg.Runtime.OpenRouter.csproj" />
     <ProjectReference Include="$(MSBuildThisFileDirectory)../src/maf/AutoOrg.Runtime.Vertex/AutoOrg.Runtime.Vertex.csproj" />
     <ProjectReference Include="$(MSBuildThisFileDirectory)../src/maf/AutoOrg.Runtime.GitHubCopilot/AutoOrg.Runtime.GitHubCopilot.csproj" />
+    <ProjectReference Include="$(MSBuildThisFileDirectory)../src/maf/AutoOrg.Runtime.CopilotSdk/AutoOrg.Runtime.CopilotSdk.csproj" />
   </ItemGroup>
 </Project>

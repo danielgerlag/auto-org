@@ -1,7 +1,7 @@
 using System.Buffers;
 using System.Text.Json;
 using AutoOrg.Core;
-using AutoOrg.Runtime.Foundry;
+using AutoOrg.Runtime.CopilotSdk;
 using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
 using Xunit;

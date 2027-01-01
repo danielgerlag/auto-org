@@ -58,6 +58,7 @@ RULES = (
     (("src/maf/AutoOrg.Runtime.Foundry/*",), SHARED_RUNTIME),
     (("src/maf/AutoOrg.Runtime.Bedrock/*", "src/maf/AutoOrg.Runtime.OpenRouter/*",
       "src/maf/AutoOrg.Runtime.Vertex/*", "src/maf/AutoOrg.Runtime.GitHubCopilot/*",
+      "src/maf/AutoOrg.Runtime.CopilotSdk/*",
       "src/maf/AutoOrg.Contracts.Generator/*", "src/maf/AutoOrg.Telemetry.Otlp/*",
       "src/maf/AutoOrg.Sandbox.*/*"),
      DOTNET | {"python"}),
