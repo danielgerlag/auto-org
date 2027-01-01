@@ -127,12 +127,14 @@ def test_saved_messages_are_sent_although_their_turn_used_up_the_budget(start, b
 
     assert engine.get_actor_state("Inbox", "A") == {"answers": 1, "text": "answer 1"}
     assert len(model.requests) == 2 and len(deliveries.ids) == 2 and len(set(deliveries.ids)) == 1
-    assert "BUDGET_EXCEEDED" not in _kinds(engine) and not engine.escalations and not _pending(engine)
+    # Settlement reports the breach once. Replaying the saved answer doesn't check admission again.
+    assert _kinds(engine).count("BUDGET_EXCEEDED") == 1
+    assert len(engine.escalations) == 1 and not _pending(engine)
 
     # A new message still needs budget.
     _ask(engine, "ask-2")
     assert len(model.requests) == 2
-    assert _kinds(engine).count("BUDGET_EXCEEDED") == 1
+    assert _kinds(engine).count("BUDGET_EXCEEDED") == 2
 
 
 class CrashingThreads:

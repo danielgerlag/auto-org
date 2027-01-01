@@ -161,8 +161,8 @@ public partial class DotNetRuntimeTckAdapter
                     throw new InvalidDataException($"Expected nonempty script for {section}.{key}");
                 foreach (var a in answers)
                 {
-                    if (a is not JsonObject || a["failure"]?.GetValue<string>() is not (null or "unknown" or "temporary" or "permanent")
-                        || a["pause"]?.GetValue<string>() is "" or "modelRetry")
+                    if (a is not JsonObject answer || a["failure"]?.GetValue<string>() is not (null or "unknown" or "temporary" or "permanent")
+                        || (answer.TryGetPropertyValue("pause", out var pause) && pause?.GetValue<string>() is null or "" or "modelRetry"))
                         throw new InvalidDataException($"Invalid answer for {section}.{key}");
                     if (a["call"] is { } call)
                     {

@@ -171,6 +171,48 @@ public sealed class RuntimeComparisonTests
     }
 
     [Theory]
+    [InlineData("batch")]
+    [InlineData("tool arguments")]
+    [InlineData("effect arguments")]
+    [InlineData("extern arguments")]
+    [InlineData("contract flight")]
+    [InlineData("terminal outcome")]
+    public async Task Matching_omissions_cannot_pass(string omission)
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var sample = ComparisonCase.Generate(42, 0);
+            sample.Inputs["externs"]!["bounded"]![0]!["result"] = omission == "contract flight" ? -1 : 1;
+            var request = sample.Request(dir.FullName, sample.Manifest());
+            await using var runtime = new DotNetRuntimeTckAdapter();
+            var response = await runtime.InvokeAsync("run_scenario", request);
+            Assert.True(response.Ok, response.Describe());
+            Assert.Null(ScenarioEvidence.Compare(request, response, response));
+            var steps = response.Result!["steps"]!.AsArray();
+            var trace = steps.SelectMany(s => s!["observations"]!.AsArray()).OfType<JsonNode>().ToList();
+            var commit = trace.First(o => o["kind"]!.ToString() == "commit" && o["msgType"]!.ToString() == "Probe");
+            var check = steps.Single(s => s!["observations"]!.AsArray().Any(o => o!["kind"]!.ToString() == "extern"))!;
+            var events = check["events"]!.AsArray();
+            switch (omission)
+            {
+                case "batch": commit["batch"] = null; break;
+                case "tool arguments": trace.First(o => o["kind"]!.ToString() == "tool")["args"]!.AsObject().Clear(); break;
+                case "effect arguments": commit["batch"]!["effects"]![0]!["args"]!.AsObject().Remove("n"); break;
+                case "extern arguments": trace.First(o => o["kind"]!.ToString() == "extern")["args"]!.AsObject().Clear(); break;
+                case "contract flight": events.Remove(events.Single(e => e!["eventKind"]!.ToString() == "CONTRACT_VIOLATION")); break;
+                case "terminal outcome":
+                    var rows = check["observations"]!.AsArray();
+                    rows.Remove(rows.Single(o => o!["kind"]!.ToString() == "commit"));
+                    events.Remove(events.Single(e => e!["eventKind"]!.ToString() == "ACTOR_TURN"));
+                    break;
+            }
+            Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, response, response));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Theory]
     [InlineData("--builtin dotnet")]
     [InlineData("--builtin dotnet --builtin orleans")]
     [InlineData("--builtin dotnet --builtin dotnet --count 0")]
