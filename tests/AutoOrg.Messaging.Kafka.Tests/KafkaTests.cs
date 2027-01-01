@@ -106,6 +106,18 @@ public class KafkaTests
         Assert.Contains(missing, ex.Message);
     }
 
+    [Theory]
+    [InlineData("events", "not-an-id")]
+    [InlineData("^orders-.*", "AAAAAAAAAAAAAAAAAAAAAQ")]
+    public void TopicPinRequiresLiteralTopicAndKafkaId(string topic, string id)
+    {
+        var input = new MessagingInput("in", "bus", "Event", "Actor", "external",
+            new Dictionary<string, string> { ["topic"] = topic, ["group_id"] = "g", ["topic_id"] = id });
+        var error = Assert.Throws<OrgBindingsValidationException>(() =>
+            new KafkaProviderFactory().Validate(Unreachable, [input], []));
+        Assert.Contains("topic_id", error.Message);
+    }
+
     [Fact]
     public void ValidateRequiresOutputTopic()
     {
@@ -249,6 +261,37 @@ public class KafkaTests
             if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("AUTOORG_KAFKA_BOOTSTRAP_SERVERS")))
                 Skip = "Set AUTOORG_KAFKA_BOOTSTRAP_SERVERS to a disposable local broker.";
         }
+    }
+
+    [LocalKafkaFact]
+    public async Task ReplacementTopicCannotReuseAnInboxIdentity()
+    {
+        var servers = Environment.GetEnvironmentVariable("AUTOORG_KAFKA_BOOTSTRAP_SERVERS")!;
+        var topic = $"identity-{Guid.NewGuid():N}";
+        using var admin = new AdminClientBuilder(new AdminClientConfig { BootstrapServers = servers }).Build();
+        Task CreateTopic() => admin.CreateTopicsAsync([new() { Name = topic, NumPartitions = 1, ReplicationFactor = 1 }]);
+        await CreateTopic();
+        var original = (await admin.DescribeTopicsAsync(TopicCollection.OfTopicNames([topic])))
+            .TopicDescriptions.Single().TopicId.ToString();
+        var identity = new KafkaProvider.TopicIdentity(null);
+        await identity.VerifyAsync(admin, topic);
+        Assert.False(identity.NeedsCheck);
+        await admin.DeleteTopicsAsync([topic]);
+        await CreateTopic();
+        identity.NeedsCheck = true;
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() => identity.VerifyAsync(admin, topic));
+        Assert.Contains("changed ID", error.Message);
+
+        // A fresh host with the persisted binding must also refuse offset zero.
+        await using var provider = Create(servers);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var input = new MessagingInput("in", "bus", "Event", "Actor", "external",
+            new Dictionary<string, string> { ["group_id"] = topic, ["topic"] = topic, ["topic_id"] = original });
+        await provider.SendAsync(new("out", "bus", "Event", input.Options),
+            new("fresh", [1], new Dictionary<string, string>(), new Dictionary<string, string>()), stop.Token);
+        var mismatch = await Assert.ThrowsAsync<InvalidDataException>(() => provider.RunAsync(input,
+            (_, _) => throw new InvalidOperationException("Unexpected admission"), stop.Token));
+        Assert.Contains("changed ID", mismatch.Message);
     }
 
     [LocalKafkaFact]

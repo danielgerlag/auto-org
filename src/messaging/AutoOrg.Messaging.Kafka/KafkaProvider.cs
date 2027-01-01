@@ -16,7 +16,10 @@ public sealed class KafkaProviderFactory : IMessagingProviderFactory
         KafkaProvider.Required(connection.Options, "bootstrap_servers");
         foreach (var input in inputs)
         {
-            KafkaProvider.Required(input.Options, "topic");
+            var topic = KafkaProvider.Required(input.Options, "topic");
+            if (input.Options.TryGetValue("topic_id", out var id) &&
+                (topic.StartsWith('^') || id.Length != 22 || id.Any(c => !char.IsAsciiLetterOrDigit(c) && c is not ('-' or '_'))))
+                throw new OrgBindingsValidationException("Kafka 'topic_id' requires a literal topic and a 22-character Kafka ID.");
             KafkaProvider.Required(input.Options, "group_id");
         }
         foreach (var output in outputs) KafkaProvider.Required(output.Options, "topic");
@@ -58,19 +61,22 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
                 warn($"Kafka input '{topic}': {error.Code} ({error.Reason}).");
             }
 
+            var identity = new TopicIdentity(input.Options.GetValueOrDefault("topic_id"));
             await RunSubscriptionAsync(topic, admit, linked.Token, Warn, () =>
                 new ConsumerBuilder<byte[], byte[]>(new ConsumerConfig
                 {
                     BootstrapServers = servers, GroupId = group, AutoOffsetReset = AutoOffsetReset.Earliest,
                     EnableAutoCommit = false, EnableAutoOffsetStore = false
-                }).SetErrorHandler((_, error) => Warn(error)).Build());
+                }).SetPartitionsAssignedHandler((_, _) => identity.NeedsCheck = true)
+                  .SetErrorHandler((_, error) => Warn(error)).Build(), identity);
         }, cancellationToken);
     }
 
     internal static async Task RunSubscriptionAsync(string topic,
         Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, CancellationToken token,
-        Action<Error> warn, Func<IConsumer<byte[], byte[]>> create)
+        Action<Error> warn, Func<IConsumer<byte[], byte[]>> create, TopicIdentity? identity = null)
     {
+        identity ??= new TopicIdentity(null);
         while (!token.IsCancellationRequested)
         {
             using var consumer = create();
@@ -79,9 +85,17 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
                 // The admin borrows the consumer handle and must be disposed before Close().
                 // Regex subscriptions have no single topic to describe.
                 using var admin = topic.StartsWith('^') ? null : new DependentAdminClientBuilder(consumer.Handle).Build();
+                identity.NeedsCheck = true;
                 consumer.Subscribe(topic);
-                await ConsumeAsync(consumer, admit, token, warn,
-                    admin is null ? null : () => CheckTopicAsync(admin, topic, warn));
+                void Report(Error error)
+                {
+                    if (error.Code is ErrorCode.UnknownTopicOrPart or ErrorCode.Local_UnknownTopic or ErrorCode.UnknownTopicId)
+                        identity.NeedsCheck = true;
+                    warn(error);
+                }
+                await ConsumeAsync(consumer, admit, token, Report,
+                    admin is null ? null : () => CheckTopicAsync(admin, topic, Report),
+                    beforeAdmission: admin is null ? null : () => identity.VerifyAsync(admin, topic));
                 return;
             }
             catch (KafkaException ex) when (TransientError(ex) is { } error)
@@ -115,6 +129,40 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
         return failures.All(Retry) ? failures.FirstOrDefault() : null;
     }
 
+    // Keep the existing cross-SDK message ID stable. Verify once per assignment and after
+    // topic loss, retaining the expected ID across consumer replacements for this input.
+    internal sealed class TopicIdentity(string? expected)
+    {
+        public bool NeedsCheck { get; set; } = true;
+
+        public async Task VerifyAsync(IAdminClient admin, string topic)
+        {
+            if (!NeedsCheck) return;
+            try
+            {
+                var result = await admin.DescribeTopicsAsync(TopicCollection.OfTopicNames([topic]),
+                    new() { RequestTimeout = TimeSpan.FromSeconds(2) });
+                var id = result.TopicDescriptions.Single().TopicId;
+                if (id is null || (id.MostSignificantBits == 0 && id.LeastSignificantBits == 0))
+                {
+                    if (expected != null) throw new InvalidDataException($"Kafka cannot verify the topic ID of '{topic}'.");
+                }
+                else
+                {
+                    expected ??= id.ToString();
+                    if (expected != id.ToString())
+                        throw new InvalidDataException($"Kafka topic '{topic}' changed ID from {expected} to {id}. Use a new input name and group for the replacement topic.");
+                }
+                NeedsCheck = false;
+            }
+            catch (Confluent.Kafka.Admin.DescribeTopicsException ex)
+            {
+                throw new KafkaException(ex.Results.TopicDescriptions.Single().Error);
+            }
+            finally { await Task.Yield(); } // Leave the admin poll thread before returning or closing.
+        }
+    }
+
     private static async Task CheckTopicAsync(IAdminClient admin, string topic, Action<Error> warn)
     {
         // Kafka may stop reporting an unavailable topic after the first rebalance.
@@ -133,7 +181,7 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
 
     internal static async Task ConsumeAsync(IConsumer<byte[], byte[]> consumer,
         Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, CancellationToken token,
-        Action<Error> warn, Func<Task>? checkTopic, TimeSpan? probeInterval = null)
+        Action<Error> warn, Func<Task>? checkTopic, TimeSpan? probeInterval = null, Func<Task>? beforeAdmission = null)
     {
         var idleTimeout = probeInterval ?? TimeSpan.FromSeconds(15);
         var lastActivity = Stopwatch.GetTimestamp();
@@ -164,6 +212,8 @@ internal sealed class KafkaProvider(string servers, Action<string> warn,
                 continue;
             }
             lastActivity = Stopwatch.GetTimestamp();
+            if (beforeAdmission != null) await beforeAdmission();
+            token.ThrowIfCancellationRequested();
             var message = Decode(record);
             AdmissionDisposition result;
             try { result = await admit(message, token); }
