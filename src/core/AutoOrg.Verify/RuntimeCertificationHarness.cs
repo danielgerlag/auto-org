@@ -809,13 +809,13 @@ public static partial class RuntimeCertificationHarness
             }
         }, ct);
         var decs = rCommit.Result?["decisionsEvaluated"]?.AsArray();
-        var outbox = rCommit.Result?["outbox"]?.AsArray();
         bool sortedSetOk = rCommit.Ok && rCommit.Result?["outcome"]?.GetValue<string>() == "committed"
             && decs is not null && decs.Any(d => d?["result"]?.GetValue<string>() == "{RiskLead,SecurityLead}");
-        var idem1 = outbox?.FirstOrDefault(o => o?["kind"]?.GetValue<string>() == "irreversible_tool")?["idempotencyKey"]?.GetValue<string>();
         checks.Add(new("2.4", "Canonical sorted set decision summary ({RiskLead,SecurityLead})", sortedSetOk, sortedSetOk ? "{RiskLead,SecurityLead}" : rCommit.Describe()));
 
         // 2.5 Idempotency key colon escaping: ("a:b", "c") != ("a", "b:c")
+        var outbox = rCommit.Result?["outbox"]?.AsArray();
+        var idem1 = outbox?.FirstOrDefault(o => o?["kind"]?.GetValue<string>() == "irreversible_tool")?["idempotencyKey"]?.GetValue<string>();
         var rCommit2 = await adapter.InvokeAsync("step_turn", new JsonObject
         {
             ["bundle"] = ParseBundleObj(bundleV1),
@@ -1043,10 +1043,10 @@ public static partial class RuntimeCertificationHarness
             c?["tool"]?.GetValue<string>() == "LedgerApi"
             && c?["op"]?.GetValue<string>() == "commit_work"
             && c?["idempotencyKey"]?.GetValue<string>() == "tck-idem-rec-1");
-        int remaining = r.Result?["remainingPendingOutboxCount"]?.GetValue<int>() ?? -1;
-
         checks.Add(new("4.1", "Recovers cross-runtime versioned .actor.json and flushes pending batches", r.Ok && recovered == 1 && matchCall,
             r.Ok ? $"recovered={recovered}, matchCall={matchCall}" : r.Describe()));
+
+        int remaining = r.Result?["remainingPendingOutboxCount"]?.GetValue<int>() ?? -1;
         checks.Add(new("4.2", "Clears pending outbox after durable recovery", r.Ok && remaining == 0,
             !r.Ok ? r.Describe() : $"remainingPendingOutboxCount={remaining}"));
     }
@@ -1068,17 +1068,16 @@ public static partial class RuntimeCertificationHarness
             ["bindingsPath"] = bindingsPath
         }, ct);
 
-        bool proposeQuarantined = r.Ok && (r.Result?["proposeQuarantined"]?.GetValue<bool>() ?? false);
-        bool quarantinePersisted = r.Ok && (r.Result?["quarantineVerified"]?.GetValue<bool>() ?? false);
-        bool selectiveCurateOk = r.Ok && (r.Result?["selectiveCurateOk"]?.GetValue<bool>() ?? false);
-        bool aclDenied = r.Ok && (r.Result?["unauthorizedWriteDenied"]?.GetValue<bool>() ?? false);
-        bool privateIsolated = r.Ok && (r.Result?["privateMemoryIsolated"]?.GetValue<bool>() ?? false);
-
-        checks.Add(new("5.1", "propose writes to quarantine without mutating canonical memory", proposeQuarantined, r.Describe()));
-        checks.Add(new("5.2", "Selective per-entry curation promotes one item and keeps remaining proposals", selectiveCurateOk, r.Describe()));
-        checks.Add(new("5.3", "Denies unauthorized memory write/curate grants", aclDenied, r.Describe()));
-        checks.Add(new("5.4", "Isolates private_memory from cross-agent reads", privateIsolated, r.Describe()));
-        checks.Add(new("5.5", "Reopening a backend retains durable quarantine", quarantinePersisted, !r.Ok ? r.Describe() : $"quarantineVerified={quarantinePersisted}"));
+        void Check(string id, string name, string field)
+        {
+            var passed = r.Ok && r.Result?[field]?.GetValue<bool>() == true;
+            checks.Add(new(id, name, passed, passed ? $"{field}=true" : $"Expected {field}=true, got {r.Describe()}"));
+        }
+        Check("5.1", "propose writes to quarantine without mutating canonical memory", "proposeQuarantined");
+        Check("5.2", "Selective per-entry curation promotes one item and keeps remaining proposals", "selectiveCurateOk");
+        Check("5.3", "Denies unauthorized memory writes", "unauthorizedWriteDenied");
+        Check("5.4", "Isolates private_memory from cross-agent reads", "privateMemoryIsolated");
+        Check("5.5", "Reopening a backend retains durable quarantine", "quarantineVerified");
     }
 
     private static async Task RunSuite6BindingsValidationAsync(
@@ -1317,7 +1316,10 @@ public static partial class RuntimeCertificationHarness
         }, ct);
 
         int primaryTools = r.Result?["primaryToolCalls"]?.GetValue<int>() ?? -1;
+        checks.Add(new("8.1", "Shadow mode executes zero shadow irreversible tool calls (even when shadow intends Auto)", r.Ok && primaryTools == 1, !r.Ok ? r.Describe() : $"primaryToolCalls={primaryTools}"));
         int divergedCount = r.Result?["divergedCount"]?.GetValue<int>() ?? -1;
+        checks.Add(new("8.2", "Detects primary vs shadow decision/outbox divergence", r.Ok && divergedCount >= 1, !r.Ok ? r.Describe() : $"divergedCount={divergedCount}"));
+
         bool logValid = false;
         if (r.Ok && File.Exists(diffLog))
         {
@@ -1345,8 +1347,6 @@ public static partial class RuntimeCertificationHarness
             catch { logValid = false; }
         }
 
-        checks.Add(new("8.1", "Shadow mode executes zero shadow irreversible tool calls (even when shadow intends Auto)", r.Ok && primaryTools == 1, !r.Ok ? r.Describe() : $"primaryToolCalls={primaryTools}"));
-        checks.Add(new("8.2", "Detects primary vs shadow decision/outbox divergence", r.Ok && divergedCount >= 1, !r.Ok ? r.Describe() : $"divergedCount={divergedCount}"));
         checks.Add(new("8.3", "Writes structured cross-runtime shadow-diff.jsonl readable by aorg shadow-report", logValid, !r.Ok ? r.Describe() : $"logValid={logValid}"));
         checks.Add(await CheckStatelessRecordsAsync(adapter, tmpDir, ct));
     }
@@ -1414,16 +1414,17 @@ public static partial class RuntimeCertificationHarness
         }, ct);
 
         var nodes = r.Result?["nodes"]?.AsArray();
-        var edges = r.Result?["edges"]?.AsArray();
         bool hasNodes = r.Ok && nodes is not null
             && nodes.Any(n => n?["id"]?.GetValue<string>() == "GateActor")
             && nodes.Any(n => n?["id"]?.GetValue<string>() == "SharedPlaybook");
+        checks.Add(new("9.1", "Topology includes actor and memory nodes", hasNodes, hasNodes ? "GateActor + SharedPlaybook present" : r.Describe()));
+
+        var edges = r.Result?["edges"]?.AsArray();
         bool hasCurateEdge = r.Ok && edges is not null
             && edges.Any(e => e?["source"]?.GetValue<string>() == "GateActor"
                               && e?["target"]?.GetValue<string>() == "SharedPlaybook"
                               && e?["label"]?.GetValue<string>() == "curate");
 
-        checks.Add(new("9.1", "Topology includes actor and memory nodes", hasNodes, hasNodes ? "GateActor + SharedPlaybook present" : r.Describe()));
         checks.Add(new("9.2", "Topology includes curate edge from GateActor -> SharedPlaybook", hasCurateEdge, hasCurateEdge ? "curate edge present" : r.Describe()));
     }
 

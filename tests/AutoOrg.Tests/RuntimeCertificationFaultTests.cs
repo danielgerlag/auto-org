@@ -108,6 +108,23 @@ public sealed class RuntimeCertificationFaultTests
     }
 
     [Theory]
+    [InlineData("malformed-outbox", "2.5")]
+    [InlineData("malformed-remaining", "4.2")]
+    [InlineData("malformed-quarantine", "5.5")]
+    [InlineData("malformed-divergence", "8.2")]
+    [InlineData("malformed-edges", "9.2")]
+    public async Task Malformed_later_field_keeps_earlier_results_from_the_same_response(string fault, string check)
+    {
+        await using var broken = new BrokenAdapter(fault);
+        var report = await RuntimeCertificationHarness.RunAsync(broken, check.Split('.')[0]);
+        var checks = Assert.Single(report.Suites).Checks;
+        var failed = Assert.Single(checks, c => !c.Passed && !c.NotRun);
+        Assert.Equal(check, failed.Id);
+        Assert.All(checks.TakeWhile(c => c != failed), c => Assert.True(c.Passed));
+        Assert.All(checks.SkipWhile(c => c != failed).Skip(1), c => Assert.True(c.NotRun));
+    }
+
+    [Theory]
     [InlineData("untrusted-signature", "1.7", "UNTRUSTED_SIGNATURE")]
     [InlineData("wrong-acl", "2.1", "UNSUPPORTED_OP")]
     [InlineData("lost-key", "2.5", "Expected distinct keys")]
@@ -150,6 +167,21 @@ public sealed class RuntimeCertificationFaultTests
             var result = r.Result;
             switch (fault)
             {
+                case "malformed-outbox" when (p["envelope"]?["envelopeId"]?.ToString() == "c"):
+                    result!["outbox"] = "not an array";
+                    break;
+                case "malformed-remaining" when op == "recover_outbox":
+                    result!["remainingPendingOutboxCount"] = "not a number";
+                    break;
+                case "malformed-quarantine" when op == "memory_test":
+                    result!["quarantineVerified"] = "not a boolean";
+                    break;
+                case "malformed-divergence" when op == "shadow_turn":
+                    result!["divergedCount"] = "not a number";
+                    break;
+                case "malformed-edges" when op == "build_topology":
+                    result!["edges"] = "not an array";
+                    break;
                 case "untrusted-signature" when r.Rejected("UNTRUSTED_SIGNATURE"):
                     return new(true, new JsonObject { ["contractSha256"] = p["bundle"]!["contractSha256"]!.DeepClone(),
                         ["lawSha256"] = p["bundle"]!["lawSha256"]!.DeepClone() });

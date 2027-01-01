@@ -334,12 +334,13 @@ CI runs `Category=CertificationFault` in the .NET job. Each targeted fault wraps
 | Targeted checks | Faults |
 | --- | --- |
 | 1.7, 7.1, 7.3 | Accept an untrusted certificate, a changed ingress body or a changed signed task |
+| 2.5, 4.2, 5.5, 8.2, 9.2 | Malformed later field in a shared response; completed checks must stand and only the remaining checks are skipped |
 | 2.1, 2.5, 2.6, 2.7, 4.1 | Unsupported instead of ACL denial, missing execution keys, forgotten processed IDs, wrong contract error, lost recovery key |
 | 3.3, 5.3, 10.1 | Retain a revoked read grant, allow an ungranted write, ignore a budget breach |
 | 6.6, 12.3, 13.1, 14.2 | Wrong reason for invalid egress, unknown schema, invalid backoff or path escape |
 | 13.4, 13.12 | Ignore `max_hops` or never end the retry window |
 
-No targeted mutation yet: 1.1–1.6, 1.8–1.10, 2.2–2.4, 2.8, 3.1–3.2, 3.4, 4.2, 5.1–5.2, 5.4–5.5, 6.1–6.5, 7.2, 7.2b, 7.4, suites 8–9, 10.2–10.3, suite 11, 12.1–12.2, 12.4–12.7, 13.2–13.3, 13.5–13.11, 13.13–13.14, 14.0–14.1, 14.3–14.11 and suite 15.
+No targeted mutation yet: 1.1–1.6, 1.8–1.10, 2.2–2.4, 2.8, 3.1–3.2, 3.4, 5.1–5.2, 5.4, 6.1–6.5, 7.2, 7.2b, 7.4, 8.1, 8.3–8.4, 9.1, 10.2–10.3, suite 11, 12.1–12.2, 12.4–12.7, 13.2–13.3, 13.5–13.11, 13.13–13.14, 14.0–14.1, 14.3–14.11 and suite 15.
 
 **Engine-coverage gaps for the next harness revision:** 10.1 exercises the budget tracker, not whether the engine stops or escalates work. Suite 5 calls the memory broker, not whether the engine supplies and enforces grants on each turn. Mutating those reported observations proves the harness checks them, not that it would catch an engine bypass. The adapter still summarizes some probes; certification is not independent verification of a dishonest adapter.
 
