@@ -84,7 +84,7 @@ public sealed class OrleansActorRecord
     [Id(8)] public long ReminderTickSeq { get; set; }
     [Id(9)] public List<PendingOutboxItemDto> DeadOutbox { get; set; } = [];
     // Keyed by declaration name so rescheduling replaces the prior correlation.
-    [Id(11)] public Dictionary<string, string>? ReminderCorrelations { get; set; }
+    [Id(12)] public Dictionary<string, string>? ReminderCorrelations { get; set; }
     [Id(10)] public HashSet<string> EffectLedger { get; set; } = new(StringComparer.Ordinal);
 }
 
@@ -445,10 +445,10 @@ public abstract class OrgActorGrainBase(
         PendingOutbox = [.. src.PendingOutbox],
         Escalations = [.. src.Escalations],
         StashedEnvelopes = [.. src.StashedEnvelopes],
+        ReminderCorrelations = src.ReminderCorrelations is null ? null : new(src.ReminderCorrelations, StringComparer.Ordinal),
         ActiveBundleJson = src.ActiveBundleJson,
         ResolvedRoleTaskGates = new Dictionary<string, string>(src.ResolvedRoleTaskGates, StringComparer.Ordinal),
         DeadOutbox = [.. src.DeadOutbox],
-        ReminderCorrelations = src.ReminderCorrelations is null ? null : new(src.ReminderCorrelations, StringComparer.Ordinal),
         ReminderTickSeq = src.ReminderTickSeq
     };
 
