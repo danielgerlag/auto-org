@@ -126,7 +126,6 @@ public sealed class StdioRuntimeTckAdapter : IRuntimeTckAdapter
         try
         {
             var id = Interlocked.Increment(ref _seq);
-            lock (_stderrLock) _stderrBuf.Clear();
             var req = new JsonObject
             {
                 ["id"] = id,

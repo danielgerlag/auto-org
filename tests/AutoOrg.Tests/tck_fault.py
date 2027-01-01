@@ -11,6 +11,8 @@ for line in sys.stdin:
     op = request["op"]
     response = {"id": request["id"], "ok": True}
     if op == "hello":
+        if fault == "crash":
+            print("last diagnostic", file=sys.stderr, flush=True)
         if fault == "permanent" and Path(args[0]).exists():
             sys.exit("restart failed")
         response["result"] = {
@@ -24,7 +26,8 @@ for line in sys.stdin:
         turns += 1
         response["result"] = {"outcome": "acl_denied"}
     elif op == "step_turn" and fault != "refuse":
-        print("last diagnostic", file=sys.stderr, flush=True)
+        if fault != "crash":
+            print("last diagnostic", file=sys.stderr, flush=True)
         if fault == "permanent":
             Path(args[0]).touch()
         if fault == "timeout":
