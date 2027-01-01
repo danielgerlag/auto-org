@@ -1,7 +1,16 @@
 # AutoOrg.Messaging.Aws
 
-Install `AutoOrg.Messaging.Aws` alongside the matching AutoOrg SDK. Pass
-`typeof(AwsMessagingProviderFactory).Assembly` from `AutoOrg.Messaging.Aws`
+For a local install, pack both projects from the same checkout and use the
+resulting folder as a NuGet source (replace the sample project path):
+
+```sh
+dotnet pack src/core/AutoOrg.Core -o .scratch/nuget
+dotnet pack src/messaging/AutoOrg.Messaging.Aws -o .scratch/nuget
+dotnet add path/to/App.csproj package AutoOrg.Messaging.Aws --version "$(dotnet msbuild src/messaging/AutoOrg.Messaging.Aws -getProperty:Version)" --no-restore
+dotnet restore path/to/App.csproj -p:RestoreAdditionalProjectSources="$PWD/.scratch/nuget"
+```
+
+Pass `typeof(AwsMessagingProviderFactory).Assembly` from `AutoOrg.Messaging.Aws`
 to `MessagingProviders.Discover` in the trusted assembly list. For the server,
 stage the **whole** portable plugin directory, not just the provider DLL:
 
@@ -40,11 +49,13 @@ message = "Alert"
 trace = "envelope.correlation_id"
 ```
 
-Grant `sqs:GetQueueUrl` plus `sqs:GetQueueAttributes`, `sqs:ReceiveMessage`,
-`sqs:ChangeMessageVisibility` and `sqs:DeleteMessage` for inputs, and
+Grant `sqs:GetQueueUrl`, `sqs:GetQueueAttributes`, `sqs:ReceiveMessage` and
+`sqs:DeleteMessage` on inputs, `sqs:GetQueueUrl` and `sqs:SendMessage` on
+their configured dead-letter queues, and
 `sqs:GetQueueUrl` and `sqs:SendMessage` or `sns:Publish` for outputs.
 Each output selects one destination. Bodies are UTF-8 JSON. Set `key` on
-FIFO outputs for the group ID; the logical ID is the deduplication ID.
+FIFO outputs for the group ID; the deduplication ID is lowercase SHA-256
+hex of the UTF-8 logical ID.
 The SDK must return a message ID to confirm publication, not subscriber delivery.
 
 String and number attributes become headers; binary attributes use base64.
@@ -54,9 +65,15 @@ key, falling back to SQS `MessageId` and `MessageGroupId`. These count toward
 the ten-attribute limit. Receipt handles never identify messages.
 
 One delivery per poll. Set visibility longer than worst-case durable admission;
-there is no lease renewal. Only `Accept` deletes. `Retry` and admission exceptions
-wait for visibility expiry. `Reject` releases immediately for redrive, so the
-same message can be seen again until `maxReceiveCount` is exhausted. Cancel
+there is no lease renewal. `Accept` deletes after durable admission. `Retry`
+and admission exceptions wait for visibility expiry. `Reject` copies the body
+and attributes to the policy's dead-letter queue and deletes the source only
+after SQS confirms that transfer. If no logical ID exists and an attribute slot
+is free, the copy carries the original SQS ID as `autoorg-id`. Failed transfers
+leave the source for native redrive. Transfer and delete are not atomic: a crash,
+expired receipt or lost response can cause redelivery and duplicate copies.
+Transient poll errors back off for two seconds. Stale receipts are logged;
+other deletion errors propagate. Cancel
 and await consumers before disposing the provider. Expect at-least-once delivery.
 
 Run `dotnet test tests/AutoOrg.Messaging.Aws.Tests` from the repository root.

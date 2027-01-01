@@ -1,5 +1,7 @@
 """Amazon SQS and SNS transport for AutoOrg."""
 import base64
+import hashlib
+import json
 import logging
 from collections.abc import Callable, Mapping
 from threading import Event
@@ -7,6 +9,7 @@ from typing import Any
 
 import boto3
 from botocore.config import Config
+from botocore.exceptions import ClientError, ConnectionError, HTTPClientError
 
 from autoorg_core.messaging import (
     AdmissionDisposition, BrokerMessage, MessagingConnection, MessagingInput, MessagingOutput,
@@ -53,11 +56,25 @@ class _AwsProvider:
         attributes = self._sqs.get_queue_attributes(QueueUrl=url, AttributeNames=["RedrivePolicy"])
         if not attributes.get("Attributes", {}).get("RedrivePolicy"):
             raise ValueError("AWS input requires an SQS redrive policy for rejected messages")
+        target = json.loads(attributes["Attributes"]["RedrivePolicy"])["deadLetterTargetArn"]
+        owner, queue = target.split(":")[4:6]
         while not stop.is_set():
-            response = self._sqs.receive_message(
-                QueueUrl=url, MaxNumberOfMessages=1, WaitTimeSeconds=2,
-                MessageAttributeNames=["All"], MessageSystemAttributeNames=["All"],
-            )
+            try:
+                response = self._sqs.receive_message(
+                    QueueUrl=url, MaxNumberOfMessages=1, WaitTimeSeconds=2,
+                    MessageAttributeNames=["All"], MessageSystemAttributeNames=["All"],
+                )
+            except (ConnectionError, HTTPClientError, ClientError) as exc:
+                if isinstance(exc, ClientError):
+                    status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+                    code = exc.response["Error"]["Code"]
+                    if status < 500 and status not in (408, 429) and code not in (
+                        "RequestThrottled", "Throttling", "ThrottlingException", "RequestTimeout",
+                    ):
+                        raise
+                _log.warning("Transient SQS poll failure; retrying: %s", exc)
+                stop.wait(2)
+                continue
             for item in response.get("Messages", []):
                 if stop.is_set():
                     return
@@ -67,13 +84,39 @@ class _AwsProvider:
                 except Exception:
                     _log.exception("SQS admission failed for %s; leaving for retry", item["MessageId"])
                     continue
-                receipt = dict(QueueUrl=url, ReceiptHandle=item["ReceiptHandle"])
-                if disposition is AdmissionDisposition.ACCEPT:
-                    self._sqs.delete_message(**receipt)
-                elif disposition is AdmissionDisposition.REJECT:
-                    self._sqs.change_message_visibility(**receipt, VisibilityTimeout=0)
-                elif disposition is not AdmissionDisposition.RETRY:
+                if disposition is AdmissionDisposition.RETRY:
+                    continue
+                if disposition is AdmissionDisposition.REJECT:
+                    if not self._dead_letter(owner, queue, item):
+                        continue
+                elif disposition is not AdmissionDisposition.ACCEPT:
                     raise ValueError("Invalid SQS admission disposition")
+                try:
+                    self._sqs.delete_message(QueueUrl=url, ReceiptHandle=item["ReceiptHandle"])
+                except ClientError as exc:
+                    error = exc.response["Error"]
+                    if error["Code"] not in ("ReceiptHandleIsInvalid", "MessageNotInflight") and not (
+                        error["Code"] == "InvalidParameterValue" and "expired" in error["Message"].lower()
+                    ):
+                        raise
+                    _log.warning("SQS receipt expired for %s; settlement not confirmed", item["MessageId"])
+
+    def _dead_letter(self, owner: str, queue: str, item: dict[str, Any]) -> bool:
+        attrs = dict(item.get("MessageAttributes", {}))
+        if len(attrs) < 10:
+            attrs.setdefault(_ID, dict(DataType="String", StringValue=item["MessageId"]))
+        fifo = {}
+        if queue.endswith(".fifo"):
+            fifo = dict(MessageGroupId=item["Attributes"]["MessageGroupId"], MessageDeduplicationId=item["MessageId"])
+        try:
+            url = self._sqs.get_queue_url(QueueName=queue, QueueOwnerAWSAccountId=owner)["QueueUrl"]
+            result = self._sqs.send_message(QueueUrl=url, MessageBody=item["Body"], MessageAttributes=attrs, **fifo)
+            if result.get("MessageId", "").strip():
+                return True
+            _log.error("Unconfirmed dead-letter transfer for %s; leaving for redrive", item["MessageId"])
+        except (ConnectionError, HTTPClientError, ClientError):
+            _log.exception("Dead-letter transfer failed for %s; leaving for redrive", item["MessageId"])
+        return False
 
     def send(self, output: MessagingOutput, message: BrokerMessage) -> None:
         options = output.options
@@ -92,7 +135,7 @@ class _AwsProvider:
         if _required(options, "queue" if "queue" in options else "topic_arn").endswith(".fifo"):
             if not message.key:
                 raise ValueError("AWS FIFO requires a message key")
-            fifo = dict(MessageGroupId=message.key, MessageDeduplicationId=message.id)
+            fifo = dict(MessageGroupId=message.key, MessageDeduplicationId=hashlib.sha256(message.id.encode()).hexdigest())
         if "queue" in options:
             result = self._sqs.send_message(QueueUrl=self._queue_url(options), MessageBody=body,
                                             MessageAttributes=attrs, **fifo)
