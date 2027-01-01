@@ -1178,13 +1178,13 @@ public abstract class OrgActorGrainBase(
     private async Task<int> ParkAsync(int index, PendingOutboxItemDto failed, string errorType, bool permanent)
     {
         var before = CloneRecord(storage.State);
-        storage.State.PendingOutbox.RemoveAt(index);
-        storage.State.DeadOutbox.Add(failed);
         // The native operation might already have succeeded. An empty value suppresses
         // ambiguous ticks until an acknowledged reschedule or cancellation replaces it.
         // Missing values remain valid for legacy registrations.
         if (failed.Kind is "schedule_reminder" or "cancel_reminder")
             (storage.State.ReminderCorrelations ??= new(StringComparer.Ordinal))[failed.TargetOrTool] = "";
+        storage.State.PendingOutbox.RemoveAt(index);
+        storage.State.DeadOutbox.Add(failed);
         // The rest of the turn may depend on the failed effect. Other turns go on.
         var rest = storage.State.PendingOutbox.Skip(index).Where(item => IsSameTurn(item, failed)).ToList();
         foreach (var later in rest)
