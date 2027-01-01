@@ -34,14 +34,20 @@ public class AmqpTests
         Factory.Validate(connection, [input], [output]);
     }
 
-    [Fact]
-    public async Task ForcedDisconnectRetriesButUnauthorizedAccessStopsConsumer()
+    [Theory]
+    [InlineData(false, "amqp:connection:forced")]
+    [InlineData(true, "connection setup interrupted")]
+    public async Task DisconnectRetriesButUnauthorizedAccessStopsConsumer(bool cancelledHandshake, string expected)
     {
         var warnings = new List<string>();
         var attempts = 0;
         await using var provider = new AmqpProvider(_ =>
         {
-            if (++attempts == 1) throw new AmqpException("amqp:connection:forced", "maintenance");
+            if (++attempts == 1)
+            {
+                if (cancelledHandshake) throw new OperationCanceledException();
+                throw new AmqpException("amqp:connection:forced", "maintenance");
+            }
             throw new AmqpException("amqp:unauthorized-access", "denied");
         }, warnings.Add);
         var input = new MessagingInput("in", "bus", "Event", "target", "sender",
@@ -51,7 +57,24 @@ public class AmqpTests
             provider.RunAsync(input, (_, _) => throw new InvalidOperationException(), timeout.Token));
         Assert.Contains("denied", error.Message);
         Assert.Equal(2, attempts);
-        Assert.Contains("amqp:connection:forced", Assert.Single(warnings));
+        Assert.Contains(expected, Assert.Single(warnings));
+    }
+
+    [Fact]
+    public async Task ShutdownDuringHandshakeDoesNotReconnect()
+    {
+        using var stop = new CancellationTokenSource();
+        var warnings = new List<string>();
+        await using var provider = new AmqpProvider(token =>
+        {
+            stop.Cancel();
+            throw new OperationCanceledException(token);
+        }, warnings.Add);
+        var input = new MessagingInput("in", "bus", "Event", "target", "sender",
+            new Dictionary<string, string> { ["address"] = "queue" });
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            provider.RunAsync(input, (_, _) => throw new InvalidOperationException(), stop.Token));
+        Assert.Empty(warnings);
     }
 
     [Fact]
@@ -91,6 +114,39 @@ public class AmqpTests
             if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("AUTOORG_AMQP_URL")))
                 Skip = "Set AUTOORG_AMQP_URL to run against Artemis.";
         }
+    }
+
+    [ArtemisFact]
+    public async Task CleanCloseDuringAdmissionReconnectsAndConsumesRedelivery()
+    {
+        var options = new Dictionary<string, string> { ["address"] = "autoorg-dotnet" };
+        var input = new MessagingInput("in", "bus", "Event", "target", "sender", options);
+        var output = new MessagingOutput("out", "bus", "Event", options);
+        var broker = new Address(Environment.GetEnvironmentVariable("AUTOORG_AMQP_URL")!);
+        var warnings = new List<string>();
+        var connections = new List<Connection>();
+        await using var provider = new AmqpProvider(async token =>
+        {
+            var connection = await new ConnectionFactory().CreateAsync(broker, token);
+            connections.Add(connection);
+            return connection;
+        }, warnings.Add);
+        var sent = new BrokerMessage(Guid.NewGuid().ToString(), [1],
+            new Dictionary<string, string>(), new Dictionary<string, string>());
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+        await provider.SendAsync(output, sent, stop.Token);
+        var seen = new List<string>();
+        await provider.RunAsync(input, async (incoming, _) =>
+        {
+            seen.Add(incoming.Id);
+            // Complete a clean broker close handshake before settlement.
+            if (seen.Count == 1) await connections[^1].CloseAsync();
+            else stop.Cancel();
+            return AdmissionDisposition.Accept;
+        }, stop.Token);
+        Assert.Equal([sent.Id, sent.Id], seen);
+        Assert.Single(warnings);
+        Assert.Equal(3, connections.Count);
     }
 
     [ArtemisFact]

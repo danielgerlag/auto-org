@@ -128,7 +128,14 @@ internal sealed class AmqpProvider(Func<CancellationToken, Task<Connection>> con
     private async Task ConsumeAsync(string address, int credit,
         Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, Action onDelivery, CancellationToken token)
     {
-        var connection = await connect(token);
+        Connection connection;
+        try { connection = await connect(token); }
+        catch (OperationCanceledException ex) when (!token.IsCancellationRequested)
+        {
+            // AMQPNetLite can cancel the handshake when the peer closes the transport.
+            throw new IOException("AMQP connection setup interrupted.", ex);
+        }
+        ReceiverLink? receiver = null;
         try
         {
             var attached = new TaskCompletionSource<Attach>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -139,7 +146,7 @@ internal sealed class AmqpProvider(Func<CancellationToken, Task<Connection>> con
                 SndSettleMode = SenderSettleMode.Unsettled,
                 RcvSettleMode = ReceiverSettleMode.First
             };
-            var receiver = new ReceiverLink(new Session(connection), Guid.NewGuid().ToString(), request,
+            receiver = new ReceiverLink(new Session(connection), Guid.NewGuid().ToString(), request,
                 (_, response) => attached.TrySetResult(response));
             receiver.AddClosedCallback((_, error) => attached.TrySetException(error == null
                 ? new IOException("AMQP attach failed.") : new AmqpException(error)));
@@ -153,8 +160,7 @@ internal sealed class AmqpProvider(Func<CancellationToken, Task<Connection>> con
                 using var delivery = await receiver.ReceiveAsync(TimeSpan.FromMilliseconds(250));
                 if (delivery is null)
                 {
-                    if (receiver.Error is { } error) throw new AmqpException(error);
-                    if (receiver.IsClosed) throw new IOException("AMQP receiver closed unexpectedly.");
+                    if (IsClosing(receiver)) throw Disconnect(receiver);
                     continue;
                 }
                 onDelivery();
@@ -166,10 +172,27 @@ internal sealed class AmqpProvider(Func<CancellationToken, Task<Connection>> con
                 }
             }
         }
+        catch (AmqpException ex) when (ex.Error.Condition.ToString() == "amqp:illegal-state"
+            && receiver != null && IsClosing(receiver))
+        {
+            // A close during receive or settlement can surface as a local state error.
+            throw Disconnect(receiver);
+        }
         finally
         {
             await CloseAsync(connection);
         }
+    }
+
+    private static bool IsClosing(ReceiverLink receiver) =>
+        receiver.IsClosed || receiver.Session.IsClosed || receiver.Session.Connection.IsClosed ||
+        receiver.LinkState >= LinkState.DetachPipe || receiver.Session.SessionState >= SessionState.EndReceived ||
+        receiver.Session.Connection.ConnectionState >= ConnectionState.CloseReceived;
+
+    private static Exception Disconnect(ReceiverLink receiver)
+    {
+        var error = receiver.Error ?? receiver.Session.Error ?? receiver.Session.Connection.Error;
+        return error != null ? new AmqpException(error) : new IOException("AMQP receiver closed unexpectedly.");
     }
 
     internal static async Task<AdmissionDisposition> AdmitAsync(Message delivery, string address,
