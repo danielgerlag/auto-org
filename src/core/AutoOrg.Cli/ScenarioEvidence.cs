@@ -712,7 +712,25 @@ internal static class ScenarioEvidence
         var observations = Rows(step, "observations").ToList();
         int Count(string kind) => observations.Count(o => o["kind"]!.ToString() == kind);
         int Flights(string kind) => events.Count(e => e["eventKind"]!.ToString() == kind);
+        JsonArray Body(JsonNode actorName, JsonNode message)
+        {
+            var actor = ir["actors"]!.AsArray().Single(a => a!["name"]!.ToString() == actorName.ToString())!;
+            return actor["handlers"]!.AsArray().Single(h => h!["msgType"]!.ToString() == message.ToString())!["body"]!.AsArray();
+        }
         bool submit = input["op"]!.ToString() == "submit";
+        // Generated pre-commit calls are the first statement. They are observed on
+        // entry even when the handler pauses or its postcondition rejects the result.
+        if (submit && Flights("ACTOR_DEDUP") == 0)
+        {
+            var envelope = input["envelope"]!;
+            var first = Body(envelope["target"]!, envelope["msgType"]!).FirstOrDefault();
+            if (first?["$type"]?.ToString() == "let_extern" && !observations.Any(o => o["kind"]!.ToString() == "extern"
+                    && o["name"]!.ToString() == first["externName"]!.ToString()))
+                throw new InvalidDataException("Missing required extern invocation");
+            if (first?["$type"]?.ToString() == "let_call" && !observations.Any(o => o["kind"]!.ToString() == "tool"
+                    && o["tool"]!.ToString() == first["toolName"]!.ToString() && o["op"]!.ToString() == first["opName"]!.ToString()))
+                throw new InvalidDataException("Missing required tool invocation");
+        }
         int directStateless = 0;
         foreach (var actor in ir["actors"]!.AsArray().Where(a => a!["isStateless"]!.GetValue<bool>()))
         {
@@ -733,9 +751,8 @@ internal static class ScenarioEvidence
         var decisions = new List<(string Principal, string Correlation)>();
         foreach (var write in writes)
         {
-            var actor = ir["actors"]!.AsArray().Single(a => a!["name"]!.ToString() == write["actorName"]!.ToString())!;
-            var handler = actor["handlers"]!.AsArray().Single(h => h!["msgType"]!.ToString() == write["msgType"]!.ToString())!;
-            foreach (var statement in handler["body"]!.AsArray().Where(s => s!["$type"]!.ToString() == "let_decide"))
+            var body = Body(write["actorName"]!, write["msgType"]!);
+            foreach (var statement in body.Where(s => s!["$type"]!.ToString() == "let_decide"))
                 decisions.Add(($"Decision:{statement!["decisionName"]}", write["correlationId"]!.ToString()));
         }
         if (!decisions.SequenceEqual(events.Where(e => e["eventKind"]!.ToString() == "DECISION_EVAL")

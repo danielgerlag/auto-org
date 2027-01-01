@@ -395,6 +395,9 @@ public sealed class RuntimeComparisonTests
     [InlineData("processed IDs")]
     [InlineData("tool answer")]
     [InlineData("extern answer")]
+    [InlineData("extern and flight")]
+    [InlineData("rejected extern and flight")]
+    [InlineData("read and flight")]
     [InlineData("tool index")]
     [InlineData("terminal outcome")]
     public async Task Matching_omissions_cannot_pass(string omission)
@@ -403,7 +406,7 @@ public sealed class RuntimeComparisonTests
         try
         {
             var sample = ComparisonCase.Generate(42, 0);
-            sample.Inputs["externs"]!["bounded"]![0]!["result"] = omission == "contract flight" ? -1 : 1;
+            sample.Inputs["externs"]!["bounded"]![0]!["result"] = omission is "contract flight" or "rejected extern and flight" ? -1 : 1;
             var request = sample.Request(dir.FullName, sample.Manifest());
             await using var runtime = new DotNetRuntimeTckAdapter();
             var response = await runtime.InvokeAsync("run_scenario", request);
@@ -431,6 +434,18 @@ public sealed class RuntimeComparisonTests
                 case "processed IDs": steps.Last()!["actors"]![0]!["state"]!["processed_ids"]!.AsArray().Clear(); break;
                 case "tool answer": trace.First(o => o["kind"]!.ToString() == "tool")["answer"] = new JsonObject(); break;
                 case "extern answer": trace.First(o => o["kind"]!.ToString() == "extern")["answer"] = new JsonObject(); break;
+                case "extern and flight":
+                case "rejected extern and flight":
+                    var externs = check["observations"]!.AsArray();
+                    externs.Remove(externs.Single(o => o!["kind"]!.ToString() == "extern"));
+                    events.Remove(events.Single(e => e!["eventKind"]!.ToString() == "EXTERN_FN_CALL"));
+                    break;
+                case "read and flight":
+                    var read = trace.Single(o => o["kind"]!.ToString() == "tool" && o["idempotencyKey"] == null && o["index"]!.GetValue<int>() == 1);
+                    var flights = read.Parent!.Parent!["events"]!.AsArray();
+                    read.Parent.AsArray().Remove(read);
+                    flights.Remove(flights.Single(e => e!["eventKind"]!.ToString() == "ACTOR_TOOL_CALL"));
+                    break;
                 case "tool index": trace.Last(o => o["kind"]!.ToString() == "tool")["index"] = 0; break;
                 case "terminal outcome":
                     var rows = check["observations"]!.AsArray();
