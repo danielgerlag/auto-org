@@ -227,7 +227,7 @@ def _validate_step(step: dict[str, Any]) -> None:
         for field in ("envelopeId", "sender", "target", "correlationId", "msgType"):
             if not isinstance(e[field], str) or not e[field]:
                 raise ValueError(f"Invalid {field}")
-        if not isinstance(e.get("payload", {}), dict):
+        if not isinstance(e.get("payload"), dict):
             raise ValueError("Invalid payload")
     elif op == "advance":
         if type(step["ms"]) is not int or step["ms"] < 0:

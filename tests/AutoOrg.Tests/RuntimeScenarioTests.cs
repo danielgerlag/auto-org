@@ -325,6 +325,16 @@ public sealed class RuntimeScenarioTests
             var invalidKey = await adapter.InvokeAsync("run_scenario", badSchedule);
             Assert.False(invalidKey.Ok);
             Assert.Equal("ADAPTER_ERROR", invalidKey.ErrorCode);
+            var malformed = Submit("Desk", "Open", "bad");
+            badSchedule["steps"] = new JsonArray(malformed);
+            foreach (var explicitNull in new[] { true, false })
+            {
+                if (explicitNull) malformed["envelope"]!["payload"] = null;
+                else malformed["envelope"]!.AsObject().Remove("payload");
+                var invalidPayload = await adapter.InvokeAsync("run_scenario", badSchedule.DeepClone().AsObject());
+                Assert.False(invalidPayload.Ok);
+                Assert.Equal("ADAPTER_ERROR", invalidPayload.ErrorCode);
+            }
         }
         finally { dir.Delete(recursive: true); }
     }

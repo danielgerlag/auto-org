@@ -249,7 +249,7 @@ public partial class DotNetRuntimeTckAdapter
                 case "submit":
                     foreach (var field in new[] { "envelopeId", "sender", "target", "correlationId", "msgType" })
                         if (Text(step["envelope"]!, field).Length == 0) throw new InvalidDataException($"Empty {field}");
-                    _ = step["envelope"]!["payload"]?.AsObject();
+                    if (step["envelope"]!["payload"] is not JsonObject) throw new InvalidDataException("Invalid payload");
                     break;
                 case "advance":
                     if (step["ms"]!.Deserialize<long>() < 0) throw new InvalidDataException("Negative advance");
@@ -257,7 +257,7 @@ public partial class DotNetRuntimeTckAdapter
                 case "retry": break;
                 case "hotSwap" or "upgrade":
                     if (step["bundle"] is not JsonObject) throw new InvalidDataException("Missing bundle");
-                    if (step["policy"]?.GetValue<string>() is not (null or "drain_in_flight" or "migrate_in_place"))
+                    if (step.AsObject().ContainsKey("policy") && Text(step, "policy") is not ("drain_in_flight" or "migrate_in_place"))
                         throw new InvalidDataException("Invalid upgrade policy");
                     break;
                 case "seed" or "read" or "write" or "propose":
