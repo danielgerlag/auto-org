@@ -107,6 +107,10 @@ public sealed class RuntimeComparisonTests
     [InlineData("decision flight")]
     [InlineData("missing set")]
     [InlineData("unknown set")]
+    [InlineData("stash")]
+    [InlineData("tool answer")]
+    [InlineData("extern answer")]
+    [InlineData("tool index")]
     [InlineData("terminal outcome")]
     public async Task Matching_omissions_cannot_pass(string omission)
     {
@@ -138,6 +142,10 @@ public sealed class RuntimeComparisonTests
                     break;
                 case "missing set": steps[0]!["actors"]![0]!["state"]!["set_fields"]!.AsArray().Clear(); break;
                 case "unknown set": steps[0]!["actors"]![0]!["state"]!["set_fields"] = new JsonArray("missing"); break;
+                case "stash": steps[0]!["actors"]![0]!["state"]!["stashed_envelopes"]!.AsArray().Clear(); break;
+                case "tool answer": trace.First(o => o["kind"]!.ToString() == "tool")["answer"] = new JsonObject(); break;
+                case "extern answer": trace.First(o => o["kind"]!.ToString() == "extern")["answer"] = new JsonObject(); break;
+                case "tool index": trace.Last(o => o["kind"]!.ToString() == "tool")["index"] = 0; break;
                 case "terminal outcome":
                     var rows = check["observations"]!.AsArray();
                     rows.Remove(rows.Single(o => o!["kind"]!.ToString() == "commit"));
@@ -145,6 +153,37 @@ public sealed class RuntimeComparisonTests
                     break;
             }
             Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, response, response));
+        }
+        finally { dir.Delete(true); }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Interrupted_reduction_saves_the_last_validated_candidate(bool cancel)
+    {
+        var dir = Directory.CreateTempSubdirectory();
+        try
+        {
+            var sample = ComparisonCase.Generate(42, 0);
+            var failure = new ScenarioDifference(0, "state", "1", "2");
+            var errors = new StringWriter();
+            int calls = 0;
+            Task<ScenarioDifference?> Trial(ComparisonCase candidate)
+            {
+                if (++calls == 1) return Task.FromResult<ScenarioDifference?>(failure);
+                if (cancel) throw new OperationCanceledException();
+                throw new InvalidDataException("malformed evidence");
+            }
+            var task = CompareCommand.Shrink(sample, failure, Trial, dir.FullName, errors, CancellationToken.None);
+            if (cancel) await Assert.ThrowsAsync<OperationCanceledException>(() => task);
+            else
+            {
+                await task;
+                Assert.Contains("Reduction stopped", errors.ToString());
+            }
+            var saved = JsonNode.Parse(File.ReadAllText(Path.Combine(dir.FullName, "inputs.json")))!;
+            Assert.Equal(sample.Steps.Count - 1, saved["steps"]!.AsArray().Count);
         }
         finally { dir.Delete(true); }
     }

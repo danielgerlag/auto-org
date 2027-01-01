@@ -17,6 +17,8 @@ internal static class ScenarioEvidence
             var copy = steps.DeepClone().AsArray();
             var correlations = new HashSet<string>();
             var actors = new HashSet<(string, string)>();
+            var positions = new Dictionary<(string, string), int>();
+            var stashes = new Dictionary<(string, string), List<string>>();
             int paused = 0;
             for (int i = 0; i < copy.Count; i++)
             {
@@ -26,6 +28,7 @@ internal static class ScenarioEvidence
                     if (input["envelope"] is { } env) correlations.Add(env["correlationId"]!.ToString());
                     if (copy[i] is not JsonObject step) throw new InvalidDataException("Missing step object");
                     Normalize(step, request["bundle"]!["ir"]!, input, correlations, actors, paused);
+                    CheckHistory(request, step, positions, stashes);
                     paused = step["paused"]!.AsArray().Count;
                 }
                 catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or ArgumentException or FormatException)
@@ -41,6 +44,49 @@ internal static class ScenarioEvidence
         for (int i = 0; i < a.Count; i++)
             if (Diff(i, "", a[i], b[i]) is { } d) return d;
         return null;
+    }
+
+    private static void CheckHistory(JsonObject request, JsonObject step, Dictionary<(string, string), int> positions,
+        Dictionary<(string, string), List<string>> stashes)
+    {
+        void Answer(JsonObject row, string section, string key)
+        {
+            int index = positions.GetValueOrDefault((section, key));
+            positions[(section, key)] = index + 1;
+            var script = request[section]?[key]?.AsArray();
+            var expected = script == null ? new JsonObject() : script[Math.Min(index, script.Count - 1)];
+            if (row["index"]!.GetValue<int>() != index || !JsonNode.DeepEquals(expected, row["answer"]))
+                throw new InvalidDataException($"Invalid scripted answer for {section}.{key} at index {index}");
+        }
+
+        foreach (var row in Rows(step, "observations"))
+        {
+            switch (row["kind"]!.ToString())
+            {
+                case "tool": Answer(row, "tools", $"{row["tool"]}.{row["op"]}"); break;
+                case "extern": Answer(row, "externs", row["name"]!.ToString()); break;
+                case "commit":
+                    var key = (row["actorName"]!.ToString(), row["key"]!.ToString());
+                    if (!stashes.TryGetValue(key, out var queue)) stashes[key] = queue = [];
+                    if (row["batch"] is JsonObject batch)
+                    {
+                        foreach (var replay in Rows(batch, "replay_envelopes"))
+                            if (!queue.Remove(replay["envelope_id"]!.ToString()))
+                                throw new InvalidDataException("Replay without a stored envelope");
+                    }
+                    else if (Rows(step, "events").Any(e => e["eventKind"]!.ToString() == "ACTOR_STASHED"
+                        && e["principal"]!.ToString() == $"{key.Item1}[{key.Item2}]"))
+                        queue.Add(row["envelopeId"]!.ToString());
+                    break;
+            }
+        }
+        foreach (var actor in Rows(step, "actors"))
+        {
+            var key = (actor["actor_name"]!.ToString(), actor["key"]!.ToString());
+            var stored = Rows(actor["state"]!.AsObject(), "stashed_envelopes").Select(e => e["envelope_id"]!.ToString());
+            if (!stored.SequenceEqual(stashes.GetValueOrDefault(key) ?? []))
+                throw new InvalidDataException($"Inconsistent stored stash for {key}");
+        }
     }
 
     private static void Require(JsonObject row, string fields)
