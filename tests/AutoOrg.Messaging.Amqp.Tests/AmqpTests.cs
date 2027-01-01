@@ -1,3 +1,4 @@
+using System.Security.Authentication;
 using Amqp;
 using Amqp.Framing;
 using AutoOrg.Core;
@@ -58,6 +59,35 @@ public class AmqpTests
         Assert.Contains("denied", error.Message);
         Assert.Equal(2, attempts);
         Assert.Contains(expected, Assert.Single(warnings));
+    }
+
+    [Fact]
+    public async Task UnclassifiedHandshakeCancellationsExhaustRetries()
+    {
+        var warnings = new List<string>();
+        await using var provider = new AmqpProvider(_ => throw new OperationCanceledException(), warnings.Add);
+        var input = new MessagingInput("in", "bus", "Event", "target", "sender",
+            new Dictionary<string, string> { ["address"] = "queue" });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            provider.RunAsync(input, (_, _) => throw new InvalidOperationException(), timeout.Token));
+        Assert.Contains("TLS", error.Message);
+        Assert.Equal(2, warnings.Count);
+    }
+
+    [Fact]
+    public async Task WrappedTlsFailureIsReportedWithoutRetry()
+    {
+        var warnings = new List<string>();
+        var tlsError = new AuthenticationException("TLS certificate mismatch");
+        await using var provider = new AmqpProvider(_ => throw new OperationCanceledException(
+            "handshake cancelled", new IOException("connection failed", tlsError)), warnings.Add);
+        var input = new MessagingInput("in", "bus", "Event", "target", "sender",
+            new Dictionary<string, string> { ["address"] = "queue" });
+        var error = await Assert.ThrowsAsync<AuthenticationException>(() =>
+            provider.RunAsync(input, (_, _) => throw new InvalidOperationException(), default));
+        Assert.Same(tlsError, error);
+        Assert.Empty(warnings);
     }
 
     [Fact]

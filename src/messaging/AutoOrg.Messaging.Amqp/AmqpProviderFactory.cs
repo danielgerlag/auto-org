@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net.Sockets;
+using System.Runtime.ExceptionServices;
+using System.Security.Authentication;
 using System.Text;
 using Amqp;
 using Amqp.Framing;
@@ -94,6 +96,7 @@ internal sealed class AmqpProvider(Func<CancellationToken, Task<Connection>> con
 
     private static bool IsTransient(Exception ex) => ex switch
     {
+        SocketException { SocketErrorCode: SocketError.HostNotFound or SocketError.NoData } => false,
         IOException or TimeoutException or SocketException => true,
         AmqpException amqp => amqp.Error.Condition.ToString() is "amqp:connection:forced"
             or "amqp:link:detach-forced" or "amqp:internal-error" or "amqp:resource-limit-exceeded",
@@ -108,11 +111,30 @@ internal sealed class AmqpProvider(Func<CancellationToken, Task<Connection>> con
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closed.Token);
         var token = lifetime.Token;
         var delay = 1;
+        var interruptedHandshakes = 0;
         while (!token.IsCancellationRequested)
         {
             try
             {
-                await ConsumeAsync(address, credit, admit, () => delay = 1, token);
+                Connection connection;
+                try { connection = await connect(token); }
+                catch (Exception ex) when (!token.IsCancellationRequested && ex is OperationCanceledException or IOException)
+                {
+                    // AMQPNetLite can wrap failed TLS negotiation or cancel setup on a peer close.
+                    for (var cause = ex.InnerException; cause != null; cause = cause.InnerException)
+                    {
+                        if (cause is AuthenticationException or ArgumentException or FormatException or NotSupportedException
+                            || (cause is AmqpException or SocketException && !IsTransient(cause)))
+                            ExceptionDispatchInfo.Throw(cause);
+                    }
+                    if (ex is not OperationCanceledException) throw;
+                    if (++interruptedHandshakes >= 3)
+                        throw new InvalidOperationException(
+                            "AMQP connection setup interrupted three times. Check the broker port and TLS settings.", ex);
+                    throw new IOException("AMQP connection setup interrupted.", ex);
+                }
+                interruptedHandshakes = 0;
+                await ConsumeAsync(connection, address, credit, admit, () => delay = 1, token);
             }
             catch (Exception ex) when (IsTransient(ex))
             {
@@ -125,16 +147,9 @@ internal sealed class AmqpProvider(Func<CancellationToken, Task<Connection>> con
         }
     }
 
-    private async Task ConsumeAsync(string address, int credit,
+    private static async Task ConsumeAsync(Connection connection, string address, int credit,
         Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, Action onDelivery, CancellationToken token)
     {
-        Connection connection;
-        try { connection = await connect(token); }
-        catch (OperationCanceledException ex) when (!token.IsCancellationRequested)
-        {
-            // AMQPNetLite can cancel the handshake when the peer closes the transport.
-            throw new IOException("AMQP connection setup interrupted.", ex);
-        }
         ReceiverLink? receiver = null;
         try
         {
