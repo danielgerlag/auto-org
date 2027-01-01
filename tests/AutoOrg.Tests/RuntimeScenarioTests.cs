@@ -303,6 +303,11 @@ public sealed class RuntimeScenarioTests
                 Assert.False(invalidPause.Ok);
                 Assert.Equal("ADAPTER_ERROR", invalidPause.ErrorCode);
             }
+            badSchedule.Remove("tools");
+            badSchedule["steps"] = JsonNode.Parse("""[{"op":"write","agent":"Worker","store":"Audit","key":42,"value":"invalid"}]""");
+            var invalidKey = await adapter.InvokeAsync("run_scenario", badSchedule);
+            Assert.False(invalidKey.Ok);
+            Assert.Equal("ADAPTER_ERROR", invalidKey.ErrorCode);
         }
         finally { dir.Delete(recursive: true); }
     }

@@ -261,6 +261,7 @@ public partial class DotNetRuntimeTckAdapter
                 case "seed" or "read" or "write" or "propose":
                     _ = Text(step, "store");
                     _ = Text(step, action == "seed" ? "key" : "agent");
+                    if (action == "write" && step.AsObject().ContainsKey("key")) _ = Text(step, "key");
                     if (action != "read") _ = Text(step, "value");
                     break;
                 default: throw new InvalidDataException($"Unknown step: {action}");

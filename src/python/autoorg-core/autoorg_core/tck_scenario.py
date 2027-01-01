@@ -237,6 +237,8 @@ def _validate_step(step: dict[str, Any]) -> None:
             raise ValueError("Invalid upgrade")
     elif op in ("seed", "read", "write", "propose"):
         fields = ["store", "key" if op == "seed" else "agent"]
+        if op == "write" and "key" in step:
+            fields.append("key")
         if op != "read":
             fields.append("value")
         if not all(isinstance(step[f], str) for f in fields):
