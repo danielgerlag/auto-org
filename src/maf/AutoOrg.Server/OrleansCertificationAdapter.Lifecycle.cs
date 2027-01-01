@@ -46,7 +46,8 @@ internal partial class OrleansCertificationAdapter
         {
             await grain.AsReference<IRemindable>().ReceiveReminder(outbox,
                 new Orleans.Runtime.TickStatus(DateTime.UtcNow, pending.Period, DateTime.UtcNow));
-            await UntilAsync(async () => (await grain.InspectStateAsync()).PendingOutbox.Count == 0, "outbox tick");
+            await UntilAsync(async () => (await grain.InspectStateAsync()).PendingOutbox.Count == 0
+                && await silo.Reminders.ReadRow(grain.GetGrainId(), outbox) is null, "outbox drain and reminder removal");
         }
         var outboxWake = new { registered = pending is not null, calls = ledger.Calls.Count,
             remaining = await silo.Reminders.ReadRow(grain.GetGrainId(), outbox) is not null };
