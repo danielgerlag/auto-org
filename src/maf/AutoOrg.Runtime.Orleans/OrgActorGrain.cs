@@ -1325,6 +1325,12 @@ public abstract class OrgActorGrainBase(
             bool oneShot = reminderName.StartsWith("aorg1:", StringComparison.Ordinal);
             var parts = reminderName.Split(':', 3);
             var rName = parts.Length > 1 ? parts[1] : "";
+            // A native registration may already have succeeded while its acknowledgement
+            // is waiting for storage. Leave even a one-shot registered until the outbox
+            // reconciles it. Flushing inline here could bypass retry deadlines.
+            if (storage.State.PendingOutbox.Exists(item => item.TargetOrTool == rName &&
+                item.Kind is "schedule_reminder" or "cancel_reminder"))
+                return;
             var corrId = parts.Length > 2 ? parts[2] : storage.State.ReminderCorrelations?.GetValueOrDefault(rName);
             var (actorName, entityKey, decl) = ResolveIdentity();
 

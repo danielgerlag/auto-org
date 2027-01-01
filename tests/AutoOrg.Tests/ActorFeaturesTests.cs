@@ -491,8 +491,15 @@ public sealed class ActorFeaturesTests
             Assert.Equal("1", finalSnap.FieldsJson["timer_hits"]);
             Assert.Equal("1", finalSnap.FieldsJson["reminder_hits"]);
 
-            // Trigger a second reminder tick after re-opening -> persisted ReminderTickSeq ensures no dedup collision!
+            // Rescheduling the same key must update the correlation and avoid a dedup collision.
+            await watchGrain.CommitEnvelopeAsync(new OrleansEnvelopeDto
+            {
+                EnvelopeId = "reopen", CorrelationId = "case:43", Sender = "Gateway", Target = "EscalationWatch", MsgType = "OpenTicket",
+                PayloadJson = new Dictionary<string, string> { ["ticket_id"] = "\"OT1\"" }
+            });
+            await watchGrain.FlushPendingOutboxAsync();
             await watchGrain.TriggerReminderForTestAsync("aorg1:sla_breach");
+            Assert.Contains("case:43", effectHost.ReminderCorrelations);
             var finalSnap2 = await watchGrain.InspectStateAsync();
             Assert.Equal("2", finalSnap2.FieldsJson["reminder_hits"]);
         }
