@@ -375,6 +375,8 @@ class AutoOrgLangGraphEngine:
             role_task_handler=role_task_handler,
             checkpointer=checkpointer,
         )
+        self._closed = False
+        self._close_lock = threading.Lock()
         self.messaging = MessagingHost(self) if self.bindings.messaging.connections else None
         if self.messaging is not None:
             try:
@@ -401,7 +403,15 @@ class AutoOrgLangGraphEngine:
         if self.reminder_dispatcher is not None:
             self.reminder_dispatcher.signal_wakeup()
 
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("The AutoOrgLangGraphEngine is closed.")
+
     def close(self) -> None:
+        with self._close_lock:
+            if self._closed:
+                return
+            self._closed = True
         if self.messaging is not None:
             try:
                 self.messaging.close()
@@ -707,6 +717,7 @@ class AutoOrgLangGraphEngine:
 
     def recover_pending_outboxes(self) -> int:
         """Replay materialized batches at least once, without holding source turn locks."""
+        self._ensure_open()
         return self._recover_entries(self.actor_store.load_all(), reason="startup")
 
     def _utc_now(self) -> datetime:
@@ -920,6 +931,7 @@ class AutoOrgLangGraphEngine:
 
     def pending_role_task_requests(self, correlation_id: str) -> list[dict[str, Any]]:
         """Role task requests currently parked on `interrupt()` gates for `correlation_id`."""
+        self._ensure_open()
         return [i.value for _, snap in self._deliveries.gates.find_all(correlation_id) for i in snap.interrupts]
 
     def resume_role_task(
@@ -929,11 +941,12 @@ class AutoOrgLangGraphEngine:
         match: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Resume a parked native LangGraph `interrupt()` role task for `correlation_id`."""
+        self._ensure_open()
         for thread_id, snap in self._deliveries.gates.find_all(correlation_id):
             req = snap.interrupts[0].value
             if match and any(req.get(k) != v for k, v in match.items()):
                 continue
-            return self._deliveries.resume(correlation_id, thread_id, response)
+            return self._deliveries.resume(correlation_id, thread_id, req, response)
         raise RoleTaskNotFoundError(f"No pending role task for correlation '{correlation_id}'.")
 
     def submit_external(
@@ -949,6 +962,7 @@ class AutoOrgLangGraphEngine:
         hop_count: int = 0,
     ) -> dict[str, Any]:
         """`ingress_root` marks the root of a public ingress request so `[ingress] max_waiters_per_key` applies to it."""
+        self._ensure_open()
         self._record_flight(correlation_id, f"World:{external_sender}", "EXTERNAL_IN", f"{msg_type} -> {target}")
         env_id = envelope_id or f"ext_{correlation_id}_{uuid.uuid4().hex[:8]}"
         if receiver_commit_only:
@@ -973,6 +987,7 @@ class AutoOrgLangGraphEngine:
         External outputs are attributed to `inbox_root_id` (a forwarded hop's inbox entry), by default this envelope.
         `incomplete` is set when part of the cascade is known to be left to another deliverer: a skipped batch, or a
         redelivered root whose first delivery still has batches pending."""
+        self._ensure_open()
         env = envelope
         actor = self.kernel.actors.get(env.target)
         commit_only = actor is not None and not actor.get("isStateless")
@@ -1004,6 +1019,7 @@ class AutoOrgLangGraphEngine:
         deliverer holds is skipped and sets `handoff.incomplete`, so the cascade cannot be claimed finished).
         `await_forwarded_cascade` makes hops forwarded to other pods drain there first. Returns the outer-graph results;
         one parked on an approval `interrupt()` carries `__interrupt__`."""
+        self._ensure_open()
         results = []
         context = DeliveryContext(inbox_root=handoff.root_envelope_id)
         for pending in handoff.pending:
@@ -1030,6 +1046,7 @@ class AutoOrgLangGraphEngine:
         independent of the forwarder's HTTP timeout (so retries dedup via `processed_envelope_ids`), answers at the commit,
         and delivers the committed batch right away, completing a forwarded `inbox_root` in the shared `inbox` once its
         cascade drained. Returns the outcome to send as `X-AutoOrg-Outcome` (None for an ordinary delivery)."""
+        self._ensure_open()
         root_id = envelope.get("root_envelope_id") or envelope.get("inbox_root_envelope_id") or None
         env = OrgEnvelope(envelope["envelope_id"], envelope["correlation_id"], envelope["sender"], envelope["target"],
                           envelope["msg_type"], dict(envelope.get("payload") or {}), root_id)
@@ -1078,6 +1095,7 @@ class AutoOrgLangGraphEngine:
 
     def recover_stale_distributed_outboxes(self, min_age_seconds: float = 3.0, *, reason: str = "reaper") -> int:
         """Recover batches by their original age, including non-actor destinations and approvals. `reason` labels the metric."""
+        self._ensure_open()
         # Several actors at once, those that never failed first: a tool that is down can hold each of its calls until they time out.
         waiting = deque(sorted(self.actor_store.load_stale_pending_outboxes(min_age_seconds),
                                key=lambda entry: any(b.get("first_failed_at_utc") for b in entry.pending_batches)))

@@ -191,6 +191,22 @@ class OutboxDispatcher:
             "response_envelope": deepcopy(effect["response_envelope"]),
         }
 
+    def validate_role_answer(self, request: dict[str, Any], submission: dict[str, Any]) -> dict[str, Any]:
+        task = request["task"]
+        if not isinstance(submission, dict):
+            raise ValueError(f"Invalid response for task '{task}': expected an object.")
+        if submission.get("timed_out"):
+            return {}
+        version = self._instances.current
+        declared = version.kernel.role_tasks.get(task)
+        response = submission.get("response")
+        if declared is None:
+            return dict(response) if isinstance(response, dict) else {}
+        valid, answer, error = validate_role_task_response(version.ir, declared, response)
+        if not valid:
+            raise ValueError(f"Invalid response for task '{task}': {error}")
+        return answer
+
     def settle_role_task(self, request: dict[str, Any], submission: dict[str, Any]) -> OrgEnvelope | None:
         """Records a role's answer or timeout. Returns the message that tells the actor, or None when it doesn't handle
         the timeout. Raises `ValueError` for an answer that doesn't match the task."""
@@ -212,13 +228,7 @@ class OutboxDispatcher:
             return self._time_out_role_task(request, submission)
 
         version = self._instances.current
-        response = submission.get("response")
-        answer = dict(response) if isinstance(response, dict) else {}
-        declared = version.kernel.role_tasks.get(task)
-        if declared is not None:
-            valid, answer, error = validate_role_task_response(version.ir, declared, answer)
-            if not valid:
-                raise ValueError(f"Invalid response for task '{task}': {error}")
+        answer = self.validate_role_answer(request, submission)
         self._record_flight(corr_id, f"Role:{role}", "ROLE_TASK_RESPONDED", f"task={task} by={responder}")
         payload = materialize_response_payload(
             version.actors.get(request["actor"]), request["key"], role, responder, request["bound_hash"], answer)
