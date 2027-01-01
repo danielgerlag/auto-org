@@ -393,7 +393,7 @@ Echo the integer `id`. Supply a boolean `ok` and exactly one object: `result` on
 
 Some operations return a **successful protocol response** describing a domain outcome instead. `step_turn` requires `outcome: "acl_denied"` for sender denial or `outcome: "contract_violation"` with `errorCode: "ENSURES_VIOLATION"` for the failed postcondition. `sandbox_op` requires `result.ok: false` with `result.errorCode` equal to `NOT_FOUND` for another workspace's file, `PATH_JAIL_VIOLATION` for an escape or `READ_ONLY_VIOLATION` for a write to a read-only seed. These are not interchangeable with top-level errors.
 
-The protocol operations exercised by `aorg certify` are:
+The 29 protocol operations exercised by `aorg certify` are:
 
 | Operation | Suite(s) | Request `params` and required `result` fields |
 | :--- | :---: | :--- |
