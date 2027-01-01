@@ -48,7 +48,8 @@ To send to SQS instead, replace `topic_arn` with `queue = "confirmed"`.
 The [local Moto example](https://github.com/danielgerlag/auto-org/blob/main/examples/EventDrivenOrders/bindings/aws.toml)
 uses SQS for both results.
 
-For a `.fifo` destination, set a nonempty `key` on the output. For example,
+For a `.fifo` destination, set an output `key` with 1 to 128 printable ASCII
+characters, excluding spaces. For example,
 `key = "payload.order_id"` groups messages by order. The provider uses the
 key as `MessageGroupId` and the lowercase SHA-256 hex digest of the UTF-8
 output ID as `MessageDeduplicationId`.
@@ -78,10 +79,15 @@ reports that a queue no longer exists, the next send looks up its URL again.
 
 ### When a message comes back
 
-The .NET provider and `aorg-server` fetch up to ten messages per poll from
-standard queues. To reduce this, set `max_messages` to an integer from 1 to
-10 in the input table. FIFO queues and the Python provider fetch one message
-at a time. Only `max_messages = 1` is valid for .NET FIFO inputs.
+The consumer fetches one message per poll by default. For standard queues
+with the .NET provider or `aorg-server`, set `max_messages` in the input table
+to a value from 1 to 10. FIFO queues and the Python provider fetch only one
+message at a time.
+
+SQS counts the whole batch as received immediately. A shutdown can leave
+some messages unprocessed. With `maxReceiveCount = 1`, SQS can move those
+messages straight to the dead-letter queue. Allow enough receive attempts
+for retries before increasing the batch size.
 
 Set the queue's visibility timeout long enough to process the entire batch.
 The consumer handles messages sequentially without extending visibility.

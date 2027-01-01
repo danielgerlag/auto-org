@@ -54,7 +54,8 @@ Grant `sqs:GetQueueUrl`, `sqs:GetQueueAttributes`, `sqs:ReceiveMessage` and
 their configured dead-letter queues, and
 `sqs:GetQueueUrl` and `sqs:SendMessage` or `sns:Publish` for outputs.
 Each output selects one destination. Bodies are UTF-8 JSON. Set `key` on
-FIFO outputs for the group ID; the deduplication ID is lowercase SHA-256
+FIFO outputs for the group ID (1 to 128 printable ASCII characters excluding
+spaces). The deduplication ID is lowercase SHA-256
 hex of the UTF-8 logical ID.
 The SDK must return a message ID to confirm publication, not subscriber delivery.
 
@@ -67,8 +68,11 @@ key. Empty string headers are omitted on send. The provider caches SQS output
 URLs per queue until SQS reports the queue no longer exists. Receipt handles
 never identify messages.
 
-Standard queues poll up to ten messages at a time. Set `max_messages` on an
-input to change this limit (1 to 10 for standard queues, 1 for FIFO).
+Inputs poll one message by default. Set `max_messages` on an input to
+change the limit (1 to 10 for standard queues, 1 for FIFO). SQS counts
+every message in the batch as received when the poll returns. Choose a
+redrive `maxReceiveCount` that allows for retries if shutdown interrupts a
+batch before all messages have been admitted.
 Messages are admitted and settled sequentially. Set visibility longer than
 the worst-case time to process a whole batch. There is no lease renewal.
 `Accept` deletes after durable admission. `Retry`

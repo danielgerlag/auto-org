@@ -24,6 +24,7 @@ public class AwsTests
     private sealed class Stub(CancellationTokenSource stop) : AmazonSQSClient(Credentials, Config())
     {
         public string? Deleted;
+        public bool NoRedrive;
         public bool ConfirmTransfer;
         public bool Expired;
         public int Polls;
@@ -37,7 +38,7 @@ public class AwsTests
             return Task.FromResult(new GetQueueUrlResponse { QueueUrl = Local + "/" + queueName });
         }
         public override Task<GetQueueAttributesResponse> GetQueueAttributesAsync(string url, List<string> names, CancellationToken token) =>
-            Task.FromResult(new GetQueueAttributesResponse { Attributes = new()
+            Task.FromResult(new GetQueueAttributesResponse { Attributes = NoRedrive ? null : new()
             {
                 ["RedrivePolicy"] = """{"deadLetterTargetArn":"arn:aws:sqs:us-east-1:123456789012:dead"}"""
             } });
@@ -177,7 +178,8 @@ public class AwsTests
     }
 
     [Theory]
-    [InlineData("in", null, 10)]
+    [InlineData("in", null, 1)]
+    [InlineData("in", "10", 10)]
     [InlineData("in", "4", 4)]
     [InlineData("in.fifo", null, 1)]
     public async Task PollSizeRespectsQueueTypeAndConfiguration(string queue, string? size, int expected)
@@ -221,6 +223,47 @@ public class AwsTests
         factory.Validate(connection, [], [output]);
         headers.Add("extra", new MessageValue(null, "v"));
         Assert.Throws<OrgBindingsValidationException>(() => factory.Validate(connection, [], [output]));
+    }
+
+    [Fact]
+    public async Task FatalConsumerFailureIdentifiesInputQueueAndRegion()
+    {
+        using var stop = new CancellationTokenSource();
+        await using var provider = new AwsProvider(new Stub(stop) { NoRedrive = true }, TopicClient());
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => provider.RunAsync(
+            Source("orders") with { Name = "incoming" }, (_, _) => Task.FromResult(AdmissionDisposition.Accept), stop.Token));
+        Assert.Contains("incoming", failure.Message);
+        Assert.Contains("orders", failure.Message);
+        Assert.Contains("us-east-1", failure.Message);
+        Assert.Contains("redrive policy", failure.Message);
+        Assert.IsType<InvalidOperationException>(failure.InnerException);
+    }
+
+    [Theory]
+    [InlineData("queue")]
+    [InlineData("topic_arn")]
+    public async Task FifoGroupLimitsApplyToLiteralAndMappedKeys(string type)
+    {
+        using var stop = new CancellationTokenSource();
+        var sqs = new Stub(stop) { ConfirmTransfer = true };
+        var sns = new TopicStub();
+        await using var provider = new AwsProvider(sqs, sns);
+        var factory = new AwsMessagingProviderFactory();
+        var connection = new MessagingConnection("cloud", "aws", new Dictionary<string, string> { ["region"] = "us-east-1" });
+        var output = Destination("result.fifo", type);
+        foreach (var invalid in new[] { "", "has space", "é", new string('a', 129) })
+        {
+            Assert.Throws<OrgBindingsValidationException>(() =>
+                factory.Validate(connection, [], [output with { Key = new MessageValue(null, invalid) }]));
+            await Assert.ThrowsAsync<ArgumentException>(() =>
+                provider.SendAsync(output, Outbound with { Key = invalid }, stop.Token));
+        }
+        Assert.Equal(0, sqs.Lookups);
+        Assert.Null(sns.Sent);
+        var valid = new string('a', 126) + "!~";
+        factory.Validate(connection, [], [output with { Key = new MessageValue(null, valid) }]);
+        await provider.SendAsync(output, Outbound with { Key = valid }, stop.Token);
+        Assert.Equal(valid, sqs.Sent?.MessageGroupId ?? sns.Sent?.MessageGroupId);
     }
 
     private sealed class MotoFactAttribute : FactAttribute

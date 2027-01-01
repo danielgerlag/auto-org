@@ -25,8 +25,8 @@ public sealed class AwsMessagingProviderFactory : IMessagingProviderFactory
         {
             var (_, destination) = Destination(output);
             if (destination.EndsWith(".fifo", StringComparison.Ordinal) &&
-                (output.Key is null || output.Key.Literal is ""))
-                throw new OrgBindingsValidationException($"[outputs.{output.Name}] AWS FIFO requires a nonempty key.");
+                output.Key?.Path is null && !ValidGroupId(IngressLane.CanonicalKey(output.Key?.Literal)))
+                throw new OrgBindingsValidationException($"[outputs.{output.Name}] {GroupIdRequirement}");
             if (output.Headers?.Keys.Any(name => name is "autoorg-id" or "autoorg-key") == true)
                 throw new OrgBindingsValidationException($"[outputs.{output.Name}] AWS reserves autoorg-id and autoorg-key.");
             var maxHeaders = output.Key is null ? 9 : 8;
@@ -35,6 +35,10 @@ public sealed class AwsMessagingProviderFactory : IMessagingProviderFactory
                     $"[outputs.{output.Name}] AWS supports at most {maxHeaders} custom headers (10 attributes including ID and optional key).");
         }
     }
+
+    internal const string GroupIdRequirement = "AWS FIFO requires a key of 1–128 printable ASCII characters excluding spaces.";
+    internal static bool ValidGroupId(string? key) =>
+        key is { Length: >= 1 and <= 128 } && key.All(c => c is >= '!' and <= '~');
 
     public IMessagingProvider Create(MessagingConnection connection)
     {
@@ -47,7 +51,7 @@ public sealed class AwsMessagingProviderFactory : IMessagingProviderFactory
         var queue = Required(input.Options, "queue");
         // Keep FIFO deliveries single so we never process past an unsettled message in a group.
         var limit = queue.EndsWith(".fifo", StringComparison.Ordinal) ? 1 : 10;
-        if (!input.Options.TryGetValue("max_messages", out var value)) return (queue, limit);
+        if (!input.Options.TryGetValue("max_messages", out var value)) return (queue, 1);
         if (!int.TryParse(value, out var size) || size < 1 || size > limit)
             throw new OrgBindingsValidationException($"[inputs.{input.Name}].max_messages must be between 1 and {limit}.");
         return (queue, size);
@@ -102,6 +106,22 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
         Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, CancellationToken cancellationToken)
     {
         var (queue, batchSize) = AwsMessagingProviderFactory.InputSettings(input);
+        try
+        {
+            await ConsumeAsync(queue, batchSize, admit, cancellationToken);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception ex)
+        {
+            var region = sqs.Config.RegionEndpoint?.SystemName ?? sqs.Config.AuthenticationRegion;
+            throw new InvalidOperationException(
+                $"SQS input '{input.Name}' on queue '{queue}' in region '{region}' failed: {ex.GetType().Name}: {ex.Message}", ex);
+        }
+    }
+
+    private async Task ConsumeAsync(string queue, int batchSize,
+        Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit, CancellationToken cancellationToken)
+    {
         var url = (await sqs.GetQueueUrlAsync(queue, cancellationToken)).QueueUrl;
         var attributes = await sqs.GetQueueAttributesAsync(url, ["RedrivePolicy"], cancellationToken);
         var policy = attributes.Attributes?.GetValueOrDefault("RedrivePolicy");
@@ -219,8 +239,8 @@ internal sealed class AwsProvider(IAmazonSQS sqs, IAmazonSimpleNotificationServi
         if (headers.Count > 10)
             throw new ArgumentException("AWS supports at most ten attributes including ID and key.");
         var fifo = destination.EndsWith(".fifo", StringComparison.Ordinal);
-        if (fifo && string.IsNullOrEmpty(message.Key))
-            throw new ArgumentException("AWS FIFO requires a message key.");
+        if (fifo && !AwsMessagingProviderFactory.ValidGroupId(message.Key))
+            throw new ArgumentException(AwsMessagingProviderFactory.GroupIdRequirement);
         var deduplicationId = fifo ? Convert.ToHexStringLower(SHA256.HashData(Utf8.GetBytes(message.Id))) : null;
         var body = Utf8.GetString(message.Body);
         string confirmation;
