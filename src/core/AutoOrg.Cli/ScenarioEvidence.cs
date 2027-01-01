@@ -24,6 +24,7 @@ internal static class ScenarioEvidence
             var attempts = new Dictionary<string, (int Count, bool Dead)>();
             var external = new HashSet<string>();
             var roles = new Dictionary<string, JsonObject>();
+            var privateWrites = new Dictionary<(string Agent, string Store, string Key), string>();
             var ir = request["bundle"]!["ir"]!;
             // A removed actor's dead batches and state remain visible after a compatible swap.
             var actorSchemas = new Dictionary<string, JsonArray>();
@@ -62,6 +63,7 @@ internal static class ScenarioEvidence
                     if (step["elapsedMs"]!.GetValue<long>() != elapsed)
                         throw new InvalidDataException("Wrong virtual clock");
                     CheckScripts(step, request, positions);
+                    CheckPrivateWrites(step, privateWrites);
                     CheckEscalations(step, escalations);
                     CheckFailures(step, attempts);
                     if (!ir["actors"]!.AsArray().Any(a => a!["isStateless"]!.GetValue<bool>()))
@@ -80,6 +82,24 @@ internal static class ScenarioEvidence
         for (int i = 0; i < a.Count; i++)
             if (Diff(i, "", a[i], b[i]) is { } d) return d;
         return null;
+    }
+
+    private static void CheckPrivateWrites(JsonObject step, Dictionary<(string Agent, string Store, string Key), string> writes)
+    {
+        const string prefix = "private_write_";
+        foreach (var model in Rows(step, "observations").Where(o => o["kind"]!.ToString() == "model"))
+        {
+            var call = model["answer"]!["call"];
+            if (call?["name"]?.ToString() is not { } name || !name.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            var args = call["args"]!;
+            writes[(model["agent"]!.ToString(), name[prefix.Length..], args["key"]!.ToString())] = args["value"]!.ToString();
+        }
+        foreach (var ((agent, store, key), value) in writes)
+        {
+            var snapshot = Rows(step, "privateMemory").Single(r => r["agent"]!.ToString() == agent && r["store"]!.ToString() == store);
+            if (!snapshot["entries"]!.AsArray().Any(e => e!.ToString() == $"{key}: {value}"))
+                throw new InvalidDataException($"Missing private write for {agent}.{store}");
+        }
     }
 
     private static void CheckEscalations(JsonObject step, List<string> expected)
@@ -605,6 +625,7 @@ internal static class ScenarioEvidence
                 && !e["principal"]!.ToString().EndsWith("[stateless]", StringComparison.Ordinal))
             || Count("role") != Flights("ROLE_TASK_REQUESTED") || Count("modelRetry") != Flights("MODEL_RATE_LIMIT_RETRY")
             || Count("model") != Count("modelRetry") + Flights("AGENT_RUN") + Flights("AGENT_ERROR")
+                - events.Count(e => e["eventKind"]!.ToString() == "AGENT_RUN" && e["detail"]!.ToString().Contains(", cap=exceeded hard max_turns=", StringComparison.Ordinal))
                 + Flights("AGENT_EMIT") + Flights("MEMORY_PROPOSE") + Flights("PRIVATE_MEMORY_WRITE")
             || input["op"]!.ToString() == "read" && Count("read") + Count("error") != 1
             || input["op"]!.ToString() is "hotSwap" or "upgrade" && Flights("BUNDLE_HOT_SWAPPED") + Count("error") != 1

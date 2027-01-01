@@ -143,6 +143,8 @@ class ModelLoop:
             {"role": "tool", "tool_call_id": call["id"], "content": self._call_tool(call)}
             for call in state["pending_tool_calls"]
         ]
+        if state["turns_used"] >= self._activation.max_turns and not self._has_finished():
+            return {"messages": state["messages"] + results, **_stop(f"exceeded hard max_turns={self._activation.max_turns}")}
         return {"messages": state["messages"] + results, "pending_tool_calls": []}
 
     def _call_tool(self, call: dict[str, Any]) -> str:
@@ -170,7 +172,7 @@ class ModelLoop:
     def _after_tools(self, state: _State) -> str:
         if state["turns_used"] < self._activation.max_turns:
             return "agent"
-        return "done" if self._has_finished() else "escalate"
+        return "escalate" if state["escalated"] else "done"
 
     def _has_finished(self) -> bool:
         return bool(self._use.emitted) or not self._activation.agent["emits"]
