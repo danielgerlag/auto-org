@@ -63,10 +63,7 @@ internal sealed class ActorInstances
     private readonly IActorStateStore _store;
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, ActorInstanceState>> _states = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, BundleVersion> _pinned = new(StringComparer.Ordinal);
-    private readonly SemaphoreSlim _upgradeGate = new(1, 1);
-    private readonly object _activeTurnsLock = new();
-    private int _activeTurns;
-    private TaskCompletionSource? _turnsDrained;
+    private readonly ActorUpgradeGate _upgrades = new();
     private volatile BundleVersion _current;
 
     public ActorInstances(IActorStateStore store, BundleVersion initial)
@@ -119,52 +116,9 @@ internal sealed class ActorInstances
     /// <summary>Makes a committed state visible to later turns and to readers.</summary>
     public void Publish(string actorName, string key, ActorInstanceState state) => _states[actorName][key] = state;
 
-    /// <summary>Enters a turn: waits for a running upgrade and keeps the next one out until disposed.</summary>
-    public async Task<IDisposable> EnterTurnAsync(CancellationToken ct)
-    {
-        await _upgradeGate.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            lock (_activeTurnsLock) _activeTurns++;
-        }
-        finally { _upgradeGate.Release(); }
-        return new Releaser(ExitTurn);
-    }
+    public Task<IDisposable> EnterTurnAsync(CancellationToken ct) => _upgrades.EnterTurnAsync(ct);
 
-    /// <summary>Holds off new turns and waits for the running ones, until disposed.</summary>
-    public async Task<IDisposable> PauseTurnsAsync(CancellationToken ct)
-    {
-        await _upgradeGate.WaitAsync(ct).ConfigureAwait(false);
-        try
-        {
-            Task? drained = null;
-            lock (_activeTurnsLock)
-            {
-                if (_activeTurns > 0)
-                {
-                    _turnsDrained = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    drained = _turnsDrained.Task;
-                }
-            }
-            if (drained is not null) await drained.WaitAsync(ct).ConfigureAwait(false);
-            return new Releaser(() => _upgradeGate.Release());
-        }
-        catch
-        {
-            _upgradeGate.Release();
-            throw;
-        }
-    }
-
-    private void ExitTurn()
-    {
-        TaskCompletionSource? drained = null;
-        lock (_activeTurnsLock)
-        {
-            if (--_activeTurns == 0) (drained, _turnsDrained) = (_turnsDrained, null);
-        }
-        drained?.TrySetResult();
-    }
+    public Task<IDisposable> PauseTurnsAsync(CancellationToken ct) => _upgrades.PauseTurnsAsync(ct);
 
     private void AddActors(BundleVersion version)
     {
@@ -173,13 +127,4 @@ internal sealed class ActorInstances
     }
 
     private static string InstanceId(string actorName, string key) => $"{actorName}::{key}";
-
-    private sealed class Releaser(Action release) : IDisposable
-    {
-        private int _released;
-        public void Dispose()
-        {
-            if (Interlocked.Exchange(ref _released, 1) == 0) release();
-        }
-    }
 }

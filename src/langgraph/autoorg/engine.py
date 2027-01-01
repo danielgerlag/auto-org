@@ -488,7 +488,7 @@ class AutoOrgLangGraphEngine:
         and `policy="drain_in_flight"` (pins existing active instances onto the prior kernel while routing new keys to `next_bundle`).
         `next_bundle` must meet the proof policy the engine was created with.
         """
-        with self._instances.upgrade_lock:
+        with self._instances.pause_turns():
             ok, reason = can_hot_swap(
                 self.bundle, next_bundle, self._proof_policy, self._proof_trusted_keys,
                 min_verifier_version=self._proof_min_verifier_version,
