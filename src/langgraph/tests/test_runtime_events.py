@@ -402,6 +402,22 @@ def test_actor_events_use_the_canonical_names(tmp_path, bundle):
         assert swapped["principal"] == "OrgFabric" and f"law_sha256={bundle['lawSha256'][:12]}" in swapped["detail"]
 
 
+def test_upgrade_signal_can_synchronously_submit_a_turn(tmp_path, bundle):
+    from threading import Thread
+
+    with engine_for(tmp_path, bundle) as engine:
+        def on_signal(kind, correlation, data):
+            if kind == "flight" and data["eventKind"] == "BUNDLE_HOT_SWAPPED":
+                submit(engine, "Open")
+
+        engine.on_signal = on_signal
+        upgrade = Thread(target=engine.hot_swap_bundle, args=(bundle,), daemon=True)
+        upgrade.start()
+        upgrade.join(timeout=10)
+        assert not upgrade.is_alive(), "Upgrade blocked its own signal handler"
+        assert engine.get_actor_state("Desk", "A")["ready"] is True
+
+
 def test_a_hot_swapped_tool_denial_applies_to_new_turns_but_not_to_replays(tmp_path, bundle):
     upgraded = deepcopy(bundle)
     upgraded["ir"]["policies"] = [{"name": "NoLookup", "rules": [{"$type": "deny_agent_tool", "toolName": "Lookup"}]}]

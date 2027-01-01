@@ -502,7 +502,17 @@ class AutoOrgLangGraphEngine:
             if self.messaging is not None:
                 self.messaging.validate_emitters(upgraded.ir)
             with self.memory.prepare_upgrade(next_bundle) as memory:
-                return self._upgrade_to(upgraded, policy, memory)
+                affected = self._upgrade_to(upgraded, policy, memory)
+
+        # A signal handler can synchronously submit a turn. Reopen admission before notifying it.
+        self._record_flight(
+            "system",
+            "OrgFabric",
+            "BUNDLE_HOT_SWAPPED",
+            f"policy={policy} affected={affected} law_sha256={next_bundle['lawSha256'][:12]} "
+            f"(contract_sha256 preserved={next_bundle['contractSha256'][:12]})",
+        )
+        return affected
 
     def _upgrade_to(self, upgraded: BundleVersion, policy: str, memory: MemoryUpgrade) -> int:
         previous, next_bundle = self._instances.current, upgraded.bundle
@@ -546,13 +556,6 @@ class AutoOrgLangGraphEngine:
         memory.activate()
         self._instances.activate(upgraded)
         self.budget_gate.update_rules(self.ir)
-        self._record_flight(
-            "system",
-            "OrgFabric",
-            "BUNDLE_HOT_SWAPPED",
-            f"policy={policy} affected={affected} law_sha256={next_bundle['lawSha256'][:12]} "
-            f"(contract_sha256 preserved={next_bundle['contractSha256'][:12]})",
-        )
         return affected
 
     @property
