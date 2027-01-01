@@ -8,13 +8,16 @@ public static partial class RuntimeCertificationHarness
     private static async Task RunBudgetAsync(
         IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, string tmpDir, CancellationToken ct)
     {
-        const string source = """
+        const string template = """
             org TckBudget version "1.0.0"
             msg Charge(id: Id)
+            msg Question(id: Id, body: Str)
+            msg Answer(id: Id, text: Str)
             role RiskLead sla 1h timeout expire
             budget TightCap {
               max_usd_per_correlation: 0.15
-              on_exceeded: escalate(RiskLead)
+              max_tokens_per_correlation: 200
+              on_exceeded: ACTION
             }
             irreversible tool LedgerApi { charge(id: Id) -> Str }
             actor Desk[id: Id] {
@@ -24,38 +27,74 @@ public static partial class RuntimeCertificationHarness
                 call LedgerApi.charge(id)
               }
             }
+            agent Helper {
+              model "worker" turns 4
+              receives Question
+              emits Answer -> External
+              escalates RiskLead
+              "Answer the question."
+            }
             """;
-        var bundle = OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK"));
+        await using var model = new TckModelServer();
         var bindings = Path.Combine(tmpDir, "budget.toml");
-        File.WriteAllText(bindings, "[tools.LedgerApi]\nbackend = \"native\"\ncost_usd_per_call = 0.10\n");
+        File.WriteAllText(bindings, $"""
+            [tools.LedgerApi]
+            backend = "native"
+            cost_usd_per_call = 0.10
+            [openrouter]
+            api_key = "tck"
+            base_url = "{model.BaseUrl}"
+            [models.tiers.worker]
+            provider = "openrouter"
+            deployment = "{TckModelServer.Answer}"
+            input_usd_per_1m = 10.0
+            output_usd_per_1m = 20.0
+            """);
 
         static JsonObject Charge(string correlation, string id) => new()
         {
             ["correlationId"] = correlation, ["envelopeId"] = $"charge-{id}", ["sender"] = "Client",
             ["target"] = "Desk", ["msgType"] = "Charge", ["payload"] = new JsonObject { ["id"] = id }
         };
-        // Different actor keys must share one balance, while a new correlation still has its own.
-        var response = await adapter.InvokeAsync("budget_test", new JsonObject
+        static JsonObject Question(int n) => new()
         {
-            ["bundle"] = ParseBundleObj(bundle), ["bindingsPath"] = bindings,
-            ["envelopes"] = new JsonArray(Charge("cap", "A"), Charge("cap", "B"), Charge("control", "C"))
-        }, ct).ConfigureAwait(false);
-        var run = new EventsRun(response);
-        var budgets = response.Result?["budgets"]?.AsArray();
-        bool Spent(string correlation, bool breached) => budgets?.Count(s =>
-            s?["correlationId"]?.ToString() == correlation && s["totalUsd"]?.GetValue<double>() == 0.10
-            && s["reservedUsd"]?.GetValue<double>() == 0 && s["breached"]?.GetValue<bool>() == breached
-            && (!breached || (s["breachedBudgetName"]?.ToString() == "TightCap"
-                && s["onExceededAction"]?.ToString() == "escalate" && s["escalateRole"]?.ToString() == "RiskLead"))) == 1;
-        bool Charged(string correlation, string id) => run.ToolCalls.Any(c => c["correlationId"]?.ToString() == correlation
-            && c["tool"]?.ToString() == "LedgerApi" && c["op"]?.ToString() == "charge" && c["args"]?["id"]?.ToString() == id);
-        bool passed = run.Valid && budgets?.Count == 2 && Spent("cap", true) && Spent("control", false)
-            && run.ToolCalls.Count == 2 && Charged("cap", "A") && Charged("control", "C")
-            && run.FailedBatch("charge-B", "cap", dead: true, delivered: 0)
-            && run.Escalations is ["RiskLead:cap:BudgetExceeded"]
-            && run.Count("BUDGET_EXCEEDED") == 1 && run.Events.Any(e => e["eventKind"]?.ToString() == "BUDGET_EXCEEDED"
-                && e["correlationId"]?.ToString() == "cap" && e["principal"]?.ToString() == "Budget:TightCap");
-        checks.Add(new("10.1", "The engine refuses an over-budget call before dispatch and escalates only the breached correlation",
-            passed, passed ? "cap breached -> RiskLead; A and C charged $0.10 each" : $"Expected only cap breached; {response.Describe()}"));
+            ["correlationId"] = "model", ["envelopeId"] = $"question-{n}", ["sender"] = "Client",
+            ["target"] = "Helper", ["msgType"] = "Question", ["payload"] = new JsonObject { ["id"] = "A", ["body"] = "help" }
+        };
+
+        var failures = new List<string>();
+        foreach (var action in new[] { "escalate(RiskLead)", "halt" })
+        {
+            var source = template.Replace("ACTION", action, StringComparison.Ordinal);
+            var bundle = OrgBundle.Build(AorgParser.Parse(source), source, new ProofAttestation("dev_bfs", true, 1, 1, [], "TCK"));
+            int before = model.CallsTo(TckModelServer.Answer);
+            // A and B share a balance across keys. A fresh correlation can still spend. The first
+            // agent turn consumes 220 tokens, so the second must not reach the model server.
+            var response = await adapter.InvokeAsync("budget_test", new JsonObject
+            {
+                ["bundle"] = ParseBundleObj(bundle), ["bindingsPath"] = bindings,
+                ["envelopes"] = new JsonArray(Charge("cap", "A"), Charge("cap", "B"), Charge("control", "C"), Question(1), Question(2))
+            }, ct).ConfigureAwait(false);
+            int calls = model.CallsTo(TckModelServer.Answer) - before;
+            var run = new EventsRun(response);
+            var budgets = response.Result?["budgets"]?.AsArray();
+            bool Spent(string correlation, double usd, int tokens) => budgets?.Count(s =>
+                s?["correlationId"]?.ToString() == correlation && s["totalUsd"] is { } cost && Math.Abs(cost.GetValue<double>() - usd) < 1e-9
+                && s["reservedUsd"]?.GetValue<double>() == 0 && s["totalTokens"]?.GetValue<int>() == tokens) == 1;
+            bool Charged(string correlation, string id) => run.ToolCalls.Any(c => c["correlationId"]?.ToString() == correlation
+                && c["tool"]?.ToString() == "LedgerApi" && c["op"]?.ToString() == "charge" && c["args"]?["id"]?.ToString() == id);
+            var denied = run.Events.Where(e => e["eventKind"]?.ToString() == "BUDGET_EXCEEDED" && e["principal"]?.ToString() == "Budget:TightCap")
+                .Select(e => e["correlationId"]?.ToString()).ToHashSet();
+            bool passed = run.Valid && budgets?.Count == 3 && Spent("cap", 0.10, 0) && Spent("control", 0.10, 0) && Spent("model", 0.0024, 220)
+                && run.ToolCalls.Count == 2 && Charged("cap", "A") && Charged("control", "C")
+                && run.ToolCalls.Select(c => c["idempotencyKey"]?.GetValue<string>()).Where(k => !string.IsNullOrWhiteSpace(k)).Distinct().Count() == 2
+                && run.FailedBatch("charge-B", "cap", dead: true, delivered: 0)
+                && calls == 2 && run.Count("AGENT_RUN") == 1 && denied.SetEquals(["cap", "model"])
+                && (action == "halt" ? run.Escalations.Count == 0 : run.Escalations.Order().SequenceEqual(["RiskLead:cap:BudgetExceeded", "RiskLead:model:BudgetExceeded"]));
+            if (!passed)
+                failures.Add($"{action}: expected only cap and model breached; model calls={calls}; {run.Summary}; budgets={budgets?.ToJsonString()}; calls={response.Result?["toolCalls"]?.ToJsonString()}");
+        }
+        checks.Add(new("10.1", "Tool USD and model token caps stop further work and honor halt versus escalation",
+            failures.Count == 0, failures.Count == 0 ? "Only A and C charged; one model turn; halt and escalate(RiskLead) honored" : string.Join("; ", failures)));
     }
 }

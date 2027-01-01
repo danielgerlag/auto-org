@@ -814,8 +814,14 @@ public static partial class RuntimeCertificationHarness
         checks.Add(new("2.4", "Canonical sorted set decision summary ({RiskLead,SecurityLead})", sortedSetOk, sortedSetOk ? "{RiskLead,SecurityLead}" : rCommit.Describe()));
 
         // 2.5 Idempotency key colon escaping: ("a:b", "c") != ("a", "b:c")
-        var outbox = rCommit.Result?["outbox"]?.AsArray();
-        var idem1 = outbox?.FirstOrDefault(o => o?["kind"]?.GetValue<string>() == "irreversible_tool")?["idempotencyKey"]?.GetValue<string>();
+        static string? LedgerIntent(TckResponse response, string key)
+        {
+            var intents = response.Result?["outbox"]?.AsArray().Where(o => o?["kind"]?.ToString() == "irreversible_tool").ToArray();
+            return response.Ok && intents is [JsonObject intent] && intent["tool"]?.ToString() == "LedgerApi"
+                && intent["op"]?.ToString() == "commit_work" && intent["args"]?["req_id"]?.ToString() == key
+                && intent["args"]?["amount"]?.GetValue<int>() == 600 ? intent["idempotencyKey"]?.GetValue<string>() : null;
+        }
+        var idem1 = LedgerIntent(rCommit, "a:b");
         var rCommit2 = await adapter.InvokeAsync("step_turn", new JsonObject
         {
             ["bundle"] = ParseBundleObj(bundleV1),
@@ -833,8 +839,8 @@ public static partial class RuntimeCertificationHarness
                 ["payload"] = new JsonObject { ["req_id"] = "a", ["amount"] = 600, ["score"] = 0.75, ["flags"] = "" }
             }
         }, ct);
-        var idem2 = rCommit2.Result?["outbox"]?.AsArray()?.FirstOrDefault(o => o?["kind"]?.GetValue<string>() == "irreversible_tool")?["idempotencyKey"]?.GetValue<string>();
-        bool idemEscaped = !string.IsNullOrEmpty(idem1) && !string.IsNullOrEmpty(idem2) && !string.Equals(idem1, idem2, StringComparison.Ordinal);
+        var idem2 = LedgerIntent(rCommit2, "a");
+        bool idemEscaped = idem1 == "TckCertOrg:GateActor:a%3Ab:c:1" && idem2 == "TckCertOrg:GateActor:a:b%3Ac:1";
         checks.Add(new("2.5", "Escapes ':' in irreversible tool idempotency keys", idemEscaped,
             idemEscaped ? $"{idem1} != {idem2}" : $"Expected distinct keys, got {idem1 ?? rCommit.Describe()} vs {idem2 ?? rCommit2.Describe()}"));
 
@@ -977,7 +983,8 @@ public static partial class RuntimeCertificationHarness
             }, ct);
             var enforced = r.Ok && r.Result is { } evidence
                 && MemoryRows(evidence["appendsBefore"], "R1") && MemoryRows(evidence["appendsAfter"], "R1")
-                && MemoryRows(evidence["callsBefore"], "commit_work") && MemoryRows(evidence["callsAfter"], "commit_work")
+                && SingleLedgerCall(evidence, "req_id", "R1", 100, "callsBefore")
+                && JsonNode.DeepEquals(evidence["callsBefore"], evidence["callsAfter"])
                 && MemoryRows(evidence["deniedKeys"], "R2", "R3") && MemoryRows(evidence["deadKeys"], "R2", "R3")
                 && evidence["revokedRead"]?.GetValue<string>() == "MEMORY_ACCESS_DENIED"
                 && MemoryRows(evidence["retained"], "canon-1") && MemoryRows(evidence["fieldNotes"], "k: v");
@@ -1065,13 +1072,14 @@ public static partial class RuntimeCertificationHarness
         checks.Add(new("4.1", "Recovers actor-v1 effects in batch order with their original keys and arguments", r.Ok && recovered == 3 && matchCall,
             r.Ok ? $"recovered={recovered}, matchCall={matchCall}, toolCalls={calls?.ToJsonString()}" : r.Describe()));
 
-        int remaining = r.Result?["remainingPendingOutboxCount"]?.GetValue<int>() ?? -1;
         var replay = r.Result?["replayEvents"]?.AsArray();
         var persisted = JsonNode.Parse(File.ReadAllText(actorFile))!;
         checks.Add(new("4.2", "Restart retains the acknowledgement and deduplicates the original envelope",
-            r.Ok && remaining == 0 && r.Result?["restartRecoveredCount"]?.GetValue<int>() == 0
+            r.Ok && r.Result?["pendingBatchIds"]?.AsArray().Count == 0 && r.Result?["restartRecoveredCount"]?.GetValue<int>() == 0
             && r.Result["restartToolCalls"]?.AsArray().Count == 0
-            && replay?.Count(e => e?.GetValue<string>() == "ACTOR_DEDUP") == 1
+            && replay?.Count(e => e?["eventKind"]?.GetValue<string>() == "ACTOR_DEDUP"
+                && e["correlationId"]?.GetValue<string>() == "REC-1"
+                && e["detail"]?.GetValue<string>().Contains("env-precrash-1", StringComparison.Ordinal) == true) == 1
             && persisted["pending_batches"]?.AsArray().Count == 0
             && persisted["state"]?["processed_ids"]?.AsArray().Any(id => id?.GetValue<string>() == "env-precrash-1") == true,
             r.Describe()));
@@ -1275,8 +1283,8 @@ public static partial class RuntimeCertificationHarness
         checks.Add(Refusal("7.4", "Rejects valid-HMAC unauthorized principal in role_principals policy", r4, "PRINCIPAL_DENIED"));
     }
 
-    private static bool SingleLedgerCall(JsonObject? result, string field, string key, int? amount = null)
-        => result?["toolCalls"] is JsonArray { Count: 1 } calls
+    private static bool SingleLedgerCall(JsonObject? result, string field, string key, int? amount = null, string collection = "toolCalls")
+        => result?[collection] is JsonArray { Count: 1 } calls
             && calls[0]?["tool"]?.ToString() == "LedgerApi" && calls[0]?["op"]?.ToString() == "commit_work"
             && calls[0]?["args"]?[field]?.ToString() == key
             && (amount is null || calls[0]?["args"]?["amount"]?.GetValue<int>() == amount)
@@ -1945,10 +1953,11 @@ public static partial class RuntimeCertificationHarness
         }
         """;
 
-    private sealed record FailedDeliveries(FailedDeliveryStep[] Steps, ChargeCall[] ToolCalls, int Warnings);
+    private sealed record FailedDeliveries(FailedDeliveryStep[] Steps, DeliveryEvent[] Warnings);
+    private sealed record DeliveryEvent(string CorrelationId, string EventKind, string Detail);
     private sealed record ChargeCall(int N, string? IdempotencyKey, double? ElapsedSec);
     private sealed record FailedDeliveryStep(
-        int Calls, bool Pending, bool Dead, int Attempts, int DeliveredThrough, double? NextInSec, string? Change);
+        ChargeCall[] ToolCalls, string? BatchId, bool Dead, int Attempts, int DeliveredThrough, double? NextInSec, string? Change);
 
     private static async Task RunSuite13InternalDeliveryAsync(
         IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, string tmpDir, CancellationToken ct)
@@ -2013,10 +2022,12 @@ public static partial class RuntimeCertificationHarness
             ["bundle"] = bundleObj.DeepClone(),
         }, ct).ConfigureAwait(false);
         var cursorOk = rCursor.Ok
-            && rCursor.Result?["omittedWhenZero"]?.GetValue<bool>() == true
+            && rCursor.Result?["initialBatch"] is JsonObject initial && !initial.ContainsKey("delivered_through")
+            && initial["batch_id"]?.GetValue<string>() is { Length: > 0 } batchId
             && rCursor.Result?["fencedWriteAccepted"]?.GetValue<bool>() == true
-            && rCursor.Result?["staleWriteRejected"]?.GetValue<bool>() == true
-            && rCursor.Result?["persistedCursor"]?.GetValue<int>() == 1;
+            && rCursor.Result?["staleWriteAccepted"]?.GetValue<bool>() == false
+            && rCursor.Result?["persistedBatch"]?["batch_id"]?.GetValue<string>() == batchId
+            && rCursor.Result?["persistedBatch"]?["delivered_through"]?.GetValue<int>() == 1;
         checks.Add(new("13.2", "actor-v1 delivered_through is omitted when 0 and requires a live lease fence to advance", cursorOk,
             rCursor.Describe()));
 
@@ -2028,9 +2039,10 @@ public static partial class RuntimeCertificationHarness
         }, ct).ConfigureAwait(false);
         var deferOk = rDefer.Ok
             && rDefer.Result?["deferredCount"]?.GetValue<long>() >= 1
-            && rDefer.Result?["memoryAppends"]?.GetValue<int>() == 1
+            && rDefer.Result?["cursorWhileBusy"]?.GetValue<int>() == 1
+            && rDefer.Result?["memoryAppends"]?.AsArray() is [var sent] && sent?.GetValue<string>() == "sent"
             && rDefer.Result?["receiverHits"]?.GetValue<int>() == 1
-            && rDefer.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
+            && rDefer.Result?["pendingBatchIds"]?.AsArray().Count == 0;
         checks.Add(new("13.3", "Checkpointed deferral resumes at delivered_through without re-appending Memory.AppendDirect", deferOk,
             rDefer.Describe()));
 
@@ -2041,10 +2053,12 @@ public static partial class RuntimeCertificationHarness
             ["bundle"] = bundleObj.DeepClone(),
         }, ct).ConfigureAwait(false);
         var hopsOk = rHops.Ok
-            && rHops.Result?["maxHopsExceeded"]?.GetValue<long>() >= 1
-            && rHops.Result?["pingHits"]?.GetValue<int>() <= 4
-            && rHops.Result?["pongHits"]?.GetValue<int>() <= 4
-            && rHops.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
+            && rHops.Result?["events"]?.AsArray().Count(e => e?["eventKind"]?.GetValue<string>() == "DELIVERY_MAX_HOPS_EXCEEDED"
+                && e["correlationId"]?.GetValue<string>() == "c-hops"
+                && e["detail"]?.GetValue<string>().Contains("Hop -> Ping at hop 4", StringComparison.Ordinal) == true) == 1
+            && rHops.Result?["pingHits"]?.GetValue<int>() == 2
+            && rHops.Result?["pongHits"]?.GetValue<int>() == 2
+            && rHops.Result?["pendingBatchIds"]?.AsArray().Count == 0;
         checks.Add(new("13.4", "[delivery].max_hops breaks cyclic emit graphs cleanly and acknowledges all batches", hopsOk,
             rHops.Describe()));
 
@@ -2055,8 +2069,9 @@ public static partial class RuntimeCertificationHarness
             ["bundle"] = bundleObj.DeepClone(),
         }, ct).ConfigureAwait(false);
         var cycleOk = rCycle.Ok
-            && rCycle.Result?["completed"]?.GetValue<bool>() == true
-            && rCycle.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
+            && rCycle.Result?["pingHits"]?.GetValue<int>() == 18
+            && rCycle.Result?["pongHits"]?.GetValue<int>() == 12
+            && rCycle.Result?["pendingBatchIds"]?.AsArray().Count == 0;
         checks.Add(new("13.5", "Bounded per-target max_concurrency + receiver_wait_ms drains contended 2-cycle without deadlock", cycleOk,
             rCycle.Describe()));
 
@@ -2068,9 +2083,9 @@ public static partial class RuntimeCertificationHarness
         }, ct).ConfigureAwait(false);
         var statelessOk = rStateless.Ok
             && rStateless.Result?["deferredCount"]?.GetValue<long>() == 0
-            && rStateless.Result?["memoryAppends"]?.GetValue<int>() == 1
+            && rStateless.Result?["memoryAppends"]?.AsArray() is [var relay] && relay?.GetValue<string>() == "relayed"
             && rStateless.Result?["receiverHits"]?.GetValue<int>() == 1
-            && rStateless.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
+            && rStateless.Result?["pendingBatchIds"]?.AsArray().Count == 0;
         checks.Add(new("13.6", "A stateless actor's emit waits for a busy receiver instead of running the stateless turn again", statelessOk,
             rStateless.Describe()));
 
@@ -2081,9 +2096,10 @@ public static partial class RuntimeCertificationHarness
             ["bundle"] = bundleObj.DeepClone(),
         }, ct).ConfigureAwait(false);
         var answerOk = rAnswer.Ok
-            && rAnswer.Result?["maxHopsExceeded"]?.GetValue<long>() == 0
+            && rAnswer.Result?["events"]?.AsArray() is { Count: > 0 } answerEvents
+            && answerEvents.All(e => e?["eventKind"]?.GetValue<string>() != "DELIVERY_MAX_HOPS_EXCEEDED")
             && rAnswer.Result?["rounds"]?.GetValue<int>() == 4
-            && rAnswer.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
+            && rAnswer.Result?["pendingBatchIds"]?.AsArray().Count == 0;
         checks.Add(new("13.7", "A role's answer starts a new count of hops for [delivery].max_hops", answerOk,
             rAnswer.Describe()));
 
@@ -2095,10 +2111,10 @@ public static partial class RuntimeCertificationHarness
         }, ct).ConfigureAwait(false);
         var limitOk = rLimit.Ok
             && rLimit.Result?["deferredCount"]?.GetValue<long>() >= 1
-            && rLimit.Result?["memoryAppendsWhileBusy"]?.GetValue<int>() == 0
-            && rLimit.Result?["memoryAppends"]?.GetValue<int>() == 1
+            && rLimit.Result?["memoryAppendsWhileBusy"]?.AsArray().Count == 0
+            && rLimit.Result?["memoryAppends"]?.AsArray() is [var released] && released?.GetValue<string>() == "relayed"
             && rLimit.Result?["receiverHits"]?.GetValue<int>() == 1
-            && rLimit.Result?["remainingPendingBatches"]?.GetValue<int>() == 0;
+            && rLimit.Result?["pendingBatchIds"]?.AsArray().Count == 0;
         checks.Add(new("13.8", "A stateless actor at its max_concurrency defers a stored message before its turn starts", limitOk,
             rLimit.Describe()));
 
@@ -2118,71 +2134,80 @@ public static partial class RuntimeCertificationHarness
             }, ct).ConfigureAwait(false);
             if (!response.Ok || response.Result is null) return (null, response.Describe());
             var run = response.Result.Deserialize<FailedDeliveries>(JsonSerializerOptions.Web);
-            if (run is not { ToolCalls: { Length: > 0 }, Steps: [{ Calls: 1 }, ..] }
-                || run.Steps[^1].Calls != run.ToolCalls.Length)
+            if (run is not { Steps: [{ ToolCalls.Length: 1, BatchId: { Length: > 0 } }, ..], Warnings: not null }
+                || run.Steps.Any(s => s?.ToolCalls is null || (s.BatchId is not null && s.BatchId != run.Steps[0].BatchId)))
                 return (null, $"Missing or inconsistent toolCalls: {response.Result.ToJsonString()}");
 
             // Each effect must keep its own key, including over restarts and operator requeues.
             var keys = new Dictionary<int, string>();
             int effect = 1;
-            for (var i = 0; i < run.ToolCalls.Length; i++)
+            var calls = run.Steps.SelectMany(s => s.ToolCalls).ToArray();
+            for (var i = 0; i < calls.Length; i++)
             {
-                var call = run.ToolCalls[i];
+                var call = calls[i];
                 if (call is null || call.N != effect || effect > 2 || string.IsNullOrWhiteSpace(call.IdempotencyKey)
-                    || call.ElapsedSec is not >= 0 || (i == 0 ? call.ElapsedSec != 0 : call.ElapsedSec < run.ToolCalls[i - 1].ElapsedSec)
+                    || call.ElapsedSec is not >= 0 || (i == 0 ? call.ElapsedSec != 0 : call.ElapsedSec < calls[i - 1].ElapsedSec)
                     || (keys.TryGetValue(effect, out var key) ? key != call.IdempotencyKey : keys.ContainsValue(call.IdempotencyKey)))
                     return (null, $"Unexpected toolCalls[{i}] for charge {effect}: {call}; prior keys: {string.Join(", ", keys.Values)}");
                 keys[effect] = call.IdempotencyKey;
                 if (answers[Math.Min(i, answers.Length - 1)] == 200) effect++;
             }
-            return (run, $"steps={response.Result["steps"]!.ToJsonString()}, warnings={run.Warnings}, keys={string.Join(", ", keys.Values)}");
+            var details = run.Steps.Select(s => $"calls={s.ToolCalls.Length} batch={s.BatchId} dead={s.Dead} attempts={s.Attempts} delivered={s.DeliveredThrough} next={s.NextInSec} change={s.Change}");
+            return (run, $"{string.Join("; ", details)}, warnings={run.Warnings.Length}, keys={string.Join(", ", keys.Values)}");
         }
         static JsonObject After(double seconds, bool restart = false, string? operation = null, int recoveries = 1, double every = 0)
             => new() { ["advanceSec"] = seconds, ["restart"] = restart, ["operator"] = operation, ["recoveries"] = recoveries, ["everySec"] = every };
         static bool Waits(FailedDeliveryStep step, int calls, double longest)
-            => step.Calls == calls && step is { Pending: true, Dead: false } && step.NextInSec is { } next && next <= longest + 0.01 && next >= longest * 0.8 - 0.01;
+            => step.ToolCalls.Length == calls && step is { BatchId: not null, Dead: false } && step.NextInSec is { } next && next <= longest + 0.01 && next >= longest * 0.8 - 0.01;
 
         var (waiting, waitingDetail) = await FailAsync([503, 0, 429, 200],
             After(0.5), After(0.6), After(0.5, restart: true), After(1.6), After(4.1)).ConfigureAwait(false);
         checks.Add(new("13.9", "A failed delivery waits for its stored next attempt, also after a restart, and the waits double",
-            waiting is { Steps: [var w0, { Calls: 1 }, var w2, { Calls: 2 }, var w4, { Calls: 5, Pending: false }] }
-                && Waits(w0, 1, 1) && Waits(w2, 2, 2) && Waits(w4, 3, 4), waitingDetail));
+            waiting is { Steps: [var w0, { ToolCalls.Length: 0 }, var w2, { ToolCalls.Length: 0 }, var w4, { ToolCalls.Length: 2, BatchId: null }] }
+                && Waits(w0, 1, 1) && Waits(w2, 1, 2) && Waits(w4, 1, 4), waitingDetail));
 
         var (refused, refusedDetail) = await FailAsync([422, 200], After(hour)).ConfigureAwait(false);
         var (unknown, unknownDetail) = await FailAsync([-1], After(0, recoveries: 10, every: 301)).ConfigureAwait(false);
         var (denied, deniedDetail) = await FailAsync([403], After(0, recoveries: 10, every: 301)).ConfigureAwait(false);
         checks.Add(new("13.10", "A refused request is not repeated, and an unknown error or a refused credential 8 times at most",
-            refused is { Steps: [_, { Calls: 1, Dead: true }] } && unknown is { Steps: [_, { Calls: 8, Dead: true }] }
-                && denied is { Steps: [_, { Calls: 8, Dead: true }] }, $"{refusedDetail} {unknownDetail} {deniedDetail}"));
+            refused is { Steps: [_, { ToolCalls.Length: 0, Dead: true }] } && unknown is { Steps: [_, { ToolCalls.Length: 7, Dead: true }] }
+                && denied is { Steps: [_, { ToolCalls.Length: 7, Dead: true }] }, $"{refusedDetail} {unknownDetail} {deniedDetail}"));
 
         var (outage, outageDetail) = await FailAsync([.. Enumerable.Repeat(503, 60), 404, 200],
             After(0, recoveries: 5, every: 9), After(301, recoveries: 60, every: 301)).ConfigureAwait(false);
         checks.Add(new("13.11", "An outage of hours ends in one delivery with the same idempotency key, after an early warning",
-            outage is { Warnings: >= 4 and <= 6, Steps: [_, { Pending: true }, { Calls: 63, Pending: false }] }, outageDetail));
+            outage is { Warnings.Length: 5, Steps: [_, { BatchId: not null, ToolCalls.Length: 4 }, { ToolCalls.Length: 58, BatchId: null }] }
+                && new[] { 5, 17, 29, 41, 53 }.All(attempt => outage.Warnings.Any(w =>
+                    w is { EventKind: "OUTBOX_BATCH_RETRYING", CorrelationId: "c-fail" }
+                    && w.Detail?.Contains($"attempts={attempt},", StringComparison.Ordinal) == true)),
+            outageDetail));
 
         var (window, windowDetail) = await FailAsync([.. Enumerable.Repeat(503, 400)],
             After(301, recoveries: 300, every: 301), After(0, operation: "requeue"), After(0, operation: "requeue_confirmed")).ConfigureAwait(false);
         var (down, downDetail) = await FailAsync([0, 200],
             After(23 * hour + 1, restart: true), After(0, operation: "requeue"), After(0, operation: "requeue_confirmed")).ConfigureAwait(false);
+        // Poll every 301s (beyond maximum backoff). Poll 275 is 25s before the 23h deadline;
+        // even the shortest jittered wait would cross it. Only confirmation at poll 300 can resume.
         checks.Add(new("13.12", "After the retry window, also when the host was down, only a confirmed requeue sends the call again",
-            window is { Steps: [_, { Dead: true, Calls: 276 }, { Calls: 276, Change: "needs_confirmation", Dead: true }, { Calls: 277, Change: "done", Dead: false }] }
-                && window.ToolCalls.Take(276).Select((call, i) => call.ElapsedSec == i * 301).All(matches => matches)
-                && window.ToolCalls[^1].ElapsedSec == 300 * 301
-                && down is { Steps: [_, { Calls: 1, Dead: true }, { Calls: 1, Change: "needs_confirmation", Dead: true }, { Calls: 3, Change: "done", Pending: false }] }
-                && down.ToolCalls.Skip(1).All(call => call.ElapsedSec == 23 * hour + 1),
+            window is { Steps: [_, { Dead: true, ToolCalls.Length: 275 } expired, { ToolCalls.Length: 0, Change: "needs_confirmation", Dead: true },
+                { ToolCalls: [{ ElapsedSec: 300 * 301 }], Change: "done", Dead: false, BatchId: not null }] }
+                && expired.ToolCalls.Select((call, i) => call.ElapsedSec == (i + 1) * 301).All(matches => matches)
+                && down is { Steps: [_, { ToolCalls.Length: 0, Dead: true }, { ToolCalls.Length: 0, Change: "needs_confirmation", Dead: true },
+                    { ToolCalls.Length: 2, Change: "done", BatchId: null } resumed] }
+                && resumed.ToolCalls.All(call => call.ElapsedSec == 23 * hour + 1),
             $"{windowDetail} {downDetail}"));
 
         var (progress, progressDetail) = await FailAsync([503, 503, 503, 200, 503],
             After(0, recoveries: 3, every: 9), After(9)).ConfigureAwait(false);
         checks.Add(new("13.13", "The attempts and the retry window belong to one effect and start again for the next",
-            progress is { Steps: [_, { Calls: 3, Attempts: 3, DeliveredThrough: 0 }, { Attempts: 1, DeliveredThrough: 1 } next2] }
-                && Waits(next2, 5, 1), progressDetail));
+            progress is { Steps: [_, { ToolCalls.Length: 2, Attempts: 3, DeliveredThrough: 0 }, { Attempts: 1, DeliveredThrough: 1 } next2] }
+                && Waits(next2, 2, 1), progressDetail));
 
         var (operated, operatedDetail) = await FailAsync([503, 503, 503, 200],
             After(0, operation: "retry"), After(0, operation: "stop"), After(hour), After(0, operation: "requeue"), After(9)).ConfigureAwait(false);
         checks.Add(new("13.14", "An operator can try a waiting delivery at once, stop it, and requeue it",
-            operated is { Steps: [_, { Calls: 2, Change: "done" }, { Calls: 2, Change: "done", Dead: true }, { Calls: 2, Dead: true },
-                { Calls: 3, Change: "done", Dead: false }, _] }, operatedDetail));
+            operated is { Steps: [_, { ToolCalls.Length: 1, Change: "done" }, { ToolCalls.Length: 0, Change: "done", Dead: true }, { ToolCalls.Length: 0, Dead: true },
+                { ToolCalls.Length: 1, Change: "done", Dead: false }, { ToolCalls.Length: 2, BatchId: null }] }, operatedDetail));
     }
 
     // -------------------------------------------------------------------------
@@ -2369,11 +2394,12 @@ public static partial class RuntimeCertificationHarness
             }, ct).ConfigureAwait(false);
             bool proxyOk = pxAllow.Ok
                 && pxAllow.Result?["statusCode"]?.GetValue<int>() == 200
-                && pxAllow.Result?["secretLeakedInEnv"]?.GetValue<bool>() == false
+                && pxAllow.Result?["envExitCode"]?.GetValue<int>() == 0
+                && pxDeny.Result?["envExitCode"]?.GetValue<int>() == 0
                 && string.Equals(observedAuthHeader, $"Bearer {secretVal}", StringComparison.Ordinal)
                 && pxDeny.Ok && pxDeny.Result?["statusCode"]?.GetValue<int>() == 403;
             checks.Add(new("14.6", "Zero-secret egress proxy injects auth on wire, scrubs env, and blocks unlisted hosts", proxyOk,
-                $"allowStatus={pxAllow.Result?["statusCode"]} leaked={pxAllow.Result?["secretLeakedInEnv"]} headerInjected={observedAuthHeader == $"Bearer {secretVal}"} denyStatus={pxDeny.Result?["statusCode"]}"));
+                $"allowStatus={pxAllow.Result?["statusCode"]} envExitCodes={pxAllow.Result?["envExitCode"]},{pxDeny.Result?["envExitCode"]} headerInjected={observedAuthHeader == $"Bearer {secretVal}"} denyStatus={pxDeny.Result?["statusCode"]}"));
 
             // 14.7 Destroy & purge removes lease cleanly
             var dest = await adapter.InvokeAsync("sandbox_destroy", new JsonObject { ["bindingsPath"] = bindingsB, ["agentName"] = "AgentA", ["threadKey"] = "t1", ["purge"] = true }, ct).ConfigureAwait(false);

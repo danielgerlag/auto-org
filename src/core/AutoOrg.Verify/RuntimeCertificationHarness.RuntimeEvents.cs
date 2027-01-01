@@ -163,12 +163,13 @@ public static partial class RuntimeCertificationHarness
 
         var dropped = await RunAsync(TckModelServer.Drop, ["Open", "Ask"]).ConfigureAwait(false);
         checks.Add(new("15.2", "A transient model failure without side effects fails the outbox batch for a retry and does not escalate",
-            dropped.FailedBatch("ev-Ask", "EV", dead: false, delivered: 1) && dropped.Escalations.Count == 0 && dropped.Count("AGENT_ERROR") == 1
+            dropped.FailedBatch("ev-Ask", "EV", dead: false, delivered: 1) && dropped.Outputs.Count == 0 && dropped.Escalations.Count == 0 && dropped.Count("AGENT_ERROR") == 1
             && dropped.Count("OUTBOX_BATCH_RETRY_FAILED") == 1 && dropped.Count("AGENT_ERROR_ESCALATE") == 0, dropped.Summary));
 
         var dead = await RunAsync(TckModelServer.Drop, ["Open", "Ask"], maxAttempts: 1).ConfigureAwait(false);
         checks.Add(new("15.3", "A batch dead-lettered on an agent emit escalates to the agent's role",
-            dead.FailedBatch("ev-Ask", "EV", dead: true, delivered: 1) && dead.Count("OUTBOX_BATCH_DEAD") == 1 && dead.EscalatedOnce("AGENT_ERROR_ESCALATE"), dead.Summary));
+            dead.FailedBatch("ev-Ask", "EV", dead: true, delivered: 1) && dead.Outputs.Count == 0 && dead.Count("OUTBOX_BATCH_DEAD") == 1
+            && dead.EscalatedOnce("AGENT_ERROR_ESCALATE"), dead.Summary));
 
         var usedTool = await RunAsync(TckModelServer.ToolThenDrop, ["Open", "Ask"]).ConfigureAwait(false);
         checks.Add(new("15.4", "A transient model failure after a tool call escalates instead of running the turn again",
@@ -185,7 +186,7 @@ public static partial class RuntimeCertificationHarness
         var missing = names.Where(n => answered.Count(n) == 0).ToList();
         bool recorded = answered.Acknowledged && missing.Count == 0 && answered.Answers(1, "Helper")
             && answered.ToolCalls.Count == 2 && answered.ToolCalls.Any(c => c["op"]?.ToString() == "find")
-            && answered.ToolCalls.Any(c => c["op"]?.ToString() == "note");
+            && answered.ToolCalls.Any(c => c["op"]?.ToString() == "note" && !string.IsNullOrWhiteSpace(c["idempotencyKey"]?.GetValue<string>()));
         checks.Add(new("15.5", "Flight events use the canonical names and match the tool calls and output", recorded,
             recorded ? $"{names.Length} names seen" : $"missing: {string.Join(", ", missing)}; {answered.Summary}"));
 
@@ -213,7 +214,8 @@ public static partial class RuntimeCertificationHarness
         var limited = await RunAsync(TckModelServer.RateLimit, ["Open", "Ask"]).ConfigureAwait(false);
         int calls = model.CallsTo(TckModelServer.RateLimit);
         checks.Add(new("15.9", "A rate limit is retried 3 times in the turn, by one layer only, and then left to the outbox batch",
-            limited.FailedBatch("ev-Ask", "EV", dead: false, delivered: 1) && limited.Escalations.Count == 0 && limited.Count("MODEL_RATE_LIMIT_RETRY") == 3 && calls == 4,
+            limited.FailedBatch("ev-Ask", "EV", dead: false, delivered: 1) && limited.Outputs.Count == 0 && limited.Escalations.Count == 0
+            && limited.Count("MODEL_RATE_LIMIT_RETRY") == 3 && calls == 4,
             $"calls={calls} {limited.Summary}"));
 
         var usedSandbox = await RunAsync(TckModelServer.SandboxThenDrop, ["Open", "Ask"], extraBindings: $"""
@@ -233,7 +235,7 @@ public static partial class RuntimeCertificationHarness
 
         var redelivered = await RunAsync(TckModelServer.AnswerThenDrop, ["Question", "Question"], target: "Helper").ConfigureAwait(false);
         checks.Add(new("15.11", "After a model failure, a redelivered message sends what the agent already emitted instead of running the turn again",
-            redelivered.Acknowledged && redelivered.Escalations.Count == 0 && redelivered.Answers(2, "Helper")
+            redelivered.Acknowledged && redelivered.Escalations.Count == 0 && redelivered.ReplayedAnswers("Helper")
             && redelivered.Count("AGENT_ERROR") == 1 && redelivered.Count("AGENT_EMIT") == 1
             && redelivered.Count("AGENT_DUPLICATE_IGNORED") == 1 && redelivered.Count("EXTERNAL_OUT") == 2, redelivered.Summary));
 
@@ -242,7 +244,7 @@ public static partial class RuntimeCertificationHarness
         var swapped = await RunAsync(TckModelServer.Answer, ["Question"], target: "Helper", swapTo: unbound, afterSwap: ["Question", "Question:2"]).ConfigureAwait(false);
         checks.Add(new("15.12", "A message the agent already handled is a duplicate even when a hot swap left the agent unable to run",
             swapped.Valid && swapped.Errors is [var error] && error["envelopeId"]?.ToString() == "ev-Question:2"
-            && swapped.Answers(2, "Helper") && swapped.Count("AGENT_RUN") == 1 && swapped.Count("BUNDLE_HOT_SWAPPED") == 1
+            && swapped.ReplayedAnswers("Helper") && swapped.Count("AGENT_RUN") == 1 && swapped.Count("BUNDLE_HOT_SWAPPED") == 1
             && swapped.Count("AGENT_DUPLICATE_IGNORED") == 1, swapped.Summary));
 
         // Each turn passes the message on and also answers outside. The redelivery replays all three turns.
@@ -250,7 +252,7 @@ public static partial class RuntimeCertificationHarness
         checks.Add(new("15.13", "[delivery].max_hops stops agents that only message each other, at the same message again after a redelivery",
             relayed.Acknowledged && relayed.Escalations.Count == 0 && relayed.Count("AGENT_RUN") == 3 && relayed.Count("AGENT_DUPLICATE_IGNORED") == 3
             && model.CallsTo(TckModelServer.Pass) == 9 && relayed.Dropped(2, "Agent:Relay", "Pass -> Mirror")
-            && relayed.Answers(6, "Relay", "Mirror") && relayed.Count("EXTERNAL_OUT") == 6, relayed.Summary));
+            && relayed.ReplayedAnswers("Relay", "Mirror", "Relay") && relayed.Count("EXTERNAL_OUT") == 6, relayed.Summary));
     }
 
     private static bool HasFlightFields(JsonObject e)
@@ -280,7 +282,7 @@ public static partial class RuntimeCertificationHarness
         public bool Acknowledged => Valid && Batches.Count == 0 && Errors.Count == 0;
 
         public bool FailedBatch(string envelope, string correlation, bool dead, int delivered)
-            => Valid && Outputs.Count == 0 && Errors is [var error] && error["envelopeId"]?.ToString() == envelope
+            => Valid && Errors is [var error] && error["envelopeId"]?.ToString() == envelope
                 && Batches is [var batch] && !string.IsNullOrEmpty(batch["batchId"]?.ToString())
                 && batch["inputEnvelopeId"]?.ToString() == envelope && batch["correlationId"]?.ToString() == correlation
                 && batch["dead"]?.GetValue<bool>() == dead && batch["attempts"]?.GetValue<int>() == 1
@@ -291,12 +293,20 @@ public static partial class RuntimeCertificationHarness
             && !string.IsNullOrEmpty(o["envelopeId"]?.ToString()) && senders.Contains(o["sender"]?.ToString())
             && o["payload"]?["id"]?.ToString() == "A" && o["payload"]?["text"]?.ToString() == "ok");
 
+        public bool ReplayedAnswers(params string[] senders)
+        {
+            var first = Outputs.Take(senders.Length).ToList();
+            return Answers(2 * senders.Length, senders) && first.Select(o => o["sender"]?.ToString()).SequenceEqual(senders)
+                && first.Select(o => o["envelopeId"]?.ToString()).Distinct().Count() == senders.Length
+                && first.Zip(Outputs.Skip(senders.Length), JsonNode.DeepEquals).All(same => same);
+        }
+
         public bool Dropped(int count, string principal, string emit) => Count("DELIVERY_MAX_HOPS_EXCEEDED") == count
             && Events.Count(e => e["eventKind"]?.ToString() == "DELIVERY_MAX_HOPS_EXCEEDED" && e["principal"]?.ToString() == principal
                 && e["correlationId"]?.ToString() == "EV" && e["detail"]?.ToString() == $"dropped emit {emit} at hop 3 (max_hops=2)") == count;
 
         public string Summary => response.Ok
-            ? $"batches={response.Result?["batches"]} errors={response.Result?["errors"]} outputs={response.Result?["outputs"]} escalations=[{string.Join(", ", Escalations)}] events=[{string.Join(", ", Events.Select(e => e["eventKind"]))}]"
+            ? $"batches={response.Result?["batches"]?.ToJsonString()} errors={response.Result?["errors"]?.ToJsonString()} outputs={response.Result?["outputs"]?.ToJsonString()} escalations=[{string.Join(", ", Escalations)}] events=[{string.Join(", ", Events.Select(e => e["eventKind"]))}]"
             : $"{response.ErrorCode}: {response.ErrorMessage}";
 
         public string Usage => string.Join(" ", Events.Where(e => e["costUsd"] is not null)

@@ -248,9 +248,8 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             var acq = await mgr.AcquireAsync(agentName, threadKey, profile, ct).ConfigureAwait(false);
 
             // Confirm host secret is scrubbed from sandbox process env.
-            var checkCmd = OperatingSystem.IsWindows() ? $"echo %{secretEnvName}%" : $"printf '%s' \"${{{secretEnvName}:-}}\"";
+            var checkCmd = OperatingSystem.IsWindows() ? $"if defined {secretEnvName} (exit /b 1) else (exit /b 0)" : $"test -z \"${{{secretEnvName}:-}}\"";
             var envRes = await acq.Sandbox.ExecAsync(new SandboxExecRequest(checkCmd), ct).ConfigureAwait(false);
-            bool leaked = envRes.Stdout.Contains(secretValue, StringComparison.Ordinal);
 
             // Send HTTP request through the host-side EgressProxy using the sandbox's HTTP_PROXY URL.
             var proxy = mgr.EgressProxy ?? throw new InvalidOperationException("EgressProxy not initialized.");
@@ -267,7 +266,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 return new TckResponse(true, new JsonObject
                 {
                     ["statusCode"] = (int)resp.StatusCode,
-                    ["secretLeakedInEnv"] = leaked
+                    ["envExitCode"] = envRes.ExitCode
                 });
             }
             finally
@@ -597,12 +596,12 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             ["outputs"] = JsonSerializer.SerializeToNode(engine.GetExternalOutputs().Select(o => new
                 { o.EnvelopeId, o.CorrelationId, o.Sender, o.MsgType, o.Payload }), JsonSerializerOptions.Web),
             ["toolCalls"] = JsonSerializer.SerializeToNode(tools.SelectMany(t => t.Calls.Select(c => new
-                { c.Ctx.CorrelationId, Tool = t.ToolName, c.Op, c.Args })), JsonSerializerOptions.Web)
+                { c.Ctx.CorrelationId, Tool = t.ToolName, c.Op, c.Args, c.Ctx.IdempotencyKey })), JsonSerializerOptions.Web)
         };
         if (includeBudgets)
             result["budgets"] = JsonSerializer.SerializeToNode(p["envelopes"]!.AsArray()
                 .Select(e => e!["correlationId"]!.GetValue<string>()).Distinct().Select(engine.Budgets.GetSnapshot)
-                .Select(s => new { s.CorrelationId, s.TotalUsd, s.ReservedUsd, s.Breached, s.BreachedBudgetName, s.OnExceededAction, s.EscalateRole }),
+                .Select(s => new { s.CorrelationId, s.TotalUsd, s.ReservedUsd, s.TotalTokens }),
                 JsonSerializerOptions.Web);
         return new TckResponse(true, result);
     }
@@ -719,13 +718,14 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             [.. bundle.Spec.Tools.Select(t => new RecoveryTool(t.Name, calls))], new AutoRespondRoleTaskHandler(),
             externDispatcher: new SimpleClampExtern(), actorStateStore: CreateRecoveryStore(cfg));
         var calls = new ConcurrentQueue<JsonNode>();
-        int recovered, remaining;
+        int recovered;
+        string[] pending;
         await using (var engine = Start(calls))
         {
             recovered = await engine.RecoverPendingOutboxesAsync(ct).ConfigureAwait(false);
             var actorsMap = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
             var entriesAfter = await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false);
-            remaining = entriesAfter.Sum(e => e.PendingBatches.Sum(b => b.Effects.Count + b.ReplayEnvelopes.Count));
+            pending = entriesAfter.SelectMany(e => e.PendingBatches).Select(b => b.BatchId).ToArray();
         }
 
         var restartCalls = new ConcurrentQueue<JsonNode>();
@@ -740,8 +740,8 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             ["toolCalls"] = new JsonArray(calls.ToArray()),
             ["restartRecoveredCount"] = again,
             ["restartToolCalls"] = new JsonArray(restartCalls.ToArray()),
-            ["replayEvents"] = JsonSerializer.SerializeToNode(restarted.FlightLog.Where(e => e.CorrelationId == "REC-1").Select(e => e.EventKind)),
-            ["remainingPendingOutboxCount"] = remaining
+            ["replayEvents"] = JsonSerializer.SerializeToNode(restarted.FlightLog, JsonSerializerOptions.Web),
+            ["pendingBatchIds"] = JsonSerializer.SerializeToNode(pending)
         });
     }
 
@@ -925,7 +925,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         await WorkAsync("R1").ConfigureAwait(false);
         await ReadyAsync("R2").ConfigureAwait(false);
         var appendsBefore = memory.PeekCanonical("AuditTrail");
-        var callsBefore = ledger.Calls.Select(c => c.Op).ToArray();
+        var callsBefore = ToolCalls(ledger);
 
         await engine.UpgradeBundleAsync(next, policy, ct).ConfigureAwait(false);
 
@@ -946,8 +946,8 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         {
             ["appendsBefore"] = JsonSerializer.SerializeToNode(appendsBefore),
             ["appendsAfter"] = JsonSerializer.SerializeToNode(memory.PeekCanonical("AuditTrail")),
-            ["callsBefore"] = JsonSerializer.SerializeToNode(callsBefore),
-            ["callsAfter"] = JsonSerializer.SerializeToNode(ledger.Calls.Select(c => c.Op)),
+            ["callsBefore"] = callsBefore,
+            ["callsAfter"] = ToolCalls(ledger),
             ["deniedKeys"] = deniedKeys,
             ["deadKeys"] = JsonSerializer.SerializeToNode(entries.SelectMany(e => e.PendingBatches.Where(b => b.Dead).Select(_ => e.Key)).Order()),
             ["revokedRead"] = revokedRead,
@@ -1029,7 +1029,9 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         return obj;
     }
 
-    private static async Task<TckResponse> HandleActorFeaturesTestAsync(JsonObject p, CancellationToken ct)
+    internal virtual IOrgToolAdapter BindAuditTool(IOrgToolAdapter tool) => tool;
+
+    private async Task<TckResponse> HandleActorFeaturesTestAsync(JsonObject p, CancellationToken ct)
     {
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
         var bindingsPath = p["bindingsPath"]!.GetValue<string>();
@@ -1050,7 +1052,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var clock = new PausableTimeProvider();
 
         await using (var engine = new OrgFabricEngine(
-            bundle, ProofPolicy.DevBfs, cfg, [barrierTool, auditTool], new AutoRespondRoleTaskHandler(), actorStateStore: spyStore, timeProvider: clock))
+            bundle, ProofPolicy.DevBfs, cfg, [barrierTool, BindAuditTool(auditTool)], new AutoRespondRoleTaskHandler(), actorStateStore: spyStore, timeProvider: clock))
         {
             engine.StartReminderScheduler();
 
@@ -1281,16 +1283,23 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     {
         private readonly DateTimeOffset _started = time.GetUtcNow();
         public string ToolName => "Ledger";
-        public JsonArray Calls { get; } = [];
+        private JsonArray _calls = [];
+        private int _attempt;
+        public JsonArray DrainCalls()
+        {
+            var calls = _calls;
+            _calls = [];
+            return calls;
+        }
         public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
         {
-            Calls.Add(new JsonObject
+            _calls.Add(new JsonObject
             {
                 ["n"] = JsonSerializer.SerializeToNode(args.GetValueOrDefault("n")),
                 ["idempotencyKey"] = ctx.IdempotencyKey,
                 ["elapsedSec"] = (time.GetUtcNow() - _started).TotalSeconds
             });
-            return answers[Math.Min(Calls.Count, answers.Length) - 1] switch
+            return answers[Math.Min(++_attempt, answers.Length) - 1] switch
             {
                 200 => Task.FromResult<object?>("ok"),
                 0 => throw new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.ConnectionRefused),
@@ -1305,11 +1314,17 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         => new(bundle, ProofPolicy.UnsafeUnverified, cfg, [ledger], new AutoRespondRoleTaskHandler(),
             actorStateStore: store, timeProvider: time) { OnErrorLog = _ => { } };
 
+    protected virtual OrgFabricEngine CreateDeliveryEngine(OrgBundle bundle, OrgRuntimeConfig cfg)
+        => new(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+
     private async Task<TckResponse> HandleInternalDeliveryTestAsync(JsonObject p, CancellationToken ct)
     {
         var scenario = p["scenario"]!.GetValue<string>();
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.UnsafeUnverified);
         var actorsMap = bundle.Spec.Actors.ToDictionary(a => a.Name, StringComparer.Ordinal);
+
+        async Task<JsonArray> PendingAsync(OrgFabricEngine engine) => new((await engine.ActorStore.LoadAllAsync(actorsMap, ct)
+            .ConfigureAwait(false)).SelectMany(e => e.PendingBatches).Select(b => (JsonNode)b.BatchId).ToArray());
 
         if (scenario == "fenced_cursor")
         {
@@ -1322,21 +1337,19 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 [new AppendMemoryOutbox("AuditLog", "sent-A"), new EmitMessageOutbox("Receiver", "Hop", new Dictionary<string, object?> { ["id"] = "A", ["n"] = 1 })],
                 []);
             var serialized = ActorStateCodec.SerializeEntry(new("Sender", "A", state, [batch]));
-            bool omittedWhenZero = !serialized.Contains("delivered_through", StringComparison.Ordinal);
 
             await store.CommitAsync("Sender", "A", state, batch, ct).ConfigureAwait(false);
             AssertClaim(await store.TryClaimBatchAsync("Sender", "A", batch.BatchId, "owner-1", TimeSpan.FromSeconds(30), ct).ConfigureAwait(false));
             bool fencedWriteAccepted = await store.TryCheckpointBatchAsync("Sender", "A", batch.BatchId, "owner-1", 1, ct).ConfigureAwait(false);
-            bool staleWriteRejected = !await store.TryCheckpointBatchAsync("Sender", "A", batch.BatchId, "owner-stale", 2, ct).ConfigureAwait(false);
+            bool staleWriteAccepted = await store.TryCheckpointBatchAsync("Sender", "A", batch.BatchId, "owner-stale", 2, ct).ConfigureAwait(false);
             var reloaded = await store.LoadOneAsync("Sender", "A", sender, ct).ConfigureAwait(false);
-            int persistedCursor = reloaded?.PendingBatches.FirstOrDefault(b => b.BatchId == batch.BatchId)?.DeliveredThrough ?? -1;
 
             return new TckResponse(true, new JsonObject
             {
-                ["omittedWhenZero"] = omittedWhenZero,
+                ["initialBatch"] = JsonNode.Parse(serialized)!["pending_batches"]![0]!.DeepClone(),
                 ["fencedWriteAccepted"] = fencedWriteAccepted,
-                ["staleWriteRejected"] = staleWriteRejected,
-                ["persistedCursor"] = persistedCursor,
+                ["staleWriteAccepted"] = staleWriteAccepted,
+                ["persistedBatch"] = JsonNode.Parse(ActorStateCodec.SerializeEntry(reloaded!))!["pending_batches"]![0]!.DeepClone(),
             });
         }
 
@@ -1348,13 +1361,16 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 RetryBackoffMaxMs: 100,
                 Targets: new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal) { ["Receiver"] = new(MaxConcurrency: 1) });
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+            await using var engine = CreateDeliveryEngine(bundle, cfg);
 
             var heldPermit = await engine.InternalDelivery.AcquireTargetPermitOrDeferAsync("Receiver", isInternal: false, isRetry: false, ct).ConfigureAwait(false);
+            int? cursor;
             try
             {
                 await engine.SubmitExternalAsync("c-defer", "Client", "Sender", "Start",
                     new Dictionary<string, object?> { ["id"] = "A", ["n"] = 1 }, "env-defer-1", ct).ConfigureAwait(false);
+                cursor = (await engine.ActorStore.LoadOneAsync("Sender", "A", actorsMap["Sender"], ct).ConfigureAwait(false))
+                    ?.PendingBatches.SingleOrDefault()?.DeliveredThrough;
             }
             finally
             {
@@ -1362,13 +1378,13 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             }
 
             await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
-            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
             return new TckResponse(true, new JsonObject
             {
                 ["deferredCount"] = engine.InternalDelivery.DeferredCount,
-                ["memoryAppends"] = engine.Memory.PeekCanonical("AuditLog").Count,
+                ["cursorWhileBusy"] = cursor,
+                ["memoryAppends"] = JsonSerializer.SerializeToNode(engine.Memory.PeekCanonical("AuditLog")),
                 ["receiverHits"] = Convert.ToInt32(engine.GetActorState("Receiver", "A")?["hits"] ?? 0),
-                ["remainingPendingBatches"] = remaining,
+                ["pendingBatchIds"] = await PendingAsync(engine).ConfigureAwait(false),
             });
         }
 
@@ -1376,18 +1392,17 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         {
             var delivery = new DeliveryBindingEntry(MaxHops: 3);
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+            await using var engine = CreateDeliveryEngine(bundle, cfg);
 
             await engine.SubmitExternalAsync("c-hops", "Client", "Ping", "Start",
                 new Dictionary<string, object?> { ["id"] = "A", ["n"] = 1 }, "env-hops-1", ct).ConfigureAwait(false);
             await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
-            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
             return new TckResponse(true, new JsonObject
             {
-                ["maxHopsExceeded"] = engine.InternalDelivery.MaxHopsExceededCount,
+                ["events"] = JsonSerializer.SerializeToNode(engine.FlightLog, JsonSerializerOptions.Web),
                 ["pingHits"] = Convert.ToInt32(engine.GetActorState("Ping", "A")?["hits"] ?? 0),
                 ["pongHits"] = Convert.ToInt32(engine.GetActorState("Pong", "A")?["hits"] ?? 0),
-                ["remainingPendingBatches"] = remaining,
+                ["pendingBatchIds"] = await PendingAsync(engine).ConfigureAwait(false),
             });
         }
 
@@ -1405,18 +1420,18 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                     ["Pong"] = new(MaxConcurrency: 1),
                 });
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+            await using var engine = CreateDeliveryEngine(bundle, cfg);
 
             var tasks = Enumerable.Range(0, 6).Select(i =>
                 engine.SubmitExternalAsync($"c-cyc-{i}", "Client", "Ping", "Start",
                     new Dictionary<string, object?> { ["id"] = "A", ["n"] = i }, $"env-cyc-{i}", ct));
             await Task.WhenAll(tasks).ConfigureAwait(false);
             await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
-            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
             return new TckResponse(true, new JsonObject
             {
-                ["completed"] = true,
-                ["remainingPendingBatches"] = remaining,
+                ["pingHits"] = Convert.ToInt32(engine.GetActorState("Ping", "A")?["hits"] ?? 0),
+                ["pongHits"] = Convert.ToInt32(engine.GetActorState("Pong", "A")?["hits"] ?? 0),
+                ["pendingBatchIds"] = await PendingAsync(engine).ConfigureAwait(false),
             });
         }
 
@@ -1428,7 +1443,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 RetryBackoffMaxMs: 100,
                 Targets: new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal) { ["Receiver"] = new(MaxConcurrency: 1) });
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+            await using var engine = CreateDeliveryEngine(bundle, cfg);
 
             var heldPermit = await engine.InternalDelivery.AcquireTargetPermitOrDeferAsync("Receiver", isInternal: false, isRetry: false, ct).ConfigureAwait(false);
             Task submitted;
@@ -1443,13 +1458,12 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             }
             await submitted.WaitAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
             await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
-            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
             return new TckResponse(true, new JsonObject
             {
                 ["deferredCount"] = engine.InternalDelivery.DeferredCount,
-                ["memoryAppends"] = engine.Memory.PeekCanonical("AuditLog").Count,
+                ["memoryAppends"] = JsonSerializer.SerializeToNode(engine.Memory.PeekCanonical("AuditLog")),
                 ["receiverHits"] = Convert.ToInt32(engine.GetActorState("Receiver", "A")?["hits"] ?? 0),
-                ["remainingPendingBatches"] = remaining,
+                ["pendingBatchIds"] = await PendingAsync(engine).ConfigureAwait(false),
             });
         }
 
@@ -1461,24 +1475,23 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 RetryBackoffMaxMs: 100,
                 Targets: new Dictionary<string, DeliveryTargetEntry>(StringComparer.Ordinal) { ["Relayer"] = new(MaxConcurrency: 1) });
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: delivery);
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+            await using var engine = CreateDeliveryEngine(bundle, cfg);
 
-            int appendsWhileBusy;
+            JsonNode? appendsWhileBusy;
             using (await engine.InternalDelivery.AcquireTargetPermitOrDeferAsync("Relayer", isInternal: false, isRetry: false, ct).ConfigureAwait(false))
             {
                 await engine.SubmitExternalAsync("c-busy", "Client", "Front", "Relay", new Dictionary<string, object?> { ["id"] = "A" }, "env-busy-1", ct)
                     .WaitAsync(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
-                appendsWhileBusy = engine.Memory.PeekCanonical("AuditLog").Count;
+                appendsWhileBusy = JsonSerializer.SerializeToNode(engine.Memory.PeekCanonical("AuditLog"));
             }
             await engine.InternalDelivery.WaitForDeferredDeliveriesAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(false);
-            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
             return new TckResponse(true, new JsonObject
             {
                 ["deferredCount"] = engine.InternalDelivery.DeferredCount,
                 ["memoryAppendsWhileBusy"] = appendsWhileBusy,
-                ["memoryAppends"] = engine.Memory.PeekCanonical("AuditLog").Count,
+                ["memoryAppends"] = JsonSerializer.SerializeToNode(engine.Memory.PeekCanonical("AuditLog")),
                 ["receiverHits"] = Convert.ToInt32(engine.GetActorState("Receiver", "A")?["hits"] ?? 0),
-                ["remainingPendingBatches"] = remaining,
+                ["pendingBatchIds"] = await PendingAsync(engine).ConfigureAwait(false),
             });
         }
 
@@ -1491,8 +1504,8 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>());
             OrgFabricEngine Start() => CreateRetryEngine(bundle, cfg, ledger, store, time);
             var engine = Start();
-            var warnings = 0;
-            void CountWarnings() => warnings += engine.FlightLog.Count(e => e.EventKind == "OUTBOX_BATCH_RETRYING");
+            var warnings = new List<FlightEvent>();
+            void RecordWarnings() => warnings.AddRange(engine.FlightLog.Where(e => e.EventKind == "OUTBOX_BATCH_RETRYING"));
             try
             {
                 try
@@ -1505,11 +1518,11 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 var steps = new JsonArray();
                 async Task ReportAsync(string? change = null)
                 {
-                    var batch = (await store.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).SelectMany(e => e.PendingBatches).FirstOrDefault();
+                    var batch = (await store.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).SelectMany(e => e.PendingBatches).SingleOrDefault();
                     steps.Add(new JsonObject
                     {
-                        ["calls"] = ledger.Calls.Count,
-                        ["pending"] = batch is not null,
+                        ["toolCalls"] = ledger.DrainCalls(),
+                        ["batchId"] = batch?.BatchId,
                         ["dead"] = batch?.Dead ?? false,
                         ["attempts"] = batch?.Attempts ?? 0,
                         ["deliveredThrough"] = batch?.DeliveredThrough ?? 0,
@@ -1525,7 +1538,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                     time.Advance(step!["advanceSec"]?.GetValue<double>() ?? 0);
                     if (step["restart"]?.GetValue<bool>() == true)
                     {
-                        CountWarnings();
+                        RecordWarnings();
                         await engine.DisposeAsync().ConfigureAwait(false);
                         engine = Start();
                     }
@@ -1549,12 +1562,11 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                     }
                     await ReportAsync(change).ConfigureAwait(false);
                 }
-                CountWarnings();
+                RecordWarnings();
                 return new TckResponse(true, new JsonObject
                 {
                     ["steps"] = steps,
-                    ["toolCalls"] = ledger.Calls,
-                    ["warnings"] = warnings
+                    ["warnings"] = JsonSerializer.SerializeToNode(warnings, JsonSerializerOptions.Web)
                 });
             }
             finally { await engine.DisposeAsync().ConfigureAwait(false); }
@@ -1563,15 +1575,14 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         if (scenario == "hops_after_role_answer")
         {
             var cfg = new OrgRuntimeConfig(new Dictionary<string, ModelTierBinding>(), new Dictionary<string, DecisionTierBinding>(), DeliveryBinding: new DeliveryBindingEntry(MaxHops: 2));
-            await using var engine = new OrgFabricEngine(bundle, ProofPolicy.UnsafeUnverified, cfg, [], new AutoRespondRoleTaskHandler());
+            await using var engine = CreateDeliveryEngine(bundle, cfg);
 
             await engine.SubmitExternalAsync("c-answer", "Client", "Front", "Review", new Dictionary<string, object?> { ["id"] = "A" }, "env-answer-1", ct).ConfigureAwait(false);
-            var remaining = (await engine.ActorStore.LoadAllAsync(actorsMap, ct).ConfigureAwait(false)).Sum(e => e.PendingBatches.Count);
             return new TckResponse(true, new JsonObject
             {
-                ["maxHopsExceeded"] = engine.InternalDelivery.MaxHopsExceededCount,
+                ["events"] = JsonSerializer.SerializeToNode(engine.FlightLog, JsonSerializerOptions.Web),
                 ["rounds"] = Convert.ToInt32(engine.GetActorState("Front", "A")?["rounds"] ?? 0),
-                ["remainingPendingBatches"] = remaining,
+                ["pendingBatchIds"] = await PendingAsync(engine).ConfigureAwait(false),
             });
         }
 
@@ -1585,7 +1596,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
 
     private static JsonNode SerializeOutbox(OutboxEffect eff) => eff switch
     {
-        InvokeIrreversibleToolOutbox irr => new JsonObject { ["kind"] = "irreversible_tool", ["tool"] = irr.ToolName, ["op"] = irr.OpName, ["idempotencyKey"] = irr.IdempotencyKey },
+        InvokeIrreversibleToolOutbox irr => new JsonObject { ["kind"] = "irreversible_tool", ["tool"] = irr.ToolName, ["op"] = irr.OpName, ["idempotencyKey"] = irr.IdempotencyKey, ["args"] = JsonSerializer.SerializeToNode(irr.NamedArgs) },
         EmitMessageOutbox em => new JsonObject { ["kind"] = "emit", ["target"] = em.Target, ["msgType"] = em.MsgType },
         RoleTaskOutbox rt => new JsonObject { ["kind"] = "assign_role_task", ["role"] = rt.RoleName, ["task"] = rt.TaskName, ["boundHash"] = rt.BoundHash },
         AppendMemoryOutbox am => new JsonObject { ["kind"] = "append_memory", ["memory"] = am.MemoryName, ["entry"] = am.Entry },

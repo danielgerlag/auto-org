@@ -130,7 +130,7 @@ def _deserialize_state(raw: dict[str, Any]) -> ActorInstanceState:
 def _format_outbox_item(ob: dict[str, Any]) -> dict[str, Any]:
     k = ob["kind"]
     if k == "irreversible_tool":
-        return {"kind": k, "tool": ob["tool"], "op": ob["op"], "idempotencyKey": ob["idempotency_key"]}
+        return {"kind": k, "tool": ob["tool"], "op": ob["op"], "idempotencyKey": ob["idempotency_key"], "args": ob["args"]}
     if k == "emit":
         return {"kind": k, "target": ob["target"], "msgType": ob["msg_type"]}
     if k == "assign_role_task":
@@ -285,7 +285,7 @@ def handle_tck_request(
 
         with start_recovery(calls) as eng:
             recovered = eng.recover_pending_outboxes()
-            remaining = sum(len(b["effects"]) + len(b["replay_envelopes"]) for e in eng.actor_store.load_all() for b in e.pending_batches)
+            pending_ids = [b["batch_id"] for e in eng.actor_store.load_all() for b in e.pending_batches]
         restart_calls: list[dict[str, Any]] = []
         with start_recovery(restart_calls) as eng:
             again = eng.recover_pending_outboxes()
@@ -295,8 +295,8 @@ def handle_tck_request(
                 "toolCalls": calls,
                 "restartRecoveredCount": again,
                 "restartToolCalls": restart_calls,
-                "replayEvents": [e["eventKind"] for e in eng.flight_log if e["correlationId"] == "REC-1"],
-                "remainingPendingOutboxCount": remaining,
+                "replayEvents": list(eng.flight_log),
+                "pendingBatchIds": pending_ids,
             }
 
     if op == "memory_test":
@@ -429,7 +429,9 @@ def handle_tck_request(
         with engine_factory(
             p["bundle"],
             Path(p["bindingsPath"]),
-            tools={"LedgerApi": lambda op_, ctx, args: calls.append(op_) or "ok", "LookupApi": lambda op_, ctx, args: "ok"},
+            tools={"LedgerApi": lambda op_, ctx, args: calls.append({
+                "tool": "LedgerApi", "op": op_, "args": args, "idempotencyKey": ctx.get("idempotency_key")
+            }) or "ok", "LookupApi": lambda op_, ctx, args: "ok"},
             externs={"clamp_bonus": lambda args: max(0, int(args["amount"]))},
         ) as eng:
             def ready(key: str) -> None:
@@ -788,7 +790,8 @@ def _handle_runtime_events_test(
 
     def recorder(tool: str):
         def invoke(op: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
-            calls.append({"correlationId": ctx["correlation_id"], "tool": tool, "op": op, "args": args})
+            calls.append({"correlationId": ctx["correlation_id"], "tool": tool, "op": op, "args": args,
+                          "idempotencyKey": ctx["idempotency_key"]})
             return "ok"
         return invoke
 
@@ -831,8 +834,7 @@ def _handle_runtime_events_test(
             snapshots = (eng.budgets.get_snapshot(c) for c in dict.fromkeys(e["correlationId"] for e in p["envelopes"]))
             result["budgets"] = [{
                 "correlationId": s.correlation_id, "totalUsd": s.total_usd, "reservedUsd": s.reserved_usd,
-                "breached": s.breached, "breachedBudgetName": s.breached_budget_name,
-                "onExceededAction": s.on_exceeded_action, "escalateRole": s.escalate_role,
+                "totalTokens": s.total_tokens,
             } for s in snapshots]
         return result
 
@@ -891,7 +893,8 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
     store, answers, calls = InMemoryActorStateStore(), list(p["answers"]), []
     now = [time.time()]
     started = now[0]
-    warnings = 0
+    warnings: list[dict[str, Any]] = []
+    reported = 0
 
     def charge(op_name: str, ctx: dict[str, Any], args: dict[str, Any]) -> str:
         calls.append({"n": args.get("n"), "idempotencyKey": ctx.get("idempotency_key"), "elapsedSec": now[0] - started})
@@ -907,10 +910,13 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
         return next((b for entry in store.load_all() for b in entry.pending_batches), None)
 
     def report(change: str | None = None) -> dict[str, Any]:
+        nonlocal reported
+        new_calls = calls[reported:]
+        reported = len(calls)
         batch = pending() or {}
         following = batch.get("next_attempt_at_utc")
         return {
-            "calls": len(calls), "pending": bool(batch), "dead": bool(batch.get("dead")), "attempts": batch.get("attempts", 0),
+            "toolCalls": new_calls, "batchId": batch.get("batch_id"), "dead": bool(batch.get("dead")), "attempts": batch.get("attempts", 0),
             "deliveredThrough": batch.get("delivered_through", 0),
             "nextInSec": parse_utc(following).timestamp() - now[0] if following else None, "change": change,
         }
@@ -921,8 +927,8 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
         except Exception:
             pass  # The attempt was recorded on the batch.
 
-    def count_warnings() -> int:
-        return sum(e["eventKind"] == "OUTBOX_BATCH_RETRYING" for e in engine.flight_log)
+    def record_warnings() -> None:
+        warnings.extend(e for e in engine.flight_log if e["eventKind"] == "OUTBOX_BATCH_RETRYING")
 
     engine = start()
     try:
@@ -932,7 +938,7 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
             change = None
             now[0] += float(step.get("advanceSec") or 0)
             if step.get("restart"):
-                warnings += count_warnings()
+                record_warnings()
                 engine.close()
                 engine = start()
             if step.get("operator"):
@@ -948,7 +954,8 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
                     now[0] += float(step["everySec"])
                 attempt(engine.recover_pending_outboxes)
             steps.append(report(change))
-        return {"steps": steps, "toolCalls": calls, "warnings": warnings + count_warnings()}
+        record_warnings()
+        return {"steps": steps, "warnings": warnings}
     finally:
         engine.close()
 
@@ -994,28 +1001,25 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
             [], bundle["lawSha256"], ["Ops"], "id",
         )
         assert batch is not None
-        serialized = json.dumps(serialize_actor_entry(PersistedActorEntry("Sender", "A", state, [batch])))
-        omitted_when_zero = "delivered_through" not in serialized
+        initial = serialize_actor_entry(PersistedActorEntry("Sender", "A", state, [batch]))
 
         store.commit("Sender", "A", state, batch)
         assert store.try_claim_batch("Sender", "A", batch["batch_id"], "owner-1", 30.0)
         fenced_ok = store.try_checkpoint_batch("Sender", "A", batch["batch_id"], "owner-1", 1)
-        stale_rejected = not store.try_checkpoint_batch("Sender", "A", batch["batch_id"], "owner-stale", 2)
+        stale_ok = store.try_checkpoint_batch("Sender", "A", batch["batch_id"], "owner-stale", 2)
         reloaded = store.load_one("Sender", "A")
-        persisted_cursor = -1
-        if reloaded is not None:
-            for b in reloaded.pending_batches:
-                if b["batch_id"] == batch["batch_id"]:
-                    persisted_cursor = int(b.get("delivered_through", 0) or 0)
         return {
-            "omittedWhenZero": omitted_when_zero,
+            "initialBatch": initial["pending_batches"][0],
             "fencedWriteAccepted": fenced_ok,
-            "staleWriteRejected": stale_rejected,
-            "persistedCursor": persisted_cursor,
+            "staleWriteAccepted": stale_ok,
+            "persistedBatch": serialize_actor_entry(reloaded)["pending_batches"][0] if reloaded else None,
         }
 
     if engine_factory is None:
         raise RuntimeError(f"internal_delivery_test scenario '{scenario}' requires an engine_factory")
+
+    def pending_ids(engine: Any) -> list[str]:
+        return [batch["batch_id"] for entry in engine.actor_store.load_all() for batch in entry.pending_batches]
 
     with tempfile.TemporaryDirectory(prefix="aorg-tck-deliv-") as td:
         bpath = Path(td) / "delivery.toml"
@@ -1029,16 +1033,18 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
                 permit = eng.internal_delivery.acquire_target_permit_or_defer("Receiver", False, False)
                 try:
                     eng.submit_external("c-defer", "Client", "Sender", "Start", {"id": "A", "n": 1}, envelope_id="env-defer-1")
+                    sender = eng.actor_store.load_one("Sender", "A")
+                    cursor = sender.pending_batches[0].get("delivered_through") if sender and sender.pending_batches else None
                 finally:
                     if permit is not None:
                         permit.release()
                 eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=5.0)
-                remaining = sum(len(e.pending_batches) for e in eng.actor_store.load_all())
                 return {
                     "deferredCount": eng.internal_delivery.deferred_count,
-                    "memoryAppends": len(eng.memory.peek_canonical("AuditLog")),
+                    "cursorWhileBusy": cursor,
+                    "memoryAppends": eng.memory.peek_canonical("AuditLog"),
                     "receiverHits": int((eng.get_actor_state("Receiver", "A") or {}).get("hits", 0)),
-                    "remainingPendingBatches": remaining,
+                    "pendingBatchIds": pending_ids(eng),
                 }
 
         if scenario == "max_hops_cycle":
@@ -1046,12 +1052,11 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
             with engine_factory(bundle, bpath) as eng:
                 eng.submit_external("c-hops", "Client", "Ping", "Start", {"id": "A", "n": 1}, envelope_id="env-hops-1")
                 eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=5.0)
-                remaining = sum(len(e.pending_batches) for e in eng.actor_store.load_all())
                 return {
-                    "maxHopsExceeded": eng.internal_delivery.max_hops_exceeded_count,
+                    "events": list(eng.flight_log),
                     "pingHits": int((eng.get_actor_state("Ping", "A") or {}).get("hits", 0)),
                     "pongHits": int((eng.get_actor_state("Pong", "A") or {}).get("hits", 0)),
-                    "remainingPendingBatches": remaining,
+                    "pendingBatchIds": pending_ids(eng),
                 }
 
         if scenario == "contended_cycle_no_deadlock":
@@ -1070,10 +1075,10 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
                     for f in futs:
                         f.result(timeout=10.0)
                 eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=10.0)
-                remaining = sum(len(e.pending_batches) for e in eng.actor_store.load_all())
                 return {
-                    "completed": True,
-                    "remainingPendingBatches": remaining,
+                    "pingHits": int((eng.get_actor_state("Ping", "A") or {}).get("hits", 0)),
+                    "pongHits": int((eng.get_actor_state("Pong", "A") or {}).get("hits", 0)),
+                    "pendingBatchIds": pending_ids(eng),
                 }
 
         if scenario == "stateless_busy_receiver":
@@ -1093,9 +1098,9 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
                 eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=5.0)
                 return {
                     "deferredCount": eng.internal_delivery.deferred_count,
-                    "memoryAppends": len(eng.memory.peek_canonical("AuditLog")),
+                    "memoryAppends": eng.memory.peek_canonical("AuditLog"),
                     "receiverHits": int((eng.get_actor_state("Receiver", "A") or {}).get("hits", 0)),
-                    "remainingPendingBatches": sum(len(e.pending_batches) for e in eng.actor_store.load_all()),
+                    "pendingBatchIds": pending_ids(eng),
                 }
 
         if scenario == "busy_stateless_actor":
@@ -1108,16 +1113,16 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
                 permit = eng.internal_delivery.acquire_target_permit_or_defer("Relayer", False, False)
                 try:
                     eng.submit_external("c-busy", "Client", "Front", "Relay", {"id": "A"}, "env-busy-1")
-                    appends_while_busy = len(eng.memory.peek_canonical("AuditLog"))
+                    appends_while_busy = list(eng.memory.peek_canonical("AuditLog"))
                 finally:
                     permit.release()
                 eng.internal_delivery.wait_for_deferred_deliveries(timeout_sec=5.0)
                 return {
                     "deferredCount": eng.internal_delivery.deferred_count,
                     "memoryAppendsWhileBusy": appends_while_busy,
-                    "memoryAppends": len(eng.memory.peek_canonical("AuditLog")),
+                    "memoryAppends": eng.memory.peek_canonical("AuditLog"),
                     "receiverHits": int((eng.get_actor_state("Receiver", "A") or {}).get("hits", 0)),
-                    "remainingPendingBatches": sum(len(e.pending_batches) for e in eng.actor_store.load_all()),
+                    "pendingBatchIds": pending_ids(eng),
                 }
 
         if scenario == "failed_deliveries":
@@ -1130,9 +1135,9 @@ def _handle_internal_delivery_test(p: dict[str, Any], engine_factory: Callable[.
             ) as eng:
                 eng.submit_external("c-answer", "Client", "Front", "Review", {"id": "A"}, "env-answer-1")
                 return {
-                    "maxHopsExceeded": eng.internal_delivery.max_hops_exceeded_count,
+                    "events": list(eng.flight_log),
                     "rounds": int((eng.get_actor_state("Front", "A") or {}).get("rounds", 0)),
-                    "remainingPendingBatches": sum(len(e.pending_batches) for e in eng.actor_store.load_all()),
+                    "pendingBatchIds": pending_ids(eng),
                 }
 
     raise ValueError(f"Unknown internal_delivery_test scenario {scenario!r}")
@@ -1287,9 +1292,8 @@ def _handle_sandbox_op(op: str, p: dict[str, Any]) -> dict[str, Any] | None:
         os.environ[secret_env] = secret_val
         try:
             sbx, _, _, _ = mgr.acquire(ag, tk, profile.name, profile)
-            cmd = f"echo %{secret_env}%" if os.name == "nt" else f'printf "%s" "${{{secret_env}:-}}"'
+            cmd = f"if defined {secret_env} (exit /b 1) else (exit /b 0)" if os.name == "nt" else f'test -z "${{{secret_env}:-}}"'
             env_res = sbx.exec(cmd)
-            leaked = secret_val in env_res.stdout
             proxy = mgr.egress_proxy
             assert proxy is not None
             tok = proxy.register_lease(ag, tk, profile)
@@ -1303,7 +1307,7 @@ def _handle_sandbox_op(op: str, p: dict[str, Any]) -> dict[str, Any] | None:
                 try:
                     client.request("GET", target_url, headers={"Proxy-Authorization": f"Basic {auth}"})
                     with client.getresponse() as response:
-                        return {"statusCode": response.status, "secretLeakedInEnv": leaked}
+                        return {"statusCode": response.status, "envExitCode": env_res.exit_code}
                 finally:
                     client.close()
             finally:
