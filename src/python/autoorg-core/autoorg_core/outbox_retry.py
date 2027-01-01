@@ -85,6 +85,7 @@ class OutboxRetryPolicy:
     keys: a call repeated after that can take effect twice."""
     max_attempts: int = 8
     """How many LIMITED failures one delivery may have."""
+    jitter: bool = True
 
     @classmethod
     def from_binding(cls, binding: Any) -> "OutboxRetryPolicy":
@@ -98,7 +99,7 @@ class OutboxRetryPolicy:
             return None
         doubled = self.backoff_min_seconds * 2.0 ** min(int(batch.get("attempts", 0)), 40)
         # The jitter is small, so that the waits still grow. It spreads the retries of everything that one outage stopped.
-        attempt = now + timedelta(seconds=min(self.backoff_max_seconds, doubled) * random.uniform(0.8, 1.0))
+        attempt = now + timedelta(seconds=min(self.backoff_max_seconds, doubled) * (random.uniform(0.8, 1.0) if self.jitter else 1))
         return attempt if attempt < self.window_end(batch, now) else None
 
     def window_end(self, batch: dict[str, Any], now: datetime) -> datetime:

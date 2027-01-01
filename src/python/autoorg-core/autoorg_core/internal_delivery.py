@@ -135,6 +135,7 @@ class InternalDeliveryController:
     def __init__(self, org_name: str, binding: DeliveryBindingEntry = DeliveryBindingEntry()) -> None:
         self.org_name = org_name
         self.binding = binding
+        self.automatic_deferred_retries = True
         self._guard = threading.Lock()
         self._target_gates: dict[str, PriorityPermitGate] = {}
         self._key_locks: dict[str, PriorityPermitGate] = {}
@@ -240,7 +241,7 @@ class InternalDeliveryController:
 
     def schedule_deferred_retry(self, batch_key: str, retry_fn: Callable[[], None]) -> None:
         with self._guard:
-            if self._closed or batch_key in self._scheduled_retries:
+            if not self.automatic_deferred_retries or self._closed or batch_key in self._scheduled_retries:
                 return
             self._scheduled_retries.add(batch_key)
             attempt = min(self._retry_attempts.get(batch_key, 0) + 1, 16)

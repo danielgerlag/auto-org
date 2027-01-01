@@ -19,6 +19,7 @@ internal sealed class ActorTurnRunner(
 {
     /// <summary>Called with (correlation, actor, key, message type, outcome) after the kernel finished a turn, before it commits.</summary>
     public Action<string, string, string, string, string>? OnExecuted { get; set; }
+    public Action<OrgEnvelope, ActorPersistedEntry>? OnCommitted { get; set; }
 
     /// <summary>
     /// Runs a stateful turn. The locks are released before this returns, so the caller delivers the returned batch
@@ -84,6 +85,7 @@ internal sealed class ActorTurnRunner(
             case Stashed stashed:
                 await locks.StoreTurn.CommitAsync(stashed.UpdatedState, ct: ct).ConfigureAwait(false);
                 instances.Publish(actor.Name, key, stashed.UpdatedState);
+                OnCommitted?.Invoke(env, new(actor.Name, key, stashed.UpdatedState, []));
                 break;
 
             case Committed done:
@@ -93,6 +95,7 @@ internal sealed class ActorTurnRunner(
                     batch = Materialize(version, actor, key, env, done, context);
                 await locks.StoreTurn.CommitAsync(done.NewState, batch, ct).ConfigureAwait(false);
                 instances.Publish(actor.Name, key, done.NewState);
+                OnCommitted?.Invoke(env, new(actor.Name, key, done.NewState, batch is null ? [] : [batch]));
                 break;
         }
         if (InboxOutcomeOf(step) is { } outcome) context.Handoff?.Report(env.EnvelopeId, outcome);

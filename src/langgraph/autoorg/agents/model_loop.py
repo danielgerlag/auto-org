@@ -105,6 +105,8 @@ class ModelLoop:
         instructions, schemas = self._steer(turn_number, used)
         turn = self._models.call(self._driver, self._tier.deployment, partial(self._driver.run_turn, ModelTurnRequest(
             tier=self._tier,
+            agent_name=self._activation.agent_name,
+            correlation_id=self._activation.correlation_id,
             instructions=instructions,
             messages=messages,
             tools=schemas,

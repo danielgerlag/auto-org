@@ -58,7 +58,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 {
                     ["runtime"] = "dotnet-maf-runtime/10.0",
                     ["protocolVersion"] = RuntimeCertificationHarness.ProtocolVersion,
-                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events")
+                    ["capabilities"] = new JsonArray("bundle", "kernel", "hot_swap", "crash_recovery", "memory", "bindings", "crypto", "shadow", "topology", "budget", "migration", "actor_features", "ingress_inbox", "internal_delivery", "sandboxes", "runtime_events", "run_scenario")
                 }),
                 "verify_bundle" => HandleVerifyBundle(p),
                 "step_turn" => HandleStepTurn(p),
@@ -81,6 +81,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                 "inbox_status" => await HandleInboxStatusAsync(p, ct).ConfigureAwait(false),
                 "internal_delivery_test" => await HandleInternalDeliveryTestAsync(p, ct).ConfigureAwait(false),
                 "runtime_events_test" => await HandleRuntimeEventsTestAsync(p, ct).ConfigureAwait(false),
+                "run_scenario" => await new Scenario(p).RunAsync(ct).ConfigureAwait(false),
                 "workspace_lock_test" => await HandleWorkspaceLockTestAsync(p, ct).ConfigureAwait(false),
                 "workspace_binding_test" => await HandleWorkspaceBindingTestAsync(p).ConfigureAwait(false),
                 "sandbox_acquire" => await HandleSandboxAcquireAsync(p, ct).ConfigureAwait(false),
@@ -558,7 +559,8 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     {
         var bundle = OrgBundle.FromManifestJson(p["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
         var cfg = OrgRuntimeConfig.FromBindingsFile(p["bindingsPath"]!.GetValue<string>(), bundle.Spec);
-        var tools = bundle.Spec.Tools.Select(t => new RecordingMockToolAdapter(t)).ToList();
+        var calls = new ConcurrentQueue<JsonNode>();
+        var tools = bundle.Spec.Tools.Select(t => new ProbeTool(t.Name, calls, new RecordingMockToolAdapter(t, recordCalls: false)));
         await using var engine = CreateEventsEngine(bundle, cfg, tools);
         if (p["outboxMaxAttempts"] is { } maxAttempts) engine.OutboxRetry = new() { MaxAttempts = maxAttempts.GetValue<int>(), BackoffMin = TimeSpan.Zero, BackoffMax = TimeSpan.Zero };
 
@@ -595,8 +597,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             ["errors"] = errors,
             ["outputs"] = JsonSerializer.SerializeToNode(engine.GetExternalOutputs().Select(o => new
                 { o.EnvelopeId, o.CorrelationId, o.Sender, o.MsgType, o.Payload }), JsonSerializerOptions.Web),
-            ["toolCalls"] = JsonSerializer.SerializeToNode(tools.SelectMany(t => t.Calls.Select(c => new
-                { c.Ctx.CorrelationId, Tool = t.ToolName, c.Op, c.Args, c.Ctx.IdempotencyKey })), JsonSerializerOptions.Web)
+            ["toolCalls"] = new JsonArray(calls.ToArray())
         };
         if (includeBudgets)
             result["budgets"] = JsonSerializer.SerializeToNode(p["envelopes"]!.AsArray()
@@ -693,18 +694,20 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     protected virtual IActorStateStore CreateRecoveryStore(OrgRuntimeConfig config)
         => ActorStateStoreFactory.Create(config.ActorBinding, config.BaseDirectory);
 
-    private sealed class RecoveryTool(string name, ConcurrentQueue<JsonNode> calls) : IOrgToolAdapter
+    private sealed class ProbeTool(string name, ConcurrentQueue<JsonNode> calls, IOrgToolAdapter? mock = null) : IOrgToolAdapter
     {
         public string ToolName => name;
 
         public Task<object?> InvokeAsync(string opName, OrgCallContext ctx, IReadOnlyDictionary<string, object?> args, CancellationToken ct = default)
         {
-            calls.Enqueue(new JsonObject
+            var call = new JsonObject
             {
                 ["tool"] = name, ["op"] = opName, ["idempotencyKey"] = ctx.IdempotencyKey,
                 ["args"] = JsonSerializer.SerializeToNode(args)
-            });
-            return Task.FromResult<object?>("ok");
+            };
+            if (mock is not null) call["correlationId"] = ctx.CorrelationId;
+            calls.Enqueue(call);
+            return mock?.InvokeAsync(opName, ctx, args, ct) ?? Task.FromResult<object?>("ok");
         }
     }
 
@@ -715,7 +718,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
         var cfg = OrgRuntimeConfig.FromBindingsFile(bindingsPath, bundle.Spec);
 
         OrgFabricEngine Start(ConcurrentQueue<JsonNode> calls) => new(bundle, ProofPolicy.DevBfs, cfg,
-            [.. bundle.Spec.Tools.Select(t => new RecoveryTool(t.Name, calls))], new AutoRespondRoleTaskHandler(),
+            [.. bundle.Spec.Tools.Select(t => new ProbeTool(t.Name, calls))], new AutoRespondRoleTaskHandler(),
             externDispatcher: new SimpleClampExtern(), actorStateStore: CreateRecoveryStore(cfg));
         var calls = new ConcurrentQueue<JsonNode>();
         int recovered;

@@ -15,13 +15,13 @@ internal sealed class BudgetGate
     private readonly Dictionary<string, int> _correlationAgentSteps = new(StringComparer.Ordinal);
     private volatile IReadOnlyList<BudgetDecl> _budgets;
 
-    public BudgetGate(OrgSpec spec, OrgRuntimeConfig config, OrgEventLog events)
+    public BudgetGate(OrgSpec spec, OrgRuntimeConfig config, OrgEventLog events, TimeProvider time)
     {
         _config = config;
         _events = events;
         _budgets = spec.Budgets;
         var (tierPricing, toolPricing) = BuildPricingMaps(spec, config);
-        Tracker = new CorrelationBudgetTracker(spec.Budgets, tierPricing: tierPricing, toolCallPricing: toolPricing);
+        Tracker = new CorrelationBudgetTracker(spec.Budgets, tierPricing, toolPricing, time);
     }
 
     public CorrelationBudgetTracker Tracker { get; }

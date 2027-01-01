@@ -21,6 +21,7 @@ public sealed class PreparedModelAgent
 
 public sealed class ModelAgentRequest
 {
+    public string? CorrelationId { get; init; }
     public required AgentDecl Agent { get; init; }
     public required ModelTierBinding Tier { get; init; }
     public required string Instructions { get; init; }

@@ -61,6 +61,7 @@ class ActorTurnRunner:
         self._recorder = recorder
         self._shadow = shadow
         self.on_executed: Callable[[str, str, str, str, str], None] | None = None
+        self.on_committed: Callable[[OrgEnvelope, str, ActorInstanceState, dict[str, Any] | None], None] | None = None
 
     def run(self, key: str, env: OrgEnvelope, context: DeliveryContext) -> CommittedBatch | None:
         """Runs the turn of `env.target[key]`. Its locks are released before this returns, so the caller delivers the
@@ -114,6 +115,8 @@ class ActorTurnRunner:
             if before_turn is not None:
                 self._evaluate_shadow(version, key, env, before_turn, results, rebased_states, step)
             batch = self._commit(version, key, env, context, step, is_stateless=locks is None)
+            if locks is not None and step["outcome"] in ("committed", "stashed") and self.on_committed is not None:
+                self.on_committed(env, key, step["state"], batch)
             self._log.finished(env, f"{actor_name}[{'stateless' if locks is None else key}]", step, latency_ms)
             if step["outcome"] == "contract_violation":
                 raise OrgContractViolationError(f"Org contract violation on {actor_name}[{key}]: {violation_detail(step)}")

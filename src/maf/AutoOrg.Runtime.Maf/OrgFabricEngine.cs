@@ -135,6 +135,13 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         get => _actorTurns.OnExecuted;
         set => _actorTurns.OnExecuted = value;
     }
+    /// <summary>Observe a successful local state write under the turn lock, including only its newly appended batch.
+    /// The observer must not modify the arguments or reenter the engine.</summary>
+    public Action<OrgEnvelope, ActorPersistedEntry>? OnActorCommitted
+    {
+        get => _actorTurns.OnCommitted;
+        set => _actorTurns.OnCommitted = value;
+    }
     /// <summary>
     /// Optional delivery scheduler hook for deterministic replay. When set, non-External envelopes produced by
     /// actor outboxes, unstashed replays, approval grants, and agent emits are handed to this callback along with
@@ -323,7 +330,7 @@ public sealed class OrgFabricEngine : IOrgIngressEngine, IOutboxStatsSource, IAs
         {
             ShadowRunner = new ShadowEvaluationRunner(bundle, config.ShadowBinding, config.BaseDirectory, _proofPolicy, _proofTrust);
         }
-        _budgetGate = new BudgetGate(spec, config, _events);
+        _budgetGate = new BudgetGate(spec, config, _events, TimeProvider);
         _preCommitEffects = new PreCommitEffects(config, _drivers, _tools, externDispatcher, _budgetGate, _files, _events);
         Outbox = new OutboxDispatcher(
             _instances, _tools, Memory, _budgetGate, Timers, Reminders, WakeReminderScheduler, InternalDelivery, _events);

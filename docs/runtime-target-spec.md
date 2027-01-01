@@ -445,7 +445,7 @@ The component checks have narrower scope. `verify_bundle` checks the loader, `st
 
 Some operations return a **successful protocol response** describing a domain outcome instead. `step_turn` requires `outcome: "acl_denied"` for sender denial or `outcome: "contract_violation"` with `errorCode: "ENSURES_VIOLATION"` for the failed postcondition. `sandbox_op` requires `result.ok: false` with `result.errorCode` equal to `NOT_FOUND` for another workspace's file, `PATH_JAIL_VIOLATION` for an escape or `READ_ONLY_VIOLATION` for a write to a read-only seed. These are not interchangeable with top-level errors.
 
-The 29 protocol operations exercised by `aorg certify` are:
+The 30 protocol operations include the `aorg certify` probes and the optional `run_scenario` operation:
 
 | Operation | Suite(s) | Request `params` and required `result` fields |
 | :--- | :---: | :--- |
@@ -483,4 +483,62 @@ The 29 protocol operations exercised by `aorg certify` are:
 | `sandbox_snapshot` | 14 | Params: `{bindingsPath, agentName, threadKey}`. Archive the sandbox workspace to `[files]` and update its lease in `[threads]`. Result: `{snapshotId, archiveFileId}`. |
 | `sandbox_proxy_check` | 14 | Params: `{bindingsPath, agentName, threadKey, targetUrl, secretEnvName, secretValue}`. Set the test variable on the host and run a command inside the sandbox that exits 0 if the variable is absent or empty, 1 if present. Do not print environment values. Route an HTTP request to `targetUrl` through the host egress proxy. Result: `{statusCode, envExitCode}`. |
 | `sandbox_destroy` | 14 | Params: `{bindingsPath, agentName, threadKey, purge?}`. Destroy the sandbox workspace (and remove its lease/archive when `purge` is `true`). Result: `{destroyed}`. |
+| `run_scenario` | optional | One offline engine run with ordered observations and per-step snapshots; see below. |
+
+### `run_scenario`: offline runtime evidence
+
+Advertise `run_scenario` in `hello.capabilities` only if the adapter implements this contract. This is not a verdict or a kernel simulation. Boot **one fresh real engine** under `dev_bfs` for each request. Use its ordinary router, locks, deduplication, stash replay, agent harness, memory grants, budget ledger, upgrades, shadow runner, outbox and recovery. Script only the outside services. Never contact a model provider. The separate `runtime_events_test` remains necessary: suite 15 independently observes the real provider SDK and HTTP transport, including network failures and SDK retry multiplication. Orleans is not a target here: it needs observation of grain effects and persisted grain snapshots and controlled silo ticks, not a local-engine substitute.
+
+`params` is `{bundle, bindingsPath, steps, tools?, externs?, models?, judges?, roles?}`. Use a complete manifest and a host-local TOML file (empty is valid for actors). Use fresh, isolated storage per run, native tool bindings, ordinary local delivery, no messaging, autonomous timers, background services, external stores, compaction or sandbox actions. Use `[delivery]` for `max_hops`, retry window, backoff and attempt limits. Use `[shadow]` with `sample_rate = 1.0` and a `bundle` or `tunables_file` relative to the bindings. Model and decision tiers still supply deployments and prices; bind them to `provider = "scripted"` or substitute the offline driver for the configured provider. A scenario must be finite; do not use unbounded emission cycles.
+
+Each optional script map associates a case-sensitive key with a **nonempty array of answer objects**. Consume one per actual invocation, including failed attempts and retries, independently by map and key across the whole run. Repeat the final answer; a missing key means `[{}]`. A blocked call has already consumed its answer. Supply values of the declared types.
+
+| Map | Key | Success answer (all fields optional) |
+| --- | --- | --- |
+| `tools` | `Tool.operation` | `result` (default `"ok"`, explicit null allowed). Applies to reads and writes. |
+| `externs` | extern function name | `result` (default null). |
+| `models` | tier deployment | One assistant turn: `text` (default `"done"`) **or** `call: {name, args?}` (default args `{}`) naming an actual agent function, e.g. `emit_Done_to_External`. Let the host run the function and decide whether to call again. End a sequence of calls with a text answer. |
+| `judges` | judge name | `result` (judgment object, default `{}`). Both models and judges accept nonnegative integer `inputTokens` and `outputTokens` (default 0) for real usage accounting. |
+| `roles` | task name | `response` (object, default `{}`), `principal` (default `"operator"`), `timedOut` (default false), `reason` (default `"expired"`). Return to the host's normal answer/timeout path; don't construct the response envelope. This scripts the external decision, not the appliance SLA scanner. |
+
+Any answer may set `failure` instead of succeeding: `"temporary"` throws an HTTP 503 equivalent, `"permanent"` HTTP 400, `"unknown"` an unclassified non-transport exception. Do **not** classify, acknowledge or retry in the adapter. Any answer can set `pause` to a nonempty name (except reserved `modelRetry`): suspend after recording the invocation but before returning or throwing.
+
+Process `steps` in order. Each runs until completion, an uncaught engine error, or the next explicit pause, then takes a snapshot. No other operation runs between boundaries. The following are step objects:
+
+* `{op:"submit", envelope:{envelopeId, correlationId, sender, target, msgType, payload}}`: normal external ingress including its cascade. Reuse an ID to exercise deduplication. Never deduplicate at the adapter.
+* `{op:"advance", ms}`: move the initially zero virtual clock forward by this nonnegative integer number of milliseconds. No implicit dispatch. Use Unix epoch as the UTC origin for failure deadlines and virtual elapsed time for latency budgets; disable jitter, not backoff. `{op:"retry"}`: one ordinary recovery pass over stored outboxes, respecting due times, cursors and dead letters. Disable background retry timers: batches deferred by contention remain stored for explicit recovery, even after the blocking turn resumes.
+* `{op:"resume", name}`: release exactly one paused operation and follow it to its next boundary. For reentrancy, pause a read, submit a second message to the same key, then resume the first. Do not schedule work that requires a lock still held by a paused operation. The real model retry policy suspends automatically as `modelRetry` on each in-turn retry; advance by at least the observed `delayMs` since suspension before resuming. Default delays are 2000, 4000, 8000 ms. Never sleep to arrange interleaving. No duplicate live names, outstanding pauses at end, or overlapping model retry waits.
+* `{op:"hotSwap", bundle}` or `{op:"upgrade", bundle, policy?}`: supply the entire next manifest. Upgrade policy is `migrate_in_place` (default) or `drain_in_flight`. Use the same engine, bindings and script positions.
+* `{op:"seed", store, key, value}` seeds shared KV. `{op:"read", agent, store}`, `{op:"write", agent, store, key?, value}` and `{op:"propose", agent, store, value}` use the named agent's actual grants. Keys and values are strings. Exercise append/curate through actor messages and private memory through scripted agent functions.
+
+For example, with a reentrant handler reading `Lookup.find`, use `"tools":{"Lookup.find":[{"pause":"first","result":"slow"},{"result":"fast"}]}` and steps `submit` A, `submit` B, `resume` named `first`. The first step records a tool but no commit; the second records its own tool and commit; the third commits A against the state left by B. Adapter setup, malformed scheduling, unknown steps or inability to reach a boundary are protocol errors (`ok:false`), not successful empty runs. A runtime exception escaping an operation is an `error` observation; keep the engine and proceed.
+
+#### Result and ordering
+
+Return `{steps:[...]}` with exactly one entry per input step, including advances and resumes. Each entry has **two deltas**, `observations` and `events`, plus the full snapshots below. Include empty arrays and objects. Freeze values at observation time. The last step is the final state.
+
+`observations` is **one sequence across all kinds** in actual callback order, never grouped by kind, tool, actor or correlation. Concatenate steps to get the trace. Record calls on entry (even failures), successful state writes after persistence and before outbox delivery, and outputs on actual delivery, not when requested. Keep all duplicates. Each row has `kind` and the following fields; the five scripted invocation kinds also have `index` (zero-based invocation number for that script key, increasing even after exhaustion) and `answer` (selected object).
+
+| `kind` | Other fields |
+| --- | --- |
+| `tool` | `tool, op, args, correlationId, callerPrincipal, callerKey, idempotencyKey` from the actual call; absent keys are null. |
+| `extern` | `name, args` (named arguments). |
+| `model` | `agent, deployment, correlationId, instructions, tools` (offered names), `messages` (host transcript projected to `{role,text}`; text may be structured or null). Include every provider attempt. |
+| `judge` | `name, evidence` (positional values). |
+| `role` | `correlationId, actor, key, role, task, boundHash, contextArgs, taskId` (effect ID). |
+| `modelRetry` | `delayMs` before the next attempt. |
+| `commit` | `correlationId, envelopeId, msgType, actorName, key, state` (field map), `batch` (new actor-v1 batch or null). Include stash writes. No commit for a stateless turn, duplicate or blocked guard. |
+| `output` | `envelopeId, rootEnvelopeId, correlationId, sender, msgType, payload` (root may be null). |
+| `read` | `entries` (strings). |
+| `error` | `type, message` (host exception class and diagnostic). |
+
+`events` contains that step's full flight records (§7), in host log order. There is **no** common sequence number between flights and observations. Do not infer cross-stream order from timestamps. A stateless actor's `ACTOR_TURN` flight may precede or follow its `EXTERNAL_OUT` flight; the output observation always records the actual delivery. Preserve the observed order of independent keys during recovery, but no cross-host order is guaranteed between independent batches. Within each batch, effects and replay envelopes are ordered. Generated event IDs, timestamps, wall-clock latencies, host diagnostics, model prompt formatting and transcript representation are raw evidence, not portable identities.
+
+Full snapshots:
+
+* `elapsedMs`, `paused` (set of names), `lawSha256` (active law), `escalations` (engine strings), `shadow` (cumulative §7 comparison records, PascalCase).
+* `actors`: actual store records, unordered by `(actor_name,key)`. Each is `{schema_version:1, actor_name, key, state:{fields, set_fields, processed_ids, stashed_envelopes, actor_version?, effect_ledger?}, pending_batches}`. Use arrays for sets (including processed IDs and ledger), ordered stash and batch arrays. Do not initialize absent keys by querying them.
+* Each pending batch, including dead ones, has `batch_id, input_envelope_id, correlation_id, created_at_utc, law_sha256, memory_groups, approval_fields, effects, replay_envelopes` and the §3 cursor, hop count and failure fields (absent counts zero, flags false, dates/errors null). Wire envelopes are `{envelope_id, correlation_id, sender, target, msg_type, payload, root_envelope_id?}`. Each effect has `effect_id`, `kind` and: `invoke_tool` → `tool_name, op_name, args, idempotency_key`; `emit` → `envelope`; `assign_role_task` → `role_name, task_name, bound_hash, context_args, response_envelope`; `append_memory`/`curate_memory` → `memory_name, entry`; `escalate` → `role_name, reason`. Keep the original effects even behind the cursor.
+* `memory`: object keyed by shared store, each `{canonical:[string], staged:[{proposedBy,entry}]}`. `privateMemory`: unordered `{agent,store,entries:[string]}` rows. Preserve backend order for entries, including proposal and append order.
+* `budgets`: unordered ledger rows for submitted correlations `{correlationId,totalTokens,totalUsd,reservedUsd,elapsedMs,breached,breachedBudgetName,onExceededAction,escalateRole,breachReason}`; unset breach fields are null.
 

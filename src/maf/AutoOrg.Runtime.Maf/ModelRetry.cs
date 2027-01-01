@@ -17,14 +17,17 @@ public sealed record ModelRetryPolicy(int MaxRetries = 3, bool AllTransient = fa
 
     public static ModelRetryPolicy Default { get; } = new();
 
+    /// <summary>A controlled scheduler owns the wait and disables wall-clock jitter.</summary>
+    public Func<TimeSpan, CancellationToken, Task>? WaitAsync { get; init; }
+
     internal bool Covers(ModelFailure failure)
         => failure.StatusCode is 429 or 503 || (AllTransient && (failure.IsTransient || failure.StatusCode is 500 or 502 or 504));
 
     /// <summary>What the provider asked for, or 2, 4, 8... seconds.</summary>
-    internal static TimeSpan DelayBefore(int attempt, TimeSpan? retryAfter)
+    internal static TimeSpan DelayBefore(int attempt, TimeSpan? retryAfter, bool jitter = true)
     {
         var delay = retryAfter ?? TimeSpan.FromSeconds(Math.Pow(2, Math.Min(attempt, 6)));
-        delay = (delay < MinDelay ? MinDelay : delay) + TimeSpan.FromSeconds(Random.Shared.NextDouble() * 0.5);
+        delay = (delay < MinDelay ? MinDelay : delay) + TimeSpan.FromSeconds(jitter ? Random.Shared.NextDouble() * 0.5 : 0);
         return delay < MaxDelay ? delay : MaxDelay;
     }
 
@@ -79,9 +82,9 @@ internal sealed class RetryingChatClient(
             {
                 failure = ModelFailure.Of(ex);
             }
-            var delay = ModelRetryPolicy.DelayBefore(attempt, failure.RetryAfter);
+            var delay = ModelRetryPolicy.DelayBefore(attempt, failure.RetryAfter, policy.WaitAsync is null);
             onRetry(failure.StatusCode is { } status ? $"HTTP {status}" : failure.Code, delay, attempt);
-            await Task.Delay(delay, time, cancellationToken).ConfigureAwait(false);
+            await (policy.WaitAsync?.Invoke(delay, cancellationToken) ?? Task.Delay(delay, time, cancellationToken)).ConfigureAwait(false);
         }
     }
 }

@@ -4,7 +4,7 @@ for `autoorg-core` (shared by `autoorg-langgraph` and future Python runtime targ
 """
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 import math
@@ -56,8 +56,9 @@ class ToolBudgetExceededError(PermissionError):
 
 
 class _CorrelationLedger:
-    def __init__(self) -> None:
-        self.started = time.monotonic()
+    def __init__(self, clock: Callable[[], float]) -> None:
+        self.clock = clock
+        self.started_ns = round(clock() * 1_000_000_000)
         self.total_usd: float = 0.0
         self.reserved_usd: float = 0.0
         # An empty set is still open for new tools. None permanently closes this row
@@ -71,6 +72,9 @@ class _CorrelationLedger:
         self.escalate_role: str | None = None
         self.breach_reason: str | None = None
 
+    def elapsed_ms(self) -> int:
+        return (round(self.clock() * 1_000_000_000) - self.started_ns) // 1_000_000
+
 
 class CorrelationBudgetTracker:
     def __init__(
@@ -78,7 +82,9 @@ class CorrelationBudgetTracker:
         budgets: list[dict[str, Any]] | None = None,
         bindings: OrgBindingsConfig | None = None,
         ir_tools: list[dict[str, Any]] | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
+        self._clock = clock or time.monotonic
         self._budgets = list(budgets or [])
         self._lock = threading.Lock()
         self._ledgers: dict[str, _CorrelationLedger] = {}
@@ -122,7 +128,7 @@ class CorrelationBudgetTracker:
 
     def try_authorize_step(self, correlation_id: str) -> tuple[bool, BudgetSnapshot]:
         with self._lock:
-            ledger = self._ledgers.setdefault(correlation_id, _CorrelationLedger())
+            ledger = self._ledgers.setdefault(correlation_id, _CorrelationLedger(self._clock))
             self._evaluate_locked(ledger)
             snap = self._to_snapshot(correlation_id, ledger)
             return (not ledger.breached), snap
@@ -189,7 +195,7 @@ class CorrelationBudgetTracker:
     def _tool_ledger_locked(self, correlation_id: str) -> tuple[_CorrelationLedger, set[str]]:
         ledger = self._ledgers.get(correlation_id)
         if ledger is None:
-            ledger = _CorrelationLedger()
+            ledger = _CorrelationLedger(self._clock)
             self._ledgers[correlation_id] = ledger
         if ledger.priced_effects is None:
             raise RuntimeError("Tool history has been finalized for this correlation.")
@@ -249,7 +255,7 @@ class CorrelationBudgetTracker:
 
     def record_usage(self, correlation_id: str, tokens: int, usd: float) -> tuple[bool, BudgetSnapshot]:
         with self._lock:
-            ledger = self._ledgers.setdefault(correlation_id, _CorrelationLedger())
+            ledger = self._ledgers.setdefault(correlation_id, _CorrelationLedger(self._clock))
             return self._record_usage_locked(correlation_id, ledger, tokens, usd)
 
     def _record_usage_locked(
@@ -263,13 +269,21 @@ class CorrelationBudgetTracker:
 
     def get_snapshot(self, correlation_id: str) -> BudgetSnapshot:
         with self._lock:
-            ledger = self._ledgers.setdefault(correlation_id, _CorrelationLedger())
+            ledger = self._ledgers.setdefault(correlation_id, _CorrelationLedger(self._clock))
+            return self._to_snapshot(correlation_id, ledger)
+
+    def peek_snapshot(self, correlation_id: str) -> BudgetSnapshot:
+        """Observe spend without starting the latency clock for an unused correlation."""
+        with self._lock:
+            ledger = self._ledgers.get(correlation_id)
+            if ledger is None:
+                return BudgetSnapshot(correlation_id, 0.0, 0, 0, False)
             return self._to_snapshot(correlation_id, ledger)
 
     def _evaluate_locked(self, ledger: _CorrelationLedger, projected_usd: float = 0.0) -> None:
         if ledger.breached or not self._budgets:
             return
-        elapsed_ms = int((time.monotonic() - ledger.started) * 1000)
+        elapsed_ms = ledger.elapsed_ms()
         check_usd = ledger.total_usd + ledger.reserved_usd + projected_usd
         for b in self._budgets:
             max_usd = b.get("maxUsdPerCorrelation")
@@ -301,7 +315,7 @@ class CorrelationBudgetTracker:
             total_usd=round(l.total_usd, 6),
             reserved_usd=l.reserved_usd,
             total_tokens=l.total_tokens,
-            elapsed_ms=int((time.monotonic() - l.started) * 1000),
+            elapsed_ms=l.elapsed_ms(),
             breached=l.breached,
             breached_budget_name=l.breached_budget_name,
             on_exceeded_action=l.on_exceeded_action,
