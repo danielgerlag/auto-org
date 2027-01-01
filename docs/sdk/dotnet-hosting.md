@@ -227,8 +227,8 @@ public sealed class MyOrleansEffectHost(
 - `DispatchOutboxItemAsync`: convert the item to an `ActorDeliveryBatch` with one effect and pass it to `engine.Outbox.DispatchAsync`, with an `IOutboxHost` that sends emits to grains and parks role tasks. The dispatcher runs tools, memory writes and escalations, and enforces `[delivery] max_hops`.
 - `KindOf`: return `OrgFabricEngine.KindOfDeliveryFailure(error)`. It decides [how long a failed effect is repeated](/persistence#failed-deliveries). The default knows the same errors, except those of model providers.
 - `OnOutboxEvent`: call `RecordOutboxEvent` for the `OUTBOX_BATCH_*` flight events. When a message to an agent is dead, also call `RecordUndeliveredAgentMessage`, so that the agent escalates.
-- `OnTurnDecided`: call `RecordActorDecision` for `[telemetry] replay_log` and `[shadow]`.
-- `OnTurnStarted` and `OnTurnExecutedAsync`: call `RecordActorTurnStarted` and `RecordActorTurn` for `ACTOR_TURN`, `DECISION_EVAL` and the other turn events. The grain records the `org.turn` span itself.
+- `OnTurnDecided`: call `RecordActorDecision` for `[telemetry] replay_log` and `[shadow]`. For a stateless actor, also call `RecordActorTurn` with `turn.Elapsed` here, before effect delivery can fail.
+- For stateful actors, call `RecordActorTurnStarted` in `OnTurnStarted` and `RecordActorTurn` in `OnTurnExecutedAsync` after commit. The grain records the `org.turn` span itself.
 
 `aorg-server --cluster orleans` does this in `DeclarativeOrleansEffectHost`.
 

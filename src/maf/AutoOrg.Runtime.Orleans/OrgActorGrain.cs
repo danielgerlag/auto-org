@@ -229,7 +229,10 @@ public static class OrleansOrgRouter
 /// <param name="RebasedStates">For a reentrant turn, the state it continued from after each of those effects. Empty for others.</param>
 public sealed record OrleansTurn(
     OrgEnvelope Envelope, string ActorName, string EntityKey, string LawSha256,
-    ActorInstanceState StateBefore, IReadOnlyList<object?> EffectResults, IReadOnlyList<ActorInstanceState> RebasedStates, StepOutcome Outcome);
+    ActorInstanceState StateBefore, IReadOnlyList<object?> EffectResults, IReadOnlyList<ActorInstanceState> RebasedStates, StepOutcome Outcome)
+{
+    public TimeSpan Elapsed { get; init; }
+}
 
 public interface IOrleansEffectHost
 {
@@ -579,7 +582,7 @@ public abstract class OrgActorGrainBase(
                     step = session.Resume(need.ContinuationId, val);
                 }
                 elapsed = Stopwatch.GetElapsedTime(started);
-                effectHost.OnTurnDecided(new OrleansTurn(env, actorName, entityKey, lawSha256, stateBefore, effectResults, rebasedStates, step));
+                effectHost.OnTurnDecided(new OrleansTurn(env, actorName, entityKey, lawSha256, stateBefore, effectResults, rebasedStates, step) { Elapsed = elapsed });
 
                 switch (step)
                 {
@@ -1672,7 +1675,7 @@ public sealed class OrgStatelessWorkerGrain(
             }
             elapsed = Stopwatch.GetElapsedTime(started);
             effectHost.OnTurnDecided(new OrleansTurn(
-                env, actorName, OrgStepKernel.StatelessKey, settings.Bundle.LawSha256, emptyState, effectResults, [], step));
+                env, actorName, OrgStepKernel.StatelessKey, settings.Bundle.LawSha256, emptyState, effectResults, [], step) { Elapsed = elapsed });
         }
 
         if (step is Committed turn)

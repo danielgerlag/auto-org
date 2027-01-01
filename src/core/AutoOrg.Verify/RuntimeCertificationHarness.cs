@@ -485,7 +485,7 @@ public static partial class RuntimeCertificationHarness
         new(10, "budget-migration", "Enterprise Budgets & Zero-Downtime State Migration", 3),
         new(11, "actor-features", "Actor features & runtime parity", 14),
         new(12, "ingress-inbox", "Durable Ingress Inbox", 7, "ingress_inbox"),
-        new(13, "internal-delivery", "Internal Delivery Flow Control", 15, "internal_delivery"),
+        new(13, "internal-delivery", "Internal Delivery Flow Control", 16, "internal_delivery"),
         new(14, "sandboxes", "Portable Agent Sandboxes & Zero-Secret Egress", 12, "sandboxes"),
         new(15, "runtime-events", "Model Failures & Flight Events", 13, "runtime_events"),
     ];
@@ -1964,8 +1964,8 @@ public static partial class RuntimeCertificationHarness
             if s.n == 0 {
               emit Paid(s.id, paid) -> External
             } else {
-              call Ledger.charge(s.id, 1)
-              call Ledger.charge(s.id, 2)
+              call Ledger.charge(s.id, s.n)
+              call Ledger.charge(s.id, s.n + 1)
             }
           }
         }
@@ -1980,7 +1980,8 @@ public static partial class RuntimeCertificationHarness
     private sealed record DeliveryEvent(string CorrelationId, string EventKind, string Detail);
     private sealed record ChargeCall(int N, string? IdempotencyKey, double? ElapsedSec);
     private sealed record FailedDeliveryStep(
-        ChargeCall[] ToolCalls, string? BatchId, bool Dead, int Attempts, int DeliveredThrough, double? NextInSec, string? Change);
+        ChargeCall[] ToolCalls, string? BatchId, bool Dead, int Attempts, int DeliveredThrough, double? NextInSec, string? Change,
+        string[]? PendingBatchIds);
 
     private static async Task RunSuite13InternalDeliveryAsync(
         IRuntimeTckAdapter adapter, List<CertificationCheckResult> checks, string tmpDir, CancellationToken ct)
@@ -2249,6 +2250,26 @@ public static partial class RuntimeCertificationHarness
                 && s.AsObject().ContainsKey("nextInSec") && s["nextInSec"] is null)
             && JsonNode.DeepEquals(output.Result?["outputAttempts"], new JsonArray(0, 23 * hour - 1)),
             output.Describe()));
+
+        var followUp = After(0, recoveries: 0);
+        followUp["followUp"] = true;
+        var ordered = await adapter.InvokeAsync("internal_delivery_test", new JsonObject
+        {
+            ["scenario"] = "failed_deliveries", ["bundle"] = payerBundle.DeepClone(), ["answers"] = new JsonArray(503, 200),
+            ["steps"] = new JsonArray(followUp, After(0, restart: true), After(2, recoveries: 2))
+        }, ct).ConfigureAwait(false);
+        var order = ordered.Result?.Deserialize<FailedDeliveries>(JsonSerializerOptions.Web);
+        checks.Add(new("13.16", "A later tool batch waits on submission and recovery until the first batch retries",
+            ordered.Ok && order is { Steps: [
+                { ToolCalls: [{ N: 1, ElapsedSec: 0 } failed], PendingBatchIds: [var head] },
+                { ToolCalls: [], PendingBatchIds: [_, _] queued },
+                { ToolCalls: [], PendingBatchIds: [_, _] recovered },
+                { ToolCalls: [{ N: 1 }, { N: 2 }, { N: 3 }, { N: 4 }] drained, PendingBatchIds: [] }] }
+            && !string.IsNullOrWhiteSpace(head) && queued[0] == head && !string.IsNullOrWhiteSpace(queued[1])
+            && queued[1] != head && recovered.SequenceEqual(queued)
+            && failed.IdempotencyKey == drained[0].IdempotencyKey
+            && drained.All(c => c.ElapsedSec == 2 && !string.IsNullOrWhiteSpace(c.IdempotencyKey))
+            && drained.Select(c => c.IdempotencyKey).Distinct().Count() == 4, ordered.Describe()));
     }
 
     // -------------------------------------------------------------------------

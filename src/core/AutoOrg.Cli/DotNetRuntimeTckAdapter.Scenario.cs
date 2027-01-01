@@ -165,18 +165,19 @@ public partial class DotNetRuntimeTckAdapter
                     if (a is not JsonObject answer || a["failure"]?.GetValue<string>() is not (null or "unknown" or "temporary" or "permanent")
                         || (answer.TryGetPropertyValue("pause", out var pause) && pause?.GetValue<string>() is null or "" or "modelRetry"))
                         throw new InvalidDataException($"Invalid answer for {section}.{key}");
-                    if (a["call"] is { } call)
+                    if (answer.TryGetPropertyValue("call", out var node))
                     {
-                        _ = Text(call, "name");
-                        _ = call["args"]?.AsObject();
+                        if (node is not JsonObject call || Text(call, "name").Length == 0
+                            || (call.TryGetPropertyValue("args", out var args) && args is not JsonObject))
+                            throw new InvalidDataException($"Invalid call for {section}.{key}");
                     }
                     foreach (var field in new[] { "inputTokens", "outputTokens" })
-                        if (a[field] is { } count && count.GetValue<int>() < 0)
+                        if (answer.TryGetPropertyValue(field, out var count) && count?.GetValue<int>() is null or < 0)
                             throw new InvalidDataException($"Invalid {field} for {section}.{key}");
                 }
             }
             var bundle = OrgBundle.FromManifestJson(request["bundle"]!.ToJsonString(), ProofPolicy.DevBfs);
-            foreach (var actor in bundle.Spec.Actors) _storedActors.Add(actor.Name, actor);
+            RememberActors(bundle.Spec);
             var cfg = OrgRuntimeConfig.FromBindingsFile(Text(request, "bindingsPath"), bundle.Spec);
             var providers = cfg.ModelTiers.Values.Select(t => t.Provider).Concat(cfg.DecisionTiers.Values.Select(t => t.Provider));
             var steps = request["steps"]!.AsArray();
@@ -186,6 +187,7 @@ public partial class DotNetRuntimeTckAdapter
                 this, this, timeProvider: this, modelDrivers: providers.Distinct(StringComparer.OrdinalIgnoreCase).Select(n => new Driver(this, n)))
                 { OnErrorLog = _ => { } };
             engine.OutboxRetry = engine.OutboxRetry with { Jitter = false };
+            engine.InternalDelivery.AutomaticDeferredRetries = false;
             engine.OnExternalOutput += o => Observe("output", new { o.EnvelopeId, o.RootEnvelopeId, o.CorrelationId, o.Sender, o.MsgType, o.Payload });
             engine.OnActorCommitted = (env, entry) => Observe("commit", new
             {
@@ -247,7 +249,7 @@ public partial class DotNetRuntimeTckAdapter
                 case "submit":
                     foreach (var field in new[] { "envelopeId", "sender", "target", "correlationId", "msgType" })
                         if (Text(step["envelope"]!, field).Length == 0) throw new InvalidDataException($"Empty {field}");
-                    _ = step["envelope"]!["payload"]?.AsObject();
+                    if (step["envelope"]!["payload"] is not JsonObject) throw new InvalidDataException("Invalid payload");
                     break;
                 case "advance":
                     if (step["ms"]!.Deserialize<long>() < 0) throw new InvalidDataException("Negative advance");
@@ -255,7 +257,7 @@ public partial class DotNetRuntimeTckAdapter
                 case "retry": break;
                 case "hotSwap" or "upgrade":
                     if (step["bundle"] is not JsonObject) throw new InvalidDataException("Missing bundle");
-                    if (step["policy"]?.GetValue<string>() is not (null or "drain_in_flight" or "migrate_in_place"))
+                    if (step.AsObject().ContainsKey("policy") && Text(step, "policy") is not ("drain_in_flight" or "migrate_in_place"))
                         throw new InvalidDataException("Invalid upgrade policy");
                     break;
                 case "seed" or "read" or "write" or "propose":
@@ -313,11 +315,17 @@ public partial class DotNetRuntimeTckAdapter
             finally { _boundary.TrySetResult(); }
         }
 
+        private void RememberActors(OrgSpec spec)
+        {
+            // Keep retired names, but never coerce pinned keys to a different law's field types.
+            foreach (var actor in spec.Actors)
+                _storedActors.TryAdd(actor.Name, actor with { StateFields = [] });
+        }
+
         private async Task<JsonObject> SnapshotAsync(OrgFabricEngine engine, CancellationToken ct)
         {
             var spec = engine.ActiveBundle.Spec;
-            // LoadAllAsync filters by declaration, but retired actors can still own dead letters.
-            foreach (var actor in spec.Actors) _storedActors[actor.Name] = actor;
+            RememberActors(spec);
             var entries = await engine.ActorStore.LoadAllAsync(_storedActors, ct);
             return Node(new
             {

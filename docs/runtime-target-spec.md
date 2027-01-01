@@ -372,7 +372,7 @@ The CLI runs built-in MAF in a child process, using the same stdio transport and
 
 ### Fault coverage and known gaps
 
-CI runs `Category=CertificationFault` with a LangGraph venv in the .NET job. Each engine case injects one fault **before or during execution** and leaves the evidence collector alone. Tests check the failed IDs and the evidence, not just a nonzero exit. One fault may affect several related checks. The separate refuse-everything stdio peer must score **0/110**, even advertising all capabilities. It tests error handling, not the semantics of each rule.
+CI runs `Category=CertificationFault` with a LangGraph venv in the .NET job. Each engine case injects one fault **before or during execution** and leaves the evidence collector alone. Tests check the failed IDs and the evidence, not just a nonzero exit. One fault may affect several related checks. The separate refuse-everything stdio peer must score **0/111**, even advertising all capabilities. It tests error handling, not the semantics of each rule.
 
 | Live runtime | Fault | Checks |
 | --- | --- | --- |
@@ -384,6 +384,7 @@ CI runs `Category=CertificationFault` with a LangGraph venv in the .NET job. Eac
 | MAF | Strip the execution key at the stateless tool boundary | 11.7 |
 | MAF, LangGraph | Lose the processed envelope ID before a suspended copy rebases | 11.14 |
 | MAF, LangGraph | Allow an extra actor hop; rotate the stored key mid-retry; extend the retry window to 24 hours | 13.4; 13.11–13.12; 13.12 and 13.15 |
+| MAF, LangGraph | Ignore the earlier tool batch when acquiring a delivery lease | 13.16 |
 | MAF | Route a model failure to the wrong role; inject an invalid flight; allow an extra hop on mixed and agent-only routes | 15.1; 15.6; 15.8 and 15.13 |
 | LangGraph | Drop model-error escalations; separately omit deduplication flights | 15.1, 15.3, 15.4, 15.10; 15.5 |
 
@@ -413,13 +414,13 @@ aorg certify --builtin orleans
 aorg certify --builtin orleans --suite policy --json
 ```
 
-**ORLEANS PROFILE PASS** means all 21 grain-profile checks passed. This is not a complete portable TCK run: `certified` is always false. Gate this profile on exit 0 **without** a suite filter, or on `profile == "orleans"`, `passed == true` and `partial == false` in JSON. A filtered run reports `PARTIAL PASS` or `PARTIAL FAILED`. Profile suite numbers are local to Orleans. `--json` includes each observation in `detail` and lists exclusions in `notApplicable`; text output shows `[N/A]`. Exclusions never add to `passedChecks` or `totalChecks`.
+**ORLEANS PROFILE PASS** means all 25 grain-profile checks passed. This is not a complete portable TCK run: `certified` is always false. Gate this profile on exit 0 **without** a suite filter, or on `profile == "orleans"`, `passed == true` and `partial == false` in JSON. A filtered run reports `PARTIAL PASS` or `PARTIAL FAILED`. Profile suite numbers are local to Orleans. `--json` includes each observation in `detail` and lists exclusions in `notApplicable`; text output shows `[N/A]`. Exclusions never add to `passedChecks` or `totalChecks`.
 
 Each probe has a 30-second process deadline. On timeout the CLI kills the server, fails the interrupted check, marks any other checks sharing that request `notRun`, and starts a new server for the next probe. Actor and agent hop cycles run as separate requests so neither can hide the other.
 
 | Suite | Checks | Evidence and live faults (dependency tests and source mutations) |
 | --- | --- | --- |
-| 1 recovery | O1.1–O1.4 | Lose the handoff, collect the activation, deliver a registered reminder tick and replay the input. Forget processed IDs, replace a key or reverse the stored effects. O1.4 checks registration, state and removal without a separate mutation. |
+| 1 recovery | O1.1–O1.5 | Lose the handoff, collect the activation and deliver the registered outbox tick before the separate one-shot reminder. Check removal after drain and replay the input. Forget processed IDs, replace a key, reverse the stored effects or disable outbox reminder registration. |
 | 2 upgrade | O2.1–O2.2 | Change the law and revoke append on one grain while the host still grants it. Drop the stored upgrade or restore the stale grant. |
 | 3 policy | O3.1–O3.3 | Restart with strict trust over an unsigned migrated record. Inspect refused operations and held effects before signed repair. Downgrade the grain policy, leaving the engine strict. |
 | 4 decisions | O4.1–O4.3 | Bind a threshold for stateful, reentrant and stateless turns. Compare outputs, shadow divergences, lookup calls and replay results. Remove the binding, execute a live lookup on shadow divergence or disconnect the recorder. |
@@ -427,7 +428,7 @@ Each probe has a 30-second process deadline. On timeout the CLI kills the server
 | 6 hops | O6.1–O6.2 | Count turns and inspect the dropped hop in grain-only and agent-only cycles. Allow one extra hop, remove the limit entirely, or block the agent router synchronously. |
 | 7 agents | O7.1–O7.2 | Invoke private writes from two agents and reject a model request from a grain emit. Share a tool across principals or swallow the model failure. |
 | 8 budget | O8.1 | Share a tool USD cap across keys and compare an independent correlation. Remove tool pricing. |
-| 9 retry | O9.1–O9.2 | After an irreversible call fails, retry one tick before 23 hours but not at the boundary. Fail a tool-free External emit again just before expiry: the next retry would be too late. Extend the window or remove the scheduler cutoff independently of the tool gate. |
+| 9 retry | O9.1–O9.5 | Retry one tick before 23 hours but not at the boundary. Check the cutoff separately on a tool-free emit. Observe two turns' call keys across a retry, unconfirmed then confirmed requeue of the expired call, and nine flushes against an unknown failure. Independently break the window, scheduler cutoff, tool ordering, confirmation guard or eight-attempt limit. |
 | 10 reentrant | O10.1 | Suspend a lookup, deliver the same envelope again, then resume. Require one commit, one state update, one queued effect and one output. Remove the processed-ID check on rebase. |
 
 Portable file-store recovery (suite 4) doesn't apply to Orleans records. Sub-minute reminder timing (11) doesn't apply because Orleans enforces a minimum period of one minute. `max_waiters_per_key` (13) doesn't apply because Orleans owns its queue; the host refuses that setting. Other portable checks, such as topology, sandboxing and signed ingress, are outside this profile, **not** inferred from a MAF pass. This is not a multi-silo failover, wall-clock scheduling or durable-provider test.
@@ -440,7 +441,7 @@ dotnet test tests/AutoOrg.Tests -c Release --no-build --filter "Category=Orleans
 python scripts/test_orleans_certification_faults.py -v
 ```
 
-The integration tests retain routing, fan-in, numeric rollback, interleaved turns, timers, mixed actor/agent cycles, role-task recovery, workspace locks, concurrent drains and dead-letter requeue cases. The Python tests rebuild the server in a disposable checkout with one source change at a time (hop limit, blocked router, retry cutoff, reentrant deduplication) and check the complete CLI report against a clean baseline. None contributes to the portable adapter score.
+The integration tests retain routing, fan-in, numeric rollback, interleaved turns, timers, mixed actor/agent cycles, role-task recovery, workspace locks, concurrent drains and dead-letter requeue cases. The Python tests rebuild the server in a disposable checkout with one source change at a time (hop limit, blocked router, retry cutoff, reentrant deduplication, outbox wake-up, tool ordering, requeue confirmation or limited attempts) and check the complete CLI report against a clean baseline. None contributes to the portable adapter score.
 
 ### Python runtimes (3-line adapter)
 
@@ -507,6 +508,7 @@ The 30 protocol operations include the `aorg certify` probes and the optional `r
 | `actor_features_test` (scheduler observations) | 11 | Open then close `TK2`, then open `TK1`. After both `TK1` one-shots fire, read `{timerHits, reminderHits, cancelledTimerHits, cancelledReminderHits}` on the original engine. Open `TK3` and stop before either deadline. Restart against the same store and read `{restartedTimerHits, restartedReminderHits}` after the reminder fires (`0, 1`). Reopen `TK3` and read `{rescheduledTimerHits, rescheduledReminderHits}` after both fire (`1, 2`). |
 | `actor_features_test` (concurrent duplicate) | 11 | Submit `CheckWork(W2, copy)` twice with correlation `W2` and envelope `env-w-copy`. Block the first `SlowApi.inspect` until the second turn finishes. Return `duplicateRace`: tool `order` (`started`, `second`, `released`), `commits` (each W2 store commit's `completed` value), final `state` and `outputs` (all W2 external payloads). Both pre-commit calls run but only one turn may commit and emit. |
 | `internal_delivery_test` (output retry) | 13 | For `failed_deliveries` with `outputOnly: true`, submit `Start(A, 0)` instead of `Start(A, 1)` and fail every external output with HTTP 503. Return `outputAttempts` (elapsed seconds for every callback across restarts) alongside the usual steps, with empty `toolCalls`. At 82,799 seconds even the shortest next wait crosses the 23-hour window. The batch must be dead with no scheduled retry, including after restart 301 seconds later. |
+| `internal_delivery_test` (ordered retry) | 13 | In `failed_deliveries`, a step with `followUp: true` submits `Start(A, 3)` (`c-follow`, `env-fail-2`) before recovery. Report `pendingBatchIds` in stored order for the initial delivery and each step; scalar batch fields describe the head. After a 503 both batches must remain queued without new calls on submission and recovery after restart. At two seconds the tool must see 1, 2, 3, 4 in order, reusing the first key for the retry. |
 | `ingress_lane` | 12 | Params: `{bundle, target, payload, envelopeId, correlationId}`. Result: `{lane}`; `ok: false` for an undeclared target or `External`. |
 | `inbox_codec` | 12 | Params: `{entry}` (an `autoorg.ingress.v1` document). Result: `{serialized}`, the runtime's canonical JSON for the parsed entry; `ok: false` for an unknown `schema`. |
 | `inbox_receipt_id` | 12 | Params: `{secretBase64, scope, envelopeId}`. Result: `{receiptId, receiptIdSha256}`. |
@@ -545,7 +547,7 @@ Any answer may set `failure` instead of succeeding: `"temporary"` throws an HTTP
 Process `steps` in order. Each runs until completion, an uncaught engine error, or the next explicit pause, then takes a snapshot. No other operation runs between boundaries. The following are step objects:
 
 * `{op:"submit", envelope:{envelopeId, correlationId, sender, target, msgType, payload}}`: normal external ingress including its cascade. Reuse an ID to exercise deduplication. Never deduplicate at the adapter.
-* `{op:"advance", ms}`: move the initially zero virtual clock forward by this nonnegative integer number of milliseconds. No implicit dispatch. Use Unix epoch as the UTC origin for failure deadlines and virtual elapsed time for latency budgets; disable jitter, not backoff. `{op:"retry"}`: one ordinary recovery pass over stored outboxes, respecting due times, cursors and dead letters.
+* `{op:"advance", ms}`: move the initially zero virtual clock forward by this nonnegative integer number of milliseconds. No implicit dispatch. Use Unix epoch as the UTC origin for failure deadlines and virtual elapsed time for latency budgets; disable jitter, not backoff. `{op:"retry"}`: one ordinary recovery pass over stored outboxes, respecting due times, cursors and dead letters. Disable background retry timers: batches deferred by contention remain stored for explicit recovery, even after the blocking turn resumes.
 * `{op:"resume", name}`: release exactly one paused operation and follow it to its next boundary. For reentrancy, pause a read, submit a second message to the same key, then resume the first. Do not schedule work that requires a lock still held by a paused operation. The real model retry policy suspends automatically as `modelRetry` on each in-turn retry; advance by at least the observed `delayMs` since suspension before resuming. Default delays are 2000, 4000, 8000 ms. Never sleep to arrange interleaving. No duplicate live names, outstanding pauses at end, or overlapping model retry waits.
 * `{op:"hotSwap", bundle}` or `{op:"upgrade", bundle, policy?}`: supply the entire next manifest. Upgrade policy is `migrate_in_place` (default) or `drain_in_flight`. Use the same engine, bindings and script positions.
 * `{op:"seed", store, key, value}` seeds shared KV. `{op:"read", agent, store}`, `{op:"write", agent, store, key?, value}` and `{op:"propose", agent, store, value}` use the named agent's actual grants. Keys and values are strings. Exercise append/curate through actor messages and private memory through scripted agent functions.

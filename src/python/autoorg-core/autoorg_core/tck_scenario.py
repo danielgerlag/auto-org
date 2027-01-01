@@ -227,7 +227,7 @@ def _validate_step(step: dict[str, Any]) -> None:
         for field in ("envelopeId", "sender", "target", "correlationId", "msgType"):
             if not isinstance(e[field], str) or not e[field]:
                 raise ValueError(f"Invalid {field}")
-        if not isinstance(e.get("payload", {}), dict):
+        if not isinstance(e.get("payload"), dict):
             raise ValueError("Invalid payload")
     elif op == "advance":
         if type(step["ms"]) is not int or step["ms"] < 0:
@@ -255,7 +255,8 @@ def run_scenario(p: dict[str, Any], engine_factory: Callable[..., Any]) -> dict[
             for a in script:
                 if (not isinstance(a, dict) or a.get("failure") not in (None, "unknown", "temporary", "permanent")
                         or ("pause" in a and (not isinstance(a["pause"], str) or a["pause"] in ("", "modelRetry")))
-                        or ("call" in a and (not isinstance(a["call"]["name"], str) or not isinstance(a["call"].get("args", {}), dict)))):
+                        or ("call" in a and (not isinstance(a["call"], dict) or not isinstance(a["call"].get("name"), str)
+                                             or not a["call"]["name"] or not isinstance(a["call"].get("args", {}), dict)))):
                     raise ValueError(f"Invalid answer for {section}.{key}")
                 for field in ("inputTokens", "outputTokens"):
                     if field in a and (type(a[field]) is not int or not 0 <= a[field] <= 2_147_483_647):
@@ -277,4 +278,5 @@ def run_scenario(p: dict[str, Any], engine_factory: Callable[..., Any]) -> dict[
         run.engine = engine
         engine.on_actor_committed = run.committed
         engine.outbox_retry = replace(engine.outbox_retry, jitter=False)
+        engine.internal_delivery.automatic_deferred_retries = False
         return run.play(pool)
