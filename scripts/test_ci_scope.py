@@ -42,7 +42,8 @@ class ScopeTests(unittest.TestCase):
                 {"python", "persistence", "dotnet", "snippets", "desktop"},
             "src/python/autoorg-core/pyproject.toml":
                 {"python", "persistence", "dotnet", "snippets"},
-            "src/langgraph/autoorg/engine.py": {"python", "persistence", "snippets"},
+            "src/langgraph/autoorg/engine.py": {"python", "persistence", "dotnet", "snippets"},
+            "tests/AutoOrg.Tests/tck_event_fault.py": {"dotnet"},
             "tests/AutoOrg.Tests/OrleansProviderTests.cs":
                 {"dotnet", "orleans"},
             "tests/AutoOrg.Tests/PersistenceContractTests.cs": {"dotnet", "persistence"},
