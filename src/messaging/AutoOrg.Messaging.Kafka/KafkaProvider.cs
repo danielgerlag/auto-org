@@ -53,6 +53,7 @@ internal sealed class KafkaProvider(string servers) : IMessagingProvider
         while (!token.IsCancellationRequested)
         {
             var record = consumer.Consume(token);
+            token.ThrowIfCancellationRequested();
             var message = Decode(record);
             AdmissionDisposition result;
             try { result = await admit(message, token); }

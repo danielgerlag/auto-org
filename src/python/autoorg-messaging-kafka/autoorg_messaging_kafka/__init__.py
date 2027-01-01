@@ -51,6 +51,8 @@ class KafkaProvider:
             consumer.subscribe([topic])
             while not stop.is_set() and not self._closed.is_set():
                 record = consumer.poll(0.25)
+                if stop.is_set() or self._closed.is_set():
+                    break
                 if record is None:
                     continue
                 if record.error():

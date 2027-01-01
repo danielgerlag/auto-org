@@ -34,6 +34,18 @@ public class KafkaTests
     }
 
     [Fact]
+    public async Task CancellationDuringPollDoesNotAdmitOrCommit()
+    {
+        using var stop = new CancellationTokenSource();
+        var consumer = new Mock<IConsumer<byte[], byte[]>>(MockBehavior.Strict);
+        consumer.Setup(c => c.Consume(stop.Token)).Callback(stop.Cancel).Returns(new ConsumeResult<byte[], byte[]>());
+        var admit = new Mock<Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>>>();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            KafkaProvider.ConsumeAsync(consumer.Object, admit.Object, stop.Token));
+        admit.VerifyNoOtherCalls();
+    }
+
+    [Fact]
     public async Task MissingGroupFailsBeforeStartingConsumer()
     {
         await using var provider = Create("localhost:9092");

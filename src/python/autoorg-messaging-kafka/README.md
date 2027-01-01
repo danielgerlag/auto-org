@@ -1,16 +1,26 @@
 # autoorg-messaging-kafka
 
 Install `autoorg-messaging-kafka` to expose the `kafka` factory through the
-`autoorg.messaging` entry point. Scalar options for a plaintext broker:
+`autoorg.messaging` entry point. Example bindings for a plaintext broker
+(adapt message and actor names to your spec):
 
-```python
-from autoorg_core.messaging import MessagingConnection, MessagingInput, MessagingOutput, discover_provider
+```toml
+[messaging.bus]
+provider = "kafka"
+bootstrap_servers = "localhost:9092"
 
-connection = MessagingConnection("bus", "kafka", {"bootstrap_servers": "localhost:9092"})
-source = MessagingInput("incoming", "bus", "Event", "Worker", "external",
-                        {"topic": "incoming", "group_id": "workers"})
-sink = MessagingOutput("outgoing", "bus", "Result", {"topic": "outgoing"})
-provider = discover_provider("kafka").create(connection)
+[inputs.incoming]
+connection = "bus"
+topic = "incoming"
+group_id = "workers"
+message = "Event"
+target = "Worker"
+
+[outputs.outgoing]
+connection = "bus"
+topic = "outgoing"
+message = "Result"
+key = "envelope.correlation_id"
 ```
 
 Run `provider.run(source, admit, stop)` with a `threading.Event`; set it and join

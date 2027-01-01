@@ -35,6 +35,16 @@ def test_admission_exception_rewinds_then_reject_stops(monkeypatch):
     client.close.assert_called_once()
 
 
+def test_stop_during_poll_closes_without_admission_or_commit(monkeypatch):
+    client, admit, stop = Mock(), Mock(), Event()
+    monkeypatch.setattr(kafka, "Consumer", Mock(return_value=client))
+    client.poll.side_effect = lambda _: stop.set() or Mock()
+    create().run(source("events"), admit, stop)
+    admit.assert_not_called()
+    client.commit.assert_not_called()
+    client.close.assert_called_once()
+
+
 @pytest.mark.parametrize("error", [None, KafkaError(KafkaError._MSG_TIMED_OUT)])
 def test_missing_or_failed_confirmation_raises(monkeypatch, error):
     client = Mock()

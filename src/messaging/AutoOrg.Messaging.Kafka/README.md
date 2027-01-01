@@ -5,16 +5,25 @@ Reference `AutoOrg.Messaging.Kafka` and register `new KafkaProviderFactory()` fr
 with `dotnet publish src/messaging/AutoOrg.Messaging.Kafka -c Release -f net10.0`
 and deploy the complete portable publish directory, including `runtimes/`, not just the DLL.
 
-Scalar option dictionaries for a plaintext broker:
+Example bindings for a plaintext broker (adapt message and actor names to your spec):
 
-```csharp
-var connection = new MessagingConnection("bus", "kafka",
-    new Dictionary<string, string> { ["bootstrap_servers"] = "localhost:9092" });
-var input = new MessagingInput("incoming", "bus", "Event", "Worker", "external",
-    new Dictionary<string, string> { ["topic"] = "incoming", ["group_id"] = "workers" });
-var output = new MessagingOutput("outgoing", "bus", "Result",
-    new Dictionary<string, string> { ["topic"] = "outgoing" });
-await using var provider = new KafkaProviderFactory().Create(connection);
+```toml
+[messaging.bus]
+provider = "kafka"
+bootstrap_servers = "localhost:9092"
+
+[inputs.incoming]
+connection = "bus"
+topic = "incoming"
+group_id = "workers"
+message = "Event"
+target = "Worker"
+
+[outputs.outgoing]
+connection = "bus"
+topic = "outgoing"
+message = "Result"
+key = "envelope.correlation_id"
 ```
 
 Each input subscribes independently. Use distinct groups for independent subscriptions.
