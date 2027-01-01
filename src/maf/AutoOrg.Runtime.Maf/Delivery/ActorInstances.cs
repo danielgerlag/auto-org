@@ -24,6 +24,8 @@ internal sealed record BundleVersion(
     public static BundleVersion Load(OrgBundle bundle, OrgRuntimeConfig config, BundleVersion? running = null)
     {
         var spec = bundle.Spec;
+        if (running is not null && config.Messaging is { } messaging)
+            MessagingHost.Validate(spec, messaging);
         OrgBindingsLoader.ValidateTunables(config.TunableOverrides, spec);
         OrgBindingsLoader.ValidateWorkspaceLocks(
             config.AgentSandboxBindings, config.ToolBindings, running is null ? [spec] : [running.Spec, spec]);

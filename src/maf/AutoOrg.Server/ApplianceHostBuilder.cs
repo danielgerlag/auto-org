@@ -40,6 +40,7 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
     /// <summary>The durable ingress inbox when `[ingress] inbox` is enabled (fabric appliance and Orleans; API mode keeps one per mounted org).</summary>
     public IngressInbox? Inbox { get; init; }
     internal ServerBackgroundServices? Background { get; init; }
+    internal MessagingHost? Messaging { get; set; }
 
     private readonly List<IDisposable> _disposables = [];
     internal void TrackDisposable(IDisposable d) => _disposables.Add(d);
@@ -53,9 +54,13 @@ public sealed class BuiltApplianceServer : IAsyncDisposable
         {
             try { d.Dispose(); } catch { }
         }
-        if (Engine is not null)
-            await Engine.DisposeAsync();
-        await App.DisposeAsync();
+        try
+        {
+            if (Engine is not null)
+                await Engine.DisposeAsync();
+            await App.DisposeAsync();
+        }
+        finally { if (Messaging is not null) await Messaging.DisposeAsync(); }
     }
 }
 
@@ -217,17 +222,39 @@ public static class ApplianceHostBuilder
 
         ValidateJudgeBindings(bundle.Spec, config);
 
-        if (clusterMode == "orleans")
+        var factories = options.PluginDirectory is null ? null : MessagingPlugins.Load(options.PluginDirectory);
+        MessagingHost? messaging = null;
+        if (config.Messaging is { } bindings)
         {
-            return BuildOrleansAppliance(builder, options, bundle, config, security, tools, externs, roleTaskBroker, roleTaskMode, roleTaskVerifier, disposables);
+            if (factories is null)
+                throw new OrgBindingsValidationException("Messaging bindings require --plugin-dir or AORG_PLUGIN_DIR.");
+            if (clusterMode == "orleans" ? options.EffectiveOrleansProvider == "memory"
+                : config.ActorBinding is null || config.ActorBinding.Backend.Equals("in_memory", StringComparison.OrdinalIgnoreCase))
+                throw new OrgBindingsValidationException("Messaging requires persistent actor storage.");
+            if (bindings.Inputs.Count > 0 && !(clusterMode == "orleans"
+                ? config.IngressBinding!.InboxEnabled : InboxStoreFactory.IsEnabled(config.IngressBinding, config.ActorBinding)))
+                throw new OrgBindingsValidationException("Messaging inputs require a durable ingress inbox.");
+            messaging = await MessagingHost.OpenAsync(bundle.Spec, bindings, factories).ConfigureAwait(false);
         }
-
-        var fabric = await BuildFabricApplianceAsync(
-            builder, options, bundle, rawSource, verifyReport, config, security, tools, externs,
-            roleTaskBroker, webhookBroker, deferredInbox, roleTaskHandler, roleTaskVerifier, clusterMode == "rendezvous", disposables, ct).ConfigureAwait(false);
-        if (fabric.Engine is not null)
-            mockSpecSource.Attach(fabric.Engine);
-        return fabric;
+        try
+        {
+            var server = clusterMode == "orleans"
+                ? BuildOrleansAppliance(builder, options, bundle, config, security, tools, externs, roleTaskBroker, roleTaskMode, roleTaskVerifier, disposables, messaging)
+                : await BuildFabricApplianceAsync(
+                    builder, options, bundle, rawSource, verifyReport, config, security, tools, externs,
+                    roleTaskBroker, webhookBroker, deferredInbox, roleTaskHandler, roleTaskVerifier, clusterMode == "rendezvous", disposables, messaging, ct).ConfigureAwait(false);
+            server.Messaging = messaging;
+            if (messaging is { Bindings.Inputs.Count: > 0 })
+                server.Background!.Add(new MessagingService(messaging, server.Inbox!, server.App.Lifetime, server.App.Logger));
+            if (clusterMode != "orleans" && server.Engine is not null)
+                mockSpecSource.Attach(server.Engine);
+            return server;
+        }
+        catch
+        {
+            if (messaging is not null) await messaging.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
     }
 
     private static async Task<(OrgBundle Bundle, string RawSource, VerificationReport? Report)> LoadInitialBundleAsync(
@@ -299,6 +326,7 @@ public static class ApplianceHostBuilder
         SignedRoleTaskVerifier? roleTaskVerifier,
         bool rendezvousEnabled,
         List<IDisposable> disposables,
+        MessagingHost? messaging,
         CancellationToken ct)
     {
         var background = ServerBackgroundServices.AddTo(builder.Services);
@@ -306,7 +334,8 @@ public static class ApplianceHostBuilder
         security.ConfigureMiddleware(app, options);
         var ingressBinding = config.IngressBinding ?? IngressBindingEntry.Default;
         var inboxEnabled = InboxStoreFactory.IsEnabled(ingressBinding, config.ActorBinding);
-        var engine = new OrgFabricEngine(bundle, options.EffectiveProofPolicy, config, tools, roleTaskHandler, externs, proofTrust: options.BuildProofTrust());
+        var engine = new OrgFabricEngine(messaging, bundle, options.EffectiveProofPolicy, config, tools, roleTaskHandler, externs,
+            proofTrust: options.BuildProofTrust());
         if (deferredInbox is not null)
         {
             deferredInbox.OnTimeoutAsync = (ev, ct) => engine.RecordRoleTaskSlaTimeoutAsync(
@@ -460,7 +489,8 @@ public static class ApplianceHostBuilder
         InteractiveRoleTaskBroker roleTaskBroker,
         string roleTaskMode,
         SignedRoleTaskVerifier? roleTaskVerifier,
-        List<IDisposable> disposables)
+        List<IDisposable> disposables,
+        MessagingHost? messaging)
     {
         if (options.Watch)
             throw new NotSupportedException("--watch is not supported with --cluster orleans (use rolling deploys or OrgActorGrain.MigrateStateAsync).");
@@ -469,26 +499,21 @@ public static class ApplianceHostBuilder
 
         var proofTrust = options.BuildProofTrust();
         var actorSettings = new OrleansActorSettings(bundle, config, options.EffectiveProofPolicy, proofTrust);
+        // Grains own the durable outbox. This engine only hosts agents and dispatches grain effects.
         var engine = new OrgFabricEngine(
             bundle,
             options.EffectiveProofPolicy,
-            config,
+            config with { Messaging = null },
             tools,
             roleTaskBroker,
             externs,
             actorStateStore: new InMemoryActorStateStore(),
             reminderStore: new InMemoryReminderStore(),
             proofTrust: proofTrust);
+        if (messaging is not null) engine.DeliverExternalOutput += messaging.DeliverAsync;
         var memory = engine.Memory;
         var egressUrl = config.ServerBinding?.EgressWebhookUrl;
         var egressSecret = config.ServerBinding?.EgressHmacSecret;
-        HttpClient? egressHttp = !string.IsNullOrWhiteSpace(egressUrl) ? NoRedirectHttp.CreateClient(TimeSpan.FromSeconds(15)) : null;
-        if (egressHttp is not null) disposables.Add(egressHttp);
-        if (!string.IsNullOrWhiteSpace(egressUrl))
-        {
-            var egress = new WebhookEgressDispatcher(engine, egressUrl, egressSecret);
-            disposables.Add(egress);
-        }
 
         builder.Services.AddSingleton(actorSettings);
         builder.Services.AddSingleton(memory);
@@ -513,10 +538,7 @@ public static class ApplianceHostBuilder
                 sp.GetService<ILogger<OrleansIngressExecutor>>()));
         }
         builder.Services.AddSingleton<IOrleansEffectHost>(sp =>
-            new DeclarativeOrleansEffectHost(engine, sp.GetRequiredService<IGrainFactory>(), egressUrl, egressSecret, egressHttp,
-                sp.GetRequiredService<OrleansRoleTaskGateway>(),
-                outputLog: inboxBinding is null ? null
-                    : (ev, outCt) => sp.GetRequiredService<OrleansInboxStore>().AppendOutputAsync(bundle.Spec.Name, InboxOutput.From(ev), outCt)));
+            new DeclarativeOrleansEffectHost(engine, sp.GetRequiredService<IGrainFactory>(), sp.GetRequiredService<OrleansRoleTaskGateway>()));
 
         OrleansSilo.AddTo(builder, options, bundle.Spec.Name, config.ServerBinding);
 
@@ -534,6 +556,8 @@ public static class ApplianceHostBuilder
             app.Lifetime.ApplicationStarted.Register(inbox.Start);
             app.Lifetime.ApplicationStopping.Register(() => inbox.StopAsync(TimeSpan.FromSeconds(3)).GetAwaiter().GetResult());
         }
+        if (!string.IsNullOrWhiteSpace(egressUrl))
+            disposables.Add(new WebhookEgressDispatcher(engine, egressUrl, egressSecret));
         if (options.EnableUi)
         {
             security.MapUiLogin(app);
@@ -707,9 +731,6 @@ internal sealed class EngineActiveSpecSource(OrgSpec initial) : IOrgSpecSource
 internal sealed class DeclarativeOrleansEffectHost(
     OrgFabricEngine engine,
     IGrainFactory grains,
-    string? egressUrl = null,
-    string? egressSecret = null,
-    HttpClient? egressHttp = null,
     OrleansRoleTaskGateway? roleTasks = null,
     Func<ExternalOutputEvent, CancellationToken, Task>? outputLog = null) : IOrleansEffectHost
 {
@@ -869,12 +890,9 @@ internal sealed class DeclarativeOrleansEffectHost(
         var output = new ExternalOutputEvent(
             DateTimeOffset.UtcNow, envelope.EnvelopeId, envelope.CorrelationId, envelope.Sender, envelope.MsgType,
             OrleansWire.DecodePayload(_bundle.Spec, envelope.MsgType, item.ArgsJson), envelope.RootEnvelopeId);
-        // The durable inbox output log (idempotent by the emit's envelope id), then the signed egress webhook.
         if (outputLog is not null)
             await outputLog(output, ct).ConfigureAwait(false);
-        if (!string.IsNullOrWhiteSpace(egressUrl) && egressHttp is not null)
-            await WebhookEgressDispatcher.PostAsync(egressHttp, egressUrl, egressSecret, output, maxRetries: 3, ct).ConfigureAwait(false);
-        engine.RecordExternalOutput(output);
+        await engine.DeliverOutputAsync(output, ct).ConfigureAwait(false);
     }
 
     private async Task<RoleTaskResponse> ParkRoleTaskAsync(RoleTaskRequest request, CancellationToken ct)

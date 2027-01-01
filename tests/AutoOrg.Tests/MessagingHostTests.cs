@@ -1,0 +1,192 @@
+using System.Runtime.Loader;
+using System.Text;
+using AutoOrg.Core;
+using AutoOrg.Runtime;
+using AutoOrg.Runtime.Maf;
+using AutoOrg.Server;
+using Xunit;
+
+namespace AutoOrg.Tests;
+
+public sealed class MessagingHostTests : IDisposable
+{
+    private const string Source = """
+        org Bridge version "1.0"
+        msg Inbound(id: Id, n: Int)
+        msg Done(id: Id, n: Int)
+        actor Desk[id: Id] {
+          state { last = 0 }
+          on m: Inbound from Client {
+            last = m.n
+            emit Done(m.id, last) -> External
+          }
+        }
+        """;
+    private const string Toml = """
+        [actors]
+        backend = "json_dir"
+        [messaging.bus]
+        provider = "fixture"
+        [inputs.source]
+        connection = "bus"
+        message = "Inbound"
+        target = "Desk"
+        sender = "Client"
+        [outputs.first]
+        connection = "bus"
+        message = "Done"
+        [outputs.second]
+        connection = "bus"
+        message = "Done"
+        """;
+    private readonly DirectoryInfo _temp = Directory.CreateTempSubdirectory();
+    private readonly OrgBundle _bundle = OrgBundle.Build(AorgParser.Parse(Source), Source,
+        new ProofAttestation("dev_bfs", true, 1, 1, [], "test"));
+    public void Dispose() => _temp.Delete(true);
+
+    public sealed class Factory : IMessagingProviderFactory
+    {
+        public string Provider => "fixture";
+        public Provider Instance { get; } = new();
+        public IMessagingProvider Create(MessagingConnection connection)
+        {
+            Instance.Journal = connection.Options.GetValueOrDefault("journal");
+            return Instance;
+        }
+    }
+
+    public sealed class Provider : IMessagingProvider
+    {
+        public Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> Admit { get; private set; } = null!;
+        public List<(string Name, string Id)> Sends { get; } = [];
+        public bool Fail { get; set; }
+        public string? Journal { get; set; }
+        private void Record(string action)
+        {
+            if (Journal is not null) File.AppendAllText(Journal, action + "\n");
+        }
+        public Task RunAsync(MessagingInput input, Func<BrokerMessage, CancellationToken, Task<AdmissionDisposition>> admit,
+            CancellationToken cancellationToken)
+        {
+            Admit = admit;
+            Record("started");
+            cancellationToken.Register(() => Record("stopped"));
+            return Task.Delay(Timeout.Infinite, cancellationToken);
+        }
+        public Task SendAsync(MessagingOutput output, BrokerMessage message, CancellationToken cancellationToken)
+        {
+            Sends.Add((output.Name, message.Id));
+            Record(output.Name);
+            if (Fail && output.Name == "first") throw new IOException("no confirmation");
+            return Task.CompletedTask;
+        }
+        public ValueTask DisposeAsync()
+        {
+            Record("closed");
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private OrgRuntimeConfig Config => OrgRuntimeConfig.FromParsed(OrgBindingsLoader.Parse(Toml), _bundle.Spec, _temp.FullName);
+    private Task<MessagingHost> Open(OrgRuntimeConfig config, Factory factory) =>
+        MessagingHost.OpenAsync(_bundle.Spec, config.Messaging!, new Dictionary<string, IMessagingProviderFactory> { ["fixture"] = factory });
+
+    [Fact]
+    public async Task AdmissionSettlesOnlyAfterDurableWriteAndDeduplicatesAcrossRestart()
+    {
+        var config = Config;
+        var factory = new Factory();
+        await using var host = await Open(config, factory);
+        await using var engine = new OrgFabricEngine(host, _bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler());
+        for (int pass = 0; pass < 2; pass++)
+        {
+            await using var inbox = new IngressInbox(engine, InboxStoreFactory.Create(config.ActorBinding, config.BaseDirectory),
+                null, ownsStore: true);
+            inbox.Dispatcher.Paused = true;
+            using var stop = new CancellationTokenSource();
+            var run = host.RunAsync(inbox, stop.Token);
+            Task<AdmissionDisposition> Submit(string body) => factory.Instance.Admit(
+                new BrokerMessage("a;b", Encoding.UTF8.GetBytes(body), new Dictionary<string, string>(), new Dictionary<string, string>()), stop.Token);
+            const string body = """{"id":"K","n":5}""";
+            Assert.Equal(AdmissionDisposition.Reject, await Submit("not json"));
+            Assert.Equal(AdmissionDisposition.Accept, await Submit(body));
+            Assert.Equal(AdmissionDisposition.Reject, await Submit("""{"id":"K","n":6}"""));
+            var entry = await inbox.Store.GetAsync("Bridge", "mb_" + InboxEntryCodec.Sha256Hex("6:Bridge;3:bus;6:source;3:a;b"));
+            Assert.Equal(InboxStatus.Queued, entry!.Status);
+            await inbox.StopAsync(TimeSpan.FromSeconds(1));
+            Assert.Equal(AdmissionDisposition.Retry, await Submit(body));
+            stop.Cancel();
+            await run;
+        }
+    }
+
+    private sealed class Clock : TimeProvider
+    {
+        public DateTimeOffset Now { get; set; } = DateTimeOffset.UtcNow;
+        public override DateTimeOffset GetUtcNow() => Now;
+    }
+
+    [Fact]
+    public async Task PartialFanoutRemainsPendingAndReplaysStableIdsAfterRestart()
+    {
+        var config = Config;
+        var factory = new Factory();
+        var clock = new Clock();
+        await using var host = await Open(config, factory);
+        OrgFabricEngine Engine() => new(host, _bundle, ProofPolicy.DevBfs, config, [], new AutoRespondRoleTaskHandler(),
+            timeProvider: clock);
+        factory.Instance.Fail = true;
+        await using (var engine = Engine())
+        {
+            var error = await Record.ExceptionAsync(() => engine.SubmitExternalAsync("corr", "Client", "Desk", "Inbound",
+                new() { ["id"] = "K", ["n"] = 5 }, "root"));
+            Assert.IsAssignableFrom<ITemporaryFailure>(error);
+            Assert.Equal(5, engine.GetActorState("Desk", "K")!["last"]);
+            Assert.Empty(engine.GetExternalOutputs());
+            Assert.Equal(1, (await engine.RefreshOutboxStatsAsync()).PendingBatches);
+        }
+        var first = factory.Instance.Sends.ToArray();
+        Assert.Equal(2, first.Select(s => s.Id).Distinct().Count());
+        factory.Instance.Fail = false;
+        clock.Now += TimeSpan.FromSeconds(5);
+        await using var restarted = Engine();
+        Assert.Equal(1, await restarted.RecoverPendingOutboxesAsync());
+        Assert.Equal(first, factory.Instance.Sends.Skip(2));
+        Assert.Single(restarted.GetExternalOutputs());
+        Assert.Equal(0, (await restarted.RefreshOutboxStatsAsync()).PendingBatches);
+    }
+
+    [Fact]
+    public async Task ApplianceLoadsOnlyExplicitPluginRootAndSharesCoreContracts()
+    {
+        string PathOf(string name) => Path.Combine(_temp.FullName, name);
+        var root = PathOf("plugins");
+        var plugin = Directory.CreateDirectory(Path.Combine(root, "fixture")).FullName;
+        Assert.Throws<OrgBindingsValidationException>(() => MessagingPlugins.Load(PathOf("missing")));
+        Assert.Throws<OrgBindingsValidationException>(() => MessagingPlugins.Load(root));
+        File.WriteAllText(Path.Combine(plugin, "plugin.json"), """
+            {"schemaVersion":1,"contractVersion":1,"id":"fixture","version":"1.0.0","entryAssembly":"AutoOrg.Tests.dll"}
+            """);
+        foreach (var file in new[] { "AutoOrg.Tests.dll", "AutoOrg.Tests.deps.json", "AutoOrg.Core.dll" })
+            File.Copy(Path.Combine(AppContext.BaseDirectory, file), Path.Combine(plugin, file));
+        var factory = MessagingPlugins.Load(root)["fixture"];
+        Assert.NotSame(AssemblyLoadContext.Default, AssemblyLoadContext.GetLoadContext(factory.GetType().Assembly));
+        File.WriteAllText(PathOf("bundle.json"), _bundle.ToManifestJson());
+        var journal = PathOf("journal");
+        File.WriteAllText(PathOf("bindings.toml"), Toml.Replace("[messaging.bus]", $"[messaging.bus]\njournal = '{journal}'"));
+        var options = AutoOrgServerOptions.ParseArgs(["--plugin-dir", root, "--bundle", PathOf("bundle.json"),
+            "--bindings", PathOf("bindings.toml")]) with { ProofPolicyOverride = ProofPolicy.DevBfs };
+        await Assert.ThrowsAsync<OrgBindingsValidationException>(() => ApplianceHostBuilder.BuildAsync(options with { PluginDirectory = null }));
+        await Assert.ThrowsAsync<OrgBindingsValidationException>(() => ApplianceHostBuilder.BuildAsync(options with { IngressInboxOverride = "off" }));
+        await using (var server = await ApplianceHostBuilder.BuildAsync(options))
+        {
+            await server.Background!.StartAsync(default);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            while (!File.Exists(journal) || File.ReadAllText(journal).Length == 0)
+                await Task.Delay(10, timeout.Token);
+            await server.Engine!.SubmitExternalAsync("corr", "Client", "Desk", "Inbound", new() { ["id"] = "K", ["n"] = 1 });
+            Assert.Single(server.Engine.GetExternalOutputs());
+        }
+        Assert.Equal(["started", "first", "second", "stopped", "closed"], File.ReadAllLines(journal));
+    }
+}

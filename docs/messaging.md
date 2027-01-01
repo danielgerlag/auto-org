@@ -3,6 +3,8 @@
 Use a bindings file to reshape broker JSON without changing the organization's message declarations.
 The .NET and Python SDKs parse and validate the same rules. Loading the file does **not** install a
 broker driver, start a listener, or publish a message. A host and a matching provider are required.
+See [Running broker bindings](/server#running-broker-bindings) for appliance and SDK setup,
+durable storage requirements and retry behavior.
 
 Suppose `Meter` accepts `Reading(id: Id, count: Int)` from `Client` and emits `Reading` to `External`.
 This configuration reads `{"measurements":[{"value":"42"}]}` with headers `kind=reading`,

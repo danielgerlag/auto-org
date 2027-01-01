@@ -227,6 +227,70 @@ COPY --from=install --chown=0:0 /tmp/plugins /opt/auto-org/plugins
 ENV AORG_PLUGIN_DIR=/opt/auto-org/plugins
 ```
 
+## Running broker bindings
+
+After installing the provider, point the appliance at the **dedicated** plugin directory:
+
+```sh
+aorg-server --bundle shop.orgir.json --bindings shop.toml --plugin-dir /opt/auto-org/plugins
+```
+
+`--plugin-dir` overrides `AORG_PLUGIN_DIR`. Neither is set by default. The server loads each
+installed package in its own .NET load context, sharing the host's `AutoOrg.Core` contract.
+An unavailable directory, invalid package, duplicate provider or missing configured provider
+stops startup. Bindings cannot supply code paths. Restart after changing providers or routes.
+
+For example, with a queue provider and an actor that accepts `Order` from `Client` and
+emits `Receipt` to `External`, replace `provider` and the queue options with those of your package:
+
+```toml
+[actors]
+backend = "json_dir"
+path = "data/actors"
+
+[messaging.bus]
+provider = "example"
+
+[inputs.orders]
+connection = "bus"
+queue = "orders"
+message = "Order"
+target = "Desk"
+sender = "Client"
+
+[outputs.receipts]
+connection = "bus"
+queue = "receipts"
+message = "Receipt"
+```
+
+Use persistent storage on Fabric (`json_dir` is single-writer) or a durable Orleans
+provider. Install the same packages and routes on every replica. API mode and in-memory
+appliances do not support broker bindings. Inputs require an enabled durable ingress inbox.
+Only stateful actors can emit a bound output to `External`; agents and stateless actors
+do not have a durable outbox. They can send to a stateful actor instead.
+
+**Settlement:** A filtered input is acknowledged without dispatch. Otherwise, the host
+validates the external sender, route and payload and acknowledges only after inbox admission
+or a matching duplicate. Invalid deliveries and conflicting reuse of an ID are rejected;
+capacity, storage and shutdown failures are retryable. Deduplication uses the organization,
+connection, input name and stable broker ID, subject to inbox retention.
+
+**Delivery is at least once.** Every matching output must confirm before the actor's
+outbox advances. A partial failure or crash can repeat even confirmed destinations.
+Deduplicate on the stable per-output broker ID. Normal outbox retry and dead-letter
+policies apply. Drain pending work before renaming or removing routes; retries use
+the current bindings, not a saved copy of the old configuration.
+
+**Embedded runtimes:** LangGraph discovers installed `autoorg.messaging` entry points
+from the same bindings when constructing the engine. Call `engine.close()` on shutdown.
+For .NET, pass `MessagingProviders.Discover` the trusted provider assemblies, then
+`await MessagingHost.OpenAsync(bundle.Spec, config.Messaging!, factories)` and pass the
+result as the first argument to `OrgFabricEngine` before recovery. Start a durable `IngressInbox`
+with `recoverOutboxes: true` and run `host.RunAsync(inbox, cancellationToken)` for inputs.
+If you omit the inbox for output-only use, run periodic outbox recovery yourself.
+Cancel and await consumers before disposing the inbox, engine and finally the messaging host.
+
 ## Production appliance mode (`--bundle`)
 
 In production, deploy a sealed proof-carrying `.orgir.json` bundle built by `aorg build` in CI, signed with a key whose public half the server trusts:
