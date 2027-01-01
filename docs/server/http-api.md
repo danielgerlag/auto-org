@@ -61,7 +61,8 @@ Each grain keeps its own outbox, so you need the actor and its key. `GET /v1/sta
 | :--- | :--- |
 | `POST /v1/state/{actor}/{key}/outbox/retrying/{itemId}/retry` | Try it now, and start the waits again from the shortest |
 | `POST /v1/state/{actor}/{key}/outbox/retrying/{itemId}/stop` | Stop trying. The item and the rest of its turn become dead |
-| `POST /v1/state/{actor}/{key}/outbox/dead/{itemId}/requeue` | Queue it again, with the rest of its turn. `itemId` is any dead item of that turn. When one of them has `needsConfirmation`, first check that the call didn't take effect. Then add `?confirm=true` |
+| `POST /v1/state/{actor}/{key}/outbox/dead/{itemId}/release` | Allow later tool turns to overtake the failed turn without retrying it. Use the `heldToolItemId` returned by the state endpoint. The items remain dead and a future requeue joins the tail. Returns 409 for a dead item that does not hold the queue. |
+| `POST /v1/state/{actor}/{key}/outbox/dead/{itemId}/requeue` | Queue it again, with the rest of its turn. A held turn resumes before later tool turns. `itemId` is any dead item of that turn. When one of them has `needsConfirmation`, first check that the call didn't take effect. Then add `?confirm=true` |
 
 Each answers `200` with the number of changed `items`, `404` for an unknown item, or `409` with the same `code` as the routes above.
 

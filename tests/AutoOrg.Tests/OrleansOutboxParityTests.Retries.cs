@@ -67,17 +67,19 @@ public sealed partial class OrleansOutboxParityTests
         public FlowSilo Silo { get; private set; } = null!;
         public IOrgActorGrain Desk => Silo.Grain("Desk", "K");
 
-        public static async Task<RetryRig> StartAsync()
+        private DeliveryBindingEntry? _delivery;
+
+        public static async Task<RetryRig> StartAsync(DeliveryBindingEntry? delivery = null)
         {
-            var rig = new RetryRig();
-            rig.Silo = await FlowSilo.StartAsync(null, rig.Storage, rig.Clock);
+            var rig = new RetryRig { _delivery = delivery };
+            rig.Silo = await FlowSilo.StartAsync(delivery, rig.Storage, rig.Clock);
             return rig;
         }
 
         public async Task RestartAsync()
         {
             await Silo.DisposeAsync();
-            Silo = await FlowSilo.StartAsync(null, Storage, Clock);
+            Silo = await FlowSilo.StartAsync(_delivery, Storage, Clock);
         }
 
         public Task TellAsync(string type, string? id = null) => Silo.TellAsync("Desk", "K", type, id);
@@ -320,6 +322,53 @@ public sealed partial class OrleansOutboxParityTests
         await rig.FlushAsync();
         Assert.Equal(2, rig.Silo.Ledger.Calls.Count);
         Assert.Equal(OutboxItemChange.NeedsConfirmation, (await rig.Desk.RequeueDeadOutboxAsync(first.ItemId)).Change);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task DeadToolTurnResumesInPlaceOrIsExplicitlyReleased(bool hold, bool release)
+    {
+        await using var rig = await RetryRig.StartAsync(new DeliveryBindingEntry { OrleansHoldDeadTools = hold });
+        rig.Silo.Ledger.During = _ => throw Http(HttpStatusCode.BadRequest);
+        await rig.TellAsync("Work", "one");
+        await rig.FlushAsync();
+        var parked = await rig.Desk.InspectStateAsync();
+        var first = parked.DeadOutbox.First();
+        Assert.Equal(hold ? first.ItemId : (Guid?)null, parked.HeldToolItemId);
+
+        rig.Silo.Ledger.During = _ => Task.CompletedTask;
+        await rig.TellAsync("Settle", "two");
+        await rig.TellAsync("Done");
+        await rig.FlushAsync();
+        Assert.Contains(rig.Silo.Engine.GetExternalOutputs(), o => o.MsgType == "Done");
+        if (!hold)
+        {
+            Assert.Equal(["K first", "K settle"], rig.Silo.Ledger.Calls);
+            return;
+        }
+        Assert.Equal(["K first"], rig.Silo.Ledger.Calls);
+        await rig.RestartAsync();
+        await rig.FlushAsync();
+        Assert.Empty(rig.Silo.Ledger.Calls);
+        Assert.Equal(first.ItemId, (await rig.Desk.InspectStateAsync()).HeldToolItemId);
+        var lastId = parked.DeadOutbox.Last().ItemId;
+        Assert.Equal(OutboxItemChange.WrongStatus, (await rig.Desk.ReleaseDeadToolHoldAsync(lastId)).Change);
+        if (release)
+        {
+            Assert.Equal(OutboxItemChange.Done, (await rig.Desk.ReleaseDeadToolHoldAsync(first.ItemId)).Change);
+            await rig.FlushAsync();
+            Assert.Equal(["K settle"], rig.Silo.Ledger.Calls);
+            Assert.Equal(parked.DeadOutbox.Count, (await rig.Desk.InspectStateAsync()).DeadOutbox.Count);
+        }
+        else
+        {
+            Assert.Equal(OutboxItemChange.Done, (await rig.Desk.RequeueDeadOutboxAsync(lastId)).Change);
+            await rig.DrainAsync();
+            Assert.Equal(["K first", "K second", "K settle"], rig.Silo.Ledger.Calls);
+        }
+        Assert.Null((await rig.Desk.InspectStateAsync()).HeldToolItemId);
     }
 
     [Fact]

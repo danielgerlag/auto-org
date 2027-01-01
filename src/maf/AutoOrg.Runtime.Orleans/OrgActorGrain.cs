@@ -84,6 +84,8 @@ public sealed class OrleansActorRecord
     [Id(8)] public long ReminderTickSeq { get; set; }
     [Id(9)] public List<PendingOutboxItemDto> DeadOutbox { get; set; } = [];
     [Id(10)] public HashSet<string> EffectLedger { get; set; } = new(StringComparer.Ordinal);
+    /// <summary>Failed item of the tool turn that must be requeued or explicitly released before later calls.</summary>
+    [Id(11)] public Guid? HeldToolItemId { get; set; }
 }
 
 [GenerateSerializer]
@@ -122,10 +124,12 @@ public interface IOrgActorGrain : IGrainWithStringKey
     Task AcknowledgeOutboxItemAsync(Guid itemId);
     /// <summary>
     /// Queues a dead-lettered effect again, with the later effects of its turn that were not dispatched because of it. They keep
-    /// their order and idempotency keys, and follow what the grain already has queued. Pass the item ID of any of them.
+    /// their order and idempotency keys. A held turn resumes ahead of later tool turns. Other turns join the tail. Pass the item ID of any of them.
     /// </summary>
     /// <param name="confirmed">Someone checked that repeating its tool call is safe. The retry window starts again then.</param>
     Task<OutboxItemResult> RequeueDeadOutboxAsync(Guid itemId, bool confirmed = false);
+    /// <summary>Allow later calls to overtake a dead turn. Its items remain dead and can still be inspected.</summary>
+    Task<OutboxItemResult> ReleaseDeadToolHoldAsync(Guid itemId);
     /// <summary>Tries a failed item now instead of at its next attempt.</summary>
     Task<OutboxItemResult> RetryOutboxItemNowAsync(Guid itemId);
     /// <summary>Stops retrying an item and parks it with the rest of its turn, so it can be requeued.</summary>
@@ -446,6 +450,7 @@ public abstract class OrgActorGrainBase(
         ActiveBundleJson = src.ActiveBundleJson,
         ResolvedRoleTaskGates = new Dictionary<string, string>(src.ResolvedRoleTaskGates, StringComparer.Ordinal),
         DeadOutbox = [.. src.DeadOutbox],
+        HeldToolItemId = src.HeldToolItemId,
         ReminderTickSeq = src.ReminderTickSeq
     };
 
@@ -846,7 +851,11 @@ public abstract class OrgActorGrainBase(
             ScheduleOutboxFlush(TimeSpan.Zero);
             return;
         }
-        var wait = storage.State.PendingOutbox.Min(item => item.NextAttemptAtUtc) - now ?? TimeSpan.Zero;
+        // A dead tool turn can only be released by an operator. Don't poll its followers every 50 ms.
+        var due = storage.State.PendingOutbox.Where(i => !i.TurnCallsTool || storage.State.HeldToolItemId is null)
+            .Min(i => i.NextAttemptAtUtc);
+        if (due is null && storage.State.HeldToolItemId is not null) return;
+        var wait = due - now ?? TimeSpan.Zero;
         ScheduleOutboxFlush(wait > MinRetryWait ? wait : MinRetryWait);
     }
 
@@ -926,7 +935,7 @@ public abstract class OrgActorGrainBase(
         var pending = storage.State.PendingOutbox;
         var reminders = pending.Where(i => i.Kind is "schedule_reminder" or "cancel_reminder").Select(TurnOf).ToHashSet(StringComparer.Ordinal);
         var held = new HashSet<string>(StringComparer.Ordinal);
-        var (toolsHeld, remindersHeld) = (false, false);
+        var (toolsHeld, remindersHeld) = (storage.State.HeldToolItemId is not null, false);
         foreach (var item in pending)
         {
             var turn = TurnOf(item);
@@ -965,6 +974,8 @@ public abstract class OrgActorGrainBase(
             if (next is null)
             {
                 if (failure is not null) throw new EffectFailedException(failure);
+                if (storage.State.HeldToolItemId is { } id && storage.State.PendingOutbox.Exists(i => i.TurnCallsTool))
+                    throw new OutboxWaitingException($"{actorName}[{entityKey}] tool turns wait for dead item {id} to be requeued or released.");
                 var waiting = storage.State.PendingOutbox.Find(item => item.NextAttemptAtUtc is not null);
                 throw new OutboxWaitingException(
                     $"{actorName}[{entityKey}] has {storage.State.PendingOutbox.Count} effects that wait until {Time(waiting?.NextAttemptAtUtc)}: {waiting?.LastError}");
@@ -1154,6 +1165,10 @@ public abstract class OrgActorGrainBase(
         var before = CloneRecord(storage.State);
         storage.State.PendingOutbox.RemoveAt(index);
         storage.State.DeadOutbox.Add(failed);
+        // Only the first pending tool turn can be dispatched. The hold and dead items persist together,
+        // so even a silo with a different default respects an existing hold after activation.
+        if (_settings.HoldDeadTools && failed.TurnCallsTool)
+            storage.State.HeldToolItemId = failed.ItemId;
         // The rest of the turn may depend on the failed effect. Other turns go on.
         var rest = storage.State.PendingOutbox.Skip(index).Where(item => IsSameTurn(item, failed)).ToList();
         foreach (var later in rest)
@@ -1206,16 +1221,37 @@ public abstract class OrgActorGrainBase(
             if (!confirmed && turn.Any(_settings.NeedsConfirmation)) return new(OutboxItemChange.NeedsConfirmation);
             await EnsureOutboxReminderAsync();
             var before = CloneRecord(storage.State);
-            foreach (var item in turn)
+            var index = storage.State.PendingOutbox.Count;
+            if (storage.State.HeldToolItemId == turn[0].ItemId)
             {
-                storage.State.DeadOutbox.Remove(item);
-                storage.State.PendingOutbox.Add(Requeued(item, confirmed));
+                storage.State.HeldToolItemId = null;
+                var follower = storage.State.PendingOutbox.FindIndex(i => i.TurnCallsTool);
+                if (follower >= 0) index = follower;
             }
+            foreach (var item in turn) storage.State.DeadOutbox.Remove(item);
+            storage.State.PendingOutbox.InsertRange(index, turn.Select(item => Requeued(item, confirmed)));
             await PersistStateOrRestoreAsync(before);
         }
         finally { _stateLock.Release(); }
         ReportRequeued(turn[0], turn.Count, confirmed);
         return new(OutboxItemChange.Done, turn.Count);
+    }
+
+    public async Task<OutboxItemResult> ReleaseDeadToolHoldAsync(Guid itemId)
+    {
+        await _stateLock.WaitAsync();
+        try
+        {
+            if (storage.State.HeldToolItemId != itemId)
+                return new(storage.State.DeadOutbox.Any(i => i.ItemId == itemId) ? OutboxItemChange.WrongStatus : OutboxItemChange.NotFound);
+            var before = CloneRecord(storage.State);
+            storage.State.HeldToolItemId = null;
+            await PersistStateOrRestoreAsync(before);
+        }
+        finally { _stateLock.Release(); }
+        _logger?.LogWarning("Released tool order hold for dead item {ItemId} in grain {GrainId}", itemId, this.GetGrainId());
+        ScheduleOutboxFlush(TimeSpan.Zero);
+        return new(OutboxItemChange.Done, 1);
     }
 
     public async Task<OutboxItemResult> RetryOutboxItemNowAsync(Guid itemId)
@@ -1243,6 +1279,11 @@ public abstract class OrgActorGrainBase(
         try
         {
             if (FindRetrying(itemId, out var index) is { } refused) return refused;
+            // A requeued item can retain a first failure time while another tool turn is ahead of it.
+            // Stopping that follower must never move it ahead of the head or replace an existing hold.
+            if (_settings.HoldDeadTools && storage.State.PendingOutbox[index].TurnCallsTool &&
+                (storage.State.HeldToolItemId is not null || storage.State.PendingOutbox.FindIndex(i => i.TurnCallsTool) != index))
+                return new(OutboxItemChange.WrongStatus);
             var stopped = CloneOutboxItem(storage.State.PendingOutbox[index]);
             stopped.LastError = $"Stopped by an operator. Last error: {stopped.LastError}";
             stopped.NextAttemptAtUtc = null;

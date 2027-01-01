@@ -93,7 +93,11 @@ In standalone MAF and LangGraph, each **stateful actor instance** delivers batch
 
 A Python store implementing `acknowledge(..., owner=...)` must return `True` only when it removes the pending batch under the owner's live lease. If ownership changes, return `False` and keep the successor's claim intact. LangGraph reports incomplete output when this check fails. During recovery, failed approval handlers count toward the retry limit while the worker still owns the batch.
 
-A tool acknowledgement must mean that the destination applied the write or durably sequenced it. A service that queues requests for asynchronous processing can still reorder them. Use idempotency keys for ambiguous responses and versions for replaceable values. During a rolling upgrade, drain old workers before relying on this guarantee. On Orleans, a turn that waits for its next attempt also holds back the tool calls of the grain's later turns, but a dead-lettered one doesn't. If you requeue it, its calls follow the ones already queued.
+A tool acknowledgement must mean that the destination applied the write or durably sequenced it. A service that queues requests for asynchronous processing can still reorder them. Use idempotency keys for ambiguous responses and versions for replaceable values. During a rolling upgrade, drain old workers before relying on this guarantee. On Orleans, a tool turn waiting for retry also holds back later tool turns. By default a dead-lettered turn lets later calls proceed and requeues at the tail.
+
+To keep the same ordering as standalone hosts after a failure, set `orleans_hold_dead_tools = true` under `[delivery]` on every silo. This setting applies when a tool turn is dead-lettered, even if its tool has already run and a later effect failed. Later tool turns on that key wait for an operator. Other turns can still proceed. Resolve old dead items and finish upgrading all silos before relying on the new policy. It cannot undo overtaking that already occurred.
+
+Use `GET /v1/state/{actor}/{key}` to find `heldToolItemId`. [Requeue](/server/http-api#failed-deliveries-on-orleans) the held turn to resume in order, or explicitly release the hold to allow overtaking. A released turn stays dead and any later requeue joins the tail. Holds survive restarts and turning off the setting. Standalone MAF and LangGraph accept the key for shared configurations and always hold dead tool batches.
 
 ### Failed deliveries
 
