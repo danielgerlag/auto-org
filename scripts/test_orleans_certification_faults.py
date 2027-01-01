@@ -86,7 +86,7 @@ class OrleansSourceFaults(unittest.TestCase):
         self.assertIn('"resumed":"Committed"', failures["O10.1"])
 
     def test_overtake_waiting_tool(self):
-        failures = self.mutate(GRAIN, "toolsHeld |= hasTool;", "", {"O9.3"})
+        failures = self.mutate(GRAIN, "toolsHeld |= item.TurnCallsTool;", "", {"O9.3"})
         self.assertIn('"waiting":["first:1"]', failures["O9.3"])
 
     def test_skip_requeue_confirmation(self):
