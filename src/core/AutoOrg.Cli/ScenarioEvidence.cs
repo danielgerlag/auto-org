@@ -18,7 +18,7 @@ internal static class ScenarioEvidence
             var correlations = new HashSet<string>();
             var actors = new HashSet<(string, string)>();
             var positions = new Dictionary<(string, string), int>();
-            var stashes = new Dictionary<(string, string), List<string>>();
+            var history = new Dictionary<(string, string), ActorHistory>();
             int paused = 0;
             for (int i = 0; i < copy.Count; i++)
             {
@@ -28,7 +28,7 @@ internal static class ScenarioEvidence
                     if (input["envelope"] is { } env) correlations.Add(env["correlationId"]!.ToString());
                     if (copy[i] is not JsonObject step) throw new InvalidDataException("Missing step object");
                     Normalize(step, request["bundle"]!["ir"]!, input, correlations, actors, paused);
-                    CheckHistory(request, step, positions, stashes);
+                    CheckHistory(request, step, positions, history);
                     paused = step["paused"]!.AsArray().Count;
                 }
                 catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or ArgumentException or FormatException)
@@ -46,8 +46,14 @@ internal static class ScenarioEvidence
         return null;
     }
 
+    private sealed class ActorHistory
+    {
+        public List<string> Stashed { get; } = [];
+        public HashSet<string> Processed { get; } = [];
+    }
+
     private static void CheckHistory(JsonObject request, JsonObject step, Dictionary<(string, string), int> positions,
-        Dictionary<(string, string), List<string>> stashes)
+        Dictionary<(string, string), ActorHistory> history)
     {
         void Answer(JsonObject row, string section, string key)
         {
@@ -67,24 +73,30 @@ internal static class ScenarioEvidence
                 case "extern": Answer(row, "externs", row["name"]!.ToString()); break;
                 case "commit":
                     var key = (row["actorName"]!.ToString(), row["key"]!.ToString());
-                    if (!stashes.TryGetValue(key, out var queue)) stashes[key] = queue = [];
-                    if (row["batch"] is JsonObject batch)
-                    {
-                        foreach (var replay in Rows(batch, "replay_envelopes"))
-                            if (!queue.Remove(replay["envelope_id"]!.ToString()))
-                                throw new InvalidDataException("Replay without a stored envelope");
-                    }
-                    else if (Rows(step, "events").Any(e => e["eventKind"]!.ToString() == "ACTOR_STASHED"
+                    if (!history.TryGetValue(key, out var prior)) history[key] = prior = new();
+                    if (row["batch"] == null && Rows(step, "events").Any(e => e["eventKind"]!.ToString() == "ACTOR_STASHED"
                         && e["principal"]!.ToString() == $"{key.Item1}[{key.Item2}]"))
-                        queue.Add(row["envelopeId"]!.ToString());
+                        prior.Stashed.Add(row["envelopeId"]!.ToString());
+                    else
+                    {
+                        var replayed = row["batch"] is JsonObject batch
+                            ? Rows(batch, "replay_envelopes").Select(e => e["envelope_id"]!.ToString()) : [];
+                        if (!prior.Stashed.SequenceEqual(replayed))
+                            throw new InvalidDataException($"Inconsistent replay for {key}");
+                        prior.Stashed.Clear();
+                        prior.Processed.Add(row["envelopeId"]!.ToString());
+                    }
                     break;
             }
         }
         foreach (var actor in Rows(step, "actors"))
         {
             var key = (actor["actor_name"]!.ToString(), actor["key"]!.ToString());
-            var stored = Rows(actor["state"]!.AsObject(), "stashed_envelopes").Select(e => e["envelope_id"]!.ToString());
-            if (!stored.SequenceEqual(stashes.GetValueOrDefault(key) ?? []))
+            var prior = history.GetValueOrDefault(key) ?? new ActorHistory();
+            var state = actor["state"]!.AsObject();
+            if (!prior.Processed.SetEquals(state["processed_ids"]!.AsArray().Select(id => id!.ToString())))
+                throw new InvalidDataException($"Inconsistent processed IDs for {key}");
+            if (!prior.Stashed.SequenceEqual(Rows(state, "stashed_envelopes").Select(e => e["envelope_id"]!.ToString())))
                 throw new InvalidDataException($"Inconsistent stored stash for {key}");
         }
     }
@@ -172,7 +184,8 @@ internal static class ScenarioEvidence
         void Envelope(JsonObject env)
         {
             Require(env, "envelope_id correlation_id sender target msg_type payload:object");
-            if (env.ContainsKey("root_envelope_id")) Require(env, "root_envelope_id:string?");
+            if (env["root_envelope_id"] == null) env.Remove("root_envelope_id");
+            else Require(env, "root_envelope_id");
             Payload(env, env["msg_type"]!.ToString());
         }
         void Batch(JsonObject batch, JsonArray fields)

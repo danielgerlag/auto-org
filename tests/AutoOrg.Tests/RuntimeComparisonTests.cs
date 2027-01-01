@@ -60,6 +60,12 @@ public sealed class RuntimeComparisonTests
             copy = Copy();
             Trace(copy).First(r => r["kind"]!.ToString() == "output")["rootEnvelopeId"] = "changed";
             Assert.EndsWith(".rootEnvelopeId", Diff(copy).Field);
+            var other = Copy();
+            copy = Copy();
+            Steps(other)[0]!["actors"]![0]!["state"]!["stashed_envelopes"]![0]!.AsObject().Remove("root_envelope_id");
+            Steps(copy)[0]!["actors"]![0]!["state"]!["stashed_envelopes"]![0]!["root_envelope_id"] = null;
+            Assert.Null(ScenarioEvidence.Compare(request, other, copy));
+            Assert.Contains("root_envelope_id", Diff(copy).Field);
             copy = Copy();
             var payload = Steps(copy)[0]!["actors"]![0]!["state"]!["stashed_envelopes"]![0]!["payload"]!;
             payload["items"] = new JsonArray("z", "z", "a");
@@ -108,6 +114,7 @@ public sealed class RuntimeComparisonTests
     [InlineData("missing set")]
     [InlineData("unknown set")]
     [InlineData("stash")]
+    [InlineData("processed IDs")]
     [InlineData("tool answer")]
     [InlineData("extern answer")]
     [InlineData("tool index")]
@@ -143,6 +150,7 @@ public sealed class RuntimeComparisonTests
                 case "missing set": steps[0]!["actors"]![0]!["state"]!["set_fields"]!.AsArray().Clear(); break;
                 case "unknown set": steps[0]!["actors"]![0]!["state"]!["set_fields"] = new JsonArray("missing"); break;
                 case "stash": steps[0]!["actors"]![0]!["state"]!["stashed_envelopes"]!.AsArray().Clear(); break;
+                case "processed IDs": steps.Last()!["actors"]![0]!["state"]!["processed_ids"]!.AsArray().Clear(); break;
                 case "tool answer": trace.First(o => o["kind"]!.ToString() == "tool")["answer"] = new JsonObject(); break;
                 case "extern answer": trace.First(o => o["kind"]!.ToString() == "extern")["answer"] = new JsonObject(); break;
                 case "tool index": trace.Last(o => o["kind"]!.ToString() == "tool")["index"] = 0; break;

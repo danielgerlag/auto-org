@@ -339,7 +339,7 @@ Each case draws a program and inputs from its own SplitMix64 stream. It exercise
 
 Comparison uses the raw `run_scenario` results, not TCK verdicts. Keep flight order and cross-kind observation order separately, including duplicates. Compare IDs (including deterministic actor-v1 batch, effect and envelope IDs), root links, caller and idempotency keys, payloads, state, ordered lists and JSON numbers exactly, without a floating-point tolerance. Normalization is limited to:
 
-* Object member order, equivalent JSON number spellings, unordered actor and budget rows, paused names, processed IDs, ledger entries, set-field names and declared sets; omitted batch defaults follow §3.
+* Object member order, equivalent JSON number spellings, unordered actor and budget rows, paused names, processed IDs, ledger entries, set-field names and declared sets; omitted batch defaults follow §3. An absent or null optional `root_envelope_id` on a stored envelope means no root link; non-null IDs remain exact.
 * Flight `eventId`, `timestamp`, `latencyMs` and batch `created_at_utc` are host-generated, not virtual time.
 * Host diagnostic text for `EXTERNAL_OUT` (the payload is compared separately) and `ACTOR_GUARD_BLOCK`; compare `CONTRACT_VIOLATION` by code. Map the two hosts' contract exception classes and messages to the same `EVAL_ERROR` or `ENSURES_VIOLATION` code. Other errors remain literal. These rules never match similarly named user fields.
 
