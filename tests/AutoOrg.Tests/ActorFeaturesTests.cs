@@ -375,6 +375,71 @@ public sealed class ActorFeaturesTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [Trait("Category", "OrleansCertification")]
+    public async Task OrleansMigrationWaitsForSuspendedTurnBeforeRenamingState(bool handlerOnly)
+    {
+        OrgBundle Load(string name)
+        {
+            var root = new DirectoryInfo(AppContext.BaseDirectory);
+            while (root is not null && !File.Exists(Path.Combine(root.FullName, "AutoOrg.slnx")))
+                root = root.Parent;
+            var source = File.ReadAllText(Path.Combine(root!.FullName, "tests", "fixtures", "migration", name + ".aorg"));
+            if (handlerOnly)
+                source = source.Replace("reentrant actor", "actor").Replace("on w:", "reentrant on w:");
+            return OrgBundle.Build(AorgParser.Parse(source), source);
+        }
+
+        var before = Load("before");
+        var after = Load("after").ToManifestJson();
+        var tool = new BarrierToolAdapter();
+        using var host = Host.CreateDefaultBuilder()
+            .UseOrleans(silo => silo.UseLocalhostClustering(siloPort: 11139, gatewayPort: 30039)
+                .AddMemoryGrainStorage("AutoOrgStore")
+                .UseInMemoryReminderService())
+            .ConfigureServices(services =>
+            {
+                services.AddOrgActorGrains(OrleansTestSettings.For(before));
+                services.AddSingleton<IOrleansEffectHost>(new RecordingOrleansHost(tool));
+            }).Build();
+
+        await host.StartAsync();
+        try
+        {
+            var grains = host.Services.GetRequiredService<IGrainFactory>();
+            var actor = before.Spec.Actors.Single();
+            var grain = OrleansOrgRouter.GetStatefulActor(grains, actor, "A");
+            Task<string> Submit(string msg, string? id = null) => OrleansOrgRouter.DeliverAsync(grains, actor, "A", new OrleansEnvelopeDto
+            {
+                EnvelopeId = id ?? msg, CorrelationId = "corr", Sender = "Client", Target = "Desk", MsgType = msg,
+                PayloadJson = new() { ["id"] = "\"A\"" }
+            });
+
+            Assert.Equal("Committed", await Submit("Init"));
+            var work = Submit("Work");
+            await tool.SlowStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var migration = grain.MigrateStateAsync(after);
+            try
+            {
+                await Assert.ThrowsAsync<TimeoutException>(() => migration.WaitAsync(TimeSpan.FromMilliseconds(250)));
+                // The suspended tool may require this delivery before returning.
+                Assert.Equal("Committed", await Submit("Init", "nested").WaitAsync(TimeSpan.FromSeconds(3)));
+            }
+            finally { tool.ReleaseSlow.TrySetResult(); }
+
+            Assert.Equal("Committed", await work.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.True(await migration.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal("DuplicateIgnored", await Submit("Work"));
+            var snapshot = await grain.InspectStateAsync();
+            Assert.Equal("12", snapshot.FieldsJson["total"]);
+            Assert.DoesNotContain("amount", snapshot.FieldsJson.Keys);
+            Assert.Contains("Work", snapshot.ProcessedEnvelopeIds);
+        }
+        finally { await host.StopAsync(); }
+    }
+
+    [Theory]
     [InlineData(false, "Gateway")]
     [InlineData(true, "Gateway")]
     [InlineData(true, "Other")]

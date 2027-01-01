@@ -1,6 +1,9 @@
 """The actor instances this process knows, and the bundle version each one runs under."""
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import threading
 from typing import Any
@@ -46,15 +49,15 @@ class BundleVersion:
 
 
 class ActorInstances:
-    """Holds each instance's last committed state. `upgrade_lock` keeps a bundle upgrade from changing versions while a
-    delivery looks one up."""
+    """Holds each instance's committed state and serializes upgrades with stateful turns."""
 
     def __init__(self, store: ActorStateStore, initial: BundleVersion):
         self._store = store
         self._current = initial
         self._pinned: dict[tuple[str, str], BundleVersion] = {}
         self.states: dict[str, dict[str, ActorInstanceState]] = {name: {} for name in initial.actors}
-        self.upgrade_lock = threading.RLock()
+        self._admission = threading.Condition()
+        self._turns: Counter[int] = Counter()
 
     @property
     def current(self) -> BundleVersion:
@@ -62,8 +65,40 @@ class ActorInstances:
 
     def version_of(self, actor_name: str, key: str) -> BundleVersion:
         """The version an instance runs under: the one a draining upgrade left it on, or the current one."""
-        with self.upgrade_lock:
+        with self._admission:
             return self._pinned.get((actor_name, key), self._current)
+
+    @contextmanager
+    def turn_version(self, actor_name: str, key: str) -> Iterator[BundleVersion]:
+        """Keep a stateful turn registered even while it yields its key lock for a pre-commit call."""
+        owner = threading.get_ident()
+        with self._admission:
+            version = self.version_of(actor_name, key)
+            stateful = not version.actors[actor_name].get("isStateless")
+            if stateful:
+                self._turns[owner] += 1
+        try:
+            yield version
+        finally:
+            if stateful:
+                with self._admission:
+                    self._turns[owner] -= 1
+                    if not self._turns[owner]:
+                        del self._turns[owner]
+                    if not self._turns:
+                        self._admission.notify_all()
+
+    @contextmanager
+    def pause_turns(self) -> Iterator[None]:
+        """Drain active turns before migration. Waiting releases the condition so turns can finish."""
+        with self._admission:
+            if threading.get_ident() in self._turns:
+                raise RuntimeError("Cannot upgrade the bundle from inside a stateful actor turn")
+            # An active tool can depend on another submission from a different thread, even
+            # one with no propagated context. Keep admitting turns until the engine is idle.
+            # The condition lock then covers both the idle check and the whole migration.
+            self._admission.wait_for(lambda: not self._turns)
+            yield
 
     def pin(self, actor_name: str, key: str, version: BundleVersion) -> bool:
         """Keeps an instance on `version`. An earlier pin wins, so repeated upgrades never move it."""
@@ -73,7 +108,7 @@ class ActorInstances:
         self._pinned.clear()
 
     def activate(self, version: BundleVersion) -> None:
-        """Makes `version` current. Call it only while holding `upgrade_lock`."""
+        """Makes `version` current. Call it only inside `pause_turns`."""
         for name in version.actors:
             self.states.setdefault(name, {})
         self._current = version

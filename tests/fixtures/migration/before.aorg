@@ -1,0 +1,12 @@
+org VersionTest version "1.0.0"
+msg Init(id: Id)
+msg Work(id: Id)
+readonly tool SlowApi { inspect(tag: Str) -> Str }
+reentrant actor Desk[id: Id] {
+  state { amount = 0 }
+  on a: Init from Client { amount = 7 }
+  on w: Work from Client {
+    let result = call SlowApi.inspect("slow")
+    amount = 12
+  }
+}

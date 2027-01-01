@@ -296,6 +296,7 @@ public abstract class OrgActorGrainBase(
     private OrgStepKernel? _kernel = settings.Kernel;
     private readonly ILogger<OrgActorGrainBase>? _logger = logger;
     private readonly Dictionary<string, IGrainTimer> _grainTimers = new(StringComparer.Ordinal);
+    private readonly ActorUpgradeGate _upgrades = new();
     private readonly SemaphoreSlim _stateLock = new(1, 1);
     private IGrainTimer? _outboxFlushTimer;
     private Task<int>? _activeFlushTask;
@@ -382,6 +383,8 @@ public abstract class OrgActorGrainBase(
         if (admission is not { Refusal: null, Bundle: { } nextBundle })
             throw new OrgBundleIntegrityException(admission.Refusal ?? "The bundle can't be read.");
 
+        // Wait outside the state lock so suspended turns can reacquire it to commit.
+        using var paused = await _upgrades.PauseTurnsAsync(CancellationToken.None, admitWhileDraining: true);
         var (actorName, entityKey) = ParseKey();
         // A rejected bundle still says how to read the state it left. It decides nothing else here.
         var current = _rejected is null ? _activeBundle : _rejected.Bundle
@@ -517,6 +520,7 @@ public abstract class OrgActorGrainBase(
         // grain's own outbox, so it can be deferred too.
         using var limit = await _settings.AcquireTurnAsync(
             ParseKey().ActorName, fromOutbox: replay is not null || dto.FromOutbox, isRetry: replay?.IsRetry ?? dto.IsRetry);
+        using var turn = await _upgrades.EnterTurnAsync(CancellationToken.None);
         var (actorName, entityKey, decl) = ResolveIdentity();
 
         var env = new OrgEnvelope(
@@ -683,6 +687,8 @@ public abstract class OrgActorGrainBase(
             if (lockHeld) _stateLock.Release();
         }
 
+        // Host callbacks run outside the admission barrier and may themselves request an upgrade.
+        turn.Dispose();
         activity?.SetTag("org.outcome", step.GetType().Name);
         await effectHost.OnTurnExecutedAsync(env, actorName, entityKey, step, elapsed);
         if (roleTaskGateExpired)

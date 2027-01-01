@@ -178,3 +178,59 @@ def test_python_pricing_validation_and_judge_simulation_and_budget_preservation(
         eng.upgrade_bundle(b2, policy="migrate_in_place")
         assert eng.budgets.get_snapshot("ORD-1").total_usd == spend_before
 
+
+
+@pytest.mark.parametrize("handler_only", [False, True])
+def test_upgrade_waits_for_suspended_turn_before_renaming_state(tmp_path: Path, handler_only: bool):
+    from concurrent.futures import ThreadPoolExecutor, wait
+    from threading import Event
+
+    def build(name):
+        source = (REPO_ROOT / "tests/fixtures/migration" / f"{name}.aorg").read_text(encoding="utf-8")
+        if handler_only:
+            source = source.replace("reentrant actor", "actor").replace("on w:", "reentrant on w:")
+        source += 'stateless actor Relay { on a: Init from Client { require a.id == "B" } }'
+        path = tmp_path / f"{name}.aorg"
+        path.write_text(source, encoding="utf-8")
+        return _build_bundle(path, tmp_path / f"{name}.json")
+
+    before, after = build("before"), build("after")
+    started, release, upgrading = Event(), Event(), Event()
+
+    def inspect(*args):
+        started.set()
+        assert release.wait(10)
+        return "OK"
+
+    config = tmp_path / "bindings.toml"
+    config.write_text('[actors]\nbackend = "in_memory"\n', encoding="utf-8")
+    with AutoOrgLangGraphEngine(before, config, tools={"SlowApi": inspect}) as engine:
+        def submit(msg):
+            engine.submit_external("corr", "Client", "Desk", msg, {"id": "A"}, msg)
+
+        def upgrade():
+            upgrading.set()
+            return engine.upgrade_bundle(after)
+
+        submit("Init")
+        with ThreadPoolExecutor(3) as pool:
+            work = pool.submit(submit, "Work")
+            try:
+                assert started.wait(5)
+                migration = pool.submit(upgrade)
+                assert upgrading.wait(5)
+                assert not wait([migration], timeout=0.25).done
+                # The suspended tool can depend on either kind of actor on another thread.
+                for target in ("Relay", "Desk"):
+                    pool.submit(engine.submit_external, "other", "Client", target, "Init",
+                                {"id": "B"}, f"follow-{target}").result(timeout=5)
+                assert engine.get_actor_state("Desk", "B") == {"amount": 7}
+            finally:
+                release.set()
+            work.result(timeout=5)
+            assert migration.result(timeout=5) == 2
+        assert engine.get_actor_state("Desk", "B") == {"total": 7}
+        assert engine.get_actor_state("Desk", "A") == {"total": 12}
+        assert "Work" in engine.actor_store.load_one("Desk", "A").state.processed_envelope_ids
+        submit("Work")
+        assert engine.get_actor_state("Desk", "A") == {"total": 12}

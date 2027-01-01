@@ -69,16 +69,16 @@ class ActorTurnRunner:
 
         Raises `DeliveryDeferredError` before the turn starts when the context defers and the actor is busy."""
         actor_name = env.target
-        version = self._instances.version_of(actor_name, key)
-        is_stateless = bool(version.actors[actor_name].get("isStateless"))
-        with self._flow.acquire_target_permit_or_defer(actor_name, context.internal, context.retry) or nullcontext():
-            if is_stateless:
-                key = STATELESS_KEY
-                step, batch = self._run_turn(version, key, env, context, None)
-            else:
-                with _TurnLocks(self._store, self._flow, self._waits, actor_name, key) as locks:
-                    locks.acquire(context, self._admission if context.ingress_root else None)
-                    step, batch = self._run_turn(version, key, env, context, locks)
+        with self._instances.turn_version(actor_name, key) as version:
+            is_stateless = bool(version.actors[actor_name].get("isStateless"))
+            with self._flow.acquire_target_permit_or_defer(actor_name, context.internal, context.retry) or nullcontext():
+                if is_stateless:
+                    key = STATELESS_KEY
+                    step, batch = self._run_turn(version, key, env, context, None)
+                else:
+                    with _TurnLocks(self._store, self._flow, self._waits, actor_name, key) as locks:
+                        locks.acquire(context, self._admission if context.ingress_root else None)
+                        step, batch = self._run_turn(version, key, env, context, locks)
 
         outcome = step["outcome"]
         context.report_outcome(env, InboxOutcome.STATELESS_COMPLETED if is_stateless and outcome == "committed"
