@@ -742,6 +742,9 @@ class TurnSession:
                     bhash = "" if hash_expr is None else net_str(eval_expr(hash_expr, ev, self.kernel.tunable_overrides))
                     if _is_str_collection(roles):
                         role_names = [net_str(r) for r in roles]
+                        if isinstance(roles, (set, frozenset)):
+                            # Match StringComparer.Ordinal for stable effect ordinals.
+                            role_names.sort(key=lambda role: role.encode("utf-16-be", "surrogatepass"))
                     else:
                         role_names = [] if roles is None else [net_str(roles)]
                     for r in role_names:

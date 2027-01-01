@@ -809,3 +809,12 @@ def test_tier_fallback_resolution_and_budget_pricing() -> None:
     assert free_snap.total_usd == pytest.approx(0.0)
 
 
+
+
+def test_role_set_uses_utf16_ordinal_order_and_lists_keep_their_order():
+    bundle = _synthetic_bundle([{"$type": "assign_role_task", "taskName": "Approve",
+                                 "args": [], "rolesExpr": _member("req", "roles")}])
+    roles = ["Legal", "Audit", "\ue000", "\U00010000"]
+    for value, expected in [(roles, roles), (set(roles), ["Audit", "Legal", "\U00010000", "\ue000"])]:
+        step = _run(bundle, {"roles": value})
+        assert [effect["role"] for effect in step["outbox"]] == expected
