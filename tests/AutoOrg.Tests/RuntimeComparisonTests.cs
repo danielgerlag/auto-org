@@ -39,6 +39,25 @@ public sealed class RuntimeComparisonTests
                 Assert.Null(ScenarioEvidence.Compare(request, result, result, sample.Sidecars != null));
                 var copy = new TckResponse(true, result.Result!.DeepClone().AsObject());
                 var steps = copy.Result!["steps"]!.AsArray();
+                if (index is 43 or 46 or 51)
+                {
+                    var missing = new TckResponse(true, result.Result.DeepClone().AsObject());
+                    foreach (var item in missing.Result!["steps"]!.AsArray())
+                    {
+                        var observations = item!["observations"]!.AsArray();
+                        var events = item["events"]!.AsArray();
+                        var actors = item["actors"]!.AsArray();
+                        foreach (var row in observations.Where(o => index == 51 ? o!["actorName"]?.ToString() == "Desk" : o!["kind"]!.ToString() == "output").ToList())
+                            observations.Remove(row);
+                        foreach (var row in events.Where(e => index == 51
+                            ? e!["eventKind"]!.ToString() == "ACTOR_TURN" && e["principal"]!.ToString().StartsWith("Desk[", StringComparison.Ordinal)
+                            : e!["eventKind"]!.ToString() == "EXTERNAL_OUT").ToList())
+                            events.Remove(row);
+                        if (index == 51)
+                            foreach (var row in actors.Where(a => a!["actor_name"]!.ToString() == "Desk").ToList()) actors.Remove(row);
+                    }
+                    Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, missing, missing));
+                }
                 if (index == 45) steps[0]!["shadow"]!.AsArray().Clear();
                 else if (index is 72 or 47)
                 {

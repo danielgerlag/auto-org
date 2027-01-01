@@ -22,6 +22,8 @@ internal static class ScenarioEvidence
             var positions = new Dictionary<(string, string), int>();
             var escalations = new List<string>();
             var attempts = new Dictionary<string, (int Count, bool Dead)>();
+            var external = new HashSet<string>();
+            var roles = new Dictionary<string, JsonObject>();
             var ir = request["bundle"]!["ir"]!;
             // A removed actor's dead batches and state remain visible after a compatible swap.
             var actorSchemas = new Dictionary<string, JsonArray>();
@@ -62,13 +64,15 @@ internal static class ScenarioEvidence
                     CheckScripts(step, request, positions);
                     CheckEscalations(step, escalations);
                     CheckFailures(step, attempts);
+                    if (!ir["actors"]!.AsArray().Any(a => a!["isStateless"]!.GetValue<bool>()))
+                        CheckDeliveries(step, ir, input, external, roles);
                 }
                 catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or ArgumentException or FormatException)
                 {
                     throw new InvalidDataException($"{side}, step {i + 1}: {ex.Message}", ex);
                 }
             }
-            if (paused.Count != 0) throw new InvalidDataException($"{side}: outstanding pauses");
+            if (paused.Count != 0 || roles.Count != 0) throw new InvalidDataException($"{side}: outstanding pauses");
             return copy;
         }
         var a = Read(left, "left");
@@ -122,6 +126,78 @@ internal static class ScenarioEvidence
             if (!outcomes.Any(e => e["eventKind"]!.ToString() == kind
                     && e["detail"]!.ToString().StartsWith($"batch={id} attempts={count} ", StringComparison.Ordinal)))
                 throw new InvalidDataException($"Missing {kind} for {id}");
+        }
+    }
+
+    private static void CheckDeliveries(JsonObject step, JsonNode ir, JsonNode input, HashSet<string> external,
+        Dictionary<string, JsonObject> roles)
+    {
+        var observations = Rows(step, "observations").ToList();
+        var events = Rows(step, "events").ToList();
+        var commits = observations.Where(o => o["kind"]!.ToString() == "commit").ToList();
+        var outputs = observations.Where(o => o["kind"]!.ToString() == "output").ToList();
+        var effects = commits.Where(c => c["batch"] != null).SelectMany(c => Rows(c["batch"]!.AsObject(), "effects")).ToList();
+        var waiting = Rows(step, "actors").SelectMany(a => Rows(a, "pending_batches"))
+            .SelectMany(b => Rows(b, "effects").Skip(b["delivered_through"]!.GetValue<int>()))
+            .Where(e => e["kind"]!.ToString() == "emit").Select(e => e["envelope"]!["envelope_id"]!.ToString()).ToHashSet();
+        var drops = events.Where(e => e["eventKind"]!.ToString() == "DELIVERY_MAX_HOPS_EXCEEDED").ToList();
+        bool Dropped(string target, string correlation)
+        {
+            var drop = drops.FirstOrDefault(e => e["correlationId"]!.ToString() == correlation
+                && e["detail"]!.ToString().Contains($" -> {target} at hop ", StringComparison.Ordinal));
+            return drop != null && drops.Remove(drop);
+        }
+        foreach (var effect in effects.Where(e => e["kind"]!.ToString() == "emit"))
+        {
+            var env = effect["envelope"]!;
+            var target = env["target"]!.ToString();
+            var id = env["envelope_id"]!.ToString();
+            if (target == "External") external.Add(id);
+            else if (ir["actors"]!.AsArray().Any(a => a!["name"]!.ToString() == target)
+                && !commits.Any(c => c["actorName"]!.ToString() == target && c["envelopeId"]!.ToString() == id)
+                && !waiting.Contains(id) && !Dropped(target, env["correlation_id"]!.ToString()))
+                throw new InvalidDataException($"Missing actor delivery for {id}");
+        }
+        outputs.RemoveAll(o => external.Remove(o["envelopeId"]!.ToString()));
+        if (!external.IsSubsetOf(waiting)) throw new InvalidDataException("Missing external actor output");
+
+        foreach (var emit in events.Where(e => e["eventKind"]!.ToString() == "AGENT_EMIT"))
+        {
+            var target = emit["detail"]!.ToString().Split(" -> ").Last();
+            var correlation = emit["correlationId"]!.ToString();
+            var externalTarget = target == "External";
+            if (!externalTarget && !ir["actors"]!.AsArray().Any(a => a!["name"]!.ToString() == target)) continue;
+            var candidates = externalTarget ? outputs : commits;
+            var delivered = candidates.FirstOrDefault(c => c["correlationId"]!.ToString() == correlation
+                && (externalTarget ? $"Agent:{c["sender"]}" == emit["principal"]!.ToString()
+                    : c["actorName"]!.ToString() == target && c["envelopeId"]!.ToString().StartsWith("agt_", StringComparison.Ordinal)));
+            if (delivered != null) candidates.Remove(delivered);
+            else if (!Dropped(target, correlation))
+                throw new InvalidDataException($"Missing agent emit to {target}");
+        }
+
+        var replies = new List<JsonObject>();
+        if (effects.Count(e => e["kind"]!.ToString() == "assign_role_task") != observations.Count(o => o["kind"]!.ToString() == "role"))
+            throw new InvalidDataException("Missing role request");
+        if (input["op"]!.ToString() == "resume" && roles.Remove(input["name"]!.ToString(), out var resumed))
+            replies.Add(resumed);
+        foreach (var role in observations.Where(o => o["kind"]!.ToString() == "role"))
+        {
+            if (!effects.Any(e => e["kind"]!.ToString() == "assign_role_task" && e["effect_id"]!.ToString() == role["taskId"]!.ToString()))
+                throw new InvalidDataException("Missing role assignment");
+            if (role["answer"]!["pause"] is { } pause) roles.Add(pause.ToString(), role);
+            else replies.Add(role);
+        }
+        foreach (var reply in replies)
+        {
+            bool expired = reply["answer"]!["timedOut"]?.GetValue<bool>() == true;
+            var message = (expired ? "__role_task_timeout__:" : "") + reply["task"];
+            var actor = reply["actor"]!.ToString();
+            var key = reply["key"]!.ToString();
+            if (!events.Any(e => e["eventKind"]!.ToString() == (expired ? "ROLE_TASK_EXPIRED" : "ROLE_TASK_RESPONDED"))
+                || !commits.Any(c => c["actorName"]!.ToString() == actor && c["key"]!.ToString() == key && c["msgType"]!.ToString() == message)
+                    && !events.Any(e => e["eventKind"]!.ToString() == "ACTOR_GUARD_BLOCK" && e["principal"]!.ToString() == $"{actor}[{key}]"))
+                throw new InvalidDataException($"Missing role reply outcome for {actor}[{key}]");
         }
     }
 
