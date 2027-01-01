@@ -83,3 +83,34 @@ def test_bad_input(body):
 def test_bad_config(before, after):
     with pytest.raises(OrgBindingsValidationError):
         parse_bindings(tomllib.loads(TOML.replace(before, after))).messaging.validate(V["ir"])
+
+
+def test_numeric_and_role_boundaries():
+    v = json.loads((FIXTURES / "boundaries.json").read_text())
+    direct = parse_bindings(tomllib.loads(v["toml"])).messaging.inputs["receive"]
+    mapped = parse_bindings(tomllib.loads(v["toml"] + v["numbers"] + v["map"])).messaging.inputs["receive"]
+    assert mapped.options == v["options"]
+    for invalid in v["invalidNumbers"]:
+        with pytest.raises(tomllib.TOMLDecodeError):
+            tomllib.loads(v["toml"] + f"prefetch={invalid}")
+
+    def read(route, body):
+        return map_input(v["ir"], route, replace(MESSAGE, body=body.encode())).payload
+
+    for case in v["valid"]:
+        assert read(mapped, case["body"]) == {
+            "n": int(case["n"]), "value": case["value"], "text": case["text"],
+            "owner": "Reviewer", "team": {"Reviewer"},
+        }
+    for n in v["invalidIntegers"]:
+        with pytest.raises(ValueError):
+            read(mapped, json.dumps({"n": int(n), "team": ["Reviewer"]}))
+        with pytest.raises(ValueError):
+            read(direct, json.dumps({"n": int(n), "value": 1, "text": "x", "owner": "Reviewer", "team": []}))
+    for roles in v["invalidRoles"]:
+        with pytest.raises(ValueError):
+            read(direct, json.dumps({"n": 0, "value": 1, "text": "x", **roles}))
+    with pytest.raises(ValueError):
+        read(direct, json.dumps({"n": 0, "value": 10**400, "text": "x", "owner": "Reviewer", "team": []}))
+    with pytest.raises(ValueError):
+        read(mapped, json.dumps({"n": 0, "value": 10**400, "team": []}))

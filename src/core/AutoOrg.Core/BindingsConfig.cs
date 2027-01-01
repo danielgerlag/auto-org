@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
 
 namespace AutoOrg.Core;
 
@@ -1083,8 +1084,20 @@ public static class OrgBindingsLoader
                 }
                 return table;
             }
-            var other = JsonNode.Parse(Bare(",]}"));
-            return other?.GetValueKind() is JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False ? other : throw new FormatException();
+            var token = Bare(",]}");
+            if (token is "true" or "false") return JsonValue.Create(token == "true");
+            if (Regex.IsMatch(token, @"\A0(?:x[0-9a-fA-F](?:_?[0-9a-fA-F])*|o[0-7](?:_?[0-7])*|b[01](?:_?[01])*)\z"))
+            {
+                var radix = token[1] switch { 'x' => 16, 'o' => 8, _ => 2 };
+                var number = Convert.ToUInt64(token[2..].Replace("_", ""), radix);
+                return JsonValue.Create(checked((long)number));
+            }
+            if (!Regex.IsMatch(token, @"\A[+-]?(?:0|[1-9](?:_?[0-9])*)(?:\.[0-9](?:_?[0-9])*)?(?:[eE][+-]?[0-9](?:_?[0-9])*)?\z"))
+                throw new FormatException();
+            var normalized = token.Replace("_", "").TrimStart('+');
+            if (normalized.IndexOfAny(['.', 'e', 'E']) < 0)
+                return JsonValue.Create(long.Parse(normalized, CultureInfo.InvariantCulture));
+            return JsonNode.Parse(normalized)!;
         }
         try
         {
@@ -1092,7 +1105,7 @@ public static class OrgBindingsLoader
             Skip();
             return at == raw.Length ? JsonSerializer.SerializeToElement(value) : null;
         }
-        catch (Exception ex) when (ex is FormatException or JsonException) { return null; }
+        catch (Exception ex) when (ex is FormatException or JsonException or OverflowException) { return null; }
     }
 
     private static readonly string[] McpServerKeys = ["enabled", "token", "jwt_role", "allowed_origins", "wait_sec", "instructions"];

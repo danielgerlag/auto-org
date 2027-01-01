@@ -172,6 +172,10 @@ internal sealed class MessagingTables
 
     private static bool Scalar(object? value) => value is string or bool or int or long || value is double d && double.IsFinite(d);
 
-    internal static string Text(object value) => Scalar(value) ? IngressLane.CanonicalKey(value)!
-        : throw new FormatException("A messaging string requires a finite JSON scalar.");
+    internal static string Text(object value)
+    {
+        if (value is JsonElement { ValueKind: JsonValueKind.Number } number) value = number.GetDouble();
+        return Scalar(value) ? IngressLane.CanonicalKey(value)!
+            : throw new FormatException("A messaging string requires a finite JSON scalar.");
+    }
 }
