@@ -2184,20 +2184,25 @@ public static class AorgCliRunner
         if (!orleans && builtin is not null && !builtin.Equals("dotnet", StringComparison.OrdinalIgnoreCase))
             throw new ArgumentException($"Unknown --builtin adapter '{builtin}'. Supported: dotnet, orleans.");
 
+        async Task<CertificationReport> RunAsync()
+        {
+            if (orleans)
+            {
+                await using var server = OrleansAdapter();
+                return await OrleansCertificationHarness.RunAsync(server, ct, suiteFilter);
+            }
+            await using IRuntimeTckAdapter adapter = builtin is not null
+                ? new DotNetRuntimeTckAdapter()
+                : new StdioRuntimeTckAdapter(adapterCmd!);
+            return await RuntimeCertificationHarness.RunAsync(adapter, suiteFilter, ct);
+        }
+
         CertificationReport report;
         try
         {
-            await using IRuntimeTckAdapter adapter = builtin switch
-            {
-                null => new StdioRuntimeTckAdapter(adapterCmd!),
-                _ when orleans => OrleansAdapter(),
-                _ => new DotNetRuntimeTckAdapter()
-            };
             var targetLabel = builtin is not null ? $"builtin:{builtin}" : adapterCmd!;
             report = await t.RunWithSpinnerAsync(
-                $"Running Runtime Certification Harness ({targetLabel})...",
-                () => orleans ? OrleansCertificationHarness.RunAsync(adapter, ct, suiteFilter)
-                    : RuntimeCertificationHarness.RunAsync(adapter, suiteFilter, ct), ct).ConfigureAwait(false);
+                $"Running Runtime Certification Harness ({targetLabel})...", RunAsync, ct).ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OperationCanceledException and not ArgumentException)
         {

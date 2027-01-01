@@ -17,7 +17,7 @@ public static class OrleansCertificationHarness
             new("O1.2", "keys", "Irreversible calls use the committed execution keys",
                 new[] { "Recovery:Desk:K:work:1", "Recovery:Desk:K:work:2" }),
             new("O1.3", "recovery", "A stranded turn drains once in order after deactivation",
-                new { before = 2, delivered = new[] { "first", "second" }, pending = 0, dead = 0 }),
+                new { before = 2, callsBeforeReactivation = 0, delivered = new[] { "first", "second" }, pending = 0, dead = 0 }),
             new("O1.4", "reminder", "A registered one-shot reminder wakes a deactivated grain and unregisters",
                 new { registered = true, ticks = "1", remaining = false })),
         new("upgrade",

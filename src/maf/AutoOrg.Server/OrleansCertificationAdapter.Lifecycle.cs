@@ -30,7 +30,8 @@ internal partial class OrleansCertificationAdapter
         var ledger = new Tool("Ledger");
         await using var silo = await StartAsync(Build(source), ct, tools: [ledger]);
         var grain = silo.Grain();
-        await grain.ReceiveEnvelopeAsync(Input("Arm", "arm"));
+        // ReceiveEnvelopeAsync would leave a background flush racing the stranded Work turn.
+        await grain.CommitEnvelopeAsync(Input("Arm", "arm"));
         await grain.FlushPendingOutboxAsync();
         const string name = "aorg1:wake";
         var registered = await silo.Reminders.ReadRow(grain.GetGrainId(), name);
@@ -38,6 +39,7 @@ internal partial class OrleansCertificationAdapter
         await grain.CommitEnvelopeAsync(Input("Work", "work"));
         int before = (await grain.InspectStateAsync()).PendingOutbox.Count;
         await silo.DeactivateAsync();
+        int callsBeforeReactivation = ledger.Calls.Count;
         await grain.AsReference<IRemindable>().ReceiveReminder(name,
             new Orleans.Runtime.TickStatus(DateTime.UtcNow, TimeSpan.FromHours(1), DateTime.UtcNow));
         await UntilAsync(async () => (await grain.InspectStateAsync()).PendingOutbox.Count == 0, "activation drain");
@@ -50,7 +52,7 @@ internal partial class OrleansCertificationAdapter
         {
             duplicate = new { outcome, hits = state.FieldsJson["hits"], calls = ledger.Calls.Count - calls.Length },
             keys = calls.OrderBy(c => c.Value, StringComparer.Ordinal).Select(c => c.Key),
-            recovery = new { before, delivered = calls.Select(c => c.Value), pending = recovered.PendingOutbox.Count, dead = recovered.DeadOutbox.Count },
+            recovery = new { before, callsBeforeReactivation, delivered = calls.Select(c => c.Value), pending = recovered.PendingOutbox.Count, dead = recovered.DeadOutbox.Count },
             reminder = new { registered = registered is not null, ticks = state.FieldsJson["ticks"], remaining = await silo.Reminders.ReadRow(grain.GetGrainId(), name) is not null }
         };
     }
