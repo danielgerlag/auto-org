@@ -14,6 +14,37 @@ public sealed class AorgInputValidationTests
             + "v = " + new string('(', parentheses) + "1" + new string(')', parentheses)
             + new string('}', branches + 2);
 
+    internal static string ExpandedProgram(int outerDepth, string value = "1")
+    {
+        static string Wrap(int count, string statement) =>
+            string.Concat(Enumerable.Repeat("if true { ", count)) + statement + new string('}', count);
+
+        return "org Demo msg Ping(id: Id) actor A[id: Id] { state { v = 0 } "
+            + "action outer() { " + Wrap(outerDepth, "do inner()") + " } "
+            + "action inner() { " + Wrap(12, "v = " + value) + " } "
+            + "on p: Ping from External { do outer() } }";
+    }
+
+    [Fact]
+    public void LoweringChecksCombinedActionBranchesAndExpressions()
+    {
+        OrgBundle.ComputeHashes(AorgParser.ParseSelfContained(ExpandedProgram(12)));
+        Assert.Throws<AorgNestingException>(() => AorgParser.ParseSelfContained(ExpandedProgram(13)));
+        var error = Assert.Throws<AorgNestingException>(() =>
+            AorgParser.ParseSelfContained(ExpandedProgram(12, "1 + 2 + 3 + 4 + 5")));
+        Assert.Contains("Expression nesting", error.Message);
+    }
+
+    [Fact]
+    public void ActionExpansionHasAnIndependentRecursionLimit()
+    {
+        var actions = string.Concat(Enumerable.Range(1, 64).Select(i => $"action step{i}() {{ do step{i + 1}() }} "));
+        var program = "org Demo msg Ping(id: Id) actor A[id: Id] { state { v = 0 } "
+            + actions + "action step65() { v = 1 } on p: Ping from External { do step1() } }";
+        var error = Assert.Throws<AorgNestingException>(() => AorgParser.ParseSelfContained(program));
+        Assert.Contains("expansion nesting", error.Message);
+    }
+
     [Fact]
     public void NestingLimitIgnoresCommentsAndStringsAndAllowsBoundary()
     {

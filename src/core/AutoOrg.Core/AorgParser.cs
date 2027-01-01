@@ -21,6 +21,8 @@ public sealed partial class AorgParser
     private int _pos;
     private int _syntaxDepth;
     private int _branchDepth;
+    private const int MaxBranchDepth = 24;
+    private static int ExpressionDepthBudget(int branches) => 52 - 2 * branches;
 
     private T Nested<T>(Func<T> parse)
     {
@@ -33,8 +35,8 @@ public sealed partial class AorgParser
     private void EnterBranch()
     {
         // Each if adds both an object and a branch array to the serialized IR.
-        if (++_branchDepth > 24)
-            throw new AorgNestingException($"Line {Peek().Line}: Actor branch nesting exceeds 24 levels.");
+        if (++_branchDepth > MaxBranchDepth)
+            throw new AorgNestingException($"Line {Peek().Line}: Actor branch nesting exceeds {MaxBranchDepth} levels.");
     }
 
     private AorgParser(List<Token> tokens, string? baseDirectory, string? rootDirectory = null, HashSet<string>? importStack = null, string? sourceFile = null)
@@ -2296,7 +2298,7 @@ public sealed partial class AorgParser
         var expr = ParseImplies();
         // Infix and member chains are parsed iteratively but walked recursively later.
         // Leave room for the enclosing declarations in the 64-level JSON manifest.
-        if (_syntaxDepth == 0) CheckExpressionDepth(expr, 52 - 2 * _branchDepth, start.Line);
+        if (_syntaxDepth == 0) CheckExpressionDepth(expr, ExpressionDepthBudget(_branchDepth), start.Line);
         return expr;
     }
 

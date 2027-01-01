@@ -29,6 +29,8 @@ Listed from **lowest** precedence (binds loosest) to **highest** precedence (bin
 The .NET parser accepts up to 200 levels of recursive syntax, including
 grouping parentheses. Actor branches have a separate limit of 24 levels.
 Each `else if` and each successive `match` arm adds a branch level.
+The same branch limit applies after action expansion. During expansion,
+the parser allows up to 64 nested action calls and branch blocks combined.
 
 The parser also checks the depth of the expression tree so it can fit in
 the JSON representation used for verification. A long chain of operators

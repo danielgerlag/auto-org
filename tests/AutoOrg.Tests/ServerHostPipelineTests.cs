@@ -197,7 +197,13 @@ public sealed class ServerHostPipelineTests : IDisposable
         Task<HttpResponseMessage> Verify(string aorgSource) =>
             http.PostAsync("/v1/verify", Json(JsonSerializer.Serialize(new { aorgSource })));
 
-        foreach (var program in new[] { AorgInputValidationTests.NestedProgram(25, 0), AorgInputValidationTests.NestedProgram(0, 201) })
+        var tooDeep = new[]
+        {
+            AorgInputValidationTests.NestedProgram(25, 0),
+            AorgInputValidationTests.NestedProgram(0, 201),
+            AorgInputValidationTests.ExpandedProgram(13)
+        };
+        foreach (var program in tooDeep)
         {
             using var rejected = await Verify(program);
             Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
