@@ -83,6 +83,8 @@ public sealed class OrleansActorRecord
     [Id(7)] public Dictionary<string, string> ResolvedRoleTaskGates { get; set; } = new(StringComparer.Ordinal);
     [Id(8)] public long ReminderTickSeq { get; set; }
     [Id(9)] public List<PendingOutboxItemDto> DeadOutbox { get; set; } = [];
+    // Keyed by declaration name so rescheduling replaces the prior correlation.
+    [Id(12)] public Dictionary<string, string>? ReminderCorrelations { get; set; }
     [Id(10)] public HashSet<string> EffectLedger { get; set; } = new(StringComparer.Ordinal);
 }
 
@@ -443,6 +445,7 @@ public abstract class OrgActorGrainBase(
         PendingOutbox = [.. src.PendingOutbox],
         Escalations = [.. src.Escalations],
         StashedEnvelopes = [.. src.StashedEnvelopes],
+        ReminderCorrelations = src.ReminderCorrelations is null ? null : new(src.ReminderCorrelations, StringComparer.Ordinal),
         ActiveBundleJson = src.ActiveBundleJson,
         ResolvedRoleTaskGates = new Dictionary<string, string>(src.ResolvedRoleTaskGates, StringComparer.Ordinal),
         DeadOutbox = [.. src.DeadOutbox],
@@ -536,6 +539,23 @@ public abstract class OrgActorGrainBase(
         using var activity = OrgTelemetry.StartTurn(_activeBundle.Spec.Name, _activeBundle.LawSha256, actorName, entityKey, env);
         try
         {
+            // Admission must observe the result of the durable acknowledgement, never
+            // the tentative changes made while its write is still in flight.
+            if (replay is null && env.Sender == OrgStepKernel.ReminderSender &&
+                env.MsgType.StartsWith(OrgStepKernel.ReminderMsgType(""), StringComparison.Ordinal))
+            {
+                var name = env.MsgType[OrgStepKernel.ReminderMsgType("").Length..];
+                var correlation = storage.State.ReminderCorrelations?.GetValueOrDefault(name);
+                if (correlation == "" || storage.State.PendingOutbox.Exists(item => item.TargetOrTool == name &&
+                    item.Kind is "schedule_reminder" or "cancel_reminder"))
+                    return new OrleansCommitResult { Outcome = "ReminderDeferred" };
+                if (correlation is not null)
+                {
+                    dto.CorrelationId = correlation;
+                    env = env with { CorrelationId = correlation };
+                    activity?.SetTag("org.correlation_id", correlation);
+                }
+            }
             effectHost.OnTurnStarted(env, actorName);
             var started = Stopwatch.GetTimestamp();
             if (roleTaskGateId is not null
@@ -1057,6 +1077,12 @@ public abstract class OrgActorGrainBase(
             // A replayed message leaves the outbox in the write of its own turn.
             if (!storage.State.PendingOutbox.Any(candidate => ReferenceEquals(candidate, item))) return;
             var before = CloneRecord(storage.State);
+            // Persist the correlation with the delivery acknowledgement. Keep the native
+            // reminder name stable for cancellation, rescheduling and existing deployments.
+            if (item.Kind == "schedule_reminder")
+                (storage.State.ReminderCorrelations ??= new(StringComparer.Ordinal))[item.TargetOrTool] = CorrelationOf(item, entityKey);
+            else if (item.Kind == "cancel_reminder")
+                storage.State.ReminderCorrelations?.Remove(item.TargetOrTool);
             if (item.Kind == "escalate")
                 storage.State.Escalations.Add($"{item.TargetOrTool}:{entityKey}:{item.OpOrMsgType}");
             storage.State.PendingOutbox.Remove(item);
@@ -1152,6 +1178,11 @@ public abstract class OrgActorGrainBase(
     private async Task<int> ParkAsync(int index, PendingOutboxItemDto failed, string errorType, bool permanent)
     {
         var before = CloneRecord(storage.State);
+        // The native operation might already have succeeded. An empty value suppresses
+        // ambiguous ticks until an acknowledged reschedule or cancellation replaces it.
+        // Missing values remain valid for legacy registrations.
+        if (failed.Kind is "schedule_reminder" or "cancel_reminder")
+            (storage.State.ReminderCorrelations ??= new(StringComparer.Ordinal))[failed.TargetOrTool] = "";
         storage.State.PendingOutbox.RemoveAt(index);
         storage.State.DeadOutbox.Add(failed);
         // The rest of the turn may depend on the failed effect. Other turns go on.
@@ -1327,7 +1358,7 @@ public abstract class OrgActorGrainBase(
                 ? $"rem_{rName}_{++storage.State.ReminderTickSeq}"
                 : $"rem_{rName}_{status.CurrentTickTime.Ticks}";
 
-            await ReceiveEnvelopeAsync(new OrleansEnvelopeDto
+            var outcome = await ReceiveEnvelopeAsync(new OrleansEnvelopeDto
             {
                 EnvelopeId = tickId,
                 CorrelationId = string.IsNullOrWhiteSpace(corrId) ? entityKey : corrId,
@@ -1337,7 +1368,7 @@ public abstract class OrgActorGrainBase(
                 PayloadJson = payloadJson
             });
 
-            if (oneShot)
+            if (oneShot && outcome != "ReminderDeferred")
             {
                 var rem = await reminderRegistry.GetReminder(this.GetGrainId(), reminderName);
                 if (rem is not null)

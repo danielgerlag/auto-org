@@ -50,6 +50,8 @@ public sealed partial class OrleansOutboxParityTests
           msg Pass(id: Id)
           msg Settle(id: Id)
           msg Done(id: Id)
+          msg ArmWatch(id: Id)
+          msg StopWatch(id: Id)
           msg Review(id: Id)
           task Approve(id: Id) { prompt "Approve?" response { approved: Bool } authorizes when approved }
           readonly tool Lookup { peek(id: Id) -> Str }
@@ -59,6 +61,9 @@ public sealed partial class OrleansOutboxParityTests
           actor Desk[id: Id] {
             memory Clerks
             state { sent: Int = 0 expired: Bool = false }
+            on a: ArmWatch from Client { reminder watch after 1h }
+            on a: StopWatch from Client { cancel reminder watch }
+            on reminder watch { sent = sent + 1 emit Done(id) -> External }
             on w: Work from Client {
               call Ledger.charge(w.id, "first")
               append Trail(w.id)
@@ -137,6 +142,117 @@ public sealed partial class OrleansOutboxParityTests
     private sealed record SiloPorts(int Silo, System.Net.IPEndPoint? Primary);
 
     /// <summary>One silo whose grains use the given `[delivery]` settings.</summary>
+    [Fact]
+    public async Task ReminderWaitsForScheduleAcknowledgementAndUsesLatestCorrelation()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        const string name = "aorg1:watch";
+        var table = rig.Silo.Host.Services.GetRequiredService<IReminderTable>();
+        Task Commit(string type, string correlation) => rig.Desk.CommitEnvelopeAsync(new OrleansEnvelopeDto
+        {
+            EnvelopeId = correlation, CorrelationId = correlation, Sender = "Client", Target = "Desk",
+            MsgType = type, PayloadJson = new() { ["id"] = "\"K\"" }
+        });
+
+        await Commit("ArmWatch", "first");
+        await rig.DrainAsync();
+        Assert.Equal("first", (await rig.Desk.InspectStateAsync()).ReminderCorrelations!["watch"]);
+
+        await Commit("ArmWatch", "second");
+        rig.Storage.WriteError = new IOException("acknowledgement unavailable");
+        try { await rig.FlushAsync(); }
+        finally { rig.Storage.WriteError = null; }
+        Assert.NotNull(await table.ReadRow(rig.Desk.GetGrainId(), name));
+        var failed = Assert.Single((await rig.Desk.InspectStateAsync()).PendingOutbox);
+        await rig.Desk.TriggerReminderForTestAsync(name);
+        Assert.Equal("0", (await rig.Desk.InspectStateAsync()).FieldsJson["sent"]);
+        Assert.NotNull(await table.ReadRow(rig.Desk.GetGrainId(), name));
+
+        if (failed.NextAttemptAtUtc is { } next) rig.Clock.MoveTo(next);
+        await rig.DrainAsync();
+        Assert.Equal("second", (await rig.Desk.InspectStateAsync()).ReminderCorrelations!["watch"]);
+        await rig.Desk.TriggerReminderForTestAsync(name);
+        Assert.Equal("1", (await rig.Desk.InspectStateAsync()).FieldsJson["sent"]);
+        await Commit("ArmWatch", "third");
+        await rig.DrainAsync();
+        await Commit("StopWatch", "cancel");
+        await rig.DrainAsync();
+        Assert.DoesNotContain("watch", (await rig.Desk.InspectStateAsync()).ReminderCorrelations!.Keys);
+        Assert.Null(await table.ReadRow(rig.Desk.GetGrainId(), name));
+    }
+
+    [Fact]
+    public async Task ReminderCorrelationAndParkedSuppressionSurviveSiloReplacement()
+    {
+        await using var rig = await RetryRig.StartAsync();
+        Task Arm(string correlation) => rig.Desk.CommitEnvelopeAsync(new OrleansEnvelopeDto
+        {
+            EnvelopeId = correlation, CorrelationId = correlation, Sender = "Client", Target = "Desk",
+            MsgType = "ArmWatch", PayloadJson = new() { ["id"] = "\"K\"" }
+        });
+        await Arm("persisted");
+        await rig.DrainAsync();
+        await rig.RestartAsync();
+        // The in-memory reminder service is fresh. Deliver the tick against the reloaded record.
+        await rig.Desk.TriggerReminderForTestAsync("aorg1:watch");
+        await rig.DrainAsync();
+        Assert.Equal("persisted", Assert.Single(rig.Silo.Engine.GetExternalOutputs()).CorrelationId);
+
+        await Arm("ambiguous");
+        rig.Storage.NextWrite = () => Task.FromException(new InvalidOperationException("acknowledgement failed"));
+        await rig.FlushAsync();
+        var pending = Assert.Single((await rig.Desk.InspectStateAsync()).PendingOutbox);
+        Assert.Equal(OutboxItemChange.Done, (await rig.Desk.StopRetryingOutboxItemAsync(pending.ItemId)).Change);
+        await rig.RestartAsync();
+        await rig.Desk.TriggerReminderForTestAsync("aorg1:watch");
+        Assert.Equal("1", (await rig.Desk.InspectStateAsync()).FieldsJson["sent"]);
+        Assert.Empty(rig.Silo.Engine.GetExternalOutputs());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ParkedRegistrationSuppressesTicksUntilRescheduled(bool stop)
+    {
+        var store = new CopyingStorage();
+        var clock = new Clock();
+        await using var silo = await FlowSilo.StartAsync(new DeliveryBindingEntry(FailureMaxAttempts: stop ? 8 : 1), store, clock);
+        var desk = silo.Grain("Desk", "K");
+        Task Arm(string id) => desk.CommitEnvelopeAsync(new OrleansEnvelopeDto
+        {
+            EnvelopeId = id, CorrelationId = id, Sender = "Client", Target = "Desk",
+            MsgType = "ArmWatch", PayloadJson = new() { ["id"] = "\"K\"" }
+        });
+        await Arm("first");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        store.NextWrite = async () =>
+        {
+            entered.SetResult();
+            await release.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            throw new InvalidOperationException("lost acknowledgement");
+        };
+        var flush = desk.FlushPendingOutboxAsync();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        var tick = desk.TriggerReminderForTestAsync("aorg1:watch");
+        release.SetResult();
+        if (stop) await Assert.ThrowsAnyAsync<Exception>(() => flush);
+        else await flush;  // Exhausted retries leave no pending items.
+        await tick;
+        if (stop)
+        {
+            var item = Assert.Single((await desk.InspectStateAsync()).PendingOutbox);
+            Assert.Equal(OutboxItemChange.Done, (await desk.StopRetryingOutboxItemAsync(item.ItemId)).Change);
+        }
+        Assert.Single((await desk.InspectStateAsync()).DeadOutbox);
+        await desk.TriggerReminderForTestAsync("aorg1:watch");
+        Assert.Equal("0", (await desk.InspectStateAsync()).FieldsJson["sent"]);
+        await Arm("replacement");
+        await desk.FlushPendingOutboxAsync();
+        await desk.TriggerReminderForTestAsync("aorg1:watch");
+        Assert.Equal("1", (await desk.InspectStateAsync()).FieldsJson["sent"]);
+    }
+
     private sealed class FlowSilo : IAsyncDisposable
     {
         public required OrgFabricEngine Engine { get; init; }

@@ -347,6 +347,14 @@ public sealed class ActorFeaturesTests
 
     private sealed class RecordingOrleansHost(BarrierToolAdapter? tool = null) : IOrleansEffectHost
     {
+        public ConcurrentBag<string> ReminderCorrelations { get; } = [];
+
+        public void OnTurnStarted(OrgEnvelope envelope, string actorName)
+        {
+            if (envelope.Sender == OrgStepKernel.ReminderSender)
+                ReminderCorrelations.Add(envelope.CorrelationId);
+        }
+
         public ConcurrentBag<(string Target, string MsgType, Dictionary<string, string> Args)> Emits { get; } = [];
 
         public Task<object?> ExecutePreCommitAsync(string correlationId, string actorName, string entityKey, PreCommitEffect effect, CancellationToken ct = default)
@@ -461,7 +469,7 @@ public sealed class ActorFeaturesTests
             var watchActor = spec.Actors.First(a => a.Name == "EscalationWatch");
             await OrleansOrgRouter.DeliverAsync(grains, watchActor, "OT1", new OrleansEnvelopeDto
             {
-                EnvelopeId = "o-ot1", CorrelationId = "OT1", Sender = "Gateway", Target = "EscalationWatch", MsgType = "OpenTicket",
+                EnvelopeId = "o-ot1", CorrelationId = "case:42", Sender = "Gateway", Target = "EscalationWatch", MsgType = "OpenTicket",
                 PayloadJson = new Dictionary<string, string> { ["ticket_id"] = "\"OT1\"" }
             });
 
@@ -475,14 +483,23 @@ public sealed class ActorFeaturesTests
                     break;
                 await Task.Delay(50);
             }
-            // Trigger durable Orleans reminder tick (correlation-independent name aorg1:sla_breach)
+            await watchGrain.FlushPendingOutboxAsync();
+            // The registration name is stable even when the correlation differs from the key.
             await watchGrain.TriggerReminderForTestAsync("aorg1:sla_breach");
+            Assert.Equal("case:42", Assert.Single(effectHost.ReminderCorrelations));
             var finalSnap = await watchGrain.InspectStateAsync();
             Assert.Equal("1", finalSnap.FieldsJson["timer_hits"]);
             Assert.Equal("1", finalSnap.FieldsJson["reminder_hits"]);
 
-            // Trigger a second reminder tick after re-opening -> persisted ReminderTickSeq ensures no dedup collision!
+            // Rescheduling the same key must update the correlation and avoid a dedup collision.
+            await watchGrain.CommitEnvelopeAsync(new OrleansEnvelopeDto
+            {
+                EnvelopeId = "reopen", CorrelationId = "case:43", Sender = "Gateway", Target = "EscalationWatch", MsgType = "OpenTicket",
+                PayloadJson = new Dictionary<string, string> { ["ticket_id"] = "\"OT1\"" }
+            });
+            await watchGrain.FlushPendingOutboxAsync();
             await watchGrain.TriggerReminderForTestAsync("aorg1:sla_breach");
+            Assert.Contains("case:43", effectHost.ReminderCorrelations);
             var finalSnap2 = await watchGrain.InspectStateAsync();
             Assert.Equal("2", finalSnap2.FieldsJson["reminder_hits"]);
         }
