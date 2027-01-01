@@ -83,6 +83,8 @@ public sealed class OrleansActorRecord
     [Id(7)] public Dictionary<string, string> ResolvedRoleTaskGates { get; set; } = new(StringComparer.Ordinal);
     [Id(8)] public long ReminderTickSeq { get; set; }
     [Id(9)] public List<PendingOutboxItemDto> DeadOutbox { get; set; } = [];
+    // Keyed by declaration name so rescheduling replaces the prior correlation.
+    [Id(11)] public Dictionary<string, string>? ReminderCorrelations { get; set; }
     [Id(10)] public HashSet<string> EffectLedger { get; set; } = new(StringComparer.Ordinal);
 }
 
@@ -446,6 +448,7 @@ public abstract class OrgActorGrainBase(
         ActiveBundleJson = src.ActiveBundleJson,
         ResolvedRoleTaskGates = new Dictionary<string, string>(src.ResolvedRoleTaskGates, StringComparer.Ordinal),
         DeadOutbox = [.. src.DeadOutbox],
+        ReminderCorrelations = src.ReminderCorrelations is null ? null : new(src.ReminderCorrelations, StringComparer.Ordinal),
         ReminderTickSeq = src.ReminderTickSeq
     };
 
@@ -1057,6 +1060,12 @@ public abstract class OrgActorGrainBase(
             // A replayed message leaves the outbox in the write of its own turn.
             if (!storage.State.PendingOutbox.Any(candidate => ReferenceEquals(candidate, item))) return;
             var before = CloneRecord(storage.State);
+            // Persist the correlation with the delivery acknowledgement. Keep the native
+            // reminder name stable for cancellation, rescheduling and existing deployments.
+            if (item.Kind == "schedule_reminder")
+                (storage.State.ReminderCorrelations ??= new(StringComparer.Ordinal))[item.TargetOrTool] = CorrelationOf(item, entityKey);
+            else if (item.Kind == "cancel_reminder")
+                storage.State.ReminderCorrelations?.Remove(item.TargetOrTool);
             if (item.Kind == "escalate")
                 storage.State.Escalations.Add($"{item.TargetOrTool}:{entityKey}:{item.OpOrMsgType}");
             storage.State.PendingOutbox.Remove(item);
@@ -1316,7 +1325,7 @@ public abstract class OrgActorGrainBase(
             bool oneShot = reminderName.StartsWith("aorg1:", StringComparison.Ordinal);
             var parts = reminderName.Split(':', 3);
             var rName = parts.Length > 1 ? parts[1] : "";
-            var corrId = parts.Length > 2 ? parts[2] : "";
+            var corrId = parts.Length > 2 ? parts[2] : storage.State.ReminderCorrelations?.GetValueOrDefault(rName);
             var (actorName, entityKey, decl) = ResolveIdentity();
 
             var payloadJson = new Dictionary<string, string>(StringComparer.Ordinal);
