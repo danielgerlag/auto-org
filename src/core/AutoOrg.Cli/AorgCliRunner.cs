@@ -50,6 +50,7 @@ public static class AorgCliRunner
         ["redesign"] = RedesignCommand.Usage,
         ["shadow-report"] = "aorg shadow-report <shadow-diff.jsonl> [--json]\n  Summarize primary vs shadow turn divergences, decision deltas, and outbox intent diffs.",
         ["certify"] = "aorg certify (--builtin dotnet | --builtin orleans | --adapter \"<command>\") [--suite <number|id>] [--json]\n"
+            + CompareCommand.Usage + "\n"
             + $"  Run TCK {RuntimeCertificationHarness.ProtocolVersion}. Only a full pass is CERTIFIED. --suite runs a partial check.\n"
             + $"  Suites: {RuntimeCertificationHarness.SuiteNames}\n"
             + $"  Orleans profile (requires aorg-server alongside aorg or on PATH): {OrleansCertificationHarness.SuiteNames}\n"
@@ -261,6 +262,7 @@ public static class AorgCliRunner
         w.WriteLine(Cmd("shadow-report", "<shadow-diff.jsonl> [--json]"));
         w.WriteLine("      Summarize primary vs shadow turn divergences and outbox deltas.");
         w.WriteLine(Cmd("certify", "(--builtin dotnet | --builtin orleans | --adapter \"<cmd>\") [--suite <number|id>] [--json]"));
+        w.WriteLine(CompareCommand.Usage);
         w.WriteLine("      Run the Runtime Certification Harness (TCK). Use --suite actor-features for runtime parity checks.");
         w.WriteLine(Cmd("conformance", "<spec.aorg> -o <vectors.json>"));
         w.WriteLine("      Export golden OrgStepKernel conformance vectors for cross-runtime parity.");
@@ -2169,6 +2171,7 @@ public static class AorgCliRunner
 
     private static async Task<int> CmdCertifyAsync(string[] args, TextWriter stdout, TextWriter stderr, CliTheme t, CancellationToken ct)
     {
+        if (args.Contains("--compare")) return await CompareCommand.RunAsync(args, stdout, stderr, ct);
         var builtin = GetOption(args, "--builtin");
         var adapterCmd = GetOption(args, "--adapter");
         var suiteFilter = GetOption(args, "--suite");

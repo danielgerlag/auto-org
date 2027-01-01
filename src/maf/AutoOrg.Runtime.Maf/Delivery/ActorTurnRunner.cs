@@ -114,6 +114,7 @@ internal sealed class ActorTurnRunner(
     {
         if (await DecideStatelessAsync(actor.Name, env, context, ct).ConfigureAwait(false) is not var (step, batch, elapsedMs)) return false;
         OnExecuted?.Invoke(env.CorrelationId, actor.Name, OrgStepKernel.StatelessKey, env.MsgType, step.GetType().Name);
+        log.FinishedStateless(env, actor.Name, step, elapsedMs);
         if (batch is { } committed)
         {
             await deliver(committed).ConfigureAwait(false);
@@ -121,7 +122,6 @@ internal sealed class ActorTurnRunner(
         }
         else if (step is GuardBlocked)
             context.Handoff?.Report(env.EnvelopeId, InboxOutcome.GuardBlocked);
-        log.FinishedStateless(env, actor.Name, step, elapsedMs);
         ThrowIfViolated(step);
         return true;
     }

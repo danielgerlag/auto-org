@@ -1,5 +1,6 @@
 """Run the same actor conformance fixture through both live runtime adapters."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -7,6 +8,27 @@ import sys
 import pytest
 
 CLI = Path(__file__).resolve().parents[3] / "src" / "core" / "AutoOrg.Cli"
+
+
+def test_known_difference_integer_written_to_float_state(tmp_path):
+    """See docs/runtime-target-spec.md#known-difference-integer-written-to-float-state."""
+    result = subprocess.run(
+        ["dotnet", "run", "--no-build", "--project", str(CLI), "--", "certify", "--compare",
+         "--builtin", "dotnet", "--adapter", f'"{sys.executable}" -m autoorg.tck_adapter',
+         "--seed", "4281", "--case", "39"],
+        env=dict(os.environ, TEMP=str(tmp_path), TMP=str(tmp_path), TMPDIR=str(tmp_path)),
+        capture_output=True, text=True, timeout=90,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert 'Difference in case 39, step 13, observations[0].kind: left "error" (EVAL_ERROR), right "commit".' in result.stdout
+    assert "Incomplete" not in result.stderr
+    assert "Reduced from 13 to 3 steps." in result.stdout
+    reduced, = tmp_path.glob("aorg-4281-39-*/reduced")
+    envelopes = [s["envelope"] for s in json.loads((reduced / "inputs.json").read_bytes())["steps"]]
+    assert [(e["envelopeId"], e["msgType"], e["payload"].get("pn")) for e in envelopes] == [
+        ("e1", "Open", None), ("e5", "Work", 34), ("e12", "Work", -2147483648)]
+    assert "v = c" in (reduced / "workflow.aorg").read_text(encoding="utf-8")
+    assert '"Tier#0" = 2' in (reduced / "bindings.toml").read_text(encoding="utf-8")
 
 
 def test_compiled_match_and_shared_action_pay_only_after_the_required_approval(tmp_path):

@@ -1589,12 +1589,27 @@ public sealed partial class IngressInboxTests
                 : Task.FromResult<object?>("OK");
     }
 
+    private sealed class RecoveryClock : TimeProvider
+    {
+        public TaskCompletionSource ReaperScheduled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = base.CreateTimer(callback, state, dueTime, period);
+            if (dueTime == IngressDispatcher.OutboxReapInterval) ReaperScheduled.TrySetResult();
+            return timer;
+        }
+    }
+
     [Fact]
     public async Task Inbox_ThatOwnsRecovery_RedeliversACascadeWhoseDeliveryFailedAfterTheHandoff()
     {
+        var clock = new RecoveryClock();
         await using var engine = new OrgFabricEngine(Bundle(CascadeSource), ProofPolicy.DevBfs, Config(), [new FailsOnceTool()], new AutoRespondRoleTaskHandler());
-        await using var inbox = new IngressInbox(engine, new InMemoryInboxStore(), new IngressBindingEntry(Inbox: "on"), recoverOutboxes: true);
+        await using var inbox = new IngressInbox(engine, new InMemoryInboxStore(), new IngressBindingEntry(Inbox: "on"), timeProvider: clock, recoverOutboxes: true);
         inbox.Start();
+        // Let the zero-age startup sweep finish before it can claim the new batch ahead of the normal cascade.
+        await clock.ReaperScheduled.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await inbox.AdmitAsync(new IngressSubmission(new OrgEnvelope("r-1", "c-r", "Client", "Front", "Kick", Id("R")), "hr", "pod"));
         await EventuallyAsync(async () => (await inbox.Store.GetAsync(inbox.Scope, "r-1"))?.Status == InboxStatus.HandedOff, "the handoff");
         await Eventually(() => engine.GetActorState("Slow", "R") is { } s && Equals(s["done"], 1), "the reaper to redeliver the cascade", timeoutMs: 20_000);

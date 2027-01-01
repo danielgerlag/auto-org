@@ -216,7 +216,18 @@ public sealed class RuntimeScenarioTests
             Assert.Equal(2, Count(results[3]));
             Order(results[3], "commit", "output");
             Order(results[4], "output");
+            Assert.Equal(["EXTERNAL_IN", "ACTOR_TURN", "EXTERNAL_OUT"],
+                results[4]!["events"]!.AsArray().Select(e => e!["eventKind"]!.ToString()));
             Assert.Equal(2, Count(results[4]));
+
+            var failed = await Run("""
+                org StatelessFailure version "1.0.0"
+                msg Start(id: Id)
+                irreversible tool Sink { send(id: Id) -> Str }
+                stateless actor Echo { on s: Start from Client { call Sink.send(s.id) } }
+                """, [Submit("Echo", "Start", "failed")], """{"tools":{"Sink.send":[{"failure":"permanent"}]}}""");
+            Order(failed[0], "tool", "error");
+            Assert.Contains(failed[0]!["events"]!.AsArray(), e => e!["eventKind"]!.ToString() == "ACTOR_TURN");
 
             var next = Bundle(work.Replace("1.0.0", "1.0.1"));
             results = await Run(work, [Submit("Desk", "Start", "a"), Submit("Desk", "Open", "b"),

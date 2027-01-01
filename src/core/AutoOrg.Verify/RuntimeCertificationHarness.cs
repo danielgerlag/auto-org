@@ -501,7 +501,7 @@ public static partial class RuntimeCertificationHarness
 
     public static void ValidateSuite(string? filter) => SelectSuites(filter);
 
-    private static async Task<(string Runtime, HashSet<string> Capabilities)> HelloAsync(IRuntimeTckAdapter adapter, CancellationToken ct)
+    public static async Task<(string Runtime, HashSet<string> Capabilities)> HelloAsync(IRuntimeTckAdapter adapter, CancellationToken ct)
     {
         var hello = await adapter.InvokeAsync("hello", new JsonObject(), ct).ConfigureAwait(false);
         if (!hello.Ok) throw new InvalidOperationException($"TCK hello failed: {hello.Describe()}");
