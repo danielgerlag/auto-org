@@ -23,6 +23,7 @@ internal static class ScenarioEvidence
             var escalations = new List<string>();
             var attempts = new Dictionary<string, (int Count, bool Dead)>();
             var external = new HashSet<string>();
+            var tools = new HashSet<string>();
             var roles = new Dictionary<string, JsonObject>();
             var privateWrites = new Dictionary<(string Agent, string Store, string Key), string>();
             var ir = request["bundle"]!["ir"]!;
@@ -67,7 +68,7 @@ internal static class ScenarioEvidence
                     CheckEscalations(step, escalations);
                     CheckFailures(step, attempts);
                     if (!ir["actors"]!.AsArray().Any(a => a!["isStateless"]!.GetValue<bool>()))
-                        CheckDeliveries(step, ir, input, external, roles);
+                        CheckDeliveries(step, ir, input, external, tools, roles, i == 0 ? null : copy[i - 1]!.AsObject());
                 }
                 catch (Exception ex) when (ex is InvalidDataException or InvalidOperationException or ArgumentException or FormatException)
                 {
@@ -150,16 +151,32 @@ internal static class ScenarioEvidence
     }
 
     private static void CheckDeliveries(JsonObject step, JsonNode ir, JsonNode input, HashSet<string> external,
-        Dictionary<string, JsonObject> roles)
+        HashSet<string> tools, Dictionary<string, JsonObject> roles, JsonObject? previous)
     {
         var observations = Rows(step, "observations").ToList();
         var events = Rows(step, "events").ToList();
         var commits = observations.Where(o => o["kind"]!.ToString() == "commit").ToList();
         var outputs = observations.Where(o => o["kind"]!.ToString() == "output").ToList();
         var effects = commits.Where(c => c["batch"] != null).SelectMany(c => Rows(c["batch"]!.AsObject(), "effects")).ToList();
-        var waiting = Rows(step, "actors").SelectMany(a => Rows(a, "pending_batches"))
+        var outstanding = Rows(step, "actors").SelectMany(a => Rows(a, "pending_batches"))
             .SelectMany(b => Rows(b, "effects").Skip(b["delivered_through"]!.GetValue<int>()))
-            .Where(e => e["kind"]!.ToString() == "emit").Select(e => e["envelope"]!["envelope_id"]!.ToString()).ToHashSet();
+            .ToList();
+        var waiting = outstanding.Where(e => e["kind"]!.ToString() == "emit").Select(e => e["envelope"]!["envelope_id"]!.ToString()).ToHashSet();
+        foreach (var effect in effects.Where(e => e["kind"]!.ToString() == "invoke_tool"))
+            tools.Add(effect["idempotency_key"]!.ToString());
+        foreach (var call in observations.Where(o => o["kind"]!.ToString() == "tool" && o["answer"]!["failure"] == null))
+            if (!tools.Remove(call["idempotencyKey"]!.ToString())) throw new InvalidDataException("Unexpected successful tool delivery");
+        if (!tools.SetEquals(outstanding.Where(e => e["kind"]!.ToString() == "invoke_tool").Select(e => e["idempotency_key"]!.ToString())))
+            throw new InvalidDataException("Missing successful tool delivery");
+        CheckSharedMemory(step, input, previous, observations, effects, events);
+        if (step["shadow"]!.AsArray().Count > 0)
+        {
+            var decisions = Rows(step, "shadow").Skip(previous?["shadow"]!.AsArray().Count ?? 0)
+                .SelectMany(s => s["PrimaryDecisions"]!.AsArray()).ToList();
+            if (decisions.Count != events.Count(e => e["eventKind"]!.ToString() == "DECISION_EVAL")
+                || decisions.Count != commits.Count)
+                throw new InvalidDataException("Missing primary decision evidence");
+        }
         var drops = events.Where(e => e["eventKind"]!.ToString() == "DELIVERY_MAX_HOPS_EXCEEDED").ToList();
         bool Dropped(string target, string correlation)
         {
@@ -219,6 +236,36 @@ internal static class ScenarioEvidence
                     && !events.Any(e => e["eventKind"]!.ToString() == "ACTOR_GUARD_BLOCK" && e["principal"]!.ToString() == $"{actor}[{key}]"))
                 throw new InvalidDataException($"Missing role reply outcome for {actor}[{key}]");
         }
+    }
+
+    private static void CheckSharedMemory(JsonObject step, JsonNode input, JsonObject? previous,
+        List<JsonObject> observations, List<JsonObject> effects, List<JsonObject> events)
+    {
+        // Generated memory programs use distinct KV keys and synchronous, non-failing append/curate effects.
+        foreach (var (store, snapshot) in step["memory"]!.AsObject())
+        {
+            var prior = previous?["memory"]?[store];
+            var canonical = prior?["canonical"]!.AsArray().Count ?? 0;
+            var staged = prior?["staged"]?.AsArray().Select(e => e!["entry"]!.ToString()).ToList() ?? [];
+            if (input["store"]?.ToString() == store && !observations.Any(o => o["kind"]!.ToString() == "error"))
+            {
+                if (input["op"]!.ToString() is "seed" or "write") canonical++;
+                if (input["op"]!.ToString() == "propose") staged.Add(input["value"]!.ToString());
+            }
+            foreach (var model in observations.Where(o => o["kind"]!.ToString() == "model"))
+                if (model["answer"]!["call"] is { } call && call["name"]!.ToString() == $"propose_memory_{store}")
+                    staged.Add(call["args"]!["lesson"]!.ToString());
+            foreach (var effect in effects.Where(e => e["memory_name"]?.ToString() == store))
+            {
+                canonical++;
+                if (effect["kind"]!.ToString() == "curate_memory") staged.Remove(effect["entry"]!.ToString());
+            }
+            if (canonical != snapshot!["canonical"]!.AsArray().Count || staged.Count != snapshot["staged"]!.AsArray().Count)
+                throw new InvalidDataException($"Incomplete shared memory history for {store}");
+        }
+        if (effects.Count(e => e["kind"]!.ToString() == "append_memory") != events.Count(e => e["eventKind"]!.ToString() == "MEMORY_APPEND")
+            || effects.Count(e => e["kind"]!.ToString() == "curate_memory") != events.Count(e => e["eventKind"]!.ToString() == "MEMORY_CURATED"))
+            throw new InvalidDataException("Missing memory delivery flights");
     }
 
     private static void CheckScripts(JsonObject step, JsonObject request, Dictionary<(string, string), int> positions)

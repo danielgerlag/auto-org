@@ -58,6 +58,29 @@ public sealed class RuntimeComparisonTests
                     }
                     Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, missing, missing));
                 }
+                if (index is 45 or 49 or 53)
+                {
+                    var missing = new TckResponse(true, result.Result.DeepClone().AsObject());
+                    var last = missing.Result!["steps"]!.AsArray().Last()!;
+                    var events = last["events"]!.AsArray();
+                    var observations = last["observations"]!.AsArray();
+                    if (index == 53)
+                    {
+                        foreach (var step in missing.Result!["steps"]!.AsArray())
+                            foreach (var store in step!["memory"]!.AsObject())
+                            {
+                                store.Value!["canonical"]!.AsArray().Clear();
+                                store.Value["staged"]!.AsArray().Clear();
+                            }
+                    }
+                    else
+                    {
+                        var kind = index == 45 ? "DECISION_EVAL" : "OUTBOX_IRREVERSIBLE_CALL";
+                        foreach (var e in events.Where(e => e!["eventKind"]!.ToString() == kind).ToList()) events.Remove(e);
+                        foreach (var o in observations.Where(o => o!["kind"]!.ToString() == "tool").ToList()) observations.Remove(o);
+                    }
+                    Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, missing, missing, sample.Sidecars != null));
+                }
                 if (index == 45) steps[0]!["shadow"]!.AsArray().Clear();
                 else if (index is 72 or 47)
                 {
@@ -135,6 +158,7 @@ public sealed class RuntimeComparisonTests
             Assert.Contains("BUDGET_EXCEEDED", Events(tokens[0]));
             Assert.DoesNotContain("AGENT_RUN", Events(tokens[1]));
             var retry = await Run(65, 2);
+            await Run(49);
             await Run(97);
             Assert.Contains(retry.Last()!["events"]!.AsArray(), e => e!["detail"]!.ToString().Contains("next=1970-01-01T00:00:04.001000Z"));
             var role = await Run(51);
