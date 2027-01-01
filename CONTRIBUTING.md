@@ -4,7 +4,7 @@ Thanks for your interest in contributing to **auto-org**! Whether you are sharin
 
 ## Community channels
 
-- **[Discord](https://discord.gg/5Qbu98WUcS):** Quick questions, live discussion, and feedback.
+- **[Discord](https://discord.gg/39d3tYAwgY):** Quick questions, live discussion, and feedback.
 - **[GitHub Discussions](https://github.com/danielgerlag/auto-org/discussions):** Searchable Q&A, *Show and Tell* for `.aorg` specs, and language/runtime RFCs.
 - **[GitHub Issues](https://github.com/danielgerlag/auto-org/issues):** Reproducible bug reports and scoped feature proposals.
 - **[YouTube](https://www.youtube.com/@auto-org):** Walkthroughs and demos.
