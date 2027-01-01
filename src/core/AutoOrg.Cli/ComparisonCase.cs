@@ -61,6 +61,8 @@ internal sealed record ComparisonCase(string Source, string Bindings, JsonObject
             }
         }
         T Pick<T>(params T[] values) => values[Next(values.Length)];
+        // Keep the original actor corpus and its published counterexamples replayable.
+        if (index >= 40 && AdvancedScenarios.Generate(index % 16, Next) is { } advanced) return advanced;
         var pool = ActorProgramPool.Statements(Next(3) == 0, true);
         var statements = Enumerable.Range(0, 1 + Next(5)).Select(_ => pool[Next(pool.Count)]).ToList();
         var number = Pick("m.pn", "c", "len(m.pk)", "len(m.items)", "size(tags)");

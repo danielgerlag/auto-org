@@ -127,12 +127,14 @@ def test_saved_messages_are_sent_although_their_turn_used_up_the_budget(start, b
 
     assert engine.get_actor_state("Inbox", "A") == {"answers": 1, "text": "answer 1"}
     assert len(model.requests) == 2 and len(deliveries.ids) == 2 and len(set(deliveries.ids)) == 1
-    assert "BUDGET_EXCEEDED" not in _kinds(engine) and not engine.escalations and not _pending(engine)
+    # Settlement reports the breach once. Replaying the saved answer doesn't check admission again.
+    assert _kinds(engine).count("BUDGET_EXCEEDED") == 1
+    assert len(engine.escalations) == 1 and not _pending(engine)
 
     # A new message still needs budget.
     _ask(engine, "ask-2")
     assert len(model.requests) == 2
-    assert _kinds(engine).count("BUDGET_EXCEEDED") == 1
+    assert _kinds(engine).count("BUDGET_EXCEEDED") == 2
 
 
 class CrashingThreads:
@@ -157,6 +159,30 @@ class CrashingThreads:
 def threads(request, tmp_path):
     yield InMemoryThreadStore() if request.param == "in_memory" else JsonDirThreadStore(tmp_path / "threads")
     _THREAD_REGISTRY.pop("crashing-test", None)
+
+
+@pytest.mark.usefixtures("retries_without_waiting")
+def test_replayed_agent_emit_rechecks_hop_limit_without_rerunning_model(start, build, threads):
+    law = build(SOURCE.replace("actor Inbox[id: Id] {", "actor Receiver[id: Id] {")
+                .replace("agent Helper[id] {", """
+agent Inbox {
+  model "m" turns 3
+  receives Answer
+  escalates Lead
+  "Read."
+}
+agent Helper[id] {"""))
+    CrashingThreads(threads, 1)
+    model = Model()
+    engine = start(model, law=law, threads='[threads]\nbackend = "crashing-test"\n[delivery]\nmax_hops = 1')
+    with pytest.raises(OSError, match="process stopped"):
+        _ask(engine)
+    engine.recover_pending_outboxes()
+    assert len(model.requests) == 2
+    assert _kinds(engine).count("AGENT_EMIT") == 1
+    assert _kinds(engine).count("AGENT_DUPLICATE_IGNORED") == 1
+    assert _kinds(engine).count("DELIVERY_MAX_HOPS_EXCEEDED") == 2
+    assert not _pending(engine)
 
 
 @pytest.mark.usefixtures("retries_without_waiting")

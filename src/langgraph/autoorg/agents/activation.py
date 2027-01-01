@@ -1,7 +1,7 @@
 """What an agent turn is given, and what it returns."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -66,6 +66,7 @@ class AgentActivation:
     sender: str
     msg_type: str
     payload: dict[str, Any]
+    on_emit: Callable[[dict[str, Any]], None] | None = None
 
     @property
     def agent(self) -> dict[str, Any]:

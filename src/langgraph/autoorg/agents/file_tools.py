@@ -10,7 +10,6 @@ from autoorg_core.file_store import FileStoreError, has_file_fields, is_text_med
 
 from ..budget_gate import BudgetGate
 from ..correlation_files import CorrelationFiles
-from .activation import AgentActivation
 from .tool import AgentTool, AgentToolContext
 from .tool_arguments import object_schema
 
@@ -38,13 +37,15 @@ class FileTools:
             name="create_file",
             description="Create a UTF-8 text file in the organization's file store and return its File descriptor (use its 'id' in emit_* calls).",
             parameters=_PARAMETERS,
-            handler=partial(self._create, turn.activation),
+            handler=partial(self._create, turn),
         )]
 
-    def _create(self, activation: AgentActivation, args: dict[str, Any]) -> str:
+    def _create(self, turn: AgentToolContext, args: dict[str, Any]) -> str:
+        activation = turn.activation
         corr_id = activation.correlation_id
         allowed, spent = self._budget.authorize(corr_id)
         if not allowed:
+            turn.use.budget_breach_recorded = True
             return f"BUDGET_EXCEEDED: {spent.breach_reason}"
         filename = str(args.get("filename") or "output.txt")
         media_type = str(args.get("media_type") or "text/plain")

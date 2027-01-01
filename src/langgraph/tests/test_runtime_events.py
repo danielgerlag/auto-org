@@ -151,6 +151,22 @@ def pending(engine):
     return engine.actor_store.load_one("Desk", "A").pending_batches
 
 
+def test_no_emit_escalates_after_agent_run(tmp_path, bundle):
+    with engine_for(tmp_path, bundle, reply()) as engine:
+        submit(engine, "Question", {"body": "hi"}, target="Helper")
+        assert engine.escalations == ["Lead:run:AgentDidNotEmit"]
+        assert [e["eventKind"] for e in engine.flight_log][-2:] == ["AGENT_RUN", "MAX_TURNS_ESCALATE"]
+
+
+def test_hard_cap_keeps_the_actual_reason_after_an_emit(tmp_path, bundle):
+    with engine_for(tmp_path, bundle, reply(ANSWER), reply(tokens=(250000, 0))) as engine:
+        submit(engine, "Question", {"body": "hi"}, target="Helper")
+        reason = "exceeded hard token budget=250000 (used=250110)"
+        assert engine.escalations == [f"Lead:run:{reason}"]
+        assert [e["eventKind"] for e in engine.flight_log][-3:] == ["AGENT_RUN", "MAX_TURNS_ESCALATE", "EXTERNAL_OUT"]
+        assert reason in events(engine, "MAX_TURNS_ESCALATE")[0]["detail"]
+
+
 def test_permanent_model_failure_escalates_and_acknowledges_the_batch(tmp_path, bundle):
     with engine_for(tmp_path, bundle, status_error(400)) as engine:
         ask(engine)

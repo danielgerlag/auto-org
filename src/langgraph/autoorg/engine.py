@@ -208,7 +208,8 @@ class AutoOrgLangGraphEngine:
         self.on_signal = on_signal
         self.flight_log: list[dict[str, Any]] = []
         self.external_outputs: list[dict[str, Any]] = []
-        self.escalations: list[str] = []
+        self._escalations: dict[str, None] = {}
+        self._escalation_lock = threading.Lock()
         self._receiver_waits = ReceiverWaitMeter(self.org_name)
         self._cached_outbox_stats: tuple[int, float] = (0, 0.0)
         self._outbox_stats_refreshed_at: float = 0.0
@@ -859,8 +860,15 @@ class AutoOrgLangGraphEngine:
             except Exception:
                 pass
 
+    @property
+    def escalations(self) -> list[str]:
+        """Distinct escalation strings in first-seen order. The flight log retains every occurrence."""
+        with self._escalation_lock:
+            return list(self._escalations)
+
     def _record_escalation(self, escalation: str) -> None:
-        self.escalations.append(escalation)
+        with self._escalation_lock:
+            self._escalations[escalation] = None
 
     def _record_flight(
         self, corr_id: str, principal: str, kind: str, detail: str,
