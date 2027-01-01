@@ -37,6 +37,21 @@ public sealed class TlaKernelParityTests
     }
 
     [Fact]
+    public void SignedFloatZero_AgreesWithPositiveZero()
+        => Agrees("""
+            org Zero
+              msg Go(id: Id)
+              actor A[id: Id] {
+                state { n: Float = 1.0 }
+                on m: Go from Client { n = -0.0 }
+              }
+              verify V {
+                input Client: Go -> A
+                invariant Normalized: forall a in A: a.n == 1.0 || a.n == 0.0
+              }
+            """, expectedPass: true);
+
+    [Fact]
     public void StructuredSetElements_RequireJsonConversion()
     {
         var spec = AorgParser.Parse("""

@@ -193,7 +193,7 @@ public static partial class TlaEmitter
         if (type.Kind is VKind.Set or VKind.Seq or VKind.Record)
             throw new TlaEmitException($"{what} requires structured JSON conversion; use the BFS checker.");
         if (e is LiteralExpr literal)
-            return literal.Value is null ? NullValue : Quote(Convert.ToString(literal.Value, CultureInfo.InvariantCulture)!);
+            return literal.Value is null ? NullValue : Quote(OrgValueTypes.MemberText(literal.Value)!);
         var rendered = RenderExpr(e, ctx);
         var text = ToStr(rendered, type, what);
         return ctx.Emission.NullIsModelValue && e is IdentExpr or MemberExpr

@@ -50,6 +50,7 @@ public static class OrgValueTypes
     internal static string? MemberText(object? member) => member switch
     {
         null => null,
+        0d or 0f => "0",
         IEnumerable and not string => StructuredText(member, sortKeys: true),
         _ => Convert.ToString(member, CultureInfo.InvariantCulture)
     };
@@ -68,6 +69,7 @@ public static class OrgValueTypes
 
     public static object? JsonProjection(object? value, bool sortKeys = false) => value switch
     {
+        0d or 0f => 0.0,
         IReadOnlyDictionary<string, object?> map => (sortKeys ? map.OrderBy(p => p.Key, StringComparer.Ordinal) : map.AsEnumerable())
             .ToDictionary(p => p.Key, p => JsonProjection(p.Value, sortKeys), StringComparer.Ordinal),
         ISet<string> or ISet<object?> => OrderedMembers((IEnumerable<object?>)value).Select(x => JsonProjection(x, sortKeys)).ToArray(),
@@ -89,7 +91,7 @@ public static class OrgValueTypes
 
     internal static object LiteralSet(IEnumerable<object?> values)
     {
-        var members = values.ToList();
+        var members = values.Select(x => x is 0d or 0f ? 0.0 : x).ToList();
         return members.All(x => x is null or string)
             ? members.Cast<string?>().ToHashSet(StringComparer.Ordinal)
             : members.ToHashSet(MemberComparer.Instance);
@@ -262,6 +264,7 @@ public static class OrgValueTypes
 
     private static object CoerceFloat(object value) => value switch
     {
+        0d or 0f or 0m => 0.0,
         double => value,
         int i => (double)i,
         long l => (double)l,

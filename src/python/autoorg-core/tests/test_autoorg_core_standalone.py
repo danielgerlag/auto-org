@@ -376,7 +376,35 @@ def test_set_hash_representation_and_signed_zero() -> None:
     for values in (literal_set([1]), literal_set([1, True]), coerce([], "Set<Float>", state=True)):
         assert net_str(_snapshot(values)) == "System.Collections.Generic.HashSet`1[System.Object]"
     assert net_str(literal_set([])) == "System.Collections.Generic.HashSet`1[System.String]"
-    assert [member_text(x) for x in literal_set([-0.0, 0.0])] == ["-0"]
+    assert [member_text(x) for x in literal_set([-0.0, 0.0])] == ["0"]
+
+
+def test_signed_zero_and_structured_text_agree_before_and_after_reload() -> None:
+    import math
+    from autoorg_core.value_types import coerce, to_json_value
+
+    text = "\U0001F600\u2028\u007F\u0001\n\u200D\uFEFF\"\\"
+    expected = r'[true,"\uD83D\uDE00\u2028\u007F\u0001\n' + "\u200D" + r'\uFEFF\"\\"]'
+    assert coerce([True, text], "Str") == expected
+    fields = [{"name": name, "typeName": kind, "defaultValue": _lit(default)} for name, kind, default in (
+        ("f", "Set<Float>", []), ("n", "Float", 1), ("hit", "Bool", False),
+        ("label", "Str", ""), ("labels", "Set<Str>", []))]
+    x = _member("req", "x")
+    pair = {"$type": "set", "elements": [_lit(True), _member("req", "s")]}
+    writes = [{"$type": "assign", "targetField": "f", "value": {"$type": "set", "elements": [_lit(2000000000), x]}},
+              {"$type": "assign", "targetField": "n", "value": x},
+              {"$type": "assign", "targetField": "label", "value": pair},
+              {"$type": "assign", "targetField": "labels", "value": pair, "setAdd": True}]
+    read = {"$type": "assign", "targetField": "hit", "value": _bin("&&", _bin("in", x, _ident("f")),
+            _bin("in", _lit(0.0), {"$type": "set", "elements": [_lit(-0.0)]}))}
+    state = None
+    for body in (writes + [read], [read]):
+        state = _run(_synthetic_bundle(body, fields), {"x": -0.0, "s": text}, state)["state"]
+        assert state.fields["hit"] and math.copysign(1, state.fields["n"]) == 1
+        assert all(math.copysign(1, x) == 1 for x in state.fields["f"])
+        assert state.fields["label"] == expected and state.fields["labels"] == {expected}
+        state.fields = json.loads(json.dumps(to_json_value(state.fields)))
+        state.processed_envelope_ids.clear()
 
 
 def test_nested_members_preserve_boolean_and_use_dotnet_number_text() -> None:

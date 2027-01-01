@@ -40,6 +40,41 @@ public sealed class RuntimeValueTypeFidelityTests
         new Dictionary<string, object?> { ["id"] = "k", ["n"] = n, ["items"] = new List<object?> { 3 }, ["missing"] = null });
 
     [Fact]
+    public void SignedZeroAndStructuredText_AgreeBeforeAndAfterReload()
+    {
+        var spec = AorgParser.Parse("""
+            org Fidelity
+              msg Put(id: Id, write: Bool, x: Float, s: Str)
+              actor Counter[id: Id] {
+                state { f: Set<Float> = {} n: Float = 1 hit: Bool = false label: Str = "" labels: Set<Str> = {} }
+                on m: Put from Client {
+                  if m.write { f = {2000000000, m.x} n = m.x label = {true, m.s} labels += {true, m.s} }
+                  hit = m.x in f && -0.0 in f && 0.0 in {-0.0}
+                }
+              }
+            """);
+        const string input = "\U0001F600\u2028\u007F\u0001\n\u200D\uFEFF\"\\";
+        const string expected = """[true,"\uD83D\uDE00\u2028\u007F\u0001\n""" + "\u200D" + """\uFEFF\"\\"]""";
+        Assert.Equal(expected, OrgValueTypes.Coerce(new object[] { true, input }, "Str"));
+        var actor = spec.Actors.Single();
+        var kernel = new OrgStepKernel(spec);
+        var state = ActorInstanceState.CreateInitial(actor);
+        foreach (var write in new[] { true, false })
+        {
+            var env = Put(-0.0) with { EnvelopeId = write.ToString(), Payload = new Dictionary<string, object?>
+                { ["id"] = "k", ["write"] = write, ["x"] = -0.0, ["s"] = input } };
+            state = Assert.IsType<Committed>(kernel.BeginTurn(actor, "k", state, env).Advance()).NewState;
+            Assert.Equal(true, state.Fields["hit"]);
+            Assert.False(double.IsNegative(Assert.IsType<double>(state.Fields["n"])));
+            Assert.DoesNotContain(Assert.IsType<HashSet<object?>>(state.Fields["f"]), x => double.IsNegative(Assert.IsType<double>(x)));
+            Assert.Equal(expected, state.Fields["label"]);
+            Assert.Equal(expected, Assert.Single(Assert.IsType<HashSet<string>>(state.Fields["labels"])));
+            var json = ActorStateCodec.SerializeEntry(new ActorPersistedEntry("Counter", "k", state, []));
+            state = ActorStateCodec.DeserializeEntry(json, actor).State;
+        }
+    }
+
+    [Fact]
     public async Task StepTurn_InvalidRestoredIntegerReportsEvaluationError()
     {
         var bundle = OrgBundle.Build(AorgParser.Parse(Numbers), Numbers);

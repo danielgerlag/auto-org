@@ -780,6 +780,31 @@ public sealed class InductiveProofReviewRegressionTests
     }
 
     [SmtSolverFact]
+    public void NonFiniteFloatToString_AbortsBeforeCommittingEarlierWrites()
+    {
+        var large = AorgExprPrinter.FormatDouble(double.MaxValue);
+        var spec = AorgParser.Parse($$"""
+            org TextOverflow
+              msg Go(id: Id)
+              actor A[id: Id] {
+                state { done: Bool = false label: Str = "" }
+                on m: Go from Client { done = true label = {{large}} + {{large}} }
+              }
+              verify V {
+                invariant Idle: forall a in A: !a.done
+              }
+            """);
+        var actor = spec.Actors.Single();
+        var initial = ActorInstanceState.CreateInitial(actor);
+        var env = new OrgEnvelope("e", "c", "Client", "A", "Go", new Dictionary<string, object?> { ["id"] = "k" });
+        var turn = new OrgStepKernel(spec).BeginTurn(actor, "k", initial, env);
+        Assert.Equal("EVAL_ERROR", Assert.IsType<ContractViolation>(turn.Advance()).Code);
+        Assert.Equal(false, initial.Fields["done"]);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.True(result.Holds, result.Detail);
+    }
+
+    [SmtSolverFact]
     public void StateWrites_RejectNonFiniteFractionalAndOutOfRangeValues()
     {
         var spec = AorgParser.Parse("""

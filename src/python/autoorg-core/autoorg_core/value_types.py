@@ -48,21 +48,26 @@ def literal_set(values: Iterable[Any]) -> set[Any] | MixedSet:
 
 
 def _json_text(value: Any, *, sort_keys: bool) -> str:
-    """Render JSON numbers as System.Text.Json does, without changing the stored values."""
+    """Match System.Text.Json's relaxed escaping and invariant number formatting."""
+    from .ingress_inbox import _escape
+    if isinstance(value, str):
+        return _escape(value, relaxed=True)
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError("Expected a finite JSON number.")
-        return net_str(value)
+        return member_text(value)
     if isinstance(value, list):
         return "[" + ",".join(_json_text(x, sort_keys=sort_keys) for x in value) + "]"
     if isinstance(value, dict):
         keys = sorted(value, key=lambda k: k.encode("utf-16-be", "surrogatepass")) if sort_keys else value
-        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + _json_text(value[k], sort_keys=sort_keys)
+        return "{" + ",".join(_escape(k, relaxed=True) + ":" + _json_text(value[k], sort_keys=sort_keys)
                               for k in keys) + "}"
     return json.dumps(value, ensure_ascii=False, allow_nan=False)
 
 
 def member_text(value: Any) -> str:
+    if isinstance(value, float) and value == 0:
+        return "0"
     if isinstance(value, (list, tuple, dict, set, frozenset, _RecordMember, OrgFile)):
         return _json_text(to_json_value(value), sort_keys=True)
     return net_str(value)
@@ -92,6 +97,8 @@ def _coerce_int(v: Any) -> Any:
 
 
 def _coerce_float(v: Any) -> Any:
+    if isinstance(v, float) and v == 0:
+        return 0.0
     if isinstance(v, int) and not isinstance(v, bool):
         return float(v)
     return v
@@ -99,6 +106,8 @@ def _coerce_float(v: Any) -> Any:
 
 def set_member(value: Any) -> Any:
     """Nested collections must be immutable while they are members of a Python set."""
+    if isinstance(value, float) and value == 0:
+        return 0.0
     if isinstance(value, MixedSet):
         return value
     if isinstance(value, (list, tuple)):
@@ -156,9 +165,7 @@ def coerce(value: Any, type_name: str | None, *, state: bool = False) -> Any:
         if state and isinstance(value, (int, float, bool)):
             return net_str(value)
         if isinstance(value, (dict, list, tuple, set, frozenset)):
-            if state:
-                return _json_text(to_json_value(value), sort_keys=False)
-            return json.dumps(to_json_value(value), separators=(",", ":"), ensure_ascii=False)
+            return _json_text(to_json_value(value), sort_keys=False)
         if state and not isinstance(value, str):
             raise ValueError(f"Expected a string for {type_name}.")
     return value

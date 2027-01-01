@@ -1262,7 +1262,10 @@ internal sealed class SymbolicEncoder
     private SVal ConvertDeclared(SVal v, string type, SSort target, string name)
     {
         if (target == SSort.Real && IsNumber(v))
-            return SVal.Real(ToDouble(v));
+        {
+            var d = ToDouble(v);
+            return SVal.Real(Smt.Ite($"(fp.isZero {d})", Smt.Num(0), d));
+        }
         if (target == SSort.Int && v.Sort == SSort.Real)
         {
             var d = ToDouble(v);
