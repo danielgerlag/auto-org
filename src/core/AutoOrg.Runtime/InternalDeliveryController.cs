@@ -197,6 +197,8 @@ public sealed class InternalDeliveryController : IAsyncDisposable
     private long _maxHopsExceededCount;
 
     public DeliveryBindingEntry Binding { get; }
+    /// <summary>Disable when the host drives deferred batches exclusively through explicit outbox recovery.</summary>
+    public bool AutomaticDeferredRetries { get; set; } = true;
     public long DeferredCount => Interlocked.Read(ref _deferredCount);
     public long RetryCount => Interlocked.Read(ref _retryCount);
     public long MaxHopsExceededCount => Interlocked.Read(ref _maxHopsExceededCount);
@@ -276,7 +278,7 @@ public sealed class InternalDeliveryController : IAsyncDisposable
     /// </summary>
     public void ScheduleDeferredRetry(string batchKey, Func<CancellationToken, Task> deliverRetryAsync)
     {
-        if (_disposeCts.IsCancellationRequested) return;
+        if (!AutomaticDeferredRetries || _disposeCts.IsCancellationRequested) return;
         if (!_scheduledRetries.TryAdd(batchKey, 0)) return;
 
         int attempt = _retryAttempts.AddOrUpdate(batchKey, 1, static (_, prev) => Math.Min(prev + 1, 16));

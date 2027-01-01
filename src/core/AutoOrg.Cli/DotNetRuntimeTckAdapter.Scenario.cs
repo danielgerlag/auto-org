@@ -165,13 +165,14 @@ public partial class DotNetRuntimeTckAdapter
                     if (a is not JsonObject answer || a["failure"]?.GetValue<string>() is not (null or "unknown" or "temporary" or "permanent")
                         || (answer.TryGetPropertyValue("pause", out var pause) && pause?.GetValue<string>() is null or "" or "modelRetry"))
                         throw new InvalidDataException($"Invalid answer for {section}.{key}");
-                    if (a["call"] is { } call)
+                    if (answer.TryGetPropertyValue("call", out var node))
                     {
-                        _ = Text(call, "name");
-                        _ = call["args"]?.AsObject();
+                        if (node is not JsonObject call || Text(call, "name").Length == 0
+                            || (call.TryGetPropertyValue("args", out var args) && args is not JsonObject))
+                            throw new InvalidDataException($"Invalid call for {section}.{key}");
                     }
                     foreach (var field in new[] { "inputTokens", "outputTokens" })
-                        if (a[field] is { } count && count.GetValue<int>() < 0)
+                        if (answer.TryGetPropertyValue(field, out var count) && count?.GetValue<int>() is null or < 0)
                             throw new InvalidDataException($"Invalid {field} for {section}.{key}");
                 }
             }
@@ -186,6 +187,7 @@ public partial class DotNetRuntimeTckAdapter
                 this, this, timeProvider: this, modelDrivers: providers.Distinct(StringComparer.OrdinalIgnoreCase).Select(n => new Driver(this, n)))
                 { OnErrorLog = _ => { } };
             engine.OutboxRetry = engine.OutboxRetry with { Jitter = false };
+            engine.InternalDelivery.AutomaticDeferredRetries = false;
             engine.OnExternalOutput += o => Observe("output", new { o.EnvelopeId, o.RootEnvelopeId, o.CorrelationId, o.Sender, o.MsgType, o.Payload });
             engine.OnActorCommitted = (env, entry) => Observe("commit", new
             {
