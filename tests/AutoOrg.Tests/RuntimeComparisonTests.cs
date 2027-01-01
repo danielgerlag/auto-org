@@ -63,7 +63,20 @@ public sealed class RuntimeComparisonTests
                     }
                 }
                 else if (index == 53) steps[0]!["memory"]!.AsObject().Remove("Notes");
-                else if (index == 51) steps[0]!["observations"]!.AsArray().Last()!.AsObject().Remove("taskId");
+                else if (index == 51)
+                {
+                    var observations = steps[0]!["observations"]!.AsArray();
+                    var role = observations.Last()!.AsObject();
+                    var effect = observations[1]!["batch"]!["effects"]![0]!;
+                    foreach (var args in new[] { role["contextArgs"]!, effect["context_args"]! })
+                    {
+                        var id = args["id"]!;
+                        args.AsObject().Remove("id");
+                        Assert.Throws<InvalidDataException>(() => ScenarioEvidence.Compare(request, copy, copy));
+                        args["id"] = id;
+                    }
+                    role.Remove("taskId");
+                }
                 else if (index == 41)
                 {
                     var calls = steps[0]!["observations"]!.AsArray();
@@ -112,6 +125,18 @@ public sealed class RuntimeComparisonTests
             Assert.Empty(memory.Last()!["memory"]!["Notes"]!["staged"]!.AsArray());
             var upgrade = await Run(43);
             Assert.NotEqual(upgrade[0]!["lawSha256"]!.ToString(), upgrade[1]!["lawSha256"]!.ToString());
+            var drain = ComparisonCase.Generate(42, 43);
+            var changed = drain with { Source = drain.Source.Replace("1.0.0", "2.0.0").Replace("n: Int = 0", "n: Int = 0\n extra: Int = 1") };
+            drain.Steps.RemoveAt(2);
+            drain.Steps[2]!["bundle"] = changed.Manifest();
+            drain.Steps[2]!["policy"] = "drain_in_flight";
+            var drainRequest = drain.Request(dir.FullName, drain.Manifest());
+            var drained = await runtime.InvokeAsync("run_scenario", drainRequest);
+            Assert.True(drained.Ok, drained.Describe());
+            Assert.Null(ScenarioEvidence.Compare(drainRequest, drained, drained));
+            var stored = drained.Result!["steps"]!.AsArray().Last()!["actors"]!.AsArray();
+            Assert.Null(stored.Single(a => a!["key"]!.ToString() == "A")!["state"]!["fields"]!["extra"]);
+            Assert.Equal(1, stored.Single(a => a!["key"]!.ToString() == "B")!["state"]!["fields"]!["extra"]!.GetValue<int>());
             var retired = ComparisonCase.Generate(42, 97);
             while (retired.Steps.Count > 1) retired.Steps.RemoveAt(1);
             var replacement = retired with { Source = retired.Source.Replace("Desk", "Replacement") };

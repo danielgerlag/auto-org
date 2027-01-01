@@ -25,6 +25,10 @@ internal static class ScenarioEvidence
             var ir = request["bundle"]!["ir"]!;
             // A removed actor's dead batches and state remain visible after a compatible swap.
             var actorSchemas = new Dictionary<string, JsonArray>();
+            var pinned = new Dictionary<(string, string), JsonArray>();
+            JsonArray State(string name, string key) =>
+                pinned.TryGetValue((name, key), out var fields) || actorSchemas.TryGetValue(name, out fields)
+                    ? fields : throw new InvalidDataException($"Unknown actor {name}");
             void RememberActors(JsonNode law)
             {
                 foreach (var actor in law["actors"]!.AsArray())
@@ -42,11 +46,16 @@ internal static class ScenarioEvidence
                     if (copy[i] is not JsonObject step) throw new InvalidDataException("Missing step object");
                     if (input["bundle"] is { } bundle && step["observations"] is JsonArray { Count: 0 })
                     {
+                        // In-memory snapshots need not carry actor_version. Drain pins existing keys, not new ones.
+                        if (input["policy"]?.ToString() == "drain_in_flight")
+                            foreach (var key in actors) pinned.TryAdd(key, actorSchemas[key.Item1]);
+                        else if (input["op"]!.ToString() == "upgrade")
+                            pinned.Clear();
                         ir = bundle["ir"]!;
                         RememberActors(ir);
                     }
                     if (shadow && input["op"]!.ToString() == "submit") shadows++;
-                    Normalize(step, ir, input, correlations, actors, shadows, mafVsLangGraph, paused, actorSchemas);
+                    Normalize(step, ir, input, correlations, actors, shadows, mafVsLangGraph, paused, State);
                     if (input["op"]!.ToString() == "advance") elapsed += input["ms"]!.GetValue<int>();
                     if (step["elapsedMs"]!.GetValue<long>() != elapsed)
                         throw new InvalidDataException("Wrong virtual clock");
@@ -204,7 +213,7 @@ internal static class ScenarioEvidence
 
     private static void Normalize(JsonObject step, JsonNode ir, JsonNode input, HashSet<string> correlations,
         HashSet<(string, string)> committed, int shadows, bool mafVsLangGraph, Dictionary<string, string> paused,
-        Dictionary<string, JsonArray> actorSchemas)
+        Func<string, string, JsonArray> stateFields)
     {
         Require(step, "elapsedMs:int paused:array observations:array events:array lawSha256 escalations:array actors:array memory:object privateMemory:array budgets:array shadow:array");
         Strings(step["paused"]!.AsArray(), true);
@@ -213,9 +222,11 @@ internal static class ScenarioEvidence
         var escalations = step["escalations"]!.AsArray();
         for (int i = 0; mafVsLangGraph && i < escalations.Count; i++)
             escalations[i] = ModelError(escalations[i]!.ToString());
-        JsonArray State(string name) => actorSchemas.TryGetValue(name, out var fields)
-            ? fields
-            : throw new InvalidDataException($"Unknown actor {name}");
+        void RoleArgs(JsonNode task, JsonNode args)
+        {
+            var decl = ir["roleTasks"]!.AsArray().Single(t => t!["name"]!.ToString() == task.ToString())!;
+            Fields(args.AsObject(), decl["params"]!.AsArray());
+        }
         void ToolArgs(JsonObject row, string tool, string operation)
         {
             var decl = ir["tools"]!.AsArray().Single(t => t!["name"]!.ToString() == tool)!;
@@ -271,6 +282,7 @@ internal static class ScenarioEvidence
                         break;
                     case "assign_role_task":
                         Require(effect, "role_name task_name bound_hash context_args:object response_envelope:object");
+                        RoleArgs(effect["task_name"]!, effect["context_args"]!);
                         Envelope(effect["response_envelope"]!.AsObject(), role: true);
                         break;
                     case "append_memory": case "curate_memory":
@@ -291,9 +303,11 @@ internal static class ScenarioEvidence
                 case "commit":
                     Require(row, "correlationId envelopeId msgType actorName key state:object batch:object?");
                     var actor = row["actorName"]!.ToString();
-                    committed.Add((actor, row["key"]!.ToString()));
-                    Fields(row["state"]!.AsObject(), State(actor));
-                    if (row["batch"] is JsonObject batch) Batch(batch, State(actor));
+                    var key = row["key"]!.ToString();
+                    committed.Add((actor, key));
+                    var declarations = stateFields(actor, key);
+                    Fields(row["state"]!.AsObject(), declarations);
+                    if (row["batch"] is JsonObject batch) Batch(batch, declarations);
                     break;
                 case "output":
                     Require(row, "correlationId envelopeId rootEnvelopeId:string? sender msgType payload:object");
@@ -310,6 +324,7 @@ internal static class ScenarioEvidence
                     break;
                 case "role":
                     Require(row, "index:int answer:object correlationId actor key role task boundHash contextArgs:object taskId");
+                    RoleArgs(row["task"]!, row["contextArgs"]!);
                     break;
                 case "model":
                     Require(row, "index:int answer:object agent deployment correlationId instructions tools:array messages:array");
@@ -372,7 +387,7 @@ internal static class ScenarioEvidence
             else if (mafVsLangGraph) NormalizeDetail(flight);
         }
         CheckTrace(step, ir, input, events, paused);
-        CheckSnapshots(step, correlations, committed, State, env => Envelope(env), Batch);
+        CheckSnapshots(step, correlations, committed, stateFields, env => Envelope(env), Batch);
     }
 
     private static void CheckTrace(JsonObject step, JsonNode ir, JsonNode input, List<JsonObject> events, Dictionary<string, string> paused)
@@ -522,7 +537,7 @@ internal static class ScenarioEvidence
     }
 
     private static void CheckSnapshots(JsonObject step, HashSet<string> correlations, HashSet<(string, string)> committed,
-        Func<string, JsonArray> stateFields, Action<JsonObject> envelope, Action<JsonObject, JsonArray> batchFields)
+        Func<string, string, JsonArray> stateFields, Action<JsonObject> envelope, Action<JsonObject, JsonArray> batchFields)
     {
         var stored = new HashSet<(string, string)>();
         foreach (var row in Rows(step, "actors"))
@@ -533,7 +548,7 @@ internal static class ScenarioEvidence
             stored.Add((actor, row["key"]!.ToString()));
             var state = row["state"]!.AsObject();
             Require(state, "fields:object set_fields:array processed_ids:array stashed_envelopes:array");
-            var declarations = stateFields(actor);
+            var declarations = stateFields(actor, row["key"]!.ToString());
             Fields(state["fields"]!.AsObject(), declarations);
             Strings(state["set_fields"]!.AsArray(), true);
             var sets = declarations.Where(f => f!["typeName"]!.ToString().StartsWith("Set<", StringComparison.Ordinal))
@@ -548,7 +563,7 @@ internal static class ScenarioEvidence
                 Strings(state["effect_ledger"]!.AsArray(), true);
             }
             foreach (var env in Rows(state, "stashed_envelopes")) envelope(env);
-            foreach (var batch in Rows(row, "pending_batches")) batchFields(batch, stateFields(actor));
+            foreach (var batch in Rows(row, "pending_batches")) batchFields(batch, declarations);
         }
         if (!committed.IsSubsetOf(stored)) throw new InvalidDataException("Missing committed actor snapshot");
         Sort(step["actors"]!.AsArray(), n => new JsonArray(n["actor_name"]!.ToString(), n["key"]!.ToString()).ToJsonString());
