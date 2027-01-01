@@ -255,7 +255,8 @@ def run_scenario(p: dict[str, Any], engine_factory: Callable[..., Any]) -> dict[
             for a in script:
                 if (not isinstance(a, dict) or a.get("failure") not in (None, "unknown", "temporary", "permanent")
                         or ("pause" in a and (not isinstance(a["pause"], str) or a["pause"] in ("", "modelRetry")))
-                        or ("call" in a and (not isinstance(a["call"]["name"], str) or not isinstance(a["call"].get("args", {}), dict)))):
+                        or ("call" in a and (not isinstance(a["call"], dict) or not isinstance(a["call"].get("name"), str)
+                                             or not a["call"]["name"] or not isinstance(a["call"].get("args", {}), dict)))):
                     raise ValueError(f"Invalid answer for {section}.{key}")
                 for field in ("inputTokens", "outputTokens"):
                     if field in a and (type(a[field]) is not int or not 0 <= a[field] <= 2_147_483_647):
