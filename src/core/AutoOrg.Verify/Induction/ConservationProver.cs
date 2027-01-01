@@ -41,7 +41,7 @@ internal sealed class ConservationProver(OrgSpec spec, ConservationDecl claim, S
 
             ActorInstanceState initial;
             try { initial = ActorInstanceState.CreateInitial(actor); }
-            catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+            catch (Exception ex) when (ex is OrgValueTypeException or InvalidOperationException or OverflowException)
             {
                 throw new EncodingUnsupportedException($"{actor.Name}: invalid initial state: {ex.Message}");
             }

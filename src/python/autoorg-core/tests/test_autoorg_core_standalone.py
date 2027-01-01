@@ -168,22 +168,20 @@ def test_kernel_numeric_operands_reject_null_bool_and_non_finite_like_dotnet() -
 
 
 def test_kernel_invariant_that_cannot_be_evaluated_rolls_the_turn_back_like_dotnet() -> None:
-    # total + amount overflows to +inf, and `x.total >= 0.0` then has a non-finite operand: the live invariant check
-    # must reject the turn (nothing committed) rather than raise.
+    # Overflow inside the invariant, not the assignment (a non-finite Float write fails earlier with EVAL_ERROR).
     bundle = _synthetic_bundle(
-        [{"$type": "assign", "targetField": "total", "value": _bin("+", _ident("total"), _member("req", "amount")), "setAdd": False}],
+        [{"$type": "assign", "targetField": "total", "value": _member("req", "amount"), "setAdd": False}],
         [{"name": "total", "typeName": "Float", "defaultValue": _lit(0.0)}],
     )
     bundle["ir"]["verifications"] = [{"invariants": [{
         "name": "NonNeg", "targetCollection": "Gate", "quantifierVar": "x",
-        "predicate": _bin(">=", _member("x", "total"), _lit(0.0)),
+        "predicate": _bin(">=", _bin("+", _member("x", "total"), _member("x", "total")), _lit(0.0)),
     }]}]
     kernel = PythonOrgStepKernel(bundle)
     st = kernel.create_initial_state("Gate")
-    st.fields["total"] = 1.7e308
     step = _run(bundle, {"amount": 1.7e308}, st)
     assert step["outcome"] == "contract_violation" and step["code"] == "INVARIANT_VIOLATION" and step["invariant"] == "NonNeg"
-    assert st.fields["total"] == 1.7e308
+    assert st.fields["total"] == 0.0
 
 
 def test_kernel_live_guard_skips_invariants_over_builtin_escalated_like_dotnet() -> None:
@@ -281,6 +279,112 @@ def test_kernel_irreversible_call_binding_return_var_is_aorg012() -> None:
     assert step["outcome"] == "committed" and step["outbox"][0]["kind"] == "irreversible_tool"
 
 
+def test_state_defaults_have_declared_types_before_first_turn() -> None:
+    fields = [
+        {"name": "amount", "typeName": "Float?", "defaultValue": _lit(1)},
+        {"name": "count", "typeName": "Option<Int>", "defaultValue": _lit(2.0)},
+        {"name": "seen", "typeName": "Set<Float?>", "defaultValue": {"$type": "set", "elements": [_lit(3), _lit(None)]}},
+    ]
+    initial = PythonOrgStepKernel(_synthetic_bundle([], fields)).create_initial_state("Gate").fields
+    assert type(initial["amount"]) is float and type(initial["count"]) is int
+    assert initial["seen"] == {3.0, None} and any(type(x) is float for x in initial["seen"])
+
+
+def test_state_writes_are_typed_before_next_expression() -> None:
+    fields = [{"name": name, "typeName": t, "defaultValue": _lit(None)}
+              for name, t in (("amount", "Float"), ("count", "Int?"), ("label", "Str"), ("code", "Id"), ("digest", "Hash"))]
+    body = [{"$type": "assign", "targetField": name, "value": value} for name, value in (
+        ("amount", _lit(2_000_000_000)), ("amount", _bin("+", _ident("amount"), _ident("amount"))),
+        ("count", _lit(2.0)), ("label", _lit(2.0)), ("code", _lit(1e-5)), ("digest", _lit(-3)),
+    )]
+    step = _run(_synthetic_bundle(body, fields), {})
+    assert step["outcome"] == "committed"
+    result = step["state"].fields
+    assert result == {"amount": 4e9, "count": 2, "label": "2", "code": "1E-05", "digest": "-3"}
+    assert type(result["amount"]) is float and type(result["count"]) is int
+
+
+@pytest.mark.parametrize(("type_name", "value", "add"), [
+    ("Int", 2.5, False), ("Int?", 2**31, False), ("Int", -(2**31) - 1, False), ("Int", True, False),
+    ("Float", float("inf"), False), ("Float?", float("nan"), False), ("Float", False, False),
+    ("Int64", 2**63, False), ("Int64", -(2**63) - 1, False), ("Double", "1", False),
+    ("Decimal", float("inf"), False), ("Bool", 1, False), ("File", {"id": "incomplete"}, False),
+    ("List<Set<Int?>>", [[None, 1.25]], False), ("Set<Int>", 1.5, True), ("Set<Float>", float("inf"), True),
+])
+def test_invalid_state_write_discards_whole_turn(type_name, value, add) -> None:
+    fields = [{"name": "before", "typeName": "Int", "defaultValue": _lit(0)},
+              {"name": "bad", "typeName": type_name, "defaultValue": _lit([] if add else None)}]
+    body = [{"$type": "assign", "targetField": "before", "value": _lit(1)},
+            {"$type": "assign", "targetField": "bad", "value": _member("req", "value"), "setAdd": add}]
+    bundle = _synthetic_bundle(body, fields)
+    state = PythonOrgStepKernel(bundle).create_initial_state("Gate")
+    before = state.clone()
+    step = _run(bundle, {"value": value}, state)
+    assert step["outcome"] == "contract_violation" and step["code"] == "EVAL_ERROR"
+    assert "state" not in step and "outbox" not in step and state == before
+
+
+def test_state_collections_recurse_without_losing_null_or_numeric_type() -> None:
+    fields = [{"name": "values", "typeName": "List<Set<Float?>>", "defaultValue": _lit(None)},
+              {"name": "seen", "typeName": "Set<Int?>", "defaultValue": _lit([])}]
+    body = [{"$type": "assign", "targetField": "values", "value": _member("req", "items")},
+            *[{"$type": "assign", "targetField": "seen", "value": _lit(x), "setAdd": True} for x in (2.0, None)]]
+    state = _run(_synthetic_bundle(body, fields), {"items": [[3, None, 3], None]})["state"].fields
+    assert state["values"] == [{3.0, None}, None] and any(type(x) is float for x in state["values"][0])
+    assert state["seen"] == {2, None} and any(type(x) is int for x in state["seen"])
+
+
+def test_local_set_does_not_collapse_bool_and_int_before_state_validation() -> None:
+    fields = [{"name": "seen", "typeName": "Set<Str>", "defaultValue": _lit([])}]
+    body = [{"$type": "assign", "targetField": "local", "value": {"$type": "set", "elements": [_lit(1), _lit(True)]}},
+            {"$type": "assign", "targetField": "seen", "value": _ident("local")}]
+    assert _run(_synthetic_bundle(body, fields), {})["state"].fields["seen"] == {"1", "True"}
+    fields[0]["typeName"] = "Set<Int>"
+    assert _run(_synthetic_bundle(body, fields), {})["code"] == "EVAL_ERROR"
+
+
+def test_state_load_checks_aliases_and_preserves_missing_fields_atomically() -> None:
+    from autoorg_core.kernel import OrgContractViolationError
+    from autoorg_core.value_types import coerce_state_fields
+
+    actor = {"stateFields": [{"name": t, "typeName": t} for t in (
+        "Int", "Int64", "Double", "Decimal", "Bool", "Str", "Id", "Hash", "File")]}
+    fields = {"Int64": -(2**63), "Double": 1, "Decimal": 2, "Str": False, "Id": True, "Hash": False,
+              "File": {"id": "doc", "sha256": "abc", "media_type": "text/plain", "size_bytes": 3.0}, "Bool": None}
+    coerce_state_fields(actor, fields)
+    assert "Int" not in fields and fields["Bool"] is None and fields["Int64"] == -(2**63)
+    assert type(fields["Double"]) is float and type(fields["Decimal"]) is float
+    assert (fields["Str"], fields["Id"], fields["Hash"]) == ("False", "True", "False")
+    assert type(fields["File"]["size_bytes"]) is int
+    invalid = {"Int": 1.0, "Int64": 2**63}
+    with pytest.raises(OrgContractViolationError, match="EVAL_ERROR"):
+        coerce_state_fields(actor, invalid)
+    assert type(invalid["Int"]) is float
+
+
+def test_tck_step_turn_round_trips_local_set_literal_and_nested_state() -> None:
+    from autoorg_core.tck_adapter import handle_tck_request
+
+    fields = [{"name": "seen", "typeName": "Set<Float?>", "defaultValue": _lit([])},
+              {"name": "groups", "typeName": "List<Set<Int>>", "defaultValue": _lit([[1.0]])}]
+    body = [{"$type": "assign", "targetField": "local", "value": {
+        "$type": "set", "elements": [_lit(2), _lit(3.5), _lit(None)]}},
+        {"$type": "if", "condition": _member("req", "replace"), "thenBranch": [
+            {"$type": "assign", "targetField": "seen", "value": _ident("local")}], "elseBranch": [
+            {"$type": "assign", "targetField": "seen", "setAdd": True, "value": _lit(4)}]}]
+    request = {"bundle": _synthetic_bundle(body, fields), "actorName": "Gate", "key": "__singleton__",
+               "envelope": {"envelopeId": "e1", "correlationId": "c", "sender": "X", "target": "Gate",
+                            "msgType": "Req", "payload": {"replace": True}}}
+    first = handle_tck_request("step_turn", request, runtime_name="test")
+    request["state"] = json.loads(json.dumps(first["state"]))
+    request["envelope"].update(envelopeId="e2", payload={"replace": False})
+    second = handle_tck_request("step_turn", request, runtime_name="test")
+    result = json.loads(json.dumps(second["state"]))["fields"]
+    assert result == {"seen": {"__set__": [None, 2.0, 3.5, 4.0]}, "groups": [[1]]}
+    assert all(type(x) is float for x in result["seen"]["__set__"][1:])
+    assert type(result["groups"][0][0]) is int
+
+
 def test_kernel_reentrant_rebase_merges_set_adds_with_intervening_turns() -> None:
     tool = {"name": "Lookup", "effect": "ReadOnly", "opDecls": [{"name": "get", "params": [], "returnType": "Str"}]}
     fields = [
@@ -298,14 +402,39 @@ def test_kernel_reentrant_rebase_merges_set_adds_with_intervening_turns() -> Non
     assert step["outcome"] == "need_effect"
 
     intervening = st0.clone()
-    intervening.fields["tags"] = {"theirs"}
-    intervening.fields["note"] = "kept"
+    intervening.fields["tags"] = ["theirs"]
+    intervening.fields["note"] = 3.0
     intervening.processed_envelope_ids.add("e0")
     sess.rebase_state(intervening)
     done = sess.resume(step["continuation_id"], "ok")
     assert done["outcome"] == "committed"
     assert done["state"].fields["tags"] == {"theirs", "mine"}
-    assert done["state"].fields["note"] == "kept"
+    assert done["state"].fields["note"] == "3"
+    assert intervening.fields == {"tags": ["theirs"], "note": 3.0}
+
+
+@pytest.mark.parametrize("invalid", [False, True])
+def test_rebase_checks_fresh_numeric_state_and_preserves_typed_pending_writes(invalid) -> None:
+    fields = [{"name": "seen", "typeName": "Set<Int>", "defaultValue": _lit([])},
+              {"name": "amount", "typeName": "Float", "defaultValue": _lit(0)}]
+    body = [{"$type": "assign", "targetField": "seen", "value": _lit(2.0), "setAdd": True},
+            {"$type": "assign", "targetField": "amount", "value": _lit(4)},
+            {"$type": "let_judge", "varName": "v", "judgeName": "Review", "args": []}]
+    kernel = PythonOrgStepKernel(_synthetic_bundle(body, fields, reentrant=True))
+    state = kernel.create_initial_state("Gate")
+    session = kernel.begin_turn("Gate", "k", state, OrgEnvelope("e", "c", "X", "Gate", "Req", {}))
+    step = session.advance()
+    fresh = state.clone()
+    fresh.fields["seen"] = [1.25 if invalid else 1.0]
+    session.rebase_state(fresh)
+    done = session.resume(step["continuation_id"], True)
+    if invalid:
+        assert done["code"] == "EVAL_ERROR" and "state" not in done
+        assert fresh.fields["seen"] == [1.25] and not fresh.processed_envelope_ids
+    else:
+        result = done["state"].fields
+        assert result["seen"] == {1, 2} and all(type(x) is int for x in result["seen"])
+        assert result["amount"] == 4 and type(result["amount"]) is float
 
 
 def test_kernel_values_escaping_state_do_not_alias_live_sets() -> None:
@@ -426,8 +555,8 @@ def test_value_types_restore_declared_types_and_batches_persist_set_payloads() -
     assert isinstance(coerce(2, "Float"), float) and isinstance(coerce(2, "Float?"), float)
     assert coerce(2.0, "Int") == 2 and isinstance(coerce(2.0, "Int"), int)
     assert coerce(True, "Float") is True
-    assert coerce([1, 2, 2], "Set<Int>") == {"1", "2"}
-    assert coerce([2], "Set<Float>") == {"2"}
+    assert coerce([1, 2, 2], "Set<Int>") == {1, 2}
+    assert type(next(iter(coerce([2], "Set<Float>")))) is float
     assert coerce({"a": [1]}, "Str") == '{"a":[1]}'
     messages = {"M": {"name": "M", "fields": [{"name": "tags", "typeName": "Set<Str>"}, {"name": "x", "typeName": "Float"}]}}
     assert coerce_payload(messages, "M", {"tags": ["b", "a"], "x": 3, "extra": [1]}) == {"tags": {"a", "b"}, "x": 3.0, "extra": [1]}

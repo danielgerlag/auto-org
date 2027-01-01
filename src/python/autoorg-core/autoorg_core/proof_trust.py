@@ -316,9 +316,8 @@ def _output_value(v: Any) -> Any:
             raise ValueError("non-finite value in conformance vector")
         return int(v) if v == math.floor(v) and abs(v) <= 2**53 else v
     if isinstance(v, (set, frozenset)):
-        # Match .NET StringComparer.Ordinal: UTF-16 code units, not code points.
-        return sorted((_output_value(x) for x in v),
-                      key=lambda x: x.encode("utf-16-be", "surrogatepass") if isinstance(x, str) else x)
+        from .value_types import to_json_value
+        return _output_value(to_json_value(v))
     if isinstance(v, dict):
         return {str(k): _output_value(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)):

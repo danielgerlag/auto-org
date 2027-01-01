@@ -13,6 +13,64 @@ public sealed class ModelCheckerKernelTests
 {
     private static OrgSpec Parse(string src) => AorgParser.Parse(src);
 
+    [Fact]
+    public void TypedSets_AreUnorderedButPreserveMemberTypesInStateAndReplay()
+    {
+        var spec = Parse("""
+            org Tags
+              msg Add(id: Id, n: Int)
+              actor A[id: Id] {
+                state { seen: Set<Float> = {} }
+                on m: Add from Client { seen += m.n }
+              }
+              verify V {
+                bounds { Id: {"K"} n: {1, 2} auto_domains: false max_world_inputs_per_key: 2 }
+                input Client: Add -> A
+                invariant Capacity: forall a in A: size(a.seen) <= 2
+              }
+            """);
+        var verify = spec.Verifications.Single();
+        var seen = new List<HashSet<object?>>();
+        var result = OrgModelChecker.VerifyObservingInstances(spec, verify, false,
+            (_, fields) => seen.Add(Assert.IsType<HashSet<object?>>(fields["seen"])));
+        Assert.True(result.Passed, result.ViolatedProperty);
+        Assert.Contains(seen, s => s.SetEquals([1d]));
+        Assert.Contains(seen, s => s.SetEquals([2d]));
+        var both = Assert.Single(seen, s => s.SetEquals([1d, 2d]));
+        Assert.Equal("{1, 2}", TraceValue.Format(both));
+        var json = ReplayValues.Write(both)!.ToJsonString();
+        Assert.True(Assert.IsType<HashSet<object?>>(ReplayValues.Read(System.Text.Json.Nodes.JsonNode.Parse(json))).SetEquals(both));
+        Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, verify));
+    }
+
+    [Theory]
+    [InlineData("1.5", "0")]
+    [InlineData("0", "1.5")]
+    [InlineData("0", "2147483648.0")]
+    public void InvalidIntState_IsAnEvaluationError(string initial, string assignment)
+    {
+        var spec = Parse($$"""
+            org InvalidState
+              msg Go(id: Id)
+              actor A[id: Id] {
+                state { n: Int = 0 }
+                on m: Go from Client { n = {{assignment}} }
+              }
+              verify V {
+                input Client: Go -> A
+                invariant Safe: forall a in A: a.n >= 0
+              }
+            """);
+        // Exercise programmatically constructed IR as well as parsed assignments.
+        var actor = spec.Actors.Single();
+        spec = spec with { Actors = [actor with { StateFields = [new("n", "Int", AorgParser.ParseExpression(initial))] }] };
+        var verify = spec.Verifications.Single();
+        var result = OrgModelChecker.Verify(spec, verify);
+        Assert.False(result.Passed);
+        Assert.Contains("EVAL_ERROR", result.ViolatedProperty);
+        Assert.Throws<TlaEmitException>(() => TlaEmitter.EmitTlaModule(spec, verify));
+    }
+
     internal const string FilteredTags = """
         org Registry
           msg Add(id: Id, tag: Str, serial: Int64)
@@ -447,8 +505,7 @@ public sealed class ModelCheckerKernelTests
     [Fact]
     public async Task InvariantThatCannotBeEvaluated_IsViolated_ForTheKernelTheCheckerAndTheReplay()
     {
-        // Two inputs overflow `total` to +inf; `x.total >= 0.0` then has a non-finite operand. With live invariants
-        // enforced the kernel used to throw from Advance(), and the checker crashed evaluating the invariant.
+        // State remains finite, but the invariant's addition overflows, so evaluating its comparison fails.
         var big = new string('9', 308) + ".0";
         var bigger = new string('8', 308) + ".0";
         var src = $$"""
@@ -456,12 +513,12 @@ public sealed class ModelCheckerKernelTests
               msg Add(id: Id, amount: Float)
               actor Acc[id: Id] {
                 state { total: Float = 0.0 }
-                on p: Add from Ext { total = total + p.amount }
+                on p: Add from Ext { total = p.amount }
               }
               verify V {
                 bounds { Id: {"K1"} amount: {{{big}}, {{bigger}}} auto_domains: false max_world_inputs_per_key: 2 }
                 input Ext: Add -> Acc
-                invariant NonNeg: forall x in Acc: x.total >= 0.0
+                invariant NonNeg: forall x in Acc: x.total + x.total >= 0.0
               }
             """;
         var spec = Parse(src);
@@ -720,10 +777,9 @@ public sealed class ModelCheckerKernelTests
     }
 
     [Fact]
-    public void Fingerprints_KeepIntAndDoubleValuesApart()
+    public void FloatState_PromotesIntWritesBeforeSubsequentTurns()
     {
-        // State is not coerced: `r = s.n` stores an int, `r = s.x` a double. Both orders of the two inputs reach the
-        // same state except for that kind, and only the int one overflows on `r + 1`; the states must not merge.
+        // Both message types store the same double, so no input ordering overflows on `r + 1`.
         const string src = """
             org NumericKinds version "0.1.0"
               msg SetI(n: Int)
@@ -744,9 +800,7 @@ public sealed class ModelCheckerKernelTests
               }
             """;
         var rep = VerifySource(src);
-        Assert.False(rep.Passed);
-        Assert.Equal("ContractViolation", rep.FailureKind);
-        Assert.StartsWith("EVAL_ERROR", rep.ViolatedProperty);
+        Assert.True(rep.Passed, rep.ViolatedProperty);
     }
 
     [Fact]

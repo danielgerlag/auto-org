@@ -19,8 +19,9 @@ from .bindings import OrgBindingsConfig, OrgBindingsValidationError, load_bindin
 from .bundle import OrgBundleIntegrityError, ProofPolicy, verify_bundle_integrity
 from .effects import decode_effect_ledger
 from .ingress import SignedRoleTaskVerifier
-from .kernel import ActorInstanceState, OrgAclDeniedError, OrgEnvelope, PythonOrgStepKernel
+from .kernel import ActorInstanceState, OrgAclDeniedError, OrgContractViolationError, OrgEnvelope, PythonOrgStepKernel
 from .memory_backends import MemoryAccessDeniedError
+from .value_types import to_json_value
 from .visualizer import build_topology
 
 
@@ -82,7 +83,7 @@ def _serialize_envelope(e: OrgEnvelope) -> dict[str, Any]:
         "sender": e.sender,
         "target": e.target,
         "msgType": e.msg_type,
-        "payload": e.payload,
+        "payload": to_json_value(e.payload),
     }
     if e.root_envelope_id is not None:
         out["rootEnvelopeId"] = e.root_envelope_id
@@ -90,12 +91,13 @@ def _serialize_envelope(e: OrgEnvelope) -> dict[str, Any]:
 
 
 def _fields(fields: dict[str, Any]) -> dict[str, Any]:
-    return {k: sorted(v) if isinstance(v, set) else v for k, v in fields.items()}
+    return to_json_value(fields)
 
 
 def _serialize_state(st: ActorInstanceState) -> dict[str, Any]:
     return {
-        "fields": {k: ({"__set__": sorted(v)} if isinstance(v, set) else v) for k, v in st.fields.items()},
+        "fields": {k: ({"__set__": to_json_value(v)} if isinstance(v, set) else to_json_value(v))
+                   for k, v in st.fields.items()},
         "processedIds": sorted(st.processed_envelope_ids),
         **({"effectLedger": sorted(st.effect_ledger)} if st.effect_ledger else {}),
         "stashed": [_serialize_envelope(e) for e in st.stashed_envelopes],
@@ -104,7 +106,7 @@ def _serialize_state(st: ActorInstanceState) -> dict[str, Any]:
 
 def _deserialize_state(raw: dict[str, Any]) -> ActorInstanceState:
     fields = {
-        k: (set(v["__set__"]) if isinstance(v, dict) and "__set__" in v else v)
+        k: (v["__set__"] if isinstance(v, dict) and "__set__" in v else v)
         for k, v in (raw.get("fields") or {}).items()
     }
     stashed = [
@@ -179,7 +181,10 @@ def handle_tck_request(
         kernel = PythonOrgStepKernel(bundle, tunables)
         actor_name = p["actorName"]
         key = p["key"]
-        st = _deserialize_state(p["state"]) if p.get("state") else kernel.create_initial_state(actor_name)
+        try:
+            st = _deserialize_state(p["state"]) if p.get("state") else kernel.create_initial_state(actor_name)
+        except OrgContractViolationError as exc:
+            return {"outcome": "contract_violation", "errorCode": "EVAL_ERROR", "detail": str(exc)}
         eo = p["envelope"]
         env = OrgEnvelope(
             envelope_id=eo["envelopeId"],
@@ -209,7 +214,7 @@ def handle_tck_request(
                 "outcome": "committed",
                 "state": _serialize_state(step["state"]),
                 "decisionsEvaluated": step.get("decisions_evaluated") or [],
-                "outbox": [_format_outbox_item(ob) for ob in step["outbox"]],
+                "outbox": [to_json_value(_format_outbox_item(ob)) for ob in step["outbox"]],
                 "unstashed": [_serialize_envelope(u) for u in (step.get("unstashed") or [])],
             }
         if out == "stashed":

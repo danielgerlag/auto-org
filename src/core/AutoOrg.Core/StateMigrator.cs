@@ -158,7 +158,7 @@ public static class StateMigrator
         }
 
         return new ActorInstanceState(
-            nextFields,
+            OrgValueTypes.CoerceFields(nextFields, targetActor.StateFields),
             new HashSet<string>(oldState.ProcessedEnvelopeIds, StringComparer.Ordinal),
             oldState.StashedEnvelopes.ToList(),
             new HashSet<string>(oldState.EffectLedger, StringComparer.Ordinal));

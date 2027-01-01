@@ -449,7 +449,7 @@ def format_role_task_card(req: dict[str, Any], card_format: str = "generic") -> 
         "task_name": task,
         "prompt": prompt,
         "bound_hash": bhash,
-        "context": req.get("context_args") or req.get("context") or {},
+        "context": to_json_value(req.get("context_args") or req.get("context") or {}),
         "schema": schema,
     }
 

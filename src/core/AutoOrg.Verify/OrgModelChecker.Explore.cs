@@ -66,7 +66,12 @@ public static partial class OrgModelChecker
         // Discovery observes undeclared predicates. Preserve the original input domains, but don't
         // quotient away states that a new predicate might distinguish.
         var reductions = observe is null ? PlanReductions(ctx) : new ReductionPlan();
-        var initial = BuildInitialState(spec, verify, ctx.Msgs);
+        WorldState initial;
+        try { initial = BuildInitialState(spec, verify, ctx.Msgs); }
+        catch (Exception ex) when (ex is OrgValueTypeException or InvalidOperationException or OverflowException)
+        {
+            return new(verify.Name, false, 0, 0, sw.ElapsedMilliseconds, $"EVAL_ERROR: {ex.Message}", "ContractViolation", null);
+        }
 
         if (verify.Temporals.Count > 64)
             throw new NotSupportedException("At most 64 `temporal` properties per verify block are supported.");

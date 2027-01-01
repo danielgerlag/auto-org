@@ -138,6 +138,7 @@ internal sealed class OrleansDeferredRoleTaskStore(IGrainFactory grains, OrgSpec
     {
         var taskDecl = spec.RoleTaskDecls.FirstOrDefault(t => t.Name == g.TaskName);
         var schema = taskDecl is null ? null : RoleTaskCodec.BuildSchema(spec, taskDecl);
+        var context = g.ContextArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal);
         return new(
             g.TaskId,
             scope,
@@ -148,7 +149,7 @@ internal sealed class OrleansDeferredRoleTaskStore(IGrainFactory grains, OrgSpec
             g.RoleName,
             g.TaskName,
             g.BoundHash,
-            g.ContextArgsJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal),
+            taskDecl is null ? context : OrgValueTypes.CoerceFields(context, taskDecl.Params),
             schema,
             g.ActorStateJson.ToDictionary(kv => kv.Key, kv => ServerJsonHelpers.DeserializeScalar(kv.Value), StringComparer.Ordinal),
             g.RequestedAt,

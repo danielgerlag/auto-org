@@ -74,7 +74,8 @@ public static class TraceValue
         float f => f.ToString("R", CultureInfo.InvariantCulture),
         IReadOnlyDictionary<string, object?> dict => "{" + string.Join(", ", dict.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}: {Format(kv.Value)}")) + "}",
         IDictionary<string, object?> dict => "{" + string.Join(", ", dict.OrderBy(kv => kv.Key, StringComparer.Ordinal).Select(kv => $"{kv.Key}: {Format(kv.Value)}")) + "}",
-        IEnumerable<string> set => "{" + string.Join(", ", set.OrderBy(x => x, StringComparer.Ordinal).Select(Quote)) + "}",
+        IEnumerable<string> set => "{" + string.Join(", ", set.OrderBy(x => x, StringComparer.Ordinal).Select(Format)) + "}",
+        ISet<object?> set => "{" + string.Join(", ", set.Select(Format).Order(StringComparer.Ordinal)) + "}",
         IFormattable fmt => fmt.ToString(null, CultureInfo.InvariantCulture),
         System.Collections.IEnumerable seq => "<<" + string.Join(", ", seq.Cast<object?>().Select(Format)) + ">>",
         _ => v.ToString() ?? "null"

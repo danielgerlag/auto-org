@@ -163,6 +163,33 @@ public static partial class TlaEmitter
         return RenderExpr(e, ctx);
     }
 
+    private static string RenderStateWrite(Expr e, string declared, VType target, VType source, ExprRenderContext ctx, string what)
+    {
+        if (e is LiteralExpr literal)
+        {
+            object? value;
+            try { value = OrgValueTypes.CoerceState(literal.Value, declared); }
+            catch (InvalidOperationException ex) { throw new TlaEmitException($"{what}: {ex.Message}"); }
+            return value is null ? NullValue : FormatBoundValueForType(value, declared, ctx.FloatEnc);
+        }
+        if (declared is "Str" or "Id" or "Hash" && (source.IsNumeric || source.Kind == VKind.Bool))
+            return RenderStateString(e, source, ctx, what);
+        if (target != source && !(target.Kind == VKind.Fix && source.IsNumeric))
+            throw new TlaEmitException($"{what} requires conversion from {source} to {declared}; use the BFS checker.");
+        return RenderAs(e, target, ctx, what);
+    }
+
+    private static string RenderStateString(Expr e, VType type, ExprRenderContext ctx, string what)
+    {
+        if (e is LiteralExpr literal)
+            return literal.Value is null ? NullValue : Quote(Convert.ToString(literal.Value, CultureInfo.InvariantCulture)!);
+        var rendered = RenderExpr(e, ctx);
+        var text = ToStr(rendered, type, what);
+        return ctx.Emission.NullIsModelValue && e is IdentExpr or MemberExpr
+            ? $"(IF _ao_IsNull({rendered}) THEN {NullValue} ELSE {text})"
+            : text;
+    }
+
     /// <summary>The string the evaluator would use for a value of <paramref name="type"/> (`value.ToString()`).</summary>
     private static string ToStr(string rendered, VType type, string what) => type.Kind switch
     {
@@ -332,6 +359,8 @@ public static partial class TlaEmitter
         {
             var rendered = RenderExpr(e, ctx);
             var type = TypeOf(e, ctx);
+            if (type.Kind == VKind.Set)
+                return $"{{IF _ao_IsNullStr(_ao_elem) THEN \"\" ELSE _ao_elem : _ao_elem \\in {rendered}}}";
             if (type.Kind != VKind.Seq) return rendered;
             var element = ToStr($"({rendered})[_ao_si]", type.Element ?? VType.Str, "a list element");
             return $"{{{element} : _ao_si \\in DOMAIN ({rendered})}}";
@@ -400,22 +429,12 @@ public static partial class TlaEmitter
     private static string IsNullTest(string rendered, VType type) =>
         type.Kind == VKind.Str ? $"_ao_IsNullStr({rendered})" : $"_ao_IsNull({rendered})";
 
-    /// <summary>A set literal; like the runtime, it leaves out a null (optional or missing) element.</summary>
+    /// <summary>Keep null distinct from the empty string for cardinality and equality.</summary>
     private static string RenderSetLiteral(SetLiteralExpr s, ExprRenderContext ctx)
     {
-        var fixedElems = new List<string>();
-        var nullable = new List<string>();
-        foreach (var x in s.Elements)
-        {
-            var rendered = RenderExpr(x, ctx);
-            var str = ToStr(rendered, TypeOf(x, ctx), "a set element");
-            if (x is IdentExpr or MemberExpr)
-                nullable.Add($"(IF {IsNullTest(rendered, TypeOf(x, ctx))} THEN {{}} ELSE {{{str}}})");
-            else
-                fixedElems.Add(str);
-        }
-        var literal = "{" + string.Join(", ", fixedElems) + "}";
-        return nullable.Count == 0 ? literal : "(" + string.Join(" \\cup ", [literal, .. nullable]) + ")";
+        if (s.Elements.Select(e => TypeOf(e, ctx).Kind).Distinct().Skip(1).Any())
+            throw new TlaEmitException("A mixed-type set literal cannot be represented exactly; use the BFS checker.");
+        return "{" + string.Join(", ", s.Elements.Select(e => RenderStateString(e, TypeOf(e, ctx), ctx, "a set element"))) + "}";
     }
 
     private static string RenderCall(CallExpr c, ExprRenderContext ctx)

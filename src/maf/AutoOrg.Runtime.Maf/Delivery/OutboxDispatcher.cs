@@ -243,7 +243,8 @@ public sealed class OutboxDispatcher
         var spec = _instances.Current.Spec;
         var corrId = batch.CorrelationId;
         var declaration = spec.RoleTaskDecls.FirstOrDefault(t => t.Name == task.TaskName);
-        var request = new RoleTaskRequest(corrId, actor.Name, task.RoleName, task.TaskName, task.BoundHash, task.ContextArgs,
+        var request = new RoleTaskRequest(corrId, actor.Name, task.RoleName, task.TaskName, task.BoundHash,
+            declaration is null ? task.ContextArgs : OrgValueTypes.CoerceFields(task.ContextArgs, declaration.Params),
             declaration is null ? null : RoleTaskCodec.BuildSchema(spec, declaration),
             key, actor.KeyBy?.Name, delivery.EffectId, ActorStateSnapshot: batch.ApprovalFields,
             RootEnvelopeId: delivery.Envelope?.RootEnvelopeId);

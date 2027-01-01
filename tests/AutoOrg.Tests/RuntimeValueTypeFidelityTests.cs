@@ -8,6 +8,104 @@ namespace AutoOrg.Tests;
 /// <summary>Values that cross JSON (ingress, outbox batches, persisted state) must keep their declared `.aorg` types.</summary>
 public sealed class RuntimeValueTypeFidelityTests
 {
+    private const string Numbers = """
+        org Numbers version "1.0.0"
+          msg Put(id: Id, n: Float, items: List<Int>, missing: Float?)
+          actor Counter[id: Id] {
+            state {
+              amount: Float? = 1
+              count: Int? = 2.0
+              label: Str = ""
+              code: Id = ""
+              ints: Set<Int> = {}
+              floats: Set<Float?> = {}
+              values: List<Float> = {}
+            }
+            on m: Put from Client {
+              amount = 2000000000
+              label = m.n
+              code = m.n
+              ints += m.n
+              floats += 2
+              floats += m.missing
+              values = m.items
+              count = m.n
+            }
+          }
+        """;
+
+    private static OrgEnvelope Put(double n) => new("e", "c", "Client", "Counter", "Put",
+        new Dictionary<string, object?> { ["id"] = "k", ["n"] = n, ["items"] = new List<object?> { 3 }, ["missing"] = null });
+
+    [Fact]
+    public void Rebase_ReplaysTypedWritesAndMergesTypedSetMembers()
+    {
+        var spec = AorgParser.Parse(Numbers
+            .Replace("actor Counter", "extern wait() -> Int\nreentrant actor Counter")
+            .Replace("count = m.n", "count = m.n\nlet result = extern wait()"));
+        var actor = spec.Actors.Single();
+        var initial = ActorInstanceState.CreateInitial(actor);
+        var turn = new OrgStepKernel(spec).BeginTurn(actor, "k", initial, Put(2));
+        var effect = Assert.IsType<NeedPreCommitEffect>(turn.Advance());
+        var fresh = ActorInstanceState.CreateInitial(actor);
+        fresh.Fields["floats"] = new HashSet<object?> { 9 };
+        turn.RebaseState(fresh);
+        var fields = Assert.IsType<Committed>(turn.Resume(effect.ContinuationId, 0)).NewState.Fields;
+        Assert.Equal(2e9, Assert.IsType<double>(fields["amount"]));
+        Assert.Equal(2, Assert.IsType<int>(fields["count"]));
+        Assert.True(Assert.IsType<HashSet<object?>>(fields["floats"]).SetEquals([9.0, 2.0, null]));
+        Assert.Single(Assert.IsType<HashSet<object?>>(fresh.Fields["floats"]));
+    }
+
+    [Theory]
+    [InlineData(1.25)]
+    [InlineData(2147483648.0)]
+    [InlineData(-2147483649.0)]
+    public void UnrepresentableInt_RollsBackScalarAndCollectionWrites(double n)
+    {
+        foreach (var source in new[] { Numbers, Numbers.Replace("ints += m.n", "ints += 1") })
+        {
+            var spec = AorgParser.Parse(source);
+            var actor = spec.Actors.Single();
+            var initial = ActorInstanceState.CreateInitial(actor);
+            var turn = new OrgStepKernel(spec).BeginTurn(actor, "k", initial, Put(n));
+            Assert.Equal("EVAL_ERROR", Assert.IsType<ContractViolation>(turn.Advance()).Code);
+            Assert.Empty(Assert.IsType<HashSet<object?>>(initial.Fields["ints"]));
+            Assert.Equal(1.0, initial.Fields["amount"]);
+            Assert.Empty(initial.ProcessedEnvelopeIds);
+        }
+    }
+
+    [Fact]
+    public void FractionalIntDefault_IsRejectedAtCompileTime()
+        => Assert.Throws<FormatException>(() => AorgParser.Parse(Numbers.Replace("Int? = 2.0", "Int? = 2.5")));
+
+    [Fact]
+    public void NumericState_TypedBeforeAndAfterPersistence()
+    {
+        var spec = AorgParser.Parse(Numbers);
+        var actor = spec.Actors.Single();
+        var initial = ActorInstanceState.CreateInitial(actor);
+        var turn = new OrgStepKernel(spec).BeginTurn(actor, "k", initial, Put(2.0));
+        var state = Assert.IsType<Committed>(turn.Advance()).NewState;
+        var json = ActorStateCodec.SerializeEntry(new ActorPersistedEntry("Counter", "k", state, []));
+        var loaded = ActorStateCodec.DeserializeEntry(json, actor).State;
+        foreach (var fields in new[] { state.Fields, loaded.Fields })
+        {
+            Assert.Equal(2, Assert.Single(Assert.IsType<HashSet<object?>>(fields["ints"])));
+            var floats = Assert.IsType<HashSet<object?>>(fields["floats"]);
+            Assert.Contains(null, floats);
+            Assert.Contains(2.0, floats);
+            Assert.Equal("2", fields["label"]);
+            Assert.Equal("2", fields["code"]);
+            Assert.Equal(3.0, Assert.Single(Assert.IsType<List<object?>>(fields["values"])));
+            Assert.Equal(2, Assert.IsType<int>(fields["count"]));
+            Assert.Equal(2e9, Assert.IsType<double>(fields["amount"]));
+        }
+        Assert.Equal(1.0, Assert.IsType<double>(initial.Fields["amount"]));
+        Assert.Equal(2, Assert.IsType<int>(initial.Fields["count"]));
+    }
+
     private const string Src = """
         org TypeFidelity version "0.1.0"
           msg Seed(id: Id, note: Str, tags: Set<Str>, amount: Float)
@@ -158,9 +256,9 @@ public sealed class RuntimeValueTypeFidelityTests
     }
 
     [Fact]
-    public void FromJson_RestoresSetsWithEvaluatorMemberForms()
+    public void FromJson_RestoresTypedSetMembers()
     {
-        var ints = Assert.IsType<HashSet<string>>(OrgValueTypes.FromJson("[1, 2, 2]", "Set<Int>"));
+        var ints = Assert.IsType<HashSet<object?>>(OrgValueTypes.FromJson("[1, 2, 2]", "Set<Int>"));
         Assert.True(ExprEvaluator.ToBool(ExprEvaluator.Evaluate(
             new BinaryExpr("in", new LiteralExpr(2), new IdentExpr("s")), new Dictionary<string, object?> { ["s"] = ints })));
         Assert.Equal(2, ints.Count);

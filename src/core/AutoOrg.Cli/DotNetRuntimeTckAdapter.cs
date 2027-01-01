@@ -972,7 +972,9 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
     {
         var fields = new JsonObject();
         foreach (var (k, v) in st.Fields)
-            fields[k] = v is HashSet<string> hs ? new JsonObject { ["__set__"] = new JsonArray(hs.OrderBy(x => x).Select(x => (JsonNode)JsonValue.Create(x)!).ToArray()) } : JsonSerializer.SerializeToNode(v);
+            fields[k] = v is HashSet<string> or HashSet<object?>
+                ? new JsonObject { ["__set__"] = JsonSerializer.SerializeToNode(OrgValueTypes.OrderedMembers((IEnumerable<object?>)v)) }
+                : JsonSerializer.SerializeToNode(v);
         var state = new JsonObject
         {
             ["fields"] = fields,
@@ -991,7 +993,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
             foreach (var (k, v) in fo)
             {
                 if (v is JsonObject vo && vo["__set__"] is JsonArray sa)
-                    fields[k] = sa.Select(x => x!.GetValue<string>()).ToHashSet(StringComparer.Ordinal);
+                    fields[k] = sa.Select(UnwrapNode).ToList();
                 else
                     fields[k] = UnwrapNode(v);
             }
@@ -1013,7 +1015,7 @@ public partial class DotNetRuntimeTckAdapter : IRuntimeTckAdapter
                     eo["rootEnvelopeId"]?.GetValue<string>()));
             }
         }
-        return new ActorInstanceState(fields, proc, stashed,
+        return new ActorInstanceState(OrgValueTypes.CoerceFields(fields, actor.StateFields), proc, stashed,
             obj["effectLedger"]?.AsArray().Select(x => x!.GetValue<string>()).ToHashSet(StringComparer.Ordinal));
     }
 

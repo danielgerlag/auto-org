@@ -1009,6 +1009,7 @@ public static class ActorStateCodec
         JsonElement je => OrgValueTypes.FromJson(je),
         JsonNode node => CloneJsonNode(node),
         HashSet<string> hs => hs.Order(StringComparer.Ordinal).ToArray(),
+        HashSet<object?> items => new HashSet<object?>(items.Select(CloneValue), items.Comparer),
         string[] sa => (string[])sa.Clone(),
         object?[] arr => CloneArray(arr),
         IReadOnlyDictionary<string, object?> map => CloneDict(map),
@@ -1173,11 +1174,12 @@ public static class ActorStateCodec
             foreach (var (k, v) in entry.State.Fields)
             {
                 w.WritePropertyName(k);
-                if (v is HashSet<string> set)
+                if (v is HashSet<string> or HashSet<object?>)
                 {
                     setFields ??= [];
                     setFields.Add(k);
-                    WriteSortedStrings(w, set);
+                    if (v is HashSet<string> set) WriteSortedStrings(w, set);
+                    else WriteJsonValue(w, OrgValueTypes.OrderedMembers((HashSet<object?>)v));
                 }
                 else
                 {
@@ -1440,8 +1442,10 @@ public static class ActorStateCodec
         foreach (var setField in state.GetProperty("set_fields").EnumerateArray())
         {
             var name = setField.GetString()!;
-            fields[name] = state.GetProperty("fields").GetProperty(name).EnumerateArray().Select(s => s.GetString() ?? throw new JsonException("Invalid set member."))
-                .ToHashSet(StringComparer.Ordinal);
+            var members = state.GetProperty("fields").GetProperty(name).EnumerateArray().Select(OrgValueTypes.FromJson).ToList();
+            fields[name] = members.All(x => x is null or string)
+                ? members.Cast<string?>().ToHashSet(StringComparer.Ordinal)
+                : members.ToHashSet();
         }
         return new(S(root, "actor_name"), S(root, "key"),
             new(fields, state.GetProperty("processed_ids").EnumerateArray().Select(s => s.GetString()!).ToHashSet(StringComparer.Ordinal),

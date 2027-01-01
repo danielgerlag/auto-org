@@ -10,7 +10,7 @@ import math
 from typing import Any, Iterable, Mapping
 
 from .file_store import OrgFile, is_file_list_type, is_file_type, unwrap_optional_type
-from .kernel import net_str
+from .kernel import OrgContractViolationError, net_str
 
 
 def _element_type(type_name: str, generic: str) -> str | None:
@@ -25,8 +25,12 @@ def _is_sequence(v: Any) -> bool:
 
 def to_json_value(v: Any) -> Any:
     """JSON-safe form of a runtime value: sets become sorted lists (their declared type restores them on decode)."""
+    if isinstance(v, OrgFile):
+        return v.to_dict()
     if isinstance(v, (set, frozenset)):
-        return sorted(net_str(x) for x in v)
+        items = [to_json_value(x) for x in v]
+        # Ordinal comparison in .NET orders UTF-16 code units, including surrogate pairs.
+        return sorted(items, key=lambda x: (x is not None, net_str(x).encode("utf-16-be", "surrogatepass")))
     if isinstance(v, dict):
         return {k: to_json_value(x) for k, x in v.items()}
     if isinstance(v, (list, tuple)):
@@ -46,31 +50,67 @@ def _coerce_float(v: Any) -> Any:
     return v
 
 
-def coerce(value: Any, type_name: str | None) -> Any:
+def set_member(value: Any) -> Any:
+    """Nested collections must be immutable while they are members of a Python set."""
+    if isinstance(value, (list, tuple)):
+        return tuple(set_member(x) for x in value)
+    if isinstance(value, (set, frozenset)):
+        return frozenset(set_member(x) for x in value)
+    if isinstance(value, dict):
+        file, error = OrgFile.try_from_obj(value)
+        if error:
+            raise ValueError(error)
+        return file
+    return value
+
+
+def coerce(value: Any, type_name: str | None, *, state: bool = False) -> Any:
     """Converts `value` to the kernel representation of `type_name`: Int -> int, Float -> float,
-    `Set<T>` -> set of evaluator member strings, `List<T>` -> list of coerced elements, `File` -> canonical
+    `Set<T>` and `List<T>` -> collections of coerced elements, `File` -> canonical
     descriptor dict, and a structured value in a Str/Id/Hash field -> its compact JSON text."""
     if value is None or not type_name:
         return value
     t = unwrap_optional_type(type_name)
-    element = _element_type(t, "Set")
-    if element is not None:
+    if state and isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"Expected a finite number for {type_name}.")
+    set_type = _element_type(t, "Set")
+    element = set_type or _element_type(t, "List")
+    if element:
         if not _is_sequence(value):
+            if state:
+                raise ValueError(f"Expected a collection for {type_name}.")
             return value
-        # Set members are compared by their string form (`in`, `+=`, set literals), so render them as the evaluator does.
-        return {net_str(c) for c in (coerce(x, element) for x in value) if c is not None}
-    element = _element_type(t, "List")
-    if element is not None:
-        return [coerce(x, element) for x in value] if _is_sequence(value) else value
+        members = (coerce(x, element, state=state) for x in value)
+        if not set_type:
+            return list(members)
+        if unwrap_optional_type(element) in ("Str", "Id", "Hash"):
+            return {net_str(x) if x is not None else None for x in members}
+        return {set_member(x) for x in members}
     if t in ("Int", "Int64"):
-        return _coerce_int(value)
+        number = _coerce_int(value)
+        bits = 32 if t == "Int" else 64
+        if state and (type(number) is not int or not -(2**(bits - 1)) <= number < 2**(bits - 1)):
+            raise ValueError(f"Expected a {bits}-bit integer for {type_name}.")
+        return number
     if t in ("Float", "Double", "Decimal"):
-        return _coerce_float(value)
+        number = _coerce_float(value)
+        if state and (type(number) is not float or not math.isfinite(number)):
+            raise ValueError(f"Expected a finite number for {type_name}.")
+        return number
+    if state and t == "Bool" and not isinstance(value, bool):
+        raise ValueError(f"Expected a boolean for {type_name}.")
     if t == "File":
-        parsed, _ = OrgFile.try_from_obj(value)
+        parsed, error = OrgFile.try_from_obj(value)
+        if state and error:
+            raise ValueError(error)
         return parsed.to_dict() if parsed is not None else value
-    if t in ("Str", "Id", "Hash") and isinstance(value, (dict, list, tuple, set, frozenset)):
-        return json.dumps(to_json_value(value), separators=(",", ":"), ensure_ascii=False)
+    if t in ("Str", "Id", "Hash"):
+        if state and isinstance(value, (int, float, bool)):
+            return net_str(value)
+        if isinstance(value, (dict, list, tuple, set, frozenset)):
+            return json.dumps(to_json_value(value), separators=(",", ":"), ensure_ascii=False, allow_nan=not state)
+        if state and not isinstance(value, str):
+            raise ValueError(f"Expected a string for {type_name}.")
     return value
 
 
@@ -156,9 +196,26 @@ def coerce_return_value(subject: str, return_type: str, value: Any) -> Any:
     return coerced
 
 
+def coerce_state_value(value: Any, decl: Mapping[str, Any], *, add: bool = False) -> Any:
+    type_name = decl_type_name(decl)
+    # Legacy bundles used a bare Set declaration for sets of evaluator strings.
+    if unwrap_optional_type(type_name) == "Set":
+        type_name = "Set<Str>"
+    try:
+        if add:
+            element = _element_type(unwrap_optional_type(type_name), "Set")
+            if element is None:
+                raise ValueError(f"Cannot add a member to {type_name}.")
+            return set_member(coerce(value, element, state=True))
+        return coerce(value, type_name, state=True)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise OrgContractViolationError(f"EVAL_ERROR: state field {decl['name']} ({type_name}): {exc}") from exc
+
+
 def coerce_state_fields(actor: Mapping[str, Any], fields: dict[str, Any]) -> None:
     """Restores persisted actor state fields to the types `actor` declares, in place."""
-    fields.update(coerce_fields(fields, actor.get("stateFields") or []))
+    fields.update({d["name"]: coerce_state_value(fields[d["name"]], d)
+                   for d in actor.get("stateFields") or [] if d["name"] in fields})
 
 
 def coerce_tool_args(tools: Mapping[str, Mapping[str, Any]], tool_name: str, op_name: str, args: Mapping[str, Any]) -> dict[str, Any]:

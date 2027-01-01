@@ -27,6 +27,7 @@ import uuid
 from .bindings import ModelTierEntry, OrgBindingsConfig, SandboxProfileEntry
 from .ingress import validate_external_ingress, validate_external_ingress_target
 from .memory_backends import InMemoryStoreBackend, MemoryBackendBase, UnknownMemoryStoreError
+from .value_types import to_json_value
 
 MAX_VIZ_BODY_BYTES = 1024 * 1024  # 1 MiB
 VIZ_BODY_READ_TIMEOUT_SEC = 10.0
@@ -577,7 +578,7 @@ class AutoOrgVisualizerServer:
                 "roleName": req["role"],
                 "taskName": task_name,
                 "boundHash": req.get("bound_hash", ""),
-                "contextArgs": req.get("context_args") or {},
+                "contextArgs": to_json_value(req.get("context_args") or {}),
                 "schema": req.get("schema"),
                 "actorStateSnapshot": req.get("actor_state") or {},
                 "gateTaskId": req.get("task_id"),
@@ -748,7 +749,7 @@ class AutoOrgVisualizerServer:
                             memories[m["name"]]["conditionalCuration"] = True
                     actor_states = {
                         an: {
-                            k: {fk: (sorted(fv) if isinstance(fv, set) else fv) for fk, fv in list(st.fields.items())}
+                            k: to_json_value(st.fields)
                             for k, st in list(by_k.items())
                         }
                         for an, by_k in list(parent.engine.actor_states.items())

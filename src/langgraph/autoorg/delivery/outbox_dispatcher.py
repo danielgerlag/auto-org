@@ -18,7 +18,7 @@ from autoorg_core.role_tasks import (
 )
 from autoorg_core.schedulers import ActorTimerScheduler, ReminderStore
 from autoorg_core.telemetry import OrgTelemetry, delivery_metrics
-from autoorg_core.value_types import coerce_tool_args
+from autoorg_core.value_types import coerce_fields, coerce_tool_args
 
 from ..budget_gate import BudgetGate, ToolAdapter
 from .actor_instances import ActorInstances
@@ -171,6 +171,7 @@ class OutboxDispatcher:
         version = self._instances.current
         role, task, bound_hash = effect["role_name"], effect["task_name"], effect["bound_hash"]
         declared = version.kernel.role_tasks.get(task)
+        context = deepcopy(effect.get("context_args") or {})
         self._record_flight(batch["correlation_id"], f"RoleTask:{role}", "ROLE_TASK_REQUESTED",
                             f"actor={actor_name}[{key}] task={task} hash={bound_hash}")
         return {
@@ -182,7 +183,7 @@ class OutboxDispatcher:
             "role": role,
             "task": task,
             "bound_hash": bound_hash,
-            "context_args": deepcopy(effect.get("context_args") or {}),
+            "context_args": coerce_fields(context, (declared or {}).get("params") or []),
             "schema": build_role_task_schema(version.ir, declared) if declared is not None else None,
             "actor_state": deepcopy(batch["approval_fields"]),
             "law_sha256": batch["law_sha256"],

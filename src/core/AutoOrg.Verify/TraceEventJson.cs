@@ -191,13 +191,14 @@ public static class TraceEventJson
 }
 
 /// <summary>
-/// Round-trips the values a counterexample carries (strings, ints, doubles, bools, string sets and nested maps)
+/// Round-trips the values a counterexample carries (strings, ints, doubles, bools, sets and nested maps)
 /// through JSON. Integral doubles are written as <c>{"$double": n}</c> and string sets as <c>{"$set": [...]}</c>
 /// so they don't come back as ints or lists.
 /// </summary>
 public static class ReplayValues
 {
     private const string SetTag = "$set";
+    private const string TypedSetTag = "$typedSet";
     private const string DoubleTag = "$double";
 
     public static JsonNode? Write(object? value) => value switch
@@ -210,6 +211,7 @@ public static class ReplayValues
         int or long or short or byte or sbyte or ushort or uint => JsonValue.Create(Convert.ToInt64(value, CultureInfo.InvariantCulture)),
         double or float or decimal => WriteDouble(Convert.ToDouble(value, CultureInfo.InvariantCulture)),
         ISet<string> set => new JsonObject { [SetTag] = new JsonArray(set.Order(StringComparer.Ordinal).Select(x => (JsonNode?)JsonValue.Create(x)).ToArray()) },
+        ISet<object?> set => new JsonObject { [TypedSetTag] = new JsonArray(set.Select(Write).OrderBy(n => n?.ToJsonString(), StringComparer.Ordinal).ToArray()) },
         IReadOnlyDictionary<string, object?> map => new JsonObject(map.Select(kv => KeyValuePair.Create(kv.Key, Write(kv.Value)))),
         IDictionary<string, object?> map => new JsonObject(map.Select(kv => KeyValuePair.Create(kv.Key, Write(kv.Value)))),
         IEnumerable seq => new JsonArray(seq.Cast<object?>().Select(Write).ToArray()),
@@ -232,7 +234,9 @@ public static class ReplayValues
             case JsonArray arr:
                 return arr.Select(Read).ToList();
             case JsonObject obj when obj.Count == 1 && obj[SetTag] is JsonArray items:
-                return new HashSet<string>(items.Select(i => i?.GetValue<string>() ?? ""), StringComparer.Ordinal);
+                return new HashSet<string?>(items.Select(i => i?.GetValue<string>()), StringComparer.Ordinal);
+            case JsonObject obj when obj.Count == 1 && obj[TypedSetTag] is JsonArray members:
+                return members.Select(Read).ToHashSet();
             case JsonObject obj when obj.Count == 1 && obj.ContainsKey(DoubleTag):
                 var raw = obj[DoubleTag]!.GetValue<JsonElement>();
                 return raw.ValueKind == JsonValueKind.String

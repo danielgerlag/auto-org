@@ -137,7 +137,7 @@ public static class KernelConformance
             {
                 w.WritePropertyName(field);
                 var isSet = actor.StateFields.FirstOrDefault(f => f.Name == field)?.TypeName.StartsWith("Set<", StringComparison.Ordinal) == true;
-                WriteValue(w, isSet && value is IEnumerable<string> set ? set.Order(StringComparer.Ordinal).ToArray() : value, numeric: true);
+                WriteValue(w, isSet && value is IEnumerable<object?> set ? OrgValueTypes.OrderedMembers(set) : value, numeric: true);
             }
             w.WriteEndObject();
             w.WritePropertyName("expectedIrreversibleIdempotencyKeys");
@@ -186,6 +186,9 @@ public static class KernelConformance
                     WriteValue(w, v, numeric);
                 }
                 w.WriteEndObject();
+                break;
+            case ISet<object?> or ISet<string> when numeric:
+                WriteValue(w, OrgValueTypes.OrderedMembers((IEnumerable<object?>)value), numeric);
                 break;
             case System.Collections.IEnumerable items:
                 w.WriteStartArray();

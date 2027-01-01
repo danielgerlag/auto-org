@@ -284,6 +284,14 @@ public static partial class RuntimeCertificationHarness
         msg Credit(sink: Id, amount: Int)
         msg Increment(sink: Id, amount: Int)
 
+        actor NumericState[sink: Id] {
+          state { initial: Float = 2000000000 assigned: Float? = 0 ok: Bool = false }
+          on i: Increment from Client {
+            assigned = i.amount
+            ok = initial + initial == 4000000000.0 && assigned + assigned == 4000000000.0
+          }
+        }
+
         actor Producer[src: Id] {
           state { sent: Int = 0 }
           on f: Forward from Client {
@@ -483,7 +491,7 @@ public static partial class RuntimeCertificationHarness
         new(8, "shadow-mode", "Zero-Side-Effect Shadow Mode & Cross-Runtime JSONL", 4),
         new(9, "visualizer-topology", "Visualizer Topology Parity", 2),
         new(10, "budget-migration", "Enterprise Budgets & Zero-Downtime State Migration", 3),
-        new(11, "actor-features", "Actor features & runtime parity", 14),
+        new(11, "actor-features", "Actor features & runtime parity", 15),
         new(12, "ingress-inbox", "Durable Ingress Inbox", 7, "ingress_inbox"),
         new(13, "internal-delivery", "Internal Delivery Flow Control", 16, "internal_delivery"),
         new(14, "sandboxes", "Portable Agent Sandboxes & Zero-Secret Egress", 12, "sandboxes"),
@@ -1665,6 +1673,21 @@ public static partial class RuntimeCertificationHarness
             && race?["state"]?["completed"]?.GetValue<int>() == 1
             && JsonNode.DeepEquals(race["outputs"], new JsonArray(new JsonObject { ["req_id"] = "W2", ["final_val"] = 1 })),
             race?.ToJsonString() ?? rFeat.Describe()));
+
+        var numbers = await adapter.InvokeAsync("step_turn", new JsonObject
+        {
+            ["bundle"] = ParseBundleObj(fBundle), ["actorName"] = "NumericState", ["key"] = "N",
+            ["envelope"] = new JsonObject
+            {
+                ["envelopeId"] = "number", ["correlationId"] = "N", ["sender"] = "Client",
+                ["target"] = "NumericState", ["msgType"] = "Increment",
+                ["payload"] = new JsonObject { ["sink"] = "N", ["amount"] = 2000000000 }
+            }
+        }, ct);
+        bool typed = numbers.Ok && numbers.Result?["outcome"]?.ToString() == "committed"
+            && numbers.Result["state"]?["fields"]?["ok"]?.GetValue<bool>() == true;
+        checks.Add(new("11.15", "Float defaults and assignments use floating-point arithmetic within the same turn",
+            typed, typed ? "both sums=4000000000" : numbers.Describe()));
     }
 
     private const string TckLaneSpec = """

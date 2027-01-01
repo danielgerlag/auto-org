@@ -23,7 +23,7 @@ from .bindings import ActorStoreBindingEntry, resolve_path
 from .effects import decode_effect_ledger
 from .kernel import ActorInstanceState, OrgEnvelope
 from .outbox_retry import BatchFailure, advance, apply_failure, clear_failure, is_failed, parse_utc, recoverable
-from .value_types import to_json_value
+from .value_types import set_member, to_json_value
 
 
 def identity_digest(*parts: str) -> str:
@@ -41,7 +41,7 @@ def hashed_name(value: str) -> str:
 
 
 def _json_fields(fields: dict[str, Any]) -> dict[str, Any]:
-    return deepcopy({k: sorted(v) if isinstance(v, set) else v for k, v in fields.items()})
+    return to_json_value(fields)
 
 
 def _envelope_wire(e: OrgEnvelope) -> dict[str, Any]:
@@ -82,9 +82,12 @@ def _deserialize_state(raw: dict[str, Any]) -> ActorInstanceState:
         raise ValueError("Actor stashed_envelopes must be an array")
     for name in raw["set_fields"]:
         values = fields[name]
-        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
-            raise ValueError("Actor sets must contain strings")
-        fields[name] = set(values)
+        if not isinstance(values, list):
+            raise ValueError("Actor sets must be arrays")
+        try:
+            fields[name] = {set_member(x) for x in values}
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Invalid actor set member") from exc
     return ActorInstanceState(
         fields=fields,
         actor_version=raw.get("actor_version"),

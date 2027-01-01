@@ -746,13 +746,7 @@ public static partial class OrgModelChecker
             ws.ActorStates[actor.Name] = byKey;
         }
         if (!byKey.ContainsKey(key))
-        {
-            var emptyEnv = new Dictionary<string, object?>(StringComparer.Ordinal);
-            var fields = new Dictionary<string, object?>(StringComparer.Ordinal);
-            foreach (var sf in actor.StateFields)
-                fields[sf.Name] = ExprEvaluator.Evaluate(sf.DefaultValue, emptyEnv);
-            byKey[key] = new Instance(fields);
-        }
+            byKey[key] = new Instance(ActorInstanceState.CreateInitial(actor).Fields);
     }
 
     private static IEnumerable<Dictionary<string, object?>> EnumerateMessagePayloads(
@@ -820,6 +814,7 @@ public static partial class OrgModelChecker
         null => "null",
         string s => s,
         IEnumerable<string> set when v is not System.Collections.IList => "{" + string.Join(", ", set.Order(StringComparer.Ordinal)) + "}",
+        ISet<object?> set => TraceValue.Format(set),
         System.Collections.IList list => "[" + string.Join(", ", list.Cast<object?>().Select(FormatPayloadValue)) + "]",
         IFormattable f => f.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
         _ => v.ToString() ?? ""

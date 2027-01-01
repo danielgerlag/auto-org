@@ -1077,9 +1077,9 @@ public sealed class ProofCertificateTests
         """;
 
     private static readonly string InductiveSpecOutsideFragment =
-        InductiveSpec.Replace("state { n: Int = 0 }", "state { n: Int = 0 seen: Set<Int> = {} }");
+        InductiveSpec.Replace("state { n: Int = 0 }", "state { n: Int = 0 seen: Set<Id> = {} }");
 
-    private const string WildcardReason = "state field Box.seen has type Set<Int>";
+    private const string WildcardReason = "state field Box.seen has type Set<Id>";
 
     [Theory]
     [InlineData("  msg Set(id: Id, v: Int)", "  msg Set(id: Id, v: Int, tags: List<Str>)")]

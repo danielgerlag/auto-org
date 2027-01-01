@@ -73,6 +73,15 @@ public sealed partial class AorgParser
                 var domain = spec.Enums.FirstOrDefault(e => e.Name == field.TypeName);
                 if (domain is not null && !IsEnumLabel(field.DefaultValue, domain))
                     throw Error(actor, $"Default for '{field.Name}' must be a value of '{domain.Name}'.");
+                try
+                {
+                    var value = ExprEvaluator.Evaluate(field.DefaultValue, new Dictionary<string, object?>());
+                    OrgValueTypes.CoerceState(value, field.TypeName);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or OverflowException)
+                {
+                    throw Error(actor, $"Invalid default for '{field.Name}' ({field.TypeName}): {ex.Message}");
+                }
             }
             var handlers = actor.Handlers.Select(LowerHandler).ToList();
             // Even an uncalled action must be well formed, in particular non-recursive.

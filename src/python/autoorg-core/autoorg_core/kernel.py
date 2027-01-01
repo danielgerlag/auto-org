@@ -161,7 +161,8 @@ def net_str(v: Any) -> str:
         return _NET_HASHSET_TYPE_NAME
     if isinstance(v, (dict, list, tuple)):
         # .NET keeps nested JSON payload values as their raw JSON text.
-        return json.dumps(v, separators=(",", ":"), ensure_ascii=False)
+        from .value_types import to_json_value
+        return json.dumps(to_json_value(v), separators=(",", ":"), ensure_ascii=False)
     return str(v)
 
 
@@ -216,7 +217,7 @@ def _values_equal(a: Any, b: Any) -> bool:
     if _is_numeric(a) and _is_numeric(b):
         return abs(_to_num(a) - _to_num(b)) < 1e-9
     if isinstance(a, (set, frozenset)) and isinstance(b, (set, frozenset)):
-        return set(a) == set(b)
+        return {None if x is None else net_str(x) for x in a} == {None if x is None else net_str(x) for x in b}
     if isinstance(a, dict) and isinstance(b, dict):
         if len(a) != len(b):
             return False
@@ -279,12 +280,13 @@ def eval_expr(
             return target.get(expr["member"])
         return None
     if kind == "set":
-        out_set: set[str] = set()
-        for el in expr["elements"]:
-            ev = eval_expr(el, env, tunable_overrides, tunable_prefix, tunable_counter)
-            if ev is not None:
-                out_set.add(net_str(ev))
-        return out_set
+        from .value_types import set_member
+        members = [set_member(eval_expr(el, env, tunable_overrides, tunable_prefix, tunable_counter))
+                   for el in expr["elements"]]
+        # Native sets collapse True with 1 and False with 0 before the target type can check either.
+        if any(isinstance(x, bool) for x in members) and any(_is_numeric(x) for x in members):
+            return tuple({(type(x), x): x for x in members}.values())
+        return set(members)
     if kind == "unary":
         if expr["op"] == "!":
             return not _to_bool(eval_expr(expr["operand"], env, tunable_overrides, tunable_prefix, tunable_counter))
@@ -411,14 +413,14 @@ def eval_decision(
         return set(proto.get("staticApprovers", []))
 
     if hp == "collect":
-        out: set[str] = set()
+        out: set[Any] = set()
         for row in dec["rows"]:
             if _to_bool(eval_expr(row["condition"], args_env, tunable_overrides, dec["name"], counter)):
                 v = eval_expr(row["result"], args_env, tunable_overrides, dec["name"], counter)
-                if isinstance(v, (set, list)):
-                    out.update(net_str(x) for x in v)
+                if isinstance(v, (set, list, tuple)):
+                    out.update(v)
                 elif v is not None:
-                    out.add(net_str(v))
+                    out.add(v)
             else:
                 _skip_tunables(row["result"], counter)
         return out
@@ -469,6 +471,7 @@ class PythonOrgStepKernel:
         check_supported_verifications(self.ir)
         self.tunable_overrides = tunable_overrides
         self.actors = {a["name"]: a for a in self.ir["actors"]}
+        self.state_decls = {a["name"]: {d["name"]: d for d in a.get("stateFields") or []} for a in self.actors.values()}
         self.agents = {a["name"]: a for a in self.ir["agents"]}
         self.decisions = {d["name"]: d for d in self.ir["decisions"]}
         self.judges = {j["name"]: j for j in self.ir["judges"]}
@@ -479,8 +482,13 @@ class PythonOrgStepKernel:
         self.effects = EffectContracts(self.ir)
 
     def create_initial_state(self, actor_name: str) -> ActorInstanceState:
+        from .value_types import coerce_state_fields
         actor = self.actors[actor_name]
-        fields = {sf["name"]: eval_expr(sf["defaultValue"], {}) for sf in actor["stateFields"]}
+        try:
+            fields = {sf["name"]: eval_expr(sf["defaultValue"], {}) for sf in actor["stateFields"]}
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise OrgContractViolationError(f"EVAL_ERROR: invalid default on {actor_name}: {exc}") from exc
+        coerce_state_fields(actor, fields)
         return ActorInstanceState(fields=fields)
 
     def check_local_invariants(self, actor_name: str, state: ActorInstanceState) -> str | None:
@@ -530,9 +538,9 @@ class TurnSession:
         self.committed = committed
         self.is_duplicate = env.envelope_id in committed.processed_envelope_ids
         self.is_reentrant = bool(actor.get("isReentrant") or handler.get("isReentrant"))
-        self.draft = committed if self.is_duplicate else committed.clone()
+        self.draft = committed
         self._pre_suspend_field_writes: dict[str, Any] = {}
-        self._pre_suspend_set_adds: dict[str, set[str]] = {}
+        self._pre_suspend_set_adds: dict[str, set[Any]] = {}
         self.locals: dict[str, Any] = {}
         self.outbox: list[dict[str, Any]] = []
         self.decisions_evaluated: list[dict[str, Any]] = []
@@ -544,6 +552,19 @@ class TurnSession:
         self.pending_tool: tuple[str, dict[str, Any]] | None = None
         self.outbox_seq = 0
         self.terminal: dict[str, Any] | None = None
+        if not self.is_duplicate:
+            self._restore_state(committed)
+
+    def _restore_state(self, state: ActorInstanceState) -> None:
+        from .value_types import coerce_state_fields
+        fields = dict(state.fields)
+        try:
+            coerce_state_fields(self.actor, fields)
+        except OrgContractViolationError as exc:
+            self.terminal = self._eval_error(exc)
+            return
+        self.committed = replace(state, fields=fields)
+        self.draft = self.committed.clone()
 
     def rebase_state(self, fresh_committed: ActorInstanceState) -> None:
         """Re-anchors a suspended reentrant turn onto the latest committed state without
@@ -554,15 +575,26 @@ class TurnSession:
             self.draft = fresh_committed
             self.frames.clear()
             return
-        rebased = fresh_committed.clone()
+        self._restore_state(fresh_committed)
+        if self.terminal is not None:
+            return
         for fname, value in self._pre_suspend_field_writes.items():
-            if fname in rebased.fields:
-                rebased.fields[fname] = copy.deepcopy(value)
+            if fname in self.draft.fields:
+                self.draft.fields[fname] = copy.deepcopy(value)
         for fname, added in self._pre_suspend_set_adds.items():
-            existing = rebased.fields.get(fname)
-            if isinstance(existing, set):
+            if fname in self.draft.fields:
+                existing = self.draft.fields[fname]
+                if not isinstance(existing, set):
+                    self.terminal = self._eval_error(ValueError(f"Cannot add a member to {fname}."))
+                    return
                 existing.update(added)
-        self.draft = rebased
+
+    def _eval_error(self, exc: Exception) -> dict[str, Any]:
+        return {
+            "outcome": "contract_violation",
+            "code": "EVAL_ERROR",
+            "detail": f"Expression evaluation failed on {self.actor['name']}[{self.entity_key}] (envelope={self.env.envelope_id}): {exc}",
+        }
 
     def _bind_named_args(self, param_decls: list[dict[str, Any]], arg_exprs: list[dict[str, Any]], ev: dict[str, Any]) -> dict[str, Any]:
         return {
@@ -610,14 +642,20 @@ class TurnSession:
                         self.terminal = {"outcome": "stashed", "state": stashed}
                         return self.terminal
                 elif kind == "assign":
+                    from .value_types import coerce_state_value
                     val = eval_expr(stmt["value"], ev, self.kernel.tunable_overrides)
                     tgt = stmt["targetField"]
                     if tgt in self.draft.fields:
-                        if stmt.get("setAdd") and isinstance(self.draft.fields[tgt], set) and val is not None:
-                            item = net_str(val)
+                        decl = self.kernel.state_decls[self.actor["name"]].get(tgt)
+                        if stmt.get("setAdd"):
+                            if not isinstance(self.draft.fields[tgt], set):
+                                raise ValueError(f"Cannot add a member to {tgt}.")
+                            item = coerce_state_value(val, decl, add=True) if decl else net_str(val)
                             self.draft.fields[tgt].add(item)
                             self._pre_suspend_set_adds.setdefault(tgt, set()).add(item)
                         else:
+                            if decl is not None:
+                                val = coerce_state_value(val, decl)
                             self.draft.fields[tgt] = copy.deepcopy(val)
                             self._pre_suspend_field_writes[tgt] = copy.deepcopy(val)
                             self._pre_suspend_set_adds.pop(tgt, None)
@@ -684,12 +722,13 @@ class TurnSession:
                     for tgt in stmt["targets"]:
                         self.outbox.append({"kind": "emit", "target": tgt, "msg_type": stmt["msgType"], "payload": copy.deepcopy(payload)})
                 elif kind == "assign_role_task":
+                    from .value_types import coerce_state_value
                     task_name = stmt["taskName"]
                     rt_decl = self.kernel.role_tasks[task_name]
                     params = rt_decl.get("params") or []
                     args = stmt.get("args") or []
                     ctx_args = {
-                        params[i]["name"]: eval_expr(args[i], ev, self.kernel.tunable_overrides)
+                        params[i]["name"]: coerce_state_value(eval_expr(args[i], ev, self.kernel.tunable_overrides), params[i])
                         for i in range(min(len(params), len(args)))
                     }
                     roles = eval_expr(stmt["rolesExpr"], ev, self.kernel.tunable_overrides)
@@ -733,11 +772,7 @@ class TurnSession:
                         self.frames.append((branch, 0))
         except (ValueError, TypeError, OverflowError, OrgContractViolationError) as exc:
             # Python analogues of the InvalidOperationException/OverflowException set .NET converts to EVAL_ERROR.
-            self.terminal = {
-                "outcome": "contract_violation",
-                "code": "EVAL_ERROR",
-                "detail": f"Expression evaluation failed on {self.actor['name']}[{self.entity_key}] (envelope={self.env.envelope_id}): {exc}",
-            }
+            self.terminal = self._eval_error(exc)
             return self.terminal
 
         violated = self.kernel.check_local_invariants(self.actor["name"], self.draft)
@@ -766,6 +801,8 @@ class TurnSession:
         if self.pending_cont_id != continuation_id:
             raise ValueError(f"Continuation mismatch: expected {self.pending_cont_id}, got {continuation_id}")
         self.pending_cont_id = None
+        if self.terminal is not None:
+            return self.terminal
         if self.pending_extern is not None:
             ext, args = self.pending_extern
             self.pending_extern = None

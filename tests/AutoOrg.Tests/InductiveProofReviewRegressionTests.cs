@@ -390,24 +390,16 @@ public sealed class InductiveProofReviewRegressionTests
             """
         },
         {
-            // Conservative legacy case: allow the int.MinValue negation wrap even for delivered Floats.
-            "float delivered as int", "DC.Positive", """
+            // A raw outbox contract can observe a boxed int before delivery promotes it.
+            "int emitted as float", "DC.Positive", """
             org FloatNeg version "1.0.0"
               msg Go(id: Id)
               msg Mid(id: Id, v: Float)
-              msg Out(v: Float)
               actor P[id: Id] {
                 state { done: Bool = false }
-                on g: Go from Ext { emit Mid(g.id, 0.0 - 2147483648.0) -> C }
+                on g: Go from Ext { emit Mid(g.id, 0 - 2147483647 - 1) -> External }
               }
-              actor C[id: Id] {
-                state { done: Bool = false }
-                on m: Mid from P {
-                  require m.v < 0.0
-                  emit Out(-m.v) -> External
-                }
-              }
-              domain DC { actors: [C] exports: [Out] guarantee Positive: forall o in Out: o.v > 0.0 }
+              domain DC { actors: [P] exports: [Mid] guarantee Positive: forall o in Mid: -o.v > 0.0 }
             """
         },
         {
@@ -486,18 +478,6 @@ public sealed class InductiveProofReviewRegressionTests
             """
         },
         {
-            // I2: defaults are not coerced, so `n` starts as the double 1.5 although the step case assumed an Int.
-            "default outside the declared type", "Acc.NotTwoAndHalf", """
-            org DefProbe version "1.0.0"
-              msg Bump(id: Id)
-              actor Acc[id: Id] {
-                state { n: Int = 1.5 }
-                on p: Bump from Ext { n = n + 1 }
-              }
-              verify V { invariant NotTwoAndHalf: forall x in Acc: x.n != 2.5 }
-            """
-        },
-        {
             // I3: Double values are doubles at runtime, and `==` has a 1e-9 tolerance (not transitive).
             "Double equality is not transitive", "D.Same", """
             org DoubleEq version "1.0.0"
@@ -544,21 +524,6 @@ public sealed class InductiveProofReviewRegressionTests
                 }
               }
               domain D { actors: [A] exports: [Out] guarantee Member: forall o in Out: o.ok }
-            """
-        },
-        {
-            // I4: two large amounts overflow to +∞, which the runtime refuses as a numeric operand.
-            "double overflow to infinity", "Acc.NonNeg", """
-            org InfProbe version "1.0.0"
-              msg Add(id: Id, amount: Float)
-              actor Acc[id: Id] {
-                state { total: Float = 0.0 }
-                on p: Add from Ext {
-                  require p.amount >= 0.0
-                  total = total + p.amount
-                }
-              }
-              verify V { invariant NonNeg: forall x in Acc: x.total >= 0.0 }
             """
         },
         {
@@ -661,7 +626,7 @@ public sealed class InductiveProofReviewRegressionTests
     }
 
     [SmtSolverFact]
-    public void BoxedIntOverflow_BeyondTheBound_CannotCertifyUnboundedSafety()
+    public void IntegerDefaultInFloatState_CanCertifyUnboundedSafety()
     {
         const string source = """
             org Test version "1.0"
@@ -681,19 +646,9 @@ public sealed class InductiveProofReviewRegressionTests
         Assert.Empty(InductionFuzzFragment.OutsideReasons(spec));
         Assert.True(OrgModelChecker.Verify(spec, spec.Verifications.Single()).Passed);
         var wider = AorgParser.Parse(source.Replace("max_world_inputs_per_key: 1", "max_world_inputs_per_key: 2"));
-        var failure = OrgModelChecker.Verify(wider, wider.Verifications.Single());
-        Assert.False(failure.Passed);
-        Assert.Contains("Safe", failure.ViolatedProperty);
-        Assert.Equal(2, failure.CounterexampleTrace!.Count(s => s.Event is WorldInputEvent));
+        Assert.True(OrgModelChecker.Verify(wider, wider.Verifications.Single()).Passed);
 
-        var rejected = ProofCertifier.Certify(spec, "induction");
-        Assert.Null(rejected.Certificate);
-        var obligation = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
-        Assert.Equal(InductionStatus.Unsupported, obligation.Status);
-        Assert.Null(obligation.FuzzValidated);
-        Assert.Contains("Int32", obligation.Detail);
-
-        foreach (var safe in new[] { source.Replace("2147483647", "2147483647.0"), source.Replace("+ 1 >", "+ 1.0 >") })
+        foreach (var safe in new[] { source, source.Replace("2147483647", "2147483647.0"), source.Replace("+ 1 >", "+ 1.0 >") })
         {
             var result = ProofCertifier.Certify(AorgParser.Parse(safe), "induction");
             Assert.True(result.Passed, string.Join("; ", result.Failures));
@@ -705,8 +660,8 @@ public sealed class InductiveProofReviewRegressionTests
     [InlineData("Double", "0 - 2147483647 - 1", "abs(a.f) >= 0")]
     [InlineData("Decimal", "0 - 2147483647 - 1", "min(a.f, 0) - 1 < 0")]
     [InlineData("Float", "2147483646 + 1", "1 + max(a.f, 0) > 0")]
-    [InlineData("Float", "0 - 2147483647 - 1", "1 - (-a.f) > 0")]
-    public void ComputedIntDefaults_KeepCheckedArithmeticThroughNumericOperations(string type, string initial, string predicate)
+    [InlineData("Float", "0 - 2147483647 - 1", "1 - (-a.f) < 0")]
+    public void ComputedIntDefaults_ArePromotedBeforeNumericOperations(string type, string initial, string predicate)
     {
         var spec = AorgParser.Parse($$"""
             org Numeric version "1.0"
@@ -715,28 +670,26 @@ public sealed class InductiveProofReviewRegressionTests
                 state { f: {{type}} = {{initial}} done: Bool = false }
                 on g: Go from Client { done = true }
               }
-              verify V { invariant Safe: forall a in A: !a.done || ({{predicate}}) }
+              verify V { invariant Safe: forall a in A: {{predicate}} }
             """);
         var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
-        Assert.Equal(InductionStatus.Unsupported, result.Status);
-        Assert.Contains("Int32", result.Detail);
+        Assert.True(result.Holds, result.Detail);
     }
 
     [SmtSolverFact]
-    public void BoxedIntRepresentation_CannotLeakIntoDoubleOnlyStateAcrossTurns()
+    public void IntegerAssignment_IsPromotedWithinTheTurnAndAcrossTurns()
     {
         var spec = AorgParser.Parse("""
             org Copy version "1.0"
               msg Go(id: Id, copy: Bool)
               actor A[id: Id] {
                 state { f: Double = 2147483647 g: Float = 0.0 }
-                on m: Go from Client { if m.copy { g = f } }
+                on m: Go from Client { if m.copy { f = 2147483647 g = f + 1 } }
               }
               verify V { invariant Safe: forall a in A: a.g >= 0 && a.g + 1 > 0 }
             """);
         var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
-        Assert.Equal(InductionStatus.Unsupported, result.Status);
-        Assert.Contains("Int32", result.Detail);
+        Assert.True(result.Holds, result.Detail);
     }
 
     [SmtSolverFact]
@@ -756,7 +709,7 @@ public sealed class InductiveProofReviewRegressionTests
                 state { f: Float = 2147483647 }
                 on m: Go from Client {
                   let n = Pick(f, m.b)
-                  require n >= 0
+                  require n >= 0 && f >= 0
                   call Bank.pay(id)
                   f = n
                   emit Mid(id, 2147483647) -> B
@@ -778,12 +731,75 @@ public sealed class InductiveProofReviewRegressionTests
             """);
         var report = InductiveInvariantProver.Prove(spec);
         Assert.True(Assert.Single(report.Obligations, o => o.Subject == "DA.Nonneg").Holds);
-        foreach (var subject in new[] { "V.SafePay", "DA.Grows", "DB.Safe" })
-        {
-            var result = Assert.Single(report.Obligations, o => o.Subject == subject);
-            Assert.Equal(InductionStatus.Unsupported, result.Status);
-            Assert.Contains("Int32", result.Detail);
-        }
+        Assert.True(Assert.Single(report.Obligations, o => o.Subject == "V.SafePay").Holds);
+        Assert.True(Assert.Single(report.Obligations, o => o.Subject == "DA.Grows").Holds);
+        var raw = Assert.Single(report.Obligations, o => o.Subject == "DB.Safe");
+        Assert.Equal(InductionStatus.Unsupported, raw.Status);
+        Assert.Contains("Int32", raw.Detail);
+    }
+
+    [SmtSolverFact]
+    public void TypedSetState_IsNotProvedUsingStringSetSemantics()
+    {
+        var spec = AorgParser.Parse("""
+            org Numbers
+              msg Add(id: Id, n: Float)
+              actor A[id: Id] {
+                state { seen: Set<Int> = {} }
+                on m: Add from Client { seen += m.n }
+              }
+              verify V { invariant Nonnegative: forall a in A: size(a.seen) >= 0 }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.Equal(InductionStatus.Unsupported, result.Status);
+        Assert.Contains("Set<Int>", result.Detail);
+        Assert.False(InductionFuzzFragment.Covers(spec, result));
+    }
+
+    [SmtSolverFact]
+    public void InvalidRoleTaskArgument_AbortsTheTurnAndBlocksTlaEmission()
+    {
+        var spec = AorgParser.Parse("""
+            org TaskArguments
+              msg Go(id: Id)
+              role Boss sla 1h timeout expire
+              task Review(n: Int) { prompt "Review?" response { ok: Bool } }
+              actor A[id: Id] {
+                state { done: Bool = false }
+                on m: Go from Client { done = true assign Review(0.5) -> Boss }
+              }
+              verify V {
+                input Client: Go -> A
+                invariant Idle: forall a in A: !a.done
+              }
+            """);
+        var result = Assert.Single(InductiveInvariantProver.Prove(spec).Obligations);
+        Assert.True(result.Holds, result.Detail);
+        Assert.Contains("task argument Review.n", Assert.Throws<TlaEmitException>(() =>
+            TlaEmitter.EmitTlaModule(spec, spec.Verifications.Single())).Message);
+    }
+
+    [SmtSolverFact]
+    public void StateWrites_RejectNonFiniteFractionalAndOutOfRangeValues()
+    {
+        var spec = AorgParser.Parse("""
+            org NumberWrites version "1.0"
+              msg Go(id: Id, value: Float)
+              actor A[id: Id] {
+                state { n: Int = 1.0 f: Float = 0 }
+                on m: Go from Client {
+                  f = m.value + m.value
+                  if m.value > 0 { n = m.value }
+                }
+              }
+              verify V {
+                invariant Positive: forall a in A: a.n > 0
+                invariant Finite: forall a in A: a.f == a.f
+              }
+            """);
+        var result = InductiveInvariantProver.Prove(spec);
+        Assert.Equal(2, result.Obligations.Count);
+        Assert.All(result.Obligations, o => Assert.True(o.Holds, o.Detail));
     }
 
     [SmtSolverFact]
@@ -810,7 +826,6 @@ public sealed class InductiveProofReviewRegressionTests
     [ExternalZ3Fact]
     public void NumericStringLiterals_AndWholeNumberFloatDefaults_StillProve()
     {
-        // The default is boxed as an int, but adding a delivered Float always promotes the result to double.
         const string src = """
             org NumLits version "1.0.0"
               msg Bump(id: Id, amount: Float)

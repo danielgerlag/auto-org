@@ -6,6 +6,7 @@ from functools import partial
 from typing import Any
 
 from autoorg_core.kernel import eval_decision
+from autoorg_core.value_types import to_json_value
 
 from .activation import AgentActivation
 from .tool import AgentTool, AgentToolContext
@@ -35,7 +36,7 @@ class DecisionTools:
     def _decide(self, activation: AgentActivation, decision: dict[str, Any], args: dict[str, Any]) -> str:
         binding = activation.binding
         result = eval_decision(decision, coerce_arguments(args, decision["params"]), binding.decisions, binding.tunables)
-        text = str(sorted(result)) if isinstance(result, set) else str(result)
+        text = str(to_json_value(result)) if isinstance(result, set) else str(result)
         self._record_flight(activation.correlation_id, f"Agent:{activation.agent_name}", "AGENT_DECIDE_SIM",
                             f"{decision['name']} => {text}")
         return text

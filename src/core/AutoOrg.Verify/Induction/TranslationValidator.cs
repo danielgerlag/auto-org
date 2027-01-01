@@ -162,6 +162,7 @@ internal sealed class TranslationValidator
     {
         var script = new SmtScript();
         var enc = new SymbolicEncoder(_spec, script, _arrayMaps);
+        enc.InitialState(actor);
         var pre = enc.FreshState(actor, "tv.pre");
         var key = enc.Fresh(SSort.Str, "tv.key");
         var decl = _messageDecl(actor, h);
@@ -580,7 +581,7 @@ internal sealed class TranslationValidator
         if (hs.Decl is not null)
         {
             payload = new Dictionary<string, object?>(StringComparer.Ordinal);
-            foreach (var f in hs.Decl.Fields) payload[f.Name] = Gen(PayloadSampleType(actor, f), rng, mayBeInt: false, finite: true);
+            foreach (var f in hs.Decl.Fields) payload[f.Name] = Gen(PayloadSampleType(actor, f), rng);
             if (_spec.RoleTaskDecls.Any(rt => rt.Name == h.MsgType) && h.AllowedSources.Count > 0)
                 payload["role"] = h.AllowedSources[rng.Next(h.AllowedSources.Count)];
         }
@@ -602,11 +603,11 @@ internal sealed class TranslationValidator
         var state = new Dictionary<string, object?>(StringComparer.Ordinal);
         foreach (var f in actor.StateFields)
             state[f.Name] = rng.Next(6) == 0 ? CloneValue(initial.GetValueOrDefault(f.Name))
-                : Gen(f.TypeName, rng, mayBeInt: initial.GetValueOrDefault(f.Name) is int, finite: rng.Next(8) != 0);
+                : Gen(f.TypeName, rng);
         return state;
     }
 
-    private object? Gen(string typeName, Random rng, bool mayBeInt, bool finite)
+    private object? Gen(string typeName, Random rng)
     {
         var type = typeName.Trim();
         switch (type)
@@ -615,8 +616,6 @@ internal sealed class TranslationValidator
             case "Int64": return (long)PickInt(rng) * (rng.Next(2) == 0 ? 1 : 4_000_000_000L);
             case "Bool": return rng.Next(2) == 0;
             case "Float" or "Double" or "Decimal":
-                if (mayBeInt && rng.Next(2) == 0) return PickInt(rng);
-                if (!finite && rng.Next(3) == 0) return rng.Next(3) switch { 0 => double.NaN, 1 => double.PositiveInfinity, _ => double.NegativeInfinity };
                 return PickDouble(rng);
         }
         if (type.StartsWith("Set<", StringComparison.Ordinal))
@@ -673,10 +672,10 @@ internal sealed class TranslationValidator
                     };
                 return record;
             case InvokeExternFnEffect ee:
-                return Gen(ee.ExternDecl.ReturnType, rng, mayBeInt: false, finite: true);
+                return Gen(ee.ExternDecl.ReturnType, rng);
             case InvokePreCommitToolEffect te:
                 var op = _spec.Tools.FirstOrDefault(t => t.Name == te.ToolName)?.OpDecls.FirstOrDefault(o => o.Name == te.OpName);
-                return op is null ? null : Gen(op.ReturnType, rng, mayBeInt: false, finite: true);
+                return op is null ? null : Gen(op.ReturnType, rng);
             default:
                 return null;
         }
@@ -721,24 +720,22 @@ internal sealed class TranslationValidator
             var sat = _session.CheckSat();
             if (sat != SmtSat.Sat) return (null, sat);
 
-            var reader = new ModelReader(_session, hs.Script, rng);
-            var initial = ActorInstanceState.CreateInitial(actor).Fields;
+            var reader = new ModelReader(_session, hs.Script);
             var pre = new Dictionary<string, object?>(StringComparer.Ordinal);
             foreach (var f in actor.StateFields)
-                pre[f.Name] = reader.Read(hs.Pre[f.Name], initial.GetValueOrDefault(f.Name) is int)
-                              ?? Gen(f.TypeName, rng, initial.GetValueOrDefault(f.Name) is int, finite: true);
+                pre[f.Name] = reader.Read(hs.Pre[f.Name]) ?? Gen(f.TypeName, rng);
             Dictionary<string, object?>? payload = null;
             if (hs.Decl is not null)
             {
                 payload = new Dictionary<string, object?>(StringComparer.Ordinal);
                 foreach (var f in hs.Decl.Fields)
-                    payload[f.Name] = hs.Payload.Fields!.TryGetValue(f.Name, out var sv) && reader.Read(sv, false) is { } v
-                        ? v : Gen(PayloadSampleType(actor, f), rng, mayBeInt: false, finite: true);
+                    payload[f.Name] = hs.Payload.Fields!.TryGetValue(f.Name, out var sv) && reader.Read(sv) is { } v
+                        ? v : Gen(PayloadSampleType(actor, f), rng);
             }
-            var key = reader.Read(hs.Key, false) as string ?? Pick(_strings, rng);
+            var key = reader.Read(hs.Key) as string ?? Pick(_strings, rng);
             var tunables = new Dictionary<string, double>(StringComparer.Ordinal);
             foreach (var (name, sval) in hs.Encoder.DecisionTunables)
-                if (reader.Read(sval, false) is double d && double.IsFinite(d)) tunables[name] = d;
+                if (reader.Read(sval) is double d && double.IsFinite(d)) tunables[name] = d;
 
             var effects = new List<PlannedEffect>();
             var active = _session.GetValues(hs.Run.ReplayInputs.Select(r => r.Path).ToList());
@@ -746,14 +743,13 @@ internal sealed class TranslationValidator
             {
                 if (!active[i].TryGetBool(out var on) || !on) continue;
                 var request = hs.Run.ReplayInputs[i];
-                var value = request.Result is { } result ? reader.Read(result, false) : null;
+                var value = request.Result is { } result ? reader.Read(result) : null;
                 Dictionary<string, object?>? rebase = null;
                 if (i < hs.Yields.Count)
                 {
                     var ys = new Dictionary<string, object?>(StringComparer.Ordinal);
                     foreach (var f in actor.StateFields)
-                        ys[f.Name] = reader.Read(hs.Yields[i][f.Name], initial.GetValueOrDefault(f.Name) is int)
-                                     ?? Gen(f.TypeName, rng, initial.GetValueOrDefault(f.Name) is int, finite: true);
+                        ys[f.Name] = reader.Read(hs.Yields[i][f.Name]) ?? Gen(f.TypeName, rng);
                     rebase = ys;
                 }
                 effects.Add(new PlannedEffect(request.Statement, value, rebase));
@@ -775,23 +771,21 @@ internal sealed class TranslationValidator
     {
         private readonly SmtSession _session;
         private readonly SmtScript _script;
-        private readonly Random _rng;
         private readonly Dictionary<string, string> _strings = new(StringComparer.Ordinal);
         private readonly HashSet<string> _used;
         public bool Approximate { get; private set; }
 
-        public ModelReader(SmtSession session, SmtScript script, Random rng)
+        public ModelReader(SmtSession session, SmtScript script)
         {
             _session = session;
             _script = script;
-            _rng = rng;
             var literals = script.Literals.ToList();
             var values = session.GetValues(literals.Select(l => l.Value).ToList());
             for (int i = 0; i < literals.Count; i++) _strings.TryAdd(values[i].ToString(), literals[i].Key);
             _used = [.. literals.Select(l => l.Key)];
         }
 
-        public object? Read(SVal v, bool mayBeInt)
+        public object? Read(SVal v)
         {
             switch (v.Sort)
             {
@@ -802,15 +796,13 @@ internal sealed class TranslationValidator
                 case SSort.Real:
                 {
                     var text = _session.GetValues([v.Term])[0].Render();
-                    double d = text switch
+                    return text switch
                     {
                         "NaN" => double.NaN,
                         "+Infinity" => double.PositiveInfinity,
                         "-Infinity" => double.NegativeInfinity,
                         _ => double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var x) ? x : double.NaN
                     };
-                    if (mayBeInt && double.IsInteger(d) && d is >= int.MinValue and <= int.MaxValue && _rng.Next(2) == 0) return (int)d;
-                    return d;
                 }
                 case SSort.Str:
                     return ReadString(v.Term);
@@ -825,7 +817,7 @@ internal sealed class TranslationValidator
                     return set;
                 }
                 case SSort.Record:
-                    return v.Fields!.ToDictionary(f => f.Key, f => Read(f.Value, false), StringComparer.Ordinal);
+                    return v.Fields!.ToDictionary(f => f.Key, f => Read(f.Value), StringComparer.Ordinal);
                 default:
                     return null;
             }
