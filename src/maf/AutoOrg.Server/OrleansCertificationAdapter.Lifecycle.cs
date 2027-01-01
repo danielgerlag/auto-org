@@ -40,6 +40,18 @@ internal partial class OrleansCertificationAdapter
         int before = (await grain.InspectStateAsync()).PendingOutbox.Count;
         await silo.DeactivateAsync();
         int callsBeforeReactivation = ledger.Calls.Count;
+        const string outbox = OrgActorGrainBase.OutboxPendingReminder;
+        var pending = await silo.Reminders.ReadRow(grain.GetGrainId(), outbox);
+        if (pending is not null)
+        {
+            await grain.AsReference<IRemindable>().ReceiveReminder(outbox,
+                new Orleans.Runtime.TickStatus(DateTime.UtcNow, pending.Period, DateTime.UtcNow));
+            await UntilAsync(async () => (await grain.InspectStateAsync()).PendingOutbox.Count == 0
+                && await silo.Reminders.ReadRow(grain.GetGrainId(), outbox) is null, "outbox drain and reminder removal");
+        }
+        var outboxWake = new { registered = pending is not null, calls = ledger.Calls.Count,
+            remaining = await silo.Reminders.ReadRow(grain.GetGrainId(), outbox) is not null };
+        await silo.DeactivateAsync();
         await grain.AsReference<IRemindable>().ReceiveReminder(name,
             new Orleans.Runtime.TickStatus(DateTime.UtcNow, TimeSpan.FromHours(1), DateTime.UtcNow));
         await UntilAsync(async () => (await grain.InspectStateAsync()).PendingOutbox.Count == 0, "activation drain");
@@ -50,6 +62,7 @@ internal partial class OrleansCertificationAdapter
         var state = await grain.InspectStateAsync();
         return new
         {
+            outboxWake,
             duplicate = new { outcome, hits = state.FieldsJson["hits"], calls = ledger.Calls.Count - calls.Length },
             keys = calls.OrderBy(c => c.Value, StringComparer.Ordinal).Select(c => c.Key),
             recovery = new { before, callsBeforeReactivation, delivered = calls.Select(c => c.Value), pending = recovered.PendingOutbox.Count, dead = recovered.DeadOutbox.Count },

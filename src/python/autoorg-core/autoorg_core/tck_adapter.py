@@ -963,10 +963,12 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
         nonlocal reported
         new_calls = calls[reported:]
         reported = len(calls)
-        batch = pending() or {}
+        batches = [b for entry in store.load_all() for b in entry.pending_batches]
+        batch = batches[0] if batches else {}
         following = batch.get("next_attempt_at_utc")
         return {
             "toolCalls": new_calls, "batchId": batch.get("batch_id"), "dead": bool(batch.get("dead")), "attempts": batch.get("attempts", 0),
+            "pendingBatchIds": [b["batch_id"] for b in batches],
             "deliveredThrough": batch.get("delivered_through", 0),
             "nextInSec": parse_utc(following).timestamp() - now[0] if following else None, "change": change,
         }
@@ -992,6 +994,8 @@ def _failed_deliveries(p: dict[str, Any], engine_factory: Callable[..., Any], bi
                 record_warnings()
                 engine.close()
                 engine = start()
+            if step.get("followUp"):
+                engine.submit_external("c-follow", "Client", "Payer", "Start", {"id": "A", "n": 3}, envelope_id="env-fail-2")
             if step.get("operator"):
                 batch_id = pending()["batch_id"]  # type: ignore[index]
                 change = {
