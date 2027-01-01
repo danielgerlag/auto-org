@@ -30,7 +30,7 @@ public sealed class OrleansCertificationFaultTests
     [InlineData("agents", "share-tool", "O7.1", "\"first\":[\"k: Two\"]")]
     [InlineData("agents", "swallow-error", "O7.2", "\"errors\":0")]
     [InlineData("budget", "free-tools", "O8.1", "\"A\",\"B\",\"C\"")]
-    [InlineData("retry", "long-window", "O9.1 O9.2", "\"late\",\"late\"")]
+    [InlineData("retry", "long-window", "O9.1 O9.2 O9.4", "\"late\",\"late\"")]
     public async Task Detects_a_broken_silo(string suite, string fault, string ids, string symptom)
     {
         await using var adapter = new BrokenSilo(fault);
@@ -71,7 +71,7 @@ public sealed class OrleansCertificationFaultTests
                 switch (fault)
                 {
                     case "forget": record.ProcessedEnvelopeIds.Clear(); break;
-                    case "wrong-key": record.PendingOutbox[0].IdempotencyKey = "replacement"; break;
+                    case "wrong-key" when record.PendingOutbox.Count > 0: record.PendingOutbox[0].IdempotencyKey = "replacement"; break;
                     case "reorder": record.PendingOutbox.Reverse(); break;
                     case "stale-law": record.ActiveBundleJson = null; break;
                     case "stale-grants":

@@ -148,7 +148,12 @@ internal partial class OrleansCertificationAdapter
             """;
         var time = new Clock();
         var failed = new HashSet<string>();
-        var ledger = new Tool("Ledger", value => failed.Add(value) ? throw new IOException("connection lost") : Task.CompletedTask);
+        var ledger = new Tool("Ledger", value => value switch
+        {
+            "unknown" => throw new InvalidOperationException("unknown failure"),
+            _ when failed.Add(value) => throw new IOException("connection lost"),
+            _ => Task.CompletedTask
+        });
         await using var silo = await StartAsync(Build(source), ct, tools: [ledger], time: time);
         foreach (string key in new[] { "early", "late" })
         {
@@ -160,6 +165,42 @@ internal partial class OrleansCertificationAdapter
             await grain.FlushPendingOutboxAsync();
         }
         var states = await Task.WhenAll(silo.Grain("early").InspectStateAsync(), silo.Grain("late").InspectStateAsync());
+        var windowCalls = ledger.Calls.ToArray();
+        var late = silo.Grain("late");
+        var id = states[1].DeadOutbox.SingleOrDefault()?.ItemId ?? Guid.Empty;
+        var refused = await late.RequeueDeadOutboxAsync(id);
+        await late.FlushPendingOutboxAsync();
+        var held = await late.InspectStateAsync();
+        int unconfirmedCalls = ledger.Calls.Count - windowCalls.Length;
+        var confirmed = await late.RequeueDeadOutboxAsync(id, confirmed: true);
+        await late.FlushPendingOutboxAsync();
+        var released = await late.InspectStateAsync();
+        var confirmation = new { refused = refused.Change.ToString(), unconfirmedCalls, held = held.DeadOutbox.Count,
+            confirmed = confirmed.Change.ToString(), keys = ledger.Calls.Skip(windowCalls.Length).Select(c => c.Key).ToArray(),
+            pending = released.PendingOutbox.Count, dead = released.DeadOutbox.Count };
+
+        var ordered = silo.Grain("ordered");
+        await ordered.CommitEnvelopeAsync(Input("Work", "first", "ordered"));
+        await ordered.CommitEnvelopeAsync(Input("Work", "second", "ordered"));
+        try { await ordered.FlushPendingOutboxAsync(); }
+        catch (IOException) { }
+        var waiting = await ordered.InspectStateAsync();
+        time.Advance(TimeSpan.FromMinutes(6));
+        await ordered.FlushPendingOutboxAsync();
+        var drained = await ordered.InspectStateAsync();
+        var order = new { waiting = waiting.PendingOutbox.Select(i => $"{i.TurnEnvelopeId}:{i.Attempts}"),
+            keys = ledger.Calls.Where(c => c.Value == "ordered").Select(c => c.Key).ToArray(),
+            pending = drained.PendingOutbox.Count, dead = drained.DeadOutbox.Count };
+
+        var unknown = silo.Grain("unknown");
+        await unknown.CommitEnvelopeAsync(Input("Work", "unknown", "unknown"));
+        for (int i = 0; i < 9; i++)
+        {
+            time.Advance(TimeSpan.FromMinutes(6));
+            try { await unknown.FlushPendingOutboxAsync(); }
+            catch (InvalidOperationException ex) when (ex.Message == "unknown failure") { }
+        }
+        var stopped = await unknown.InspectStateAsync();
         // No tool in this turn: only NextAttempt can prevent another retry past the window.
         int attempts = 0;
         silo.Engine.DeliverExternalOutput += (_, _) =>
@@ -181,7 +222,10 @@ internal partial class OrleansCertificationAdapter
         var last = await publisher.InspectStateAsync();
         return new
         {
-            window = new { calls = ledger.Calls.Select(c => c.Value), keys = ledger.Calls.Select(c => c.Key), pending = states.Sum(s => s.PendingOutbox.Count),
+            order, confirmation,
+            limited = new { calls = ledger.Calls.Count(c => c.Value == "unknown"), pending = stopped.PendingOutbox.Count,
+                dead = stopped.DeadOutbox.Select(i => new { attempts = i.Attempts, limited = i.LimitedAttempts }) },
+            window = new { calls = windowCalls.Select(c => c.Value), keys = windowCalls.Select(c => c.Key), pending = states.Sum(s => s.PendingOutbox.Count),
                 dead = states.SelectMany(s => s.DeadOutbox).Select(i => i.TurnEnvelopeId) },
             external = new { attempts, scheduled = first.PendingOutbox.Select(i => i.NextAttemptAtUtc.HasValue),
                 pending = last.PendingOutbox.Count, dead = last.DeadOutbox.Select(i => $"{i.Kind}:{i.Attempts}") }
