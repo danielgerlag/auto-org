@@ -31,7 +31,7 @@ public sealed class AzureStorageFactory : IMessagingProviderFactory
         foreach (var output in outputs)
         {
             Check($"outputs.{output.Name}", output.Options, "queue", "envelope");
-            Required(output.Options, "queue");
+            QueueName(Required(output.Options, "queue"), "queue");
             if (!AzureStorageProvider.Envelope(output.Options) && (output.Headers?.Count > 0 || output.Key is not null))
                 throw new OrgBindingsValidationException("Azure Storage Queues require envelope=true for headers or key.");
         }
@@ -47,6 +47,16 @@ public sealed class AzureStorageFactory : IMessagingProviderFactory
         {
             throw new OrgBindingsValidationException($"Invalid azure-storage 'connection_string' in [messaging.{connection.Name}].");
         }
+    }
+
+    internal static string QueueName(string value, string option)
+    {
+        if (value.Length is < 3 or > 63 || value.StartsWith('-') || value.EndsWith('-')
+            || value.Contains("--", StringComparison.Ordinal)
+            || value.Any(c => !char.IsAsciiLetterLower(c) && !char.IsAsciiDigit(c) && c != '-'))
+            throw new OrgBindingsValidationException(
+                $"Invalid azure-storage '{option}'. Use 3–63 lowercase letters or digits separated by single hyphens.");
+        return value;
     }
 
     internal static string Required(IReadOnlyDictionary<string, string> options, string name) =>
@@ -115,9 +125,9 @@ internal sealed class AzureStorageProvider(QueueServiceClient service, Action<st
     internal static (string, string, TimeSpan, int, bool) ParseInput(MessagingInput input)
     {
         var options = input.Options;
-        var name = AzureStorageFactory.Required(options, "queue");
-        var poison = options.GetValueOrDefault("poison_queue", name + "-poison");
-        if (poison == name || string.IsNullOrWhiteSpace(poison) || poison.Length > 63)
+        var name = AzureStorageFactory.QueueName(AzureStorageFactory.Required(options, "queue"), "queue");
+        var poison = AzureStorageFactory.QueueName(options.GetValueOrDefault("poison_queue", name + "-poison"), "poison_queue");
+        if (poison == name)
             throw new OrgBindingsValidationException("Set poison_queue to a distinct queue name of at most 63 characters.");
         var visibility = TimeSpan.FromSeconds(Number(options, "visibility_timeout_seconds", 30, 604800));
         var limit = Number(options, "max_dequeue_count", 5, int.MaxValue);

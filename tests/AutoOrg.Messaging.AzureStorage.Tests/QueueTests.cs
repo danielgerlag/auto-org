@@ -18,6 +18,12 @@ public class QueueTests
     [InlineData("visibilty_timeout_seconds", "5")]
     [InlineData("visibility_timeout_seconds", "0")]
     [InlineData("max_dequeue_count", "abc")]
+    [InlineData("queue", "orders_backup")]
+    [InlineData("queue", "ab")]
+    [InlineData("queue", "-orders")]
+    [InlineData("poison_queue", "Uppercase")]
+    [InlineData("poison_queue", "orders--bad")]
+    [InlineData("poison_queue", "orders-")]
     [InlineData("poison_queue", "source")]
     [InlineData("envelope", "yes")]
     public void InvalidInputNamesOptionAtStartup(string key, string value)
@@ -27,6 +33,21 @@ public class QueueTests
         var input = Input(new() { ["queue"] = "source", [key] = value });
         var error = Assert.Throws<OrgBindingsValidationException>(() => new AzureStorageFactory().Validate(connection, [input], []));
         Assert.Contains(key, error.Message);
+    }
+
+    [Fact]
+    public void ValidatesOutputAndDerivedPoisonQueueLengths()
+    {
+        var factory = new AzureStorageFactory();
+        var connection = new MessagingConnection("storage", "azure-storage",
+            new Dictionary<string, string> { ["connection_string"] = "UseDevelopmentStorage=true" });
+        var options = new Dictionary<string, string> { ["queue"] = new string('a', 63) };
+        var output = new MessagingOutput("out", "storage", "Request", options);
+        factory.Validate(connection, [], [output]);
+        Assert.Contains("poison_queue", Assert.Throws<OrgBindingsValidationException>(
+            () => factory.Validate(connection, [Input(options)], [])).Message);
+        options["queue"] += "a";
+        Assert.Throws<OrgBindingsValidationException>(() => factory.Validate(connection, [], [output]));
     }
 
     [Fact]
